@@ -37,8 +37,8 @@ from voyager_compiler.quantization.fake_quantize import (
     MXFakeQuantize,
     _axes,
     calculate_global_scale,
-    entry_levels,
 )
+from voyager_compiler.quantization.dtypes import parse_dtype
 from voyager_compiler.quantization.training import (
     forward_gemm_operands,
     gemm_partners,
@@ -752,7 +752,7 @@ def _candidate_levels(module, nonnegative, resolution):
             spread = torch.linspace(0, module.quant_max, resolution)
         candidates = spread.bfloat16().float().unique()
     else:
-        candidates = entry_levels(module.code_dtype)
+        candidates = parse_dtype(module.code_dtype).levels()
     candidates = candidates.double()
     return candidates[(candidates >= low) & (candidates <= module.quant_max)]
 

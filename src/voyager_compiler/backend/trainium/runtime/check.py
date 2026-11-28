@@ -248,7 +248,11 @@ def check_program(directory, kernels, manifest, tensors):
     for value, name in zip(got, manifest["outputs"]):
         want = tensors[name].float().flatten()
         value = value.float().flatten()
-        cosine = torch.nn.functional.cosine_similarity(value, want, dim=0)
+        # Summed in float32, the products of a large output lose the
+        # cosine's precision.
+        cosine = torch.nn.functional.cosine_similarity(
+            value.double(), want.double(), dim=0
+        )
         ok = cosine.item() >= bar
         failed += not ok
         print(

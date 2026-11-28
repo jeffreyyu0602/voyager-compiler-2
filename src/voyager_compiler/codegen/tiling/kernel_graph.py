@@ -1,0 +1,756 @@
+"""A kernel as a backend's ``select_instructions`` reads it.
+
+``read_kernel`` copies a kernel -- a bare op or a merged group's submodule --
+into one flat graph with the facts a pass list needs beside it: every value's
+shape and dtypes, the inputs passed whole, the results.  ``split_at_cat``
+rewrites such a kernel with its ``cat`` moved to its results.  Nothing here
+knows a target: which ops share a pass, on which unit, is the backend's rule.
+"""
+
+import math
+import operator
+from dataclasses import dataclass, field
+
+import torch
+from torch.fx import Graph, GraphModule, Node
+
+from voyager_compiler.codegen.iteration_space import loop_anchor
+from voyager_compiler.codegen.node_info import (
+    BLOCK_QUANTIZE_OP_NAMES,
+    is_computed_from_no_input,
+    is_elementwise_node,
+    is_window,
+    op_name,
+    out_of_place,
+    quant_param_arg_nodes,
+)
+from voyager_compiler.codegen.tiling.runtime_model import (
+    CannotFuse,
+)
+from voyager_compiler.ops import is_gemm_op
+from voyager_compiler.shape_prop import get_arg_value, set_node_value
+
+
+@dataclass
+class KernelGraph:
+    """A kernel in one flat graph, with what its pass list is made from.
+
+    Attributes:
+        node: The kernel's node in the model graph.
+        graph: Its ops: one placeholder per kernel input, then the compute
+            ops, each multi-output op followed by a ``getitem`` per result.
+        inputs: The placeholders; position ``i`` is kernel input ``i``.
+        names: Each placeholder's buffer name.
+        whole: The placeholders passed whole -> whether the model
+            computes the value from no input (a constant): a lookup table,
+            or a one-element value whatever computes it.
+        results: The values the kernel returns, in result order.
+        shapes: Each tensor value's untiled shape.
+        dtypes: Each tensor value's element type.
+        logical: Each tensor value's stored (quantized) dtype, ``None``
+            when it is stored as ``dtypes`` says.
+        input_pieces: The placeholders that stand for a piece of a kernel
+            input (``split_at_cat``) -> ``(input, offsets)``: the
+            placeholder of the whole input and where the piece starts in
+            it, per dim.  A piece follows the kernel's inputs in
+            ``inputs``.
+        result_pieces: The results that are a piece of a kernel result ->
+            ``(position, offsets, shape)``: which result, where the piece
+            starts in it and the result's whole shape; ``(position, None,
+            None)`` for a result stored whole beside the pieces.
+        chosen_loop_shape: The loop space, once chosen (``loop_shape``);
+            a kernel rewritten piece by piece keeps the loop space of the
+            kernel it was cut from.
+        chosen_anchors: The values whose dims are the loop axes, once
+            chosen (``loop_anchors``).
+        input_reads: The placeholders that stand for a second read of a
+            kernel input (``read_again``) -> the input's placeholder.  One
+            follows the kernel's inputs in ``inputs``.
+    """
+
+    node: Node
+    graph: Graph
+    inputs: list
+    names: dict
+    whole: dict
+    results: list
+    shapes: dict = field(default_factory=dict)
+    dtypes: dict = field(default_factory=dict)
+    logical: dict = field(default_factory=dict)
+    input_pieces: dict = field(default_factory=dict)
+    result_pieces: dict = field(default_factory=dict)
+    chosen_loop_shape: tuple = None
+    chosen_anchors: tuple = None
+    input_reads: dict = field(default_factory=dict)
+
+    @property
+    def loop_anchors(self):
+        """Which values have the loop space's dims, one loop axis each?
+        The kernel's ``loop_anchor``: its strong anchor's result, else its
+        widest stream end.  A kernel rewritten piece by piece
+        (``split_at_cat``) keeps the anchor of the kernel it was cut from,
+        as that value or its pieces."""
+        if self.chosen_anchors is None:
+            self.chosen_anchors = (loop_anchor(self.graph, self.results),)
+        return self.chosen_anchors
+
+    @property
+    def loop_shape(self):
+        """Which loop space does the kernel run over?  Its anchor's shape
+        (``loop_anchors``), the iteration shape the normalizer chooses for
+        it, the one a backend's planner tiles."""
+        if self.chosen_loop_shape is None:
+            self.chosen_loop_shape = tuple(self.loop_anchors[0].shape)
+        return self.chosen_loop_shape
+
+    @property
+    def ops(self):
+        """The compute and shape ops, in order, ``getitem``s left out."""
+        return [
+            n
+            for n in self.graph.nodes
+            if n.op == "call_function" and n.target is not operator.getitem
+        ]
+
+    def values_of(self, node):
+        """The tensor values ``node`` makes: itself, or its ``getitem``s."""
+        if node in self.shapes:
+            return [node]
+        return sorted(
+            (u for u in node.users if u.target is operator.getitem),
+            key=lambda u: u.args[1],
+        )
+
+    def readers(self, value):
+        """The ops reading ``value``, a ``getitem`` standing for nothing."""
+        return [u for u in value.users if u.op == "call_function"]
+
+    def read_again(self, value, readers):
+        """``value`` made a second time, for ``readers``, which read the
+        copy in its place; the copy.
+
+        A value read with two tile maps cannot sit in one buffer, so it is
+        made once per map, as Inductor keys a load by buffer and index: a
+        kernel input is loaded again into a buffer of its own (a new
+        placeholder, ``input_reads``), and a value the kernel computes is
+        computed again from copies of the values it is computed from.  An
+        input passed whole is read whole by every reader and never copied.
+
+        Args:
+            value: A kernel input or a value the kernel computes.
+            readers: The ops that read the copy instead.
+
+        Raises:
+            CannotFuse: Making ``value`` again would compute the kernel's
+                matrix op a second time.
+        """
+        copies = {}
+        copy = self._copy_of(value, copies)
+        for reader in readers:
+            reader.replace_input_with(value, copy)
+        return copy
+
+    def _copy_of(self, value, copies):
+        """``value`` made again (``read_again``), each value it is computed
+        from made again once, ``copies`` holding what is made so far."""
+        if value in copies:
+            return copies[value]
+        if value in self.whole:
+            return value
+        if value.op == "placeholder":
+            copy = self._read_input_again(value)
+        elif value.target is operator.getitem:
+            parent = self._copy_of(value.args[0], copies)
+            copy = next(
+                user
+                for user in parent.users
+                if user.target is operator.getitem
+                and user.args[1] == value.args[1]
+            )
+        else:
+            if is_gemm_op(value):
+                # A kernel holds one matrix op: a value made from its result
+                # cannot be made again through it.
+                raise CannotFuse(
+                    f"{value.name}: a value made from it is read with two tile "
+                    "maps, and making it again would compute the matrix op "
+                    "twice"
+                )
+            for operand in value.all_input_nodes:
+                self._copy_of(operand, copies)
+            last = max(
+                [value] + self.values_of(value),
+                key=list(self.graph.nodes).index,
+            )
+            with self.graph.inserting_after(last):
+                copy = self.graph.node_copy(
+                    value, lambda node: copies.get(node, node)
+                )
+            _record(self, copy, value.value, value.meta.get("dtype"))
+        copies[value] = copy
+        return copy
+
+    def _read_input_again(self, placeholder):
+        """A new placeholder standing for a second read of the kernel input
+        ``placeholder``, named after it."""
+        source = self.input_reads.get(placeholder, placeholder)
+        count = 1 + sum(1 for s in self.input_reads.values() if s is source)
+        taken = set(self.names.values())
+        name = f"{self.names[source]}_read{count}"
+        while name in taken:
+            name += "_"
+        last = [n for n in self.graph.nodes if n.op == "placeholder"][-1]
+        with self.graph.inserting_after(last):
+            copy = self.graph.placeholder(name)
+        self.names[copy] = name
+        _record(self, copy, placeholder.value, placeholder.meta.get("dtype"))
+        self.input_reads[copy] = source
+        self.inputs.append(copy)
+        return copy
+
+    def signature(self):
+        """What a pass list of the kernel depends on, hashable: every
+        node's op, its literal arguments, the position of each node it
+        reads, each value's shape and dtypes, and whether an input is
+        passed whole, as a constant or not.  Kernels with equal
+        signatures have equal lists under every tiling, up to the names of
+        their inputs' buffers, which the signature leaves out."""
+        position = {n: i for i, n in enumerate(self.graph.nodes)}
+
+        def literal(argument):
+            if isinstance(argument, Node):
+                return ("node", position[argument])
+            if isinstance(argument, (list, tuple)):
+                return tuple(literal(a) for a in argument)
+            if isinstance(argument, dict):
+                return tuple(
+                    (key, literal(value)) for key, value in argument.items()
+                )
+            return repr(argument)
+
+        entries = []
+        for node in self.graph.nodes:
+            operands = literal(node.args)
+            if node.target in _COMMUTATIVE and all(
+                isinstance(operand, Node) for operand in node.args
+            ):
+                # Either operand order prices alike: one search serves both.
+                operands = tuple(sorted(operands))
+            entries.append(
+                (
+                    node.op,
+                    "" if node.op == "placeholder" else str(node.target),
+                    operands,
+                    literal(node.kwargs),
+                    self.shapes.get(node),
+                    str(self.dtypes.get(node)),
+                    self.logical.get(node),
+                    self.whole.get(node),
+                )
+            )
+        return tuple(entries)
+
+
+# Ops whose two operands may be swapped without changing the result.
+_COMMUTATIVE = (torch.ops.aten.add.Tensor, torch.ops.aten.mul.Tensor)
+
+
+def _record(kernel, new, value, logical):
+    """Record ``new``'s shape and dtypes from the traced ``value`` and the
+    stored dtype ``logical`` of the node it was copied from."""
+    # The shared node queries read a node's own ``value`` and stored dtype.
+    set_node_value(new, value)
+    if logical is not None:
+        new.meta["dtype"] = logical
+    if isinstance(value, torch.Tensor):
+        kernel.shapes[new] = tuple(value.shape)
+        kernel.dtypes[new] = value.dtype
+        kernel.logical[new] = logical if isinstance(logical, str) else None
+        return
+    if not isinstance(value, (tuple, list)):
+        return
+    # A multi-output op: its results are read through ``getitem``s.
+    users = {u.args[1]: u for u in new.users if u.target is operator.getitem}
+    for index, element in enumerate(value):
+        item = users.get(index)
+        if item is None:
+            item = kernel.graph.call_function(operator.getitem, (new, index))
+            # Appended at the end; move it behind its op.
+            new.append(item)
+        if isinstance(logical, (tuple, list)):
+            _record(kernel, item, element, logical[index])
+        else:
+            _record(kernel, item, element, None)
+
+
+def read_kernel(node):
+    """Kernel ``node`` -- a bare compute op or a merged group's
+    ``call_module`` -- as a :class:`KernelGraph`.
+
+    A group's inputs are named by its submodule's placeholders, a bare op's
+    by their position (``in0``, ``in1``).
+
+    Raises:
+        ValueError: A group whose submodule was not recorded on the node.
+    """
+    graph = Graph()
+    kernel = KernelGraph(node, graph, [], {}, {}, [])
+    outer_inputs = list(node.all_input_nodes)
+
+    if node.op == "call_module":
+        submodule = node.meta.get("submodule")
+        if not isinstance(submodule, GraphModule):
+            raise ValueError(f"{node.name}: a group without its submodule")
+        source_nodes = list(submodule.graph.nodes)
+    else:
+        source_nodes = [node]
+
+    remap = {}
+    if node.op == "call_module":
+        placeholders = [n for n in source_nodes if n.op == "placeholder"]
+        for placeholder, outer in zip(placeholders, outer_inputs):
+            new = graph.placeholder(placeholder.name)
+            remap[placeholder] = new
+            kernel.names[new] = placeholder.name
+            _record(kernel, new, outer.value, outer.meta.get("dtype"))
+    else:
+        for position, outer in enumerate(outer_inputs):
+            new = graph.placeholder(f"in{position}")
+            remap[outer] = new
+            kernel.names[new] = f"in{position}"
+            _record(kernel, new, outer.value, outer.meta.get("dtype"))
+    kernel.inputs = list(remap.values())
+    outer_of = dict(zip(kernel.inputs, outer_inputs))
+
+    for source in source_nodes:
+        if source.op != "call_function":
+            continue
+        if source.target is operator.getitem:
+            # ``_record`` gave its op one ``getitem`` per result.
+            parent, index = remap[source.args[0]], source.args[1]
+            remap[source] = next(
+                user
+                for user in parent.users
+                if user.target is operator.getitem and user.args[1] == index
+            )
+            continue
+        new = graph.node_copy(source, remap.__getitem__)
+        # A pass writes where its buffers say, never over an operand an
+        # in-place op names.
+        new.target = out_of_place(new.target)
+        remap[source] = new
+        _record(kernel, new, source.value, source.meta.get("dtype"))
+
+    if node.op == "call_module":
+        output = next(n for n in source_nodes if n.op == "output").args[0]
+        returned = output if isinstance(output, (tuple, list)) else [output]
+        returned = [remap[n] for n in returned]
+    else:
+        returned = [remap[node]]
+    for value in returned:
+        kernel.results.extend(kernel.values_of(value))
+    graph.output(tuple(kernel.results))
+
+    # A lookup table is a parameter of its op, and a one-element value an
+    # operand its instruction carries.  Neither is loaded.
+    tables = set()
+    for op in kernel.ops:
+        tables |= quant_param_arg_nodes(op)
+    for placeholder in kernel.inputs:
+        single = math.prod(kernel.shapes[placeholder]) == 1
+        if placeholder in tables or single:
+            outer = outer_of[placeholder]
+            kernel.whole[placeholder] = is_computed_from_no_input(outer)
+    return kernel
+
+
+def matrix_op_followers(kernel, anchor, ahead):
+    """Which ops does the matrix op ``anchor``'s result reach?
+
+    Those a chain of values the kernel computes links to the result, in
+    either direction, without going through a value of ``ahead``: an op
+    computed from the result, one computing a value such an op reads (a
+    residual), and one reading a value computed so.  Each reads the
+    result's tiles.
+
+    Args:
+        kernel: The :class:`KernelGraph`.
+        anchor: The matrix op.
+        ahead: The values its operands are computed from, and the ops
+            between them and it.
+    """
+    followers, stack = set(), [anchor]
+    while stack:
+        node = stack.pop()
+        linked = list(node.users)
+        if node is not anchor:
+            linked += node.all_input_nodes
+        for other in linked:
+            if (
+                other.op != "call_function"
+                or other is anchor
+                or other in ahead
+                or other in followers
+            ):
+                continue
+            followers.add(other)
+            stack.append(other)
+    return followers
+
+
+def followed_axes(kernel, ops, axes):
+    """Which loop axes does some value ``ops`` make or read follow?"""
+    return {
+        axis
+        for op in ops
+        for value in (*kernel.values_of(op), *op.all_input_nodes)
+        for axis in axes.get(value, ())
+        if axis is not None
+    }
+
+
+def _chains(kernel, ops):
+    """``ops`` grouped into chains that share a value they make or read (a
+    value passed whole joins none), each chain in the order of ``ops``."""
+    chains = []
+    for op in ops:
+        touched = {op}
+        for operand in op.all_input_nodes:
+            if operand in kernel.whole:
+                continue
+            if operand.target is operator.getitem:
+                operand = operand.args[0]
+            touched.add(operand)
+        linked = [chain for chain in chains if chain[1] & touched]
+        for chain in linked:
+            chains.remove(chain)
+            touched |= chain[1]
+        members = [o for chain in linked for o in chain[0]] + [op]
+        chains.append((members, touched))
+    return [sorted(members, key=ops.index) for members, _ in chains]
+
+
+def matrix_op_sides(kernel, anchor, ops, ahead, axes, reduction_axis):
+    """Which of ``ops`` run behind the matrix op ``anchor``, on its
+    result's tiles, and which run beside it, on its inputs' tiles?
+
+    An op the result reaches (``matrix_op_followers``) runs behind it.
+    The others, linked to it only through kernel inputs and values
+    ``ahead``, make results of their own; they form chains that share a
+    value.  A chain that makes or reads a value following the reduction
+    axis (``followed_axes``) runs beside the matrix op, on its inputs'
+    tiles: an activation's amax for delayed scaling, a sibling's quantize.
+    Any other chain walks the result's tiles and runs behind it.
+
+    Args:
+        kernel: The :class:`KernelGraph`.
+        anchor: The matrix op.
+        ops: The ops to sort, none of them ``ahead``, in graph order.
+        ahead: As ``matrix_op_followers`` takes it.
+        axes: ``{value: axes}`` of every value ``ops`` make or read
+            (``assign_axes``).
+        reduction_axis: The matrix op's reduction axis.
+
+    Returns:
+        ``(behind, beside)``: the ops behind the matrix op, in graph
+        order, and the chains beside it, each a list in graph order.
+    """
+    followers = matrix_op_followers(kernel, anchor, ahead)
+    beside, on_result_tiles = [], set()
+    for chain in _chains(kernel, [op for op in ops if op not in followers]):
+        if reduction_axis in followed_axes(kernel, chain, axes):
+            beside.append(chain)
+        else:
+            on_result_tiles.update(chain)
+    behind = [op for op in ops if op in followers or op in on_result_tiles]
+    return behind, beside
+
+
+# --------------------------------------------------------------------------
+# A cat moved to the results
+# --------------------------------------------------------------------------
+
+_SLICE = torch.ops.aten.slice.Tensor
+
+
+class _CatSplit:
+    """A kernel being rewritten with its ``cat`` moved to its results
+    (``split_at_cat``).
+
+    Attributes:
+        kernel: The kernel as read.
+        new: The kernel being written.
+        cat: The ``cat``.
+        dim: The dim it joins along, counted from the last (negative).
+        starts: Where each piece starts along it.
+        sizes: Each piece's extent along it.
+        behind: The ops that read the cat's result, directly or not.
+    """
+
+    def __init__(self, kernel, cat):
+        self.kernel, self.cat = kernel, cat
+        rank = len(kernel.shapes[cat])
+        self.dim = get_arg_value(cat, 1, "dim", 0) % rank - rank
+        self.sizes = [kernel.shapes[p][self.dim] for p in cat.args[0]]
+        self.starts = [sum(self.sizes[:i]) for i in range(len(self.sizes))]
+        self.extent = sum(self.sizes)
+        self.behind = set()
+        stack = [cat]
+        while stack:
+            for user in stack.pop().users:
+                if user.op == "call_function" and user not in self.behind:
+                    self.behind.add(user)
+                    stack.append(user)
+        self.new = KernelGraph(kernel.node, Graph(), [], {}, {}, [])
+        self._whole, self._pieces = {}, {}
+        # A kernel input a slice already reads is read through windows.
+        self.sliced = {op.args[0] for op in kernel.ops if is_window(op)} & set(
+            kernel.inputs
+        )
+
+    def _narrowed(self, value, piece):
+        """``(start, size)`` of piece ``piece`` along the dim of ``value``
+        that lies on the cat's dim, in ``value``'s own elements: a value
+        holding one element per block of the cat's dim is cut in blocks.
+
+        Raises:
+            CannotFuse: The piece is no whole number of blocks, a merge
+                the fusion design leaves unfused.
+        """
+        own = self.kernel.shapes[value][self.dim]
+        block = self.extent // own
+        start, size = self.starts[piece], self.sizes[piece]
+        if self.extent % own or start % block or size % block:
+            raise CannotFuse(
+                f"a piece of {size} elements at {start} of a cat is not a "
+                f"whole number of the blocks of {block} "
+                f"{getattr(value, 'name', value)} holds (decided: fusion "
+                "README, Special rules, quantize_mx)",
+                not_built=True,
+            )
+        return start // block, size // block
+
+    def _cut(self, value):
+        """Whether ``value`` has elements along the cat's dim to cut: a
+        tensor, or a multi-output op's results, spanning it."""
+        shapes = [
+            self.kernel.shapes[item] for item in self.kernel.values_of(value)
+        ]
+        return any(
+            len(shape) >= -self.dim and shape[self.dim] > 1 for shape in shapes
+        )
+
+    def _elementwise(self, value):
+        """Whether ``value`` is an op whose piece is the op on its
+        operands' pieces: an elementwise op, or a quantize in whole
+        blocks."""
+        return value.op == "call_function" and (
+            is_elementwise_node(value)
+            or op_name(value) in BLOCK_QUANTIZE_OP_NAMES
+        )
+
+    def _copy(self, node, lookup, value):
+        """``node`` copied into the new graph, its operands ``lookup``'s,
+        recorded with the traced ``value``."""
+        new = self.new.graph.node_copy(node, lookup)
+        _record(self.new, new, value, node.meta.get("dtype"))
+        return new
+
+    def _ordered(self, node):
+        """``node``'s operands in the order their ops are written: the one
+        its op continues from, its first, last."""
+        operands = list(dict.fromkeys(node.all_input_nodes))
+        return operands[1:] + operands[:1]
+
+    def whole(self, value):
+        """``value``, an input or a value ahead of the cat, in the new
+        graph."""
+        if value in self._whole:
+            return self._whole[value]
+        if value.target is operator.getitem:
+            parent = self.whole(value.args[0])
+            new = next(
+                user
+                for user in parent.users
+                if user.target is operator.getitem
+                and user.args[1] == value.args[1]
+            )
+        else:
+            for operand in self._ordered(value):
+                self.whole(operand)
+            new = self._copy(value, self.whole, value.value)
+        self._whole[value] = new
+        return new
+
+    def piece(self, value, index):
+        """Piece ``index`` of ``value`` along the cat's dim, in the new
+        graph: of the cat, the value it joins there; of an elementwise op,
+        the op on its operands' pieces; of a kernel input a slice already
+        reads, a window; of any other input, an input of its own; of any
+        other value, a slice of it; and of a value that has no elements
+        along the dim, the value."""
+        key = (value, index)
+        if key in self._pieces:
+            return self._pieces[key]
+        kernel, new_kernel = self.kernel, self.new
+        if value is self.cat:
+            new = self.whole(self.cat.args[0][index])
+        elif value.target is operator.getitem:
+            parent = self.piece(value.args[0], index)
+            new = next(
+                user
+                for user in parent.users
+                if user.target is operator.getitem
+                and user.args[1] == value.args[1]
+            )
+        elif value in kernel.whole or not self._cut(value):
+            new = self.whole(value)
+        elif self._elementwise(value):
+            for operand in self._ordered(value):
+                self.piece(operand, index)
+            traced = value.value
+            if isinstance(traced, torch.Tensor):
+                traced = traced.narrow(self.dim, *self._narrowed(value, index))
+            else:
+                items = kernel.values_of(value)
+                traced = tuple(
+                    element.narrow(self.dim, *self._narrowed(item, index))
+                    for item, element in zip(items, traced)
+                )
+            new = self._copy(value, lambda n: self.piece(n, index), traced)
+        else:
+            start, size = self._narrowed(value, index)
+            traced = value.value.narrow(self.dim, start, size)
+            rank = len(kernel.shapes[value])
+            if value.op != "placeholder" or value in self.sliced:
+                source = self.whole(value)
+                new = new_kernel.graph.call_function(
+                    _SLICE, (source, rank + self.dim, start, start + size)
+                )
+                _record(new_kernel, new, traced, value.meta.get("dtype"))
+            else:
+                name = f"{kernel.names[value]}_{index}"
+                new = new_kernel.graph.placeholder(name)
+                new_kernel.names[new] = name
+                _record(new_kernel, new, traced, value.meta.get("dtype"))
+                offsets = [0] * rank
+                offsets[self.dim] = start
+                new_kernel.input_pieces[new] = (
+                    self.whole(value),
+                    tuple(offsets),
+                )
+        self._pieces[key] = new
+        return new
+
+    def anchors_of(self, anchor):
+        """The values of the new kernel standing for ``anchor``, the anchor
+        of the kernel as read: the value itself, or its pieces, each
+        following the anchor's axes as a cat's pieces follow the cat's.
+
+        Raises:
+            CannotFuse: The new kernel holds neither, a cut the planner
+                does not build.
+        """
+        if anchor in self._whole:
+            return (self._whole[anchor],)
+        pieces = tuple(
+            self._pieces[(anchor, index)]
+            for index in range(len(self.sizes))
+            if (anchor, index) in self._pieces
+        )
+        if not pieces:
+            raise CannotFuse(
+                f"{self.kernel.node.name}: cut at its cat, the kernel holds "
+                f"neither its anchor {anchor.name} nor a piece of it",
+                not_built=True,
+            )
+        return pieces
+
+
+def split_at_cat(kernel):
+    """Kernel ``kernel`` with its ``cat`` moved to its results; ``None``
+    when it holds none, or its cats cannot move there: several cats, an op
+    behind the cat whose piece is not the op on its operands' pieces, or a
+    result whose piece is a kernel input, which no op of the kernel would
+    compute.  A backend then joins such a cat on chip.
+
+    Every op behind the cat is elementwise along the cat's dim, so each
+    result is computed piece by piece: the ops on the pieces of their
+    operands, one piece of the cat at a time.  The new kernel returns each
+    result's pieces (``KernelGraph.result_pieces``), which the builder
+    stores to their runs of the result; it reads a kernel input a slice
+    already reads through windows, and a piece of any other as an input of
+    its own (``KernelGraph.input_pieces``), loaded from its run of the
+    input.
+
+    A result ahead of the cat is computed whole and stored whole.
+
+    Raises:
+        CannotFuse: A piece that is no whole number of the blocks a value
+            behind the cat holds: a merge the fusion design leaves unfused.
+    """
+    cats = [op for op in kernel.ops if op_name(op) == "cat"]
+    if len(cats) != 1:
+        return None
+    split = _CatSplit(kernel, cats[0])
+    split.new.chosen_loop_shape = kernel.loop_shape
+    (anchor,) = kernel.loop_anchors
+    for op in split.behind:
+        if op.target is operator.getitem:
+            continue
+        if not (
+            is_elementwise_node(op) or op_name(op) in BLOCK_QUANTIZE_OP_NAMES
+        ):
+            return None
+    produced = split.behind | {split.cat}
+
+    def behind_the_cat(result):
+        source = result
+        if result.target is operator.getitem:
+            source = result.args[0]
+        return source in produced
+
+    new = split.new
+    # The kernel's inputs keep their positions; the pieces follow them.
+    for placeholder in kernel.inputs:
+        copy = new.graph.placeholder(placeholder.name)
+        new.names[copy] = kernel.names[placeholder]
+        _record(new, copy, placeholder.value, placeholder.meta.get("dtype"))
+        split._whole[placeholder] = copy
+        if placeholder in kernel.whole:
+            new.whole[copy] = kernel.whole[placeholder]
+    new.inputs = list(split._whole.values())
+    # A result ahead of the cat is computed whole, and stored whole.
+    for position, result in enumerate(kernel.results):
+        if not behind_the_cat(result):
+            whole = split.whole(result)
+            new.results.append(whole)
+            new.result_pieces[whole] = (position, None, None)
+    for index, size in enumerate(split.sizes):
+        if not size:
+            # An empty piece adds no element to any result.
+            continue
+        for position, result in enumerate(kernel.results):
+            if not behind_the_cat(result):
+                continue
+            piece = split.piece(result, index)
+            if piece.op == "placeholder":
+                return None
+            rank = len(kernel.shapes[result])
+            offsets = [0] * rank
+            offsets[split.dim] = split._narrowed(result, index)[0]
+            new.results.append(piece)
+            new.result_pieces[piece] = (
+                position,
+                tuple(offsets),
+                tuple(kernel.shapes[result]),
+            )
+    pieces = [
+        n
+        for n in new.graph.nodes
+        if n.op == "placeholder" and n in new.input_pieces
+    ]
+    new.inputs += pieces
+    new.graph.output(tuple(new.results))
+    new.chosen_anchors = split.anchors_of(anchor)
+    return new

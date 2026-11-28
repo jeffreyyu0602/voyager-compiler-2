@@ -56,7 +56,6 @@ from common import evaluate_perplexity
 from voyager_compiler import (
     get_default_quantizer,
     prepare_pt2e,
-    sink_obs_or_fq,
 )
 from voyager_compiler.quantization import (
     CACHE_RESERVE,
@@ -399,7 +398,6 @@ def main(args):
                 "use_cache": None,
             },
         )
-    sink_obs_or_fq(graph)
 
     # An outlier config: settle each filtered operand's threshold on the fit
     # windows, then freeze observation so nothing downstream moves it.

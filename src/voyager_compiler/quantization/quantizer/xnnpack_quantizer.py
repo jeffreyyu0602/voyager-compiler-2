@@ -8,13 +8,13 @@ from torch.fx import Node
 from torchao.quantization.pt2e.quantizer import Quantizer
 
 from voyager_compiler.export_utils import (
+    convert_scalar_args_to_attrs,
     get_module_stack,
     get_node_name_to_scope,
 )
 from voyager_compiler.quantization.quantizer.xnnpack_quantizer_utils import (
     OP_TO_ANNOTATOR,
     QuantizationConfig,
-    _convert_scalars_to_attrs,
 )
 from voyager_compiler.quantization.quantizer.xnnpack_quantizer_utils import (
     object_type as _object_type,  # The filters' argument is ``object_type``.
@@ -212,6 +212,9 @@ class XNNPACKQuantizer(Quantizer):
         self.module_name_object_type_config: Dict[
             Tuple[str, Callable], Optional[QuantizationConfig]
         ] = {}
+        self.pre_annotation_rewrite: Optional[
+            Callable[[torch.fx.GraphModule], object]
+        ] = None
 
     def set_global(
         self, quantization_config: QuantizationConfig
@@ -279,11 +282,23 @@ class XNNPACKQuantizer(Quantizer):
         )
         return self
 
+    def set_pre_annotation_rewrite(
+        self, rewrite: Optional[Callable[[torch.fx.GraphModule], object]]
+    ) -> XNNPACKQuantizer:
+        """Rewrite every graph this quantizer prepares with ``rewrite``, in
+        place, before it is annotated (``transform_for_annotation``); None
+        for no rewrite."""
+        self.pre_annotation_rewrite = rewrite
+        return self
+
     def transform_for_annotation(
         self, model: torch.fx.GraphModule
     ) -> torch.fx.GraphModule:
-        """Transforms scalar values to tensor attributes"""
-        return _convert_scalars_to_attrs(model)
+        """Run the pre-annotation rewrite, if any, then turn scalar
+        arguments into tensor attributes."""
+        if self.pre_annotation_rewrite is not None:
+            self.pre_annotation_rewrite(model)
+        return convert_scalar_args_to_attrs(model)
 
     def annotate(self, model: torch.fx.GraphModule) -> torch.fx.GraphModule:
         for (

@@ -1,138 +1,143 @@
 """Voyager's runtime and capacity model, ``VoyagerModel``.
 
-What the shared tile search asks about a Voyager accelerator, answered from
-its ``AcceleratorConfig``.  ``VoyagerModel.prepare`` gives each op its model:
-a GEMM / conv is a ``VoyagerGemm`` (``gemm.py``), mapped onto the interstellar
-memory hierarchy, its tile packed into scratchpad banks and a tiling priced by
-the ``RuntimeCalculator``; a vector op, GEMV or pool is a ``VoyagerVector``,
-``VoyagerGemv`` or ``VoyagerPool`` (``vector.py``), its operand tiles packed
-into banks.  ``VoyagerAttention`` (``attention.py``) fits and prices a flash
-attention.
+What the shared tile search and grouping ask about a Voyager accelerator,
+answered from its ``AcceleratorConfig``.  ``select_instructions`` gives each
+kernel its pass list (``plan/``) and ``can_fuse`` says whether two kernels
+may share one, and why not.  ``prepare`` builds a kernel's model around that
+list: a GEMM / conv is a ``VoyagerGemm`` (``cost/gemm.py``), mapped onto the
+PE array's memory hierarchy, its buffers packed into scratchpad banks and
+a tiling priced by the ``RuntimeCalculator``; any other kernel is a
+``VoyagerGrid`` (``cost/grid.py``).  ``VoyagerAttention``
+(``cost/attention.py``) fits and prices a flash attention.
 """
 
 import math
 
-import interstellar
+import torch
+
 from voyager_compiler.codegen.node_info import (
-    get_anchor_node,
-    is_conv2d,
-    is_fully_connected,
-    is_gemm_op,
+    csr_quantize_node,
     is_pooling,
+    op_name,
 )
-from voyager_compiler.codegen.transform.tiling.lowering import matrix_layer
-from voyager_compiler.codegen.transform.tiling.runtime_model import (
+from voyager_compiler.codegen.tiling import (
     AttentionSpace,
+    CannotFuse,
     GridSpace,
+    Loop,
     MatrixSpace,
     RuntimeModel,
+    kernel_store_lag,
+    matrix_layer,
+    read_kernel,
+    split_at_cat,
+)
+from voyager_compiler.ops import is_conv2d, is_gemm_op
+from voyager_compiler.shape_prop import get_arg_value
+
+from .cost import VoyagerAttention, VoyagerGemm, VoyagerGrid
+from .cost.pricing import IMAGE_CHANNELS, internal_passes
+from .plan import MatrixPlanner, OutlierPlanner, PoolPlanner, VectorPlanner
+from .stages import BLOCK_QUANTIZE_OPS, EXPANDED_OPS, lane_spread
+from .units import (
+    MVM,
+    NUM_COUNTERS,
+    VECTOR_UNIT,
+    attention_step_refusal,
+    unit_of,
 )
 
-from .attention import VoyagerAttention
-from .gemm import VoyagerGemm
-from .vector import VoyagerGemv, VoyagerPool, VoyagerVector
+_OUTLIER_QUANTIZE = "quantize_mx_outlier"
+# The quantized flash attention, which quantizes its probabilities itself.
+_SDPA_MX = torch.ops.quantized_ops.sdpa_mx.default
+# The softmaxes and norms, which are never a matrix op's prologue: the ops
+# the toolchain expands, the K-major RMS norm, which no unit runs today, and
+# the group norm.
+_ROW_OPS = EXPANDED_OPS | {"rms_norm_kmajor", "group_norm"}
+# The counters the sync pass may hand one kernel: every one but
+# ``INTRA_OP_COUNTER``.
+DMA_COUNTERS = NUM_COUNTERS - 1
+
+
+def _ops_of(kernel):
+    """The ops kernel ``kernel`` holds: itself, or a merged group's."""
+    if kernel.op != "call_module":
+        return [kernel]
+    submodule = kernel.meta["submodule"]
+    return [n for n in submodule.graph.nodes if n.op == "call_function"]
+
+
+# The loop orders a GEMM / conv's nest is pinned to, as ``MatrixSpace``
+# reads them.  The array unrolls the output features inside the reduction.
+# At L1 the reduction is outermost and the window loops are pinned to
+# FY > FX > OY > OX: OX / OY innermost is never slower -- the L1 sweep costs
+# ``max(loading, reused_tile) * remaining``, monotone in the reused tile --
+# and the arrangement of the loops above them ties on runtime.  FX=2 / FY=3
+# assumes a square kernel; a non-square model may prefer them swapped.  The
+# reduction is innermost at L2 and L3, where the builders accumulate it.
+_PINNED_ORDERS = (
+    (Loop.OC, 0, 0),
+    (Loop.IC, 0, 1),
+    (Loop.OX, 1, 0),
+    (Loop.OY, 1, 1),
+    (Loop.FX, 1, 2),
+    (Loop.FY, 1, 3),
+    (Loop.IC, 1, -1),
+    (Loop.IC, 2, 0),
+    (Loop.IC, 3, 0),
+)
 
 
 def _matrix_space(config):
-    """The 4-level (PE / L1 / L2 / DRAM) interstellar architecture a GEMM /
-    conv is mapped onto, and its schedule hints.
+    """The space a GEMM / conv's tilings are listed in: the PE array, a
+    tile in the array's buffers, a scratchpad tile and the DRAM grid, in
+    the loop orders ``_PINNED_ORDERS`` pins.
 
-    ``config.pe_array_size`` is ``(ic_dim, oc_dim)``.  The DRAM transfer
-    accounting is in absolute bytes (bandwidth as
-    ``config.dram_bytes_per_cycle`` is read when a tiling is priced), so it
-    is not normalized by any element width.
-
-    The L0/L1 capacities are slot arrays: one fixed-width slot per element
-    (the max dtype in a mixed-precision design; narrower dtypes are padded
-    into a full slot), so they are element / slot counts and the fit check
-    is dtype-independent.  The flat L2/L3 byte pools let sub-byte operands
-    pack, so those stay in bytes.
-
-    L2 is planned exactly the way ``plan_memory`` allocates it: the capacity
-    is ``usable_scratchpad_size``, the scratchpad above whatever
-    ``scratchpad_offset`` reserves, and a ping-ponged source is charged one
-    bank per slot (``VoyagerGemm.fit``) rather than the capacity being
-    halved, which could not express a buffer allocated only once -- the
-    reduction scratch.
-
-    ``config`` carries physical units (GB); the interstellar model wants
-    bytes, so ``dram_size`` is scaled to bytes here.
+    The array's buffers are slot arrays: one fixed-width slot per element
+    (the widest dtype of a mixed-precision design), ``input_buffer_size``,
+    ``accum_buffer_size`` and ``weight_buffer_size`` rows of the array's
+    width, so an L1 tile is sized in elements whatever its dtype.  The
+    scratchpad tile is sized by ``VoyagerGemm.fit``, exactly the way
+    ``plan_memory`` allocates it.
     """
     ic_dim, oc_dim = config.pe_array_size
-
-    architecture = interstellar.Resource(
-        buf_capacity_list=[
-            [1, 1, 1],
-            [
-                config.input_buffer_size * ic_dim,
-                config.accum_buffer_size * oc_dim,
-                config.weight_buffer_size * oc_dim,
-            ],
-            [config.usable_scratchpad_size],
-            [config.dram_size * 1024**3],  # GB -> bytes
-        ],
-        buf_access_cost_list=[
-            [1, 1, 1],
-            [10, 10, 10],
-            [100],
-            [1000],
-        ],
-        buf_unit_static_cost_list=[[0, 0, 0], [0, 0, 0], [0], [0]],
-        para_count_list=[ic_dim * oc_dim, 1, 1, 1],
-        memory_partitions=[[0, 1, 2], [0, 1, 2], [0, 0, 0], [0, 0, 0]],
-        mac_capacity=0,
-        partition_mode=[0, 0, 0, 0],
-        invalid_underutilized=False,
-        bank_size_list=[None, None, config.scratchpad_bank_bytes, None],
+    return MatrixSpace(
+        array=(ic_dim, oc_dim),
+        l1_capacity=(
+            config.input_buffer_size * ic_dim,
+            config.accum_buffer_size * oc_dim,
+            config.weight_buffer_size * oc_dim,
+        ),
+        pinned_orders=_PINNED_ORDERS,
     )
 
-    # L1 IC is outermost; the inner order is pinned to FY > FX > OY > OX.
-    # OX/OY innermost is never slower -- the L1 sweep costs
-    # ``max(loading, reused_tile) * remaining``, monotone in the reused
-    # tile -- and the arrangement of the loops above them ties on both
-    # runtime and energy, so FX/FY are fixed to the representative the
-    # search's first-seen tie-break picked anyway.  FX=2/FY=3 assumes a
-    # square kernel (equal FX/FY blocking); a non-square model may
-    # prefer them swapped.
-    schedule_constraint = {
-        "schedule_hint": {
-            "IC": {
-                "level0": {"order": 1, "partitioning_size": ic_dim},
-                "level1": {"order": -1},
-                "level2": {"order": 0},
-                "level3": {"order": 0},
-            },
-            "OC": {
-                "level0": {"order": 0, "partitioning_size": oc_dim},
-            },
-            "OX": {
-                "level1": {"order": 0},
-            },
-            "OY": {
-                "level1": {"order": 1},
-            },
-            "FX": {
-                "level0": {"blocking_size": 1, "partitioning_size": 1},
-                "level1": {"order": 2},
-                "level2": {"blocking_size": 1, "partitioning_size": 1},
-                "level3": {"blocking_size": 1, "partitioning_size": 1},
-            },
-            "FY": {
-                "level0": {"blocking_size": 1, "partitioning_size": 1},
-                "level1": {"order": 3},
-                "level2": {"blocking_size": 1, "partitioning_size": 1},
-                "level3": {"blocking_size": 1, "partitioning_size": 1},
-            },
-        }
-    }
-    schedule_data = interstellar.extract_input.extract_schedule_info(
-        schedule_constraint, 4
+
+def _check_lane_spread(kernel, lanes):
+    """Check that no vector op of ``kernel`` reads an expand with one
+    element repeated over part of a vector beside other elements
+    (``stages.lane_spread``).
+
+    Which unit should write such a spread (the KIVI cache's MX scale over
+    the 64 channels of a key block, or over the 64 tokens of a value block,
+    rows of two scales) is an open hardware question; today the parent
+    writes it on the host and the kernel that reads it loads it dense.
+
+    Raises:
+        CannotFuse: Naming the expand and its reader.
+    """
+    spread = lane_spread(kernel, lanes)
+    if spread is None:
+        return
+    expand, reader = spread
+    raise CannotFuse(
+        f"{reader.name} reads {expand.name} with one element repeated over "
+        "part of a vector beside other elements, and a vector fetch reads "
+        "consecutive elements per vector, repeating whole vectors or one "
+        "element over a whole vector only (RTL src/vector_unit/VectorFetch.h, "
+        "vector_fetch_1/2_broadcast in VectorFetch::send_request_1/2; "
+        "src/vector_unit/VectorOps.h, fetch_vector_input; "
+        "toolchain/VectorOps.h, set_vector_fetch_2)"
     )
-    schedule = interstellar.Schedule(
-        schedule_data["schedule_hint"],
-        schedule_data["partition_loops"],
-    )
-    return MatrixSpace(architecture, schedule)
 
 
 class VoyagerModel(RuntimeModel):
@@ -141,50 +146,222 @@ class VoyagerModel(RuntimeModel):
     channel.
 
     Attributes:
-        matrix_space: The interstellar hierarchy a GEMM / conv is mapped
+        matrix_space: The tilings a GEMM / conv on the PE array is mapped
             onto (``_matrix_space``).
-        grid_space: A vector op's or a GEMV's tilings: whole lane groups of
-            the vector unit, priced when DRAM has a bandwidth to price their
-            transfers at, else the largest that fits.
-        pool_space: A pool's: whole lane groups, the largest that fits.
+        grid_space: A vector op's, a GEMV's, a pool's or a conv's built
+            whole tilings: whole lane groups of the vector unit, priced
+            when DRAM has a bandwidth to price their transfers at, else
+            the largest that fits.
         attention_space: A flash attention's: query and key tiles in
             multiples of the wider PE-array dim, the head padded to a
             multiple of both, since the scores product contracts over it and
             the context product emits it.
     """
 
-    def __init__(self, config, accumulate_fp32):
-        super().__init__(config, accumulate_fp32)
+    def __init__(self, config):
+        super().__init__(config)
         self.matrix_space = _matrix_space(config)
-        self.grid_space = GridSpace(
-            config.vector_lanes, ranked=config.dram_bandwidth is not None
-        )
-        self.pool_space = GridSpace(config.vector_lanes, ranked=False)
+        ranked = config.dram_bandwidth is not None
+        self.grid_space = GridSpace(config.vector_lanes, ranked=ranked)
         self.attention_space = AttentionSpace(
             unit=max(config.pe_array_size),
             head_multiple=math.lcm(*config.pe_array_size),
         )
 
     def prepare(self, node):
-        """``node``'s op model: a GEMV runs on the vector unit
-        (``VoyagerGemv``), any other GEMM / conv is mapped onto the PE array
-        (``VoyagerGemm``), and a pool or any other op tiles the vector
-        unit's lanes (``VoyagerPool``, ``VoyagerVector``).  A conv over three
-        input channels, an image network's first layer, stays untiled
-        (``None``)."""
-        anchor = get_anchor_node(node)
-        if is_gemm_op(anchor):
-            if is_fully_connected(anchor):
-                return VoyagerGemv(node, self.grid_space, self)
-            if is_conv2d(anchor) and matrix_layer(anchor).nifm == 3:
-                return None
-            return VoyagerGemm.from_node(node, self)
-        if is_pooling(anchor):
-            return VoyagerPool(node, self.pool_space, self)
-        return VoyagerVector(node, self.grid_space, self)
+        """Kernel ``node``'s model, around its pass list
+        (``select_instructions``): a GEMM / conv mapped onto the PE array is a
+        ``VoyagerGemm``; a GEMM on the matrix-vector or the vector unit
+        (``unit_of``), a conv built with no mapping (a depthwise one, or one
+        over three input channels, an image network's first layer), a pool
+        and any other kernel are a ``VoyagerGrid`` over the vector unit's
+        lanes."""
+        planner = self.select_instructions(node)
+        config = self.config
+        if not isinstance(planner, MatrixPlanner):
+            return VoyagerGrid(planner, self.grid_space, config)
+        lag = kernel_store_lag(config, planner.kernel.ops)
+        anchor = planner.anchor
+        if unit_of(anchor, config).unit in (MVM, VECTOR_UNIT):
+            return VoyagerGrid(planner, self.grid_space, config, lag)
+        if is_conv2d(anchor) and self._built_whole(anchor):
+            return VoyagerGrid(planner, self.grid_space, config, lag)
+        return VoyagerGemm.from_planner(node, planner, self)
+
+    def _built_whole(self, conv):
+        """Whether ``conv`` is built with no mapping, the toolchain tiling
+        each tile of its grid itself (``MatrixPlanner.grid_limits``): a
+        depthwise conv, whose channels are no dense reduction, or one over
+        ``IMAGE_CHANNELS`` input channels."""
+        grouped = get_arg_value(conv, 6, "groups", 1) != 1
+        return grouped or matrix_layer(conv).nifm == IMAGE_CHANNELS
+
+    def select_instructions(self, node):
+        """Kernel ``node``'s planner, by the unit that produces its values:
+        a matrix op's (``MatrixPlanner``), a pool's (``PoolPlanner``), an
+        outlier quantize's row sweep (``OutlierPlanner``), else the vector
+        unit's own (``VectorPlanner``).  The vector unit writes densely, so
+        a vector or pool kernel holding a ``cat`` is planned with the cat
+        moved to its results, each piece a buffer of its own
+        (``split_at_cat``); one whose cats cannot move there joins each cat
+        in a buffer its pieces are written into, or for a piece that is a
+        kernel input loaded into (``Planner._piece_window``).
+        A pool that opens no kernel is a vector pass of its own on a tile
+        another pass wrote, on the tilings whose tile holds every tap its
+        windows read (``Planner._check_pool_taps``).
+
+        Raises:
+            CannotFuse: A ``cat`` beside an outlier quantize, which the
+                compiler does not build; a vector op reading an expand
+                spread over the lanes, which no fetch reads
+                (``stages.lane_spread``); or a kernel needing more counters
+                than the sync pass has (``_check_counters``).
+            NotImplementedError: A microscaling quantize blocks other than
+                one matrix-unit output row (``_check_block_sizes``).
+        """
+        kernel = read_kernel(node)
+        _check_lane_spread(kernel, self.config.vector_lanes)
+        ops = kernel.ops
+        joined = any(op_name(op) == "cat" for op in ops)
+        if any(is_gemm_op(op) for op in ops):
+            planner = MatrixPlanner
+        elif op_name(ops[-1]) == _OUTLIER_QUANTIZE:
+            planner = OutlierPlanner
+        elif is_pooling(ops[0]):
+            planner = PoolPlanner
+        else:
+            planner = VectorPlanner
+        if joined and planner is OutlierPlanner:
+            raise CannotFuse("a cat beside an outlier quantize", not_built=True)
+        if joined:
+            kernel = split_at_cat(kernel) or kernel
+        made = planner(kernel, self.config)
+        self._check_counters(made)
+        self._check_block_sizes(kernel)
+        return made
+
+    def _check_block_sizes(self, kernel):
+        """Check that each microscaling quantize in ``kernel`` blocks one
+        matrix-unit output row: the vector unit's last stage makes one scale
+        per ``OC_DIMENSION`` elements, ``pe_array_size[1]``
+        (``calculate_mx_scale`` in ``VectorPipeline::run_stage_3``,
+        ``src/vector_unit/VectorPipeline.h``, one vector or, under
+        ``MX_SPLIT_MODE``, several).
+
+        Raises:
+            NotImplementedError: A quantize blocks another size.
+        """
+        width = self.config.pe_array_size[1]
+        for op in kernel.ops:
+            if op_name(op) not in BLOCK_QUANTIZE_OPS:
+                continue
+            block = get_arg_value(op, 3, "block_size")
+            if block != width:
+                raise NotImplementedError(
+                    f"{kernel.node.name}: {op_name(op)} blocks {block} "
+                    f"elements, but the vector unit makes one scale per "
+                    f"{width}"
+                )
+
+    def _check_counters(self, planner):
+        """Check that the sync pass has a counter for every stream of the
+        kernel ``planner`` plans: one per DMA stream
+        (``Planner.dma_streams``), one for the vector unit, and one for the
+        matrix-class units (matrix, MVM, SpMM, DwC), which share one.  The
+        count is fixed by the kernel's structure, so it is made once per
+        kernel, not per tiling.
+
+        Raises:
+            CannotFuse: The kernel needs more than ``DMA_COUNTERS``.
+        """
+        matrix_units = 1 if isinstance(planner, MatrixPlanner) else 0
+        needed = planner.dma_streams() + 1 + matrix_units
+        if needed > DMA_COUNTERS:
+            raise CannotFuse(
+                f"{needed} counters, more than the sync pass's "
+                f"{DMA_COUNTERS} ({NUM_COUNTERS} in the RTL, "
+                "soc/src/main/scala/Voyager.scala numCounters; one kept by "
+                "the compiler)"
+            )
+
+    def internal_passes(self, kernel_pass):
+        """The launches of the vector pipeline the toolchain runs for
+        ``kernel_pass`` (``pricing.internal_passes``)."""
+        return len(internal_passes(kernel_pass))
+
+    def interleave_block(self):
+        """One lane group, ``config.vector_lanes`` features: a vector pass
+        reads each linear's features of a stacked tile as a window of
+        whole lane groups (a tile's last dim is whole lane groups)."""
+        return self.config.vector_lanes
+
+    def can_fuse(self, producer, consumer):
+        """May two kernels share a group on Voyager, and if not, why?
+
+        Every rule here is one the fusion design decides, and its reason
+        cites the section.  An outlier quantize ends a group and never joins
+        a matrix op, whose tiling it would restrict.  A softmax or a norm is
+        never a matrix op's prologue, and a conv wider than one tap takes no
+        prologue.
+
+        Returns:
+            ``(True, "")`` when the pair may share a group, else
+            ``(False, reason)``.
+        """
+        first, second = _ops_of(producer), _ops_of(consumer)
+        names = {op_name(op) for op in first + second}
+        matrix = [any(is_gemm_op(op) for op in ops) for ops in (first, second)]
+        if _OUTLIER_QUANTIZE in names and any(matrix):
+            return False, (
+                "an outlier quantize never joins a matrix op, whose tiling "
+                "it would restrict (decided: fusion README, Special rules, "
+                "quantize_mx_outlier)"
+            )
+        if csr_quantize_node(producer) is not None:
+            return False, (
+                "an outlier quantize ends its group (decided: fusion "
+                "README, Special rules, quantize_mx_outlier)"
+            )
+        if not matrix[1] or matrix[0]:
+            return True, ""
+        expanded = sorted({op_name(op) for op in first} & _ROW_OPS)
+        if expanded:
+            return False, (
+                f"{expanded[0]} is never the prologue of a matrix op "
+                "(decided: fusion README, Fusion Pattern, An anchor with a "
+                "prologue and an epilogue)"
+            )
+        anchor = next(op for op in second if is_gemm_op(op))
+        if is_conv2d(anchor):
+            layer = matrix_layer(anchor)
+            if layer.hfil * layer.wfil > 1:
+                return False, (
+                    "a conv wider than one tap takes no prologue (decided: "
+                    "fusion README, Fusion Pattern, An anchor with a "
+                    "prologue and an epilogue)"
+                )
+        return True, ""
 
     def prepare_attention(self, node, acc_dtype, bool_mask):
-        """A ``VoyagerAttention`` for the flash-attention ``node``."""
+        """A ``VoyagerAttention`` for the flash-attention ``node``.
+
+        Raises:
+            NotImplementedError: A step of the attention no unit runs
+                under the dtype rules (``attention_step_refusal``), or an
+                unquantized attention whose scores' dtype is not its
+                value's: its P@V would multiply operands of two dtypes,
+                which the kernel does not build (it never casts P to the
+                value's dtype).
+        """
+        refusal = attention_step_refusal(node, acc_dtype, self.config)
+        if refusal is not None:
+            raise NotImplementedError(refusal)
+        value = node.args[2].value.dtype
+        if node.target is not _SDPA_MX and acc_dtype != value:
+            raise NotImplementedError(
+                f"{node.name}: a flash attention multiplying {acc_dtype} "
+                f"probabilities by a {value} value"
+            )
         return VoyagerAttention(
             node, self.attention_space, self.config, acc_dtype, bool_mask
         )

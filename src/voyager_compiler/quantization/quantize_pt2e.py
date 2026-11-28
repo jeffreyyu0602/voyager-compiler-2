@@ -1,5 +1,6 @@
 import copy
 import logging
+import math
 import operator
 import os
 import types
@@ -19,6 +20,8 @@ from typing import (
 import torch
 from torch import Tensor
 from torch.ao.quantization.fx.utils import assert_and_get_unique_device
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.utils._pytree import tree_map
 from torch.fx import Graph, GraphModule, Node, map_arg
 from torchao.quantization.pt2e import FakeQuantizeBase, ObserverOrFakeQuantize
 from torchao.quantization.pt2e.qat_utils import _fuse_conv_bn_qat
@@ -28,23 +31,25 @@ from torchao.quantization.pt2e.quantizer import (
 )
 from torchao.utils import _assert_and_get_unique_device
 
-from voyager_compiler.codegen.node_info import (
-    get_arg_value,
-    is_gemm_op,
-    is_matmul,
-)
 from voyager_compiler.export_utils import (
     create_getattr_from_value,
     export_model,
+    rewrite_gemms,
 )
+from voyager_compiler.ops import is_conv2d, is_gemm_op, is_matmul
 from voyager_compiler.quantization import ops
 from voyager_compiler.quantization.fake_quantize import (
     DirectCastFakeQuantize,
+    FusedAmaxObsFakeQuantize,
     GroupWiseAffineFakeQuantize,
     MXFakeQuantize,
     _DerivedObserverOrFakeQuantize,
     calculate_global_scale,
-    get_quantization_map,
+)
+from voyager_compiler.quantization.dtypes import (
+    bfloat16_values,
+    parse_dtype,
+    stored_dtype_name,
 )
 from voyager_compiler.quantization.quantizer.quantizer import (
     DerivedQuantizationSpec,
@@ -58,7 +63,17 @@ from voyager_compiler.quantization.quantizer.xnnpack_quantizer_utils import (
     QuantizationConfig,
     _set_ch_axis,
 )
-from voyager_compiler.shape_prop import fetch_attr
+from voyager_compiler.shape_prop import (
+    OWNER,
+    VALUE_DEPENDENT_SHAPE,
+    ShapeProp,
+    buffers_written_by,
+    fetch_attr,
+    get_arg_value,
+    share_state,
+    state_buffers,
+    written_buffers,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +123,7 @@ _SHARED_FIELDS = (
 )
 
 
-def _get_obs_or_fq_map(
+def get_obs_or_fq_map(
     edge_or_node_to_group_id: Dict[EdgeOrNode, int],
     edge_or_node_to_qspec: Dict[EdgeOrNode, QuantizationSpecBase],
     is_qat: bool,
@@ -171,11 +186,13 @@ def get_microscaling_quantizer(
     act0_qspec = _set_ch_axis(activation, -1)
     act1_qspec = _set_ch_axis(activation, -2)
     # Training GEMMs pick specs by operand type; with an error spec, a
-    # matmul operand that views a parameter takes the weight's.
+    # matmul operand that views a parameter takes the weight's.  A matmul
+    # with no operand types (an inference graph) gives its second operand
+    # this weight spec, which contracts, and is blocked, along axis -2.
     qconfig_matmul = QuantizationConfig(
         act0_qspec,
         None,
-        act1_qspec if error is None else weight,
+        act1_qspec if error is None else _set_ch_axis(weight, -2),
         None,
         error=error,
         random_hadamard_transform=random_hadamard_transform,
@@ -277,11 +294,15 @@ def get_default_quantizer(
         for spec in (input_activation, output_activation, weight, error)
     )
     scaled = (QScheme.PER_TENSOR_SYMMETRIC, QScheme.PER_CHANNEL_SYMMETRIC)
-    # We will specify derived_from later in the quantizer.
-    if bias is not None or all(
+    # We will specify derived_from later in the quantizer.  A bias is scaled,
+    # by its GEMM's input and weight scales, only when both are statically
+    # quantized; otherwise it is left alone.
+    if not all(
         spec is not None and spec.qscheme in scaled
         for spec in (input_activation, weight)
     ):
+        bias = None
+    else:
         bias = DerivedQuantizationSpec(
             derived_from=None,
             derive_qparams_fn=derive_bias_qparams_fn,
@@ -340,17 +361,61 @@ def prepare_pt2e(model, quantizer, args=None, kwargs=None, dynamic_shapes=None):
     from torchao.quantization.pt2e.quantize_pt2e import prepare_pt2e
 
     # replace the default implementation of _create_obs_or_fq_from_qspec
-    prepare._get_obs_or_fq_map = _get_obs_or_fq_map
+    prepare._get_obs_or_fq_map = get_obs_or_fq_map
 
     if not isinstance(model, GraphModule):
         model = export_model(model, args, kwargs, dynamic_shapes=dynamic_shapes)
+    # The quantizer annotates GEMMs as linear, matmul and convolutions.
+    rewrite_gemms(model)
 
     model = prepare_pt2e(model, quantizer)
     # Both device lookups are memoized on the module they are given; the
     # intermediate graph prepare passes in would keep every parameter alive.
     assert_and_get_unique_device.cache_clear()
     _assert_and_get_unique_device.cache_clear()
-    return model
+    # An observer of a buffer the graph writes stands at its get_attr, ahead
+    # of the writes; at its first reader it sees what that reader reads.
+    _check_written_buffer_observers(model)
+    return sink_obs_or_fq(model)
+
+
+def _is_obs_or_fq(node: Node) -> bool:
+    """Whether ``node`` calls an observer / fake-quant ``prepare_pt2e``
+    inserted."""
+    return node.op == "call_module" and "activation_post_process" in str(
+        node.target
+    )
+
+
+def _check_written_buffer_observers(model: GraphModule) -> None:
+    """Refuse an observer of a written buffer whose readers stand on both
+    sides of a write: one quantized copy cannot serve both.
+
+    Raises:
+        NotImplementedError: Such an observer, naming it and the write.
+    """
+    graph = model.graph
+    order = {n: i for i, n in enumerate(graph.nodes)}
+    written = written_buffers(graph)
+    for node in graph.nodes:
+        source = node.args[0] if _is_obs_or_fq(node) and node.args else None
+        if (
+            not isinstance(source, Node)
+            or source.op != "get_attr"
+            or source.target not in written
+            or not node.users
+        ):
+            continue
+        first = min(order[user] for user in node.users)
+        last = max(order[user] for user in node.users)
+        for writer in graph.nodes:
+            if not first < order[writer] < last:
+                continue
+            if source.target in buffers_written_by(writer):
+                raise NotImplementedError(
+                    f"'{node.name}' observes '{source.target}' for readers "
+                    f"before and after '{writer.name}' writes it"
+                )
 
 
 def prepare_qat_pt2e(model: GraphModule, quantizer) -> GraphModule:
@@ -481,7 +546,8 @@ def _replace_observer_with_quantize_dequantize_node_decomposed(
     model: torch.fx.GraphModule,
     node: Node,
     modules: Dict[str, torch.nn.Module],
-    output_dtype: str = None,
+    output_dtype: Optional[str],
+    float_accumulation: Optional[torch.dtype],
 ):
     graph = model.graph
     assert modules is not None
@@ -489,8 +555,9 @@ def _replace_observer_with_quantize_dequantize_node_decomposed(
     activation_post_process = modules[node.target]
     device = assert_and_get_unique_device(activation_post_process)
 
-    dtype = next(iter(model.parameters())).dtype
-    scale = activation_post_process.calculate_qparams().to(dtype)
+    scale = activation_post_process.calculate_qparams().to(
+        _quantized_dtype(model, node)
+    )
 
     orig_fq_users = list(node.users.keys())
     input_node = node.args[0]
@@ -511,12 +578,14 @@ def _replace_observer_with_quantize_dequantize_node_decomposed(
                 param.data, scale, qmap=activation_post_process.qmap
             )
             with graph.inserting_before(node):
-                input_node = create_getattr_from_value(
+                copied = create_getattr_from_value(
                     model,
                     graph,
                     input_node.name + "_" + activation_post_process.dtype,
                     weight,
                 )
+            _own_baked(copied, input_node, activation_post_process, "codes")
+            input_node = copied
         node.replace_all_uses_with(input_node)
 
         # Annotate weight dtype
@@ -578,26 +647,27 @@ def _replace_observer_with_quantize_dequantize_node_decomposed(
                 or maybe_dq_node.target
                 != torch.ops.quantized_ops.dequantize.default
             ):
-                # Insert a dequantize node after the gemm operation
-                quant_map = get_quantization_map(output_dtype, device)
+                # Insert a dequantize node after the gemm operation, reading
+                # the GEMM's result through the table of its dtype.
+                quant_map = _result_table(
+                    user_node, output_dtype, float_accumulation, device
+                )
                 with graph.inserting_before(maybe_dq_node):
                     qparam_node = create_getattr_from_value(
                         model, graph, user_node.name + "_scale", scale
                     )
-                    get_attr_node = create_getattr_from_value(
-                        model, graph, "qmap", quant_map
-                    )
+                    arguments = (user_node, qparam_node)
+                    if quant_map is not None:
+                        get_attr_node = create_getattr_from_value(
+                            model, graph, "qmap", quant_map
+                        )
+                        arguments += (None, None, None, get_attr_node)
                     dequantized_node = graph.call_function(
-                        torch.ops.quantized_ops.dequantize.default,
-                        (
-                            user_node,
-                            qparam_node,
-                            None,
-                            None,
-                            None,
-                            get_attr_node,
-                        ),
+                        torch.ops.quantized_ops.dequantize.default, arguments
                     )
+                    # The next fake-quant reads its input's float dtype
+                    # here: the dequantized result has the GEMM's.
+                    dequantized_node.meta["val"] = user_node.meta["val"]
 
                 # We need to save orig users before updating users because
                 # the list of users will change as we update users
@@ -625,6 +695,265 @@ def _replace_observer_with_quantize_dequantize_node_decomposed(
             user_node.replace_input_with(quantized_node, dequantized_node)
 
 
+def _result_table(
+    gemm: Node,
+    output_dtype: Optional[str],
+    float_accumulation: Optional[torch.dtype],
+    device,
+):
+    """The table the dequantize after quantized GEMM ``gemm`` reads the
+    GEMM's result through: an integer accumulation's (``output_dtype``);
+    else, for a bfloat16 result (``matrix_result_dtype``), the bfloat16
+    identity table; else none, the result keeping its own float."""
+    if output_dtype is not None:
+        return parse_dtype(output_dtype).quantization_map(device)
+    result = matrix_result_dtype(gemm.meta["val"].dtype, float_accumulation)
+    if result == torch.bfloat16:
+        return bfloat16_values(device)
+    return None
+
+
+# The 16-bit floats a float32 accumulation widens a GEMM's result from.
+_WIDENED_FLOATS = (torch.bfloat16, torch.float16)
+# Each aten GEMM's ``quantized_ops`` twin: the same product, in the aten
+# op's layout by default, that also takes an ``out_dtype``.
+_OUT_DTYPE_TWINS = {
+    torch.ops.aten.conv2d.default: torch.ops.quantized_ops.conv2d.default,
+    torch.ops.aten.linear.default: torch.ops.quantized_ops.linear.default,
+    torch.ops.aten.matmul.default: torch.ops.quantized_ops.matmul.default,
+}
+
+
+def matrix_result_dtype(
+    input_dtype: torch.dtype, accumulation: Optional[torch.dtype]
+) -> torch.dtype:
+    """The dtype a matrix-unit GEMM on ``input_dtype`` values gives under
+    float ``accumulation`` (None for none): float32 for a 16-bit float
+    under a float32 accumulation, else the input's own dtype."""
+    if accumulation == torch.float32 and input_dtype in _WIDENED_FLOATS:
+        return torch.float32
+    return input_dtype
+
+
+def type_gemm_results(
+    model: GraphModule,
+    accumulation: Optional[torch.dtype],
+    model_dtype: Optional[torch.dtype],
+    example_inputs: Optional[Sequence[Any]] = None,
+) -> None:
+    """Type the result of each matrix-unit GEMM of ``model`` and of its
+    submodules in ``matrix_result_dtype``, as the matrix unit outputs it,
+    and let the ops after it compute in what they read.
+
+    A matrix-unit GEMM reads the matrix unit's inputs: quantized operands,
+    or floats in ``model_dtype``.  A GEMM on other floats, which the host
+    runs, and an unquantized GEMV, which the vector unit runs in its own
+    dtype, keep the dtype of the op the model wrote, as does a GEMM typed
+    with an integer accumulation (its ``meta["dtype"]``).  A retyped GEMM
+    computes as its form that takes an ``out_dtype`` (``_OUT_DTYPE_TWINS``,
+    or its own for a ``quantized_ops`` GEMM).  The ops after it compute in
+    what they read, by PyTorch's type promotion, but for an op PyTorch runs
+    in one dtype only (``_refuses_mixed_floats``: ``_grouped_mm``, ``mm``,
+    a ``linear``, an ``index_put`` into a bfloat16 buffer), whose operands
+    are cast down, right before it, to the narrowest float among them, so
+    the op computes as the model wrote it.
+
+    Args:
+        model: The graph module, rewritten in place.
+        accumulation: The float the matrix unit accumulates in, or None.
+        model_dtype: The model's dtype; None only when ``accumulation`` is
+            not float32.
+        example_inputs: The values of ``model``'s placeholders, in order,
+            whose shapes the ops are computed on: a graph exported with a
+            dynamic dimension records symbolic shapes, on which an op that
+            reshapes by them cannot run.  None computes on the recorded
+            values.
+
+    Raises:
+        ValueError: A float32 accumulation without ``model_dtype``.
+    """
+    # Only a float32 accumulation widens a GEMM's result.
+    if accumulation != torch.float32:
+        return
+    if model_dtype is None:
+        raise ValueError(
+            "a float32 accumulation types the matrix-unit GEMMs, which read "
+            "the model's dtype: pass model_dtype"
+        )
+    for module in model.modules():
+        if isinstance(module, GraphModule):
+            inputs = example_inputs if module is model else None
+            _retype(module, model_dtype, inputs)
+            module.recompile()
+
+
+def _retype(
+    module: GraphModule,
+    model_dtype: torch.dtype,
+    inputs: Optional[Sequence[Any]],
+) -> None:
+    """``type_gemm_results`` on the ops of ``module``, in order, each op's
+    value recomputed from its operands' and its operands settled first
+    (``_ValueWalk.settle_operands``); ``inputs`` are its placeholders'
+    values, or None for the recorded ones."""
+    walk = _ValueWalk(module, inputs)
+    for node in walk.ops():
+        walk.settle_operands(node)
+        walk.compute(node)
+        if not is_gemm_op(node) or node.meta.get("dtype") is not None:
+            continue
+        result = walk.value(node).dtype
+        dtype = matrix_result_dtype(result, torch.float32)
+        if dtype != result and _on_matrix_inputs(node, model_dtype, walk.value):
+            node.target = _OUT_DTYPE_TWINS.get(node.target, node.target)
+            node.kwargs = {**node.kwargs, "out_dtype": dtype}
+            walk.compute(node)
+
+
+class _ValueWalk:
+    """The ops of a graph module in order, each one's value recomputed from
+    its operands' on fake tensors of one mode of its own, whatever mode the
+    recorded values come from; a node that records a ``meta["val"]`` takes
+    the new one.  A higher-order op keeps its recorded value.  Given
+    ``inputs``, the placeholders take their shapes, so a size the graph
+    reads at run time and the arithmetic on it are recomputed from them."""
+
+    def __init__(self, module: GraphModule, inputs=None):
+        self.module = module
+        self.mode = FakeTensorMode(allow_non_fake_inputs=True)
+        self.computed = {}
+        placeholders = module.graph.find_nodes(op="placeholder")
+        if inputs is not None and len(inputs) != len(placeholders):
+            raise ValueError(
+                f"{len(inputs)} inputs for a graph of {len(placeholders)} "
+                "placeholders"
+            )
+        for placeholder, value in zip(placeholders, inputs or ()):
+            if isinstance(value, torch.Tensor):
+                with self.mode:
+                    value = torch.empty_strided(
+                        value.shape, value.stride(), dtype=value.dtype
+                    )
+            self.computed[placeholder] = value
+
+    def ops(self) -> list:
+        """The ops the walk recomputes: ATen and custom ops, the result
+        picks and the scalar arithmetic on sizes (``operator``'s
+        functions)."""
+        return [
+            node
+            for node in list(self.module.graph.nodes)
+            if node.op == "call_function"
+            and (
+                isinstance(node.target, torch._ops.OpOverload)
+                or getattr(node.target, "__module__", None) == "_operator"
+            )
+        ]
+
+    def value(self, node: Node):
+        """``node``'s value as a fake tensor of the walk's mode: its
+        recorded one's shape and dtype, or a weight's when none is
+        recorded."""
+        if node in self.computed:
+            return self.computed[node]
+        value = node.meta.get("val")
+        if node.op == "get_attr" and value is None:
+            value = fetch_attr(self.module, node.target)
+        if not isinstance(value, torch.Tensor):
+            return value
+        if getattr(value, "fake_mode", None) is self.mode:
+            return value
+        with self.mode:
+            return torch.empty_strided(
+                value.shape, value.stride(), dtype=value.dtype
+            )
+
+    def compute(self, node: Node) -> None:
+        """Record ``node``'s value, computed from its operands'; an op whose
+        result's shape depends on its operands' values (a boolean-mask
+        ``index``) is sized from the constants it depends on, as
+        ``ShapeProp`` sizes it."""
+        args, kwargs = map_arg((node.args, node.kwargs), self.value)
+        try:
+            with self.mode:
+                self.computed[node] = node.target(*args, **kwargs)
+        except VALUE_DEPENDENT_SHAPE:
+            operands = {n.name: self.value(n) for n in node.all_input_nodes}
+            sized = ShapeProp(self.module).sized_by_constants(node, operands)
+            with self.mode:
+                self.computed[node] = torch.empty_strided(
+                    sized.shape, sized.stride(), dtype=sized.dtype
+                )
+        if "val" in node.meta:
+            node.meta["val"] = self.computed[node]
+
+    def settle_operands(self, node: Node) -> None:
+        """Cast down, right before ``node``, each operand in a float wider
+        than another's when PyTorch refuses ``node`` on their mix."""
+        floats = [
+            n
+            for n in node.all_input_nodes
+            if isinstance(self.value(n), torch.Tensor)
+            and self.value(n).is_floating_point()
+        ]
+        dtypes = {self.value(n).dtype for n in floats}
+        args, kwargs = map_arg((node.args, node.kwargs), self.value)
+        if len(dtypes) < 2 or not _refuses_mixed_floats(
+            node.target, args, kwargs
+        ):
+            return
+        narrow = min(dtypes, key=lambda dtype: dtype.itemsize)
+        graph = self.module.graph
+        for operand in floats:
+            if self.value(operand).dtype == narrow:
+                continue
+            with graph.inserting_before(node):
+                cast = graph.call_function(
+                    torch.ops.aten._to_copy.default,
+                    (operand,),
+                    {"dtype": narrow},
+                )
+            with self.mode:
+                cast.meta["val"] = self.value(operand).to(narrow)
+            node.replace_input_with(operand, cast)
+
+
+def _refuses_mixed_floats(target, args, kwargs) -> bool:
+    """Does PyTorch refuse ``target`` on operands of these shapes and dtypes
+    (``args`` and ``kwargs`` hold fake tensors)?  Run on zero-filled real
+    tensors, since a fake tensor's kernel checks no dtypes."""
+
+    def real(v):
+        if isinstance(v, torch.Tensor):
+            return torch.zeros(v.shape, dtype=v.dtype)
+        return v
+
+    try:
+        target(*tree_map(real, args), **tree_map(real, kwargs))
+    except RuntimeError:
+        return True
+    return False
+
+
+def _on_matrix_inputs(gemm: Node, model_dtype: torch.dtype, value) -> bool:
+    """Does ``gemm`` run on a matrix unit: does it read quantized operands
+    or floats in ``model_dtype``, and is it no unquantized GEMV (one
+    activation row)?  ``value`` gives a node's value."""
+    operands = gemm.args[:2]
+    quantized = [isinstance(n.meta.get("dtype"), str) for n in operands]
+    if not all(
+        q or value(n).dtype == model_dtype for q, n in zip(quantized, operands)
+    ):
+        return False
+    if any(quantized) or is_conv2d(gemm):
+        return True
+    activation, other = (value(n).shape for n in operands)
+    # A batched matmul steps its batch dims one element at a time.
+    if is_matmul(gemm) and max(len(activation), len(other)) > 2:
+        return activation[-2] != 1
+    return math.prod(activation[:-1]) != 1
+
+
 MX_OP_MAPPING = {
     torch.ops.aten.conv2d.default: torch.ops.quantized_ops.conv2d_mx.default,
     torch.ops.aten.linear.default: torch.ops.quantized_ops.linear_mx.default,
@@ -643,6 +972,26 @@ _GEMMS = (
     torch.ops.quantized_ops.linear_mx.default,
     torch.ops.quantized_ops.matmul_mx.default,
 )
+
+
+def _quantization(module: FakeQuantizeBase) -> str:
+    """How fake-quant ``module`` quantizes what it reads: its class, dtype
+    and settings, which fix the tensors convert stores for a weight."""
+    return f"{type(module).__qualname__}({module.dtype}, {module.extra_repr()})"
+
+
+def _own_baked(
+    node: Node, weight: Node, module: FakeQuantizeBase, role: str
+) -> None:
+    """Record on ``node``, a tensor convert stores for ``weight`` through
+    fake-quant ``module``, its owner name (``meta[OWNER]``): the weight's,
+    the quantization (``_quantization``) and the tensor's ``role`` in it
+    (its codes, scale, zero point...).  Every program of a set that stores
+    that tensor names it alike, so the set stores it once.  A weight with
+    no recorded owner leaves ``node`` with none."""
+    owner = weight.meta.get(OWNER)
+    if owner is not None:
+        node.meta[OWNER] = f"{owner}:{_quantization(module)}:{role}"
 
 
 def _weight_buffers(
@@ -678,13 +1027,7 @@ def _weight_buffers(
     if stored is None or action not in ("bake", "baked"):
         return quantize(), False
     param = fetch_attr(model, input_node.target)
-    key = (
-        param.data_ptr(),
-        tuple(param.shape),
-        type(module).__qualname__,
-        str(module.dtype),
-        module.extra_repr(),
-    )
+    key = (param.data_ptr(), tuple(param.shape), _quantization(module))
     value = _weight_values(param, [module])[0]
     if key not in stored:
         stored[key] = (quantize(), value)
@@ -697,7 +1040,7 @@ def _weight_buffers(
     return tensors, True
 
 
-def _replace_observer_with_quantize_mx_node_decomposed(
+def replace_observer_with_quantize_mx_node_decomposed(
     model: torch.fx.GraphModule,
     node: Node,
     modules: Dict[str, torch.nn.Module],
@@ -722,7 +1065,7 @@ def _replace_observer_with_quantize_mx_node_decomposed(
     assert modules is not None
     assert isinstance(node.target, str)
     activation_post_process = modules[node.target]
-    device = assert_and_get_unique_device(activation_post_process)
+    assert_and_get_unique_device(activation_post_process)
 
     input_node = node.args[0]
     is_weight = _is_weight(model, input_node)
@@ -758,7 +1101,7 @@ def _replace_observer_with_quantize_mx_node_decomposed(
         per_head = table.dim() > 1
         values = table if per_head else torch.unique(table)
 
-        dtype = f"int{activation_post_process.index_bits}"
+        dtype = stored_dtype_name(activation_post_process.dtype)
         # A lookup table answers with the index directly, since it is
         # indexed by the value itself.  A codebook stays the levels, and
         # the midpoints it is compared against travel beside it as the
@@ -769,13 +1112,12 @@ def _replace_observer_with_quantize_mx_node_decomposed(
             if per_head
             else torch.searchsorted(values, table).to(torch.int64)
         )
-        # Entries without a dtype of their own are stored in the model's, and
-        # a graph with no parameters keeps the table's.  The midpoints are
-        # taken from the levels as fitted.
+        # Entries without a dtype of their own are stored in the dtype of
+        # the tensor they stand for.  The midpoints are taken from the
+        # levels as fitted.
         entries = values
-        parameter = next(iter(model.parameters()), None)
-        if activation_post_process.code_dtype is None and parameter is not None:
-            entries = values.to(parameter.dtype)
+        if activation_post_process.code_dtype is None:
+            entries = values.to(_quantized_dtype(model, node))
 
         with graph.inserting_before(node):
             dequant_code = create_getattr_from_value(
@@ -789,6 +1131,10 @@ def _replace_observer_with_quantize_mx_node_decomposed(
 
         if activation_post_process.code_dtype is not None:
             dequant_code.meta["dtype"] = activation_post_process.code_dtype
+        if is_weight:
+            _own_baked(
+                dequant_code, input_node, activation_post_process, "code"
+            )
 
     uses_global_scale = activation_post_process.global_scale
     filters_outliers = activation_post_process.outlier_threshold is not None
@@ -854,6 +1200,13 @@ def _replace_observer_with_quantize_mx_node_decomposed(
                     global_scale,
                     copy=not shared,
                 )
+        for stored, role in (
+            (quantized_node, "codes"),
+            (scale_node, "scale"),
+            (global_scale_node, "global_scale"),
+        ):
+            if stored is not None:
+                _own_baked(stored, input_node, activation_post_process, role)
     else:
         with graph.inserting_before(node):
             get_attr_node = create_getattr_from_value(
@@ -1142,31 +1495,36 @@ def _replace_observer_with_quantize_mx_node_decomposed(
     return quantized_node, scale_node, dequant_code, global_scale_node
 
 
-def _is_written_buffer(model: GraphModule, node: Node) -> bool:
-    """Whether the buffer ``get_attr`` ``node`` names is written in the
-    graph -- the destination of an in-place op (a KV cache and its fold).
-    Such a buffer changes at run time, so it is quantized dynamically, in
-    the graph, not baked once from the observer's statistics."""
-    written = (
-        torch.ops.aten.index_copy_.default,
-        torch.ops.aten.copy_.default,
-    )
-    for n in model.graph.nodes:
-        if n.op != "call_function" or n.target not in written:
-            continue
-        for operand in n.all_input_nodes:
-            if operand.op == "get_attr" and operand.target == node.target:
-                return True
-    return False
+def _quantized_dtype(model: GraphModule, node: Node) -> torch.dtype:
+    """The dtype of the tensor fake-quant ``node`` quantizes: a weight's,
+    or the value its input op computes.  A scale and a codebook are kept
+    in it.
+
+    Raises:
+        ValueError: The input holds no float tensor.
+    """
+    source = node.args[0]
+    if source.op == "get_attr":
+        value = fetch_attr(model, source.target)
+    else:
+        value = source.meta.get("val")
+    if not isinstance(value, torch.Tensor) or not value.is_floating_point():
+        raise ValueError(
+            f"{node.name}: quantizes {source.name}, which holds no float "
+            "tensor to keep its scale in"
+        )
+    return value.dtype
 
 
 def _is_weight(model: GraphModule, node: Node) -> bool:
     """Whether ``node`` reads a tensor that is quantized once, at convert: a
-    ``get_attr`` the graph never writes (see ``_is_written_buffer``) and
-    that ``_plan_weights`` did not leave to run time."""
+    ``get_attr`` the graph never writes in place (``written_buffers``: a
+    KV cache, a state ``copy_``, which change at run time and so are
+    quantized in the graph) and that ``_plan_weights`` did not leave to run
+    time."""
     return (
         node.op == "get_attr"
-        and not _is_written_buffer(model, node)
+        and node.target not in written_buffers(model.graph)
         and model.meta.get("weight_plan", {}).get(node.target) != "dynamic"
     )
 
@@ -1234,6 +1592,12 @@ def _replace_observer_with_groupwise_affine_q_dq_node_decomposed(
                 zero_point,
                 copy=not shared,
             )
+        for stored, role in (
+            (quantized_node, "codes"),
+            (scale_node, "scale"),
+            (zero_point_node, "zero_point"),
+        ):
+            _own_baked(stored, input_node, activation_post_process, role)
     else:
         # An activation's blocks change every step, so the qparams are
         # computed in the graph and come out of the quantize beside the value.
@@ -1294,9 +1658,30 @@ def _replace_observer_with_groupwise_affine_q_dq_node_decomposed(
         graph.erase_node(input_node)
 
 
-def _eliminate_dequantize_with_no_effect(model: GraphModule):
+def _eliminate_dequantize_with_no_effect(
+    model: GraphModule, output_dtype: Optional[str]
+):
+    """Drop each dequantize of ``model`` that changes nothing: a scale of
+    one and no output code table.  A dequantize of a GEMM result typed
+    ``output_dtype`` (an integer accumulation) changes its dtype, so it
+    stays whatever its scale.
+
+    Args:
+        model: The converted graph module, rewritten in place.
+        output_dtype: The dtype a GEMM's result is typed with
+            (``convert_pt2e``'s), or None for the model's.
+
+    Returns:
+        ``model``.
+    """
     for node in model.graph.nodes:
         if node.target != torch.ops.quantized_ops.dequantize.default:
+            continue
+        source = node.args[0]
+        if (
+            output_dtype is not None
+            and source.meta.get("dtype") == output_dtype
+        ):
             continue
 
         scale_node = node.args[1]
@@ -1322,15 +1707,15 @@ def _eliminate_dequantize_with_no_effect(model: GraphModule):
     return model
 
 
-# Ops a quantize can be lifted over: each only moves data, and takes a single
-# tensor to do it.  ``expand`` is the one that earns its keep here -- lifting a
-# quantize over GQA's ``repeat_kv`` is what stops it quantizing 4x the heads.
 def sink_obs_or_fq(model: GraphModule) -> GraphModule:
-    """Move each observer / fake-quant on a parameter down to its first use.
+    """Move each observer / fake-quant on a ``get_attr`` down to its first
+    use.
 
     An observer inserted directly on a ``get_attr`` runs at the top of the
-    graph, keeping the dequantized parameter live from there until it is read.
-    Re-inserting it before its earliest user shortens that live range.
+    graph: on a parameter it keeps the dequantized value live from there
+    until it is read; on a buffer the graph writes it would see the value
+    before the writes rather than what its first reader reads.  Re-inserting
+    it before its earliest user fixes both.
 
     Args:
         model: Prepared graph module, rewritten in place.
@@ -1339,21 +1724,14 @@ def sink_obs_or_fq(model: GraphModule) -> GraphModule:
         The same module, recompiled.
     """
     graph = model.graph
-
-    def is_obs_or_fq(node):
-        return (
-            node.op == "call_module"
-            and "activation_post_process" in node.target
-        )
-
     for node in reversed(graph.nodes):
-        if not is_obs_or_fq(node):
+        if not _is_obs_or_fq(node):
             continue
 
         input_node = node.args[0]
 
         # Handle double quantization case where input is also an obs or fq
-        if is_obs_or_fq(input_node):
+        if _is_obs_or_fq(input_node):
             input_node = input_node.args[0]
 
         if input_node.op != "get_attr":
@@ -1494,56 +1872,103 @@ def freeze_weights(*models: GraphModule) -> List[FakeQuantizeBase]:
     return baked
 
 
+def _written_buffer(node: Node) -> Optional[str]:
+    """The buffer ``node`` writes in place, by target, if it writes one."""
+    if (
+        _is_mutating(node)
+        and isinstance(node.args[0], Node)
+        and node.args[0].op == "get_attr"
+    ):
+        return node.args[0].target
+    return None
+
+
+def _fold_writes(model: GraphModule) -> List[Node]:
+    """The writes of ``model`` that fold one buffer into another: a write
+    to a buffer whose value is a ``where`` taking, where its predicate
+    holds, the value another buffer's write just wrote, as a split KV
+    cache's main half takes its residual's chunk (``split_kv_cache``)."""
+    folds = []
+    for node in model.graph.nodes:
+        target = _written_buffer(node)
+        value = node.args[-1] if target is not None else None
+        if (
+            isinstance(value, Node)
+            and value.target is torch.ops.aten.where.self
+            and isinstance(value.args[1], Node)
+            and _written_buffer(value.args[1]) not in (None, target)
+        ):
+            folds.append(node)
+    return folds
+
+
+def _record_folds(model: GraphModule, folds: List[Node]) -> torch.Tensor:
+    """Make ``model`` record, in a 0-d bool buffer it writes every call,
+    whether a predicate of ``folds`` held; returns the buffer."""
+    graph = model.graph
+    device = folds[0].args[-1].args[0].meta["val"].device
+    with graph.inserting_before(graph.output_node()):
+        each = [
+            graph.call_function(
+                torch.ops.aten.any.default, (node.args[-1].args[0],)
+            )
+            for node in folds
+        ]
+        stacked = graph.call_function(torch.ops.aten.stack.default, (each,))
+        holds = graph.call_function(torch.ops.aten.any.default, (stacked,))
+        flag = create_getattr_from_value(
+            model,
+            graph,
+            "fold_completed",
+            torch.zeros((), dtype=torch.bool, device=device),
+        )
+        graph.call_function(torch.ops.aten.copy_.default, (flag, holds))
+    return fetch_attr(model, flag.target)
+
+
 @torch.no_grad()
 def freeze_cache_reads(
-    model: GraphModule, caches: List[str]
-) -> Callable[[], None]:
-    """Precompute what ``model`` computes from caches its caller writes.
+    model: GraphModule,
+) -> Optional[Tuple[Callable[[], None], torch.Tensor]]:
+    """Precompute what ``model`` computes from caches that change only
+    between calls, and seldom.
 
-    A cache here is a buffer that changes only between calls, and seldom:
-    the main half of a split KV cache (``split_kv_cache``) takes a chunk
-    only when the residual fills.  The graph's own writes to ``caches`` are
-    removed, so the caller must make them.  Everything the graph then
-    computes from the caches and from buffers it never writes -- their
-    fake-quants included -- is the same on every call until the caches
-    change: it moves into a module of its own, and the graph reads the
-    results from buffers.  Freeze the weights first, so their fake-quants
-    are not mistaken for such reads.
+    A cache here is a buffer the graph folds another buffer's write into
+    (``_fold_writes``): the main half of a split KV cache, which takes a
+    chunk only when the residual fills.  Everything the graph computes from
+    the caches and from buffers it never writes -- their fake-quants
+    included -- is the same on every call until a fold: it moves into a
+    module of its own, and the graph reads the results from buffers.  The
+    graph keeps its folds, after the reads they follow, and records in a
+    buffer whether a call folded, so its caller knows when the results are
+    stale.  Freeze the weights first, so their fake-quants are not mistaken
+    for such reads.
 
     Args:
         model: Prepared graph module, rewritten in place.
-        caches: Names of the buffers the caller writes.
 
     Returns:
-        A function recomputing the results from the caches' current
-        contents; call it after writing them.
-
-    Raises:
-        ValueError: The graph reads the value of one of its cache writes.
+        None when the graph folds no buffer.  Otherwise ``(refresh,
+        folded)``: ``refresh`` recomputes the results from the caches'
+        current contents, to call after a step that folded or after a
+        caller (a prefill) wrote the caches; ``folded`` is the 0-d bool
+        buffer each call sets to whether it folded.
     """
+    folds = _fold_writes(model)
+    if not folds:
+        return None
     graph = model.graph
-    caches = set(caches)
-    for node in list(graph.nodes):
-        if (
-            _is_mutating(node)
-            and isinstance(node.args[0], Node)
-            and node.args[0].op == "get_attr"
-            and node.args[0].target in caches
-        ):
-            if node.users:
-                raise ValueError(f"{node} writes a cache and is read")
-            graph.erase_node(node)
+    caches = {_written_buffer(node) for node in folds}
+    folded = _record_folds(model, folds)
     written = {
-        node.args[0].target
+        _written_buffer(node)
         for node in graph.nodes
-        if _is_mutating(node)
-        and isinstance(node.args[0], Node)
-        and node.args[0].op == "get_attr"
+        if _written_buffer(node) is not None and node not in folds
     }
     modules = dict(model.named_modules())
 
-    # Nodes computed only from buffers the graph never writes, mapped to
-    # whether they read a cache.
+    # Nodes computed only from the caches and buffers the graph never
+    # writes, mapped to whether they read a cache.
     static = {}
     for node in graph.nodes:
         inputs = node.all_input_nodes
@@ -1599,7 +2024,7 @@ def freeze_cache_reads(
         for buffer, value in zip(buffers, computed()):
             buffer.copy_(value)
 
-    return refresh
+    return refresh, folded
 
 
 def swap_matmul_inputs(model: GraphModule):
@@ -1777,7 +2202,7 @@ def _plan_weights(
 
 def convert_pt2e(
     model: Union[GraphModule, Sequence[GraphModule]],
-    output_dtype: str = None,
+    accumulation_dtype: Optional[str] = None,
     eliminate_no_effect: bool = True,
     mismatched_weights: str = "copy",
 ):
@@ -1796,8 +2221,15 @@ def convert_pt2e(
     Args:
         model: A prepared graph module, or several that may share
             parameters; rewritten in place.
-        output_dtype: Dtype of a GEMM's result, or None for the model's.
-        eliminate_no_effect: Drop dequantize nodes whose scale is one.
+        accumulation_dtype: The name of the dtype the matrix unit
+            accumulates in, or None.  An integer (``int24``) types each
+            quantized GEMM's result, which its dequantize reads through
+            that dtype's table; a float decides the dtype the dequantize
+            reads (``matrix_result_dtype``), which ``type_gemm_results``
+            gives the GEMM once it is converted.
+        eliminate_no_effect: Drop dequantize nodes whose scale is one, but
+            one of a GEMM result typed with an integer accumulation, which
+            changes its dtype.
         mismatched_weights: ``"copy"`` or ``"dynamic"``.
 
     Returns:
@@ -1806,6 +2238,11 @@ def convert_pt2e(
     Raises:
         ValueError: A graph was frozen by ``freeze_weights``, or
             ``mismatched_weights`` is neither value.
+        RuntimeError: An outlier filter's threshold was never calibrated
+            (``_check_outlier_thresholds_calibrated``); nothing is
+            converted.  A per-tensor or per-channel fake-quant whose scale
+            was never computed from data is only warned about
+            (``_check_scales_observed``).
     """
     if mismatched_weights not in ("copy", "dynamic"):
         raise ValueError(
@@ -1818,25 +2255,141 @@ def convert_pt2e(
             "convert_pt2e needs the raw weights that freeze_weights "
             "replaced; convert a graph that was not frozen"
         )
+    _check_scales_observed(models)
+    _check_outlier_thresholds_calibrated(models)
     for graph_module in models:
         fold_conv_bn_qat(graph_module)
         swap_matmul_inputs(graph_module)
     _plan_weights(models, mismatched_weights)
+    _plan_shared_state(models)
     # The block-quantized weights the graphs share (``_weight_buffers``).
     weight_buffers = {}
     for graph_module in models:
         graph_module.meta["weight_buffers"] = weight_buffers
+    accumulation = (
+        None if accumulation_dtype is None else parse_dtype(accumulation_dtype)
+    )
+    float_accumulation, output_dtype = None, accumulation_dtype
+    if isinstance(accumulation, torch.dtype):
+        float_accumulation, output_dtype = accumulation, None
     for graph_module in models:
-        _convert_graph(graph_module, output_dtype, eliminate_no_effect)
+        _convert_graph(
+            graph_module, output_dtype, float_accumulation, eliminate_no_effect
+        )
         del graph_module.meta["weight_plan"]
         del graph_module.meta["weight_buffers"]
     return model
 
 
+def _plan_shared_state(models: Sequence[GraphModule]) -> None:
+    """Quantize at run time, in every graph of ``models``, each buffer any
+    of them writes (``share_state``): a state changes between calls, so no
+    graph may bake it once at convert.
+
+    Args:
+        models: The graphs ``_plan_weights`` planned; each one's
+            ``meta["weight_plan"]`` gains ``"dynamic"`` for such a buffer.
+    """
+    share_state(models)
+    for model in models:
+        for target in state_buffers(model):
+            model.meta["weight_plan"][target] = "dynamic"
+
+
+def _check_scales_observed(models: Sequence[GraphModule]) -> None:
+    """Warn about every per-tensor or per-channel fake-quant whose scale was
+    never computed from data (``has_observed_scale``), naming its input,
+    its readers and its spec; convert then proceeds with the scale each
+    has.  An all-zero weight is not named: it quantizes to zero at any
+    scale; nor is an activation every observed call saw all zero.
+
+    Args:
+        models: The prepared graph modules ``convert_pt2e`` was given.
+    """
+    unobserved = []
+    for model in models:
+        for node in model.graph.find_nodes(op="call_module"):
+            module = model.get_submodule(node.target)
+            if (
+                not isinstance(module, FusedAmaxObsFakeQuantize)
+                or module.has_observed_scale()
+            ):
+                continue
+            source = node.args[0]
+            if (
+                _is_weight(model, source)
+                and not fetch_attr(model, source.target).any()
+            ):
+                continue
+            history = module.amax_history
+            if history.numel() and not history.any():
+                continue
+            readers = ", ".join(user.name for user in node.users)
+            entry = (
+                f"{node.target} quantizes {source.name} for {readers} with "
+                f"{module.dtype},qs={module.qscheme.value}"
+            )
+            if entry not in unobserved:
+                unobserved.append(entry)
+    if unobserved:
+        listing = "".join(f"\n  {entry}" for entry in unobserved)
+        logger.warning(
+            "These per-tensor or per-channel fake-quants never computed "
+            "their scale from data, which is still the initial 1.0; a call "
+            "quantizes with the scale of the inputs observed before it, so "
+            "calibrate them on more batches before convert_pt2e:" + listing
+        )
+
+
+def _check_outlier_thresholds_calibrated(models: Sequence[GraphModule]) -> None:
+    """Refuse to convert an outlier filter calibrated by fraction
+    (``outlier_pct``) whose threshold is still 0, the value before any
+    calibration, before anything is converted, so the graphs can be
+    calibrated and converted again.  A calibration whose every input was
+    all zero leaves 0 too, and is refused alike: nothing records it.
+
+    Args:
+        models: The prepared graph modules ``convert_pt2e`` was given.
+
+    Raises:
+        RuntimeError: Naming every such fake-quant, its input, its readers
+            and its outlier fraction.
+    """
+    uncalibrated = []
+    for model in models:
+        for node in model.graph.find_nodes(op="call_module"):
+            module = model.get_submodule(node.target)
+            if (
+                not isinstance(module, MXFakeQuantize)
+                or module.outlier_pct is None
+                or module.outlier_threshold.any()
+            ):
+                continue
+            readers = ", ".join(user.name for user in node.users)
+            entry = (
+                f"{node.target} quantizes {node.args[0].name} for {readers} "
+                f"with outlier_pct={module.outlier_pct}"
+            )
+            if entry not in uncalibrated:
+                uncalibrated.append(entry)
+    if uncalibrated:
+        listing = "".join(f"\n  {entry}" for entry in uncalibrated)
+        raise RuntimeError(
+            "These outlier filters never calibrated their threshold, which "
+            "is still the initial 0 and would filter nothing; calibrate them "
+            "with the observer on before convert_pt2e:" + listing
+        )
+
+
 def _convert_graph(
-    model: GraphModule, output_dtype: str, eliminate_no_effect: bool
+    model: GraphModule,
+    output_dtype: Optional[str],
+    float_accumulation: Optional[torch.dtype],
+    eliminate_no_effect: bool,
 ) -> None:
-    """Rewrite one planned graph's fake-quants (see ``convert_pt2e``)."""
+    """Rewrite one planned graph's fake-quants (see ``convert_pt2e``):
+    ``output_dtype`` names an integer accumulation and
+    ``float_accumulation`` is a float one; None for none."""
     modules = dict(model.named_modules(remove_duplicate=False))
 
     for node in list(model.graph.nodes):
@@ -1853,7 +2406,7 @@ def _convert_graph(
         if isinstance(mod, MXFakeQuantize) and mod.stochastic_rounding:
             raise NotImplementedError("Stochastic rounding has no lowering yet")
         if isinstance(mod, MXFakeQuantize):
-            _replace_observer_with_quantize_mx_node_decomposed(
+            replace_observer_with_quantize_mx_node_decomposed(
                 model, node, modules
             )
         elif isinstance(mod, GroupWiseAffineFakeQuantize):
@@ -1862,21 +2415,19 @@ def _convert_graph(
             )
         else:
             _replace_observer_with_quantize_dequantize_node_decomposed(
-                model, node, modules, output_dtype
+                model, node, modules, output_dtype, float_accumulation
             )
 
     if eliminate_no_effect:
-        _eliminate_dequantize_with_no_effect(model)
+        _eliminate_dequantize_with_no_effect(model, output_dtype)
 
     model.graph.lint()
-    # A KV-cache fold writes a buffer in place and yields nothing; it is the
-    # one side effect kept.
+    # An in-place write (a state ``copy_``, a KV-cache ``index_copy_``) may
+    # have no reader but is the program's effect, so it stays; every other
+    # node kept only for its side effects goes with the dead code.
     model.graph.eliminate_dead_code(
         is_impure_node=lambda n: n.op in {"placeholder", "output"}
-        or (
-            n.target is torch.ops.aten.index_copy_.default
-            and n.args[0].op == "get_attr"
-        )
+        or _is_mutating(n)
     )
     model.recompile()
     model.delete_all_unused_submodules()

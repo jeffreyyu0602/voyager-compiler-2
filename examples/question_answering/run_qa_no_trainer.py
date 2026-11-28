@@ -65,6 +65,7 @@ from voyager_compiler import (
     prepare_training,
     with_execution_context,
 )
+from voyager_compiler.hardware_config import accumulation_dtype
 
 
 # Will error if the minimal version of Transformers is not installed. Remove at your own risks.
@@ -799,12 +800,11 @@ def main(args):
         k: {0: batch_size} if v.dim() == 1 else {0: batch_size, 1: seq_len}
         for k, v in example_kwargs.items()
     }
-    if args.bf16:
-        model.bfloat16()
+    model.to(args.vector_unit_dtype)
     quantizer = get_default_quantizer(
         input_activation=args.activation,
         weight=args.weight,
-        bias=args.bias,
+        bias=accumulation_dtype(args),
         error=args.error,
         random_hadamard_transform=args.random_hadamard_transform,
     )

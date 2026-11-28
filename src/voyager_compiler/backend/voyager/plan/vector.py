@@ -1,0 +1,2019 @@
+"""Voyager's pass lists: how a kernel splits into hardware passes.
+
+A ``Planner`` holds what every Voyager kernel shares -- how a chain of ops
+splits into launches of the vector pipeline (``stages``) and how a
+reduction folds -- on top of the shared ``PassPlanner``, which keeps each
+value that crosses passes and turns a draft into a ``Pass``.
+``VectorPlanner`` is the kernel with no producing unit ahead of the vector
+unit, ``PoolPlanner`` the one a pool opens.  The matrix-class kernels are
+in ``matrix.py``.
+"""
+
+import math
+import operator
+from dataclasses import dataclass, field, replace
+
+import torch
+
+from voyager_compiler.codegen.node_info import (
+    PERMUTE_OP_NAMES,
+    group_norm_groups,
+    is_nop,
+    is_pooling,
+    is_reduction,
+    is_scalar_work,
+    is_window,
+    window_step,
+    keeps_dims,
+    op_name,
+    permutation,
+    reduced_dims,
+)
+from voyager_compiler.codegen.tiling import (
+    Call,
+    CannotFuse,
+    Draft as PassDraft,
+    GridLimits,
+    GridTiling,
+    PassPlanner,
+    PoolPassPlanner,
+    ScratchSpec,
+    Tile,
+    Token,
+    assign_axes,
+    guards_imply,
+    pool_window,
+    kernel_buffers,
+    reduction_rounds,
+    window_of,
+)
+from voyager_compiler.ops.layout import NHWC_OP_VARIANTS
+from voyager_compiler.shape_prop import get_arg_value
+from ..stages import (
+    ACCUMULATE,
+    FULL,
+    REDUCE,
+    REDUCE_KINDS,
+    REDUCE_LIMIT,
+    REDUCER_OPS,
+    Pipeline,
+    blocks_along_last_axis,
+    classify,
+    fetch_permutes,
+    opening_refusal,
+    reduces_trailing_dims,
+)
+
+VECTOR = ("vector",)
+HOST = ()
+
+
+# The regions a mapper reads off its op: one value per row, then the
+# tile-sized ones (``toolchain/Softmax.h``, ``toolchain/LayerNorm.h``,
+# ``toolchain/RMSNorm.h``).
+_REGIONS = {
+    "softmax": (("max", "sum"), ()),
+    "_softmax": (("max", "sum"), ()),
+    "log_softmax": (("max", "sum"), ()),
+    "_log_softmax": (("max", "sum"), ()),
+    "layer_norm": (("mean", "variance"), ("normalized",)),
+    "rms_norm": (("mean_square",), ()),
+}
+
+_MUL = torch.ops.aten.mul.Tensor
+_SUM = torch.ops.aten.sum.dim_IntList
+_VIEW = torch.ops.aten.view.default
+_RECIPROCAL = torch.ops.aten.reciprocal.default
+# What a vector pass reads in place: the first fetch stream alone slices or
+# permutes, never both, along one dim; the other streams read dense blocks.
+_FETCH_LIMIT = (
+    "only fetch stream 0 slices, it slices or permutes a read, not both, "
+    "and it slices one dim (RTL src/vector_unit/VectorFetch.h, "
+    "VectorFetch::send_request_0: has_permute or else has_slicing, one "
+    "vector_fetch_0_slice_dim)"
+)
+# Fetch 0's slice steps its loop along the sliced dim, and along the last dim
+# that loop counts whole vectors.
+_LAST_DIM_STEP_LIMIT = (
+    "fetch 0 steps a slice in whole vectors along the last dim (RTL "
+    "src/vector_unit/VectorFetch.h, VectorFetch::send_request_0: the "
+    "slice's start and step scale the loop index; toolchain/VectorOps.h "
+    "counts the last dim in vectors of OC_DIMENSION)"
+)
+# What a store reads in place: one contiguous run of a tile.
+_STORE_LIMIT = (
+    "a store reads one contiguous run of a tile (soc/emitter/"
+    "DMALowering.h, lower_to_dma fits one descriptor to the bytes a copy "
+    "moves)"
+)
+
+
+def refuse_read_through_copy(kernel, reason):
+    """Refuse ``kernel``, a pass or a store of which cannot read a value
+    where it is kept: the merge that formed it has no pass list.  No pass
+    copies the value into a buffer the read reaches, so the merge is
+    illegal.
+
+    Such a value only arises inside a merge: a bare kernel loads its
+    inputs by DMA, which cuts any run of a tensor.
+
+    Args:
+        kernel: The ``KernelGraph``.
+        reason: Which value, and the limit its read meets.
+
+    Raises:
+        CannotFuse: ``kernel`` is a merged group.
+        NotImplementedError: ``kernel`` is a bare op, which should never
+            meet a fetch limit.
+    """
+    if kernel.node.op != "call_module":
+        raise NotImplementedError(
+            f"{kernel.node.name}: a bare kernel that cannot read a value "
+            f"where it is kept: {reason}"
+        )
+    raise CannotFuse(reason)
+
+
+def refuse_unfetchable_slices(kernel, ops):
+    """Check that each op of ``ops`` reads its slices where they are kept.
+
+    Only fetch stream 0 slices, and it slices or permutes a read, never
+    both (``_FETCH_LIMIT``).  So an op may read one slice, and a permute
+    may read a slice only when it moves no element of it.  A slice's step
+    counts the fetch's loop along its dim, which along the last dim walks
+    whole vectors (``_LAST_DIM_STEP_LIMIT``), so a slice stepping elements
+    of the last dim is no fetch.
+
+    Args:
+        kernel: The ``KernelGraph``.
+        ops: The kernel's ops that run as vector passes.
+
+    Raises:
+        CannotFuse: An op reads two slices, a slice steps along the last
+            dim, or a permute moves the elements of a slice
+            (``refuse_read_through_copy``).
+    """
+    for op in ops:
+        slices = [a for a in op.all_input_nodes if is_window(a)]
+        if len(slices) > 1:
+            refuse_read_through_copy(
+                kernel,
+                f"{op.name} reads two slices, "
+                f"{slices[0].name} and {slices[1].name}; {_FETCH_LIMIT}",
+            )
+        for window in slices:
+            rank = len(kernel.shapes[window])
+            dim = get_arg_value(window, 1, "dim", 0) % rank
+            if window_step(window) != 1 and dim == rank - 1:
+                refuse_read_through_copy(
+                    kernel,
+                    f"{op.name} reads {window.name}, a slice of step "
+                    f"{window_step(window)} along the last dim; "
+                    f"{_LAST_DIM_STEP_LIMIT}",
+                )
+        if not slices or op_name(op) not in PERMUTE_OP_NAMES:
+            continue
+        sizes = kernel.shapes[slices[0]]
+        order = permutation(op, len(sizes))
+        moved = [dim for dim in order if sizes[dim] > 1]
+        if moved != sorted(moved):
+            refuse_read_through_copy(
+                kernel,
+                f"{op.name} permutes the slice {slices[0].name}; "
+                f"{_FETCH_LIMIT}",
+            )
+
+
+@dataclass(eq=False)
+class Draft(PassDraft):
+    """A pass before its buffers are chosen; the vector unit runs it unless
+    its planner says otherwise."""
+
+    units: tuple = VECTOR
+
+
+@dataclass(eq=False)
+class OpenPass:
+    """A pass whose result is still on its pipeline: no buffer holds it.
+
+    Attributes:
+        draft: The pass.
+        value: The value on its pipeline.
+        deferred: The relayouts behind the pass's ops that take no stage,
+            ``value`` the last of them: they wait for a reader, which they
+            go with, or end the pass.
+    """
+
+    draft: Draft
+    value: object
+    deferred: list = field(default_factory=list)
+
+
+class Planner(PassPlanner):
+    """A Voyager kernel's pass list as a function of its tiling: how a
+    chain of ops splits into launches of the vector pipeline, and how a
+    reduction folds.
+    """
+
+    def _passes(self, drafts, tile):
+        """The shared ``_passes``, each cat's pieces from outside the
+        kernel first loaded into the cat's buffer by the first pass that
+        reads or writes it (``_load_outside_pieces``), and each pass then
+        split so that its scalar compute ops (``is_scalar_work`` on the
+        tiles they compute) form passes of their own, which hold no unit:
+        the CPU runs them.  A value one part hands the next is kept in a
+        scratch tile of its own."""
+        self._load_outside_pieces(drafts, tile)
+        passes = super()._passes(drafts, tile)
+        made = list(kernel_buffers(passes))
+        return tuple(
+            part
+            for kernel_pass in passes
+            for part in self._split_scalar_work(kernel_pass, tile, made)
+        )
+
+    def _split_scalar_work(self, kernel_pass, tile, made):
+        """``kernel_pass`` as consecutive passes, each a run of its ops
+        that are all scalar compute ops (no unit) or all not (the pass's
+        units); a view or a result pick joins the run of the value it
+        reads, or of its first reader.  ``made`` holds the kernel's
+        buffers, the new scratch tiles appended.  A pass of a matrix-class
+        unit is left whole: its GEMM's tiles hold many elements, and its
+        GEMM does not run on the tile shapes alone (a conv's halo, an MX
+        scale tile of fewer channels than a block)."""
+        if tuple(kernel_pass.units) != VECTOR:
+            return (kernel_pass,)
+        graph = kernel_pass.graph
+        placeholders = [n for n in graph.nodes if n.op == "placeholder"]
+        entry_of = dict(zip(placeholders, kernel_pass.in_specs))
+        values = self._tile_values(graph, entry_of)
+        ops = [n for n in graph.nodes if n.op == "call_function"]
+        on_cpu = {}
+        for op in ops:
+            if not (is_nop(op) or op.target is operator.getitem):
+                on_cpu[op] = is_scalar_work(op, values)
+            elif op.args[0] in on_cpu:
+                on_cpu[op] = on_cpu[op.args[0]]
+        # A view of a placeholder joins the run of its first reader.
+        for op in reversed(ops):
+            if op not in on_cpu:
+                readers = [user for user in op.users if user in on_cpu]
+                on_cpu[op] = bool(readers) and on_cpu[readers[0]]
+        if not any(on_cpu.values()):
+            return (kernel_pass,)
+        if all(on_cpu.values()):
+            return (replace(kernel_pass, units=HOST),)
+        if kernel_pass.instruction is not None:
+            raise NotImplementedError(
+                f"{self.kernel.node.name}: a pass matched to one instruction "
+                "holds scalar compute ops; splitting it is not built"
+            )
+
+        run_of, runs = {}, []
+        for op in ops:
+            if not runs or on_cpu[runs[-1][-1]] != on_cpu[op]:
+                runs.append([])
+            runs[-1].append(op)
+            run_of[op] = len(runs) - 1
+        handed = {}
+        for op in ops:
+            if any(
+                run_of.get(user, run_of[op]) != run_of[op] for user in op.users
+            ):
+                handed[op] = self._handed_tile(op, values[op], tile, made)
+        (results,) = [n for n in graph.nodes if n.op == "output"][0].args
+        results = results if isinstance(results, (tuple, list)) else (results,)
+        written = dict(zip(results, kernel_pass.out_specs))
+
+        parts = []
+        for index, run in enumerate(runs):
+            part = torch.fx.Graph()
+            env = {}
+            inputs = [
+                n
+                for n in placeholders + list(handed)
+                if run_of.get(n) != index
+                and any(run_of.get(user) == index for user in n.users)
+            ]
+            for value in inputs:
+                env[value] = part.placeholder(value.name)
+                env[value].meta = dict(value.meta)
+            for op in run:
+                env[op] = part.node_copy(op, env.__getitem__)
+            outputs = [r for r in results if run_of.get(r) == index]
+            outputs += [op for op in run if op in handed]
+            outputs = list(dict.fromkeys(outputs))
+            part.output(
+                tuple(env[o] for o in outputs)
+                if len(outputs) > 1
+                else env[outputs[0]]
+            )
+            on_unit = not on_cpu[run[0]]
+            parts.append(
+                replace(
+                    kernel_pass,
+                    graph=part,
+                    in_specs=tuple(
+                        entry_of[v] if v in entry_of else handed[v]
+                        for v in inputs
+                    ),
+                    out_specs=tuple(
+                        written[o] if o in written else handed[o]
+                        for o in outputs
+                    ),
+                    units=kernel_pass.units if on_unit else HOST,
+                    scratch=kernel_pass.scratch if on_unit else (),
+                    stores=kernel_pass.stores if index == len(runs) - 1 else (),
+                    loads=kernel_pass.loads if index == 0 else (),
+                )
+            )
+        return tuple(parts)
+
+    def _tile_values(self, graph, entry_of):
+        """What each node of a pass's ``graph`` computes on one tile, as a
+        meta tensor: its placeholders hold their entries' tiles
+        (``entry_of``), a kernel input passed whole its whole shape.  An op
+        yielding a scalar, which a meta tensor cannot give, holds 0."""
+        kernel = self.kernel
+        values = {}
+        for node in graph.nodes:
+            if node.op == "placeholder":
+                entry = entry_of[node]
+                if isinstance(entry, int):
+                    value = kernel.inputs[entry]
+                    shape, dtype = kernel.shapes[value], kernel.dtypes[value]
+                else:
+                    spec, window = window_of(entry)
+                    shape = window.sizes if window else spec.tile_sizes
+                    dtype = spec.dtype or torch.float32
+                values[node] = torch.empty(shape, dtype=dtype, device="meta")
+            elif node.op == "call_function":
+                returns = getattr(node.target, "_schema", None)
+                if returns is not None and not all(
+                    isinstance(r.type, torch.TensorType)
+                    for r in returns.returns
+                ):
+                    values[node] = 0
+                    continue
+                args, kwargs = torch.fx.node.map_arg(
+                    (node.args, node.kwargs), values.__getitem__
+                )
+                # A cast naming its device would copy out of the meta tile.
+                if "device" in kwargs:
+                    kwargs = {**kwargs, "device": torch.device("meta")}
+                values[node] = node.target(*args, **kwargs)
+        return values
+
+    def _handed_tile(self, op, value, tile, made):
+        """The scratch tile ``op``'s ``value`` is kept in between two parts
+        of a split pass, written and read within each grid step."""
+        rank = len(value.shape)
+        every_step = (tuple(range(len(tile.grid))) or None,)
+        logical = op.meta.get("dtype")
+        spec = ScratchSpec(
+            tuple(value.shape),
+            value.dtype,
+            name=self.made_name(op.name, made),
+            logical_dtype=logical if isinstance(logical, str) else None,
+            index_map=every_step + (None,) * (rank - 1) if rank else None,
+        )
+        made.append(spec)
+        return spec
+
+    def hold_reductions_whole(self, ops):
+        """Hold whole the axes a reduction of ``ops`` reduces along when no
+        tiling may split them.
+
+        That is so for a reduction no unit carries across tiles: the
+        reducer has a sum and a maximum only (``reduce_op``'s ``radd`` and
+        ``rmax``, ``src/Params.h``), so
+        a minimum, a variance or a product is a pass of its own on tiles
+        that hold its dims whole.  It is so too for a reduction whose
+        result meets, in an op computed from it, a value whose tile steps
+        along one of those axes (an RMS norm's ``x * rsqrt(mean(x**2))``):
+        a split reduction's result is finished on its last round only
+        (``_split_reduction``), when that value's tile is the last round's
+        block alone, so the blocks of the earlier rounds never meet it.
+        """
+        kernel = self.kernel
+        for op in ops:
+            if not is_reduction(op):
+                continue
+            source = op.args[0]
+            rank = len(kernel.shapes[source])
+            reduced = {self.axes[source][dim] for dim in reduced_dims(op, rank)}
+            reduced.discard(None)
+            carried = op_name(op) in REDUCER_OPS
+            if carried and not self._meets_values_along(op, reduced):
+                continue
+            self.whole_axes |= reduced
+
+    def _meets_values_along(self, reduction, axes):
+        """Whether an op computed from ``reduction``'s result also reads a
+        value that is not, whose tile steps along one of ``axes``."""
+        kernel = self.kernel
+        computed = set(kernel.values_of(reduction))
+        pending = list(computed)
+        readers = []
+        while pending:
+            for reader in kernel.readers(pending.pop()):
+                if reader in readers:
+                    continue
+                readers.append(reader)
+                made = kernel.values_of(reader)
+                computed.update(made)
+                pending.extend(made)
+        return any(
+            set(self.axes.get(operand, ())) & axes
+            for reader in readers
+            for operand in reader.all_input_nodes
+            if operand not in computed
+        )
+
+    def dma_streams(self):
+        """How many DMA streams does the sync pass give the kernel?
+
+        A store per kernel result, and a load per kernel input an op reads
+        (a lookup table or a constant one-element value, passed whole, is
+        none), with one more per slice of an input, which a tile cutting
+        the sliced dim loads as a run of its own.  The count is fixed by
+        the kernel's structure: it is the most any tiling of it needs.
+        """
+        kernel = self.kernel
+        streams = len(kernel.results)
+        for placeholder in kernel.inputs:
+            if placeholder in kernel.whole:
+                continue
+            readers = self.tile_readers(placeholder)
+            slices = sum(1 for reader in readers if is_window(reader))
+            streams += slices + (slices < len(readers))
+        return streams
+
+    def tile_readers(self, placeholder):
+        """The ops that read kernel input ``placeholder`` from its own
+        tile, or from a slice of it."""
+        return self.kernel.readers(placeholder)
+
+    def _begin(self):
+        super()._begin()
+        # The values a later pass computes again instead of reading, and
+        # the divisors kept as their reciprocals.
+        self._recomputed, self._inverted = {}, set()
+        # The regions made so far: two ops of one kernel keep the same
+        # statistic (a q and a k norm), each under a name of its own.
+        self._regions_made = []
+        # The guards of the rounds each value is ready on, when narrower
+        # than every step of its chain: a split reduction's result on its
+        # last round, and what is computed from it.
+        self._ready_after = {}
+        # Each result of a multi-output op whose pass writes it through
+        # the relayouts that only read it -> the last of them.
+        self._result_views = {}
+        # The cat pieces a pass wrote through a window of the cat's buffer.
+        self._windowed_pieces = set()
+        # Each cat -> ``(piece, position)`` of its pieces that are kernel
+        # inputs, which a load puts into their windows of the cat's buffer
+        # (``_load_outside_pieces``).
+        self._outside_pieces = {}
+        # Each value a finished pass writes to its own buffer -> that pass.
+        self._writer_of = {}
+        # The passes that only renamed a result the store then reads where
+        # it is (``_stores_in_place``): none is built.
+        self._stored_in_place = set()
+        # The dequantizes an add's stage mac applies to the codes it
+        # fetches (``_scales_side_operand``): their input is the buffer.
+        self._side_dequantized = set()
+
+    def stages_in_place(self, draft):
+        """A pass of the vector pipeline never writes the tile it reads: a
+        bank serves one request beat a cycle on one port (``banks.py``),
+        so a pass reading and writing one bank runs at half its lane rate.
+        An in-place chain alternates between two tiles in different banks
+        instead (ping-pong staging, ``PassPlanner._stage_in_place``)."""
+        return draft.units == VECTOR and draft.stream is not None
+
+    def regions(self, op, tile):
+        """The regions an expanded ``op`` keeps between its internal
+        passes, as ``Draft.regions``: a statistic is one value per row,
+        held across a lane group, and a tile-sized region the whole tile.
+
+        Raises:
+            CannotFuse: ``tile`` cuts a dim the op reduces; a row op is not
+                split along its normalized dim, which the fusion design
+                leaves for later.  Or a row is over the ``REDUCE_LIMIT``
+                vectors of ``config.reducer_lanes`` one reduce pass folds,
+                each of the toolchain's passes reducing the whole row
+                (``reduce_count``, 10 bits, ``src/Params.h``;
+                ``toolchain/Softmax.h``, ``LayerNorm.h``, ``RMSNorm.h``).
+        """
+        name = op_name(op)
+        if name not in _REGIONS:
+            return ()
+        source = op.args[0]
+        rank = len(self.kernel.shapes[source])
+        if "softmax" in name:
+            reduced = {get_arg_value(op, 1, "dim", -1) % rank}
+        else:
+            normalized = get_arg_value(op, 1, "normalized_shape") or ()
+            reduced = set(range(rank - len(normalized), rank))
+        for dim in reduced:
+            axis = self.axes[source][dim]
+            if axis is not None and tile.count(axis) > 1:
+                raise CannotFuse(
+                    f"a tile of {tile.sizes[axis]} cuts the "
+                    f"{tile.extents[axis]} elements {name} reduces (decided: "
+                    "fusion README, One loop per kernel, Tiles)"
+                )
+        whole = self.tile_of(source, tile)
+        row = math.prod(whole[dim] for dim in reduced)
+        lanes = self.config.reducer_lanes
+        if math.ceil(row / lanes) > REDUCE_LIMIT:
+            raise CannotFuse(
+                f"a row of {row} elements {name} reduces is over the "
+                f"{REDUCE_LIMIT} vectors of {lanes} one reduce pass folds "
+                "(RTL src/Params.h, reduce_count)"
+            )
+        statistic = list(whole)
+        for dim in reduced:
+            statistic[dim] = 1
+        statistic[max(reduced)] = self.config.vector_lanes
+        dtype = self.kernel.dtypes[source]
+        statistics, tiles = _REGIONS[name]
+        shapes = [(key, tuple(statistic)) for key in statistics]
+        shapes += [(key, whole) for key in tiles]
+        regions = []
+        for key, shape in shapes:
+            region_name = self.made_name(key, self._regions_made)
+            spec = ScratchSpec(shape, dtype, name=region_name)
+            self._regions_made.append(spec)
+            regions.append((key, spec))
+        return tuple(regions)
+
+    # ------------------------------------------------------------------
+    # Splitting a chain into launches of the vector pipeline
+    # ------------------------------------------------------------------
+
+    def classify(self, op, stream, tile):
+        """``stages.classify`` of ``op``, a relayout judged on the tile
+        (``permute_kind``)."""
+        kind, side = classify(self.kernel, op, stream)
+        if kind == "permute":
+            kind = self.permute_kind(op, tile)
+        if kind == "div" and op.args[1] in self._inverted:
+            # The divisor is kept as its reciprocal.
+            kind = "mul"
+        return kind, side
+
+    def permute_kind(self, op, tile):
+        """Which stage rule does the ``permute`` / ``transpose`` ``op``
+        take on ``tile``?  ``"rename"`` when it only moves dims of one
+        element, ``"permute"`` when the first stream's fetcher reads the
+        tile permuted so (``stages.fetch_permutes``), else ``"alone"``: a
+        pass of its own that no fetcher reads today."""
+        if not self.moves_elements(op, tile):
+            return "rename"
+        source = op.args[0]
+        order = permutation(op, len(self.kernel.shapes[source]))
+        sizes = self.tile_of(source, tile)
+        if fetch_permutes(order, sizes, self.config.vector_lanes):
+            return "permute"
+        return "alone"
+
+    def schedule(self, ops, tile, draft=None, value=None, guards=()):
+        """Split ``ops`` into passes by the pipeline's stage rule.
+
+        A pass stays open while its result is on the pipeline.  Each op
+        joins the newest open pass that takes it (``_join``): it reads the
+        value on that pipeline, the value needs no buffer, and a stage and
+        a stream are free for it; an op none takes opens a pass
+        (``_open``).  A pass ends, writing its result, at once when the
+        result needs a buffer whichever op reads it (``_needs_buffer``),
+        else when an op reads the result from a buffer, and at the end of
+        the walk.  A relayout that takes no stage goes with the op that
+        reads it, and a slice of a kernel input is the window its reader
+        reads the input's tile through: only the first stream's fetch
+        slices, so the op that reads a slice opens a pass on it.  A pass
+        the pipeline cannot run -- an op no stage rule places on the pass
+        it opens, a permute no fetcher reads on this tiling, an op no
+        stage computes -- has no list, which ``CannotFuse`` says.
+
+        Args:
+            ops: The ops, in graph order.
+            tile: The tiling.
+            draft: A pass already open that the ops may join -- a
+                producing unit's, its ``stream`` set -- or ``None``.
+            value: The value on that pass's pipeline.
+            guards: The guards of every pass opened here.
+
+        Returns:
+            The passes in the order they ended, each behind the passes
+            whose results it reads; none that only renamed a result the
+            store reads where it is kept.
+        """
+        # The open passes, the oldest result first, and the ended ones.
+        open_passes, ended = [], []
+        returned_windows = []
+
+        def end(open_pass):
+            # The relayouts still waiting stay in the pass they followed.
+            open_pass.draft.steps += open_pass.deferred
+            self._write(open_pass.draft, open_pass.value, tile)
+            open_passes.remove(open_pass)
+            ended.append(open_pass.draft)
+
+        def hold(open_pass):
+            # Its result is the newest.
+            open_passes.append(open_pass)
+            if self._needs_buffer(open_pass.value, open_pass.draft):
+                end(open_pass)
+
+        if draft is not None:
+            hold(OpenPass(draft, value))
+        for op in ops:
+            if op.target is operator.getitem:
+                continue
+            if is_window(op):
+                # A window is the read of the op that takes it; one the
+                # kernel returns is stored once its value is kept.
+                if op in self.kernel.results:
+                    returned_windows.append(op)
+                continue
+            if is_pooling(op):
+                self._check_pool_taps(op, tile)
+            # The open passes whose results the op reads, itself or
+            # through a slice, the newest first.
+            operands = set()
+            for operand in op.all_input_nodes:
+                while is_window(operand):
+                    operand = operand.args[0]
+                operands.add(operand)
+            read = [
+                open_pass
+                for open_pass in reversed(open_passes)
+                if operands.intersection(self._written(open_pass.value))
+            ]
+            if op_name(op) == "cat":
+                # A cat is the buffer its pieces are written into
+                # (``_write``); a piece on a pipeline ends its pass there.
+                for open_pass in read:
+                    end(open_pass)
+                self._check_pieces_written(op)
+                continue
+            if self._rename_written(op, tile):
+                continue
+            window = next((a for a in op.all_input_nodes if is_window(a)), None)
+            taker = None
+            for open_pass in reversed(open_passes):
+                if self._takes_unstaged(op, ops, open_pass, tile):
+                    taker = open_pass
+                    break
+                if self._join(op, open_pass, window, ended, tile, guards):
+                    taker = open_pass
+                    break
+            opens = taker is None
+            if opens:
+                again = [o for o in op.all_input_nodes if o in self._recomputed]
+                head = self._head_relayouts(op, read, again, window, tile)
+            # Every other value the op reads, it reads from a buffer.
+            for open_pass in read:
+                if open_pass is not taker:
+                    end(open_pass)
+            if opens:
+                taker = self._open(op, head, again, window, ended, tile, guards)
+            else:
+                open_passes.remove(taker)
+            hold(taker)
+        for open_pass in list(open_passes):
+            end(open_pass)
+        for window in returned_windows:
+            self._store_returned_window(window, ended, tile)
+        return [d for d in ended if d not in self._stored_in_place]
+
+    def _needs_buffer(self, value, draft):
+        """Must ``draft`` write ``value``, the value on its pipeline,
+        whichever op reads it?  It must when the pass streams nothing on
+        (a host pass), when no op names the value (a token), and when the
+        kernel returns every result of it: a kernel result is stored."""
+        if draft.stream is None or not isinstance(value, torch.fx.Node):
+            return True
+        results = self.kernel.results
+        return all(made in results for made in self.kernel.values_of(value))
+
+    def _written(self, value):
+        """The values a pass writes when it ends with ``value`` on its
+        pipeline, as the ops that read them name them: ``value``, each
+        result of a multi-output one, and for a result a relayout renamed
+        (``_result_renamed``) that relayout."""
+        return [
+            self._result_views.get(result, result)
+            for result in self.kernel.values_of(value)
+        ]
+
+    def _takes_unstaged(self, op, ops, open_pass, tile):
+        """Does ``open_pass`` take ``op`` as an op that needs no stage of
+        its own: a relayout its pass writes a result through
+        (``_result_renamed``), or the scale of the operand the next op
+        adds (``_scales_side_operand``)?  When so the op is placed on the
+        pass, whose value stays on its pipeline."""
+        draft, value = open_pass.draft, open_pass.value
+        renamed = self._result_renamed(op, value, tile)
+        if renamed is not None:
+            # It moves no element, so the pass that computes the result
+            # writes it through the relayout.
+            draft.steps.append(op)
+            self._result_views[renamed] = op
+            return True
+        if self._scales_side_operand(
+            op, ops, value, draft, open_pass.deferred, tile
+        ):
+            self._side_dequantized.add(op)
+            draft.steps.append(op)
+            draft.read(op.args[0])
+            return True
+        return False
+
+    def _join(self, op, open_pass, window, ended, tile, guards):
+        """Does ``open_pass`` take ``op`` behind the value on its pipeline?
+        When so, ``op`` is placed on it.
+
+        It does when ``op`` reads that value, the value may stay on the
+        pipeline (``_flows_on``), and the op is a relayout that takes no
+        stage, which then waits for its reader (``OpenPass.deferred``); a
+        reduction the pass has a way to (``reduce``); or an op whose
+        other operands are in buffers, none a slice, with a stage and a
+        stream free.  The op's result is then the value on the pipeline,
+        and a value other ops read too is theirs to compute again
+        (``_recomputed``).
+
+        Args:
+            op: The op.
+            open_pass: The open pass.
+            window: The slice ``op`` reads, or ``None``.
+            ended: The passes ended so far; the passes of a reduction
+                ahead of the one holding its result are added.
+            tile: The tiling.
+            guards: The guards of the passes the walk opens.
+
+        Returns:
+            Whether the pass took ``op``.
+        """
+        kernel = self.kernel
+        draft, value = open_pass.draft, open_pass.value
+        deferred = open_pass.deferred
+        if value not in op.all_input_nodes:
+            return False
+        if not self._flows_on(value, op, draft, deferred, tile):
+            return False
+        kind, side = self.classify(op, value, tile)
+        # What computes the value, for its other readers.
+        ahead = (draft.steps + deferred, list(draft.reads))
+        reduced = None
+        if kind in REDUCE_KINDS:
+            reduced = self.reduce(op, tile, draft, deferred, draft.guards)
+        if kind in ("rename", "cast"):
+            deferred.append(op)
+        elif reduced is not None:
+            ended.extend(reduced[:-1])
+            open_pass.draft, open_pass.deferred = reduced[-1], []
+        elif (
+            # A slice beside the pipeline's value would arrive on a fetch
+            # that reads dense blocks only.
+            window is None
+            and self._operands_kept(op, value, draft, deferred)
+            and draft.stream.take(
+                kind, side, blocks_along_last_axis(kernel, op)
+            )
+        ):
+            draft.steps += deferred + [op]
+            self._note_moves(draft, deferred + [op], tile)
+            if draft.guards != tuple(guards):
+                # Ready only on the rounds the pass runs on.
+                for item in kernel.values_of(op):
+                    self._ready_after[item] = draft.guards
+            self._read_operands(draft, op, value)
+            draft.regions += self.regions(op, tile)
+            open_pass.deferred = []
+        else:
+            return False
+        open_pass.value = op
+        if len(kernel.readers(value)) > 1:
+            # No buffer holds the value: its other readers compute it
+            # again (``_flows_on``).
+            self._recomputed[value] = ahead
+        return True
+
+    def _head_relayouts(self, op, read, again, window, tile):
+        """Which relayouts waiting on an open pass go to the head of the
+        pass ``op`` opens?
+
+        Those of the newest pass of ``read`` whose last relayout ``op``
+        alone reads, when the kernel does not return it, ``op`` reads no
+        slice and a new pass can open with them (``_heads_a_pass``); that
+        pass then holds the value ahead of them, which it writes.  Other
+        relayouts stay in the pass they followed: those that end in a
+        kernel result, whose tile their pass stores, or in a value
+        several passes read, and those no new pass can open with.
+
+        Args:
+            op: The op opening a pass.
+            read: The open passes whose results ``op`` reads, the newest
+                first.
+            again: The operands of ``op`` its pass computes again
+                (``_recomputed``).
+            window: The slice ``op`` reads, or ``None``.
+            tile: The tiling.
+
+        Returns:
+            The relayouts, in order; an empty list when none goes with
+            ``op``.
+        """
+        if window is not None:
+            return []
+        kernel = self.kernel
+        for open_pass in read:
+            relayouts = open_pass.deferred
+            if (
+                relayouts
+                and set(kernel.readers(relayouts[-1])) == {op}
+                and relayouts[-1] not in kernel.results
+                and self._heads_a_pass(relayouts, again, tile)
+            ):
+                open_pass.value, open_pass.deferred = relayouts[0].args[0], []
+                return relayouts
+        return []
+
+    def _open(self, op, head, again, window, ended, tile, guards):
+        """Open a pass with ``op``, which no open pass took and whose
+        operands are in buffers.
+
+        Args:
+            op: The op.
+            head: The relayouts ``op`` reads that open the pass ahead of
+                it (``_head_relayouts``).
+            again: The operands of ``op`` no buffer holds: the pass
+                computes the first again at its head (``_recomputed``).
+            window: The slice ``op`` reads, which the pass opens on, or
+                ``None``.
+            ended: The passes ended so far; the passes of a reduction
+                ahead of the one holding its result are added.
+            tile: The tiling.
+            guards: The guards of the passes the walk opens.
+
+        Returns:
+            The ``OpenPass`` holding ``op``'s result.
+
+        Raises:
+            CannotFuse: The pipeline cannot run a pass that opens with
+                ``op``: a permute no fetcher reads on this tiling, or an
+                op no stage rule places (``opening_refusal``).
+        """
+        kernel = self.kernel
+        draft = Draft(guards=self._guards_after(op, guards), stream=Pipeline())
+        if head:
+            draft.read(head[0].args[0])
+        stream = None
+        if again:
+            # The op reads a value no buffer holds: its pass computes
+            # the value again at its head.
+            stream = again[0]
+            chain, reads = self._recomputed[stream]
+            draft.steps += chain
+            draft.reads += reads
+            self._replay(chain, draft.stream, tile)
+        if window is not None:
+            if again:
+                # ``_flows_on`` keeps a value a slice's reader reads in
+                # a buffer.
+                raise RuntimeError(
+                    f"{kernel.node.name}: {op_name(op)} reads a slice "
+                    "beside a value its pass computes again"
+                )
+            # Only the first stream's fetch slices.
+            stream = window
+            draft.read(window)
+            draft.stream.sliced = True
+        kind, side = self.classify(op, stream, tile)
+        if kind in REDUCE_KINDS:
+            # An operand the pass computes at its head -- the relayouts
+            # there, or the value it computes again -- has no buffer: the
+            # pass reads what that head reads instead.
+            draft.steps += head
+            if op.args[0] not in draft.steps:
+                draft.read(op.args[0])
+            reduced = self.reduce(op, tile, draft, [], draft.guards)
+            ended.extend(reduced[:-1])
+            return OpenPass(reduced[-1], op)
+        for relayout in head:
+            draft.stream.take(*self.classify(relayout, None, tile))
+        if op_name(op) in PERMUTE_OP_NAMES and kind == "alone":
+            raise CannotFuse(
+                f"{op.name} is a permute no fetcher reads on this "
+                "tiling: it moves the last dim and is no swap of the "
+                "last two, or keeps a last dim no multiple of the lanes"
+            )
+        refusal = opening_refusal(kernel, op, kind, side, draft.stream)
+        if refusal is not None:
+            if again:
+                raise RuntimeError(
+                    f"{kernel.node.name}: {op_name(op)} no longer opens "
+                    f"the pass that computes its operand again: {refusal}"
+                )
+            raise CannotFuse(refusal)
+        draft.steps += head + [op]
+        self._note_moves(draft, head + [op], tile)
+        self._read_operands(draft, op, stream)
+        draft.regions += self.regions(op, tile)
+        return OpenPass(draft, op)
+
+    def _store_returned_window(self, window, drafts, tile):
+        """Store kernel result ``window``, a slice of a value the kernel
+        computes, from the tile a pass keeps that value in, reading the
+        window where it is kept (``_store_from``).
+
+        Args:
+            window: The returned slice.
+            drafts: The passes scheduled so far.
+            tile: The tiling.
+
+        Raises:
+            CannotFuse: No pass keeps the sliced value in a tile, or the
+                window is strided, which the store does not read in one
+                run (``refuse_read_through_copy``).
+        """
+        kept = window.args[0]
+        if not any(
+            value is kept for draft in drafts for _, value in draft.writes
+        ):
+            raise CannotFuse(
+                f"{window.name} returns a slice of {kept.name}, which no "
+                "pass keeps in a tile; storing it from the pipeline is not "
+                "built",
+                not_built=True,
+            )
+        if not self._store_from(window, window, tile):
+            refuse_read_through_copy(
+                self.kernel,
+                f"the store cannot read {window.name}, a slice of "
+                f"{kept.name}, where it is kept; {_STORE_LIMIT}",
+            )
+
+    def _rename_written(self, op, tile):
+        """Have the finished pass that wrote ``op``'s operand write ``op``
+        instead, when ``op`` is a relayout that moves no element and the
+        operand's only reader, and the kernel does not return the operand:
+        a view needs no pass of its own.  The pass is a vector pass; a
+        producing unit's keeps its steps.
+
+        Returns:
+            Whether the pass took ``op``.
+        """
+        kernel = self.kernel
+        source = op.args[0] if op.args else None
+        if not isinstance(source, torch.fx.Node):
+            return False
+        writer = self._writer_of.get(source)
+        if writer is None or (source, source) not in writer.writes:
+            return False
+        if set(writer.units) - set(VECTOR):
+            # A producing unit's pass counts the steps behind its own as
+            # ops riding it (``MatrixPlanner._finish_units``).
+            return False
+        if source in kernel.results or kernel.readers(source) != [op]:
+            return False
+        if self.classify(op, source, tile)[0] != "rename":
+            return False
+        writer.steps.append(op)
+        writer.writes[writer.writes.index((source, source))] = (op, op)
+        del self._writer_of[source]
+        self._writer_of[op] = writer
+        return True
+
+    def _check_pool_taps(self, pool, tile):
+        """Check that ``tile`` holds every tap the windows of ``pool`` read,
+        a pool reading the tile another pass of the kernel wrote.
+
+        The pool's fetch takes a tap outside the tile it reads for padding
+        (the ``in_bound`` test of fetch 0's tiled mode in
+        ``VectorFetch::send_request_0`` and the ``is_maxpool`` fill in
+        ``VectorFetch::feed_data_0``, ``src/vector_unit/VectorFetch.h``), so
+        along a dim the grid cuts a
+        window may neither pad nor reach into the next tile: the windows
+        must be disjoint, as when the stride covers the window, and the tile
+        whole strides (``tile_shape``).  A dim the tile holds whole pads at
+        the tensor's own edges.
+
+        Raises:
+            CannotFuse: A window that reads taps of a neighbouring tile (a
+                halo); the search takes another tiling.
+        """
+        source = pool.args[0]
+        rank = len(self.kernel.shapes[source])
+        channels_last = pool.target in NHWC_OP_VARIANTS.values()
+        spatial = (
+            (rank - 3, rank - 2) if channels_last else (rank - 2, rank - 1)
+        )
+        window, stride, padding, dilation = pool_window(
+            pool, self.kernel.shapes
+        )
+        for dim, k, s, p, d in zip(spatial, window, stride, padding, dilation):
+            axis = self.axes[source][dim]
+            if axis is None or tile.count(axis) == 1:
+                continue
+            if p == 0 and d * (k - 1) + 1 <= s:
+                continue
+            raise CannotFuse(
+                f"a tile of {tile.sizes[axis]} cuts the windows of "
+                f"{op_name(pool)}, which read taps of the neighbouring tile, "
+                "and the fetch pads a tap outside its tile (RTL src/"
+                "vector_unit/VectorFetch.h, the in_bound test of "
+                "VectorFetch::send_request_0); a pool's halo on "
+                "a cut tile is left for later (decided: fusion README, "
+                "Special rules, Pools)"
+            )
+
+    def _result_renamed(self, op, value, tile):
+        """Which result of ``value``, the multi-output op on the open
+        pass, does ``op`` relayout without moving an element, as the only
+        reader of the result (or of a relayout of it already taken)?
+
+        Returns:
+            The result, or ``None`` when ``value`` makes one value, the op
+            reads none of its results, moves elements, or the value it
+            reads is a kernel result or has other readers.
+        """
+        kernel = self.kernel
+        if value is None or isinstance(value, Token) or value in kernel.shapes:
+            return None
+        source = op.args[0] if op.args else None
+        for result in kernel.values_of(value):
+            if self._result_views.get(result, result) is not source:
+                continue
+            if source in kernel.results or kernel.readers(source) != [op]:
+                return None
+            kind, _ = self.classify(op, source, tile)
+            return result if kind == "rename" else None
+        return None
+
+    def _guards_after(self, op, guards):
+        """The guards of a pass ``op`` opens: those of the rounds its
+        operands are ready on (``_ready_after``), the narrowest, else
+        ``guards``.  The ops behind a split reduction run on its last
+        round, and so does what reads them."""
+        found = [
+            self._ready_after[operand]
+            for operand in op.all_input_nodes
+            if operand in self._ready_after
+        ]
+        chosen = max(found + [tuple(guards)], key=len)
+        for value in self.kernel.values_of(op):
+            if chosen != tuple(guards):
+                self._ready_after[value] = chosen
+        return chosen
+
+    def _heads_a_pass(self, relayouts, again, tile):
+        """Whether a new pass can open with ``relayouts``, after computing
+        again the value of ``again``'s first entry when the op it opens for
+        reads one (``_recomputed``)."""
+        pipeline = Pipeline()
+        if again:
+            chain, _ = self._recomputed[again[0]]
+            if not self._replay(chain, pipeline, tile):
+                return False
+        return all(
+            pipeline.take(*self.classify(relayout, None, tile))
+            for relayout in relayouts
+        )
+
+    def _note_moves(self, draft, ops, tile):
+        """Mark ``draft`` as no pass that writes over a buffer it reads
+        when ``ops`` hold a permute that moves elements of its tile: the
+        fetch reads the tile in another order than the store writes it."""
+        if any(
+            op_name(op) in PERMUTE_OP_NAMES and self.moves_elements(op, tile)
+            for op in ops
+        ):
+            draft.in_place = False
+
+    def _replay(self, chain, pipeline, tile):
+        """Place the ops of ``chain``, one pass's ops in order, on
+        ``pipeline``; whether every one took a stage."""
+        stream = None
+        for step in chain:
+            if not pipeline.take(*self.classify(step, stream, tile)):
+                return False
+            stream = step
+        return True
+
+    def _flows_on(self, value, op, draft, deferred, tile):
+        """Whether ``value`` may stay on the open pass's pipeline for
+        ``op`` and take no buffer.
+
+        It may not when its pass must write it whichever op reads it
+        (``_needs_buffer``).  Else it may when ``op`` is its only reader.
+        Read by several ops, it is computed again at the head of each
+        other reader's pass when its ops and that reader fit one
+        pipeline, as the toolchain's own softmax and layer norm do; a
+        reader it does not fit makes it a buffer.
+        """
+        kernel = self.kernel
+        if self._needs_buffer(value, draft):
+            return False
+        readers = kernel.readers(value)
+        if len(readers) == 1:
+            return True
+        if any(op_name(reader) == "cat" for reader in readers):
+            # The piece takes a buffer, which the cat cannot join
+            # (``_check_pieces_written``).
+            return False
+        chain = draft.steps + deferred
+        if (
+            draft.guards
+            or not draft.stream.reads_buffer
+            or any(isinstance(step, Call) for step in chain)
+        ):
+            return False
+        for reader in readers:
+            if reader is op:
+                continue
+            if any(is_window(a) for a in reader.all_input_nodes):
+                # The reader's pass opens on the slice it reads.
+                return False
+            pipeline = Pipeline()
+            last_axis = blocks_along_last_axis(kernel, reader)
+            kind, side = self.classify(reader, value, tile)
+            if not (
+                self._replay(chain, pipeline, tile)
+                and pipeline.take(kind, side, last_axis)
+            ):
+                return False
+        return True
+
+    def _scales_side_operand(self, op, ops, value, draft, deferred, tile):
+        """Does the open pass take ``op``, a per-tensor dequantize of a
+        buffer, as the scale of the operand the next op adds to the
+        pipeline's ``value``?  The add's stage multiplies the fetched
+        codes by the scale on the way in (``op0_mac`` / ``op2_mac``:
+        ``src0 + immediate * src1``, ``VectorPipeline::run_stage_0`` /
+        ``run_stage_2``, ``src/vector_unit/VectorPipeline.h``), so the
+        dequantize takes no stage.  Only when the add's result then flows
+        on, one reader at a time, to a kernel result: a value several ops
+        read is stored, and its readers keep their passes."""
+        kernel = self.kernel
+        if draft is None or op_name(op) != "dequantize":
+            return False
+        if value in op.all_input_nodes or op in kernel.results:
+            return False
+        if classify(kernel, op, None) != ("dequantize", 0):
+            return False
+        readers = kernel.readers(op)
+        following = ops[ops.index(op) + 1 :]
+        if readers != following[:1]:
+            return False
+        (consumer,) = readers
+        if value not in consumer.all_input_nodes:
+            return False
+        kind, side = self.classify(consumer, value, tile)
+        if kind not in ("add", "sub") or side != 1:
+            return False
+        if not self._flows_on(value, consumer, draft, deferred, tile):
+            return False
+        chain = consumer
+        while chain not in kernel.results:
+            after = kernel.readers(chain)
+            if after and all(r.target is operator.getitem for r in after):
+                # A multi-output op: its results are the kernel's.
+                break
+            if len(after) != 1:
+                return False
+            (chain,) = after
+        return draft.stream.fork().take(kind, side)
+
+    def _operands_kept(self, op, value, draft, deferred):
+        """Whether every operand of ``op`` beside the pipeline's ``value``
+        is in a buffer: a kernel input, or a value an earlier pass
+        wrote."""
+        inside = set(draft.steps) | set(deferred) | set(self._recomputed)
+        inside -= self._side_dequantized
+        return all(
+            operand not in inside
+            for operand in op.all_input_nodes
+            if operand is not value
+        )
+
+    def _read_operands(self, draft, op, value):
+        """Record the buffers ``op`` reads beside the pipeline's
+        ``value``."""
+        made = {
+            step.value if isinstance(step, Call) else step
+            for step in draft.steps
+        }
+        for operand in op.all_input_nodes:
+            source = operand
+            if source.target is operator.getitem and source.args[0] in made:
+                continue
+            if source is value or source in made:
+                continue
+            if source in self.kernel.whole or source not in self.kernel.shapes:
+                continue
+            draft.read(source)
+
+    def _write(self, draft, value, tile):
+        """End ``draft`` under ``tile``: it writes ``value``, each result
+        of it for a multi-output op, a cat's piece into its window of the
+        cat's buffer.  A pass that only renames a result the store reads
+        where it is kept writes nothing, and is dropped
+        (``_stores_in_place``).
+
+        Raises:
+            CannotFuse: A pass that only renames a value its readers or the
+                store cannot read where it is kept
+                (``refuse_read_through_copy``).
+        """
+        if value is None or draft.writes:
+            return
+        kernel = self.kernel
+        if self._moves_only(draft, tile):
+            if self._stores_in_place(draft, value, tile):
+                self._stored_in_place.add(draft)
+                return
+            # The pass computes nothing: ``value`` is a view that its
+            # readers, or the store, cannot read where the viewed value is
+            # kept, and only a copy would make it readable.
+            readers = kernel.readers(value)
+            limit = _FETCH_LIMIT if readers else _STORE_LIMIT
+            reader = readers[0].name if readers else "the store"
+            viewed = getattr(draft.reads[0], "name", draft.reads[0])
+            refuse_read_through_copy(
+                kernel,
+                f"{reader} cannot read {value.name}, a view of {viewed}, "
+                f"where it is kept; {limit}",
+            )
+        readers = [] if isinstance(value, Token) else kernel.readers(value)
+        divides = readers and all(
+            op_name(r) == "div"
+            and r.args[1] is value
+            and r.args[0] is not value
+            for r in readers
+        )
+        if (
+            divides
+            and value not in kernel.results
+            and draft.stream is not None
+            and draft.stream.reduced
+            and draft.stream.take("reciprocal", 0)
+        ):
+            # A row reduction that only divides is kept as its reciprocal,
+            # so each divide is a multiply stage.
+            inverse = Token("reciprocal")
+            draft.steps.append(Call(_RECIPROCAL, (value,), {}, inverse))
+            draft.writes.append((inverse, value))
+            self._inverted.add(value)
+            return
+        for written in self._written(value):
+            cat = self._cat_written_by(written)
+            if cat is None:
+                draft.writes.append((written, written))
+                self._writer_of[written] = draft
+                continue
+            window = self._piece_window(cat, written, tile)
+            # A pass writes one dense run: its output address is one base
+            # offset plus a dense index of its loop counters, with no
+            # stride (``OutputController::write_vector_address``,
+            # ``src/vector_unit/OutputController.h:170-318``).  So the
+            # tile holds one element of every dim ahead of the joined one.
+            held = self.tile_of(cat, tile)
+            dim = get_arg_value(cat, 1, "dim", 0) % len(held)
+            if math.prod(held[:dim]) != 1:
+                raise CannotFuse(
+                    "a cat's piece is no contiguous run of a tile of "
+                    f"{held}: a pass writes one dense run (RTL src/vector_unit"
+                    "/OutputController.h, OutputController::"
+                    "write_vector_address)"
+                )
+            draft.writes.append((written, cat))
+            draft.windows[cat] = window
+            # The window is part of the buffer, never what the pass reads.
+            draft.in_place = False
+            self._windowed_pieces.add(written)
+
+    def _stores_in_place(self, draft, value, tile):
+        """Can the store read kernel result ``value``, which ``draft`` only
+        renames out of the one value it reads, where that value is kept?
+        When so, record the store (``window_stores``).
+
+        It cannot when a reader in the kernel reads the result, or the
+        store cannot read the run (``_store_from``).  The planner reads a
+        renamed window only on the pass that fetches it (``schedule``), as
+        only the first stream's fetch slices, and it slices or permutes one
+        read (``VectorFetch::send_request_0``,
+        ``src/vector_unit/VectorFetch.h``); the matrix unit reads dense
+        tiles.
+
+        Raises:
+            NotImplementedError: ``draft`` reads no one kernel value.
+            CannotFuse: As ``_store_from``.
+        """
+        kernel = self.kernel
+        if value not in kernel.results or kernel.readers(value):
+            return False
+        if self.spec_of_output(value, tile) is None:
+            return False
+        if len(draft.reads) != 1 or not isinstance(
+            draft.reads[0], torch.fx.Node
+        ):
+            raise NotImplementedError(
+                f"{kernel.node.name}: a pass that only renames "
+                f"{value.name} reads {draft.reads}, not one kernel value"
+            )
+        return self._store_from(value, draft.reads[0], tile)
+
+    def _store_from(self, value, source, tile):
+        """Can the store read kernel result ``value`` from ``source``, the
+        kernel value or window of one it names, where that value is kept?
+        When so, record the store (``window_stores``).
+
+        It cannot when a builder stores the result from a tile of its own
+        (``spec_of_output`` is ``None``), or the window is strided: the
+        store reads one contiguous run of the kept tile (``lower_to_dma``,
+        ``soc/emitter/DMALowering.h``, fits a descriptor to the bytes a
+        copy moves).
+
+        Raises:
+            CannotFuse: The value is a kernel input, or the grid steps the
+                result over several tiles; a store from an input's tile, or
+                one from a scratch tile slotted as the store's, is not
+                built.
+        """
+        if self.spec_of_output(value, tile) is None:
+            return False
+        kept = source.args[0] if is_window(source) else source
+        if kept.op == "placeholder":
+            raise CannotFuse(
+                f"{value.name} renames the tile of kernel input "
+                f"{kept.name}; storing a result from an input's tile is not "
+                "built",
+                not_built=True,
+            )
+        if is_window(source) and window_step(source) != 1:
+            # A strided window, which no one run of the tile holds.
+            return False
+        kept_tile = tuple(self.tile_of(kept, tile))
+        sizes = kept_tile
+        if is_window(source):
+            sizes = tuple(self.slice_window(source, kept, tile)[1])
+        cut = next(
+            (dim for dim, size in enumerate(sizes) if size != kept_tile[dim]),
+            None,
+        )
+        if cut is not None and (
+            math.prod(sizes[:cut]) != 1
+            or sizes[cut + 1 :] != kept_tile[cut + 1 :]
+        ):
+            # A strided window, which no one run of the tile holds.
+            return False
+        if any(
+            axis is not None and tile.count(axis) > 1
+            for axis in self.axes[value]
+        ):
+            raise CannotFuse(
+                f"the grid stores {value.name} over several tiles; a result "
+                "stored from a window of a scratch tile is stored once, "
+                "since slotting the scratch tile as the store is not built",
+                not_built=True,
+            )
+        self.window_stores[value] = source
+        return True
+
+    def _moves_only(self, draft, tile):
+        """Whether ``draft``, a vector pass, holds only relayouts that move
+        no element of the tile: no op of it computes its result."""
+        if draft.stream is None or not draft.steps:
+            return False
+        return all(
+            isinstance(step, torch.fx.Node)
+            and self.classify(step, None, tile)[0] == "rename"
+            for step in draft.steps
+        )
+
+    # ------------------------------------------------------------------
+    # A cat joined on chip
+    # ------------------------------------------------------------------
+
+    def _cat_written_by(self, piece):
+        """The cat whose buffer the pass computing ``piece`` writes it into,
+        through a window: the cat is the piece's only reader, takes it once,
+        and the kernel does not return the piece.  ``None`` otherwise, when
+        the piece has a buffer of its own (``_check_pieces_written``)."""
+        if isinstance(piece, Token):
+            return None
+        readers = self.kernel.readers(piece)
+        if len(readers) != 1 or op_name(readers[0]) != "cat":
+            return None
+        cat = readers[0]
+        if piece in self.kernel.results or cat.args[0].count(piece) != 1:
+            return None
+        return cat
+
+    def _piece_window(self, cat, piece, tile, position=None):
+        """``(offsets, sizes)`` of the window of ``cat``'s buffer that its
+        piece ``piece`` (the one at ``position`` when given) fills: a run
+        of the joined dim, strided by every dim ahead of it the tile holds
+        more than one element of.
+
+        Raises:
+            CannotFuse: ``tile`` cuts the dim the cat joins along, a window
+                moving with the grid that the planner does not build.
+        """
+        kernel = self.kernel
+        pieces = cat.args[0]
+        if position is None:
+            position = pieces.index(piece)
+        rank = len(kernel.shapes[cat])
+        dim = get_arg_value(cat, 1, "dim", 0) % rank
+        held = self.tile_of(cat, tile)
+        if held[dim] != kernel.shapes[cat][dim]:
+            raise CannotFuse(
+                f"a tile of {held[dim]} cuts the {kernel.shapes[cat][dim]} "
+                "elements a cat joins; a piece's window that moves with the "
+                "grid is not built",
+                not_built=True,
+            )
+        offsets = [0] * rank
+        offsets[dim] = sum(kernel.shapes[p][dim] for p in pieces[:position])
+        return tuple(offsets), self.tile_of(piece, tile)
+
+    def _check_pieces_written(self, cat):
+        """Check that each piece of ``cat`` lands in the cat's buffer, so
+        the ops behind read the cat where it is kept: a pass wrote a piece
+        the kernel computes there, and a load puts a piece that is a
+        kernel input there (``_load_outside_pieces``), strided or not.
+
+        Raises:
+            CannotFuse: A piece neither lands there -- a value with a
+                buffer of its own (``_cat_written_by``; a split reduction's
+                result, which its combine pass writes), or a slice of a
+                kernel input: the cat's reader would fetch two buffers as
+                one tile, and a fetch stream reads one buffer from one base
+                address.
+            NotImplementedError: A piece passed whole.
+        """
+        kernel = self.kernel
+        for position, piece in enumerate(cat.args[0]):
+            if piece in kernel.whole:
+                raise NotImplementedError(
+                    f"{kernel.node.name}: a cat piece passed whole"
+                )
+            if piece in self._windowed_pieces:
+                continue
+            if 0 in kernel.shapes[piece]:
+                # An empty piece holds nothing to land in the buffer.
+                continue
+            if piece.op == "placeholder":
+                pieces = self._outside_pieces.setdefault(cat, [])
+                pieces.append((piece, position))
+                continue
+            refuse_read_through_copy(
+                kernel,
+                f"{cat.name} joins {piece.name}, which no pass writes into "
+                "the cat's buffer, and a vector fetch reads one buffer from "
+                "one base address per stream (RTL src/vector_unit/"
+                "VectorFetch.h, vector_fetch_0/1/2_offset in "
+                "VectorFetch::send_request_0/1/2)",
+            )
+
+    def _load_outside_pieces(self, drafts, tile):
+        """Have the passes that read or write each cat's buffer load the
+        cat's pieces that are kernel inputs into their windows of it
+        (``Draft.loads``), before they run: the first such pass, and each
+        later one that runs on a step no earlier carrier runs on (a split
+        reduction's later rounds), so every step that reads the cat loads
+        its block.  A DMA writes any window, strided or not, so the window
+        is the piece's run of the joined dim in every row of the cat's
+        tile.  A carrier then writes no buffer it reads in place: the load
+        lands ahead of its reads.
+
+        Raises:
+            CannotFuse: No pass reads or writes the cat's buffer, so no
+                pass would carry the load, which is not built; or as
+                ``_piece_window``.
+        """
+        for cat, pieces in self._outside_pieces.items():
+            carriers = []
+            for draft in drafts:
+                # A pass also reads values of its own making (``Token``s),
+                # which are no window of the cat.
+                touches = any(kept is cat for _, kept in draft.writes) or any(
+                    value is cat
+                    or (
+                        not isinstance(value, Token)
+                        and is_window(value)
+                        and value.args[0] is cat
+                    )
+                    for value in draft.reads
+                )
+                covered = any(
+                    guards_imply(draft.guards, carrier.guards)
+                    for carrier in carriers
+                )
+                if touches and not covered:
+                    carriers.append(draft)
+            if not carriers:
+                raise CannotFuse(
+                    f"no pass reads or writes the buffer of {cat.name}, "
+                    "so none carries the load of its pieces from outside "
+                    "the kernel; a kernel of loads only is not built",
+                    not_built=True,
+                )
+            windows = [
+                (piece, self._piece_window(cat, piece, tile, position))
+                for piece, position in pieces
+            ]
+            for carrier in carriers:
+                for piece, window in windows:
+                    carrier.loads.append((piece, cat, window))
+                carrier.in_place = False
+
+    # ------------------------------------------------------------------
+    # Reductions
+    # ------------------------------------------------------------------
+
+    def _reduce_groups(self, sizes):
+        """The reduced dims of a tile, innermost first, grouped into the
+        fewest reduce passes: trailing dims merge while the merged row
+        stays within ``REDUCE_LIMIT`` reducer vectors, each
+        ``config.reducer_lanes`` elements.
+
+        Args:
+            sizes: The reduced dims' tile sizes, outermost first.
+
+        Returns:
+            How many trailing dims each pass reduces, the first pass
+            first.
+
+        Raises:
+            CannotFuse: One dim alone is over the limit, which a pass may
+                fold no more of (``reduce_count``, ``src/Params.h``);
+                folding it over several passes is not built.
+        """
+        lanes = self.config.reducer_lanes
+        groups, remaining = [], list(sizes)
+        while remaining:
+            taken, row = 0, 1
+            while remaining[: len(remaining) - taken]:
+                size = remaining[len(remaining) - taken - 1]
+                if math.ceil(row * size / lanes) > REDUCE_LIMIT:
+                    break
+                row *= size
+                taken += 1
+            if not taken:
+                raise CannotFuse(
+                    f"a row of {remaining[-1]} elements is over the "
+                    f"{REDUCE_LIMIT} vectors of {lanes} one reduce pass folds "
+                    "(RTL src/Params.h, reduce_count); folding it over "
+                    "several reduce passes is not built"
+                )
+            groups.append(taken)
+            remaining = remaining[: len(remaining) - taken]
+        return groups
+
+    def reduce(self, op, tile, draft, deferred, guards):
+        """End the open pass ``draft`` in the reduction ``op``.
+
+        A reduction over dims a tile holds whole is one reduce pass per
+        group of trailing dims (``_reduce_groups``), each reading the row
+        values the one before wrote.  One whose dims the grid splits folds
+        its first group on every step, writing the step's partials to a
+        slot of their own, and folds the slots on the last step
+        (``_split_reduction``).
+
+        Args:
+            op: The ``sum`` / ``mean`` / ``amax``.
+            tile: The tiling.
+            draft: The open pass, reading ``op``'s operand.
+            deferred: Relayouts waiting to join ``draft`` ahead of ``op``.
+            guards: The guards of the kernel's passes around ``op``.
+
+        Returns:
+            The passes: ``draft`` first, the pass holding ``op``'s result
+            last; ``None`` when the pipeline has no way to the reducer
+            left, so the caller opens a pass for ``op``.
+
+        Raises:
+            CannotFuse: The reduction has no list under ``tile``.
+        """
+        kernel = self.kernel
+        name = op_name(op)
+        trailing = reduces_trailing_dims(kernel, op)
+        kind = REDUCE if trailing else ACCUMULATE
+        if not draft.stream.fork().take(kind, 0):
+            return None
+        source = op.args[0]
+        rank = len(kernel.shapes[source])
+        dims = reduced_dims(op, rank)
+        source_tile = self.tile_of(source, tile)
+        source_axes = self.axes[source]
+        split = [
+            source_axes[d]
+            for d in dims
+            if source_axes[d] is not None and tile.count(source_axes[d]) > 1
+        ]
+        if trailing:
+            groups = self._reduce_groups([source_tile[d] for d in dims])
+        else:
+            # A reduction of leading dims is the accumulator's: it folds
+            # one accumulator vector per reduced element, so its count
+            # does not depend on the accumulator's width.
+            if math.prod(source_tile[d] for d in dims) > REDUCE_LIMIT:
+                raise CannotFuse(
+                    f"{name} accumulates over {REDUCE_LIMIT} vectors in one "
+                    "pass (RTL src/Params.h, reduce_count; src/vector_unit/"
+                    "Accumulator.h, Accumulator::run_accumulation); folding "
+                    "them over several passes is not built"
+                )
+            groups = [len(dims)]
+        if split:
+            # A round folds the first group alone; the later groups fold
+            # with the rounds' partials (``_split_reduction``).
+            groups = groups[:1]
+        whole_op = len(groups) == 1 and not split
+        elements = math.prod(kernel.shapes[source][d] for d in dims)
+
+        draft.steps += deferred
+        drafts = [draft]
+        value, remaining = source, list(dims)
+        reducer = op.target if name == "amax" else _SUM
+        for position, count in enumerate(groups):
+            last = position == len(groups) - 1
+            if position:
+                draft = Draft(guards=tuple(guards), stream=Pipeline())
+                draft.read(value)
+                drafts.append(draft)
+            draft.stream.take(kind, 0)
+            if whole_op:
+                draft.steps.append(op)
+                return drafts
+            group = remaining[len(remaining) - count :]
+            remaining = remaining[: len(remaining) - count]
+            if trailing:
+                # Each pass reduces the trailing dims of what it reads.
+                group = list(range(-count, 0))
+            row = Token(f"row{position}")
+            keep = keeps_dims(op) and not trailing
+            draft.steps.append(Call(reducer, (value, group, keep), {}, row))
+            if not last:
+                draft.writes.append((row, row))
+                self._row_shapes[row] = self._row_shape(
+                    source_tile,
+                    dims,
+                    remaining,
+                    kernel.dtypes[source],
+                )
+            value = row
+        last_draft = drafts[-1]
+        scale = 1.0 / elements if name == "mean" else None
+        if split:
+            return drafts + self._split_reduction(
+                op, tile, last_draft, value, split, remaining, scale, guards
+            )
+        # Several passes over one tile: the last ends in the result, a mean
+        # scaled behind the reducer, in the shape the op gives it.
+        if scale is not None:
+            value = Token("mean")
+            last_draft.steps.append(
+                Call(_MUL, (last_draft.steps[-1].value, scale), {}, value)
+            )
+        if keeps_dims(op) and trailing:
+            shape = list(self.tile_of(op, tile))
+            last_draft.steps.append(
+                Call(_VIEW, (last_draft.steps[-1].value, shape), {}, value)
+            )
+        # Later ops name the result by the op's node.
+        last_draft.steps[-1].value = op
+        last_draft.steps[-1].source = op
+        return drafts
+
+    def _row_shape(self, source_tile, dims, remaining, dtype):
+        """``(shape, dtype)`` of the row values a reduce pass leaves for
+        the next: the tile with the dims reduced so far dropped."""
+        dropped = set(dims) - set(remaining)
+        shape = tuple(
+            size for d, size in enumerate(source_tile) if d not in dropped
+        )
+        return shape, dtype
+
+    def _split_reduction(
+        self, op, tile, draft, value, split, deferred, scale, guards
+    ):
+        """The passes that carry a reduction across the tiles its dims are
+        split over.
+
+        ``draft`` folds one tile's elements into ``value``, the round's
+        partial: every reduced dim but ``deferred``.  The reducer and the
+        accumulator restart for every value they make (RTL
+        ``src/vector_unit/Reducer.h``, ``VectorReducer::run``;
+        ``src/vector_unit/Accumulator.h``), so no launch carries a running
+        value from one round to the next: each round writes its partial to
+        a slot of its own in a scratch buffer of one slot per round
+        (``reduction_rounds`` over the grid dims the reduced dims step
+        along, under ``guards``), and the last round folds the slots and
+        the ``deferred`` dims into the result (``_combine_slots``).  A dim
+        of the result that steps inside the reduction is held whole in the
+        buffer, each step using the window of its block.  The ops that read
+        the result run on the last round (``_guards_after``).
+
+        Args:
+            op: The reduction.
+            tile: The tiling.
+            draft: The pass that makes ``value``, on every round.
+            value: The round's partial.
+            split: The grid axes the reduced dims step along.
+            deferred: The reduced dims of ``op``'s operand the round leaves
+                in its partial, outermost first.
+            scale: The mean's factor, else ``None``.
+            guards: The guards of the kernel's passes around ``op``.
+        """
+        kernel = self.kernel
+        source = op.args[0]
+        rank = len(kernel.shapes[source])
+        dims = reduced_dims(op, rank)
+        folded = set(dims) - set(deferred)
+        keep = keeps_dims(op) and not reduces_trailing_dims(kernel, op)
+        partial = tuple(
+            1 if d in folded else size
+            for d, size in enumerate(self.tile_of(source, tile))
+            if keep or d not in folded
+        )
+        # The partial's dims ahead of the deferred ones are the result's.
+        kept = len(partial) - len(deferred)
+        reduced = sorted({tile.grid_dims[axis] for axis in split})
+        rounds = reduction_rounds(reduced, tile)
+        op_axes = self.axes[op]
+        # The result's dims that step inside the reduction.
+        inner = [
+            d
+            for d, axis in enumerate(op_axes[:kept])
+            if axis is not None
+            and tile.count(axis) > 1
+            and tile.grid_dims[axis] > reduced[0]
+        ]
+        slots = tuple(tile.grid[g] for g in reduced)
+        held, offsets = list(partial), [0] * len(partial)
+        for d in inner:
+            axis = op_axes[d]
+            held[d] = partial[d] * tile.count(axis)
+            offsets[d] = (tile.grid_dims[axis], partial[d])
+        partials = Token("partials")
+        self._row_shapes[partials] = (slots + tuple(held), kernel.dtypes[op])
+        self.token_axes[partials] = (None,) * len(slots) + tuple(
+            None if d in inner or d >= kept else op_axes[d]
+            for d in range(len(partial))
+        )
+        slot = Token("slot")
+        draft.steps.append(
+            Call(_VIEW, (value, [1] * len(slots) + list(partial)), {}, slot)
+        )
+        draft.writes.append((slot, partials))
+        draft.windows[partials] = (
+            tuple((g, 1) for g in reduced) + tuple(offsets),
+            (1,) * len(slots) + partial,
+        )
+        window = ((0,) * len(slots) + tuple(offsets), slots + partial)
+        last = tuple(guards) + rounds.last
+        self._ready_after[op] = last
+        return self._combine_slots(
+            op, tile, partials, window, len(slots), kept, scale, last
+        )
+
+    def _combine_slots(
+        self, op, tile, partials, window, slot_dims, kept, scale, guards
+    ):
+        """The passes that fold the round slots of a split reduction into
+        its result, on its last round.
+
+        With no element of the result in the buffer's window (a reduction
+        to one value per block), every dim of the window is folded by
+        trailing reduces, grouped as one tile's are (``_reduce_groups``):
+        one launch while the slots fit ``REDUCE_LIMIT`` reducer vectors.
+        Otherwise the accumulator folds the slot dims first, then reduces
+        fold the partial's deferred dims, its dims from ``kept`` on.
+
+        Args:
+            op: The reduction.
+            tile: The tiling.
+            partials: The buffer of the round slots.
+            window: ``(offsets, sizes)`` of it the step's block reads.
+            slot_dims: How many leading dims of the buffer index the slots.
+            kept: How many leading dims of a slot are the result's.
+            scale: The mean's factor, else ``None``.
+            guards: The last round's guards.
+
+        Raises:
+            CannotFuse: The accumulator would fold more slots than one pass
+                folds (``reduce_count``, ``src/Params.h``); folding them
+                over several passes is not built.
+        """
+        name = op_name(op)
+        reducer = op.target if name == "amax" else _SUM
+        sizes = list(window[1])
+        rounds = math.prod(sizes[:slot_dims])
+        if math.prod(sizes[slot_dims : slot_dims + kept]) == 1:
+            folds = [(REDUCE, count) for count in self._reduce_groups(sizes)]
+        else:
+            if rounds > REDUCE_LIMIT:
+                raise CannotFuse(
+                    f"{name} accumulates {rounds} rounds, over the "
+                    f"{REDUCE_LIMIT} one pass folds (RTL src/Params.h, "
+                    "reduce_count); folding them over several passes is not "
+                    "built"
+                )
+            folds = [(ACCUMULATE, slot_dims)]
+            deferred = sizes[slot_dims + kept :]
+            if deferred:
+                groups = self._reduce_groups(deferred)
+                folds += [(REDUCE, count) for count in groups]
+        drafts, value = [], partials
+        for position, (kind, count) in enumerate(folds):
+            draft = Draft(guards=guards, stream=Pipeline())
+            draft.stream.take(kind, 0)
+            draft.read(value)
+            if value is partials:
+                draft.windows[partials] = window
+            group = (
+                list(range(count))
+                if kind == ACCUMULATE
+                else list(range(-count, 0))
+            )
+            row = Token(f"fold{position}")
+            draft.steps.append(Call(reducer, (value, group, False), {}, row))
+            sizes = sizes[count:] if kind == ACCUMULATE else sizes[:-count]
+            if position < len(folds) - 1:
+                draft.writes.append((row, row))
+                self._row_shapes[row] = (
+                    tuple(sizes),
+                    self.kernel.dtypes[op],
+                )
+            drafts.append(draft)
+            value = row
+        last = drafts[-1]
+        if scale is not None:
+            scaled = Token("mean")
+            last.steps.append(Call(_MUL, (value, scale), {}, scaled))
+            value = scaled
+        op_tile = list(self.tile_of(op, tile))
+        if sizes != op_tile:
+            shaped = Token("result")
+            last.steps.append(Call(_VIEW, (value, op_tile), {}, shaped))
+        # Later ops name the result by the op's node: the last round's pass
+        # may take them on, and writes what it ends with.
+        last.steps[-1].value = op
+        last.steps[-1].source = op
+        return drafts
+
+    def restate(self, op, tile):
+        if (
+            op_name(op) == "div"
+            and len(op.args) > 1
+            and op.args[1] in self._inverted
+        ):
+            # The divisor is kept as its reciprocal.
+            return tuple(op.args), dict(op.kwargs), _MUL
+        return super().restate(op, tile)
+
+
+class VectorPlanner(Planner):
+    """A kernel of vector ops: a chain, a row reduction, a reduction to one
+    value.  Its grid tiles its loop space (``KernelGraph.loop_shape``)."""
+
+    def __init__(self, kernel, config):
+        super().__init__(kernel, config)
+        refuse_unfetchable_slices(kernel, kernel.ops)
+        self.shape = kernel.loop_shape
+        ops = kernel.ops
+        for anchor in kernel.loop_anchors:
+            self.axes[anchor] = tuple(range(len(self.shape)))
+        assign_axes(kernel, ops, self.axes, self.whole_axes)
+        self.hold_reductions_whole(ops)
+
+    def tile(self, tiling):
+        if not isinstance(tiling, GridTiling):
+            raise TypeError(f"a vector kernel is cut by a grid, not {tiling}")
+        return Tile(
+            tuple(self.shape),
+            tuple(tiling.tile_sizes),
+            tuple(range(len(self.shape))),
+            tuple(tiling.grid),
+        )
+
+    def drafts(self, tile):
+        return self.schedule(self.kernel.ops, tile)
+
+    def grid_limits(self, lanes):
+        """What the grid search may cut the kernel into: tiles of whole
+        blocks, the last dim in whole lane groups, and every dim from the
+        one a softmax, a norm (a group norm's spatial dims), a minimum, a
+        permute or a cat needs whole kept whole.  A kernel of elementwise
+        ops keeps its rows whole when a tiling that does so fits; one that
+        reduces splits any dim.
+
+        Raises:
+            RuntimeError: An op reads a value of the kernel that is not
+                passed whole and has no loop axes.
+        """
+        kernel = self.kernel
+        rank = len(self.shape)
+        multiples = self.axis_multiples(self.shape)
+        if self.shape and self.shape[-1] > 1:
+            multiples[-1] = math.lcm(multiples[-1], lanes)
+        held, reduces = None, False
+        for op in kernel.ops:
+            name = op_name(op)
+            source = op.args[0] if op.args else None
+            # An op whose first argument is a constant, or a value the
+            # kernel passes whole (a one-element value or a lookup table,
+            # ``KernelGraph.whole``), holds no dim whole: no tile cuts that
+            # argument.  Every other value has axes (``assign_axes``).
+            source_axes = ()
+            if isinstance(source, torch.fx.Node) and source not in kernel.whole:
+                if source not in self.axes:
+                    raise RuntimeError(
+                        f"{kernel.node.name}: {op.name} reads {source.name}, "
+                        "which no loop axes were assigned"
+                    )
+                source_axes = self.axes[source]
+            if name == "cat":
+                # Its pieces fill runs of the joined dim, which a tile holds
+                # whole (``_piece_window``).
+                source_axes = self.axes[op]
+                dims = [get_arg_value(op, 1, "dim", 0)]
+            elif "softmax" in name:
+                dims = [get_arg_value(op, 1, "dim", -1)]
+            elif name in ("layer_norm", "rms_norm"):
+                normalized = get_arg_value(op, 1, "normalized_shape") or ()
+                dims = list(range(-len(normalized), 0))
+            elif name == "group_norm":
+                # Its channels are cut in whole groups (``axis_multiples``).
+                _, dims = group_norm_groups(op, kernel.shapes[source])
+            elif name == "rms_norm_kmajor":
+                # No unit runs it, but its pass computes it on a tile that
+                # holds the dim it normalizes whole.
+                dims = [-2]
+            elif is_reduction(op) and name not in REDUCER_OPS:
+                # No unit carries a running minimum, variance or product
+                # across tiles: the op's pass reads its dims whole.
+                dims = reduced_dims(op, len(source_axes))
+            elif is_window(op):
+                # A window is a fixed run of its tile.
+                dims = [get_arg_value(op, 1, "dim", 0)]
+            elif name in PERMUTE_OP_NAMES:
+                dims = [
+                    d
+                    for d, (old, new) in enumerate(
+                        zip(source_axes, self.axes[op])
+                    )
+                    if old != new
+                ]
+            else:
+                reduces |= name in REDUCER_OPS
+                continue
+            if not source_axes:
+                # A constant, whole or 0-d argument: no axis steps it.
+                continue
+            for dim in dims:
+                axis = source_axes[dim]
+                if axis is not None:
+                    held = axis if held is None else min(held, axis)
+        if held is not None:
+            whole_from = (held,)
+        elif reduces:
+            whole_from = (None,)
+        else:
+            whole_from = (rank - 1, None)
+        return GridLimits(tuple(self.shape), tuple(multiples), whole_from)
+
+
+class PoolPlanner(PoolPassPlanner, Planner):
+    """A kernel that opens with a 2-D pool.  The pool holds the vector unit
+    and no op rides it, so the other ops are later passes, those behind it
+    on its output tile."""
+
+    def __init__(self, kernel, config):
+        super().__init__(kernel, config)
+        refuse_unfetchable_slices(kernel, kernel.ops)
+        self.hold_reductions_whole(self.later_ops)
+
+    def grid_limits(self, lanes):
+        """The shared pool limits, channels cut in whole lane groups:
+        Voyager's pool mapper counts them so (``map_pool2d`` in
+        ``toolchain/Pooling.h``: the fetch stride, the output loop and the
+        instruction loop count)."""
+        multiples = self.axis_multiples(self.extents, (self.pool.args[0],))
+        multiples[3] = math.lcm(multiples[3], lanes)
+        return self.pool_limits(multiples)
+
+    def drafts(self, tile):
+        pool = self.pool
+        draft = Draft(steps=[pool], reads=[pool.args[0]], stream=Pipeline())
+        # No op rides a pool.
+        draft.stream.stage = FULL
+        draft.stream.placed = 1
+        return self.schedule(self.later_ops, tile, draft, pool)

@@ -43,7 +43,6 @@ from unittest.mock import patch
 
 import torch
 from torch import nn
-from torch._decomp import core_aten_decompositions
 from torch._functorch import config as functorch_config
 from torch._dynamo.backends.common import aot_autograd
 from torch._functorch._aot_autograd.descriptors import (
@@ -72,6 +71,8 @@ from torchao.quantization.pt2e.quantizer import QuantizationAnnotation
 from voyager_compiler.export_utils import (
     create_getattr_from_value,
     export_model,
+    lowering_decompositions,
+    rewrite_gemms,
     merge_sibling_linears,
 )
 from voyager_compiler.ops import EAGER_NUMERICS, HADAMARD_SIZE
@@ -84,8 +85,8 @@ from voyager_compiler.quantization.fake_quantize import (
 )
 from voyager_compiler.quantization.quantize_pt2e import (
     MX_OP_MAPPING,
-    _get_obs_or_fq_map,
-    _replace_observer_with_quantize_mx_node_decomposed,
+    get_obs_or_fq_map,
+    replace_observer_with_quantize_mx_node_decomposed,
     prepare_qat_pt2e,
     set_training,
 )
@@ -129,7 +130,7 @@ BACKWARD_OVERRIDES = ("high_precision", "dequantized")
 DEFAULT_BACKWARD_OVERRIDE = "dequantized"
 # Ops that only view a tensor: an operand read through them is still the
 # tensor they start from.
-_VIEWS = {
+VIEW_TARGETS = {
     aten.view.default,
     aten._unsafe_view.default,
     aten.reshape.default,
@@ -161,7 +162,7 @@ def _quantized_once(spec: QuantizationSpec) -> bool:
     return spec.qscheme in (None, QScheme.PER_TENSOR_SYMMETRIC)
 
 
-def _fake_quantize(
+def apply_fake_quant(
     fake_quant: nn.Module, x: torch.Tensor, **kwargs
 ) -> torch.Tensor:
     """Apply ``fake_quant`` to ``x``, passing it ``kwargs``.
@@ -219,8 +220,10 @@ def _rename_gemms(joint: GraphModule, export: GraphModule) -> None:
     """Rename the joint graph's GEMMs back to the ops the model wrote.
 
     A forward GEMM becomes the ``linear`` or ``matmul`` of the export it was
-    traced from; a backward one becomes ``matmul``.  A forward GEMM traced
-    from any other op, such as an einsum, is left as it is.
+    traced from (``rewrite_gemms`` wrote every GEMM of the export so); a
+    backward one becomes ``matmul``.  A forward GEMM traced from any other
+    op, such as an attention the export keeps whole, is left as it is, as
+    inference keeps that op whole.
 
     Args:
         joint: AOTAutograd's joint graph, rewritten in place.
@@ -356,7 +359,7 @@ def _tag_operands(joint: GraphModule) -> Set[Node]:
         node = pending.pop()
         if node.target in _OPS:
             wgrads.add(node)
-        elif node.target in _VIEWS or node.target is aten.add.Tensor:
+        elif node.target in VIEW_TARGETS or node.target is aten.add.Tensor:
             pending.extend(node.all_input_nodes)
     for gemm in joint.graph.nodes:
         if gemm.target not in _OPS:
@@ -370,7 +373,7 @@ def _tag_operands(joint: GraphModule) -> Set[Node]:
         kinds = []
         for operand in gemm.args[:2]:
             source = operand
-            while source.target in _VIEWS:
+            while source.target in VIEW_TARGETS:
                 source = source.args[0]
             if operand in errors:
                 kinds.append("error")
@@ -425,7 +428,7 @@ def _merge_duplicate_views(joint: GraphModule) -> None:
     graph = joint.graph
     seen = {}
     for node in list(graph.nodes):
-        if node.target not in _VIEWS:
+        if node.target not in VIEW_TARGETS:
             continue
         key = (
             node.target,
@@ -463,7 +466,7 @@ def _share_quantized_views(joint: GraphModule) -> None:
             if spec is None or not _quantized_once(spec):
                 continue
             chain, source, shared = [], operand, False
-            while not shared and source.target in _VIEWS:
+            while not shared and source.target in VIEW_TARGETS:
                 if spec.qscheme in _BLOCKS and not _is_transpose(source):
                     break
                 chain.append(source)
@@ -503,7 +506,7 @@ def _share_quantized_views(joint: GraphModule) -> None:
 def _view_chain(node: Node) -> List[Node]:
     """``node``, then each tensor it views, down to the one it starts from."""
     chain = [node]
-    while chain[-1].target in _VIEWS:
+    while chain[-1].target in VIEW_TARGETS:
         chain.append(chain[-1].args[0])
     return chain
 
@@ -672,10 +675,12 @@ def capture_training(
 ) -> None:
     """Run ``model`` through the graphs AOTAutograd derives from its export.
 
-    ``model``, in training mode, is exported once with the example inputs.
+    ``model``, in training mode, is exported once with the example inputs,
+    its GEMMs written as ``linear``, ``matmul`` and convolutions
+    (``rewrite_gemms``), as inference's ``prepare_pt2e`` writes them.
     AOTAutograd traces the export's forward and backward into one joint
     graph, with the ops broken into the ones the compiler lowers and the
-    GEMMs named as the model wrote them.  ``make_transform(export)``, when
+    GEMMs named as the export writes them.  ``make_transform(export)``, when
     given, rewrites the joint graph before AOTAutograd splits it into the
     forward graph and the backward graph that differentiates it.
     ``model.forward.graphs`` holds the ``"joint"``, ``"forward"`` and
@@ -715,6 +720,7 @@ def capture_training(
         gm = export_model(model, args, kwargs, dynamic_shapes=dynamic_shapes)
     finally:
         model._modules.update(detached)
+    rewrite_gemms(gm)
     if merge_linears:
         merge_sibling_linears(gm, model)
     transform = None if make_transform is None else make_transform(gm)
@@ -752,8 +758,9 @@ def capture_training(
         graphs["backward"] = graph
         return make_boxed_func(graph)
 
-    # Backward ops break into the smaller ones the compiler lowers.
-    decompositions = core_aten_decompositions()
+    # Backward ops break into the ops a graph is lowered to for inference:
+    # core ATen and the kept ops.
+    decompositions = lowering_decompositions()
     # Workaround for a PyTorch bug (2.13): the decomposition of CPU flash
     # attention returns the attention weights where its fused backward
     # expects the logsumexp, so the backward crashes in bf16 and computes
@@ -966,7 +973,7 @@ def prepare_training(
                         "quantize along; use per-tensor or block specs"
                     )
             _share_quantized_views(joint)
-            torchao_prepare._get_obs_or_fq_map = _get_obs_or_fq_map
+            torchao_prepare._get_obs_or_fq_map = get_obs_or_fq_map
             with (
                 patch.object(
                     torchao_prepare,
@@ -989,7 +996,7 @@ def prepare_training(
                     quantizers.gradients.add(node.target)
                 with graph.inserting_before(node):
                     call = graph.call_function(
-                        _fake_quantize, (graph.get_attr(node.target), operand)
+                        apply_fake_quant, (graph.get_attr(node.target), operand)
                     )
                 call.meta["val"] = operand.meta["val"]
                 node.replace_all_uses_with(call)
@@ -1076,9 +1083,11 @@ def _dequantize_gemms(
     """Scale each GEMM of per-tensor quantized operands back after it.
 
     The GEMM reads the quantized values themselves, so its result is scaled
-    by the product of its operands' scales.  A bias quantized by that
-    product stays in the GEMM, added before the result is scaled back; any
-    other bias is added after.
+    by the product of its operands' scales.  A view between a quantize and
+    its GEMM holds the quantized values too, so it takes the quantize's
+    ``meta["dtype"]``, which the backend reads to place the GEMM.  A bias
+    quantized by that product stays in the GEMM, added before the result is
+    scaled back; any other bias is added after.
 
     Args:
         graph: Graph rewritten in place.
@@ -1093,7 +1102,8 @@ def _dequantize_gemms(
         stack = list(quantized.users)
         while stack:
             user = stack.pop()
-            if user.target in _VIEWS:
+            if user.target in VIEW_TARGETS:
+                user.meta["dtype"] = quantized.meta["dtype"]
                 stack.extend(user.users)
             elif user.target not in _OPS:
                 raise NotImplementedError(
@@ -1104,7 +1114,7 @@ def _dequantize_gemms(
             continue
         found = []
         for operand in gemm.args[:2]:
-            while operand.target in _VIEWS:
+            while operand.target in VIEW_TARGETS:
                 operand = operand.args[0]
             if operand in scales:
                 found.append(scales[operand])
@@ -1462,7 +1472,7 @@ def _reads_mx(program: GraphModule, gemm: Node) -> bool:
     if gemm.target not in _OPS:
         return False
     for operand in gemm.args[:2]:
-        if operand.target is not _fake_quantize:
+        if operand.target is not apply_fake_quant:
             return False
         fake_quant = program.get_submodule(operand.args[0].target)
         if not (
@@ -1508,12 +1518,12 @@ def _lower_fake_quants(program: GraphModule, names: Dict[str, str]) -> None:
             reads a quantized tensor.
     """
     graph = program.graph
-    calls = [n for n in graph.nodes if n.target is _fake_quantize]
+    calls = [n for n in graph.nodes if n.target is apply_fake_quant]
     for node in calls:
         readers = list(node.users)
         while readers:
             reader = readers.pop()
-            if reader.target in _VIEWS:
+            if reader.target in VIEW_TARGETS:
                 readers.extend(reader.users)
             elif reader.target in (*FUSED_SDPA, *FUSED_SDPA_BACKWARD):
                 raise NotImplementedError(
@@ -1609,7 +1619,7 @@ def _lower_fake_quants(program: GraphModule, names: Dict[str, str]) -> None:
             node.replace_all_uses_with(call, lambda user: user not in plain)
             modules = dict(program.named_modules(remove_duplicate=False))
             quantized, scale, code, global_scale = (
-                _replace_observer_with_quantize_mx_node_decomposed(
+                replace_observer_with_quantize_mx_node_decomposed(
                     program, call, modules, seed
                 )
             )
@@ -1720,7 +1730,7 @@ def gradient_program(
     paths = {id(m): name for name, m in model.named_modules()}
     names = {}
     for node in joint.graph.find_nodes(
-        op="call_function", target=_fake_quantize
+        op="call_function", target=apply_fake_quant
     ):
         fake_quant_attr, operand = node.args
         module = joint.get_submodule(fake_quant_attr.target)
@@ -1861,7 +1871,7 @@ def _share_global_scales(program: GraphModule) -> None:
     graph = program.graph
     groups = {}
     for node in graph.nodes:
-        if node.target is not _fake_quantize:
+        if node.target is not apply_fake_quant:
             continue
         fake_quant_attr, source = node.args
         fake_quant = program.get_submodule(fake_quant_attr.target)
@@ -1872,7 +1882,7 @@ def _share_global_scales(program: GraphModule) -> None:
             and fake_quant.outlier_threshold is None
         ):
             continue
-        while source.target in _VIEWS:
+        while source.target in VIEW_TARGETS:
             source = source.args[0]
         key = (source, fake_quant.quant_max, fake_quant.scale_max)
         groups.setdefault(key, []).append(node)
@@ -1946,9 +1956,9 @@ def split_weight_quantization(program: GraphModule) -> GraphModule:
     """
     graph = program.graph
     calls = []
-    for node in graph.find_nodes(op="call_function", target=_fake_quantize):
+    for node in graph.find_nodes(op="call_function", target=apply_fake_quant):
         fake_quant_attr, source = node.args
-        while source.target in _VIEWS:
+        while source.target in VIEW_TARGETS:
             source = source.args[0]
         fake_quant = program.get_submodule(fake_quant_attr.target)
         if isinstance(source.meta.get("desc"), ParamAOTInput) and not getattr(
@@ -2242,11 +2252,11 @@ def gemm_partners(model: nn.Module) -> Dict[str, Set[str]]:
             continue
         quantized = []
         for operand in gemm.args[:2]:
-            while operand.target in _VIEWS:
+            while operand.target in VIEW_TARGETS:
                 operand = operand.args[0]
             quantized.append(
                 names[id(joint.get_submodule(operand.args[0].target))]
-                if operand.target is _fake_quantize
+                if operand.target is apply_fake_quant
                 else None
             )
         first, second = quantized
@@ -2283,9 +2293,9 @@ def forward_gemm_operands(
         if gemm.meta.get("gemm_kind") != "fprop":
             continue
         for position, operand in enumerate(gemm.args[:2]):
-            while operand.target in _VIEWS:
+            while operand.target in VIEW_TARGETS:
                 operand = operand.args[0]
-            if operand.target is _fake_quantize:
+            if operand.target is apply_fake_quant:
                 fake_quant = joint.get_submodule(operand.args[0].target)
                 operands.setdefault(names[id(fake_quant)], []).append(
                     (gemm, position)

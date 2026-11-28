@@ -1,148 +1,86 @@
+"""MobileBERT family (``compile_model.py mobilebert``): a GLUE classifier
+compiled from the embedding output, its first ``--num_hidden_layers``
+encoder layers, the pooler and the classifier."""
+
 import torch
-from torch.utils.data import DataLoader
+from dataset import glue
 from tqdm import tqdm
 from transformers import (
+    AutoConfig,
     AutoModelForSequenceClassification,
     AutoTokenizer,
-    default_data_collator,
 )
 
-from voyager_compiler import (
-    convert_pt2e,
-    prepare_pt2e,
-    transform,
-    compile,
-)
+from voyager_compiler import Program, Stage
+from voyager_compiler.cli_args import model_dtype
+from voyager_compiler.driver import Family
 
-from .compile_steps import (
-    get_transform_args,
-    get_compile_args,
-    single_cpu_thread,
-)
+from .bert import MIN_RANDOM_BATCHES, batches
+
+DEFAULT_MODEL = "google/mobilebert-uncased"
 
 
 def load_model(args):
+    """The classifier ``--model_name_or_path`` names and its tokenizer;
+    under ``--random_weights`` random weights and no tokenizer (``None``)."""
     if args.model_name_or_path is None:
-        args.model_name_or_path = "google/mobilebert-uncased"
-
-    model = AutoModelForSequenceClassification.from_pretrained(
-        args.model_name_or_path,
-        attn_implementation="eager",
-    )
+        args.model_name_or_path = DEFAULT_MODEL
+    if args.random_weights:
+        config = AutoConfig.from_pretrained(args.model_name_or_path)
+        model = AutoModelForSequenceClassification.from_config(
+            config, attn_implementation="eager"
+        )
+        tokenizer = None
+    else:
+        model = AutoModelForSequenceClassification.from_pretrained(
+            args.model_name_or_path,
+            attn_implementation="eager",
+        )
+        tokenizer = AutoTokenizer.from_pretrained(args.model_name_or_path)
 
     model.eval()
-    model.to(torch.bfloat16 if args.bf16 else torch.float32)
-
-    tokenizer = AutoTokenizer.from_pretrained(args.model_name_or_path)
+    model.to(model_dtype(args))
     return model, tokenizer
 
 
-def quantize_and_dump_model(
-    model, quantizer, calibration_data, fusion_patterns, args
-):
-    calibration_dataloader = DataLoader(
-        calibration_data, collate_fn=default_data_collator, batch_size=1
-    )
+def additive_mask(attention_mask, dtype):
+    """The ``[batch, 1, 1, positions]`` mask an encoder layer adds to its
+    attention scores: 0 where ``attention_mask`` attends and ``dtype``'s
+    lowest value where it pads (transformers' former
+    ``get_extended_attention_mask`` for an encoder)."""
+    mask = attention_mask[:, None, None, :].to(dtype)
+    return (1.0 - mask) * torch.finfo(dtype).min
 
-    compile_args = get_compile_args(args)
-    transform_args = get_transform_args(args, fusion_patterns)
 
-    batch = next(iter(calibration_dataloader))
-    input_ids = batch["input_ids"]
-    input_shape = input_ids.size()
+class MobileBertEncoder(torch.nn.Module):
+    """MobileBERT from its embedding output: the first ``layers`` encoder
+    layers (all when None), the pooler and the classifier.
 
-    embedding_output = model.mobilebert.embeddings(
-        input_ids=input_ids, token_type_ids=batch["token_type_ids"]
-    )
+    Args:
+        model: The ``MobileBertForSequenceClassification``.
+        layers: Encoder layers to run, or None for every one.
+    """
 
-    extended_attention_mask = model.mobilebert.get_extended_attention_mask(
-        batch["attention_mask"], input_shape
-    )
+    def __init__(self, model, layers):
+        super().__init__()
+        self.mobilebert = model.mobilebert
+        self.classifier = model.classifier
+        self.layers = layers
 
-    example_args = (embedding_output, extended_attention_mask)
-
-    class MobileBertWrapper(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.mobilebert = model.mobilebert
-            self.classifier = model.classifier
-
-        def forward(self, hidden_states, attention_mask):
-            for i, layer_module in enumerate(self.mobilebert.encoder.layer):
-                hidden_states = layer_module(
-                    hidden_states,
-                    attention_mask=attention_mask,
-                )
-
-                if args.num_hidden_layers and i + 1 >= args.num_hidden_layers:
-                    break
-
-            pooled_output = self.mobilebert.pooler(hidden_states)
-            logits = self.classifier(pooled_output)
-            return logits
-
-    quantizer.set_module_name("classifier", None)
-
-    gm = prepare_pt2e(MobileBertWrapper(), quantizer, example_args)
-
-    if args.calibration_steps > 0:
-        for i, batch in enumerate(
-            tqdm(calibration_dataloader, desc="Calibrating MobileBERT")
-        ):
-            embedding_output = model.mobilebert.embeddings(
-                input_ids=batch["input_ids"],
-                token_type_ids=batch["token_type_ids"],
+    def forward(self, hidden_states, attention_mask):
+        for i, layer_module in enumerate(self.mobilebert.encoder.layer):
+            hidden_states = layer_module(
+                hidden_states,
+                attention_mask=attention_mask,
             )
-            gm(embedding_output, extended_attention_mask)
-            if i == args.calibration_steps - 1:
+            if self.layers and i + 1 >= self.layers:
                 break
-
-    convert_pt2e(gm, args.bias)
-
-    old_output = gm(*example_args)
-
-    transform(gm, example_args, **transform_args)
-    gm.graph.print_tabular()
-
-    # Verifying the lowered graph re-runs it, which is expensive; gate it on
-    # ``--debug`` so a plain compile skips it.  ``None`` signals "not checked".
-    new_output = None
-    if args.debug:
-        with single_cpu_thread():
-            new_output = gm(*example_args)
-
-    compile(gm, example_args, **compile_args)
-    return gm, old_output, new_output
-
-
-def evaluate(model, dataset):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model.to(device)
-
-    dataloader = DataLoader(
-        dataset, collate_fn=default_data_collator, batch_size=1
-    )
-
-    correct_predictions = 0
-    total_samples = 0
-
-    with torch.no_grad():
-        for batch in tqdm(dataloader, desc="Evaluating MobileBERT"):
-            inputs = {
-                k: v.to(device)
-                for k, v in batch.items()
-                if isinstance(v, torch.Tensor)
-            }
-            outputs = model(**inputs)
-            logits = outputs.logits
-            prediction = torch.argmax(logits, dim=-1)
-            correct_predictions += (prediction == inputs["labels"]).sum().item()
-            total_samples += inputs["labels"].size(0)
-
-    print(f"MobileBERT Accuracy: {correct_predictions / total_samples:.4f}")
+        pooled_output = self.mobilebert.pooler(hidden_states)
+        return self.classifier(pooled_output)
 
 
 def evaluate_gm(gm, dataset):
+    """Print the compiled ``gm``'s accuracy on the dumped samples."""
     correct_predictions = 0
     total_samples = 0
 
@@ -151,12 +89,10 @@ def evaluate_gm(gm, dataset):
             dataset, desc="Evaluating Quantized MobileBERT"
         ):
             label = data_label_pair["labels"]
-            outputs = gm(
+            logits = gm(
                 data_label_pair["embedding_output"],
                 data_label_pair["attention_mask"],
             )
-
-            logits = outputs
             prediction = torch.argmax(logits, dim=-1)
             if prediction == label:
                 correct_predictions += 1
@@ -164,3 +100,67 @@ def evaluate_gm(gm, dataset):
 
     accuracy = correct_predictions / total_samples
     print(f"Quantized MobileBERT Accuracy: {accuracy:.4f}")
+
+
+class MobileBert(Family):
+    """MobileBERT's encoder as one ``Program`` stage, ``"inference"``,
+    calibrated on the embeddings of GLUE batches."""
+
+    stages = ("inference",)
+
+    def __init__(self, args, config):
+        super().__init__(args, config)
+        self.model, self.tokenizer = load_model(args)
+        if self.tokenizer is None:
+            count = max(MIN_RANDOM_BATCHES, args.calibration_steps)
+            samples = glue.random_dataset(self.model.config.vocab_size, count)
+            self.eval_dataset = self.train_dataset = samples
+        else:
+            self.eval_dataset, self.train_dataset = glue.retrieve_dataset(
+                self.model, self.tokenizer, args
+            )
+        if args.evaluate:
+            glue.evaluate(self.model, self.eval_dataset, "MobileBERT")
+        self.preprocessed = None
+        if args.dump_dataset:
+            self.preprocessed = glue.dump_dataset(
+                args.dataset_output_dir, self.eval_dataset, self.model
+            )
+        batch = next(iter(batches(self.train_dataset)))
+        self.mask = additive_mask(batch["attention_mask"], self.model.dtype)
+        self.example = (self._embeddings(batch), self.mask)
+
+    def _embeddings(self, batch):
+        return self.model.mobilebert.embeddings(
+            input_ids=batch["input_ids"],
+            token_type_ids=batch["token_type_ids"],
+        )
+
+    def program(self, quantizer, names):
+        quantizer.set_module_name("classifier", None)
+        encoder = MobileBertEncoder(self.model, self.args.num_hidden_layers)
+        return Program(
+            encoder,
+            quantizer,
+            {"inference": Stage(encoder, self.example)},
+            weight_layout=self.args.weight_layout,
+        )
+
+    def calibration(self, names):
+        """The embeddings of ``--calibration_steps`` GLUE batches, one per
+        round."""
+        rounds = []
+        for batch in batches(self.train_dataset):
+            if len(rounds) == self.args.calibration_steps:
+                break
+            rounds.append(
+                [("inference", (self._embeddings(batch), self.mask), {})]
+            )
+        return rounds
+
+    def after_compile(self, compiled):
+        if self.args.evaluate:
+            evaluate_gm(compiled.graphs["inference"], self.preprocessed)
+
+
+FAMILY = MobileBert

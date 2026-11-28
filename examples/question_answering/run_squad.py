@@ -27,7 +27,6 @@ def run_evaluation(model, dtype, log_file, gpu):
         '--max_seq_length', '384',
         '--doc_stride', '128',
         '--pad_to_max_length',
-        '--bf16',
         '--activation', dtype,
         '--weight', dtype,
         '--log_file', log_file,

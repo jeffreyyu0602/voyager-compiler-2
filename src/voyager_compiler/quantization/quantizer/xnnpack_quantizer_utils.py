@@ -2,10 +2,6 @@ from dataclasses import dataclass, replace
 from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
-from torch.ao.quantization.fx.utils import (
-    assert_and_get_unique_device,
-    get_new_attr_name_with_prefix,
-)
 from torch.fx import Node
 from torchao.quantization.pt2e.quantizer import QuantizationAnnotation
 from torchao.quantization.pt2e.quantizer.utils import (
@@ -674,46 +670,3 @@ def _annotate_activation(
         )
         annotated_partitions.append(partition)
     return annotated_partitions
-
-
-# TODO: make the list of ops customizable
-def _convert_scalars_to_attrs(
-    model: torch.fx.GraphModule,
-) -> torch.fx.GraphModule:
-    device = assert_and_get_unique_device(model)
-    for n in model.graph.nodes:
-        if n.op != "call_function" or n.target not in [
-            torch.ops.aten.add.Tensor,
-            torch.ops.aten.mul.Tensor,
-            torch.ops.aten.div.Tensor,
-        ]:
-            continue
-
-        args = list(n.args)
-        new_args = []
-        for i in range(len(args)):
-            if isinstance(args[i], torch.fx.Node):
-                new_args.append(args[i])
-                continue
-            prefix = "_tensor_constant_"
-            get_new_attr_name = get_new_attr_name_with_prefix(prefix)
-            tensor_constant_name = get_new_attr_name(model)
-            dtypes = {arg.meta["val"].dtype for arg in n.all_input_nodes}
-            assert len(dtypes) <= 1
-            dtype = next(iter(dtypes)) if len(dtypes) > 0 else None
-            float_tensor = torch.tensor(
-                float(args[i]), dtype=dtype, device=device
-            )
-            model.register_buffer(tensor_constant_name, float_tensor)
-            fake_mode = n.meta["val"].fake_mode
-            with model.graph.inserting_before(n):
-                get_attr_node = model.graph.create_node(
-                    "get_attr", tensor_constant_name, (), {}
-                )
-                get_attr_node.meta["val"] = fake_mode.from_tensor(
-                    float_tensor, static_shapes=True
-                )
-                new_args.append(get_attr_node)
-        n.args = tuple(new_args)
-    model.recompile()
-    return model

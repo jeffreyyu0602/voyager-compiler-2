@@ -1,0 +1,114 @@
+"""Rewrite an op no unit computes into ops the target's units do.
+
+A target's decomposition table (``Backend.decompositions``) maps an op to
+how its units compute it as a chain of ops they have.  Each op of the graph
+that no unit computes as it stands and that the table names is replaced by
+its chain; an op the table rewrites only in some instances keeps the
+others.  ``transform()`` rewrites the model's ops, and a builder that
+writes ops of its own, the flash attention's, rewrites its kernel's.  A
+table rewrites floating-point arithmetic only: an integer op is index
+arithmetic, which a chain of float ops would round.  What is left is
+tabulated (``fold_constant_generators``) or run on the control CPU.
+"""
+
+import operator
+
+import torch
+from torch.fx import GraphModule, Node
+
+from voyager_compiler.shape_prop import propagate_shape
+
+# Meta a chain's ops do not inherit from the op they replace: the value is
+# their own, and the stored dtype is the result's only.
+_OWN_META = ("val", "dtype")
+# The ops whose graph operands hold ops of their own.
+_CONTROL_FLOW = (torch.ops.higher_order.cond, torch.ops.higher_order.while_loop)
+
+
+def decompose_unsupported_ops(model: GraphModule, decompositions, unsupported):
+    """Replace each floating-point op of ``model`` no unit computes by the
+    chain the target's table gives it, when the table gives one; the ops of
+    each ``cond`` branch and ``while_loop`` body too.
+
+    Args:
+        model: The graph module, rewritten in place.
+        decompositions: The target's ``Backend.decompositions``: op ->
+            ``entry(node, emit)``, which builds the chain with ``emit(target,
+            *args)`` and returns its result -- for an op of several
+            results, a tuple of one node per result, ``None`` for a result
+            no op reads -- or returns ``None``, building nothing, for an
+            instance it does not rewrite.
+        unsupported: Whether no unit computes an op as it stands: in a
+            model graph, whether ``Backend.unit_of`` gives a
+            ``cpu_reason``; in a built kernel, whose builder places every
+            op on a unit, true for each op, the table naming only ops its
+            units lack.
+    """
+    graph = model.graph
+    for node in list(graph.nodes):
+        if node.target in _CONTROL_FLOW:
+            for branch in node.args:
+                if isinstance(branch, Node) and branch.op == "get_attr":
+                    decompose_unsupported_ops(
+                        getattr(model, branch.target),
+                        decompositions,
+                        unsupported,
+                    )
+            continue
+        if node.op != "call_function" or node.target not in decompositions:
+            continue
+        if not _reads_floating_point(node) or not unsupported(node):
+            continue
+
+        def emit(target, *args, op=node):
+            with graph.inserting_before(op):
+                made = graph.call_function(target, args)
+            made.meta.update(
+                {k: v for k, v in op.meta.items() if k not in _OWN_META}
+            )
+            propagate_shape(made, model)
+            return made
+
+        result = decompositions[node.target](node, emit)
+        if result is None:
+            continue
+        if isinstance(result, tuple):
+            _replace_results(node, result)
+        else:
+            result.meta["dtype"] = node.meta.get("dtype")
+            node.replace_all_uses_with(result)
+        graph.erase_node(node)
+    graph.lint()
+    model.recompile()
+
+
+def _reads_floating_point(node: Node) -> bool:
+    """Is ``node``'s first operand a floating-point tensor?"""
+    source = node.args[0] if node.args else None
+    value = getattr(source, "value", None)
+    return isinstance(value, torch.Tensor) and value.is_floating_point()
+
+
+def _replace_results(node: Node, results: tuple):
+    """Point each ``getitem`` of multi-result ``node`` at its own result's
+    node of the chain, and drop the ``getitem``.
+
+    Raises:
+        ValueError: a result some op reads has no node in ``results``, or
+            ``node`` is read other than through ``getitem``.
+    """
+    for user in list(node.users):
+        if user.target is not operator.getitem:
+            raise ValueError(
+                f"{node.name}: {user.name} reads its results other than "
+                "through getitem"
+            )
+        replacement = results[user.args[1]]
+        if replacement is None:
+            raise ValueError(
+                f"{node.name}: its decomposition gives no result "
+                f"{user.args[1]}, which {user.name} reads"
+            )
+        replacement.meta["dtype"] = user.meta.get("dtype")
+        user.replace_all_uses_with(replacement)
+        node.graph.erase_node(user)

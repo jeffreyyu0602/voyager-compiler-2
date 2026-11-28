@@ -1,41 +1,57 @@
 import logging
+import math
+import operator
 import re
 from typing import Dict, List, Tuple, Union
 
 import torch
 import torch.nn.functional as F
 from torch.fx import Graph, GraphModule, Interpreter, Node
-from torch.fx.node import map_arg
+from torch.fx.node import map_aggregate, map_arg
 from torch.fx.passes.utils.matcher_utils import InternalMatch, SubgraphMatcher
 from torch.library import Library, impl
 from torchao.quantization.pt2e.utils import _get_aten_graph_module_for_pattern
+from torch.nn.modules.utils import _pair
 
-from voyager_compiler.codegen.aten_classifier import is_elementwise_op
+from voyager_compiler.codegen.aten_classifier import (
+    CORE_ELEMENTWISE,
+    KEPT_ELEMENTWISE,
+    is_elementwise_op,
+)
 from voyager_compiler.codegen.node_info import (
-    _pair,
-    get_arg_value,
-    is_gemm_op,
+    CAST_OPS,
     is_nop,
     is_prunable_op,
+    is_relayout_op,
+    op_name,
+    out_of_place,
+    placeholder_nodes,
 )
 from voyager_compiler.codegen.subgraph import replace_node_with_graph_module
-from voyager_compiler.codegen.transform.operator_fusion import _nodes_sequential
 from voyager_compiler.export_utils import (
+    convert_scalar_args_to_attrs,
     create_getattr_from_value,
     get_aten_graph_module,
 )
-from voyager_compiler.quantization.quantizer.xnnpack_quantizer_utils import (
-    _convert_scalars_to_attrs,
-)
+from voyager_compiler.ops import is_gemm_op
 from voyager_compiler.shape_prop import (
+    OWNER,
+    VALUE_DEPENDENT_SHAPE,
+    constant_value,
+    fake_like,
     fetch_attr,
+    get_arg_value,
+    materialized_values,
     propagate_shape,
-    set_node_value,
-    written_buffers,
     run_op,
+    set_node_value,
+    state_buffers,
+    viewed_root,
+    written_operands,
 )
 
 logger = logging.getLogger(__name__)
+
 
 __all__ = [
     "deduplicate_nodes",
@@ -43,13 +59,14 @@ __all__ = [
     "match_and_fuse_rms_norm",
     "replace_conv2d_with_im2col",
     "extract_input_preprocessor",
-    "inline_autocast_modules",
     "fold_constant_generators",
+    "tabulate_unsupported_ops",
     "specialize_symbolic_sizes",
     "remove_fp32_casts",
     "remove_prunable_ops",
     "remove_zero_attention_mask",
     "normalize_attention_operands",
+    "read_expands_unexpanded",
 ]
 
 
@@ -66,6 +83,10 @@ class WrapperModule(torch.nn.Module):
 
 def deduplicate_nodes(model: GraphModule):
     """Collapse identical nodes — same op, target, args and kwargs — into one.
+    A write in place (``written_operands``) is never collapsed, nor is a
+    relayout (``is_relayout_op``): it computes nothing, and a GEMM folds a
+    relayout chain only it reads into its load (``repeat_of``), which a
+    chain shared with another reader would no longer be.
 
     Args:
         model: Graph module to rewrite in place.
@@ -78,7 +99,12 @@ def deduplicate_nodes(model: GraphModule):
     graph = model.graph
 
     for node in list(graph.nodes):
-        if node.op in ("placeholder", "output"):
+        # Two equal writes are two: another write may land between them.
+        if (
+            node.op in ("placeholder", "output")
+            or written_operands(node)
+            or is_relayout_op(node)
+        ):
             continue
 
         key = (
@@ -106,10 +132,10 @@ def deduplicate_nodes(model: GraphModule):
 
 def remove_prunable_ops(model: GraphModule) -> None:
     """Delete identity ops — a full ``slice``, a unit ``expand``, a same-dtype
-    ``to``, a zero-prob ``dropout`` (see ``is_prunable_op``) — by rewiring each
-    to its input.  They survive fusion (they have users, so dead-code
-    elimination skips them); dropping them shrinks the graph every later pass
-    and the bufferizer must walk.
+    ``_to_copy`` (see ``is_prunable_op``) — by rewiring each to its input.
+    They survive fusion (they have users, so dead-code elimination skips
+    them); dropping them shrinks the graph every later pass and the
+    bufferizer must walk.
     """
     graph = model.graph
     removed = 0
@@ -170,7 +196,7 @@ def match_and_fuse_rms_norm(
 
     pattern = get_aten_graph_module(rms_norm, example_input)
     if convert_scalars_to_attrs:
-        _convert_scalars_to_attrs(pattern)
+        convert_scalar_args_to_attrs(pattern)
     pattern_graph = pattern.graph
 
     matcher = SubgraphMatcher(
@@ -245,24 +271,50 @@ def _get_im2col_gemm_pattern(
     return WrapperModule(_im2col_gemm_pattern)
 
 
-def replace_conv2d_with_im2col(model: GraphModule):
-    """
-    Replace Conv2d operations that has input channel dimension equal to 3 with
-    In2col operations in the given FX graph module.  Usually this is the first
-    Conv2D layer in torchvision models.
+def replace_conv2d_with_im2col(
+    model: GraphModule, pe_array_size: Tuple[int, int]
+):
+    """Rewrite each single-group conv2d of ``model`` that reads fewer input
+    channels than the PE array has rows into im2col and a GEMM.
+
+    The matrix unit unrolls a conv's input channels, its reduction, over the
+    array's rows (``pe_array_size[0]``; its columns take the output
+    channels), so a conv with fewer input channels leaves rows idle, while
+    the GEMM reduces over ``channels x kernel height x kernel width``.  The
+    GEMM's weight is the conv's, reshaped once to ``[out, in x kh x kw]``.
+    The chain of single-input elementwise ops the conv's output alone feeds
+    moves ahead of the reshape back to the conv's layout, onto the GEMM's
+    output, so it can ride the GEMM.  A grouped conv is kept: its groups'
+    GEMMs are no one ``linear``.  So is a conv whose input or output shape
+    is not recorded.
 
     Args:
-        model (GraphModule): The FX graph module to transform.
+        model: The export graph module, before quantization; rewritten in
+            place.
+        pe_array_size: The PE array's ``(rows, columns)``.
 
     Returns:
-        GraphModule: The transformed FX graph module.
+        ``model``.
+
+    Raises:
+        NotImplementedError: A conv to rewrite whose weight is no constant
+            of ``model``.
     """
     graph = model.graph
+    array_rows = pe_array_size[0]
+    elementwise = CORE_ELEMENTWISE | KEPT_ELEMENTWISE
 
     def get_shape(n):
         if n.meta and "val" in n.meta:
             return n.meta["val"].shape
         return getattr(n, "shape", None)
+
+    def get_dtype(n):
+        if n.op == "get_attr":
+            return fetch_attr(model, n.target).dtype
+        if n.meta and "val" in n.meta:
+            return n.meta["val"].dtype
+        return getattr(n, "value").dtype
 
     for node in list(graph.nodes):
         if node.target != torch.ops.aten.conv2d.default:
@@ -282,18 +334,29 @@ def replace_conv2d_with_im2col(model: GraphModule):
 
         if (
             input_shape is None
-            or input_shape[1] != 3
+            or input_shape[1] >= array_rows
             or output_shape is None
             or group != 1
         ):
             continue
+        if weight_node.op != "get_attr":
+            raise NotImplementedError(
+                f"im2col of {node.name}: its weight {weight_node.name} is no "
+                "constant to reshape"
+            )
 
         logger.info(f"Replacing Conv2d node {node} with Im2col + GEMM")
 
+        # The pattern is traced on operands of the conv's own dtypes, so each
+        # op it brings computes in the model's dtype as the conv did.
         _example_inputs = (
-            torch.randn(input_shape),
-            torch.randn(weight_shape),
-            torch.randn((weight_shape[0],)) if bias_node is not None else None,
+            torch.randn(input_shape, dtype=get_dtype(input_node)),
+            torch.randn(weight_shape, dtype=get_dtype(weight_node)),
+            (
+                torch.randn((weight_shape[0],), dtype=get_dtype(bias_node))
+                if bias_node is not None
+                else None
+            ),
         )
 
         match_pattern = _get_im2col_gemm_pattern(
@@ -310,8 +373,9 @@ def replace_conv2d_with_im2col(model: GraphModule):
         )[0]
         graph.erase_node(node)
 
-        # Fold the view operation into the parameter
-        view_node = next(iter(weight_node.users))
+        # Fold the weight's view into a reshaped copy of the parameter.
+        linear_node = next((n for n in val_maps.values() if is_gemm_op(n)))
+        view_node = linear_node.args[1]
         assert view_node.target == torch.ops.aten.view.default
 
         val = fetch_attr(model, weight_node.target).detach()
@@ -325,34 +389,31 @@ def replace_conv2d_with_im2col(model: GraphModule):
         propagate_shape(new_weight, model)
         view_node.replace_all_uses_with(new_weight)
 
-        # Move elementwise operations after view to after the linear node
-        linear_node = next((n for n in val_maps.values() if is_gemm_op(n)))
-
-        order = {n: i for i, n in enumerate(graph.nodes)}
-        fusable_ops = []
-        next_node = next(iter(output.users))
-        while is_elementwise_op(next_node):
-            chain = fusable_ops + [next_node]
-            if _nodes_sequential(chain, order):
-                fusable_ops.append(next_node)
-            else:
-                break
-            # Stop fusing if last node is a quantize op
+        # The chain moves while each op reads nothing but the one before it
+        # (another operand is in the conv's layout) and each op but the last
+        # has one reader; the last one's readers read the result back in the
+        # conv's layout.  The graph is not lowered to Voyager's op set yet,
+        # so an activation may still be in place (``relu_``): classify its
+        # out-of-place twin.
+        chain = []
+        last = output
+        while len(last.users) == 1:
+            user = next(iter(last.users))
             if (
-                len(next_node.users) != 1
-                or next_node.target == torch.ops.quantized_ops.quantize.default
+                out_of_place(user.target) not in elementwise
+                or len(user.all_input_nodes) != 1
             ):
                 break
-            next_node = next(iter(next_node.users))
+            chain.append(user)
+            last = user
 
-        if not fusable_ops:
+        if not chain:
             continue
 
-        linear_node.replace_all_uses_with(fusable_ops[-1])
-        fusable_ops[0].replace_input_with(output, linear_node)
-        next_node.replace_input_with(fusable_ops[-1], output)
-
-        for n in reversed(fusable_ops):
+        last.replace_all_uses_with(output)
+        linear_node.replace_all_uses_with(last)
+        chain[0].replace_input_with(output, linear_node)
+        for n in reversed(chain):
             linear_node.append(n)
 
     graph.eliminate_dead_code()
@@ -390,9 +451,8 @@ def extract_input_preprocessor(model: GraphModule, input_name=None):
 
     while is_nop(user) or user.target in [
         torch.ops.aten.permute.default,
-        torch.ops.aten.transpose.int,
         torch.ops.aten.im2col.default,
-        torch.ops.aten.pad.default,
+        torch.ops.aten.constant_pad_nd.default,
         torch.ops.quantized_ops.quantize.default,
     ]:
         preprocess_nodes.extend(
@@ -437,49 +497,6 @@ def extract_input_preprocessor(model: GraphModule, input_name=None):
     return model, GraphModule(m, new_graph)
 
 
-def inline_autocast_modules(model: torch.fx.GraphModule):
-    """Inline wrap HOPs (``autocast`` / ``set_grad_enabled``) by replacing the
-    wrap node with a direct ``call_module`` to its wrapped submodule.
-
-    torch.export emits ``WrapWithAutocast`` for ``torch.autocast`` regions and
-    ``wrap_with_set_grad_enabled`` for ``@torch.no_grad`` regions (e.g. Llama's
-    ``LlamaRotaryEmbedding.forward``).  Both wrap a submodule that the rest of
-    the lowering can only handle once flattened into the parent graph.  The
-    wrapped function is at ``args[fn_idx]`` and its operands follow it.
-    """
-    graph = model.graph
-    named_modules = dict(model.named_modules())
-    set_grad = torch.ops.higher_order.wrap_with_set_grad_enabled
-
-    for node in list(graph.nodes):
-        if isinstance(
-            node.target, torch._higher_order_ops.wrap.WrapWithAutocast
-        ):
-            fn_idx = 4
-        elif node.target is set_grad:
-            fn_idx = 1
-        else:
-            continue
-
-        wrapped_func = node.args[fn_idx]
-        mod = named_modules.get(wrapped_func.target, None)
-        if mod is None:
-            continue
-
-        with graph.inserting_before(node):
-            new_node = graph.call_module(
-                wrapped_func.target, tuple(node.args[fn_idx + 1 :])
-            )
-        node.replace_all_uses_with(new_node)
-        graph.erase_node(node)
-
-        replace_node_with_graph_module(model, new_node, mod)
-
-    graph.eliminate_dead_code()
-    model.graph.lint()
-    model.recompile()
-
-
 # The size queries a dynamic-shape export inserts for a dimension it does
 # not know at trace time.
 _SIZE_QUERIES = (
@@ -521,24 +538,95 @@ def specialize_symbolic_sizes(model: GraphModule):
     model.recompile()
 
 
+def drop_empty_cat_operands(model: GraphModule):
+    """Remove from each ``cat`` the operands it joins nothing from.
+
+    ``torch.cat`` skips a 1-D tensor of shape ``(0,)`` beside tensors of
+    another rank (its rule for an empty tensor; a cache that starts as
+    ``torch.tensor([])`` is one).  Each ``cat`` whose result is not 1-D
+    drops such operands, and one left with a single operand is replaced by
+    it.  A 1-D ``cat`` joins a ``(0,)`` operand like any other and is left as
+    it is.
+
+    Args:
+        model: The graph module to rewrite in place, shape-propagated.
+    """
+    graph = model.graph
+    for node in list(graph.nodes):
+        if node.target is not torch.ops.aten.cat.default:
+            continue
+        if len(node.shape) == 1:
+            continue
+        operands = list(node.args[0])
+        joined = [o for o in operands if tuple(o.shape) != (0,)]
+        if len(joined) == len(operands):
+            continue
+        if len(joined) == 1:
+            node.replace_all_uses_with(joined[0])
+            graph.erase_node(node)
+        else:
+            node.update_arg(0, joined)
+    graph.eliminate_dead_code()
+    graph.lint()
+    model.recompile()
+
+
+def _written_in_place(node: Node) -> bool:
+    """Whether an op writes ``node``'s tensor in place, directly or through
+    a view of it."""
+    frontier = [node]
+    while frontier:
+        name = frontier.pop()
+        for user in name.users:
+            if name in written_operands(user):
+                return True
+            if viewed_root(user) is not user and user.args[0] is name:
+                frontier.append(user)
+    return False
+
+
+# ``meta`` key of a producer graph's node: the model node it stands for.
+_ORIGIN = "producer_origin"
+
+
 def _producer_graph(node: Node, producers: Dict[Node, Graph]) -> Graph:
     """The graph computing ``node``'s constant from the model's own buffers:
     ``node`` over its inputs, each a ``get_attr`` of an original buffer or
     the copied-in producer of a constant this pass folded earlier."""
     graph = Graph()
     remap = {}
+    # Two inputs folded from one earlier constant each carry its producer:
+    # a node is copied once, by the model node it stands for
+    # (``_ORIGIN``), or a chain of constants would grow with every path
+    # through it.
+    made = {}
     for inp in node.all_input_nodes:
         src = producers.get(inp)
         if src is None:
-            remap[inp] = graph.get_attr(inp.target)
+            origin = ("get_attr", inp.target)
+            if origin not in made:
+                made[origin] = graph.get_attr(inp.target)
+                made[origin].meta[_ORIGIN] = origin
+                if OWNER in inp.meta:
+                    made[origin].meta[OWNER] = inp.meta[OWNER]
+            remap[inp] = made[origin]
             continue
         local = {}
         for n in src.nodes:
             if n.op == "output":
                 remap[inp] = local[n.args[0]]
                 break
-            local[n] = graph.node_copy(n, lambda x: local[x])
-    graph.output(graph.node_copy(node, lambda x: remap[x]))
+            origin = n.meta.get(_ORIGIN)
+            if origin is None or origin not in made:
+                copy = graph.node_copy(n, lambda x: local[x])
+                if origin is not None:
+                    made[origin] = copy
+                local[n] = copy
+            else:
+                local[n] = made[origin]
+    result = graph.node_copy(node, lambda x: remap[x])
+    result.meta[_ORIGIN] = ("node", node.name)
+    graph.output(result)
     return graph
 
 
@@ -551,27 +639,37 @@ def fold_constant_generators(model: GraphModule):
 
     Walking in program order, a node is constant iff every FX-Node input is a
     ``get_attr`` (an initial buffer or one this pass just created) that the
-    graph never writes.  A ``full_like`` reads only its input's shape, so it
-    becomes a ``full`` of that shape first.  A constant is evaluated by the
-    shape-propagation rule: real when it descends from parameters alone, a
-    fake stand-in when it descends from a generator, as a causal mask does.
-    Either way the chain that produced it is kept on the new ``get_attr``
-    node as ``meta['producer']``, a graph over the model's own buffers, so a
-    real run can compute the tensor when it needs it.  A buffer this pass
-    created is deleted as soon as its last reader folds; its producer lives
-    on inside its readers'.
+    graph never writes, and nothing writes the node's own value in place.  A
+    ``full_like`` reads only its input's shape, so it becomes a ``full`` of
+    that shape first.  A constant is evaluated by the shape-propagation
+    rule: real when it descends from parameters alone, a fake stand-in when
+    it descends from a generator, as a causal mask does.  Either way the
+    chain that produced it is kept on the new ``get_attr`` node as
+    ``meta['producer']``, a graph over the model's own buffers, so a real
+    run can compute the tensor when it needs it.  A buffer this pass created
+    is deleted as soon as its last reader folds; its producer lives on
+    inside its readers'.
 
     Args:
         model: The graph to fold, in place.
+
+    Returns:
+        The ``get_attr`` nodes left that the graph never writes.
     """
     graph = model.graph
-    # A buffer the graph writes -- a KV cache, or a ``cond`` operand -- is
-    # not a constant: what reads it must run every step.
-    written = written_buffers(graph)
+    # A buffer a program of the set writes -- a KV cache, or a ``cond``
+    # operand -- is not a constant: what reads it must run every step.
+    written = state_buffers(model)
     constants = {
         n for n in graph.nodes if n.op == "get_attr" and n.target not in written
     }
-    producers: Dict[Node, Graph] = {}
+    # A constant an earlier call folded is computed by its own producer, so
+    # one folded from it here chains that producer, not its stand-in.
+    producers: Dict[Node, Graph] = {
+        n: n.meta["producer"].graph
+        for n in constants
+        if n.meta.get("producer") is not None
+    }
 
     def resolve(n: Node):
         return fetch_attr(model, n.target)
@@ -598,6 +696,10 @@ def fold_constant_generators(model: GraphModule):
             continue
         if not isinstance(getattr(node, "value", None), torch.Tensor):
             continue
+        # A value written in place changes every run: folded, the write
+        # would accumulate in the buffer that holds it.
+        if _written_in_place(node):
+            continue
         # Folding a real expand materializes the replication it stands for,
         # which bufferization would otherwise absorb into indexing; one that
         # only fills in ``-1`` dims is a view of its input and folds through.
@@ -608,9 +710,14 @@ def fold_constant_generators(model: GraphModule):
             continue
         args = map_arg(node.args, resolve)
         kwargs = map_arg(node.kwargs, resolve)
-        const = run_op(node.target, args, kwargs)
         inputs = node.all_input_nodes
         producer = _producer_graph(node, producers)
+        try:
+            const = run_op(node.target, args, kwargs)
+        except VALUE_DEPENDENT_SHAPE:
+            # A stand-in has no values to size the result by (a boolean
+            # mask's ``index``): the constant is computed now.
+            const = GraphModule(model, producer)()
         src = next((n.target for n in inputs), "const")
         prefix = re.sub(r"_folded(_\d+)?$", "", str(src)) + "_folded"
         with graph.inserting_before(node):
@@ -633,6 +740,499 @@ def fold_constant_generators(model: GraphModule):
     graph.eliminate_dead_code()
     graph.lint()
     model.recompile()
+    return constants
+
+
+def tabulate_unsupported_ops(model: GraphModule, unit_of):
+    """Fold constants (``fold_constant_generators``), then fold each op no
+    unit computes (``OpUnit.unsupported``) that is a function of one free
+    integer with a known range (``_FreeInteger``), such as a decode step's
+    position, over that integer: computed for every value in the range
+    into a constant table whose row ``v - low`` is the op's result at
+    ``v``, which the program reads in its place (``_read_row``).  Ops are
+    taken in program order, so a later op may be computed from an earlier
+    one's table.  An op whose table would hold over ``MAX_TABLE_BYTES`` is
+    left to the CPU, as are a carried integer, an integer op and scalar
+    work (``OpUnit.unsupported``): index arithmetic and one-element ops
+    are the control CPU's own work, which a table would only slow.
+
+    Args:
+        model: The graph to fold, in place.
+        unit_of: The target's ``Backend.unit_of``.
+    """
+    constants = fold_constant_generators(model)
+    free = _FreeInteger(model, constants)
+    # A node the fold left though it reads only constants is no function
+    # of an integer.
+    for node in model.graph.nodes:
+        if node.op != "call_function" or not constants.issuperset(
+            node.all_input_nodes
+        ):
+            free.track(node)
+    free.tabulate(unit_of)
+    model.graph.eliminate_dead_code()
+    model.recompile()
+
+
+# The largest table made for one op; an op whose table would be larger is
+# left to the CPU.
+MAX_TABLE_BYTES = 1 << 20
+# Ops whose result holds values of their first operand, rearranged or a
+# subset of them: when every element of the operand equals one value, so
+# does every element of the result.
+_VALUE_KEEPING_OPS = frozenset(
+    {
+        "view",
+        "reshape",
+        "unsqueeze",
+        "squeeze",
+        "expand",
+        "permute",
+        "clone",
+        "alias",
+        "lift_fresh_copy",
+        "select",
+        "slice",
+        "_local_scalar_dense",
+    }
+)
+# The integers a cast keeps an integer's value in.
+_WIDE_INTEGERS = (torch.int32, torch.int64)
+# Ops whose operand indexes a buffer dim: the position of the buffer, of
+# the dim and of the index among their arguments.
+_INDEXING_OPS = {
+    "index_select": (0, 1, 2),
+    "gather": (0, 1, 2),
+    "select": (0, 1, 2),
+    "embedding": (0, None, 1),
+}
+# The core ATen ``arange``, which starts at its first argument.
+_ARANGE = torch.ops.aten.arange.start_step
+_INDEX_SELECT = torch.ops.aten.index_select.default
+_RESHAPE = torch.ops.aten.reshape.default
+_ADD = torch.ops.aten.add.Tensor
+_FULL = torch.ops.aten.full.default
+
+
+class _FreeInteger:
+    """The nodes of a graph that are functions of one free integer, and the
+    tables ``fold_constant_generators`` folds them into.
+
+    A node *carries* a root's value when every element of it equals that
+    one value plus a constant offset: a one-element integer that carries no
+    earlier node's value is a root, and a view, an integer cast, a scalar
+    read, a ``full``, a ``copy_`` of a carried value and an add of a
+    one-valued constant carry it on (``_carried_on``).  A node is a
+    function of a root when it carries the root's value or every operand is
+    a constant or a function of that root.  The root's range is read off
+    the graph (``_value_ranges``): an integer indexing a buffer dim of
+    ``n`` elements lies in that dim, and the bound is carried back to the
+    root through the monotone integer arithmetic between them.
+
+    Attributes:
+        model: The graph module.
+        constants: The ``get_attr`` nodes the graph never writes, as the
+            fold walk leaves them.
+        carried: Each node carrying a root's value -> ``(root, offset)``.
+        roots: Each node ``track`` found a function of one root -> the
+            root.
+        tables: Each read of a table -> ``(table, low)``: its value at
+            ``v`` is row ``v - low``.
+    """
+
+    def __init__(self, model, constants):
+        self.model = model
+        self.constants = constants
+        self.carried = {}
+        self.roots = {}
+        self.tables = {}
+
+    def constant(self, node):
+        """The real tensor of constant ``node``."""
+        return constant_value(self.model, node)
+
+    def track(self, node):
+        """Record the root ``node`` is a function of, if any.  Called in
+        program order on each node the fold walk does not fold, after the
+        constants it reads are folded.  A value written in place, directly
+        or through a view, is no function of its operands alone: a table
+        of it, or of a reader of it, would miss the write."""
+        if _written_in_place(node):
+            return
+        value = getattr(node, "value", None)
+        if node not in self.constants and _is_integer(value):
+            found = _carried_on(
+                node, self.carried, self.constants, self.constant
+            )
+            numel = value.numel() if isinstance(value, torch.Tensor) else 1
+            if found is None and numel == 1 and node.op != "get_attr":
+                found = (node, 0)
+            if found is not None:
+                self.carried[node] = found
+                self.roots[node] = found[0]
+                return
+        root = _root_of(node, self.roots, self.constants)
+        if root is not None:
+            self.roots[node] = root
+
+    def tabulate(self, unit_of):
+        """Replace each tracked op that no unit computes and whose root has
+        a known range by a read of its table, integer ops and ops of
+        several results (a ``chunk``, a ``split``) excepted, which are left
+        where they run; refuse such an op inside a ``cond`` branch.
+
+        Raises:
+            NotImplementedError: An op of a ``cond`` branch is a function
+                of a bounded root that no unit computes: tabulating inside
+                a branch is not built.
+        """
+        graph = self.model.graph
+        ranges = _value_ranges(
+            graph, self.carried, self.constants, self.constant
+        )
+        for op in list(graph.nodes):
+            if op.target is torch.ops.higher_order.cond:
+                self._refuse_in_branches(op, ranges, unit_of)
+            root = self.roots.get(op)
+            if root not in ranges or op in self.carried:
+                continue
+            # An integer op is index arithmetic, the CPU's own work.
+            if _is_integer(op.value) or not unit_of(op).unsupported:
+                continue
+            low, high = ranges[root]
+            result = op.value
+            # An op of several results is not converted; its readers may be.
+            if not isinstance(result, torch.Tensor):
+                continue
+            table_bytes = (high - low) * result.numel() * result.element_size()
+            if table_bytes > MAX_TABLE_BYTES:
+                continue
+            rows = [self.value_at(op, v, {}) for v in range(low, high)]
+            with graph.inserting_before(op):
+                attr = create_getattr_from_value(
+                    self.model, graph, f"{op.name}_table", torch.stack(rows)
+                )
+            attr.meta["dtype"] = op.meta.get("dtype")
+            propagate_shape(attr, self.model)
+            self.constants.add(attr)
+            read = _read_row(self.model, op, attr, root, low)
+            self.roots[read] = root
+            self.tables[read] = (attr, low)
+
+    def _refuse_in_branches(self, cond, ranges, unit_of):
+        """Raise when an op of a branch of ``cond`` is a function of a root
+        in ``ranges`` that no unit computes (``tabulate``)."""
+        operands = cond.args[3] if len(cond.args) > 3 else ()
+        for branch in cond.args[1:3]:
+            branch_module = getattr(self.model, branch.target)
+            roots = {
+                placeholder: self.roots[operand]
+                for placeholder, operand in zip(
+                    placeholder_nodes(branch_module), operands
+                )
+                if operand in self.roots
+            }
+            for op in branch_module.graph.nodes:
+                root = _root_of(op, roots, self.constants)
+                if root is None:
+                    continue
+                roots[op] = root
+                if (
+                    root in ranges
+                    and not _is_integer(getattr(op, "value", None))
+                    and unit_of(op).unsupported
+                ):
+                    raise NotImplementedError(
+                        f"{op.name} in {cond.name}'s branch {branch.target} "
+                        f"is a function of {root.name} that no unit "
+                        "computes: tabulating inside a cond branch is not "
+                        "built"
+                    )
+
+    def value_at(self, node, value, computed):
+        """What ``node`` holds when its root holds ``value``, each op run as
+        the fold runs it (``run_op``) on real tensors.
+
+        Args:
+            node: A node ``track`` found a function of one root, or a
+                constant.
+            value: The root's value.
+            computed: The nodes already computed at ``value`` -> what they
+                hold; filled in.
+        """
+        if node in computed:
+            return computed[node]
+        if node in self.tables:
+            table, low = self.tables[node]
+            result = self.constant(table)[value - low]
+        elif node in self.constants:
+            result = self.constant(node)
+        elif node in self.carried:
+            result = _filled(node, value + self.carried[node][1])
+        else:
+            args, kwargs = map_arg(
+                (node.args, node.kwargs),
+                lambda a: self.value_at(a, value, computed),
+            )
+            with materialized_values():
+                result = run_op(node.target, args, kwargs)
+        computed[node] = result
+        return result
+
+
+def _root_of(node, roots, constants):
+    """The root every non-constant operand of ``node`` is a function of
+    (``roots``); ``None`` when ``node`` is no ``call_function``, writes in
+    place, reads only constants, or reads a value of no root or of two."""
+    if node.op != "call_function":
+        return None
+    schema = getattr(node.target, "_schema", None)
+    if schema is not None and schema.is_mutable:
+        return None
+    found = {
+        roots.get(operand)
+        for operand in node.all_input_nodes
+        if operand not in constants
+    }
+    if len(found) != 1 or None in found:
+        return None
+    return found.pop()
+
+
+def _is_integer(value) -> bool:
+    """Is ``value`` an integer tensor or a Python integer?"""
+    if isinstance(value, torch.Tensor):
+        return not value.is_floating_point() and value.dtype != torch.bool
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _integer_bounds(argument, constants, values):
+    """The smallest and largest value of ``argument``, an integer literal or
+    a constant ``get_attr`` (``values`` gives its tensor); ``None`` for
+    anything else."""
+    if isinstance(argument, Node):
+        if argument not in constants:
+            return None
+        argument = values(argument)
+    if not _is_integer(argument):
+        return None
+    if not isinstance(argument, torch.Tensor):
+        return argument, argument
+    if argument.numel() == 0:
+        return None
+    return int(argument.min()), int(argument.max())
+
+
+def _added_constant(node, constants, values):
+    """``(operand, constant bounds)`` when ``node`` adds an integer constant
+    to ``operand`` (``operand + c`` or ``c + operand``) or subtracts one
+    from it (``operand - c``, bounds negated); ``None`` otherwise."""
+    if node.op != "call_function" or len(node.args) < 2:
+        return None
+    name = op_name(node)
+    if name not in ("add", "sub") or node.kwargs.get("alpha", 1) != 1:
+        return None
+    first, second = node.args[:2]
+    pairs = [(first, second)]
+    if name == "add":
+        pairs.append((second, first))
+    for operand, other in pairs:
+        if not isinstance(operand, Node) or operand in constants:
+            continue
+        bounds = _integer_bounds(other, constants, values)
+        if bounds is None:
+            continue
+        if name == "sub":
+            bounds = (-bounds[1], -bounds[0])
+        return operand, bounds
+    return None
+
+
+def _carried_on(node, carried, constants, values):
+    """``(root, offset)`` of the value ``node`` carries on from an operand
+    (``_FreeInteger``), or ``None``."""
+    if node.op != "call_function" or not node.args:
+        return None
+    name = op_name(node)
+    source = node.args[0]
+    if name == "copy" or node.target is _FULL:
+        source = node.args[1]
+    wide = getattr(node.value, "dtype", torch.int64) in _WIDE_INTEGERS
+    if source in carried and (
+        name in _VALUE_KEEPING_OPS
+        or (wide and (node.target in CAST_OPS or name == "copy"))
+        or node.target is _FULL
+    ):
+        return carried[source]
+    added = _added_constant(node, constants, values)
+    if added is None or added[0] not in carried:
+        return None
+    (low, high), (root, offset) = added[1], carried[added[0]]
+    return (root, offset + low) if low == high else None
+
+
+def _index_bounds(node):
+    """``[(index, low, high)]``: each operand of ``node`` that indexes a
+    buffer dim, with the inclusive bounds its values lie in.  A ``select``
+    or ``index_put`` index may count from the end."""
+    name = op_name(node)
+    if name == "index_put":
+        shape = node.args[0].value.shape
+        return [
+            (index, -shape[dim], shape[dim] - 1)
+            for dim, index in enumerate(node.args[1])
+            if isinstance(index, Node)
+        ]
+    if name not in _INDEXING_OPS:
+        return []
+    buffer, dim, position = _INDEXING_OPS[name]
+    index = node.args[position]
+    if not isinstance(index, Node):
+        return []
+    size = node.args[buffer].value.shape[0 if dim is None else node.args[dim]]
+    low = -size if name == "select" else 0
+    return [(index, low, size - 1)]
+
+
+def _value_ranges(graph, carried, constants, values) -> dict:
+    """Each root of ``carried`` whose value an index bounds -> its half-open
+    range ``(low, high)``: the bounds of every index carried back to it
+    (``_bound_back``), intersected."""
+    bounds = {}
+    for node in graph.nodes:
+        if node.op != "call_function":
+            continue
+        for index, low, high in _index_bounds(node):
+            found = _bound_back(index, low, high, carried, constants, values)
+            if found is None:
+                continue
+            root, low, high = found
+            if root in bounds:
+                low = max(low, bounds[root][0])
+                high = min(high, bounds[root][1])
+            bounds[root] = (low, high)
+    return {
+        root: (low, high + 1)
+        for root, (low, high) in bounds.items()
+        if low <= high
+    }
+
+
+def _bound_back(index, low, high, carried, constants, values):
+    """The inclusive bounds ``[low, high]`` of ``index``'s values, carried
+    back to the root value it is computed from: ``(root, low, high)``, or
+    ``None`` when no monotone integer arithmetic leads to ``index`` from a
+    carried value.
+
+    Each step undoes one op (``_undo``): an add of a constant (one that
+    holds several values, an ``arange`` of offsets, bounds by its smallest
+    and largest), a subtract, a multiply or a floor-divide by a positive
+    constant, an ``arange`` of step 1 from its start; a view and an integer
+    cast keep the bounds.  Each operand undone to holds one value in every
+    element, so the bounds hold for it whole.
+    """
+    node = index
+    while True:
+        if node in carried:
+            root, offset = carried[node]
+            node, low, high = root, low - offset, high - offset
+        undone = _undo(node, low, high, constants, values)
+        if undone is None or not _one_valued(undone[0], carried):
+            # A bound on some values of an operand bounds no others; a
+            # root no step undoes is bounded itself.
+            return (node, low, high) if node in carried else None
+        node, low, high = undone
+
+
+def _one_valued(node, carried) -> bool:
+    """Does every element of ``node`` hold one value?"""
+    if node in carried:
+        return True
+    value = getattr(node, "value", None)
+    return not isinstance(value, torch.Tensor) or value.numel() == 1
+
+
+def _undo(node, low, high, constants, values):
+    """``(operand, low, high)``: the bounds of ``node``'s non-constant
+    operand that keep ``node``'s values in ``[low, high]``, for a view, an
+    integer cast, an ``arange`` of step 1 (its start), an add or subtract of
+    a constant, or a multiply or floor-divide by a positive one; ``None``
+    for any other node."""
+    if not isinstance(node, Node) or node.op != "call_function":
+        return None
+    if not node.args:
+        return None
+    name = op_name(node)
+    if name in _VALUE_KEEPING_OPS or node.target in CAST_OPS:
+        return node.args[0], low, high
+    if node.target is _ARANGE and get_arg_value(node, 2, "step", 1) == 1:
+        # ``start .. start + n - 1``: bounded at both ends.
+        count = node.value.numel()
+        return node.args[0], low, high - (count - 1)
+    added = _added_constant(node, constants, values)
+    if added is not None:
+        operand, (smallest, largest) = added
+        return operand, low - smallest, high - largest
+    if len(node.args) < 2 or not isinstance(node.args[0], Node):
+        return None
+    factor = _integer_bounds(node.args[1], constants, values)
+    if factor is None or factor[0] != factor[1] or factor[0] <= 0:
+        return None
+    factor = factor[0]
+    if name == "mul":
+        return node.args[0], math.ceil(low / factor), high // factor
+    floor_divide = name == "floordiv" or (
+        name == "div" and node.kwargs.get("rounding_mode") == "floor"
+    )
+    if floor_divide:
+        return node.args[0], low * factor, high * factor + factor - 1
+    return None
+
+
+def _filled(leaf, value):
+    """A real stand-in for ``leaf`` every element of which is ``value``."""
+    example = leaf.value
+    if not isinstance(example, torch.Tensor):
+        return value
+    return torch.full(example.shape, value, dtype=example.dtype)
+
+
+def _read_row(model, op, table, root, low):
+    """Replace ``op`` by the row of ``table`` the root value selects, row
+    ``root - low``, read by an ``index_select`` and viewed as ``op``'s
+    result.
+
+    Args:
+        model: The graph module.
+        op: The tabulated op, erased.
+        table: The table's ``get_attr``.
+        root: The one-element node holding the value.
+        low: The value row 0 holds the result at.
+
+    Returns:
+        The read, in ``op``'s shape.
+    """
+    graph = model.graph
+    made = []
+    with graph.inserting_before(op):
+        index = root
+        if not isinstance(root.value, torch.Tensor):
+            index = graph.call_function(_FULL, ([1], root))
+            made.append(index)
+        elif root.value.dim() != 1:
+            index = graph.call_function(_RESHAPE, (root, [1]))
+            made.append(index)
+        if low != 0:
+            index = graph.call_function(_ADD, (index, -low))
+            made.append(index)
+        row = graph.call_function(_INDEX_SELECT, (table, 0, index))
+        read = graph.call_function(_RESHAPE, (row, list(op.value.shape)))
+    for node in made + [row, read]:
+        propagate_shape(node, model)
+    row.meta["dtype"] = read.meta["dtype"] = op.meta.get("dtype")
+    op.replace_all_uses_with(read)
+    graph.erase_node(op)
+    return read
 
 
 def remove_zero_attention_mask(model: GraphModule, example_inputs):
@@ -755,12 +1355,17 @@ def normalize_attention_operands(model: GraphModule) -> GraphModule:
                 zero = create_getattr_from_value(
                     model, graph, "attention_zero", torch.tensor(0, dtype=dtype)
                 )
-                additive = graph.call_function(
-                    torch.ops.aten.where.ScalarOther,
-                    (mask, zero, torch.finfo(dtype).min),
+                lowest = create_getattr_from_value(
+                    model,
+                    graph,
+                    "attention_lowest",
+                    torch.tensor(torch.finfo(dtype).min, dtype=dtype),
                 )
-            propagate_shape(zero, model)
-            propagate_shape(additive, model)
+                additive = graph.call_function(
+                    torch.ops.aten.where.self, (mask, zero, lowest)
+                )
+            for made in (zero, lowest, additive):
+                propagate_shape(made, model)
             node.replace_input_with(mask, additive)
             changed = True
     if changed:
@@ -770,13 +1375,107 @@ def normalize_attention_operands(model: GraphModule) -> GraphModule:
 
 
 # Ops that cast a tensor to another dtype.
-_CASTS = (
-    torch.ops.aten._to_copy.default,
-    torch.ops.aten.to.dtype,
-    torch.ops.aten.to.dtype_layout,
-)
+_CASTS = (torch.ops.aten._to_copy.default,)
+# Ops the control CPU runs, which computes them in float32: no unit of the
+# 16-bit datapath computes them, and torch has no 16-bit kernel of them.
+_FLOAT32_HOST_OPS = (torch.ops.aten.linalg_solve_triangular.default,)
 
 _HALF = (torch.bfloat16, torch.float16)
+
+
+def _vector_fetch_broadcasts(source, shape, lanes) -> bool:
+    """Whether a vector fetch reads ``source`` broadcast to ``shape``: it
+    is one element (an immediate), or the last dim of ``shape`` is a whole
+    number of vectors of ``lanes`` elements and ``source`` either keeps it
+    (whole vectors repeat: ``vector_fetch_{1,2}_broadcast`` in
+    ``VectorFetch::send_request_1`` / ``send_request_2``,
+    ``src/vector_unit/VectorFetch.h``) or holds one element per row,
+    spread along it over the lanes of each vector (an assumption about the
+    hardware, ``backend/voyager/README.md``)."""
+    if source.numel() == 1:
+        return True
+    if source.ndim == 0 or shape[-1] % lanes:
+        return False
+    return source.shape[-1] in (1, shape[-1])
+
+
+def read_expands_unexpanded(model: GraphModule, lanes: int) -> GraphModule:
+    """Have each elementwise ATen op read an ``expand`` operand as its source,
+    which the op broadcasts itself, so that no unit loads the expanded
+    tensor.
+
+    An operand is read so when a vector fetch reads the broadcast
+    (``_vector_fetch_broadcasts``) and the op's result keeps its dtype; an
+    expand that spreads one element over part of a vector stays.  When
+    no other operand gives the result its shape, the op runs on the
+    sources and its result is expanded instead, for its readers to read
+    unexpanded in turn: ``expand(c) / n`` of one element ``c`` computes
+    ``c / n`` once.
+
+    Args:
+        model: The graph, shape-propagated, rewritten in place.
+        lanes: The elements one vector holds; 1 for a target without
+            vectors.
+
+    Returns:
+        ``model``.
+    """
+    graph = model.graph
+    unexpanded = 0
+    for node in list(graph.nodes):
+        # An ATen op broadcasts its operands; a quantized op's or a prim's
+        # operand shapes carry meaning of their own.
+        if (
+            node.op != "call_function"
+            or getattr(node.target, "namespace", None) != "aten"
+            or not is_elementwise_op(node)
+        ):
+            continue
+        original = node.value
+        if not isinstance(original, torch.Tensor):
+            continue
+        args = tuple(
+            (
+                operand.args[0]
+                if isinstance(operand, Node)
+                and operand.target is torch.ops.aten.expand.default
+                and isinstance(
+                    getattr(operand.args[0], "value", None), torch.Tensor
+                )
+                and _vector_fetch_broadcasts(
+                    operand.args[0].value, original.shape, lanes
+                )
+                else operand
+            )
+            for operand in node.args
+        )
+        if args == node.args:
+            continue
+        original_args = node.args
+        node.args = args
+        propagate_shape(node, model)
+        if node.value.dtype != original.dtype:
+            node.args = original_args
+            set_node_value(node, original)
+            continue
+        unexpanded += 1
+        if node.value.shape == original.shape:
+            continue
+        with graph.inserting_after(node):
+            result = graph.call_function(
+                torch.ops.aten.expand.default, (node, list(original.shape))
+            )
+        propagate_shape(result, model)
+        node.replace_all_uses_with(
+            result, delete_user_cb=lambda user: user is not result
+        )
+    for node in list(graph.nodes):
+        if node.target is torch.ops.aten.expand.default and not node.users:
+            graph.erase_node(node)
+    graph.lint()
+    model.recompile()
+    logger.info(f"[transform] {unexpanded} ops read an expand unexpanded")
+    return model
 
 
 def remove_fp32_casts(model: torch.fx.GraphModule):
@@ -785,15 +1484,22 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
     For an accelerator with no float32 datapath: a ``softmax`` asked for a
     float32 result gives it in its input's dtype, and a cast of a bfloat16
     or float16 tensor to float32 is dropped, so what reads it computes in
-    the narrower dtype.  A float32 tensor that then meets a 16-bit one is
-    made in 16-bit too, back through whatever built it from constants and
-    integers -- a ``full``, a cast of integers -- or it would carry the
-    computation back to float32: a loss's gradient starts as one, and an
-    embedding's backward accumulates into one.  The casts back down then
-    convert nothing, and ``remove_prunable_ops`` drops them.  Float32 that
-    meets no 16-bit tensor -- a float32 buffer, or RoPE's frequencies made
-    from integers -- stays float32, as does a 0-d tensor, which does not
-    decide the dtype of what it meets.
+    the narrower dtype -- or, when an op writes its result in place, made a
+    ``clone``, so the write stays off the cast's source.  A float32 tensor
+    that then meets a 16-bit one is made in 16-bit too, back through
+    whatever built it from constants and integers -- a ``full``, a cast of
+    integers -- or it would carry the computation back to float32: a loss's
+    gradient starts as one, and an embedding's backward accumulates into
+    one.  A float32 buffer or graph input that meets a 16-bit tensor is
+    stored as it is and read through a cast to 16-bit, one cast per op
+    reading it.  An op only the control CPU runs (``_FLOAT32_HOST_OPS``)
+    computes in float32 between casts.  The casts back down then convert
+    nothing, and ``remove_prunable_ops`` drops them.  Float32 that meets no
+    16-bit tensor -- a float32 buffer, or RoPE's frequencies made from
+    integers -- stays float32, as does a 0-d tensor, which does not decide
+    the dtype of what it meets.  An op with several results (a
+    ``quantize_mx``'s scale and data) is run on fake operands of their new
+    dtypes, and each result takes the dtype it then has.
 
     Args:
         model: The graph to rewrite in place.
@@ -809,8 +1515,27 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
     def value(node):
         return getattr(node, "value", node.meta.get("val"))
 
+    def has_results(node):
+        """Whether ``node`` is an op with several results, which its
+        ``getitem`` readers pick."""
+        return isinstance(node.target, torch._ops.OpOverload) and isinstance(
+            value(node), (tuple, list)
+        )
+
+    def picks_a_result(node):
+        """Whether ``node`` is a ``getitem`` picking a result of an op
+        with several results."""
+        return node.target is operator.getitem and has_results(node.args[0])
+
     def dtype(node):
-        return narrowed.get(node, getattr(value(node), "dtype", None))
+        """The dtype ``node`` computes in; for an op with several results,
+        float32 while any of them is float32 as traced."""
+        if node in narrowed:
+            return narrowed[node]
+        if has_results(node):
+            results = [getattr(r, "dtype", None) for r in value(node)]
+            return torch.float32 if torch.float32 in results else None
+        return getattr(value(node), "dtype", None)
 
     def floats(node):
         return [
@@ -819,35 +1544,156 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
             if dtype(a) is not None and dtype(a).is_floating_point
         ]
 
+    def compute_in(node, half):
+        """Record that ``node`` computes in ``half``.  A float literal it
+        takes, itself or through a 0-d tensor its type promotion converts
+        to ``half``, that lies past ``half``'s range is written as the
+        largest finite value of its sign: a mask's ``finfo(float32).min``
+        fill stays the most negative number, where ``half`` would round it
+        to ``-inf``."""
+        narrowed[node] = half
+        limit = torch.finfo(half).max
+
+        def fit(arg):
+            if (
+                isinstance(arg, float)
+                and math.isfinite(arg)
+                and abs(arg) > limit
+            ):
+                return math.copysign(limit, arg)
+            return arg
+
+        literal_holders = [node] + [
+            operand
+            for operand in floats(node)
+            if operand.op == "call_function" and not value(operand).ndim
+        ]
+        for holder in literal_holders:
+            holder.args = map_aggregate(holder.args, fit)
+            holder.kwargs = map_aggregate(holder.kwargs, fit)
+
+    def take_result_dtypes(node):
+        """Record the dtype of each result of ``node``, an op with several
+        results, on the ``getitem`` picking it: the dtype the op gives on
+        fake operands of their dtypes now."""
+
+        def operand(arg):
+            fake = fake_like(value(arg))
+            return fake.to(narrowed[arg]) if arg in narrowed else fake
+
+        results = run_op(
+            node.target,
+            map_arg(node.args, operand),
+            map_arg(node.kwargs, operand),
+        )
+        for pick in node.users:
+            result = results[pick.args[1]]
+            if isinstance(result, torch.Tensor):
+                narrowed[pick] = result.dtype
+
     def narrow(node, half):
         """Build ``node``, a float32 tensor, in ``half``: a cast or a
-        generator through its dtype argument, any other op from its
-        operands, back to the graph's inputs."""
+        generator through its dtype argument, a result of an op with several
+        results through that op, any other op from its operands, back to
+        the graph's inputs."""
         stack = [node]
+        with_results = []
         while stack:
             node = stack.pop()
             if node.op != "call_function" or dtype(node) != torch.float32:
                 continue
-            narrowed[node] = half
+            if picks_a_result(node):
+                stack.append(node.args[0])
+                continue
+            compute_in(node, half)
+            if has_results(node):
+                with_results.append(node)
             if "dtype" in node.kwargs:
                 node.update_kwarg("dtype", half)
             elif node.target in _CASTS:
                 node.update_arg(1, half)
             else:
+                read_buffers_in(node, half)
                 stack.extend(floats(node))
+        order = {n: i for i, n in enumerate(graph.nodes)}
+        for node in sorted(with_results, key=order.__getitem__):
+            take_result_dtypes(node)
+
+    def read_buffers_in(node, half):
+        """Read each float32 buffer or graph input ``node`` takes through a
+        cast to ``half``: it is stored as it is, and the op reading it
+        beside a 16-bit tensor computes in ``half``.  An operand ``node``
+        writes in place stays itself: the write lands in the buffer."""
+        written = written_operands(node)
+        for buffer in floats(node):
+            if buffer.op not in ("get_attr", "placeholder"):
+                continue
+            if buffer in written:
+                continue
+            if dtype(buffer) != torch.float32:
+                continue
+            if not value(buffer).ndim:
+                continue
+            with graph.inserting_before(node):
+                cast = graph.call_function(
+                    _CASTS[0], (buffer,), {"dtype": half}
+                )
+            cast.meta = dict(buffer.meta)
+            set_node_value(cast, value(buffer).to(half))
+            narrowed[cast] = half
+            node.replace_input_with(buffer, cast)
+
+    def keep_in_float32(node):
+        """Compute ``node``, an op of ``_FLOAT32_HOST_OPS``, in float32
+        between casts: its 16-bit operands are cast up and its result is
+        cast back down to their dtype."""
+        halves = {dtype(a) for a in floats(node)} & set(_HALF)
+        if len(halves) != 1:
+            return
+        (half,) = halves
+        for operand in floats(node):
+            if dtype(operand) != half:
+                continue
+            with graph.inserting_before(node):
+                up = graph.call_function(
+                    _CASTS[0], (operand,), {"dtype": torch.float32}
+                )
+            up.meta = dict(node.meta)
+            node.replace_input_with(operand, up)
+        with graph.inserting_after(node):
+            down = graph.call_function(_CASTS[0], (node,), {"dtype": half})
+        down.meta = dict(node.meta)
+        narrowed[down] = half
+        node.replace_all_uses_with(down, lambda user: user is not down)
 
     for node in list(graph.nodes):
         if node.target == torch.ops.aten.softmax.int:
             node.args = node.args[:2]
             narrowed[node] = dtype(node.args[0])
             continue
+        if node.target in _FLOAT32_HOST_OPS:
+            keep_in_float32(node)
+            continue
         if (
             node.target in _CASTS
             and get_arg_value(node, 1, "dtype") == torch.float32
             and dtype(node.args[0]) in _HALF
         ):
-            node.replace_all_uses_with(node.args[0])
+            source = node.args[0]
+            if _written_in_place(node):
+                # The cast made a copy that is then written; a copy it stays,
+                # or the write would land in its source.
+                with graph.inserting_before(node):
+                    source = graph.call_function(
+                        torch.ops.aten.clone.default, (source,)
+                    )
+                source.meta = dict(node.meta)
+                narrowed[source] = dtype(node.args[0])
+            node.replace_all_uses_with(source)
             graph.erase_node(node)
+            continue
+        if picks_a_result(node):
+            # Its dtype is recorded with its op's (``take_result_dtypes``).
             continue
         if dtype(node) != torch.float32 or "dtype" in node.kwargs:
             continue
@@ -856,10 +1702,14 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
         if len(half) != 1:
             continue
         (half,) = half
+        read_buffers_in(node, half)
+        inputs = [a for a in floats(node) if value(a).ndim]
         for a in inputs:
             narrow(a, half)
         if all(dtype(a) == half for a in inputs):
-            narrowed[node] = half
+            compute_in(node, half)
+        if has_results(node):
+            take_result_dtypes(node)
 
     graph.lint()
     model.recompile()

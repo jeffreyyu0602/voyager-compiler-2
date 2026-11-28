@@ -25,7 +25,6 @@ import copy
 import logging
 import math
 import operator
-import re
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -36,24 +35,35 @@ from torch.fx.node import map_arg
 
 from voyager_compiler.codegen.aten_classifier import is_compute_op
 from voyager_compiler.codegen.node_info import (
-    _BROADCAST_OPS,
     QUANTIZE_FAMILY_OPS,
-    get_arg_value,
-    is_gemm_op,
+    _BROADCAST_OPS,
+    contents_readers,
+    index_write,
     is_mha_qkv_permute,
     is_nop,
     is_reshape_op,
+    written_back,
+    written_buffer,
+    written_contents,
 )
 from voyager_compiler.codegen.subgraph import get_new_node_name_with_prefix
+from voyager_compiler.codegen.transform.buffer_writes import (
+    functionalize_buffer_writes,
+    index_put_along,
+    write_back,
+)
+from voyager_compiler.codegen.transform.padding import zero_code
 from voyager_compiler.export_utils import (
     WHOLE_CACHE_OP,
     create_getattr_from_value,
 )
-from voyager_compiler.ops import repeat_per_block
+from voyager_compiler.ops import is_gemm_op, repeat_per_block
 from voyager_compiler.shape_prop import (
     constant_value,
     fake_like,
     fetch_attr,
+    get_arg_value,
+    kv_caches,
     propagate_shape,
     set_node_value,
 )
@@ -64,7 +74,6 @@ __all__ = [
     "CacheFormat",
     "fuse_quantize_dequantize_with_producer",
     "quantizes_kv_cache",
-    "sink_cache_folds",
     "split_kv_cache",
     "split_token_blocked_caches",
     "store_prompt_chunks",
@@ -75,7 +84,6 @@ _SLICE = torch.ops.aten.slice.Tensor
 _EXPAND = torch.ops.aten.expand.default
 _UNSQUEEZE = torch.ops.aten.unsqueeze.default
 _RESHAPE = torch.ops.aten.reshape.default
-_INDEX_COPY = torch.ops.aten.index_copy_.default
 _MATMUL = torch.ops.aten.matmul.default
 _COND = torch.ops.higher_order.cond
 _SDPA = torch.ops.aten.scaled_dot_product_attention.default
@@ -99,48 +107,31 @@ _HOISTABLE_OPS = (
 # the quantize blocks along -- as long as the blocks come out the same
 # (``_blocks_survive_regroup``).  These are also the only ops whose size
 # argument ``_replay_relayout`` knows how to rebuild for the scale.
-_REGROUP_OPS = (
-    _RESHAPE,
-    torch.ops.aten.view.default,
-    torch.ops.aten._unsafe_view.default,
-)
+_REGROUP_OPS = (_RESHAPE, torch.ops.aten.view.default)
 
 _REPEAT_OPS = (_UNSQUEEZE, _EXPAND, *_REGROUP_OPS)
 
-_SQUEEZE = torch.ops.aten.squeeze.default
+_SQUEEZES = (torch.ops.aten.squeeze.dim, torch.ops.aten.squeeze.dims)
 
 # What a quantize or a dequantize may cross (``_map_block_axes``): ops that
 # re-address a tensor's elements without changing any, and the slices,
 # selects and repeats a cache or GQA read takes of them.
 _RELAYOUT_OPS = (
     *_REPEAT_OPS,
-    _SQUEEZE,
     torch.ops.aten.squeeze.dim,
     torch.ops.aten.squeeze.dims,
-    torch.ops.aten.flatten.using_ints,
-    torch.ops.aten.unflatten.int,
     torch.ops.aten.permute.default,
-    torch.ops.aten.transpose.int,
-    torch.ops.aten.t.default,
-    torch.ops.aten.movedim.int,
-    torch.ops.aten.swapaxes.default,
-    torch.ops.aten.swapdims.default,
     torch.ops.aten.alias.default,
-    torch.ops.aten.detach.default,
     torch.ops.aten.clone.default,
-    torch.ops.aten.contiguous.default,
     torch.ops.aten.lift_fresh_copy.default,
     _SLICE,
     torch.ops.aten.select.int,
     torch.ops.aten.repeat.default,
 )
 
-# MHA head splitting rejoins the per-head results with one of these, so a
+# MHA head splitting rejoins the per-head results with a cat, so a
 # quantize lifted over it has to be duplicated onto every branch.
-_FORK_OPS = (
-    torch.ops.aten.stack.default,
-    torch.ops.aten.cat.default,
-)
+_FORK_OPS = (torch.ops.aten.cat.default,)
 
 # A dynamic quantize returns its qparams beside the value, the value last:
 # ``quantize_mx`` gives ``(scale, value)``, ``quantize_affine`` ``(scale,
@@ -152,19 +143,21 @@ _OUTPUT_NAMES = {
     _QUANTIZE_AFFINE: ("scale", "zero_point", "full"),
 }
 
-# The KV-cache buffers of a Hugging Face static-cache decode export, and the
-# residual buffers ``split_kv_cache`` puts beside them.
-_KV_CACHE = re.compile(r"^(key|value)_cache_(\d+)$")
 # ``node.meta`` key on a split cache's write-back: how the residual's
 # attention joins the main cache's (see ``_fold_chunk``).
 RESIDUAL_JOIN = "residual_join"
 
 
 def _is_relayout(node) -> bool:
+    """Does ``node`` only re-address one tensor?  ``split_kv_cache`` walks
+    the export graph, before any lowering, so a ``transpose`` counts too."""
     return (
         isinstance(node, Node)
         and (
-            is_nop(node) or is_reshape_op(node) or node.target in _HOISTABLE_OPS
+            is_nop(node)
+            or is_reshape_op(node)
+            or node.target is torch.ops.aten.transpose.int
+            or node.target in _HOISTABLE_OPS
         )
         and len(node.all_input_nodes) == 1
     )
@@ -277,8 +270,10 @@ def _copy_quantize_above(model: GraphModule, node: Node, src: Node, axes):
         args[2] = list(axes)
         new.args = tuple(args)
 
-    for n in list(remap.values()) + [new]:
-        propagate_shape(n, model)
+    # ``src`` keeps its value; it may be a placeholder, which runs nothing.
+    for n in [*remap.values(), new]:
+        if n is not src:
+            propagate_shape(n, model)
     new.meta = {
         k: copy.deepcopy(v) if k != "val" else v.clone()
         for k, v in node.meta.items()
@@ -292,19 +287,19 @@ def _replay_relayout(
     """Copy relayout ``node`` onto ``src``, resized to ``extents``.
 
     ``extents`` maps an axis of ``node``'s output to its extent on ``src``.  A
-    reshape or view restates its shape with them, and so does a bare squeeze,
-    as a reshape, since it would also drop a dim ``src`` holds one block of.
+    reshape or view restates its shape with them, and so does a squeeze, as a
+    reshape, since it would also drop a dim ``src`` holds one block of.
     An expand names only the dims it grows (``-1`` keeps one), so it needs
     none.
     """
     new = graph.node_copy(node, lambda n: src if n is node.args[0] else n)
     out_shape = _shape_of(node)
     in_shape = _shape_of(node.args[0])
-    if node.target in _REGROUP_OPS or node.target is _SQUEEZE:
+    if node.target in _REGROUP_OPS or node.target in _SQUEEZES:
         shape = list(out_shape)
         for a, extent in extents.items():
             shape[a] = extent
-        new.target = _RESHAPE if node.target is _SQUEEZE else node.target
+        new.target = _RESHAPE if node.target in _SQUEEZES else node.target
         new.args = (src, shape)
     elif node.target is _EXPAND:
         lead = len(out_shape) - len(in_shape)
@@ -394,24 +389,26 @@ def _hoist_forked(model: GraphModule, node: Node) -> List[Node]:
 
 
 def _writes_buffer(node) -> bool:
-    """Whether ``node`` is an ``index_copy_`` into a module buffer."""
-    return (
-        isinstance(node, Node)
-        and node.target is _INDEX_COPY
-        and isinstance(node.args[0], Node)
-        and node.args[0].op == "get_attr"
-    )
+    """Whether ``node`` writes positions into contents that end up in a
+    module buffer (``index_write``, ``written_buffer``)."""
+    if not isinstance(node, Node) or index_write(node) is None:
+        return False
+    buffer = written_buffer(node)
+    return buffer is not None and buffer.op == "get_attr"
 
 
 def _cache_write_below(node: Node):
-    """``(index_copy_, prelude)`` for the KV-cache write ``node`` quantizes, or
+    """``(write, prelude)`` for the KV-cache write ``node`` quantizes, or
     ``(None, [])``.  ``prelude`` is the ops between them, nearest ``node``
     first: a ``pad`` widening the cache to the array.  They apply to the cache
     as a whole, so they can be applied to the buffer and to the token written
     into it instead of to every position, every step."""
     prelude = []
     curr = node.args[0]
-    while isinstance(curr, Node) and curr.target is torch.ops.aten.pad.default:
+    while (
+        isinstance(curr, Node)
+        and curr.target is torch.ops.aten.constant_pad_nd.default
+    ):
         prelude.append(curr)
         curr = curr.args[0]
 
@@ -471,7 +468,7 @@ def _attention_cone(idx: Node):
     order; ``(None, None)`` if the write reaches anything else."""
     relayouts, frontier, consumers, seen = [], [idx], [], {idx}
     while frontier:
-        for user in frontier.pop().users:
+        for user in contents_readers(frontier.pop()):
             if user in seen:
                 continue
             seen.add(user)
@@ -546,22 +543,23 @@ def _fold_chunk(model, cache, dim, idx, offsets, pred, after, join, stamp):
         folded = graph.call_function(
             torch.ops.aten.where.self, (pred, idx, window)
         )
-        fold = graph.call_function(_INDEX_COPY, (handle, dim, offsets, folded))
+        fold = index_put_along(graph, handle, dim, offsets, folded)
         for n in (window, folded, fold):
             stamp(n, idx)
         fold.meta[RESIDUAL_JOIN] = join
+    stamp(write_back(model, handle, fold))
 
 
 def _additive_mask(graph, mask, dtype, stamp):
     """A bool mask as the additive one the attention kernel adds to its
     scores: zero where the mask keeps, the dtype's minimum elsewhere."""
     zeros = graph.call_function(
-        torch.ops.aten.zeros_like.default, (mask,), {"dtype": dtype}
+        torch.ops.aten.full_like.default, (mask, 0), {"dtype": dtype}
     )
     dropped = graph.call_function(torch.ops.aten.logical_not.default, (mask,))
     filled = graph.call_function(
-        torch.ops.aten.masked_fill.Scalar,
-        (zeros, dropped, torch.finfo(dtype).min),
+        torch.ops.aten.where.ScalarSelf,
+        (dropped, torch.finfo(dtype).min, zeros),
     )
     for n in (zeros, dropped, filled):
         stamp(n)
@@ -633,7 +631,7 @@ def _split_attention_operand(
         kwargs["enable_gqa"] = True
     with graph.inserting_before(reader):
         view = graph.call_function(
-            torch.ops.aten.view.default, (cache, list(_shape_of(cache)))
+            torch.ops.aten.reshape.default, (cache, list(_shape_of(cache)))
         )
         stamp(view, node)
     reader.update_arg(index, view)
@@ -656,19 +654,26 @@ def _split_attention_operand(
         # The residual reads the query unquantized: a view of its own, so
         # the observer the quantizer puts on the query does not cover it.
         residual_query = graph.call_function(
-            torch.ops.aten.view.default, (query, list(_shape_of(query)))
+            torch.ops.aten.reshape.default, (query, list(_shape_of(query)))
         )
         stamp(residual_query, node)
         if mask is None:
             rows, keys = _shape_of(query)[-2], _shape_of(cache)[-2]
             mask = graph.call_function(
-                torch.ops.aten.ones.default,
-                ((1, 1, rows, keys),),
+                torch.ops.aten.full.default,
+                ([1, 1, rows, keys], True),
                 {"dtype": torch.bool, "device": _value_of(query).device},
             )
             stamp(mask)
-        main = graph.call_function(
-            torch.ops.aten.index_fill.int_Scalar, (mask, -1, offsets, False)
+        # The mask with the chunk's window dropped, in core ATen.
+        dropped = graph.call_function(
+            torch.ops.aten.full.default,
+            ([], False),
+            {"dtype": torch.bool, "device": _value_of(query).device},
+        )
+        stamp(dropped)
+        main = index_put_along(
+            graph, mask, len(_shape_of(mask)) - 1, offsets, dropped
         )
         window = graph.call_function(
             torch.ops.aten.index_select.default, (mask, -1, offsets)
@@ -709,8 +714,8 @@ def _split_prompt_write(
     prompt's length read off the written tensor so the split holds under
     a dynamic length."""
     graph = model.graph
-    cache, dim, _, token = idx.args
-    dim %= len(_shape_of(token))
+    _, dim, _, token = index_write(idx)
+    cache = written_buffer(idx)
     length = residual_length
     contents = fetch_attr(model, cache.target)
     if contents.shape[dim] % length:
@@ -734,19 +739,18 @@ def _split_prompt_write(
         head = graph.call_function(_SLICE, (token, dim, 0, done))
         rest = graph.call_function(_SLICE, (token, dim, done, total))
         positions = graph.call_function(
-            torch.ops.aten.arange.default, (done,), device
+            torch.ops.aten.arange.start_step, (0, done), device
         )
         slots = graph.call_function(
-            torch.ops.aten.arange.default, (tail,), device
+            torch.ops.aten.arange.start_step, (0, tail), device
         )
-        tail_write = graph.call_function(
-            _INDEX_COPY, (residual_attr, dim, slots, rest)
-        )
+        tail_write = index_put_along(graph, residual_attr, dim, slots, rest)
         for n in (total, chunks, done, tail, head, rest, positions, slots):
             _stamp_fake(n, fake_mode, idx)
         _stamp_fake(tail_write, fake_mode, idx)
-    idx.update_arg(2, positions)
-    idx.update_arg(3, head)
+    _stamp_fake(write_back(model, residual_attr, tail_write), fake_mode)
+    idx.update_arg(1, [None] * dim + [positions])
+    idx.update_arg(2, head)
     _stamp_fake(idx, fake_mode)
     logger.info(
         f"Split the prompt's write of {cache.target}: whole {length}-position "
@@ -758,27 +762,30 @@ def _split_one_cache(
     model: GraphModule,
     idx: Node,
     residual_length: int,
-    relayouts,
-    consumer: Node,
-    reader: Node,
-    index: int,
+    readers,
     stamp,
     context_len: Optional[int],
 ) -> Node:
     """Split the cache written by ``idx`` (see ``split_kv_cache`` and
     ``split_token_blocked_caches``).
 
+    Every reader of the cache gets the residual's half beside the main
+    cache's: a cache that keys and values share is read by two attention
+    matmuls, each joining the residual its own way.  The chunk fold
+    follows the last of them.
+
     Args:
         model: The graph module.
         idx: The cache write.
         residual_length: Positions per chunk.
-        relayouts: The relayout ops from ``idx`` down to where the cache
-            enters ``consumer`` in full precision, in graph order.
-        consumer: The attention matmul or attention node reading the cache.
-        reader: The node the cache enters at ``reader.args[index]``:
-            ``consumer`` itself before quantization, the operand's
-            ``quantize_mx`` after it.
-        index: That argument's position.
+        readers: Each reader of the cache, as ``(relayouts, consumer,
+            reader, index)``: the relayout ops from ``idx`` down to where
+            the cache enters ``consumer`` in full precision, in graph
+            order; the attention matmul or attention node reading the
+            cache; the node the cache enters at ``reader.args[index]``
+            (``consumer`` itself before quantization, the operand's
+            ``quantize_mx`` after it); and that argument's position.  An
+            attention node reads the cache alone.
         stamp: ``stamp(node, like=None)`` gives a node built here its value
             (and with ``like``, ``like``'s module scope): from the fake mode
             on a graph fresh from export, by shape propagation on one
@@ -788,27 +795,40 @@ def _split_one_cache(
             they are and the residual empty.
 
     Returns:
-        The node joining the two halves of the attention.
+        The node joining the two halves of the first reader's attention.
 
     Raises:
         ValueError: The cache is not a whole number of residuals long, a
             step writes more positions than the residual holds, or the
-            position axis does not reach the matmul's output or reduction
+            position axis does not reach a matmul's output or reduction
             axis.
+        NotImplementedError: An attention node reads the cache beside
+            another reader.
     """
     graph = model.graph
-    cache, dim, index_arg, _ = idx.args
+    cache, dim, index_arg, _ = index_write(idx)
+    if written_buffer(idx) is not cache:
+        raise NotImplementedError(
+            f"{written_buffer(idx).target}: a step's write over contents "
+            "other than the cache's own (a refill before it) is not split"
+        )
     length = residual_length
-    operand = reader.args[index]
-    dim = dim % len(_shape_of(idx))
-    attention = consumer.target in _ATTENTION_OPS
+    attention = any(r[1].target in _ATTENTION_OPS for r in readers)
+    if attention and len(readers) > 1:
+        raise NotImplementedError(
+            f"{cache.target}: read by an attention node and by "
+            f"{len(readers) - 1} other reader(s): such a cache is not split"
+        )
 
-    # Follow the written axis down to the matmul's right operand: reaching
+    # Follow the written axis down to each matmul's right operand: reaching
     # its last dim makes the residual's scores replace a window of the main
     # scores; reaching the reduction dim makes them add.  An attention node
     # takes the residual as operands and joins it itself.
-    join = None
-    if not attention:
+    joins = []
+    for relayouts, consumer, reader, index in readers:
+        if attention:
+            break
+        operand = reader.args[index]
         axis_of = {idx: dim}
         for n in relayouts:
             src = next(a for a in n.all_input_nodes if a in axis_of)
@@ -828,6 +848,7 @@ def _split_one_cache(
                 "attention matmul's operand is neither its output nor its "
                 "reduction axis"
             )
+        joins.append((relayouts, consumer, operand, axis_of, join))
 
     # Split the contents: completed chunks stay, zeros above them; the tail
     # moves into the residual buffer.
@@ -877,12 +898,14 @@ def _split_one_cache(
             torch.ops.aten.remainder.Scalar, (first, length)
         )
         chunk = graph.call_function(
-            torch.ops.aten.floor_divide.default, (first, length)
+            torch.ops.aten.div.Tensor_mode,
+            (first, length),
+            {"rounding_mode": "floor"},
         )
         base = graph.call_function(torch.ops.aten.mul.Tensor, (chunk, length))
         arange = graph.call_function(
-            torch.ops.aten.arange.default,
-            (length,),
+            torch.ops.aten.arange.start_step,
+            (0, length),
             {"dtype": torch.int64, "device": device},
         )
         offsets = graph.call_function(torch.ops.aten.add.Tensor, (base, arange))
@@ -890,8 +913,8 @@ def _split_one_cache(
         slots = last = slot
         if tokens > 1:
             steps = graph.call_function(
-                torch.ops.aten.arange.default,
-                (tokens,),
+                torch.ops.aten.arange.start_step,
+                (0, tokens),
                 {"dtype": torch.int64, "device": device},
             )
             slots = graph.call_function(
@@ -905,12 +928,18 @@ def _split_one_cache(
         new_nodes.append(pred)
         for n in new_nodes:
             stamp(n, idx)
-    idx.replace_all_uses_with(cache)
+    # The write now fills the residual, which the end of the graph copies
+    # back; the cache's own contents are what its readers read.
+    back = written_back(graph, cache.target)
+    idx.replace_all_uses_with(cache, delete_user_cb=lambda u: u is not back)
     idx.update_arg(0, residual_attr)
-    idx.update_arg(2, slots)
+    idx.update_arg(1, [None] * dim + [slots])
     stamp(idx)
+    back.update_arg(0, residual_attr)
+    stamp(back)
 
     if attention:
+        ((relayouts, consumer, reader, index),) = readers
         joined = _split_attention_operand(
             model,
             consumer,
@@ -929,12 +958,54 @@ def _split_one_cache(
         )
         return joined
 
-    # The residual half: the same relayouts and matmul, over the residual's
-    # ``R`` positions, in full precision, right after the main matmul so
-    # the quantizer counts them main, residual, main, residual within the
-    # layer.  The main half now reads the cache where it read the write.  A
-    # matmul that read the write directly (no relayout: multi-head
-    # attention's values) keeps it.
+    joined = [
+        _join_residual(model, cache, idx, length, offsets, stamp, *join)
+        for join in joins
+    ]
+    # The fold follows every read of the main cache.  The prompt store
+    # zeroes the stored buffers past its chunks when a reader adds the
+    # residual's values to the main cache's.
+    order = {n: i for i, n in enumerate(graph.nodes)}
+    last = max(joined, key=order.__getitem__)
+    kinds = {join[-1] for join in joins}
+    kind = "sum" if "sum" in kinds else "scores"
+    _fold_chunk(model, cache, dim, idx, offsets, pred, last, kind, stamp)
+    logger.info(
+        f"Split {cache.target} into {length}-position chunks and a residual, "
+        f"which {len(joins)} reader(s) join to the main attention "
+        f"({', '.join(sorted(kinds))})"
+    )
+    return joined[0]
+
+
+def _join_residual(
+    model,
+    cache,
+    idx,
+    length,
+    offsets,
+    stamp,
+    relayouts,
+    consumer,
+    operand,
+    axis_of,
+    join,
+):
+    """Give attention matmul ``consumer`` the residual's half of the cache it
+    reads: the same relayouts and matmul over the residual's ``length``
+    positions, in full precision, right after the main matmul (so the
+    quantizer counts them main, residual, main, residual within the layer),
+    whose scores replace a window of the main scores (``join`` "scores")
+    or whose output adds to the main one ("sum").  The main half reads the
+    cache (``cache``, its ``get_attr``) where it read the write ``idx``,
+    which now fills the residual; a matmul that read the write directly
+    (no relayout: multi-head attention's values) keeps it.
+
+    Returns:
+        The node joining the two halves, which ``consumer``'s readers now
+        read.
+    """
+    graph = model.graph
     remap = {cache: idx, idx: idx}
     lhs = _full_precision(consumer.args[0])
     with graph.inserting_before(consumer.next):
@@ -961,9 +1032,12 @@ def _split_one_cache(
             )
             stamp(residual_matmul, consumer)
         if join == "scores":
-            joined = graph.call_function(
-                torch.ops.aten.index_copy.default,
-                (consumer, -1, offsets, residual_matmul),
+            joined = index_put_along(
+                graph,
+                consumer,
+                len(_shape_of(consumer)) - 1,
+                offsets,
+                residual_matmul,
             )
         else:
             joined = graph.call_function(
@@ -972,12 +1046,6 @@ def _split_one_cache(
         stamp(joined, consumer)
     consumer.replace_all_uses_with(
         joined, delete_user_cb=lambda u: u is not joined
-    )
-    _fold_chunk(model, cache, dim, idx, offsets, pred, joined, join, stamp)
-    how = "replaces a window of" if join == "scores" else "adds to"
-    logger.info(
-        f"Split {cache.target} into {length}-position chunks and a residual; "
-        f"the residual {how} the main attention"
     )
     return joined
 
@@ -1007,17 +1075,21 @@ def quantizes_kv_cache(model: GraphModule, quantizer) -> bool:
         for n in model.graph.nodes
         if "quantization_annotation" in n.meta
     ]
+    caches = kv_caches(model)
     for annotation in annotations:
         for operand, qspec in annotation.input_qspec_map.items():
             if qspec is None:
                 continue
-            # A cache is the first input of its write and of each relayout.
-            while (
-                operand.target is _INDEX_COPY
-                or len(operand.all_input_nodes) == 1
-            ):
-                operand = operand.all_input_nodes[0]
-            if _KV_CACHE.match(str(operand.target)):
+            # A cache is what its write writes, and the input of each
+            # relayout.
+            while True:
+                if (written := written_contents(operand)) is not None:
+                    operand = written
+                elif len(operand.all_input_nodes) == 1:
+                    operand = operand.all_input_nodes[0]
+                else:
+                    break
+            if operand.op == "get_attr" and operand.target in caches:
                 return True
     return False
 
@@ -1074,15 +1146,20 @@ def split_kv_cache(
         for n in graph.nodes
         if isinstance(n.meta.get("val"), FakeTensor)
     )
+    # Its cache writes in the functional form ``transform()`` gives every
+    # write, which the split code reads and writes.
+    functionalize_buffer_writes(model)
+    caches = kv_caches(model)
+
+    def stamp(node, like=None):
+        _stamp_fake(node, fake_mode, like)
+
     count = 0
     for idx in list(graph.nodes):
-        if (
-            not _writes_buffer(idx)
-            or _KV_CACHE.match(str(idx.args[0].target)) is None
-        ):
+        if not _writes_buffer(idx) or idx.args[0].target not in caches:
             continue
         before = set(graph.nodes)
-        if idx.users:
+        if contents_readers(idx):
             relayouts, consumer = _attention_cone(idx)
             if consumer is None:
                 raise ValueError(
@@ -1102,11 +1179,8 @@ def split_kv_cache(
                 model,
                 idx,
                 residual_length,
-                relayouts,
-                consumer,
-                consumer,
-                index,
-                lambda node, like=None: _stamp_fake(node, fake_mode, like),
+                [(relayouts, consumer, consumer, index)],
+                stamp,
                 context_len,
             )
         else:
@@ -1121,17 +1195,52 @@ def split_kv_cache(
     return count
 
 
-def _quantized_cache_read(codes: Node):
+def main_cache_reads(gm):
+    """The reads of a split decode graph's main KV caches.
+
+    Every KV cache (``kv_caches``) is written.  A split cache's main
+    buffer is written only by the fold of a completed chunk, an
+    ``index_put`` of a ``where``, and read apart from it; a residual,
+    like an unsplit cache, takes each step's tokens straight from its
+    write, and is no main cache.
+
+    Returns:
+        ``(reads, folded)``: ``(get_attr node, "key" or "value")`` of each
+        read of a main cache, and the targets of the caches a fold writes,
+        empty for a graph not split.
+    """
+    caches = kv_caches(gm)
+    direct, folded, reads = set(), set(), []
+    for node in gm.graph.nodes:
+        if node.op != "get_attr" or node.target not in caches:
+            continue
+        writes = [
+            user
+            for user in node.users
+            if _writes_buffer(user) and index_write(user)[0] is node
+        ]
+        for write in writes:
+            if index_write(write)[3].target is torch.ops.aten.where.self:
+                folded.add(node.target)
+            else:
+                direct.add(node.target)
+        if not writes:
+            reads.append((node, caches[node.target]))
+    return [(n, kind) for n, kind in reads if n.target not in direct], folded
+
+
+def _quantized_cache_read(caches, codes: Node):
     """``(write, quantize, relayouts)`` when ``codes``, an attention operand,
-    is the output of a ``quantize_mx`` reading a KV cache write through
-    relayouts (``_relayout_path``, nearest the quantize first); else None."""
+    is the output of a ``quantize_mx`` reading a write of a KV cache, one
+    of ``caches`` (``kv_caches``), through relayouts (``_relayout_path``,
+    nearest the quantize first); else None."""
     if codes.target is not operator.getitem:
         return None
     q = codes.args[0]
     if q.target is not _QUANTIZE_MX:
         return None
     src, path, _ = _relayout_path(q.args[0], tuple(q.args[2]), q.args[3])
-    if not _writes_buffer(src) or not _KV_CACHE.match(str(src.args[0].target)):
+    if not _writes_buffer(src) or written_buffer(src).target not in caches:
         return None
     return src, q, path
 
@@ -1141,8 +1250,8 @@ def _token_blocked(write: Node, q: Node) -> bool:
     of them than a step writes, so a token lands mid-block."""
     rank = len(_shape_of(write))
     _, _, axes = _relayout_path(q.args[0], tuple(q.args[2]), q.args[3])
-    dim = write.args[1] % rank
-    tokens = _shape_of(write.args[2])[0]
+    _, dim, index, _ = index_write(write)
+    tokens = _shape_of(index)[0]
     return any(a % rank == dim for a in axes) and tokens < q.args[3]
 
 
@@ -1154,11 +1263,13 @@ def split_token_blocked_caches(model: GraphModule, lanes: int) -> int:
     A cache written a few positions at a time and read through a
     microscaling quantize whose blocks run along the positions cannot be
     stored quantized as it is written: a token lands mid-block.  Such a
-    cache gets a residual of lcm(block size, ``lanes``) positions, and
-    under flash attention, which takes one window for both, the layer's
-    other cache splits with it.  The attention reads the main cache
-    through its quantize, as before, and the residual in full precision;
-    the chunk's masked write-back follows the attention, for
+    cache gets a residual of the lcm of ``lanes`` and every such read's
+    block size, so each read's blocks tile it, and under flash attention,
+    which takes one window for both, the layer's other cache splits with
+    it.  Every attention read of the cache -- both matmuls, when keys and
+    values share one cache -- reads the main cache through its quantize, as
+    before, and the residual in full precision; the chunk's masked
+    write-back follows the last of them, for
     ``fuse_quantize_dequantize_with_producer`` to make the cache write.  A
     graph already split, or whose writes fill whole blocks (a prompt), is
     left as it is.  The main cache keeps its contents; the residual starts
@@ -1173,8 +1284,15 @@ def split_token_blocked_caches(model: GraphModule, lanes: int) -> int:
 
     Raises:
         ValueError: As ``split_kv_cache`` raises.
+        NotImplementedError: A split cache is also read other than through
+            a microscaling attention operand, or by a flash attention
+            beside another reader.
     """
     graph = model.graph
+    caches = kv_caches(model)
+    # Every quantized read of a cache write, by the write: ``(consumer,
+    # quantize, relayouts)``.
+    reads_of = {}
     found = {}
     for consumer in list(graph.nodes):
         if consumer.target is _SDPA_MX:
@@ -1183,22 +1301,26 @@ def split_token_blocked_caches(model: GraphModule, lanes: int) -> int:
             operands = consumer.args[1:2]
         else:
             continue
-        reads = [_quantized_cache_read(a) for a in operands]
+        reads = [_quantized_cache_read(caches, a) for a in operands]
         reads = [r for r in reads if r is not None]
+        for write, q, path in reads:
+            reads_of.setdefault(write, []).append((consumer, q, path))
         blocked = [
             q.args[3]
             for write, q, _ in reads
-            if not hasattr(model, f"{write.args[0].target}_residual")
+            if not hasattr(model, f"{written_buffer(write).target}_residual")
             and _token_blocked(write, q)
         ]
         if not blocked:
             continue
-        length = math.lcm(max(blocked), lanes)
+        length = math.lcm(*blocked, lanes)
         # Flash attention splits a layer's key and value caches together.
-        for write, q, path in (
+        # A cache read by several consumers takes a residual that suits
+        # every read.
+        for write, _, _ in (
             reads if consumer.target is _SDPA_MX else reads[:1]
         ):
-            found[write] = (q, path, consumer, length)
+            found[write] = math.lcm(found.get(write, 1), length)
 
     def stamp(node, like=None):
         for key in ("nn_module_stack", "source_fn_stack"):
@@ -1208,25 +1330,64 @@ def split_token_blocked_caches(model: GraphModule, lanes: int) -> int:
 
     # A flash attention node is rebuilt by the split of its first cache.
     rebuilt = {}
-    for write, (q, path, consumer, length) in found.items():
-        consumer = rebuilt.get(consumer, consumer)
+    for write, length in found.items():
+        readers = reads_of[write]
+        served = {path[-1] if path else q for _, q, path in readers}
+        for user in contents_readers(write):
+            if user not in served:
+                raise NotImplementedError(
+                    f"{written_buffer(write).target}: {user.name} reads the "
+                    "cache other than through a microscaling attention "
+                    "operand, which a split cache cannot hand its residual"
+                )
         joined = _split_one_cache(
             model,
             write,
             length,
-            list(reversed(path)),
-            consumer,
-            q,
-            0,
+            [
+                (list(reversed(path)), rebuilt.get(consumer, consumer), q, 0)
+                for consumer, q, path in readers
+            ],
             stamp,
             None,
         )
-        rebuilt[consumer] = joined
+        rebuilt[readers[0][0]] = joined
     if found:
         graph.eliminate_dead_code()
         graph.lint()
         model.recompile()
     return len(found)
+
+
+def _same_quantize(model: GraphModule, a: Node, b: Node) -> bool:
+    """Whether quantizes ``a`` and ``b`` give one result from one input: the
+    same op and stored dtype, and every other argument of the same value (a
+    constant scale, zero point or table compared by its contents)."""
+    if a.target is not b.target or a.meta.get("dtype") != b.meta.get("dtype"):
+        return False
+    if a.args[0] is not b.args[0] or len(a.args) != len(b.args):
+        return False
+    if a.kwargs.keys() != b.kwargs.keys():
+        return False
+    pairs = [*zip(a.args[1:], b.args[1:])]
+    pairs += [(a.kwargs[key], b.kwargs[key]) for key in a.kwargs]
+    for x, y in pairs:
+        if x is y:
+            continue
+        constants = all(
+            isinstance(v, Node) and v.op == "get_attr" for v in (x, y)
+        )
+        if not constants:
+            if isinstance(x, Node) or isinstance(y, Node) or x != y:
+                return False
+            continue
+        x_value, y_value = constant_value(model, x), constant_value(model, y)
+        if x_value.dtype != y_value.dtype or x_value.shape != y_value.shape:
+            return False
+        # A table holds NaN codes, which equal each other here.
+        if not torch.allclose(x_value, y_value, rtol=0, atol=0, equal_nan=True):
+            return False
+    return True
 
 
 def _fold_quantize_into_cache(
@@ -1250,13 +1411,39 @@ def _fold_quantize_into_cache(
     stored format is recorded in ``formats`` by cache name
     (``CacheFormat``), for a prefill to fill the cache alike.
 
+    Only when the quantize is the write's one reader, too.  The folded
+    cache holds this quantize's outputs alone, and its full-precision
+    contents are written no more.  A second quantize of the same value that
+    is this one -- the same op, every argument of the same value -- is
+    merged into it first, so keys and values sharing one cache, quantized
+    alike, read one stored cache.  Any other reader of the write (a
+    quantize that differs) still needs the full-precision contents, so
+    such a cache stays as it is.
+
     Returns:
         The quantize the token now takes, or ``None`` if nothing folded.
+
+    Raises:
+        NotImplementedError: The write lands on contents other than the
+            cache's own (a refill before it), which the bake would miss.
     """
 
     graph = model.graph
     idx, prelude = _cache_write_below(node)
     if idx is None:
+        return None
+    for other in list(node.args[0].users):
+        if other is not node and _same_quantize(model, other, node):
+            other.replace_all_uses_with(node)
+            graph.erase_node(other)
+    chain = [idx, *reversed(prelude), node]
+    if any(
+        contents_readers(value) != [reader]
+        for value, reader in zip(chain, chain[1:])
+    ):
+        logger.debug(
+            f"Skip folding {node}: the cache write has another reader."
+        )
         return None
 
     plain = node.target is _QUANTIZE
@@ -1271,14 +1458,20 @@ def _fold_quantize_into_cache(
         blocked = node.args[2]
 
     rank = len(node.args[0].value.shape)
-    dim = idx.args[1] % rank
+    base, dim, positions, token = index_write(idx)
+    cache = written_buffer(idx)
+    if base is not cache:
+        raise NotImplementedError(
+            f"{cache.target}: a quantized cache write over contents other "
+            f"than the cache's own ({base.name}, a refill before it) is not "
+            "folded into the cache"
+        )
     if any(a % rank == dim for a in blocked):
         # Blocked along the written axis a token lands mid-block, so the
         # cache cannot be baked whole.
         logger.debug(f"Skip folding {node}: blocked along the written axis.")
         return None
 
-    cache = idx.args[0]
     q_args = node.args[1:]
 
     # Bake the cache: the same pad + quantize, run once, on its contents.
@@ -1300,7 +1493,6 @@ def _fold_quantize_into_cache(
             propagate_shape(buffer, model)
 
         # The token pays for the pad and the quantize now, in its own right.
-        token = idx.args[3]
         for op in reversed(prelude):
             token = graph.call_function(op.target, (token, *op.args[1:]))
             propagate_shape(token, model)
@@ -1320,31 +1512,34 @@ def _fold_quantize_into_cache(
             if not plain:
                 part = graph.call_function(operator.getitem, (new_q, i))
                 _typed(model, part, old.meta.get("dtype", None))
-            written = graph.call_function(
-                _INDEX_COPY, (buffers[i], idx.args[1], idx.args[2], part)
-            )
+            written = index_put_along(graph, buffers[i], dim, positions, part)
             _typed(model, written, old.meta.get("dtype", None))
         buffers[i].meta["dtype"] = old.meta.get("dtype", None)
         old.replace_all_uses_with(written)
+        write_back(model, buffers[i], written)
     if not prelude:
-        formats[cache.target] = CacheFormat(
-            cache=cache.target,
-            dim=dim,
-            op=node.target,
-            args=tuple(q_args),
-            dtype=node.meta.get("dtype"),
-            part_dtypes={i: old.meta.get("dtype") for i, old in outs.items()},
-            buffers=buffers,
-            scale_qmap=None,
-            zero_tail=False,
-            residual=None,
-            branch=None,
-        )
+        formats[cache.target] = [
+            CacheFormat(
+                cache=cache.target,
+                dim=dim,
+                op=node.target,
+                args=tuple(q_args),
+                dtype=node.meta.get("dtype"),
+                part_dtypes={
+                    i: old.meta.get("dtype") for i, old in outs.items()
+                },
+                buffers=buffers,
+                scale_qmap=None,
+                zero_tail=False,
+                residual=None,
+                branch=None,
+            )
+        ]
 
-    # The old write mutates a buffer nothing reads now, but ``index_copy_`` is
-    # side-effecting, so dead-code elimination will not collect it -- nor the
-    # cache it keeps alive.  Erase the cone by hand, users first.
-    for n in dict.fromkeys([*outs.values(), node, *prelude, idx, cache]):
+    # The cache is written no more: its copy back goes, then the cone of
+    # the old write, users first.
+    graph.erase_node(written_back(graph, cache.target))
+    for n in dict.fromkeys([*outs.values(), node, *prelude, idx, base]):
         if not n.users:
             graph.erase_node(n)
     return new_q
@@ -1355,13 +1550,14 @@ class _FoldBranch:
     the decode emitter of ``_store_chunk``.
 
     On a chunk-completing step the ``true`` branch quantizes the residual
-    and stores the outputs into the baked cache buffers at the chunk's own
-    entries; the ``false`` branch is empty.  Both take the same operands,
-    positionally: a top-level node the ``true`` branch reads gets a
-    placeholder in each (``placeholder``).  Nodes are built in the ``true``
-    graph ahead of its output and shape-propagated as they are made, on
-    copies of the operands' values, so a store executed during propagation
-    never reaches the module's buffers.
+    and writes the outputs into the baked cache buffers' contents at the
+    chunk's own entries; the ``false`` branch leaves them as they are.
+    Both take the same operands, positionally: a top-level node the
+    ``true`` branch reads gets a placeholder in each (``placeholder``).
+    Both return the written buffers' contents, which the top-level graph
+    copies back into the buffers (``write_back``).  Nodes are built in the
+    ``true`` graph ahead of its output and shape-propagated as they are
+    made.
     """
 
     def __init__(self, model: GraphModule, cache: str, chunk_index: Node):
@@ -1375,6 +1571,8 @@ class _FoldBranch:
         self.true = GraphModule(torch.nn.Module(), Graph())
         self.false = GraphModule(torch.nn.Module(), Graph())
         self.outputs = [g.graph.output((0,)) for g in (self.true, self.false)]
+        # Each written buffer's contents in the ``true`` branch.
+        self.contents = {}
         self.last_placeholder = [None, None]
         self.handles = []
         for prefix, branch in (
@@ -1426,9 +1624,9 @@ class _FoldBranch:
         return _typed(self.true, node, dtype)
 
     def store(self, source: Node, buffer: Node, axis: int) -> Node:
-        """Store ``source``, a chunk-sized branch value, into ``buffer``, a
-        baked cache buffer, at the chunk's own entries along ``axis``:
-        ``index_copy_`` at the ``span`` entries from ``chunk_index * span``,
+        """Write ``source``, a chunk-sized branch value, into the contents
+        of ``buffer``, a baked cache buffer, at the chunk's own entries
+        along ``axis``: the ``span`` entries from ``chunk_index * span``,
         ``span`` being the entries a chunk covers there."""
         span = source.value.shape[axis]
         if span not in self.offsets:
@@ -1447,11 +1645,15 @@ class _FoldBranch:
                     "device": fetch_attr(self.model, buffer.target).device,
                 },
             )
-        return self.call(
-            _INDEX_COPY,
-            (self.placeholder(buffer), axis, self.offsets[span], source),
-            dtype=buffer.meta.get("dtype"),
+        base = self.contents.get(buffer) or self.placeholder(buffer)
+        with self.graph.inserting_before(self.outputs[0]):
+            written = index_put_along(
+                self.graph, base, axis, self.offsets[span], source
+            )
+        self.contents[buffer] = _typed(
+            self.true, written, buffer.meta.get("dtype")
         )
+        return written
 
     def place(self, predicate, before: Node) -> None:
         """Put the ``cond`` running the branches on ``predicate`` into the
@@ -1483,6 +1685,30 @@ class _FoldBranch:
             del self.placeholders[node]
             self.operands.remove(node)
         self.cond.args = (*self.cond.args[:3], tuple(self.operands))
+        if self.contents:
+            self.return_contents()
+
+    def return_contents(self) -> None:
+        """Make both branches return the written buffers' contents -- the
+        ``true`` branch's writes, the ``false`` branch's placeholders as
+        they came in -- and the top-level graph copy each back into its
+        buffer."""
+        buffers = list(self.contents)
+        self.outputs[0].args = (tuple(self.contents[b] for b in buffers),)
+        self.outputs[1].args = (
+            tuple(self.placeholders[b][1] for b in buffers),
+        )
+        values = tuple(self.contents[b].value for b in buffers)
+        set_node_value(self.cond, values)
+        graph = self.model.graph
+        last = self.cond
+        for k, buffer in enumerate(buffers):
+            with graph.inserting_after(last):
+                contents = graph.call_function(operator.getitem, (self.cond, k))
+            contents.meta["dtype"] = buffer.meta.get("dtype")
+            set_node_value(contents, values[k])
+            write_back(self.model, buffer, contents)
+            last = contents
 
 
 @dataclass
@@ -1511,7 +1737,9 @@ class _Reencode:
 class CacheFormat:
     """How a split KV cache stores a chunk quantized: the description both
     the decode graph's fold and the prefill's prompt store emit their ops
-    from (``_store_chunk``).
+    from (``_store_chunk``).  A cache is stored in one format per distinct
+    quantized read of it (``meta["cache_formats"]`` lists them by cache);
+    the formats of one cache share its residual and fold.
 
     ``op`` quantizes a full-precision chunk with ``args`` after its input,
     returning ``dtype``; ``buffers`` are the baked buffers each output
@@ -1545,13 +1773,16 @@ class CacheFormat:
 
 def _fold_write(graph: Graph, target: str) -> Optional[Node]:
     """The masked write-back ``split_kv_cache`` left on cache ``target``:
-    ``index_copy_(cache, dim, offsets, where(pred, residual, window))``."""
+    ``index_put(cache, [.., offsets], where(pred, residual, window))``."""
     for n in graph.nodes:
+        if not _writes_buffer(n):
+            continue
+        _, _, _, value = index_write(n)
+        cache = written_buffer(n)
         if (
-            _writes_buffer(n)
-            and n.args[0].target == target
-            and isinstance(n.args[3], Node)
-            and n.args[3].target is torch.ops.aten.where.self
+            cache.target == target
+            and isinstance(value, Node)
+            and value.target is torch.ops.aten.where.self
         ):
             return n
     return None
@@ -1584,6 +1815,12 @@ def _fold_quantize_into_split_cache(
     multiple of the block size, and a plain quantize's scale is a constant,
     so this is the arithmetic the sweep did, on the chunk alone.
 
+    A cache read through several quantizes -- keys and values sharing one
+    cache, blocked along different axes -- is stored in each one's format,
+    by one fold: the formats share its ``cond`` and residual, and the
+    masked write-back of the full-precision cache goes once no read of the
+    main cache is left.
+
     Returns:
         ``True`` if ``node`` read a split cache and was folded.
 
@@ -1611,9 +1848,8 @@ def _fold_quantize_into_split_cache(
         names = _OUTPUT_NAMES[node.target]
         outs = {u.args[1]: u for u in node.users}
 
-    _, dim, offsets, folded = write.args
+    _, dim, offsets, folded = index_write(write)
     residual = folded.args[1]
-    dim %= cache.value.ndim
     length = residual.value.shape[dim]
     block_size = get_arg_value(node, 4, "block_size") if plain else node.args[3]
     if block_size is not None and length % block_size:
@@ -1652,37 +1888,14 @@ def _fold_quantize_into_split_cache(
         _typed(model, buffers[i], old.meta.get("dtype"))
         old.replace_all_uses_with(buffers[i])
 
-    # The chunk index and the completing-step predicate as control-
-    # processor scalars.  ``scalarize_single_elements`` has usually
-    # already made the offsets an ``arange`` from ``c * R`` and the
-    # predicate a host-written ``full``; otherwise they are read out.
-    with graph.inserting_before(write):
-        if offsets.target is torch.ops.aten.arange.start_step:
-            chunk_index = graph.call_function(
-                operator.floordiv, (offsets.args[0], length)
-            )
-            new_nodes = (chunk_index,)
-        else:
-            first = graph.call_function(_SLICE, (offsets, 0, 0, 1))
-            chunk_tensor = graph.call_function(
-                torch.ops.aten.floor_divide.default, (first, length)
-            )
-            chunk_index = graph.call_function(
-                torch.ops.aten._local_scalar_dense.default, (chunk_tensor,)
-            )
-            new_nodes = (first, chunk_tensor, chunk_index)
-        flag = folded.args[0]
-        if flag.target is torch.ops.aten.full.default:
-            predicate = flag.args[1]
-        else:
-            predicate = graph.call_function(
-                torch.ops.aten._local_scalar_dense.default, (flag,)
-            )
-            new_nodes = (*new_nodes, predicate)
-        for n in new_nodes:
-            propagate_shape(n, model)
-
-    branch = _FoldBranch(model, cache.target, chunk_index)
+    # A cache read in two formats (keys and values sharing it) folds once
+    # per format, into one fold: each format's buffers take the completed
+    # chunk on the same steps.
+    shared = next((f for f in folds.values() if f.cache == cache.target), None)
+    if shared is not None:
+        branch = shared.branch
+    else:
+        branch = _new_fold_branch(model, cache, write, offsets, folded, length)
     fold = CacheFormat(
         cache=cache.target,
         dim=dim,
@@ -1700,17 +1913,32 @@ def _fold_quantize_into_split_cache(
         residual=residual,
         branch=branch,
     )
-    branch.place(predicate, before=write)
-
-    # The masked write-back's own reads -- the ``where``, the window it
-    # selects from the cache, and the handle on the cache -- then the
-    # quantize and its outputs.
-    dead = (folded, folded.args[2], write.args[0], *outs.values(), node)
-    graph.erase_node(write)
-    for n in dict.fromkeys(dead):
-        if not n.users:
-            graph.erase_node(n)
     folds[buffers[len(names) - 1].target] = fold
+
+    # The main cache is written no more once no read of it is left: then
+    # the masked write-back goes, with its own reads -- the ``where``, the
+    # window it selects from the cache, and the handle on the cache -- then
+    # the quantize and its outputs.
+    handle = write.args[0]
+    own = {write, folded, folded.args[2], node}
+    reads = [
+        user
+        for read in graph.find_nodes(op="get_attr", target=cache.target)
+        if read is not handle
+        for user in read.users
+        if user not in own
+    ]
+    if not reads:
+        dead = (folded, folded.args[2], handle, *outs.values(), node)
+        graph.erase_node(written_back(graph, cache.target))
+        graph.erase_node(write)
+        for n in dict.fromkeys(dead):
+            if not n.users:
+                graph.erase_node(n)
+    else:
+        for n in (*outs.values(), node):
+            if not n.users:
+                graph.erase_node(n)
     logger.info(
         f"Folded {cache.target}: baked quantized, {length}-position chunks "
         "quantized on their fold"
@@ -1718,54 +1946,45 @@ def _fold_quantize_into_split_cache(
     return True
 
 
-def sink_cache_folds(model: GraphModule) -> GraphModule:
-    """Move each split cache's fold below the last reader of the buffers it
-    writes.
-
-    The fold's ``cond`` stands where the eager graph wrote the chunk back:
-    after the attention read the cache.  Operator fusion can carry a read
-    past it, since a fused group lands at its last op and the GEMV reading
-    the cache may fuse with ops that follow the fold.  A read after the
-    fold would see the completing chunk in both the main cache and the
-    residual, so the ``cond`` and its branch handles go back after the
-    last reader of any buffer the ``true`` branch writes in place.
-
-    Runs at the end of ``fuse_operator``.
-
-    Args:
-        model: The graph module to reorder in place.
-
-    Returns:
-        ``model``, reordered in place.
-    """
+def _new_fold_branch(model, cache, write, offsets, folded, length):
+    """The branch of split cache ``cache``'s fold, placed on the step that
+    completes a chunk: the chunk index and the completing-step predicate,
+    computed as control-processor scalars from the masked write-back
+    ``write`` of ``folded``, ``where(pred, residual, window)``, at
+    ``offsets``, ``length`` positions a chunk."""
     graph = model.graph
-    for cond in list(graph.nodes):
-        if cond.target is not _COND:
-            continue
-        true_graph = getattr(model, cond.args[1].target).graph
-        placeholders = [n for n in true_graph.nodes if n.op == "placeholder"]
-        written = {
-            cond.args[3][placeholders.index(n.args[0])].target
-            for n in true_graph.nodes
-            if n.target is _INDEX_COPY
-        }
-        last = cond
-        for n in graph.nodes:
-            if n.op != "get_attr" or n.target not in written:
-                continue
-            for user in n.users:
-                if user > last:
-                    last = user
-        if last is cond:
-            continue
-        reader = last
-        for moved in (*cond.args[1:3], cond):
-            last.append(moved)
-            last = moved
-        logger.info(f"Sunk {cond} below {reader}")
-    graph.lint()
-    model.recompile()
-    return model
+
+    # The chunk index and the completing-step predicate as control-
+    # processor scalars.  ``scalarize_single_elements`` has usually
+    # already made the offsets an ``arange`` from ``c * R``; otherwise
+    # the chunk index is read out, as the predicate is.
+    with graph.inserting_before(write):
+        if offsets.target is torch.ops.aten.arange.start_step:
+            chunk_index = graph.call_function(
+                operator.floordiv, (offsets.args[0], length)
+            )
+            new_nodes = (chunk_index,)
+        else:
+            first = graph.call_function(_SLICE, (offsets, 0, 0, 1))
+            chunk_tensor = graph.call_function(
+                torch.ops.aten.div.Tensor_mode,
+                (first, length),
+                {"rounding_mode": "floor"},
+            )
+            chunk_index = graph.call_function(
+                torch.ops.aten._local_scalar_dense.default, (chunk_tensor,)
+            )
+            new_nodes = (first, chunk_tensor, chunk_index)
+        predicate = graph.call_function(
+            torch.ops.aten._local_scalar_dense.default, (folded.args[0],)
+        )
+        new_nodes = (*new_nodes, predicate)
+        for n in new_nodes:
+            propagate_shape(n, model)
+
+    branch = _FoldBranch(model, cache.target, chunk_index)
+    branch.place(predicate, before=write)
+    return branch
 
 
 def _hoist_microscaling(
@@ -2042,12 +2261,38 @@ def _store_chunk(fmt: CacheFormat, emit, chunk: Node) -> None:
     block_size = re.quantize_args[2]
     scale_dtype = re.dtype[0]
     block_scale = emit.call(operator.getitem, (reencoded, 0), scale_dtype)
-    grid = block_scale
-    for axis, size in enumerate(scale.value.shape):
-        if grid.value.shape[axis] != size:
-            grid = _repeat(emit, grid, axis, block_size, scale_dtype)
+    # Divide by broadcasting: each blocked axis of the affine scale splits
+    # into (blocks, block_size) and the block scale's into (blocks, 1).
+    scale_shape = list(scale.value.shape)
+    split_scale_shape = []
+    split_block_shape = []
+    for axis, (size, blocks) in enumerate(
+        zip(scale_shape, block_scale.value.shape)
+    ):
+        if size == blocks:
+            split_scale_shape.append(size)
+            split_block_shape.append(blocks)
+            continue
+        if size != blocks * block_size:
+            raise NotImplementedError(
+                f"{fmt.cache}: axis {axis} of the affine scale has {size} "
+                f"entries, not {blocks} whole blocks of {block_size}"
+            )
+        split_scale_shape += [blocks, block_size]
+        split_block_shape += [blocks, 1]
     fused_dtype = re.buffers[0].meta["dtype"]
-    fused = emit.call(torch.ops.aten.div.Tensor, (scale, grid), fused_dtype)
+    split_scale = emit.call(
+        _RESHAPE, (scale, split_scale_shape), scale.meta.get("dtype")
+    )
+    split_block_scale = emit.call(
+        _RESHAPE, (block_scale, split_block_shape), scale_dtype
+    )
+    fused = emit.call(
+        torch.ops.aten.div.Tensor,
+        (split_scale, split_block_scale),
+        fused_dtype,
+    )
+    fused = emit.call(_RESHAPE, (fused, scale_shape), fused_dtype)
     if fmt.scale_qmap is not None:
         fused = emit.call(
             _QUANTIZE,
@@ -2083,6 +2328,8 @@ class _PromptStore:
         self.before = before
         self.constants = {}
         self.buffers = {}
+        # Each written buffer's contents, by name.
+        self.contents = {}
         self.offsets = {}
 
     def constant(
@@ -2165,8 +2412,9 @@ class _PromptStore:
         return _typed(self.model, node, dtype)
 
     def store(self, source: Node, buffer: Node, axis: int, start=0) -> Node:
-        """Store ``source`` into the decode graph's ``buffer`` from entry
-        ``start`` along ``axis``.
+        """Write ``source`` into the contents of the decode graph's
+        ``buffer`` from entry ``start`` along ``axis``, which the end of the
+        prefill copies back into the buffer.
 
         Raises:
             ValueError: The prefill holds another tensor under the
@@ -2193,7 +2441,7 @@ class _PromptStore:
             arange = Graph()
             arange.output(
                 arange.call_function(
-                    torch.ops.aten.arange.start,
+                    torch.ops.aten.arange.start_step,
                     (start, start + span),
                     {"device": device},
                 )
@@ -2203,36 +2451,50 @@ class _PromptStore:
                 torch.arange(start, start + span, device=device),
                 producer=GraphModule(torch.nn.Module(), arange),
             )
-        return self.call(
-            _INDEX_COPY,
-            (self.buffers[name], axis, self.offsets[start, span], source),
-            dtype=buffer.meta.get("dtype"),
+        if name not in self.contents:
+            # A write the prefill made already comes first.
+            back = written_back(self.model.graph, name)
+            self.contents[name] = (
+                self.buffers[name] if back is None else back.args[1]
+            )
+        base = self.contents[name]
+        with self.model.graph.inserting_before(self.before):
+            written = index_put_along(
+                self.model.graph, base, axis, self.offsets[start, span], source
+            )
+        self.contents[name] = _typed(
+            self.model, written, buffer.meta.get("dtype")
         )
+        write_back(self.model, self.buffers[name], written)
+        return written
 
 
 def store_prompt_chunks(
-    model: GraphModule, cache_formats: Mapping[str, CacheFormat]
+    model: GraphModule, cache_formats: Mapping[str, List[CacheFormat]]
 ) -> GraphModule:
     """Make a prefill graph write its prompt's whole chunks into the decode
-    graph's stored cache buffers, in the decode graph's own format.
+    graph's stored cache buffers, in the decode graph's own formats.
 
     The prefill writes each main cache in full precision at the constant
     positions ``0 .. n``: the prompt's whole chunks when ``split_kv_cache``
     split it, which wrote the tail into the residual, else the whole
     prompt.  For each cache named in ``cache_formats`` (the decode graph's
-    ``meta["cache_formats"]``), that write is replaced by the format's
-    quantize-and-store ops over the prompt's whole chunks (``_store_chunk``
-    through a ``_PromptStore``), so the prefill holds the decode graph's
-    buffers and fills them as the decode's own fold would; a tail past them
-    goes into the decode graph's residual.  Where the format says so
-    (``zero_tail``), every stored buffer is zeroed past the chunks, up to
-    the cache's end.  A write of no positions -- the chunks of a prompt
+    ``meta["cache_formats"]``), that write is replaced by each of its
+    formats' quantize-and-store ops over the prompt's whole chunks
+    (``_store_chunk`` through a ``_PromptStore``) -- a cache that keys and
+    values share is stored in two -- so the prefill holds the decode
+    graph's buffers and fills them as the decode's own fold would; a tail
+    past them goes into the decode graph's residual, which the formats
+    share.  Where a format says so (``zero_tail``), every buffer it stores
+    holds an empty cache past the chunks, up to the cache's end
+    (``_empty_fill``).  A write of no positions -- the chunks of a prompt
     shorter than one, or the tail of a prompt of whole chunks -- is
     dropped.
 
     Args:
         model: The transformed prefill graph, rewritten in place.
-        cache_formats: The decode graph's cache formats by cache name.
+        cache_formats: The decode graph's cache formats by cache name, the
+            formats each cache is stored in.
 
     Returns:
         ``model``.
@@ -2243,18 +2505,20 @@ def store_prompt_chunks(
     """
     graph = model.graph
     writes = {
-        n.args[0].target: n
+        written_buffer(n).target: n
         for n in graph.nodes
-        if _writes_buffer(n) and n.args[0].target in cache_formats
+        if _writes_buffer(n) and written_buffer(n).target in cache_formats
     }
-    for name, fmt in cache_formats.items():
+    for name, fmts in cache_formats.items():
         if name not in writes:
             raise ValueError(
                 f"the prefill graph does not write {name} in full precision: "
-                "export it attending its fresh keys and values"
+                "a prompt attends its own keys and values and writes them "
+                "at the positions 0 .. n (causal_lm_stages)"
             )
         write = writes[name]
-        positions = write.args[2]
+        base, _, positions_node, prompt = index_write(write)
+        positions = positions_node
         if positions.op == "get_attr":
             positions = constant_value(model, positions)
         count = positions.numel() if isinstance(positions, torch.Tensor) else 0
@@ -2264,50 +2528,59 @@ def store_prompt_chunks(
         ):
             raise ValueError(
                 f"{name}: a prompt is written at the constant positions "
-                f"0 .. n, not {write.args[2]}"
+                f"0 .. n, not {positions_node}"
             )
+        # The cache is no longer written: its copy back goes first.
+        graph.erase_node(written_back(graph, name))
         emit = _PromptStore(model, write)
-        prompt = write.args[3]
         done = count
-        if fmt.residual is not None:
-            residual = fmt.residual.args[0]
-            chunk = residual.value.shape[fmt.dim]
+        # The formats of one cache share its residual and position axis.
+        first = fmts[0]
+        if first.residual is not None:
+            residual = written_buffer(first.residual)
+            chunk = residual.value.shape[first.dim]
             done = count // chunk * chunk
             if done < count:
                 emit.store(
-                    emit.call(_SLICE, (prompt, fmt.dim, done, count)),
+                    emit.call(_SLICE, (prompt, first.dim, done, count)),
                     residual,
-                    fmt.dim,
+                    first.dim,
                 )
-                prompt = emit.call(_SLICE, (prompt, fmt.dim, 0, done))
-        if done:
-            _store_chunk(fmt, emit, prompt)
-        count = done
-        if fmt.zero_tail:
+                prompt = emit.call(_SLICE, (prompt, first.dim, 0, done))
+        for fmt in fmts:
+            if done:
+                _store_chunk(fmt, emit, prompt)
+            if not fmt.zero_tail:
+                continue
             length = fetch_attr(model, name).shape[fmt.dim]
-            stored = (
-                list(fmt.buffers.values())
-                if fmt.reencode is None
-                else [fmt.buffers[2], *fmt.reencode.buffers]
-            )
-            for buffer in stored:
+            for buffer in _stored_buffers(fmt):
                 tensor = fetch_attr(buffer.graph.owning_module, buffer.target)
                 entries = tensor.shape[fmt.dim]
-                start = entries * count // length
+                start = entries * done // length
                 if start < entries:
                     tail = tensor.narrow(fmt.dim, start, entries - start)
-                    zeros = emit.constant(
+                    # 0 for every format but codes read through a table.
+                    empty = emit.constant(
                         "zeros",
-                        torch.zeros_like(tail),
+                        torch.full_like(tail, _empty_fill(buffer)),
                         buffer.meta.get("dtype"),
                     )
-                    emit.store(zeros, buffer, fmt.dim, start)
-        for n in (write, write.args[2], write.args[0]):
+                    emit.store(empty, buffer, fmt.dim, start)
+        for n in (write, positions_node, base):
             if not n.users:
                 graph.erase_node(n)
     for n in list(graph.nodes):
-        if _writes_buffer(n) and n.args[3].value.numel() == 0:
+        if _writes_buffer(n) and index_write(n)[3].value.numel() == 0:
+            # A write of no positions leaves the contents as they were.
+            base = index_write(n)[0]
+            buffer = written_buffer(n)
+            n.replace_all_uses_with(base)
             graph.erase_node(n)
+            back = written_back(graph, buffer.target)
+            source = None if back is None else back.args[1]
+            if source is not None and source.target == buffer.target:
+                # The buffer's contents, copied back into it.
+                graph.erase_node(back)
     graph.eliminate_dead_code()
     graph.lint()
     model.recompile()
@@ -2556,8 +2829,10 @@ def fuse_quantize_dequantize_with_producer(model: GraphModule):
 
     1. Cache write: a quantize on a KV cache moves into the cache write, so the
        cache is stored quantized and only new tokens are quantized at run time
-       (``_fold_quantize_into_split_cache``, ``_fold_quantize_into_cache``);
-       each stored cache's format is left in ``meta["cache_formats"]``.
+       (``_fold_quantize_into_split_cache``, ``_fold_quantize_into_cache``,
+       the latter only for the write's one reader, quantizes alike merged);
+       the formats each stored cache is stored in are left in
+       ``meta["cache_formats"]``, by cache.
     2. Pair fusion: a quantize that reads a stored tensor's dequantize,
        through shape-only ops, becomes one dequantize with the combined scale
        (``_fuse_pair``).
@@ -2583,7 +2858,9 @@ def fuse_quantize_dequantize_with_producer(model: GraphModule):
     # format, by cache.
     folds, formats = {}, {}
     for node in list(graph.nodes):
-        if node.target not in QUANTIZE_FAMILY_OPS:
+        # A cache fold merges a later quantize that is the same as the one
+        # it folds, erasing it from the graph but not from this list.
+        if node._erased or node.target not in QUANTIZE_FAMILY_OPS:
             continue
         if node.target is _QUANTIZE_AFFINE:
             if _fold_quantize_into_split_cache(model, node, folds):
@@ -2616,12 +2893,16 @@ def fuse_quantize_dequantize_with_producer(model: GraphModule):
                 if not _fold_quantize_into_split_cache(model, quantize, folds):
                     _fold_quantize_into_cache(model, quantize, formats)
 
-    # Each split cache's fold, now that its format is final.
+    # Each split cache's fold, now that its formats are final: one branch
+    # stores the completed chunk in every format the cache is read in.
+    branches = {}
     for fmt in folds.values():
         branch = fmt.branch
         _store_chunk(fmt, branch, branch.placeholder(fmt.residual))
+        branches[id(branch)] = branch
+        formats.setdefault(fmt.cache, []).append(fmt)
+    for branch in branches.values():
         branch.bind()
-        formats[fmt.cache] = fmt
     model.meta["cache_formats"] = formats
 
     graph.lint()
@@ -2629,6 +2910,57 @@ def fuse_quantize_dequantize_with_producer(model: GraphModule):
     model.recompile()
 
     return model
+
+
+def _stored_buffers(fmt: CacheFormat) -> List[Node]:
+    """The buffers the attention reads a cache stored in ``fmt`` from:
+    the codes and qparams, or with a re-encode the codes and the re-encoded
+    qparams."""
+    if fmt.reencode is None:
+        return list(fmt.buffers.values())
+    return [fmt.buffers[2], *fmt.reencode.buffers]
+
+
+def _code_table(buffer: Node) -> Optional[Node]:
+    """The code table a GEMM reads ``buffer`` through, as its input or
+    weight operand reached by single-input views; None when no GEMM reads
+    it as codes (a scale it takes as a keyword is no operand)."""
+    reached = [buffer]
+    while reached:
+        node = reached.pop()
+        for user in node.users:
+            if is_gemm_op(user):
+                if user.args[0] is node:
+                    return user.kwargs.get("input_code")
+                if user.args[1] is node:
+                    return user.kwargs.get("weight_code")
+                continue
+            if len(user.all_input_nodes) == 1:
+                reached.append(user)
+    return None
+
+
+def _empty_fill(buffer: Node) -> int:
+    """What stored-cache ``buffer`` holds where no chunk was folded: the
+    code of 0 (``zero_code``, as padding fills codes) of the table a GEMM
+    reads it through, else 0, since a scale or zero point of 0 decodes any
+    code to 0."""
+    owner = buffer.graph.owning_module
+    return zero_code(owner, _code_table(buffer))
+
+
+def empty_cache_fills(model: GraphModule) -> Dict[str, int]:
+    """What each buffer a transformed decode graph stores its split caches
+    in holds for an empty cache, by target (``_empty_fill``).  So filled, a
+    stored cache reads 0 wherever no chunk was folded, as the attention's
+    sum over the main cache and the residual requires.  Empty for a graph
+    that stores no cache."""
+    return {
+        buffer.target: _empty_fill(buffer)
+        for fmts in (model.meta.get("cache_formats") or {}).values()
+        for fmt in fmts
+        for buffer in _stored_buffers(fmt)
+    }
 
 
 def move_folds_out(model: GraphModule) -> Optional[Callable[[int], None]]:
@@ -2652,16 +2984,18 @@ def move_folds_out(model: GraphModule) -> Optional[Callable[[int], None]]:
             residual write.
     """
     graph = model.graph
-    # (residual length, branch, operands), None standing for the chunk index.
+    # (residual length, branch, operands, buffers), None standing for the
+    # chunk index; ``buffers`` take the branch's results.
     folds = []
     for cond in [n for n in graph.nodes if n.target is _COND]:
         length = None
         operands = []
         for node in cond.args[3]:
             # The residual write the step made: the fold reads its buffer.
-            if node.target is _INDEX_COPY and node.args[0].op == "get_attr":
-                residual = fetch_attr(model, node.args[0].target)
-                length = residual.shape[node.args[1]]
+            if _writes_buffer(node):
+                _, dim, _, _ = index_write(node)
+                residual = fetch_attr(model, written_buffer(node).target)
+                length = residual.shape[dim]
                 operands.append(residual)
             elif node.op == "get_attr":
                 operands.append(fetch_attr(model, node.target))
@@ -2675,7 +3009,14 @@ def move_folds_out(model: GraphModule) -> Optional[Callable[[int], None]]:
         if length is None:
             raise ValueError(f"the fold of {cond.name} reads no residual")
         branch = fetch_attr(model, cond.args[1].target)
-        folds.append((length, branch, operands))
+        # Each result the end of the graph copies back into a buffer.
+        buffers = []
+        for contents in sorted(cond.users, key=lambda u: u.args[1]):
+            (back,) = contents.users
+            buffers.append(fetch_attr(model, back.args[0].target))
+            graph.erase_node(back)
+            graph.erase_node(contents)
+        folds.append((length, branch, operands, buffers))
         graph.erase_node(cond)
     if not folds:
         return None
@@ -2684,9 +3025,11 @@ def move_folds_out(model: GraphModule) -> Optional[Callable[[int], None]]:
     model.recompile()
 
     def run(position: int) -> None:
-        for length, branch, operands in folds:
+        for length, branch, operands, buffers in folds:
             if position % length == length - 1:
                 chunk = position // length
-                branch(*(chunk if o is None else o for o in operands))
+                results = branch(*(chunk if o is None else o for o in operands))
+                for buffer, contents in zip(buffers, results):
+                    buffer.copy_(contents)
 
     return run

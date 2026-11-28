@@ -1,36 +1,31 @@
-"""Lower single-element tensors to control-processor scalars.
+"""Pass a single-element operand as a scalar where its op takes one.
 
-A decode graph does its index bookkeeping -- the cache position, the slot a
-token lands in, the chunk it belongs to -- as arithmetic on one-element
-``int64`` tensors, because that is how PyTorch spells it; a training step
-computes its optimizer's per-step factors and its loss's final division on
-one-element float tensors.  Lowered as tensor ops, each becomes a
-vector-unit kernel with a DMA in and out for a single number.  This pass
-rewrites such a chain into what the accelerator's control processor does
-natively: one read of each source tensor (``_local_scalar_dense``),
-Python-scalar arithmetic on the result (emitted as ``cpu`` ops), and, where
-a consumer needs a tensor again, a host-written one (``full`` for a single
-element, ``arange`` for an index vector shifted by a scalar).  A
-single-element constant that an elementwise op combines with full tensors
+A single-element constant that an elementwise op combines with full tensors
 (an attention mask's ``torch.where(mask, torch.tensor(0.0), min)``) becomes
-an immediate of the op's scalar overload.
+an immediate of the op's scalar overload.  A single element the model adds
+to a constant index vector at run time (a decode step's chunk offsets)
+becomes the start of an ``arange`` the control processor writes, on a target
+whose control processor holds scalars.  Every other one-element op the model computes is left as the
+tensor op it is: the target's routing gives it to the control processor
+(``Backend.unit_of``), and the emitter writes its result as a scalar.
 """
 
 import logging
-import math
 import operator
 
 import torch
 from torch.fx import GraphModule, Node
 
-from voyager_compiler.codegen.node_info import quant_param_arg_nodes
-from voyager_compiler.codegen.transform.bufferize.utils import _passed_whole
+from voyager_compiler.codegen.node_info import (
+    passed_whole,
+    quant_param_arg_nodes,
+)
 from voyager_compiler.shape_prop import (
     constant_value,
     fetch_attr,
     propagate_shape,
     set_node_value,
-    written_buffers,
+    state_buffers,
 )
 
 logger = logging.getLogger(__name__)
@@ -39,74 +34,6 @@ __all__ = ["scalarize_single_elements"]
 
 aten = torch.ops.aten
 
-
-# The scalar ops below are emitted by name, as ``cpu`` ops.
-def truediv(a, b):
-    """``a / b`` as a tensor divides it: by zero, an infinity or a NaN."""
-    if b == 0:
-        if a == 0:
-            return math.nan
-        return math.copysign(math.inf, a) * math.copysign(1.0, b)
-    return a / b
-
-
-def rsub(a, b):
-    """``b - a``, as ``aten.rsub`` computes it."""
-    return b - a
-
-
-def reciprocal(a):
-    """``1 / a``, as ``aten.reciprocal`` computes it."""
-    return truediv(1.0, a)
-
-
-def sqrt(a):
-    """The square root of ``a`` as a tensor takes it: of a negative, NaN."""
-    return math.sqrt(a) if a >= 0 else math.nan
-
-
-def clamp_min(a, b):
-    """The larger of ``a`` and ``b``, as ``aten.clamp_min`` takes it: a NaN
-    ``a`` stays NaN."""
-    return a if math.isnan(a) or a >= b else b
-
-
-# Elementwise ops that mean the same on Python scalars.  ``floor_divide``
-# and ``remainder`` follow Python's floor semantics, as ``//`` and ``%`` do.
-_SCALAR_OPS = {
-    aten.add.Tensor: operator.add,
-    aten.add.Scalar: operator.add,
-    aten.sub.Tensor: operator.sub,
-    aten.sub.Scalar: operator.sub,
-    aten.mul.Tensor: operator.mul,
-    aten.mul.Scalar: operator.mul,
-    aten.floor_divide.default: operator.floordiv,
-    aten.floor_divide.Scalar: operator.floordiv,
-    aten.remainder.Tensor: operator.mod,
-    aten.remainder.Scalar: operator.mod,
-    aten.neg.default: operator.neg,
-    aten.eq.Tensor: operator.eq,
-    aten.eq.Scalar: operator.eq,
-    aten.ne.Tensor: operator.ne,
-    aten.ne.Scalar: operator.ne,
-    aten.lt.Tensor: operator.lt,
-    aten.lt.Scalar: operator.lt,
-    aten.le.Tensor: operator.le,
-    aten.le.Scalar: operator.le,
-    aten.gt.Tensor: operator.gt,
-    aten.gt.Scalar: operator.gt,
-    aten.ge.Tensor: operator.ge,
-    aten.ge.Scalar: operator.ge,
-    aten.div.Tensor: truediv,
-    aten.div.Scalar: truediv,
-    aten.rsub.Scalar: rsub,
-    aten.pow.Scalar: operator.pow,
-    aten.pow.Tensor_Scalar: operator.pow,
-    aten.pow.Tensor_Tensor: operator.pow,
-    aten.sqrt.default: sqrt,
-    aten.reciprocal.default: reciprocal,
-    aten.clamp_min.default: clamp_min,
-}
 
 # The scalar overload of each elementwise op that combines a single-element
 # constant with full tensors: op -> {the operand positions passed as
@@ -131,13 +58,15 @@ _SCALAR_OVERLOADS = {
     aten.ge.Tensor: {(1,): aten.ge.Scalar},
 }
 
-_INTEGER_DTYPES = (torch.int64, torch.int32, torch.bool)
-
 
 def _single_element(node) -> bool:
     """Whether ``node`` is a one-element tensor."""
     value = getattr(node, "value", None)
     return isinstance(value, torch.Tensor) and value.numel() == 1
+
+
+_INTEGER_DTYPES = (torch.int64, torch.int32, torch.bool)
+_ADDS = (aten.add.Tensor, aten.add.Scalar)
 
 
 def _index_vector(model: GraphModule, node):
@@ -160,75 +89,54 @@ def _index_vector(model: GraphModule, node):
     return int(value[0]), int(steps[0]), value.numel()
 
 
-def scalarize_single_elements(model: GraphModule) -> GraphModule:
-    """Rewrite one-element tensor operands of elementwise ops into scalars.
+def scalarize_single_elements(
+    model: GraphModule, cpu_holds_scalars: bool
+) -> GraphModule:
+    """Pass each single-element operand an op takes as a scalar as one.
 
-    Walking in program order, an elementwise op in ``_SCALAR_OPS`` whose
-    tensor operands are all single-element tensors becomes the
-    matching Python operator on scalars: a constant operand folds to its
-    value, a computed one is read once with ``_local_scalar_dense``, and an
-    already scalarized one is used as is.  A consumer that needs a tensor
-    gets one back with ``full`` in the op's original shape.  An ``add`` of
-    such a scalar to a constant index vector (the chunk offsets ``c * R +
-    arange(R)``) becomes an ``arange`` starting at the scalar, so the vector
-    is written by the host rather than computed.
+    An op in ``_SCALAR_OVERLOADS`` takes each single-element constant (a
+    ``get_attr``, lifted constants included) as its Python value through
+    the op's scalar overload, e.g. ``where.self`` -> ``where.ScalarSelf``.
+    The rewrite is made only where the overload keeps the op's result dtype
+    and shape (``where.Scalar`` is float32 whatever its operands).  The
+    operands a quantized op takes whole (codebooks, qmaps, scalar scales)
+    and the buffers the graph writes in place stay tensors.
 
-    An op in ``_SCALAR_OVERLOADS`` whose other operands are full tensors
-    takes each single-element constant (a ``get_attr``, lifted constants
-    included) as its Python value through the op's scalar overload, e.g.
-    ``where.self`` -> ``where.ScalarSelf``.  The rewrite is made only where
-    the overload keeps the op's result dtype and shape (``where.Scalar`` is
-    float32 whatever its operands).  A computed single-element tensor next to
-    full tensors stays a tensor, as do the operands a quantized op takes whole
-    (codebooks, qmaps, scalar scales) and the buffers the graph writes in
-    place.
+    When ``cpu_holds_scalars``, an ``add`` of a single element that is not
+    a constant (a buffer's element or a value computed at run time) to a
+    constant index vector (the chunk offsets ``c * R + arange(R)``) becomes
+    an ``arange`` starting at that element, read as a scalar
+    (``_local_scalar_dense``), so the control processor writes the vector.
+    Any other single-element tensor stays a tensor.
 
     Args:
         model: The graph module to rewrite in place, shape-propagated.
+        cpu_holds_scalars: Whether the target's control processor holds
+            run-time scalars (``Backend.cpu_holds_scalars``).
 
     Returns:
         ``model``, rewritten in place.
     """
     graph = model.graph
-    scalar_of = {}  # tensor node -> the scalar node standing in for it
-    reads = {}  # tensor node -> its _local_scalar_dense read
 
     # The operands a quantized op takes whole stay tensors.
     codebooks = set()
     for node in graph.nodes:
         codebooks |= quant_param_arg_nodes(node)
-    passed_whole = set()
+    whole_operands = set()
     for node in graph.nodes:
         if getattr(node.target, "namespace", None) != "quantized_ops":
             continue
         for operand in node.all_input_nodes:
-            if _passed_whole(operand, codebooks):
-                passed_whole.add(operand)
-    written = written_buffers(graph)
-
-    def scalar(operand, before):
-        """``operand`` as a scalar: a literal, a scalar node, or a read."""
-        if not isinstance(operand, Node):
-            return operand
-        if operand in scalar_of:
-            return scalar_of[operand]
-        if operand.op == "get_attr":
-            return constant_value(model, operand).item()
-        if operand not in reads:
-            with graph.inserting_before(before):
-                reads[operand] = graph.call_function(
-                    aten._local_scalar_dense.default, (operand,)
-                )
-            propagate_shape(reads[operand], model)
-        return reads[operand]
+            if passed_whole(operand, codebooks):
+                whole_operands.add(operand)
+    written = state_buffers(model)
 
     def inline_constants(node) -> bool:
         """Pass ``node``'s single-element constant operands as Python values
         of its scalar overload, in place; whether it did."""
         overloads = _SCALAR_OVERLOADS[node.target]
-        candidates = set()
-        for key in overloads:
-            candidates.update(key)
+        candidates = set().union(*overloads)
         positions = []
         for index, operand in enumerate(node.args):
             if (
@@ -236,7 +144,7 @@ def scalarize_single_elements(model: GraphModule) -> GraphModule:
                 and isinstance(operand, Node)
                 and operand.op == "get_attr"
                 and _single_element(operand)
-                and operand not in passed_whole
+                and operand not in whole_operands
                 and operand.target not in written
             ):
                 positions.append(index)
@@ -261,107 +169,50 @@ def scalarize_single_elements(model: GraphModule) -> GraphModule:
         set_node_value(node, original)
         return False
 
-    def materialize(node, value, before):
-        """A tensor holding scalar ``value``, in ``node``'s shape and dtype,
-        written by the host."""
-        original = node.value
-        with graph.inserting_before(before):
-            tensor = graph.call_function(
-                aten.full.default,
-                (list(original.shape), value),
-                {"dtype": original.dtype, "device": original.device},
-            )
-        propagate_shape(tensor, model)
-        return tensor
+    def shifted_index_vector(node):
+        """``(vector, shift)`` when ``node`` adds ``shift``, a single
+        element that is not a constant, to constant index vector
+        ``vector``; else ``None``."""
+        if node.target not in _ADDS or len(node.args) != 2:
+            return None
+        for vector, shift in (node.args, reversed(node.args)):
+            if (
+                _index_vector(model, vector) is not None
+                and isinstance(shift, Node)
+                and shift.op != "get_attr"
+                and _single_element(shift)
+            ):
+                return vector, shift
+        return None
 
-    count = 0
     inlined = 0
     for node in list(graph.nodes):
         if node.op != "call_function":
             continue
-        if node.target not in _SCALAR_OPS:
-            if node.target in _SCALAR_OVERLOADS and inline_constants(node):
-                inlined += 1
-            continue
-        tensors = [a for a in node.all_input_nodes]
-        if not tensors:
-            continue
-        vector = None
-        if (
-            node.target in (aten.add.Tensor, aten.add.Scalar)
-            and len(node.args) == 2
-        ):
-            for index, other in ((0, 1), (1, 0)):
-                if (
-                    _index_vector(model, node.args[index]) is not None
-                    and node.args[other] in scalar_of
-                ):
-                    vector = (node.args[index], node.args[other])
-        if vector is None and not (
-            _single_element(node)
-            and all(_single_element(a) or a in scalar_of for a in tensors)
-        ):
-            if node.target in _SCALAR_OVERLOADS and inline_constants(node):
-                inlined += 1
-            continue
-
-        if vector is not None:
-            constant, shift = vector
-            first, step, size = _index_vector(model, constant)
+        shifted = shifted_index_vector(node) if cpu_holds_scalars else None
+        if shifted is not None:
+            # The CPU writes the vector from its first index, a scalar it
+            # reads once, rather than a unit adding the shift to each.
+            first, step, size = _index_vector(model, shifted[0])
             with graph.inserting_before(node):
-                start = graph.call_function(
-                    operator.add, (scalar_of[shift], first)
+                shift = graph.call_function(
+                    aten._local_scalar_dense.default, (shifted[1],)
                 )
+                start = graph.call_function(operator.add, (shift, first))
                 end = graph.call_function(operator.add, (start, step * size))
-                new = graph.call_function(
+                vector = graph.call_function(
                     aten.arange.start_step,
                     (start, end, step),
                     {"dtype": node.value.dtype, "device": node.value.device},
                 )
-            for n in (start, end, new):
-                propagate_shape(n, model)
-            node.replace_all_uses_with(new)
+            for new in (shift, start, end, vector):
+                propagate_shape(new, model)
+            node.replace_all_uses_with(vector)
             graph.erase_node(node)
-            count += 1
-            continue
-
-        args = [scalar(a, node) for a in node.args]
-        with graph.inserting_before(node):
-            new = graph.call_function(_SCALAR_OPS[node.target], tuple(args))
-        propagate_shape(new, model)
-        scalar_of[node] = new
-        # Consumers that still want the tensor read a host-written one.
-        tensor = None
-        for user in list(node.users):
-            # A consumer scalarized in its turn, one element or an index
-            # vector shifted by this scalar, reads the scalar.
-            if user.target in _SCALAR_OPS and (
-                _single_element(user)
-                or (
-                    user.target in (aten.add.Tensor, aten.add.Scalar)
-                    and any(_index_vector(model, a) for a in user.args)
-                )
-            ):
-                continue
-            if tensor is None:
-                tensor = materialize(node, new, user)
-            user.replace_input_with(node, tensor)
-        count += 1
-
-    # A scalarized op whose consumers were all scalarized is now unused, as
-    # is a tensor op feeding only reads that a read replaced.
-    for node in reversed(list(graph.nodes)):
-        if (
-            node.op == "call_function"
-            and not node.users
-            and node.target in _SCALAR_OPS
-        ):
-            graph.erase_node(node)
+        elif node.target in _SCALAR_OVERLOADS and inline_constants(node):
+            inlined += 1
     graph.lint()
     graph.eliminate_dead_code()
     model.recompile()
-    logger.info(
-        f"[transform] scalarized {count} index ops, inlined constants into "
-        f"{inlined}"
-    )
+    logger.info(f"[transform] inlined constants into {inlined} ops")
     return model

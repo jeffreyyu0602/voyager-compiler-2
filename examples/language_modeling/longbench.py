@@ -37,7 +37,7 @@ from common import (
     generate_answer,
     load_model_and_tokenizer,
 )
-from voyager_compiler.quantization.model import SEQ_BLOCK
+from voyager_compiler import SEQ_BLOCK
 
 LONGBENCH_REPO = "THUDM/LongBench"
 
@@ -452,10 +452,10 @@ def evaluate(model, tokenizer, args, output_dir):
     sample it wrote.
 
     Args:
-        model: Anything with ``generate``, ``device`` and ``config``: an HF
-            causal LM, or the ``QuantizedLM`` ``common.build_generator``
-            returns.  Without ``args.max_length`` its ``config`` supplies
-            the prompt budget.
+        model: Anything with ``generate`` and ``device``: an HF causal LM,
+            or the ``Generator`` ``common.build_generator`` returns.
+            Without ``args.max_length`` the checkpoint's config supplies the
+            prompt budget.
         tokenizer: Its tokenizer.
         args: Parsed options carrying the inference and task settings.
         output_dir: Where ``<task>.jsonl`` and ``result.json`` go.
@@ -468,13 +468,16 @@ def evaluate(model, tokenizer, args, output_dir):
     )
     datasets = args.datasets or (DATASETS_E if args.e else DATASETS)
     os.makedirs(output_dir, exist_ok=True)
+    positions = AutoConfig.from_pretrained(
+        args.model_id
+    ).max_position_embeddings
 
     scores = {}
     for dataset in datasets:
         max_gen = DATASET2MAXGEN[dataset]
         max_length = args.max_length
         if max_length is None:
-            max_length = model.config.max_position_embeddings - max_gen
+            max_length = positions - max_gen
         pred_path = os.path.join(output_dir, f"{dataset}.jsonl")
         records = []
         if os.path.exists(pred_path) and not args.overwrite:

@@ -1,20 +1,33 @@
 """Capture an FX graph, add to one, and read what capture recorded.
 
 ``export_model`` / ``get_aten_graph_module`` turn eager code into a
-``GraphModule``; ``create_getattr_from_value`` materialises a tensor into
-an existing graph as a buffer; ``get_module_stack``,
+``GraphModule``; ``rewrite_gemms`` writes its GEMMs as the compiler's own
+ops, and ``decompose_node`` replaces one op by its decomposition;
+``create_getattr_from_value`` materialises a tensor into an existing graph
+as a buffer, and ``convert_scalar_args_to_attrs`` turns the scalar
+operands of arithmetic into buffers; ``get_module_stack``,
 ``get_node_name_to_scope`` and ``print_node_scope_tabular`` read the module
 provenance capture stamps on every node.  ``WHOLE_CACHE_OP`` is the
 ``node.meta`` key naming the op a node of a split KV cache stands for.
 """
 
 import logging
+import operator
 from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 from torch._export.utils import _disable_aten_to_metadata_assertions
-from torch.fx import Graph, GraphModule, Node
+from torch.ao.quantization.fx.utils import (
+    assert_and_get_unique_device,
+    get_new_attr_name_with_prefix,
+)
+from torch.fx import Graph, GraphModule, Interpreter, Node, map_arg
+from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.traceback import preserve_node_meta
+from torch.utils._pytree import tree_flatten, tree_unflatten
+
+from voyager_compiler.shape_prop import OWNER, fake_like, propagate_shape
 
 logger = logging.getLogger(__name__)
 
@@ -25,17 +38,596 @@ logger = logging.getLogger(__name__)
 # prefill.
 WHOLE_CACHE_OP = "whole_cache_op"
 
+# The ops outside core ATen that lowering keeps whole, each because its
+# core form would lose a mapping or add complexity; every other op outside
+# core ATen decomposes into core ATen.
+KEPT_OPS = frozenset(
+    {
+        # No core decomposition; the control CPU runs it.
+        torch.ops.aten._grouped_mm.default,
+        # Its 1x1 form lowers to a mean, losing the pool mapping.
+        torch.ops.aten.adaptive_avg_pool2d.default,
+        # Voyager's chain skips the multiply by value 1; torch's does not.
+        torch.ops.aten.addcdiv.default,
+        torch.ops.aten.addcmul.default,
+        # Lowers to native_batch_norm, which is not core.
+        torch.ops.aten.batch_norm.default,
+        # Depthwise-conv1d planning keys on it.
+        torch.ops.aten.conv1d.default,
+        # The quantizer and the matrix planners map it.
+        torch.ops.aten.conv2d.default,
+        # Lowers to empty_permuted, which is not core.
+        torch.ops.aten.empty_like.default,
+        # Trainium writes it as a memset.
+        torch.ops.aten.eye.default,
+        # A norm the vector unit maps (until a native group norm exists).
+        torch.ops.aten.group_norm.default,
+        # Polynomial activations on the vector unit.
+        torch.ops.aten.hardsigmoid.default,
+        torch.ops.aten.hardswish.default,
+        # No core decomposition; the control CPU runs it.
+        torch.ops.aten.histc.default,
+        # Its core form is a gather; the im2col mapping takes it whole.
+        torch.ops.aten.im2col.default,
+        # The norm mapping.
+        torch.ops.aten.layer_norm.default,
+        # No core decomposition; the control CPU runs it.
+        torch.ops.aten.linalg_solve_triangular.default,
+        # Torch's chain selects with a where the vector unit cannot stream.
+        torch.ops.aten.lerp.Scalar,
+        # No core decomposition.
+        torch.ops.aten.lift_fresh_copy.default,
+        # The quantizer and the matrix planners map them.
+        torch.ops.aten.linear.default,
+        torch.ops.aten.matmul.default,
+        # Lowers to max_pool2d_with_indices, losing the pool mapping.
+        torch.ops.aten.max_pool2d.default,
+        # No core decomposition; the control CPU runs it.
+        torch.ops.aten.min.default,
+        # A polynomial activation on the vector unit.
+        torch.ops.aten.mish.default,
+        # Its core form inserts a real clone the passes would have to undo.
+        torch.ops.aten.reshape.default,
+        # The norm mapping.
+        torch.ops.aten.rms_norm.default,
+        # Torch's sub(other, x, alpha) is not Voyager's chain.
+        torch.ops.aten.rsub.Scalar,
+        torch.ops.aten.rsub.Tensor,
+        # Flash attention.
+        torch.ops.aten.scaled_dot_product_attention.default,
+        # Polynomial activations on the vector unit.
+        torch.ops.aten.silu.default,
+        torch.ops.aten.softplus.default,
+        # The softmax mapping.
+        torch.ops.aten.softmax.int,
+    }
+)
+
+
+def _cumprod(x, dim, *, dtype=None):
+    """``cumprod`` in core ATen: element ``i`` is the product of the
+    elements up to ``i``, the later ones replaced by one.  Torch's own
+    decompositions end in a prim."""
+    if dtype is not None:
+        x = x.to(dtype)
+    length = x.shape[dim]
+    index = torch.arange(length, device=x.device)
+    upto = index.unsqueeze(-1) >= index
+    moved = x.movedim(dim, -1).unsqueeze(-2)
+    kept = torch.where(upto, moved, torch.ones((), dtype=x.dtype))
+    return kept.prod(-1).movedim(-1, dim)
+
+
+def _dropout(input, p, train):
+    """``dropout``: the input itself at inference, which torch's reference
+    decomposition copies, and ``native_dropout``'s result in training."""
+    if train and p != 0:
+        return torch.ops.aten.native_dropout.default(input, p, train)[0]
+    return input
+
+
+def lowering_decompositions() -> dict:
+    """The decomposition table that lowers a graph to core ATen and
+    ``KEPT_OPS``: torch's default table without the kept ops, ``cumprod``,
+    which torch only lowers into a prim, and ``dropout``, which it has no
+    entry for."""
+    table = torch.export.default_decompositions()
+    for op in KEPT_OPS:
+        table.pop(op, None)
+    table = dict(table.items())
+    table[torch.ops.aten.cumprod.default] = _cumprod
+    table[torch.ops.aten.dropout.default] = _dropout
+    return table
+
+
+# Meta a decomposition's ops do not inherit from the op they replace: the
+# value is their own, and the stored dtype is the result's only.
+_OWN_META = ("val", "dtype")
+
+
+def _value(node: Node):
+    """The value shape propagation or capture recorded on ``node``."""
+    return getattr(node, "value", node.meta.get("val"))
+
+
+def _stamp(made: Node, replaced: Node, model: GraphModule) -> None:
+    """Give ``made``, an op standing in for ``replaced``, its metadata and
+    its own value, as ``.value`` and ``meta["val"]``."""
+    made.meta = {k: v for k, v in replaced.meta.items() if k not in _OWN_META}
+    propagate_shape(made, model)
+    made.meta["val"] = made.value
+
+
+def decompose_node(model: GraphModule, node: Node, table: dict) -> None:
+    """Replace ``node`` by the ops its decomposition traces into.
+
+    The op is traced alone, through its decomposition in ``table``, with
+    ``make_fx`` and ``table`` and without the host's oneDNN kernels, on
+    operands of the recorded shapes and dtypes.  A ``view`` it traces into
+    becomes a ``reshape``, which no memory layout makes illegal, and a
+    check of the operands' values (``_assert_async``) is dropped.  A
+    decomposition ending in one op leaves that op in ``node`` itself,
+    keeping its name; the other ops are inserted ahead of it with
+    ``node``'s metadata.
+
+    Args:
+        model: The graph module holding ``node``, its values recorded
+            (``ShapeProp`` or capture); rewritten in place.
+        node: The ``call_function`` node to decompose.
+        table: The decomposition table to trace with.
+
+    Raises:
+        NotImplementedError: An operand is not a tensor, the decomposition
+            makes a constant, or a user reads a tuple result other than
+            through ``getitem``.
+    """
+    leaves, spec = tree_flatten((node.args, node.kwargs))
+    operands = [leaf for leaf in leaves if isinstance(leaf, Node)]
+    for operand in operands:
+        if not isinstance(_value(operand), torch.Tensor):
+            raise NotImplementedError(
+                f"{node.name}: decomposing {node.target} with the non-tensor "
+                f"operand {operand.name}"
+            )
+
+    # The table's decomposition of the op itself: make_fx applies the table
+    # to the ops it dispatches, which a composite op (an LSTM) never is --
+    # its C++ kernel expands it first, into ops that write in place.
+    decomposition = table.get(node.target, node.target)
+
+    def call(*tensors):
+        values = iter(tensors)
+        filled = [next(values) if isinstance(x, Node) else x for x in leaves]
+        args, kwargs = tree_unflatten(filled, spec)
+        return decomposition(*args, **kwargs)
+
+    # Traced on stand-ins of the operands' shapes and dtypes alone: the
+    # ops a decomposition holds must not depend on how an operand happens
+    # to be laid out in memory, which a stand-in's strides do not tell.
+    fakes = []
+    for operand in operands:
+        fake = fake_like(_value(operand))
+        fakes.append(fake.new_empty(fake.shape))
+    # oneDNN's kernels are the host CPU's, and the graph is lowered for the
+    # accelerator: while it is on, an LSTM's decomposition takes
+    # ``mkldnn_rnn_layer``.
+    with torch.backends.mkldnn.flags(enabled=False):
+        traced = make_fx(call, decomposition_table=table, tracing_mode="fake")(
+            *fakes
+        )
+    # The op set raises nothing: a decomposition's check of its operands'
+    # values (``one_hot``'s classes in range) goes, with what computes it.
+    for check in traced.graph.find_nodes(
+        op="call_function", target=torch.ops.aten._assert_async.msg
+    ):
+        traced.graph.erase_node(check)
+    traced.graph.eliminate_dead_code()
+    # A ``view`` the trace made is legal for the stand-in's layout only;
+    # ``reshape`` gives the same values on any layout.
+    for made in traced.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.view.default
+    ):
+        made.target = torch.ops.aten.reshape.default
+    if traced.graph.find_nodes(op="get_attr"):
+        raise NotImplementedError(
+            f"{node.name}: the decomposition of {node.target} makes a constant"
+        )
+    _splice(model, node, traced.graph, operands)
+
+
+def _splice(model, node, traced, operands):
+    """Put the ops of ``traced``, a decomposition of ``node`` over
+    ``operands``, in ``node``'s place."""
+    graph = model.graph
+    env = dict(zip(traced.find_nodes(op="placeholder"), operands))
+    (result,) = next(iter(reversed(traced.nodes))).args
+    single = isinstance(result, Node) and result.op == "call_function"
+    reused = result if single else None
+    for op in traced.nodes:
+        if op.op != "call_function" or op is reused:
+            continue
+        with graph.inserting_before(node):
+            made = graph.node_copy(op, lambda n: env[n])
+        _stamp(made, node, model)
+        env[op] = made
+    if reused is not None:
+        node.target = reused.target
+        node.args = torch.fx.map_arg(reused.args, lambda n: env[n])
+        node.kwargs = torch.fx.map_arg(reused.kwargs, lambda n: env[n])
+        propagate_shape(node, model)
+        node.meta["val"] = node.value
+        return
+    if isinstance(result, Node):
+        node.replace_all_uses_with(env[result])
+        graph.erase_node(node)
+        return
+    for user in list(node.users):
+        if user.target is not operator.getitem:
+            raise NotImplementedError(
+                f"{node.name}: {user.name} reads its results other than "
+                "through getitem"
+            )
+        user.replace_all_uses_with(env[result[user.args[1]]])
+        graph.erase_node(user)
+    graph.erase_node(node)
+
+
+_aten = torch.ops.aten
+# GEMMs and convolutions written with a subscript or padding string: their
+# decompositions write them as the forms ``rewrite_gemms`` renames.
+_COMPOSITE_GEMMS = (
+    _aten.einsum.default,
+    _aten.conv1d.padding,
+    _aten.conv2d.padding,
+)
+# A GEMM, and a GEMM plus a scaled addend.
+_PRODUCTS = (_aten.mm.default, _aten.bmm.default)
+# The ops a graph casts a tensor to another dtype with.
+_CASTS = (_aten._to_copy.default, _aten.to.dtype)
+_SCALED_SUMS = (_aten.addmm.default, _aten.baddbmm.default)
+# The compiler's convolution of each input rank.
+_CONVOLUTIONS = {3: _aten.conv1d.default, 4: _aten.conv2d.default}
+
+
+def _transposed_constant(node: Node) -> Optional[Node]:
+    """The 2-D constant whose transpose ``node`` is: a ``get_attr``, or a
+    cast of one (autocast reads a weight through one); ``None`` when
+    ``node`` transposes no constant."""
+    if node.op != "call_function" or node.meta["val"].ndim != 2:
+        return None
+    if node.target is _aten.t.default:
+        swapped = True
+    elif node.target is _aten.transpose.int:
+        swapped = node.args[1] % 2 != node.args[2] % 2
+    elif node.target is _aten.permute.default:
+        swapped = [d % 2 for d in node.args[1]] == [1, 0]
+    else:
+        return None
+    source = node.args[0]
+    if not swapped:
+        return None
+    constant = source
+    if source.op == "call_function" and source.target in _CASTS:
+        constant = source.args[0]
+    return source if constant.op == "get_attr" else None
+
+
+def _product(node: Node, a: Node, b: Node):
+    """The compiler's GEMM computing ``a @ b`` for ``node``, an ``mm`` or
+    ``addmm`` (whose weight may be a constant) or a ``bmm`` or ``baddbmm``,
+    as ``(op, args)``: ``linear`` when ``node`` multiplies by a constant
+    matrix transposed, else ``matmul``."""
+    weight = None
+    if node.target in (_aten.mm.default, _aten.addmm.default):
+        weight = _transposed_constant(b)
+    if weight is not None:
+        return _aten.linear.default, (a, weight)
+    return _aten.matmul.default, (a, b)
+
+
+def _rewrite_scaled_sum(model: GraphModule, node: Node) -> None:
+    """Rewrite ``node``, ``beta * addend + alpha * (a @ b)`` (``addmm`` or
+    ``baddbmm``), into a ``linear`` with its bias when ``addend`` is a
+    1-D constant and both factors are 1, else into the GEMM, a ``mul`` by
+    each factor other than 1 and an ``add``; a zero ``beta`` drops the
+    addend, as torch ignores it."""
+    graph = model.graph
+    addend, a, b = node.args
+    beta = node.kwargs.get("beta", 1)
+    alpha = node.kwargs.get("alpha", 1)
+    op, args = _product(node, a, b)
+    if (
+        op is _aten.linear.default
+        and addend.op == "get_attr"
+        and addend.meta["val"].ndim == 1
+        and beta == alpha == 1
+    ):
+        node.target, node.args, node.kwargs = op, (*args, addend), {}
+        return
+
+    def insert(target, operands):
+        with graph.inserting_before(node):
+            made = graph.call_function(target, operands)
+        _stamp(made, node, model)
+        return made
+
+    result = insert(op, args)
+    if alpha != 1:
+        result = insert(_aten.mul.Tensor, (result, alpha))
+    if beta != 0:
+        if beta != 1:
+            addend = insert(_aten.mul.Tensor, (addend, beta))
+        result = insert(_aten.add.Tensor, (result, addend))
+    node.replace_all_uses_with(result)
+    graph.erase_node(node)
+
+
+def _rewrite_convolution(node: Node) -> None:
+    """Rewrite ``convolution`` ``node`` into ``conv1d`` or ``conv2d``; a
+    transposed one, or one of another rank, stays as it is."""
+    x, weight, bias, *sizes, transposed, _, groups = node.args
+    rank = x.meta["val"].ndim
+    if transposed or rank not in _CONVOLUTIONS:
+        return
+    # A decomposition may write one size for every spatial dim.
+    stride, padding, dilation = (
+        list(size) * (rank - 2) if len(size) == 1 else list(size)
+        for size in sizes
+    )
+    node.target = _CONVOLUTIONS[rank]
+    node.args = (x, weight, bias, stride, padding, dilation, groups)
+
+
+def rewrite_gemms(model: GraphModule) -> None:
+    """Rewrite every GEMM and convolution of an export graph into the ops
+    the quantizer and the planners take: ``linear``, ``matmul``,
+    ``conv1d`` and ``conv2d``.
+
+    An ``einsum`` or a convolution with a padding string is first replaced
+    by the ops its decomposition traces into (``lowering_decompositions``).
+    Then an ``mm`` or ``bmm`` becomes a ``linear`` when it multiplies by a
+    constant matrix transposed (a weight), else a ``matmul``; an ``addmm``
+    or ``baddbmm`` becomes that GEMM with its addend added
+    (``_rewrite_scaled_sum``); a ``convolution`` that is not transposed
+    becomes ``conv1d`` or ``conv2d``.  The permutes and reshapes around a
+    GEMM stay as views on its operands.
+
+    Args:
+        model: The export graph module, its values recorded in
+            ``meta["val"]``; rewritten in place.
+    """
+    graph = model.graph
+    table = lowering_decompositions()
+    for node in list(graph.nodes):
+        if node.op == "call_function" and node.target in _COMPOSITE_GEMMS:
+            decompose_node(model, node, table)
+    for node in list(graph.nodes):
+        if node.op != "call_function":
+            continue
+        if node.target in _PRODUCTS:
+            node.target, node.args = _product(node, *node.args)
+        elif node.target in _SCALED_SUMS:
+            _rewrite_scaled_sum(model, node)
+        elif node.target is _aten.convolution.default:
+            _rewrite_convolution(node)
+    graph.eliminate_dead_code()
+    graph.lint()
+    model.recompile()
+
+
 __all__ = [
+    "KEPT_OPS",
     "WHOLE_CACHE_OP",
+    "convert_scalar_args_to_attrs",
     "create_getattr_from_value",
+    "decompose_node",
     "export_model",
     "get_aten_graph_module",
     "get_conv_bn_layers",
     "get_module_stack",
     "get_node_name_to_scope",
+    "lowering_decompositions",
     "merge_sibling_linears",
     "print_node_scope_tabular",
+    "rewrite_gemms",
 ]
+
+
+# The module of the calls capture records a function transform by, and
+# the two that open and close one level of ``vmap``.
+_FUNCTION_TRANSFORMS = "torch._functorch.predispatch"
+_VMAP_OPEN = torch._functorch.predispatch._vmap_increment_nesting
+_VMAP_CLOSE = torch._functorch.predispatch._vmap_decrement_nesting
+_AUTOCAST_OPEN = torch.amp.autocast_mode._enter_autocast
+_AUTOCAST_CLOSE = torch.amp.autocast_mode._exit_autocast
+# The calls that open and close a region whose ops mean something only
+# while the region runs: a ``vmap`` level, an autocast.
+_OPENS = (_VMAP_OPEN, _AUTOCAST_OPEN)
+_CLOSES = (_VMAP_CLOSE, _AUTOCAST_CLOSE)
+# The wrappers capture records a region run under a setting in, and the
+# position of the region's body among each one's arguments:
+# ``torch.autocast`` (device, dtype, enabled, cache, body) and
+# ``torch.set_grad_enabled`` (enabled, body).
+_AUTOCAST = torch.ops.higher_order.wrap_with_autocast
+_SET_GRAD = torch.ops.higher_order.wrap_with_set_grad_enabled
+_BODY_ARGUMENT = {_AUTOCAST: 4, _SET_GRAD: 1}
+# The provenance capture stamps on a node, which an op a region expands
+# into takes from the op it came from, else from the region's results.
+_PROVENANCE = ("nn_module_stack", "stack_trace")
+
+
+def _transform_regions(graph: Graph) -> List[List[Node]]:
+    """The nodes of each ``vmap`` and autocast region in ``graph``, in
+    graph order: from the first call opening one outside any region to the
+    call that closes its outermost level.
+
+    Raises:
+        NotImplementedError: A transform the graph opens is never closed
+            by a ``vmap`` level (``jvp``, ``grad``).
+    """
+    regions, region, depth = [], [], 0
+    for node in graph.nodes:
+        opens_region = node.target in _OPENS or (
+            getattr(node.target, "__module__", None) == _FUNCTION_TRANSFORMS
+        )
+        if not region and not opens_region:
+            continue
+        region.append(node)
+        if node.target in _OPENS:
+            depth += 1
+        elif node.target in _CLOSES:
+            depth -= 1
+            if depth == 0:
+                regions.append(region)
+                region = []
+    if region:
+        raise NotImplementedError(
+            f"export: the function transform {region[0].name} opens is not "
+            "a vmap closed in the graph"
+        )
+    return regions
+
+
+def _expand_transform(model: GraphModule, region: List[Node]) -> None:
+    """Replace the nodes of one region in ``model`` by the ATen ops
+    tracing them gives, in place.
+
+    Capture records a ``vmap`` or an autocast as calls that mean something
+    only while they run; ``make_fx`` runs the region on stand-ins of the
+    values it reads and records the ops the batching rules or the casts
+    emit.  Each op keeps the provenance of the op it came from.
+    """
+    graph = model.graph
+    # A constant the region reads is an input of the trace, as any value.
+    region = [node for node in region if node.op != "get_attr"]
+    inside = set(region)
+    reads = list(
+        dict.fromkeys(
+            operand
+            for node in region
+            for operand in node.all_input_nodes
+            if operand not in inside
+        )
+    )
+    results = [n for n in region if any(u not in inside for u in n.users)]
+    replay = Graph()
+    env = {operand: replay.placeholder(operand.name) for operand in reads}
+    for node in region:
+        env[node] = replay.node_copy(node, env.__getitem__)
+    replay.output(tuple(env[node] for node in results))
+    stand_ins = [fake_like(_value(operand)) for operand in reads]
+    with preserve_node_meta():
+        traced = make_fx(
+            Interpreter(GraphModule(model, replay)).run, tracing_mode="fake"
+        )(*stand_ins)
+    traced.graph.eliminate_dead_code()
+    placeholders = traced.graph.find_nodes(op="placeholder")
+    before = set(graph.nodes)
+    with graph.inserting_before(region[-1].next):
+        expanded = graph.graph_copy(
+            traced.graph, dict(zip(placeholders, reads))
+        )
+    stamped = results[0].meta if results else {}
+    for made in set(graph.nodes) - before:
+        for key in _PROVENANCE:
+            if key in stamped:
+                made.meta.setdefault(key, stamped[key])
+    for node, value in zip(results, expanded):
+        node.replace_all_uses_with(value)
+    for node in reversed(region):
+        graph.erase_node(node)
+
+
+def _attribute(model: GraphModule, node: Node):
+    """What ``get_attr`` ``node`` reads from ``model``."""
+    value = model
+    for atom in node.target.split("."):
+        value = getattr(value, atom)
+    return value
+
+
+def _free_attribute(model: GraphModule, name: str) -> str:
+    """``name``, or ``name_<n>`` for the first ``n`` ``model`` has no
+    attribute of."""
+    candidate, index = name, 0
+    while hasattr(model, candidate):
+        index += 1
+        candidate = f"{name}_{index}"
+    return candidate
+
+
+def _inline_wrapped(model: GraphModule, wrapper: Node) -> None:
+    """Replace ``wrapper`` by its region's body written out in ``model``,
+    in place, in the form capture records the region in before wrapping
+    it: an autocast's ops between the calls entering and leaving it, which
+    ``_expand_transform`` then traces; a ``set_grad_enabled``'s ops as
+    they are, as gradients change none of them, and, for a region captured
+    with gradients off, each of its tensor results detached, so no
+    gradient flows back through the region whatever it reads.  The body's
+    own attributes (a nested region's body) move to ``model``."""
+    graph = model.graph
+    position = _BODY_ARGUMENT[wrapper.target]
+    body_node = wrapper.args[position]
+    body = _attribute(model, body_node)
+    settings = wrapper.args[:position]
+    operands = wrapper.args[position + 1 :]
+    env = dict(zip(body.graph.find_nodes(op="placeholder"), operands))
+    with graph.inserting_before(wrapper):
+        for inner in body.graph.find_nodes(op="get_attr"):
+            name = _free_attribute(model, inner.target)
+            setattr(model, name, _attribute(body, inner))
+            env[inner] = graph.get_attr(name)
+        if wrapper.target is _AUTOCAST:
+            opened = graph.call_function(_AUTOCAST_OPEN, settings)
+        for inner in body.graph.nodes:
+            if inner.op in ("placeholder", "get_attr"):
+                continue
+            if inner.op == "output":
+                results = map_arg(inner.args[0], env.__getitem__)
+                break
+            env[inner] = graph.node_copy(inner, env.__getitem__)
+        if wrapper.target is _AUTOCAST:
+            graph.call_function(_AUTOCAST_CLOSE, (opened,))
+        elif not settings[0]:
+            results = [
+                (
+                    graph.call_function(_aten.detach.default, (r,))
+                    if isinstance(r, Node)
+                    and isinstance(_value(r), torch.Tensor)
+                    else r
+                )
+                for r in results
+            ]
+    for user in list(wrapper.users):
+        # The region's results, read through ``getitem``.
+        user.replace_all_uses_with(results[user.args[1]])
+        graph.erase_node(user)
+    graph.erase_node(wrapper)
+    if not body_node.users:
+        graph.erase_node(body_node)
+        delattr(model, body_node.target)
+
+
+def _expand_function_transforms(model: GraphModule) -> None:
+    """Write each region ``model`` runs under ``torch.autocast`` or
+    ``torch.set_grad_enabled`` out in line (``_inline_wrapped``), then
+    expand each ``vmap`` and autocast into the ATen ops it stands for: the
+    batched ops of a ``vmap``, an autocast's ops with its casts.  Every
+    other op stays as captured.
+
+    Raises:
+        NotImplementedError: The model applies a function transform other
+            than ``vmap``.
+    """
+    # A region written out may hold a nested one, written out in turn.
+    while wrapper := next(
+        (n for n in model.graph.nodes if n.target in _BODY_ARGUMENT), None
+    ):
+        _inline_wrapped(model, wrapper)
+    for region in _transform_regions(model.graph):
+        _expand_transform(model, region)
+    model.graph.lint()
+    model.recompile()
 
 
 def export_model(
@@ -50,7 +642,9 @@ def export_model(
     """Export ``model`` to a training-safe ``GraphModule``.
 
     Suppresses the ``_assert_tensor_metadata`` nodes that each ``.to(dtype)``
-    would otherwise pin to the dtype seen at trace time.
+    would otherwise pin to the dtype seen at trace time.  A function
+    transform the model applies (``torch.vmap``) is expanded into the
+    batched ATen ops it stands for, so the graph runs as it is.
 
     Args:
         model: Module to export.
@@ -64,12 +658,23 @@ def export_model(
 
     Returns:
         The exported program's ``GraphModule``.
+
+    Raises:
+        NotImplementedError: The model applies a function transform other
+            than ``vmap``.
     """
+    # Export compiles each ``while_loop`` body through dynamo, whose cache of
+    # the loop's wrapper outlives the export.  A later body closing over
+    # another set of tensors fails a cached entry's guards, and torch's
+    # recompile-reason analysis then evaluates that entry's tensor sources in
+    # the new frame and raises; so each export starts from an empty cache.
+    torch._dynamo.reset()
     with _disable_aten_to_metadata_assertions():
         exported = torch.export.export(
             model, args, kwargs, dynamic_shapes=dynamic_shapes, strict=strict
         )
     gm = exported.module(check_guards=False)
+    _expand_function_transforms(gm)
     if merge_linears:
         merge_sibling_linears(gm)
     return gm
@@ -307,25 +912,80 @@ def create_getattr_from_value(
     return node
 
 
-def derived_producer(
-    source: Node, fn, *args, **kwargs
-) -> Optional[GraphModule]:
-    """A producer for a constant that is ``fn(constant of source, *args)``,
-    or ``None`` when ``source`` has no producer, so its value is real and
-    needs none.  The source's producer is copied in, not referenced, so
-    the derived constant outlives the source's buffer."""
+def convert_scalar_args_to_attrs(model: GraphModule) -> GraphModule:
+    """Turn the scalar operands of every ``add``, ``mul`` and ``div`` of
+    ``model`` into ``get_attr`` buffers of the op's input dtype, so a pattern
+    traced with literals matches a graph that holds them as tensors.
+
+    Args:
+        model: The graph module, rewritten in place.
+
+    Returns:
+        ``model``.
+    """
+    device = assert_and_get_unique_device(model)
+    for n in model.graph.nodes:
+        if n.op != "call_function" or n.target not in [
+            torch.ops.aten.add.Tensor,
+            torch.ops.aten.mul.Tensor,
+            torch.ops.aten.div.Tensor,
+        ]:
+            continue
+
+        args = list(n.args)
+        new_args = []
+        for i in range(len(args)):
+            if isinstance(args[i], torch.fx.Node):
+                new_args.append(args[i])
+                continue
+            prefix = "_tensor_constant_"
+            get_new_attr_name = get_new_attr_name_with_prefix(prefix)
+            tensor_constant_name = get_new_attr_name(model)
+            dtypes = {arg.meta["val"].dtype for arg in n.all_input_nodes}
+            assert len(dtypes) <= 1
+            dtype = next(iter(dtypes)) if len(dtypes) > 0 else None
+            float_tensor = torch.tensor(
+                float(args[i]), dtype=dtype, device=device
+            )
+            model.register_buffer(tensor_constant_name, float_tensor)
+            fake_mode = n.meta["val"].fake_mode
+            with model.graph.inserting_before(n):
+                get_attr_node = model.graph.create_node(
+                    "get_attr", tensor_constant_name, (), {}
+                )
+                get_attr_node.meta["val"] = fake_mode.from_tensor(
+                    float_tensor, static_shapes=True
+                )
+                new_args.append(get_attr_node)
+        n.args = tuple(new_args)
+    model.recompile()
+    return model
+
+
+def derived_producer(source: Node, fn, *args, **kwargs) -> GraphModule:
+    """A producer for a constant that is ``fn(constant of source, *args)``:
+    the derivation from the model's own buffers, which a stand-in is
+    computed by and which tells the programs of a set that two constants
+    are one (``share_weights``).  The source's producer is copied in, not
+    referenced, so the derived constant outlives the source's buffer; a
+    source with none is a model buffer, read by a ``get_attr``."""
     src = source.meta.get("producer")
-    if src is None:
-        return None
     graph = Graph()
-    local = {}
-    for n in src.graph.nodes:
-        if n.op == "output":
-            value = local[n.args[0]]
-            break
-        local[n] = graph.node_copy(n, lambda x: local[x])
+    if src is None:
+        root = source.graph.owning_module
+        value = graph.get_attr(source.target)
+        if OWNER in source.meta:
+            value.meta[OWNER] = source.meta[OWNER]
+    else:
+        root = src
+        local = {}
+        for n in src.graph.nodes:
+            if n.op == "output":
+                value = local[n.args[0]]
+                break
+            local[n] = graph.node_copy(n, lambda x: local[x])
     graph.output(graph.call_function(fn, (value, *args), kwargs))
-    return GraphModule(src, graph)
+    return GraphModule(root, graph)
 
 
 def get_module_stack(node: Node) -> Dict[str, Tuple[str, Any]]:

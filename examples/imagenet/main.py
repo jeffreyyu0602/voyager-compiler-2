@@ -32,6 +32,10 @@ from voyager_compiler import (
     set_batch_norm_training,
     set_training,
 )
+from voyager_compiler.hardware_config import (
+    accumulation_dtype,
+    integer_accumulation,
+)
 
 model_names = sorted(name for name in models.__dict__
     if name.islower() and not name.startswith("__")
@@ -171,7 +175,7 @@ def main_worker(gpu, ngpus_per_node, args):
         model = ViTForImageClassification.from_pretrained(
             "google/vit-base-patch16-224",
             attn_implementation="eager",
-            torch_dtype=torch.bfloat16 if args.bf16 else None,
+            torch_dtype=args.vector_unit_dtype,
         )
     elif args.pretrained:
         print("=> using pre-trained model '{}'".format(args.arch))
@@ -230,7 +234,7 @@ def main_worker(gpu, ngpus_per_node, args):
         model.maxpool.stride = 2
         model.maxpool.padding = 0
 
-    torch_dtype = torch.bfloat16 if args.bf16 else None
+    torch_dtype = args.vector_unit_dtype
 
     calib_dataset = datasets.ImageFolder(
         os.path.join(args.data, 'train'),
@@ -257,13 +261,12 @@ def main_worker(gpu, ngpus_per_node, args):
     # simulated fold.
     model.train()
 
-    if args.bf16:
-        model.bfloat16()
+    model.to(args.vector_unit_dtype)
 
     quantizer = get_default_quantizer(
         input_activation=args.activation,
         weight=args.weight,
-        bias=args.bias,
+        bias=accumulation_dtype(args),
     )
 
     quantizer.set_module_name("fc", None)
@@ -325,7 +328,7 @@ def main_worker(gpu, ngpus_per_node, args):
         fold_conv_bn_qat(model)
 
     if args.convert_model:
-        convert_pt2e(model, args.bias)
+        convert_pt2e(model, integer_accumulation(accumulation_dtype(args)))
 
     # Data loading code
     if args.dummy:
@@ -469,8 +472,7 @@ def train(train_loader, model, criterion, optimizer, epoch, device, args):
         images = images.to(device, non_blocking=True)
         target = target.to(device, non_blocking=True)
 
-        if args.bf16:
-            images = images.bfloat16()
+        images = images.to(args.vector_unit_dtype)
 
         # compute output
         output = model(images)
@@ -510,8 +512,7 @@ def validate(val_loader, model, criterion, args):
                 if torch.cuda.is_available():
                     target = target.cuda(args.gpu, non_blocking=True)
 
-                if args.bf16:
-                    images = images.bfloat16()
+                images = images.to(args.vector_unit_dtype)
 
                 # compute output
                 output = model(images)

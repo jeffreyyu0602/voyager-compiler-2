@@ -1,0 +1,648 @@
+"""Trainium's GEMM op models: the fit and cost of a kernel around a matmul
+(``TrainiumGemm``) and around a matrix-vector one (``TrainiumGemv``).  The
+builder writing the matmul's pass is ``bufferize/gemm.py``'s ``build_gemm``.
+
+Both read the kernel's pass list (``plan/gemm.py``): the fit places the
+buffers the list names, and the cost prices the ops each pass holds.
+
+A GEMM step ``[rows, depth] x [depth, cols]`` transposes its activation tile
+on TensorE one 128 x 128 block at a time and copies the blocks out of PSUM
+half a bank at a time (``half_bank_blocks``), runs one ``nc_matmul`` per row
+chunk, contraction chunk and moving-operand slice into PSUM, and evicts each
+finished slice to SBUF (``gemm_step_busy``); a reduction split over steps
+keeps its running sum in PSUM across them.  An activation that lands
+K-major needs no transposes, and a K-major GEMM writing its output
+transposed (layout ``"cx,ck->kx"``) holds ``cols`` on the PSUM partitions:
+the weight is stationary and the activation moves.  An MX GEMM step runs one
+``nc_matmul_mx`` per 512-K chunk with no transposes.
+"""
+
+import math
+import operator
+from collections import Counter
+
+import torch
+
+from voyager_compiler.codegen.node_info import (
+    attention_shapes,
+    get_anchor_node,
+    is_fully_connected,
+    is_kernel_node,
+    writes_transposed,
+)
+from voyager_compiler.codegen.tiling import (
+    NO_PASS_LIST,
+    CannotFuse,
+    Cost,
+    InputSpec,
+    OpModel,
+    OutputSpec,
+    ScratchSpec,
+    buffer_transfers,
+    guarded_steps,
+    kernel_buffers,
+)
+from voyager_compiler.ops import is_gemm_op
+from voyager_compiler.shape_prop import get_arg_value
+
+from ..hardware import (
+    MX_GEMMS,
+    MX_PACK,
+    PARTITIONS,
+    QUANTIZE_MX,
+    RMS_NORM_KMAJOR,
+    SDPA_KMAJOR,
+    computes,
+    contraction_runs,
+    extents,
+    half_bank_blocks,
+    moved_bytes,
+    mx_tiles,
+    pair_distance,
+    pass_engines,
+    pass_ops,
+    place,
+    rows_cols,
+    spec_bits,
+)
+from .vector import rms_norm_kmajor_busy
+
+# The buffers the matmul's pass names beside its operands, by the key
+# Trainium's GEMM builder reads them under (``Pass.scratch``): the slices'
+# PSUM tiles, and a row-major activation's transposition tiles in PSUM and
+# the SBUF tile they are copied into.
+RESULTS = "results"
+# The op a round of a split reduction adds its product to the sum by.
+ACCUMULATE = torch.ops.aten.add.Tensor
+TRANSPOSES = "transposes"
+TRANSPOSED = "transposed"
+# A transposing load's PSUM tiles, the activation's and the weight's.
+ACTIVATION_LOAD = "activation_load"
+WEIGHT_LOAD = "weight_load"
+# The op groups the translator computes the matmul's pass in, each with its
+# scratch regions: the riding ops' chain on each slice, and a slice's
+# product on the step adding the bias.
+EVICT_GROUP, PRODUCT_GROUP = "evict", "product"
+
+
+def first_load_exposed(node):
+    """Whether kernel ``node``'s first loads wait in the open rather than
+    run under the kernel before it (``TrainiumModel.sweep_ns``).  The step
+    compile starts a kernel's loads under a matrix-matrix GEMM or a flash
+    attention of several queries before it, which leave the DMA idle, the
+    pieces of an activation as that kernel writes them.  After a vector op
+    -- a norm, whose output a GEMM reads whole -- or a matrix-vector GEMM or
+    attention, which keep the DMA busy, and first in the graph they find
+    nothing to overlap.
+
+    ``node`` is judged where it stands in its graph, and the detached copy
+    of a group grouping tries (``meta["trial_of"]``, the model's nodes it
+    stands for) where its first member stands.
+    """
+    members = node.meta.get("trial_of") or (node,)
+    before = members[0].prev
+    while before.op != "root" and (
+        not is_kernel_node(before) or before in members
+    ):
+        before = before.prev
+    if before.op == "root":
+        return True
+    anchor = get_anchor_node(before) or before
+    if anchor.target is SDPA_KMAJOR:
+        return attention_shapes(anchor)[2][-2] == 1
+    return not is_gemm_op(anchor) or is_fully_connected(anchor)
+
+
+def gemm_step_busy(
+    model,
+    rows,
+    depth,
+    cols,
+    bits,
+    weight_k_major,
+    tail_engines=(),
+    tail_quantizes_mx=False,
+    num_k=1,
+    mx=False,
+    prologue=(),
+    act_k_major=False,
+    *,
+    tail_copies,
+    store_issue=0.0,
+    distance,
+):
+    """Each engine's busy time on one GEMM step, ``[rows, depth] x [depth,
+    cols]``.
+
+    TensorE transposes each 128 x 128 block of an activation stored
+    ``[rows, depth]`` -- and of a weight stored ``[cols, depth]`` -- and
+    multiplies the activation into PSUM one moving slice at a time; VectorE
+    copies the transposed blocks out of PSUM, an activation's half a bank
+    of them at a time (``half_bank_blocks``, a short last block alone) and
+    a weight's one at a time, and evicts the finished slices.  Given a
+    ``distance``, the matmuls contract two 128-deep chunks that many apart
+    in one ``double_row`` matmul at ``fp8_matmul_speedup`` times the 16-bit
+    rate, a chunk left unpaired at the 16-bit rate (``contraction_runs``).
+    FP32 operands multiply at ``fp32_matmul_rate`` of the 16-bit rate and
+    transpose at ``fp32_transpose_rate``.  MX operands are stored
+    contraction-major, so they need no transposes, and each
+    ``nc_matmul_mx`` contracts 512.  The tail's passes run over an output
+    tile once its reduction ends, so each of its ``num_k`` steps carries a
+    share of them; they read the result in PSUM or the float32 scratch
+    tiles after it, so they run at 32-bit width.  The prologue's passes, and
+    those beside the matmul, run over the activation tile, each on its
+    share of the steps.  A reduction split over steps keeps its running sum
+    in PSUM (its ``RESULTS`` tiles), so an output tile is read out of PSUM
+    once: by the tail's first pass, or by a copy when no op rides the
+    matmul.
+
+    Args:
+        model: The ``TrainiumModel``.
+        rows: Rows of the activation and output tiles.
+        depth: The contraction.
+        cols: Columns of the weight and output tiles.
+        bits: ``(activation, weight, output)`` element widths.
+        weight_k_major: The weight tile lands ``[depth, cols]``, the
+            contraction on the partitions.
+        tail_engines: The engine of each pass the tail's arithmetic
+            makes over an output tile, in order (``pass_engines``).
+        tail_quantizes_mx: The tail runs a ``quantize_mx``.
+        num_k: Steps of the reduction.
+        mx: The operands are MX.
+        prologue: ``(engine, share)`` of each pass the arithmetic ahead of
+            the matmul and beside it makes over an activation tile, in
+            order (``pass_engines``), ``share`` the fraction of the steps
+            it runs on.
+        act_k_major: The activation tile lands ``[depth, rows]``, the
+            contraction on the partitions.
+        tail_copies: Each finished slice is copied out of PSUM: no op rides
+            the matmul.
+        store_issue: ScalarE's time issuing the step's share of the output
+            stores (``TrainiumModel.store_issue_ns``).
+        distance: Chunks apart the step's matmuls pair them, ``None`` for
+            none.
+    """
+    config = model.config
+    act_bits, weight_bits, _ = bits
+    overhead = config.tensor_overhead_cycles
+    widths = extents(cols, config.moving_free_max)
+    tensor_cycles = 0.0
+    busy = Counter()
+    doubles = 0
+    if mx:
+        rate = 1.0
+        singles = math.ceil(depth / (config.partitions * MX_PACK))
+        transposes = []
+    else:
+        width = max(act_bits, weight_bits)
+        rate = 1.0 if width <= 16 else config.fp32_matmul_rate
+        depth_chunks = math.ceil(depth / config.partitions)
+        runs = contraction_runs(depth, distance)
+        doubles = sum(len(chunks) == 2 for chunks in runs)
+        singles = len(runs) - doubles
+        transposes = []
+        if not act_k_major:
+            per_copy = half_bank_blocks(config, act_bits)
+            transposes += [
+                (r, act_bits, per_copy)
+                for r in extents(rows, config.partitions)
+            ]
+        if not weight_k_major:
+            transposes += [
+                (c, weight_bits, 1) for c in extents(cols, config.partitions)
+            ]
+    whole, short = divmod(depth, config.partitions)
+    for extent, element_bits, per_copy in transposes:
+        if element_bits > 16:
+            extent_cycles = extent / config.fp32_transpose_rate
+        else:
+            extent_cycles = extent
+        tensor_cycles += depth_chunks * (extent_cycles + overhead)
+        copies = extents(whole, per_copy) + [1] * (short > 0)
+        busy["vector"] += sum(
+            model.engine_ns("vector", n * extent, element_bits) for n in copies
+        )
+    evictions = 1 / num_k if tail_copies else 0
+    for _ in extents(rows, config.pe_array_size[1]):
+        tensor_cycles += singles * sum(w / rate + overhead for w in widths)
+        tensor_cycles += doubles * sum(
+            2 * w / config.fp8_matmul_speedup + overhead for w in widths
+        )
+        busy["vector"] += evictions * sum(
+            model.engine_ns("vector", w, 32) for w in widths
+        )
+    busy["tensor"] = tensor_cycles / config.frequency
+    tail = [(e, 1.0, 32) for e in tail_engines]
+    tail_busy = model.passes_busy(tail, rows, cols)
+    if tail_quantizes_mx:
+        tail_busy.update(model.quantize_mx_busy(rows, cols))
+    for engine, ns in tail_busy.items():
+        busy[engine] += ns / num_k
+    prologue = [(e, share, act_bits) for e, share in prologue]
+    busy.update(model.passes_busy(prologue, rows, depth))
+    busy["scalar"] += store_issue
+    return busy
+
+
+def kmajor_norm_busy(model, kernel_pass):
+    """Each engine's busy time on one step of ``kernel_pass`` when it runs a
+    K-major RMS norm (``rms_norm_kmajor_busy``, over its output tile, whose
+    second-last dim is the hidden dim it normalizes), else none."""
+    if not any(op.target is RMS_NORM_KMAJOR for op in pass_ops(kernel_pass)):
+        return Counter()
+    output = kernel_pass.out_specs[0]
+    tile = tuple(getattr(output, "spec", output).tile_sizes)
+    return rms_norm_kmajor_busy(model, *rows_cols(tile), tile[-2])
+
+
+def matmul_passes(passes):
+    """Which passes of ``passes`` hold the kernel's matmul?  ``(index,
+    pass, matmul)`` of each, in order: one for a reduction of one step, one
+    per kind of round for a split one, the last finishing the sum.
+
+    Raises:
+        ValueError: No pass holds one.
+    """
+    found = [
+        (index, kernel_pass, node)
+        for index, kernel_pass in enumerate(passes)
+        for node in pass_ops(kernel_pass)
+        if is_gemm_op(node)
+    ]
+    if not found:
+        raise ValueError("the pass list of a kernel around a matmul holds none")
+    return found
+
+
+def running_sum(kernel_pass, anchor):
+    """Which op of ``kernel_pass`` adds the product of its matmul
+    ``anchor`` to the sum PSUM keeps?  The add of the product and the
+    pass's read of its ``RESULTS`` box; ``None`` when the pass reads no
+    sum, so its product starts one or is the whole result."""
+    box = dict(kernel_pass.scratch)[RESULTS]
+    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
+    kept = {
+        placeholder
+        for placeholder, entry in zip(placeholders, kernel_pass.in_specs)
+        if isinstance(entry, ScratchSpec) and entry == box
+    }
+    for user in anchor.users:
+        if user.target is ACCUMULATE and kept & set(user.all_input_nodes):
+            return user
+    return None
+
+
+def riding_ops(kernel_pass, anchor):
+    """The ops of ``kernel_pass`` that ride the result of its matmul
+    ``anchor`` out of PSUM: those behind the matmul, and behind the add to
+    the running sum when the pass has one."""
+    ops = pass_ops(kernel_pass)
+    head = running_sum(kernel_pass, anchor) or anchor
+    return ops[ops.index(head) + 1 :]
+
+
+def reduction_rounds(passes):
+    """How many grid steps does the matmul of ``passes`` reduce over?  One
+    more than the index its finishing pass is guarded to, 1 for a pass
+    that runs every step."""
+    _, finishing, _ = matmul_passes(passes)[-1]
+    last = [
+        value
+        for _, value, cond_fn in finishing.guards
+        if cond_fn is operator.eq
+    ]
+    return last[0] + 1 if last else 1
+
+
+def operand_entries(kernel_pass, anchor):
+    """What the matmul ``anchor`` of ``kernel_pass`` reads each operand
+    from, by role (``"x"``, ``"w"``, ``"bias"``, ``"input_scale"``,
+    ``"weight_scale"``): the ``in_specs`` entry of its placeholder."""
+    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
+    read = dict(zip(placeholders, kernel_pass.in_specs))
+    operands = {
+        "x": anchor.args[0],
+        "w": anchor.args[1],
+        "bias": get_arg_value(anchor, 2, "bias", None),
+        "input_scale": anchor.kwargs.get("input_scale"),
+        "weight_scale": anchor.kwargs.get("weight_scale"),
+    }
+    return {
+        role: read[operand]
+        for role, operand in operands.items()
+        if operand in read
+    }
+
+
+class TrainiumMatmul(OpModel):
+    """A kernel around a matmul under ``TrainiumModel``: the fit and the
+    cost ``TrainiumGemm`` and ``TrainiumGemv`` share, both read off the
+    kernel's pass list.
+
+    Attributes:
+        node: The kernel.
+        make_passes: Its ``TrainiumMatrixPlanner``.
+        model: The ``TrainiumModel``, which prices each step.
+        mx: The matmul's operands are MX.
+        out_transposed: The output tile is stored ``[cols, rows]``, its
+            columns on the partitions (``writes_transposed``).
+        first_load_exposed: Its first loads overlap no kernel before it
+            (``first_load_exposed``).
+    """
+
+    def __init__(self, node, planner, model):
+        self.node = node
+        self.make_passes = planner
+        self.model = model
+        anchor = planner.anchor
+        self.mx = anchor.target in MX_GEMMS
+        self.out_transposed = writes_transposed(anchor)
+        self.first_load_exposed = first_load_exposed(node)
+
+    def fit(self, tiling):
+        """The kernel's ``TrainiumPlacement`` under ``tiling`` (``place``):
+        every buffer its pass list names, the operands' and results' tiles
+        in their pipeline slots, in SBUF and PSUM; ``None`` when the tiling
+        has no pass list or its buffers do not fit, the reason recorded
+        (``OpModel.refuse``)."""
+        try:
+            passes = self.make_passes(tiling)
+        except CannotFuse as refusal:
+            return self.refuse(f"{NO_PASS_LIST}: {refusal.reason}")
+        return place(self, passes, self.make_passes.tile(tiling).grid)
+
+    def step_busy(self, tiling, alone=False):
+        """Each engine's busy time on one step of ``tiling``
+        (``gemm_step_busy``), read off its pass list: the matmul's pass --
+        its transposes when the list gives it transposition tiles or a
+        transposing load's box, its matmuls, its evictions -- the passes
+        ahead of it on the activation tile, every step, and the ops riding
+        it and behind it on the output tile, once its reduction ends; a
+        pass TensorE transposes a tile in by
+        ``TrainiumModel.transpose_busy``.
+
+        A transposed output holds ``cols`` on the PSUM partitions, so the
+        step runs ``[cols, depth] x [depth, rows]``, the weight and the
+        activation trading places.
+
+        Args:
+            tiling: The tiling.
+            alone: Price the matmul alone, every slice copied out of PSUM.
+        """
+        model = self.model
+        planner = self.make_passes
+        passes = planner(tiling)
+        tile = planner.tile(tiling)
+        rows, depth, cols = planner.matmul_tile(tile)
+        rounds = matmul_passes(passes)
+        opening = rounds[0][0]
+        index, kernel_pass, anchor = rounds[-1]
+        entries = operand_entries(kernel_pass, anchor)
+        placed = {key for key, _ in kernel_pass.scratch}
+        outputs = [
+            spec
+            for spec in kernel_buffers(passes)
+            if isinstance(spec, OutputSpec)
+        ]
+        bits = (
+            spec_bits(entries["x"]),
+            spec_bits(entries["w"]),
+            max(spec_bits(spec) for spec in outputs),
+        )
+        # The matmuls read the activation ``[depth, rows]`` when it lands
+        # K-major, else TensorE's transposes of it ``[depth, 128]``.
+        act_step = min(PARTITIONS, rows) if TRANSPOSES in placed else rows
+        distance = None
+        if max(bits[:2]) <= 8:
+            distance = pair_distance((act_step, cols))
+        act_k_major = not placed & {TRANSPOSES, ACTIVATION_LOAD}
+        weight_k_major = WEIGHT_LOAD not in placed
+        if self.out_transposed:
+            rows, cols = cols, rows
+            bits = (bits[1], bits[0], bits[2])
+            act_k_major, weight_k_major = weight_k_major, act_k_major
+        riding = riding_ops(kernel_pass, anchor)
+        steps = math.prod(tile.grid)
+        # The passes ahead of the matmul's, each on its share of the steps:
+        # every step for the prologue, fewer for a chain beside it.
+        shares = [guarded_steps(p.guards, tile.grid) / steps for p in passes]
+        ahead = [
+            (engine, shares[position])
+            for position, p in enumerate(passes[:opening])
+            for engine in pass_engines(
+                op.target for op in pass_ops(p) if computes(op)
+            )
+        ]
+        behind = [
+            op
+            for op in riding
+            + [op for p in passes[index + 1 :] for op in pass_ops(p)]
+            if computes(op)
+        ]
+        num_k, store_issue = 1, 0.0
+        if alone:
+            ahead, behind, riding = [], [], []
+        else:
+            num_k = reduction_rounds(passes)
+            stores = sum(buffer_transfers(spec, tile.grid) for spec in outputs)
+            store_issue = model.store_issue_ns(stores, steps)
+        busy = gemm_step_busy(
+            model,
+            rows,
+            depth,
+            cols,
+            bits,
+            weight_k_major,
+            tail_engines=pass_engines(op.target for op in behind),
+            tail_quantizes_mx=any(op.target is QUANTIZE_MX for op in behind),
+            num_k=num_k,
+            mx=self.mx,
+            prologue=ahead,
+            act_k_major=act_k_major,
+            tail_copies=not any(computes(op) for op in riding),
+            store_issue=store_issue,
+            distance=distance,
+        )
+        # TensorE's transposes and a K-major RMS norm of a tile ahead run
+        # on the pass's steps, behind once the reduction ends.
+        for position, other in enumerate([] if alone else passes):
+            share = shares[position] if position < opening else 1 / num_k
+            extra = model.transpose_busy(other) + kmajor_norm_busy(model, other)
+            for engine, ns in extra.items():
+                busy[engine] += share * ns
+        return busy
+
+    def moves(self, tiling):
+        """``(spec, transfers)`` of each buffer the sweep of ``tiling``
+        moves, the results first."""
+        planner = self.make_passes
+        grid = planner.tile(tiling).grid
+        moved = [
+            spec
+            for spec in kernel_buffers(planner(tiling))
+            if isinstance(spec, (InputSpec, OutputSpec))
+        ]
+        moved.sort(key=lambda spec: isinstance(spec, InputSpec))
+        return [(spec, buffer_transfers(spec, grid)) for spec in moved]
+
+    def dmas(self, tiling, moves):
+        """``(ns, transfers)`` per buffer of ``moves`` as
+        ``TrainiumModel.sweep_ns`` takes them: the results' stores as one,
+        first, then each load."""
+        model = self.model
+        mx = mx_tiles(self.make_passes(tiling))
+        shapes = self.make_passes.kernel_shapes
+        stores = [
+            (model.buffer_dma_ns(spec, spec.shape, mx, False), count)
+            for spec, count in moves
+            if isinstance(spec, OutputSpec)
+        ]
+        loads = [
+            (model.buffer_dma_ns(spec, shapes[spec.name], mx, True), count)
+            for spec, count in moves
+            if isinstance(spec, InputSpec)
+        ]
+        return [(sum(ns for ns, _ in stores), stores[0][1])] + loads
+
+
+class TrainiumGemm(TrainiumMatmul):
+    """A GEMM under ``TrainiumModel``: the SBUF fit of each tile the
+    matrix search tries and the runtime of each mapping it finds.
+
+    Attributes:
+        space: ``TrainiumModel.matrix_space``.
+        key: What the search is cached under: the kernel's ops and values
+            (``KernelGraph.signature``), whether its first loads are exposed
+            and what a running sum accumulates in.
+        constraint: The ``TileConstraint`` the search runs under.
+    """
+
+    def __init__(self, node, planner, model):
+        super().__init__(node, planner, model)
+        self.space = model.matrix_space
+        self.key = (
+            planner.kernel.signature(),
+            self.first_load_exposed,
+        )
+        self.constraint = planner.constraint()
+
+    def cost(self, mapping, placement, bound=math.inf):
+        """The whole GEMM in TensorE cycles -- its sweep, each step's
+        compute overlapping the DMAs of the operands that change, its first
+        loads paid only when exposed (``first_load_exposed``) -- its DRAM
+        bytes and, as ``compute``, one step of the matmul alone.
+        ``placement`` and ``bound`` are the contract's: the price is always
+        exact."""
+        model = self.model
+        frequency = model.config.frequency
+        moves = self.moves(mapping)
+        steps = math.prod(self.make_passes.tile(mapping).grid)
+        compute = max(self.step_busy(mapping).values())
+        latency = model.sweep_ns(
+            self.dmas(mapping, moves),
+            steps,
+            compute,
+            self.first_load_exposed,
+            held=True,
+        )
+        gemm = max(self.step_busy(mapping, alone=True).values())
+        return Cost(
+            latency * frequency, moved_bytes(moves), compute=gemm * frequency
+        )
+
+
+class TrainiumGemv(TrainiumMatmul):
+    """A matrix-vector GEMM: an ``(X, C, K)`` tile is a GEMM step of ``X``
+    rows contracting ``C`` into ``K`` columns.
+
+    Attributes:
+        space: ``TrainiumModel.grid_space``.
+        key: ``None``: a grid search is not shared.
+        limits: What the grid search may cut it into.
+    """
+
+    key = None
+
+    def __init__(self, node, planner, model):
+        super().__init__(node, planner, model)
+        self.space = model.grid_space
+        self.limits = planner.grid_limits(self.space.lanes)
+
+    def cost(self, tiling, placement, bound=math.inf):
+        """The tile sweep in TensorE cycles, and its DRAM bytes, its first
+        loads paid only when exposed (``first_load_exposed``).  The weight
+        stream has a DMA queue to itself: the step compile moves the
+        one-row activation and output tiles on queues of their own
+        (``TrainiumModel.sweep_ns``'s ``apart``).  A step reads its weight
+        tile piece by piece as the pieces land, so once the last lands it
+        has left the matmuls that piece feeds and the output tile's
+        evictions, each slice's after its last matmul.  ``placement`` and
+        ``bound`` are the contract's: the price is always exact."""
+        model = self.model
+        config = model.config
+        planner = self.make_passes
+        passes = planner(tiling)
+        tile = planner.tile(tiling)
+        rows, _, cols = planner.matmul_tile(tile)
+        mx = mx_tiles(passes)
+        moves = self.moves(tiling)
+        busy = self.step_busy(tiling)
+        dmas = self.dmas(tiling, moves)
+        # The results' stores are one entry, then one per load.
+        loads = [spec for spec, _ in moves if isinstance(spec, InputSpec)]
+        stores = [spec for spec, _ in moves if isinstance(spec, OutputSpec)]
+        apart = {
+            position + 1
+            for position, spec in enumerate(loads)
+            if rows_cols(spec.tile_sizes)[0] == 1
+        }
+        if all(rows_cols(spec.tile_sizes)[0] == 1 for spec in stores):
+            apart.add(0)
+        if len(apart) == len(dmas):
+            # One-row tiles alone share one queue.
+            apart = set()
+        # The weight: the largest tile the steps load, on the shared queue
+        # unless every load is a one-row tile.
+        shared = [
+            spec
+            for position, spec in enumerate(loads)
+            if position + 1 not in apart
+        ]
+        weight = max(
+            shared or loads, key=lambda spec: math.prod(spec.tile_sizes)
+        )
+        share = 1.0
+        if weight.name not in mx:
+            share = model.last_piece_share(
+                *rows_cols(weight.tile_sizes), spec_bits(weight)
+            )
+        widths = extents(cols, config.moving_free_max)
+        row_chunks = math.ceil(rows / config.partitions)
+        slices = row_chunks * len(widths)
+        index, kernel_pass, anchor = matmul_passes(passes)[-1]
+        behind = riding_ops(kernel_pass, anchor)
+        behind += [op for p in passes[index + 1 :] for op in pass_ops(p)]
+        behind = [op for op in behind if computes(op)]
+        tail_engines = pass_engines(op.target for op in behind)
+        if tail_engines:
+            tail = [(e, 1.0, 32) for e in tail_engines]
+            finish = max(model.passes_busy(tail, rows, cols).values())
+        else:
+            finish = row_chunks * sum(
+                model.engine_ns("vector", w, 32) for w in widths
+            )
+        if any(op.target is QUANTIZE_MX for op in behind):
+            finish += max(model.quantize_mx_busy(rows, cols).values())
+        for other in passes[index + 1 :]:
+            finish += max(kmajor_norm_busy(model, other).values(), default=0)
+        last = max(share * busy["tensor"], finish - finish / slices)
+        latency = model.sweep_ns(
+            dmas,
+            math.prod(tile.grid),
+            max(busy.values()),
+            self.first_load_exposed,
+            apart,
+            last + finish / slices,
+            held=True,
+        )
+        return Cost(latency * config.frequency, moved_bytes(moves))

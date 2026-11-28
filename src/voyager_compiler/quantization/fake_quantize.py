@@ -1,4 +1,3 @@
-import functools
 import logging
 import math
 from typing import Callable, List, Optional, Tuple, Union
@@ -10,17 +9,11 @@ from torchao.quantization.pt2e import FakeQuantizeBase, ObserverOrFakeQuantize
 from voyager_compiler.ops import HADAMARD_SIZE, hadamard_rotate, qmap_levels
 from voyager_compiler.quantization import ops
 from voyager_compiler.quantization.dtypes import (
-    quantize_to_minifloat,
-    quantize_to_nf,
-    quantize_to_posit,
+    CodebookDtype,
+    QuantizedDtype,
+    parse_dtype,
 )
-from voyager_compiler.quantization.qspec import (
-    QScheme,
-    float_format,
-    int_range,
-    parse_codebook_dtype,
-    posit_format,
-)
+from voyager_compiler.quantization.qspec import QScheme
 
 __all__ = [
     "DirectCastFakeQuantize",
@@ -29,7 +22,6 @@ __all__ = [
     "MXFakeQuantize",
     "_DerivedObserverOrFakeQuantize",
     "calculate_global_scale",
-    "entry_levels",
     "fake_quantize_class",
     "hadamard_matrix",
 ]
@@ -63,80 +55,6 @@ def hadamard_matrix(device=None) -> torch.Tensor:
         )
     signs = torch.tensor(HADAMARD_SIGNS, dtype=torch.float)
     return (signs[:, None] * matrix / math.sqrt(HADAMARD_SIZE)).to(device)
-
-
-@functools.lru_cache(maxsize=None)
-def get_quantization_map(dtype, device=None):
-    """Return the lookup table that quantizes a bfloat16 value to ``dtype``.
-
-    Entry ``i`` is the value the bfloat16 whose bits read ``i`` rounds to,
-    so quantizing is one gather.  Floats saturate: a value past the largest
-    finite one, infinity included, takes it.  A lookup table's entries are
-    NormalFloat's levels, snapped to its entry dtype's grid.  Each table is
-    built once per dtype and device and shared by every caller, so it must
-    not be modified in place.
-
-    Args:
-        dtype: ``int<N>``, ``uint<N>``, ``fp<B>_e<X>m<Y>``, ``posit<N>_<es>``
-            or ``lut<I>[_to_<E>]``; None returns the identity.
-        device: Where the table lives.
-
-    Returns:
-        A ``2**16``-entry bfloat16 tensor.
-
-    Raises:
-        ValueError: ``dtype`` names none of these.
-    """
-    values = torch.arange(2**16, dtype=torch.int16, device=device)
-    values = values.view(torch.bfloat16)
-    if dtype is None:
-        return values
-
-    if (bounds := int_range(dtype)) is not None:
-        return torch.clamp(torch.round(values), *bounds)
-
-    if (fmt := float_format(dtype)) is not None:
-        if not fmt.signed:
-            values = torch.abs(values)
-        values = torch.clamp(values, -fmt.max_norm, fmt.max_norm)
-        # The rounding runs in float32: bfloat16 cannot hold the halfway
-        # sums it compares against.
-        return quantize_to_minifloat(
-            values.float(),
-            fmt.mbits + 2,
-            fmt.ebits,
-            fmt.max_norm,
-            round="even",
-            saturate_normals=True,
-        ).to(torch.bfloat16)
-
-    if (posit := posit_format(dtype)) is not None:
-        return quantize_to_posit(values, *posit, round_to_even=True)
-
-    if (codebook := parse_codebook_dtype(dtype)) is not None:
-        index_bits, entry = codebook
-        grid = None if entry is None else entry_levels(entry, device)
-        indices, levels = quantize_to_nf(values, index_bits, grid=grid)
-        return levels[indices]
-
-    raise ValueError(f"Unsupported dtype: {dtype}")
-
-
-def entry_levels(dtype, device=None):
-    """Return every value a lookup-table entry of ``dtype`` can hold.
-
-    The grid is symmetric, so an integer's extra negative value is left out:
-    ``int6`` spans [-31, 31], the range its ``quant_max`` gives.
-
-    Args:
-        dtype: The entry dtype, ``int<N>`` or ``fp<B>_e<X>m<Y>``.
-        device: Where to build the grid.
-
-    Returns:
-        The distinct values in ascending order, as float32, with one zero.
-    """
-    levels = qmap_levels(get_quantization_map(dtype, device))
-    return levels[levels >= -levels.max()]
 
 
 def calculate_global_scale(
@@ -249,11 +167,13 @@ class _FakeQuantize(_FreezableFlags):
         self.dtype = dtype
         factory_kwargs = {"device": device, "dtype": torch.float}
 
-        codebook = parse_codebook_dtype(dtype)
-        self.is_codebook_quantization = codebook is not None
-        qmap = get_quantization_map(dtype, device)
+        quantized = parse_dtype(dtype)
+        self.is_codebook_quantization = isinstance(quantized, CodebookDtype)
+        qmap = quantized.quantization_map(device)
         if self.is_codebook_quantization:
-            self.index_bits, self.code_dtype = codebook
+            self.index_bits = quantized.index_bits
+            entry = quantized.entry
+            self.code_dtype = None if entry is None else entry.name
             # A refit writes a codebook's table in place, so it is the
             # fake-quant's own.
             qmap = qmap.clone()
@@ -388,6 +308,13 @@ class FusedAmaxObsFakeQuantize(_FakeQuantize):
             "amax_history",
             torch.tensor([], device=self.scale.device, dtype=torch.float),
         )
+        # Whether a call has set ``scale`` from a finite, positive amax.  Not
+        # saved: a state dict's scale says so itself (``has_observed_scale``).
+        self.register_buffer(
+            "scale_from_data",
+            torch.tensor(False, device=self.scale.device),
+            persistent=False,
+        )
 
     def start_history(self, shape: Tuple[int, ...], dtype) -> None:
         """Size the history and the scale as before any input.
@@ -429,12 +356,35 @@ class FusedAmaxObsFakeQuantize(_FakeQuantize):
         self.amax_history.copy_(torch.roll(self.amax_history, -1, 0))
         self.amax_history[0] = amax_cur
 
-        sf = amax / self.quant_max
-        sf = torch.where(amax > 0.0, sf, self.scale)
-        sf = torch.where(torch.isfinite(amax), sf, self.scale)
+        computed = (amax > 0.0) & torch.isfinite(amax)
+        sf = torch.where(computed, amax / self.quant_max, self.scale)
         if self.power_2_scale:
             sf = torch.pow(2, torch.ceil(torch.log2(sf)))
         self.scale.copy_(sf)
+        self.scale_from_data.logical_or_(computed.any())
+
+    def has_observed_scale(self) -> bool:
+        """Was ``scale`` computed from an observed input?
+
+        A call quantizes with the scale of the amaxes observed before it, so
+        the first call leaves the initial 1.0, as does every call whose
+        history holds no finite, positive amax.  A scale other than 1.0 was
+        computed or loaded, so it counts as observed too: that is what a
+        loaded state dict, or a training program that updates ``scale`` in
+        place, leaves behind.
+
+        Returns:
+            True once a call has computed the scale from data, or the scale
+            is no longer 1.0; False otherwise, which includes a scale that
+            a training program or a state dict set to exactly 1.0.
+        """
+        return bool(self.scale_from_data) or bool(torch.any(self.scale != 1.0))
+
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        super()._load_from_state_dict(state_dict, prefix, *args)
+        # A loaded scale replaces whatever this module observed.
+        if prefix + "scale" in state_dict:
+            self.scale_from_data.fill_(False)
 
     def calculate_qparams(self):
         return self.scale
@@ -489,7 +439,7 @@ class _BlockFakeQuantize(_FakeQuantize):
         self.block_size = block_size
         self.scale_dtype = scale_dtype
         scale_qmap = (
-            get_quantization_map(scale_dtype, self.scale.device)
+            parse_dtype(scale_dtype).quantization_map(self.scale.device)
             if scale_dtype is not None
             else None
         )
@@ -521,10 +471,10 @@ class MXFakeQuantize(_BlockFakeQuantize):
     input feeds runs over the padded axis, as the hardware's does.
 
     An outlier filter keeps outliers out of quantization: zeroed before it,
-    restored after.  An outlier is an element whose magnitude reaches the
-    threshold.  The threshold is given, or calibrated while the observer is
-    on as the smallest of the largest ``outlier_pct`` of the elements, the
-    largest any call asked for.
+    restored after.  An outlier is an element whose magnitude exceeds the
+    threshold, as the hardware's filter tests it.  The threshold is given,
+    or calibrated while the observer is on as the smallest of the largest
+    ``outlier_pct`` of the elements, the largest any call asked for.
 
     Args:
         power_2_scale: Round each block scale to a power of two.
@@ -534,7 +484,7 @@ class MXFakeQuantize(_BlockFakeQuantize):
             (``calculate_global_scale``) before quantizing them to
             ``scale_dtype``, as NVFP4 does.
         rht_axis: Axis to rotate along, or None.
-        outlier_threshold: Magnitude from which an element is an outlier.
+        outlier_threshold: Magnitude above which an element is an outlier.
         outlier_pct: Fraction of elements to treat as outliers instead.
         *args: Forwarded to ``_BlockFakeQuantize``.
         **kwargs: Forwarded to ``_BlockFakeQuantize``.
@@ -599,7 +549,7 @@ class MXFakeQuantize(_BlockFakeQuantize):
         # The largest block scale, which the global scale maps the tensor's
         # largest block onto.
         self.scale_max = (
-            entry_levels(self.scale_dtype).max().item()
+            parse_dtype(self.scale_dtype).levels().max().item()
             if global_scale
             else None
         )
@@ -628,11 +578,13 @@ class MXFakeQuantize(_BlockFakeQuantize):
         )
 
     def _outlier_mask(self, x: torch.Tensor) -> Optional[torch.Tensor]:
-        """Return which elements reach the threshold, or None without one."""
+        """Return which elements exceed the threshold, as the hardware's
+        outlier filter tests them (``filter_outlier``), or None without
+        one."""
         threshold = self.outlier_threshold
         if threshold is None:
             return None
-        return (x.abs() >= threshold) & (threshold > 0)
+        return (x.abs() > threshold) & (threshold > 0)
 
     def _calibrate_threshold(self, x: torch.Tensor) -> None:
         """Raise the threshold to the smallest of ``x``'s largest
@@ -801,7 +753,14 @@ class _DerivedObserverOrFakeQuantize(_FreezableFlags):
         super().__init__()
         self.obs_or_fqs = obs_or_fqs
         self.derive_qparams_fn = derive_qparams_fn
-        qmap = None if dtype is None else get_quantization_map(dtype)
+        # A bias in a PyTorch dtype is only divided by its scale: it takes
+        # no map, no fake-quant through one and no quantize at convert,
+        # as a bias with no dtype.
+        if dtype is not None and not isinstance(
+            parse_dtype(dtype), QuantizedDtype
+        ):
+            dtype = None
+        qmap = None if dtype is None else parse_dtype(dtype).quantization_map()
         self.register_buffer("qmap", qmap, persistent=False)
         self.disable_observer()
         self.dtype = dtype

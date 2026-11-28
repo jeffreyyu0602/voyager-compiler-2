@@ -34,6 +34,4 @@ mistake and produce incorrect values. Risky patterns include dictionary
 list every target that can reach a lookup's stage.
 
 [`is_compute_op`](../codegen/aten_classifier.py) covers the twins through
-its hand-maintained `quantized_ops` allowlists, below the section
-[`tools/gen_aten_classifier.py`](../../../tools/gen_aten_classifier.py)
-regenerates.
+its `quantized_ops` lists, beside the ATen ones.

@@ -1,0 +1,154 @@
+"""The per-compile tile search state and the entry that tiles one kernel.
+
+``Tiler`` holds the backend's runtime model and the run's search state
+(``build_tiler``), which op fusion shares across every kernel it tiles;
+``search_tiling`` has the backend prepare a kernel and runs the search its
+space selects; ``price_tiling`` prices one tiling given to it instead.
+"""
+
+from dataclasses import dataclass, field, replace
+
+from voyager_compiler.codegen.tiling.grid_search import search_grid_kernel
+from voyager_compiler.codegen.tiling.matrix_search import matrix_op_tiling
+from voyager_compiler.codegen.tiling.runtime_model import (
+    GridSpace,
+    MatrixSpace,
+    Placement,
+    RuntimeModel,
+    TileResult,
+)
+
+# How much longer than the best modeled runtime a tiling may take and still be
+# chosen; the least-traffic one among those wins.  0.0 = only the fastest.
+DEFAULT_RUNTIME_TOLERANCE = 0.01
+
+
+@dataclass
+class Tiler:
+    """The runtime model and the run's search state, built once and shared
+    by every search op fusion runs.
+
+    Attributes:
+        model: The backend's ``RuntimeModel`` (``config.runtime_model``).
+        runtime_tolerance: How much slower than the fastest a tiling may be
+            and still win on traffic (``pick``), in every search and every
+            priced merge; ``None`` when the backend optimizes latency
+            alone (``RuntimeModel.bytes_break_ties``).
+        cache: Each GEMM / conv search's ``TileResult``, by its
+            ``_Search.key``.
+        constraints: The ``TileConstraint`` a flash attention pins each of
+            its products to, by the product's node: the kernel holds a
+            product's operands whole on chip.
+    """
+
+    model: RuntimeModel
+    runtime_tolerance: float | None
+    cache: dict = field(default_factory=dict)
+    constraints: dict = field(default_factory=dict)
+
+    @property
+    def config(self):
+        """The hardware description the model was built from."""
+        return self.model.config
+
+
+def build_tiler(
+    config,
+    runtime_tolerance=None,
+    bool_mask=False,
+):
+    """A ``Tiler`` for ``config``'s hardware: the runtime model its
+    backend describes.
+
+    Args:
+        config: The hardware description; ``config.runtime_model`` builds
+            its backend's model.
+        runtime_tolerance: How much slower than the fastest a tiling may be
+            and still win on traffic, as a fraction; ``None`` takes
+            ``DEFAULT_RUNTIME_TOLERANCE``.  A backend that optimizes
+            latency alone has none.
+        bool_mask: Store an ``is_causal`` flash attention's mask table as
+            int1 codes plus a scale (``RuntimeModel.bool_mask``).
+    """
+    model = config.runtime_model()
+    model.bool_mask = bool_mask
+    if not model.bytes_break_ties:
+        runtime_tolerance = None
+    elif runtime_tolerance is None:
+        runtime_tolerance = DEFAULT_RUNTIME_TOLERANCE
+    return Tiler(model=model, runtime_tolerance=runtime_tolerance)
+
+
+def search_tiling(node, tiler, op=None):
+    """What is kernel ``node``'s best tiling?
+
+    Has the backend prepare the kernel and runs the search its space
+    selects: the matrix search for a ``MatrixSpace``, the grid enumeration
+    for a ``GridSpace``.  The winner carries its pass list, the same
+    ``make_passes`` call the search priced.  Nothing is stamped on
+    ``node``.
+
+    Args:
+        node: A kernel: a bare compute op, or a merged group's
+            ``call_module``.
+        tiler: The ``Tiler``.
+        op: The kernel's ``OpModel`` when the caller prepared it, so it can
+            read why no tiling fits (``OpModel.refused``); ``None`` has the
+            backend prepare it here.
+
+    Returns:
+        The winning ``TileResult``; ``None`` when no tiling fits.
+
+    Raises:
+        CannotFuse: ``node`` is a group with no pass list.
+        NotImplementedError: The backend has no lowering of ``node``'s
+            kind of kernel at all.
+    """
+    if op is None:
+        op = tiler.model.prepare(node)
+    if isinstance(op.space, MatrixSpace):
+        result = matrix_op_tiling(node, op, tiler)
+    elif isinstance(op.space, GridSpace):
+        result = search_grid_kernel(op, tiler.runtime_tolerance)
+    else:
+        raise TypeError(f"{node.name}: no search for space {op.space}")
+    if result is None:
+        return None
+    if result.cost is None:
+        # An unranked search prices only its winner.
+        result = replace(result, cost=op.cost(result.tiling, result.placement))
+    return replace(
+        result,
+        passes=op.make_passes(result.tiling),
+        grid=tuple(op.grid(result.tiling)),
+    )
+
+
+def price_tiling(node, tiler, tiling):
+    """What ``TileResult`` would kernel ``node`` take had its search picked
+    ``tiling``?  The tiling laid out as the cheapest placement the
+    backend's ``fit`` gives it, priced exactly, with its pass list and
+    grid; ``None`` when it does not fit.
+
+    Raises:
+        CannotFuse: ``node`` is a group with no pass list, or ``tiling``
+            gives it none.
+    """
+    op = tiler.model.prepare(node)
+    fitted = op.fit(tiling)
+    if fitted is None:
+        return None
+    placements = (fitted,) if isinstance(fitted, Placement) else fitted
+    if not placements:
+        return None
+    cost, placement = min(
+        ((op.cost(tiling, p), p) for p in placements),
+        key=lambda pair: pair[0].latency,
+    )
+    return TileResult(
+        tiling,
+        placement,
+        cost,
+        passes=op.make_passes(tiling),
+        grid=tuple(op.grid(tiling)),
+    )

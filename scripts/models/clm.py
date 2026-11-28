@@ -1,27 +1,32 @@
-"""Causal-LM quantization and lowering for ``compile_model.py``'s ``clm``.
+"""Causal-LM family (``compile_model.py clm``).
 
-Any Hugging Face causal LM loads into one ``QuantizedLM`` whose graphs are
-the stages ``--stage`` names: the prefill and decode graphs over a static KV
-cache, both keeping only the last position's logits (``logits_to_keep=1``)
-so the vocabulary projection lowers as a matrix-vector product, and the
-training graphs.  ``prefill`` and ``decode`` compile that inference graph,
-``training`` one training step.  A decode of ``--decode_tokens`` tokens is
-a speculative-decoding verification step, and ``--kv_cache kivi`` stores its
+Any Hugging Face causal LM -- attention, sliding-window, latent (MLA),
+linear-attention or convolution layers -- compiles as one ``Program`` over
+its stages (``causal_lm_stages``): the prefill and the decode step over one
+static cache, both keeping only the last position's logits
+(``logits_to_keep=1``) so the vocabulary projection lowers as a
+matrix-vector product, or its training graphs.  ``--stage prefill``
+compiles the prefill; ``--stage decode`` the prefill and the decode step
+whose cache it fills, as one connected program, the decode into the output
+folder and the prefill into ``prefill/``; ``--stage training`` one training
+step; with ``--autocast``, a mixed-precision one: float32 parameters and
+optimizer state, the forward under ``torch.autocast`` in
+``--model_dtype``.  A decode of ``--decode_tokens`` tokens is a
+speculative-decoding verification step, and ``--kv_cache kivi`` stores its
 cache in KIVI's 2-bit format.
 """
 
 import copy
+import dataclasses
+import functools
 import math
 import os
-import re
 import sys
 from contextlib import contextmanager
 from unittest.mock import patch
 
 import torch
 from datasets import load_dataset
-from torch.utils._pytree import tree_flatten
-from torchao.quantization.pt2e.quantizer.utils import annotate_output_qspec
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -31,24 +36,19 @@ from transformers import (
 )
 
 from voyager_compiler import (
-    Example,
-    QuantizationSpec,
-    QuantizedLM,
-    ShapeProp,
-    compile,
+    Program,
+    Stage,
+    causal_lm_stages,
     merge_sibling_linears,
     quantizes_kv_cache,
     split_kv_cache,
-    transform,
 )
+from voyager_compiler.cli_args import model_dtype
 from voyager_compiler.codegen import match_and_fuse_rms_norm
-from voyager_compiler.hardware_config import AcceleratorConfig
+from voyager_compiler.driver import Family
+from voyager_compiler.quantization import TRAINING
 
-from .compile_steps import (
-    get_compile_args,
-    get_transform_args,
-    single_cpu_thread,
-)
+from . import config_dir
 
 # ``set_qconfig`` lives in the language-modeling example, not the package.
 sys.path.append(
@@ -60,9 +60,10 @@ sys.path.append(
 )
 from quantization_configs import (  # noqa: E402
     KIVI_BLOCK_SIZE,
-    KIVI_RESIDUAL_LENGTH,
+    KIVI_CACHE_BITS,
     QUANTIZATION_CONFIGS,
     annotate_attention_mask,
+    annotate_kivi_cache,
     set_kivi_attention_qconfig,
     set_qconfig,
     set_residual_attention_qconfig,
@@ -74,87 +75,125 @@ DEFAULT_MODEL = "meta-llama/Llama-3.1-8B"
 DECODE_MAX_GEN = 128
 
 # The rotary embedding's ``inv_freq @ position`` matmul is not an MXU op and
-# stays unquantized.  A regex, so it matches both the training scope
-# (``model.rotary_emb``) and the static-cache wrapper's
-# (``model.model.rotary_emb``).
-_ROTARY_SCOPE = r"model\.rotary_emb"
+# stays unquantized.  A regex, because the nesting above it varies: the
+# stage wrapper adds a ``model.`` level and a vision-language model a
+# ``language_model.`` one.
+ROTARY_SCOPE = r"model\.rotary_emb"
 
-# The 2-bit KV cache the compiler lowers: KIVI's groups (keys along the
-# sequence per channel, values along the head dim per token), with the
-# group scale and zero point in fp8_e5m3, the format of the block scale
-# the fused dequantize reads them beside.
-_KIVI_KEY_SPEC = (
-    f"uint2,bs={KIVI_BLOCK_SIZE},qs=group_wise_affine,ax=-2,scale=fp8_e5m3"
-)
-_KIVI_VALUE_SPEC = (
-    f"uint2,bs={KIVI_BLOCK_SIZE},qs=group_wise_affine,ax=-1,scale=fp8_e5m3"
-)
-_KV_CACHE = re.compile(r"^(key|value)_cache_\d+$")
-_KV_BUFFER = re.compile(r"^(key|value)_cache_\d+(_residual)?$")
+# The scale format of the 2-bit KV cache the compiler lowers: the format of
+# the block scale the fused dequantize reads the group scale beside.
+KIVI_SCALE = "fp8_e5m3"
 
-# The stages ``--stage`` picks, each compiling one graph of the model.
-STAGES = ("prefill", "decode", "training")
+# The inference stages, in the order they run.
+STAGES = ("prefill", "decode")
+
+# Tokens of the example the RMSNorm pattern is traced with in a graph that
+# is not a decode step; the pattern only fixes the hidden size.
+_NORM_EXAMPLE_TOKENS = 128
 
 
-def load_model(args):
-    """Load the language model (its first ``--num_hidden_layers`` decoder
-    layers, when given) and its tokenizer.
+def auto_model_class(config):
+    """The auto class a checkpoint of ``config`` loads through: a
+    vision-language checkpoint registers only under the image-text-to-text
+    class, and is driven text-only; everything else is a causal LM.  A
+    repository's own model code names its classes in ``auto_map``."""
+    registered = type(config) in AutoModelForCausalLM._model_mapping
+    remote = "AutoModelForCausalLM" in getattr(config, "auto_map", {})
+    if registered or remote:
+        return AutoModelForCausalLM
+    return AutoModelForImageTextToText
 
-    A vision-language checkpoint registers only under the
-    image-text-to-text auto class, so it is loaded through that one and
-    driven text-only; everything else goes through the causal-LM class.
+
+def load_model(
+    name,
+    *,
+    dtype,
+    attn_implementation,
+    num_hidden_layers=None,
+    random_weights=False,
+    trust_remote_code=False,
+    reduce_config=None,
+):
+    """The language model ``name`` names and its tokenizer.
+
+    Args:
+        name: Hub id or local path of the checkpoint, or of the config alone
+            under ``random_weights``.
+        dtype: The dtype to load the weights in.
+        attn_implementation: Hugging Face's attention implementation.
+        num_hidden_layers: Keep only the first this many decoder layers;
+            None for all.
+        random_weights: Build the model from its config with random weights,
+            unquantized, and load no tokenizer (``None``).
+        trust_remote_code: Run the repository's own model code.
+        reduce_config: Called with the text config before the model is
+            built, to cut it to fewer layers of each kind; None for none.
+
+    Returns:
+        ``(model, tokenizer)``, the model in eval mode.
     """
-    if args.model_name_or_path is None:
-        args.model_name_or_path = DEFAULT_MODEL
-
-    config = AutoConfig.from_pretrained(args.model_name_or_path)
+    config = AutoConfig.from_pretrained(
+        name, trust_remote_code=trust_remote_code
+    )
     text_config = config.get_text_config()
-    n = getattr(args, "num_hidden_layers", None)
-    if n:
-        text_config.num_hidden_layers = n
+    if num_hidden_layers:
+        text_config.num_hidden_layers = num_hidden_layers
         # StaticCache sizes itself from layer_types, which num_hidden_layers
         # does not truncate (Qwama-0.5B: 2 layers, 24 cache entries).
         if getattr(text_config, "layer_types", None):
-            text_config.layer_types = text_config.layer_types[:n]
-    auto_class = (
-        AutoModelForCausalLM
-        if type(config) in AutoModelForCausalLM._model_mapping
-        else AutoModelForImageTextToText
-    )
+            text_config.layer_types = text_config.layer_types[
+                :num_hidden_layers
+            ]
+    if reduce_config is not None:
+        reduce_config(text_config)
+    auto_class = auto_model_class(config)
+    if random_weights:
+        # A checkpoint's quantization (FP8 blocks) describes its stored
+        # weights only: random weights are built unquantized.
+        for holder in (config, text_config):
+            if hasattr(holder, "quantization_config"):
+                delattr(holder, "quantization_config")
+        model = auto_class.from_config(
+            config,
+            dtype=dtype,
+            attn_implementation=attn_implementation,
+            trust_remote_code=trust_remote_code,
+        ).eval()
+        return model, None
     model = auto_class.from_pretrained(
-        args.model_name_or_path,
+        name,
         config=config,
-        torch_dtype=torch.bfloat16 if args.bf16 else torch.float16,
-        attn_implementation=args.attn_implementation,
+        dtype=dtype,
+        attn_implementation=attn_implementation,
+        trust_remote_code=trust_remote_code,
     ).eval()
-    tokenizer = AutoTokenizer.from_pretrained(args.model_name_or_path)
+    tokenizer = AutoTokenizer.from_pretrained(name)
     return model, tokenizer
 
 
-def _prompt_ids(tokenizer, length):
+def prompt_ids(tokenizer, length, vocab_size=None):
+    """The first ``length`` tokens of wikitext-2's test split, ``[1,
+    length]``; with no tokenizer, ``length`` random tokens below
+    ``vocab_size``, the same on every call."""
+    if tokenizer is None:
+        generator = torch.Generator().manual_seed(0)
+        return torch.randint(0, vocab_size, (1, length), generator=generator)
     test = load_dataset("wikitext", "wikitext-2-raw-v1", split="test")
     encodings = tokenizer("\n\n".join(test["text"]), return_tensors="pt")
     return encodings.input_ids[:, :length]
 
 
-def training_inputs(tokenizer, args):
-    """The training graphs' batch: the ``--context_length`` prompt as both
-    input and labels."""
-    input_ids = _prompt_ids(tokenizer, args.context_length)
-    return {"input_ids": input_ids, "labels": input_ids}
-
-
-def max_cache_len(args, config):
-    """Context plus generation budget, rounded up to a vector-lane multiple
-    so the KV tensors stay block-aligned, and to a whole number of
-    ``--residual_length`` chunks when the flag is given."""
-    block = math.lcm(config.vector_lanes, args.residual_length or 1)
-    raw = args.context_length + DECODE_MAX_GEN
+def max_cache_len(context_length, residual_length, vector_lanes):
+    """Context plus generation budget, rounded up to a multiple of the
+    vector lanes so the KV tensors stay block-aligned, and to a whole
+    number of ``residual_length`` chunks when one is given."""
+    block = math.lcm(vector_lanes, residual_length or 1)
+    raw = context_length + DECODE_MAX_GEN
     return -(-raw // block) * block
 
 
 @contextmanager
-def _sdpa_is_causal():
+def sdpa_is_causal():
     """Export sdpa attention with ``is_causal`` instead of a materialized
     causal mask.  transformers builds the mask whenever it is tracing: it
     refuses the ``is_causal`` skip, since a baked-in flag would be wrong for
@@ -179,261 +218,339 @@ def _sdpa_is_causal():
         yield
 
 
-def annotate_kivi_cache(gm):
-    """Quantize the main KV caches of a split decode graph to the 2-bit
-    layout the compiler lowers (``_KIVI_KEY_SPEC`` / ``_KIVI_VALUE_SPEC``).
-
-    The observer sits on the main cache's read into the attention, so the
-    whole buffer -- completed chunks and the zeros above them -- is
-    quantized on the way in, and ``quant_folding`` bakes it and moves the
-    quantize onto each chunk's fold.  The fold's own handle on the buffer,
-    whose ``index_copy_`` writes a ``where``, is not a read; the residual
-    buffers are not annotated.
-
-    Args:
-        gm: Decode graph after ``split_kv_cache``; annotated in place.
-
-    Raises:
-        RuntimeError: A cache is written directly, i.e. the graph was not
-            split.
-    """
-    key_qspec = QuantizationSpec.from_str(_KIVI_KEY_SPEC)
-    value_qspec = QuantizationSpec.from_str(_KIVI_VALUE_SPEC)
-    for node in gm.graph.nodes:
-        if node.op != "get_attr":
-            continue
-        match = _KV_CACHE.match(str(node.target))
-        if match is None:
-            continue
-        writes = [
-            u
-            for u in node.users
-            if u.target is torch.ops.aten.index_copy_.default
-        ]
-        if writes:
-            if writes[0].args[3].target is not torch.ops.aten.where.self:
-                raise RuntimeError(
-                    f"{node.target} is written directly: split the graph "
-                    "with split_kv_cache before annotating the caches"
-                )
-            continue
-        annotate_output_qspec(
-            node, key_qspec if match.group(1) == "key" else value_qspec
+def _check_kivi(residual_length):
+    """Raise unless a KIVI cache has a ``residual_length`` that is a
+    multiple of the 2-bit group."""
+    if residual_length is None:
+        raise ValueError(
+            "a KIVI cache takes --residual_length: its groups run along "
+            "the positions"
+        )
+    if residual_length % KIVI_BLOCK_SIZE:
+        raise ValueError(
+            f"--residual_length {residual_length} is not a multiple "
+            f"of the {KIVI_BLOCK_SIZE}-token KIVI group"
         )
 
 
-def quantize_model(model, tokenizer, quantizer, args):
-    """Quantize ``model`` as one ``QuantizedLM``, prepared with its
-    observers on, building the phases ``--stage`` needs: the training graphs
-    for ``training``, the prefill for ``prefill``, and both inference graphs
-    for ``decode``, whose cache the prefill fills.
+def _under_autocast(model, dtype):
+    """``model``'s forward, run under ``torch.autocast`` in ``dtype`` on
+    the device its parameters are on."""
+    forward = model.forward
 
-    Every phase quantizes as ``quantizer`` says, the rotary embedding's
-    matmul excepted.  The prefill and decode quantizers add ``--qconfig``'s
-    table.  Under ``--residual_length``, a decode cache the attention reads
-    quantized is split into completed chunks and a full-precision residual
+    @functools.wraps(forward)
+    def autocast_forward(*args, **kwargs):
+        device = next(model.parameters()).device.type
+        with torch.autocast(device, dtype=dtype):
+            return forward(*args, **kwargs)
+
+    return autocast_forward
+
+
+class CausalLM(Family):
+    """A Hugging Face causal LM as one ``Program``: the inference stages
+    ``--stage`` selects, or the training graphs.
+
+    Every stage quantizes as the quantizer says, the rotary embedding's
+    matmul excepted, and under ``--quantize_linears_only`` every other
+    matmul too; the prefill and decode add ``--qconfig``'s table, one for
+    both or one each.  Under
+    ``--residual_length``, a decode cache the attention reads quantized is
+    split into completed chunks and a full-precision residual
     (``split_kv_cache``), its attention's residual halves unquantized, and
     the prefill splits its writes alike; without the flag the caches stay
     whole, and ``transform`` splits a cache whose blocks run along the
     positions.  Under ``--kv_cache kivi`` the main caches are quantized to 2
-    bits, which needs ``--residual_length``.
-    Each graph's RMSNorms are fused before quantization; under
-    ``--quantize_attention_mask`` the prefill's causal mask, when a
-    constant, is int1; under
+    bits, which needs ``--residual_length``.  Each graph's RMSNorms are
+    fused before quantization; under ``--quantize_attention_mask`` the
+    prefill's causal mask, when a constant, is int1; under
     ``--merge_linears`` each inference graph runs the linears reading one
     input as one GEMM over its own stacked copy of their weights, which no
     other graph shares.
 
-    Args:
-        model: The Hugging Face model, in eval mode.
-        tokenizer: The model's tokenizer, which builds the example prompt.
-        quantizer: The PT2E quantizer every phase derives its own from.
-        args: The parsed command-line arguments.
-
-    Returns:
-        The ``QuantizedLM``.
-
-    Raises:
-        ValueError: A verification step would cross a residual chunk
-            boundary, or a KIVI cache has no ``--residual_length`` or one
-            that is not a multiple of the 2-bit group.
+    A subclass built from a committed config names it (``CONFIG``), says
+    whether it needs its repository's code (``REMOTE_CODE``) and cuts it
+    to the layers compiled (``reduce_config``).
     """
-    quantizer.set_module_name_object_type_order(
-        _ROTARY_SCOPE, torch.ops.aten.matmul.default, 0, None
-    )
-    quantizers = {
-        phase: copy.deepcopy(quantizer)
-        for phase in ("prefill", "decode", "training")
-    }
-    kivi = args.kv_cache == "kivi"
-    tokens = args.decode_tokens
-    if args.qconfig is not None:
-        for phase in ("prefill", "decode"):
-            set_qconfig(quantizers[phase], QUANTIZATION_CONFIGS[args.qconfig])
 
-    # The training graphs take no KV cache: a ``use_cache`` flag among the
-    # example inputs would become a non-tensor input of the gradient
-    # program.  Inference passes its own ``use_cache``.
-    model.config.use_cache = False
+    stages = STAGES
+    trains = True
+    # The committed config folder (``test/models/configs``) a model of the
+    # family is built from with random weights; None for a checkpoint.
+    CONFIG = None
+    # Whether the config needs its repository's model code.
+    REMOTE_CODE = False
 
-    # get_decoder() is the text decoder, wherever the model nests it.
-    layernorm = model.get_decoder().layers[0].input_layernorm
-
-    config = AcceleratorConfig.from_args(args)
-    # Whether the decode graph's caches were split.
-    split = {"done": False}
-
-    def rewrite(gm, phase):
-        seq = tokens if phase == "decode" else 128
-        example_input = torch.randn(
-            1, seq, layernorm.weight.shape[-1], dtype=model.dtype
+    @staticmethod
+    def add_args(parser):
+        parser.add_argument(
+            "--kv_cache",
+            default=None,
+            choices=["kivi"],
+            help=(
+                "Store a decode stage's KV cache in KIVI's 2-bit format "
+                "(requires --residual_length); by default it is stored as "
+                "the qconfig quantizes it."
+            ),
         )
-        match_and_fuse_rms_norm(gm, layernorm, (example_input,))
-        if args.merge_linears and phase != "training":
-            merge_sibling_linears(gm)
-        if phase == "prefill" and args.quantize_attention_mask:
-            annotate_attention_mask(gm)
-        if phase == "prefill":
-            # The decode graph was rewritten first: the prefill writes a
-            # cache split there as the decode does.
-            if split["done"]:
-                split_kv_cache(gm, args.residual_length, 0)
-            return
-        if phase != "decode":
-            return
-        if kivi:
-            if args.residual_length is None:
-                raise ValueError(
-                    "a KIVI cache takes --residual_length: its groups run "
-                    "along the positions"
-                )
-            if args.residual_length % KIVI_BLOCK_SIZE:
-                raise ValueError(
-                    f"--residual_length {args.residual_length} is not a "
-                    f"multiple of the {KIVI_BLOCK_SIZE}-token KIVI group"
-                )
-        length = args.residual_length
-        if length is not None and (
-            kivi or quantizes_kv_cache(gm, quantizers["decode"])
+        parser.add_argument(
+            "--decode_tokens",
+            type=int,
+            default=1,
+            help=(
+                "Positions a decode step writes at once; above one, a "
+                "speculative-decoding verification step over that many "
+                "draft tokens."
+            ),
+        )
+        parser.add_argument(
+            "--residual_length",
+            type=int,
+            default=None,
+            help=(
+                "Positions of every quantized KV cache kept in full "
+                "precision while their chunk fills, a multiple of the "
+                "64-token KIVI group.  Without it only a cache whose "
+                "quantization blocks run along the positions is split, by "
+                "one lane block; a KIVI cache requires it."
+            ),
+        )
+        parser.add_argument(
+            "--qconfig",
+            nargs="+",
+            default=None,
+            choices=sorted(QUANTIZATION_CONFIGS),
+            help=(
+                "Named per-operand qconfig table for LLMs (from "
+                "examples/language_modeling/quantization_configs.py): one "
+                "name for every inference stage, or one per stage, the "
+                "prefill's then the decode's.  The training graphs take "
+                "none."
+            ),
+        )
+        parser.add_argument(
+            "--autocast",
+            action="store_true",
+            help=(
+                "Train in mixed precision (--stage training): the "
+                "parameters and the optimizer's state stay float32 and the "
+                "forward runs under torch.autocast in --model_dtype."
+            ),
+        )
+        parser.add_argument(
+            "--quantize_linears_only",
+            action="store_true",
+            help=(
+                "Quantize only the linear layers: the attention's matmuls "
+                "keep the model's dtype."
+            ),
+        )
+
+    @staticmethod
+    def reduce_config(text_config):
+        """Cut the text config to the layers compiled; ``CausalLM`` keeps
+        ``--num_hidden_layers``' cut alone."""
+
+    @classmethod
+    def check_args(cls, args, parser):
+        super().check_args(args, parser)
+        if cls.CONFIG is not None and not args.random_weights:
+            parser.error(
+                f"{args.model} is built from its config: pass --random_weights"
+            )
+        if args.autocast and args.stage != TRAINING:
+            parser.error("--autocast trains: it needs --stage training")
+        if "decode" not in cls.selected(args.stage) and (
+            args.kv_cache is not None or args.decode_tokens != 1
         ):
-            if args.context_length % length + tokens > length:
-                raise ValueError(
-                    f"a {tokens}-token step from position "
-                    f"{args.context_length} crosses a {length}-position "
-                    "residual chunk boundary"
+            parser.error("--kv_cache and --decode_tokens set a decode stage")
+        if args.qconfig is not None and len(args.qconfig) > 1:
+            if len(args.qconfig) != len(cls.stages):
+                parser.error(
+                    f"--qconfig takes one name, or one per stage "
+                    f"({', '.join(cls.stages)}): got {len(args.qconfig)}"
                 )
-            split_kv_cache(gm, length, 0)
-            split["done"] = True
-        if kivi:
-            set_kivi_attention_qconfig(quantizers["decode"])
-            annotate_kivi_cache(gm)
-        elif split["done"]:
-            set_residual_attention_qconfig(quantizers["decode"])
+            if cls.selected(args.stage) != cls.stages:
+                parser.error(
+                    f"--qconfig names a table per stage, but --stage "
+                    f"{args.stage} compiles "
+                    f"{', '.join(cls.selected(args.stage))}"
+                )
 
-    if args.stage == "training":
-        phases = ("training",)
-    elif args.stage == "prefill":
-        phases = ("prefill",)
-    else:
-        phases = ("prefill", "decode")
-    return QuantizedLM(
-        model,
-        quantizers,
-        Example((), training_inputs(tokenizer, args)),
-        context_length=args.context_length,
-        cache_len=max_cache_len(args, config),
-        phases=phases,
-        rewrite=rewrite,
-        decode_tokens=tokens,
-        backward_override=args.backward_override,
-        weight_layout=args.weight_layout,
-    )
+    def __init__(self, args, config):
+        super().__init__(args, config)
+        name = args.model_name_or_path
+        if name is None:
+            name = (
+                DEFAULT_MODEL
+                if self.CONFIG is None
+                else config_dir(self.CONFIG)
+            )
+        self.model, self.tokenizer = load_model(
+            name,
+            dtype=torch.float32 if args.autocast else model_dtype(args),
+            attn_implementation=args.attn_implementation,
+            num_hidden_layers=args.num_hidden_layers,
+            random_weights=args.random_weights,
+            trust_remote_code=self.REMOTE_CODE,
+            reduce_config=self.reduce_config,
+        )
+        self.vocab_size = self.model.config.get_text_config().vocab_size
+        # The training graphs take no KV cache: a ``use_cache`` flag among
+        # the example inputs would become a non-tensor input of the
+        # gradient program.  The stages pass their own ``use_cache``.
+        self.model.config.use_cache = False
+        if args.autocast:
+            self.model.forward = _under_autocast(
+                self.model, model_dtype(args)
+            )
+
+    @functools.cached_property
+    def inputs(self):
+        """By stage name, the inputs each is compiled and calibrated on: the
+        ``--context_length`` prompt, and the tokens after it; and the
+        training graphs' batch, the prompt as both input and labels."""
+        length = self.args.context_length
+        tokens = self.args.decode_tokens
+        prompt = prompt_ids(self.tokenizer, length + tokens, self.vocab_size)
+        return {
+            "prefill": {
+                "input_ids": prompt[:, :length],
+                "cache_position": torch.arange(length),
+            },
+            "decode": {
+                "input_ids": prompt[:, length:],
+                "cache_position": torch.arange(length, length + tokens),
+            },
+            TRAINING: {
+                "input_ids": prompt[:, :length],
+                "labels": prompt[:, :length],
+            },
+        }
+
+    def _quantizers(self, quantizer):
+        """The quantizer of each stage and of the training graphs."""
+        args = self.args
+        quantizer.set_module_name_object_type_order(
+            ROTARY_SCOPE, torch.ops.aten.matmul.default, 0, None
+        )
+        if args.quantize_linears_only:
+            quantizer.set_object_type(torch.ops.aten.matmul.default, None)
+        quantizers = {
+            name: copy.deepcopy(quantizer) for name in (*STAGES, TRAINING)
+        }
+        if args.qconfig is not None:
+            # One name is every stage's table; else one per stage, in order.
+            tables = (
+                args.qconfig * len(STAGES)
+                if len(args.qconfig) == 1
+                else args.qconfig
+            )
+            for name, table in zip(STAGES, tables):
+                set_qconfig(quantizers[name], QUANTIZATION_CONFIGS[table])
+        return quantizers
+
+    def _rewrite(self, quantizers):
+        """The rewrite each exported stage takes before it is prepared (see
+        the class docstring).  The decode is rewritten first: the prefill
+        splits its cache writes as the decode's cache was split."""
+        args, model = self.args, self.model
+        kivi = args.kv_cache == "kivi"
+        tokens = args.decode_tokens
+        length = args.residual_length
+        # get_decoder() is the text decoder, wherever the model nests it.
+        # The pattern is its first layer's first own RMSNorm, whatever the
+        # model names it (``input_layernorm``, Nemotron-H's ``norm``,
+        # LFM's ``operator_norm``).
+        layer = model.get_decoder().layers[0]
+        norms = [
+            child
+            for child in layer.children()
+            if type(child).__name__.endswith("RMSNorm")
+        ]
+        if not norms:
+            raise NotImplementedError(
+                f"{type(layer).__name__} holds no RMSNorm of its own to fuse"
+            )
+        layernorm = norms[0]
+        split = {"done": False}
+
+        def rewrite(gm, name):
+            seq = tokens if name == "decode" else _NORM_EXAMPLE_TOKENS
+            example_input = torch.randn(
+                1, seq, layernorm.weight.shape[-1], dtype=model.dtype
+            )
+            match_and_fuse_rms_norm(gm, layernorm, (example_input,))
+            if args.merge_linears:
+                merge_sibling_linears(gm)
+            if name == "prefill":
+                if args.quantize_attention_mask:
+                    annotate_attention_mask(gm)
+                if split["done"]:
+                    split_kv_cache(gm, length, 0)
+                return
+            if kivi:
+                _check_kivi(length)
+            if length is not None and (
+                kivi or quantizes_kv_cache(gm, quantizers["decode"])
+            ):
+                if args.context_length % length + tokens > length:
+                    raise ValueError(
+                        f"a {tokens}-token step from position "
+                        f"{args.context_length} crosses a {length}-position "
+                        "residual chunk boundary"
+                    )
+                split_kv_cache(gm, length, 0)
+                split["done"] = True
+            if kivi:
+                set_kivi_attention_qconfig(quantizers["decode"])
+                annotate_kivi_cache(gm, KIVI_CACHE_BITS, KIVI_SCALE)
+            elif split["done"]:
+                set_residual_attention_qconfig(quantizers["decode"])
+
+        return rewrite
+
+    def program(self, quantizer, names):
+        args = self.args
+        quantizers = self._quantizers(quantizer)
+        if names == (TRAINING,):
+            return Program(
+                self.model,
+                quantizers,
+                {},
+                training=Stage(self.model, kwargs=self.inputs[TRAINING]),
+                backward_override=args.backward_override,
+                weight_layout=args.weight_layout,
+            )
+        stages = causal_lm_stages(
+            self.model,
+            max_prompt=args.context_length,
+            cache_len=max_cache_len(
+                args.context_length,
+                args.residual_length,
+                self.config.vector_lanes,
+            ),
+            decode_tokens=args.decode_tokens,
+        )
+        stages = {
+            name: dataclasses.replace(stage, kwargs=self.inputs[name])
+            for name, stage in stages.items()
+            if name in names
+        }
+        return Program(
+            self.model,
+            quantizers,
+            stages,
+            rewrite=self._rewrite(quantizers),
+            weight_layout=args.weight_layout,
+        )
+
+    def calibration(self, names):
+        """The prompt's prefill and, with a decode stage, the tokens after
+        it, ``--calibration_steps`` times, so the fake-quants see real
+        cache contents; for training, a training step on the batch."""
+        calls = [(name, (), self.inputs[name]) for name in names]
+        return [calls] * self.args.calibration_steps
 
 
-def quantize_graphs(model, tokenizer, quantizer, args):
-    """Quantize, calibrate and convert the inference graphs ``--stage``
-    needs.
-
-    Calibration prefills the ``--context_length`` prompt and, with a decode
-    graph, decodes the tokens after it, twice (delayed scaling), so the
-    fake-quants see real cache contents; the graphs are then converted
-    with the prompt in their cache.
-
-    Returns:
-        ``(lm, kwargs)``: the ``QuantizedLM`` and, by graph name, the inputs
-        each graph is compiled for: the prompt, or the tokens after it.
-    """
-    lm = quantize_model(model, tokenizer, quantizer, args)
-    length = args.context_length
-    tokens = args.decode_tokens
-    prompt = _prompt_ids(tokenizer, length + tokens)
-    kwargs = {
-        "prefill": {
-            "input_ids": prompt[:, :length],
-            "cache_position": torch.arange(length),
-        },
-        "decode": {
-            "input_ids": prompt[:, length:],
-            "cache_position": torch.arange(length, length + tokens),
-        },
-    }
-    kwargs = {name: kwargs[name] for name in lm.graphs if name in kwargs}
-    if next(lm.fake_quants(), None) is not None:
-        for _ in range(2):
-            lm.prefill(prompt[:, :length])
-            if "decode" in lm.graphs:
-                lm.graphs["decode"](**kwargs["decode"])
-    lm.eval()
-    lm.prefill(prompt[:, :length])
-    lm.convert(args.bias)
-    return lm, kwargs
-
-
-def quantize_stage(model, tokenizer, quantizer, args):
-    """The converted graph of the inference stage ``--stage`` names
-    (``prefill`` or ``decode``) and the inputs it is compiled for
-    (``quantize_graphs``)."""
-    lm, kwargs = quantize_graphs(model, tokenizer, quantizer, args)
-    return lm.graphs[args.stage], kwargs[args.stage]
-
-
-def kv_cache_state(gm):
-    """A copy of every KV-cache buffer, to put back with
-    ``restore_kv_cache`` before the graph is run again.
-
-    The decode step is not idempotent: the step that completes a chunk folds
-    the residual into the main cache, and a second run of it would then read
-    the chunk from both.
-    """
-    return {
-        name: buffer.clone()
-        for name, buffer in gm.named_buffers()
-        if _KV_BUFFER.match(name)
-    }
-
-
-def restore_kv_cache(gm, state):
-    for name, saved in state.items():
-        getattr(gm, name).copy_(saved)
-
-
-def quantize_and_dump_model(model, tokenizer, quantizer, fusion_patterns, args):
-    """Quantize the inference stage ``--stage`` names (``quantize_stage``),
-    then transform and compile it.  Returns ``(gm, old_output,
-    new_output)``; ``new_output`` is ``None`` unless ``--debug`` re-runs the
-    lowered graph."""
-    gm, example_kwargs = quantize_stage(model, tokenizer, quantizer, args)
-    flatten_args, _ = tree_flatten(((), example_kwargs))
-    old_output = ShapeProp(gm).propagate(*flatten_args)
-
-    transform(
-        gm, (), example_kwargs, **get_transform_args(args, fusion_patterns)
-    )
-    compile(gm, (), example_kwargs, **get_compile_args(args))
-    gm.graph.print_tabular()
-
-    new_output = None
-    if args.debug:
-        with single_cpu_thread():
-            new_output = gm(**example_kwargs)
-    return gm, old_output, new_output
+FAMILY = CausalLM

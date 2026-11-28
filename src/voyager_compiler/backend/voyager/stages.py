@@ -1,0 +1,761 @@
+"""Voyager's vector pipeline as a pass is assembled: which stage each op
+takes and which input stream each operand arrives on.
+
+One fixed pipeline, each stage on or off, in this order::
+
+    input scale -> stage 0: add, mul, sub, poly, mac
+                -> stage 1: abs, exp, relu
+                -> stage 2: add, mul, sqr, poly, mac
+                -> stage 3: mul, div, quantize_mx, quantize_mx_outlier
+
+The input scale multiplies the input by one constant (``vdequantize`` with
+``vector_dq_scale`` in ``VectorPipeline::router``).  The first three stages
+may end in the reducer (a reduction of the last dims: sum or max, then
+square root, reciprocal and a constant scale, ``Reducer::run``) or the
+accumulator (of leading dims: sum or max, no post-op,
+``Accumulator::run_accumulation``).  A divide ahead of the last stage is a
+multiply by a constant's reciprocal.  ``Pipeline.take`` places one op after
+the ops already placed, or refuses it; an op that is refused starts a new
+pass.  The stage contents are the RTL's: the ``op0_*`` to ``op3_*`` codes
+of ``VectorInstructions`` (``src/Params.h``) and ``VectorPipeline::run_stage_0``
+to ``run_stage_3`` (``src/vector_unit/VectorPipeline.h``).  What the first
+stream's read may do is its fetcher's (``VectorFetch::send_request_0``,
+``src/vector_unit/VectorFetch.h``).
+"""
+
+import copy
+import math
+
+import torch
+from torch.fx import Node
+
+from voyager_compiler.codegen.iteration_space import AddressMap
+from voyager_compiler.codegen.node_info import (
+    CAST_OPS,
+    PERMUTE_OP_NAMES,
+    is_pooling,
+    op_name,
+    permutation,
+    reduced_dims,
+)
+from voyager_compiler.codegen.tiling import read_kernel
+from voyager_compiler.ops import is_gemm_op
+from voyager_compiler.shape_prop import get_arg_value
+
+# The stages, in pipeline order.
+FIRST_ARITHMETIC, UNARY, SECOND_ARITHMETIC, LAST, FULL = range(5)
+
+_UNARY_OPS = frozenset({"exp", "abs", "relu"})
+# An activation is a polynomial over both arithmetic stages, so nothing
+# shares them with it (``toolchain/Common.h``'s ``poly_ops``).
+ACTIVATION_OPS = frozenset(
+    {
+        "gelu",
+        "silu",
+        "elu",
+        "tanh",
+        "sigmoid",
+        "hardsigmoid",
+        "hardswish",
+        "mish",
+        "softplus",
+        "log_sigmoid",
+        "selu",
+        "celu",
+        "hardshrink",
+        "hardtanh",
+        "leaky_relu",
+        "softshrink",
+        "threshold",
+    }
+)
+# The ops the toolchain expands into several hardware passes of its own.
+EXPANDED_OPS = frozenset(
+    {
+        "softmax",
+        "_softmax",
+        "log_softmax",
+        "_log_softmax",
+        "layer_norm",
+        "rms_norm",
+    }
+)
+# What follows the reducer in its own launch: the reducer's post-ops run in
+# the fixed order square root, reciprocal, constant scale, so each op is the
+# ``(first, next free)`` positions it takes.  The accumulator has no square
+# root and no reciprocal (``src/vector_unit/Accumulator.h``).
+_SQUARE_ROOT, _RECIPROCAL, _SCALE, _NO_POST_OP = range(4)
+_AFTER_REDUCER = {
+    "sqrt": (_SQUARE_ROOT, _RECIPROCAL),
+    "rsqrt": (_SQUARE_ROOT, _SCALE),
+    "reciprocal": (_RECIPROCAL, _SCALE),
+}
+# The powers the reducer's post-ops compute: a square root, and a square
+# root then a reciprocal (``Reducer::run``, ``src/vector_unit/Reducer.h``).
+_ROOT_POWERS = {0.5: "sqrt", -0.5: "rsqrt"}
+# One reduce pass folds at most this many vectors into one value:
+# ``reduce_count`` is 10 bits (``src/Params.h``).  The reducer, which folds
+# a row, counts vectors of ``config.reducer_lanes`` elements
+# (``map_reducer_op``, ``toolchain/Reduction.h``); the accumulator, which
+# folds leading dims lane by lane, counts one vector per reduced element
+# whatever its width (``Accumulator::run_accumulation``,
+# ``src/vector_unit/Accumulator.h``).
+REDUCE_LIMIT = 1023
+# The microscaling quantizes, which make one scale per block.
+BLOCK_QUANTIZE_OPS = frozenset({"quantize_mx", "quantize_mx_outlier"})
+# Shape ops that never move an element.
+_RENAME_OPS = frozenset(
+    {
+        "view",
+        "reshape",
+        "squeeze",
+        "unsqueeze",
+        "clone",
+        "expand",
+        "as_strided",
+    }
+)
+# The shape ops whose address map a value keeps through (``lane_spread``):
+# they regroup its digits, an expand adds zero-stride ones.
+_REGROUP_OPS = frozenset(
+    {
+        "view",
+        "reshape",
+        "squeeze",
+        "unsqueeze",
+        "clone",
+    }
+)
+# The reductions the reducer has: a sum and a maximum (``reduce_op``'s
+# ``radd`` and ``rmax``, ``src/Params.h``), a mean being a sum the
+# post-op scales.  It has no minimum, variance or product.
+REDUCER_OPS = frozenset({"sum", "mean", "amax"})
+# A minimum over dims: neither the reducer nor the accumulator has one, so
+# no stage computes it.
+_MINIMUM_REDUCTIONS = frozenset(
+    {
+        torch.ops.aten.amin.default,
+        torch.ops.aten.min.default,
+        torch.ops.aten.min.dim,
+    }
+)
+# The stage rules of a reduction: of the last dims, which the reducer folds,
+# and of any other dims, which the accumulator folds.
+REDUCE, ACCUMULATE = "reduce", "accumulate"
+REDUCE_KINDS = (REDUCE, ACCUMULATE)
+# The stage rule of an op no stage computes: a minimum over dims, or an op
+# no row of the table lists (``cos``, ``where``, ``le``, ...).  The control
+# CPU runs it (``vector_refusal``).
+UNPLACED = "unplaced"
+
+
+def reduces_trailing_dims(kernel, op):
+    """Does the reduction ``op`` fold the last dims of its operand?  The
+    reducer folds those; a reduction of any other dims is the
+    accumulator's."""
+    rank = len(kernel.shapes[op.args[0]])
+    dims = reduced_dims(op, rank)
+    return dims == list(range(rank - len(dims), rank))
+
+
+def fetch_permutes(order, sizes, lanes):
+    """Can the first stream's fetcher read a tile of ``sizes`` permuted as
+    ``order``?  It permutes whole vectors of ``lanes`` elements, so the
+    permute keeps the last dim, a multiple of the lanes (fetch 0's flat
+    mode, ``has_permute``: one vector per index; the mapper's
+    ``map_vector_ops``, ``toolchain/VectorOps.h``), or it swaps the last
+    two dims (its tiled mode, ``has_transpose``;
+    ``VectorFetch::send_request_0``, ``src/vector_unit/VectorFetch.h``); a
+    dim of one element moves freely.
+
+    Args:
+        order: The source dim each result dim takes.
+        sizes: The source tile.
+        lanes: The elements one fetched vector holds.
+    """
+    moved = [dim for dim in order if sizes[dim] > 1]
+    in_place = sorted(moved)
+    if not moved:
+        return True
+    if moved[-1] == in_place[-1]:
+        return sizes[-1] % lanes == 0
+    return moved == in_place[:-2] + [in_place[-1], in_place[-2]]
+
+
+def lane_spread(kernel, lanes):
+    """Which ``expand`` of ``kernel`` would a vector fetch have to read
+    with one element repeated over part of a vector beside other elements,
+    and which op reads it so?
+
+    A fetch reads ``lanes`` consecutive elements per vector, and a
+    broadcast sets a loop's stride to 0, so whole vectors repeat
+    (``vector_fetch_{1,2}_broadcast`` in ``VectorFetch::send_request_1`` /
+    ``send_request_2``, ``src/vector_unit/VectorFetch.h``); the toolchain
+    walks the last dim in packs of ``OC_DIMENSION`` elements
+    (``set_vector_fetch_2``, ``toolchain/VectorOps.h``).  One element
+    spread over every lane of a vector, a value per row broadcast along a
+    last dim of whole vectors, is read too (an assumption about the
+    hardware, ``backend/voyager/README.md``).  An expand read through the
+    shape ops behind it is refused when the innermost ``lanes`` elements
+    of what its reader reads, row-major, hold a zero-stride digit and a
+    moving one (``_mixes``): a value per block spread back over a block
+    narrower than a vector, or along rows shorter than a lane group.  A
+    matrix op reads its operands through DMA, not a vector fetch.  ``None``
+    when no expand is read so.
+
+    Args:
+        kernel: The ``KernelGraph``.
+        lanes: The elements one vector holds.
+
+    Returns:
+        ``(expand, reader)``: the expand, and the op (or kernel result)
+        reading it spread over the lanes.
+    """
+    for expand in kernel.graph.nodes:
+        if expand.op != "call_function" or op_name(expand) != "expand":
+            continue
+        source = expand.args[0]
+        start = AddressMap.arange(kernel.shapes[source])
+        pending = [(expand, start.expand(kernel.shapes[expand]))]
+        while pending:
+            value, address = pending.pop()
+            if value in kernel.results and _mixes(address, lanes):
+                return expand, value
+            for reader in kernel.readers(value):
+                name = op_name(reader)
+                if name == "expand":
+                    shape = kernel.shapes[reader]
+                    pending.append((reader, address.expand(shape)))
+                elif name in _REGROUP_OPS:
+                    pending.append(
+                        (reader, _regrouped(address, reader, kernel))
+                    )
+                elif name in PERMUTE_OP_NAMES:
+                    order = permutation(reader, len(address.dims))
+                    pending.append((reader, address.permute(order)))
+                elif not is_gemm_op(reader) and _mixes(address, lanes):
+                    return expand, reader
+    return _mixed_read_back(kernel, lanes)
+
+
+def _mixed_read_back(kernel, lanes):
+    """Which value the kernel computes would a vector op read broadcast
+    with several of its elements in one vector, and which op reads it so?
+
+    A reduced value kept in scratch is read back as duplicated packs, one
+    element over every lane of a vector (``rduplicate``, TC
+    ``LayerNorm.h``), so it may spread over whole vectors; no fetch repeats
+    an element over part of a vector beside others (``lane_spread``).
+    ``None`` when no op reads a value so.
+    """
+    for reader in kernel.ops:
+        if is_gemm_op(reader) or reader not in kernel.shapes:
+            continue
+        shape = kernel.shapes[reader]
+        for value in reader.all_input_nodes:
+            if value.op == "placeholder" or value not in kernel.shapes:
+                continue
+            own = kernel.shapes[value]
+            if own == shape or len(own) > len(shape):
+                continue
+            aligned = (1,) * (len(shape) - len(own)) + tuple(own)
+            try:
+                address = AddressMap.arange(aligned).expand(shape)
+            except ValueError:
+                continue
+            if _mixes(address, lanes):
+                return value, reader
+    return None
+
+
+def _mixes(address, lanes):
+    """Does ``address`` repeat an element over part of a vector beside
+    other elements: among the innermost digits that span ``lanes``
+    elements, a zero-stride digit and one that moves?"""
+    spanned, repeats, moves = 1, False, False
+    for radix, stride in reversed([d for dim in address.dims for d in dim]):
+        if spanned >= lanes:
+            break
+        if radix > 1:
+            repeats |= stride == 0
+            moves |= stride != 0
+        spanned *= radix
+    return repeats and moves
+
+
+def _regrouped(address, reshape, kernel):
+    """``address`` read through the shape op ``reshape``.
+
+    Raises:
+        NotImplementedError: The reshape regroups an expanded value at a
+            boundary inside a digit, which no address map states.
+    """
+    try:
+        return address.reshape(kernel.shapes[reshape])
+    except ValueError as error:
+        raise NotImplementedError(
+            f"{kernel.node.name}: {reshape.name} regroups an expanded value "
+            "inside a digit of its address map"
+        ) from error
+
+
+def classify(kernel, op, stream):
+    """How ``op`` uses the pipeline when the value on it is ``stream``.
+
+    Args:
+        kernel: The ``KernelGraph`` holding ``op``.
+        op: The op to place.
+        stream: The value flowing through the pipeline, one of ``op``'s
+            operands; ``None`` for an op that opens a pass, whose first
+            tensor operand is then the stream.
+
+    Returns:
+        ``(kind, side)``: ``kind`` names the stage rule (``"add"``,
+        ``"sub"``, ``"rsub"`` for an operand minus the stream, ``"neg"``,
+        ``"mul"``, ``"div"``, ``"square"``, ``"unary"``, ``"activation"``,
+        ``"dequantize"`` for one that only scales, ``"shifted_dequantize"``
+        for one with a zero point too, ``"quantize"``, ``"quantize_mx"``,
+        ``"reduce"``
+        for a reduction of the last dims and ``"accumulate"`` for one of
+        any other dims, ``"sqrt"`` / ``"rsqrt"`` / ``"reciprocal"`` (a
+        power of 1/2 or -1/2 is the first two), ``"expanded"``,
+        ``"cast"``, ``"rename"``, ``"permute"``, ``"alone"`` for an op the
+        table runs in a pass of its own, or
+        ``UNPLACED`` for one no stage computes; a planner may also place a
+        ``"store_permute"``) and ``side`` is how many tensor operands arrive
+        beside the stream.  A one-element operand is an immediate of the
+        instruction, never a fetched stream, so ``side`` leaves it out.
+    """
+    name = op_name(op)
+    tensors = [
+        a
+        for a in op.all_input_nodes
+        if a in kernel.shapes and a not in kernel.whole
+    ]
+    if stream is None:
+        stream = tensors[0] if tensors else None
+    side = len(
+        [
+            a
+            for a in tensors
+            if a is not stream and math.prod(kernel.shapes[a]) > 1
+        ]
+    )
+    first = op.args[0] if op.args else None
+
+    if name in _UNARY_OPS:
+        return "unary", side
+    if name in ACTIVATION_OPS:
+        return "activation", side
+    if name in EXPANDED_OPS:
+        # A norm's weight and bias are parameters its own passes read, not
+        # streams beside the pipeline's value.
+        return "expanded", 0
+    if op.target in _MINIMUM_REDUCTIONS:
+        return UNPLACED, side
+    if name in REDUCER_OPS:
+        trailing = reduces_trailing_dims(kernel, op)
+        return (REDUCE if trailing else ACCUMULATE), side
+    if name in _AFTER_REDUCER:
+        return name, side
+    if name in _RENAME_OPS:
+        return "rename", side
+    if name in PERMUTE_OP_NAMES:
+        return "permute", side
+    if op.target in CAST_OPS:
+        return "cast", side
+    if name == "neg":
+        return "neg", side
+    if name == "pow":
+        exponent = op.args[1] if len(op.args) > 1 else None
+        if exponent == 2:
+            return "square", side
+        if exponent in _ROOT_POWERS:
+            return _ROOT_POWERS[exponent], side
+        # No stage raises to another power: the control CPU does.
+        return UNPLACED, side
+    if name == "mul" and len(op.args) > 1 and op.args[0] is op.args[1]:
+        return "square", 0
+    if name in ("add", "mul"):
+        return name, side
+    if name == "sub":
+        return ("sub" if first is stream else "rsub"), side
+    if name == "div":
+        # No stage rounds a quotient (``vector_unit_ops``,
+        # ``toolchain/Common.h``): a floor or truncating division
+        # (``floor_divide`` lowers to one) is the CPU's.
+        if op.kwargs.get("rounding_mode") is not None:
+            return UNPLACED, side
+        return ("div" if first is stream else "alone"), side
+    if name == "dequantize":
+        # A blocked scale or zero point takes operand streams, which no
+        # other op then has.  The input scale ahead of the first stage only
+        # multiplies (``src/vector_unit/VectorOps.h``, ``vdequantize``), so
+        # a nonzero zero point takes a stage of its own.
+        if side:
+            return "alone", side
+        zero_point = get_arg_value(op, 2, "zero_point", None)
+        if zero_point is None or _is_constant_zero(kernel, zero_point):
+            return "dequantize", side
+        return "shifted_dequantize", side
+    if name == "quantize":
+        return "quantize", side
+    if name in BLOCK_QUANTIZE_OPS:
+        return "quantize_mx", side
+    if is_pooling(op):
+        # Its fetch reads the windows (fetch 0's tiled mode in
+        # ``VectorFetch::send_request_0``) and no op rides it, as the mapper
+        # emits a pool (``map_pool2d``, ``toolchain/Pooling.h``).
+        return "alone", side
+    return UNPLACED, side
+
+
+def _is_constant_zero(kernel, value):
+    """Is ``value`` a constant the kernel is passed whole that holds zero?
+    ``False`` for a value computed at run time, a one-element one passed
+    whole included: lowering reads no activation's contents."""
+    if not kernel.whole.get(value):
+        return False
+    return not bool(value.value.any())
+
+
+def vector_refusal(op, reducer_lanes):
+    """Why can no pass of the vector pipeline compute ``op``, a whole op
+    planned on its own?  ``None`` when a pass can: the refusal of a pass
+    ``op`` opens on a free pipeline (``opening_refusal``), or a square root
+    the reducer takes behind its reduction (``rides_reducer``).  A
+    relayout is judged on each tiling by the planner, which refuses one no
+    fetcher reads.  ``reducer_lanes`` is the elements one reduce step
+    folds (``AcceleratorConfig.reducer_lanes``)."""
+    kernel = read_kernel(op)
+    (alone,) = kernel.ops
+    kind, side = classify(kernel, alone, None)
+    if kind in _ROOT_POWERS.values() and rides_reducer(op, reducer_lanes):
+        # Fusion puts it behind the reduction, among the reducer's
+        # post-ops.
+        return None
+    return opening_refusal(kernel, alone, kind, side, Pipeline())
+
+
+def rides_reducer(op, reducer_lanes):
+    """Does square root ``op`` (``sqrt``, ``rsqrt`` or a power of 1/2 or
+    -1/2) follow a reduction the reducer takes it behind?  The reduction
+    folds the last dims, a row one reduce pass folds whole
+    (``REDUCE_LIMIT`` steps of ``reducer_lanes`` elements), and ``op``
+    reads its result through shape ops alone, which nothing else reads:
+    the reducer computes the root as a post-op of the reduction's own pass
+    (``Reducer::run``).  Otherwise no stage computes it."""
+    value = op.args[0]
+    while (
+        isinstance(value, Node)
+        and len(value.users) == 1
+        and op_name(value) in _RENAME_OPS
+    ):
+        value = value.args[0]
+    if not isinstance(value, Node) or len(value.users) != 1:
+        return False
+    if op_name(value) not in REDUCER_OPS:
+        return False
+    kernel = read_kernel(value)
+    (reduction,) = kernel.ops
+    if not reduces_trailing_dims(kernel, reduction):
+        return False
+    source = kernel.shapes[reduction.args[0]]
+    row = math.prod(source[d] for d in reduced_dims(reduction, len(source)))
+    return math.ceil(row / reducer_lanes) <= REDUCE_LIMIT
+
+
+def opening_refusal(kernel, op, kind, side, pipeline):
+    """Why can ``op`` of ``kernel``, stage rule ``kind`` with ``side`` tensor
+    operands beside its input, not open a pass whose pipeline is
+    ``pipeline``?  ``None`` when it can, its stage then taken.
+
+    An ``UNPLACED`` op has no stage, so the control CPU runs it outside
+    every kernel; any other op is refused when the stage rule places it
+    nowhere on ``pipeline``.  A reduction opens its pass on the reducer or
+    the accumulator, which the planner folds (``Planner.reduce``).
+    """
+    name = op_name(op)
+    if kind == UNPLACED:
+        return f"no stage of the vector pipeline computes {name}"
+    if kind in REDUCE_KINDS:
+        return None
+    if pipeline.take(kind, side, blocks_along_last_axis(kernel, op)):
+        return None
+    return (
+        f"the vector pipeline has no stage for {name} with {side} tensor "
+        "operands beside its input on the pass it opens"
+    )
+
+
+def blocks_along_last_axis(kernel, op):
+    """Whether ``op`` groups no scales across the stream: ``True`` unless it
+    is a block quantize (``quantize_mx``, ``quantize_mx_outlier``) whose
+    scales group along an axis other than the last, the one the stream runs
+    along."""
+    if op_name(op) not in BLOCK_QUANTIZE_OPS:
+        return True
+    rank = len(kernel.shapes[op.args[0]])
+    axes = get_arg_value(op, 2, "axes")
+    return all(axis % rank == rank - 1 for axis in axes)
+
+
+class Pipeline:
+    """The stages and streams still free in the pass being assembled.
+
+    Attributes:
+        stage: The first stage an op may still take; ``FULL`` when none.
+        side_at_first: An operand stream may feed the first arithmetic
+            stage (fetch 1).
+        side_at_later: An operand stream may feed the second arithmetic
+            stage or the last one (fetch 2 feeds one of them).
+        tensor_at_first: The first arithmetic stage takes a tensor operand;
+            off behind a dot product, whose weight holds fetch 1.
+        reads_buffer: The pipeline's value is fetched from a buffer, not
+            streamed from a producing unit, so its read may permute, an
+            op that needs the whole pipeline may open the pass and a
+            reduction may end it.
+        placed: Ops placed so far.
+        sliced: The first stream is read through a window of its buffer;
+            the planner sets it.
+        reduced: The value left the pipeline through the reducer or the
+            accumulator.
+        accumulated: It left through the accumulator.
+        after_reducer: The first reducer post-op that may still follow.
+        expanded: An expanded op holds every stage but the quantize.
+        quantize_only: An activation holds the whole middle, so only a
+            quantize may still follow.
+        dequantized: The scale ahead of the first stage is taken.
+    """
+
+    def __init__(
+        self,
+        stage=FIRST_ARITHMETIC,
+        side_at_first=True,
+        side_at_later=True,
+        tensor_at_first=True,
+        reads_buffer=True,
+    ):
+        self.stage = stage
+        self.side_at_first = side_at_first
+        self.side_at_later = side_at_later
+        self.tensor_at_first = tensor_at_first
+        self.reads_buffer = reads_buffer
+        self.placed = 0
+        self.sliced = False
+        self.reduced = False
+        self.accumulated = False
+        self.after_reducer = _SQUARE_ROOT
+        self.expanded = False
+        self.quantize_only = False
+        self.dequantized = False
+
+    def fork(self):
+        """A copy to try an op on."""
+        return copy.copy(self)
+
+    def _arithmetic(self, stages, side):
+        """Take the first of ``stages`` still free, with ``side`` operand
+        streams (0 or 1) beside the pipeline value."""
+        for stage in stages:
+            if stage < self.stage:
+                continue
+            if side and stage == FIRST_ARITHMETIC:
+                if not (self.side_at_first and self.tensor_at_first):
+                    continue
+                self.side_at_first = False
+            elif side:
+                if not self.side_at_later:
+                    continue
+                self.side_at_later = False
+            self.stage = stage + 1
+            return True
+        return False
+
+    def take(self, kind, side, last_axis_blocks=True):
+        """Place one op, or refuse it and leave the pipeline unchanged.
+
+        Args:
+            kind: The op's stage rule (``classify``).
+            side: Tensor operands arriving beside the pipeline value.
+            last_axis_blocks: A ``quantize_mx`` whose scales group along
+                the last axis.
+
+        Returns:
+            Whether the op was placed.
+        """
+        trial = self.fork()
+        if not trial._place(kind, side, last_axis_blocks):
+            return False
+        # A cast or a relayout takes no stage.
+        if kind not in ("cast", "rename", "permute", "store_permute"):
+            trial.placed += 1
+        self.__dict__.update(trial.__dict__)
+        return True
+
+    def reserve(self, kind, side):
+        """Take the stage a part of the producing unit's own op needs (its
+        product scale, its bias), like ``take`` but placing no op: the
+        ops behind it see the stage taken, not an op ahead of them.
+
+        Args:
+            kind: The part's stage rule (``"mul"``, ``"add"``).
+            side: Tensor operands it reads beside the pipeline value.
+
+        Returns:
+            Whether a stage was free for it.
+        """
+        trial = self.fork()
+        if not trial._place(kind, side, True):
+            return False
+        self.__dict__.update(trial.__dict__)
+        return True
+
+    def _place(self, kind, side, last_axis_blocks):
+        if kind in ("cast", "rename"):
+            return True
+        if kind == "permute":
+            # Only the first stream's fetch permutes, and it slices or
+            # permutes one read, never both.
+            return self.reads_buffer and not self.placed and not self.sliced
+        if kind == "store_permute":
+            # A producing unit's own writer stores its tile permuted; a
+            # pass reading a buffer permutes on the read instead.
+            return not (self.reads_buffer and self.placed)
+        if self.reduced:
+            return self._place_after_reducer(kind, side)
+        if kind in _AFTER_REDUCER:
+            # Away from the reducer, only a reciprocal has a stage: the
+            # last stage divides the immediate 1 by the value
+            # (``VectorPipeline::run_stage_3``), the pipeline to itself.
+            # The only square root is the reducer's (``Reducer::run``), so
+            # the control CPU takes one that follows no reduction.
+            if kind != "reciprocal":
+                return False
+            kind = "alone"
+        if self.expanded:
+            # The softmax and norm mappers have no scale pass, so only a
+            # quantize along the stream follows them.
+            return (
+                kind in ("quantize", "quantize_mx")
+                and side == 0
+                and last_axis_blocks
+                and self._arithmetic((LAST,), 0)
+            )
+        if side > 1 and kind != "alone":
+            return False
+        if self.quantize_only and kind not in ("quantize", "quantize_mx"):
+            return False
+        first, second, last = FIRST_ARITHMETIC, SECOND_ARITHMETIC, LAST
+        if kind in ("dequantize", "shifted_dequantize"):
+            if kind == "shifted_dequantize":
+                # The zero point is subtracted at an arithmetic stage, ahead
+                # of the scale when the scale takes a stage too.
+                if not self._arithmetic((first, second), 0):
+                    return False
+            if self.placed or self.dequantized:
+                return self._arithmetic((first, second, last), 0)
+            self.dequantized = True
+            return True
+        if kind in ("add", "sub"):
+            # The second arithmetic stage subtracts a tensor as a
+            # multiply-add with the immediate -1 (``op2_mac`` in
+            # ``VectorPipeline::run_stage_2``,
+            # ``src/vector_unit/VectorPipeline.h``).
+            return self._arithmetic((first, second), side)
+        if kind == "neg":
+            # A multiply by the immediate -1 at any arithmetic stage.
+            return self._arithmetic((first, second, last), 0)
+        if kind == "rsub":
+            # Behind the input scale ``s``, a constant minus the stream is
+            # the input scale taken as ``-s`` and the constant added at the
+            # first stage: the input scale is a field of its own
+            # (``vector_dq_scale``), apart from the first stage's immediate
+            # (``immediate0``; ``VectorPipeline::router``).
+            return self._arithmetic((first,), side)
+        if kind == "mul":
+            return self._arithmetic((first, second, last), side)
+        if kind == "div":
+            # Only the last stage has a reciprocal; a constant divides as a
+            # multiply by its reciprocal.
+            stages = (last,) if side else (first, second, last)
+            return self._arithmetic(stages, side)
+        if kind == "square":
+            # Only the second arithmetic stage squares: the first has no
+            # square and cannot hand one stream to both its operands.
+            return self._arithmetic((second,), 0)
+        if kind == "unary":
+            return self._arithmetic((UNARY,), 0)
+        if kind == "activation":
+            if self.stage > FIRST_ARITHMETIC or side:
+                return False
+            self.stage = LAST
+            self.quantize_only = True
+            # The polynomial writes its constant term over the last stage's
+            # fetched operand (the ``op0_poly`` branch of
+            # ``VectorPipeline::router``, ``src/vector_unit/VectorPipeline.h``),
+            # so a tensor operand there opens a new pass.
+            self.side_at_later = False
+            return True
+        if kind == "quantize":
+            return side <= 1 and self._arithmetic((last,), side)
+        if kind == "quantize_mx":
+            # Scales that group along another axis take a pass of their own
+            # that reads the tile from memory, so nothing precedes them.
+            if side or not (
+                last_axis_blocks or (self.reads_buffer and not self.placed)
+            ):
+                return False
+            return self._arithmetic((last,), 0)
+        if kind in REDUCE_KINDS:
+            # The last stage runs only on the way to the output.  A value a
+            # producing unit streams (a matrix op's result) is never
+            # reduced on its pass: the reduction is a vector pass of its
+            # own, which reads the value from scratch.
+            if self.stage > LAST or side or not self.reads_buffer:
+                return False
+            self.reduced = True
+            self.accumulated = kind == ACCUMULATE
+            return True
+        if kind == "expanded":
+            if self.placed or side or not self.reads_buffer:
+                return False
+            self.expanded = True
+            self.stage = LAST
+            return True
+        if kind == "alone":
+            # The op holds the pipeline by itself, its operands on all
+            # three streams at most.
+            if self.placed or not self.reads_buffer or side > 2:
+                return False
+            self.stage = FULL
+            return True
+        return False
+
+    def _place_after_reducer(self, kind, side):
+        """An op behind the reducer: a square root, a reciprocal (``rsqrt``
+        is both), then one constant scale, in that order; the reducer has
+        no add (``src/vector_unit/Reducer.h``).  Behind the accumulator a
+        constant shift, then the scale: its result re-enters the pipeline,
+        whose arithmetic stages add and multiply, and it has no square root
+        and no reciprocal (``src/vector_unit/Accumulator.h``)."""
+        if side:
+            return False
+        if kind in _AFTER_REDUCER:
+            if self.accumulated:
+                return False
+            first, following = _AFTER_REDUCER[kind]
+            if first < self.after_reducer:
+                return False
+            self.after_reducer = following
+            return True
+        if kind in ("mul", "div"):
+            if self.after_reducer > _SCALE:
+                return False
+            self.after_reducer = _NO_POST_OP
+            return True
+        return (
+            kind in ("add", "sub")
+            and self.accumulated
+            and self.after_reducer == _SQUARE_ROOT
+        )

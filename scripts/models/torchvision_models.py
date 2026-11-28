@@ -1,184 +1,123 @@
+"""torchvision classifier family (``compile_model.py <torchvision name>``):
+resnet, mobilenet and any other ``torchvision.models`` constructor."""
+
 import torch
 from torchvision import models
-from tqdm import tqdm
 
 from voyager_compiler import (
     DerivedQuantizationSpec,
     QuantizationConfig,
     QuantizationSpec,
-    convert_pt2e,
-    export_model,
-    replace_conv2d_with_im2col,
-    prepare_pt2e,
-    transform,
-    compile,
+    Program,
+    Stage,
     derive_bias_qparams_fn,
-    extract_input_preprocessor,
-    fuse_operator,
 )
-from voyager_compiler.quantization import parse_codebook_dtype
-from voyager_compiler.export_utils import get_conv_bn_layers
+from voyager_compiler.cli_args import model_dtype
 
-from .compile_steps import (
-    get_transform_args,
-    get_compile_args,
-    single_cpu_thread,
+from .image import (
+    ImageFamily,
+    fuse_conv_bn,
+    quantize_first_layer_per_tensor,
 )
+
+# The padding mobilenet's first conv takes once its 3x3 kernel is padded to
+# the 7x7 the accelerator runs.
+MOBILENET_STEM_PADDING = (3, 3)
+MOBILENET_KERNEL_PADDING = (2, 2, 2, 2)
 
 
 def load_model(args):
-    if args.model_name_or_path is None:
-        args.model_name_or_path = "DEFAULT"
+    """The torchvision model ``args.model``, with the weights
+    ``--model_name_or_path`` names (torchvision's default ones when unset),
+    or random ones under ``--random_weights``."""
+    if args.random_weights:
+        model = models.__dict__[args.model](weights=None).eval()
+    else:
+        if args.model_name_or_path is None:
+            args.model_name_or_path = "DEFAULT"
+        try:
+            model = models.__dict__[args.model](
+                weights=args.model_name_or_path
+            ).eval()
+        except Exception:
+            model = models.__dict__[args.model](pretrained=True).eval()
+            if args.model_name_or_path:
+                checkpoint = torch.load(
+                    args.model_name_or_path, map_location="cpu"
+                )
+                model.load_state_dict(checkpoint["state_dict"], strict=False)
 
-    try:
-        model = models.__dict__[args.model](
-            weights=args.model_name_or_path
-        ).eval()
-    except Exception as e:
-        model = models.__dict__[args.model](pretrained=True).eval()
-
-        if args.model_name_or_path:
-            checkpoint = torch.load(args.model_name_or_path, map_location="cpu")
-            model.load_state_dict(checkpoint["state_dict"], strict=False)
-
-    if args.bf16:
-        model.bfloat16()
-    return model
+    return model.to(model_dtype(args))
 
 
-def quantize_and_dump_model(
-    model, quantizer, calibration_data, fusion_patterns, args
-):
-    torch_dtype = torch.bfloat16 if args.bf16 else torch.float32
-    transform_args = get_transform_args(args, fusion_patterns)
-    compile_args = get_compile_args(args)
+def use_maxpool_2x2(model):
+    """Make every max pool of ``model`` the 2x2, stride-2 one the
+    accelerator runs."""
+    for module in model.modules():
+        if isinstance(module, torch.nn.MaxPool2d):
+            module.kernel_size = 2
+            module.stride = 2
+            module.padding = 0
 
-    modules_to_fuse = get_conv_bn_layers(model)
-    if len(modules_to_fuse) > 0:
-        model = torch.ao.quantization.fuse_modules(
-            model, modules_to_fuse, inplace=True
+
+def prepare_mobilenet(model, quantizer, activation):
+    """Leave mobilenet's classifier unquantized, quantize its first conv
+    per tensor in int8 under a microscaling ``activation``, and pad that
+    conv's kernel to 7x7."""
+    quantizer.set_module_name("classifier", None)
+    if activation is not None and "microscaling" in activation:
+        qspec = QuantizationSpec.from_str("int8,qs=per_tensor_symmetric")
+        bias_qspec = DerivedQuantizationSpec(
+            derived_from=None,
+            derive_qparams_fn=derive_bias_qparams_fn,
+            dtype=None,
         )
+        qconfig = QuantizationConfig(qspec, None, qspec, bias_qspec)
+        quantizer.set_module_name("features.0.0", qconfig)
+    stem = model.features[0][0]
+    stem.padding = MOBILENET_STEM_PADDING
+    stem.weight.data = torch.nn.functional.pad(
+        stem.weight.data, MOBILENET_KERNEL_PADDING
+    )
 
-    # Accelerator only supports 2x2 maxpool
-    if args.use_maxpool_2x2:
-        for module in model.modules():
-            if isinstance(module, torch.nn.MaxPool2d):
-                module.kernel_size = 2
-                module.stride = 2
-                module.padding = 0
 
-    if "mobilenet" in args.model:
-        quantizer.set_module_name("classifier", None)
+class TorchvisionClassifier(ImageFamily):
+    """A torchvision ImageNet classifier."""
 
-        if args.activation is not None and "microscaling" in args.activation:
-            qspec = QuantizationSpec.from_str("int8,qs=per_tensor_symmetric")
+    PREPROCESSING = "resnet"
 
-            bias_qspec = DerivedQuantizationSpec(
-                derived_from=None,
-                derive_qparams_fn=derive_bias_qparams_fn,
-                dtype=None,
-            )
+    def load(self):
+        return load_model(self.args)
 
-            qconfig = QuantizationConfig(qspec, None, qspec, bias_qspec)
-            quantizer.set_module_name("features.0.0", qconfig)
-
-        model.features[0][0].padding = (3, 3)
-        model.features[0][0].weight.data = torch.nn.functional.pad(
-            model.features[0][0].weight.data, (2, 2, 2, 2)
-        )
-
-    # Some designs do not support quantized fc layers
-    if not args.quantize_fc:
-        quantizer.set_module_name("fc", None)
-
-    if args.residual is not None:
-        qspec = QuantizationSpec.from_str(
-            f"{args.residual},qs=per_tensor_symmetric"
-        )
-        qconfig = QuantizationConfig(qspec, None, None, None)
-        quantizer.set_object_type(torch.ops.aten.add.Tensor, qconfig)
-        quantizer.set_object_type(torch.ops.aten.add_.Tensor, qconfig)
-
-    # Use per-tensor instead of microscaling for conv1
-    if args.activation is not None and "microscaling" in args.activation:
-        dtype = args.activation.split(",")[0]
-        # A lookup table's layer takes its entry dtype, and stays unquantized
-        # when the entries keep the model's.
-        if (codebook := parse_codebook_dtype(dtype)) is not None:
-            dtype = codebook[1]
-        qconfig = None
-        if dtype is not None:
+    def program(self, quantizer, names):
+        args = self.args
+        model = fuse_conv_bn(self.model)
+        if args.use_maxpool_2x2:
+            use_maxpool_2x2(model)
+        if "mobilenet" in args.model:
+            prepare_mobilenet(model, quantizer, args.activation)
+        # Some designs do not support quantized fc layers
+        if not args.quantize_fc:
+            quantizer.set_module_name("fc", None)
+        if args.residual is not None:
             qspec = QuantizationSpec.from_str(
-                f"{dtype},qs=per_tensor_symmetric"
+                f"{args.residual},qs=per_tensor_symmetric"
             )
-            bias_qspec = DerivedQuantizationSpec(
-                derived_from=None,
-                derive_qparams_fn=derive_bias_qparams_fn,
-                dtype=None,
+            qconfig = QuantizationConfig(qspec, None, None, None)
+            quantizer.set_object_type(torch.ops.aten.add.Tensor, qconfig)
+            quantizer.set_object_type(torch.ops.aten.add_.Tensor, qconfig)
+        # A stem ``--conv2d_im2col`` converts is an ordinary GEMM: it keeps
+        # the scheme passed in.
+        if not args.conv2d_im2col:
+            quantize_first_layer_per_tensor(
+                quantizer, args.activation, "^conv1$"
             )
-            qconfig = QuantizationConfig(qspec, None, qspec, bias_qspec)
-        quantizer.set_module_name("^conv1$", qconfig)
-
-    example_args = (torch.randn(1, 3, 224, 224, dtype=torch_dtype),)
-    gm = export_model(model, example_args)
-
-    # im2col must be done before prepare_pt2e
-    if args.conv2d_im2col:
-        replace_conv2d_with_im2col(gm)
-
-    gm = prepare_pt2e(gm, quantizer)
-
-    model_name = model.__class__.__name__
-    for i in tqdm(
-        range(args.calibration_steps), desc=f"Calibrating {model_name}"
-    ):
-        inputs = calibration_data[i]["image"]
-        with torch.no_grad():
-            gm(inputs.to(torch_dtype))
-
-    convert_pt2e(gm, args.bias)
-
-    old_output = gm(*example_args)
-
-    transform(gm, example_args, **transform_args, skip_op_fusion=True)
-
-    gm, preprocess_fn = extract_input_preprocessor(gm)
-    example_args = (preprocess_fn(*example_args),)
-
-    fuse_operator(gm, fusion_patterns)
-
-    gm.graph.print_tabular()
-
-    new_output = None
-    if args.debug:
-        with single_cpu_thread():
-            new_output = gm(*example_args)
-
-    compile(gm, example_args, **compile_args)
-    return gm, old_output, new_output, preprocess_fn
+        return Program(
+            model,
+            quantizer,
+            {"inference": Stage(model, self.example)},
+            weight_layout=args.weight_layout,
+        )
 
 
-def evaluate(model, dataset):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model.to(device)
-
-    correct_predictions = 0
-    total_samples = 0
-
-    with torch.no_grad():
-        for image_label_pair in tqdm(
-            dataset, desc=f"Evaluating {model.__class__.__name__}"
-        ):
-            # for running the original model without the preprocessing function
-            # applied to the dataset
-            image = image_label_pair["image"].to(device)
-            label = image_label_pair["label"]
-
-            logits = model(image)
-            prediction = torch.argmax(logits, dim=-1)
-            if prediction.item() == label:
-                correct_predictions += 1
-            total_samples += 1
-
-    accuracy = correct_predictions / total_samples if total_samples > 0 else 0.0
-    print(f"{model.__class__.__name__} Accuracy: {accuracy:.4f}")
+FAMILY = TorchvisionClassifier

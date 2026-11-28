@@ -38,16 +38,16 @@ from torchao.prototype.mx_formats.kernels import (
 )
 from torchao.prototype.mx_formats.utils import from_blocked, to_blocked
 
-from voyager_compiler.codegen.node_info import get_arg_value
 from voyager_compiler.ops import hadamard_rotate
 from voyager_compiler.ops.quantized import (
     PHILOX_ROUNDS,
-    _random_bytes,
+    philox_bytes,
 )
 from voyager_compiler.quantization.fake_quantize import (
     calculate_global_scale,
 )
-from voyager_compiler.shape_prop import fetch_attr
+from voyager_compiler.quantization import MinifloatDtype
+from voyager_compiler.shape_prop import fetch_attr, get_arg_value
 
 from .fp8 import GEMM_ALIGNMENT
 
@@ -56,7 +56,7 @@ LINEAR_MX = torch.ops.quantized_ops.linear_mx.default
 
 # NVFP4's block length and the largest fp4_e2m1 and fp8_e4m3 values.
 BLOCK_SIZE = 16
-FP4_MAX = 6.0
+FP4_MAX = MinifloatDtype.parse("fp4_e2m1").quant_max
 E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 # The ``meta["dtype"]`` of an NVFP4 ``quantize_mx``: its scales', its codes'.
 NVFP4_DTYPES = ("fp8_e4m3", "fp4_e2m1")
@@ -86,7 +86,7 @@ _E4M3_MAX = tl.constexpr(E4M3_MAX)
 _FLOAT32_TINY = tl.constexpr(torch.finfo(torch.float32).tiny)
 # float32's sign bit, as an int32.
 _SIGN_BIT = tl.constexpr(-(2**31))
-# The rounds of _random_bytes' Philox4x32, which tl.philox runs in the casts.
+# The rounds of philox_bytes' Philox4x32, which tl.philox runs in the casts.
 _PHILOX_ROUNDS = tl.constexpr(PHILOX_ROUNDS)
 
 
@@ -283,7 +283,7 @@ def _cast_tile(
     from run ``first``, each scaled by the ``[TILE, RUNS]`` ``run_amax`` --
     with ``quantize_nvfp4``'s bfloat16 arithmetic op for op: each run's
     scale, its elements rounded to nearest or, if ``STOCHASTIC``, by
-    ``_random_bytes``' Philox bits, packed two to a byte, and the scales
+    ``philox_bytes``' Philox bits, packed two to a byte, and the scales
     stored in cuBLAS's swizzled layout.  The grid's first program stores
     the global scale ``t`` to ``global_scale``."""
     mask = m[:, None] < rows
@@ -940,7 +940,7 @@ def quantize_nvfp4(
     scale = _block_scales(blocks.abs().amax(-1), global_scale)
     elements = blocks / (scale * global_scale).unsqueeze(-1)
     if seed is not None:
-        random_bytes = _random_bytes(seed, input.shape, input.device)
+        random_bytes = philox_bytes(seed, input.shape, input.device)
         random_bytes = random_bytes.movedim(axis, -1).unflatten(
             -1, (-1, BLOCK_SIZE)
         )

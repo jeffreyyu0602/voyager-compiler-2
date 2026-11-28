@@ -1,17 +1,20 @@
 """Trainium's runtime and fit model, ``TrainiumModel``.
 
-What the shared tile search asks about one NeuronCore, answered from its
-``TrainiumConfig``.  A tile lives in SBUF with its rows on the partitions and
-its last dim free.  ``TrainiumModel.prepare`` hands each op to its op class,
-whose fit places the kernel's buffers and whose cost prices its steps the way
-the builders and the translator run them: ``TrainiumGemm`` and
-``TrainiumGemv`` (``gemm.py``), ``TrainiumAttention`` (``attention.py``),
-``TrainiumVector`` and ``TrainiumPool`` (``vector.py``).  The model prices
-what they share:
+What grouping and the shared tile search ask about one NeuronCore, answered
+from its ``TrainiumConfig``.  A tile lives in SBUF with its rows on the
+partitions and its last dim free.  ``TrainiumModel.select_instructions`` gives a
+kernel its pass list (``plan/``), ``can_fuse`` says whether two kernels may
+share one, and why not, and ``prepare`` hands the kernel to its op class,
+whose fit places the buffers the list names and whose cost prices the ops
+its passes hold the way the builders and the translator run them:
+``TrainiumGemm`` and ``TrainiumGemv`` (``cost/gemm.py``),
+``TrainiumAttention`` (``cost/attention.py``), ``TrainiumVector`` and
+``TrainiumPool`` (``cost/vector.py``).  The model prices what they share:
 
-- one VectorE or ScalarE instruction, an op's passes over a tile and a
-  ``quantize_mx``, which transposes its tile on TensorE 128 columns at a
-  time before quantizing each chunk;
+- one VectorE or ScalarE instruction, an op's passes over a tile, a
+  transpose on TensorE through PSUM and a ``quantize_mx``, which
+  transposes its tile on TensorE 128 columns at a time before quantizing
+  each chunk;
 - a DMA, which moves a tile in as few ``dma_copy`` instructions as access
   patterns walk (``_dma_count``), a load of ``STREAM_BYTES`` or more in one
   per piece of its 128-row blocks (``stream_blocks``): each copy the longer
@@ -29,7 +32,7 @@ what they share:
   engine, and its slots' refills overlap the compute around it, each with
   its first copy's issue to spare (``sweep_ns``); a kernel's first loads
   overlap the kernel before it unless they are exposed
-  (``gemm.first_load_exposed``); a GEMV's one-row tiles move beside its
+  (``cost.gemm.first_load_exposed``); a GEMV's one-row tiles move beside its
   weight stream, and its last step's compute runs behind the last piece
   of its weight tile (``TrainiumGemv.cost``).
 
@@ -41,45 +44,62 @@ from collections import Counter
 
 import torch
 
-import interstellar
 from voyager_compiler.codegen.node_info import (
-    get_anchor_node,
-    is_conv2d,
     is_fully_connected,
-    is_gemm_op,
     is_pooling,
+    op_name,
     reads_kmajor,
 )
-
-# The bufferizer's own rules for which nodes become kernels and which reuse
-# another's build.
-from voyager_compiler.codegen.transform.bufferize.bufferization import (
-    _bufferize_key,
-    _is_compute,
-)
-from voyager_compiler.codegen.transform.tiling.runtime_model import (
+from voyager_compiler.codegen.tiling import (
     AttentionSpace,
+    CannotFuse,
     GridSpace,
+    Loop,
     MatrixSpace,
     RuntimeModel,
+    read_kernel,
+    step_classes,
 )
-from voyager_compiler.codegen.transform.tiling.traversal import step_classes
+from voyager_compiler.ops import is_conv2d, is_gemm_op
 
-from .attention import TrainiumAttention
-from .gemm import TrainiumGemm, TrainiumGemv
-from .utils import (
+from .cost import (
+    TrainiumAttention,
+    TrainiumGemm,
+    TrainiumGemv,
+    TrainiumPool,
+    TrainiumVector,
+)
+from .hardware import (
     HOISTED_SBUF,
     MX_PACK,
     QUADRANT,
     QUADRANT_SCALES,
+    SDPA_KMAJOR,
     extents,
-    output_buffers,
+    half_bank_blocks,
     rows_cols,
     sbuf_bytes,
+    spec_bits,
 )
-from .vector import TrainiumPool, TrainiumVector
+from .plan import (
+    TrainiumMatrixPlanner,
+    TrainiumPoolPlanner,
+    TrainiumVectorPlanner,
+)
+from .plan.base import STAGED_TRANSPOSES
 
 MAX_POOL2D = torch.ops.aten.max_pool2d.default
+QUANTIZE_MX_OUTLIER = torch.ops.quantized_ops.quantize_mx_outlier.default
+# The ops that write into a buffer the model keeps: a cache store.
+_COPY_OPS = frozenset({"index_put", "copy"})
+
+
+def _kernel_ops(node):
+    """The ops kernel ``node`` holds: a merged group's, or the bare op."""
+    submodule = node.meta.get("submodule")
+    if submodule is None:
+        return [node]
+    return [n for n in submodule.graph.nodes if n.op == "call_function"]
 
 
 # A load of at least ``STREAM_BYTES`` moves in pieces of whole 128-row
@@ -141,75 +161,119 @@ class TrainiumModel(RuntimeModel):
             in whole partitions, the head unpadded, since it lies on the
             partitions QKᵀ contracts over or is P·V's moving free dim.
 
-    Both weigh a near-tie in latency against bytes share for share
-    (``relative_ties``): a step pays a kernel's latency, so a slower tiling
-    wins only by saving a larger share of bytes than it adds of time.
+    A step pays a kernel's latency, so latency alone decides every search
+    and every merge (``bytes_break_ties``): the fastest tiling wins, the
+    first found of equally fast ones.
     """
 
-    def __init__(self, config, accumulate_fp32):
-        super().__init__(config, accumulate_fp32)
-        p, q = config.pe_array_size
-        architecture = interstellar.Resource(
-            buf_capacity_list=[
-                [1, 1, 1],
-                # Unbounded: L1 only passes the PE tile through.
-                [math.inf, math.inf, math.inf],
-                [config.usable_scratchpad_size],
-                [config.dram_size * 1024**3],  # GB -> bytes
-            ],
-            buf_access_cost_list=[[1, 1, 1], [10, 10, 10], [100], [1000]],
-            buf_unit_static_cost_list=[[0, 0, 0], [0, 0, 0], [0], [0]],
-            para_count_list=[p * q, 1, 1, 1],
-            memory_partitions=[[0, 1, 2], [0, 1, 2], [0, 0, 0], [0, 0, 0]],
-            mac_capacity=0,
-            partition_mode=[0, 0, 0, 0],
-            invalid_underutilized=False,
-            bank_size_list=[None, None, None, None],
+    bytes_break_ties = False
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.matrix_space = MatrixSpace(
+            array=config.pe_array_size,
+            l1_capacity=None,
+            pinned_orders=((Loop.OC, 0, 0), (Loop.IC, 0, 1), (Loop.IC, 3, 0)),
         )
-        unit = {"blocking_size": 1, "partitioning_size": 1}
-        hints = {
-            loop: {"level1": dict(unit)} for loop in ("OX", "OY", "OC", "ON")
-        }
-        hints["IC"] = {
-            "level0": {"order": 1, "partitioning_size": p},
-            "level1": dict(unit),
-            "level3": {"order": 0},
-        }
-        hints["OC"]["level0"] = {"order": 0, "partitioning_size": q}
-        for loop in ("FX", "FY"):
-            hints[loop] = {f"level{i}": dict(unit) for i in range(4)}
-        schedule_data = interstellar.extract_input.extract_schedule_info(
-            {"schedule_hint": hints}, 4
-        )
-        schedule = interstellar.Schedule(
-            schedule_data["schedule_hint"], schedule_data["partition_loops"]
-        )
-        self.matrix_space = MatrixSpace(architecture, schedule)
-        self.grid_space = GridSpace(lanes=1, ranked=True, relative_ties=True)
+        self.grid_space = GridSpace(lanes=1, ranked=True)
         self.attention_space = AttentionSpace(
-            unit=config.partitions, head_multiple=1, relative_ties=True
+            unit=config.partitions, head_multiple=1
         )
 
     def prepare(self, node):
-        """The model of ``node``, bare or fused: a ``TrainiumGemm`` for a
-        GEMM, a ``TrainiumGemv`` for a matrix-vector one, which the grid
-        search tiles, a ``TrainiumPool`` for an NCHW 2-D max pool and a
-        ``TrainiumVector`` for a vector op.
+        """Kernel ``node``'s model, around its pass list
+        (``select_instructions``): a ``TrainiumGemm`` for a kernel around a
+        matmul, a ``TrainiumGemv`` for one around a matrix-vector matmul,
+        which the grid search tiles, a ``TrainiumPool`` for one a max pool
+        opens and a ``TrainiumVector`` for a kernel of vector ops.
 
         Raises:
-            NotImplementedError: ``node`` is a convolution or another pool,
-                which do not lower to Trainium.
+            NotImplementedError: ``node`` holds a convolution or another
+                pool, which do not lower to Trainium.
         """
-        anchor = get_anchor_node(node)
-        if anchor.target is MAX_POOL2D:
-            return TrainiumPool(node, self)
-        if is_conv2d(anchor) or is_pooling(anchor):
-            raise NotImplementedError(f"{anchor}: not lowered on Trainium")
-        if not is_gemm_op(anchor):
-            return TrainiumVector(node, self)
-        if is_fully_connected(anchor):
-            return TrainiumGemv(node, self)
-        return TrainiumGemm.from_node(node, self)
+        planner = self.select_instructions(node)
+        if isinstance(planner, TrainiumPoolPlanner):
+            return TrainiumPool(node, planner, self)
+        if not isinstance(planner, TrainiumMatrixPlanner):
+            return TrainiumVector(node, planner, self)
+        if is_fully_connected(planner.anchor):
+            return TrainiumGemv(node, planner, self)
+        return TrainiumGemm(node, planner, self)
+
+    def select_instructions(self, node):
+        """Kernel ``node``'s planner, by what produces its values: a
+        matmul's (``TrainiumMatrixPlanner``), an NCHW 2-D max pool's
+        (``TrainiumPoolPlanner``), else a vector kernel's
+        (``TrainiumVectorPlanner``).
+
+        Raises:
+            NotImplementedError: ``node`` holds a convolution, another pool
+                or an outlier CSR (a ``quantize_mx_outlier`` or a GEMM
+                reading one), which do not lower to Trainium.
+            CannotFuse: ``node`` holds a ``cat`` or a ``slice``, which stay
+                the host's on Trainium, or a view moving elements across
+                the partitions (``refuse_views_across_partitions``): a
+                merge the compiler does not build.
+        """
+        kernel = read_kernel(node)
+        ops = kernel.ops
+        if any(op_name(op) in ("cat", "slice") for op in ops):
+            raise CannotFuse(
+                "a cat or a slice in a Trainium kernel", not_built=True
+            )
+        arguments = (kernel, self.config)
+        for op in ops:
+            if is_conv2d(op) or (
+                is_pooling(op) and op.target is not MAX_POOL2D
+            ):
+                raise NotImplementedError(f"{op}: not lowered on Trainium")
+            # Voyager's SpMM builders read and write an outlier CSR;
+            # Trainium has none.
+            if (
+                op.target is QUANTIZE_MX_OUTLIER
+                or op.kwargs.get("A_indptr") is not None
+            ):
+                raise NotImplementedError(
+                    f"{op}: an outlier CSR is not lowered on Trainium"
+                )
+        if any(is_gemm_op(op) for op in ops):
+            return TrainiumMatrixPlanner(*arguments)
+        if ops[0].target is MAX_POOL2D:
+            return TrainiumPoolPlanner(*arguments)
+        return TrainiumVectorPlanner(*arguments)
+
+    def can_fuse(self, producer, consumer):
+        """May two kernels share a group on one NeuronCore, and if not,
+        why?
+
+        A flash attention and a copy into a cache share with nothing, as
+        the fusion design decides, and nothing joins a max pool, whose
+        tile holds one output row to a partition (the backend's README,
+        "A 2-D max pool").  Any other pair may share: a chain of
+        instructions writes each intermediate to SBUF, and the ops behind a
+        matmul ride its result out of PSUM.
+
+        Returns:
+            ``(True, "")`` when the pair may share a group, else
+            ``(False, reason)``.
+        """
+        ops = _kernel_ops(producer) + _kernel_ops(consumer)
+        if any(op.target is SDPA_KMAJOR for op in ops):
+            return False, (
+                "a flash attention joins no group; it is tiled on its own "
+                "(decided: fusion README, Special rules, Attention)"
+            )
+        if any(is_pooling(op) for op in ops):
+            return False, (
+                "a max pool joins no group: its tile holds one output row "
+                "to a partition (Trainium README, a 2-D max pool)"
+            )
+        if any(op_name(op) in _COPY_OPS for op in ops):
+            return False, (
+                "a copy into a cache joins no group; it computes nothing "
+                "(decided: fusion README, Special rules, Cache writes)"
+            )
+        return True, ""
 
     def prepare_attention(self, node, acc_dtype, bool_mask):
         """A ``TrainiumAttention`` for the flash-attention ``node``.
@@ -297,47 +361,54 @@ class TrainiumModel(RuntimeModel):
         quadrants = math.ceil(partitions / QUADRANT)
         return quadrants * self.dma_ns(QUADRANT_SCALES, words, 8)
 
-    def buffer_sbuf(self, n, shape, mx, parts=1, spread=False):
-        """SBUF bytes of buffer ``n``'s tile ``shape``: one array per output,
-        rows on the partitions -- cut evenly across ``parts`` of them when
-        ``spread`` (``TrainiumVector.row_parts``) -- or the MX layout ``mx``
-        (``TrainiumGrid._mx_tiles``) gives it."""
-        if n in mx:
-            return sum(self.mx_sbuf(*array) for array in mx[n])
-        p = self.config.partitions
-        total = 0
-        for s, bits in output_buffers(shape, n):
-            rows, cols = rows_cols(s)
-            if spread:
-                rows, cols = parts, rows * cols // parts
-            total += sbuf_bytes(rows, cols, bits, p)
-        return total
+    def buffer_sbuf(self, spec, mx, parts=1, spread=False):
+        """SBUF bytes of one slot of the buffer ``spec`` of a pass list:
+        its rows on the partitions -- cut evenly across ``parts`` of them
+        when ``spread`` (``TrainiumVectorPlanner.row_parts``) -- or the MX
+        layout ``mx`` (``mx_tiles``) gives it."""
+        if spec.name in mx:
+            depth, other, scales, _ = mx[spec.name]
+            return self.mx_sbuf(depth, other, scales)
+        rows, cols = rows_cols(spec.tile_sizes)
+        if spread:
+            rows, cols = parts, rows * cols // parts
+        return sbuf_bytes(rows, cols, spec_bits(spec), self.config.partitions)
 
-    def buffer_dma_ns(self, n, shape, mx, load, parts=1, spread=False):
-        """One transfer of buffer ``n``'s tile ``shape``, a ``load`` or a
-        store: each output's ``dma_copy`` instructions (``_dma_count``), or
-        the MX layout's transfers.  A tile lies on ``parts`` partitions, as
-        the translator lays out a vector op's (``TrainiumVector.row_parts``):
-        cut evenly across them in one ``dma_copy`` when ``spread``, else a
-        load of fewer rows copied onto each: one row in one ``dma_copy``,
-        several loaded once per copy."""
-        if n in mx:
-            return sum(self.mx_dma_ns(*array) for array in mx[n])
-        values = n.value if isinstance(n.value, (tuple, list)) else [n.value]
-        p = self.config.partitions
-        total = 0.0
-        for (s, bits), value in zip(output_buffers(shape, n), values):
-            rows, cols = rows_cols(s)
-            count = _dma_count(tuple(s), value.shape, p)
-            copies = 1
-            if spread:
-                rows, cols, count = parts, rows * cols // parts, 1
-            elif rows == 1 and load:
-                rows = parts
-            elif rows < parts and load:
-                copies = parts // rows
-            total += copies * self.dma_ns(rows, cols, bits, count, load)
-        return total
+    def buffer_dma_ns(self, spec, full, mx, load, parts=1, spread=False):
+        """One transfer of the tile of buffer ``spec`` of a pass list, a
+        ``load`` or a store: its ``dma_copy`` instructions (``_dma_count``),
+        or the MX layout's transfers.  A load moves a tile as stored,
+        before it lands transposed.  A tile lies on ``parts`` partitions,
+        as the translator lays out a vector kernel's
+        (``TrainiumVectorPlanner.row_parts``): cut evenly across them in
+        one ``dma_copy`` when ``spread``, else a load of fewer rows copied
+        onto each: one row in one ``dma_copy``, several loaded once per
+        copy.
+
+        Args:
+            spec: The buffer's spec.
+            full: The shape of the tensor the tile is cut from.
+            mx: The kernel's MX tiles (``mx_tiles``).
+            load: The transfer is a load.
+            parts: The partitions the tile lies on.
+            spread: The tile is cut across them.
+        """
+        if spec.name in mx:
+            depth, other, scales, _ = mx[spec.name]
+            return self.mx_dma_ns(depth, other, scales)
+        tile = tuple(spec.tile_sizes)
+        if getattr(spec, "transposed", False):
+            tile = tile[:-2] + (tile[-1], tile[-2])
+        rows, cols = rows_cols(tile)
+        count = _dma_count(tile, full, self.config.partitions)
+        copies = 1
+        if spread:
+            rows, cols, count = parts, rows * cols // parts, 1
+        elif rows == 1 and load:
+            rows = parts
+        elif rows < parts and load:
+            copies = parts // rows
+        return copies * self.dma_ns(rows, cols, spec_bits(spec), count, load)
 
     def quantize_mx_busy(self, rows, cols):
         """Each engine's busy time quantizing a ``rows x cols`` tile, rows on
@@ -355,6 +426,37 @@ class TrainiumModel(RuntimeModel):
             busy["vector"] += transposes * self.engine_ns("vector", r, 16)
             busy["vector"] += chunks * self.engine_ns("vector", MX_PACK * r, 16)
         return busy
+
+    def transpose_busy(self, kernel_pass):
+        """Each engine's busy time on one step of ``kernel_pass`` when
+        TensorE transposes a tile's last two dims in it (its scratch holds
+        ``STAGED_TRANSPOSES``, ``bufferize.gemm.transpose_through``), else
+        none: per element of the tile's leading dims and 128 of its
+        columns, a transpose per 128 of its rows, at
+        ``fp32_transpose_rate`` for 32-bit elements, then a VectorE copy
+        out of PSUM per half a bank of them (``half_bank_blocks``)."""
+        if STAGED_TRANSPOSES not in dict(kernel_pass.scratch):
+            return Counter()
+        config = self.config
+        (source,) = kernel_pass.in_specs
+        bits = spec_bits(source)
+        *lead, rows, cols = source.tile_sizes
+        runs = math.prod(lead) * math.ceil(cols / config.partitions)
+        rate = config.fp32_transpose_rate if bits > 16 else 1
+        tensor = sum(
+            r / rate + config.tensor_overhead_cycles
+            for r in extents(rows, config.partitions)
+        )
+        width = half_bank_blocks(config, bits) * config.partitions
+        copies = sum(
+            self.engine_ns("vector", r, bits) for r in extents(rows, width)
+        )
+        return Counter(
+            {
+                "tensor": runs * tensor / config.frequency,
+                "vector": runs * copies,
+            }
+        )
 
     def passes_busy(self, passes, rows, cols):
         """Each engine's busy time making ``passes`` -- ``(engine, share,
@@ -406,8 +508,8 @@ class TrainiumModel(RuntimeModel):
         the kernel's, the first compute stores nothing and the last loads
         nothing, and the last store waits on it.  The first loads and the
         first DMA's latency are paid when ``first_load``; else the loads run
-        under the kernel before (``gemm.first_load_exposed``) for as long as
-        the DMA takes to fill the SBUF a kernel leaves them
+        under the kernel before (``cost.gemm.first_load_exposed``) for as
+        long as the DMA takes to fill the SBUF a kernel leaves them
         (``HOISTED_SBUF``), and only the rest is paid.  The kernel's fixed
         cost comes on top.
 
@@ -455,16 +557,16 @@ class TrainiumModel(RuntimeModel):
         # What a step past the first reloads, and the same without the
         # store, as ``sweep_cycles`` counts them.
         recur = sum(ns for ns, t in queue if steps // t == 1)
-        held = sum(ns for ns, t in queue[1:] if steps // t == 1)
+        recur_loads = sum(ns for ns, t in queue[1:] if steps // t == 1)
         if last is None:
             end = self.step_ns(queue[0][0], compute, refill)
         else:
-            end = max(last + latency, min(compute, 2 * compute - held))
+            end = max(last + latency, min(compute, 2 * compute - recur_loads))
         sweep = (
             total
             - self.step_ns(loads + queue[0][0], compute, refill)
             - self.step_ns(recur, compute, refill)
-            + self.step_ns(held, compute, refill)
+            + self.step_ns(recur_loads, compute, refill)
             + end
             + store
             + fixed
@@ -473,31 +575,3 @@ class TrainiumModel(RuntimeModel):
             return sweep
         beside = sum(ns * t for i, (ns, t) in enumerate(dmas) if i in apart)
         return max(sweep, beside + latency)
-
-
-def kernel_nodes(gm):
-    """The nodes the bufferizer turns into kernels, one each and in order,
-    with the key under which it reuses the build of an identical one.  Taken
-    before ``compile``, which replaces them."""
-    return [(n, _bufferize_key(n)) for n in gm.graph.nodes if _is_compute(n)]
-
-
-def predicted_seconds(nodes, config):
-    """The latency the tile search predicted for each kernel of ``nodes``
-    (``kernel_nodes``): the cost of its winning tiling, stamped as
-    ``meta["tile_result"]`` on a GEMM's anchor and on a GEMV or vector op
-    itself.  A kernel whose build was reused takes the prediction of the one
-    it reuses.
-
-    Returns:
-        Seconds per kernel, in order.
-    """
-    priced, predicted = {}, []
-    for node, key in nodes:
-        anchor = get_anchor_node(node) or node
-        result = anchor.meta.get("tile_result") or node.meta.get("tile_result")
-        if result is not None:
-            seconds = result.cost.latency / (config.frequency * 1e9)
-            priced.setdefault(key, seconds)
-        predicted.append(priced[key])
-    return predicted

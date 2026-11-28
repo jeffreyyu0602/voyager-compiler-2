@@ -25,25 +25,26 @@ per instruction (``fit``), so views and relayouts fused into a kernel need
 no case of their own.
 
 A dense GEMM and a flash attention reach the translator as their builders
-(``gemm.py``, ``attention.py``) wrote them: transposes and matmuls into
-PSUM boxes, the copies and the ops out of them, a split reduction's sum and
-an attention's scores held in PSUM, each one IR op.  A vector op runs on
-128-row chunks -- reading a PSUM tile of whole 128-row blocks, on all its
-blocks at once.  The translator makes no buffer of its own: an op computes
-its intermediates -- a chain's results before its last, a norm's
-statistics, a ``quantize_mx``'s rearranged input and its transposes in
-PSUM -- in the scratch regions the IR hands it (``with_scratch``), which
-the tile search placed.  An operand the DMA would load transposed reaches it
-as a load of its tile as stored and TensorE transposes; one it still loads
-transposed (of several elements whose rows are not whole 128-row runs) the
-DMA moves element by element.
+(``bufferize/gemm.py``, ``bufferize/attention.py``) wrote them: transposes and
+matmuls into PSUM boxes, the copies and the ops out of them, a split
+reduction's sum and an attention's scores held in PSUM, each one IR op.  A
+vector op runs on 128-row chunks -- reading a PSUM tile of whole 128-row
+blocks, on all its blocks at once.  The translator makes no buffer of its own:
+an op computes its intermediates -- a chain's results before its last, a norm's
+statistics, a ``quantize_mx``'s rearranged input and its transposes in PSUM --
+in the scratch regions the IR hands it (``with_scratch``), which the tile
+search placed.  An operand the DMA would load transposed reaches it as a load
+of its tile as stored and TensorE transposes; one it still loads transposed (of
+several elements whose rows are not whole 128-row runs) the DMA moves element
+by element.
 
 A box the IR places in PSUM (``MEMORY_LEVEL_LOCAL_BUFFER``) is declared
 there and laid out as an SBUF tile is, an 8-bit element two bytes apart.  A
 transpose, a K-major GEMM or an MX one alone writing such a box is one
-``nc_transpose``, ``nc_matmul`` or ``nc_matmul_mx``, and a fused group a
-builder formed as a fused pattern (``patterns.py``) is the instruction the
-pattern names (``PATTERN_HANDLERS``); an ``eye`` is a ``memset`` and an
+``nc_transpose``, ``nc_matmul`` or ``nc_matmul_mx``, and a fused op that
+states the instruction it is (its ``pattern``, one of ``patterns.py``'s
+forms, and its ``instruction`` by role) is emitted as that instruction from
+its roles alone (``PATTERN_HANDLERS``); an ``eye`` is a ``memset`` and an
 ``affine_select``.  Each is emitted per 128 rows -- a matmul also per 512
 columns of its result and per 128-deep chunk of its contraction (two whole
 ones in an FP8 ``double_row`` matmul, ``_nc_matmul``; 512-deep MX), a
@@ -83,34 +84,40 @@ from google.protobuf import text_format
 
 from voyager_compiler.codegen import voyager_ir_pb2 as ir
 from voyager_compiler.ops.layout import MATMUL_LAYOUT, GemmLayout
-from voyager_compiler.quantization.qspec import float_format
+from voyager_compiler.quantization import MinifloatDtype
 from voyager_compiler.shape_prop import fetch_attr
 
 from .model import stream_blocks
 from .patterns import (
     ACTIVATION_REDUCE,
     MATMUL_ACCUMULATE,
+    MATMUL_ARGUMENTS,
     SCALED_IDENTITY,
     TENSOR_SCALAR,
     TENSOR_SCALAR_REDUCE,
 )
-from .utils import (
-    CHUNK_FREE,
+from .hardware import (
     DOUBLE_ROW_STEP,
+    MX_BLOCK,
+    MX_PACK,
     PARTITIONS,
-    STATS_FREE,
+    QUADRANT,
+    QUADRANT_SCALES,
     contraction_runs,
     pair_distance,
-    scratch_name,
-    spread_partitions,
+    row_partition,
+    rows_cols,
 )
-from .vector import SQUARE_BLOCKS
+from .plan.chunks import CHUNK_FREE, STATS_FREE, scratch_name, spread_partitions
+from .plan.base import SQUARE_BLOCKS
+from .plan.vector import may_cut_across_partitions, spread_ops
 
 IMMEDIATE = ir.MEMORY_LEVEL_IMMEDIATE
 SCRATCHPAD = ir.MEMORY_LEVEL_SCRATCHPAD
 LOCAL = ir.MEMORY_LEVEL_LOCAL_BUFFER  # PSUM
 DRAM = ir.MEMORY_LEVEL_DRAM
 ON_CHIP = (SCRATCHPAD, LOCAL)
+MS_PER_S = 1e3
 
 # A boolean is a byte, 0 or 1; an int64 (a position) is carried as int32,
 # which is as wide as NKI computes.
@@ -131,7 +138,7 @@ NL_BYTES = {
     "int64": 4,
     "bool": 1,
 }
-# NKI's 8-bit floats, by exponent bits and ``FloatFormat.ieee``: Trn2
+# NKI's 8-bit floats, by exponent bits and ``MinifloatDtype.ieee``: Trn2
 # computes in the IEEE formats, Trn3 also in OCP's E4M3FN.
 NL_FP8 = {
     (4, True): "nl.float8_e4m3",
@@ -156,6 +163,8 @@ SCALAR_OPS = {
     "or_": lambda a, b: bool(a or b),
 }
 ALLOCATIONS = ("voyager::alloc",)
+ASYNC_LOAD = "voyager::async_load"
+ASYNC_STORE = "voyager::async_store"
 # The CPU's synchronization, which NKI's own dependence order replaces: the
 # waits and the counter resets.
 SYNC_OPS = ("voyager::async_wait", "voyager::zeros")
@@ -172,12 +181,12 @@ BINARY_OPS = {
     "aten::eq": "nl.equal",
     "aten::ne": "nl.not_equal",
     "aten::maximum": "nl.maximum",
-    "aten::__and__": "nl.logical_and",
+    "aten::bitwise_and": "nl.logical_and",
 }
 # Reductions over a tile's last dim: target -> NKI ALU op.
 REDUCTIONS = {"aten::amax": "nl.maximum", "aten::sum": "nl.add"}
 # Fills: target -> the kwarg giving the value, ``None`` for zero.
-FILLS = {"aten::full_like": "fill_value", "aten::zeros_like": None}
+FILLS = {"aten::full_like": "fill_value"}
 ACTIVATIONS = {
     "aten::silu": "nl.silu",
     "aten::exp": "nl.exp",
@@ -195,7 +204,13 @@ DEQUANTIZE = "quantized_ops::dequantize"
 # Sine and cosine as ScalarE's sine of an angle brought into [-pi, pi]:
 # the shift taking each to a sine.
 SINES = {"aten::sin": 0.0, "aten::cos": 0.5 * math.pi}
-RELAYOUTS = ("aten::transpose", "aten::view", "aten::reshape")
+RELAYOUTS = ("aten::permute", "aten::view", "aten::reshape")
+# Casts between floating-point types.  An instruction converts what it reads
+# and what it writes to the types of its operands and destination, so a cast
+# is folded into the accesses of its neighbours, as the planner prices it
+# (``hardware.computes``).
+CASTS = ("aten::_to_copy", "prims::convert_element_type")
+EXPAND = "aten::expand"
 # The GEMMs on a CK weight, each storing its operands as its ``layout``
 # says (``_gemm_layout``).
 GEMMS = ("quantized_ops::linear", "quantized_ops::matmul", "aten::matmul")
@@ -211,8 +226,8 @@ ROWWISE = {
     "aten::rms_norm": "_rms_norm",
     "aten::softmax": "_softmax",
 }
-# The ``Kernel`` method emitting a fused group of each fused pattern
-# (``patterns.py``), by the pattern's name.
+# The ``Kernel`` method emitting the instruction of each form
+# (``patterns.py``) from its roles, by the form's name.
 PATTERN_HANDLERS = {
     TENSOR_SCALAR: "_tensor_scalar",
     TENSOR_SCALAR_REDUCE: "_tensor_scalar_reduce",
@@ -221,15 +236,14 @@ PATTERN_HANDLERS = {
     SCALED_IDENTITY: "_scaled_identity",
 }
 
-# MX arrays as ``nc_matmul_mx`` reads them: a 32-bit word packs 4
-# consecutive contraction elements, so the partitions hold a chunk of 512,
-# and the E8M0 scale of each block of 32 sits on the first 4 partitions of
-# its quadrant of 32.
-MX_PACK = 4
-MX_BLOCK = 32
+# The operand roles of an instruction an engine reads besides a matmul's
+# own arguments, in the order the instructions take them.
+DATAPATH_ROLES = ("data", "operand0", "operand1", "bias", "partial", "scale")
+
+# MX arrays as ``nc_matmul_mx`` reads them (``MX_PACK``, ``QUADRANT``): the
+# partitions hold a chunk of 512 contraction elements, and the E8M0 scale of
+# each block of 32 sits on the first 4 partitions of its quadrant of 32.
 MX_CHUNK = PARTITIONS * MX_PACK
-QUADRANT = 32
-QUADRANT_SCALES = QUADRANT * MX_PACK // MX_BLOCK
 CHUNK_SCALES = MX_CHUNK // MX_BLOCK
 # NKI's packed MX types, by element exponent bits.
 NL_MX = {4: "nl.float8_e4m3fn_x4", 5: "nl.float8_e5m2_x4"}
@@ -499,12 +513,11 @@ def mx_arrays(model):
                 walk(getattr(op, "async").body.ops)
             elif kind == "fused":
                 prims.extend(op.fused.op_list)
-            elif op.prim.target == "voyager::async_copy":
+            elif op.prim.target == ASYNC_LOAD:
                 src = op.prim.kwargs["src"].tensor_box
                 dst = op.prim.kwargs["dst"].tensor_box
-                if src.box.memory.level == DRAM:
-                    loads.setdefault(dst.box.node, []).append(src)
-            else:
+                loads.setdefault(dst.box.node, []).append(src)
+            elif op.prim.target != ASYNC_STORE:
                 prims.append(op.prim)
 
     walk(model.ops)
@@ -543,7 +556,7 @@ def box_of(message):
 
 def _fp8(dtype):
     """The format of IR ``dtype`` when it is an 8-bit float, else None."""
-    fmt = float_format(dtype)
+    fmt = MinifloatDtype.parse(dtype)
     return fmt if fmt is not None and fmt.bits == 8 else None
 
 
@@ -630,10 +643,6 @@ def _ap(var, pattern, dtype=None):
     return f"{var}.ap({seen}pattern={steps}, offset={offset})"
 
 
-def _rows_cols(shape):
-    return math.prod(shape[:-1]), shape[-1]
-
-
 def _block_positions(offsets, sizes, shape):
     """Row-major positions in ``shape`` of the ``sizes`` block at
     ``offsets``."""
@@ -642,23 +651,53 @@ def _block_positions(offsets, sizes, shape):
     return np.ravel_multi_index(block, shape)
 
 
+def _swapped_dims(prim):
+    """The two dims ``permute`` prim ``prim`` swaps, the one relayout the
+    planner leaves on a tile (``plan.base.TrainiumPlanner.restate``)."""
+    dims = [v.int_value for v in prim.kwargs["dims"].scalar_list.values]
+    moved = [d for d, source in enumerate(dims) if source % len(dims) != d]
+    if len(moved) != 2:
+        raise NotImplementedError(f"{prim.name}: a permute of {dims}")
+    return moved
+
+
+def _is_relayout(prim):
+    """Whether ``prim`` only re-maps the coordinates of the elements it
+    reads, which the chain it is in folds into its neighbours' accesses: a
+    transpose, a view, a reshape, or an ``expand`` that broadcasts nothing
+    (each size its input's or -1), which the planner holds a view
+    (``hardware.computes``)."""
+    if prim.target in RELAYOUTS:
+        return True
+    if prim.target != EXPAND:
+        return False
+    shape = prim.kwargs["input"].tensor_box.output_shape
+    sizes = prim.kwargs["size"].scalar_list.values
+    return len(sizes) == len(shape) and all(
+        size.WhichOneof("value") == "int_value"
+        and size.int_value in (-1, extent)
+        for size, extent in zip(sizes, shape)
+    )
+
+
 def _runs(n, size):
     """``(start, stop)`` of each run of at most ``size`` of ``n``."""
     return [(s, min(n, s + size)) for s in range(0, n, size)]
 
 
-def _gemm_layout(gemm):
-    """How GEMM prim ``gemm`` stores its operands and result: its ``layout``
-    argument, or ``aten::matmul``'s, which takes none."""
-    layout = gemm.kwargs.get("layout")
+def _gemm_layout(arguments):
+    """How a GEMM of ``arguments`` (its ``Argument``s by keyword) stores its
+    operands and result: its ``layout`` argument, or ``aten::matmul``'s,
+    which takes none."""
+    layout = arguments.get("layout")
     return GemmLayout.parse(
         MATMUL_LAYOUT if layout is None else layout.str_value
     )
 
 
-def _output_transposed(gemm):
-    """Whether GEMM prim ``gemm`` writes its result ``[..., N, M]``."""
-    return _gemm_layout(gemm).output == "kx"
+def _output_transposed(arguments):
+    """Whether a GEMM of ``arguments`` writes its result ``[..., N, M]``."""
+    return _gemm_layout(arguments).output == "kx"
 
 
 def _delinearize(linear, basis):
@@ -723,6 +762,8 @@ class Kernel:
         self.windows = {}
         self.uses = {}
         self.op_uses = []
+        # The prim targets of each compute op, by the op's name.
+        self.op_targets = {}
         self.lines = []
         # How many times each scratch region has been taken (``temp``).
         self.turns = {}
@@ -810,8 +851,8 @@ class Kernel:
             for out in op.outputs:
                 if out.WhichOneof("result_type") == "tensor_box":
                     self._box(out.tensor_box)
-        elif prim.target == "voyager::async_copy":
-            self._copy(kw)
+        elif prim.target in (ASYNC_LOAD, ASYNC_STORE):
+            self._copy(kw, prim.target == ASYNC_LOAD)
         elif prim.target == "voyager::delinearize_index":
             coords = _delinearize(kw["linear"], kw["basis"])
             for out, value in zip(op.outputs, coords):
@@ -846,8 +887,8 @@ class Kernel:
         PSUM holds an 8-bit element in two bytes, the way TensorE writes an
         FP8 transpose, and starts each row block on a 4-byte boundary, where
         an instruction's PSUM access must start."""
-        spread_ops = self._spread_ops()
-        spread = {name for use in spread_ops for name in use.rows}
+        spread_uses = self._spread_ops()
+        spread = {name for use in spread_uses for name in use.rows}
         for box in self.boxes.values():
             if box.level not in ON_CHIP or box.name in self.mx_tiles:
                 continue
@@ -882,7 +923,7 @@ class Kernel:
                     (
                         (
                             spread_partitions(use.cols)
-                            if use in spread_ops
+                            if use in spread_uses
                             else use.parts
                         )
                         for use in self.op_uses
@@ -902,22 +943,22 @@ class Kernel:
             self.layouts[name] = Layout(out_rows, 1, cols, False)
 
     def _spread_ops(self):
-        """The ops that run on rows cut across the partitions: the flat ones
-        (``OpUse.flat``) whose rows no other op touches, TensorE never reads
-        and none lies on one partition -- an op that cannot holds its rows
-        against the flat ops sharing them, until none is left out."""
-        spread = [use for use in self.op_uses if use.flat]
-        while True:
-            held = set(self.one_partition) | {
-                name for name, uses in self.uses.items() if "gemm" in uses
-            }
-            for use in self.op_uses:
-                if use not in spread:
-                    held |= use.touched
-            kept = [use for use in spread if not use.rows & held]
-            if len(kept) == len(spread):
-                return spread
-            spread = kept
+        """The ops that run on rows cut across the partitions, as the
+        planner lays them out: none unless the kernel may be cut so
+        (``may_cut_across_partitions``), then ``spread_ops`` over the ops'
+        uses, holding the boxes on one partition and those TensorE
+        reads."""
+        names = [
+            target.split("::")[-1]
+            for prim_targets in self.op_targets.values()
+            for target in prim_targets
+        ]
+        if not may_cut_across_partitions(names):
+            return []
+        held = set(self.one_partition) | {
+            name for name, uses in self.uses.items() if "gemm" in uses
+        }
+        return spread_ops(self.op_uses, held)
 
     def _view(self, ref):
         """``View`` of a ``TensorBoxRef``; a window of a pipelined box leads
@@ -996,7 +1037,7 @@ class Kernel:
             if np.any(row != partitions % box.rows):
                 raise CrossesPartitions(box.name)
             return partitions * layout.free + col
-        part, block = row % layout.span, row // layout.span
+        part, block = row_partition(row, layout.span), row // layout.span
         return part * layout.free + (block * layout.cols + col) * layout.spacing
 
     def emit(self, line):
@@ -1024,13 +1065,12 @@ class Kernel:
 
     # Transfers.
 
-    def _copy(self, kw):
-        """``voyager::async_copy``: the block of the HBM view at ``indices``
-        to or from an SBUF slot."""
+    def _copy(self, kw, load):
+        """``voyager::async_load`` (``load``) / ``async_store``: the block
+        of the HBM view at ``offsets`` to or from an SBUF slot."""
         src, dst = self._view(kw["src"]), self._view(kw["dst"])
         if any(kw.get("pad") or ()) or kw.get("count"):
             raise NotImplementedError("padded or partial transfer")
-        load = src.box.level == DRAM
         hbm, sbuf = (src, dst) if load else (dst, src)
         if hbm.box.level != DRAM or sbuf.box.level != SCRATCHPAD:
             raise NotImplementedError("a transfer not between HBM and SBUF")
@@ -1040,13 +1080,14 @@ class Kernel:
         self._use(sbuf.box, "load" if load else "store")
         if self.analyze:
             return
-        sizes = tuple(kw["sizes"]) or (1,)
-        steps = kw.get("strides") or sizes
-        dims = kw.get("dims")
-        offsets = [0] * len(sizes)
-        for i, index in enumerate(kw["indices"]):
-            d = dims[i] if dims is not None else i
-            offsets[d] = index * steps[d]
+        # The block is the tile's shape, its last two dims swapped under
+        # ``transpose``.
+        transpose = kw.get("transpose")
+        sizes = list(sbuf.shape)
+        if transpose:
+            sizes[-2], sizes[-1] = sizes[-1], sizes[-2]
+        sizes = tuple(sizes)
+        offsets = list(kw["offsets"]) or [0]
         hbm_linear = _block_positions(offsets, sizes, hbm.shape)
         if not load:
             stored = self.stored.setdefault(
@@ -1055,17 +1096,17 @@ class Kernel:
             stored[self.flat(hbm, hbm_linear)] = True
         if (
             hbm.box.name not in self.mx
-            and not kw.get("transposed")
+            and not transpose
             and sbuf.box.name not in self.windows
             and (hbm.covers_box() or hbm.shape == hbm.window)
         ):
             self._shifted_transfer(hbm, offsets, sizes, hbm_linear, sbuf, load)
             return
         if hbm.box.name in self.mx:
-            if kw.get("transposed"):
+            if transpose:
                 raise NotImplementedError("a transposing MX transfer")
             self._mx_transfer(hbm, hbm_linear, sbuf, load)
-        elif kw.get("transposed"):
+        elif transpose:
             # The DMA transposes element by element: a builder lands a tile
             # it can transpose on TensorE as stored (``_BufferedRef.landing``).
             a, b = sizes[-2:]
@@ -1145,7 +1186,7 @@ class Kernel:
         its 128-row blocks (``stream_blocks``), a spread tile cut across the
         partitions as it lies -- else 128 rows at a time."""
         layout = self.layouts[sbuf.box.name]
-        rows, cols = _rows_cols(sbuf.shape)
+        rows, cols = rows_cols(sbuf.shape)
         sbuf_var, hbm_var = self.var(sbuf.box, sbuf.slot), self.var(hbm.box)
 
         def offsets(linear):
@@ -1252,22 +1293,19 @@ class Kernel:
     # Compute.
 
     def _compute(self, op):
-        """A compute op: a prim, or a fused group, emitted as the instruction
-        its fused pattern names (``PATTERN_HANDLERS``) when it has one.
+        """A compute op: a prim, or a fused group, emitted as the
+        instruction it states when it states one (``_instruction``).
 
         Raises:
-            NotImplementedError: The group's pattern is not one of
-                Trainium's, or a GEMM writes no PSUM box alone.
+            NotImplementedError: A GEMM writes no PSUM box alone.
         """
-        pattern = None
-        if op.WhichOneof("op_type") == "prim":
-            prims = [op.prim]
-        else:
-            prims = list(op.fused.op_list)
-            if op.fused.HasField("pattern"):
-                pattern = op.fused.pattern
-                if pattern not in PATTERN_HANDLERS:
-                    raise NotImplementedError(f"{op.name}: pattern {pattern}")
+        fused = op.WhichOneof("op_type") == "fused"
+        prims = list(op.fused.op_list) if fused else [op.prim]
+        if self.analyze:
+            self.op_targets[op.name] = [prim.target for prim in prims]
+        if fused and op.fused.HasField("pattern"):
+            self._instruction(op)
+            return
         # The op's prims, whose scratch regions ``temp`` reads.
         self.prims = prims
         anchor = prims[0]
@@ -1277,11 +1315,6 @@ class Kernel:
             for view, scales in zip(dst, (True, False)):
                 self._use(view.box, "dst")
                 self._mx_tile(view.box, scales, False)
-        elif pattern is not None:
-            # A group's results, in the order it gives them.
-            dst = tuple(self._view(o.destination) for o in op.outputs)
-            for view in dst:
-                self._use(view.box, "dst")
         else:
             dst = self._view(op.outputs[0].destination)
             self._use(dst.box, "dst")
@@ -1292,60 +1325,37 @@ class Kernel:
         into_psum = (
             len(prims) == 1 and isinstance(dst, View) and dst.box.level == LOCAL
         )
-        psum_transpose = into_psum and anchor.target == "aten::transpose"
-        # A fused pattern's GEMM is the pattern's instruction, not a step.
-        gemm = pattern is None and anchor.target in (*GEMMS, LINEAR_MX)
+        psum_transpose = into_psum and anchor.target == "aten::permute"
+        gemm = anchor.target in (*GEMMS, LINEAR_MX)
         kmajor_gemm = (
-            anchor.target in GEMMS and _gemm_layout(anchor).activation == "cx"
+            anchor.target in GEMMS
+            and _gemm_layout(anchor.kwargs).activation == "cx"
         )
         # TensorE reads its operands as stored (``_lay_out``).
-        on_tensor_engine = (
-            gemm or pattern == MATMUL_ACCUMULATE or psum_transpose
-        )
-        gemm_operands = []
-        if anchor.target == LINEAR_MX:
-            for key, (scales, k_major) in MX_OPERANDS.items():
-                view = self._view(anchor.kwargs[key].tensor_box)
-                self._mx_tile(view.box, scales, k_major)
-                gemm_operands.append(view)
-        elif on_tensor_engine:
-            gemm_operands = [
-                self._view(anchor.kwargs[k].tensor_box)
-                for k in ("input", "weight", "other", "bias")
-                if k in anchor.kwargs
-                and anchor.kwargs[k].WhichOneof("arg_type") == "tensor_box"
-            ]
-        for view in gemm_operands:
-            self._use(view.box, "gemm")
+        on_tensor_engine = gemm or psum_transpose
+        if on_tensor_engine:
+            self._use_gemm_operands(anchor.target, anchor.kwargs)
         if self.analyze:
-            self.scalar_exps |= pattern == ACTIVATION_REDUCE
             for prim in prims[1:] if on_tensor_engine else prims:
                 for arg in prim.kwargs.values():
-                    if arg.WhichOneof("arg_type") != "tensor_box":
-                        continue
-                    if not arg.tensor_box.box.HasField("memory"):
-                        continue
-                    box = self._view(arg.tensor_box).box
-                    self._use(box, "operand")
-                    if box.level == DRAM and box.name not in self.reads:
-                        self.reads.append(box.name)
+                    self._use_operand(arg)
             flat = (
                 isinstance(dst, View)
-                and pattern is None
                 and not on_tensor_engine
                 and not into_psum
                 and anchor.target
                 not in (MAX_POOL2D, RMS_NORM_KMAJOR, "aten::eye", *REDUCTIONS)
                 and prims[-1].target != QUANTIZE_MX
             )
-            self.op_uses.append(self._op_use(prims, dst, flat))
+            arguments = [
+                (key, arg) for prim in prims for key, arg in prim.kwargs.items()
+            ]
+            self.op_uses.append(self._op_use(arguments, prims, dst, flat))
             return
-        if pattern is not None:
-            getattr(self, PATTERN_HANDLERS[pattern])(prims, dst)
-        elif gemm and into_psum and anchor.target == LINEAR_MX:
-            self._nc_matmul_mx(anchor, dst, accumulate=False)
+        if gemm and into_psum and anchor.target == LINEAR_MX:
+            self._nc_matmul_mx(anchor.name, anchor.kwargs, dst, False)
         elif gemm and into_psum and kmajor_gemm:
-            self._nc_matmul(anchor, dst, accumulate=False)
+            self._nc_matmul(anchor.name, anchor.kwargs, dst, False)
         elif gemm:
             raise NotImplementedError(
                 f"{anchor.name}: a GEMM other than a K-major or MX one alone "
@@ -1364,19 +1374,84 @@ class Kernel:
         else:
             self._elementwise(prims, dst)
 
-    def _op_use(self, prims, dst, flat):
-        """The ``OpUse`` of a compute op of ``prims`` writing ``dst``, which
-        may run flat if ``flat`` and its shapes allow: an elementwise chain,
-        or an RMS norm alone on one row, whose result is in SBUF and whose
-        operands are each the result's size or one element.  An op's rows
-        take ``min(rows, 128)`` partitions of its first result, a row op's
-        of its input; another op's, every partition.  An operand of fewer
-        rows than the partitions an elementwise or row op's rows take is
-        broadcast along them (``OpUse.broadcast``)."""
+    def _instruction(self, op):
+        """A fused op that states the instruction it is: its form
+        (``pattern``) and its ``instruction`` by role, emitted as that
+        instruction (``PATTERN_HANDLERS``) from the roles alone.
+
+        Raises:
+            NotImplementedError: The form is not one of Trainium's.
+        """
+        form = op.fused.pattern
+        if form not in PATTERN_HANDLERS:
+            raise NotImplementedError(f"{op.name}: instruction {form}")
+        instruction = op.fused.instruction
+        operands = dict(instruction.operands)
+        # No scratch region: an instruction computes in none.
+        self.prims = []
+        dst = tuple(self._view(o.destination) for o in op.outputs)
+        for view in dst:
+            self._use(view.box, "dst")
+        if form == MATMUL_ACCUMULATE:
+            self._use_gemm_operands(instruction.operators["matmul"], operands)
+        if self.analyze:
+            self.scalar_exps |= form == ACTIVATION_REDUCE
+            for role in DATAPATH_ROLES:
+                if role in operands:
+                    self._use_operand(operands[role])
+            self.op_uses.append(
+                self._op_use(list(operands.items()), (), dst, False)
+            )
+            return
+        results = {
+            role: self._view(ref) for role, ref in instruction.results.items()
+        }
+        handler = getattr(self, PATTERN_HANDLERS[form])
+        handler(op.name, instruction, operands, results)
+
+    def _use_gemm_operands(self, target, arguments):
+        """Record the operands a GEMM of ``target`` reads, its
+        ``arguments`` by keyword, as TensorE reads them: an MX GEMM's as MX
+        tiles."""
+        if target == LINEAR_MX:
+            for key, (scales, k_major) in MX_OPERANDS.items():
+                view = self._view(arguments[key].tensor_box)
+                self._mx_tile(view.box, scales, k_major)
+                self._use(view.box, "gemm")
+            return
+        for key in ("input", "weight", "other", "bias"):
+            if (
+                key in arguments
+                and arguments[key].WhichOneof("arg_type") == "tensor_box"
+            ):
+                self._use(self._view(arguments[key].tensor_box).box, "gemm")
+
+    def _use_operand(self, arg):
+        """Record stored operand ``arg`` an engine reads, and a DRAM one as
+        a kernel input."""
+        if arg.WhichOneof("arg_type") != "tensor_box":
+            return
+        if not arg.tensor_box.box.HasField("memory"):
+            return
+        box = self._view(arg.tensor_box).box
+        self._use(box, "operand")
+        if box.level == DRAM and box.name not in self.reads:
+            self.reads.append(box.name)
+
+    def _op_use(self, arguments, prims, dst, flat):
+        """The ``OpUse`` of a compute op of ``prims`` writing ``dst``, its
+        ``arguments`` ``(keyword, Argument)``, which may run flat if
+        ``flat`` and its shapes allow: an elementwise chain, or an RMS norm
+        alone on one row, whose result is in SBUF and whose operands are
+        each the result's size or one element.  An op's rows take
+        ``min(rows, 128)`` partitions of its first result, a row op's of its
+        input; another op's, every partition.  An operand of fewer rows than
+        the partitions an elementwise or row op's rows take is broadcast
+        along them (``OpUse.broadcast``).  An instruction's op passes its
+        roles as ``arguments``, no ``prims`` and no ``flat``."""
         operands = [
             self._view(arg.tensor_box)
-            for prim in prims
-            for key, arg in prim.kwargs.items()
+            for key, arg in arguments
             if arg.WhichOneof("arg_type") == "tensor_box"
             and arg.tensor_box.box.HasField("memory")
             and "." not in key
@@ -1389,10 +1464,10 @@ class Kernel:
             parts = PARTITIONS
         elif rowwise:
             shape = tuple(rowwise[0].kwargs["input"].tensor_box.output_shape)
-            parts = min(_rows_cols(shape)[0], PARTITIONS)
+            parts = min(rows_cols(shape)[0], PARTITIONS)
         else:
             parts = min(
-                _rows_cols(self._result_shape(prims[0], {}))[0], PARTITIONS
+                rows_cols(self._result_shape(prims[0], {}))[0], PARTITIONS
             )
         broadcast = frozenset(
             v.box.name for v in operands if flat and v.box.rows < parts
@@ -1425,11 +1500,12 @@ class Kernel:
             flat, parts, cols, frozenset(rows), frozenset(touched), broadcast
         )
 
-    def _gemm_extents(self, gemm, act, weight):
-        """``(batch, batch_a, batch_w, m, k, n)`` of a GEMM step: its result's
-        batch and its operands', the rows, the contraction and the columns;
-        a K-major activation is ``[..., K, M]``."""
-        if _gemm_layout(gemm).activation == "cx":
+    def _gemm_extents(self, arguments, act, weight):
+        """``(batch, batch_a, batch_w, m, k, n)`` of a GEMM step of
+        ``arguments`` (by keyword): its result's batch and its operands',
+        the rows, the contraction and the columns; a K-major activation is
+        ``[..., K, M]``."""
+        if _gemm_layout(arguments).activation == "cx":
             *batch_a, k, m = act.shape
         else:
             *batch_a, m, k = act.shape
@@ -1555,7 +1631,7 @@ class Kernel:
         from PSUM in whole 128-row blocks, every block at once -- PSUM holds
         a tile's blocks side by side within a bank."""
         shape = self._result_shape(prims[0], {})
-        rows, cols = _rows_cols(shape)
+        rows, cols = rows_cols(shape)
         # A scratch region (``temp``), named ``<group>.<kind>_<cols>``, is
         # not an operand.
         reads_psum = any(
@@ -1614,18 +1690,26 @@ class Kernel:
 
         ``values`` holds the chunk's results so far, by name; ``grid`` is the
         chunk of the first op's result when no result exists yet.  A
-        relayout only re-maps the coordinates of what it reads; the last
-        computing op writes ``dst`` directly, through the relayouts after
-        it, and with no computing op the last relayout's result is copied
-        there.
+        relayout only re-maps the coordinates of what it reads, and a cast
+        hands on what it reads, which the instruction reading it converts;
+        the last computing op writes ``dst`` directly, through the relayouts
+        and casts after it, and with no computing op the last relayout's or
+        cast's result is copied there, converted to ``dst``'s type.
         """
         computing = [
-            i for i, p in enumerate(prims) if p.target not in RELAYOUTS
+            i
+            for i, p in enumerate(prims)
+            if not _is_relayout(p) and p.target not in CASTS
         ]
         last = computing[-1] if computing else -1
         result = next(iter(values.values()), grid)
         for index, prim in enumerate(prims):
-            if prim.target in RELAYOUTS:
+            if prim.target in CASTS:
+                values[prim.name] = result = self._cast_source(
+                    prim, values, grid
+                )
+                continue
+            if _is_relayout(prim):
                 values[prim.name] = result = self._relayout(prim, values)
                 continue
             if prim.target == QUANTIZE_MX:
@@ -1660,8 +1744,9 @@ class Kernel:
             shape = self._result_shape(prim, values)
             if shape != source.shape:
                 raise NotImplementedError(f"{prim.name}: broadcasts a result")
-            following = [p.target for p in prims[index + 1 :]]
-            following = [t for t in following if t not in RELAYOUTS]
+            following = [
+                p.target for p in prims[index + 1 :] if not _is_relayout(p)
+            ]
             if index == last:
                 # Where each element lands in ``dst``, past the relayouts.
                 landing = {
@@ -1690,16 +1775,28 @@ class Kernel:
         if not computing:
             self._copy_chunk(self._destination(dst, result), result)
 
+    def _cast_source(self, prim, values, grid):
+        """What cast ``prim`` reads, as the chunk the instruction reading
+        the cast reads in its place: a result of the chain (``values``, by
+        name), or a stored tile, read where it lies over ``grid``'s
+        coordinates."""
+        arg = prim.kwargs["input"].tensor_box
+        if not arg.box.HasField("memory"):
+            return self._read(arg, values)
+        kind, value = self._operand(prim.kwargs["input"], values, grid)
+        if kind != "tile":
+            raise NotImplementedError(f"{prim.name}: casts a {kind}")
+        var, free, flat = value
+        dtype = self._view(arg).box.dtype
+        return Chunk(var, free, grid.shape, grid.coords, flat, dtype)
+
     def _relayout(self, prim, values):
         """The result relayout ``prim`` reads (``values``, by name), its
         coordinates re-mapped as ``prim`` moves its elements."""
         result = self._read(prim.kwargs["input"].tensor_box, values)
-        if prim.target != "aten::transpose":
+        if prim.target != "aten::permute":
             return result
-        return result.transposed(
-            prim.kwargs["dim0"].scalar.int_value,
-            prim.kwargs["dim1"].scalar.int_value,
-        )
+        return result.transposed(*_swapped_dims(prim))
 
     def _read(self, ref, values):
         """The stored result a memoryless reference names, seen as its
@@ -1741,8 +1838,9 @@ class Kernel:
             return "scalar", repr(self.immediates[view.box.name])
         if view.box.level == DRAM:
             # A scalar read where it lies, as Voyager reads it: loaded onto
-            # every partition, one value per row.
-            if math.prod(view.shape) != 1:
+            # every partition, one value per row.  The scalar may be seen
+            # broadcast (one element viewed as the result's shape).
+            if math.prod(view.window) != 1:
                 raise NotImplementedError("an elementwise operand in HBM")
             column = self.temp("sc", 1)
             offset = int(self.flat(view, np.zeros(1, dtype=int))[0])
@@ -1828,7 +1926,7 @@ class Kernel:
             if alpha is not None and self._scalar(alpha.scalar) != 1:
                 raise NotImplementedError(f"{prim.name}: alpha")
             op = BINARY_OPS[target]
-            if target == "aten::__and__" and out.dtype != "bool":
+            if target == "aten::bitwise_and" and out.dtype != "bool":
                 # ``logical_and`` is ``&`` only on 0/1 booleans.
                 raise NotImplementedError(f"{prim.name}: a bitwise and")
             if kinds == ["tile", "tile"]:
@@ -2055,7 +2153,7 @@ class Kernel:
         x = prim.kwargs["input"].tensor_box
         shape = tuple(x.output_shape)
         source = dst if pre else self._view(x)
-        rows, cols = _rows_cols(shape)
+        rows, cols = rows_cols(shape)
         for start, stop in _runs(rows, PARTITIONS):
             r = stop - start
             if pre:
@@ -2376,7 +2474,7 @@ class Kernel:
         last = len(x.shape) - 1
         if [d % len(x.shape) for d in kw["dim"]] != [last] or not kw["keepdim"]:
             raise NotImplementedError(f"{prim.name}: not over the last dim")
-        rows, cols = _rows_cols(x.shape)
+        rows, cols = rows_cols(x.shape)
         for start, stop in _runs(rows, PARTITIONS):
             r = stop - start
             self.emit(
@@ -2387,7 +2485,7 @@ class Kernel:
             )
 
     def _transposed(self, prim):
-        """The stored tile ``aten.transpose`` prim ``prim`` swaps the last two
+        """The stored tile ``aten.permute`` prim ``prim`` swaps the last two
         dims of.
 
         Raises:
@@ -2395,9 +2493,7 @@ class Kernel:
         """
         x = self._view(prim.kwargs["input"].tensor_box)
         ndim = len(x.shape)
-        dims = sorted(
-            prim.kwargs[k].scalar.int_value % ndim for k in ("dim0", "dim1")
-        )
+        dims = sorted(d % ndim for d in _swapped_dims(prim))
         if dims != [ndim - 2, ndim - 1]:
             raise NotImplementedError(f"{prim.name}: not the last two dims")
         return x
@@ -2456,8 +2552,9 @@ class Kernel:
 
     # TensorE writing PSUM.
 
-    def _nc_matmul(self, gemm, dst, accumulate):
-        """K-major GEMM prim ``gemm`` into PSUM view ``dst``: per batch
+    def _nc_matmul(self, name, arguments, dst, accumulate):
+        """K-major GEMM ``name`` of ``arguments`` (its ``Argument``s by
+        keyword) into PSUM view ``dst``: per batch
         element, 128 rows and 512 columns of the result, one ``nc_matmul``
         per 128-deep chunk of the contraction -- of two whole chunks, a
         ``double_row`` one, when both operands are FP8: chunks as many apart
@@ -2470,20 +2567,22 @@ class Kernel:
         of the bias by the IR's ones row (``temp``), contracting that one
         row."""
         act, weight = (
-            self._view(gemm.kwargs[k].tensor_box)
+            self._view(arguments[k].tensor_box)
             for k in ("input", "weight", "other")
-            if k in gemm.kwargs
+            if k in arguments
         )
         bias = None
-        if self._kwargs(gemm).get("bias") is not None:
-            bias = self._view(gemm.kwargs["bias"].tensor_box)
+        if "bias" in arguments and self._arg(arguments["bias"]) is not None:
+            bias = self._view(arguments["bias"].tensor_box)
             ones = self.temp("one", self.config.moving_free_max)
             if ("ones", ones) not in self.memo:
                 self.memo["ones", ones] = True
                 self.emit(f"nisa.memset(dst={ones}, value=1.0)")
-        batch, batch_a, batch_w, m, k, n = self._gemm_extents(gemm, act, weight)
+        batch, batch_a, batch_w, m, k, n = self._gemm_extents(
+            arguments, act, weight
+        )
         operands = [(act, batch_a, m), (weight, batch_w, n)]
-        if _output_transposed(gemm):
+        if _output_transposed(arguments):
             operands.reverse()
         (stationary, batch_s, rows), (moving, batch_m, cols) = operands
         fp8 = all(_fp8(view.box.dtype) is not None for view in (act, weight))
@@ -2507,7 +2606,7 @@ class Kernel:
                     if bias is not None:
                         # The bias spans the result's columns, or its rows
                         # when it is transposed.
-                        if _output_transposed(gemm):
+                        if _output_transposed(arguments):
                             pair = (
                                 self._rows_ap(bias, 0, 1, i, i + r),
                                 f"{ones}[0:1, 0:{j_end - j}]",
@@ -2536,8 +2635,9 @@ class Kernel:
                             f", accumulate={added}{mode})"
                         )
 
-    def _nc_matmul_mx(self, gemm, dst, accumulate):
-        """MX GEMM prim ``gemm`` (``linear_mx``) into PSUM view ``dst``: per
+    def _nc_matmul_mx(self, name, arguments, dst, accumulate):
+        """MX GEMM ``name`` (``linear_mx``) of ``arguments`` (its
+        ``Argument``s by keyword) into PSUM view ``dst``: per
         128 rows and 512 columns of the result, one ``nc_matmul_mx`` per
         512-element chunk of the contraction, each after the first adding to
         the ones before, and the first too given ``accumulate``.  The
@@ -2550,21 +2650,21 @@ class Kernel:
             NotImplementedError: The GEMM has a bias or codebooks, blocks
                 other than 32, or a contraction not in whole chunks.
         """
-        kw = self._kwargs(gemm)
+        kw = {key: self._arg(arg) for key, arg in arguments.items()}
         extra = [
             k
             for k in ("bias", "input_code", "weight_code")
             if kw.get(k) is not None
         ]
         if extra or kw.get("block_size") != MX_BLOCK:
-            raise NotImplementedError(f"{gemm.name}: {extra or kw}")
+            raise NotImplementedError(f"{name}: {extra or kw}")
         act, act_scale, weight, weight_scale = (
-            self._view(gemm.kwargs[key].tensor_box) for key in MX_OPERANDS
+            self._view(arguments[key].tensor_box) for key in MX_OPERANDS
         )
         *lead, k = act.shape
         k_w, n = weight.shape
         if k != k_w or k % MX_CHUNK:
-            raise NotImplementedError(f"{gemm.name}: contraction {k}")
+            raise NotImplementedError(f"{name}: contraction {k}")
         # The activation's first row and the weight's first column in
         # their tiles: the rows and columns the ``Mx`` layout places.
         first = np.zeros(1, dtype=int)
@@ -2628,104 +2728,107 @@ class Kernel:
                 f"on_false_value=0.0, cmp_op=nl.equal, offset={start})"
             )
 
-    # The fused patterns (``PATTERN_HANDLERS``): each group one instruction
-    # per 128 rows, ``dst`` its results' views in order.
+    # The instructions (``PATTERN_HANDLERS``), each emitted per 128 rows
+    # from its roles: ``name`` the fused op's, ``instruction`` its
+    # ``Instruction``, ``operands`` its operand roles' ``Argument``s and
+    # ``results`` its result roles' views.
 
-    def _tensor_scalar(self, prims, dst):
-        """``(data <op0> column) <op1> constant``: a ``tensor_scalar`` of two
-        operators per 128 rows, on VectorE, as ScalarE is the
-        exponentials'."""
-        first, second = prims
-        (out,) = dst
+    def _tensor_scalar(self, name, instruction, operands, results):
+        """``(data <op0> operand0) <op1> operand1``, ``operand0`` a column
+        of one value per row and ``operand1`` a constant: a
+        ``tensor_scalar`` of two operators per 128 rows, on VectorE, as
+        ScalarE is the exponentials'."""
+        operators = instruction.operators
         data, column = (
-            self._view(first.kwargs[k].tensor_box) for k in ("input", "other")
+            self._view(operands[role].tensor_box)
+            for role in ("data", "operand0")
         )
-        constant = float(self._kwargs(second)["other"])
-        rows, cols = _rows_cols(data.shape)
+        constant = float(self._arg(operands["operand1"]))
+        out = results["dst"]
+        rows, cols = rows_cols(data.shape)
         for start, stop in _runs(rows, PARTITIONS):
             r = stop - start
             self.emit(
                 f"nisa.tensor_scalar(dst="
                 f"{self._rows_ap(out, start, r, 0, cols)}, "
                 f"data={self._rows_ap(data, start, r, 0, cols)}, "
-                f"op0={BINARY_OPS[first.target]}, "
+                f"op0={BINARY_OPS[operators['op0']]}, "
                 f"operand0={self._rows_ap(column, start, r, 0, 1)}, "
-                f"op1={BINARY_OPS[second.target]}, operand1={constant!r}, "
+                f"op1={BINARY_OPS[operators['op1']]}, "
+                f"operand1={constant!r}, "
                 "engine=nisa.vector_engine)"
             )
 
-    def _tensor_scalar_reduce(self, prims, dst):
-        """``data <op> constant`` and its rows reduced: one
-        ``tensor_scalar_reduce`` per 128 rows, the rows reduced as
-        stored."""
-        first, reduction = prims[0], prims[-1]
-        out, reduced = dst
-        data = self._view(first.kwargs["input"].tensor_box)
-        constant = float(self._kwargs(first)["other"])
-        rows, cols = _rows_cols(data.shape)
+    def _tensor_scalar_reduce(self, name, instruction, operands, results):
+        """``data <op0> operand0``, ``operand0`` a constant, and its rows
+        reduced by ``reduce_op``: one ``tensor_scalar_reduce`` per 128
+        rows, the rows reduced as stored."""
+        operators = instruction.operators
+        data = self._view(operands["data"].tensor_box)
+        constant = float(self._arg(operands["operand0"]))
+        out, reduced = results["dst"], results["reduce_res"]
+        rows, cols = rows_cols(data.shape)
         for start, stop in _runs(rows, PARTITIONS):
             r = stop - start
             self.emit(
                 f"nisa.tensor_scalar_reduce(dst="
                 f"{self._rows_ap(out, start, r, 0, cols)}, "
                 f"data={self._rows_ap(data, start, r, 0, cols)}, "
-                f"op0={BINARY_OPS[first.target]}, operand0={constant!r}, "
-                f"reduce_op={REDUCTIONS[reduction.target]}, "
+                f"op0={BINARY_OPS[operators['op0']]}, "
+                f"operand0={constant!r}, "
+                f"reduce_op={REDUCTIONS[operators['reduce_op']]}, "
                 f"reduce_res={self._rows_ap(reduced, start, r, 0, 1)})"
             )
 
-    def _activation_reduce(self, prims, dst):
-        """``exp(data + bias)`` and its rows' sums: one ScalarE
-        ``activation`` per 128 rows, summing its rows from zero."""
-        add, function, _ = prims
-        out, sums = dst
+    def _activation_reduce(self, name, instruction, operands, results):
+        """``function(data + bias)``, ``bias`` a column of one value per
+        row, and its rows reduced by ``reduce_op``: one ScalarE
+        ``activation`` per 128 rows, reducing its rows from the reset."""
+        operators = instruction.operators
         data, bias = (
-            self._view(add.kwargs[k].tensor_box) for k in ("input", "other")
+            self._view(operands[role].tensor_box) for role in ("data", "bias")
         )
-        rows, cols = _rows_cols(data.shape)
+        out, sums = results["dst"], results["reduce_res"]
+        rows, cols = rows_cols(data.shape)
         for start, stop in _runs(rows, PARTITIONS):
             r = stop - start
             self.emit(
                 f"nisa.activation(dst={self._rows_ap(out, start, r, 0, cols)}"
-                f", op={ACTIVATIONS[function.target]}, "
+                f", op={ACTIVATIONS[operators['function']]}, "
                 f"data={self._rows_ap(data, start, r, 0, cols)}, "
                 f"bias={self._rows_ap(bias, start, r, 0, 1)}, "
-                "reduce_op=nl.add, "
+                f"reduce_op={REDUCTIONS[operators['reduce_op']]}, "
                 f"reduce_res={self._rows_ap(sums, start, r, 0, 1)}, "
                 "reduce_cmd=nisa.reduce_cmd.reset_reduce)"
             )
 
-    def _scaled_identity(self, prims, dst):
-        """An identity times the constant its ``mul`` takes (``_eye``)."""
-        _, mul = prims
-        (out,) = dst
-        self._eye(out, float(self._kwargs(mul)["other"]))
+    def _scaled_identity(self, name, instruction, operands, results):
+        """An identity times the constant ``scale`` (``_eye``)."""
+        self._eye(results["dst"], float(self._arg(operands["scale"])))
 
-    def _matmul_accumulate(self, prims, dst):
-        """A K-major or MX GEMM's product added to the PSUM partial sum it
-        writes back: its ``nc_matmul``s or ``nc_matmul_mx``s, each
-        accumulating.
+    def _matmul_accumulate(self, name, instruction, operands, results):
+        """A K-major or MX GEMM -- the ``matmul`` operator, of the operand
+        roles named after its arguments -- adding its product to the PSUM
+        partial sum it writes back: its ``nc_matmul``s or
+        ``nc_matmul_mx``s, each accumulating.
 
         Raises:
             NotImplementedError: The partial sum is not the PSUM view the
-                group writes.
+                instruction writes.
         """
-        gemm, add = prims
-        (out,) = dst
-        partial = next(
-            self._view(arg.tensor_box)
-            for arg in add.kwargs.values()
-            if arg.WhichOneof("arg_type") == "tensor_box"
-            and arg.tensor_box.box.HasField("memory")
-        )
+        partial = self._view(operands["partial"].tensor_box)
+        out = results["dst"]
         if out.box.level != LOCAL or partial.key() != out.key():
             raise NotImplementedError(
-                f"{add.name}: a sum other than the PSUM view it writes"
+                f"{name}: a sum other than the PSUM view it writes"
             )
-        if gemm.target == LINEAR_MX:
-            self._nc_matmul_mx(gemm, out, accumulate=True)
+        arguments = {
+            key: operands[key] for key in MATMUL_ARGUMENTS if key in operands
+        }
+        if instruction.operators["matmul"] == LINEAR_MX:
+            self._nc_matmul_mx(name, arguments, out, accumulate=True)
         else:
-            self._nc_matmul(gemm, out, accumulate=True)
+            self._nc_matmul(name, arguments, out, accumulate=True)
 
     # Source.
 
@@ -2848,7 +2951,7 @@ def segments(model):
         if (
             kind != "prim"
             or op.prim.op != "cpu"
-            or target == "voyager::async_copy"
+            or target in (ASYNC_LOAD, ASYNC_STORE)
         ):
             worked = True
     if current:
@@ -2889,6 +2992,9 @@ def _torch_dtype(dtype):
 
 def _host_scalar(value):
     kind = value.WhichOneof("value")
+    if kind is None:
+        # An absent entry (``index_put``'s None).
+        return "None"
     if kind == "node":
         return f"t[{value.node!r}]"
     return repr(getattr(value, kind))
@@ -2921,7 +3027,14 @@ def _host_value(arg):
         return _host_tensor(arg.tensor_box)
     if kind == "tensor_box_list":
         refs = arg.tensor_box_list.values
-        return "[" + ", ".join(_host_tensor(r) for r in refs) + "]"
+        # A reference to no box is an absent entry (``index_put``'s None).
+        return (
+            "["
+            + ", ".join(
+                _host_tensor(r) if r.HasField("box") else "None" for r in refs
+            )
+            + "]"
+        )
     if kind == "scalar":
         return _host_scalar(arg.scalar)
     if kind == "scalar_list":
@@ -3000,7 +3113,9 @@ def host_statement(op):
             f".expand({tuple(box.shape)}).clone()"
         )
         line = f"t[{out.name!r}] = t[{box.node!r}] = {value}"
-        return reads, [out.name, box.node], line
+        # The destination's old value is not read.
+        source = kwargs["src"].tensor_box.box.node
+        return [source], [out.name, box.node], line
     if name.endswith("_"):
         # In place: its functional twin, rebinding what it mutates.
         dst = kwargs["input"].tensor_box.box.node
@@ -3069,8 +3184,9 @@ def run(
     device = next(iter(params.values())).device
 '''
 
-# A decoder layer's index in the name of a box it writes.
-DECODER_LAYER = re.compile(r"(?:^|_)layers_(\d+)_")
+# A decoder or encoder layer's index in the name of a box it writes: Llama
+# scopes its layers ``layers_<i>_``, BERT ``layer_<i>_``.
+DECODER_LAYER = re.compile(r"(?:^|_)layers?_(\d+)_")
 
 KERNELS_HEADER = '''\
 """Generated by voyager_compiler.backend.trainium.translate: do not edit."""
@@ -3125,12 +3241,23 @@ def translate(model, out_dir, config, immediates):
     mx, mx_scales = mx_arrays(model)
     sources, steps, lines, translated = {}, [], [], {}
     allocations = []
+    # An immediate a host statement reads becomes a parameter of the
+    # program: a kernel takes it as a literal, but a host op needs a tensor,
+    # and as a parameter it arrives in the type each runner gives tensors of
+    # its dtype (a trace carries an int64 as int32).  In order of first read.
+    constants, host_immediates = set(immediates), {}
     for kind, item in items:
         if kind == "alloc":
             allocations.append((len(steps), item))
             continue
         if kind == "host":
             reads, writes, line = host_statement(item)
+            host_immediates.update(
+                dict.fromkeys(b for b in reads if b in constants)
+            )
+            # An immediate a statement rebinds (a ``copy_`` into it) is the
+            # program's tensor from then on, not its constant.
+            constants -= set(writes)
             if set(reads + writes) & set(mx):
                 raise NotImplementedError(f"{item.name}: an MX array on host")
             step = {"kernel": None, "inputs": reads, "outputs": writes}
@@ -3194,10 +3321,17 @@ def translate(model, out_dir, config, immediates):
         (step["inputs"], step["outputs"], line)
         for step, line in zip(steps, lines)
     ]
-    params = [b.node for b in model.parameters]
+    params = [b.node for b in model.parameters] + list(host_immediates)
     written = {b for s in steps for b in s["outputs"]}
     state = [b for b in params if b in written]
-    dtypes = _hbm_dtypes(model)
+    # The element type each HBM box and host immediate is declared with.
+    dtypes = {
+        name: box.dtype
+        for name, box in _boxes(model, False, {}).items()
+        if box.memory.level == DRAM
+    }
+    boxes = _boxes(model, True, {})
+    dtypes.update((b, boxes[b].dtype) for b in host_immediates)
     indices = {b for b, dtype in dtypes.items() if dtype == "int64"}
     with open(os.path.join(out_dir, "program.py"), "w") as f:
         f.write(program_source(statements, outputs, state, indices))
@@ -3306,6 +3440,9 @@ def _boxes(message, refs, found):
         if descriptor.type != descriptor.TYPE_MESSAGE:
             continue
         if descriptor.message_type.GetOptions().map_entry:
+            mapped = descriptor.message_type.fields_by_name["value"]
+            if mapped.type != mapped.TYPE_MESSAGE:
+                continue
             value = value.values()
         elif not descriptor.is_repeated:
             value = [value]
@@ -3314,13 +3451,32 @@ def _boxes(message, refs, found):
     return found
 
 
-def _hbm_dtypes(model):
-    """The element type each HBM box of ``model`` is declared with."""
-    return {
-        name: box.dtype
-        for name, box in _boxes(model, False, {}).items()
-        if box.memory.level == DRAM
-    }
+def write_predicted(out_dir):
+    """Write ``predicted.json`` in ``out_dir``: the latency in seconds the
+    tile search predicted for each kernel every run takes, in program
+    order, from the ``kernels.json`` ``compile`` wrote there, and their
+    sum.  A kernel in a ``cond`` branch runs only when its branch is taken,
+    so it is left out.
+
+    Returns:
+        The predicted step time in milliseconds.
+
+    Raises:
+        ValueError: A kernel the step runs has no predicted time.
+    """
+    with open(os.path.join(out_dir, "kernels.json")) as f:
+        kernels = json.load(f)["kernels"]
+    kernels = [kernel for kernel in kernels if not kernel["in_branch"]]
+    unpriced = [
+        kernel["name"] for kernel in kernels if kernel["pred_ms"] is None
+    ]
+    if unpriced:
+        raise ValueError(f"kernels with no predicted time: {unpriced}")
+    predicted = [kernel["pred_ms"] / MS_PER_S for kernel in kernels]
+    total = sum(predicted)
+    with open(os.path.join(out_dir, "predicted.json"), "w") as f:
+        json.dump({"total_s": total, "kernels_s": predicted}, f, indent=1)
+    return total * MS_PER_S
 
 
 def immediates(gm, model):
@@ -3334,10 +3490,6 @@ def immediates(gm, model):
         and n.name in boxes
         and boxes[n.name].memory.level == IMMEDIATE
     }
-
-
-# Torch's type of each MX element format: the bytes a codes array packs.
-TORCH_MX = {"fp8_e4m3": torch.float8_e4m3fn, "fp8_e5m2": torch.float8_e5m2}
 
 
 def _pack_mx(value, mx, element):
@@ -3372,7 +3524,7 @@ def _save(values, manifest, path):
                 mx = Mx(
                     scales, entry["depth"], entry["other"], entry["k_major"]
                 )
-                element = TORCH_MX[entry["format"]]
+                element = MinifloatDtype.parse(entry["format"]).torch_dtype
                 values[name] = _pack_mx(values[name], mx, element)
     torch.save(values, path)
 

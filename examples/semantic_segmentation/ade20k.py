@@ -22,6 +22,7 @@ from voyager_compiler import (
     prepare_pt2e,
     with_execution_context,
 )
+from voyager_compiler.hardware_config import accumulation_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +139,7 @@ def main(args):
     quantizer = get_default_quantizer(
         input_activation=args.activation,
         weight=args.weight,
-        bias=args.bias,
+        bias=accumulation_dtype(args),
     )
     example_args = (dataset[0]["pixel_values"].to(device),)
     model = prepare_pt2e(model, quantizer, example_args)

@@ -25,10 +25,8 @@ missing or differ:
   about 650 ns; each of the 16 DMA rings moves about 27 B/ns, a row of a
   transfer costing ``dma_row_overhead_bytes`` more and a copy
   ``dma_copy_ns`` more, and idles between copies (``dma_copy_idle_ns``); a
-  copy on 64 partitions or fewer moves at about half the rate (190-199
-  GB/s against 438 for 342 and 171 KB copies on 32 and 64 partitions);
-  a store issues from ScalarE's queue, in about 550 ns of ScalarE's time
-  (a prefill step's attention, ``o_proj`` and ``gate_proj``).
+  copy on 64 partitions or fewer moves at about half the rate; a store
+  issues from ScalarE's queue, in about 550 ns of ScalarE's time.
 - A step's compile log: neuronx-cc pins ``STEP_PINNED_SBUF`` bytes of each
   partition for its own DMA scratch, and starts a kernel's loads under the
   kernel before it, spilling them when the two do not fit
@@ -41,20 +39,19 @@ and lanes of 1, since a tile's rows go on the partitions and its last dim is
 free.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 
-from voyager_compiler.backend.backend import Backend
-from voyager_compiler.codegen.node_info import is_linear, is_matmul
-from voyager_compiler.codegen.transform.bufferize import (
-    SHARED_BUILDERS,
-    BuilderRule,
-)
+from voyager_compiler.backend.hooks import Backend
+from voyager_compiler.codegen.bufferize import SHARED_BUILDERS, BuilderRule
 from voyager_compiler.hardware_config import AcceleratorConfig
+from voyager_compiler.ops import is_linear, is_matmul
 
-from .attention import SDPA_KMAJOR, build_attention
-from .gemm import build_gemm
+from .bufferize import build_attention, build_gemm, build_vector
+from .hardware import HOISTED_SBUF, PARTITIONS, SDPA_KMAJOR, unit_of
+from .layout import normalize_activation_layout
 from .model import TrainiumModel
-from .utils import HOISTED_SBUF, PARTITIONS
+from .step import write_step
 
 # Bytes of each SBUF partition a step's neuronx-cc compile pins for itself:
 # its dynamic DMA scratch (``--dynamic-dma-scratch-size-per-partition``,
@@ -72,6 +69,13 @@ ATTENTION_RULE = BuilderRule(
     "trainium_attention",
     lambda node, anchor: anchor.target is SDPA_KMAJOR,
     build_attention,
+)
+# A kernel of vector ops and one a pool opens are the shared builders'
+# kernels, a transpose in one written as TensorE runs it.
+VECTOR_RULES = tuple(
+    replace(rule, build=build_vector)
+    for rule in SHARED_BUILDERS
+    if rule.name in ("pool", "pointwise")
 )
 
 
@@ -117,6 +121,10 @@ class TrainiumConfig(AcceleratorConfig):
         dma_store_issue_ns: ScalarE's time issuing one store's
             ``dma_copy``.
         kernel_overhead_ns: Fixed time per kernel, beyond its sweep.
+        kmajor_activations: Store the activations between matrix-matrix
+            GEMMs K-major, ``[features, tokens]``, wherever that transposes
+            fewer blocks (``normalize_activation_layout``, run by the
+            backend's ``transform``); else they stay row-major.
     """
 
     target: str = "trn2"
@@ -140,6 +148,7 @@ class TrainiumConfig(AcceleratorConfig):
     dma_half_rate_partitions: int = 64
     dma_store_issue_ns: float = 550.0
     kernel_overhead_ns: float = 0.0
+    kmajor_activations: bool = True
 
     @property
     def partitions(self) -> int:
@@ -156,24 +165,33 @@ class TrainiumConfig(AcceleratorConfig):
         """PSUM bytes per partition."""
         return self.psum_banks * self.psum_bank_bytes
 
-    def runtime_model(self, accumulate_fp32):
-        """This core's ``TrainiumModel``.
+    def matrix_output_dtype(self) -> None:
+        """None: a GEMM's result keeps the model's dtype, TensorE's float32
+        accumulation staying in PSUM until the result is written."""
+        return None
 
-        Args:
-            accumulate_fp32: A GEMM split along its reduction accumulates in
-                float32.
-        """
-        return TrainiumModel(self, accumulate_fp32)
+    def runtime_model(self):
+        """This core's ``TrainiumModel``."""
+        return TrainiumModel(self)
 
     def backend(self):
-        """Trainium's hooks into ``compile()``: its GEMM and attention
-        builders (``gemm.py``, ``attention.py``) ahead of the shared
-        builders, and no sync pass (NKI orders the work by its
-        dependences)."""
+        """Trainium's hooks into ``compile()``: its GEMM, attention and
+        vector builders (``bufferize/gemm.py``, ``bufferize/attention.py``)
+        ahead of the shared builders, its engines (``hardware.unit_of``), a
+        host program whose every value is an HBM tensor (no scalar held by
+        the CPU), no reduction width beyond the PE rows, no sync pass (NKI
+        orders the work by its dependences), its activation layout under
+        ``kmajor_activations`` (``layout.normalize_activation_layout``), and
+        the step after compiling: the NKI translation and its references
+        (``step.write_step``)."""
         return Backend(
-            (GEMM_RULE, ATTENTION_RULE, *SHARED_BUILDERS),
-            synchronizes=False,
+            (GEMM_RULE, ATTENTION_RULE, *VECTOR_RULES, *SHARED_BUILDERS),
+            unit_of,
             store_lag=0,
+            transform=(
+                normalize_activation_layout if self.kmajor_activations else None
+            ),
+            after_compile=partial(write_step, config=self),
         )
 
 
@@ -183,6 +201,17 @@ def _core(target, sbuf_bytes, dram_bandwidth):
     DMA."""
     return TrainiumConfig(
         target=target,
+        # Each engine computes every float dtype the model holds
+        # (``hardware.unit_of`` reads none), so the core has no one vector
+        # unit dtype.
+        vector_unit_dtype=None,
+        # TensorE accumulates in float32 ("The accumulation precision
+        # internal to Tensor Engine is float32", ``nki.isa.nc_matmul``), and
+        # a flash attention's softmax state follows it; no flag sets it.
+        accumulation_dtype="float32",
+        # TensorE takes every dtype the model's GEMMs hold
+        # (``hardware.unit_of``), so the core lists none.
+        matrix_input_dtypes=None,
         pe_array_size=(PARTITIONS, 128),
         vector_lanes=1,
         frequency=2.4,
@@ -195,16 +224,19 @@ def _core(target, sbuf_bytes, dram_bandwidth):
     )
 
 
-# The ``transform`` layouts: every GEMM weight contraction-major (``"ck"``,
-# [in, out]; K is the output dim), so a weight tile lands with the
-# contraction on the partitions TensorE contracts over, the activations
-# between matrix-matrix GEMMs contraction-major (``"cx"``) for the same
-# reason, and feature maps NCHW, so a pool tile has H on the partitions and W
-# on the free axis.
+# The ``transform`` layouts: every GEMM weight read contraction-major
+# (``"ck"``, [in, out]; K is the output dim), so a weight tile lands with the
+# contraction on the partitions TensorE contracts over, and every linear
+# weight and its block scales stored so (``weight_layout``), so that load
+# transposes nothing; and feature maps NCHW, so a pool tile has H on the
+# partitions and W on the free axis.  The activations between matrix-matrix
+# GEMMs are stored contraction-major for the same reason by the backend's
+# own rewrite (``TrainiumConfig.kmajor_activations``).
 LAYOUT = {
     "tensor_layout": "nchw",
-    "gemm_layout": "cx,ck->xk",
+    "gemm_layout": "xc,ck->xk",
     "gemv_layout": "xc,ck->xk",
+    "weight_layout": "ck",
 }
 
 TRN2 = _core("trn2", 28 << 20, 16 * 27.0)

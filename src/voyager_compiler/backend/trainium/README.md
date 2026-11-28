@@ -8,7 +8,7 @@ translates it into NKI, deciding nothing.
 ## How a model gets there
 
 1. `transform()` / `compile()` with `config=TRN2` (or `TRN3`) and
-   `**LAYOUT`. The tile search asks `TRN2.runtime_model(accumulate_fp32)`,
+   `**LAYOUT`. The tile search asks `TRN2.runtime_model()`,
    a `TrainiumModel`, what fits SBUF and what each tile costs, instead of
    Voyager's own model.
 2. `translate(model, out_dir, TRN2, immediates(gm, model))` writes
@@ -48,23 +48,26 @@ Follow these when extending this backend or adding another one.
    kernel's computation differs from the shared builder's in more than
    details, the backend has its own builder, registered ahead of
    `SHARED_BUILDERS` through `Backend.builders`. A kernel with the shared
-   schedule subclasses the shared builder and overrides only its steps.
+   schedule runs the shared builder and passes it a `KernelExtension` for
+   its own steps.
    Shared code changes only where a hook is needed, and Voyager's
    `model.txt` stays the same.
-4. **Two levels of fusion, one representation.** General fusion runs in
-   `transform()` on the model's own ops (`fuse_operator`, e.g. a GEMM and
-   its dequantize tail). Instruction-level fusion groups the ops a backend
-   builder creates into single NKI instructions (`fuse_patterns`); it runs
-   inside each builder on the subgraph it just built, before bufferization
-   splices it in, so the groups still get dtype stamping, renaming and
-   layer tags. Both match a pattern the same way: a sequence of
-   `OpMatcher`, one per op along a producer-consumer chain, each with an
-   optional check of that op's operands. An instruction-level pattern also
-   has a name, the NKI instruction form: the fused node records it,
-   `model.txt` carries it in the fused op's `pattern` field, and the
-   translator dispatches on it and raises on an unknown one. Builders emit
-   plain aten / `quantized_ops` ops and do not decide the grouping.
-   Voyager's patterns have no name, so its `model.txt` is unchanged.
+4. **Two levels of fusion.** Kernel fusion runs in `compile()` on the
+   model's own ops (`fuse_kernels`, by `TrainiumModel.can_fuse` and its
+   prices): which ops share a kernel, each with its pass list
+   (`TrainiumModel.select_instructions`; a pass is one instruction, or a matmul
+   with the ops riding its result out of PSUM, and each value between
+   passes is an SBUF tile). Which ops share one NKI instruction is decided
+   once, before the build: the planner matches a pass's ops against the
+   instruction forms in `patterns.py` and records the instruction on the
+   pass (`Pass.instruction`), its form and each operand and result by
+   role; the GEMM and flash-attention builders state the instructions they
+   write themselves. The builder outlines each instruction's ops into one
+   fused op carrying it, `model.txt` writes it beside the fused op's
+   `pattern` (`PrimOpList.instruction`), and the translator emits the
+   `nisa` call from those roles without reading the ops inside. Nothing
+   groups ops into instructions after a build. Voyager records no
+   instruction, so its `model.txt` is unchanged.
 5. **A custom op library is for whole-kernel swaps only**, the way
    `aten.sdpa` stands for an entire attention that a dedicated kernel
    implements. Do not define a custom op for a single instruction.
@@ -95,7 +98,7 @@ Follow these when extending this backend or adding another one.
 10. **A transposing load is the operand's load functions.** The shared
     scheduler keeps all its loading logic; an operand's spec may carry
     `load_buffers` (called once before the loop) and `load` (called in
-    place of `async_copy`). Trainium's GEMM builder sets both for an
+    place of `async_load`). Trainium's GEMM builder sets both for an
     operand it transposes on TensorE (`load_transposed`); Voyager sets
     none.
 
@@ -103,32 +106,46 @@ Follow these when extending this backend or adding another one.
 
 | Stage | Trainium |
 |---|---|
-| Export, PT2E quantization, `transform()` passes | shared as is; `LAYOUT` stores every GEMM weight contraction-major (`ck`, [in, out]), the activations between matrix-matrix GEMMs contraction-major too (`gemm_layout="cx,ck->xk"`), and keeps feature maps NCHW |
-| Tile search (interstellar for GEMMs, the shared grid search for vector ops and GEMVs) | shared; it asks the target's runtime model (`tiling/runtime_model.py`) to prepare each op, then whether each candidate fits and what it costs |
-| Runtime model | custom: `TrainiumModel` in `model.py`, preparing per op a `TrainiumGemm` or `TrainiumGemv` (`gemm.py`), a `TrainiumAttention` (`attention.py`) or a `TrainiumVector` or `TrainiumPool` (`vector.py`) from the graph facts in `tiling/lowering.py` |
-| Bufferization, memory planning, `model.txt` | shared, but a dense GEMM (`linear`, `matmul`, their MX forms, a decode GEMV) lowers by Trainium's own builder, `gemm.py`, and a K-major flash attention by `attention.py` (`TrainiumFlashAttention`, a subclass of the shared FA3 pipeline), both registered ahead of the shared ones (`TrainiumConfig.backend`) |
+| Export, PT2E quantization, `transform()` passes | shared as is; `LAYOUT` stores every GEMM weight contraction-major (`ck`, [in, out]) and keeps feature maps NCHW; the backend's `transform` hook stores the activations between matrix-matrix GEMMs contraction-major too (`layout.normalize_activation_layout`, under `TrainiumConfig.kmajor_activations`), each such GEMM's layout `"cx,ck->xk"` |
+| Tile search (the matrix search for GEMMs, the shared grid search for vector ops and GEMVs) | shared; it asks the target's runtime model (`tiling/runtime_model.py`) to prepare each op, then whether each candidate fits and what it costs |
+| Runtime model | custom: `TrainiumModel` in `model.py`, giving each kernel its pass list (`plan/`) and preparing per op a `TrainiumGemm` or `TrainiumGemv` (`cost/gemm.py`), a `TrainiumAttention` (`cost/attention.py`) or a `TrainiumVector` or `TrainiumPool` (`cost/vector.py`) from the graph facts in `codegen/node_info.py` |
+| Bufferization, memory planning, `model.txt` | shared, but a dense GEMM (`linear`, `matmul`, their MX forms, a decode GEMV) lowers by Trainium's own builder, `bufferize/gemm.py`, and a K-major flash attention by `bufferize/attention.py` (`TrainiumFlashAttention`, a subclass of the shared FA3 pipeline), both registered ahead of the shared ones (`TrainiumConfig.backend`) |
 | Translation to NKI | custom: `translate.py` |
 | Simulation, trace, device runs | custom: `runtime/` |
 
 ## Files
 
-One file per op, holding its op class (fit and cost) and its builder:
+The folders follow the same roles as in `backend/voyager/`:
+`plan/` gives a kernel its pass list (pass 4), `cost/` fits and prices a
+tiling (pass 4) and `bufferize/` holds Trainium's own builders (pass 5).
+Inside each, a file per op kind.
 
-- `gemm.py`: `TrainiumGemm` and `TrainiumGemv`, and the GEMM builder
-  (`build_gemm`).
-- `attention.py`: `TrainiumAttention`, and the flash-attention builder
-  (`TrainiumFlashAttention`).
-- `vector.py`: `TrainiumVector` and `TrainiumPool`, which the shared
-  builders lower.
-- `utils.py`: what the op files share: `TrainiumPlacement`, the SBUF and
-  PSUM sizes of placed buffers, the scratch regions the translator computes
-  in, and `TrainiumGrid`, the fit of a vector op and a GEMV.
-- `model.py`: `TrainiumModel`, which hands each op to its op class and
-  prices what they share (an engine instruction, a DMA, an MX tile, a
-  sweep). It imports the op files; they import only `utils.py`.
-- `patterns.py`: the instruction patterns; `config.py`: `TrainiumConfig`,
-  `TRN2` / `TRN3` and the builders' registration; `translate.py`: the
-  translator to NKI; `runtime/`: simulation, tracing and device runs.
+- `config.py`: `TrainiumConfig`, `TRN2` / `TRN3`, `LAYOUT` and the
+  builders' registration (`TrainiumConfig.backend`).
+- `model.py`: `TrainiumModel`, which picks each kernel's planner, hands
+  each op to its op class and prices what they share (an engine
+  instruction, a DMA, an MX tile, a sweep).
+- `hardware.py`: the NeuronCore's facts every other file reads: the
+  partitions, the engines of an op (`unit_of`, `pass_engines`), the MX
+  layout's constants and tiles (`mx_tiles`), the SBUF and PSUM sizes of
+  placed buffers and a kernel's placement (`TrainiumPlacement`, `place`).
+- `patterns.py`: the instruction forms.
+- `layout.py`: the K-major activation layout `transform()` runs through
+  the `Backend` hook (`normalize_activation_layout`).
+- `plan/base.py`: `TrainiumPlanner`, what every planner shares (one NKI
+  instruction per pass, the scratch regions the translator computes in);
+  `plan/vector.py`: `TrainiumVectorPlanner` and `TrainiumPoolPlanner`;
+  `plan/gemm.py`: `TrainiumMatrixPlanner`, a kernel around a matmul;
+  `plan/chunks.py`: how the translator cuts a pass's ops into chunks and
+  the scratch tiles each computes in.
+- `cost/gemm.py`: `TrainiumGemm` and `TrainiumGemv`; `cost/vector.py`:
+  `TrainiumVector` and `TrainiumPool`; `cost/attention.py`:
+  `TrainiumAttention`.
+- `bufferize/gemm.py`: the GEMM builder (`build_gemm`) and the vector
+  kernels' (`build_vector`); `bufferize/attention.py`: the flash-attention
+  builder (`TrainiumFlashAttention`, `build_attention`).
+- `translate.py`: the translator to NKI; `runtime/`: simulation, tracing
+  and device runs.
 
 ## How the IR becomes NKI
 
@@ -155,33 +172,33 @@ One file per op, holding its op class (fit and cost) and its builder:
   nesting (`fit`). Views and relayouts fused into a kernel need no special
   case.
 - **A GEMM step** is written out in the IR by Trainium's GEMM builder
-  (`gemm.py`), on top of the shared plan and synchronous schedule. Its
-  output tile is cut into slices of at most 128 rows and 512 columns, each
-  one GEMM into a PSUM box, summed in float32 (`out_dtype`). With the
-  reduction in one step the slices' GEMMs write the 4 rotating
-  `[128, 512]` float32 accumulators in turn,
-  each slice evicted at once: the fused tail run on it, or a copy, writes
-  the output tile from PSUM. A reduction split over steps keeps the whole
-  output tile's sum in PSUM, a bank per slice: the first step's GEMMs write
-  it, the later ones add to it (`matmul_accumulate`), and the last step
-  evicts each slice at once -- or every slice after its GEMMs, when the
+  (`bufferize/gemm.py`), on top of the shared plan and synchronous schedule.
+  Its output tile is cut into slices of at most 128 rows and 512 columns, each
+  one GEMM into a PSUM box, summed in float32 (`out_dtype`). With the reduction
+  in one step the slices' GEMMs write the 4 rotating `[128, 512]` float32
+  accumulators in turn, each slice evicted at once: the fused tail run on it,
+  or a copy, writes the output tile from PSUM. A reduction split over steps
+  keeps the whole output tile's sum in PSUM, a bank per slice: the first step's
+  GEMMs write it, the later ones add to it (`matmul_accumulate`), and the last
+  step evicts each slice at once -- or every slice after its GEMMs, when the
   output tile is the sum itself. A row-major activation is transposed on
   TensorE per 128 rows, its 128 x 128 blocks side by side into a PSUM
-  transposition tile of half a bank, each tile copied out whole into an
-  SBUF tile the GEMMs read contraction-major. A tail ending in a transpose
-  of the last two dims evicts the slices into a staging tile, then
-  transposes the finished tile on TensorE into the output. The
-  instruction patterns then fuse the builder's ops.
+  transposition tile of half a bank, each tile copied out whole into an SBUF
+  tile the GEMMs read contraction-major. A tail ending in a transpose of the
+  last two dims evicts the slices into a staging tile, then transposes the
+  finished tile on TensorE into the output. Each slice's GEMM and add of a
+  later step are one `matmul_accumulate`, which its pass records.
 - **Buffers** are decided once, by each op class's fit, and
   listed in its `TrainiumPlacement`: `buffers`, the SBUF and PSUM tiles a
-  Trainium builder allocates beside its streams (`gemm_buffers` for a GEMM
-  or GEMV, `TrainiumAttention.buffers` for a flash attention), and
+  flash attention's builder allocates beside its streams
+  (`TrainiumAttention.buffers`; a kernel built from a pass list has none,
+  its list names them), and
   `scratch`, the regions the translator computes an op group's
   intermediates in (`scratch_regions`: a chain's float32 pairs, a
   `quantize_mx`'s rearranged input and transposes, a K-major RMS norm's
   ones matrix and sums, a norm's statistics), which the builders attach to
-  the op with `with_scratch`. An op built whole without a search takes its
-  scratch from its op class (`OpModel.scratch`). A kernel's PSUM must fit
+  the op with `with_scratch`. Every such buffer is named by the kernel's
+  pass list (`Pass.scratch`), which the fit places. A kernel's PSUM must fit
   the core's `psum_banks` x `psum_bank_bytes` (`fits_psum`; NKI reserves
   no bank for a kernel that never asks it to lower a `dma_transpose`), and
   the fit rejects a tiling whose buffers do not fit PSUM or SBUF. No SBUF
@@ -189,13 +206,17 @@ One file per op, holding its op class (fit and cost) and its builder:
   boxes and nothing else.
 - **PSUM boxes**: a box the IR places at `MEMORY_LEVEL_LOCAL_BUFFER` is
   declared in PSUM (`nl.psum`), laid out as an SBUF tile is but with an
-  8-bit element two bytes apart. The ops writing it, and the fused groups
-  that are one instruction, are in "Fused patterns" below.
+  8-bit element two bytes apart. The ops writing it, and the fused ops
+  that are one instruction, are in "Instruction forms" below.
 - **A GEMM prologue**, the ops fused ahead of a row-major GEMM that
   compute its activation (an add, then an RMS norm), runs on each 128-row
   chunk into an SBUF tile before the transposes, a row op over whole
   rows, so `TrainiumModel` keeps the contraction whole. It reruns for
   every N tile, which the model prices.
+- **Ops beside a GEMM** (fusion README) are instructions on the
+  operands' tiles after the prologue's, on the last step along each grid
+  dim their values do not follow; `TrainiumModel` prices them on that
+  share of the steps.
 - **A row-wise op** (layer norm, RMS norm, softmax) runs 128 rows at a
   time, one row per partition. A norm takes its rows' moments with
   `bn_stats` / `bn_aggr`; an RMS norm's mean square is `mean² + variance`,
@@ -220,27 +241,27 @@ One file per op, holding its op class (fit and cost) and its builder:
   permutation constant, an ordinary K-major GEMM whose tail (`* sin`, `+ x *
   cos`) reads each slice from PSUM.
 - **A flash attention** (`sdpa_kmajor`) lowers by Trainium's own builder,
-  `attention.py`: `TrainiumFlashAttention`, a subclass of the shared FA3
-  pipeline (`bufferize/attention_v3.py`) that keeps its walk, DMA streams
-  and semaphores and states each step's instructions in the IR, per block
-  of 128 query rows, written out unrolled. Everything K-major -- the query
-  and key stored `[head_dim, tokens]`, their tiles' addressing, a
+  `bufferize/attention.py`: `TrainiumFlashAttention`, a subclass of the shared
+  FA3 pipeline (`codegen/bufferize/attention.py`) that keeps its walk, DMA
+  streams and semaphores and states each step's instructions in the IR, per
+  block of 128 query rows, written out unrolled. Everything K-major -- the
+  query and key stored `[head_dim, tokens]`, their tiles' addressing, a
   one-token query's load and a transposed output -- is in
   `TrainiumFlashAttention`; the shared builder lowers only Voyager's
-  attentions. QKᵀ writes the scores into PSUM in float32, a bank at a
-  time; on a step that adds a mask (under `is_causal`, a pair crossing the
-  diagonal), a matmul through an identity of `1 / scale`, built once on
-  chip (`scaled_identity`), adds it onto them there (`matmul_accumulate`).
-  Per block, one VectorE `tensor_scalar_reduce` per bank evicts the scores
-  scaled with their row max, a `tensor_scalar` makes the bias `-max(m,
-  max)`, and one ScalarE `activation` takes the exponentials in place with
-  their row sum. Alpha, `m` and `l` then run over every block's float32
-  columns at once. P is transposed on TensorE into PSUM and copied into an
-  SBUF Pᵀ, which P·V reads; P·V's result stays in PSUM for the rescale `o
-  = alpha·(o + pv)` to read. A scaling by alpha or `l` runs on VectorE,
-  since ScalarE runs the exponentials. Scores wider than a PSUM bank are
-  evicted a bank at a time, each bank's row max into a column of its own,
-  then one VectorE pass takes the max of those columns.
+  attentions. QKᵀ writes the scores into PSUM in float32, a bank at a time; on
+  a step that adds a mask (under `is_causal`, a pair crossing the diagonal), a
+  matmul through an identity of `1 / scale`, built once on chip
+  (`scaled_identity`), adds it onto them there (`matmul_accumulate`). Per
+  block, one VectorE `tensor_scalar_reduce` per bank evicts the scores scaled
+  with their row max, a `tensor_scalar` makes the bias `-max(m, max)`, and one
+  ScalarE `activation` takes the exponentials in place with their row sum.
+  Alpha, `m` and `l` then run over every block's float32 columns at once. P is
+  transposed on TensorE into PSUM and copied into an SBUF Pᵀ, which P·V reads;
+  P·V's result stays in PSUM for the rescale `o = alpha·(o + pv)` to read. A
+  scaling by alpha or `l` runs on VectorE, since ScalarE runs the exponentials.
+  Scores wider than a PSUM bank are evicted a bank at a time, each bank's row
+  max into a column of its own, then one VectorE pass takes the max of those
+  columns.
 - **A decode step's flash attention** is the same kernel over one query
   token. The layout pass stores the key cache `[head_dim, positions]`, so
   QKᵀ reads it as stored, and the GQA fold puts the query heads of a KV
@@ -282,41 +303,50 @@ One file per op, holding its op class (fit and cost) and its builder:
   chunks of 512 (`TrainiumModel`).
 
 - **Host statements** are everything outside a kernel: DRAM-only ATen ops
-  (embedding, slice, cat, a KV-cache `index_copy_`) called by schema
+  (embedding, slice, cat, a KV-cache `index_put_`) called by schema
   keyword, an in-place op as its functional twin rebinding what it
-  mutates, scalar arithmetic on host values, a compute op writing an HBM
-  window, and HBM allocations no kernel makes. The parameters the program
-  writes (its state) are stored back so a trace can alias them.
+  mutates, scalar work (`unit_of` gives the host every op whose result and
+  tensor operands hold one element, such as a decode step's position
+  arithmetic; each stays an ATen op on HBM tensors, since the host program
+  holds no scalar: `Backend.cpu_holds_scalars` is off), scalar arithmetic
+  on host values, a compute op writing an HBM window, and HBM allocations
+  no kernel makes. The parameters the program writes (its state) are
+  stored back so a trace can alias them.
 
-## Fused patterns
+## Instruction forms
 
-Fusion runs at two levels, with one representation: a `Pattern`
-(`voyager_compiler`), the `OpMatcher` of each op along a producer-consumer
-chain, each optionally checking that op's operands, and an optional name.
+Fusion runs at two levels.
 
-- **General fusion** runs in `transform()` on the model's own ops
-  (`fuse_operator`), by the unnamed patterns it is given: a GEMM or a norm
-  and the ops after it, any of which a group may skip.
-- **Instruction-level fusion** runs inside each Trainium builder on the
-  subgraph it just built: `fuse_patterns(gm, INSTRUCTION_PATTERNS)`, in that
-  subgraph and the loop bodies and branches it calls. Each pattern in
-  `patterns.py` is named for the NKI instruction it is. A chain matches only
-  with an op for every matcher, and where two patterns match one op the
-  earlier takes it. A group's results are its values read outside it, in
-  program order: its last op's, and the tile a reduction marked
-  `keeps_input` reads, which the instruction stores as it reduces it (a
-  chain whose tile is read only by the reduction stays unfused). The group
-  runs where its last op stood, so a builder reduces a tile before storing
-  it.
+- **Kernel fusion** runs in `compile()` on the model's own ops
+  (`fuse_kernels`), by Trainium's own rules (`TrainiumModel.can_fuse`,
+  `select_instructions`) and the merge rule.
+- **Instructions** are decided by the planner, once. Each `Form` in
+  `patterns.py` is named for the NKI instruction it is: the `OpMatcher` of
+  each op along a producer-consumer chain, each optionally checking that
+  op's operands, and the roles of its instruction (the op each operator
+  role applies, the argument each operand role reads, the op whose value
+  each result role writes). `TrainiumPlanner.instruction_drafts` joins
+  consecutive passes whose ops make a form's chain (`FORMS`, the earlier
+  first where two match) into one pass recording the form's `Instruction`,
+  priced as one pass of its engine. The pass must write exactly the
+  values its result roles name: its last op's, and the tile a reduction
+  marked `keeps_input` reads, which the instruction stores as it reduces
+  it. A split reduction's later rounds record `matmul_accumulate`
+  (`plan/gemm.py`), and the flash attention records each instruction it
+  writes (`bufferize/attention.py`).
 
-The fused node records the pattern's name (`meta['pattern']`), `model.txt`
-carries it as the fused op's `pattern`, and the translator emits the group
-as that instruction, one per 128 rows (`PATTERN_HANDLERS`), raising on a
-name it does not know. A custom op library is only for swapping a whole
-pattern for a dedicated kernel, the way `aten.sdpa` stands for a whole
-attention, never for a single instruction.
+The builder outlines each instruction's ops into one fused op
+(`outline_instructions`), stamped with the instruction, its ops named by
+the fused op's nodes. `model.txt` carries the form as the fused op's
+`pattern` and the instruction as its `instruction`: each operator role as
+its op's target, each operand role as the op's argument, and each result
+role as the destination it writes. The translator emits it, one per 128
+rows (`PATTERN_HANDLERS`), from those roles alone, raising on a form it
+does not know. A custom op library is only for swapping a whole kernel for
+a dedicated one, the way `aten.sdpa` stands for a whole attention, never
+for a single instruction.
 
-| pattern | ops in the group | NKI instruction | why it is one instruction |
+| form | ops of the instruction | NKI instruction | why it is one instruction |
 |---|---|---|---|
 | `tensor_scalar` | an ALU op (`add`, `sub`, `mul`, `maximum`) of a tile and a column of one value per row, then one of its result and a constant | `tensor_scalar` with two operators, on VectorE | the engine applies two operators to each element in one pass, e.g. the softmax bias `-max(old max, new max)` as `maximum` then `mul` by -1 |
 | `tensor_scalar_reduce` | an ALU op of a tile and a constant, a cast (`to`) when it is stored in another type, then `amax` or `sum` over its last dim, kept | `tensor_scalar_reduce` | the engine reduces each row of its result as stored in the same pass, e.g. scores copied out of PSUM scaled, with their row max |
@@ -324,12 +354,12 @@ attention, never for a single instruction.
 | `scaled_identity` | `eye`, then `mul` by a constant | `memset` of the constant and `affine_select` keeping the diagonal | the identity a mask is added through, scaled by `1 / scale`, is made on chip once |
 | `matmul_accumulate` | a K-major GEMM (a `matmul`, or a `linear` without a bias, of activation layout `"cx"`) or an MX one (a `linear_mx` without a bias), then `add` of its product and the PSUM partial sum the group writes | `nc_matmul` (`nc_matmul_mx`) with `accumulate=True` | TensorE adds its product into the PSUM tile it writes, e.g. a split reduction's later steps, or a mask added onto scores by a matmul through an identity |
 
-To add an instruction: append a named `Pattern` to `INSTRUCTION_PATTERNS`,
-one `OpMatcher` per op with a predicate on that op's operands (the ones in
-`patterns.py`, or a new small one), marking a reduction the instruction
-makes of the tile it stores `keeps_input=True`; a form whose op is optional
-is two patterns of one name. Then add the `Kernel` method emitting it to
-`PATTERN_HANDLERS` in `translate.py` under the name.
+To add an instruction: add a `Form` to `patterns.py` with its roles, and,
+for one the planner matches, its matchers -- one `OpMatcher` per op with a
+predicate on that op's operands, marking a reduction the instruction makes
+of the tile it stores `keeps_input=True` -- in `FORMS`; a form whose op is
+optional is two forms of one name. Then add the `Kernel` method emitting it
+from its roles to `PATTERN_HANDLERS` in `translate.py` under the name.
 
 A lone op writing a PSUM box is the instruction that writes PSUM: an
 `aten.transpose` one `nc_transpose` per 128 x 128 block, a K-major GEMM one
@@ -398,10 +428,12 @@ An `fp8_e4m3_ieee` step crosses into XLA as torch's `float8_e4m3fn`,
 which has the same bits up to 240: `trace.py` sets NKI's non-OCP mode and
 NxD Inference's `--experimental-unsafe-fp8e4m3fn-as-fp8e4m3`.
 
-A traced decode step is specialized to its example position: the host
-program reads the position as a Python scalar, which a trace cannot, so
-it takes the value the reference run recorded -- a decode is compiled
-with references (without `--no-reference`).
+A value the host program reads as a Python scalar (`_local_scalar_dense`:
+the start of an index vector it writes with `arange`, a split cache's fold
+predicate) cannot be read by a trace, so a traced step takes the value the
+reference run recorded and is specialized to it -- such a step is compiled
+with references (without `--no-reference`).  A decode step's position
+arithmetic is no such read: it runs as ATen ops on HBM tensors.
 
 ## Not supported yet
 

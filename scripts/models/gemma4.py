@@ -1,0 +1,23 @@
+"""Gemma-4 E4B family (``compile_model.py gemma-4-e4b``): the text decoder
+built from its config with random weights, cut to a sliding-window and a
+full-attention layer with their own KV caches, then one of each reading
+those caches (the shared-KV layers)."""
+
+from .clm import CausalLM
+
+LAYER_TYPES = ["sliding_attention", "full_attention"] * 2
+# The trailing layers that read the caches of earlier layers of their kind.
+SHARED_KV_LAYERS = 2
+
+
+class Gemma4(CausalLM):
+    CONFIG = "gemma-4-e4b"
+
+    @staticmethod
+    def reduce_config(text_config):
+        text_config.num_hidden_layers = len(LAYER_TYPES)
+        text_config.layer_types = list(LAYER_TYPES)
+        text_config.num_kv_shared_layers = SHARED_KV_LAYERS
+
+
+FAMILY = Gemma4

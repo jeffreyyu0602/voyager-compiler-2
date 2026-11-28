@@ -1,11 +1,12 @@
 import logging
-import re
 
 import torch
 from torchao.quantization.pt2e.quantizer.utils import annotate_output_qspec
 
 from voyager_compiler import QuantizationSpec, QuantizationConfig
+from voyager_compiler.codegen import main_cache_reads
 from voyager_compiler.codegen.node_info import ancestors
+from voyager_compiler.shape_prop import kv_caches
 
 logger = logging.getLogger(__name__)
 
@@ -218,7 +219,6 @@ KIVI_QUERY_SPEC = (
 KIVI_CACHE_MX_SPEC = (
     f"int6,qs=microscaling,bs={KIVI_BLOCK_SIZE},ax=(-2,-1),scale=fp8_e5m3"
 )
-_KV_CACHE = re.compile(r"^(key|value)_cache_\d+$")
 
 
 def set_residual_attention_qconfig(quantizer):
@@ -277,46 +277,31 @@ def annotate_kivi_cache(gm, bits=KIVI_CACHE_BITS, scale=KIVI_CACHE_SCALE):
         The number of caches annotated.
 
     Raises:
-        RuntimeError: A cache is still written directly, i.e. the graph was
-            not split.
+        RuntimeError: No cache folds its chunks: the graph was not split.
     """
     key_qspec = QuantizationSpec.from_str(kivi_cache_spec(bits, "key", scale))
     value_qspec = QuantizationSpec.from_str(
         kivi_cache_spec(bits, "value", scale)
     )
-    count = 0
-    for node in gm.graph.nodes:
-        if node.op != "get_attr":
+    reads, folded = main_cache_reads(gm)
+    if not folded:
+        raise RuntimeError(
+            "no KV cache folds its chunks: split the graph with "
+            "split_kv_cache before annotating the caches"
+        )
+    # A residual is a cache each step's tokens land in directly.
+    for target in kv_caches(gm):
+        if target in folded:
             continue
-        match = _KV_CACHE.match(str(node.target))
-        if match is None:
-            continue
-        writes = [
-            u
-            for u in node.users
-            if u.target is torch.ops.aten.index_copy_.default
-        ]
-        if writes:
-            # The fold writes chunk ``c`` back through a ``where`` on the
-            # completing-step predicate; a token written straight into the
-            # cache means the graph was never split.
-            if writes[0].args[3].target is not torch.ops.aten.where.self:
-                raise RuntimeError(
-                    f"{node.target} is written directly: split the graph "
-                    "with split_kv_cache before annotating the caches"
-                )
-            continue  # the fold's handle on the buffer, not a read
-        residual = gm.get_buffer(f"{node.target}_residual")
+        residual = gm.get_buffer(target)
         if residual.shape[-2] % KIVI_BLOCK_SIZE:
             raise ValueError(
-                f"{node.target}: a residual of {residual.shape[-2]} positions "
+                f"{target}: a residual of {residual.shape[-2]} positions "
                 f"is not a multiple of the {KIVI_BLOCK_SIZE}-token group"
             )
-        annotate_output_qspec(
-            node, key_qspec if match.group(1) == "key" else value_qspec
-        )
-        count += 1
-    return count
+    for node, kind in reads:
+        annotate_output_qspec(node, key_qspec if kind == "key" else value_qspec)
+    return len(reads)
 
 
 def annotate_attention_mask(gm):

@@ -1,38 +1,24 @@
-import torch
-from tqdm import tqdm
+"""Vision Transformer family (``compile_model.py vit``): a Hugging Face
+``ViTForImageClassification``, or a timm ViT for a ``timm/`` checkpoint."""
 
-from transformers import ViTForImageClassification
+from transformers import AutoConfig, ViTForImageClassification
 from transformers.utils import logging
 
-from voyager_compiler import (
-    DerivedQuantizationSpec,
-    QuantizationConfig,
-    QuantizationSpec,
-    convert_pt2e,
-    export_model,
-    replace_conv2d_with_im2col,
-    prepare_pt2e,
-    transform,
-    compile,
-    derive_bias_qparams_fn,
-    extract_input_preprocessor,
-    fuse_operator,
-)
-from voyager_compiler.codegen import (
-    pad_vit_embeddings_output,
-    remove_zero_attention_mask,
-)
-from voyager_compiler.quantization import parse_codebook_dtype
-from voyager_compiler.export_utils import get_conv_bn_layers
+from voyager_compiler import Program, Stage
+from voyager_compiler.cli_args import model_dtype
+from voyager_compiler.codegen import remove_zero_attention_mask
 
-from .compile_steps import (
-    get_compile_args,
-    get_transform_args,
-    single_cpu_thread,
+from .image import (
+    ImageFamily,
+    evaluate,
+    fuse_conv_bn,
+    quantize_first_layer_per_tensor,
 )
 
 logging.set_verbosity_info()
 logger = logging.get_logger(__name__)
+
+DEFAULT_MODEL = "google/vit-base-patch16-224"
 
 
 def is_timm_model(args):
@@ -46,160 +32,82 @@ def is_timm_model(args):
     return name is not None and name.startswith("timm/")
 
 
-class TimmEmbeddings(torch.nn.Module):
-    """The patch, class-token and position embeddings of a timm ViT.
-
-    ``pad_vit_embeddings_output`` locates the embedding output by matching a
-    pattern traced from a module. timm computes the class-token concat and
-    the position add in ``_pos_embed``, a method rather than a module, so
-    the pattern is assembled here.
-    """
-
-    def __init__(self, model):
-        super().__init__()
-        self.model = model
-
-    def forward(self, pixel_values):
-        return self.model._pos_embed(self.model.patch_embed(pixel_values))
-
-
 def get_logits(output):
     """timm returns the logits tensor; transformers wraps it in an output."""
     return output.logits if hasattr(output, "logits") else output
 
 
 def load_model(args):
-    torch_dtype = torch.bfloat16 if args.bf16 else torch.float32
+    """The ViT ``--model_name_or_path`` names, with random weights under
+    ``--random_weights``, in eval mode and the compile's dtype."""
+    dtype = model_dtype(args)
 
     if is_timm_model(args):
+        # An optional dependency, needed only for a timm checkpoint.
         import timm
 
         model = timm.create_model(
-            args.model_name_or_path.removeprefix("timm/"), pretrained=True
+            args.model_name_or_path.removeprefix("timm/"),
+            pretrained=not args.random_weights,
         )
         # The array consumes the attention matmuls individually; timm's
         # fused path exports as one scaled_dot_product_attention node.
         for block in model.blocks:
             block.attn.fused_attn = False
-        return model.eval().to(torch_dtype)
+        return model.eval().to(dtype)
 
-    model_name_or_path = (
-        args.model_name_or_path or "google/vit-base-patch16-224"
-    )
-
+    model_name_or_path = args.model_name_or_path or DEFAULT_MODEL
+    if args.random_weights:
+        config = AutoConfig.from_pretrained(model_name_or_path)
+        return ViTForImageClassification._from_config(
+            config, attn_implementation="eager", dtype=dtype
+        ).eval()
     return ViTForImageClassification.from_pretrained(
         model_name_or_path,
         attn_implementation="eager",
-        torch_dtype=torch_dtype,
+        dtype=dtype,
     )
 
 
-def quantize_and_dump_model(
-    model, quantizer, calibration_data, fusion_patterns, args
-):
-    torch_dtype = torch.bfloat16 if args.bf16 else torch.float32
-    transform_args = get_transform_args(args, fusion_patterns)
-    compile_args = get_compile_args(args)
+class ViT(ImageFamily):
+    """A Vision Transformer, with its all-zero attention mask removed."""
 
-    modules_to_fuse = get_conv_bn_layers(model)
-    if len(modules_to_fuse) > 0:
-        model = torch.ao.quantization.fuse_modules(
-            model, modules_to_fuse, inplace=True
+    PREPROCESSING = "vit"
+
+    def load(self):
+        return load_model(self.args)
+
+    def evaluate(self, model, dataset):
+        evaluate(model, dataset, "Vit", get_logits)
+
+    def program(self, quantizer, names):
+        args = self.args
+        model = fuse_conv_bn(self.model)
+        timm_model = is_timm_model(args)
+        quantizer.set_module_name("head" if timm_model else "classifier", None)
+        # A stem ``--conv2d_im2col`` converts is an ordinary GEMM: it keeps
+        # the scheme passed in.
+        if not args.conv2d_im2col:
+            quantize_first_layer_per_tensor(
+                quantizer,
+                args.activation,
+                (
+                    "^patch_embed.proj$"
+                    if timm_model
+                    else "^vit.embeddings.patch_embeddings.projection$"
+                ),
+            )
+
+        def rewrite(graph, name):
+            remove_zero_attention_mask(graph, self.example)
+
+        return Program(
+            model,
+            quantizer,
+            {"inference": Stage(model, self.example)},
+            rewrite=rewrite,
+            weight_layout=args.weight_layout,
         )
 
-    timm_model = is_timm_model(args)
 
-    quantizer.set_module_name("head" if timm_model else "classifier", None)
-
-    if args.activation is not None and "microscaling" in args.activation:
-        dtype = args.activation.split(",")[0]
-        # A lookup table's layer takes its entry dtype, and stays unquantized
-        # when the entries keep the model's.
-        if (codebook := parse_codebook_dtype(dtype)) is not None:
-            dtype = codebook[1]
-        qconfig = None
-        if dtype is not None:
-            qspec = QuantizationSpec.from_str(
-                f"{dtype},qs=per_tensor_symmetric"
-            )
-            bias_qspec = DerivedQuantizationSpec(
-                derived_from=None,
-                derive_qparams_fn=derive_bias_qparams_fn,
-                dtype=None,
-            )
-            qconfig = QuantizationConfig(qspec, None, qspec, bias_qspec)
-        quantizer.set_module_name(
-            "^patch_embed.proj$"
-            if timm_model
-            else "^vit.embeddings.patch_embeddings.projection$",
-            qconfig,
-        )
-
-    example_args = (calibration_data[0]["image"].to(torch_dtype),)
-    vector_lanes = (
-        args.pe_array_size[1] if args.pe_array_size is not None else None
-    )
-
-    embeddings = (
-        TimmEmbeddings(model) if timm_model else model.vit.embeddings
-    )
-
-    gm = export_model(model, example_args)
-    remove_zero_attention_mask(gm, example_args)
-    pad_vit_embeddings_output(
-        gm, embeddings, example_args, vector_lanes=vector_lanes
-    )
-
-    if args.conv2d_im2col:
-        replace_conv2d_with_im2col(gm)
-
-    gm = prepare_pt2e(gm, quantizer)
-
-    for i in tqdm(range(args.calibration_steps), desc="Calibrating ViT"):
-        inputs = calibration_data[i]["image"]
-        with torch.no_grad():
-            gm(inputs.to(torch_dtype))
-
-    convert_pt2e(gm, args.bias)
-
-    old_output = get_logits(gm(*example_args))
-
-    transform(gm, example_args, **transform_args, skip_op_fusion=True)
-
-    gm, preprocess_fn = extract_input_preprocessor(gm)
-    example_args = (preprocess_fn(example_args[0]),)
-
-    fuse_operator(gm, fusion_patterns)
-    gm.graph.print_tabular()
-
-    new_output = None
-    if args.debug:
-        with single_cpu_thread():
-            new_output = get_logits(gm(*example_args))
-
-    compile(gm, example_args, **compile_args)
-    return gm, old_output, new_output, preprocess_fn
-
-
-def evaluate(model, dataset):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model.to(device)
-
-    correct_predictions = 0
-    total_samples = 0
-
-    with torch.no_grad():
-        for image_label_pair in tqdm(dataset, desc="Evaluating ViT"):
-            # for running the original model without the preprocessing function
-            # applied to the dataset
-            image = image_label_pair["image"].to(device)
-            label = image_label_pair["label"]
-
-            logits = get_logits(model(image))
-            prediction = torch.argmax(logits, dim=-1)
-            if prediction.item() == label:
-                correct_predictions += 1
-            total_samples += 1
-
-    accuracy = correct_predictions / total_samples if total_samples > 0 else 0.0
-    print(f"Vit Accuracy: {accuracy:.4f}")
+FAMILY = ViT

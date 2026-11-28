@@ -30,12 +30,12 @@ import triton.language as tl
 from torch.library import wrap_triton
 from triton.language.extra import libdevice
 
+from voyager_compiler.ops.mx_utils import FP32_MIN_NORMAL
 from voyager_compiler.ops.quantized import (
     HADAMARD_SIZE,
     PHILOX_ROUNDS,
     QMAP_SIZE,
 )
-from voyager_compiler.quantization.mx_utils import FP32_MIN_NORMAL
 
 #: Elements one Philox draw serves.
 DRAW_SIZE = 16
@@ -93,7 +93,7 @@ def _max_with_nan(a, b):
 @triton.jit
 def _philox_byte(seed, counter, lane):
     """Byte ``lane % 4`` of word ``lane // 4`` of the Philox4x32 draw with
-    ``counter`` under ``seed``, ``_random_bytes``' eight bits for the element
+    ``counter`` under ``seed``, ``philox_bytes``' eight bits for the element
     at ``16 * counter + lane``; ``counter`` and ``lane`` broadcast."""
     c0 = (counter & 0xFFFFFFFF).to(tl.uint32)
     c1 = (counter >> 32).to(tl.uint32)

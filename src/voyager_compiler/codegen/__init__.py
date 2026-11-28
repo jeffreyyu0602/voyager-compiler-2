@@ -5,37 +5,40 @@ pipeline applies them.
 """
 
 from voyager_compiler.codegen.subgraph import rename_nodes_with_param_names
-from voyager_compiler.codegen.transform.bufferize import gen_compute_graph
+from voyager_compiler.codegen.emit import gen_compute_graph
+from voyager_compiler.codegen.transform.core_aten import (
+    lower_to_core_aten,
+)
+from voyager_compiler.codegen.transform.buffer_writes import (
+    functionalize_buffer_writes,
+)
 from voyager_compiler.codegen.transform.data_layout import (
     eliminate_reshape_with_no_effect,
-    normalize_activation_layout,
     normalize_conv2d_layout,
     normalize_gemm_weight_layout,
-)
-from voyager_compiler.codegen.transform.operator_fusion import (
-    fuse_operator,
-    fuse_patterns,
 )
 from voyager_compiler.codegen.transform.padding import (
     pad_matrix_op_dimensions,
     pad_vector_op_dimensions,
-    pad_vit_embeddings_output,
 )
 from voyager_compiler.codegen.transform.quant_folding import (
     CacheFormat,
+    empty_cache_fills,
     fuse_quantize_dequantize_with_producer,
+    main_cache_reads,
     move_folds_out,
     quantizes_kv_cache,
-    sink_cache_folds,
     split_kv_cache,
     split_token_blocked_caches,
     store_prompt_chunks,
 )
 from voyager_compiler.codegen.transform.rewrites import (
     deduplicate_nodes,
+    drop_empty_cat_operands,
     extract_input_preprocessor,
     fold_constant_generators,
-    inline_autocast_modules,
+    read_expands_unexpanded,
+    tabulate_unsupported_ops,
     match_and_fuse_rms_norm,
     normalize_attention_operands,
     remove_fp32_casts,
@@ -48,32 +51,34 @@ from voyager_compiler.codegen.transform.rewrites import (
 from voyager_compiler.codegen.transform.scalarize import (
     scalarize_single_elements,
 )
-from voyager_compiler.codegen.transform.tiling.grid_search import (
-    gemv_op_tiling,
-    pool_op_tiling,
-    vector_op_tiling,
+from voyager_compiler.codegen.transform.decompose import (
+    decompose_unsupported_ops,
 )
+from voyager_compiler.codegen.fusion.kernel_fusion import fuse_kernels
 
 __all__ = [
     "CacheFormat",
+    "decompose_unsupported_ops",
     "deduplicate_nodes",
+    "drop_empty_cat_operands",
     "eliminate_reshape_with_no_effect",
+    "empty_cache_fills",
     "extract_input_preprocessor",
     "fold_constant_generators",
-    "fuse_operator",
-    "fuse_patterns",
+    "read_expands_unexpanded",
+    "tabulate_unsupported_ops",
+    "functionalize_buffer_writes",
     "fuse_quantize_dequantize_with_producer",
+    "main_cache_reads",
     "gen_compute_graph",
-    "inline_autocast_modules",
+    "lower_to_core_aten",
     "match_and_fuse_rms_norm",
     "move_folds_out",
-    "normalize_activation_layout",
     "normalize_attention_operands",
     "normalize_conv2d_layout",
     "normalize_gemm_weight_layout",
     "pad_matrix_op_dimensions",
     "pad_vector_op_dimensions",
-    "pad_vit_embeddings_output",
     "quantizes_kv_cache",
     "remove_fp32_casts",
     "remove_prunable_ops",
@@ -82,12 +87,9 @@ __all__ = [
     "replace_conv2d_with_im2col",
     "replace_interpolate",
     "scalarize_single_elements",
-    "sink_cache_folds",
     "specialize_symbolic_sizes",
     "split_kv_cache",
     "split_token_blocked_caches",
     "store_prompt_chunks",
-    "gemv_op_tiling",
-    "vector_op_tiling",
-    "pool_op_tiling",
+    "fuse_kernels",
 ]

@@ -1,0 +1,538 @@
+"""Trainium's pass lists: how a kernel splits into instructions.
+
+A pass is one instruction -- an elementwise op, a row op (a norm, a
+softmax), a reduction, a ``quantize_mx``, or a chain of ops one NKI
+instruction computes (``patterns.FORMS``), which the pass records --
+writing its result to an SBUF tile the next pass reads; a view or a
+relayout computes nothing and goes with the instruction that reads or
+writes it.  ``TrainiumPlanner`` holds that rule and the scratch regions
+the translator computes each instruction in.  The planners of a kernel of
+vector ops and of one a max pool opens are in ``vector.py``, that of a
+kernel around a matmul in ``gemm.py``.
+"""
+
+import functools
+import math
+
+import torch
+
+from voyager_compiler.codegen.iteration_space import AddressMap
+from voyager_compiler.codegen.node_info import (
+    PERMUTE_OP_NAMES,
+    SOFTMAX_OPS,
+    VIEW_OP_NAMES,
+    get_dtype_width,
+    group_norm_groups,
+    is_nop,
+    is_reduction,
+    op_name,
+    permutation,
+    reduced_dims,
+    swaps_last_two_dims,
+)
+from voyager_compiler.codegen.tiling import (
+    CannotFuse,
+    Draft,
+    PassPlanner,
+    ScratchSpec,
+)
+from voyager_compiler.shape_prop import get_arg_value
+
+from ..patterns import FORM_ENGINES, FORMS
+from ..hardware import (
+    LOCAL,
+    PARTITIONS,
+    RMS_NORM_KMAJOR,
+    ROW_OPS,
+    SRAM,
+    ACCUMULATORS,
+    computes,
+    extents,
+    half_bank_blocks,
+    op_engines,
+    row_partition,
+    rows_cols,
+)
+from .chunks import (
+    F32,
+    chain_ops,
+    chain_tiles,
+    group_ops,
+    group_tiles,
+    scratch_regions,
+)
+
+# The op group the translator names an instruction's scratch regions by.
+OP_GROUP = "op"
+# The key of the PSUM tiles of a pass transposing a tile on TensorE.
+STAGED_TRANSPOSES = "staged_transposes"
+# The 128-row blocks of a K-major RMS norm's tile ScalarE squares in one
+# instruction.
+SQUARE_BLOCKS = 8
+
+
+def _relays(op):
+    """Whether ``op`` moves its input's elements to new positions and
+    computes nothing, inside a pass: a view or a permute, and not a swap of
+    the last two dims, which TensorE runs as a pass of its own."""
+    return (
+        op.op == "call_function"
+        and op_name(op) in VIEW_OP_NAMES | PERMUTE_OP_NAMES
+        and not swaps_last_two_dims(op)
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def crosses_partitions(shape, steps):
+    """Whether relaying a value of ``shape`` through ``steps`` -- each
+    ``("view", shape)`` or ``("permute", order)`` -- puts an element on
+    another partition than the one it was on, the value and its relayout
+    each laid out as the translator lays a box: its rows (``rows_cols``)
+    on the partitions (``row_partition``).
+
+    Read off the relayout's address map (``AddressMap``), never its
+    elements: each digit of the result's dims reads either the value's rows
+    or its last dim, so an element's row in the value and in the result
+    each add up one row step per digit, and the element stays on its
+    partition exactly when every digit's two row steps land on the same
+    partition.  A view that cuts the rows and the last dim at no common
+    boundary (``[2, 3]`` as ``[3, 2]``) is taken to cross.
+    """
+    if not shape:
+        return False
+    cols = shape[-1]
+    # The rows read at consecutive strides, so the digits of the leading
+    # dims merge into one row count; the last dim's sit below a gap, so no
+    # digit reads both.
+    row_stride = 2 * cols
+    strides = [
+        row_stride * rows_cols(shape[d + 1 :])[0] for d in range(len(shape))
+    ]
+    strides[-1] = 1
+    relayout = AddressMap(
+        tuple(((size, stride),) for size, stride in zip(shape, strides))
+    )
+    try:
+        for kind, argument in steps:
+            if kind == "view":
+                relayout = relayout.reshape(argument)
+            else:
+                relayout = relayout.permute(argument)
+    except ValueError:
+        return True
+    result_shape = relayout.shape
+    for position, digits in enumerate(relayout.dims):
+        weight = 1
+        for radix, stride in reversed(digits):
+            if radix == 1:
+                continue
+            source_row = stride // row_stride
+            row = 0
+            if position < len(result_shape) - 1:
+                row = weight * rows_cols(result_shape[position + 1 :])[0]
+            if row_partition(source_row) != row_partition(row):
+                return True
+            weight *= radix
+    return False
+
+
+def _beneath_views(value):
+    """The value ``value`` views, beneath every view between; ``value``
+    itself when it is no view."""
+    while isinstance(value, torch.fx.Node) and is_nop(value):
+        value = value.args[0]
+    return value
+
+
+def rms_norm_kmajor_tiles(hidden, dtype, cols, free, post):
+    """The tiles the translator computes a K-major RMS norm over ``hidden``
+    rows of ``dtype`` in (``translate.Kernel._rms_norm_kmajor``), on a tile
+    ``cols`` wide ``free`` columns at a time (a matmul's moving free size),
+    its result read by the chain ``post`` (``chain_ops``) if any: a ones
+    tile and the PSUM banks its sums land in, the weight's float32 columns,
+    ``SQUARE_BLOCKS`` blocks' squares and the rstd, and the float32 result
+    the chain after it reads, with that chain's."""
+    blocks = math.ceil(hidden / PARTITIONS)
+    tiles = {
+        ("one", PARTITIONS, dtype, 1, SRAM),
+        ("acc", free, F32, ACCUMULATORS, LOCAL),
+        ("wc", blocks, F32, 1, SRAM),
+        ("sq", SQUARE_BLOCKS * free, dtype, 2, SRAM),
+        ("rq", free, F32, 2, SRAM),
+    }
+    if post:
+        tiles.add(("rw", free, F32, 2, SRAM))
+        for width in extents(cols, free):
+            tiles |= chain_tiles(post, width)
+    return tiles
+
+
+def as_regions(regions):
+    """Scratch ``regions`` (``scratch_regions``) as ``Draft.regions``: each
+    keyed by the name the translator reads it under."""
+    return tuple(
+        (name, ScratchSpec(shape, dtype, slots, space, name=name))
+        for name, shape, dtype, slots, space in regions
+    )
+
+
+class TrainiumPlanner(PassPlanner):
+    """A Trainium kernel's pass list as a function of its tiling."""
+
+    @functools.cached_property
+    def kernel_shapes(self):
+        """Each kernel input's untiled shape, by buffer name."""
+        kernel = self.kernel
+        return {
+            kernel.names[placeholder]: tuple(kernel.shapes[placeholder])
+            for placeholder in kernel.inputs
+        }
+
+    def restate(self, op, tile):
+        """``PassPlanner.restate``, refusing a permute that moves more than
+        two dims of its tile: a swap of two is the one relayout the
+        translator re-maps a tile through.
+
+        Raises:
+            CannotFuse: A permute moving more than two dims of its tile.
+        """
+        if op_name(op) == "permute" and self.moves_elements(op, tile):
+            rank = len(op.args[1])
+            moved = [
+                d for d, source in enumerate(op.args[1]) if source % rank != d
+            ]
+            if len(moved) != 2:
+                raise CannotFuse(
+                    "a permute of more than two dims of a tile", not_built=True
+                )
+        return super().restate(op, tile)
+
+    def refuse_views_across_partitions(self, ops):
+        """Refuse a chain of views and permutes among ``ops`` that moves
+        elements across the partitions, which no Trainium pass does.
+
+        Each value such a chain makes for an op to read, or for the kernel
+        to return, is checked against the value the chain starts from
+        (``crosses_partitions``).  A returned value made from one row may
+        cross: the translator holds it on one partition
+        (``translate.Kernel.one_partition``) and its store moves the
+        elements.  A chain of permutes alone is left to ``restate`` and
+        TensorE.
+
+        Args:
+            ops: The kernel's ops that run on chip, in graph order: not the
+                views a load folds in.
+
+        Raises:
+            CannotFuse: A chain holding a view moves elements across the
+                partitions.
+        """
+        kernel = self.kernel
+        inside = set(ops)
+        for op in ops:
+            if not _relays(op):
+                continue
+            consumers = [
+                reader
+                for reader in kernel.readers(op)
+                if reader not in inside or not _relays(reader)
+            ]
+            if not consumers and op not in kernel.results:
+                # The chain goes on: its end is checked.
+                continue
+            steps, start = [], op
+            while start in inside and _relays(start):
+                source = start.args[0]
+                if op_name(start) in VIEW_OP_NAMES:
+                    step = ("view", tuple(kernel.shapes[start]))
+                else:
+                    rank = len(kernel.shapes[source])
+                    step = ("permute", tuple(permutation(start, rank)))
+                steps.insert(0, step)
+                start = source
+            if all(kind == "permute" for kind, _ in steps):
+                continue
+            shape = tuple(kernel.shapes[start])
+            if not crosses_partitions(shape, tuple(steps)):
+                continue
+            if not consumers and rows_cols(shape)[0] == 1:
+                continue
+            raise CannotFuse(
+                f"{op.name} moves elements across the partitions, and "
+                "no Trainium pass copies them across yet",
+                not_built=True,
+            )
+
+    def instruction_drafts(self, ops, tile, guards=()):
+        """One pass per instruction of ``ops``, in order.
+
+        Each op that computes opens a pass, and consecutive passes whose
+        ops make the chain of one of Trainium's instruction forms
+        (``_match_form``) are then one, which records the instruction and
+        runs on its engine.  A relayout swapping the last
+        two dims of its tile is a pass of its own, which TensorE runs
+        through PSUM.  Any other op that does not compute -- a view, a
+        relayout, a cast -- joins the pass that made the value it reads
+        when nothing else reads that value, and otherwise waits for the
+        instruction that reads it; one nothing computes on is a pass of
+        its own, a copy.
+
+        Args:
+            ops: The ops, in graph order.
+            tile: The tiling.
+            guards: The guards of every pass.
+        """
+        kernel = self.kernel
+        groups, waiting = [], []
+        for op in ops:
+            if computes(op):
+                head = []
+                wanted = set(op.all_input_nodes)
+                for relayout in reversed(waiting):
+                    if relayout in wanted:
+                        head.insert(0, relayout)
+                        wanted |= set(relayout.all_input_nodes)
+                waiting = [w for w in waiting if w not in head]
+                groups.append(head + [op])
+                continue
+            if self._on_tensor_engine([op], tile):
+                groups.append([op])
+                continue
+            source = op.args[0]
+            made = set()
+            if groups and not self._on_tensor_engine(groups[-1], tile):
+                made = self._made(groups[-1])
+            if (
+                source in made
+                and source not in kernel.results
+                and kernel.readers(source) == [op]
+            ):
+                groups[-1].append(op)
+            else:
+                waiting.append(op)
+        groups += [[relayout] for relayout in waiting]
+        groups = self._join_forms(groups)
+        drafts = []
+        for group, instruction in groups:
+            draft = self._instruction(group, tile, guards)
+            if instruction is not None:
+                # One instruction computes in no scratch region.
+                draft.instruction = instruction
+                draft.units = (FORM_ENGINES[instruction.form],)
+                draft.regions = ()
+            elif self._on_tensor_engine(group, tile):
+                self._through_tensor_engine(draft, group[0])
+            drafts.append(draft)
+        return drafts
+
+    def _join_forms(self, groups):
+        """``(ops, instruction)`` of each pass of ``groups``, the ops of
+        each in order: the groups whose ops make one instruction form's
+        chain (``_match_form``) joined into one pass recording its
+        ``Instruction``, every other group a pass of its own with
+        ``None``."""
+        joined = []
+        start = 0
+        while start < len(groups):
+            match = self._match_form(groups, start)
+            if match is None:
+                joined.append((groups[start], None))
+                start += 1
+                continue
+            form, ops, chain, count = match
+            joined.append((ops, form.instruction(chain)))
+            start += count
+        return joined
+
+    def _match_form(self, groups, start):
+        """The first of ``FORMS`` whose chain the ops of ``groups`` make
+        from group ``start`` on, as ``(form, ops, chain, groups taken)``
+        -- ``ops`` every op of the groups taken, in order -- or ``None``
+        when none does.
+
+        The groups taken hold the chain's ops and views only, each op of
+        the chain passing its ``OpMatcher``, reading the one before it,
+        through views, as its first operand and nothing else made inside.
+        The pass they make writes exactly the values the form's results
+        name: an op whose value the next op keeps
+        (``OpMatcher.keeps_input``) and the last are read outside the
+        chain, through views or not, any other only by the next op.
+        """
+        for form in FORMS:
+            ops, chain, count = [], [], 0
+            while len(chain) < form.size and start + count < len(groups):
+                ops += groups[start + count]
+                chain += [op for op in groups[start + count] if not is_nop(op)]
+                count += 1
+            if len(chain) != form.size:
+                continue
+            if not all(m.matches(op) for m, op in zip(form.matchers, chain)):
+                continue
+            kept = {
+                chain[position - 1]
+                for position, matcher in enumerate(form.matchers)
+                if matcher.keeps_input
+            }
+            results = kept | {chain[-1]}
+            written = self._written_sources(ops)
+            if self._reads_only_chain(ops, chain) and written == results:
+                return form, ops, chain, count
+        return None
+
+    def _reads_only_chain(self, ops, chain):
+        """Whether each op of ``chain`` takes the one before it, beneath
+        views, as its first operand, and no other operand any op of
+        ``ops`` makes."""
+        made = self._made(ops)
+        for position, op in enumerate(chain):
+            previous = chain[position - 1] if position else None
+            if position and _beneath_views(op.args[0]) is not previous:
+                return False
+            for operand in op.all_input_nodes:
+                inner = operand in made
+                if inner and _beneath_views(operand) is not previous:
+                    return False
+        return True
+
+    def _written_sources(self, ops):
+        """The ops whose values, beneath views, the pass of ``ops`` writes:
+        those a kernel result or an op outside ``ops`` reads."""
+        kernel = self.kernel
+        inside = set(ops) | self._made(ops)
+        return {
+            _beneath_views(value)
+            for op in ops
+            for value in kernel.values_of(op)
+            if value in kernel.results
+            or any(r not in inside for r in kernel.readers(value))
+        }
+
+    def _on_tensor_engine(self, group, tile):
+        """Whether the ops ``group`` of one pass are a transpose TensorE
+        runs: one relayout swapping the last two dims of its tile."""
+        return (
+            len(group) == 1
+            and swaps_last_two_dims(group[0])
+            and self.moves_elements(group[0], tile)
+        )
+
+    def _through_tensor_engine(self, draft, op):
+        """Make ``draft``, a transpose of a finished tile's last two dims,
+        TensorE's: its blocks of 128 rows side by side through two PSUM
+        tiles of half a bank (``half_bank_blocks``), then copied out."""
+        kernel, config = self.kernel, self.config
+        source = op.args[0]
+        dtype = kernel.dtypes[source]
+        logical = kernel.logical[source]
+        bits = get_dtype_width(logical or dtype)
+        p = config.partitions
+        shape = (p, half_bank_blocks(config, bits) * p)
+        box = ScratchSpec(shape, dtype, 2, LOCAL, STAGED_TRANSPOSES, logical)
+        draft.regions = ((STAGED_TRANSPOSES, box),)
+        draft.units = ("tensor", "vector")
+        # The blocks of the tile read are written before all are read.
+        draft.in_place = False
+
+    def _made(self, group):
+        """The values the ops of ``group`` make."""
+        return {value for op in group for value in self.kernel.values_of(op)}
+
+    def _instruction(self, group, tile, guards):
+        """The pass of one instruction's ops ``group``: it reads every
+        value made outside it and writes every value read outside it."""
+        kernel = self.kernel
+        made = self._made(group)
+        inside = set(group) | made
+        draft = Draft(
+            steps=list(group),
+            units=tuple(
+                dict.fromkeys(e for op in group for e in op_engines(op))
+            ),
+            guards=tuple(guards),
+        )
+        for op in group:
+            for operand in op.all_input_nodes:
+                if (
+                    operand not in inside
+                    and operand in kernel.shapes
+                    and operand not in kernel.whole
+                ):
+                    draft.read(operand)
+        for op in group:
+            for value in kernel.values_of(op):
+                readers = kernel.readers(value)
+                if value in kernel.results or any(
+                    reader not in inside for reader in readers
+                ):
+                    draft.writes.append((value, value))
+        draft.regions = self.regions(group, tile)
+        return draft
+
+    def regions(self, group, tile):
+        """The scratch regions the translator computes the instruction of
+        ops ``group`` in, as ``Draft.regions``: its chain's over 128-row
+        chunks of its result, a row op's over its rows, and a K-major RMS
+        norm's (``rms_norm_kmajor_tiles``).
+
+        Raises:
+            CannotFuse: ``tile`` cuts the rows a row op reduces.
+        """
+        kernel = self.kernel
+        self.keep_rows_whole(group, tile)
+        value = next((op for op in group if computes(op)), group[-1])
+        result = kernel.values_of(value)[-1]
+        result_tile = self.tile_of(result, tile)
+        # A full reduction's result holds one element: a row of one
+        # column.
+        cols = result_tile[-1] if result_tile else 1
+        norm = next((op for op in group if op.target is RMS_NORM_KMAJOR), None)
+        if norm is None:
+            tiles = group_tiles(group_ops(group), cols)
+        else:
+            source = norm.args[0]
+            tiles = rms_norm_kmajor_tiles(
+                kernel.shapes[source][-2],
+                kernel.dtypes[source],
+                cols,
+                self.config.moving_free_max,
+                chain_ops(group[group.index(norm) + 1 :]),
+            )
+        return as_regions(scratch_regions(OP_GROUP, tiles))
+
+    def keep_rows_whole(self, group, tile):
+        """Refuse a ``tile`` that cuts the dim an op of ``group`` reduces:
+        a softmax's, a norm's normalized dims, a K-major RMS norm's rows, a
+        reduction's.
+
+        Raises:
+            CannotFuse: ``tile`` cuts one.
+        """
+        for op in group:
+            source = op.args[0] if op.args else None
+            for dim in self.reduced(op):
+                axis = self.axes[source][dim]
+                if axis is not None and tile.count(axis) > 1:
+                    raise CannotFuse(
+                        f"a tile of {tile.sizes[axis]} cuts the "
+                        f"{tile.extents[axis]} elements {op_name(op)} reduces "
+                        "(decided: fusion README, One loop per kernel, "
+                        "Tiles)"
+                    )
+
+    def reduced(self, op):
+        """The dims of its first operand ``op`` reduces, so a tile holds
+        them whole: a group norm's spatial dims, its channels being cut in
+        whole groups (``axis_multiples``); none for an elementwise op."""
+        if op.target in SOFTMAX_OPS:
+            return [get_arg_value(op, 1, "dim", -1)]
+        if op_name(op) == "group_norm":
+            source = op.args[0]
+            return group_norm_groups(op, self.kernel.shapes[source])[1]
+        if op.target is RMS_NORM_KMAJOR:
+            return [-2]
+        if op.target in ROW_OPS:
+            normalized = get_arg_value(op, 1, "normalized_shape") or ()
+            return list(range(-len(normalized), 0))
+        if is_reduction(op):
+            return reduced_dims(op, len(self.kernel.shapes[op.args[0]]))
+        return []

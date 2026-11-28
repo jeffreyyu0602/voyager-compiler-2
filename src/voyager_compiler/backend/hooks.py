@@ -1,0 +1,123 @@
+"""What a target adds to the shared ``compile()``: a ``Backend``.
+
+A config's ``backend()`` returns it.  ``compile()`` bufferizes with its
+builders; the rest of the pipeline is the same for every target.
+"""
+
+from dataclasses import dataclass, field
+from typing import Callable, Mapping, Optional
+
+from torch.fx import GraphModule, Node
+
+from voyager_compiler.codegen.bufferize import BuilderRule
+from voyager_compiler.codegen.tiling import OpUnit
+
+
+def no_reduction_width(op: Node) -> int:
+    """The reduction width of a target whose units add none beside the PE
+    array's rows and the MX block: 1 for every GEMM ``op``."""
+    return 1
+
+
+@dataclass(frozen=True)
+class SyncUnits:
+    """The units and counters the sync pass synchronizes a target with.
+
+    A dispatch's waits fall in two groups, the IR's ``UNITS``: its
+    matrix-class pass (on any unit but the vector unit and the CPU) and its
+    vector pass.  Each group posts on a counter of its own.
+
+    Attributes:
+        matrix_counter: The IR name of the matrix-class passes' counter.
+        vector_counter: The IR name of the vector passes' counter.
+        vector_unit: The unit (``Backend.unit_of``) whose passes form the
+            vector group.
+        spmm_unit: The unit an SpMM (an ``spmm_csr``, or a GEMM fusing one
+            through its CSR operands) runs on, whose result the vector unit
+            stores.
+        num_counters: The hardware counters, ids ``0 .. num_counters - 1``.
+        reserved_counter: The id the compiler never hands out, or ``None``.
+        waits_per_unit: The waits one unit's pass can queue.
+    """
+
+    matrix_counter: str
+    vector_counter: str
+    vector_unit: str
+    spmm_unit: str
+    num_counters: int
+    reserved_counter: Optional[int]
+    waits_per_unit: int
+
+    @property
+    def counter_ids(self) -> list:
+        """The ids the compiler hands out, lowest first."""
+        return [
+            i for i in range(self.num_counters) if i != self.reserved_counter
+        ]
+
+
+@dataclass(frozen=True)
+class Backend:
+    """A target's hooks into ``compile()``.
+
+    Attributes:
+        builders: The rules that pick each compute node's builder, tried in
+            order; a rule ahead of ``SHARED_BUILDERS`` replaces the shared
+            builder for the nodes it matches.
+        unit_of: Which unit runs an op, as the op stands in its graph
+            (``OpUnit``): a name the target's planners record in
+            ``Pass.units``, or ``HOST_UNIT`` for the control CPU, with why
+            when no unit computes the op.  The builders ask it which ops of
+            a nest are dispatches and which units a flash attention's
+            dispatch runs on; the sync pass, which ops the CPU runs.  An op
+            no unit computes: ``transform()`` rewrites it by
+            ``decompositions`` or tabulates it when it can
+            (``fold_constant_generators``), op fusion keeps it out of every
+            kernel, and bufferization leaves it whole in DRAM.
+        cpu_holds_scalars: Whether the control CPU keeps a one-element
+            result it computes, and only ops read, in a local variable of
+            its program, which the IR names as a scalar; False for a
+            target whose host keeps every value in the target's memory,
+            where such a result is a DRAM tensor like any other.
+        decompositions: Op -> how the target's units compute it as a chain
+            of ops they have (``decompose_unsupported_ops``): an op no unit
+            computes as it stands that the table names stays on the
+            accelerator.  Empty for a target that rewrites nothing.
+        reduction_width: The width a GEMM's reduction pads to a multiple
+            of for the unit that runs it, beside the PE array's rows and
+            the MX block; 1 when its unit adds none.
+        sync_units: The units and counters of the sync pass, which wraps
+            every dispatch in a ``commit`` and derives the unit-counter
+            waits; ``None`` for a target whose own toolchain orders the
+            work, for which ``compile()`` runs no sync pass.
+        store_lag: Steps a pipelined GEMM / conv nest's stores trail its
+            compute (``PipelinedKernel``'s ``lag``).  At 1 a tile's store
+            overlaps the next tile's compute, and a split reduction with a
+            tail may rotate its partial sum over two scratch slots; at 0
+            each step stores its own tile from one scratch slot.
+        transform: The target's own rewrite of the graph, which
+            ``transform()`` runs in place once every GEMM's weight is in
+            its layout, before the vector ops are padded; ``None`` for
+            none.
+        after_compile: What the target makes of a compiled program
+            (``compile_programs``), called with the bufferized graph, the
+            ``voyager`` IR ``Model``, the output directory, the flat inputs
+            the program was compiled on and whether to record every
+            step's result: Trainium's translation into NKI; ``None`` for
+            nothing.
+    """
+
+    builders: tuple[BuilderRule, ...]
+    unit_of: Callable[[Node], OpUnit]
+    cpu_holds_scalars: bool = False
+    decompositions: Mapping[object, Callable] = field(default_factory=dict)
+    reduction_width: Callable[[Node], int] = no_reduction_width
+    sync_units: Optional[SyncUnits] = None
+    store_lag: int = 1
+    transform: Optional[Callable[[GraphModule], None]] = None
+    after_compile: Optional[Callable[..., None]] = None
+
+    @property
+    def synchronizes(self) -> bool:
+        """Whether ``compile()`` runs the sync pass."""
+        return self.sync_units is not None

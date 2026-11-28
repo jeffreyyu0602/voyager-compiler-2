@@ -12,12 +12,14 @@ from common import (
 )
 from quantization_configs import QUANTIZATION_CONFIGS, set_qconfig
 from voyager_compiler import (
-    QuantizedLM,
+    Program,
     add_experiment_args,
+    causal_lm_stages,
     get_default_quantizer,
     print_node_scope_tabular,
     with_execution_context,
 )
+from voyager_compiler.hardware_config import accumulation_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -52,8 +54,8 @@ def parse_args():
 def setup_quantized_model(
     model_id, quantizer, max_length, torch_dtype, device, print_model=False
 ):
-    """Load the model and quantize it into a ``QuantizedLM`` with only a
-    prefill graph, returning every position's logits, for
+    """Load the model and quantize it into a ``Program`` of its prefill
+    stage alone, returning every position's logits, for
     ``evaluate_perplexity``'s windows: ``max_length`` tokens, or any shorter
     multiple of ``SEQ_BLOCK``.
 
@@ -66,7 +68,7 @@ def setup_quantized_model(
         print_model: Print the forward graph and its node scopes.
 
     Returns:
-        ``(lm, tokenizer)``.
+        ``(program, tokenizer)``.
 
     Raises:
         NotImplementedError: ``device`` is None, which asked for the graph
@@ -74,42 +76,38 @@ def setup_quantized_model(
     """
     if device is None:
         raise NotImplementedError(
-            "A QuantizedLM runs on one device; sharding its graphs across "
+            "A Program runs on one device; sharding its graphs across "
             "GPUs is not supported.  Pass --gpu."
         )
     model, tokenizer = load_model_and_tokenizer(
         model_id, torch_dtype, attn_implementation="eager"
     )
     model.to(device)
-    lm = QuantizedLM(
-        model,
-        quantizer,
-        context_length=max_length,
-        cache_len=max_length,
-        phases=("prefill",),
-        logits_to_keep=0,
+    stages = causal_lm_stages(
+        model, max_prompt=max_length, cache_len=max_length, logits_to_keep=0
     )
+    program = Program(model, quantizer, {"prefill": stages["prefill"]})
     if print_model:
-        lm.graphs["prefill"].graph.print_tabular()
-        print_node_scope_tabular(lm.graphs["prefill"])
-    return lm, tokenizer
+        program.graphs["prefill"].graph.print_tabular()
+        print_node_scope_tabular(program.graphs["prefill"])
+    return program, tokenizer
 
 
-def prefill_loss(lm):
-    """``evaluate_perplexity``'s model on ``lm``: a function returning the
-    causal-LM loss of a window, computed from the prefill graph's logits
-    with the model's own loss function.
+def prefill_loss(program):
+    """``evaluate_perplexity``'s model on ``program``: a function returning
+    the causal-LM loss of a window, computed from the prefill graph's
+    logits with the model's own loss function.
 
     Args:
-        lm: A ``QuantizedLM`` whose prefill graph returns every position's
+        program: A ``Program`` whose prefill stage returns every position's
             logits.
 
     Returns:
         ``loss(input_ids, labels, use_cache)``, whose ``use_cache`` only
         satisfies ``evaluate_perplexity``'s call.
     """
-    prefill = lm.graphs["prefill"]
-    vocab_size = lm.config.get_text_config().vocab_size
+    prefill = program.graphs["prefill"]
+    vocab_size = program.model.config.get_text_config().vocab_size
 
     def loss(input_ids, labels, use_cache):
         logits = prefill(
@@ -119,7 +117,7 @@ def prefill_loss(lm):
             ),
         )
         return CausalLMOutput(
-            loss=lm.model.loss_function(logits, labels, vocab_size)
+            loss=program.model.loss_function(logits, labels, vocab_size)
         )
 
     return loss
@@ -132,7 +130,7 @@ def main(args):
     quantizer = get_default_quantizer(
         input_activation=args.activation,
         weight=args.weight,
-        bias=args.bias,
+        bias=accumulation_dtype(args),
     )
     quantizer.set_module_name("model.rotary_emb", None)
 

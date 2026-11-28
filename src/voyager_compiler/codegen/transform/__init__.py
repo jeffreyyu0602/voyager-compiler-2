@@ -1,31 +1,33 @@
-"""The hardware-lowering passes, in the order ``transform()`` runs them."""
+"""The hardware-lowering passes; ``transform()`` runs them in its order."""
 
+from voyager_compiler.codegen.transform.core_aten import (
+    lower_to_core_aten,
+)
+from voyager_compiler.codegen.transform.buffer_writes import (
+    functionalize_buffer_writes,
+)
 from voyager_compiler.codegen.transform.data_layout import (
     eliminate_reshape_with_no_effect,
-    normalize_activation_layout,
     normalize_conv2d_layout,
     normalize_gemm_weight_layout,
 )
-from voyager_compiler.codegen.transform.operator_fusion import (
-    fuse_operator,
-    fuse_patterns,
-)
 from voyager_compiler.codegen.transform.padding import (
     pad_matrix_op_dimensions,
+    pad_softmax_lanes,
     pad_vector_op_dimensions,
-    pad_vit_embeddings_output,
 )
 from voyager_compiler.codegen.transform.quant_folding import (
     fuse_quantize_dequantize_with_producer,
+    main_cache_reads,
     quantizes_kv_cache,
-    sink_cache_folds,
     split_kv_cache,
 )
 from voyager_compiler.codegen.transform.rewrites import (
     deduplicate_nodes,
     extract_input_preprocessor,
     fold_constant_generators,
-    inline_autocast_modules,
+    read_expands_unexpanded,
+    tabulate_unsupported_ops,
     match_and_fuse_rms_norm,
     normalize_attention_operands,
     remove_fp32_casts,
@@ -34,27 +36,32 @@ from voyager_compiler.codegen.transform.rewrites import (
     replace_conv2d_with_im2col,
     replace_interpolate,
 )
+from voyager_compiler.codegen.transform.decompose import (
+    decompose_unsupported_ops,
+)
 from voyager_compiler.codegen.transform.scalarize import (
     scalarize_single_elements,
 )
 
 __all__ = [
+    "decompose_unsupported_ops",
     "deduplicate_nodes",
     "eliminate_reshape_with_no_effect",
     "extract_input_preprocessor",
     "fold_constant_generators",
-    "fuse_operator",
-    "fuse_patterns",
+    "read_expands_unexpanded",
+    "tabulate_unsupported_ops",
+    "functionalize_buffer_writes",
     "fuse_quantize_dequantize_with_producer",
-    "inline_autocast_modules",
+    "main_cache_reads",
+    "lower_to_core_aten",
     "match_and_fuse_rms_norm",
-    "normalize_activation_layout",
     "normalize_attention_operands",
     "normalize_conv2d_layout",
     "normalize_gemm_weight_layout",
     "pad_matrix_op_dimensions",
+    "pad_softmax_lanes",
     "pad_vector_op_dimensions",
-    "pad_vit_embeddings_output",
     "quantizes_kv_cache",
     "remove_fp32_casts",
     "remove_prunable_ops",
@@ -62,6 +69,5 @@ __all__ = [
     "replace_conv2d_with_im2col",
     "replace_interpolate",
     "scalarize_single_elements",
-    "sink_cache_folds",
     "split_kv_cache",
 ]

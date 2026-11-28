@@ -22,14 +22,13 @@ The output is a single ``results.xlsx`` with one named sheet per sweep:
     python benchmarks/runner.py --only quant --only hardware
     python benchmarks/runner.py --jobs 8 --fast
 
-``--no-pipelined`` and ``--no-fuse-operators`` turn off software pipelining
-(L2 double buffering) and operator fusion (the MXU dequant / activation /
-requantize tails and the GQA KV-repeat fold) for *every* point in the run, so
-one sweep per arm into its own ``--out`` gives the ablation across all axes:
+``--no-pipelined`` turns off software pipelining (L2 double buffering) for
+*every* point in the run, so one sweep per arm into its own ``--out`` gives the
+ablation across all axes:
 
     python benchmarks/runner.py --out results/full
     python benchmarks/runner.py --no-pipelined --out results/nopipe
-    python benchmarks/gen_diff.py --out ablation_pipelining.md \
+    python benchmarks/claude/gen_diff.py --out ablation_pipelining.md \
         --old results/nopipe/results.xlsx --new results/full/results.xlsx \
         --old-tag no-pipelining --new-tag full
 """
@@ -37,6 +36,8 @@ one sweep per arm into its own ``--out`` gives the ablation across all axes:
 import argparse
 import os
 import re
+import sys
+import traceback
 from collections import namedtuple
 from dataclasses import astuple
 
@@ -250,6 +251,8 @@ def _metrics_dict(m):
     DRAMSim3 energy and the analytic formula's latency under --dram-sim."""
     out = {
         "total_latency": m.total_latency,
+        "cpu_latency": m.cpu_latency,
+        "accelerator_latency": m.accelerator_latency,
         "dram_total": m.dram_total_bytes,
         "dram_read": m.dram_read_bytes,
         "dram_write": m.dram_write_bytes,
@@ -301,9 +304,15 @@ def _metric_sheets(points, metric_by_key):
 
 
 def _baseline_sheets(args):
-    """The per-module breakdown sheets (prefill + decode), or [] on failure.
-    With ``--dump``, also write an xlsx + perfetto pair per block."""
-    sheets = []
+    """The per-module breakdown sheets (prefill + decode).  A mode whose
+    breakdown raises prints ``[error]`` and its traceback and is left out,
+    so the sweep's other sheets are still written.  With ``--dump``, also
+    write an xlsx + perfetto pair per block.
+
+    Returns:
+        ``(sheets, failed)``: the sheets built and the modes that raised.
+    """
+    sheets, failed = [], []
     for mode, head in (("prefill", "Prefill"), ("decode", "Decode")):
         cfg = common.config_from_args(args, mode=mode)
         dump_dir = (
@@ -313,8 +322,12 @@ def _baseline_sheets(args):
         )
         try:
             rows = common.report_per_module(cfg, args.layer, dump_dir=dump_dir)
-        except Exception as e:  # noqa: BLE001 - a bad baseline must not abort
-            print(f"  [skip] baseline {mode}: {type(e).__name__}: {e}")
+        except Exception:  # noqa: BLE001
+            # A failed breakdown must not lose the sweep's other sheets;
+            # main exits with an error once they are written.
+            print(f"  [error] baseline {mode}:", flush=True)
+            traceback.print_exc()
+            failed.append(mode)
             continue
         title = f"{BASELINE_PREFIX} {head} Latency (cycles)"
         sheets.append(
@@ -322,7 +335,7 @@ def _baseline_sheets(args):
                 f"baseline_{mode}", title, rows, common._display_name
             )
         )
-    return sheets
+    return sheets, failed
 
 
 def parse_args():
@@ -412,10 +425,12 @@ def main():
         tag="sweep",
     )
     metric_by_key = dict(zip(keys, results))
+    failed = [unique[k][1] for k, m in zip(keys, results) if m is None]
 
     sheets = []
     if "baseline" in selected:
-        sheets += _baseline_sheets(args)
+        sheets, baseline_failed = _baseline_sheets(args)
+        failed += [f"baseline {mode}" for mode in baseline_failed]
     sheets += _metric_sheets(points, metric_by_key)
 
     # Point results/latest at this run (a fresh timestamped dir by default), so
@@ -440,6 +455,13 @@ def main():
     if any(s.name == plot_model_size_scaling.SHEET for s in sheets):
         written += plot_model_size_scaling.plot_params_scaling(path, fig_dir)
     print(f"wrote {len(written)} figures to {fig_dir}")
+    # Every point that failed was still run past, so the sheets above hold
+    # the rest; the run as a whole still fails.
+    if failed:
+        sys.exit(
+            f"[error] {len(failed)} failed (traceback above or in the "
+            f"point's log), missing from the sheets: {', '.join(failed)}"
+        )
 
 
 if __name__ == "__main__":

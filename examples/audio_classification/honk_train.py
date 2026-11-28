@@ -26,6 +26,7 @@ from voyager_compiler import (
     prepare_for_qat,
     with_execution_context,
 )
+from voyager_compiler.hardware_config import accumulation_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -295,12 +296,11 @@ def main(args):
         example_args = (batch["input_values"].to(device),)
         batch_size = torch.export.Dim("batch", max=args.batch_size)
         dynamic_shapes = {"x": {0: batch_size}}
-        if args.bf16:
-            model.bfloat16()
+        model.to(args.vector_unit_dtype)
         quantizer = get_default_quantizer(
             input_activation=args.activation,
             weight=args.weight,
-            bias=args.bias,
+            bias=accumulation_dtype(args),
             random_hadamard_transform=args.random_hadamard_transform,
         )
         model = prepare_for_qat(

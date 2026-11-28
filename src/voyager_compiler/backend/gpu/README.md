@@ -20,12 +20,15 @@ linears. The Voyager backend is untouched and imports nothing from here.
 |---|---|---|
 | Model loading, export and quantization (`clm.load_model`, `clm.quantize_model` from `scripts/models/clm.py`) | shared as is | run under `with torch.device(gpu):`, so the inputs it builds land on the GPU |
 | Quantization specs, quantizer, `prepare_pt2e`, `convert_pt2e` | shared as is | |
-| `run_shared_passes`, `transform()`, `compile()` | not used | cuBLAS tiles each GEMM; PyTorch's allocator places memory |
+| `transform()`, `compile()` | not used | cuBLAS tiles each GEMM; PyTorch's allocator places memory |
 | FP8 GEMMs (`fp8.py`, `lower()`) | custom | |
 | NVFP4 cast and GEMM (`nvfp4.py`, `lower()`) | custom | the cast repeats Voyager's arithmetic; the GEMM is torch's block-scaled `F.scaled_mm` |
 | Fusion | `torch.compile` | each activation cast fuses into the elementwise op before it |
 
 ## What `lower()` does
+
+`lower()` and `check_sites()` live in `inference.py`; `lower_training()` in
+`training.py`.
 
 `convert_pt2e` leaves an FP8 linear as
 
@@ -106,7 +109,7 @@ per GEMM node, `"fp8"`, `"nvfp4"` or why it was left alone:
   `float8_e5m2`: the cast picks Voyager's code for every bfloat16 value
   (`test_cast_rounds_as_voyager`).
 - A GEMM is not bit-exact with the fake-quant graph: that graph rounds the
-  GEMM output to bfloat16 and then to the `--bias` dtype before scaling,
+  GEMM output to bfloat16 and then to the bias's stored dtype before scaling,
   while the FP8 GEMM scales the float32 sum and rounds once.
   `check_sites()` measures each site on the converted graph's own
   activations: the error is about an ulp of the largest output.

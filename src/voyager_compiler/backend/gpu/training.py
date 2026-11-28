@@ -46,20 +46,20 @@ import torch._inductor.inductor_prims  # noqa: F401
 from torch._prims_common import make_contiguous_strides_for
 from torch.fx import Graph, GraphModule, Node
 
-from voyager_compiler.codegen.node_info import get_arg_value
 from voyager_compiler.quantization.training import (
-    _VIEWS,
+    VIEW_TARGETS,
     pair_quantize_transposes,
     rotation_input,
 )
+from voyager_compiler.shape_prop import get_arg_value
 
 from . import nvfp4
 from .fp8 import (
     DEQUANTIZE,
-    FP8_DTYPES,
     LINEAR,
     MATMUL,
     QUANTIZE,
+    fp8_dtype,
     fp8_linear,
     quantize_fp8,
     quantize_fp8_transpose,
@@ -108,11 +108,11 @@ def _fp8_quantize(operand: Node) -> Node:
         NotImplementedError: ``operand`` is not cast to FP8.
     """
     quantize = operand
-    while quantize.target in _VIEWS:
+    while quantize.target in VIEW_TARGETS:
         quantize = quantize.args[0]
     if (
         quantize.target is not QUANTIZE
-        or quantize.meta.get("dtype") not in FP8_DTYPES
+        or fp8_dtype(quantize.meta.get("dtype")) is None
     ):
         raise NotImplementedError(f"{operand.name} is not cast to FP8")
     return quantize
@@ -489,7 +489,7 @@ def _lower_fp8_gemms(graph: Graph) -> List[str]:
     )
     transposes = {}
     for quantize in quantizes:
-        dtype = FP8_DTYPES[quantize.meta["dtype"]]
+        dtype = fp8_dtype(quantize.meta["dtype"])
         input = quantize.args[0]
         transposed = any(
             user.target is MATMUL and user.args[1] is quantize

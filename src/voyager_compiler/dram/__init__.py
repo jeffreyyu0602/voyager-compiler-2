@@ -21,7 +21,6 @@ import numpy as np
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _LIBRARY = os.path.join(_HERE, "build", "libvoyager_dramsim3.so")
-CONFIG_DIR = os.path.join(_HERE, "configs")
 
 # vds_config's output order (shim.cc).
 _CONFIG_FIELDS = (

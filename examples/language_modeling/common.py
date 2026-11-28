@@ -2,8 +2,8 @@
 
 Model loading, the CLI options every script takes, sliding-window
 perplexity, greedy prompt completion for the LongBench scripts, and the
-quantized generator: a ``QuantizedLM`` over the compiler's prefill and
-decode graphs, with their weights and KV-cache reads frozen.
+quantized generator: a ``Generator`` over a ``Program`` of the compiler's
+prefill and decode stages, with their weights and KV-cache reads frozen.
 """
 
 import json
@@ -28,9 +28,10 @@ from quantization_configs import (
     set_residual_attention_qconfig,
 )
 from voyager_compiler import (
-    QuantizedLM,
+    Generator,
+    Program,
+    causal_lm_stages,
     get_default_quantizer,
-    lower,
     split_kv_cache,
 )
 from voyager_compiler.codegen import (
@@ -272,7 +273,7 @@ def add_quantization_args(parser):
         "--lower",
         action="store_true",
         help=(
-            "Convert and lower the graphs (voyager_compiler.lower) rather "
+            "Convert and lower the graphs (Generator.lower) rather "
             "than freeze their fake-quants: the KV cache is stored and read "
             "as the compiled programs do it"
         ),
@@ -351,9 +352,10 @@ def build_generator(
     device,
     lowered=False,
 ):
-    """Load the model and quantize it into a ``QuantizedLM``
-    (``quantize_generator``), its prefill and decode graphs frozen
-    (``QuantizedLM.freeze``) or lowered (``voyager_compiler.lower``).
+    """Load the model, quantize it into a ``Program``
+    (``quantize_generator``) and return the ``Generator`` over it, its
+    prefill and decode stages frozen (``Generator.freeze``) or lowered
+    (``Generator.lower``).
 
     Frozen, every weight is fake-quantized once, and what the decode graph
     reads from a split cache's main half once per chunk; on a GPU the
@@ -373,7 +375,7 @@ def build_generator(
         lowered: Lower the graphs rather than freeze them.
 
     Returns:
-        ``(lm, tokenizer)``.
+        ``(generator, tokenizer)``.
     """
     started = time.monotonic()
 
@@ -388,7 +390,7 @@ def build_generator(
     )
     model.to(device)
     mark(f"exporting the graphs over {cache_len} cache slots")
-    lm = quantize_generator(
+    program = quantize_generator(
         model,
         qconfig,
         decode_qconfig,
@@ -398,16 +400,17 @@ def build_generator(
         context_length,
         cache_len,
     )
+    generator = Generator(program, max_positions=cache_len)
     if lowered:
         mark("converting and lowering")
-        lower(lm)
+        generator.lower()
     else:
         mark("freezing")
-        lm.freeze()
+        generator.freeze()
     if device.type == "cuda":
         torch.cuda.empty_cache()
         mark(f"{torch.cuda.memory_allocated(device) / 2**30:.1f} GiB resident")
-    return lm, tokenizer
+    return generator, tokenizer
 
 
 def quantize_generator(
@@ -420,13 +423,12 @@ def quantize_generator(
     context_length,
     cache_len,
 ):
-    """Quantize ``model`` into a ``QuantizedLM`` with prefill and decode
-    graphs, prepared and calibrating.
+    """Quantize ``model`` into a ``Program`` of its prefill and decode
+    stages (``causal_lm_stages``), prepared and calibrating.
 
     The graphs are quantized the way ``compile_model.py``'s ``clm`` prefill
     and KIVI decode stages quantize them, except that the softmax and
-    RMS norm stay unquantized.  The training graphs the class captures take
-    the prefill's quantizer.
+    RMS norm stay unquantized.
 
     Args:
         model: The causal LM, with eager attention, on its device.
@@ -437,13 +439,13 @@ def quantize_generator(
         residual_length: Positions of that cache kept in full precision
             while their chunk fills.
         codebooks: JSON of fitted tables to install, or None.
-        context_length: Longest prompt the prefill graph takes, a multiple
+        context_length: Longest prompt the prefill stage takes, a multiple
             of ``SEQ_BLOCK``.
         cache_len: Slots in the KV cache, covering the longest prompt plus
             generation.
 
     Returns:
-        The ``QuantizedLM``.
+        The ``Program``.
     """
     quantized = qconfig != BF16_CONFIG
     decode_qconfig = decode_qconfig or qconfig
@@ -471,7 +473,7 @@ def quantize_generator(
                     f"annotated {caches} KV caches, expected {expected}"
                 )
 
-    lm = QuantizedLM(
+    program = Program(
         model,
         {
             "prefill": build_quantizer(qconfig, False, False),
@@ -479,11 +481,11 @@ def quantize_generator(
                 decode_qconfig, True, kivi and decode_quantized
             ),
         },
-        context_length=context_length,
-        cache_len=cache_len,
-        phases=("prefill", "decode"),
+        causal_lm_stages(model, max_prompt=context_length, cache_len=cache_len),
         rewrite=rewrite,
     )
     if codebooks:
-        install_codebooks(lm.graphs["prefill"], lm.graphs["decode"], codebooks)
-    return lm
+        install_codebooks(
+            program.graphs["prefill"], program.graphs["decode"], codebooks
+        )
+    return program

@@ -14,7 +14,7 @@ This implements training of popular model architectures, such as ResNet, AlexNet
 To run MobileNet inference, run `main.py` with the following command:
 
 ```bash
-python examples/imagenet/main.py /data/datasets/ImageNet_Pytorch/ -a mobilenet_v2 --pretrained --evaluate --bn_folding --calibration_steps 10 --gpu 0
+python examples/imagenet/main.py --vector_unit_dtype float32 /data/datasets/ImageNet_Pytorch/ -a mobilenet_v2 --pretrained --evaluate --bn_folding --calibration_steps 10 --gpu 0
 ```
 
 ## Training
@@ -22,13 +22,13 @@ python examples/imagenet/main.py /data/datasets/ImageNet_Pytorch/ -a mobilenet_v
 To train a model, run `main.py` with the desired model architecture and the path to the ImageNet dataset:
 
 ```bash
-python main.py -a resnet18 [imagenet-folder with train and val folders]
+python main.py --vector_unit_dtype float32 -a resnet18 [imagenet-folder with train and val folders]
 ```
 
 The default learning rate schedule starts at 0.1 and decays by a factor of 10 every 30 epochs. This is appropriate for ResNet and models with batch normalization, but too high for AlexNet and VGG. Use 0.01 as the initial learning rate for AlexNet or VGG:
 
 ```bash
-python main.py -a alexnet --lr 0.01 [imagenet-folder with train and val folders]
+python main.py --vector_unit_dtype float32 -a alexnet --lr 0.01 [imagenet-folder with train and val folders]
 ```
 
 ## Quantization-Aware Training (QAT)
@@ -36,13 +36,13 @@ python main.py -a alexnet --lr 0.01 [imagenet-folder with train and val folders]
 To perform quantization-aware training:
 
 ```bash
-python examples/imagenet/main.py /data/datasets/ImageNet_Pytorch/ -a mobilenet_v2 --pretrained -b 64 --lr 1e-4 --bn_folding --calibration_steps 10 --activation int8,qs=per_tensor_symmetric --weight int8,qs=per_tensor_symmetric --bias int24 --gpu 0
+python examples/imagenet/main.py --vector_unit_dtype float32 /data/datasets/ImageNet_Pytorch/ -a mobilenet_v2 --pretrained -b 64 --lr 1e-4 --bn_folding --calibration_steps 10 --activation int8,qs=per_tensor_symmetric --weight int8,qs=per_tensor_symmetric --accumulation_dtype int24 --gpu 0
 ```
 
 To run inference on trained QAT model:
 
 ```bash
-python examples/imagenet/main.py /data/datasets/ImageNet_Pytorch/ -a mobilenet_v2 --pretrained -b 64 --evaluate --resume [path to qat checkpoint] --bn_folding --calibration_steps 10 --activation int8,qs=per_tensor_symmetric --weight int8,qs=per_tensor_symmetric --bias int24 --gpu 0
+python examples/imagenet/main.py --vector_unit_dtype float32 /data/datasets/ImageNet_Pytorch/ -a mobilenet_v2 --pretrained -b 64 --evaluate --resume [path to qat checkpoint] --bn_folding --calibration_steps 10 --activation int8,qs=per_tensor_symmetric --weight int8,qs=per_tensor_symmetric --accumulation_dtype int24 --gpu 0
 ```
 
 ## Use Dummy Data
@@ -50,7 +50,7 @@ python examples/imagenet/main.py /data/datasets/ImageNet_Pytorch/ -a mobilenet_v
 ImageNet dataset is large and time-consuming to download. To get started quickly, run `main.py` using dummy data by "--dummy". It's also useful for training speed benchmark. Note that the loss or accuracy is useless in this case.
 
 ```bash
-python main.py -a resnet18 --dummy
+python main.py --vector_unit_dtype float32 -a resnet18 --dummy
 ```
 
 ## Multi-processing Distributed Data Parallel Training
@@ -60,7 +60,7 @@ You should always use the NCCL backend for multi-processing distributed training
 ### Single node, multiple GPUs:
 
 ```bash
-python main.py -a resnet50 --dist-url 'tcp://127.0.0.1:FREEPORT' --dist-backend 'nccl' --multiprocessing-distributed --world-size 1 --rank 0 [imagenet-folder with train and val folders]
+python main.py --vector_unit_dtype float32 -a resnet50 --dist-url 'tcp://127.0.0.1:FREEPORT' --dist-backend 'nccl' --multiprocessing-distributed --world-size 1 --rank 0 [imagenet-folder with train and val folders]
 ```
 
 ### Multiple nodes:
@@ -68,13 +68,13 @@ python main.py -a resnet50 --dist-url 'tcp://127.0.0.1:FREEPORT' --dist-backend 
 Node 0:
 
 ```bash
-python main.py -a resnet50 --dist-url 'tcp://IP_OF_NODE0:FREEPORT' --dist-backend 'nccl' --multiprocessing-distributed --world-size 2 --rank 0 [imagenet-folder with train and val folders]
+python main.py --vector_unit_dtype float32 -a resnet50 --dist-url 'tcp://IP_OF_NODE0:FREEPORT' --dist-backend 'nccl' --multiprocessing-distributed --world-size 2 --rank 0 [imagenet-folder with train and val folders]
 ```
 
 Node 1:
 
 ```bash
-python main.py -a resnet50 --dist-url 'tcp://IP_OF_NODE0:FREEPORT' --dist-backend 'nccl' --multiprocessing-distributed --world-size 2 --rank 1 [imagenet-folder with train and val folders]
+python main.py --vector_unit_dtype float32 -a resnet50 --dist-url 'tcp://IP_OF_NODE0:FREEPORT' --dist-backend 'nccl' --multiprocessing-distributed --world-size 2 --rank 1 [imagenet-folder with train and val folders]
 ```
 
 ## Usage

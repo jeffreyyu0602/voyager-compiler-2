@@ -6,6 +6,9 @@ import torch
 import torch._dynamo.repro.after_aot as after_aot
 import torch.nn.functional as F
 from torch.library import Library, impl
+from torch.nn.modules.utils import _pair
+
+from voyager_compiler.ops.mx_utils import _reshape_to_blocks, _shared_exponents
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +155,11 @@ def vmap(
     input: torch.Tensor, qmap: torch.Tensor, chunk_size=1024 * 1024
 ) -> torch.Tensor:
     input_dtype = input.dtype
+    if input_dtype == torch.float16:
+        raise NotImplementedError(
+            "vmap: the table holds one row per bfloat16 bit pattern, and a "
+            "float16 input has no table of its own"
+        )
 
     if input.dtype != torch.bfloat16:
         input = input.to(torch.bfloat16)
@@ -261,7 +269,14 @@ def encode(
 
     Raises:
         ValueError: The codebook's grid does not fit the tensor.
+        NotImplementedError: ``input`` is float16.
     """
+    if input.dtype == torch.float16:
+        raise NotImplementedError(
+            "encode: an element rounds to bfloat16 first, as a lookup table "
+            "indexed by bfloat16 bit patterns does, and a float16 input has "
+            "no such table"
+        )
     edges = bounds
     if edges is None:
         edges = (codebook[..., :-1] + codebook[..., 1:]) / 2
@@ -360,7 +375,7 @@ def _philox(counter: torch.Tensor, seed: torch.Tensor) -> torch.Tensor:
     return torch.stack([c0, c1, c2, c3], -1)
 
 
-def _random_bytes(seed: torch.Tensor, shape, device) -> torch.Tensor:
+def philox_bytes(seed: torch.Tensor, shape, device) -> torch.Tensor:
     """Eight random bits for each element of a ``shape`` tensor.
 
     Element ``i`` in flat order takes byte ``i % 4``, least significant
@@ -422,7 +437,7 @@ def _stochastic_round(
 
     Transformer Engine's rule: an element ``x`` between levels ``near``,
     the one nearer zero, and ``far`` rounds to ``far`` when its eight
-    random bits ``r`` (``_random_bytes``) satisfy
+    random bits ``r`` (``philox_bytes``) satisfy
     ``|x| + r / 256 * |far - near| >= |far|``, and to ``near`` otherwise,
     so the rounding is unbiased to 1/256 of the gap.  An element on a level
     keeps it; one past the outermost levels saturates.
@@ -439,7 +454,7 @@ def _stochastic_round(
     """
     levels = qmap_levels(qmap) if qmap.numel() == QMAP_SIZE else qmap
     value, low, high = _neighbors(input.float(), levels.float())
-    noise = _random_bytes(seed, input.shape, input.device) / 256
+    noise = philox_bytes(seed, input.shape, input.device) / 256
     near = torch.where(value < 0, high, low)
     far = torch.where(value < 0, low, high)
     rounds_away = value.abs() + noise * (high - low) >= far.abs()
@@ -621,8 +636,6 @@ def conv2d_mx(
     layout: str = DEFAULT_TENSOR_LAYOUT,
     out_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
-    from voyager_compiler.codegen.node_info import _pair
-
     input = _dequantize_mx(input, input_scale, input_code, block_size)
     weight = _dequantize_mx(weight, weight_scale, weight_code, block_size)
 
@@ -730,12 +743,14 @@ def _(
     bias: torch.Tensor = None,
     **kwargs,
 ):
+    # As the op, in its input's dtype unless given one, whatever float
+    # stores its weight's codes.
     return torch.ops.quantized_ops.linear(
         input,
         weight,
         bias,
         layout=kwargs.get("layout", LINEAR_LAYOUT),
-        out_dtype=kwargs.get("out_dtype"),
+        out_dtype=kwargs.get("out_dtype") or input.dtype,
     )
 
 
@@ -811,11 +826,13 @@ def _(
     other: torch.Tensor,
     **kwargs,
 ):
+    # As the op, in its input's dtype unless given one, whatever float
+    # stores the other operand's codes.
     return torch.ops.quantized_ops.matmul(
         self,
         other,
         layout=kwargs.get("layout", MATMUL_LAYOUT),
-        out_dtype=kwargs.get("out_dtype"),
+        out_dtype=kwargs.get("out_dtype") or self.dtype,
     )
 
 
@@ -972,13 +989,6 @@ def calculate_mx_qparam(
     scale_qmap: Optional[torch.Tensor] = None,
     global_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    # Deferred to break a real cycle: ``quantization`` imports this module for
-    # the ops, so it cannot be imported here at module scope.
-    from voyager_compiler.quantization.mx_utils import (
-        _reshape_to_blocks,
-        _shared_exponents,
-    )
-
     assert block_size > 0
 
     # Make sure axes is a list of non-negative numbers
@@ -1254,10 +1264,6 @@ def quantize_affine(
     Returns:
         ``(scale, zero_point, value)``.
     """
-    # Deferred to break a real cycle: ``quantization`` imports this module for
-    # the ops, so it cannot be imported here at module scope.
-    from voyager_compiler.quantization.mx_utils import _reshape_to_blocks
-
     assert block_size > 0
 
     (axis,) = axes
@@ -1306,10 +1312,9 @@ def _pad_csr(
 
     # Overflow cannot raise here: ``ShapeProp(recurse=True)`` stamps a nest by
     # running both ``cond`` branches and one ``while_loop`` iteration from the
-    # carried *initial* values, so a tiled quantize is propagated over an
-    # accumulator no step has written yet and reads uninitialized memory as
-    # nearly all-outlier.  A block's capacity is its share of the declared
-    # stream, and a block holding more is truncated, as the hardware does.
+    # carried *initial* values, so a CSR is propagated over buffers no step
+    # has written yet.  ``filter_outlier`` never overflows its capacity; a
+    # ``slice_csr_tensor`` slice holding more keeps its first entries.
     logger.warning(
         f"Number of outliers {nse} exceeds capacity {max_nnz}; "
         f"{nse - max_nnz} dropped."
@@ -1323,27 +1328,51 @@ def _pad_csr(
 def filter_outlier(
     input: torch.Tensor, threshold: float, max_pct: float = 0.01
 ) -> Tuple[torch.Tensor]:
-    """Filter out outliers in the input tensor based on a threshold.
+    """Split each matrix of ``input`` into a CSR of outliers and a dense rest.
+
+    The matrix is the last two dims; leading dims are a batch, each element
+    with its own CSR.  An outlier is an element whose magnitude exceeds
+    ``threshold``, as the vector unit's outlier filter tests it.  A
+    matrix's CSR holds ``int(rows * cols * max_pct)`` entries: its first
+    outliers in row-major order go there and are zeroed in the dense
+    part.  Once the CSR is full, filtering stops: the later
+    outliers stay in the dense part, which the caller quantizes with them.
 
     Args:
-        input (torch.Tensor): Input tensor.
-        threshold (float): Threshold for filtering out outliers.
+        input: Tensor whose last two dims are the matrix.
+        threshold: Magnitude above which an element is an outlier.
+        max_pct: Fraction of each matrix its CSR holds.
 
     Returns:
-        torch.Tensor: Filtered tensor.
+        ``(data, indices, indptr, inliers)``: the CSR's values and column
+        indices, padded to its capacity with 0 and -1; its row pointers; and
+        ``input`` with the CSR's outliers zeroed.
     """
-    is_outlier = torch.abs(input) >= threshold
-    inlier = torch.where(is_outlier, 0, input)
-    outliers = torch.where(is_outlier, input, 0)
-
-    sparsity = (1 - torch.sum(is_outlier) / input.numel()) * 100
-    logger.info(f"Outlier sparsity level: {sparsity:.2f}%")
-
     batch_shape = input.shape[:-2]
     mat_shape = input.shape[-2:]
     max_nnz = int(math.prod(mat_shape) * max_pct)
-
     num_batches = int(math.prod(batch_shape))
+
+    # The compiler's rule, which a tiled kernel applies per block with the
+    # block's share as ``max_pct``: the first outliers in row-major order --
+    # the order the vector unit's outlier filter scans a block in -- fill
+    # the CSR and the rest stay dense.  The filter today zeroes every
+    # outlier and bounds no count, so the RTL may need to change to match.
+    is_outlier = torch.abs(input) > threshold
+    outlier_rank = torch.cumsum(is_outlier.reshape(num_batches, -1), dim=-1)
+    in_csr = is_outlier & (outlier_rank <= max_nnz).reshape(input.shape)
+    inlier = torch.where(in_csr, 0, input)
+    outliers = torch.where(in_csr, input, 0)
+
+    outlier_count = int(torch.sum(is_outlier))
+    left_dense = outlier_count - int(torch.sum(in_csr))
+    if left_dense:
+        logger.warning(
+            f"{left_dense} of {outlier_count} outliers exceed a CSR capacity "
+            f"of {max_nnz} per matrix; left in the dense part."
+        )
+    sparsity = (1 - outlier_count / input.numel()) * 100
+    logger.info(f"Outlier sparsity level: {sparsity:.2f}%")
 
     outliers_flat = outliers.reshape(num_batches, *mat_shape)
 
@@ -1430,7 +1459,8 @@ def quantize_mx_outlier(
         output_code: What a codebook emits per entry, in place of the
             entry itself; ignored when ``qmap`` is a lookup table.
         threshold: Magnitude above which an element is an outlier.
-        max_pct: Fraction of the matrix the CSR is sized to hold.
+        max_pct: Fraction of the matrix the CSR holds; outliers past it
+            stay in the inliers and are quantized with them.
         indptr_offset: Value the returned row pointers start from, so a
             tile's CSR can extend one that is already partly built. The
             consumer subtracts ``indptr[0]`` to recover data positions.

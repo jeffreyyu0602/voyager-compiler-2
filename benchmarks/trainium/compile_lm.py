@@ -1,10 +1,10 @@
 """Compile a causal LM's prefill or decode step for one Trainium NeuronCore.
 
 Voyager compiles the step as it would for its own accelerator -- exported,
-quantized and transformed the way ``scripts/compile_model.py`` does, tiled under
-``TrainiumModel``, bufferized and planned -- and writes ``model.txt`` to
-``--out``; ``translate`` turns it into NKI there, beside ``tensors.pt``, the
-value of every HBM box as the bufferized graph computes it (check the
+quantized and transformed as ``scripts/compile_model.py clm`` does, tiled
+under ``TrainiumModel``, bufferized and planned -- and writes ``model.txt``
+to ``--out``; ``translate`` turns it into NKI there, beside ``tensors.pt``,
+the value of every HBM box as the bufferized graph computes it (check the
 translation with ``backend/trainium/runtime/check.py``).
 
     python benchmarks/trainium/compile_lm.py \\
@@ -16,9 +16,9 @@ graph's ``scaled_dot_product_attention``) unless ``--attention eager``
 decomposes it into matmul / softmax / matmul.
 
 The layouts are Trainium's ``LAYOUT`` unless ``--tensor_layout``,
-``--gemm_layout`` or ``--gemv_layout`` says otherwise: ``--gemm_layout
-'xc,ck->xk'`` keeps the activations between GEMMs row-major (quote the
-value: ``>`` is a shell redirect).
+``--gemm_layout``, ``--gemv_layout`` or ``--weight_layout`` says otherwise
+(quote a GEMM layout: ``>`` is a shell redirect); the activations between
+GEMMs are K-major unless ``--row_major_activations`` keeps them row-major.
 
 ``--dtype fp8`` quantizes the linear layers' activations and weights, per
 tensor, to the E4M3 Trn2 multiplies natively: the IEEE format
@@ -28,93 +28,86 @@ the way Trn3's ``quantize_mx`` sets it, 2**(floor(log2(amax)) - 7): that is
 ``qmax=240``, since the offset is floor(log2(qmax)).  ``--dtype mxfp8_e5m2``
 is the same in E5M2, 2**(floor(log2(amax)) - 14), ``qmax=16384``.
 Attention and the rest stay BF16.
+
+This script translates its flags onto ``compile_model.py clm``.
 """
 
 import argparse
-import json
 import os
 import sys
-
-import torch
-from torch.utils._pytree import tree_flatten
 
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../scripts")
 )
-from compile_model import FUSION_PATTERNS  # noqa: E402
-from models import clm  # noqa: E402
-from models.compile_steps import (  # noqa: E402
-    get_compile_args,
-    get_transform_args,
+import compile_model  # noqa: E402
+
+from voyager_compiler.backend.trainium import LAYOUT  # noqa: E402
+from voyager_compiler.cli_args import add_layout_args  # noqa: E402
+from voyager_compiler.codegen.fusion.kernel_fusion import (  # noqa: E402
+    DEFAULT_BENCHMARK_FUSION,
 )
 
-from voyager_compiler import (  # noqa: E402
-    ShapeProp,
-    compile,
-    fake_like,
-    get_default_quantizer,
-    transform,
-)
-from voyager_compiler.backend.trainium import (  # noqa: E402
-    LAYOUT,
-    TRN2,
-    TRN3,
-    immediates,
-    kernel_nodes,
-    predicted_seconds,
-    record,
-    translate,
-)
-from voyager_compiler.cli_args import (  # noqa: E402
-    add_compile_args,
-    add_layout_args,
-    add_quantization_args,
-)
-
-TARGETS = {"trn2": TRN2, "trn3": TRN3}
+TARGETS = ("trn2", "trn3")
 DTYPES = {
     "bf16": None,
     "fp8": "fp8_e4m3_ieee,qs=per_tensor_symmetric",
     "mxfp8": "fp8_e4m3,qs=microscaling,bs=32,pot=1,qmax=240",
     "mxfp8_e5m2": "fp8_e5m2,qs=microscaling,bs=32,pot=1,qmax=16384",
 }
-# The accumulation of a scaled GEMM, which its bias spec names: TensorE sums
-# into float32 PSUM.
-ACCUMULATION = "fp32"
 
 
-def voyager_args(args, config):
-    """The ``compile_model.py`` arguments the export helpers read: its
-    defaults, the BF16 LLM flags ``run_ci.py`` compiles with, the layouts
-    and the design point."""
-    parser = argparse.ArgumentParser()
-    add_quantization_args(parser)
-    add_compile_args(parser)
-    voyager = parser.parse_args([])
-    voyager.model = "clm"
-    voyager.stage = args.phase
-    voyager.kv_cache = None
-    voyager.model_name_or_path = args.model
-    voyager.context_length = args.context
-    voyager.num_hidden_layers = args.layers
-    voyager.attn_implementation = args.attention
-    voyager.bf16 = True
-    voyager.remove_fp32_casts = True
-    voyager.qconfig = None
-    voyager.quantize_attention_mask = False
-    voyager.residual_length = None
-    voyager.decode_tokens = 1
-    voyager.debug = False
-    voyager.model_output_dir = args.out
-    voyager.dump_tensors = False
-    voyager.tensor_layout = args.tensor_layout
-    voyager.gemm_layout = args.gemm_layout
-    voyager.gemv_layout = args.gemv_layout
-    voyager.merge_linears = args.merge_linears
-    # The decode cache is sized in whole vector-lane groups of this core.
-    voyager.pe_array_size = config.pe_array_size
-    voyager.vector_unit_width = config.vector_unit_width
-    return voyager
+def compile_model_argv(args):
+    """The ``compile_model.py`` command line of ``args``: the step at
+    ``run_ci.py``'s BF16 LLM flags, the layouts given, and under a
+    ``--dtype`` the linear layers alone quantized, accumulating in
+    float32."""
+    argv = [
+        "clm",
+        "--model_name_or_path",
+        args.model,
+        "--stage",
+        args.phase,
+        "--context_length",
+        str(args.context),
+        "--attn_implementation",
+        args.attention,
+        "--target",
+        args.target,
+        "--model_output_dir",
+        args.out,
+        "--remove_fp32_casts",
+        "--tensor_layout",
+        args.tensor_layout,
+        "--gemm_layout",
+        args.gemm_layout,
+        "--gemv_layout",
+        args.gemv_layout,
+        "--weight_layout",
+        args.weight_layout,
+    ]
+    if args.layers is not None:
+        argv += ["--num_hidden_layers", str(args.layers)]
+    spec = DTYPES[args.dtype]
+    # Required by compile_model.py; a Trainium core reads none
+    # (``TrainiumConfig``), so it names the step's GEMM dtype.
+    argv += [
+        "--matrix_input_dtype",
+        "bfloat16" if spec is None else spec.split(",")[0],
+    ]
+    if spec is not None:
+        argv += ["--activation", spec, "--weight", spec]
+        # The core accumulates in float32 PSUM (``TrainiumConfig``), which
+        # stores the bias in float32 too.
+        argv.append("--quantize_linears_only")
+    if args.merge_linears:
+        argv.append("--merge_linears")
+    if not args.benchmark_fusion:
+        argv.append("--no-benchmark_fusion")
+    if args.no_reference:
+        argv.append("--no_reference")
+    if args.row_major_activations:
+        argv.append("--row_major_activations")
+    return argv
 
 
 def main():
@@ -136,62 +129,26 @@ def main():
         "(merge_sibling_linears)",
     )
     parser.add_argument(
+        "--benchmark_fusion",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_BENCHMARK_FUSION,
+        help="search and price every kernel merge as grouping tries it "
+        "(compile_model.py's flag)",
+    )
+    parser.add_argument(
         "--no-reference",
         action="store_true",
         help="keep only the inputs and parameters, not every step's result",
     )
     add_layout_args(parser)
+    parser.add_argument(
+        "--row_major_activations",
+        action="store_true",
+        help="keep the activations between GEMMs row-major, so each GEMM "
+        "transposes its own (TrainiumConfig.kmajor_activations off)",
+    )
     parser.set_defaults(**LAYOUT)
-    args = parser.parse_args()
-
-    torch.manual_seed(0)
-    torch.set_grad_enabled(False)
-    config = TARGETS[args.target]
-    voyager = voyager_args(args, config)
-
-    model, tokenizer = clm.load_model(voyager)
-    spec = DTYPES[args.dtype]
-    quantizer = get_default_quantizer(
-        input_activation=spec,
-        weight=spec,
-        bias=ACCUMULATION if spec is not None else None,
-    )
-    # Attention's matmuls stay BF16.
-    quantizer.set_object_type(torch.ops.aten.matmul.default, None)
-    gm, example_kwargs = clm.quantize_stage(
-        model, tokenizer, quantizer, voyager
-    )
-    example_args = ()
-    # Stamp dtypes for remove_fp32_casts without running the model.
-    flat_args, _ = tree_flatten((example_args, example_kwargs))
-    ShapeProp(gm).propagate(*map(fake_like, flat_args))
-    transform_args = get_transform_args(voyager, FUSION_PATTERNS)
-    compile_args = get_compile_args(voyager)
-    transform_args["config"] = config
-    compile_args["config"] = config
-    # The flash attention's causal table is the additive fill.
-    compile_args["bool_mask"] = False
-    transform(gm, example_args, example_kwargs, **transform_args)
-    nodes = kernel_nodes(gm)
-    model = compile(gm, example_args, example_kwargs, **compile_args)
-    # Saved first, so the translation can be redone without compiling.
-    values = immediates(gm, model)
-    with open(os.path.join(args.out, "immediates.json"), "w") as f:
-        json.dump(values, f)
-    # Saved before translating, so a step the translator rejects still has
-    # its prediction.
-    predicted = predicted_seconds(nodes, config)
-    total = sum(predicted)
-    with open(os.path.join(args.out, "predicted.json"), "w") as f:
-        json.dump({"total_s": total, "kernels_s": predicted}, f, indent=1)
-    manifest = translate(model, args.out, config, values)
-    kernels = [s for s in manifest["steps"] if s["kernel"] is not None]
-    path = os.path.join(args.out, "tensors.pt")
-    record(gm, flat_args, manifest, path, steps=not args.no_reference)
-    print(
-        f"{len(kernels)} kernel calls, predicted "
-        f"{total * 1e3:.3f} ms -> {args.out}"
-    )
+    compile_model.main(compile_model_argv(parser.parse_args()))
 
 
 if __name__ == "__main__":

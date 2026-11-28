@@ -90,6 +90,8 @@ message ScalarValue {
   ScalarType type = 5;
 }
 
+// A value with nothing set stands for an absent entry: an index_put's whole
+// dim among its indices.
 message ScalarValueList {
   repeated ScalarValue values = 1;
 }
@@ -133,6 +135,8 @@ message TensorBoxRef {
   repeated int64 output_shape = 5;
 }
 
+// A reference with no box stands for an absent entry: an index_put's whole
+// dim among its indices.
 message TensorBoxRefList {
   repeated TensorBoxRef values = 1;
 }
@@ -165,6 +169,10 @@ message Argument {
 //
 // A scalar-producing operation defines a scalar SSA value with the given name
 // and type.
+//
+// Outputs are read by position: an operation of several results lists them
+// in result order.  A result of a host operation that nothing stores is
+// listed with no result_type: the control processor computes and drops it.
 message Output {
   // Name of the logical operation result.
   //
@@ -219,11 +227,29 @@ message PrimOp {
 // no memory.
 //
 // pattern names the instruction form the chain is, one of the target's
-// fused patterns, and the target's translator emits the chain as that form.
-// It is unset on a chain the target lowers as any other fusion.
+// instruction forms, and instruction states that instruction by role, so the
+// target's translator emits it from these fields without reading op_list.
+// Both are unset on a chain the target lowers as any other fusion (always on
+// Voyager).
 message PrimOpList {
   repeated PrimOp op_list = 1;
   optional string pattern = 2;
+  optional Instruction instruction = 3;
+}
+
+// One instruction of the target's ISA, as the compiler matched it, by role.
+//
+// operators: the op each operator role applies, as PrimOp.target (e.g. op0,
+// op1, reduce_op, function, matmul).
+// operands: what each operand role reads, as the op's argument (e.g. data,
+// operand0, operand1, bias, partial, and a matmul's own keywords). A role
+// whose argument the op leaves unset is absent.
+// results: the destination each result role writes (e.g. dst, reduce_res),
+// one of the fused op's Operation.outputs.
+message Instruction {
+  map<string, string> operators = 1;
+  map<string, Argument> operands = 2;
+  map<string, TensorBoxRef> results = 3;
 }
 
 
@@ -392,17 +418,13 @@ message LevelTiling {
   repeated LoopBound loop_bounds = 1;
 }
 
-message LevelAccessCount {
-  uint64 input_access_count = 1;
-  uint64 output_access_count = 2;
-  uint64 weight_access_count = 3;
-}
-
 message Tiling {
   string name = 1;
 
   repeated LevelTiling level_tilings = 2;
-  repeated LevelAccessCount level_access_counts = 3;
+
+  // Was level_access_counts.
+  reserved 3;
 }
 
 

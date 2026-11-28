@@ -1,22 +1,31 @@
-import collections.abc
 import logging
 import math
 import operator
-import re
-from itertools import repeat
-from typing import Any, Optional, Tuple
+from dataclasses import dataclass
+from typing import Mapping, Optional, Tuple
 
 import torch
 from torch.fx import GraphModule, Node
-from torch.fx.operator_schemas import normalize_function
 
-# Re-exported: both predicates are generated from the Core ATen IR by
-# ``tools/gen_aten_classifier.py`` and are imported from here across codegen.
+# Re-exported: both predicates read the op classes ``aten_classifier``
+# writes down, and are imported from here across codegen.
 from voyager_compiler.codegen.aten_classifier import (  # noqa: F401
     is_compute_op,
     is_elementwise_op,
 )
-from voyager_compiler.ops.layout import LINEAR_LAYOUT, MATMUL_LAYOUT, GemmLayout
+from voyager_compiler.ops import is_conv2d, is_gemm_op, is_linear, is_matmul
+from voyager_compiler.ops.layout import (
+    LINEAR_LAYOUT,
+    MATMUL_LAYOUT,
+    NHWC_OP_VARIANTS,
+    GemmLayout,
+)
+from voyager_compiler.quantization import QuantizedDtype, parse_dtype
+from voyager_compiler.shape_prop import (
+    FUNCTIONAL_WRITES,
+    get_arg_value,
+    written_operands,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +39,23 @@ INT64_MAX = torch.iinfo(torch.int64).max
 QMAP_PARAMS = {"qmap", "scale_qmap", "input_qmap", "output_qmap"}
 CODEBOOK_PARAMS = {"code", "input_code", "weight_code", "output_code"}
 QUANT_PARAMS = QMAP_PARAMS | CODEBOOK_PARAMS
+
+# The kwargs holding the MX scale and code table of each operand a matrix op
+# reads, by position: a GEMM's input and weight, an attention's query, key
+# and value.  A plain attention, and a split cache's residual operands,
+# have none.
+_GEMM_OPERAND_KWARGS = {
+    0: ("input_scale", "input_code"),
+    1: ("weight_scale", "weight_code"),
+}
+_OPERAND_KWARGS = {
+    torch.ops.aten.scaled_dot_product_attention.default: {},
+    torch.ops.quantized_ops.sdpa_mx.default: {
+        0: ("query_scale", "input_code"),
+        1: ("key_scale", "weight_code"),
+        2: ("value_scale", "weight_code"),
+    },
+}
 
 # Positional arg holding the axes a quantize blocks along, per op.
 AXES_ARG_INDEX_MAP = {
@@ -51,12 +77,17 @@ DYNAMIC_QUANTIZE_OPS = frozenset(
     }
 )
 
+# The calibrated quantize and dequantize, which take their qparams as
+# operands.
+CALIBRATED_QDQ_OPS = frozenset(
+    {
+        torch.ops.quantized_ops.quantize.default,
+        torch.ops.quantized_ops.dequantize.default,
+    }
+)
 # The whole quantize family: ops that re-encode a tensor -- change its dtype
 # and qparams -- rather than combine it with another.
-QUANTIZE_FAMILY_OPS = DYNAMIC_QUANTIZE_OPS | {
-    torch.ops.quantized_ops.quantize.default,
-    torch.ops.quantized_ops.dequantize.default,
-}
+QUANTIZE_FAMILY_OPS = DYNAMIC_QUANTIZE_OPS | CALIBRATED_QDQ_OPS
 
 # The layer norms, RMS norms and softmaxes, in every form a graph spells
 # them: the model's op and the one a training graph's decomposition leaves.
@@ -83,11 +114,26 @@ SOFTMAX_OPS = frozenset(
 # --------------------------------------------------------------------------
 
 
+def out_of_place(target):
+    """The out-of-place overload of an in-place aten op (``add_.Tensor``
+    -> ``add.Tensor``); ``target`` itself when it is no in-place op or has
+    no such twin."""
+    if not isinstance(target, torch._ops.OpOverload):
+        return target
+    namespace, _, name = target._schema.name.partition("::")
+    if not name.endswith("_") or name.startswith("_"):
+        return target
+    packet = getattr(getattr(torch.ops, namespace, None), name[:-1], None)
+    if packet is None:
+        return target
+    return getattr(packet, target._overloadname, target)
+
+
 def get_anchor_node(node):
-    """The compute anchor of ``node``: for a fused ``call_module`` (its submodule
-    in ``node.meta['submodule']``, set at fusion), the GEMM/conv/pool/pointwise
-    op inside the submodule (``None`` if it has none); for any other node,
-    ``node`` itself.
+    """The compute anchor of ``node``: for a fused ``call_module`` (its
+    submodule in ``node.meta['submodule']``, set at fusion), the
+    GEMM/conv/pool/pointwise op inside the submodule (``None`` if it has
+    none); for any other node, ``node`` itself.
     """
     if node.op != "call_module":
         return node
@@ -106,21 +152,6 @@ def get_anchor_node(node):
     return anchor_node
 
 
-def tail_targets(node) -> tuple:
-    """The targets of the arithmetic ops a fused ``node`` runs after its
-    anchor, in order; none for a bare op."""
-    submod = node.meta.get("submodule")
-    if node.op != "call_module" or submod is None:
-        return ()
-    ops = [n for n in submod.graph.nodes if n.op == "call_function"]
-    anchor = get_anchor_node(node)
-    if anchor not in ops:
-        return ()
-    return tuple(
-        n.target for n in ops[ops.index(anchor) + 1 :] if is_compute_op(n)
-    )
-
-
 def bound_operands(node, submod) -> dict:
     """Each ``submod`` placeholder -> the operand ``node`` binds to it.
 
@@ -137,6 +168,12 @@ def bound_operands(node, submod) -> dict:
         return {}
     placeholders = [n for n in submod.graph.nodes if n.op == "placeholder"]
     return dict(zip(placeholders, node.all_input_nodes))
+
+
+def is_computed_from_no_input(node: Node) -> bool:
+    """Does the model compute ``node`` from no graph input (no placeholder
+    among ``node`` and its ``ancestors``)?"""
+    return not any(a.op == "placeholder" for a in ancestors(node) | {node})
 
 
 def ancestors(node: Node) -> set:
@@ -205,36 +242,57 @@ def require_allocation(node: torch.fx.Node) -> bool:
 # --------------------------------------------------------------------------
 
 
-def is_gemm_op(node: Node) -> bool:
-    return is_conv2d(node) or is_linear(node) or is_matmul(node)
-
-
-def is_conv2d(node: Node) -> bool:
-    return node.target in [
-        torch.ops.aten.conv2d.default,
-        torch.ops.quantized_ops.conv2d.default,
-        torch.ops.quantized_ops.conv2d_mx.default,
-    ]
-
-
 def is_depthwise_conv(node: Node) -> bool:
     return is_conv2d(node) and get_arg_value(node, 6, "groups", 1) != 1
 
 
-def is_linear(node: Node) -> bool:
-    return node.target in [
-        torch.ops.aten.linear.default,
-        torch.ops.quantized_ops.linear.default,
-        torch.ops.quantized_ops.linear_mx.default,
-    ]
+def is_channels_last(node: Node) -> bool:
+    """Does ``node`` read and write its activations channels-last (NHWC):
+    a conv whose ``layout`` argument is ``"nhwc"``, or a pool's NHWC twin
+    (``NHWC_OP_VARIANTS``), as the data-layout pass makes them?"""
+    if is_conv2d(node):
+        return node.kwargs.get("layout") == "nhwc"
+    return node.target in NHWC_OP_VARIANTS.values()
 
 
-def is_matmul(node: Node) -> bool:
-    return node.target in [
-        torch.ops.aten.matmul.default,
-        torch.ops.quantized_ops.matmul.default,
-        torch.ops.quantized_ops.matmul_mx.default,
-    ]
+def result_dtypes(node: Node, count: int) -> list:
+    """What dtype is each of ``node``'s ``count`` results stored in?
+
+    A multi-output op with no dtype of its own keeps its results' stored
+    dtypes on the ``getitem`` picks of them.
+
+    Returns:
+        One entry per result: a dtype name, or ``None`` for a result
+        stored in the dtype it computes in.
+    """
+    dtypes = node.meta.get("dtype")
+    if isinstance(dtypes, (tuple, list)):
+        return list(dtypes)
+    if dtypes is None and count > 1:
+        picked = {
+            user.args[1]: user.meta.get("dtype")
+            for user in node.users
+            if user.target is operator.getitem
+        }
+        return [picked.get(position) for position in range(count)]
+    return [dtypes] * count
+
+
+def conv_reduction_dims(conv: Node) -> tuple:
+    """What does one output element of ``conv`` reduce over?
+
+    Returns:
+        ``(channels, kernel height, kernel width)``: the input channels of
+        one group and the kernel window.  A depthwise conv's weight stays
+        ``[K, C, kh, kw]`` under the ``nhwc`` layout; any other conv's is
+        ``[kh, kw, C, K]`` there.
+    """
+    weight = conv.args[1].shape
+    if is_channels_last(conv) and not is_depthwise_conv(conv):
+        kernel_h, kernel_w, channels = weight[0], weight[1], weight[2]
+    else:
+        channels, kernel_h, kernel_w = weight[1], weight[2], weight[3]
+    return channels, kernel_h, kernel_w
 
 
 def gemm_layout(node: Node) -> GemmLayout:
@@ -243,6 +301,13 @@ def gemm_layout(node: Node) -> GemmLayout:
     in."""
     native = MATMUL_LAYOUT if is_matmul(node) else LINEAR_LAYOUT
     return GemmLayout.parse(node.kwargs.get("layout", native))
+
+
+def set_gemm_layout(node: Node, **parts: str) -> None:
+    """Restate GEMM ``node``'s ``layout`` argument with ``parts`` -- its
+    ``activation``, ``weight`` or ``output`` layout -- replaced."""
+    layout = gemm_layout(node)._replace(**parts)
+    node.kwargs = {**node.kwargs, "layout": str(layout)}
 
 
 def reads_kmajor(node: Node) -> bool:
@@ -325,32 +390,14 @@ def is_fully_connected(node: Node) -> bool:
     return False
 
 
-def runs_on_vector_unit(node: Node) -> bool:
-    """Whether the toolchain maps GEMM ``node``, a dispatched op on its
-    tiles, wholly onto the vector unit: its ``input`` operand holds one row
-    (every dim but the last 1, at the operand's own shape) and is stored as
-    bfloat16.  This is ``map_operation``'s rule (``is_fc_layer`` and a
-    bfloat16 input select ``map_matrix_vector_multiply``, which emits vector
-    params only); the dtype is the one the IR carries for the operand, its
-    logical dtype when it has one.  Any other GEMM runs on the matrix-class
-    unit.
-    """
-    if not is_gemm_op(node):
-        return False
-    operand = get_arg_value(node, 0, "input")
-    if not isinstance(operand, Node):
-        return False
-    value = getattr(operand, "value", None)
-    if not isinstance(value, torch.Tensor):
-        value = operand.meta.get("val")
-    if not isinstance(value, torch.Tensor):
-        return False
-    if math.prod(value.shape[:-1]) != 1:
-        return False
-    dtype = operand.meta.get("dtype")
-    if not isinstance(dtype, str):
-        dtype = str(value.dtype).split(".")[1]
-    return dtype == "bfloat16"
+def operand_kwargs(node: Node, position: int):
+    """Which kwargs of matrix op ``node`` hold the MX scale and the code
+    table of its operand ``position`` (a GEMM's input 0 or weight 1, an
+    attention's query 0, key 1 or value 2)?  A pair of names, each None
+    for an operand that takes none (a plain attention's, a split cache's
+    residual)."""
+    kwargs = _OPERAND_KWARGS.get(node.target, _GEMM_OPERAND_KWARGS)
+    return kwargs.get(position, (None, None))
 
 
 def is_pooling(node: Node) -> bool:
@@ -376,49 +423,23 @@ def is_pooling(node: Node) -> bool:
     ]
 
 
-_SUMS = (torch.ops.aten.sum.dim_IntList, torch.ops.aten.mean.dim)
-
-
-def is_axis_reduction(node: Node) -> bool:
-    """``node`` sums or averages over some dims into a tensor, not a scalar:
-    a tile of its output reads each reduced dim whole."""
-    return node.target in _SUMS and len(node.shape) > 0
-
-
-def is_full_reduction(node: Node) -> bool:
-    """``node`` takes the max of a whole tensor, into one value: a tile of
-    its input folds into that value rather than making a tile of its own."""
-    return node.target is aten.amax.default and math.prod(node.shape) == 1
-
-
-def reduced_input_grid(node: Node) -> Optional[tuple]:
-    """For a ``sum`` / ``mean`` that drops the dims it reduces, the output
-    dim each input dim is tiled along, ``None`` for a reduced one, which is
-    read whole; ``None`` for any other op, whose operands right-align onto
-    its output."""
-    if node.target not in _SUMS or get_arg_value(node, 2, "keepdim", False):
-        return None
-    ndim = len(node.args[0].shape)
-    dims = get_arg_value(node, 1, "dim") or range(ndim)
-    reduced = {d % ndim for d in dims}
-    kept = iter(range(ndim - len(reduced)))
-    return tuple(None if d in reduced else next(kept) for d in range(ndim))
-
-
-def reduced_input_tiling(node: Node, tiling: tuple) -> tuple:
-    """``tiling``, over ``node``'s output, as the tiling of its operands: a
-    dim ``reduced_input_grid`` reads whole takes 1."""
-    grid = reduced_input_grid(node)
-    if grid is None:
-        return tiling
-    return tuple(1 if g is None else tiling[g] for g in grid)
-
-
 def is_reshape_op(node: Node) -> bool:
-    return node.target in [
-        torch.ops.aten.transpose.int,
-        torch.ops.aten.permute.default,
-    ]
+    """Is ``node`` a ``permute``?"""
+    return node.target == torch.ops.aten.permute.default
+
+
+def moves_only_unit_dims(node: Node) -> bool:
+    """Is ``node`` a ``permute`` that leaves every element where it was:
+    one that moves only dims of extent 1 (``[1, 1, 32, 64, 1]`` permuted
+    to ``[1, 1, 1, 32, 64]``)?"""
+    if node.target != torch.ops.aten.permute.default:
+        return False
+    shape = getattr(node.args[0], "shape", None)
+    if shape is None:
+        return False
+    rank = len(shape)
+    order = [d % rank for d in node.args[1] if shape[d] != 1]
+    return order == sorted(order)
 
 
 def is_prunable_op(node: Node) -> bool:
@@ -441,20 +462,19 @@ def is_prunable_op(node: Node) -> bool:
             return end >= node.args[0].shape[dim]
         return (start is None and end is None) or end == INT64_MAX
 
+    # An expand to sizes of 1 or -1 alone, at its input's rank: one of more
+    # dims (``expand(x, [1, -1, -1])`` of a 2-D ``x``) adds a dim.
     if node.target == torch.ops.aten.expand.default:
-        return all(x == 1 or x == -1 for x in node.args[1])
-
-    # Dropout is the identity when the probability is zero or at inference.
-    if node.target == torch.ops.aten.dropout.default:
-        return get_arg_value(node, 1, "p") == 0.0 or not get_arg_value(
-            node, 2, "train"
+        inp = node.args[0]
+        val = getattr(inp, "value", inp.meta.get("val"))
+        return (
+            isinstance(val, torch.Tensor)
+            and len(node.args[1]) == val.dim()
+            and all(x == 1 or x == -1 for x in node.args[1])
         )
 
     # A same-dtype cast is a pure pass-through.
-    if node.target in (
-        torch.ops.aten.to.dtype,
-        torch.ops.aten._to_copy.default,
-    ):
+    if node.target == torch.ops.aten._to_copy.default:
         dtype = get_arg_value(node, 1, "dtype")
         inp = node.args[0]
         val = getattr(inp, "value", inp.meta.get("val"))
@@ -477,10 +497,14 @@ def is_nop(node: Node) -> bool:
         shape = getattr(node.args[0], "shape", None)
         return shape is not None and shape[node.args[1]] == 1
 
+    # A clone to the contiguous format, core ATen's ``contiguous``, copies
+    # nothing on the accelerator: layout is logical, and a DMA reads through
+    # any strides.  The FX graph keeps it only to stay executable.
+    if node.target == torch.ops.aten.clone.default:
+        return node.kwargs.get("memory_format") == torch.contiguous_format
+
     return node.target in [
         torch.ops.aten.as_strided.default,
-        torch.ops.aten.contiguous.default,
-        torch.ops.aten.flatten.using_ints,
         torch.ops.aten.lift_fresh_copy.default,
         torch.ops.aten.reshape.default,
         torch.ops.aten.squeeze.dim,
@@ -496,8 +520,9 @@ def is_aliasing_op(node: Node) -> bool:
     that regroups or drops dims, computing nothing.  Such a node sitting
     *between* two fused compute stages breaks the single-iteration-space
     assumption and is relocated to the fused module's boundary by the
-    iteration-space normalizer (see ``iteration_space.py``).  A nop that also
-    preserves the shape (same in/out) can stay inside the fused chain.
+    iteration-space normalizer (see ``iteration_space.py``).  A nop
+    that also preserves the shape (same in/out) can stay inside the fused
+    chain.
     """
     if not is_nop(node):
         return False
@@ -507,6 +532,553 @@ def is_aliasing_op(node: Node) -> bool:
         and hasattr(inp, "shape")
         and tuple(node.shape) != tuple(inp.shape)
     )
+
+
+# --------------------------------------------------------------------------
+# Buffers and compute in a bufferized graph, as the passes after
+# bufferization read it.  The ``voyager.*`` ops are looked up at call time:
+# they are registered by ``bufferize.ops``, which imports this module.
+# --------------------------------------------------------------------------
+
+_WHILE_LOOP = torch.ops.higher_order.while_loop
+_COND = torch.ops.higher_order.cond
+
+
+def placeholder_nodes(gm: GraphModule) -> list:
+    """The placeholders of ``gm``, in order."""
+    return [n for n in gm.graph.nodes if n.op == "placeholder"]
+
+
+def subgraph_module(gm: GraphModule, target) -> Optional[GraphModule]:
+    """Which GraphModule of ``gm`` does ``target`` name: a loop body, a cond
+    branch or a fused submodule?  ``None`` if it names no GraphModule."""
+    try:
+        sub = gm.get_submodule(str(target))
+    except AttributeError:
+        return None
+    return sub if isinstance(sub, GraphModule) else None
+
+
+def produces_tensor(node: Node) -> bool:
+    """Does ``node`` yield a tensor (or a tuple holding one), as opposed to
+    an index, counter or SymInt from loop-counter arithmetic, which carries
+    no memory space?"""
+    return _holds_tensor(node.meta.get("val", getattr(node, "value", None)))
+
+
+def _holds_tensor(value) -> bool:
+    """Is ``value`` a tensor, or a tuple or list holding one?"""
+    if isinstance(value, (tuple, list)):
+        return any(isinstance(e, torch.Tensor) for e in value)
+    return isinstance(value, torch.Tensor)
+
+
+# The ops that convert a tensor to another dtype, in every form a graph
+# spells one: the exported model's ``to`` and the ``_to_copy`` /
+# ``convert_element_type`` of a training graph's decomposition.
+CAST_OPS = frozenset(
+    {
+        aten._to_copy.default,
+        torch.ops.prims.convert_element_type.default,
+    }
+)
+
+
+def is_float_cast(node: Node) -> bool:
+    """Is ``node`` a cast that converts one floating-point dtype into
+    another, such as float32 to bfloat16?  A kernel converts its result as
+    it writes it, so such a cast is an elementwise op like any other.  A
+    cast to or from an integer or bool dtype (an index, a mask) is not one,
+    and neither is a cast that keeps the dtype (``is_prunable_op``)."""
+    if node.op != "call_function" or node.target not in CAST_OPS:
+        return False
+    source = node.args[0] if node.args else None
+    if not isinstance(source, Node):
+        return False
+    source_value = getattr(source, "value", source.meta.get("val"))
+    result_value = getattr(node, "value", node.meta.get("val"))
+    if not isinstance(source_value, torch.Tensor):
+        return False
+    if not isinstance(result_value, torch.Tensor):
+        return False
+    return (
+        source_value.dtype.is_floating_point
+        and result_value.dtype.is_floating_point
+        and source_value.dtype != result_value.dtype
+    )
+
+
+def is_elementwise_node(node: Node) -> bool:
+    """Does ``node`` compute one result element from the elements at the
+    same position of its operands: an elementwise op (``is_elementwise_op``)
+    or a cast between floating-point dtypes (``is_float_cast``)?"""
+    return is_elementwise_op(node) or is_float_cast(node)
+
+
+def is_compute_node(node: Node) -> bool:
+    """Is ``node`` a tile-compute op subject to the destination-passing rule:
+    one that yields a tensor and performs arithmetic?  A fused
+    ``call_module`` is one compute op.
+
+    ``is_compute_op`` is an allowlist of ATen and quantized ops, so the
+    memory, control-flow and counter primitives around a kernel -- the
+    buffer producer ``alloc``, the ``zeros`` / ``ones`` fills, the
+    ``insert`` store, the async DMA and its ``async_wait``, the index
+    arithmetic (``increment_indices`` / ``delinearize_index``), the slot-read
+    ``select`` and the multi-output ``getitem`` -- are all excluded by not
+    being in it.
+    """
+    if not produces_tensor(node):
+        return False
+    return node.op == "call_module" or is_compute_op(node)
+
+
+def is_kernel_node(node: Node) -> bool:
+    """Is ``node``, in a graph not yet bufferized, an op that runs as a
+    kernel or inside one: a compute node, or a cast between floating-point
+    dtypes (``is_float_cast``)?  Inside a bufferized nest such a cast is not
+    a compute node of its own: it rides the store of the op that produces
+    its operand.
+    """
+    return is_compute_node(node) or is_float_cast(node)
+
+
+def owns_storage(node: Node) -> bool:
+    """Is ``node`` a buffer rather than a name for one: a model input, a
+    weight, an explicit ``voyager.alloc``, or a tensor the host materializes
+    outside the accelerator (a ``pad`` to the hardware unrolling, a slice, a
+    cast), which the memory plan gives an address like any other DRAM
+    buffer?"""
+    if node.op in ("placeholder", "get_attr"):
+        return True
+    if node.op != "call_function":
+        return False
+    return (
+        node.target is torch.ops.voyager.alloc.default or "memory" in node.meta
+    )
+
+
+def is_scalar_work(op: Node, values: Optional[Mapping] = None) -> bool:
+    """Is ``op`` a scalar compute op: a model op (an ``aten`` or
+    ``quantized_ops`` one) whose result and every tensor operand hold one
+    element, wherever they live -- DRAM, a scratchpad tile, another such
+    op's result?  The CPU runs it, in a kernel's nest too, and it is not
+    bufferized.  ``False`` for a view (``is_nop``) and for a store
+    (``store_destination``), which moves data.
+
+    Args:
+        op: The node.
+        values: What each node holds, for a graph whose nodes' own values
+            are not what they compute (a pass's ops carry their whole op's);
+            ``None`` reads each node's ``meta["val"]`` (else ``value``).
+    """
+    if op.op != "call_function" or is_nop(op):
+        return False
+    if getattr(op.target, "namespace", None) not in ("aten", "quantized_ops"):
+        return False
+    if store_destination(op) is not None:
+        return False
+
+    def value_of(node):
+        if values is not None:
+            return values.get(node)
+        return node.meta.get("val", getattr(node, "value", None))
+
+    operands = [value_of(n) for n in op.all_input_nodes]
+    tensors = [value_of(op)] + [v for v in operands if _holds_tensor(v)]
+    return all(isinstance(v, torch.Tensor) and v.numel() == 1 for v in tensors)
+
+
+def held_by_cpu(node) -> bool:
+    """Is ``node`` a scalar compute op's result (``is_scalar_work``) that
+    owns no storage (``owns_storage``, as one the program returns does),
+    which the CPU holds in a local variable and the IR names as a scalar?"""
+    return (
+        isinstance(node, Node)
+        and is_scalar_work(node)
+        and not owns_storage(node)
+    )
+
+
+# The in-place writes a bufferized graph stores into the buffer they name:
+# ``transform()`` makes every write functional, copying a buffer's final
+# contents back with a ``copy_`` (``functionalize_buffer_writes``), and
+# bufferization folds a scatter into a buffer back into one of these.
+STORE_OPS = (aten.copy_.default, aten.index_put_.default)
+# ``Node.meta`` key fusion leaves for the ``--debug`` group check
+# (``kernel_check.grade_groups``): on a node fusion made to hold the value
+# of a node it replaced -- what a group's reader reads for one of its
+# results, a copy of a producer, a view of a stacked linear's result --
+# that node.
+STANDS_FOR = "stands_for"
+
+
+def index_write(node: Node) -> Optional[Tuple[Node, int, Node, Node]]:
+    """What does ``node`` write, when it is an ``index_put`` (or its store,
+    ``index_put_``) that indexes one dim and takes every other whole,
+    replacing (not accumulating): ``(base, dim, index, value)``, ``value``
+    landing at positions ``index`` along ``dim`` of ``base``'s contents?
+    ``None`` for any other node."""
+    if node.op != "call_function" or node.target not in (
+        aten.index_put.default,
+        aten.index_put_.default,
+    ):
+        return None
+    base, indices, value, *rest = node.args
+    accumulate = rest[0] if rest else node.kwargs.get("accumulate", False)
+    named = [
+        (dim, index) for dim, index in enumerate(indices) if index is not None
+    ]
+    if accumulate or len(named) != 1:
+        return None
+    ((dim, index),) = named
+    return base, dim, index, value
+
+
+def written_contents(node: Node) -> Optional[Node]:
+    """Whose contents does ``node`` write: the operand an in-place ATen op
+    writes (``written_operands``), or the input a functional write
+    (``FUNCTIONAL_WRITES``) replaces part of?  ``None`` for any other
+    node."""
+    if node.op != "call_function":
+        return None
+    if node.target in FUNCTIONAL_WRITES:
+        return node.args[0]
+    written = written_operands(node)
+    return written[0] if len(written) == 1 else None
+
+
+def written_buffer(node: Node) -> Optional[Node]:
+    """Which buffer or input do ``node``'s contents end up in: the one the
+    graph's end copies them back into (``written_back``), following the
+    functional writes of them (``FUNCTIONAL_WRITES``)?  ``None`` for a
+    value no buffer takes."""
+    while True:
+        for user in node.users:
+            if (
+                user.target is aten.copy_.default
+                and user.args[1] is node
+                and user.args[0].op in ("get_attr", "placeholder")
+            ):
+                return user.args[0]
+        writes = [
+            user
+            for user in node.users
+            if user.target in FUNCTIONAL_WRITES and user.args[0] is node
+        ]
+        if len(writes) != 1:
+            return None
+        (node,) = writes
+
+
+def contents_readers(node: Node) -> list:
+    """Which nodes read value ``node``, other than a ``copy_`` storing it
+    back into a buffer at the graph's end (``written_back``)?"""
+    return [
+        user
+        for user in node.users
+        if not (user.target is aten.copy_.default and user.args[1] is node)
+    ]
+
+
+def written_back(graph, target: str) -> Optional[Node]:
+    """Which ``copy_`` stores buffer ``target``'s final contents back into it
+    at the end of ``graph`` (``functionalize_buffer_writes``)?  ``None``
+    when the graph does not write it."""
+    for node in graph.find_nodes(op="call_function", target=aten.copy_.default):
+        destination = node.args[0]
+        if (
+            destination.op in ("get_attr", "placeholder")
+            and destination.target == target
+        ):
+            return node
+    return None
+
+
+def store_destination(node: Node) -> Optional[Node]:
+    """Which name of a buffer does ``node`` write and return, when it is a
+    store (``STORE_OPS``)?  ``None`` for any other node."""
+    if node.op == "call_function" and node.target in STORE_OPS:
+        return node.args[0]
+    return None
+
+
+def results_own_storage(node: Node) -> bool:
+    """Does ``node``, an op of several results, write each into a buffer of
+    its own: is every reader of it the pick of one result (``getitem``)
+    that owns its storage (``owns_storage``)?  Such is an op the CPU
+    computes on DRAM; ``False`` for an op of one result."""
+    value = getattr(node, "value", None)
+    return (
+        isinstance(value, (tuple, list))
+        and bool(node.users)
+        and all(
+            user.target is operator.getitem and owns_storage(user)
+            for user in node.users
+        )
+    )
+
+
+def viewed_buffer(node: Node) -> Optional[Node]:
+    """Which buffer's bytes does ``node`` name?  ``None`` when ``node``
+    writes bytes of its own.
+
+    Some nodes allocate nothing: they are a second name for a buffer that
+    already exists, and so take its space rather than a space of their own.
+
+      * a ``voyager.subview`` -- a window onto a buffer (the slot a step
+        reads);
+      * a NOP (``reshape``, ``view``, a same-dtype ``to``) -- the same bytes;
+      * ``getitem`` of a ``while_loop`` -- the loop wrote the carried buffer
+        in place, so its result *is* that buffer;
+      * ``getitem`` of a ``cond`` -- the ``cond``, which computes into the
+        destination its ``insert`` names and so owns no space either;
+      * a store (``copy_`` / ``index_put_``) the control processor runs --
+        the destination it writes and returns.
+
+    Everything else writes a tensor of its own and owns it -- including an
+    ``aten.select`` that reads a sub-tensor (a *slot* is a ``subview``, so a
+    select here is a model slicing a tensor) and a ``to.dtype`` that really
+    converts.
+    """
+    if node.target is torch.ops.voyager.subview.default or is_nop(node):
+        return node.args[0]
+
+    if (destination := store_destination(node)) is not None:
+        return destination
+
+    if node.target is operator.getitem:
+        src, index = node.args[0], node.args[1]
+        if src.target is _WHILE_LOOP:
+            carried = list(src.args[2])
+            if index < len(carried):
+                return carried[index]
+        if src.target is _COND:
+            return src
+    return None
+
+
+def passed_whole(node: Node, codebooks: set) -> bool:
+    """Is ``node`` an operand handed to its op whole rather than tiled into a
+    slot, and so exempt from the Scratchpad rule: a codebook / qmap (a
+    *param*, which carries no space at all), or a scalar (one element, in
+    DRAM or a local variable of the CPU)?  A builder loads neither."""
+    if node in codebooks:
+        return True
+    val = node.meta.get("val", getattr(node, "value", None))
+    return isinstance(val, torch.Tensor) and val.numel() == 1
+
+
+# --------------------------------------------------------------------------
+# Op kinds by short name (``op_name``), as the pass planners read a kernel
+# --------------------------------------------------------------------------
+
+# Ops that return their first operand's dims unchanged: a reduction of a
+# whole row inside one op, a quantize, a decode, a cast.
+SAME_DIMS_OP_NAMES = frozenset(
+    {
+        "softmax",
+        "_softmax",
+        "log_softmax",
+        "_log_softmax",
+        "layer_norm",
+        "rms_norm",
+        "rms_norm_kmajor",
+        "quantize",
+        "dequantize",
+        "_to_copy",
+        "clone",
+        "slice",
+    }
+)
+# Ops whose results are ``(scales, codes, ...)`` of their first operand.
+BLOCK_QUANTIZE_OP_NAMES = frozenset(
+    {"quantize_mx", "quantize_mx_outlier", "quantize_affine"}
+)
+# Ops that fold dims of their first operand into fewer values.  ``max`` and
+# ``min`` do so only in their ``default`` and ``dim`` overloads
+# (``is_reduction``); their other overloads are elementwise.
+REDUCTION_OP_NAMES = frozenset(
+    {"sum", "mean", "amax", "amin", "var", "std", "prod"}
+)
+_SELECTING_REDUCTION_NAMES = frozenset({"max", "min"})
+_ADAPTIVE_AVERAGE_POOL_NAMES = frozenset(
+    {"adaptive_avg_pool2d", "_adaptive_avg_pool2d"}
+)
+VIEW_OP_NAMES = frozenset({"view", "reshape"})
+PERMUTE_OP_NAMES = frozenset({"permute"})
+
+
+def op_name(node):
+    """The short name of a ``call_function`` node's op, an in-place op's
+    without its underscore: ``add`` for ``aten.add_.Tensor``."""
+    schema = getattr(node.target, "_schema", None)
+    if schema is None:
+        return getattr(node.target, "__name__", str(node.target))
+    name = schema.name.split("::")[-1]
+    if name.endswith("_") and not name.startswith("_"):
+        return name[:-1]
+    return name
+
+
+def is_window(node):
+    """Whether ``node`` only reads a run of one dim of its operand, every
+    ``window_step``-th element of it: a ``slice``, which a pass reads as a
+    window of the operand's buffer."""
+    return node.op == "call_function" and node.target is aten.slice.Tensor
+
+
+def composed_window_offset(carried, offset, stride):
+    """Where along a dim does a window start that sits at ``offset`` of a
+    window starting at ``carried`` with step ``stride``, as one value?  An
+    ``int`` is a literal; anything else is a value computed at run time (a
+    node, or the scalar a reference names).  ``None`` when no one value
+    says it: both start at run time, or one starting at run time meets a
+    step or a nonzero literal start."""
+    if isinstance(carried, int) and isinstance(offset, int):
+        return carried + offset * stride
+    if not isinstance(offset, int) and carried == 0 and stride == 1:
+        return offset
+    if isinstance(offset, int) and offset == 0:
+        return carried
+    return None
+
+
+def window_step(node):
+    """How many elements apart along its dim does the window ``node``
+    (``is_window``) read?  1 for a contiguous run."""
+    return get_arg_value(node, 4, "step", 1)
+
+
+def window_start(node, extent):
+    """Where along its dim does the window ``node`` (``is_window``) start,
+    counted from 0 on a dim of ``extent`` elements?  A negative start counts
+    from the end, and a start past either end is clamped to it, as
+    ``aten.slice`` reads it."""
+    start = get_arg_value(node, 2, "start", 0) or 0
+    if start < 0:
+        start += extent
+    return max(0, min(start, extent))
+
+
+def permutation(node, rank):
+    """The dim order a ``permute`` / ``transpose`` ``node`` applies."""
+    if op_name(node) == "permute":
+        return [d % rank for d in get_arg_value(node, 1, "dims")]
+    first = get_arg_value(node, 1, "dim0") % rank
+    second = get_arg_value(node, 2, "dim1") % rank
+    order = list(range(rank))
+    order[first], order[second] = order[second], order[first]
+    return order
+
+
+def is_global_pool(node):
+    """Whether ``node`` is an adaptive average pool to a 1x1 output: a mean
+    over its operand's spatial dims, which keeps them at size 1."""
+    if op_name(node) not in _ADAPTIVE_AVERAGE_POOL_NAMES:
+        return False
+    return all(size == 1 for size in get_arg_value(node, 1, "output_size"))
+
+
+def is_reduction(node):
+    """Whether ``node`` folds dims of its first operand into fewer values:
+    a sum, mean, amax, amin, var, std or prod, a ``max`` / ``min`` over a
+    dim or over every element, or a global average pool
+    (``is_global_pool``).  The one classifier the pass planners and the
+    normalizer share."""
+    if node.op != "call_function":
+        return False
+    schema = getattr(node.target, "_schema", None)
+    if schema is None:
+        return False
+    name = op_name(node)
+    if name in REDUCTION_OP_NAMES or is_global_pool(node):
+        return True
+    return name in _SELECTING_REDUCTION_NAMES and schema.overload_name in (
+        "",
+        "dim",
+    )
+
+
+def _schema_argument(node, name, default):
+    """Argument ``name`` of ``node``, found by its op's schema, so an
+    overload that moves it (``var.correction``'s keyword-only ``keepdim``,
+    ``var.dim``'s ``unbiased`` ahead of it) is read right; ``default`` when
+    the op has no such argument or the call leaves it out."""
+    schema = getattr(node.target, "_schema", None)
+    if schema is None:
+        return default
+    for position, argument in enumerate(schema.arguments):
+        if argument.name != name:
+            continue
+        if argument.kwarg_only:
+            return node.kwargs.get(name, default)
+        return get_arg_value(node, position, name, default)
+    return default
+
+
+def reduction_dims_as_written(node):
+    """The dims reduction ``node`` names, as written (negative ones
+    counting from the end), a global pool's spatial dims; empty for a
+    reduction over every dim."""
+    if is_global_pool(node):
+        # The spatial dims: the last two, or the two ahead of the channels
+        # for the channels-last twin the data-layout pass makes.
+        return (-3, -2) if is_channels_last(node) else (-2, -1)
+    dims = _schema_argument(node, "dim", None)
+    if dims is None or isinstance(dims, bool):
+        return ()
+    if isinstance(dims, int):
+        return (dims,)
+    return tuple(dims)
+
+
+def reduced_dims(node, rank):
+    """The dims reduction ``node`` reduces, as sorted non-negative indices;
+    every dim when it names none."""
+    dims = reduction_dims_as_written(node)
+    if not dims:
+        return list(range(rank))
+    return sorted(d % rank for d in dims)
+
+
+def keeps_dims(node):
+    """Whether a reduction ``node`` keeps its reduced dims at size 1, as a
+    global pool does."""
+    if is_global_pool(node):
+        return True
+    return bool(_schema_argument(node, "keepdim", False))
+
+
+# The dim of a group or batch norm's input that holds its channels.
+CHANNEL_DIM = 1
+
+
+def group_norm_groups(node, shape):
+    """Which elements does group norm ``node`` normalize together, on an
+    input of ``shape``?  ``(channels per group, spatial dims)``: each run of
+    that many channels along ``CHANNEL_DIM`` is normalized over its channels
+    and every spatial dim, so a tile holds the spatial dims whole and the
+    channels in whole groups."""
+    num_groups = get_arg_value(node, 1, "num_groups")
+    channels = shape[CHANNEL_DIM]
+    spatial = list(range(CHANNEL_DIM + 1, len(shape)))
+    return channels // num_groups, spatial
+
+
+# Where ``aten.conv1d`` takes its group count.
+CONV1D_GROUPS_ARG = 6
+
+
+def is_depthwise_conv1d(node, shapes):
+    """Is ``node`` a depthwise ``conv1d``: one group per channel, as many
+    output channels as input ones?  Its channels are then independent, so
+    a tile may cut them.  ``shapes`` gives each operand's shape."""
+    if op_name(node) != "conv1d":
+        return False
+    channels = shapes[node.args[0]][-2]
+    groups = get_arg_value(node, CONV1D_GROUPS_ARG, "groups", 1)
+    return groups == channels == shapes[node.args[1]][0]
 
 
 # --------------------------------------------------------------------------
@@ -602,7 +1174,7 @@ def repeat_of(node: Node):
     Grouped-query attention is the case that matters.  8 KV heads reach the
     attention matmul as 32, spelled ``unsqueeze -> expand -> reshape``, and
     those ops copy every head 4 times into DRAM.  Recognized, they need not run:
-    the GEMM reads head ``h // 4`` of the 8-head tensor (``_InputSpec.repeat``)
+    the GEMM reads head ``h // 4`` of the 8-head tensor (``InputSpec.repeat``)
     and the copies never happen.
 
     Walks up the relayout ops above ``node`` and asks ``_repeat_through`` where
@@ -634,6 +1206,116 @@ def repeat_of(node: Node):
     return None
 
 
+@dataclass(frozen=True)
+class Interleave:
+    """Where a window of interleaved blocks reads its source: along source
+    dim ``dim``, features come in groups of ``count`` blocks of ``block``,
+    and the window holds block ``index`` of each group, so its feature
+    ``f`` is the source's ``(f // block) * count * block + index * block +
+    f % block``."""
+
+    dim: int
+    block: int
+    count: int
+    index: int
+
+    def start(self, feature):
+        """The source position of the window's feature ``feature``, an int
+        or a ``SymInt``."""
+        group = self.count * self.block
+        return (
+            feature // self.block * group
+            + self.index * self.block
+            + feature % self.block
+        )
+
+
+def interleaved_window_steps(shape, interleave: "Interleave", size: int):
+    """The views that read part ``interleave.index`` (``size`` features) of
+    a tensor of ``shape`` whose parts interleave along ``interleave.dim``:
+    the view of that dim as ``[groups, count * block]``, the slice of the
+    part's block of each group, and the reshape back.  Returns each as
+    ``(target, arguments after the operand)``, in order.
+    ``interleaved_window`` reads these very steps back into the
+    ``Interleave``: the two are one format, written here and read there."""
+    dim = interleave.dim % len(shape)
+    block, count = interleave.block, interleave.count
+    shape = list(shape)
+    groups = shape[:dim] + [shape[dim] // (count * block), count * block]
+    groups += shape[dim + 1 :]
+    span = interleave.index * block, (interleave.index + 1) * block
+    whole = shape[:dim] + [size] + shape[dim + 1 :]
+    return [
+        (torch.ops.aten.view.default, (groups,)),
+        (torch.ops.aten.slice.Tensor, (dim + 1, *span)),
+        (torch.ops.aten.reshape.default, (whole,)),
+    ]
+
+
+def interleaved_window(node: Node):
+    """Is ``node`` one part of a tensor whose parts interleave in blocks
+    along one dim -- the steps ``interleaved_window_steps`` writes: the view
+    of the source as ``[groups, count * block]`` along it, a slice of one
+    block of each group, and the reshape back -- as a later program reads a
+    weight an earlier one stacked interleaved (``StoredWeights``)?  Returns
+    ``(source, ops, Interleave)``, the ops being the three views, or
+    ``None``.  Each view has one reader."""
+    if (
+        not isinstance(node, Node)
+        or node.target is not torch.ops.aten.reshape.default
+    ):
+        return None
+    window = node.args[0]
+    if (
+        not isinstance(window, Node)
+        or window.target is not torch.ops.aten.slice.Tensor
+    ):
+        return None
+    view = window.args[0]
+    if (
+        not isinstance(view, Node)
+        or view.target is not torch.ops.aten.view.default
+    ):
+        return None
+    if any(len(n.users) != 1 for n in (view, window)):
+        return None
+    source = view.args[0]
+    if _tensor_value(source) is None or window.args[3:4] == (None,):
+        return None
+    shape = tuple(_tensor_value(source).shape)
+    blocks = tuple(_tensor_value(view).shape)
+    rank = len(shape)
+    if len(blocks) != rank + 1:
+        return None
+    dim = next((d for d in range(rank) if shape[d] != blocks[d]), rank - 1)
+    if blocks[:dim] != shape[:dim] or blocks[dim + 2 :] != shape[dim + 1 :]:
+        return None
+    if blocks[dim] * blocks[dim + 1] != shape[dim]:
+        return None
+    sliced = get_arg_value(window, 1, "dim", 0) % (rank + 1)
+    start = get_arg_value(window, 2, "start", 0) or 0
+    end = min(get_arg_value(window, 3, "end", None), blocks[dim + 1])
+    step = get_arg_value(window, 4, "step", 1)
+    block = end - start
+    if sliced != dim + 1 or step != 1 or block <= 0 or start % block:
+        return None
+    if blocks[dim + 1] % block:
+        return None
+    whole = shape[:dim] + (blocks[dim] * block,) + shape[dim + 1 :]
+    if tuple(_tensor_value(node).shape) != whole:
+        return None
+    interleave = Interleave(
+        dim, block, blocks[dim + 1] // block, start // block
+    )
+    return source, [view, window, node], interleave
+
+
+def last_two_swapped(rank: int) -> list:
+    """The ``permute`` dims of a ``rank``-d tensor's last two dims swapped,
+    the transpose a GEMM operand is read through."""
+    return [*range(rank - 2), rank - 1, rank - 2]
+
+
 def swaps_last_two_dims(node: Node) -> bool:
     """Whether ``node`` transposes its input's last two dims — the ``Kᵀ`` an
     attention ``Q @ Kᵀ`` leaves on its weight."""
@@ -642,14 +1324,9 @@ def swaps_last_two_dims(node: Node) -> bool:
     src = node.args[0]
     if (value := _tensor_value(src)) is None:
         return False
-    ndim = value.ndim
-    if node.target is torch.ops.aten.transpose.int:
-        return {a % ndim for a in node.args[1:3]} == {ndim - 2, ndim - 1}
-    if node.target is torch.ops.aten.permute.default:
-        swapped = list(range(ndim))
-        swapped[-2], swapped[-1] = swapped[-1], swapped[-2]
-        return list(node.args[1]) == swapped
-    return False
+    return node.target is torch.ops.aten.permute.default and [
+        d % value.ndim for d in node.args[1]
+    ] == last_two_swapped(value.ndim)
 
 
 def is_mha_qkv_permute(node):
@@ -669,25 +1346,9 @@ def is_mha_qkv_permute(node):
 
     if node.target == torch.ops.aten.permute.default:
         dims = node.args[1]
-        return len(dims) == 4 and dims == [0, 2, 1, 3]
-
-    if node.target == torch.ops.aten.transpose.int:
-        dims = {x if x >= 0 else x + 4 for x in node.args[1:]}
-        return node.value.ndim == 4 and dims == {1, 2}
+        return len(dims) == 4 and list(dims) == [0, 2, 1, 3]
 
     return False
-
-
-def trailing_mha_perm(fused_ops):
-    """The MHA qkv permute at the end of ``fused_ops`` (peeled of a trailing
-    microscaling ``quantize_mx``), or ``None`` if the tail is not such a
-    relayout."""
-    if not fused_ops:
-        return None
-    perm = fused_ops[-1]
-    if perm.target is torch.ops.quantized_ops.quantize_mx.default:
-        perm = perm.args[0]
-    return perm if is_mha_qkv_permute(perm) else None
 
 
 def weight_is_ck(node: Node) -> bool:
@@ -702,21 +1363,26 @@ def weight_transforms(node: Node):
     An attention ``Q @ Kᵀ`` fuses ``K.transpose(-2, -1)`` onto the weight, and
     GQA fuses the repeat that turns 8 KV heads into 32.  Neither is emitted:
     ``transposed`` folds into the DMA (the fetch swaps its last two dims and
-    ``async_copy`` ``.mT``s the tile into the bank), ``repeat`` into the block
-    index (``grid_index // repeat[d]``, so four query heads share one KV tile).
+    ``async_load`` ``.mT``s the tile into the bank), ``repeat`` into the
+    block offset (``grid_index // repeat[d]`` blocks in, so four query heads
+    share one KV tile).
 
     A ``dequantize`` -- a KIVI KV cache, packed in DRAM -- does *not* fold into
     the addressing, because it computes: it comes back for the builder to run on
     the fetched tile, which is what lets the cache stay packed all the way into
     the bank.
 
+    A later program of a set reads a weight an earlier one stacked
+    interleaved through the window of its blocks (``interleaved_window``):
+    the load reads those blocks of the stacked tensor (``Interleave``).
+
     Only transforms over an external operand — a placeholder, i.e. something
     the fused submodule is handed rather than computes — count; anything else
     comes back unchanged.
 
     Returns:
-        ``(node, transposed, repeat, dequant)``: the operand the transforms
-        read, followed by the transforms themselves.
+        ``(node, transposed, repeat, dequant, interleave)``: the operand the
+        transforms read, followed by the transforms themselves.
     """
     inner = node
     dequant = None
@@ -732,14 +1398,19 @@ def weight_transforms(node: Node):
         inner = inner.args[0]
 
     if inner.op == "placeholder":
-        return inner, transposed, None, dequant
+        return inner, transposed, None, dequant, None
 
     found = repeat_of(inner)
     if found is not None and found[0].op == "placeholder":
         source, _, repeat = found
-        return source, transposed, repeat, dequant
+        return source, transposed, repeat, dequant, None
 
-    return node, False, None, None
+    found = interleaved_window(inner)
+    if found is not None and found[0].op == "placeholder":
+        source, _, interleave = found
+        return source, transposed, None, dequant, interleave
+
+    return node, False, None, None, None
 
 
 def activation_transforms(node: Node):
@@ -758,65 +1429,18 @@ def activation_transforms(node: Node):
     return node, False
 
 
-def activation_prologue(node) -> list:
-    """The ops a fused GEMM ``node`` runs to compute its anchor's activation,
-    in submodule order; none for a bare node or one taking it as an operand.
-
-    Each op keeps the activation's shape, so every operand they read tiles
-    like the activation, right-aligned on its ``(M, K)`` tile, and a row op
-    among them (a norm, a softmax) needs ``K`` whole.
-    """
-    submod = node.meta.get("submodule")
-    if node.op != "call_module" or submod is None:
-        return []
-    act, _ = activation_transforms(get_anchor_node(node).args[0])
-    if act.op == "placeholder":
-        return []
-    upstream = ancestors(act) | {act}
-    return [
-        n
-        for n in submod.graph.nodes
-        if n in upstream and n.op == "call_function"
-    ]
-
-
 # --------------------------------------------------------------------------
-# Argument and dtype access
+# Dtype access
 # --------------------------------------------------------------------------
-
-
-def get_arg_value(
-    node: torch.fx.Node,
-    arg_number: int,
-    kwarg_name: Optional[str] = None,
-    default=None,
-) -> Any:
-    return (
-        node.args[arg_number]
-        if len(node.args) > arg_number
-        else node.kwargs.get(kwarg_name, default)  # type: ignore[arg-type]
-    )
-
-
-def _ntuple(n, name="parse"):
-    def parse(x):
-        if isinstance(x, collections.abc.Iterable):
-            return tuple(x)
-        return tuple(repeat(x, n))
-
-    parse.__name__ = name
-    return parse
-
-
-_pair = _ntuple(2, "_pair")
 
 
 def dtype_byte_size(dtype):
     """Bytes occupied by one element of ``dtype`` (fractional for sub-byte).
 
-    Reads the width out of the dtype's *name*, so it serves both a
-    ``torch.dtype`` and this project's spec-string dtypes (``int4``,
-    ``fp8_e4m3``, ``posit8_1``).
+    Serves both a ``torch.dtype`` and this project's dtype names, a
+    ``torch.`` prefix aside (``dtypes.parse_dtype``): a quantized dtype
+    takes its own width (``int4``, ``fp8_e4m3``, ``posit8_1``, a lookup
+    table its index's), a PyTorch dtype its item size, a boolean one bit.
 
     Args:
         dtype: A ``torch.dtype`` or a dtype name.
@@ -825,47 +1449,68 @@ def dtype_byte_size(dtype):
         Element size in bytes; below one for sub-byte formats.
 
     Raises:
-        ValueError: If no bit width can be read from the name.
+        ValueError: ``dtype`` names no dtype.
     """
-    if dtype == torch.bool:
+    parsed = parse_dtype(str(dtype).removeprefix("torch."))
+    if parsed == torch.bool:
         return 1 / 8
-    bit_search = re.search(r"[^\d](\d+)(_.*)?$", str(dtype))
-    if bit_search is None:
-        raise ValueError(f"`dtype` is not a valid dtype: {dtype}.")
-    bit_width = int(bit_search.groups()[0])
-    return bit_width / 8.0
+    if isinstance(parsed, QuantizedDtype):
+        return parsed.bits / 8.0
+    return float(parsed.itemsize)
+
+
+def get_dtype_width(dtype) -> int:
+    """Element width in bits, derived from the canonical ``dtype_byte_size``
+    so the dtype-name parsing lives in exactly one place."""
+    return round(dtype_byte_size(dtype) * 8)
+
+
+def node_dtype_bits(node, default: Optional[int] = None):
+    """Element width in bits of ``node``'s tensor, read from the graph.
+
+    Prefers the compiler's tracked storage dtype (``meta['dtype']``, e.g. an
+    NF4 weight) over the traced tensor dtype.  A multi-output node --
+    ``quantize_mx`` gives ``(scale, quantized)`` -- carries one tracked dtype
+    per output and gives one width per output in that order; every other node
+    gives a single width.
+
+    Args:
+        node: The FX node to size, or ``None`` for an absent operand.
+        default: Width to return when there is no node to size; omit to raise.
+
+    Returns:
+        The element width in bits, or one per output for a multi-output node.
+
+    Raises:
+        ValueError: If ``node`` is not an FX node and ``default`` is ``None``.
+    """
+    if not isinstance(node, Node):
+        if default is None:
+            raise ValueError(f"node {node} has no dtype to size the operand")
+        return default
+
+    dtype = node.meta.get("dtype")
+    value = getattr(node, "value", None)
+    if value is None:
+        value = node.meta.get("val")
+
+    if isinstance(dtype, (list, tuple)):
+        # One tracked dtype per output; a ``None`` entry is an output left at
+        # the dtype it was traced with.
+        return [
+            get_dtype_width(d if d is not None else v.dtype)
+            for d, v in zip(dtype, value)
+        ]
+    if dtype is not None:
+        return get_dtype_width(dtype)
+    if isinstance(value, (list, tuple)):
+        return [get_dtype_width(v.dtype) for v in value]
+    return get_dtype_width(value.dtype)
 
 
 # --------------------------------------------------------------------------
 # Shape and tiling geometry
 # --------------------------------------------------------------------------
-
-
-def normalize_shape(node, shape, bound=None):
-    node_to_key = get_node_to_key_map(node, bound)
-    shape = {n: shape[k] for n, k in node_to_key.items() if k in shape}
-    return shape
-
-
-def get_node_to_key_map(node, bound=None):
-    """Each operand FX node -> the role it plays for ``node``.
-
-    An anchor inside a fused submodule names its operands by the submodule's
-    placeholders; ``bound`` (``bound_operands`` of the outer call) maps those
-    back to the outer nodes the shape maps are keyed by.  A bare op's
-    operands are already top-level, so no map is needed.
-    """
-    bound = bound or {}
-    args_and_kwargs = normalize_function(
-        node.target, node.args, node.kwargs, normalize_to_only_use_kwargs=True
-    )
-    node_to_key = {
-        bound.get(n, n): k
-        for k, n in args_and_kwargs.kwargs.items()
-        if isinstance(n, Node)
-    }
-    node_to_key[node] = "output"
-    return node_to_key
 
 
 def reshape_preserves_full_blocks(
@@ -889,54 +1534,6 @@ def reshape_preserves_full_blocks(
         and input_shape[input_axis] % group_size == 0
         and output_shape[output_axis] % group_size == 0
     )
-
-
-def compute_tiled_shape(shape, divisor):
-    ndim = len(shape)
-    m = len(divisor)
-
-    # Align divisor to shape dimensions
-    if m < ndim:
-        divisor = (1,) * (ndim - m) + divisor
-    elif m > ndim:
-        divisor = divisor[-ndim:]
-
-    return tuple(s // d if s > 1 else s for s, d in zip(shape, divisor))
-
-
-def compute_output_tiled_shapes(node, tiling, override_shapes=None):
-    """
-    Computes tiled shape for an output node
-
-    Args:
-        node: The output node containing value and shape.
-        tiling: The tiling divisor/size configuration.
-        override_shapes: Optional shapes to use instead of node's value shapes.
-    """
-    if isinstance(node.value, torch.Tensor):
-        return compute_tiled_shape(override_shapes or node.shape, tiling)
-    elif isinstance(node.value, (tuple, list)):
-        shapes = []
-        # A ``quantize_mx_outlier`` -- bare or fused -- leads with the CSR
-        # triple, whose tile shapes count rows; every other tuple is plain
-        # dense outputs.
-        has_sparse_outputs = csr_quantize_node(node) is not None
-
-        for i, tensor in enumerate(node.value):
-            old_shape = override_shapes[i] if override_shapes else tensor.shape
-            if has_sparse_outputs and i < 3:
-                if i == 2:
-                    old_shape = old_shape[:-1] + (old_shape[-1] - 1,)
-                output_shape = old_shape + (1,)
-                s = compute_tiled_shape(output_shape, tiling)[-2]
-                if i == 2:
-                    s = s + 1
-                shapes.append(old_shape[:-1] + (s,))
-            else:
-                shapes.append(compute_tiled_shape(old_shape, tiling))
-        return tuple(shapes)
-
-    return None
 
 
 def tensor_alloc_bytes(numel, dtype, bank_width, vector_lanes=None):
@@ -979,101 +1576,6 @@ def tensor_alloc_bytes(numel, dtype, bank_width, vector_lanes=None):
     return int(_align_size(size))
 
 
-def relayout_view_shape(relayout, shape):
-    """The shape a relayout chain gives an input of ``shape``, or ``None``
-    when the chain moves elements rather than only renaming dims.
-
-    Proved by replaying the chain on an index tensor rather than by
-    recognizing ops, so a transpose of a size-1 dim reads as the identity it
-    is.
-
-    Args:
-        relayout: The chain, walked input-ward -- the op nearest the value
-            first, as ``stream_breaking_quantize`` returns it.
-        shape: The shape the chain's input tensor has.
-
-    Returns:
-        The chain's output shape when it only renames dims, else ``None``.
-    """
-    index = torch.arange(math.prod(shape)).reshape(shape)
-    for n in reversed(relayout):
-        index = n.target(
-            *(index if a is n.args[0] else a for a in n.args), **n.kwargs
-        )
-    if not torch.equal(index.reshape(-1), torch.arange(index.numel())):
-        return None
-    return tuple(index.shape)
-
-
-def stream_breaking_quantize(gm, batch_dims=0):
-    """The terminal ``quantize_mx`` of a fused tail that cannot ride the
-    compute pass, or ``None``.
-
-    A non-last scale axis always breaks the ride: the scale unit groups
-    along the stream, so the tile must be materialized first.  The last
-    axis may be spelled ``-1`` or ``ndim - 1`` — the data-layout pass
-    writes the projected physical axis as a positive index.  A relayout
-    that moves elements breaks too: the store folds a permute into the
-    value's addressing but writes the scales in stream order, so the two
-    would disagree.  One that only renames dims rides.  Shared by the
-    bufferize splitter (which cuts the tail here) and the tile search's
-    footprint model (which must charge the staged tile this forces).
-
-    Args:
-        gm: The fused tail or submodule ending in the quantize; a
-            non-``GraphModule`` never breaks.
-        batch_dims: Leading dims of the relayout's input that the builder
-            loops outside the tile, one element at a time, so the relayout
-            is replayed with them at size 1: a transpose of a looped dim
-            with a tiled one then only renames dims.  0 for a tile-shaped
-            ``gm``.
-
-    Returns:
-        ``None`` when the tail has no such quantize, else ``(quant,
-        relayout, spine)``: the quantize node, the relayout chain feeding
-        it (walked input-ward), and the node that chain reads.
-    """
-    if not isinstance(gm, GraphModule):
-        return None
-    ops = [n for n in gm.graph.nodes if n.op == "call_function"]
-    quant = ops[-1] if ops else None
-    if (
-        quant is None
-        or quant.target is not torch.ops.quantized_ops.quantize_mx.default
-    ):
-        return None
-
-    relayout = []
-    spine = quant.args[0]
-    while (
-        spine.op == "call_function"
-        and (is_reshape_op(spine) or is_nop(spine))
-        and len(spine.users) == 1
-    ):
-        relayout.append(spine)
-        spine = spine.args[0]
-    permuted = False
-    if any(is_reshape_op(n) for n in relayout):
-        # An unknown shape counts as reordering: the caller then stages the
-        # tile, which is always safe.
-        value = _tensor_value(spine)
-        permuted = value is None
-        if value is not None:
-            shape = (1,) * batch_dims + tuple(value.shape[batch_dims:])
-            permuted = relayout_view_shape(relayout, shape) is None
-
-    val = getattr(quant.args[0], "value", None)
-    if val is None:
-        val = quant.args[0].meta.get("val")
-    ndim = getattr(val, "ndim", 0)
-    if not permuted and all(
-        a == -1 or (ndim and a == ndim - 1)
-        for a in get_arg_value(quant, 2, "axes")
-    ):
-        return None
-    return quant, relayout, spine
-
-
 # --- outlier CSR producers and consumers -------------------------------------
 
 
@@ -1099,12 +1601,6 @@ def csr_quantize_node(node):
         ),
         None,
     )
-
-
-def is_spmm(node: Node) -> bool:
-    """Whether a GEMM's activation carries an outlier CSR (``A_data``), so
-    the engine adds the sparse correction on the vector pipeline."""
-    return node.kwargs.get("A_data") is not None
 
 
 def csr_consumers(producer):

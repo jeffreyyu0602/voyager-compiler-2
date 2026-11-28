@@ -29,6 +29,7 @@ from voyager_compiler import (
     prepare_pt2e,
     with_execution_context,
 )
+from voyager_compiler.hardware_config import accumulation_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +111,7 @@ def prepare_whisper(model, args, features):
     quantizer = get_default_quantizer(
         input_activation=args.activation,
         weight=args.weight,
-        bias=args.bias,
+        bias=accumulation_dtype(args),
     )
     encoder = WhisperEncoder(model).eval()
     states = encoder(features)
@@ -197,8 +198,7 @@ def main(args):
         use_safetensors=True,
     ).to(device)
     model.eval()
-    if args.bf16:
-        model.bfloat16()
+    model.to(args.vector_unit_dtype)
 
     processor = AutoProcessor.from_pretrained(args.model_id)
     normalize = processor.tokenizer.normalize

@@ -1,25 +1,28 @@
-"""Trainium's instruction patterns: the NKI instructions that do the work of
-several aten or ``quantized_ops`` ops.
+"""Trainium's instruction forms: the NKI instructions that do the work of
+several aten or ``quantized_ops`` ops, and the role each op plays in one.
 
-Each is a named ``Pattern``, the ``OpMatcher`` of each op along a chain,
-each checking that op's operands.  A Trainium builder fuses the ops it
-built by them (``fuse_patterns(gm, INSTRUCTION_PATTERNS)``), so each match
-becomes a fused node recording the pattern's name (``meta['pattern']``).
-The emitter writes the name as the fused op's ``pattern``, and the
-translator emits the group as that instruction
+A ``Form`` is a chain of ops, each checked by an ``OpMatcher``, and the
+roles of its instruction: the op each operator role applies, the argument
+of an op each operand role reads, and the op whose value each result role
+writes.  Trainium's planner matches a pass's ops against ``FORMS``, in
+graph order (``plan.TrainiumPlanner``), and records the form's
+``Instruction`` on the pass; the GEMM and flash-attention builders state
+the instructions they write themselves (``MATMUL_ACCUMULATE_FORM``,
+``SCALED_IDENTITY_FORM`` and the attention's own uses of ``FORMS``).  The
+emitter writes the instruction on the fused op its ops are outlined into,
+and the translator emits it from its roles alone
 (``translate.PATTERN_HANDLERS``).
 """
 
+from dataclasses import dataclass
+
+import torch
 from torch.fx import Node
 
-from voyager_compiler import OpMatcher, Pattern
-from voyager_compiler.codegen.node_info import (
-    get_arg_value,
-    is_matmul,
-    reads_kmajor,
-)
+from voyager_compiler.codegen.tiling import Instruction
+from voyager_compiler.shape_prop import get_arg_value
 
-# The names of the patterns, each the NKI instruction form it is.
+# The names of the forms, each the NKI instruction it is.
 TENSOR_SCALAR = "tensor_scalar"
 TENSOR_SCALAR_REDUCE = "tensor_scalar_reduce"
 ACTIVATION_REDUCE = "activation_reduce"
@@ -28,6 +31,96 @@ SCALED_IDENTITY = "scaled_identity"
 
 # The ops an engine's ALU operator computes, on their operands in order.
 ALU_OPS = ("add", "sub", "mul", "maximum")
+# The arguments of a GEMM the translator reads, by schema keyword: a
+# ``matmul_accumulate``'s operand roles of its matmul.
+MATMUL_ARGUMENTS = (
+    "input",
+    "weight",
+    "other",
+    "bias",
+    "layout",
+    "input_scale",
+    "weight_scale",
+    "block_size",
+    "input_code",
+    "weight_code",
+)
+
+
+def _overloads(name):
+    """Every overload of op ``name``, in ``aten`` and ``quantized_ops``."""
+    overloads = []
+    for library in (torch.ops.aten, torch.ops.quantized_ops):
+        packet = getattr(library, name, None)
+        if packet is not None:
+            overloads += [getattr(packet, o) for o in packet.overloads()]
+    return tuple(overloads)
+
+
+class OpMatcher:
+    """One op of a form: its targets and a check of its operands.
+
+    Args:
+        *ops: The op names it matches, every overload of each, in ``aten``
+            and ``quantized_ops``.
+        predicate: A check of the op node, e.g. of its operands; ``None``
+            for none.
+        keeps_input: Whether the op's input, the op before it in the chain,
+            is read outside the instruction too, so the instruction writes
+            it as a result: the tile a reduction an instruction makes of
+            the tile it stores reads.
+    """
+
+    def __init__(self, *ops, predicate=None, keeps_input=False):
+        self.targets = tuple(t for op in ops for t in _overloads(op))
+        self.predicate = predicate
+        self.keeps_input = keeps_input
+
+    def matches(self, node):
+        """Whether ``node`` is one of the ops and passes the check."""
+        if node.target not in self.targets:
+            return False
+        return self.predicate is None or self.predicate(node)
+
+
+@dataclass(frozen=True)
+class Form:
+    """One NKI instruction doing the work of a chain of ops.
+
+    Attributes:
+        name: The instruction (``TENSOR_SCALAR``, ...).
+        engine: The engine that runs it.
+        size: The number of ops in the chain.
+        operators: ``(role, position)`` of each operator role: the op of
+            the chain whose target the role applies.
+        operands: ``(role, position, argument)`` of each operand role: the
+            argument, by schema keyword, of the op the role reads.
+        results: ``(role, position)`` of each result role: the op whose
+            value the role writes.
+        matchers: The ``OpMatcher`` of each op, which the planner matches
+            a pass's ops by; empty for a form only a builder writes.
+    """
+
+    name: str
+    engine: str
+    size: int
+    operators: tuple
+    operands: tuple
+    results: tuple
+    matchers: tuple = ()
+
+    def instruction(self, ops):
+        """The ``Instruction`` the chain ``ops`` -- one key per op, in chain
+        order -- is in this form."""
+        if len(ops) != self.size:
+            raise ValueError(f"{self.name}: {len(ops)} ops, not {self.size}")
+        return Instruction(
+            self.name,
+            tuple((role, ops[i]) for role, i in self.operators),
+            tuple((role, ops[i], arg) for role, i, arg in self.operands),
+            tuple((role, ops[i]) for role, i in self.results),
+            tuple(ops),
+        )
 
 
 def _unscaled(node):
@@ -61,86 +154,104 @@ def _row_reduction(node):
     return dims in ([-1], [last]) and get_arg_value(node, 2, "keepdim", False)
 
 
-def _without_bias(node):
-    """Whether GEMM ``node`` adds no bias."""
-    return is_matmul(node) or get_arg_value(node, 2, "bias") is None
-
-
-def _kmajor_without_bias(node):
-    """Whether GEMM ``node`` reads its activation K-major (``"cx"``) and adds
-    no bias."""
-    return reads_kmajor(node) and _without_bias(node)
-
-
-def _of_tiles(node):
-    """Whether ``node`` takes two tiles of one shape: ``tile <op> tile``."""
-    first, second = node.args[:2]
-    return (
-        _unscaled(node)
-        and isinstance(first, Node)
-        and isinstance(second, Node)
-        and tuple(first.shape) == tuple(second.shape)
-    )
-
-
 # Each row of the tile the instruction stores, reduced as it stores it.
 ROW_MAX_OR_SUM = OpMatcher(
     "amax", "sum", predicate=_row_reduction, keeps_input=True
 )
 
-# The patterns, the earlier first where two match one op.
-INSTRUCTION_PATTERNS = [
-    # VectorE's ``tensor_scalar`` with two operators, e.g. a softmax's bias
-    # ``-max(old max, new max)``: ``maximum`` by a column, then ``mul`` by -1.
-    Pattern(
+# VectorE's ``tensor_scalar`` with two operators, e.g. a softmax's bias
+# ``-max(old max, new max)``: ``maximum`` by a column, then ``mul`` by -1.
+TENSOR_SCALAR_FORM = Form(
+    TENSOR_SCALAR,
+    "vector",
+    2,
+    operators=(("op0", 0), ("op1", 1)),
+    operands=(
+        ("data", 0, "input"),
+        ("operand0", 0, "other"),
+        ("operand1", 1, "other"),
+    ),
+    results=(("dst", 1),),
+    matchers=(
         OpMatcher(*ALU_OPS, predicate=_by_column),
         OpMatcher(*ALU_OPS, predicate=_by_constant),
-        name=TENSOR_SCALAR,
     ),
-    # ``tensor_scalar_reduce``: a tile by a constant, then each row of the
-    # result as stored reduced, e.g. scores copied out of PSUM scaled, with
-    # their row max.  A result stored in another type is cast first.
-    Pattern(
+)
+# ``tensor_scalar_reduce``: a tile by a constant, then each row of the
+# result as stored reduced, e.g. scores copied out of PSUM scaled, with
+# their row max.  A result stored in another type is cast first.
+TENSOR_SCALAR_REDUCE_CAST_FORM = Form(
+    TENSOR_SCALAR_REDUCE,
+    "vector",
+    3,
+    operators=(("op0", 0), ("reduce_op", 2)),
+    operands=(("data", 0, "input"), ("operand0", 0, "other")),
+    results=(("dst", 1), ("reduce_res", 2)),
+    matchers=(
         OpMatcher(*ALU_OPS, predicate=_by_constant),
-        OpMatcher("to"),
+        OpMatcher("_to_copy"),
         ROW_MAX_OR_SUM,
-        name=TENSOR_SCALAR_REDUCE,
     ),
-    Pattern(
-        OpMatcher(*ALU_OPS, predicate=_by_constant),
-        ROW_MAX_OR_SUM,
-        name=TENSOR_SCALAR_REDUCE,
-    ),
-    # ScalarE's ``activation`` with a ``reduce_op``: ``exp(tile + column)``
-    # and each row of it summed, e.g. a softmax's exponentials with their
-    # row sums.
-    Pattern(
+)
+TENSOR_SCALAR_REDUCE_FORM = Form(
+    TENSOR_SCALAR_REDUCE,
+    "vector",
+    2,
+    operators=(("op0", 0), ("reduce_op", 1)),
+    operands=(("data", 0, "input"), ("operand0", 0, "other")),
+    results=(("dst", 0), ("reduce_res", 1)),
+    matchers=(OpMatcher(*ALU_OPS, predicate=_by_constant), ROW_MAX_OR_SUM),
+)
+# ScalarE's ``activation`` with a ``reduce_op``: ``exp(tile + column)`` and
+# each row of it summed, e.g. a softmax's exponentials with their row sums.
+ACTIVATION_REDUCE_FORM = Form(
+    ACTIVATION_REDUCE,
+    "scalar",
+    3,
+    operators=(("function", 1), ("reduce_op", 2)),
+    operands=(("data", 0, "input"), ("bias", 0, "other")),
+    results=(("dst", 1), ("reduce_res", 2)),
+    matchers=(
         OpMatcher("add", predicate=_by_column),
         OpMatcher("exp"),
         OpMatcher("sum", predicate=_row_reduction, keeps_input=True),
-        name=ACTIVATION_REDUCE,
     ),
-    # ``nc_matmul`` with ``accumulate``: a K-major GEMM's product added to
-    # the PSUM partial sum it writes, e.g. a split reduction's later steps,
-    # or a mask added onto scores by a matmul through an identity.
-    Pattern(
-        OpMatcher("linear", "matmul", predicate=_kmajor_without_bias),
-        OpMatcher("add", predicate=_of_tiles),
-        name=MATMUL_ACCUMULATE,
-    ),
-    # ``nc_matmul_mx`` with ``accumulate``: an MX GEMM's product added to
-    # the PSUM partial sum it writes, a split reduction's later steps.
-    Pattern(
-        OpMatcher("linear_mx", predicate=_without_bias),
-        OpMatcher("add", predicate=_of_tiles),
-        name=MATMUL_ACCUMULATE,
-    ),
-    # An identity scaled by a constant, made by GpSimd's ``affine_select``
-    # keeping the diagonal of a ``memset`` of the constant, e.g. the one a
-    # mask is added onto scores in PSUM through.
-    Pattern(
-        OpMatcher("eye"),
-        OpMatcher("mul", predicate=_by_constant),
-        name=SCALED_IDENTITY,
-    ),
-]
+)
+# ``nc_matmul`` or ``nc_matmul_mx`` with ``accumulate``: a K-major or MX
+# GEMM's product added to the PSUM partial sum it writes (``product +
+# partial``), e.g. a split reduction's later steps, or a mask added onto
+# scores by a matmul through an identity.  Its builders write it.
+MATMUL_ACCUMULATE_FORM = Form(
+    MATMUL_ACCUMULATE,
+    "tensor",
+    2,
+    operators=(("matmul", 0),),
+    operands=tuple((name, 0, name) for name in MATMUL_ARGUMENTS)
+    + (("partial", 1, "other"),),
+    results=(("dst", 1),),
+)
+# An identity scaled by a constant, made by GpSimd's ``affine_select``
+# keeping the diagonal of a ``memset`` of the constant, e.g. the one a mask
+# is added onto scores in PSUM through.  The flash attention writes it.
+SCALED_IDENTITY_FORM = Form(
+    SCALED_IDENTITY,
+    "gpsimd",
+    2,
+    operators=(),
+    operands=(("scale", 1, "other"),),
+    results=(("dst", 1),),
+)
+
+# The forms the planner matches a pass's ops against, the earlier first
+# where two match.
+FORMS = (
+    TENSOR_SCALAR_FORM,
+    TENSOR_SCALAR_REDUCE_CAST_FORM,
+    TENSOR_SCALAR_REDUCE_FORM,
+    ACTIVATION_REDUCE_FORM,
+)
+# The engine running each form, by name.
+FORM_ENGINES = {
+    form.name: form.engine
+    for form in FORMS + (MATMUL_ACCUMULATE_FORM, SCALED_IDENTITY_FORM)
+}

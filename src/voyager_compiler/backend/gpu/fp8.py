@@ -19,19 +19,28 @@ import triton.language as tl
 from torch.fx import GraphModule, Node
 from torch.library import triton_op, wrap_triton
 
-from voyager_compiler.codegen.node_info import get_arg_value
-from voyager_compiler.shape_prop import fetch_attr
+from voyager_compiler.quantization import MinifloatDtype
+from voyager_compiler.shape_prop import fetch_attr, get_arg_value
 
 QUANTIZE = torch.ops.quantized_ops.quantize.default
 DEQUANTIZE = torch.ops.quantized_ops.dequantize.default
 LINEAR = torch.ops.aten.linear.default
 MATMUL = torch.ops.aten.matmul.default
 
-# Voyager's FP8 element formats and the torch dtypes on the same grid.
-FP8_DTYPES = {
-    "fp8_e4m3": torch.float8_e4m3fn,
-    "fp8_e5m2": torch.float8_e5m2,
-}
+# The width of an FP8 element.
+FP8_BITS = 8
+
+
+def fp8_dtype(name) -> Optional[torch.dtype]:
+    """The torch dtype holding exactly the values of FP8 format ``name``
+    (``fp8_e4m3``: ``float8_e4m3fn``; ``fp8_e5m2``: ``float8_e5m2``); None
+    for any other name, or none, and for an FP8 format no torch dtype
+    holds (``fp8_e4m3_ieee``)."""
+    fmt = MinifloatDtype.parse(name) if isinstance(name, str) else None
+    if fmt is None or fmt.bits != FP8_BITS:
+        return None
+    return fmt.torch_dtype
+
 
 # torch._scaled_mm and torch._scaled_grouped_mm take K and N in multiples
 # of 16.
@@ -84,7 +93,7 @@ def _fp8_input(model: GraphModule, node: Node) -> Union[torch.dtype, str]:
     activation quantized to FP8 against one scale."""
     if node.target is not QUANTIZE:
         return "input is not quantized"
-    dtype = FP8_DTYPES.get(node.meta.get("dtype"))
+    dtype = fp8_dtype(node.meta.get("dtype"))
     if dtype is None:
         return f"input is {node.meta.get('dtype')}, not FP8"
     if _set_args(
@@ -145,7 +154,7 @@ def _match_linear(model: GraphModule, linear: Node) -> Union[Site, str]:
         return activation_dtype
     if weight.op != "get_attr":
         return "weight is not a constant"
-    weight_dtype = FP8_DTYPES.get(weight.meta.get("dtype"))
+    weight_dtype = fp8_dtype(weight.meta.get("dtype"))
     if weight_dtype is None:
         return f"weight is {weight.meta.get('dtype')}, not FP8"
     if activation_dtype is weight_dtype is torch.float8_e5m2:

@@ -5,7 +5,6 @@ inverse, splicing an exported ``GraphModule`` back into a parent graph in
 place of a node.  Plus the naming rules both directions use.
 """
 
-import logging
 import operator
 from typing import Dict, List, Optional
 
@@ -20,21 +19,19 @@ from voyager_compiler.codegen.iteration_space import (
 )
 from voyager_compiler.codegen.node_info import (
     NORM_OPS,
-    get_arg_value,
-    is_gemm_op,
     is_nop,
     is_reshape_op,
     swaps_last_two_dims,
 )
 from voyager_compiler.export_utils import create_getattr_from_value
+from voyager_compiler.ops import is_gemm_op
 from voyager_compiler.shape_prop import (
     ShapeProp,
     fetch_attr,
+    get_arg_value,
     propagate_shape,
     set_node_value,
 )
-
-logger = logging.getLogger(__name__)
 
 
 def copy_graph_module(
@@ -56,7 +53,6 @@ def copy_graph_module(
     whereas we want to keep ``gm``'s class (which carries the compiled
     ``forward``).
     """
-    root = remap is None
     if remap is None:
         remap = {}
 
@@ -77,6 +73,48 @@ def copy_graph_module(
     return new
 
 
+# Stamped on a placeholder of an exported nest: the position, among the
+# replaced node's ``all_input_nodes``, of the operand it stands for.  Set at
+# export, before unused placeholders are erased, so a splice binds each
+# remaining placeholder to its own operand.
+KERNEL_INPUT = "kernel_input"
+
+
+def placeholder_operands(replacement, source):
+    """Which operand of ``source`` does each placeholder of ``replacement``
+    stand for?  A placeholder stamped with ``KERNEL_INPUT`` stands for the
+    operand at that position of ``source.all_input_nodes``.  When none is
+    stamped, the placeholders stand for the operands in order, and any
+    placeholder past the last operand stands for ``None`` (an optional
+    operand the call leaves out).
+
+    Raises:
+        ValueError: Only some placeholders are stamped, or one names a
+            position ``source`` has no operand at.
+    """
+    placeholders = [n for n in replacement.graph.nodes if n.op == "placeholder"]
+    operands = source.all_input_nodes
+    stamped = [p for p in placeholders if KERNEL_INPUT in p.meta]
+    if not stamped:
+        padded = operands + [None] * (len(placeholders) - len(operands))
+        return dict(zip(placeholders, padded))
+    if len(stamped) != len(placeholders):
+        raise ValueError(
+            f"{source.name}: only {len(stamped)} of the {len(placeholders)} "
+            f"placeholders of its replacement name the operand they stand for"
+        )
+    bound = {}
+    for placeholder in placeholders:
+        position = placeholder.meta[KERNEL_INPUT]
+        if position >= len(operands):
+            raise ValueError(
+                f"{source.name}: placeholder {placeholder.name} stands for "
+                f"operand {position}, but the node has {len(operands)}"
+            )
+        bound[placeholder] = operands[position]
+    return bound
+
+
 def replace_node_with_graph_module(
     model: GraphModule,
     source: Node,
@@ -85,8 +123,8 @@ def replace_node_with_graph_module(
     propagate: bool = True,
 ) -> List[Node]:
     """Copy ``replacement`` (an exported subgraph) into ``model`` just before
-    ``source``, mapping its placeholders to ``source.all_input_nodes``; return
-    the output value node(s).
+    ``source``, binding each placeholder to the operand of ``source`` it
+    stands for (``placeholder_operands``); return the output value node(s).
 
     ``propagate`` re-runs ``propagate_shape`` on each copied node to recover its
     shape / value.  Pass ``False`` when ``replacement`` is already
@@ -100,12 +138,12 @@ def replace_node_with_graph_module(
     if value_remap is None:
         value_remap = {}
 
-    arg_nodes = iter(source.all_input_nodes)
+    bound = placeholder_operands(replacement, source)
     output = None
 
     for n in list(replacement.graph.nodes):
         if n.op == "placeholder":
-            value_remap[n] = next(arg_nodes, None)
+            value_remap[n] = bound[n]
             continue
         if n.op == "output":
             output = n.args[0]
@@ -302,7 +340,7 @@ def create_and_insert_subgraph(
     node_order: Dict[Node, int] = None,
     normalize_iteration_space: bool = False,
     results: Optional[List[Node]] = None,
-) -> Optional[Node]:
+) -> Node:
     """Outline ``nodes`` into a submodule of ``model`` called where the last
     of them stands.
 
@@ -317,7 +355,11 @@ def create_and_insert_subgraph(
             node's alone.
 
     Returns:
-        The ``call_module`` node, or ``None`` if normalization failed.
+        The ``call_module`` node.
+
+    Raises:
+        NormalizationError: The group shares no iteration space; ``model``
+            is left as it was, and the error says why.
     """
     if node_order is None:
         node_order = {n: i for i, n in enumerate(model.graph.nodes)}
@@ -345,6 +387,8 @@ def create_and_insert_subgraph(
                         operator.getitem, (new_node, index)
                     )
                 )
+            if (dtype := node.meta.get("dtype")) is not None:
+                items[-1].meta["dtype"] = dtype
             node.replace_all_uses_with(items[-1], lambda u: u not in nodes)
 
     # An operand is cloned so propagation cannot write through it, but a group
@@ -367,14 +411,71 @@ def create_and_insert_subgraph(
     if normalize_iteration_space:
         try:
             normalize_group(model, new_node)
-        except NormalizationError as exc:
-            logger.warning("normalization failed: %s: %s", new_node, exc)
-            new_node.replace_all_uses_with(nodes[-1])
+        except NormalizationError:
+            # Each result's readers read it again, the picks of several
+            # results first.
+            for item, node in zip(items, results):
+                item.replace_all_uses_with(node)
+                model.graph.erase_node(item)
+            # A group of no results (its nodes only write buffers in place)
+            # has no reader to give back.
+            if len(results) == 1:
+                new_node.replace_all_uses_with(results[0])
             delattr(model, node_name)
             model.graph.erase_node(new_node)
-            return None
+            raise
+
+        _return_each_value_once(model, new_node)
 
     for node in reversed(nodes):
         if not node.users:
             model.graph.erase_node(node)
     return new_node
+
+
+def _return_each_value_once(model, call: Node) -> None:
+    """Make the group ``call`` runs return each of its values once.
+
+    Normalizing a group can leave two of its results the same value (a
+    result and a view of it that moved out of the group).  A kernel stores
+    a value in one buffer, so the value keeps its first place among the
+    results and every reader of a later place reads that one.
+    """
+    submodule = fetch_attr(model, call.target)
+    output = next(n for n in submodule.graph.nodes if n.op == "output")
+    returned = output.args[0]
+    if not isinstance(returned, (tuple, list)):
+        return
+    kept = list(dict.fromkeys(returned))
+    if len(kept) == len(returned):
+        return
+    picks = {
+        user.args[1]: user
+        for user in list(call.users)
+        if user.target is operator.getitem
+    }
+    reader_of = {}
+    for index, value in enumerate(returned):
+        pick = picks.get(index)
+        if pick is None:
+            continue
+        first = reader_of.setdefault(value, pick)
+        if first is not pick:
+            pick.replace_all_uses_with(first)
+            model.graph.erase_node(pick)
+    values = call.value
+    if len(kept) == 1:
+        output.args = (kept[0],)
+        set_node_value(call, values[returned.index(kept[0])])
+        # No pick when nothing outside reads the value.
+        for pick in reader_of.values():
+            if "dtype" in pick.meta:
+                call.meta["dtype"] = pick.meta["dtype"]
+            pick.replace_all_uses_with(call)
+            model.graph.erase_node(pick)
+    else:
+        output.args = (tuple(kept),)
+        set_node_value(call, tuple(values[returned.index(v)] for v in kept))
+        for value, pick in reader_of.items():
+            pick.args = (call, kept.index(value))
+    submodule.recompile()

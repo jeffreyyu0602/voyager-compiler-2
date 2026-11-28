@@ -27,10 +27,10 @@ the lowering can be checked numerically against the original model.
   backward passes).
 - **Hardware-aware lowering.** Padding to the PE array, data-layout
   normalization, and fusion of vector ops into matrix ops. Each operator's tile
-  is chosen by an analytical cost model. The search explores loop nests with
-  the bundled [`interstellar`](src/interstellar) mapper. Layers are rewritten
-  into explicit loop nests with software pipelining (double buffering), and
-  DRAM and the on-chip scratchpad are planned.
+  is chosen by an analytical cost model: the matrix search lists each GEMM
+  or conv's loop nests and prices only those that could win. Layers are
+  rewritten into explicit loop nests with software pipelining (double
+  buffering), and DRAM and the on-chip scratchpad are planned.
 - **Performance estimation.** An analytical latency and DRAM-traffic report
   for the compiled program: an Excel workbook plus a
   [Perfetto](https://ui.perfetto.dev) trace. A design-space sweep driver for
@@ -63,13 +63,15 @@ Compilation runs on the CPU, and no accelerator is needed.
 
 ## Quick start
 
-`scripts/compile_model.py` is the end-to-end driver. It loads a model, quantizes
-and calibrates it, runs the lowering, and writes the compiled program. This
-command compiles ResNet-18 with FP8 (E4M3) for a 16×16 PE array:
+`scripts/compile_model.py` is the end-to-end driver. Its model family
+(`scripts/models/`) loads and quantizes the model; the shared front end
+(`src/voyager_compiler/driver.py`) calibrates and converts it, runs the
+lowering, and writes the compiled program. This command compiles ResNet-18
+with FP8 (E4M3) for a 16×16 PE array:
 
 ```bash
 python scripts/compile_model.py resnet18 \
-    --activation fp8_e4m3 --weight fp8_e4m3 --bf16 \
+    --activation fp8_e4m3 --weight fp8_e4m3 --matrix_input_dtype fp8_e4m3 \
     --tensor_layout nhwc --gemm_layout 'xc,ck->xk' --pe_array_size 16,16 \
     --scratchpad_size 2097152 --scratchpad_banks 16 --scratchpad_word_bytes 16 \
     --model_output_dir out/resnet18 --debug
@@ -84,10 +86,52 @@ It writes:
 | `resnet18.svg` | The compute graph |
 | `tensor_files/` | Every tensor's values (only with `--dump_tensors`) |
 
-`--debug` re-runs the transformed graph (for `clm` and `--training`, the
-compiled one) and compares its output with the quantized model's
-(`Results match (max deviation …)`). A mismatch prints a warning. Without the
-flag the check is skipped.
+`--debug` checks the compile against a reference, the quantized programs
+as converted, run in order. Each compiled kernel's results, a kernel
+inside a `cond` branch too, run on the values the grouped graph's kernel
+read, are graded against that kernel's by their worst region: each result
+is read as rows of its last dim, and every row, every column of a band of
+16 rows and every 16 x 16 tile has its difference, less one step of the
+result's format per element (an ulp, one code; MX codes are graded as
+codes times their block scales, one step being one code at the larger
+scale), measured against the region's own norm plus 10% of the result's
+RMS per element. A result passes when the worst region stays within 0.1,
+or 1e-3 for a kernel that reads no quantized value and computes in float32
+only: rounding stays near the format's precision in every region, while a
+misplaced, missing or doubled tile, row or scale moves a region by 0.2 or
+more. A kernel whose op quantizes inside itself (an MX flash attention's
+probabilities) also has each such code one step off forgiven: per element,
+the root of the summed squares, over the keys, of the gap beside the
+probability's own level at the row's scale (its largest probability over
+the format's largest level) times the value it weights; its failure says
+so. Each kernel fusion is graded the same way: every value fusion made to
+replace one of the graph before fusion -- what a fused group's readers
+read for each value it computes, each view of a stacked linear's result,
+each copy of a producer -- is computed with every fused kernel run on the
+values its original ops read in the run before fusion, and graded against
+the value it replaces, at its kernel's limit; a multi-output op returned
+whole (a quantize's codes and scales) is graded result by result, MX codes
+with their scales. One that cannot be compared (a value written in place)
+is printed as not checked. Integers wider than 16 bits, bool and the
+outlier matrix must be equal. In every format a NaN never passes and
+infinities must match. A result's dtype is its logical one (a bfloat16
+tensor holding fp8 values is an fp8 result). A failing result prints its
+worst region and its error, the elements beyond one step, its relative L2
+(a fused value also names its kernel and the ops it holds) and the
+allclose numbers at one pair per dtype (`ALLCLOSE_TOLERANCES`: the
+elements failing, the smallest rtol passing at atol 0, 1e-8, 1e-5 and
+1e-3, the atol passing at its dtype's rtol); each program also prints its
+worst kernel result. Whole programs' outputs are printed with the same
+numbers, as information, not graded: each transformed program's against
+the reference's, each grouped graph's against the graph's before fusion,
+and each compiled program's against the reference. A state a transformed
+program no longer writes fails the check. Every run of the check computes
+the CPU kernels whose rounding depends on a tensor's length or layout
+(softmax, rsqrt, convolution, matrix products, linear, group and layer
+norm, attention) in float64, rounded once (`rounded_once_kernels`); the
+compile itself runs the stock kernels. It ends with `Results match`, when
+every kernel result and every fused value passes, or a warning. Without
+the flag the check is skipped.
 
 ### Models
 
@@ -98,9 +142,13 @@ The driver's first argument picks the model:
 | any `torchvision.models` name (`resnet18`, `resnet50`, `mobilenet_v2`, …) | ImageNet CNNs |
 | `bert`, `mobilebert` | BERT-base and MobileBERT on GLUE (`--task_name`, default `sst2`) |
 | `vit` | ViT-B/16 (`google/vit-base-patch16-224`) |
-| `clm` | A causal LM (default Llama-3.1-8B): the one stage `--stage` names, `prefill`, `decode` or `training` |
+| `clm` | A causal LM (default Llama-3.1-8B), the stage `--stage` names: `prefill`, `decode` or `training` |
+| `kernels` | A prior-work benchmark kernel (`--kernel`), compiled unquantized |
+| a model under `test/models/configs` (`whisper-large-v3`, `sam3.1`, `qwen3.5-9b`, …) | Built from its committed config with random weights (`--random_weights`) and cut to a few layers of each kind; `test/run_ci.py` compiles each in BF16, FP8 and MXFP4, and its `--list` names them all |
 
-`--model_name_or_path` loads a different checkpoint. `--num_hidden_layers N`
+`--model_name_or_path` loads a different checkpoint; with `--random_weights`
+the model is built from that config alone, with random weights and random
+inputs of the real shapes. `--num_hidden_layers N`
 compiles only the first `N` layers of BERT, MobileBERT or a causal LM.
 `--context_length` sets the causal LM's prompt length. A prefill step processes
 that many tokens, and a decode step starts with that many already in the KV
@@ -108,25 +156,59 @@ cache. A decode stage takes `--kv_cache kivi` for a KIVI 2-bit KV cache
 (with `--residual_length`), and `--decode_tokens N` for a speculative-decoding
 verification step over `N` draft tokens.
 
-`--stage training` (`clm`) and `--training` (`bert`) compile one full training
-step instead: a gradient program and an AdamW update program, written to
-`gradient/` and `update/` under the output directory. Quantized training also
-needs `--error` (the gradient spec).
+A model whose inference runs as several programs compiles them as one
+connected program, as the accelerator runs them: a weight is one DRAM copy at
+one address in all of them, and the state one program leaves (a KV cache, a
+recurrent state, an encoder output) sits where the next one reads it. The
+`clm` decode stage compiles the decode step, into the output directory, and
+the prefill that fills its cache, into `prefill/`, the two sharing the
+weights and the cache. The prefill attends its prompt's own keys and values
+(a sliding-window layer through its window's mask over the prompt) and
+stores them in the decode's cache format. Each weight is stored in one
+form: sibling linears the decode's kernel fusion stacks into one
+matrix-vector product (such as q/k/v) are stored stacked, and the prefill
+reads its slice of the stack.
+A model of several programs (Whisper's encoder, cross-attention cache and
+decode step) writes each into its own subdirectory, and `--stage` compiles
+the programs that run up to the one it names.
+
+`--stage training` (`clm`, `bert`) compiles one full training step instead:
+a gradient program and an AdamW update program, written to `gradient/` and
+`update/` under the output directory. Quantized training also needs `--error`
+(the gradient spec).
 
 ### Known-good configurations
 
-These are the schemes the regression suite (`test/run_ci.py`) compiles on
-every change:
+These are the schemes the model checks (`test/run_ci.py`) compile on every
+change:
 
 | Scheme | Flags |
 |---|---|
-| FP8 E4M3 | `--activation fp8_e4m3 --weight fp8_e4m3 --bf16` |
-| Posit8 | `--activation posit8_1 --weight posit8_1 --bf16` |
-| INT8 | `--activation int8,qs=per_tensor_symmetric --weight int8,qs=per_tensor_symmetric --bias int24 --calibration_steps 3 --bf16` |
-| MXINT8 | `--activation int8,qs=microscaling,bs=16,pot=1 --weight int8,qs=microscaling,bs=16,pot=1 --bf16` |
-| MXNF4 | `--activation lut4_to_int6,qs=microscaling,bs=64,scale=fp8_e5m3 --weight lut4_to_int6,qs=microscaling,bs=64,scale=fp8_e5m3 --residual fp8_e4m3 --quantize_fc --conv2d_im2col --bf16` |
+| FP8 E4M3 | `--activation fp8_e4m3 --weight fp8_e4m3 --matrix_input_dtype fp8_e4m3` |
+| Posit8 | `--activation posit8_1 --weight posit8_1 --matrix_input_dtype posit8_1` |
+| INT8 | `--activation int8,qs=per_tensor_symmetric --weight int8,qs=per_tensor_symmetric --accumulation_dtype int24 --calibration_steps 3 --matrix_input_dtype int8` |
+| MXINT8 | `--activation int8,qs=microscaling,bs=16,pot=1 --weight int8,qs=microscaling,bs=16,pot=1 --matrix_input_dtype int8` |
+| MXNF4 | `--activation lut4_to_int6,qs=microscaling,bs=64,scale=fp8_e5m3 --weight lut4_to_int6,qs=microscaling,bs=64,scale=fp8_e5m3 --residual fp8_e4m3 --quantize_fc --conv2d_im2col --matrix_input_dtype lut4_to_int6` |
+| BF16 | `--matrix_input_dtype bfloat16` |
 
-All of them add `--tensor_layout nhwc --gemm_layout 'xc,ck->xk'
+`--vector_unit_dtype` (`bfloat16` by default; `float16`, `float32`) is the
+dtype the accelerator's vector unit computes in (a float32 one also takes
+bfloat16 and float16), and the control CPU runs any op the graph computes in
+another. `--model_dtype` (`--vector_unit_dtype`'s by default) is the dtype
+the model families cast a model to. `--matrix_input_dtype` (required) lists
+the dtypes the matrix unit takes its inputs in, by the names the specs give
+them (`lut4_to_int6`, not its `int4` indices); an unquantized GEMM's inputs
+are named by the model's dtype. A GEMM reading anything else runs as one-row
+dot products on the vector unit when that unit takes its dtypes, else on the
+control CPU.
+
+Calibration runs exactly `--calibration_steps` rounds (none by default). A
+per-tensor scale comes from the rounds before the one it quantizes, so a
+command with one -- the FP8 and INT8 schemes, or an image model's first layer
+and `--residual` under an MX scheme -- passes `--calibration_steps 2` or more;
+run_ci's commands do.
+
+The table's schemes all add `--tensor_layout nhwc --gemm_layout 'xc,ck->xk'
 --scratchpad_size 2097152 --scratchpad_banks 16`. They also set `--scratchpad_word_bytes` to the
 PE array's column count times the activation width in bytes: one byte for the
 8-bit schemes, half a byte for MXNF4. To see every command in full, run
@@ -137,7 +219,8 @@ with MXNF4 on a 64×64 array:
 python scripts/compile_model.py clm --stage prefill \
     --activation lut4_to_int6,qs=microscaling,bs=64,scale=fp8_e5m3 \
     --weight lut4_to_int6,qs=microscaling,bs=64,scale=fp8_e5m3 \
-    --bf16 --tensor_layout nhwc --gemm_layout 'xc,ck->xk' --pe_array_size 64,64 \
+    --matrix_input_dtype lut4_to_int6 \
+    --tensor_layout nhwc --gemm_layout 'xc,ck->xk' --pe_array_size 64,64 \
     --scratchpad_size 2097152 --scratchpad_banks 16 --scratchpad_word_bytes 32 \
     --context_length 1024 --num_hidden_layers 1 \
     --quantize_attention_mask --remove_fp32_casts \
@@ -173,9 +256,14 @@ int8,qs=microscaling,bs=16,ax=-1,scale=fp8_e5m3
 | `ahl` | Amax history length |
 | `othr`, `opct` | Outlier threshold or percentile (set one): outliers are kept in a sparse side matrix. Microscaling GEMM inputs only |
 
-The flags are `--activation`, `--weight`, `--bias` and, for training,
-`--error` (gradients). For the torchvision CNNs, `--residual <dtype>` also
-quantizes the residual adds, per tensor.
+The flags are `--activation`, `--weight` and, for training, `--error`
+(gradients). `--accumulation_dtype` (`--vector_unit_dtype`'s by default;
+`int24` for INT8) is the dtype the GEMMs accumulate in: a scaled GEMM's bias
+is stored in it when it differs from `--vector_unit_dtype`, an integer one
+types the GEMM's result, and a float32 one makes a matrix-unit GEMM on
+16-bit floats give float32.
+For the torchvision CNNs, `--residual <dtype>` also quantizes the residual
+adds, per tensor.
 
 For mixed precision, the Llama models take `--qconfig <name>`: a named table
 from
@@ -213,7 +301,7 @@ reference = gm(*example_args)
 config = vc.AcceleratorConfig(
     pe_array_size=(16, 16),
     scratchpad_size=2 * 1024 * 1024,
-    num_banks=16,
+    scratchpad_banks=16,
     scratchpad_word_bytes=16,
 )
 vc.transform(
@@ -231,14 +319,18 @@ torch.testing.assert_close(gm(*example_args), reference)
 
 - **`transform()`** runs the graph-level passes in place. They fold
   quantize/dequantize into their producers, pad matrix and vector ops to the
-  hardware, normalize data layouts, and fuse operators. Pass `patterns` to
-  choose which op chains fuse; `FUSION_PATTERNS` in `scripts/compile_model.py`
-  is the tested set.
-- **`compile()`** tiles each operator, rewrites it into explicit loop nests,
-  plans memory and emits the IR. It returns the IR's `Model` proto and writes
-  `model.txt`, `layers.txt` and `compute_graph.svg` (renamed with
-  `output_file`) to `output_dir`. It also dumps every tensor to
-  `tensor_files/` unless you pass `dump_tensors=False`.
+  hardware and normalize data layouts. No op is fused here.
+- **`compile()`** groups the ops into kernels (`fuse_kernels`: which ops
+  share a tile loop, by the backend's rules and prices, each kernel with
+  the list of hardware passes it runs), tiles each kernel, rewrites it into
+  explicit loop nests, plans memory, synchronizes the dispatches and emits
+  the IR. At debug log level it logs the groups and each kernel's passes.
+  It returns the IR's `Model` proto and writes to `output_dir`:
+  `model.txt`, `layers.txt`, `kernels.txt` and `kernels.json` (each
+  kernel's fusion and tiling), `bufferized_pre_sync.log` (the bufferized
+  graph before the sync pass) and `compute_graph.svg` (renamed with
+  `output_file`). It also dumps every tensor to `tensor_files/` unless you
+  pass `dump_tensors=False`.
 
 Keep gradients off while lowering: the lowered kernels update their buffers
 in place.
@@ -246,11 +338,11 @@ in place.
 `AcceleratorConfig` describes the target: a weight-stationary systolic array
 plus a vector unit, input, weight and accumulation buffers, a banked
 scratchpad, and DRAM. On the command line the same fields are flags:
-`--pe_array_size`, `--vector_unit_width`, `--scratchpad_size`, `--scratchpad_banks`,
-`--scratchpad_word_bytes`, `--dram_bandwidth`, `--frequency`, and so on (see
-`python scripts/compile_model.py --help`). The tile search needs
-`scratchpad_size` and `num_banks`. Double buffering is on by default; turn it
-off with `--no-double_buffered_l2`.
+`--pe_array_size`, `--vector_unit_width`, `--scratchpad_size`,
+`--scratchpad_banks`, `--scratchpad_word_bytes`, `--dram_bandwidth`,
+`--frequency`, and so on (see `python scripts/compile_model.py --help`).
+The tile search needs `scratchpad_size` and `scratchpad_banks`. Double
+buffering is on by default; turn it off with `--no-double_buffered_l2`.
 
 ## The `voyager` IR
 
@@ -290,7 +382,10 @@ python benchmarks/runner.py --only quant --jobs 4
 
 The Trainium backend reuses Voyager's tiling, bufferization and memory
 planning with a Trainium cost model. It then translates `model.txt` into NKI
-kernels and a host program:
+kernels and a host program. `compile_model.py --target trn2` (or `trn3`)
+compiles any model for a Trainium core, with Trainium's layouts unless the
+layout flags say otherwise; `benchmarks/trainium/compile_lm.py` and
+`compile_kernel.py` translate their own flags onto it:
 
 ```bash
 python benchmarks/trainium/compile_lm.py \
@@ -320,27 +415,34 @@ studies:
 | `audio_classification/` | Keyword spotting on SUPERB |
 
 
-## Regression testing
+## Regression testing and model tests
 
-`test/run_ci.py` compiles a fixed set of model, scheme and PE-array
-combinations covering the schemes above (`--list` prints them), once with the
-baseline (the origin/main commit your branch started from, or `--base`) and
-once with your checkout, uncommitted edits included. It compares each
-`model.txt` after `tools/canon_model.py` renames its FX-numbered values, and
-the predicted latency and DRAM bytes. Every build runs the numeric check
-(`--debug`); when both builds of a config fail it, the outputs they print are
-compared too. A change shows up as a `MISMATCH`, with the local commit that
-caused it and a drafted change-log entry; `CHANGELOG.md` records what each
-commit changed. Builds are cached by source, so a rerun compiles only what
-changed:
+`test/run_ci.py` compiles one fixed list of model, scheme and PE-array
+combinations covering the schemes above and every end-to-end model
+(`--list` prints them) from the working tree, a CI model with random
+weights from its committed config, and makes the checks `--check` names on
+each build:
+
+- `numerics` (the default) passes an entry when it compiles, its `--debug`
+  check holds and its programs, when there are several, form one connected
+  program (`test/models/connected.py`).
+- `baseline` compiles each entry that has decisions recorded in
+  `--decisions <dir>` once more with them replayed, and compares the two
+  builds: whether `model.txt` changed (after `test/canon_model.py` renames
+  its FX-numbered values), the predicted latency and DRAM bytes of each,
+  and the kernels the replay could not follow.
+
+Each run writes every build, `report.txt` and `results.json` (every
+entry's findings) under `<output_dir>/<time>/`:
 
 ```bash
-python test/run_ci.py ci_runs                   # full suite
-python test/run_ci.py ci_runs --only resnet18   # a subset
+python test/run_ci.py ci_runs                                  # numerics
+python test/run_ci.py ci_runs --only resnet18                  # a subset
+python test/run_ci.py ci_runs --check baseline --decisions <dir>
 ```
 
-It exits non-zero only when your code fails to compile a command, or when
-another run is using the same output folder.
+It exits non-zero when an entry does not compile or fails its numerics
+check, or when another run is using the same output folder.
 
 ## Development workflow
 
@@ -352,22 +454,18 @@ Before every push, rebase on origin/main and then, in this order:
    python -m pytest test --run-slow
    ```
 
-2. **The CI passes completely.** A full run must end with `RESULT: PASS`:
-   every config compiles with your code. A full run takes about 75 minutes,
-   so pass `--jobs` and `--threads` to fit the cores you have.
+2. **The model checks pass completely.** A full run must end with
+   `RESULT: PASS`: every entry compiles and passes the numerics check.
+   Pass `--jobs` and `--threads` to fit the cores you have.
 
    ```bash
    python test/run_ci.py ci_runs --jobs 6 --threads 4
    ```
 
-3. **Every change is attributed and recorded in `CHANGELOG.md`.** Each
-   `MISMATCH` or `NEW` config in `ci_runs/<time>/report.txt` names the
-   commit that caused it. Every such commit gets an entry in `CHANGELOG.md`
-   that says what changed in `model.txt`, in predicted latency and DRAM
-   traffic, and in the numerics (whether the printed outputs changed), and
-   why. Start from the run's `changelog_draft.md` and write each reason
-   from the code. A change you cannot explain is a bug to fix, not an
-   entry.
+3. **Every change is recorded in `CHANGELOG.md`.** Every commit that
+   changes `model.txt`, predicted latency or DRAM traffic, or the numerics,
+   gets an entry that says what changed and why. A change you cannot
+   explain is a bug to fix, not an entry.
 
 4. **Commit the change log last.** Entries name commits by hash, so write
    them after the final rebase, and commit `CHANGELOG.md` on top of the
@@ -377,23 +475,26 @@ Before every push, rebase on origin/main and then, in this order:
 
 ```
 src/voyager_compiler/
-  __init__.py        transform() and compile()
+  __init__.py        the public API (re-exports)
+  pipeline.py        transform(), compile() and lower()
   quantization/      PT2E quantizer, spec strings, data types, GPTQ, codebooks, training
   ops/               the quantized_ops torch library and hardware-layout ops
   codegen/
-    transform/       rewrites, quant folding, padding, layout, fusion
-      tiling/        backend-neutral tile search
-      bufferize/     loop-nest builders, memory planning, IR emission
-    reporting/       latency and DRAM estimator
+    transform/       rewrites, quant folding, padding, layout
+    fusion/          kernel fusion (grouping kernels)
+    tiling/          backend-neutral tile search
+    bufferize/       loop-nest builders
+    memory_planning.py, sync.py, emit.py
     voyager_ir.proto
+  estimator/         latency and DRAM estimator
   backend/
-    voyager/         Voyager cost models
-    trainium/        Trainium cost model and NKI translation
+    voyager/         Voyager hooks, planners, cost models and CSR builders
+    trainium/        Trainium hooks, planners, cost models, builders and NKI translation
     gpu/             real FP8 / NVFP4 GEMMs for a quantized graph
   hardware_config.py AcceleratorConfig
-src/interstellar/    loop-nest mapping optimizer and cost model
-scripts/             compile_model.py (driver), models/ and dataset/ (loaders)
-test/                tests by subsystem, run_ci.py (regression suite)
+  driver.py          the front end every model compiles through
+scripts/             compile_model.py (driver), models/ (one family per model) and dataset/
+test/                tests by subsystem, models/ (configs and the connected check), run_ci.py (regression suite and model tests)
 benchmarks/          design-space sweeps, Trainium drivers
 examples/            accuracy studies
 tools/               ATen op classifier generator, model.txt cleaner

@@ -12,7 +12,10 @@ operands plus a ``layout`` argument, ``"nchw"`` or ``"nhwc"``, and the
 GEMMs, ``quantized_ops.linear`` and ``quantized_ops.matmul``, one naming
 how each operand is stored (``GemmLayout``).  The op and its arguments
 therefore carry the layout contract: eager execution of a transformed
-graph is correct with no process-global monkeypatching.
+graph is correct with no process-global monkeypatching.  ``is_conv2d``,
+``is_linear``, ``is_matmul`` and ``is_gemm_op`` tell a node of each GEMM
+kind under any of its targets: the aten op, its twin here and its
+microscaling form (``quantized``).
 
 This module is a leaf (it imports only torch): the ops are registered
 the moment ``quantized`` imports it, before any module that references
@@ -40,14 +43,15 @@ DEFAULT_TENSOR_LAYOUT = "nchw"
 # features) and X (tokens, the activation's rows): the activation ``"xc"``
 # or ``"cx"``, the weight ``"kc"`` or ``"ck"``, and the output ``"xk"``
 # [tokens, out], as aten computes it, or ``"kx"``.  ``"xc,kc->xk"`` is
-# PyTorch's, ``"xc,ck->xk"`` stores the weight [contraction, out], and
-# ``"cx,ck->xk"`` also stores the activations between GEMMs
-# contraction-major, [features, tokens], the order a Trainium TensorE
-# contracts over its partitions.  A contraction-major activation needs the
-# CK weight.  A matrix-vector GEMM's activation is a single row, the same
-# bytes in either order, so it is always ``"xc"``.  The default serves both
-# the matrix-matrix and the matrix-vector layout.
-GEMM_LAYOUTS = ("xc,kc->xk", "xc,ck->xk", "cx,ck->xk")
+# PyTorch's and ``"xc,ck->xk"`` stores the weight [contraction, out]: the
+# layouts ``transform()`` stores every GEMM in.  A contraction-major
+# activation, ``"cx"`` [features, tokens], the order a Trainium TensorE
+# contracts over its partitions, is a target's own rewrite
+# (``Backend.transform``) and needs the CK weight.  A matrix-vector GEMM's
+# activation is a single row, the same bytes in either order, so it is
+# always ``"xc"``.  The default serves both the matrix-matrix and the
+# matrix-vector layout.
+GEMM_LAYOUTS = ("xc,kc->xk", "xc,ck->xk")
 GEMV_LAYOUTS = ("xc,kc->xk", "xc,ck->xk")
 DEFAULT_GEMM_LAYOUT = "xc,kc->xk"
 GEMM_ACTIVATION_LAYOUTS = ("xc", "cx")
@@ -284,7 +288,8 @@ def _matmul(input, other, *, layout=MATMUL_LAYOUT, out_dtype=None):
     )
 
 
-# The K-major twins ``normalize_activation_layout`` retargets to.  The
+# The K-major twins Trainium's ``normalize_activation_layout`` retargets
+# to (``backend/trainium/layout.py``).  The
 # attention twin reads its query and key ``[..., head_dim, tokens]``, its
 # value and mask as aten's, and writes ``[..., tokens, head_dim]``, or
 # ``[..., head_dim, tokens]`` given ``transpose_output``.  The RMS norm twin
@@ -339,3 +344,39 @@ def _rms_norm_kmajor(input, weight=None, eps=None):
         weight = weight.reshape(hidden)
     out = torch.ops.aten.rms_norm(input.mT, hidden, weight, eps)
     return out.mT.contiguous()
+
+
+def is_conv2d(node) -> bool:
+    """Whether ``node`` is a conv2d: the aten op, its layout twin here or its
+    microscaling form (``conv2d_mx``)."""
+    return node.target in [
+        torch.ops.aten.conv2d.default,
+        torch.ops.quantized_ops.conv2d.default,
+        torch.ops.quantized_ops.conv2d_mx.default,
+    ]
+
+
+def is_linear(node) -> bool:
+    """Whether ``node`` is a linear: the aten op, its layout twin here or its
+    microscaling form (``linear_mx``)."""
+    return node.target in [
+        torch.ops.aten.linear.default,
+        torch.ops.quantized_ops.linear.default,
+        torch.ops.quantized_ops.linear_mx.default,
+    ]
+
+
+def is_matmul(node) -> bool:
+    """Whether ``node`` is a matmul: the aten op, its layout twin here or its
+    microscaling form (``matmul_mx``)."""
+    return node.target in [
+        torch.ops.aten.matmul.default,
+        torch.ops.quantized_ops.matmul.default,
+        torch.ops.quantized_ops.matmul_mx.default,
+    ]
+
+
+def is_gemm_op(node) -> bool:
+    """Whether ``node`` is a GEMM of any kind: a conv2d, a linear or a matmul
+    (``is_conv2d``, ``is_linear``, ``is_matmul``)."""
+    return is_conv2d(node) or is_linear(node) or is_matmul(node)

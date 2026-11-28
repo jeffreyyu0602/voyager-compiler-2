@@ -56,7 +56,7 @@ unquantized unless
 ``--quantize_lm_head`` / ``--quantize_attention``, as do the decoder layers
 ``--bf16_layers_at_start`` / ``--bf16_layers_at_end`` name.  The optimizer
 updates FP32 master weights, from gradients accumulated in FP32 and clipped
-to ``--max_grad_norm``; the model computes in bf16 with ``--bf16``.
+to ``--max_grad_norm``; the model computes in ``--vector_unit_dtype``.
 Lookup-table formats (``lut<I>_to_<E>``) are refitted to the training
 tensors every ``--codebook_refit_steps`` steps by ``CodebookRefitter``.
 
@@ -64,7 +64,7 @@ Example::
 
     python examples/language_modeling/run_clm_no_trainer.py \\
         --data_dir ~/claude/datasets/fineweb-edu-10BT-smollm2 \\
-        --output_dir ~/claude/pretrain/mxint8 --max_train_steps 5000 --bf16 \\
+        --output_dir ~/claude/pretrain/mxint8 --max_train_steps 5000 \\
         --activation int8,qs=microscaling,bs=32 \\
         --weight int8,qs=microscaling,bs=32 \\
         --error int8,qs=microscaling,bs=32
@@ -105,6 +105,7 @@ from voyager_compiler.quantization import (
     in_refit_window,
     refit_window,
 )
+from voyager_compiler.hardware_config import accumulation_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -345,7 +346,7 @@ def build_quantizer(args, num_layers):
     quantizer = get_default_quantizer(
         input_activation=args.activation,
         weight=args.weight,
-        bias=args.bias,
+        bias=accumulation_dtype(args),
         error=args.error,
         random_hadamard_transform=args.random_hadamard_transform,
     )
@@ -432,8 +433,7 @@ def main(args):
         model = AutoModelForCausalLM.from_config(
             config, attn_implementation=attn_implementation
         )
-    if args.bf16:
-        model.bfloat16()
+    model.to(args.vector_unit_dtype)
     model.to(device)
     logger.info(f"#Params: {sum(p.numel() for p in model.parameters())}")
     logger.info(f"Tokens: {meta['tokenizer']} ids from {args.data_dir}")

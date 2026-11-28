@@ -28,7 +28,7 @@ from voyager_compiler.ops import (
     repeat_per_block,
     vmap,
 )
-from voyager_compiler.quantization.mx_utils import _reshape_to_blocks
+from voyager_compiler.ops.mx_utils import _reshape_to_blocks
 
 # The Triton kernels need triton, which ships only with the CUDA builds of
 # torch; without it every call runs its reference.

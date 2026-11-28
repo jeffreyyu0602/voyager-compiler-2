@@ -33,37 +33,36 @@ from voyager_compiler.export_utils import WHOLE_CACHE_OP, get_module_stack
 from voyager_compiler.quantization.fake_quantize import (
     _DerivedObserverOrFakeQuantize,
 )
-from voyager_compiler.quantization.quantize_pt2e import _is_written_buffer
-from voyager_compiler.quantization.training import _VIEWS, _fake_quantize
-from voyager_compiler.shape_prop import fetch_attr
+from voyager_compiler.quantization.training import (
+    VIEW_TARGETS,
+    apply_fake_quant,
+)
+from voyager_compiler.shape_prop import fetch_attr, written_buffers
 
 # Attributes of a fake-quant that do not set what it computes.
 _FLAGS = ("training", "fake_quant_enabled", "observer_enabled")
 
 
-def _module_path(node: Node, prefix: str) -> str:
-    """The innermost module path of ``node``, with ``prefix`` stripped.
+def _module_path(node: Node, paths: Mapping[str, str]) -> str:
+    """The innermost module path of ``node``, as the model names that
+    module.
 
     Args:
         node: Node of an exported or joint graph.
-        prefix: Module path of the exported model within the exported
-            object; ``""`` when the model is the exported object.
+        paths: The exported module's paths -> the model's (see
+            ``fake_quant_edges``).
 
     Returns:
-        The path relative to the model; ``""`` for a node of the model's
-        own forward or of no module.
+        The model's path of the module; the exported path for a module of
+        the exported object's own; ``""`` for a node of no module.
     """
     stack = get_module_stack(node)
     path = list(stack.values())[-1][0] if stack else ""
-    if path == prefix:
-        return ""
-    if prefix and path.startswith(prefix + "."):
-        return path[len(prefix) + 1 :]
-    return path
+    return paths.get(path, path)
 
 
 def _call_indices(
-    graph: GraphModule, prefix: str
+    graph: GraphModule, paths: Mapping[str, str]
 ) -> Dict[Node, Tuple[object, int]]:
     """Each forward node -> the op it counts as and how many earlier forward
     nodes count as the same op from the same module.
@@ -75,7 +74,7 @@ def _call_indices(
 
     Args:
         graph: Exported or joint graph.
-        prefix: Passed to ``_module_path``.
+        paths: Passed to ``_module_path``.
 
     Returns:
         ``(op, index)`` of every node counted, which leaves out a joint
@@ -87,7 +86,7 @@ def _call_indices(
         op = node.meta.get(WHOLE_CACHE_OP, node.target)
         if node.meta.get("partitioner_tag") == "is_backward" or op is None:
             continue
-        key = (_module_path(node, prefix), op)
+        key = (_module_path(node, paths), op)
         indices[node] = (op, counts[key])
         counts[key] += 1
     return indices
@@ -97,7 +96,7 @@ def _consumers(node: Node) -> Iterator[Tuple[Node, int]]:
     """Yield ``(consumer, argument index)`` for every read of ``node``, the
     reads of its views counted as reads of it."""
     for user in node.users:
-        if user.target in _VIEWS:
+        if user.target in VIEW_TARGETS:
             yield from _consumers(user)
         else:
             for index, arg in enumerate(user.args):
@@ -123,7 +122,7 @@ def _stored_tensor(
         half.
     """
     if source.op == "get_attr":
-        if _is_written_buffer(graph, source):
+        if source.target in written_buffers(graph.graph):
             return None
         return fetch_attr(graph, source.target)
     desc = source.meta.get("desc")
@@ -134,13 +133,13 @@ def _stored_tensor(
 
 def _fake_quant_calls(graph: GraphModule) -> Iterator[Tuple[str, Node, Node]]:
     """Yield ``(name, call, operand)`` for each fake-quant call of ``graph``:
-    a ``call_module`` in a prepared graph, a ``_fake_quantize`` call in a
+    a ``call_module`` in a prepared graph, an ``apply_fake_quant`` call in a
     joint graph.  A derived observer, whose scale follows the fake-quants
     it derives from, is left out."""
     for node in graph.graph.nodes:
         if node.op == "call_module":
             name, operand = node.target, node.args[0]
-        elif node.op == "call_function" and node.target is _fake_quantize:
+        elif node.op == "call_function" and node.target is apply_fake_quant:
             name, operand = node.args[0].target, node.args[1]
         else:
             continue
@@ -152,7 +151,9 @@ def _fake_quant_calls(graph: GraphModule) -> Iterator[Tuple[str, Node, Node]]:
 
 
 def fake_quant_edges(
-    graph: GraphModule, prefix: str, root: Optional[nn.Module] = None
+    graph: GraphModule,
+    paths: Mapping[str, str],
+    root: Optional[nn.Module] = None,
 ) -> Dict[str, FrozenSet[tuple]]:
     """Each fake-quant of ``graph``, by the name it is held under, -> the
     set of operand edges it guards.
@@ -162,8 +163,8 @@ def fake_quant_edges(
     output of an op annotated with an output qspec guards ``("out", path,
     op, call_index)`` of that op.  Any other guards ``("act", path, op,
     call_index, argument index)`` for each read of its output, through
-    views, by a counted forward op.  ``path`` is the op's innermost module
-    path relative to the model, and ``op`` and ``call_index`` are what
+    views, by a counted forward op.  ``path`` is the model's path of the
+    op's innermost module, and ``op`` and ``call_index`` are what
     ``_call_indices`` counts, so the edges name the same operand in every
     export of the model.  A gradient fake-quant, read by backward ops
     alone, guards no edge.
@@ -171,9 +172,10 @@ def fake_quant_edges(
     Args:
         graph: Graph ``prepare_pt2e`` prepared, or the joint graph
             ``prepare_training`` captured.
-        prefix: Module path of the model within the exported object, such
-            as ``"model"`` for a wrapper holding it as ``self.model``; ``""``
-            when the model was exported itself.
+        paths: Each module path of the exported object that names a module
+            of the model -> that module's path in the model, so a wrapper
+            holding the model (``self.model``) or a part of it names its
+            operands as the model does.
         root: For a joint graph, the module ``prepare_training`` prepared,
             whose parameters the graph's placeholders name; None for a
             graph holding its own parameters.
@@ -181,11 +183,11 @@ def fake_quant_edges(
     Returns:
         ``name -> edges``.
     """
-    indices = _call_indices(graph, prefix)
+    indices = _call_indices(graph, paths)
     edges = {}
     for name, call, operand in _fake_quant_calls(graph):
         source = operand
-        while source.target in _VIEWS:
+        while source.target in VIEW_TARGETS:
             source = source.args[0]
         tensor = _stored_tensor(source, graph, root)
         annotation = operand.meta.get("quantization_annotation")
@@ -194,13 +196,13 @@ def fake_quant_edges(
                 {("weight", tensor.data_ptr(), tuple(tensor.shape))}
             )
         elif annotation is not None and annotation.output_qspec is not None:
-            path = _module_path(operand, prefix)
+            path = _module_path(operand, paths)
             edges[name] = frozenset({("out", path, *indices[operand])})
         else:
             edges[name] = frozenset(
                 (
                     "act",
-                    _module_path(consumer, prefix),
+                    _module_path(consumer, paths),
                     *indices[consumer],
                     index,
                 )
@@ -226,7 +228,7 @@ def _configuration(fake_quant: nn.Module) -> Tuple[type, dict]:
 
 def share_fake_quants(
     graphs: Sequence[GraphModule],
-    prefixes: Sequence[str],
+    paths: Sequence[Mapping[str, str]],
     holders: Optional[Mapping[GraphModule, Sequence[nn.Module]]] = None,
     roots: Optional[Mapping[GraphModule, nn.Module]] = None,
 ) -> List[Dict[str, str]]:
@@ -240,7 +242,8 @@ def share_fake_quants(
 
     Args:
         graphs: Graphs exported from one model, each prepared.
-        prefixes: Each graph's model path, as ``fake_quant_edges`` takes.
+        paths: Each graph's module paths -> the model's, as
+            ``fake_quant_edges`` takes.
         holders: Other modules holding a graph's fake-quants under the same
             names -- for a training joint graph, its forward and backward
             graphs and ``model.training_quantizers``; None for none.
@@ -257,16 +260,16 @@ def share_fake_quants(
     kept = {
         edges: first.get_submodule(name)
         for name, edges in fake_quant_edges(
-            first, prefixes[0], roots.get(first)
+            first, paths[0], roots.get(first)
         ).items()
         if edges
     }
     reports = []
-    for graph, prefix in zip(graphs[1:], prefixes[1:]):
+    for graph, graph_paths in zip(graphs[1:], paths[1:]):
         report = {}
         replaced = {}
         for name, edges in fake_quant_edges(
-            graph, prefix, roots.get(graph)
+            graph, graph_paths, roots.get(graph)
         ).items():
             own = graph.get_submodule(name)
             match = kept.get(edges)

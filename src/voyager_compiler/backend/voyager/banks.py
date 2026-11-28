@@ -1,0 +1,414 @@
+"""Which scratchpad banks a kernel's buffers take, and what a phase of its
+step costs on them.
+
+A scratchpad bank serves one beat a cycle, to one requester at a time, so
+the beats of a phase's streams that land on one bank queue there; a
+requester issues one request a cycle, however many banks its buffer
+spans.  Every op model says what its step streams (``Stream``s grouped by
+``Phase``: the GEMM's in ``cost/gemm.py``, a vector, GEMV, pool or untiled
+array pass's in ``cost/pricing.py``, flash attention's in
+``cost/attention.py``).  Its fit groups its buffers into banks by one rule
+(``group_buffers``), and its cost prices a phase with ``phase_cycles``: the
+largest of its units' own cycles, each stream's beats and the busiest
+bank's beats.
+
+A layout is ``{buffer: ((bank, share), ...)}``: each bank a buffer's bytes
+touch, with the fraction of its bytes there, read off a ``Placement``
+(``planned_bank_shares``).
+"""
+
+import bisect
+import functools
+import math
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Stream:
+    """One requester's beats on one buffer during a phase.
+
+    Attributes:
+        buffer: The key of the buffer it reads or writes in the layout; a
+            key the layout does not hold places the stream on no bank.
+        beats: Bank accesses it makes, one bank cycle each.
+    """
+
+    buffer: object
+    beats: float
+
+
+@dataclass(frozen=True)
+class Phase:
+    """A part of a step in which a fixed set of streams run together.
+
+    Attributes:
+        streams: Its ``Stream``s.
+        unit_cycles: The cycles its slowest unit takes at its own rate,
+            whatever the banks.
+    """
+
+    streams: tuple
+    unit_cycles: float
+
+
+def _byte_range_shares(start, size, bank_bytes):
+    """``((bank, share), ...)`` of ``size`` bytes from byte ``start``: each
+    bank the range touches, with its fraction of the bytes."""
+    shares = []
+    end = start + size
+    for bank in range(int(start // bank_bytes), math.ceil(end / bank_bytes)):
+        low = max(start, bank * bank_bytes)
+        high = min(end, (bank + 1) * bank_bytes)
+        shares.append((bank, (high - low) / size))
+    return tuple(shares)
+
+
+@functools.lru_cache(maxsize=65536)
+def planned_bank_shares(groups, sizes, slots, bank_bytes, slot):
+    """Which banks does each buffer take in slot ``slot`` when
+    ``plan_memory`` lays out the bank groups ``groups``?
+
+    Each group starts on a bank boundary of its own.  Its members lie back
+    to back in group order in a slot region rounded up to whole banks, and
+    the region repeats once per slot of the group's deepest member: a
+    member of ``n`` slots is in region ``slot % n``, so a one-slot member
+    stays in region 0.  A buffer of no bytes takes no bank.  Cached: the
+    search asks for one placement's layouts under many mappings, so the
+    returned layout is shared and must not be changed.
+
+    Args:
+        groups: ``Placement.groups``, each a tuple of buffer names.
+        sizes: ``(name, bytes)`` of one slot of each buffer.
+        slots: ``(name, slot count)`` of each buffer.
+        bank_bytes: Bytes of a scratchpad bank.
+        slot: The slot the pass runs in.
+
+    Returns:
+        ``{buffer: ((bank, share), ...)}``, each bank a ``(group index,
+        bank from the group's first)`` pair, since groups never share a
+        bank.
+    """
+    size_of, slots_of = dict(sizes), dict(slots)
+    layout = {}
+    for index, group in enumerate(groups):
+        region = math.ceil(sum(size_of[n] for n in group) / bank_bytes)
+        region_bytes = region * bank_bytes
+        offset = 0
+        for name in group:
+            size = size_of[name]
+            if size <= 0:
+                continue
+            start = offset + slot % slots_of.get(name, 1) * region_bytes
+            layout[name] = tuple(
+                ((index, bank), share)
+                for bank, share in _byte_range_shares(start, size, bank_bytes)
+            )
+            offset += size
+    return layout
+
+
+@functools.lru_cache(maxsize=65536)
+def slot_layouts(groups, sizes, slots, bank_bytes):
+    """Which bank layouts does a pass meet over the slots of a placement?
+    One per slot (``planned_bank_shares``) when some group holds members of
+    different slot counts, which then meet in some slots only, else the
+    first slot's alone, since every slot repeats it.  Cached: the search
+    prices one placement under many mappings.
+
+    Args:
+        groups: ``Placement.groups``.
+        sizes: ``(name, bytes)`` of one slot of each buffer.
+        slots: ``(name, slot count)`` of each buffer.
+        bank_bytes: Bytes of a scratchpad bank.
+
+    Returns:
+        A tuple of layouts, each ``{buffer: ((bank, share), ...)}``.
+    """
+    slots_of = dict(slots)
+    depth = 1
+    mixed = False
+    for group in groups:
+        counts = {slots_of.get(name, 1) for name in group}
+        depth = max(depth, *counts)
+        mixed |= len(counts) > 1
+    slots_met = range(depth) if mixed else range(1)
+    return tuple(
+        planned_bank_shares(groups, sizes, slots, bank_bytes, slot)
+        for slot in slots_met
+    )
+
+
+def bank_loads(streams, shares):
+    """How many beats does each bank serve when ``streams`` run over the
+    layout ``shares``?  Each stream's beats spread over its buffer's banks
+    by share, summed in layout order.
+
+    Returns:
+        ``{bank: beats}``.
+    """
+    beats = {}
+    for stream in streams:
+        beats[stream.buffer] = beats.get(stream.buffer, 0) + stream.beats
+    loads = {}
+    for buffer, pairs in shares.items():
+        count = beats.get(buffer, 0)
+        for bank, share in pairs:
+            loads[bank] = loads.get(bank, 0) + count * share
+    return loads
+
+
+def phase_cycles(phase, shares):
+    """How many cycles does ``phase`` take on the bank layout ``shares``?
+
+    The largest of its units' own cycles, each stream's beats (a requester
+    issues one request a cycle, however many banks its buffer spans) and
+    the busiest bank's beats (a bank serves one beat a cycle): a stream
+    sharing a bank loses a cycle for every beat another stream takes on it
+    once the bank has no idle cycle left.
+
+    Args:
+        phase: The ``Phase``.
+        shares: The layout, ``{buffer: ((bank, share), ...)}``; ``None``
+            when nothing shares a bank, so only the streams' own beats
+            count.
+    """
+    loads = bank_loads(phase.streams, shares) if shares else {}
+    return max(
+        [
+            phase.unit_cycles,
+            *(stream.beats for stream in phase.streams),
+            *loads.values(),
+        ]
+    )
+
+
+@dataclass(frozen=True)
+class PhaseLoad:
+    """What one phase of a kernel asks of the banks, as the grouping counts
+    it.
+
+    Attributes:
+        own: The cycles the phase takes whatever the banks: its units' own
+            and each stream's beats (``phase_cycles`` on no layout).
+        runs: How many times the kernel's sweep runs it.
+        beats: Each buffer's beats in it, its streams' summed.
+    """
+
+    own: float
+    runs: int
+    beats: dict
+
+
+def phase_loads(phases):
+    """What does each ``(Phase, runs)`` pair of ``phases`` ask of the
+    banks (its ``PhaseLoad``)?"""
+    loads = []
+    for phase, runs in phases:
+        beats = {}
+        for stream in phase.streams:
+            beats[stream.buffer] = beats.get(stream.buffer, 0.0) + stream.beats
+        loads.append(PhaseLoad(phase_cycles(phase, None), runs, beats))
+    return tuple(loads)
+
+
+# Decimals a merge's added cycles keep before merges are compared: far
+# finer than a cycle, coarser than the float error of summing phase prices.
+MERGE_PRICE_DIGITS = 6
+
+
+@dataclass(frozen=True)
+class _Group:
+    """A bank group while ``group_buffers`` merges.
+
+    Attributes:
+        names: Its buffers' names, in buffer order.
+        size: Bytes of one slot of all of them.
+        slots: Slots of its deepest member.
+        banks: Banks it takes.
+        load: Its members' beats summed, one sum per kernel phase.
+    """
+
+    names: tuple
+    size: int
+    slots: int
+    banks: int
+    load: tuple
+
+
+def _added_cycles(first, second, own, runs):
+    """How many cycles does merging bank groups ``first`` and ``second``
+    add to the kernel?  In each phase, the two groups' beats beyond the
+    larger of the phase's own cycles (``own``) and either group's beats
+    alone, times the phase's ``runs``."""
+    added = 0.0
+    for a, b, floor, count in zip(first.load, second.load, own, runs):
+        excess = a + b - max(floor, a, b)
+        if excess > 0:
+            added += count * excess
+    return added
+
+
+def group_buffers(buffers, kernel_loads, banks, bank_bytes):
+    """How are a kernel's ``buffers`` grouped into scratchpad banks, and how
+    many of the merges that grouped them cost cycles?
+
+    Each buffer starts in a group of its own.  A group takes whole banks:
+    its bytes rounded up to the bank size, once per slot of its deepest
+    member, as ``plan_memory`` lays it out.  While the groups need more
+    than ``banks``, two merge: of the merges that lower the bank count (any
+    merge when none does), the one that adds the fewest cycles
+    (``_added_cycles``), then the one leaving the fewest banks, then the
+    fewest bytes, then the first in buffer order.  A group's load in a
+    phase is its members' beats summed, as if one bank served the group.
+
+    That greedy order can end where no grouping of its groups fits though
+    another grouping of the buffers would: a merge into a deeper group gives
+    the shallower members its slots.  The merge then runs again from each
+    buffer alone, with a group joining one of more slots only into that
+    group's spare bytes, and, when that order ends above the banks too,
+    once more by bank count alone, its cycles left to the price: every
+    merge of that last order counts as costly.
+
+    Args:
+        buffers: ``(name, bytes of one slot, slots)`` of each buffer, in
+            layout order.
+        kernel_loads: Returns the ``PhaseLoad`` of each phase of the
+            kernel's sweep; called only when a merge is needed.
+        banks: The usable banks.
+        bank_bytes: Bytes of a scratchpad bank.
+
+    Returns:
+        ``(groups, costly merges)``: each group a tuple of buffer names in
+        buffer order, and how many merges added cycles.  ``None`` when no
+        merge order fits the buffers in the banks.
+    """
+    needed = sum(
+        slots * math.ceil(size / bank_bytes) for _, size, slots in buffers
+    )
+    if needed <= banks:
+        return tuple((name,) for name, _, _ in buffers), 0
+    # A group takes at least its members' bytes once per slot of each, so
+    # buffers whose slot bytes overflow the banks fit under no grouping.
+    if sum(size * slots for _, size, slots in buffers) > banks * bank_bytes:
+        return None
+    loads = tuple(kernel_loads())
+    for deepening in (True, False):
+        found = _merged(buffers, loads, needed, banks, bank_bytes, deepening)
+        if found is not None:
+            return found
+    # The last order prices no merge -- one phase, no beats -- so none of
+    # its merges is known to be free.
+    unpriced = (PhaseLoad(0.0, 1, {}),)
+    found = _merged(buffers, unpriced, needed, banks, bank_bytes, False)
+    if found is None:
+        return None
+    groups, _ = found
+    return groups, len(buffers) - len(groups)
+
+
+def _merged(buffers, loads, needed, banks, bank_bytes, deepening):
+    """Where does ``group_buffers``' merge order end, from each buffer
+    alone needing ``needed`` banks, over the phases ``loads``?
+
+    Args:
+        buffers: ``group_buffers``'.
+        loads: The ``PhaseLoad`` of each phase the merges are priced on.
+        needed: The banks the buffers take alone.
+        banks: The usable banks.
+        bank_bytes: Bytes of a scratchpad bank.
+        deepening: A group may merge with one of more slots beyond that
+            group's spare bytes.
+
+    Returns:
+        ``(groups, costly merges)``, or ``None`` when the order ends above
+        ``banks``.
+    """
+    order = {name: index for index, (name, _, _) in enumerate(buffers)}
+    own = [load.own for load in loads]
+    runs = [load.runs for load in loads]
+
+    def group(names, size, slots, load):
+        banks_taken = slots * math.ceil(size / bank_bytes)
+        return _Group(names, size, slots, banks_taken, load)
+
+    # Each group keeps the position of its first buffer, so the groups
+    # stay in buffer order by it.
+    groups = {
+        index: group(
+            (name,),
+            size,
+            slots,
+            tuple(load.beats.get(name, 0.0) for load in loads),
+        )
+        for index, (name, size, slots) in enumerate(buffers)
+    }
+
+    def candidate(first, second):
+        # A merge's place in the order of every key but its added cycles:
+        # most banks saved, fewest bytes, first in buffer order; ``None``
+        # for a merge not allowed.
+        a, b = groups[first], groups[second]
+        slots = max(a.slots, b.slots)
+        merged = slots * math.ceil((a.size + b.size) / bank_bytes)
+        deeper = a if a.slots > b.slots else b
+        if not deepening and a.slots != b.slots and merged > deeper.banks:
+            return None
+        return (merged - a.banks - b.banks, a.size + b.size, first, second)
+
+    # The candidate merges in that order, and each one's added cycles once
+    # priced: both depend on the pair's two groups only, so they are kept
+    # until one of the two merges.
+    candidates = []
+    for first in groups:
+        for second in groups:
+            if first < second:
+                found = candidate(first, second)
+                if found is not None:
+                    candidates.append(found)
+    candidates.sort()
+    added_of = {}
+    costly = 0
+    while needed > banks:
+        if not candidates:
+            return None
+        # Merges that lower the bank count come first; when there are
+        # any, only they compete.
+        lowering = candidates[0][0] < 0
+        # Added cycles are never negative, so the first free merge in the
+        # order is the best: merges are priced in order until one is free.
+        best = None
+        for lost, _, first, second in candidates:
+            if lowering and lost >= 0:
+                break
+            if (first, second) not in added_of:
+                added_of[first, second] = round(
+                    _added_cycles(groups[first], groups[second], own, runs),
+                    MERGE_PRICE_DIGITS,
+                )
+            cost = added_of[first, second]
+            if best is None or cost < best[0]:
+                best = cost, lost, first, second
+            if cost == 0:
+                break
+        cost, lost, first, second = best
+        a, b = groups[first], groups.pop(second)
+        groups[first] = group(
+            tuple(sorted(a.names + b.names, key=order.get)),
+            a.size + b.size,
+            max(a.slots, b.slots),
+            tuple(x + y for x, y in zip(a.load, b.load)),
+        )
+        merged = (first, second)
+        candidates = [
+            c for c in candidates if c[2] not in merged and c[3] not in merged
+        ]
+        for other in groups:
+            if other != first:
+                pair = (first, other) if first < other else (other, first)
+                added_of.pop(pair, None)
+                found = candidate(*pair)
+                if found is not None:
+                    bisect.insort(candidates, found)
+        needed += lost
+        costly += cost > 0
+    return tuple(g.names for g in groups.values()), costly
