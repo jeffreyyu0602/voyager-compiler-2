@@ -33,7 +33,7 @@ from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
 
 from voyager_compiler.codegen.bufferize.ops import oracle_disabled
 from voyager_compiler.codegen.csr import BASE_TABLE_TAG
-from voyager_compiler.codegen.node_info import STANDS_FOR, is_kernel_node
+from voyager_compiler.codegen.node_info import is_kernel_node
 from voyager_compiler.codegen.bufferize.rounded_once import (
     rounded_once_kernels,
 )
@@ -69,7 +69,7 @@ RECORDED_ATOLS = (0.0, 1e-8, 1e-5, 1e-3)
 # wrong tile, row, column or scale reaches 0.2 to 1.
 ROUNDED_LIMIT = 0.1
 FLOAT32_LIMIT = 1e-3
-# The side of a tile region, and the rows a column region spans.
+# The side of a tile region, and the fewest elements of a row region.
 REGION_SIDE = 16
 # A region is measured against its own size plus this share of the whole
 # result's RMS, so the rounding of a region of near-zeros reads small.
@@ -127,10 +127,11 @@ class Grade:
     The result is compared in value space -- MX codes times their block
     scales -- with one step of its format forgiven per element
     (``format_step``).  ``error`` is the worst region's relative error:
-    over each row (the last dim, every other dim folded into rows), each
-    column of a band of ``REGION_SIDE`` rows and each ``REGION_SIDE``
-    square tile, the norm of the unforgiven difference over the norm of
-    the reference plus ``REGION_FLOOR`` of the result's RMS per element.
+    over each row (the last dim, every other dim folded into rows) and
+    each ``REGION_SIDE`` square tile, each widened on a short or narrow
+    result to hold as many elements as it would (``_region_shapes``), the
+    norm of the unforgiven difference over the norm of the reference plus
+    ``REGION_FLOOR`` of the result's RMS per element.
 
     Attributes:
         dtype: The dtype it is graded as.
@@ -139,8 +140,9 @@ class Grade:
         limit: The largest ``error`` that passes.
         error: The worst region's relative error; ``inf`` for a NaN,
             mismatched infinities or shapes.
-        region: Where ``error`` is: ``row r``, ``column c of rows a-b`` or
-            ``tile (i, j)`` of the result as ``[rows, last dim]``.
+        region: Where ``error`` is, in the result as ``[rows, last dim]``:
+            ``row r`` or ``rows a-b``, with ``columns c-d`` of them for a
+            tile.
         beyond_step: The elements further than one step from the reference.
         relative_l2: The whole difference's norm over the reference's.
         failing: The elements ``torch.allclose`` fails at the dtype's pair.
@@ -214,49 +216,59 @@ def format_step(magnitude: torch.Tensor, dtype: str) -> Optional[torch.Tensor]:
 
 def _region_error(difference, want):
     """``(error, region)`` of ``difference`` against ``want``, both
-    ``[rows, columns]`` float64 (``Grade.error``)."""
+    ``[rows, columns]`` float64 (``Grade.error``), over the regions
+    ``_region_shapes`` gives, each measured on its own elements."""
     rows, columns = want.shape
     floor = (REGION_FLOOR * want.square().mean().sqrt()).square()
-    side = REGION_SIDE
-    pad = (0, -columns % side, 0, -rows % side)
-    padded_want = torch.nn.functional.pad(want, pad)
-    padded_difference = torch.nn.functional.pad(difference, pad)
-    bands, width = padded_want.shape[0] // side, padded_want.shape[1]
+    real = torch.ones_like(want)
+    worst = (0.0, "nowhere")
+    for height, width in _region_shapes(rows, columns):
 
-    def tiles(t):
-        return t.reshape(bands, side, width // side, side).transpose(1, 2)
+        def regions(t):
+            t = torch.nn.functional.pad(
+                t, (0, -columns % width, 0, -rows % height)
+            )
+            bands, spans = t.shape[0] // height, t.shape[1] // width
+            t = t.reshape(bands, height, spans, width).transpose(1, 2)
+            return t.reshape(bands, spans, height * width)
 
-    def columns_of(t):
-        return t.reshape(bands, side, width).transpose(1, 2)
-
-    candidates = []
-    for name, view in (
-        ("row", lambda t: t),
-        ("column", columns_of),
-        ("tile", tiles),
-    ):
-        d, w = view(padded_difference), view(padded_want)
-        if name == "tile":
-            d, w = d.flatten(-2), w.flatten(-2)
-        count = d.shape[-1]
+        d, w, n = regions(difference), regions(want), regions(real)
         numerator = d.square().sum(-1)
-        ratio = numerator / (w.square().sum(-1) + count * floor)
+        ratio = numerator / (w.square().sum(-1) + n.sum(-1) * floor)
         ratio = torch.where(numerator == 0, 0.0, ratio)
-        worst = int(ratio.argmax())
-        candidates.append(
-            (ratio.flatten()[worst].sqrt().item(), name, worst, ratio.shape)
-        )
-    error, name, worst, shape = max(candidates, key=lambda c: c[0])
-    if error == 0:
-        return error, "nowhere"
-    if name == "row":
-        return error, f"row {worst}"
-    band, index = divmod(worst, shape[-1])
-    if name == "column":
-        return error, (
-            f"column {index} of rows {band * side}-{band * side + side - 1}"
-        )
-    return error, f"tile ({band}, {index})"
+        band, span = divmod(int(ratio.argmax()), ratio.shape[1])
+        error = ratio[band, span].sqrt().item()
+        if error > worst[0]:
+            first, last = band * height, min(band * height + height, rows) - 1
+            left = span * width
+            right = min(left + width, columns) - 1
+            where = f"row {first}" if first == last else f"rows {first}-{last}"
+            if (left, right) != (0, columns - 1):
+                where = (
+                    f"column {left}"
+                    if left == right
+                    else f"columns {left}-{right}"
+                ) + f" of {where}"
+            worst = (error, where)
+    return worst
+
+
+def _region_shapes(rows: int, columns: int) -> list:
+    """The ``(height, width)`` of the two kinds of region a ``[rows,
+    columns]`` result is graded on: a row, and a ``REGION_SIDE`` square
+    tile.  A region of a result too short or too narrow to fill it is
+    widened along the other dim until it holds as many elements: rows of
+    fewer than ``REGION_SIDE`` elements are taken together, a tile of
+    fewer than ``REGION_SIDE`` rows or columns is stretched to
+    ``REGION_SIDE`` squared elements.  So no region is a few elements,
+    nor a few elements repeated down identical rows, whose rounding alone
+    would decide it."""
+    side = REGION_SIDE
+    if rows < side:
+        tile = (rows, math.ceil(side * side / rows))
+    else:
+        tile = (math.ceil(side * side / min(side, columns)), side)
+    return [(math.ceil(side / columns), columns), tile]
 
 
 def _allclose_numbers(want, got, rtol, atol, finite, hopeless):
@@ -429,9 +441,15 @@ def inner_step(node: Node, value_of) -> Optional[torch.Tensor]:
         for name in ("query", "key", "value")
     )
     if operands.get("enable_gqa", False):
+        # Each key and value head serves a group of query heads, a split
+        # cache's residual keys too, as ``sdpa_mx`` repeats them.
         group = query.shape[-3] // key.shape[-3]
         key = key.repeat_interleave(group, dim=-3)
         value = value.repeat_interleave(group, dim=-3)
+        if operands.get("key_residual") is not None:
+            operands["key_residual"] = operands[
+                "key_residual"
+            ].repeat_interleave(group, dim=-3)
     squared = value.square()
     allowance = query.new_zeros(*query.shape[:-1], value.shape[-1])
     for start in range(0, query.shape[-2], _STEP_TILE):
@@ -822,13 +840,14 @@ def _mx_pairs(nodes) -> Dict[Node, Tuple[Node, int]]:
     return pairs
 
 
-def _stood_for(node: Node, unfused: KernelValues) -> Node:
-    """The node whose value ``node`` holds, following ``STANDS_FOR`` to a
-    node the run before fusion recorded, or to the last node fusion made
-    on the way (a stacked linear's whole result, which stands for values
-    of the graph before fusion only through its views)."""
-    while node not in unfused.values and STANDS_FOR in node.meta:
-        node = node.meta[STANDS_FOR]
+def _stood_for(node: Node, unfused: KernelValues, stands_for) -> Node:
+    """The node whose value ``node`` holds, following ``stands_for``
+    (``FusionRecord.stands_for``) to a node the run before fusion
+    recorded, or to the last node fusion made on the way (a stacked
+    linear's whole result, which stands for values of the graph before
+    fusion only through its views)."""
+    while node not in unfused.values and node in stands_for:
+        node = stands_for[node]
     return node
 
 
@@ -847,33 +866,38 @@ class _UnfusedInputs(Interpreter):
     """Runs a grouped graph with every value the graph before fusion
     computed taken from that run (``unfused``): a node fusion kept holds
     its recorded value, and a node fusion made to stand for one
-    (``STANDS_FOR``) is computed from those values, kept as ``stand_ins``
+    (``stands_for``) is computed from those values, kept as ``stand_ins``
     and then replaced by the value it stands for.  So every fused kernel
     runs on the values its original ops read.
 
     Args:
         module: The grouped graph, or a ``cond`` branch of it.
         unfused: The run before fusion (``record_kernel_values``).
+        stands_for: ``FusionRecord.stands_for``.
         stand_ins: Receives ``(node, original, computed value)`` per
             stand-in, and ``(node, None, reason)`` per stand-in that
             cannot be compared.
     """
 
-    def __init__(self, module, unfused, stand_ins):
+    def __init__(self, module, unfused, stands_for, stand_ins):
         super().__init__(module, garbage_collect_values=True)
         self.unfused = unfused
+        self.stands_for = stands_for
         self.stand_ins = stand_ins
+        # The node being run, named if the run fails.
+        self.current = next(iter(module.graph.nodes))
 
     def run_node(self, node):
+        self.current = node
         if node in self.unfused.values:
             return self.unfused.values[node]
         if node.op == "call_module":
             computed = self._run_group(node)
         else:
             computed = super().run_node(node)
-        if STANDS_FOR not in node.meta:
+        if node not in self.stands_for:
             return computed
-        original = _stood_for(node, self.unfused)
+        original = _stood_for(node, self.unfused, self.stands_for)
         if original not in self.unfused.values:
             # A value fusion made itself: graded where its views stand for
             # values of the graph before fusion.
@@ -899,18 +923,21 @@ class _UnfusedInputs(Interpreter):
         return self.call_module(node.target, args, kwargs)
 
 
-def grade_groups(model: GraphModule, unfused: KernelValues) -> list:
+def grade_groups(model: GraphModule, unfused: KernelValues, stands_for) -> list:
     """Grade every value a kernel fusion made stands for -- a group's
     result as its readers read it, a view of a stacked linear's result, a
     copy of a producer -- computed with every kernel run on the values its
     original ops read before fusion, against the value it stands for, at
     its kernel's limit (``grade``).  A multi-output op's value is graded
     result by result, and an MX quantize's codes with their scales.  A
-    value that cannot be compared is listed with a note instead.
+    value that cannot be compared is listed with a note instead, and so is
+    the op the run stopped at, should a fused kernel fail to run on the
+    values before fusion: the values after it are then not checked.
 
     Args:
         model: The grouped graph.
         unfused: The run of the graph before fusion, on the same inputs.
+        stands_for: ``FusionRecord.stands_for``.
 
     Returns:
         ``KernelValues.group_grades``.
@@ -924,9 +951,17 @@ def grade_groups(model: GraphModule, unfused: KernelValues) -> list:
     stand_ins = []
     with torch.no_grad(), rounded_once_kernels():
         for module in modules:
-            _UnfusedInputs(module, unfused, stand_ins).run(
-                initial_env=_placeholder_values(module, unfused)
-            )
+            run = _UnfusedInputs(module, unfused, stands_for, stand_ins)
+            try:
+                run.run(initial_env=_placeholder_values(module, unfused))
+            except Exception as error:
+                stopped = run.current
+                note = (
+                    f"the check stopped at {stopped.name}, the fused values "
+                    f"after it are not checked: {type(error).__name__}: "
+                    f"{error}"
+                )
+                stand_ins.append((stopped, None, note))
     computed = {
         original: value
         for _, original, value in stand_ins

@@ -705,12 +705,6 @@ def held_by_cpu(node) -> bool:
 # contents back with a ``copy_`` (``functionalize_buffer_writes``), and
 # bufferization folds a scatter into a buffer back into one of these.
 STORE_OPS = (aten.copy_.default, aten.index_put_.default)
-# ``Node.meta`` key fusion leaves for the ``--debug`` group check
-# (``kernel_check.grade_groups``): on a node fusion made to hold the value
-# of a node it replaced -- what a group's reader reads for one of its
-# results, a copy of a producer, a view of a stacked linear's result --
-# that node.
-STANDS_FOR = "stands_for"
 
 
 def index_write(node: Node) -> Optional[Tuple[Node, int, Node, Node]]:

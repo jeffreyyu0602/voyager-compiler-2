@@ -91,48 +91,49 @@ It writes:
 as converted, run in order. Each compiled kernel's results, a kernel
 inside a `cond` branch too, run on the values the grouped graph's kernel
 read, are graded against that kernel's by their worst region: each result
-is read as rows of its last dim, and every row, every column of a band of
-16 rows and every 16 x 16 tile has its difference, less one step of the
-result's format per element (an ulp, one code; MX codes are graded as
-codes times their block scales, one step being one code at the larger
-scale), measured against the region's own norm plus 10% of the result's
-RMS per element. A result passes when the worst region stays within 0.1,
-or 1e-3 for a kernel that reads no quantized value and computes in float32
-only: rounding stays near the format's precision in every region, while a
-misplaced, missing or doubled tile, row or scale moves a region by 0.2 or
-more. A kernel whose op quantizes inside itself (an MX flash attention's
-probabilities) also has each such code one step off forgiven: per element,
-the root of the summed squares, over the keys, of the gap beside the
-probability's own level at the row's scale (its largest probability over
-the format's largest level) times the value it weights; its failure says
-so. Each kernel fusion is graded the same way: every value fusion made to
-replace one of the graph before fusion -- what a fused group's readers
-read for each value it computes, each view of a stacked linear's result,
-each copy of a producer -- is computed with every fused kernel run on the
-values its original ops read in the run before fusion, and graded against
-the value it replaces, at its kernel's limit; a multi-output op returned
-whole (a quantize's codes and scales) is graded result by result, MX codes
-with their scales. One that cannot be compared (a value written in place)
-is printed as not checked. Integers wider than 16 bits, bool and the
-outlier matrix must be equal. In every format a NaN never passes and
-infinities must match. A result's dtype is its logical one (a bfloat16
-tensor holding fp8 values is an fp8 result). A failing result prints its
-worst region and its error, the elements beyond one step, its relative L2
-(a fused value also names its kernel and the ops it holds) and the
-allclose numbers at one pair per dtype (`ALLCLOSE_TOLERANCES`: the
-elements failing, the smallest rtol passing at atol 0, 1e-8, 1e-5 and
-1e-3, the atol passing at its dtype's rtol); each program also prints its
-worst kernel result. Whole programs' outputs are printed with the same
-numbers, as information, not graded: each transformed program's against
-the reference's, each grouped graph's against the graph's before fusion,
-and each compiled program's against the reference. A state a transformed
-program no longer writes fails the check. Every run of the check computes
-the CPU kernels whose rounding depends on a tensor's length or layout
-(softmax, rsqrt, convolution, matrix products, linear, group and layer
-norm, attention) in float64, rounded once (`rounded_once_kernels`); the
-compile itself runs the stock kernels. It ends with `Results match`, when
-every kernel result and every fused value passes, or a warning. Without
-the flag the check is skipped.
+is read as rows of its last dim, and every row and every 16 x 16 tile (on
+a result of fewer than 16 rows or columns, stretched to 256 elements; rows
+of fewer than 16 elements taken together) has its difference, less one
+step of the result's format per element (an ulp, one code; MX codes are
+graded as codes times their block scales, one step being one code at the
+larger scale), measured against the region's own norm plus 10% of the
+result's RMS per element. A result passes when the worst region stays
+within 0.1, or 1e-3 for a kernel that reads no quantized value and
+computes in float32 only: rounding stays near the format's precision in
+every region, while a misplaced, missing or doubled tile, row or scale
+moves a region by 0.2 or more. A kernel whose op quantizes inside itself
+(an MX flash attention's probabilities) also has each such code one step
+off forgiven: per element, the root of the summed squares, over the keys,
+of the gap beside the probability's own level at the row's scale (its
+largest probability over the format's largest level) times the value it
+weights; its failure says so. Each kernel fusion is graded the same way:
+every value fusion made to replace one of the graph before fusion -- what
+a fused group's readers read for each value it computes, each view of a
+stacked linear's result, each copy of a producer -- is computed with every
+fused kernel run on the values its original ops read in the run before
+fusion, and graded against the value it replaces, at its kernel's limit; a
+multi-output op returned whole (a quantize's codes and scales) is graded
+result by result, MX codes with their scales. One that cannot be compared
+(a value written in place) is printed as not checked. Integers wider than
+16 bits, bool and the outlier matrix must be equal. In every format a NaN
+never passes and infinities must match. A result's dtype is its logical
+one (a bfloat16 tensor holding fp8 values is an fp8 result). A failing
+result prints its worst region and its error, the elements beyond one
+step, its relative L2 (a fused value also names its kernel and the ops it
+holds) and the allclose numbers at one pair per dtype
+(`ALLCLOSE_TOLERANCES`: the elements failing, the smallest rtol passing at
+atol 0, 1e-8, 1e-5 and 1e-3, the atol passing at its dtype's rtol); each
+program also prints its worst kernel result. Whole programs' outputs are
+printed with the same numbers, as information, not graded: each
+transformed program's against the reference's, each grouped graph's
+against the graph's before fusion, and each compiled program's against the
+reference. A state a transformed program no longer writes fails the check.
+Every run of the check computes the CPU kernels whose rounding depends on
+a tensor's length or layout (softmax, rsqrt, convolution, matrix products,
+linear, group and layer norm, attention) in float64, rounded once
+(`rounded_once_kernels`); the compile itself runs the stock kernels. It
+ends with `Results match`, when every kernel result and every fused value
+passes, or a warning. Without the flag the check is skipped.
 
 ### Models
 

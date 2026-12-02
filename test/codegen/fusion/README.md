@@ -68,17 +68,16 @@ The compiled graph's results, and every input and buffer the uncompiled graph
 writes in place (a training step's gradients, a delayed scaling's amax
 history), match the uncompiled (transformed) graph's by the `--debug` check's
 rule (`kernel_check.grade`, the top-level README): each result read as rows of
-its last dim, every row, every column of a band of 16 rows and every 16 x 16
-tile has its difference, less one step of the result's format per element,
-measured against the region's own norm plus 10 % of the result's RMS per
-element, and the worst region stays within 0.1, or 1e-3 when the graph reads
-and computes no quantized value and computes in float32 or wider. A NaN never
-passes. A result
-of an op that quantizes inside itself (an MX flash attention's probabilities)
-also has each such code one step off forgiven, at the row's scale, times the
-value it weights, the moves added as independent. Each result is graded as
-its logical dtype, MX codes with their scales; the same rule grades
-`fusion_common`'s compiles.
+its last dim, every row and every 16 x 16 tile (stretched to 256 elements on a
+short or narrow result) has its difference, less one step of the result's
+format per element, measured against the region's own norm plus 10 % of the
+result's RMS per element, and the worst region stays within 0.1, or 1e-3 when
+the graph reads and computes no quantized value and computes in float32 or
+wider. A NaN never passes. A result of an op that quantizes inside itself (an
+MX flash attention's probabilities) also has each such code one step off
+forgiven, at the row's scale, times the value it weights, the moves added as
+independent. Each result is graded as its logical dtype, MX codes with their
+scales; the same rule grades `fusion_common`'s compiles.
 
 ### 2. Grouping
 

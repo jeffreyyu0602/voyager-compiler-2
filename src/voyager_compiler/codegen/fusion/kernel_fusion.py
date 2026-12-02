@@ -39,7 +39,6 @@ from voyager_compiler.codegen.fusion.replay import (
 from voyager_compiler.codegen.iteration_space import NormalizationError
 from voyager_compiler.codegen.node_info import (
     BLOCK_QUANTIZE_OP_NAMES,
-    STANDS_FOR,
     csr_consumers,
     dtype_byte_size,
     index_write,
@@ -170,6 +169,11 @@ class FusionRecord:
             that was compared.
         replay: What the replay of a decisions file took (``ReplayLog``);
             ``None`` when no file was given.
+        stands_for: Each node fusion made to hold the value of a node it
+            replaced -> that node: what a group's reader reads for one of
+            its results, a copy of a producer, a view of a stacked linear's
+            result.  The ``--debug`` group check grades each against the
+            value it replaced (``kernel_check.grade_groups``).
     """
 
     groups: list = field(default_factory=list)
@@ -178,6 +182,7 @@ class FusionRecord:
     on_cpu: list = field(default_factory=list)
     apart: dict = field(default_factory=dict)
     replay: Optional[ReplayLog] = None
+    stands_for: dict = field(default_factory=dict)
 
 
 @dataclass(eq=False)
@@ -1353,7 +1358,7 @@ class _Grouping:
         ]
         parts = []
         for index, part in enumerate(stack.parts):
-            views[index].meta[STANDS_FOR] = part.result
+            self.record.stands_for[views[index]] = part.result
             part.result.replace_all_uses_with(views[index])
             parts.append(replace(part, result=views[index]))
         linear.meta[_STACKED_META] = (parts, stack.block)
@@ -2271,10 +2276,9 @@ class _Grouping:
                 new = insert(lambda: graph.node_copy(node, copied.get))
                 copied_nodes.append(new)
                 if views:
-                    new.meta.pop(STANDS_FOR, None)
                     propagate_shape(new)
                 else:
-                    new.meta[STANDS_FOR] = node
+                    self.record.stands_for[new] = node
                     set_node_value(new, node.value)
             memo[key] = new
             return new
@@ -2687,7 +2691,7 @@ class _Grouping:
                     normalize_iteration_space=True,
                     results=results,
                 )
-                _stamp_stand_ins(readers, set(results))
+                _record_stand_ins(readers, set(results), self.record.stands_for)
                 self._stamp_moved_out(set(model.graph.nodes) - before - {node})
                 if LINKED_RESULTS_META in kernel.trial.meta:
                     node.meta[LINKED_RESULTS_META] = kernel.trial.meta[
@@ -2824,15 +2828,14 @@ def _readers_outside(results, nodes):
     }
 
 
-def _stamp_stand_ins(readers, results):
-    """Record on each node a reader of ``readers`` reads in place of one
-    of ``results`` (``readers``: reader -> its operand nodes before the
-    group was outlined) that it holds that result's value
-    (``STANDS_FOR``)."""
+def _record_stand_ins(readers, results, stands_for):
+    """Record in ``stands_for`` each node a reader of ``readers`` reads in
+    place of one of ``results`` (``readers``: reader -> its operand nodes
+    before the group was outlined): it holds that result's value."""
     for reader, before in readers.items():
         for old, new in zip(before, _operand_nodes(reader)):
             if old is not new and old in results:
-                new.meta[STANDS_FOR] = old
+                stands_for[new] = old
 
 
 def _link(node, relation, result):

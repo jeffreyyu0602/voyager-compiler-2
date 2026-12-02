@@ -400,7 +400,7 @@ def compile(
         # Graded before the grouped run, so the two runs' values are
         # never held together.
         install_constants(model)
-        group_grades = grade_groups(model, unfused)
+        group_grades = grade_groups(model, unfused, fusion.stands_for)
         transformed_outputs = unfused.outputs
         del unfused
     # Taken now, while every kernel still carries its ``TileResult``.

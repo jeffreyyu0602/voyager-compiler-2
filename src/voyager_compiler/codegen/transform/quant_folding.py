@@ -1532,6 +1532,7 @@ def _fold_quantize_into_cache(
                 scale_qmap=None,
                 zero_tail=False,
                 residual=None,
+                residual_buffer=None,
                 branch=None,
             )
         ]
@@ -1748,8 +1749,11 @@ class CacheFormat:
     fused read changes the stored qparams, or None.  ``zero_tail`` says the
     attention adds the residual's values to the main cache's, so a prompt
     must zero the main buffers past its chunks.  ``residual`` is the decode
-    graph's residual write and ``branch`` its fold's emitter; both None for
-    a cache quantized as it is written, with no residual.
+    graph's residual write, ``residual_buffer`` the buffer it is written
+    into, read when the decode graph's ops are compiled away (a prefill
+    lowered after the decode is compiled), and ``branch`` its fold's
+    emitter; all None for a cache quantized as it is written, with no
+    residual.
     """
 
     cache: str
@@ -1762,6 +1766,7 @@ class CacheFormat:
     scale_qmap: Optional[Node]
     zero_tail: bool
     residual: Optional[Node]
+    residual_buffer: Optional[Node]
     branch: Optional[_FoldBranch]
     reencode: Optional[_Reencode] = None
 
@@ -1911,6 +1916,7 @@ def _fold_quantize_into_split_cache(
         ),
         zero_tail=write.meta.get(RESIDUAL_JOIN) == "sum",
         residual=residual,
+        residual_buffer=written_buffer(residual),
         branch=branch,
     )
     folds[buffers[len(names) - 1].target] = fold
@@ -2537,7 +2543,7 @@ def store_prompt_chunks(
         # The formats of one cache share its residual and position axis.
         first = fmts[0]
         if first.residual is not None:
-            residual = written_buffer(first.residual)
+            residual = first.residual_buffer
             chunk = residual.value.shape[first.dim]
             done = count // chunk * chunk
             if done < count:

@@ -406,6 +406,20 @@ _CPU_CONTROL_FLOW = {
 }
 
 
+def _names_its_source(op: OpOverload, args, kwargs) -> bool:
+    """Is ``op(*args, **kwargs)`` a copy the accelerator never makes, its
+    result naming its source's bytes: a contiguous clone or a
+    ``lift_fresh_copy`` of a contiguous tensor (``node_info.is_nop``)?  A
+    non-contiguous source is copied: the run's views of the result need
+    its strides."""
+    if op is torch.ops.aten.clone.default:
+        if kwargs.get("memory_format") != torch.contiguous_format:
+            return False
+    elif op is not torch.ops.aten.lift_fresh_copy.default:
+        return False
+    return args[0].is_contiguous()
+
+
 class _CpuAccesses(TorchFunctionMode):
     """Audits every op issued outside a commit while active, ordered by the
     CPU's waits alone (``RaceCheck.cpu_access``).
@@ -417,7 +431,9 @@ class _CpuAccesses(TorchFunctionMode):
     touches: a tensor it mutates (``Tensor(a!)``) is written, one it only
     aliases (a view's source) is not touched, every other is read.
     ``async_load``, ``async_store`` and ``async_wait`` audit themselves,
-    and so does a counter's reset (``zeros`` of a 0-d counter).
+    and so does a counter's reset (``zeros`` of a 0-d counter).  A copy the
+    accelerator never makes (``_names_its_source``) is no access: its
+    result is its source.
     """
 
     def __init__(self, check: RaceCheck):
@@ -435,6 +451,11 @@ class _CpuAccesses(TorchFunctionMode):
                     f"higher-order op whose regions it cannot audit"
                 )
         elif isinstance(func, OpOverload):
+            if _names_its_source(func, args, kwargs):
+                # The emitter drops such a copy (``is_nop``) and the sync
+                # pass reads its result as its source's bytes, so the run
+                # does too: no CPU access, and its readers read the source.
+                return torch.ops.aten.alias.default(args[0])
             self._audit(func, args, kwargs)
         return func(*args, **kwargs)
 

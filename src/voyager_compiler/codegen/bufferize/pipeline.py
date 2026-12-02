@@ -37,6 +37,7 @@ from voyager_compiler.codegen.bufferize.utils import (
     dispatch_units,
     effect_cond,
     instruction_record,
+    nest_operands,
     outline_dps_ops,
     outline_instructions,
     voyager,
@@ -1018,7 +1019,7 @@ def build_pipelined_buffers(
     # bodies) so the tail re-fusion's ShapeProp never sees export's symbolic
     # ``step % num_slots`` tile offset.
     with oracle_disabled():
-        ShapeProp(gm, recurse=True).propagate(*inputs)
+        ShapeProp(gm, recurse=True).propagate(*nest_operands(gm, inputs))
     return gm
 
 

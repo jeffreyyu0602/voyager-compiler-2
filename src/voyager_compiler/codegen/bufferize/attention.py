@@ -123,6 +123,7 @@ from voyager_compiler.codegen.bufferize.utils import (
     dispatch_ops,
     dispatch_units,
     effect_cond,
+    nest_operands,
     voyager,
 )
 from voyager_compiler.codegen.node_info import (
@@ -1858,7 +1859,7 @@ def build_attention_fa3(
         stamp_bank_groups(gm, [group_of.get(name) for name in sram_names])
     _tag_attention_loops(gm, pattern.num_steps, tq)
     with oracle_disabled():
-        ShapeProp(gm, recurse=True).propagate(*inputs)
+        ShapeProp(gm, recurse=True).propagate(*nest_operands(gm, inputs))
     # The kernel writes its own ops: an op the target's units lack (Voyager
     # has no elementwise maximum) becomes their chain before the passes
     # are formed.

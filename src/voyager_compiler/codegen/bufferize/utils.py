@@ -570,6 +570,18 @@ def _finalize_exported_gm(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
     return gm
 
 
+def nest_operands(gm: torch.fx.GraphModule, inputs) -> list:
+    """Which of the kernel's ``inputs`` does each placeholder of the
+    finalized nest ``gm`` (``_finalize_exported_gm``) take, in placeholder
+    order?  Each takes the input at its ``KERNEL_INPUT`` stamp, so an input
+    no op reads, whose placeholder was erased, is left out."""
+    return [
+        inputs[node.meta[KERNEL_INPUT]]
+        for node in gm.graph.nodes
+        if node.op == "placeholder"
+    ]
+
+
 def _tag_loop_extents(gm, extents_per_level, depth=0) -> bool:
     """Tag the nested ``while_loop`` chain with the per-dimension tile-grid
     extents.
