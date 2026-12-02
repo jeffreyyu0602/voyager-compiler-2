@@ -13,6 +13,7 @@ from voyager_compiler.codegen.transform.buffer_writes import (
     functionalize_buffer_writes,
 )
 from voyager_compiler.codegen.transform.data_layout import (
+    decide_stored_layouts,
     eliminate_reshape_with_no_effect,
     normalize_conv2d_layout,
     normalize_gemm_weight_layout,
@@ -61,6 +62,7 @@ __all__ = [
     "decompose_unsupported_ops",
     "deduplicate_nodes",
     "drop_empty_cat_operands",
+    "decide_stored_layouts",
     "eliminate_reshape_with_no_effect",
     "empty_cache_fills",
     "extract_input_preprocessor",

@@ -104,9 +104,10 @@ class ViT(ImageFamily):
         return Program(
             model,
             quantizer,
-            {"inference": Stage(model, self.example)},
+            {"inference": Stage(model, self.example, host_preprocessing=True)},
             rewrite=rewrite,
-            weight_layout=args.weight_layout,
+            config=self.config,
+            model_dtype=model_dtype(self.args),
         )
 
 

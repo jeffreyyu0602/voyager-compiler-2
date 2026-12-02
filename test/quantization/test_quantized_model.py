@@ -24,7 +24,6 @@ from voyager_compiler import (
     gradient_program,
     split_kv_cache,
 )
-from voyager_compiler.ops.layout import DEFAULT_WEIGHT_LAYOUT
 from voyager_compiler.quantization.fake_quantize import (
     _DerivedObserverOrFakeQuantize,
 )
@@ -455,8 +454,8 @@ def test_training_alone_trains():
 
 
 def test_bad_programs_raise():
-    """No stage and no training stage, a training stage over a module other
-    than the model, or a weight layout of neither kind."""
+    """No stage and no training stage, or a training stage over a module
+    other than the model."""
     model = tiny_llama()
     batch = training_batch()
     with pytest.raises(ValueError):
@@ -464,14 +463,6 @@ def test_bad_programs_raise():
     with pytest.raises(ValueError):
         Program(
             model, quantizer(), {}, training=Stage(model.model, kwargs=batch)
-        )
-    with pytest.raises(ValueError):
-        Program(
-            model,
-            quantizer(),
-            {},
-            training=Stage(model, kwargs=batch),
-            weight_layout="xy",
         )
 
 
@@ -627,6 +618,3 @@ def test_convert_shares_block_quantized_weights():
     }
     assert weights["prefill"]
     assert set(weights["prefill"].values()) == set(weights["decode"].values())
-    for stage in INFERENCE:
-        layout = program.graphs[stage].meta["weight_layout"]
-        assert layout == DEFAULT_WEIGHT_LAYOUT

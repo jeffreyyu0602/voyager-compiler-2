@@ -124,14 +124,16 @@ class Bert(Family):
                 quantizer,
                 {},
                 training=Stage(self.model, kwargs=self.batch),
+                config=self.config,
+                model_dtype=model_dtype(self.args),
                 backward_override=self.args.backward_override,
-                weight_layout=self.args.weight_layout,
             )
         return Program(
             self.model,
             quantizer,
             {"inference": Stage(self.model, kwargs=model_inputs(self.batch))},
-            weight_layout=self.args.weight_layout,
+            config=self.config,
+            model_dtype=model_dtype(self.args),
         )
 
     def calibration(self, names):

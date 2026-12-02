@@ -8,7 +8,7 @@ linears. The Voyager backend is untouched and imports nothing from here.
 
 | Backend | Entry points |
 |---|---|
-| Voyager | `voyager_compiler.transform()` / `.compile()` (unchanged) |
+| Voyager | `Program.transform()` / `.compile()` (unchanged) |
 | GPU | `voyager_compiler.backend.gpu.lower()` on the graph `convert_pt2e` produces |
 
 `benchmarks/gpu/run_lm.py` drives the GPU backend for Llama.

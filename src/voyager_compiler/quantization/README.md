@@ -128,9 +128,10 @@ under `torch.compile`.
 ### Several graphs from one model
 
 A language model is compiled as several graphs, such as prefill and
-decode, that read the same weights and caches. `Program` (`program.py`)
-exports each named `Stage`, and optionally the training graphs, from one
-model and prepares them. `share_fake_quants` (`sharing.py`) makes the
+decode, that read the same weights and caches. `Program`
+(`voyager_compiler/program.py`, above this package) exports each named
+`Stage`, and optionally the training graphs, from one model and prepares
+them with the functions here. `share_fake_quants` (`sharing.py`) makes the
 fake quants that guard one operand in different graphs one module,
 matching them by what they guard rather than by name, since PT2E numbers
 fake quants in annotation order. Calibrating one graph then calibrates

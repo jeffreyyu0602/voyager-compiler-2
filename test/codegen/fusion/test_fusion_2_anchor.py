@@ -62,6 +62,9 @@ HEADS = 4
 BESIDE_ROWS, BESIDE_SIDE = 128, 512
 # The output features of that GEMM when they are not its K.
 NARROW_FEATURES = 256
+# Output features other than its K for which the search cuts N by a clear
+# margin: the fastest tiling that keeps N whole is 48% slower.
+WIDE_FEATURES = 1024
 # A conv's input channels and image side, beside whose input an op reads
 # it.
 WINDOWED_CHANNELS, WINDOWED_SIDE = 64, 16
@@ -690,7 +693,7 @@ def gemm_kernel_cut(run, rows, features=BESIDE_SIDE):
     return kernel, rows // tile_rows, features // tile_features
 
 
-@pytest.mark.parametrize("features", [BESIDE_SIDE, NARROW_FEATURES])
+@pytest.mark.parametrize("features", [BESIDE_SIDE, WIDE_FEATURES])
 def test_a_sibling_runs_beside_the_gemm_on_the_last_n_step(features, tmp_path):
     """R2.11: ``y = x*2`` feeds the linear and is returned as ``y*3``.
     ``y*3`` reads a value along K and nothing the GEMM's result reaches,

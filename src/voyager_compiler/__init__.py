@@ -1,10 +1,11 @@
 """Lower a quantized PyTorch model onto a Voyager-generated accelerator.
 
-``transform()`` runs the hardware-lowering passes over an exported FX graph;
-``compile()`` bufferizes, plans memory and emits the ``voyager`` IR
-(``pipeline.py``).  Both operate in place and leave the graph executable, so
-every stage can be checked numerically against the original.  This package
-re-exports the compiler's public API.
+A ``Program`` exports a model's stages, quantizes them, and lowers
+(``Program.transform``) and compiles (``Program.compile``) them into the
+``voyager`` IR as one connected program (``program.py``).  Every step runs
+in place and leaves the graphs executable, so each can be checked
+numerically against the original.  This package re-exports the compiler's
+public API.
 """
 
 # Defines torch.ops.quantized_ops.* (and the hardware-layout twins).  This must
@@ -27,8 +28,6 @@ from voyager_compiler.codegen import (
     match_and_fuse_rms_norm,
     move_folds_out,
     normalize_attention_operands,
-    normalize_conv2d_layout,
-    normalize_gemm_weight_layout,
     pad_matrix_op_dimensions,
     pad_vector_op_dimensions,
     quantizes_kv_cache,
@@ -78,33 +77,23 @@ from voyager_compiler.modeling import (
     insert_align_device_nodes,
 )
 from voyager_compiler.ops.layout import (
+    CONV2D_LAYOUTS,
+    DEFAULT_CONV2D_LAYOUT,
     DEFAULT_GEMM_LAYOUT,
-    DEFAULT_TENSOR_LAYOUT,
-    DEFAULT_WEIGHT_LAYOUT,
     GEMM_LAYOUTS,
     GEMV_LAYOUTS,
-    TENSOR_LAYOUTS,
     GemmLayout,
 )
-from voyager_compiler.pipeline import (
-    compile,
-    compile_programs,
-    lower,
-    lower_graph,
-    transform,
-    transform_programs,
-)
+from voyager_compiler.program import Program, Stage
 from voyager_compiler.quantization import (
     DerivedQuantizationSpec,
     DirectCastFakeQuantize,
     FusedAmaxObsFakeQuantize,
     GroupWiseAffineFakeQuantize,
     MXFakeQuantize,
-    Program,
     QScheme,
     QuantizationConfig,
     QuantizationSpec,
-    Stage,
     TrainingQuantizers,
     TrainingStep,
     capture_training,
@@ -144,10 +133,10 @@ from voyager_compiler.utils import with_execution_context
 
 __all__ = [
     "AcceleratorConfig",
+    "CONV2D_LAYOUTS",
     "DEFAULT_BENCHMARK_FUSION",
+    "DEFAULT_CONV2D_LAYOUT",
     "DEFAULT_GEMM_LAYOUT",
-    "DEFAULT_TENSOR_LAYOUT",
-    "DEFAULT_WEIGHT_LAYOUT",
     "DerivedQuantizationSpec",
     "DirectCastFakeQuantize",
     "FusedAmaxObsFakeQuantize",
@@ -164,7 +153,6 @@ __all__ = [
     "SEQ_BLOCK",
     "ShapeProp",
     "Stage",
-    "TENSOR_LAYOUTS",
     "TrainingQuantizers",
     "TrainingStep",
     "add_compile_args",
@@ -175,8 +163,6 @@ __all__ = [
     "capture_training",
     "causal_lm_stages",
     "check_synchronization",
-    "compile",
-    "compile_programs",
     "constant_value",
     "convert_pt2e",
     "deduplicate_nodes",
@@ -205,14 +191,10 @@ __all__ = [
     "insert_align_device_nodes",
     "kernel_table",
     "kernel_table_text",
-    "lower",
-    "lower_graph",
     "match_and_fuse_rms_norm",
     "merge_sibling_linears",
     "move_folds_out",
     "normalize_attention_operands",
-    "normalize_conv2d_layout",
-    "normalize_gemm_weight_layout",
     "pad_matrix_op_dimensions",
     "pad_vector_op_dimensions",
     "passes_text",
@@ -243,8 +225,6 @@ __all__ = [
     "split_token_blocked_caches",
     "store_prompt_chunks",
     "synchronize",
-    "transform",
-    "transform_programs",
     "update_program",
     "with_execution_context",
 ]

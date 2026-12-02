@@ -72,7 +72,8 @@ with FP8 (E4M3) for a 16×16 PE array:
 ```bash
 python scripts/compile_model.py resnet18 \
     --activation fp8_e4m3 --weight fp8_e4m3 --matrix_input_dtype fp8_e4m3 \
-    --tensor_layout nhwc --gemm_layout 'xc,ck->xk' --pe_array_size 16,16 \
+    --conv2d_layout 'NHWC,HWIO->NHWC' --gemm_layout 'xc,ck->xk' \
+    --pe_array_size 16,16 \
     --scratchpad_size 2097152 --scratchpad_banks 16 --scratchpad_word_bytes 16 \
     --model_output_dir out/resnet18 --debug
 ```
@@ -208,10 +209,11 @@ command with one -- the FP8 and INT8 schemes, or an image model's first layer
 and `--residual` under an MX scheme -- passes `--calibration_steps 2` or more;
 run_ci's commands do.
 
-The table's schemes all add `--tensor_layout nhwc --gemm_layout 'xc,ck->xk'
---scratchpad_size 2097152 --scratchpad_banks 16`. They also set `--scratchpad_word_bytes` to the
-PE array's column count times the activation width in bytes: one byte for the
-8-bit schemes, half a byte for MXNF4. To see every command in full, run
+The table's schemes all add `--conv2d_layout 'NHWC,HWIO->NHWC'
+--gemm_layout 'xc,ck->xk' --scratchpad_size 2097152 --scratchpad_banks 16`.
+They also set `--scratchpad_word_bytes` to the PE array's column count times
+the activation width in bytes: one byte for the 8-bit schemes, half a byte for
+MXNF4. To see every command in full, run
 `python test/run_ci.py --list`. For example, one Llama-3.1-8B decoder layer
 with MXNF4 on a 64×64 array:
 
@@ -220,7 +222,8 @@ python scripts/compile_model.py clm --stage prefill \
     --activation lut4_to_int6,qs=microscaling,bs=64,scale=fp8_e5m3 \
     --weight lut4_to_int6,qs=microscaling,bs=64,scale=fp8_e5m3 \
     --matrix_input_dtype lut4_to_int6 \
-    --tensor_layout nhwc --gemm_layout 'xc,ck->xk' --pe_array_size 64,64 \
+    --conv2d_layout 'NHWC,HWIO->NHWC' --gemm_layout 'xc,ck->xk' \
+    --pe_array_size 64,64 \
     --scratchpad_size 2097152 --scratchpad_banks 16 --scratchpad_word_bytes 32 \
     --context_length 1024 --num_hidden_layers 1 \
     --quantize_attention_mask --remove_fp32_casts \
@@ -289,48 +292,60 @@ model = torch.nn.Sequential(
 ).bfloat16()
 example_args = (torch.randn(1, 128, 256, dtype=torch.bfloat16),)
 
-# 1. Quantize with PT2E: MXINT8 activations and weights.
-mxint8 = "int8,qs=microscaling,bs=16,pot=1"
-quantizer = vc.get_default_quantizer(input_activation=mxint8, weight=mxint8)
-gm = vc.prepare_pt2e(model, quantizer, example_args)
-gm(*example_args)  # calibration
-gm = vc.convert_pt2e(gm)
-reference = gm(*example_args)
-
-# 2. Lower to a 16x16 array with a 2 MB, 16-bank scratchpad.
+# The hardware: a 16x16 array with a 2 MB, 16-bank scratchpad.
 config = vc.AcceleratorConfig(
     pe_array_size=(16, 16),
     scratchpad_size=2 * 1024 * 1024,
     scratchpad_banks=16,
     scratchpad_word_bytes=16,
 )
-vc.transform(
-    gm,
-    example_args,
-    config=config,
-    tensor_layout="nhwc",
-    gemm_layout="xc,ck->xk",
-)
-vc.compile(gm, example_args, config=config, output_dir="out")
 
-# 3. The lowered graph still runs and matches the quantized model.
-torch.testing.assert_close(gm(*example_args), reference)
+# 1. Quantize with PT2E: MXINT8 activations and weights.
+mxint8 = "int8,qs=microscaling,bs=16,pot=1"
+quantizer = vc.get_default_quantizer(input_activation=mxint8, weight=mxint8)
+stages = {"model": vc.Stage(model, example_args)}
+program = vc.Program(model, quantizer, stages, config=config)
+program.calibrate([[("model", example_args, {})]])
+program.convert()
+reference = program.run("model", *example_args)
+
+# 2. Lower and compile for the config.
+program.transform(conv2d_layout="NHWC,HWIO->NHWC", gemm_layout="xc,ck->xk")
+program.compile({"model": "out"})
+
+# 3. The lowered program still runs and matches the quantized model.
+torch.testing.assert_close(program.run("model", *example_args), reference)
 ```
 
-- **`transform()`** runs the graph-level passes in place. They fold
-  quantize/dequantize into their producers, pad matrix and vector ops to the
-  hardware and normalize data layouts. No op is fused here.
-- **`compile()`** groups the ops into kernels (`fuse_kernels`: which ops
-  share a tile loop, by the backend's rules and prices, each kernel with
-  the list of hardware passes it runs), tiles each kernel, rewrites it into
-  explicit loop nests, plans memory, synchronizes the dispatches and emits
-  the IR. At debug log level it logs the groups and each kernel's passes.
-  It returns the IR's `Model` proto and writes to `output_dir`:
-  `model.txt`, `layers.txt`, `kernels.txt` and `kernels.json` (each
-  kernel's fusion and tiling), `bufferized_pre_sync.log` (the bufferized
-  graph before the sync pass) and `compute_graph.svg` (renamed with
-  `output_file`). It also dumps every tensor to `tensor_files/` unless you
-  pass `dump_tensors=False`.
+A `Program` holds a model's stages (`Stage`: a module and its example
+inputs; a causal LM's prefill and decode come from `vc.causal_lm_stages`),
+exported and quantized together, so a weight several stages read is
+quantized once and the state one writes is what the next reads. It is
+built for one hardware config, which `convert`, `transform` and `compile`
+all read; without one it models no hardware.
+
+- **`transform()`** runs the graph-level passes over every stage in place.
+  They fold quantize/dequantize into their producers, pad matrix and vector
+  ops to the hardware and normalize data layouts. One step decides how
+  each constant is stored, from the layouts all the ops reading it ask for
+  across the stages, and stores it once; a tensor several stages hold is
+  one tensor under one name. No op is fused here.
+- **`compile()`** compiles the stages it is given an output directory for,
+  as one connected program: it groups the ops into kernels (`fuse_kernels`:
+  which ops share a tile loop, by the backend's rules and prices, each
+  kernel with the list of hardware passes it runs), tiles each kernel,
+  rewrites it into explicit loop nests, plans memory (a tensor several
+  stages hold sits at one DRAM address), synchronizes the dispatches and
+  emits the IR. At debug log level it logs the groups and each kernel's
+  passes. It returns each stage's IR `Model` proto and writes to its
+  directory: `model.txt`, `layers.txt`, `kernels.txt` and `kernels.json`
+  (each kernel's fusion and tiling), `bufferized_pre_sync.log` (the
+  bufferized graph before the sync pass) and `compute_graph.svg` (renamed
+  with `output_file`). It also dumps every tensor to `tensor_files/` unless
+  you pass `dump_tensors=False`.
+- **`run()`** runs a stage in the form it is in; a lowered stage with
+  dynamic shapes is lowered again for each new input shape, with the
+  decisions the program already holds.
 
 Keep gradients off while lowering: the lowered kernels update their buffers
 in place.
@@ -476,7 +491,8 @@ Before every push, rebase on origin/main and then, in this order:
 ```
 src/voyager_compiler/
   __init__.py        the public API (re-exports)
-  pipeline.py        transform(), compile() and lower()
+  program.py         Program: a model's stages, quantized, lowered and compiled together
+  pipeline.py        the per-graph transform() and compile()
   quantization/      PT2E quantizer, spec strings, data types, GPTQ, codebooks, training
   ops/               the quantized_ops torch library and hardware-layout ops
   codegen/

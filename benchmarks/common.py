@@ -78,18 +78,17 @@ from transformers.integrations.executorch import (
     convert_and_export_with_cache,
 )
 
-import voyager_compiler  # noqa: F401  registers voyager.*
 from voyager_compiler import (
+    Program,
     QuantizationSpec,
-    convert_pt2e,
+    Stage,
     export_model,
     fuse_kernels,
     get_default_quantizer,
     match_and_fuse_rms_norm,
-    prepare_pt2e,
+    pipeline,
     quantizes_kv_cache,
     split_kv_cache,
-    transform,
 )
 from voyager_compiler.codegen import main_cache_reads
 from voyager_compiler.codegen.aten_classifier import is_compute_op
@@ -566,23 +565,26 @@ def build_prefill(cfg: SweepConfig):
     A full-sequence objective (training, perplexity) needs every position and
     must not export this way.
 
-    Returns ``(gm, model, example_args, example_kwargs)`` -- the exported graph
-    module and the underlying model."""
+    Returns ``(model, stage)`` -- the model and its prefill ``Stage``."""
     model = _load_model(cfg)
     tokenizer = AutoTokenizer.from_pretrained(cfg.model_id)
     input_ids = _prompt_ids(cfg, tokenizer, cfg.prompt_len)
-    example_args = (input_ids,)
     example_kwargs = {
         "return_dict": False,
         "use_cache": False,
         "logits_to_keep": 1,
     }
+    exporter = export_model
     if cfg.attn_implementation == "sdpa":
-        with _sdpa_is_causal():
-            gm = export_model(model, example_args, example_kwargs)
-    else:
-        gm = export_model(model, example_args, example_kwargs)
-    return gm, model, example_args, example_kwargs
+        exporter = _export_causal
+    return model, Stage(model, (input_ids,), example_kwargs, exporter=exporter)
+
+
+def _export_causal(module, args, kwargs, *, dynamic_shapes):
+    """``export_model`` with sdpa running ``is_causal``
+    (``_sdpa_is_causal``)."""
+    with _sdpa_is_causal():
+        return export_model(module, args, kwargs, dynamic_shapes=dynamic_shapes)
 
 
 def build_decode(cfg: SweepConfig):
@@ -593,7 +595,9 @@ def build_decode(cfg: SweepConfig):
     ``DECODE_MAX_GEN`` generation slots, rounded up to the MX ``block_size``
     (= ``cfg.group``) so the KV tensors stay block-aligned and need no
     attention padding.  The decode token is at ``cache_position =
-    [kv_len]``.  Contents don't affect the estimate, only shapes."""
+    [kv_len]``.  Contents don't affect the estimate, only shapes.
+
+    Returns ``(model, stage)`` -- the model and its decode ``Stage``."""
     model = _load_model(cfg)
     block = cfg.group
     # context + generation budget, rounded up to a block_size multiple.
@@ -609,19 +613,27 @@ def build_decode(cfg: SweepConfig):
     )
     input_ids = torch.ones((cfg.batch, 1), dtype=torch.long)
     cache_position = torch.tensor([cfg.kv_len], dtype=torch.long)
+    example_kwargs = {"input_ids": input_ids, "cache_position": cache_position}
+    return model, Stage(model, (), example_kwargs, exporter=_export_with_cache)
+
+
+def _export_with_cache(module, args, kwargs, *, dynamic_shapes):
+    """One decode step of ``module`` over its static cache, exported by
+    Hugging Face's ``convert_and_export_with_cache`` at the example
+    ``input_ids`` and ``cache_position`` of ``kwargs``.  The step is
+    exported at static shapes: ``args`` and ``dynamic_shapes`` are taken
+    for the exporter's signature only."""
     # Strict export bakes in aten._assert_tensor_metadata guards (e.g. the
     # attention softmax's dtype=float32); ``remove_fp32_casts`` later
-    # rewrites that softmax to bf16, so those stale guards must be suppressed at
-    # export.
+    # rewrites that softmax to bf16, so those stale guards must be
+    # suppressed at export.
     with _disable_aten_to_metadata_assertions():
-        ep = convert_and_export_with_cache(
-            model,
-            example_input_ids=input_ids,
-            example_cache_position=cache_position,
+        exported = convert_and_export_with_cache(
+            module,
+            example_input_ids=kwargs["input_ids"],
+            example_cache_position=kwargs["cache_position"],
         )
-    gm = ep.module()
-    example_kwargs = {"input_ids": input_ids, "cache_position": cache_position}
-    return gm, model, (), example_kwargs
+    return exported.module()
 
 
 def _annotate_kv_cache(gm, cfg: SweepConfig) -> int:
@@ -791,67 +803,72 @@ def _calibrate(gm, example_args, example_kwargs, mask_dtype):
 
 
 def _frontend(cfg: SweepConfig):
-    """Export -> quantize -> transform for ``cfg``.  Returns ``(gm, model,
-    example_args, example_kwargs)``: the graph ``compile()`` takes, the
-    eager model and the inputs the graph runs on, which both the
-    whole-graph and the per-module paths compile."""
+    """Export -> quantize -> transform for ``cfg``.  Returns ``(program,
+    name, model)``: the transformed ``Program``, the name of its one stage
+    (``cfg.mode``) and the eager model, which both the whole-graph and the
+    per-module paths compile."""
     is_decode = cfg.mode == "decode"
-    # The builders return an already-exported graph (prefill via export_model,
-    # decode via convert_and_export_with_cache).
     if is_decode:
-        gm, model, example_args, example_kwargs = build_decode(cfg)
+        model, stage = build_decode(cfg)
     else:
-        gm, model, example_args, example_kwargs = build_prefill(cfg)
-    # Only a cache stored quantized -- KIVI's, or one the attention matmuls
-    # read in their MX format -- is split into chunks and a residual.
-    split = is_decode and (
-        cfg.kv_bits != 16
-        or quantizes_kv_cache(gm, build_quantizer(cfg, split=False))
-    )
-    if split:
-        split_kv_cache(gm, cfg.group, cfg.kv_len)
+        model, stage = build_prefill(cfg)
+    name = cfg.mode
+    # The quantizer depends on whether the exported cache is split; the
+    # rewrite, which sees the export, builds it.
+    quantizers = {}
 
-    # get_decoder() is the text decoder, wherever the model nests it.
-    layernorm = model.get_decoder().layers[0].input_layernorm
-    seq = 1 if is_decode else 128
-    example_input = torch.randn(
-        1, seq, layernorm.weight.shape[-1], dtype=model.dtype
-    )
-    match_and_fuse_rms_norm(gm, layernorm, (example_input,))
+    def rewrite(gm, _):
+        # Only a cache stored quantized -- KIVI's, or one the attention
+        # matmuls read in their MX format -- is split into chunks and a
+        # residual.
+        split = is_decode and (
+            cfg.kv_bits != 16
+            or quantizes_kv_cache(gm, build_quantizer(cfg, split=False))
+        )
+        if split:
+            split_kv_cache(gm, cfg.group, cfg.kv_len)
 
-    # KV-cache precision is applied by annotating the cache reads (KIVI); it
-    # only exists in decode.  Prefill has no persistent cache, so kv_bits is
-    # not applicable there.  sdpa prefill has no mask tensor to annotate.
-    if is_decode:
-        _annotate_kv_cache(gm, cfg)
-    elif cfg.bool_mask and cfg.attn_implementation != "sdpa":
-        _annotate_attention_mask(gm)
+        # get_decoder() is the text decoder, wherever the model nests it.
+        layernorm = model.get_decoder().layers[0].input_layernorm
+        seq = 1 if is_decode else 128
+        example_input = torch.randn(
+            1, seq, layernorm.weight.shape[-1], dtype=model.dtype
+        )
+        match_and_fuse_rms_norm(gm, layernorm, (example_input,))
 
-    quantizer = build_quantizer(cfg, split)
-    gm = prepare_pt2e(gm, quantizer, example_args, example_kwargs)
-    _calibrate(gm, example_args, example_kwargs, model.dtype)
-    convert_pt2e(gm, None)
+        # KV-cache precision is applied by annotating the cache reads
+        # (KIVI); it only exists in decode.  Prefill has no persistent
+        # cache, so kv_bits is not applicable there.  sdpa prefill has no
+        # mask tensor to annotate.
+        if is_decode:
+            _annotate_kv_cache(gm, cfg)
+        elif cfg.bool_mask and cfg.attn_implementation != "sdpa":
+            _annotate_attention_mask(gm)
+        quantizers[name] = build_quantizer(cfg, split)
 
-    transform(
-        gm,
-        example_args,
-        example_kwargs=example_kwargs,
+    program = Program(
+        model,
+        quantizers,
+        {name: stage},
+        rewrite=rewrite,
         config=cfg.acc_config,
-        tensor_layout="nhwc",
+    )
+    _calibrate(program.graphs[name], stage.args, stage.kwargs, model.dtype)
+    program.convert()
+    program.transform(
+        conv2d_layout="NHWC,HWIO->NHWC",
         gemm_layout="xc,ck->xk",
         keep_fp32=False,
     )
-
-    return gm, model, example_args, example_kwargs
+    return program, name, model
 
 
 def _compile_options(cfg: SweepConfig) -> dict:
-    """The ``compile()`` arguments every compile of ``cfg`` takes.  It
-    dumps no tensors and skips the race check: both run every step of the
-    program in the interpreter, which a sweep's long contexts and full
-    models cannot afford, and the estimate reads neither."""
+    """The ``compile()`` arguments every compile of ``cfg`` takes beside its
+    config.  It dumps no tensors and skips the race check: both run every
+    step of the program in the interpreter, which a sweep's long contexts
+    and full models cannot afford, and the estimate reads neither."""
     return {
-        "config": cfg.acc_config,
         "dump_tensors": False,
         "runtime_tolerance": cfg.runtime_tolerance,
         "bool_mask": cfg.bool_mask,
@@ -880,17 +897,11 @@ def _compile(cfg: SweepConfig):
     and the rest) go to ``<dump_dir>/<stem>/``, beside
     ``<stem>.bufferized.txt``, the bufferized graph -- the emitted program,
     nests and fused passes annotated with their memory spaces."""
-    gm, model, example_args, example_kwargs = _frontend(cfg)
+    program, name, model = _frontend(cfg)
     stem = _cfg_stem(cfg)
     with _output_dir(cfg.dump_dir, stem) as out:
-        voyager_compiler.compile(
-            gm,
-            example_args,
-            example_kwargs,
-            output_dir=out,
-            output_file=stem,
-            **_compile_options(cfg),
-        )
+        program.compile({name: out}, output_file=stem, **_compile_options(cfg))
+        gm = program.graphs[name]
         if cfg.dump_dir is not None:
             path = os.path.join(out, stem + ".bufferized.txt")
             with open(path, "w") as f:
@@ -1440,11 +1451,15 @@ def _estimate_block(cfg, model, gm, node, dump_dir):
     sub = _extract_standalone(gm, node)
     inputs = tuple(p.value for p in sub.graph.find_nodes(op="placeholder"))
     with _output_dir(dump_dir, node.name) as out:
-        voyager_compiler.compile(
+        # A block cut out of a program already lowered and grouped is no
+        # stage of a model, so no ``Program`` holds it: it takes the
+        # per-graph compile, which keeps its grouping as it is.
+        pipeline.compile(
             sub,
             inputs,
             output_dir=out,
             output_file=node.name,
+            config=cfg.acc_config,
             **_compile_options(cfg),
         )
     plan = sub.meta["memory_plan"]
@@ -1494,12 +1509,12 @@ def report_per_module(cfg, layer, dump_dir=None):
     config = AutoConfig.from_pretrained(cfg.model_id)
     n_layers = config.get_text_config().num_hidden_layers
     cfg = replace(cfg, num_layers_override=layer + 2)
-    gm, model, example_args, example_kwargs = _frontend(cfg)
+    program, name, model = _frontend(cfg)
+    gm = program.graphs[name]
+    stage = program.stages[name]
     # Grouped and tiled as ``compile()`` groups them: each block is then
     # cut out and compiled alone.
-    flat_args, _ = torch.utils._pytree.tree_flatten(
-        (example_args, example_kwargs)
-    )
+    flat_args, _ = torch.utils._pytree.tree_flatten((stage.args, stage.kwargs))
     ShapeProp(gm).propagate(*map(fake_like, flat_args))
     tiler = build_tiler(
         cfg.acc_config,

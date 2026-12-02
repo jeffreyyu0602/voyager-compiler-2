@@ -6,7 +6,7 @@ from typing import Iterable, Tuple
 
 import torch
 
-from voyager_compiler.quantization import Program
+from voyager_compiler.program import Program
 
 
 @torch.no_grad()

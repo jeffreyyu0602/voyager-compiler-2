@@ -105,6 +105,8 @@ from voyager_compiler.quantization.quantizer.xnnpack_quantizer_utils import (
 __all__ = [
     "DEFAULT_BACKWARD_OVERRIDE",
     "BACKWARD_OVERRIDES",
+    "TRAINING",
+    "TRAINING_GRAPHS",
     "TrainingQuantizers",
     "TrainingStep",
     "capture_training",
@@ -118,6 +120,12 @@ __all__ = [
 ]
 
 aten = torch.ops.aten
+
+# The name a calibration call gives the training graphs.
+TRAINING = "training"
+# The training graphs' names in a ``Program``'s ``graphs``
+# (``capture_training``).
+TRAINING_GRAPHS = ("joint", "forward", "backward")
 
 # The GEMMs AOTAutograd lowers linear and matmul to.
 _GEMMS = (aten.mm.default, aten.addmm.default, aten.bmm.default)

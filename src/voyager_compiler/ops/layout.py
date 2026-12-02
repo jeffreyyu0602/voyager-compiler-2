@@ -31,11 +31,19 @@ NHWC_TO_NCHW = (0, 3, 1, 2)
 OIHW_TO_HWIO = (2, 3, 1, 0)
 HWIO_TO_OIHW = (3, 2, 0, 1)
 
-# The two memory orders of the 4-D feature maps that conv2d, the 2-D pools
-# and the ops connected to them work in: ``"nchw"`` (channels first,
-# PyTorch's order) and ``"nhwc"`` (channels last).
+# The two memory orders of the 4-D feature maps that ``quantized_ops.conv2d``
+# takes as its ``layout`` argument: ``"nchw"`` (channels first, PyTorch's
+# order) and ``"nhwc"`` (channels last).
 TENSOR_LAYOUTS = ("nchw", "nhwc")
 DEFAULT_TENSOR_LAYOUT = "nchw"
+# The layout of a conv2d in einsum-like form, ``"<input>,<weight>-><output>"``:
+# PyTorch's, or channels-last feature maps with HWIO weights, which the
+# pools and the ops connected to the convs then work in too.  A grouped
+# conv's weight stays OIHW.
+CONV2D_LAYOUTS = ("NCHW,OIHW->NCHW", "NHWC,HWIO->NHWC")
+DEFAULT_CONV2D_LAYOUT = CONV2D_LAYOUTS[0]
+# The conv2d layout that stores the feature maps channels-last.
+CHANNELS_LAST_CONV2D = CONV2D_LAYOUTS[1]
 
 # A GEMM op's ``layout`` argument names how its operands and output are
 # stored, in einsum form over their last two dims (batch dims left out),
@@ -56,11 +64,6 @@ GEMV_LAYOUTS = ("xc,kc->xk", "xc,ck->xk")
 DEFAULT_GEMM_LAYOUT = "xc,kc->xk"
 GEMM_ACTIVATION_LAYOUTS = ("xc", "cx")
 GEMM_WEIGHT_LAYOUTS = ("kc", "ck")
-# How a model stores its linear weights in memory, one layout for every
-# program of the model: ``"kc"`` [out, in], as PyTorch holds them, or
-# ``"ck"`` [in, out].  A GEMM whose ``layout`` reads the other one loads the
-# weight through a transpose.
-DEFAULT_WEIGHT_LAYOUT = "kc"
 DEFAULT_GEMM_OUTPUT = "xk"
 GEMM_OUTPUT_LAYOUTS = (DEFAULT_GEMM_OUTPUT, "kx")
 # The layouts ``aten.linear`` and ``aten.matmul`` compute in: the default of

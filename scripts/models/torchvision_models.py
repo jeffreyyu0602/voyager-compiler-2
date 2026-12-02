@@ -115,8 +115,9 @@ class TorchvisionClassifier(ImageFamily):
         return Program(
             model,
             quantizer,
-            {"inference": Stage(model, self.example)},
-            weight_layout=args.weight_layout,
+            {"inference": Stage(model, self.example, host_preprocessing=True)},
+            config=self.config,
+            model_dtype=model_dtype(self.args),
         )
 
 

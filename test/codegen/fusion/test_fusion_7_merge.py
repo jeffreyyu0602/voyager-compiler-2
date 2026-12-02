@@ -234,6 +234,6 @@ def test_a_tiling_the_cost_model_cannot_price_is_left_out(tmp_path):
         SquaredWithASibling().to(torch.bfloat16),
         (bf16(2 * ROWS, 2 * WIDTH),),
         output_dir=tmp_path,
-        transform_options={"tensor_layout": "nhwc"},
+        transform_options={"conv2d_layout": "NHWC,HWIO->NHWC"},
     )
     assert grouping(compiled) == [["mul", "matmul", "mul_1"]]

@@ -19,12 +19,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from voyager_compiler import (
-    get_default_quantizer,
-    gradient_program,
-    prepare_training,
-    transform,
-)
+from voyager_compiler import Program, Stage, get_default_quantizer
+from voyager_compiler.program import GRADIENT
+from voyager_compiler.quantization import TRAINING
 
 from fusion_record import (
     ALL,
@@ -294,27 +291,6 @@ class ResidualNormLoss(torch.nn.Module):
         return (F.rms_norm(h, h.shape[-1:]) * target).mean()
 
 
-def gradient_program_inputs(model, program, batch):
-    """The inputs of ``model``'s gradient ``program`` in its placeholder
-    order: its parameters, the ``batch`` and a zeroed gradient buffer per
-    parameter."""
-    tensors = {
-        name.replace(".", "_"): tensor
-        for name, tensor in [*model.named_parameters(), *model.named_buffers()]
-    }
-    batch = iter(batch)
-    inputs = []
-    for node in program.graph.find_nodes(op="placeholder"):
-        if node.name in tensors:
-            inputs.append(tensors[node.name])
-        elif node.name.endswith("_grad"):
-            value = node.meta["val"]
-            inputs.append(torch.zeros(value.shape, dtype=value.dtype))
-        else:
-            inputs.append(next(batch))
-    return inputs
-
-
 @pytest.mark.parametrize("scheme", list(TRAINING_SPECS))
 def test_training_norm_statistics_join_the_forward_gemm(scheme, tmp_path):
     """R2.6 in a training step under the CI training schemes (FP8 with
@@ -337,23 +313,18 @@ def test_training_norm_statistics_join_the_forward_gemm(scheme, tmp_path):
     quantizer = get_default_quantizer(
         input_activation=activation, weight=activation, error=error
     )
-    prepare_training(model, quantizer, batch, None, None)
-    for _ in range(CALIBRATION_RUNS):
-        with torch.enable_grad():
-            model(*batch).backward()
-    model.zero_grad(set_to_none=True)
-    program = gradient_program(model)
-    inputs = gradient_program_inputs(model, program, batch)
+    program = Program(
+        model,
+        quantizer,
+        {},
+        training=Stage(model, batch),
+        config=config,
+    )
+    program.calibrate([[(TRAINING, batch, {})]] * CALIBRATION_RUNS)
+    program.convert(optimizer=torch.optim.AdamW)
     with torch.no_grad():
-        transform(
-            program,
-            inputs,
-            config=config,
-            keep_fp32=False,
-            model_dtype=config.vector_unit_dtype,
-            **CI_LAYOUT,
-        )
-    run = compile_pattern(program, inputs, scheme, config, tmp_path)
+        program.transform(keep_fp32=False, **CI_LAYOUT)
+    run = compile_pattern(program, GRADIENT, scheme, tmp_path)
     # The norm's row mean keeps its rows; the loss's mean is one value.
     (row_mean,) = [
         n for n, v in run.graph.nodes.items() if v.op == "mean" and v.shape

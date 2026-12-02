@@ -69,17 +69,7 @@ class SharedCsr(torch.nn.Module):
             )
         )
         return tuple(
-            torch.ops.quantized_ops.linear_mx(
-                inliers,
-                gemm.weight,
-                None,
-                input_scale=scale,
-                weight_scale=gemm.weight_scale,
-                block_size=BLOCK,
-                A_data=data,
-                A_indices=indices,
-                A_indptr=indptr,
-            )
+            gemm.weight.linear(inliers, scale, data, indices, indptr)
             for gemm in (self.first, self.second)
         )
 

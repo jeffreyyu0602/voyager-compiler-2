@@ -18,16 +18,14 @@ from google.protobuf import text_format
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.utils._pytree import tree_flatten
 
-import voyager_compiler
 from voyager_compiler import (
     DerivedQuantizationSpec,
+    Program,
     QuantizationConfig,
     QuantizationSpec,
-    convert_pt2e,
+    Stage,
     derive_bias_qparams_fn,
-    export_model,
     get_default_quantizer,
-    prepare_pt2e,
 )
 from voyager_compiler.codegen import fuse_kernels, voyager_ir_pb2
 from voyager_compiler.codegen.bufferize import kernel_check
@@ -42,13 +40,12 @@ from voyager_compiler.codegen.tiling import (
     Window,
     build_tiler,
 )
-from voyager_compiler.quantization import CodebookDtype, type_gemm_results
+from voyager_compiler.quantization import CodebookDtype
 from voyager_compiler.shape_prop import constant_value
 from voyager_compiler.hardware_config import (
     DEFAULT_DRAM_ACCESS_LATENCY_NS,
     DEFAULT_DRAM_BANDWIDTH_GBS,
     AcceleratorConfig,
-    float_accumulator,
     integer_accumulation,
 )
 
@@ -122,7 +119,7 @@ CONFIG_NF4_WIDE = dataclasses.replace(
 CONFIG_DB = dataclasses.replace(CONFIG, double_buffered_l2=True)
 
 # The layouts ``run_ci.py`` lowers every Voyager command with.
-CI_LAYOUT = dict(tensor_layout="nhwc", gemm_layout="xc,ck->xk")
+CI_LAYOUT = dict(conv2d_layout="NHWC,HWIO->NHWC", gemm_layout="xc,ck->xk")
 
 # The quantization schemes of ``run_ci.py``, as the spec string every
 # activation and weight operand takes.
@@ -139,6 +136,8 @@ ROWS, CONTRACTION, FEATURES = 8, 64, 32
 # Calibration runs of a PT2E-prepared model: a per-tensor scale is set from
 # the amaxes seen before a run, so the second run quantizes with one.
 CALIBRATION_RUNS = 2
+# The name of the one stage of a test's ``Program``.
+STAGE = "model"
 
 # Grouped-query attention over a KIVI cache: 2 cached heads serve 8 query
 # heads, each of 32 channels, over 64 tokens.
@@ -152,10 +151,11 @@ KIVI_CODES = 4
 def lower(
     model, example_args, config=CONFIG, keep_fp32=False, **transform_options
 ):
-    """``model`` exported, its matrix-unit GEMMs' results typed as the
-    build's matrix unit outputs them (``type_gemm_results``, the model's
+    """``model`` as the one stage (``STAGE``) of an unquantized
+    ``Program``: exported, its matrix-unit GEMMs' results typed as the
+    build's matrix unit outputs them (``Program.convert``, the model's
     dtype the vector unit's, as ``compile_model.py`` defaults it), and run
-    through ``transform()``, which does no fusion.
+    through ``Program.transform``, which does no fusion.
 
     Args:
         model: The eager module, already in the dtype it computes in.
@@ -166,23 +166,17 @@ def lower(
         **transform_options: Layout options a backend needs.
 
     Returns:
-        The lowered ``GraphModule``.
+        The transformed ``Program``.
     """
-    graph_module = export_model(model, example_args)
-    type_gemm_results(
-        graph_module,
-        float_accumulator(config.matrix_output_dtype()),
-        config.vector_unit_dtype,
-    )
-    voyager_compiler.transform(
-        graph_module,
-        example_args,
+    program = Program(
+        model,
+        None,
+        {STAGE: Stage(model, example_args)},
         config=config,
-        keep_fp32=keep_fp32,
-        model_dtype=config.vector_unit_dtype,
-        **transform_options,
     )
-    return graph_module
+    program.convert()
+    program.transform(keep_fp32=keep_fp32, **transform_options)
+    return program
 
 
 def ci_quantizer(scheme, first_layer):
@@ -220,8 +214,8 @@ def ci_quantizer(scheme, first_layer):
 def quantized_and_lowered(
     model, example_args, spec, config=CONFIG, **transform_options
 ):
-    """``model`` quantized through the repo's PT2E flow, then run through
-    ``transform()``.
+    """``model`` as the one stage (``STAGE``) of a ``Program`` quantized
+    through the repo's PT2E flow, then run through ``Program.transform``.
 
     Every operand of a GEMM, conv or attention takes ``spec``, so each gets
     the quantize the quantizer inserts and carries its stored dtype in
@@ -241,7 +235,7 @@ def quantized_and_lowered(
         **transform_options: Layout options a backend needs.
 
     Returns:
-        The lowered ``GraphModule``.
+        The transformed ``Program``.
     """
     accumulation = integer_accumulation(config.accumulation_dtype)
     quantizer = (
@@ -251,24 +245,16 @@ def quantized_and_lowered(
         if isinstance(spec, str)
         else spec
     )
-    graph_module = prepare_pt2e(model, quantizer, example_args)
-    for _ in range(CALIBRATION_RUNS):
-        graph_module(*example_args)
-    convert_pt2e(graph_module, config.matrix_output_dtype())
-    type_gemm_results(
-        graph_module,
-        float_accumulator(config.matrix_output_dtype()),
-        config.vector_unit_dtype,
-    )
-    voyager_compiler.transform(
-        graph_module,
-        example_args,
+    program = Program(
+        model,
+        quantizer,
+        {STAGE: Stage(model, example_args)},
         config=config,
-        keep_fp32=False,
-        model_dtype=config.vector_unit_dtype,
-        **transform_options,
     )
-    return graph_module
+    program.calibrate([[(STAGE, example_args, {})]] * CALIBRATION_RUNS)
+    program.convert()
+    program.transform(keep_fp32=False, **transform_options)
+    return program
 
 
 def views_in(graph_module):
@@ -555,13 +541,13 @@ def lowered_matmul(tail=None, prologue=None):
     """The tiny ``MatMul`` lowered, in bf16.  Its nodes are ``matmul``, then
     one node per op of the tail and prologue under torch's own names."""
     model = MatMul(tail, prologue).to(BF16)
-    return lower(model, (bf16_input(ROWS, CONTRACTION),))
+    return lower(model, (bf16_input(ROWS, CONTRACTION),)).graphs[STAGE]
 
 
 def lowered_chain(function, *shapes):
     """``Chain(function)`` lowered on bf16 inputs of ``shapes``."""
     args = tuple(bf16_input(*shape) for shape in shapes)
-    return lower(Chain(function).to(BF16), args)
+    return lower(Chain(function).to(BF16), args).graphs[STAGE]
 
 
 def voyager_tiler():
@@ -669,7 +655,8 @@ def compiled_with_record(model, args, tiler, tmp_path, dump_tensors=False):
         and the ungrouped and built graphs' results as tuples.
     """
     with torch.no_grad():
-        graph_module = lower(model, args)
+        program = lower(model, args)
+        graph_module = program.graphs[STAGE]
         reference = graph_module(*args)
         record = fuse(graph_module, tiler)
         grouped = {
@@ -680,13 +667,7 @@ def compiled_with_record(model, args, tiler, tmp_path, dump_tensors=False):
             kernel.name: kernel.meta["tile_result"].passes
             for kernel in kernels(graph_module)
         }
-        voyager_compiler.compile(
-            graph_module,
-            args,
-            config=CONFIG,
-            output_dir=str(tmp_path),
-            dump_tensors=dump_tensors,
-        )
+        program.compile({STAGE: str(tmp_path)}, dump_tensors=dump_tensors)
         values = graph_module(*args)
     if isinstance(reference, torch.Tensor):
         reference, values = (reference,), (values,)
@@ -932,15 +913,14 @@ def compile_and_read(
             expected = _as_tuple(model(*_cloned(inputs)))
             _restore(model, initial)
         if scheme is None:
-            graph_module = lower(model, inputs, config, **transform_options)
+            program = lower(model, inputs, config, **transform_options)
         else:
-            graph_module = quantized_and_lowered(
+            program = quantized_and_lowered(
                 model, inputs, scheme, config, **transform_options
             )
     return compile_lowered_and_read(
-        graph_module,
+        program,
         inputs,
-        config=config,
         output_dir=output_dir,
         benchmark_fusion=benchmark_fusion,
         meta=meta,
@@ -950,11 +930,10 @@ def compile_and_read(
 
 
 def compile_lowered_and_read(
-    graph_module,
+    program,
     inputs,
     kwargs=None,
     *,
-    config,
     output_dir,
     benchmark_fusion=DEFAULT_BENCHMARK_FUSION,
     meta=(),
@@ -963,16 +942,15 @@ def compile_lowered_and_read(
     exempt_writes=(),
     compile_options=None,
 ):
-    """``compile()`` of ``graph_module``, a graph ``transform()`` lowered,
-    with its results and in-place writes checked against the uncompiled
-    graph's and the files it wrote read back (``compile_and_read``, which
-    lowers an eager module and calls it).
+    """``Program.compile`` of ``program``'s one stage (``STAGE``), lowered
+    for ``inputs`` and ``kwargs``, with its results and in-place writes
+    checked against the uncompiled graph's and the files it wrote read back
+    (``compile_and_read``, which lowers an eager module and calls it).
 
     Args:
-        graph_module: The lowered graph, compiled in place.
-        inputs: Its positional inputs.
-        kwargs: Its keyword inputs; ``None`` for none.
-        config: The accelerator it was lowered for.
+        program: The transformed ``Program``, compiled in place.
+        inputs: Its stage's positional example inputs.
+        kwargs: Its stage's keyword example inputs; ``None`` for none.
         output_dir: The directory ``compile()`` writes into.
         benchmark_fusion: As ``compile_and_read`` takes it.
         meta: ``(op name, key, value)`` triples, as ``compile_and_read``
@@ -990,6 +968,7 @@ def compile_lowered_and_read(
     kwargs = kwargs or {}
     compile_options = compile_options or {}
     output_dir = Path(output_dir)
+    graph_module = program.graphs[STAGE]
     with torch.no_grad():
         install_deferred_constants(graph_module)
         flat_inputs, _ = tree_flatten((inputs, kwargs))
@@ -1008,12 +987,8 @@ def compile_lowered_and_read(
             assert nodes, f"the lowered graph has no {name} op"
             for node in nodes:
                 node.meta[key] = value
-        voyager_compiler.compile(
-            graph_module,
-            inputs,
-            kwargs or None,
-            config=config,
-            output_dir=str(output_dir),
+        program.compile(
+            {STAGE: str(output_dir)},
             dump_tensors=False,
             benchmark_fusion=benchmark_fusion,
             **compile_options,

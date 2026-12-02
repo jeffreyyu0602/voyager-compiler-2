@@ -11,8 +11,9 @@ fake-quant and calibration ops are not hardware ops; they live in
 """
 
 from voyager_compiler.ops.layout import (
+    CONV2D_LAYOUTS,
+    DEFAULT_CONV2D_LAYOUT,
     DEFAULT_GEMM_LAYOUT,
-    DEFAULT_TENSOR_LAYOUT,
     GEMM_LAYOUTS,
     GEMM_WEIGHT_LAYOUTS,
     GEMV_LAYOUTS,
@@ -21,7 +22,6 @@ from voyager_compiler.ops.layout import (
     NHWC_OP_VARIANTS,
     NHWC_TO_NCHW,
     OIHW_TO_HWIO,
-    TENSOR_LAYOUTS,
     is_conv2d,
     is_gemm_op,
     is_linear,
@@ -52,8 +52,9 @@ from voyager_compiler.ops.quantized import (
 )
 
 __all__ = [
+    "CONV2D_LAYOUTS",
+    "DEFAULT_CONV2D_LAYOUT",
     "DEFAULT_GEMM_LAYOUT",
-    "DEFAULT_TENSOR_LAYOUT",
     "EAGER_NUMERICS",
     "GEMM_LAYOUTS",
     "GEMM_WEIGHT_LAYOUTS",
@@ -65,7 +66,6 @@ __all__ = [
     "NHWC_OP_VARIANTS",
     "NHWC_TO_NCHW",
     "OIHW_TO_HWIO",
-    "TENSOR_LAYOUTS",
     "calculate_mx_qparam",
     "compile_like_eager",
     "compiled_on_gpu",

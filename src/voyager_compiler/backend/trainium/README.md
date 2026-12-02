@@ -106,7 +106,7 @@ Follow these when extending this backend or adding another one.
 
 | Stage | Trainium |
 |---|---|
-| Export, PT2E quantization, `transform()` passes | shared as is; `LAYOUT` stores every GEMM weight contraction-major (`ck`, [in, out]) and keeps feature maps NCHW; the backend's `transform` hook stores the activations between matrix-matrix GEMMs contraction-major too (`layout.normalize_activation_layout`, under `TrainiumConfig.kmajor_activations`), each such GEMM's layout `"cx,ck->xk"` |
+| Export, PT2E quantization, `transform()` passes | shared as is; `LAYOUT` reads every GEMM weight contraction-major (`ck`, [in, out]), so the layout decision stores a weight every GEMM reads so that way, and keeps feature maps NCHW; the backend's `transform` hook stores the activations between matrix-matrix GEMMs contraction-major too (`layout.normalize_activation_layout`, under `TrainiumConfig.kmajor_activations`), each such GEMM's layout `"cx,ck->xk"` |
 | Tile search (the matrix search for GEMMs, the shared grid search for vector ops and GEMVs) | shared; it asks the target's runtime model (`tiling/runtime_model.py`) to prepare each op, then whether each candidate fits and what it costs |
 | Runtime model | custom: `TrainiumModel` in `model.py`, giving each kernel its pass list (`plan/`) and preparing per op a `TrainiumGemm` or `TrainiumGemv` (`cost/gemm.py`), a `TrainiumAttention` (`cost/attention.py`) or a `TrainiumVector` or `TrainiumPool` (`cost/vector.py`) from the graph facts in `codegen/node_info.py` |
 | Bufferization, memory planning, `model.txt` | shared, but a dense GEMM (`linear`, `matmul`, their MX forms, a decode GEMV) lowers by Trainium's own builder, `bufferize/gemm.py`, and a K-major flash attention by `bufferize/attention.py` (`TrainiumFlashAttention`, a subclass of the shared FA3 pipeline), both registered ahead of the shared ones (`TrainiumConfig.backend`) |
@@ -162,8 +162,8 @@ Inside each, a file per op kind.
   on the first piece of a weight tile and the next tile's pieces land as
   the current one's blocks free up. A tile no single pattern walks moves
   in one `dma_copy` per 128 rows, split further until a pattern walks each
-  part. `transform` runs with `tensor_layout="nchw"`, so a pool's H lands
-  on the partitions while the GEMM weights stay `"ck"`.
+  part. `transform` runs with `conv2d_layout="NCHW,OIHW->NCHW"`, so a
+  pool's H lands on the partitions while the GEMM weights stay `"ck"`.
 - **A 2-D max pool** loads each output row's kH input rows side by side
   onto that row's partition, at most 128 rows per tile, and runs kH-1
   vertical and kW-1 horizontal maxes on VectorE.

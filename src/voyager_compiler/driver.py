@@ -9,10 +9,10 @@ the compiled programs.  It imports no model library.
 
 A model compiles one program or a set of programs that run one after another
 on one accelerator, such as a prefill and the decode steps after it, or a
-training step's gradient and update programs: one connected program
-(``pipeline.compile_programs``).  The program ``--stage`` names, or the only
-one, writes into ``--model_output_dir``; each other program of a set into
-``<out>/<program>/``.
+training step's gradient and update programs: the stages of one ``Program``,
+compiled as one connected program (``Program.compile``).  The program
+``--stage`` names, or the only one, writes into ``--model_output_dir``; each
+other program of a set into ``<out>/<program>/``.
 """
 
 import os
@@ -27,27 +27,16 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils._pytree import tree_flatten, tree_map
 
 from voyager_compiler.backend.trainium import TRN2, TRN3
-from voyager_compiler.cli_args import TARGETS, model_dtype
+from voyager_compiler.cli_args import TARGETS
 from voyager_compiler.codegen import replace_conv2d_with_im2col
 from voyager_compiler.codegen.bufferize import rounded_once_kernels
-from voyager_compiler.codegen.fusion.replay import load_decisions
-from voyager_compiler.hardware_config import (
-    AcceleratorConfig,
-    float_accumulator,
+from voyager_compiler.codegen.fusion.replay import (
+    load_decisions,
+    program_decisions,
 )
-from voyager_compiler.pipeline import (
-    compile_programs,
-    install_constants,
-    transform_programs,
-)
-from voyager_compiler.quantization import (
-    TRAINING,
-    Program,
-    Stage,
-    gradient_program,
-    type_gemm_results,
-    update_program,
-)
+from voyager_compiler.hardware_config import AcceleratorConfig
+from voyager_compiler.program import GRADIENT, UPDATE, Program
+from voyager_compiler.quantization import TRAINING
 from voyager_compiler.shape_prop import (
     FUNCTIONAL_WRITES,
     ShapeProp,
@@ -59,10 +48,9 @@ from voyager_compiler.shape_prop import (
 # The Trainium cores ``--target`` names; any other target is Voyager.
 TRAINIUM_TARGETS = {"trn2": TRN2, "trn3": TRN3}
 assert set(TARGETS) == {"voyager", *TRAINIUM_TARGETS}, TARGETS
-# A training step's programs, in the order they run.
-GRADIENT, UPDATE = "gradient", "update"
-# The learning rate a training step's update program is compiled with.
-LEARNING_RATE = 1e-3
+# The optimizer a training step's update program is compiled with, at its
+# default learning rate.
+OPTIMIZER = torch.optim.AdamW
 
 
 def accelerator_config(args):
@@ -77,24 +65,20 @@ def accelerator_config(args):
     return AcceleratorConfig.from_args(args)
 
 
-def transform_options(args, config):
-    """The ``transform()`` keyword arguments the command line sets."""
+def transform_options(args):
+    """The ``Program.transform`` keyword arguments the command line sets."""
     return {
-        "config": config,
-        "tensor_layout": args.tensor_layout,
+        "conv2d_layout": args.conv2d_layout,
         "gemm_layout": args.gemm_layout,
         "gemv_layout": args.gemv_layout,
-        "weight_layout": args.weight_layout,
         "keep_fp32": not args.remove_fp32_casts,
-        "model_dtype": model_dtype(args),
     }
 
 
-def compile_options(args, config):
-    """The ``compile()`` keyword arguments the command line sets, all but
-    the output directory."""
+def compile_options(args):
+    """The ``Program.compile`` keyword arguments the command line sets, all
+    but the output directory."""
     return {
-        "config": config,
         "output_file": args.model,
         "dump_tensors": args.dump_tensors,
         "runtime_tolerance": args.runtime_tolerance,
@@ -130,9 +114,11 @@ class Family:
     A family module (``scripts/models/<name>.py``) defines ``FAMILY``, a
     subclass constructed with the parsed command line and the accelerator
     config.  ``compile_model`` asks it for the ``Program`` of the stages it
-    compiles (``program``) and the calibration rounds (``calibration``),
+    compiles (``program``), built for ``config`` and the model's dtype
+    (``--model_dtype``), and the calibration rounds (``calibration``),
     then converts, transforms and compiles the stages; a training step
-    (``--stage training``) compiles the program's training graphs instead.
+    (``--stage training``) compiles the training step the program builds
+    from its training graphs instead.
 
     Args:
         args: The parsed command line, the family's own options included.
@@ -183,12 +169,6 @@ class Family:
         ``Program.calibrate`` takes them."""
         raise NotImplementedError
 
-    def after_transform(self, stages: Dict[str, Stage]) -> Dict[str, Stage]:
-        """The transformed programs to compile: ``stages`` as they are, or
-        with a graph and its inputs replaced (an image model peels off its
-        input preprocessor)."""
-        return stages
-
     def after_compile(self, compiled: "Compiled") -> None:
         """Run what follows the compile: dumping a dataset, evaluating."""
 
@@ -198,6 +178,7 @@ class Compiled:
     """What ``compile_model`` compiled.
 
     Attributes:
+        program: The ``Program`` whose stages were compiled.
         graphs: Each compiled program's graph, by name, in compile order.
         output_dirs: Each program's output directory, by name.
         reference: Under ``--debug``, each converted program's outputs,
@@ -218,6 +199,7 @@ class Compiled:
             None.
     """
 
+    program: Program
     graphs: Dict[str, GraphModule]
     output_dirs: Dict[str, str]
     reference: Optional[Dict[str, object]] = None
@@ -252,27 +234,59 @@ def preserved(tensors: Iterable[torch.Tensor]):
             tensor.copy_(contents)
 
 
-def run_programs(stages: Dict[str, Stage], order: Sequence[str]):
-    """Each program's output, by name, run on its inputs in ``order``: a
-    copy of each tensor, since a compiled program may return the state
-    buffer it stored its result into, which the caller puts back."""
+def compile_stages(program: Program, names, dirs, args) -> None:
+    """Compile the stages ``names`` of ``program`` in order, each into its
+    directory of ``dirs`` (``Program.compile``), each replaying its kernels
+    of ``--replay_decisions`` (``program_decisions``), and run the target's
+    step on each right after it compiles (``Backend.after_compile``:
+    Trainium's translation into NKI, recording every step's result unless
+    ``--no_reference``)."""
+    decisions = replay_decisions(args)
+    step = program.config.backend().after_compile
+    for name in names:
+        replay = {}
+        if decisions is not None:
+            kernels = program_decisions(decisions, name, names)
+            if kernels is None:
+                print(f"[replay] program {name}: no recorded kernels")
+            else:
+                replay[name] = kernels
+        models = program.compile(
+            {name: dirs[name]}, replay=replay, **compile_options(args)
+        )
+        if step is not None:
+            flat, _ = tree_flatten(program.example_inputs(name))
+            step(
+                program.graphs[name],
+                models[name],
+                dirs[name],
+                flat,
+                not args.no_reference,
+            )
+
+
+def run_programs(program: Program, order: Sequence[str]):
+    """Each stage's output, by name, run on its example inputs in ``order``
+    (``Program.run``): a copy of each tensor, since a compiled stage may
+    return the state buffer it stored its result into, which the caller
+    puts back."""
     outputs = {}
     for name in order:
-        stage = stages[name]
-        output = stage.module(*stage.args, **(stage.kwargs or {}))
+        stage = program.stages[name]
+        output = program.run(name, *stage.args, **(stage.kwargs or {}))
         outputs[name] = tree_map(
             lambda v: v.clone() if isinstance(v, torch.Tensor) else v, output
         )
     return outputs
 
 
-def _kernel_checks(stages: Dict[str, Stage]):
-    """Each compiled program's kernel check (``meta["kernel_values"]``),
-    by name; None when the compile recorded none."""
+def _kernel_checks(program: Program, names: Sequence[str]):
+    """Each compiled stage's kernel check (``meta["kernel_values"]``), by
+    name; None when the compile recorded none."""
     checks = {
-        name: stage.module.meta["kernel_values"]
-        for name, stage in stages.items()
-        if "kernel_values" in stage.module.meta
+        name: program.graphs[name].meta["kernel_values"]
+        for name in names
+        if "kernel_values" in program.graphs[name].meta
     }
     return checks or None
 
@@ -307,37 +321,39 @@ def _writes_nothing(node) -> bool:
     return source.op == "get_attr" and source.target == destination.target
 
 
-def written_state(stages: Dict[str, Stage]) -> Dict[str, Dict[int, str]]:
-    """Which tensors does each program write in place, by program name:
-    ``{id(tensor): its buffer's target}``.  Each program's shapes are
-    propagated on its own inputs first, so a write sized by a dynamic
-    dimension takes the size those inputs give it; a write of no elements
-    there (``_writes_nothing``) writes no tensor."""
+def written_state(program: Program) -> Dict[str, Dict[int, str]]:
+    """Which tensors does each stage write in place, by stage name:
+    ``{id(tensor): its buffer's target}``.  Each stage's shapes are
+    propagated on its example inputs first (``Program.example_inputs``), so
+    a write sized by a dynamic dimension takes the size those inputs give
+    it; a write of no elements there (``_writes_nothing``) writes no
+    tensor."""
     written = {}
-    for name, stage in stages.items():
-        flat, _ = tree_flatten((stage.args, stage.kwargs or {}))
-        ShapeProp(stage.module).propagate(*map(fake_like, flat))
+    for name in program.stages:
+        graph = program.graphs[name]
+        flat, _ = tree_flatten(program.example_inputs(name))
+        ShapeProp(graph).propagate(*map(fake_like, flat))
         written[name] = {
-            id(fetch_attr(stage.module, target)): target
-            for node in stage.module.graph.nodes
+            id(fetch_attr(graph, target)): target
+            for node in graph.graph.nodes
             for target in buffers_written_by(node)
             if not _writes_nothing(node)
         }
     return written
 
 
-def lost_writes(before, stages: Dict[str, Stage]) -> Dict[str, list]:
-    """Which state buffers does each program write as converted
-    (``before``, its ``written_state``) but no longer write as transformed,
-    by program name, empty lists dropped?  A KV cache the set stores in
-    another format (``meta["cache_formats"]``) is written through its
-    stored buffers and is not lost."""
+def lost_writes(before, program: Program) -> Dict[str, list]:
+    """Which state buffers does each stage write as converted (``before``,
+    its ``written_state``) but no longer write as transformed, by stage
+    name, empty lists dropped?  A KV cache the program stores in another
+    format (``meta["cache_formats"]``) is written through its stored
+    buffers and is not lost."""
     restored = {
         cache
-        for stage in stages.values()
-        for cache in (stage.module.meta.get("cache_formats") or {})
+        for name in program.stages
+        for cache in (program.graphs[name].meta.get("cache_formats") or {})
     }
-    after = written_state(stages)
+    after = written_state(program)
     lost = {}
     for name, written in before.items():
         missing = sorted(
@@ -384,49 +400,29 @@ def compile_model(family: Family, quantizer) -> Compiled:
     for name in names[:-1]:
         stage = program.stages[name]
         program.run(name, *stage.args, **(stage.kwargs or {}))
-    accumulation = config.matrix_output_dtype()
-    program.convert(accumulation)
-    for name, stage in program.stages.items():
-        inputs, _ = tree_flatten((stage.args, stage.kwargs or {}))
-        type_gemm_results(
-            program.graphs[name],
-            float_accumulator(accumulation),
-            model_dtype(args),
-            inputs,
-        )
-    stages = {
-        name: Stage(program.graphs[name], stage.args, stage.kwargs or {})
-        for name, stage in program.stages.items()
-    }
+    program.convert()
     reference = transformed = None
     if args.debug:
-        written = written_state(stages)
+        written = written_state(program)
         with preserved(program.state().values()), rounded_once_kernels():
-            reference = run_programs(stages, names)
-    transform_programs(stages, **transform_options(args, config))
-    stages = family.after_transform(stages)
+            reference = run_programs(program, names)
+    program.transform(**transform_options(args))
     # Taken after the transform, which may add state (a split cache's
     # residual).
     state = program.state()
     if args.debug:
-        lost = lost_writes(written, stages)
-        for stage in stages.values():
-            install_constants(stage.module)
+        lost = lost_writes(written, program)
         with preserved(state.values()), rounded_once_kernels():
-            transformed = run_programs(stages, names)
-    dirs = output_dirs(args.model_output_dir, list(stages), args.stage)
+            transformed = run_programs(program, names)
+    dirs = output_dirs(args.model_output_dir, names, args.stage)
     with preserved(state.values()):
-        compile_programs(
-            stages,
-            dirs,
-            record_steps=not args.no_reference,
-            replay_decisions=replay_decisions(args),
-            **compile_options(args, config),
-        )
-    for stage in stages.values():
-        stage.module.graph.print_tabular()
-    compiled = Compiled({n: s.module for n, s in stages.items()}, dirs)
-    compiled.kernels = _kernel_checks(stages)
+        compile_stages(program, names, dirs, args)
+    for name in names:
+        program.graphs[name].graph.print_tabular()
+    compiled = Compiled(
+        program, {name: program.graphs[name] for name in names}, dirs
+    )
+    compiled.kernels = _kernel_checks(program, names)
     family.after_compile(compiled)
     if args.debug:
         compiled.reference = reference
@@ -437,53 +433,21 @@ def compile_model(family: Family, quantizer) -> Compiled:
             single_cpu_thread(),
             rounded_once_kernels(),
         ):
-            compiled.lowered = run_programs(stages, names)
+            compiled.lowered = run_programs(program, names)
     return compiled
 
 
-def _training_inputs(graphs: Dict[str, GraphModule], model, batch):
-    """The inputs of a training step's programs, one tensor per input name
-    across them, so an input both read -- a parameter, its gradient, the
-    optimizer's state -- is one tensor: the model's own parameters and
-    buffers, ``batch`` for the gradient program's other inputs, in order,
-    a learning rate of ``LEARNING_RATE``, and zeros for the gradients and
-    the optimizer's state as before a first step.
-
-    Returns:
-        Each program's flat inputs, by name.
-    """
-    tensors = {
-        name.replace(".", "_"): tensor
-        for name, tensor in [*model.named_parameters(), *model.named_buffers()]
-    }
-    batch = iter(batch)
-    inputs = {}
-    for kind, graph in graphs.items():
-        values = []
-        for node in graph.graph.find_nodes(op="placeholder"):
-            if node.name not in tensors:
-                val = node.meta["val"]
-                if node.name.startswith("lr_"):
-                    tensors[node.name] = torch.tensor(LEARNING_RATE)
-                elif kind == GRADIENT and not node.name.endswith("_grad"):
-                    tensors[node.name] = next(batch)
-                else:
-                    tensors[node.name] = torch.zeros(val.shape, dtype=val.dtype)
-            values.append(tensors[node.name])
-        inputs[kind] = values
-    return inputs
-
-
-def _run_training(stages: Dict[str, Stage]):
-    """What each program of a training step writes and returns, run in
-    order on copies of the inputs, the copies of one input one tensor: the
+def _run_training(program: Program):
+    """What each stage of a training step writes and returns, run in order
+    on copies of the inputs, the copies of one input one tensor: the
     floating-point inputs after the run, then its outputs."""
     copies = {}
     outputs = {}
-    for name, stage in stages.items():
-        args = [copies.setdefault(id(a), a.clone()) for a in stage.args]
+    for name in (GRADIENT, UPDATE):
+        inputs = program.stages[name].args
+        args = [copies.setdefault(id(a), a.clone()) for a in inputs]
         with rounded_once_kernels():
-            result = ShapeProp(stage.module).propagate(*args)
+            result = ShapeProp(program.graphs[name]).propagate(*args)
         # The masks and token ids are only read.
         outputs[name] = [
             t for t in [*args, *(result or ())] if t.is_floating_point()
@@ -492,65 +456,43 @@ def _run_training(stages: Dict[str, Stage]):
 
 
 def compile_training_step(family: Family, quantizer) -> Compiled:
-    """Compile one AdamW step of training the family's model.
+    """Compile one ``OPTIMIZER`` step of training the family's model.
 
-    The step is two programs of one set: the gradient program -- forward,
-    loss and backward -- and the update program, built from the program's
-    training graphs after calibration (``--calibration_steps`` training
-    forwards and backwards, which start delayed scaling).  They are
-    compiled into ``gradient/`` and ``update/`` on one set of inputs
-    (``_training_inputs``), so a parameter, gradient or optimizer state both
-    read sits at one DRAM address.  With quantization specs the step trains
-    through the fake-quants -- the backward too with ``--error``, else as
-    ``--backward_override`` says.  Under ``--debug`` the reference is the
-    converted programs run in order, and the check runs them again as
-    transformed and as compiled.  A dropout
-    draws its mask per tile once compiled, so with dropout the compiled
-    program's results differ from the reference.
+    The step is two stages of the program, run in that order: the gradient
+    stage -- forward, loss and backward -- and the update stage, which the
+    program builds from its training graphs after calibration
+    (``--calibration_steps`` training forwards and backwards, which start
+    delayed scaling) over one set of inputs (``Program.convert``).  They
+    are compiled into ``gradient/`` and ``update/``, so a parameter,
+    gradient or optimizer state both read sits at one DRAM address.  With
+    quantization specs the step trains through the fake-quants -- the
+    backward too with ``--error``, else as ``--backward_override`` says.
+    Under ``--debug`` the reference is the converted stages run in order,
+    and the check runs them again as transformed and as compiled.  A
+    dropout draws its mask per tile once compiled, so with dropout the
+    compiled program's results differ from the reference.
     """
-    args, config = family.args, family.config
+    args = family.args
     program = family.program(quantizer, (TRAINING,))
     program.calibrate(family.calibration((TRAINING,)))
-    model = program.model
-    gradient = gradient_program(model)
-    # A torch optimizer skips a parameter the loss never reaches, such as a
-    # vision tower under a text-only batch: it steps the ones with gradients.
-    grads = {n.name for n in gradient.graph.find_nodes(op="placeholder")}
-    optimizer = torch.optim.AdamW(
-        p
-        for name, p in model.named_parameters()
-        if name.replace(".", "_") + "_grad" in grads
-    )
-    graphs = {GRADIENT: gradient, UPDATE: update_program(model, optimizer)}
-    accumulation = float_accumulator(config.matrix_output_dtype())
-    for graph in graphs.values():
-        type_gemm_results(graph, accumulation, model_dtype(args))
-    batch, _ = tree_flatten(
-        (program.training_stage.args, program.training_stage.kwargs)
-    )
-    inputs = _training_inputs(graphs, model, batch)
-    stages = {name: Stage(g, tuple(inputs[name])) for name, g in graphs.items()}
-    reference = _run_training(stages) if args.debug else None
-    transform_programs(stages, **transform_options(args, config))
-    transformed = _run_training(stages) if args.debug else None
-    dirs = output_dirs(args.model_output_dir, list(stages), args.stage)
-    # A compile that runs the programs (a tensor dump, a recorded step)
+    program.convert(optimizer=OPTIMIZER)
+    names = (GRADIENT, UPDATE)
+    reference = _run_training(program) if args.debug else None
+    program.transform(**transform_options(args))
+    transformed = _run_training(program) if args.debug else None
+    dirs = output_dirs(args.model_output_dir, names, args.stage)
+    # A compile that runs the stages (a tensor dump, a recorded step)
     # updates the model's own parameters and state: put them back.
-    tensors = {id(t): t for stage in stages.values() for t in stage.args}
+    tensors = {id(t): t for name in names for t in program.stages[name].args}
     with preserved(tensors.values()):
-        compile_programs(
-            stages,
-            dirs,
-            record_steps=not args.no_reference,
-            replay_decisions=replay_decisions(args),
-            **compile_options(args, config),
-        )
-    for stage in stages.values():
-        stage.module.graph.print_tabular()
-    compiled = Compiled(graphs, dirs, reference, transformed)
-    compiled.kernels = _kernel_checks(stages)
+        compile_stages(program, names, dirs, args)
+    for name in names:
+        program.graphs[name].graph.print_tabular()
+    graphs = {name: program.graphs[name] for name in names}
+    compiled = Compiled(program, graphs, dirs, reference, transformed)
+    compiled.kernels = _kernel_checks(program, names)
     family.after_compile(compiled)
     if args.debug:
         with single_cpu_thread():
-            compiled.lowered = _run_training(stages)
+            compiled.lowered = _run_training(program)
     return compiled

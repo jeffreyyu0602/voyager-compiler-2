@@ -153,7 +153,8 @@ class Kernel(Family):
             self.model,
             quantizer,
             {"inference": Stage(self.model, self.example)},
-            weight_layout=self.args.weight_layout,
+            config=self.config,
+            model_dtype=model_dtype(self.args),
         )
 
     def calibration(self, names):

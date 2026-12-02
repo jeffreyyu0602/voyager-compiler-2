@@ -226,17 +226,16 @@ def _core(target, sbuf_bytes, dram_bandwidth):
 
 # The ``transform`` layouts: every GEMM weight read contraction-major
 # (``"ck"``, [in, out]; K is the output dim), so a weight tile lands with the
-# contraction on the partitions TensorE contracts over, and every linear
-# weight and its block scales stored so (``weight_layout``), so that load
+# contraction on the partitions TensorE contracts over, which stores a weight
+# every GEMM reads so that way (``decide_stored_layouts``), so its load
 # transposes nothing; and feature maps NCHW, so a pool tile has H on the
 # partitions and W on the free axis.  The activations between matrix-matrix
 # GEMMs are stored contraction-major for the same reason by the backend's
 # own rewrite (``TrainiumConfig.kmajor_activations``).
 LAYOUT = {
-    "tensor_layout": "nchw",
+    "conv2d_layout": "NCHW,OIHW->NCHW",
     "gemm_layout": "xc,ck->xk",
     "gemv_layout": "xc,ck->xk",
-    "weight_layout": "ck",
 }
 
 TRN2 = _core("trn2", 28 << 20, 16 * 27.0)

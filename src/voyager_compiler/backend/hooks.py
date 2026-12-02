@@ -99,10 +99,10 @@ class Backend:
             ``transform()`` runs in place once every GEMM's weight is in
             its layout, before the vector ops are padded; ``None`` for
             none.
-        after_compile: What the target makes of a compiled program
-            (``compile_programs``), called with the bufferized graph, the
-            ``voyager`` IR ``Model``, the output directory, the flat inputs
-            the program was compiled on and whether to record every
+        after_compile: What the target makes of a compiled program (the
+            driver's ``compile_stages``), called with the bufferized graph,
+            the ``voyager`` IR ``Model``, the output directory, the flat
+            inputs the program was compiled on and whether to record every
             step's result: Trainium's translation into NKI; ``None`` for
             nothing.
     """

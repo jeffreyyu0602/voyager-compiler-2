@@ -7,23 +7,21 @@ and converts its stages): its own tensors by their state-dict names, and
 each tensor convert stores for a weight (codes, scales) by the weight's
 name, the quantization and the tensor's role.  Each program's passes
 derive constants of their own from those: a weight padded to the array,
-folded with a cast, or copied transposed for a matrix op.  The set stores
-each tensor once and in one form, and each program reads its own view of
-it.
+folded with a cast, or stored in the form the layout decision chose
+(``decide_stored_layouts``).  The set stores each tensor once and in one
+form, and each program reads its own view of it.
 
-``share_weights`` runs where the set's DRAM is planned (``compile_programs``),
-keying every constant by what it is: an owned tensor by its owner name, a
-derived one by its producer (``meta["producer"]``) over the keys of what it
-reads, and any other constant -- one export lifted, one a pass built from
-sizes alone -- by its value, a literal of the set:
+``share_weights`` runs at the end of ``Program.transform``, keying every
+constant by what it is: an owned tensor by its owner name, a derived one by
+its producer (``meta["producer"]``) over the keys of what it reads, and any
+other constant -- one export lifted, one a pass built from sizes alone --
+by its value, a literal of the set:
 
 - a tensor several programs hold takes one name in all of them;
 - constants of one key are one tensor; derivations that differ only in a
-  trailing regrouping (a reshape, an unsqueeze) or a transpose a matrix op
-  reads its weight through are one stored tensor, the derivation without
-  those views, which each program reads through its own views: a reshape
-  is free, and a transpose of a matrix op's weight is fused into the
-  weight's load;
+  trailing regrouping (a reshape, an unsqueeze) are one stored tensor, the
+  derivation without the regrouping, which each program reads through its
+  own: a reshape is free;
 - a name names one tensor in the whole set: a program's constant or state
   whose name an earlier program gives another tensor is renamed.  A state
   the programs hand on is one tensor and keeps its name.
@@ -34,10 +32,12 @@ the set is formed, and the stacked tensors fusion makes.  Only those are
 the set's; a buffer a compile makes otherwise (a builder's constant) is its
 program's own, whatever its name.
 
-``StoredWeights`` carries what the compiled programs decided to the next:
-the name of each tensor they hold, and where a weight an earlier program
-stacked with its siblings (``fuse_kernels``) sits in the stacked tensor,
-so a later program reads that window of it rather than a copy of its own.
+``StoredWeights`` carries what the programs decided to the next: the form
+each constant is stored in, the name of each tensor they hold, which a
+program lowered later adopts (``StoredWeights.adopt``), and where a weight
+an earlier program stacked with its siblings (``fuse_kernels``) sits in the
+stacked tensor, so a later program reads that window of it rather than a
+copy of its own.
 """
 
 import hashlib
@@ -57,7 +57,6 @@ from voyager_compiler.codegen.node_info import (
     passed_whole,
     quant_param_arg_nodes,
 )
-from voyager_compiler.ops import is_gemm_op
 from voyager_compiler.shape_prop import (
     OWNER,
     fetch_attr,
@@ -69,7 +68,6 @@ from voyager_compiler.shape_prop import (
 __all__ = ["StoredWeights", "share_weights"]
 
 _RESHAPE = torch.ops.aten.reshape.default
-_PERMUTE = torch.ops.aten.permute.default
 _SLICE = torch.ops.aten.slice.Tensor
 _VIEW = torch.ops.aten.view.default
 # Steps that regroup a tensor's elements in order: the same bytes, read by
@@ -90,31 +88,6 @@ def _graph_modules(graph: GraphModule):
     """``graph`` and every graph module it holds: the branches of a
     ``cond``, the body of a loop."""
     return [m for m in graph.modules() if isinstance(m, GraphModule)]
-
-
-def _swaps_last_two(node: Node) -> bool:
-    """Whether producer step ``node`` is a permute of its operand's last
-    two dims."""
-    if node.target is not _PERMUTE:
-        return False
-    dims = list(node.args[1])
-    rank = len(dims)
-    return rank >= 2 and dims == [*range(rank - 2), rank - 1, rank - 2]
-
-
-def _read_as_weight(node: Node) -> bool:
-    """Whether every reader of constant ``node`` is a matrix op reading it
-    as its weight or the weight's scale, which fuses a transpose of it into
-    the load."""
-    return bool(node.users) and all(
-        is_gemm_op(user)
-        and node not in user.args[:1]
-        and (
-            (len(user.args) > 1 and user.args[1] is node)
-            or user.kwargs.get("weight_scale") is node
-        )
-        for user in node.users
-    )
 
 
 class _Unkeyed(Exception):
@@ -241,17 +214,11 @@ def _member(program, module, node, keys: _Keys) -> Optional[_Member]:
             return _Member(program, module, node, value, key)
         output = next(iter(producer.graph.find_nodes(op="output")))
         base, views = output.args[0], []
-        transposed_ok = _read_as_weight(node)
-        while isinstance(base, Node) and base.op == "call_function":
-            if base.target in _REGROUPINGS:
-                pass
-            elif _swaps_last_two(base) and transposed_ok:
-                # A transpose read past a regrouping no longer swaps the
-                # matrix op's two dims.
-                if views and views[0].target is not _PERMUTE:
-                    break
-            else:
-                break
+        while (
+            isinstance(base, Node)
+            and base.op == "call_function"
+            and base.target in _REGROUPINGS
+        ):
             views.insert(0, base)
             base = base.args[0]
         key = keys.of(producer, base)
@@ -346,6 +313,38 @@ def _name_reads(reads: Dict[GraphModule, Node], name: str, avoid=()):
                 settled = False
                 break
     return name
+
+
+def _named_exactly(module: GraphModule, node: Node, name: str) -> Node:
+    """``get_attr`` ``node`` of ``module`` named ``name``: the node itself,
+    a node already reading its tensor under that name, which takes its
+    readers, or a new read under that name (``_replaced``).
+
+    Raises:
+        RuntimeError: The graph has given ``name`` to another node.
+    """
+    if node.name == name:
+        return node
+    held = next(
+        (n for n in module.graph.nodes if n.name == name and n is not node),
+        None,
+    )
+    if held is not None and (
+        held.op == "get_attr"
+        and fetch_attr(module, held.target) is fetch_attr(module, node.target)
+    ):
+        _ahead_of(held, node)
+        node.replace_all_uses_with(held)
+        module.graph.erase_node(node)
+        _drop_unread(module, node.target)
+        return held
+    read = _replaced(module, node, name)
+    if read.name != name:
+        raise RuntimeError(
+            f"{read.name}: its graph has given {name}, the name the set "
+            "holds its tensor under, to another node"
+        )
+    return read
 
 
 def _set_attr(module: GraphModule, target: str, value) -> None:
@@ -472,9 +471,12 @@ def _share(group: Sequence[_Member]) -> None:
     _name_reads(reads, name)
 
 
-def share_weights(programs: Mapping[str, GraphModule]) -> "StoredWeights":
+def share_weights(
+    programs: Mapping[str, GraphModule], stored: "StoredWeights"
+) -> None:
     """Store each tensor the programs hold once, in one form, under one
-    name (the module docstring's rules), in place.
+    name (the module docstring's rules), in place, and record in
+    ``stored`` what the set now holds.
 
     A buffer a program writes (state) keeps its form; only an owned one's
     name is shared.
@@ -482,14 +484,13 @@ def share_weights(programs: Mapping[str, GraphModule]) -> "StoredWeights":
     Args:
         programs: The transformed programs of one set, by name, in the
             order they run.
-
-    Returns:
-        What the set stores, for its programs' compiles to carry: no
-        program compiled yet, and each program's buffers as the set's
-        tensors.
+        stored: The set's record, holding no program yet: it takes each
+            program's buffers as the set's tensors and the name and tensor
+            of each, so a program lowered later adopts them
+            (``StoredWeights.adopt``).
     """
     graphs = list(programs.values())
-    keys = _Keys()
+    keys = stored.keys
     groups: Dict[int, list] = {}
     for program, graph in enumerate(graphs):
         for module in _graph_modules(graph):
@@ -511,18 +512,13 @@ def share_weights(programs: Mapping[str, GraphModule]) -> "StoredWeights":
     for group in groups.values():
         if len({member.program for member in group}) > 1:
             _share(group)
-    _name_one_tensor_each(programs, keys)
+    _name_one_tensor_each(programs, keys, stored.named)
     for graph in graphs:
         for module in _graph_modules(graph):
             module.graph.lint()
             module.recompile()
-    return StoredWeights(
-        members={
-            module: _buffer_names(module)
-            for graph in graphs
-            for module in _graph_modules(graph)
-        }
-    )
+            stored.members[module] = _buffer_names(module)
+            stored.record(module)
 
 
 def _buffer_names(module: GraphModule) -> set:
@@ -531,11 +527,24 @@ def _buffer_names(module: GraphModule) -> set:
     return {node.name for node in module.graph.find_nodes(op="get_attr")}
 
 
+def _buffer_key(module: GraphModule, node: Node, keys: _Keys, written):
+    """What tensor ``get_attr`` ``node`` of ``module`` names, for telling
+    two buffers of one name apart: a state (its target in ``written``) by
+    the tensor itself, a constant by everything that computes it
+    (``_full_key``); a fresh object for a constant the set has no key for,
+    which matches no other."""
+    if node.target in written:
+        return ("state", id(fetch_attr(module, node.target)))
+    return _full_key(module, node, keys) or object()
+
+
 def _name_one_tensor_each(
-    programs: Mapping[str, GraphModule], keys: _Keys
+    programs: Mapping[str, GraphModule], keys: _Keys, named: dict
 ) -> None:
     """Rename, in a later program, a buffer whose name an earlier program
-    gives another tensor, so a name names one tensor in the whole set.
+    gives another tensor, so a name names one tensor in the whole set;
+    ``named`` maps each name taken to its tensor's key (``_buffer_key``)
+    and takes the names of ``programs``.
 
     A constant of another derivation (``_full_key``), or one the set has
     no key for, takes FX's next free name.  A state buffer is the one
@@ -545,7 +554,6 @@ def _name_one_tensor_each(
     state under a name an earlier program took is named
     ``<program>_<name>``, as ``Program.state`` names it
     ``<stage>.<target>``."""
-    named = {}
     for program, graph in programs.items():
         own = {}
         for module in _graph_modules(graph):
@@ -555,11 +563,7 @@ def _name_one_tensor_each(
                 if not isinstance(tensor, torch.Tensor):
                     continue
                 state = node.target in written
-                if state:
-                    key = ("state", id(tensor))
-                else:
-                    # A constant with no key matches no other.
-                    key = _full_key(module, node, keys) or object()
+                key = _buffer_key(module, node, keys, written)
                 held = named.get(node.name)
                 if held is not None and held != key:
                     reads = {module: node}
@@ -611,6 +615,17 @@ class StoredWeights:
     """The tensors the programs of a set hold, as the set stores them.
 
     Attributes:
+        keys: The keys of the set's derivations (``_Keys``), one numbering
+            for every program, the ones lowered later too.
+        named: Each name a tensor of the set takes -> that tensor's key
+            (``_buffer_key``).
+        tensors: Each constant the set holds, by everything that computes
+            it (``_full_key``) -> its name, its tensor and what it is keyed
+            by (its owner name or producer), the first a program holds.
+        layouts: Each constant the layout decision decided, by its key
+            (``constant_key``) -> the form it is stored in, ``(shape,
+            dims)`` of the view it is stored through, or None for as it
+            is (``decide_stored_layouts``).
         held: The name of every tensor of the set a compiled program holds.
         windows: A weight-side operand an earlier program stacked with its
             siblings, by its name -> its ``Window`` of the stacked tensor.
@@ -620,6 +635,10 @@ class StoredWeights:
             other buffer of the module is its program's own.
     """
 
+    keys: _Keys = field(default_factory=_Keys)
+    named: dict = field(default_factory=dict)
+    tensors: dict = field(default_factory=dict)
+    layouts: dict = field(default_factory=dict)
     held: set = field(default_factory=set)
     windows: Dict[str, Window] = field(default_factory=dict)
     members: Dict[GraphModule, set] = field(default_factory=dict)
@@ -627,6 +646,122 @@ class StoredWeights:
     def is_member(self, module: GraphModule, node: Node) -> bool:
         """Whether buffer ``node`` of ``module`` is a tensor of the set."""
         return node.name in self.members.get(module, ())
+
+    def constant_key(self, module: GraphModule, node: Node) -> Optional[int]:
+        """Which constant does ``get_attr`` ``node`` of ``module`` read, the
+        same in every program of the set: its key, by its owner name, its
+        producer or its value (``_Keys``); None for one the set has no key
+        for (a stand-in no producer computes)."""
+        producer = node.meta.get("producer")
+        try:
+            if producer is None:
+                tensor = fetch_attr(module, node.target)
+                return self.keys.stored(node, tensor, False)
+            output = next(iter(producer.graph.find_nodes(op="output")))
+            return self.keys.of(producer, output.args[0])
+        except _Unkeyed:
+            return None
+
+    def record(self, module: GraphModule) -> None:
+        """Record the name and tensor of each constant ``module`` holds that
+        the set has not recorded yet (``tensors``)."""
+        written = state_buffers(module)
+        for node in module.graph.find_nodes(op="get_attr"):
+            tensor = fetch_attr(module, node.target)
+            if not isinstance(tensor, torch.Tensor) or node.target in written:
+                continue
+            key = _full_key(module, node, self.keys)
+            if key is not None:
+                facts = {
+                    fact: node.meta[fact]
+                    for fact in (OWNER, "producer")
+                    if fact in node.meta
+                }
+                self.tensors.setdefault(key, (node.name, tensor, facts))
+
+    def held_tensor(self, producer: GraphModule) -> Optional[torch.Tensor]:
+        """The tensor the set holds that ``producer`` computes, as it is;
+        None for one it does not hold."""
+        output = next(iter(producer.graph.find_nodes(op="output")))
+        try:
+            key = self.keys.of(producer, output.args[0])
+        except _Unkeyed:
+            return None
+        held = self.tensors.get((key, ()))
+        return None if held is None else held[1]
+
+    def adopt(self, graph: GraphModule, program: str) -> None:
+        """Make ``graph``, a program of the set lowered after the others,
+        hold what they hold, in place, leaving them as they are: a
+        constant the set holds is that tensor under its name, read as it
+        is or through the regroupings it differs by, and any other buffer
+        takes a name no other tensor of the set has (``share_weights``'
+        rules, with the set's earlier programs first).  Its buffers become
+        tensors of the set.
+
+        Args:
+            graph: The transformed program.
+            program: Its name, which names a state of its own whose name
+                another tensor of the set has.
+
+        Raises:
+            RuntimeError: ``graph`` has given the name of a tensor it holds
+                to another node, so it cannot take that name.
+        """
+        for module in _graph_modules(graph):
+            written = state_buffers(module)
+            tables = set().union(
+                *map(quant_param_arg_nodes, module.graph.nodes)
+            )
+            for node in list(module.graph.find_nodes(op="get_attr")):
+                tensor = fetch_attr(module, node.target)
+                if not isinstance(tensor, torch.Tensor):
+                    continue
+                if node.target not in written and not passed_whole(
+                    node, tables
+                ):
+                    node = self._adopt_constant(module, node)
+                key = _buffer_key(module, node, self.keys, written)
+                held = self.named.get(node.name)
+                if held is not None and held != key:
+                    name = node.name
+                    if node.target in written:
+                        name = f"{program}_{name}"
+                    taken = {n.name for n in module.graph.nodes}
+                    avoid = {node.name} | set(self.named) | taken
+                    reads = {module: node}
+                    _name_reads(reads, name, avoid)
+                    node = reads[module]
+                self.named.setdefault(node.name, key)
+            module.graph.lint()
+            module.recompile()
+            self.members[module] = _buffer_names(module)
+            self.record(module)
+
+    def _adopt_constant(self, module: GraphModule, node: Node) -> Node:
+        """``get_attr`` ``node`` of ``module`` made to read the tensor the
+        set holds for it under that tensor's name: the very tensor, or the
+        one it is a regrouping of, read through those regroupings
+        (``_read_through_views``).  The node that now reads it; ``node``
+        itself for a constant the set does not hold."""
+        member = _member(0, module, node, self.keys)
+        if member is None:
+            return node
+        full = _full_key(module, node, self.keys)
+        if full in self.tensors:
+            name, tensor, _ = self.tensors[full]
+            if tensor is not member.value:
+                _set_attr(module, node.target, tensor)
+            return _named_exactly(module, node, name)
+        base = self.tensors.get((member.base, ()))
+        if not member.views or base is None:
+            return node
+        name, tensor, facts = base
+        read = _new_read(module, tensor, name, facts, node)
+        if "dtype" in node.meta:
+            read.meta["dtype"] = node.meta["dtype"]
+        _read_through_views(member, read)
+        return _named_exactly(module, read, name)
 
     def hold(self, graph: GraphModule) -> None:
         """Record the tensors of the set compiled program ``graph`` holds:

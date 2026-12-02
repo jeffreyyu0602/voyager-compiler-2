@@ -2,17 +2,17 @@
 conv-BN fusion, the first layer quantized per tensor under a microscaling
 scheme, and ImageNet calibration, dumping and evaluation."""
 
+from functools import partial
+
 import torch
 from dataset import imagenet
 from tqdm import tqdm
 
 from voyager_compiler import (
     DerivedQuantizationSpec,
-    Stage,
     QuantizationConfig,
     QuantizationSpec,
     derive_bias_qparams_fn,
-    extract_input_preprocessor,
     get_conv_bn_layers,
 )
 from voyager_compiler.cli_args import model_dtype
@@ -92,12 +92,12 @@ def evaluate(model, dataset, label, logits=lambda output: output):
 
 class ImageFamily(Family):
     """An ImageNet classifier: one stage, ``"inference"``, calibrated on
-    ImageNet images, whose input preprocessor is peeled off after
-    ``transform``.
+    ImageNet images, whose input preprocessing the host runs.
 
     A subclass loads the model (``load``), names the transforms its images
     take (``PREPROCESSING``) and builds its ``Program`` (``program``) over
-    ``example``, the inputs the graph is exported and compiled for.
+    ``example``, the inputs the graph is exported and compiled for, its
+    stage taking ``host_preprocessing``.
     """
 
     stages = ("inference",)
@@ -125,7 +125,6 @@ class ImageFamily(Family):
         if args.evaluate:
             self.evaluate(self.model, self.images)
         self.example = (self.images[0]["image"].to(self.dtype),)
-        self.preprocess = None
 
     def load(self):
         """The eager model, in eval mode and the compile's dtype."""
@@ -142,18 +141,12 @@ class ImageFamily(Family):
             for i in range(self.args.calibration_steps)
         ]
 
-    def after_transform(self, stages):
-        """Move the graph's input preprocessing out of it; the compiled
-        graph takes preprocessed images."""
-        stage = stages["inference"]
-        graph, self.preprocess = extract_input_preprocessor(stage.module)
-        return {"inference": Stage(graph, (self.preprocess(*stage.args),))}
-
     def after_compile(self, compiled):
         args = self.args
         if not (args.dump_dataset or args.evaluate):
             return
         graph = compiled.graphs["inference"]
+        preprocess = partial(compiled.program.preprocess, "inference")
         input_name = next(
             n.name for n in graph.graph.nodes if n.op == "placeholder"
         )
@@ -162,13 +155,13 @@ class ImageFamily(Family):
                 args.dataset_output_dir,
                 self.images,
                 input_name,
-                self.preprocess,
+                preprocess,
                 self.dtype,
             )
         else:
             preprocessed = [
                 {
-                    "image": self.preprocess(sample["image"]).to(self.dtype),
+                    "image": preprocess(sample["image"]).to(self.dtype),
                     "label": sample["label"],
                 }
                 for sample in self.images

@@ -2738,15 +2738,21 @@ class _Grouping:
     def _stamp_moved_out(self, made):
         """Tile the ops the normalizer computed in the model beside a group
         (the pieces of a cat it moved out, ``normalize_group``), each a
-        kernel of its own.
+        kernel of its own; one no unit computes is the CPU's, as any other
+        such op is.
 
         Raises:
             RuntimeError: One no tiling of which fits the scratchpad.
         """
+        unit_of = self.tiler.config.backend().unit_of
         for node in sorted(made, key=list(self.model.graph.nodes).index):
             if not is_kernel_node(node) or _is_connector(node):
                 continue
             if node.target is operator.getitem:
+                continue
+            reason = unit_of(node).cpu_reason
+            if reason is not None:
+                self.record.on_cpu.append((node.name, reason))
                 continue
             node.meta["tile_result"] = self._search_fitting(node)
             self.record.groups.append((node.name, [node.name]))

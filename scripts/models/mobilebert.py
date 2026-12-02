@@ -143,7 +143,8 @@ class MobileBert(Family):
             encoder,
             quantizer,
             {"inference": Stage(encoder, self.example)},
-            weight_layout=self.args.weight_layout,
+            config=self.config,
+            model_dtype=model_dtype(self.args),
         )
 
     def calibration(self, names):

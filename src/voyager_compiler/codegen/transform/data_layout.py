@@ -1,7 +1,17 @@
+"""The data-layout passes and the decision of how each constant is stored.
+
+The passes state the layout each op reads: NHWC feature maps with HWIO conv
+weights (``normalize_conv2d_layout``), each GEMM's weight in its class's
+layout (``normalize_gemm_weight_layout``).  They rearrange no constant: an
+op reading a constant in another form reads it through a view
+(``constant_view``), and ``decide_stored_layouts`` then decides, from every
+op reading it across the stages of a program, the one form each constant
+is stored in.
+"""
+
 import logging
 import operator
-import weakref
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import torch
 from torch.fx import GraphModule, Node
@@ -19,6 +29,7 @@ from voyager_compiler.codegen.node_info import (
     last_two_swapped,
     swaps_last_two_dims,
 )
+from voyager_compiler.codegen.shared_weights import StoredWeights
 from voyager_compiler.codegen.transform.rewrites import deduplicate_nodes
 from voyager_compiler.export_utils import (
     create_getattr_from_value,
@@ -42,10 +53,17 @@ from voyager_compiler.shape_prop import (
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "STORED_AS",
+    "constant_view",
+    "decide_stored_layouts",
     "eliminate_reshape_with_no_effect",
     "normalize_conv2d_layout",
     "normalize_gemm_weight_layout",
 ]
+
+# The ``meta`` key of a view a layout pass reads a constant through: the
+# name the constant takes stored in the view's form (``constant_view``).
+STORED_AS = "stored_as"
 
 
 def extract_conv2d_graph(
@@ -184,11 +202,11 @@ def _permute_inputs(
 
     A conv's weight (or weight scale), read directly or through the quantize
     ops that re-encode it, and a 4-D constant an aten op reads or a quantize
-    re-encodes for a conv's activation are relaid once, into a buffer of
-    their own, and a 4-D activation goes through a permute.  An operand the
-    group's elementwise ops broadcast onto its activations (a per-channel
-    scale ``[C, 1, 1]``, a spatial mask ``[1, 1, H, W]``) is ranked up to
-    4-D first, and a constant one is relaid once too."""
+    re-encodes for a conv's activation are read through a view of the
+    constant (``constant_view``), and a 4-D activation goes through a
+    permute.  An operand the group's elementwise ops broadcast onto its
+    activations (a per-channel scale ``[C, 1, 1]``, a spatial mask ``[1, 1,
+    H, W]``) is ranked up to 4-D first."""
     graph = model.graph
 
     # Case A: Input is a weight (Parameter) or weight scale, read by the
@@ -207,18 +225,10 @@ def _permute_inputs(
         if is_depthwise_conv(conv):
             return None
 
-        # A buffer of its own: the weight is the model's, which the other
-        # programs of a set read in its own layout.
         logger.debug(f"Relaying {conv} parameter: {node}")
-        with graph.inserting_after(node):
-            relaid = create_getattr_from_value(
-                model,
-                graph,
-                node.name + "_hwio",
-                relaid_tensor(node.value, node.shape, OIHW_TO_HWIO),
-                derived_producer(node, relaid_tensor, node.shape, OIHW_TO_HWIO),
-            )
-        relaid.meta["dtype"] = node.meta.get("dtype")
+        relaid = constant_view(
+            model, node, node.shape, OIHW_TO_HWIO, node.name + "_hwio"
+        )
         relaid.meta["dims"] = OIHW_TO_HWIO
         for reader in list(node.users):
             if reader in nhwc_nodes and (
@@ -257,16 +267,12 @@ def _permute_inputs(
 
     full = (1,) * (4 - rank) + tuple(node.shape)
     logger.debug(f"Relaying {node} {full} with dims {NCHW_TO_NHWC}")
-    with graph.inserting_after(node):
-        if constant:
-            relaid = create_getattr_from_value(
-                model,
-                graph,
-                node.name + "_nhwc",
-                relaid_tensor(node.value, full, NCHW_TO_NHWC),
-                derived_producer(node, relaid_tensor, full, NCHW_TO_NHWC),
-            )
-        else:
+    if constant:
+        relaid = constant_view(
+            model, node, full, NCHW_TO_NHWC, node.name + "_nhwc"
+        )
+    else:
+        with graph.inserting_after(node):
             view = node
             if rank < 4:
                 view = graph.call_function(
@@ -391,6 +397,9 @@ def eliminate_reshape_with_no_effect(model: GraphModule):
     for node in list(model.graph.nodes):
         if not is_reshape_op(node) or node in deleted_nodes:
             continue
+        # A view of a constant asks for the constant stored in its form.
+        if STORED_AS in node.meta:
+            continue
 
         curr_node = node
         input_node = node.all_input_nodes[0]
@@ -513,37 +522,24 @@ def _read_transposed(arg: Node, model: GraphModule) -> Node:
     return _transpose_op(arg, model)
 
 
+def _is_constant(node: Node, model: GraphModule) -> bool:
+    """Whether ``node`` reads a constant of ``model``: a ``get_attr`` of a
+    buffer no program writes."""
+    return node.op == "get_attr" and node.target not in state_buffers(model)
+
+
 def _insert_transposed_input(arg: Node, model: GraphModule):
     """``arg`` transposed: a transpose of the last two dims is undone, a
-    constant is transposed once, into a buffer of its own, and a computed
-    tensor, or a buffer the graph writes (a KV cache, whose transposed copy
-    would go stale), goes through a transpose op.  A linear's weight never
+    constant is read through a view asking for it stored transposed
+    (``constant_view``), and a computed tensor, or a buffer the graph writes
+    (a KV cache), goes through a transpose op.  A linear's weight never
     comes here (``_process_linear_node``)."""
-    if (
-        swaps_last_two_dims(arg)
-        or arg.op != "get_attr"
-        or arg.target in state_buffers(model)
-    ):
+    if swaps_last_two_dims(arg) or not _is_constant(arg, model):
         return _read_transposed(arg, model)
-    value = fetch_attr(model, arg.target)
-    with model.graph.inserting_after(arg):
-        # A view of the constant, unless it shares a larger storage, which
-        # saving the view would write out whole.
-        transposed = create_getattr_from_value(
-            model,
-            model.graph,
-            arg.name + "_T",
-            value.mT,
-            derived_producer(
-                arg,
-                torch.ops.aten.permute.default,
-                last_two_swapped(value.ndim),
-            ),
-            copy=value.untyped_storage().nbytes() != value.nbytes,
-        )
-    transposed.meta["dtype"] = arg.meta.get("dtype")
-    propagate_shape(transposed, model)
-    return transposed
+    rank = len(arg.shape)
+    return constant_view(
+        model, arg, arg.shape, last_two_swapped(rank), arg.name + "_T"
+    )
 
 
 def _remap_dim_args_after_transpose(node: Node) -> None:
@@ -776,19 +772,39 @@ def _node_layout(node: Node, gemm_weight: str, gemv_weight: str) -> str:
     return gemv_weight if is_fully_connected(node) else gemm_weight
 
 
+def _linear_weight_transposed(operand: Node, model: GraphModule) -> Node:
+    """A linear's weight or weight scale ``operand`` transposed: a constant
+    through a view asking for it stored ``[in, out]`` (``constant_view``),
+    anything else as ``_read_transposed`` reads it."""
+    if swaps_last_two_dims(operand) or not _is_constant(operand, model):
+        return _read_transposed(operand, model)
+    rank = len(operand.shape)
+    # A GEMM reads its weight through a transpose its load does, so it may
+    # keep reading through this view.
+    return constant_view(
+        model,
+        operand,
+        operand.shape,
+        last_two_swapped(rank),
+        operand.target + "_ck",
+        named_after_constant=False,
+    )
+
+
 def _process_linear_node(model: GraphModule, node: Node) -> None:
-    """Point a linear at its weight transposed, read through a transpose that
-    fuses into the weight's load, and state the CK read in its ``layout``.
-    The weight's scales turn with it.  The caller decides which nodes to
-    flip."""
+    """Point a linear at its weight transposed, and state the CK read in its
+    ``layout``.  The weight's scales turn with it.  The caller decides which
+    nodes to flip."""
     logger.info(f"Transposing weight for linear node {node.name}")
 
     weight_node = node.args[1]
-    transposed = _read_transposed(weight_node, model)
+    transposed = _linear_weight_transposed(weight_node, model)
     node.replace_input_with(weight_node, transposed)
 
     if (scale_node := node.kwargs.get("weight_scale")) is not None:
-        node.replace_input_with(scale_node, _read_transposed(scale_node, model))
+        node.replace_input_with(
+            scale_node, _linear_weight_transposed(scale_node, model)
+        )
 
     # Mark mx / spmm_csr users as consuming a CK-stored weight.
     for user in list(transposed.users):
@@ -802,46 +818,6 @@ def _process_linear_node(model: GraphModule, node: Node) -> None:
     # A linear typed with an ``out_dtype`` is the twin already.
     if node.target == torch.ops.quantized_ops.linear.default:
         set_gemm_layout(node, weight="ck")
-
-
-# The ``[in, out]`` copy ``_store_ck`` made of each ``[out, in]`` weight
-# tensor, by the source's ``id`` with a reference to it that tells a reused
-# ``id`` apart, so every program of a model storing one tensor stores one
-# copy.
-_CK_COPIES: Dict[int, Tuple[weakref.ref, torch.Tensor]] = {}
-
-
-def _store_ck(model: GraphModule, node: Node) -> None:
-    """Store constant ``node`` -- a linear's ``[out, in]`` weight or its block
-    scales -- ``[in, out]``, and read it back through a transpose, so every
-    user still sees ``[out, in]``.  The transposed tensor is made once per
-    source tensor (``_CK_COPIES``) and registered as it is, so the programs
-    of one model hold one object."""
-    value = fetch_attr(model, node.target)
-    source, transposed = _CK_COPIES.get(id(value), (None, None))
-    if source is None or source() is not value:
-        transposed = value.detach().mT.contiguous()
-        # The entry goes with its source.
-        forget = lambda _, key=id(value): _CK_COPIES.pop(key, None)
-        _CK_COPIES[id(value)] = (weakref.ref(value, forget), transposed)
-    with model.graph.inserting_after(node):
-        stored = create_getattr_from_value(
-            model,
-            model.graph,
-            node.target + "_ck",
-            transposed,
-            derived_producer(
-                node,
-                torch.ops.aten.permute.default,
-                last_two_swapped(value.ndim),
-            ),
-            copy=False,
-        )
-    stored.meta["dtype"] = node.meta.get("dtype")
-    propagate_shape(stored, model)
-    read = _transpose_op(stored, model)
-    node.replace_all_uses_with(read)
-    model.graph.erase_node(node)
 
 
 def _process_matmul_node(
@@ -866,45 +842,23 @@ def normalize_gemm_weight_layout(
     model: GraphModule,
     gemm_weight: str,
     gemv_weight: str,
-    weight_layout: str,
 ) -> GraphModule:
-    """Store every linear weight as ``weight_layout`` says and read every
-    GEMM right operand (weight) in one layout per operation class:
-    matrix-matrix nodes ``gemm_weight``, matrix-vector (fully-connected /
-    batch-1) nodes ``gemv_weight``; each is ``"kc"`` ([out, contraction])
-    or ``"ck"`` ([contraction, out]).
+    """Read every GEMM right operand (weight) in one layout per operation
+    class: matrix-matrix nodes ``gemm_weight``, matrix-vector
+    (fully-connected / batch-1) nodes ``gemv_weight``; each is ``"kc"``
+    ([out, contraction]) or ``"ck"`` ([contraction, out]).
 
-    A linear's constant weight and its scales are stored once, as
-    ``weight_layout`` (``_store_ck``); a linear reading the other layout
-    reads it through a transpose that fuses into its load, never a copy of
-    its own.  ``aten.linear`` is KC-native and ``aten.matmul`` CK-native, so
-    exactly the nodes whose class reads the other layout are flipped, and
-    say so in their ``layout`` argument: an aten op is retargeted to the
-    ``quantized_ops`` GEMM of its name, which takes one.  A matmul's
-    constant operand is not a model weight and still gets a transposed
-    copy.  Eager execution stays correct in every configuration with no
-    global patching.
+    ``aten.linear`` is KC-native and ``aten.matmul`` CK-native, so exactly
+    the nodes whose class reads the other layout are flipped, and say so in
+    their ``layout`` argument: an aten op is retargeted to the
+    ``quantized_ops`` GEMM of its name, which takes one.  A flipped node
+    reads a constant weight, or its scales, through a view asking for it
+    stored flipped (``constant_view``); how it is stored is decided later,
+    from all its readers (``decide_stored_layouts``).  Eager execution
+    stays correct in every configuration with no global patching.
     """
     assert gemm_weight in GEMM_WEIGHT_LAYOUTS, gemm_weight
     assert gemv_weight in GEMM_WEIGHT_LAYOUTS, gemv_weight
-    assert weight_layout in GEMM_WEIGHT_LAYOUTS, weight_layout
-
-    if weight_layout == "ck":
-        written = state_buffers(model)
-        # In graph order, so the stored copies are named the same each run.
-        stored = {}
-        for node in model.graph.nodes:
-            if not is_linear(node):
-                continue
-            for operand in (node.args[1], node.kwargs.get("weight_scale")):
-                if (
-                    isinstance(operand, Node)
-                    and operand.op == "get_attr"
-                    and operand.target not in written
-                ):
-                    stored[operand] = None
-        for node in stored:
-            _store_ck(model, node)
 
     transposed_nodes = {}
 
@@ -928,3 +882,299 @@ def normalize_gemm_weight_layout(
 def relaid_tensor(t: torch.Tensor, shape, dims) -> torch.Tensor:
     """``t`` viewed at ``shape``, then permuted by ``dims``."""
     return t.reshape(shape).permute(dims)
+
+
+# ---------------------------------------------------------------------------
+# The stored layout of each constant
+# ---------------------------------------------------------------------------
+
+
+def constant_view(
+    model: GraphModule,
+    constant: Node,
+    shape,
+    dims,
+    name: str,
+    named_after_constant: bool = True,
+) -> Node:
+    """``constant`` read in another form, which ``decide_stored_layouts``
+    later stores it in or leaves to the reader: a ``reshape`` to ``shape``
+    when that differs from its own (a rank-up), then a ``permute`` by
+    ``dims``, each marked ``STORED_AS`` ``name``, the name the constant
+    stored in this form takes.
+
+    Args:
+        model: The graph module holding ``constant``.
+        constant: A constant's ``get_attr``.
+        shape: The shape it is regrouped to before the permute.
+        dims: The permute's dims.
+        name: The name of the constant stored in this form.
+        named_after_constant: Name the view's nodes after ``name``
+            (``<name>_reshape``, ``<name>_permute``), so they take no name
+            from the graph's own reshapes and permutes; False gives them
+            the names a ``permute`` op of the graph takes, for a view the
+            reader may keep reading through.
+
+    Returns:
+        The ``permute``.
+    """
+    graph = model.graph
+    view = constant
+    steps = []
+    if tuple(shape) != tuple(constant.shape):
+        steps.append((torch.ops.aten.reshape.default, list(shape), "reshape"))
+    steps.append((torch.ops.aten.permute.default, list(dims), "permute"))
+    for target, arg, kind in steps:
+        node_name = f"{name}_{kind}" if named_after_constant else None
+        with graph.inserting_after(view):
+            view = graph.create_node(
+                "call_function", target, (view, arg), name=node_name
+            )
+        view.meta["dtype"] = constant.meta.get("dtype")
+        view.meta[STORED_AS] = name
+        propagate_shape(view, model)
+    return view
+
+
+class _Reader:
+    """An op reading a constant of a graph, and how.
+
+    Attributes:
+        graph: The graph module.
+        constant: The constant's ``get_attr``.
+        view: The last view of a ``constant_view`` the op reads it through;
+            None when it reads the constant as it is.
+        form: The form the op reads: ``(shape, dims)`` of that view, None
+            for the constant as it is.
+        op: The reading op.
+        kind: ``"gemv"`` or ``"gemm"`` for a matrix-vector or matrix-matrix
+            GEMM reading the constant as its weight or the weight's scale,
+            which transposes it in its load; None for any other op.
+    """
+
+    def __init__(self, graph, constant, view, op):
+        self.graph = graph
+        self.constant = constant
+        self.view = view
+        self.op = op
+        self.form = None if view is None else _view_form(constant, view)
+        operand = constant if view is None else view
+        self.kind = None
+        if (is_linear(op) or is_matmul(op)) and operand is not op.args[0]:
+            weight = get_arg_value(op, 1, "weight")
+            if operand is weight or op.kwargs.get("weight_scale") is operand:
+                self.kind = "gemv" if is_fully_connected(op) else "gemm"
+
+
+def _view_form(constant: Node, view: Node):
+    """``(shape, dims)`` of the ``constant_view`` ending at ``view``."""
+    shape = tuple(constant.shape)
+    if view.args[0] is not constant:
+        shape = tuple(view.args[0].args[1])
+    return shape, tuple(view.args[1])
+
+
+def _readers(graph: GraphModule, constant: Node) -> List[_Reader]:
+    """Every op of ``graph`` reading ``constant``, through a
+    ``constant_view`` or as it is."""
+    readers = []
+    pending = [(constant, None)]
+    while pending:
+        node, view = pending.pop()
+        for user in list(node.users):
+            if STORED_AS in user.meta:
+                pending.append((user, user))
+            else:
+                readers.append(_Reader(graph, constant, view, user))
+    return readers
+
+
+def _stored_form(readers: List[_Reader]):
+    """The form a constant is stored in, from what ``readers`` read: the
+    one form every reader reads; else, where the matrix-vector GEMMs read
+    one form and the matrix-matrix ones another, the matrix-vector GEMMs';
+    else the constant as it is (None)."""
+    forms = {reader.form for reader in readers}
+    if len(forms) == 1:
+        return next(iter(forms))
+    gemv = {reader.form for reader in readers if reader.kind == "gemv"}
+    gemm = {reader.form for reader in readers if reader.kind == "gemm"}
+    if len(gemv) == 1 and len(gemm) == 1 and gemv != gemm:
+        return next(iter(gemv))
+    return None
+
+
+def _relative_dims(stored, wanted, rank: int) -> Optional[Tuple[int, ...]]:
+    """The permute that turns a constant stored in form ``stored`` into
+    form ``wanted``, for two forms that only permute it; None when either
+    regroups it."""
+    identity = tuple(range(rank))
+    held = identity if stored is None else stored[1]
+    want = identity if wanted is None else wanted[1]
+    if len(held) != rank or len(want) != rank:
+        return None
+    return tuple(held.index(axis) for axis in want)
+
+
+def decide_stored_layouts(
+    graphs: Sequence[GraphModule], stored: StoredWeights
+) -> None:
+    """Decide how each constant of ``graphs`` is stored, from the forms all
+    the ops reading it ask for (``constant_view``), and store it so, once,
+    in place.
+
+    A constant is the same tensor in every graph that holds it
+    (``StoredWeights.constant_key``).  It is stored in the form every op
+    reading it reads; where matrix-vector GEMMs read one form and
+    matrix-matrix GEMMs another, in the matrix-vector GEMMs' form; else as
+    it is.  An op reading the form stored reads it as it is; a GEMM
+    reading another form as its weight or the weight's scale reads the
+    stored tensor through a transpose of its last two dims, which its load
+    does; any other op reads a copy of its own form, made once.  A
+    constant the program decided before (``StoredWeights.layouts``) keeps
+    its form, so a graph lowered later stores nothing anew.  State buffers
+    keep their form.
+
+    Args:
+        graphs: The graphs of one program, each lowered up to the layout
+            decision; rewritten in place.
+        stored: The program's record, whose ``layouts`` takes each
+            constant's form.
+    """
+    groups: Dict[object, list] = {}
+    for graph in graphs:
+        written = state_buffers(graph)
+        for node in list(graph.graph.find_nodes(op="get_attr")):
+            value = fetch_attr(graph, node.target)
+            if node.target in written or not isinstance(value, torch.Tensor):
+                continue
+            key = stored.constant_key(graph, node)
+            groups.setdefault(node if key is None else key, []).append(
+                (graph, node)
+            )
+    for key, constants in groups.items():
+        readers = [r for g, node in constants for r in _readers(g, node)]
+        if key in stored.layouts:
+            form = stored.layouts[key]
+        else:
+            form = _stored_form(readers)
+            if not isinstance(key, Node):
+                stored.layouts[key] = form
+        _store(readers, form, stored)
+        _erase_unread(readers)
+    for graph in graphs:
+        graph.graph.lint()
+        graph.recompile()
+
+
+def _store(readers: List[_Reader], form, stored: StoredWeights) -> None:
+    """Point each of ``readers``, the readers of one constant, at it
+    stored in ``form`` (``decide_stored_layouts``).  A form the program
+    holds already (``StoredWeights.held_tensor``) is that tensor; any other
+    is made once."""
+    copies = {}
+    held = {}
+
+    def holder(reader, wanted):
+        """The node of ``reader``'s graph holding the constant in form
+        ``wanted``, made once per graph and constant."""
+        constant = reader.constant
+        if wanted is None:
+            return constant
+        node = held.get((constant, wanted))
+        if node is not None:
+            return node
+        graph = reader.graph
+        producer = derived_producer(constant, relaid_tensor, *wanted)
+        if wanted not in copies:
+            copies[wanted] = stored.held_tensor(producer)
+        if copies[wanted] is None:
+            value = fetch_attr(graph, constant.target)
+            copies[wanted] = relaid_tensor(value, *wanted).contiguous()
+        names = [r.view.meta[STORED_AS] for r in readers if r.form == wanted]
+        with graph.graph.inserting_after(constant):
+            node = create_getattr_from_value(
+                graph,
+                graph.graph,
+                names[0] if names else constant.name + "_stored",
+                copies[wanted],
+                producer,
+                copy=False,
+            )
+        node.meta["dtype"] = constant.meta.get("dtype")
+        propagate_shape(node, graph)
+        held[(constant, wanted)] = node
+        return node
+
+    transposes = {}
+    for reader in readers:
+        operand = reader.constant if reader.view is None else reader.view
+        rank = len(reader.constant.shape)
+        dims = _relative_dims(form, reader.form, rank)
+        if reader.form == form:
+            source = holder(reader, form)
+        elif reader.kind is None or dims != tuple(last_two_swapped(rank)):
+            source = holder(reader, reader.form)
+        elif form is None:
+            # The constant stays as it is: the GEMM reads it through the
+            # view it asked for, which its load transposes.
+            for node in _view_nodes(reader):
+                node.meta.pop(STORED_AS, None)
+            continue
+        else:
+            stored_node = holder(reader, form)
+            source = transposes.get(stored_node)
+            if source is None:
+                graph = reader.graph
+                with graph.graph.inserting_after(stored_node):
+                    source = graph.graph.call_function(
+                        torch.ops.aten.permute.default, (stored_node, dims)
+                    )
+                source.meta["dtype"] = stored_node.meta.get("dtype")
+                propagate_shape(source, graph)
+                transposes[stored_node] = source
+        reader.op.replace_input_with(operand, source)
+
+
+def _view_nodes(reader: _Reader) -> List[Node]:
+    """The nodes of the ``constant_view`` ``reader`` reads through, the
+    last first."""
+    nodes = [reader.view]
+    while nodes[-1].args[0] is not reader.constant:
+        nodes.append(nodes[-1].args[0])
+    return nodes
+
+
+def _erase_unread(readers: List[_Reader]) -> None:
+    """Erase the views and constants of ``readers`` no op reads any more,
+    and drop a constant no ``get_attr`` of its graph reads from the graph
+    module (``_drop_constant``)."""
+    erased = set()
+    for reader in readers:
+        nodes = [] if reader.view is None else _view_nodes(reader)
+        for node in [*nodes, reader.constant]:
+            if node not in erased and not node.users:
+                reader.graph.graph.erase_node(node)
+                erased.add(node)
+        if reader.constant in erased:
+            _drop_constant(reader.graph, reader.constant.target)
+
+
+def _drop_constant(graph: GraphModule, target: str) -> None:
+    """Delete ``graph``'s attribute ``target`` once no ``get_attr`` reads
+    it, with each module on its path it leaves empty, so the graph holds
+    the tensor no more and the module's name is free again for the nodes
+    named after it (``rename_nodes_with_param_names``)."""
+    if graph.graph.find_nodes(op="get_attr", target=target):
+        return
+    path, _, name = target.rpartition(".")
+    owner = graph.get_submodule(path)
+    delattr(owner, name)
+    while path and _holds_nothing(graph.get_submodule(path)):
+        path, _, name = path.rpartition(".")
+        delattr(graph.get_submodule(path), name)
+
+
+def _holds_nothing(module: torch.nn.Module) -> bool:
+    """Whether ``module`` holds no parameter, buffer or submodule."""
+    return not (module._parameters or module._buffers or module._modules)

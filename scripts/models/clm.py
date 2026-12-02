@@ -401,9 +401,7 @@ class CausalLM(Family):
         # gradient program.  The stages pass their own ``use_cache``.
         self.model.config.use_cache = False
         if args.autocast:
-            self.model.forward = _under_autocast(
-                self.model, model_dtype(args)
-            )
+            self.model.forward = _under_autocast(self.model, model_dtype(args))
 
     @functools.cached_property
     def inputs(self):
@@ -519,8 +517,9 @@ class CausalLM(Family):
                 quantizers,
                 {},
                 training=Stage(self.model, kwargs=self.inputs[TRAINING]),
+                config=self.config,
+                model_dtype=model_dtype(self.args),
                 backward_override=args.backward_override,
-                weight_layout=args.weight_layout,
             )
         stages = causal_lm_stages(
             self.model,
@@ -542,7 +541,8 @@ class CausalLM(Family):
             quantizers,
             stages,
             rewrite=self._rewrite(quantizers),
-            weight_layout=args.weight_layout,
+            config=self.config,
+            model_dtype=model_dtype(self.args),
         )
 
     def calibration(self, names):

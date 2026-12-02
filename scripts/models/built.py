@@ -68,7 +68,8 @@ class BuiltFamily(Family):
             quantizer,
             {name: self.built[name] for name in names},
             rewrite=self.rewrite,
-            weight_layout=self.args.weight_layout,
+            config=self.config,
+            model_dtype=self.dtype,
         )
 
     def calibration(self, names):

@@ -1,23 +1,16 @@
-"""The compiler's two stages, run in place on an exported FX graph.
+"""The compiler's per-graph steps, run in place on an exported FX graph.
 
-``transform()`` runs the hardware-lowering passes; ``compile()`` groups and
-tiles the kernels, bufferizes them, plans their memory, synchronizes them and
-emits the ``voyager`` IR; ``lower()`` lowers a ``Program``'s stages with no
-hardware.  Each leaves the graph executable, so every stage can be checked
-numerically against the original.  ``transform_programs()`` and
-``compile_programs()`` take a set of programs that run one after another on
-one accelerator -- a prefill and the decode steps after it, a training
-step's gradient and update -- as one connected program: a state one writes
-is stored as the first to transform it stores it, and a tensor several hold
-is stored once, in one form and under one name, at one DRAM address
-(``share_weights``).
+``transform()`` runs the hardware-lowering passes up to the layout decision
+and ``finish_transform()`` the ones after it; ``compile()`` groups and tiles
+the kernels, bufferizes them, plans their memory, synchronizes them and
+emits the ``voyager`` IR.  Each leaves the graph executable, so every step
+can be checked numerically against the original.  A ``Program``
+(``program.py``) runs them over its stages, as one connected program.
 """
 
-import copy
 import json
 import logging
 import os
-from typing import Dict, Mapping, Optional
 
 import torch
 from google.protobuf import text_format
@@ -66,13 +59,11 @@ from voyager_compiler.codegen.fusion.kernel_fusion import (
     groups_text,
     passes_text,
 )
-from voyager_compiler.codegen.fusion.replay import program_decisions
 from voyager_compiler.codegen.fusion.kernel_table import (
     kernel_table,
     kernel_table_text,
 )
 from voyager_compiler.codegen.memory_planning import plan_memory
-from voyager_compiler.codegen.shared_weights import share_weights
 from voyager_compiler.codegen.sync import check_synchronization, synchronize
 from voyager_compiler.codegen.tiling import build_tiler
 from voyager_compiler.hardware_config import (
@@ -80,25 +71,20 @@ from voyager_compiler.hardware_config import (
     float_accumulator,
 )
 from voyager_compiler.ops.layout import (
+    CHANNELS_LAST_CONV2D,
+    CONV2D_LAYOUTS,
+    DEFAULT_CONV2D_LAYOUT,
     DEFAULT_GEMM_LAYOUT,
-    DEFAULT_TENSOR_LAYOUT,
-    DEFAULT_WEIGHT_LAYOUT,
     GEMM_LAYOUTS,
     GEMV_LAYOUTS,
-    TENSOR_LAYOUTS,
     GemmLayout,
 )
-from voyager_compiler.quantization import (
-    Program,
-    Stage,
-    type_gemm_results,
-)
+from voyager_compiler.quantization import type_gemm_results
 from voyager_compiler.shape_prop import (
     ShapeProp,
     constant_value,
     fake_like,
     kv_cache_buffers,
-    share_state,
     written_buffers,
 )
 
@@ -119,16 +105,17 @@ def transform(
     example_args,
     example_kwargs=None,
     config=None,
-    tensor_layout=DEFAULT_TENSOR_LAYOUT,
+    conv2d_layout=DEFAULT_CONV2D_LAYOUT,
     gemm_layout=DEFAULT_GEMM_LAYOUT,
     gemv_layout=DEFAULT_GEMM_LAYOUT,
     keep_fp32=True,
     cache_formats=None,
     host_scalars=True,
-    weight_layout=None,
     model_dtype=None,
 ):
-    """Lower ``model`` in place through the graph-level passes.
+    """Lower ``model`` in place through the graph-level passes up to the
+    layout decision (``decide_stored_layouts``), which runs over all the
+    stages of a ``Program`` before ``finish_transform``.
 
     The first lowers the graph to Voyager's op set, core ATen plus the kept
     ops (``lower_to_core_aten``).  No op is fused or merged here: grouping
@@ -147,11 +134,12 @@ def transform(
         example_kwargs: Example keyword inputs; ``None`` for none.
         config: The accelerator's ``AcceleratorConfig``; ``None`` models no
             hardware and skips padding.
-        tensor_layout: The memory order of the 4-D feature maps that conv2d,
-            the 2-D pools and the ops connected to them read and write:
-            ``"nchw"`` (channels first, PyTorch's order) or ``"nhwc"``
-            (channels last, with HWIO conv weights). GEMM operands are not
-            affected; they follow ``gemm_layout`` and ``gemv_layout``.
+        conv2d_layout: The layout of a conv2d as input, weight -> output:
+            ``"NCHW,OIHW->NCHW"`` (PyTorch's) or ``"NHWC,HWIO->NHWC"``,
+            which stores the feature maps of the convs, the 2-D pools and
+            the ops connected to them channels-last (a grouped conv's weight
+            stays OIHW).  GEMM operands are not affected; they follow
+            ``gemm_layout`` and ``gemv_layout``.
         gemm_layout: The layout of a matrix-matrix GEMM in einsum form, in
             C (contraction), K (output features) and X (tokens):
             ``"xc,kc->xk"`` (PyTorch's) or ``"xc,ck->xk"`` (the weight
@@ -175,11 +163,6 @@ def transform(
             control processor reads.  False keeps them in device tensors,
             so a GPU step reads nothing back to the host and can replay as
             a CUDA graph.
-        weight_layout: How the linear weights are stored: ``"kc"`` [out, in]
-            or ``"ck"`` [in, out] (``normalize_gemm_weight_layout``).  None
-            takes the model's, ``meta["weight_layout"]`` as a
-            ``Program`` sets it on each of its graphs, else
-            ``DEFAULT_WEIGHT_LAYOUT``.
         model_dtype: The model's dtype (``--model_dtype``), which typing
             the GEMMs ``remove_fp32_casts`` narrows under a float32
             accumulation needs; None when no GEMM is typed.
@@ -190,19 +173,10 @@ def transform(
     Raises:
         ValueError: ``model`` has an op with no decomposition into Voyager's
             op set, or writes a split cache's residual but no
-            ``cache_formats`` say how its chunks are stored, or
-            ``weight_layout`` contradicts the model's.
+            ``cache_formats`` say how its chunks are stored.
     """
     if example_kwargs is None:
         example_kwargs = {}
-
-    stored = model.meta.get("weight_layout")
-    if weight_layout is None:
-        weight_layout = stored or DEFAULT_WEIGHT_LAYOUT
-    elif stored is not None and stored != weight_layout:
-        raise ValueError(
-            f"the model stores its weights {stored!r}, not {weight_layout!r}"
-        )
 
     if config is None:
         config = NO_HARDWARE
@@ -268,25 +242,35 @@ def transform(
             backend.reduction_width,
         )
 
-    assert tensor_layout in TENSOR_LAYOUTS, tensor_layout
-    if tensor_layout == "nhwc":
+    assert conv2d_layout in CONV2D_LAYOUTS, conv2d_layout
+    if conv2d_layout == CHANNELS_LAST_CONV2D:
         normalize_conv2d_layout(model)
 
     assert gemm_layout in GEMM_LAYOUTS, gemm_layout
     assert gemv_layout in GEMV_LAYOUTS, gemv_layout
     gemm = GemmLayout.parse(gemm_layout)
     gemv_weight = GemmLayout.parse(gemv_layout).weight
-    normalize_gemm_weight_layout(model, gemm.weight, gemv_weight, weight_layout)
+    normalize_gemm_weight_layout(model, gemm.weight, gemv_weight)
 
-    if backend is not None:
-        if backend.transform is not None:
-            backend.transform(model)
-        pad_vector_op_dimensions(model, config.vector_lanes)
-
-    rename_nodes_with_param_names(model)
-    deduplicate_nodes(model)
+    if backend is not None and backend.transform is not None:
+        backend.transform(model)
 
     return model
+
+
+def finish_transform(model: GraphModule, config=None) -> None:
+    """Run the passes that follow the layout decision on ``model``, a graph
+    ``transform`` lowered, in place: the vector ops padded to the vector
+    lanes, then the nodes named after the parameters and deduplicated.
+
+    Args:
+        model: The graph, rewritten in place.
+        config: As ``transform`` takes it.
+    """
+    if config is not None and config.pe_array_size is not None:
+        pad_vector_op_dimensions(model, config.vector_lanes)
+    rename_nodes_with_param_names(model)
+    deduplicate_nodes(model)
 
 
 def install_constants(graph: GraphModule) -> None:
@@ -296,196 +280,6 @@ def install_constants(graph: GraphModule) -> None:
         if isinstance(sub, torch.fx.GraphModule):
             for node in sub.graph.find_nodes(op="get_attr"):
                 constant_value(sub, node)
-
-
-def _formats_written(graph: GraphModule, formats: Mapping) -> Optional[dict]:
-    """The cache formats, of ``formats``, of the buffers ``graph`` writes;
-    None for none."""
-    written = written_buffers(graph.graph)
-    own = {name: fmt for name, fmt in formats.items() if name in written}
-    return own or None
-
-
-def lower_graph(
-    graph: GraphModule,
-    args,
-    kwargs=None,
-    *,
-    cache_formats=None,
-    weight_layout=None,
-) -> GraphModule:
-    """``graph``, converted, lowered with no hardware (``transform``) for
-    the concrete inputs ``args`` and ``kwargs``.
-
-    The result is a copy that holds ``graph``'s weights and state, not
-    copies of them, with its deferred constants installed, so it runs on
-    the device ``graph`` lives on and stores its state as the compiled
-    program stores it.
-
-    Args:
-        graph: A converted graph, left as it is.
-        args: Positional inputs the copy is lowered for.
-        kwargs: Keyword inputs; None for none.
-        cache_formats: As ``transform`` takes.
-        weight_layout: As ``transform`` takes.
-
-    Returns:
-        The lowered copy.
-    """
-    lowered = GraphModule(graph, copy.deepcopy(graph.graph))
-    lowered.meta.update(graph.meta)
-    transform(
-        lowered,
-        args,
-        kwargs,
-        cache_formats=cache_formats,
-        weight_layout=weight_layout,
-    )
-    install_constants(lowered)
-    return lowered
-
-
-def lower(
-    program: Program,
-    stage_options: Optional[Mapping[str, dict]] = None,
-) -> None:
-    """Convert ``program`` and lower each of its stages that has static
-    shapes (``transform``, no hardware), in place and in stage order, so
-    the stages run on the device they live on with their state stored as
-    the compiled programs store it.  A stage takes the cache formats the
-    stages before it stored the buffers it writes in (``cache_formats``),
-    so the first stage to transform a shared state sets its format.  A stage
-    with dynamic dimensions stays converted; ``lower_graph`` lowers it for
-    concrete inputs.  Each lowered graph's deferred constants are computed
-    and installed.
-
-    Args:
-        program: A prepared, unfrozen program; converted and lowered in
-            place.
-        stage_options: ``transform`` options by stage name, beside its
-            inputs; None for none.
-    """
-    program.convert()
-    stage_options = stage_options or {}
-    formats = {}
-    for name, stage in program.stages.items():
-        if stage.dynamic_shapes is not None:
-            continue
-        graph = program.graphs[name]
-        transform(
-            graph,
-            stage.args,
-            stage.kwargs,
-            cache_formats=_formats_written(graph, formats),
-            weight_layout=program.weight_layout,
-            **stage_options.get(name, {}),
-        )
-        install_constants(graph)
-        for cache, fmt in (graph.meta.get("cache_formats") or {}).items():
-            formats.setdefault(cache, fmt)
-
-
-def transform_programs(stages: Mapping[str, Stage], **options) -> None:
-    """Lower a set of programs in place (``transform``), in order.
-
-    A buffer any program writes is state in each (``share_state``).  Each
-    program takes the cache formats the programs before it stored the
-    buffers it writes in, so the first program to transform a shared state
-    sets its format: a decode step before the prefill that fills its cache.
-
-    Args:
-        stages: Each program, by name: its converted graph and the inputs
-            it is compiled for.
-        **options: ``transform`` options every program takes.
-    """
-    share_state([stage.module for stage in stages.values()])
-    formats = {}
-    for stage in stages.values():
-        graph = stage.module
-        transform(
-            graph,
-            stage.args,
-            stage.kwargs,
-            cache_formats=_formats_written(graph, formats),
-            **options,
-        )
-        for cache, fmt in (graph.meta.get("cache_formats") or {}).items():
-            formats.setdefault(cache, fmt)
-
-
-def compile_programs(
-    stages: Mapping[str, Stage],
-    output_dirs: Mapping[str, str],
-    *,
-    record_steps: bool = True,
-    replay_decisions=None,
-    **options,
-) -> Dict[str, object]:
-    """Compile a set of transformed programs in order (``compile``), as
-    one connected program, and run the target's step after each
-    (``Backend.after_compile``).
-
-    The set first stores each tensor its programs hold once, in one form
-    and under one name (``share_weights``).  Each program's DRAM is then
-    planned with the ones before it (``plan_memory``'s ``planned``): a
-    tensor an earlier program holds -- a weight, a cache, an input a
-    training step's programs share -- keeps its address, and nothing else
-    overlaps the earlier programs' DRAM.  The first program to stack a
-    group of sibling linears decides that their weights are stored
-    stacked, and a later program reads its window of the stack
-    (``fuse_kernels``' ``stored``).
-
-    Args:
-        stages: Each program, by name: its transformed graph and the
-            inputs it is compiled for.
-        output_dirs: Each program's output directory, by name.
-        record_steps: For a target that records the compiled program
-            (Trainium), every step's result, not only the inputs and
-            parameters.
-        replay_decisions: The kernels of a decisions file by program name
-            (``replay.load_decisions``): each program replays its own
-            (``program_decisions``); ``None`` replays nothing.
-        **options: ``compile`` options every program takes, ``config``
-            among them.
-
-    Returns:
-        Each program's ``voyager`` IR ``Model``, by name.
-    """
-    config = options.get("config") or NO_HARDWARE
-    after_compile = config.backend().after_compile
-    planned = []
-    models = {}
-    stored = share_weights(
-        {name: stage.module for name, stage in stages.items()}
-    )
-    for name, stage in stages.items():
-        flat, _ = tree_flatten((stage.args, stage.kwargs))
-        replay = None
-        if replay_decisions is not None:
-            replay = program_decisions(replay_decisions, name, list(stages))
-            if replay is None:
-                print(f"[replay] program {name}: no recorded kernels")
-        models[name] = compile(
-            stage.module,
-            stage.args,
-            stage.kwargs,
-            output_dir=output_dirs[name],
-            planned=tuple(planned),
-            stored=stored,
-            replay=replay,
-            **options,
-        )
-        stored.hold(stage.module)
-        if after_compile is not None:
-            after_compile(
-                stage.module,
-                models[name],
-                output_dirs[name],
-                flat,
-                record_steps,
-            )
-        planned.append((stage.module, flat))
-    return models
 
 
 def compile(
@@ -552,7 +346,7 @@ def compile(
             program.  It runs every step of the program in the FX
             interpreter, so a compile too large to run that way, such as a
             full-size model at a long context, turns it off.
-        stored: The record of ``model``'s set (``share_weights``): its
+        stored: The record of ``model``'s set (``Program.stored``): its
             tensors in each program and what the programs compiled before
             it store, read by ``fuse_kernels`` and ``plan_memory``; None
             for a program compiled alone.

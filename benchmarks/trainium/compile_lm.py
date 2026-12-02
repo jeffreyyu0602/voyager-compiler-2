@@ -15,8 +15,8 @@ The attention is one flash-attention kernel (``--attention sdpa``, the
 graph's ``scaled_dot_product_attention``) unless ``--attention eager``
 decomposes it into matmul / softmax / matmul.
 
-The layouts are Trainium's ``LAYOUT`` unless ``--tensor_layout``,
-``--gemm_layout``, ``--gemv_layout`` or ``--weight_layout`` says otherwise
+The layouts are Trainium's ``LAYOUT`` unless ``--conv2d_layout``,
+``--gemm_layout`` or ``--gemv_layout`` says otherwise
 (quote a GEMM layout: ``>`` is a shell redirect); the activations between
 GEMMs are K-major unless ``--row_major_activations`` keeps them row-major.
 
@@ -76,14 +76,12 @@ def compile_model_argv(args):
         "--model_output_dir",
         args.out,
         "--remove_fp32_casts",
-        "--tensor_layout",
-        args.tensor_layout,
+        "--conv2d_layout",
+        args.conv2d_layout,
         "--gemm_layout",
         args.gemm_layout,
         "--gemv_layout",
         args.gemv_layout,
-        "--weight_layout",
-        args.weight_layout,
     ]
     if args.layers is not None:
         argv += ["--num_hidden_layers", str(args.layers)]

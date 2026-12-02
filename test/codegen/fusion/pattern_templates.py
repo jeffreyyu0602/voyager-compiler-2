@@ -23,14 +23,12 @@ from unittest import mock
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
-import voyager_compiler
 from voyager_compiler import (
+    Program,
     QuantizationConfig,
     QuantizationSpec,
-    convert_pt2e,
-    export_model,
+    Stage,
     get_default_quantizer,
-    prepare_pt2e,
 )
 from voyager_compiler import pipeline
 from voyager_compiler.codegen.bufferize import kernel_check
@@ -41,10 +39,10 @@ from voyager_compiler.codegen.tiling import InputSpec, Window
 from voyager_compiler.estimator import estimate_schedule, kernel_rows
 from voyager_compiler.hardware_config import (
     AcceleratorConfig,
-    float_accumulator,
     integer_accumulation,
 )
-from voyager_compiler.quantization import parse_dtype, type_gemm_results
+from voyager_compiler.quantization import parse_dtype
+from voyager_compiler.quantization.dtypes import quantize_to_nf
 from voyager_compiler.shape_prop import constant_value
 
 BF16 = torch.bfloat16
@@ -64,8 +62,10 @@ SPHINX_MVM_RATIO = 2
 # A per-tensor scale is set from the amaxes seen before a run, so the
 # second calibration run quantizes with one (run_ci's --calibration_steps).
 CALIBRATION_RUNS = 2
+# The name of the one stage of a pattern's ``Program``.
+STAGE = "model"
 
-CI_LAYOUT = dict(tensor_layout="nhwc", gemm_layout="xc,ck->xk")
+CI_LAYOUT = dict(conv2d_layout="NHWC,HWIO->NHWC", gemm_layout="xc,ck->xk")
 
 
 @dataclass(frozen=True)
@@ -253,10 +253,11 @@ def lower_for(
     im2col=False,
     unquantized=(),
 ):
-    """``model`` exported, quantized under ``scheme`` (unless bf16) through
-    the PT2E flow, its matrix-unit GEMMs' results typed as the build's
-    matrix unit outputs them, and run through ``transform()``, with run_ci's
-    layouts, as ``compile_model.py`` does.
+    """``model`` as the one stage (``STAGE``) of a ``Program``: exported,
+    quantized under ``scheme`` (unless bf16) through the PT2E flow, its
+    matrix-unit GEMMs' results typed as the build's matrix unit outputs
+    them, and run through ``Program.transform``, with run_ci's layouts, as
+    ``compile_model.py`` does.
 
     Args:
         scheme: A ``Scheme``.
@@ -267,34 +268,29 @@ def lower_for(
         im2col: Rewrite a conv over 3 channels as im2col and a GEMM before
             quantization, as MXNF4's ``--conv2d_im2col``.
         unquantized: Module names left in bf16.
+
+    Returns:
+        The transformed ``Program``.
     """
+    quantizer = None
+    if scheme.spec is not None:
+        quantizer = quantizer_for(scheme, residual, unquantized)
+
+    def rewrite(graph_module, _):
+        replace_conv2d_with_im2col(graph_module, config.pe_array_size)
+
     with torch.no_grad():
-        graph_module = export_model(model, inputs)
-        if im2col:
-            replace_conv2d_with_im2col(graph_module, config.pe_array_size)
-        if scheme.spec is not None:
-            graph_module = prepare_pt2e(
-                graph_module,
-                quantizer_for(scheme, residual, unquantized),
-                inputs,
-            )
-            for _ in range(CALIBRATION_RUNS):
-                graph_module(*inputs)
-            convert_pt2e(graph_module, config.matrix_output_dtype())
-        type_gemm_results(
-            graph_module,
-            float_accumulator(config.matrix_output_dtype()),
-            config.vector_unit_dtype,
-        )
-        voyager_compiler.transform(
-            graph_module,
-            inputs,
+        program = Program(
+            model,
+            quantizer,
+            {STAGE: Stage(model, inputs)},
+            rewrite=rewrite if im2col else None,
             config=config,
-            keep_fp32=False,
-            model_dtype=config.vector_unit_dtype,
-            **CI_LAYOUT,
         )
-    return graph_module
+        program.calibrate([[(STAGE, inputs, {})]] * CALIBRATION_RUNS)
+        program.convert()
+        program.transform(keep_fp32=False, **CI_LAYOUT)
+    return program
 
 
 @dataclass(frozen=True)
@@ -777,8 +773,8 @@ def run_pattern(
         meta: ``(op name, key, value)``: ``meta[key] = value`` on every
             node of that op before the compile, a fact a calibration or
             the quantizer records (an outlier quantize's ``outlier_rate``);
-            ``(op name, key, value, position)`` sets it on that op's
-            positional operand ``position`` instead (a stored dtype).
+            ``(op name, key, value, operand)`` sets it on that op's
+            operand instead, by position or keyword (a stored dtype).
         unquantized: Module names left in bf16.
 
     Returns:
@@ -786,17 +782,19 @@ def run_pattern(
     """
     config = config or accelerator(SCHEMES[scheme])
     model = model.to(BF16).requires_grad_(False)
-    graph_module = lower_for(
+    program = lower_for(
         SCHEMES[scheme], model, inputs, config, residual, im2col, unquantized
     )
     for op, key, value, *operand in meta:
-        for node in graph_module.graph.nodes:
+        for node in program.graphs[STAGE].graph.nodes:
             if node.op == "call_function" and short_name(node.target) == op:
-                target = node.args[operand[0]] if operand else node
+                target = node
+                if operand and isinstance(operand[0], int):
+                    target = node.args[operand[0]]
+                elif operand:
+                    target = node.kwargs[operand[0]]
                 target.meta[key] = value
-    return compile_pattern(
-        graph_module, inputs, scheme, config, output_dir, compile_options
-    )
+    return compile_pattern(program, STAGE, scheme, output_dir, compile_options)
 
 
 def _held_values(module):
@@ -835,11 +833,10 @@ def _run_on_copies(graph_module, inputs):
     return results, copies, _held_values(graph_module)
 
 
-def compile_pattern(
-    graph_module, inputs, scheme, config, output_dir, compile_options=None
-):
-    """``graph_module``, a graph ``transform()`` lowered, compiled end to
-    end, and what the compile decided read back.
+def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
+    """Stage ``stage`` of ``program``, a transformed ``Program``, compiled
+    end to end (``Program.compile``) on its example's positional inputs,
+    and what the compile decided read back.
 
     The uncompiled and the compiled graph each run from the same buffer
     values on copies of ``inputs``.  Their results are compared together
@@ -847,10 +844,9 @@ def compile_pattern(
     training step's gradients, a delayed scaling's amax history).
 
     Args:
-        graph_module: The lowered graph, compiled in place.
-        inputs: Its inputs.
+        program: The ``Program``, its stage compiled in place.
+        stage: The stage's name.
         scheme: The ``SCHEMES`` key it was lowered under.
-        config: The accelerator it was lowered for.
         output_dir: Where ``compile()`` writes.
         compile_options: Further ``compile()`` options; they override
             ``NO_PRICING``.
@@ -859,6 +855,9 @@ def compile_pattern(
         The ``PatternRun``.
     """
     output_dir = Path(output_dir)
+    config = program.config
+    graph_module = program.graphs[stage]
+    inputs = program.stages[stage].args
     captured = {}
     real_fuse = pipeline.fuse_kernels
 
@@ -897,11 +896,8 @@ def compile_pattern(
             if not _identical(value, state[name])
         ]
         with mock.patch.object(pipeline, "fuse_kernels", recording_fuse):
-            voyager_compiler.compile(
-                graph_module,
-                inputs,
-                config=config,
-                output_dir=str(output_dir),
+            program.compile(
+                {stage: str(output_dir)},
                 dump_tensors=False,
                 **{**NO_PRICING, **(compile_options or {})},
             )
@@ -1072,16 +1068,66 @@ OUTLIER_SHARE = 0.1
 # The outlier rate a calibration records on the quantize and its GEMM:
 # the share of a normal sample beyond the threshold of 2, P(|x| > 2).
 OUTLIER_RATE = 0.05
+# MXNF4's weight dtype: 4-bit indices into a table of 16 int6 entries.
+MXNF4_WEIGHT = parse_dtype("lut4_to_int6")
 # What a calibration and the quantizer record on a sparse GEMM, which a
 # hand-built graph lacks: the outlier rate on the quantize and its GEMM,
-# and the stored dtypes of the GEMM's inliers (int6) and weight (MXNF4's
-# lookup table), which decide whether the matrix unit takes them.
+# and the stored dtypes of the GEMM's inliers (int6), its weight's codes
+# (MXNF4's 4-bit indices) and the table they index (int6 entries), which
+# decide whether the matrix unit takes them.
 OUTLIER_META = (
     ("quantize_mx_outlier", "outlier_rate", OUTLIER_RATE),
     ("linear_mx", "outlier_rate", OUTLIER_RATE),
     ("linear_mx", "dtype", "int6", 0),
-    ("linear_mx", "dtype", "lut4_to_int6", 1),
+    ("linear_mx", "dtype", f"int{MXNF4_WEIGHT.index_bits}", 1),
+    ("linear_mx", "dtype", MXNF4_WEIGHT.entry.name, "weight_code"),
 )
+
+
+class MxNf4Weight(torch.nn.Module):
+    """A ``[features, contraction]`` weight as an MXNF4 conversion stores it
+    (``convert_pt2e``): random 4-bit indices into MXNF4's lookup table
+    (``code``, NormalFloat's 16 levels snapped to int6), held as floats,
+    and a scale of one per block of ``block`` along the contraction.
+
+    Args:
+        features: N.
+        contraction: K.
+        block: The MX block.
+    """
+
+    def __init__(self, features, contraction, block):
+        super().__init__()
+        entries = 2**MXNF4_WEIGHT.index_bits
+        codes = torch.randint(0, entries, (features, contraction))
+        self.register_buffer("codes", codes.to(BF16))
+        self.register_buffer(
+            "scale", torch.ones(features, contraction // block, dtype=BF16)
+        )
+        _, table = quantize_to_nf(
+            torch.zeros(1),
+            MXNF4_WEIGHT.index_bits,
+            grid=MXNF4_WEIGHT.entry.levels(torch.device("cpu")),
+        )
+        self.register_buffer("code", table.to(BF16))
+        self.block = block
+
+    def linear(self, inliers, scale, data, indices, indptr):
+        """``linear_mx`` of the MX ``inliers`` (``scale`` their block
+        scales) by this weight, corrected by the outlier CSR ``data``,
+        ``indices``, ``indptr``."""
+        return torch.ops.quantized_ops.linear_mx(
+            inliers,
+            self.codes,
+            None,
+            input_scale=scale,
+            weight_scale=self.scale,
+            block_size=self.block,
+            weight_code=self.code,
+            A_data=data,
+            A_indices=indices,
+            A_indptr=indptr,
+        )
 
 
 class SparseGemm(torch.nn.Module):
@@ -1105,12 +1151,7 @@ class SparseGemm(torch.nn.Module):
             "codebook",
             torch.arange(-OUTLIER_CODES // 2, OUTLIER_CODES // 2).float(),
         )
-        weight = torch.randint(-8, 8, (features, contraction))
-        self.register_buffer("weight", weight.to(BF16))
-        self.register_buffer(
-            "weight_scale",
-            torch.ones(features, contraction // block, dtype=BF16),
-        )
+        self.weight = MxNf4Weight(features, contraction, block)
 
     def forward(self, x, *side):
         data, indices, indptr, scale, inliers = (
@@ -1124,17 +1165,7 @@ class SparseGemm(torch.nn.Module):
                 max_pct=OUTLIER_SHARE,
             )
         )
-        y = torch.ops.quantized_ops.linear_mx(
-            inliers,
-            self.weight,
-            None,
-            input_scale=scale,
-            weight_scale=self.weight_scale,
-            block_size=self.block,
-            A_data=data,
-            A_indices=indices,
-            A_indptr=indptr,
-        )
+        y = self.weight.linear(inliers, scale, data, indices, indptr)
         if self.epilogue is None:
             return y
         return self.epilogue(self.q, y, *side)

@@ -5,8 +5,7 @@ loop that runs them.
 ``"prefill"`` stages over one static cache held as buffers; ``Generator``
 runs a program's prefill and decode stages greedily, and owns everything
 generation needs at run time: the state reset at a sequence start, the
-prefill lowered once per prompt length, the fold of a split KV cache and
-the decode step replayed as a CUDA graph.
+fold of a split KV cache and the decode step replayed as a CUDA graph.
 """
 
 import logging
@@ -27,8 +26,8 @@ from transformers.cache_utils import (
 
 from voyager_compiler.codegen import empty_cache_fills, move_folds_out
 from voyager_compiler.export_utils import export_model
-from voyager_compiler.pipeline import lower, lower_graph
-from voyager_compiler.quantization import Program, Stage, freeze_cache_reads
+from voyager_compiler.program import Program, Stage
+from voyager_compiler.quantization import freeze_cache_reads
 from voyager_compiler.shape_prop import fetch_attr
 
 logger = logging.getLogger(__name__)
@@ -320,8 +319,8 @@ class Generator:
     at one length; the stop tokens are the model's
     (``generation_config.eos_token_id``).  The program is used as it is:
     prepared, or frozen (``freeze``) or lowered (``lower``) through the
-    generator, which then owns the cache folds, the per-length prefill and
-    the CUDA-graph replay those forms need.
+    generator, which then owns the cache folds and the CUDA-graph replay
+    those forms need.
 
     Args:
         program: The program, with a ``"decode"`` stage.
@@ -366,8 +365,6 @@ class Generator:
         # Whether the program was frozen or lowered through the generator,
         # the forms whose decode step replays.
         self._frozen_or_lowered = False
-        self._lowered = False
-        self._prompt_graphs = {}
         self.cuda_graph = None
         self.samples = 0
         self.prefill_seconds = 0.0
@@ -391,47 +388,27 @@ class Generator:
         self.cuda_graph = None
 
     def lower(self) -> None:
-        """Convert and lower the program (``pipeline.lower``), the decode
-        with its index arithmetic on the device, so every step runs the
-        same ops and can replay as a CUDA graph; the decode's cache folds
-        move out of it (``move_folds_out``) and run after each step.  A
-        prefill with dynamic shapes is lowered once per prompt length, the
-        first time a prompt runs it (``lower_graph``).  The buffers the
-        decode stores its split caches in join the state a sequence start
-        empties, with the encoding of an empty cache
-        (``empty_cache_fills``)."""
-        lower(self.program, {"decode": {"host_scalars": False}})
+        """Convert and lower the program (``Program.transform``) for the
+        hardware its config names (none for a run on a GPU or the CPU), the
+        decode with its index arithmetic on the device, so every step runs
+        the same ops and can replay as a CUDA graph; the decode's cache
+        folds move out of it (``move_folds_out``) and run after each step.
+        A prefill with dynamic shapes runs the graph the program lowers for
+        each prompt length (``Program.run``).  The buffers the decode stores
+        its split caches in join the state a sequence start empties, with
+        the encoding of an empty cache (``empty_cache_fills``)."""
+        self.program.convert()
+        self.program.transform(
+            stage_options={"decode": {"host_scalars": False}}
+        )
         decode = self.program.graphs["decode"]
         self._empty += [
             (fetch_attr(decode, target), fill)
             for target, fill in empty_cache_fills(decode).items()
         ]
         self._fold = move_folds_out(decode)
-        self._lowered = True
         self._frozen_or_lowered = True
         self.cuda_graph = None
-
-    def _prefill_graph(self, length: int):
-        """The graph a prompt of ``length`` tokens prefills with."""
-        graph = self.program.graphs["prefill"]
-        stage = self.program.stages["prefill"]
-        if not self._lowered or stage.dynamic_shapes is None:
-            return graph
-        if length not in self._prompt_graphs:
-            decode = self.program.graphs["decode"]
-            self._prompt_graphs[length] = lower_graph(
-                graph,
-                (),
-                {
-                    "input_ids": torch.zeros(
-                        1, length, dtype=torch.long, device=self.device
-                    ),
-                    "cache_position": torch.arange(length, device=self.device),
-                },
-                cache_formats=decode.meta.get("cache_formats") or None,
-                weight_layout=self.program.weight_layout,
-            )
-        return self._prompt_graphs[length]
 
     def prefill(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Start a sequence: empty the state, write the prompt and return
@@ -447,7 +424,8 @@ class Generator:
             tensor.fill_(fill)
         logits = None
         if done:
-            logits = self._prefill_graph(done)(
+            logits = self.program.run(
+                "prefill",
                 input_ids=input_ids[:, :done],
                 cache_position=torch.arange(done, device=self.device),
             )[0, -1]
@@ -461,7 +439,6 @@ class Generator:
         """Capture one decode step as a CUDA graph.  The warmup steps it
         needs write ``token`` at ``position``, as the captured step and its
         first replay do."""
-        decode = self.program.graphs["decode"]
         self.static_ids = torch.tensor([[token]], device=self.device)
         self.static_pos = torch.tensor([position], device=self.device)
         # Capture on the graphs' own device: ``torch.cuda.graph`` otherwise
@@ -471,7 +448,8 @@ class Generator:
             side.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(side):
                 for _ in range(_CAPTURE_WARMUP):
-                    decode(
+                    self.program.run(
+                        "decode",
                         input_ids=self.static_ids,
                         cache_position=self.static_pos,
                     )
@@ -480,8 +458,10 @@ class Generator:
             with torch.cuda.graph(
                 self.cuda_graph, stream=torch.cuda.Stream(self.device)
             ):
-                out = decode(
-                    input_ids=self.static_ids, cache_position=self.static_pos
+                out = self.program.run(
+                    "decode",
+                    input_ids=self.static_ids,
+                    cache_position=self.static_pos,
                 )
         self.static_logits = out[0, -1]
         logger.info("captured the decode step as a CUDA graph")

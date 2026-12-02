@@ -31,11 +31,6 @@ from voyager_compiler.quantization.codebook_optimizer import (
     optimal_codebooks,
     refit_window,
 )
-from voyager_compiler.quantization.program import (
-    TRAINING,
-    Program,
-    Stage,
-)
 from voyager_compiler.quantization.dtypes import (
     CodebookDtype,
     IntegerDtype,
@@ -72,6 +67,8 @@ from voyager_compiler.quantization.sharing import (
 from voyager_compiler.quantization.training import (
     DEFAULT_BACKWARD_OVERRIDE,
     BACKWARD_OVERRIDES,
+    TRAINING,
+    TRAINING_GRAPHS,
     TrainingQuantizers,
     TrainingStep,
     capture_training,
@@ -112,9 +109,8 @@ __all__ = [
     "QScheme",
     "QuantizationConfig",
     "QuantizationSpec",
-    "Program",
-    "Stage",
     "TRAINING",
+    "TRAINING_GRAPHS",
     "TrainingQuantizers",
     "TrainingStep",
     "capture_training",

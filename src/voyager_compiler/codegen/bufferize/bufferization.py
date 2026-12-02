@@ -1117,8 +1117,14 @@ def bufferize_graph(
 
         if not is_kernel_node(node):
             continue
-        # An op no unit computes stays whole: the CPU runs it.
-        if backend.unit_of(node).cpu_reason is not None:
+        # An op no unit computes stays whole: the CPU runs it.  A kernel the
+        # fusion placed on a unit (its ``tile_result``) is built as placed:
+        # a producer spliced before it has replaced its operands by buffers
+        # that no longer carry the dtypes the placement was judged on.
+        if (
+            "tile_result" not in node.meta
+            and backend.unit_of(node).cpu_reason is not None
+        ):
             continue
 
         anchor = get_anchor_node(node)

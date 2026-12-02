@@ -23,13 +23,11 @@ from voyager_compiler.quantization import (
     parse_dtype,
 )
 from voyager_compiler.ops.layout import (
+    CONV2D_LAYOUTS,
+    DEFAULT_CONV2D_LAYOUT,
     DEFAULT_GEMM_LAYOUT,
-    DEFAULT_TENSOR_LAYOUT,
-    DEFAULT_WEIGHT_LAYOUT,
     GEMM_LAYOUTS,
-    GEMM_WEIGHT_LAYOUTS,
     GEMV_LAYOUTS,
-    TENSOR_LAYOUTS,
 )
 from voyager_compiler.codegen.fusion.kernel_fusion import (
     DEFAULT_BENCHMARK_FUSION,
@@ -360,13 +358,14 @@ def add_layout_args(parser):
         parser: The ``argparse.ArgumentParser`` to extend.
     """
     parser.add_argument(
-        "--tensor_layout",
-        choices=TENSOR_LAYOUTS,
-        default=DEFAULT_TENSOR_LAYOUT,
-        help="Memory order of the 4-D feature maps of conv2d, the 2-D pools "
-        "and the ops connected to them: nchw (channels first, OIHW conv "
-        "weights) or nhwc (channels last, HWIO conv weights). GEMM operands "
-        "are not affected.",
+        "--conv2d_layout",
+        choices=CONV2D_LAYOUTS,
+        default=DEFAULT_CONV2D_LAYOUT,
+        help="conv2d layout as input,weight->output: NCHW,OIHW->NCHW "
+        "(PyTorch's) or NHWC,HWIO->NHWC (channels-last feature maps, which "
+        "the 2-D pools and the ops connected to the convs take too; a "
+        "grouped conv's weight stays OIHW). Quote it in a shell. GEMM "
+        "operands are not affected.",
     )
     parser.add_argument(
         "--gemm_layout",
@@ -383,14 +382,6 @@ def add_layout_args(parser):
         default=DEFAULT_GEMM_LAYOUT,
         help="Matrix-vector GEMM layout (a single activation row): "
         "xc,kc->xk or xc,ck->xk, quoted in a shell.",
-    )
-    parser.add_argument(
-        "--weight_layout",
-        choices=GEMM_WEIGHT_LAYOUTS,
-        default=DEFAULT_WEIGHT_LAYOUT,
-        help="How every program of the model stores the linear weights: kc "
-        "[out, in] or ck [in, out]. A GEMM whose layout reads the other one "
-        "loads the weight through a transpose.",
     )
 
 

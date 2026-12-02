@@ -20,7 +20,7 @@ from voyager_compiler.codegen.node_info import (
     set_gemm_layout,
     written_buffer,
 )
-from voyager_compiler.codegen.transform.data_layout import relaid_tensor
+from voyager_compiler.codegen.transform.data_layout import constant_view
 from voyager_compiler.export_utils import (
     create_getattr_from_value,
     derived_producer,
@@ -523,21 +523,16 @@ def _insert_relayout(
 ) -> Node:
     """``arg``, stored in ``src``, stored in ``dst`` instead: ranked up
     first if it broadcasts, a reshape when only unit axes move, else a
-    permute.  A constant is relaid into a buffer of its own."""
+    permute.  A constant is read through a view asking for it stored so
+    (``constant_view``)."""
     graph = model.graph
     lead = len(dst) - len(shape)
     full = (1,) * lead + shape
     phys = tuple(full[a] for a in src)
     dims = tuple(src.index(a) for a in dst)
+    if arg.op == "get_attr":
+        return constant_view(model, arg, phys, dims, arg.name + "_kmajor")
     with graph.inserting_after(arg):
-        if arg.op == "get_attr":
-            return create_getattr_from_value(
-                model,
-                graph,
-                arg.name + "_kmajor",
-                relaid_tensor(arg.value, phys, dims),
-                derived_producer(arg, relaid_tensor, phys, dims),
-            )
         if [a for a in src if full[a] > 1] == [a for a in dst if full[a] > 1]:
             out = tuple(full[a] for a in dst)
             return graph.call_function(aten.reshape.default, (arg, out))
@@ -624,7 +619,7 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
 
     A Trainium TensorE contracts over the SBUF partitions, so a GEMM wants its
     activation ``[M, K]`` stored ``[K, M]``.  ``normalize_gemm_weight_layout``
-    stores the weights that way; this pass does it for the activations.  It
+    reads the weights that way; this pass does it for the activations.  It
     splits the graph into islands -- the GEMM outputs and the layout-agnostic
     ops joined to them (elementwise ops, views, moves, ``expand``, ``slice``,
     ``cat``, RMS norms) -- and stores each island either as it is or K-major:
@@ -657,8 +652,8 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
     its op: its activation has the same bytes either way.
 
     Args:
-        model: The graph, after ``normalize_gemm_weight_layout`` has stored
-            every GEMM weight CK; rewritten in place.
+        model: The graph, after ``normalize_gemm_weight_layout`` has made
+            every GEMM read its weight CK; rewritten in place.
 
     Returns:
         ``model``.

@@ -7,7 +7,7 @@ back on one KV cache:
 
 - **U**, the prepared (fake-quant) graphs;
 - **V**, the converted graphs (``convert``), or the frozen ones;
-- **W**, the compiled programs, one connected set (``compile_programs``):
+- **W**, the compiled stages, one connected program (``Program.compile``):
   the decode, then the prefill at each prompt length, storing the prompt in
   the decode's cache format at the decode's DRAM addresses.
   Each program's Voyager ``model.txt`` is written under ``tmp_path``
@@ -19,7 +19,6 @@ is slow: a case runs for minutes on a CPU.  Run them with ``--run-slow``,
 one with ``-k``.
 """
 
-import copy
 import math
 import os
 import shlex
@@ -57,19 +56,16 @@ from voyager_compiler import (  # noqa: E402
     add_compile_args,
     add_quantization_args,
     causal_lm_stages,
-    compile,
-    compile_programs,
     get_default_quantizer,
     merge_sibling_linears,
     quantizes_kv_cache,
     split_kv_cache,
-    transform,
-    transform_programs,
 )
 from voyager_compiler.codegen import (  # noqa: E402
     empty_cache_fills,
     match_and_fuse_rms_norm,
 )
+from voyager_compiler.cli_args import model_dtype  # noqa: E402
 from voyager_compiler.driver import (  # noqa: E402
     accelerator_config,
     compile_options,
@@ -78,7 +74,6 @@ from voyager_compiler.driver import (  # noqa: E402
     transform_options,
     written_state,
 )
-from voyager_compiler.pipeline import install_constants  # noqa: E402
 from voyager_compiler.shape_prop import fetch_attr  # noqa: E402
 
 GRAD_ENABLED = False
@@ -92,8 +87,9 @@ DECODE_MAX_GEN = 128
 # The vector lanes, which a residual is a multiple of.
 LANES = 64
 COMPILE_FLAGS = (
-    "--tensor_layout nhwc --gemm_layout xc,ck->xk --scratchpad_size "
-    "2097152 --scratchpad_banks 16 --pe_array_size 64,64 --remove_fp32_casts "
+    "--conv2d_layout NHWC,HWIO->NHWC --gemm_layout xc,ck->xk "
+    "--scratchpad_size 2097152 --scratchpad_banks 16 --pe_array_size 64,64 "
+    "--remove_fp32_casts "
     "--scratchpad_word_bytes 32"
 )
 # Prompts, in order, as (length, decode steps after it; 0 for up to the
@@ -372,12 +368,15 @@ def build(case: Case, parts=ALL_PARTS, model=None) -> Build:
     training = None
     if TRAINING_PART in parts:
         training = Stage(model, kwargs={"input_ids": ids, "labels": ids})
+    args = compile_args(case)
     program = Program(
         model,
         quantizers,
         {name: stage for name, stage in stages.items() if name in parts},
         training=training,
         rewrite=rewrite,
+        config=accelerator_config(args),
+        model_dtype=model_dtype(args),
         **extra,
     )
     return Build(program, split["done"], ids, cache_len)
@@ -474,9 +473,10 @@ def generate(generator, tokens, length):
     return torch.stack(logits)
 
 
-def compile_settings(case: Case):
-    """``(transform kwargs, compile kwargs)`` for ``case``, all but the
-    output directory."""
+def compile_args(case: Case):
+    """The command line ``case`` compiles with (``COMPILE_FLAGS``), parsed:
+    its hardware (``accelerator_config``), model dtype and the transform
+    and compile options."""
     flags = f"{COMPILE_FLAGS} --matrix_input_dtype {MATRIX_INPUTS[case.scheme]}"
     if case.double_buffered:
         flags += " --double_buffered_l2"
@@ -484,66 +484,70 @@ def compile_settings(case: Case):
         shlex.split(flags)
     )
     vars(args).update(model="tiny_llama", dump_tensors=False, debug=False)
-    config = accelerator_config(args)
-    compile_args = compile_options(args, config)
-    compile_args["bool_mask"] = case.bool_mask
-    return transform_options(args, config), compile_args
+    return args
+
+
+def compile_settings(case: Case):
+    """``(transform kwargs, compile kwargs)`` for ``case``, all but the
+    output directory; its hardware is its ``Program``'s (``build``)."""
+    args = compile_args(case)
+    options = compile_options(args)
+    options["bool_mask"] = case.bool_mask
+    return transform_options(args), options
 
 
 def compile_set(program, case: Case, out_dir, lengths, decode_tokens=1):
-    """Compile the converted decode, then a prefill per prompt length, as
-    one connected set (``transform_programs``, ``compile_programs``): each
-    prefill holds the decode's state buffers, stores the prompt in their
-    format and places them at the decode's DRAM addresses.
+    """Transform the converted program and compile its decode, then its
+    prefill at each prompt length, as one connected program
+    (``Program.compile``): each prefill holds the decode's state buffers,
+    stores the prompt in their format and places them at the decode's DRAM
+    addresses.
 
     Returns:
-        ``(decode, {length: prefill}, state)``, compiled and runnable, the
-        state being the buffers the decode writes, by name.
+        The state, the buffers the decode writes, by name.
     """
     transform_args, compile_args = compile_settings(case)
     state = program.state("decode")
+    program.transform(**transform_args)
     step = {
         "input_ids": torch.zeros(1, decode_tokens, dtype=torch.long),
         "cache_position": torch.arange(CONTEXT, CONTEXT + decode_tokens),
     }
-    stages = {"decode": Stage(program.graphs["decode"], (), step)}
+    program.compile(
+        {"decode": os.path.join(out_dir, "decode")},
+        {"decode": ((), step)},
+        **compile_args,
+    )
     for length in lengths:
-        prefill = copy.deepcopy(program.graphs["prefill"])
-        # A deep copy holds copies of the state; the program writes the
-        # decode's own.
-        for name, buffer in state.items():
-            if hasattr(prefill, name):
-                delattr(prefill, name)
-                prefill.register_buffer(name, buffer)
         prompt = {
             "input_ids": torch.zeros(1, length, dtype=torch.long),
             "cache_position": torch.arange(length),
         }
-        stages[f"prefill_{length}"] = Stage(prefill, (), prompt)
-    transform_programs(stages, **transform_args)
-    compile_programs(
-        stages,
-        {name: os.path.join(out_dir, name) for name in stages},
-        **compile_args,
-    )
-    prefills = {n: stages[f"prefill_{n}"].module for n in lengths}
-    return stages["decode"].module, prefills, state
+        program.compile(
+            {"prefill": os.path.join(out_dir, f"prefill_{length}")},
+            {"prefill": ((), prompt)},
+            **compile_args,
+        )
+    return state
 
 
-def generate_compiled(decode, prefills, tokens, length):
-    """``generate`` on the compiled programs: the prefill takes the longest
+def generate_compiled(program, tokens, length):
+    """``generate`` on the compiled stages: the prefill takes the longest
     multiple of 64 it accepts, the decode the rest token by token."""
     done = min(length, CONTEXT) // 64 * 64
     logits = []
     with single_cpu_thread():
         if done:
-            out = prefills[done](
-                input_ids=tokens[:, :done], cache_position=torch.arange(done)
+            out = program.run(
+                "prefill",
+                input_ids=tokens[:, :done],
+                cache_position=torch.arange(done),
             )[0, -1]
             if done == length:
                 logits.append(out.float().clone())
         for position in range(done, tokens.shape[1]):
-            out = decode(
+            out = program.run(
+                "decode",
                 input_ids=tokens[:, position : position + 1],
                 cache_position=torch.tensor([position]),
             )[0, -1]
@@ -599,7 +603,9 @@ def run_case(case: Case, out_dir) -> None:
         return
 
     lengths = sorted({min(n, CONTEXT) // 64 * 64 for n, _ in runs} - {0})
-    decode, prefills, state = compile_set(built.program, case, out_dir, lengths)
+    program = built.program
+    state = compile_set(program, case, out_dir, lengths)
+    decode = program.graphs["decode"]
     assert {
         name.removesuffix("_residual"): buffer.shape[2]
         for name, buffer in decode.named_buffers()
@@ -608,14 +614,14 @@ def run_case(case: Case, out_dir) -> None:
     for name in ["decode", *(f"prefill_{n}" for n in lengths)]:
         assert os.path.exists(os.path.join(out_dir, name, "model.txt"))
     for (length, tokens), expected in zip(runs, v):
-        w = generate_compiled(decode, prefills, tokens, length)
+        w = generate_compiled(program, tokens, length)
         check_close(w, expected[-w.shape[0] :], case, bit_exact=False)
         assert all(torch.isfinite(b).all() for b in state.values())
     length, tokens = next(r for r in runs if r[0] == STALE)
-    stale = generate_compiled(decode, prefills, tokens, length)
+    stale = generate_compiled(program, tokens, length)
     for buffer in state.values():
         buffer.zero_()
-    fresh = generate_compiled(decode, prefills, tokens, length)
+    fresh = generate_compiled(program, tokens, length)
     assert torch.equal(stale, fresh)
 
 
@@ -643,23 +649,22 @@ def test_decode_of_several_tokens(tmp_path):
         "cache_position": torch.arange(CONTEXT, CONTEXT + 4),
     }
 
-    def run(prefill, decode):
+    def run():
         with torch.no_grad():
-            prefill(
+            program.run(
+                "prefill",
                 input_ids=tokens[:, :CONTEXT],
                 cache_position=torch.arange(CONTEXT),
             )
-            return decode(**step).float().clone()
+            return program.run("decode", **step).float().clone()
 
-    u = run(program.graphs["prefill"], program.graphs["decode"])
+    u = run()
     program.convert()
-    v = run(program.graphs["prefill"], program.graphs["decode"])
+    v = run()
     check_close(u, v, case, bit_exact=True)
-    decode, prefills, _ = compile_set(
-        program, case, tmp_path, [CONTEXT], decode_tokens=4
-    )
+    compile_set(program, case, tmp_path, [CONTEXT], decode_tokens=4)
     with single_cpu_thread():
-        w = run(prefills[CONTEXT], decode)
+        w = run()
     check_close(w, v, case, bit_exact=False)
 
 
@@ -684,21 +689,18 @@ def test_prefill_alone(tmp_path):
     with torch.no_grad():
         u = program.run("prefill", **prompt).float().clone()
     program.convert()
-    prefill = program.graphs["prefill"]
     with torch.no_grad():
-        v = prefill(**prompt).float().clone()
+        v = program.run("prefill", **prompt).float().clone()
     check_close(u, v, case, bit_exact=True)
     transform_args, compile_args = compile_settings(case)
-    transform(prefill, (), prompt, **transform_args)
-    compile(
-        prefill,
-        (),
-        prompt,
-        output_dir=str(tmp_path / "prefill"),
+    program.transform(**transform_args)
+    program.compile(
+        {"prefill": str(tmp_path / "prefill")},
+        {"prefill": ((), prompt)},
         **compile_args,
     )
     with torch.no_grad(), single_cpu_thread():
-        w = prefill(**prompt).float()
+        w = program.run("prefill", **prompt).float()
     check_close(w, v, case, bit_exact=False)
 
 
@@ -799,16 +801,12 @@ def check_stored_prompt(case, model, stored_caches, tmp_path):
     )
     program.eval()
     program.convert()
-    stages = {
-        "decode": Stage(program.graphs["decode"], (), steps[0]),
-        "prefill": Stage(program.graphs["prefill"], (), prompt),
-    }
-    written = written_state(stages)
+    written = written_state(program)
     transform_args, compile_args = compile_settings(case)
-    transform_programs(stages, **transform_args)
-    assert not lost_writes(written, stages)
+    program.transform(**transform_args)
+    assert not lost_writes(written, program)
 
-    decode, prefill = program.graphs["decode"], program.graphs["prefill"]
+    decode = program.graphs["decode"]
     formats = decode.meta["cache_formats"]
     assert set(formats) == stored_caches
     stored = stored_buffers(formats)
@@ -825,9 +823,7 @@ def check_stored_prompt(case, model, stored_caches, tmp_path):
     for tensor in {**buffers, **residuals}.values():
         tensor.zero_()
     empty = empty_cache_fills(decode)
-    for graph in (decode, prefill):
-        install_constants(graph)
-    prefill(**prompt)
+    program.run("prefill", **prompt)
     for cache, (fmt, *_) in formats.items():
         cache_len = fetch_attr(decode, cache).shape[fmt.dim]
         chunk = (
@@ -846,7 +842,7 @@ def check_stored_prompt(case, model, stored_caches, tmp_path):
 
     prompted = {n: t.clone() for n, t in buffers.items()}
     for index, step in enumerate(steps):
-        decode(**step)
+        program.run("decode", **step)
         position = CONTEXT + index
         for cache, (fmt, *_) in formats.items():
             if fmt.residual is not None:
@@ -869,8 +865,10 @@ def check_stored_prompt(case, model, stored_caches, tmp_path):
                     before.narrow(fmt.dim, after, held.shape[fmt.dim] - after),
                 ), name
 
-    dirs = {name: os.path.join(tmp_path, name) for name in stages}
-    compile_programs(stages, dirs, **compile_args)
+    dirs = {
+        name: os.path.join(tmp_path, name) for name in ("decode", "prefill")
+    }
+    program.compile(dirs, **compile_args)
     for out_dir in dirs.values():
         assert os.path.exists(os.path.join(out_dir, "model.txt"))
 

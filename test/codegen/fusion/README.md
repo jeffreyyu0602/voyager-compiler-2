@@ -24,9 +24,9 @@ The Why column cites two READMEs by section:
 
 ## How the tests compile
 
-Each test builds its model in bf16, quantizes it under its scheme, lowers
-it with `transform()` (NHWC convs) and compiles it end to end with
-`compile()`.
+Each test builds its model in bf16 as the one stage of a `Program`,
+quantizes it under its scheme, lowers it with `Program.transform` (NHWC
+convs) and compiles it end to end with `Program.compile`.
 
 **Fusion runs unpriced, `--no-benchmark_fusion`.**
 - A merge stands when it is legal, some tiling of the merged kernel
@@ -47,7 +47,9 @@ it with `transform()` (NHWC convs) and compiles it end to end with
   columns, reducer and accumulator 0.5x) and a double-buffered
   accumulator. A test may add the fp8 residual or the im2col stem.
 - SPMM: NF4 with the outlier CSR, int6 inliers beside the lookup-table
-  weights, at 64x64.
+  weights, at 64x64. The hand-built sparse GEMM's weight is stored as an
+  MXNF4 conversion stores it (`MxNf4Weight`): 4-bit indices into the
+  16-entry int6 table, with its block scales.
 - BF (bf16) and F8 (FP8 per-tensor) at 64x64.
 - MF4 (MXFP4, block 32) at 32x32, training only. Training under F8 uses
   delayed scaling and e5m2 gradients.
@@ -183,7 +185,7 @@ iteration space.
 | R2.5 | NF4 basic, downsample and identity blocks with the fp8 residual | no grouping claimed; numerics and DRAM checked | — |
 | R2.5 | NF4 basic block into the next conv, fp8 residual: the sum has one output | the second conv, the residual's dequantize, the add, the relu and the next conv's qmx are one kernel | The fp8 dequantize and add ride the matrix pass when the sum has one output (Voyager README, Placement: dequantize on the input side) |
 | R2.6 | eager scores `softmax(q@kᵀ*s + mask)` (BF) | one kernel | The scale and mask ride; the softmax follows |
-| R2.11, 2 cases | `y = x*2; return l(y), y*3`, K = 512, N = 512 and 256 (BF) | one kernel; the search cuts N; passes `V[mul]` every step → `V[mul]` (`y*3`) on the last N step only → `M[linear]` every step; `y*3` written once | `y*3` reads `y` along K and nothing the result reaches, so it runs beside the GEMM on the input's tiles, once per tile: on the last N step, where its tile is stored (fusion README, Fusion Pattern: Ops beside a matrix op; Voyager README, What rides a matrix op: Operands) |
+| R2.11, 2 cases | `y = x*2; return l(y), y*3`, K = 512, N = 512 and 1024 (BF) | one kernel; the search cuts N; passes `V[mul]` every step → `V[mul]` (`y*3`) on the last N step only → `M[linear]` every step; `y*3` written once | `y*3` reads `y` along K and nothing the result reaches, so it runs beside the GEMM on the input's tiles, once per tile: on the last N step, where its tile is stored (fusion README, Fusion Pattern: Ops beside a matrix op; Voyager README, What rides a matrix op: Operands) |
 | R2.11 | `matmul(x*2, w), w*3`, x `[128, 512]`, w `[512, 256]` (BF) | one kernel; `w*3` written once | The layout here stores the weight `[K, N]` as `w` is: the matmul loads plain tiles of `w`, which a pass beside it reads (fusion README, Ops beside a matrix op) |
 | R2.11 | `matmul(x*2, w.t()), w*3`, x `[128, 512]`, w `[256, 512]` (BF) | two kernels; `w*3` NOT BUILT, legal passes ("its weight, loaded transposed") | The layout here stores the weight `[K, N]`, so the matmul's load transposes `w`: `w*3` would read a transposed tile, not a plain tile of `w`. A chain on a weight loaded as stored (`matmul(x*2, w), w*3` here) merges (fusion README, Ops beside a matrix op) |
 | R2.11 | `y = x*2; return l(y), amax(abs(y), -1, keepdim)`, K = N = 512 (BF) | one kernel; the search cuts N; the amax written once | A reduction beside the GEMM runs on the last N step of each row tile |
