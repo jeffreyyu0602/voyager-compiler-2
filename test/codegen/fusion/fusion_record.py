@@ -274,12 +274,11 @@ def numerics_failures(run):
     """The results the compiled graph computes otherwise than the
     uncompiled one, graded by the ``--debug`` check's rule
     (``kernel_check.grade_outputs``): each output as its logical dtype, MX
-    codes with their scales, an output of an op that quantizes inside
-    itself with one code of that format forgiven, at the limit of what the
-    graph computes in."""
+    codes with their scales, at the limit of what the graph computes
+    in."""
     grades = kernel_check.grade_outputs(run.grading, run.reference, run.values)
     return [
-        f"result {index}: {result.describe()}"
+        f"result {index}: {result.detail}"
         for index, result in enumerate(grades)
         if not result.passed
     ]

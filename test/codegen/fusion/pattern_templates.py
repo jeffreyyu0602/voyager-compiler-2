@@ -872,7 +872,7 @@ def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
 
     with torch.no_grad():
         _install_deferred_constants(graph_module)
-        grading = kernel_check.output_grading(graph_module, inputs)
+        grading = kernel_check.output_grading(graph_module)
         state = _held_values(graph_module)
         reference, reference_inputs, reference_state = _run_on_copies(
             graph_module, inputs

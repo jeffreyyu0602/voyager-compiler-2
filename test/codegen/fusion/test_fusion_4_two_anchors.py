@@ -93,9 +93,7 @@ def test_flash_attention_is_a_kernel_of_its_own_bf16(tmp_path):
 
 def test_flash_attention_with_an_int1_causal_mask(tmp_path):
     """R4.1 (J3): under MXNF4 with ``--bool_mask`` the causal mask table is
-    read as int1; the attention stays a kernel of its own.  Its numerics
-    forgive one code step of the probabilities the op quantizes inside
-    (``kernel_check.inner_step``)."""
+    read as int1; the attention stays a kernel of its own."""
     case = Case(
         "R4.1: flash attention, causal int1 mask",
         lambda: Pointwise(attention),

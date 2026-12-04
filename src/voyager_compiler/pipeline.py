@@ -42,12 +42,7 @@ from voyager_compiler.codegen import (
     store_prompt_chunks,
     tabulate_unsupported_ops,
 )
-from voyager_compiler.codegen.bufferize import (
-    bufferize_graph,
-    grade_grouped_outputs,
-    grade_groups,
-    record_kernel_values,
-)
+from voyager_compiler.codegen.bufferize import NumericsCheck, bufferize_graph
 from voyager_compiler.codegen.emit import (
     flush_tensor_files,
     gen_code_bufferized,
@@ -138,13 +133,11 @@ def transform(
             ``"NCHW,OIHW->NCHW"`` (PyTorch's) or ``"NHWC,HWIO->NHWC"``,
             which stores the feature maps of the convs, the 2-D pools and
             the ops connected to them channels-last (a grouped conv's weight
-            stays OIHW).  GEMM operands are not affected; they follow
-            ``gemm_layout`` and ``gemv_layout``.
+            stays OIHW).
         gemm_layout: The layout of a matrix-matrix GEMM in einsum form, in
             C (contraction), K (output features) and X (tokens):
             ``"xc,kc->xk"`` (PyTorch's) or ``"xc,ck->xk"`` (the weight
-            [contraction, out]).  A target that stores the activations
-            otherwise does so in its own rewrites (``Backend.transform``).
+            [contraction, out]).
         gemv_layout: The layout of a matrix-vector GEMM (a single activation
             row): ``"xc,kc->xk"`` or ``"xc,ck->xk"``.
         keep_fp32: ``False`` computes in 16-bit float where the model casts
@@ -350,17 +343,9 @@ def compile(
             tensors in each program and what the programs compiled before
             it store, read by ``fuse_kernels`` and ``plan_memory``; None
             for a program compiled alone.
-        check_kernels: Grade fusion and bufferization: run the graph on
-            the inputs before and after ``fuse_kernels``, grade each value
-            fusion made against the one it replaces, every fused kernel
-            run on the values its original ops read (``grade_groups``),
-            and print each grouped output against the ungrouped one's
-            (``grade_grouped_outputs``); then run each kernel's nest on
-            the values its operands held in the grouped run and grade
-            every kernel result against the grouped kernel's
-            (``KernelValues.grades``, ``grade``).  It runs the program
-            three times in the FX interpreter, and each fused kernel once
-            more.
+        check_kernels: Grade each value fusion made and each kernel's
+            results against the values they replace (``NumericsCheck``).
+            A result beyond its limit is printed; any other error raises.
         replay: The kernels a decisions file records for ``model``
             (``fuse_kernels``' ``replay``), or ``None``.  What the replay
             took is printed (``ReplayLog.lines``) and written into
@@ -388,21 +373,18 @@ def compile(
     backend = config.backend()
     # Read by the estimator, which sees no attention once kernels are built.
     model.meta["kv_cache_buffers"] = kv_cache_buffers(model)
-    unfused = None
-    if check_kernels:
+    check = NumericsCheck(flatten_args) if check_kernels else None
+    if check is not None:
         # The graph runs on real values: its deferred constants are
         # computed now rather than before the emitter.
         install_constants(model)
-        unfused = record_kernel_values(model, flatten_args)
+        check.before_fusion(model)
     fusion = fuse_kernels(model, tiler, benchmark_fusion, stored, replay)
-    group_grades = None
-    if check_kernels:
+    if check is not None:
         # Graded before the grouped run, so the two runs' values are
         # never held together.
         install_constants(model)
-        group_grades = grade_groups(model, unfused, fusion.stands_for)
-        transformed_outputs = unfused.outputs
-        del unfused
+        check.after_fusion(model, fusion.stands_for)
     # Taken now, while every kernel still carries its ``TileResult``.
     kernels = kernel_table(model, fusion, config.frequency)
     table = {"kernels": kernels}
@@ -421,18 +403,12 @@ def compile(
             "Kernel passes:\n%s",
             passes_text(model, tiler.model.internal_passes),
         )
-    recorded = None
-    if check_kernels:
-        recorded = record_kernel_values(model, flatten_args)
-        grade_grouped_outputs(recorded, transformed_outputs)
-        recorded.group_grades = group_grades
-        model.meta["kernel_values"] = recorded
-    bufferize_graph(model, config, recorded)
-    if recorded is not None:
-        # The node values are the grouped graph's, which bufferization
-        # just rewrote: only the outputs and the errors are kept.
-        recorded.values.clear()
-        recorded.before_writes.clear()
+    if check is not None:
+        check.after_tiling(model)
+    bufferize_graph(model, config, check)
+    if check is not None:
+        check.release()
+        model.meta["kernel_values"] = check.values
     model.meta["memory_plan"] = plan_memory(
         model, config, flatten_args, planned, stored
     )

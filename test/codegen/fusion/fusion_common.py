@@ -16,7 +16,6 @@ import torch
 import torch.nn.functional as F
 from google.protobuf import text_format
 from torch._subclasses.fake_tensor import FakeTensor
-from torch.utils._pytree import tree_flatten
 
 from voyager_compiler import (
     DerivedQuantizationSpec,
@@ -850,7 +849,7 @@ def _assert_graded(want, got, limit, what):
     """``got`` passes ``kernel_check.grade`` against ``want``, graded as
     its tensor dtype at ``limit``."""
     result = kernel_check.grade(want, got, want.dtype, limit)
-    assert result.passed, f"{what} otherwise: {result.describe()}"
+    assert result.passed, f"{what} otherwise: {result.detail}"
 
 
 def compile_and_read(
@@ -971,8 +970,7 @@ def compile_lowered_and_read(
     graph_module = program.graphs[STAGE]
     with torch.no_grad():
         install_deferred_constants(graph_module)
-        flat_inputs, _ = tree_flatten((inputs, kwargs))
-        grading = kernel_check.output_grading(graph_module, flat_inputs)
+        grading = kernel_check.output_grading(graph_module)
         initial = _snapshot(graph_module)
         reference_inputs = _cloned(inputs)
         reference = _as_tuple(graph_module(*reference_inputs, **kwargs))
@@ -1026,7 +1024,7 @@ def assert_graded_outputs(grading, expected, built):
     assert len(expected) == len(built)
     grades = kernel_check.grade_outputs(grading, expected, built)
     failing = [
-        f"result {index}: {grade.describe()}"
+        f"result {index}: {grade.detail}"
         for index, grade in enumerate(grades)
         if not grade.passed
     ]

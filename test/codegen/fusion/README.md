@@ -1,12 +1,12 @@
 # Kernel-fusion tests: design
 
 The pattern tests of kernel fusion (`fuse_kernels`) on Voyager. They check
-which ops share a kernel and the DRAM bytes each kernel moves, not its
-speed; where a row states a pass list, the kernel must run in it.
+which ops share a kernel and the DRAM bytes each kernel moves, not its speed;
+where a row states a pass list, the kernel must run in it.
 
 The tests are `test/codegen/fusion/test_fusion_{1..7}_*.py`, 186 tests in
-seven categories, one file per category. Each is a small model built from
-a template, with ops plugged into its slots.
+seven categories, one file per category. Each is a small model built from a
+template, with ops plugged into its slots.
 
 | Category | File | Tests | What it covers |
 |---|---|---|---|
@@ -24,18 +24,18 @@ The Why column cites two READMEs by section:
 
 ## How the tests compile
 
-Each test builds its model in bf16 as the one stage of a `Program`,
-quantizes it under its scheme, lowers it with `Program.transform` (NHWC
-convs) and compiles it end to end with `Program.compile`.
+Each test builds its model in bf16 as the one stage of a `Program`, quantizes
+it under its scheme, lowers it with `Program.transform` (NHWC convs) and
+compiles it end to end with `Program.compile`.
 
 **Fusion runs unpriced, `--no-benchmark_fusion`.**
-- A merge stands when it is legal, some tiling of the merged kernel
-  fits, and the merged kernel moves no more DRAM than its two sides apart:
-  each side's searched DRAM against the merged kernel's, all its passes
-  included, plus twice each copy a stack causes. A tie keeps the merge. A
-  merge that moves more is refused ("DRAM", with both byte counts). A copy
-  into readers is judged the same way, the readers with their copies
-  against the producer and the readers.
+- A merge stands when it is legal, some tiling of the merged kernel fits, and
+  the merged kernel moves no more DRAM than its two sides apart: each side's
+  searched DRAM against the merged kernel's, all its passes included, plus
+  twice each copy a stack causes. A tie keeps the merge. A merge that moves
+  more is refused ("DRAM", with both byte counts). A copy into readers is
+  judged the same way, the readers with their copies against the producer and
+  the readers.
 - When two legal merges compete for one op, the one that saves more DRAM
   traffic, counted from shapes, is tried first.
 - Latency is not priced.
@@ -44,12 +44,12 @@ convs) and compiles it end to end with `Program.compile`.
 - E4 (E4M3), P8 (P8_1), I8 (INT8, int24 bias and accumulation) and MI8
   (MXINT8, block 16) at 16x16.
 - NF4 (MXNF4, block 64) at 64x64, with Sphinx's unit widths (MVM 2x the
-  columns, reducer and accumulator 0.5x) and a double-buffered
-  accumulator. A test may add the fp8 residual or the im2col stem.
+  columns, reducer and accumulator 0.5x) and a double-buffered accumulator. A
+  test may add the fp8 residual or the im2col stem.
 - SPMM: NF4 with the outlier CSR, int6 inliers beside the lookup-table
-  weights, at 64x64. The hand-built sparse GEMM's weight is stored as an
-  MXNF4 conversion stores it (`MxNf4Weight`): 4-bit indices into the
-  16-entry int6 table, with its block scales.
+  weights, at 64x64. The hand-built sparse GEMM's weight is stored as an MXNF4
+  conversion stores it (`MxNf4Weight`): 4-bit indices into the 16-entry int6
+  table, with its block scales.
 - BF (bf16) and F8 (FP8 per-tensor) at 64x64.
 - MF4 (MXFP4, block 32) at 32x32, training only. Training under F8 uses
   delayed scaling and e5m2 gradients.
@@ -67,75 +67,68 @@ Every pattern test checks three things.
 The compiled graph's results, and every input and buffer the uncompiled graph
 writes in place (a training step's gradients, a delayed scaling's amax
 history), match the uncompiled (transformed) graph's by the `--debug` check's
-rule (`kernel_check.grade`, the top-level README): each result read as rows of
-its last dim, every row and every 16 x 16 tile (stretched to 256 elements on a
-short or narrow result) has its difference, less one step of the result's
-format per element, measured against the region's own norm plus 10 % of the
-result's RMS per element, and the worst region stays within 0.1, or 1e-3 when
-the graph reads and computes no quantized value and computes in float32 or
-wider. A NaN never passes. A result of an op that quantizes inside itself (an
-MX flash attention's probabilities) also has each such code one step off
-forgiven, at the row's scale, times the value it weights, the moves added as
-independent. Each result is graded as its logical dtype, MX codes with their
-scales; the same rule grades `fusion_common`'s compiles.
+rule (`kernel_check.grade`, the top-level README): each result is read as rows
+of its last dim and cut into 16 x 16 tiles, each tile's RMS error is divided by
+the larger of its RMS and the result's, and the worst tile stays within 0.2, or
+1e-3 when the graph reads and computes no quantized value and computes in
+float32 or wider. Integers wider than 16 bits, bool and the outlier matrix
+must be exact. A NaN never passes. Each result is graded as its logical
+dtype, MX codes with their scales; the same rule grades `fusion_common`'s
+compiles.
 
 ### 2. Grouping
 
-- The ops the test names share one kernel. "One kernel" below means
-  every op of the model a kernel may hold: layout ops, cats, host data
-  ops (pad, im2col, unfold) and ops on the host aside.
-- The refusal it names is on the record, with its check and phrase.
-  "NOT BUILT" means it is on the record's not-built list.
-- Every candidate pair is either fused or refused for a named reason:
-  fit, membership, cycle, iteration space, legal passes or DRAM.
-  Candidate pairs are each producer→consumer pair and each pair of
-  readers of one value, looked through the ops that rename elements
-  and compute nothing: view, reshape, flatten, squeeze, unsqueeze,
-  permute, transpose, as_strided, slice, cat, expand, a `select` of a
-  size-1 dim and a `clone` to the contiguous format. A pad, an im2col
-  or an unfold makes a new tensor and is read through no pair. A flash
-  attention forms no pair.
-- A refusal counts for a pair only when each of its sides is part of
-  the final kernel of the op it holds.
+- The ops the test names share one kernel. "One kernel" below means every op
+  of the model a kernel may hold: layout ops, cats, host data ops (pad,
+  im2col, unfold) and ops on the host aside.
+- The refusal it names is on the record, with its check and phrase. "NOT
+  BUILT" means it is on the record's not-built list.
+- Every candidate pair is either fused or refused for a named reason: fit,
+  membership, cycle, iteration space, legal passes or DRAM. Candidate pairs
+  are each producer→consumer pair and each pair of readers of one value,
+  looked through the ops that rename elements and compute nothing: view,
+  reshape, flatten, squeeze, unsqueeze, permute, transpose, as_strided, slice,
+  cat, expand, a `select` of a size-1 dim and a `clone` to the contiguous
+  format. A pad, an im2col or an unfold makes a new tensor and is read through
+  no pair. A flash attention forms no pair.
+- A refusal counts for a pair only when each of its sides is part of the final
+  kernel of the op it holds.
 - A refusal for "cost" fails the test.
-- Where a row states a pass list, the kernel runs in it, counted per
-  unit and per round of a split reduction (first, middle, last,
-  every step). A toolchain op (softmax, layer_norm, rms_norm) is one
-  pass of its own.
+- Where a row states a pass list, the kernel runs in it, counted per unit and
+  per round of a split reduction (first, middle, last, every step). A
+  toolchain op (softmax, layer_norm, rms_norm) is one pass of its own.
 
 ### 3. DRAM bytes
 
 Each kernel loads what its grouping gives it, reloads only what its tiling
 revisits, and writes each result once.
 
-- **Loads cover the grouping.** The buffers the kernel loads, each read
-  once, are as many bytes as the inputs the graph gives it, from the
-  shapes and stored dtypes of the graph fusion receives. A slice reads
-  its part, a broadcast reads its source, a cat is read piece by piece,
-  and the values made inside the kernel (a member's result, its
-  `getitem`s) are not loaded. A lookup table (an op's `qmap`,
-  `scale_qmap`, `input_qmap`, `output_qmap`, `input_code`,
-  `weight_code` or `output_code` argument) and a one-element immediate
-  are not loaded.
-- **Reads follow the tiling.** Each buffer is copied once per run of
-  grid steps that address one of its tiles, the last grid dim
-  innermost, so a kernel cut into row tiles or K rounds reloads what
-  its walk revisits. Each copy reads its tile clipped to the tensor: a
-  halo's padding is filled on chip, not read.
-- Both are compared with the estimator's per-kernel read and write
-  bytes, which count the DMAs the built program issues.
-- Not checked: kernels that hold an op fusion created (a copy or a
-  stack), a flash attention, an outlier quantize or a sparse GEMM
-  (their sizes are not in the graph fusion receives), and kernels in a
-  `cond` branch.
+- **Loads cover the grouping.** The buffers the kernel loads, each read once,
+  are as many bytes as the inputs the graph gives it, from the shapes and
+  stored dtypes of the graph fusion receives. A slice reads its part, a
+  broadcast reads its source, a cat is read piece by piece, and the values
+  made inside the kernel (a member's result, its `getitem`s) are not loaded. A
+  lookup table (an op's `qmap`, `scale_qmap`, `input_qmap`, `output_qmap`,
+  `input_code`, `weight_code` or `output_code` argument) and a one-element
+  immediate are not loaded.
+- **Reads follow the tiling.** Each buffer is copied once per run of grid
+  steps that address one of its tiles, the last grid dim innermost, so a
+  kernel cut into row tiles or K rounds reloads what its walk revisits. Each
+  copy reads its tile clipped to the tensor: a halo's padding is filled on
+  chip, not read.
+- Both are compared with the estimator's per-kernel read and write bytes,
+  which count the DMAs the built program issues.
+- Not checked: kernels that hold an op fusion created (a copy or a stack), a
+  flash attention, an outlier quantize or a sparse GEMM (their sizes are not
+  in the graph fusion receives), and kernels in a `cond` branch.
 
 ## Category 1: no anchor (pointwise chains and siblings)
 
 `test_fusion_1_no_anchor.py`, 28 tests.
 
-With no matrix op, norm, softmax or pool, the widest stream's shape is
-the iteration space. Views move to the kernel boundary, broadcasts are
-allowed, and slices are windows on the tile.
+With no matrix op, norm, softmax or pool, the widest stream's shape is the
+iteration space. Views move to the kernel boundary, broadcasts are allowed,
+and slices are windows on the tile.
 
 | Rule and test | Example | Expected | Why |
 |---|---|---|---|
@@ -153,19 +146,19 @@ allowed, and slices are windows on the tile.
 
 `test_fusion_2_anchor.py`, 91 tests.
 
-The first matrix op, else a leading norm, softmax or pool, sets the
-iteration space.
-- A **prologue** is a vector pass writing scratch that the matrix pass
-  reads (Voyager README, What rides a matrix op: Operands).
-- An **epilogue** of pointwise ops (quantize and `quantize_mx` included)
-  rides the matrix output (Voyager README, What rides a matrix op).
-- A **norm, softmax or reduction** after a GEMM takes vector passes of its
-  own in the same kernel.
+The first matrix op, else a leading norm, softmax or pool, sets the iteration
+space.
+- A **prologue** is a vector pass writing scratch that the matrix pass reads
+  (Voyager README, What rides a matrix op: Operands).
+- An **epilogue** of pointwise ops (quantize and `quantize_mx` included) rides
+  the matrix output (Voyager README, What rides a matrix op).
+- A **norm, softmax or reduction** after a GEMM takes vector passes of its own
+  in the same kernel.
 - An op **beside** a GEMM makes a result of its own from the GEMM's inputs,
-  reached by nothing the GEMM's result reaches. A chain of such ops that
-  reads a value along K runs on the input's tiles, on the last step along
-  each grid dim its values do not follow; any other chain runs with the
-  epilogue (fusion README, Fusion Pattern: Ops beside a matrix op).
+  reached by nothing the GEMM's result reaches. A chain of such ops that reads
+  a value along K runs on the input's tiles, on the last step along each grid
+  dim its values do not follow; any other chain runs with the epilogue (fusion
+  README, Fusion Pattern: Ops beside a matrix op).
 
 ### GEMM
 

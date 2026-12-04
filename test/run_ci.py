@@ -195,15 +195,21 @@ _LLM = (
     "--context_length 1024 --num_hidden_layers 1 --quantize_attention_mask "
     + _FP16
 )
+# ``--qconfig`` takes the prefill's table, then the decode's.  The decode's:
 # NF4 weights under int6 activations.
 _A_INT6 = "mxlut4_int6_e5m3_a_int6"
 _A_INT6_INPUTS = " --matrix_input_dtype lut4_to_int6 int6"
-_LLM_MP = _LLM + " --qconfig " + _A_INT6 + _A_INT6_INPUTS
-# The prefill sets each linear's outliers aside (an outlier CSR and SpMM);
-# the decode's GEMVs stay dense, under int6 activations.  An outlier CSR has
-# one consumer GEMM: the linears reading one input are merged before
-# quantization.  The outlier threshold is calibrated.
-_LLM_SPMM = (
+# The prefill's: NF4 linears, int6 attention and lm_head activation.
+_LLM_MP = (
+    _LLM
+    + f" --qconfig mxlut4_int6_e5m3_attn_head_int6 {_A_INT6}"
+    + _A_INT6_INPUTS
+)
+# The prefill's: the same, with each linear's outliers set aside (an outlier
+# CSR and SpMM).  An outlier CSR has one consumer GEMM: the linears reading
+# one input are merged before quantization.  The outlier threshold is
+# calibrated.
+_LLM_OUTLIER_FILTER = (
     _LLM
     + f" --qconfig mxlut4_int6_e5m3_outlier {_A_INT6} --merge_linears "
     + _CALIBRATE
@@ -213,9 +219,6 @@ _LLM_SPMM = (
 _BOOL_MASK = " --bool_mask"
 # A KIVI cache: 2-bit chunks plus a 128-position full-precision residual.
 _KIVI = " --kv_cache kivi --residual_length 128"
-# A causal LM's decode stage: the decode step with the prefill that fills
-# its cache, as one connected program.
-_DECODE = " --stage decode"
 _LLM_TRAIN = (
     "--stage training --context_length 1024 --num_hidden_layers 1 " + _FP16
 )
@@ -268,7 +271,7 @@ def _label(command):
 # of the eager QKᵀ, softmax and PV kernels.
 _SDPA = " --attn_implementation sdpa"
 # The networks whose commands get that twin.
-_SDPA_TWINNED = ("llama_decode",)
+_SDPA_TWINNED = ("llama",)
 
 
 def _with_sdpa_twins(commands):
@@ -317,27 +320,27 @@ _PROBE_TRAINING_SCHEMES = ("BF16", "FP8", "MXFP4")
 # The end-to-end models whose inference commands export attention as sdpa.
 # A training step exports it eager: there is no fused attention backward.
 _SDPA_MODELS = ("nemotron-asr-0.6b", "nemotron-3-nano-4b")
-# Each end-to-end model, the stage it compiles ("" for every stage its
-# family has: a language model's prefill and decode, as one connected
-# program) and its extra flags.
+# Each end-to-end model and its extra flags.  Its inference compiles every
+# stage its family has: a language model's prefill and decode, as one
+# connected program.
 _PROBES = (
-    ("convnextv2-large", "", ""),
-    ("modernbert-large", "", ""),
-    ("whisper-large-v3", "", ""),
-    ("nemotron-asr-0.6b", "", ""),
-    ("sdxl-base-1.0", "", ""),
-    ("flux-3-klein", "", ""),
-    ("diffusiongemma-26b-a4b", "", ""),
-    ("smolvla", "", ""),
-    ("gpt-oss-20b", "decode", _PROBE_LM),
-    ("gemma-4-e4b", "decode", _PROBE_LM),
-    ("deepseek-r1", "decode", _PROBE_LM),
-    ("glm-5", "decode", _PROBE_LM),
-    ("nanowhale-100m", "decode", _PROBE_LM),
-    ("qwen3.5-9b", "", _PROBE_LM),
-    ("rwkv7-g1l", "", _PROBE_LM),
-    ("lfm3-1.7b", "", _PROBE_LM),
-    ("nemotron-3-nano-4b", "", _PROBE_LM),
+    ("convnextv2-large", ""),
+    ("modernbert-large", ""),
+    ("whisper-large-v3", ""),
+    ("nemotron-asr-0.6b", ""),
+    ("sdxl-base-1.0", ""),
+    ("flux-3-klein", ""),
+    ("diffusiongemma-26b-a4b", ""),
+    ("smolvla", ""),
+    ("gpt-oss-20b", _PROBE_LM),
+    ("gemma-4-e4b", _PROBE_LM),
+    ("deepseek-r1", _PROBE_LM),
+    ("glm-5", _PROBE_LM),
+    ("nanowhale-100m", _PROBE_LM),
+    ("qwen3.5-9b", _PROBE_LM),
+    ("rwkv7-g1l", _PROBE_LM),
+    ("lfm3-1.7b", _PROBE_LM),
+    ("nemotron-3-nano-4b", _PROBE_LM),
 )
 # The end-to-end models whose training step compiles.
 _PROBE_TRAINING = ("nanowhale-100m", "nemotron-3-nano-4b")
@@ -396,50 +399,50 @@ COMMANDS = (
     ]
     + _with_sdpa_twins(
         [
-            # -- Llama inference: the decode stage --
+            # -- Llama inference: the prefill and the decode step --
+            # Prefill and decode: all NF4.
+            Command("clm", "MXNF4", "64,64", "llama", _LLM + _BOOL_MASK),
+            # Prefill: NF4 linears, int6 attention and lm_head activation.
+            # Decode: NF4 weights under int6 activations, a KIVI cache.
             Command(
                 "clm",
                 "MXNF4",
                 "64,64",
-                "llama_decode",
-                _LLM + _DECODE + _BOOL_MASK,
+                "llama_mp",
+                _LLM_MP + _KIVI + _BOOL_MASK,
             ),
+            # Prefill: NF4 linears with outliers set aside, int6 attention
+            # and lm_head activation.  Decode: NF4 weights under int6
+            # activations, a KIVI cache.
             Command(
                 "clm",
                 "MXNF4",
                 "64,64",
-                "llama_decode_mp_kivi",
-                _LLM_MP + _DECODE + _KIVI + _BOOL_MASK,
+                "llama_outlier_filter",
+                _LLM_OUTLIER_FILTER + _KIVI + _BOOL_MASK,
             ),
-            Command(
-                "clm",
-                "MXNF4",
-                "64,64",
-                "llama_decode_spmm",
-                _LLM_SPMM + _DECODE + _BOOL_MASK,
-            ),
-            # An unquantized KV cache stays whole.
-            Command("clm", "BF16", "64,64", "llama_decode", _LLM + _DECODE),
+            # Prefill and decode: BF16; an unquantized KV cache stays whole.
+            Command("clm", "BF16", "64,64", "llama", _LLM),
         ]
     )
     + [
         # -- training: one AdamW step, compiled into gradient/, update/ --
-        Command("clm", "BF16", "64,64", "llama_train", _LLM_TRAIN),
+        Command("clm", "BF16", "64,64", "llama_training", _LLM_TRAIN),
         Command(
             "clm",
             "BF16",
             "64,64",
-            "llama_train_autocast",
+            "llama_training_amp",
             _LLM_TRAIN_AUTOCAST,
         ),
         Command(
             "clm",
             "FP8",
             "64,64",
-            "llama_train",
+            "llama_training",
             _LLM_TRAIN + " " + _CALIBRATE + _TRAINING_MATRIX_INPUTS["FP8"],
         ),
-        Command("clm", "MXFP4", "32,32", "llama_train", _LLM_TRAIN),
+        Command("clm", "MXFP4", "32,32", "llama_training", _LLM_TRAIN),
     ]
     + [
         _probe(model, scheme, "training", _PROBE_TRAIN)
@@ -448,8 +451,8 @@ COMMANDS = (
     ]
     # -- end-to-end models --
     + [
-        _probe(model, scheme, stage, extra)
-        for model, stage, extra in _PROBES
+        _probe(model, scheme, "", extra)
+        for model, extra in _PROBES
         for scheme in _PROBE_SCHEMES
     ]
 )
@@ -483,12 +486,16 @@ REPORT_LINE = re.compile(
     r"accelerator_latency=(?P<accelerator_latency>\d+)"
 )
 # What ``compile_model.py --debug`` prints per program: its compiled
-# kernels' results and how many fail, whether each transformed output is
-# within the region limit (information), and each state a transformed
-# program no longer writes.
+# kernels' results and how many fail, each finding (a result beyond its
+# limit), whether each transformed output is within the limit
+# (information), and each state a transformed program no longer writes;
+# then its verdict.
 KERNELS_LINE = re.compile(
-    r"^(?:PASS|FAIL) \S+: (\d+) kernel results, (\d+) failing$", re.M
+    r"^(?:PASS|WARN) \S+: (\d+) kernel results, (\d+) failing$", re.M
 )
+# A finding, printed under ``kernel_check.BEYOND_LIMIT``.
+FINDING_LINE = re.compile(r"^  (BEYOND LIMIT .*)$", re.M)
+VERDICT_LINE = re.compile(r"^Numerics check: (match|warnings|failed)", re.M)
 OUTPUT_LINE = re.compile(
     r"^INFO transformed \S+ output \d+ \((within|beyond) limit\)", re.M
 )
@@ -526,8 +533,8 @@ def matches(label, pattern):
     ``bert`` but not ``mobilebert_encoder``, while ``mobilebert`` still
     selects ``mobilebert_encoder`` and ``resnet`` selects both resnets); a
     ``a/b`` token matches as an anchored path whose last segment is a
-    prefix and whose others are whole (``llama_decode/BF16`` does not
-    select ``llama_decode_sdpa/BF16/64x64``).
+    prefix and whose others are whole (``llama/BF16`` does not select
+    ``llama_sdpa/BF16/64x64``).
     """
     segs = label.lower().split("/")
     parts = pattern.lower().strip("/").split("/")
@@ -594,9 +601,10 @@ class Build:
     """One command compiled.
 
     Attributes:
-        status: ``ok``; ``error`` (it exited non-zero); ``no_output`` (it
+        status: ``ok``; ``warnings`` (its ``--debug`` check has
+            findings); ``error`` (it exited non-zero); ``no_output`` (it
             wrote no ``model.txt``); or ``numeric_drift`` (its ``--debug``
-            check failed).
+            check failed or printed no verdict).
         dest: Its output folder.
         log: Its run.log.
         report: The predicted ``total_latency``, ``dram_read``,
@@ -761,14 +769,18 @@ def compile_command(command, run_dir, args, extra=()):
     log = (dest / "run.log").read_text()
     found = REPORT_LINE.search(log)
     report = found.groupdict() if found else None
+    verdict = VERDICT_LINE.search(log)
+    verdict = verdict.group(1) if verdict else None
     if code != 0:
         status = "error"
     elif not outputs(dest, ("model.txt",)):
         status = "no_output"
-    elif "Results match" not in log:
-        status = "numeric_drift"
-    else:
+    elif verdict == "match":
         status = "ok"
+    elif verdict == "warnings":
+        status = "warnings"
+    else:
+        status = "numeric_drift"
     return Build(status, dest, log, report)
 
 
@@ -801,14 +813,16 @@ def numeric_findings(build, expected_failure=""):
 
     Returns:
         ``compiled``; ``error`` (the end of its run.log) when it did not
-        compile; else ``verified`` (its ``--debug`` check held),
-        ``kernels`` (``[passing, total]`` of the compiled kernels'
-        results), ``outputs`` (``[within, total]``: the transformed
-        programs' outputs within the region limit, information only),
-        ``lost_writes`` (each state a transformed program no longer writes)
-        and ``connected`` (the connected check's violations); and its
-        ``verdict``: PASS when it compiled, verified and connected, else
-        FAILED, or XFAIL / XPASS against ``expected_failure``.
+        compile; else ``verified`` (its ``--debug`` check held, findings
+        aside), ``kernels`` (``[passing, total]`` of the compiled kernels'
+        results), ``findings`` (each result beyond its limit), ``outputs``
+        (``[within, total]``: the transformed programs' outputs within the
+        limit, information only), ``lost_writes`` (each state a
+        transformed program no longer writes) and ``connected`` (the
+        connected check's violations); and its ``verdict``: PASS when it
+        compiled, verified with no finding and connected, WARN (passed
+        with warnings) when only findings stand against it, else FAILED,
+        or XFAIL / XPASS against ``expected_failure``.
     """
     found = {"compiled": not build.broken}
     if build.broken:
@@ -819,13 +833,16 @@ def numeric_findings(build, expected_failure=""):
     kernels = [(int(t), int(f)) for t, f in KERNELS_LINE.findall(build.log)]
     total = sum(t for t, _ in kernels)
     grades = OUTPUT_LINE.findall(build.log)
-    found["verified"] = build.status == "ok"
+    found["verified"] = build.status in ("ok", "warnings")
     found["kernels"] = [total - sum(f for _, f in kernels), total]
+    found["findings"] = FINDING_LINE.findall(build.log)
     found["outputs"] = [grades.count("within"), len(grades)]
     found["lost_writes"] = LOST_WRITE_LINE.findall(build.log)
     found["connected"] = connected_violations(build.dest)
-    passed = found["verified"] and not found["connected"]
-    found["verdict"] = "PASS" if passed else "FAILED"
+    if not found["verified"] or found["connected"]:
+        found["verdict"] = "FAILED"
+    else:
+        found["verdict"] = "WARN" if build.status == "warnings" else "PASS"
     if expected_failure:
         found["verdict"] = "XPASS"
     return found
@@ -915,7 +932,7 @@ def check_entry(command, run_dir, args):
 def report_lines(results):
     """The report: one line per entry with its build, numeric verdict,
     kernels and outputs passing, connected-check violations and replay
-    comparison."""
+    comparison, and under an entry passed with warnings each finding."""
     lines = []
     for label, entry in results.items():
         found = entry.get("numerics", {"verdict": entry["status"]})
@@ -930,6 +947,7 @@ def report_lines(results):
             error = found["error"][-1] if found["error"] else ""
             line += f" does not compile: {error}"
         lines.append(line)
+        lines += [f"    finding: {f}" for f in found.get("findings", [])]
         replay = entry.get("baseline")
         if isinstance(replay, dict) and replay["compiled"]:
             cost = replay["cost"]
@@ -947,7 +965,7 @@ def report_lines(results):
 
 def failed(entry):
     """Whether an entry fails the run: it does not compile, or fails its
-    numeric check."""
+    numeric check (an entry passed with warnings does not)."""
     verdict = entry.get("numerics", {}).get("verdict")
     return entry["status"] in BROKEN or verdict == "FAILED"
 
@@ -979,8 +997,17 @@ def run(args, out, commands):
     results = {_label(c): results[_label(c)] for c in commands}
     (run_dir / "results.json").write_text(json.dumps(results, indent=1))
     count = sum(failed(entry) for entry in results.values())
+    warned = sum(
+        entry.get("numerics", {}).get("verdict") == "WARN"
+        for entry in results.values()
+    )
     lines = report_lines(results)
-    lines.append(f"RESULT: FAIL ({count} FAILED)" if count else "RESULT: PASS")
+    with_warnings = f"{warned} passed with warnings"
+    lines.append(
+        f"RESULT: FAIL ({count} FAILED, {with_warnings})"
+        if count
+        else f"RESULT: PASS ({with_warnings})"
+    )
     report = "\n".join(lines) + "\n"
     (run_dir / "report.txt").write_text(report)
     print("\n" + report)

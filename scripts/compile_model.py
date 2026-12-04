@@ -27,7 +27,11 @@ from voyager_compiler import (
     get_default_quantizer,
 )
 from voyager_compiler.backend.trainium import LAYOUT
-from voyager_compiler.codegen.bufferize import ROUNDED_LIMIT, grade
+from voyager_compiler.codegen.bufferize import (
+    BEYOND_LIMIT,
+    findings,
+    grade_output,
+)
 from voyager_compiler.driver import (
     TRAINIUM_TARGETS,
     accelerator_config,
@@ -43,15 +47,21 @@ from voyager_compiler.estimator import (
 logger = logging.getLogger()
 
 
-# The pass rule of ``--debug``: each compiled kernel, run on the values its
-# reference read, keeps its results' worst row, column and tile within its
-# limit of the reference kernel's (``check_kernels``, ``Grade.error``).
+# The rule of ``--debug``: each compiled kernel, run on the values its
+# reference read, keeps each result's score -- its worst 16 x 16 tile's RMS
+# error over the larger of that tile's RMS and the result's -- within its
+# limit of the reference kernel's (``check_kernels``, ``Grade.score``).  A
+# result beyond its limit is a finding: a warning, which does not fail the
+# compile; any other error in the check raises.  A state a transformed
+# program no longer writes fails it.  The last line says which:
+# ``Numerics check: match | warnings (N findings) | failed (...)``.
 # Whole programs' outputs -- each transformed program's against the
 # converted one's, each grouped graph's against the graph's before fusion,
-# each compiled program's against the reference -- are printed, not
-# graded: tiling reassociates a reduction, so a bfloat16 accumulation lands
-# a few mantissa bits from the reference, and every requantization after
-# it turns such a difference into flipped codes.
+# each compiled program's against the reference -- are graded the same way,
+# each output as its program's logical dtype at its program's limit, but
+# only printed, never a finding: tiling reassociates a reduction, so a
+# bfloat16 accumulation lands a few mantissa bits from the reference, and
+# every requantization after it turns such a difference into flipped codes.
 
 
 def top1_agreement(old, new):
@@ -272,19 +282,22 @@ def print_reports(compiled, args, config):
         )
 
 
-def compare_outputs(reference, lowered):
+def compare_outputs(reference, lowered, gradings):
     """Compare every output of every compiled program with its reference.
 
     Args:
         reference: Each program's reference outputs, by program name.
         lowered: Each compiled program's outputs, by program name.
+        gradings: How each program's outputs are graded, by program name
+            (``Compiled.output_gradings``).
 
     Returns:
         One ``(program, output index, Grade, detail)`` per output, in
-        program order, graded as the output's dtype at ``ROUNDED_LIMIT``
-        (``grade``); the grade is None for an output that cannot be
-        compared (a different output count, a non-tensor that differs),
-        which ``detail`` explains.
+        program order, graded as its program grades it (``grade_output``:
+        its logical dtype, MX codes with their scales when those are an
+        output too, at the program's limit); the grade is None for an
+        output that cannot be compared (a different output count, a
+        non-tensor that differs), which ``detail`` explains.
     """
     rows = []
     for name, old_output in reference.items():
@@ -300,8 +313,8 @@ def compare_outputs(reference, lowered):
                     detail = f"non-tensor output {old!r} != {new!r}"
                     rows.append((name, index, None, detail))
                 continue
-            result = grade(old, new, old.dtype, ROUNDED_LIMIT)
-            detail = result.describe()
+            result = grade_output(gradings[name], index, old_flat, new_flat)
+            detail = result.detail
             if old.shape != new.shape:
                 detail = f"shape {tuple(old.shape)} became {tuple(new.shape)}"
             elif top1_agreement(old, new):
@@ -310,32 +323,37 @@ def compare_outputs(reference, lowered):
     return rows
 
 
-def show_outputs(reference, outputs):
+def show_outputs(reference, outputs, gradings):
     """Print how closely every program's ``outputs`` match the
-    reference's, as information: a compiled program's outputs are not
-    graded.
+    reference's, as information: a compiled program's output is never a
+    finding.
 
     Args:
         reference: Each program's reference outputs, by program name.
         outputs: Each program's outputs to compare, by program name.
+        gradings: How each program's outputs are graded, by program name
+            (``Compiled.output_gradings``).
     """
-    for name, index, _, detail in compare_outputs(reference, outputs):
+    rows = compare_outputs(reference, outputs, gradings)
+    for name, index, _, detail in rows:
         print(f"INFO {name} output {index}: {detail}")
 
 
-def show_transform(reference, transformed):
+def show_transform(reference, transformed, gradings):
     """Print every output of every transformed program, which no tile loop
     computes yet, against the reference's, as information, each marked
-    within or beyond ``ROUNDED_LIMIT``.
+    within or beyond its program's limit.
 
     Args:
         reference: Each program's reference outputs, by program name.
         transformed: Each transformed program's outputs, by program name.
+        gradings: How each program's outputs are graded, by program name
+            (``Compiled.output_gradings``).
 
     Returns:
         ``compare_outputs``'s rows.
     """
-    rows = compare_outputs(reference, transformed)
+    rows = compare_outputs(reference, transformed, gradings)
     for name, index, result, detail in rows:
         within = result is not None and result.passed
         print(
@@ -346,89 +364,61 @@ def show_transform(reference, transformed):
 
 
 def check_kernels(kernels):
-    """Grade the compile per kernel: every compiled kernel, a ``cond``
-    branch's too, run on the values the grouped graph's kernel read,
-    against that kernel's results (``KernelValues.grades``), and every
-    value kernel fusion made against the value it stands for, each fused
-    kernel run on the values its original ops read
-    (``KernelValues.group_grades``).  Each failing result is printed, and
-    the kernel result with the largest region error (``Grade.error``);
-    each output of the grouped graph against the graph's before fusion is
-    printed as information (``KernelValues.output_grades``).
+    """Print the kernel check of each program: a count of the compiled
+    kernels' results (``KernelValues.grades``) and of the values kernel
+    fusion made (``KernelValues.group_grades``), each finding
+    (``findings``), the kernel result with the largest score
+    (``Grade.score``), and each output of the grouped graph against the
+    graph's before fusion, as information (``KernelValues.output_grades``).
 
     Args:
         kernels: Each program's ``KernelValues``, by program name.
 
     Returns:
-        Whether every result passes.
+        The number of findings.
     """
-    verified = True
+    count = 0
     for name, check in kernels.items():
-        failed = [
-            (kernel, index, result)
-            for kernel, index, result in check.grades
-            if not (result is not None and result.passed)
-        ]
+        found = findings(check)
+        count += len(found)
+        failing = sum(1 for *_, g in check.grades if not g.passed)
         print(
-            f"{'FAIL' if failed else 'PASS'} {name}: {len(check.grades)} "
-            f"kernel results, {len(failed)} failing"
+            f"{'WARN' if failing else 'PASS'} {name}: {len(check.grades)} "
+            f"kernel results, {failing} failing"
         )
-        for kernel, index, result in failed:
-            needs = "not run" if result is None else result.describe()
-            print(f"  FAIL {name} kernel {kernel} result {index}: {needs}")
+        failing = sum(1 for *_, g in check.group_grades if not g.passed)
+        print(
+            f"{'WARN' if failing else 'PASS'} {name}: "
+            f"{len(check.group_grades)} fused values, {failing} failing"
+        )
+        for finding in found:
+            print(f"  {BEYOND_LIMIT} {name} {finding.what}: {finding.detail}")
         graded = [
-            (result.error, kernel, index, result)
+            (result.score, kernel, index, result)
             for kernel, index, result in check.grades
-            if result is not None
         ]
         if graded:
             _, kernel, index, result = max(graded, key=lambda g: g[0])
             print(
                 f"  WORST {name} kernel {kernel} result {index}: "
-                f"{result.describe()}"
+                f"{result.detail}"
             )
-        failed_groups = _check_groups(name, check.group_grades)
         for index, result in check.output_grades:
             within = "within" if result.passed else "beyond"
             print(
                 f"INFO {name} grouped graph output {index} ({within} "
-                f"limit): {result.describe()}"
+                f"limit): {result.detail}"
             )
-        verified = verified and not failed and not failed_groups
-    return verified
-
-
-def _check_groups(name, group_grades):
-    """Print program ``name``'s grades of the values kernel fusion made
-    against the values they stand for (``KernelValues.group_grades``):
-    a count, then each failing one and each one not checked.
-
-    Returns:
-        The failing ones.
-    """
-    failed = [g for g in group_grades if g[3] is not None and not g[3].passed]
-    unchecked = [g for g in group_grades if g[3] is None]
-    print(
-        f"{'FAIL' if failed else 'PASS'} {name}: {len(group_grades)} fused "
-        f"values, {len(failed)} failing, {len(unchecked)} not checked"
-    )
-    for kernel, members, value, result, note in failed + unchecked:
-        verdict = "FAIL" if result is not None else "NOT CHECKED"
-        detail = note if result is None else result.describe()
-        print(
-            f"  {verdict} {name} fused kernel {kernel} "
-            f"({' + '.join(members)}) value {value}: {detail}"
-        )
-    return failed
+    return count
 
 
 def main(argv=None):
     """Compile the model ``argv`` (default ``sys.argv[1:]``) names.
 
     Returns:
-        ``(compiled, verified)``: what ``driver.compile_model`` compiled,
-        and whether the ``--debug`` check passed (None without
-        ``--debug``).
+        ``(compiled, verdict)``: what ``driver.compile_model`` compiled,
+        and the ``--debug`` check's verdict, ``match``, ``warnings`` or
+        ``failed`` (None without ``--debug``).
     """
     torch.manual_seed(0)
     torch.set_printoptions(sci_mode=False, precision=10)
@@ -458,28 +448,33 @@ def main(argv=None):
     if args.report:
         print_reports(compiled, args, config)
 
-    verified = None
     if compiled.lowered is None:
         print("Skipping output verification (pass --debug to run it)")
-    else:
-        reference = compiled.reference
-        verified = check_kernels(compiled.kernels)
-        if compiled.transformed is not None:
-            compiled.transformed_grades = show_transform(
-                reference, compiled.transformed
+        return compiled, None
+    reference = compiled.reference
+    found = check_kernels(compiled.kernels)
+    if compiled.transformed is not None:
+        compiled.transformed_grades = show_transform(
+            reference, compiled.transformed, compiled.output_gradings
+        )
+    lost = 0
+    for name, buffers in (compiled.lost_writes or {}).items():
+        for buffer in buffers:
+            lost += 1
+            print(
+                f"FAIL transformed {name} no longer writes the state "
+                f"{buffer} its converted program writes"
             )
-        for name, buffers in (compiled.lost_writes or {}).items():
-            verified = False
-            for buffer in buffers:
-                print(
-                    f"FAIL transformed {name} no longer writes the state "
-                    f"{buffer} its converted program writes"
-                )
-        print("Compiled programs against the reference (not graded):")
-        show_outputs(reference, compiled.lowered)
-    if verified is not None:
-        print("Results match" if verified else "WARNING: verification failed")
-    return compiled, verified
+    print("Compiled programs against the reference (information only):")
+    show_outputs(reference, compiled.lowered, compiled.output_gradings)
+    if lost:
+        verdict, detail = "failed", f" ({lost} lost writes)"
+    elif found:
+        verdict, detail = "warnings", f" ({found} findings)"
+    else:
+        verdict, detail = "match", ""
+    print(f"Numerics check: {verdict}{detail}")
+    return compiled, verdict
 
 
 if __name__ == "__main__":

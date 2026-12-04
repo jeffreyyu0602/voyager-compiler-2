@@ -173,7 +173,7 @@ class FusionRecord:
             replaced -> that node: what a group's reader reads for one of
             its results, a copy of a producer, a view of a stacked linear's
             result.  The ``--debug`` group check grades each against the
-            value it replaced (``kernel_check.grade_groups``).
+            value it replaced (``kernel_check.grade_stand_ins``).
     """
 
     groups: list = field(default_factory=list)

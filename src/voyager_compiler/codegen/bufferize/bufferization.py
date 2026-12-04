@@ -49,9 +49,7 @@ from voyager_compiler.codegen.subgraph import (
     replace_node_with_graph_module,
 )
 from voyager_compiler.codegen.bufferize.kernel_check import (
-    KernelValues,
-    kernel_grades,
-    name_results,
+    NumericsCheck,
 )
 from voyager_compiler.codegen.bufferize.ops import (
     COPY_OPS,
@@ -1061,7 +1059,7 @@ def merge_base_tables(model) -> None:
 
 
 def bufferize_graph(
-    model: GraphModule, config, recorded: Optional[KernelValues] = None
+    model: GraphModule, config, check: Optional[NumericsCheck] = None
 ) -> GraphModule:
     """Rewrite tiled GEMM / pointwise nodes into bufferized while_loop nests.
 
@@ -1076,10 +1074,10 @@ def bufferize_graph(
         config: The ``AcceleratorConfig`` the model is compiled for: its
           backend's builders, and each kernel's store lag
           (``kernel_store_lag``).
-        recorded: The values the unbufferized ``model`` computed on real
-          inputs (``record_kernel_values``): each kernel's nest, a
-          ``cond`` branch's too, is run on them as it is built and its
-          results graded (``kernel_grades``).  None builds without
+        check: The numerics check, which has run the unbufferized
+          ``model`` on real inputs: each kernel's nest, a ``cond``
+          branch's too, is run on its values as it is built and its
+          results graded (``NumericsCheck.kernel``).  None builds without
           running.
     """
     graph = model.graph
@@ -1158,9 +1156,9 @@ def bufferize_graph(
             if cache_key is not None:
                 build_cache[cache_key] = (sub_gm, n_out, group, tag_sources)
 
-        if recorded is not None:
+        if check is not None:
             producers = dict(zip(tag_sources, _producer_names(node)))
-            kernel_grades(node, sub_gm, recorded, producers)
+            check.kernel(node, sub_gm, producers)
 
         # Stamp logical (quantized) dtypes on the nest
         ph_seed = {
@@ -1222,8 +1220,8 @@ def bufferize_graph(
             else:
                 r.value, r.shape = v, s
 
-        if recorded is not None:
-            name_results(recorded, node, results)
+        if check is not None:
+            check.kernel_results(node, results)
 
         if n_out == 1:
             if "dtype" in node.meta:
