@@ -65,6 +65,7 @@ from voyager_compiler.shape_prop import (
     get_arg_value,
     kv_caches,
     propagate_shape,
+    recorded_fake_mode,
     set_node_value,
 )
 
@@ -1141,11 +1142,7 @@ def split_kv_cache(
             step writes more positions than the residual holds.
     """
     graph = model.graph
-    fake_mode = next(
-        n.meta["val"].fake_mode
-        for n in graph.nodes
-        if isinstance(n.meta.get("val"), FakeTensor)
-    )
+    fake_mode = recorded_fake_mode(graph)
     # Its cache writes in the functional form ``transform()`` gives every
     # write, which the split code reads and writes.
     functionalize_buffer_writes(model)
@@ -1921,22 +1918,40 @@ def _fold_quantize_into_split_cache(
     )
     folds[buffers[len(names) - 1].target] = fold
 
-    # The main cache is written no more once no read of it is left: then
-    # the masked write-back goes, with its own reads -- the ``where``, the
-    # window it selects from the cache, and the handle on the cache -- then
-    # the quantize and its outputs.
+    # The main cache is written no more once nothing reads it: no op but
+    # the fold's own reads the cache, through any ``get_attr`` of it, and
+    # none but the copy storing the write-back at the end of the graph
+    # reads the write-back.  Then the write-back goes, with its own reads
+    # -- the ``where``, the window it selects from the cache, the handles
+    # on the cache -- and that copy, then the quantize and its outputs.
     handle = write.args[0]
-    own = {write, folded, folded.args[2], node}
+    # The copy may name the cache through another ``get_attr`` than the
+    # handle (a later functionalization names a buffer by the first one it
+    # meets), so it is found by the buffer it stores into.
+    stored = written_back(graph, cache.target)
+    own = {write, folded, folded.args[2], node, stored}
     reads = [
         user
         for read in graph.find_nodes(op="get_attr", target=cache.target)
-        if read is not handle
         for user in read.users
         if user not in own
     ]
+    reads += [user for user in write.users if user is not stored]
     if not reads:
-        dead = (folded, folded.args[2], handle, *outs.values(), node)
-        graph.erase_node(written_back(graph, cache.target))
+        if stored is None or stored.args[1] is not write:
+            raise NotImplementedError(
+                f"{cache.target}: the end of the graph does not store the "
+                "fold's write-back into the cache"
+            )
+        dead = (
+            folded,
+            folded.args[2],
+            handle,
+            stored.args[0],
+            *outs.values(),
+            node,
+        )
+        graph.erase_node(stored)
         graph.erase_node(write)
         for n in dict.fromkeys(dead):
             if not n.users:

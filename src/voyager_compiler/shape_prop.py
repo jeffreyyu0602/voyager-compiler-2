@@ -49,6 +49,7 @@ __all__ = [
     "kv_caches",
     "materialized_values",
     "propagate_shape",
+    "recorded_fake_mode",
     "run_op",
     "set_node_value",
     "share_state",
@@ -100,13 +101,13 @@ _HOPS = (_WHILE_LOOP, _COND)
 _LOCAL_SCALAR = torch.ops.aten._local_scalar_dense.default
 
 
-def run_op(fn, args, kwargs):
+def run_op(fn, args, kwargs, fake_mode=_FAKE_MODE):
     """Call ``fn`` on ``args`` / ``kwargs`` and return its result.  An op
     with a tensor operand is called directly: real operands make a real
     result, and a fake one makes a fake result through its own dispatch,
     while any real tensor the op touches on the side (a module's enable
     flag, a parameter) stays real.  An op with no tensor operand is a
-    generator and runs under the fake mode, so its result is fake -- except
+    generator and runs under ``fake_mode``, so its result is fake -- except
     inside ``materialized_values``, where everything runs for real.  A
     scalar read off a fake buffer (``_local_scalar_dense``, a bufferized
     nest's datapath-to-control boundary) is a zero of the buffer's dtype:
@@ -117,8 +118,22 @@ def run_op(fn, args, kwargs):
         isinstance(t, torch.Tensor) for t in tree_flatten((args, kwargs))[0]
     ):
         return fn(*args, **kwargs)
-    with _FAKE_MODE:
+    with fake_mode:
         return fn(*args, **kwargs)
+
+
+def recorded_fake_mode(graph) -> FakeTensorMode:
+    """Which fake mode do the values ``graph`` records live in, so a node
+    computed among them joins it?  The first recorded tensor's (``.value``,
+    else export's ``meta["val"]``) when it is fake, as on a graph fresh
+    from export; ``_FAKE_MODE`` when it is real or no node records one."""
+    for node in graph.nodes:
+        value = getattr(node, "value", node.meta.get("val"))
+        if isinstance(value, FakeTensor):
+            return value.fake_mode
+        if isinstance(value, torch.Tensor):
+            return _FAKE_MODE
+    return _FAKE_MODE
 
 
 def _aliases_first_operand(node) -> bool:
@@ -539,7 +554,12 @@ def propagate_shape(node: Node, model: GraphModule = None):
     if node.op == "get_attr":
         result = _attr_value(model, node)
     elif node.op == "call_function":
-        result = run_op(node.target, load_arg(node.args), load_arg(node.kwargs))
+        result = run_op(
+            node.target,
+            load_arg(node.args),
+            load_arg(node.kwargs),
+            recorded_fake_mode(node.graph),
+        )
     elif node.op == "call_method":
         self_obj, *args = load_arg(node.args)
         result = run_op(
