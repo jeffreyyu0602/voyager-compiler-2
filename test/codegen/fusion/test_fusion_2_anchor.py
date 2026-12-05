@@ -18,12 +18,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from fusion_common import grouping
 from fusion_record import (
     ALL,
     MATRIX_OPS,
     TAIL,
     assert_pattern,
-    grouping,
     kernel_of,
     op_kind,
     upstream_matrix_op,
@@ -43,7 +43,7 @@ from pattern_templates import (
 
 # The tiny GEMM at each array: rows, K and N.
 SMALL_GEMM = {16: (32, 128, 64), 32: (32, 128, 64), 64: (64, 256, 128)}
-# The membership refusal a kxk conv gives its input's quantize (owner R7).
+# The membership refusal a kxk conv gives its input's quantize, by design.
 KXK_PROLOGUE = ("membership", "a conv wider than one tap takes no prologue")
 # A scratchpad on which the search must split a GEMM of K = SPLIT_K_DEPTH
 # along K, and that K.
@@ -281,7 +281,7 @@ def test_producer_not_copied(count, producer, why, tmp_path):
 
 
 def test_pointwise_reading_a_reduction_joins_stacked_linears(tmp_path):
-    """R2.3 (owner Q5): ``x / x.sum(-1, keepdim=True)`` read by two sibling
+    """R2.3: ``x / x.sum(-1, keepdim=True)`` read by two sibling
     linears.  Merges run before any copy: the sum joins the divide, its
     reader, and the two linears stack, so the divide has one reader and
     the sum and the divide are the stack's prologue: one kernel, which
@@ -440,7 +440,7 @@ def test_a_qmx_tile_never_cuts_a_block(tmp_path):
     scratchpad that makes the search cut N, every tile of the quantized
     result is a whole number of 64-element blocks.  The input's quantize
     stays apart, refused by DRAM: merged, the kernel's searched tiling
-    moves 332800 DRAM bytes against 183808 apart."""
+    moves more DRAM than the two apart."""
     case = gemm(
         "R2.4b: qmx epilogue on a cut tile",
         "NF4",
@@ -469,7 +469,7 @@ def test_a_qmx_tile_never_cuts_a_block(tmp_path):
 
 
 def test_subtracting_a_dequantized_side_operand(tmp_path):
-    """[D] R2.5: ``y - dq(r)`` runs on the hardware as the stage-0 mac with
+    """R2.5: ``y - dq(r)`` runs on the hardware as the stage-0 mac with
     the negated scale (a Sphinx SystemC probe of ``x - 0.25*r``), so
     the GEMM, the side dequantize and the subtract are one kernel and the
     result is right."""
@@ -508,7 +508,7 @@ class ResidualBlocks(torch.nn.Module):
 
 
 def test_nf4_residual_blocks(tmp_path):
-    """R2.5 (B6a, B6b): under MXNF4 an fp8 residual's dequantize and add
+    """R2.5: under MXNF4 an fp8 residual's dequantize and add
     ride the conv's matrix pass when the sum has one output; with two
     outputs (fp8 + MX) the split takes 3 passes either way, so no grouping
     is claimed: competing merges go by DRAM saving."""
@@ -539,7 +539,7 @@ class BlockIntoNextConv(torch.nn.Module):
 
 
 def test_nf4_residual_sum_with_one_output_rides_the_conv(tmp_path):
-    """R2.5 (B6a): under MXNF4 with an fp8 residual, a block's sum read
+    """R2.5: under MXNF4 with an fp8 residual, a block's sum read
     only by the next conv's MX quantize: the residual's dequantize, the
     add, the relu and that quantize join the second conv's kernel."""
     case = Case(
@@ -643,9 +643,9 @@ SPLIT_K = [
         epilogue=lambda q, y: F.silu(y),
     ),
     split_k("R2.4 operand decode: double-buffered accumulator", "NF4"),
-    # Merged, the kernel's search picks a tiling that moves 548864 DRAM
-    # bytes against 362496 apart, so the residual add and the norm stay
-    # apart, refused by DRAM.
+    # Merged, the kernel's search picks a tiling that moves more DRAM than
+    # the two apart, so the residual add and the norm stay apart, refused
+    # by DRAM.
     split_k(
         "R2.6 split K: residual add, then layer_norm on the last round "
         "(bert's output block)",
@@ -872,7 +872,7 @@ CONVS = [
 def test_conv(case, tmp_path):
     """R2.8: a conv takes a pointwise epilogue riding its matrix pass; a
     1x1 conv follows the GEMM rules, so the input's quantize joins it as a
-    prologue.  A kxk conv refuses that prologue by design (owner R7), named
+    prologue.  A kxk conv refuses that prologue by design, named
     by membership, and the conv and its tail are one kernel."""
     run = case.run(tmp_path)
     assert_pattern(run, **case.expect)
@@ -1311,7 +1311,7 @@ def test_training_batch_norm_runs_on_the_host(tmp_path):
 
 
 def test_softmax_over_a_leading_dim_is_not_run_as_softmax(tmp_path):
-    """[D] R2.9: the toolchain's softmax runs over the last dim only
+    """R2.9: the toolchain's softmax runs over the last dim only
     (Softmax.h:29), so a softmax over dim 0 is refused (NotImplementedError
     naming it) or never run by the vector unit as a softmax."""
     case = Case(
@@ -1367,8 +1367,8 @@ POOLS = [
                 SCHEMES["NF4"], scratchpad_size=SPLIT_K_SCRATCHPAD
             )
         },
-        # Merged, the kernel's searched tiling moves 200832 DRAM bytes
-        # against 183424 apart: the pool stays apart, refused by DRAM.
+        # Merged, the kernel's searched tiling moves more DRAM than the
+        # two apart: the pool stays apart, refused by DRAM.
         expect={"merged": None, "refused": ("DRAM", "")},
     ),
     Case(

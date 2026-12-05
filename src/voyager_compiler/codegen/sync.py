@@ -63,6 +63,7 @@ from voyager_compiler.codegen.bufferize.ops import (
 )
 from voyager_compiler.codegen.bufferize.utils import (
     DISPATCH_META,
+    erase_unread_scalar_ops,
     is_datapath_op,
     is_dispatch,
     voyager,
@@ -270,6 +271,8 @@ def synchronize(model: GraphModule, backend) -> int:
             if gm not in synced:
                 synced.append(gm)
             layers += 1
+    # A count a layer advances past its last wait is read by nothing.
+    regions.update(erase_unread_scalar_ops(model))
     # Every graph the layers edited is recompiled once, after them all: a
     # recompile regenerates the module's whole subtree, so one per layer
     # would cost the model's size once per layer.

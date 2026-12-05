@@ -1,7 +1,7 @@
 # Change log
 
 What each commit changed in the compiler's output: the Voyager `model.txt`
-files of the CI configs (`test/run_ci.py`), the runtime model's predicted
+files of the CI configs (`test/ci/voyager.py`), the runtime model's predicted
 latency, the numerics, and measured speed. Newest commit first. Only commits
 that changed something are listed. How entries are made: README.md,
 "Development workflow".
@@ -13,8 +13,7 @@ suggested run lengths) changed no config.
 
 ### 1c45f7b refactor: scalarize one-element constant operands of elementwise ops (2026-11-05)
 
-- From the CI run of 2026-11-05 (`test/run_ci.py`, baseline 98dac81; run
-  folder `/sim/jeffreyy/soc-voyager-migration/sims/vcs/claude-scratch/scalarize/ci/2026-11-04_20-02-24`):
+- From the CI run of 2026-11-05 (`test/run_ci.py`, baseline 98dac81):
   10 configs match, 16 change. Predicted latency, DRAM traffic, addresses
   and peak memory are unchanged in every config, and no verdict changes.
 - **model.txt:** a one-element constant operand becomes an immediate: the
@@ -26,10 +25,8 @@ suggested run lengths) changed no config.
 
 ### b2e14d3 refactor: compile every causal LM through one clm model (2026-11-04)
 
-- From the MXNF4 CI run of 2026-11-04 (baseline 8123056; run folder
-  `/sim/jeffreyy/soc-voyager-migration/sims/vcs/claude-scratch/clm-refactor/ci2/2026-11-04_01-50-39`).
-  The other configs match in the full run of 2026-11-03 (run folder
-  `/sim/jeffreyy/soc-voyager-migration/sims/vcs/claude-scratch/clm-refactor/ci/2026-11-03_22-31-13`).
+- From the MXNF4 CI run of 2026-11-04 (baseline 8123056). The other
+  configs match in the full run of 2026-11-03.
 - **CI commands:** the llama configs compile through `clm --stage prefill`
   or `--stage decode`, which on the same flags leaves their output
   unchanged. The 9 MXNF4 configs now pass `--double_buffered_accum_buffer`,
@@ -58,8 +55,7 @@ suggested run lengths) changed no config.
 
 ### a331ef1 feat: store each weight once, in the model's layout (2026-11-03)
 
-- From the CI run of 2026-11-03 (`test/run_ci.py`, baseline e5c49a0; run
-  folder `/sim/jeffreyy/soc-voyager-migration/sims/vcs/claude-scratch/weight-layout/ci/2026-11-03_03-27-38`).
+- From the CI run of 2026-11-03 (`test/run_ci.py`, baseline e5c49a0).
 - **model.txt, 19 of 34 configs** (the 10 llama_prefill and llama_cache
   configs, bert, resnet18, resnet18_db, resnet50, vit and the 5
   mobilebert_encoder configs): a GEMM weight is stored in the model's
@@ -83,9 +79,6 @@ The probes ran without `--debug`, which a check showed leaves `model.txt` and
 the predicted cost byte-identical. Numeric verdicts were checked at the
 endpoints and bisected, with `--debug`, only for the 9 configs whose printed
 outputs differ there. Two equal builds are taken to mean no change between them.
-Folder:
-`/sim/jeffreyy/soc-voyager-migration/sims/vcs/claude-scratch/changelog-backfill`
-(`entries-codegen/<commit>/<config>.txt` and `.diff` hold each change).
 
 0c38c3a (this change log), da1a604 (READMEs only; not built), 36738b9 (lowered
 LM on a GPU), ae71782 (replay switch), cf98a92 (benchmarks only), 0b39826
@@ -291,12 +284,11 @@ DRAM writes moved by less than 0.6% in every config.
 
 ## 0a94c31 → fd6feef (2026-11-01, 6 commits)
 
-From the CI run of 2026-11-01 (`test/run_ci.py`, baseline 0a94c31; run
-folder `~/claude/ci/full/out/2026-11-01_12-20-25`). Predicted latency is the
-runtime model's estimate (`--report`). The 17 resnet, mobilebert, mobilenet
-and vit configs did not change. 18004f8 (4-bit training experiments),
-b988cec (one-thread numeric check), 3780fc3 (driver moved to `scripts/`) and
-f52d153 (the CI itself) changed no config.
+From the CI run of 2026-11-01 (`test/run_ci.py`, baseline 0a94c31).
+Predicted latency is the runtime model's estimate (`--report`). The 17
+resnet, mobilebert, mobilenet and vit configs did not change. 18004f8 (4-bit
+training experiments), b988cec (one-thread numeric check), 3780fc3 (driver
+moved to `scripts/`) and f52d153 (the CI itself) changed no config.
 
 ### fd6feef fix: the latency estimate reads no 1-element constant (2026-11-01)
 

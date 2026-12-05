@@ -16,7 +16,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from fusion_record import ALL, assert_pattern, copies_of, grouping
+from fusion_common import grouping
+from fusion_record import ALL, assert_pattern, copies_of
 from pattern_templates import Case, Pointwise, bf16, codes, mask
 
 ROWS, WIDTH = 64, 256
@@ -167,7 +168,7 @@ def test_one_chain_per_vector_row(case, tmp_path):
 
 
 def test_int8_codes_are_not_fetched_under_mxint8(tmp_path):
-    """[D] R1.1 fetch dtypes: the MXINT8 build's fetch units read bf16 and
+    """R1.1 fetch dtypes: the MXINT8 build's fetch units read bf16 and
     MX scales only (ArchitectureParams.h:125-126), so no vector pass may
     read the int8 codes a dequantize takes; the op runs off the vector
     unit or the read is refused, naming the dtype."""
@@ -282,6 +283,33 @@ def test_producer_copied_into_a_quantize_and_another_reader(tmp_path):
         if scaled in kernel["ops"] or copies_of(run, scaled, kernel)
     ]
     assert len(holders) == 2, f"not copied into both readers: {grouping(run)}"
+    assert_pattern(run, merged=None)
+
+
+def chain_read_two_ways(q, a):
+    """``s = a*0.5 + 1`` read by ``relu(s)`` and by ``exp(s.t())``."""
+    shifted = a * 0.5 + 1
+    return F.relu(shifted), torch.exp(shifted.t())
+
+
+def test_whole_producer_chain_copied_into_readers(tmp_path):
+    """R1.3: the chain ``s = x*0.5 + 1`` read by ``relu(s)`` and by
+    ``exp(s.t())`` is copied whole into both readers: each kernel computes
+    ``x*0.5`` and ``s`` itself, so neither goes to DRAM."""
+    case = Case(
+        "R1.3: x*0.5 + 1 copied whole into two readers",
+        lambda: Pointwise(chain_read_two_ways),
+        x,
+    )
+    run = case.run(tmp_path)
+    chain = [n for n, v in run.graph.nodes.items() if v.op in ("mul", "add")]
+    for op in chain:
+        holders = [
+            kernel["name"]
+            for kernel in run.kernels
+            if op in kernel["ops"] or copies_of(run, op, kernel)
+        ]
+        assert len(holders) == 2, f"{op} not in both readers: {grouping(run)}"
     assert_pattern(run, merged=None)
 
 

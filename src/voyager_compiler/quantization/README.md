@@ -74,8 +74,11 @@ quantized. An activation gets a quantize node in the graph. Under a
 per-tensor scheme the GEMM's result gets a dequantize by the product of
 its operands' scales; under microscaling the GEMM becomes its `_mx` twin,
 which takes the block scales. Each quantized node records its storage
-dtype in `meta["dtype"]`. Convert refuses a per-tensor scale that never
-saw data, before changing anything, so the graph can be calibrated more.
+dtype in `meta["dtype"]`. Convert warns about a per-tensor or
+per-channel scale that never saw data (it is still the initial 1.0) and
+converts anyway, so calibrate such a graph on more batches first. It
+refuses, before changing anything, an outlier filter whose threshold was
+never calibrated.
 
 ### An example
 

@@ -19,6 +19,13 @@ import torch
 # pass the CPU runs records no units (``Pass.units`` is empty).
 HOST_UNIT = "cpu"
 
+# The slots a ping-ponged scratchpad buffer alternates between.  A kernel
+# input or output the sweep moves more than one tile of takes them, so the
+# next tile loads into one while the compute reads the other; so may a
+# scratch tile another unit reads while stores lag, so its writer fills one
+# while that reader drains the other.
+PING_PONG_SLOTS = 2
+
 
 class OpUnit(NamedTuple):
     """Which unit runs an op, as a backend's ``unit_of`` answers it.

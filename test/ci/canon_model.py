@@ -56,8 +56,8 @@ as changed when that value's name also changed.
 
 Usage::
 
-    python tools/canon_model.py MODEL.txt                # canonical text
-    python tools/canon_model.py OLD.txt NEW.txt [--diff] # kernel summary
+    python test/ci/canon_model.py MODEL.txt                # canonical text
+    python test/ci/canon_model.py OLD.txt NEW.txt [--diff] # kernel summary
 """
 
 import argparse

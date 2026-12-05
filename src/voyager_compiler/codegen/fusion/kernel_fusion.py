@@ -137,7 +137,7 @@ _NOT_COMMUTING_VIEWS = (
 )
 # A stacked linear's record of the linears it stacks (``_StackPart``s) and
 # their interleave block, on its node's meta.
-_STACKED_META = "stacked_linears"
+STACKED_LINEARS_META = "stacked_linears"
 # The operands a linear's weight brings, stacked along its output features.
 _WEIGHT_SIDE = ("weight", "bias", "weight_scale")
 # Operands of a linear that are neither its activation's nor stacked: the
@@ -428,8 +428,8 @@ def _parts_of(linear):
     part a linear is; ``(None, None)`` when a weight-side operand is a
     constant whose value is a stand-in computed later, which cannot be
     stacked now."""
-    if _STACKED_META in linear.meta:
-        return linear.meta[_STACKED_META]
+    if STACKED_LINEARS_META in linear.meta:
+        return linear.meta[STACKED_LINEARS_META]
     operands, dtypes, names, transposed = {}, {}, {}, set()
     for role, operand in _weight_side(linear).items():
         if operand is not None and "dtype" in operand.meta:
@@ -1361,7 +1361,7 @@ class _Grouping:
             self.record.stands_for[views[index]] = part.result
             part.result.replace_all_uses_with(views[index])
             parts.append(replace(part, result=views[index]))
-        linear.meta[_STACKED_META] = (parts, stack.block)
+        linear.meta[STACKED_LINEARS_META] = (parts, stack.block)
         self._store_windows(linear, parts, stack.block)
         for node in sorted(replaced, key=self.order.__getitem__, reverse=True):
             graph.erase_node(node)
@@ -1645,8 +1645,9 @@ class _Grouping:
         The options are the candidate pairs that take either kernel: each
         merge that passes its checks is priced with the kernels the other
         options would have taken left apart, and the tile search's rule
-        chooses among them.  The options not chosen are recorded with
-        their price.
+        chooses among them.  An option a check already refused is neither
+        built nor recorded again.  The options not chosen are recorded
+        with their price.
 
         Returns:
             The chosen merged kernel, adopted; ``None`` when no option
@@ -1662,7 +1663,14 @@ class _Grouping:
         involved = dict.fromkeys(
             kernel for a, b, _ in options for kernel in (a, b)
         )
-        built = [self._built(a, b, connectors) for a, b, connectors in options]
+        # A refused option's kernels still count among those left apart:
+        # each option sums the kernels every candidate takes, refused or
+        # not, so skipping a refused one changes no option's price.
+        built = [
+            self._built(a, b, connectors)
+            for a, b, connectors in options
+            if (a, b) not in self.refused
+        ]
         built = [merged for merged in built if merged is not None]
         # Every search the judgments below ask for, run side by side.
         prefetch_tilings(
@@ -2116,20 +2124,26 @@ class _Grouping:
         # merge the hardware allows and the compiler does not build.
         merged, failure = [], None
         for reader in readers:
-            nodes = set(reader.nodes)
-            for owner, copy, *_ in copies:
-                if owner is reader:
-                    nodes |= set(copy.nodes)
+            own = [copy for owner, copy, *_ in copies if owner is reader]
+            nodes = set(reader.nodes).union(*(copy.nodes for copy in own))
             nodes = sorted(nodes, key=self.order.__getitem__)
             cycle = self._closes_cycle(nodes)
-            membership = self._membership(producer, reader, nodes)
             if cycle is not None:
                 failure = ("cycle", cycle)
                 break
-            if membership is not None:
-                failure = ("membership", membership)
-                break
             try:
+                # Each copy is judged as the producer of what the reader
+                # reads: the backend reads it through a trial of its own.
+                for copy in own:
+                    if copy.trial is None:
+                        copy.trial = self._trial(copy.nodes)
+                memberships = (
+                    self._membership(copy, reader, nodes) for copy in own
+                )
+                membership = next(filter(None, memberships), None)
+                if membership is not None:
+                    failure = ("membership", membership)
+                    break
                 trial = self._trial(nodes)
             except NormalizationError as refusal:
                 failure = ("iteration space", str(refusal), True)

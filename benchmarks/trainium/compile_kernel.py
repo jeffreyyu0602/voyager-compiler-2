@@ -1,4 +1,4 @@
-"""Compile one of the prior-work benchmark kernels codex measured on Trn2.
+"""Compile one of the prior-work benchmark kernels measured on Trn2.
 
 Voyager compiles the kernel as a model of its own -- exported, transformed,
 tiled under ``TrainiumModel``, bufferized and planned -- writes ``model.txt``

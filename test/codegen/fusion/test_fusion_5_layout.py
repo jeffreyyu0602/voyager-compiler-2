@@ -19,12 +19,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from fusion_common import grouping
 from fusion_record import (
     ALL,
     MATRIX_OPS,
     TAIL,
     assert_pattern,
-    grouping,
     kernel_of,
     op_kind,
     tail_ops,
@@ -241,7 +241,7 @@ def test_layout_op(case, tmp_path):
 
 
 def test_element_strided_slice_of_an_input_is_gathered_by_the_dma(tmp_path):
-    """R5.5 (owner, 2026-11-28): ``relu(x[:, ::2]) * 2`` on a DRAM input.
+    """R5.5: ``relu(x[:, ::2]) * 2`` on a DRAM input.
     Fetch 0 steps along the last dim in whole vectors only
     (VectorFetch.h:244-254), so the DMA gathers every other element on the
     load (VoyagerDMA.scala:58-71): the slice runs on no CPU, the relu and
@@ -263,7 +263,7 @@ def test_head_split_on_a_projection_cut_along_rows_and_k(tmp_path):
     in its kernel -- the last round writes each tile in head order -- so
     the GEMM and the split are one kernel.  The input's quantize stays
     apart, refused by DRAM: merged, the kernel's searched tiling moves
-    1097728 DRAM bytes against 903168 apart."""
+    more DRAM than the two apart."""
     case = Case(
         "R5.3: head split on a projection cut along rows and K",
         lambda: Gemm(CUT_DEPTH, WIDTH, epilogue=lambda q, y: heads(y, 4)),

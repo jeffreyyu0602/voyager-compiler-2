@@ -1,10 +1,10 @@
 """Shared building blocks for the Llama design-space sweeps.
 
-The benchmark runner (``runner.py``) drives the same compile + estimate
-pipeline that ``test/test_llama_report.py`` runs, only parameterized by a
-:class:`SweepConfig` instead of argparse.  The heavy lifting -- loading a model,
-exporting a prefill *or* decode graph, quantizing, tiling, bufferizing, planning
-memory, and estimating the schedule -- lives here so the driver stays short.
+The benchmark runner (``runner.py``) drives the compile + estimate
+pipeline, parameterized by a :class:`SweepConfig` instead of argparse.  The
+heavy lifting -- loading a model, exporting a prefill *or* decode graph,
+quantizing, tiling, bufferizing, planning memory, and estimating the schedule
+-- lives here so the driver stays short.
 
 The estimate is *ideal*: no accelerator is ever run; ``estimate_schedule`` walks
 the bufferized graph and returns latency (cycles) and DRAM traffic, now split
@@ -137,18 +137,13 @@ except ImportError:  # pragma: no cover - older torch layout
 # "training with in-place input or buffer mutations" unless grad is off.
 torch.set_grad_enabled(False)
 
-# -- baseline design point (spec §1), matching test_llama_report.py -------
+# -- baseline design point ------------------------------------------------
 # ``scratchpad_size`` is the whole on-chip L2 SRAM and ``num_banks`` the banks
 # it divides into; double buffering spends two of those banks per buffer rather
 # than changing either number.
 BASELINE_SCRATCHPAD_SIZE = 2 * 1024 * 1024
 BASELINE_NUM_BANKS = 16
 BASELINE_PE = (64, 64)
-# PE-array columns per lane of the vector unit's reducer in the MXNF4 build,
-# which defines REDUCER_WIDTH as OC_DIMENSION / 2
-# (``src/ArchitectureParams.h``); every other build's reducer is as wide as
-# the vector unit.
-MXNF4_COLUMNS_PER_REDUCER_LANE = 2
 BASELINE_FREQUENCY_GHZ = 1.0
 BASELINE_DRAM_BANDWIDTH_GBS = 64.0
 BASELINE_DRAM_ACCESS_LATENCY_NS = 100.0
@@ -169,11 +164,10 @@ class SweepConfig:
     and ``act_bits`` are each one of {16, 8, 4}; ``kv_bits`` is 16, where the
     cache follows ``act_bits``, or a KIVI width, 4 or 2.
 
-    ``pipelined`` is the lowering switch: off, it single-buffers every L2
-    tile (no prefetch overlap).  ``bool_mask`` stores prefill's causal mask
-    as int1, the way ``compile_model --quantize_attention_mask`` does:
-    eager's mask tensor, or under sdpa the flash-attention kernel's own
-    causal table; decode rebuilds its mask every step and keeps bf16.
+    ``bool_mask`` stores prefill's causal mask as int1, the way
+    ``compile_model --quantize_attention_mask`` does: eager's mask tensor,
+    or under sdpa the flash-attention kernel's own causal table; decode
+    rebuilds its mask every step and keeps bf16.
     ``double_buffered_accum_buffer`` gives the PE array a second accumulator
     bank to park a finished output tile in while it drains.
 
@@ -206,7 +200,6 @@ class SweepConfig:
     dram_sim: Optional[str] = None
 
     attn_implementation: str = "eager"
-    pipelined: bool = True
     bool_mask: bool = field(kw_only=True)
     num_layers_override: Optional[int] = None
 
@@ -218,18 +211,15 @@ class SweepConfig:
 
     @property
     def acc_config(self) -> AcceleratorConfig:
-        """The accelerator description this sweep point compiles for.  Under
-        ``pipelined`` L2 is double-buffered, so a buffer occupies two of
-        ``num_banks`` banks rather than one.  Its reducer is the one of the
-        build its weights' ``dtype_spec`` runs on (``reducer_lanes``)."""
+        """The accelerator description this sweep point compiles for.  L2 is
+        double-buffered, so a buffer occupies two of ``num_banks`` banks
+        rather than one.  Its reducer is as wide as the vector unit, as on
+        every build but MXNF4's, which no ``dtype_spec`` names."""
         return AcceleratorConfig(
             vector_unit_dtype=DTYPE,
             accumulation_dtype=str(DTYPE).removeprefix("torch."),
             matrix_input_dtypes=self.matrix_input_dtypes,
             pe_array_size=self.pe,
-            reducer_lanes=reducer_lanes(
-                self.pe, dtype_spec(self.weight_bits, self.group)
-            ),
             scratchpad_size=self.scratchpad_size,
             scratchpad_banks=self.num_banks,
             scratchpad_word_bytes=(
@@ -241,7 +231,6 @@ class SweepConfig:
             weight_buffer_size=1024,
             accum_buffer_size=1024,
             double_buffered_accum_buffer=self.double_buffered_accum_buffer,
-            double_buffered_l2=self.pipelined,
             dram_size=64.0,
             dram_bandwidth=self.dram_bandwidth_gbs,
             dram_access_latency=self.dram_access_latency_ns,
@@ -364,16 +353,6 @@ def config_from_args(args, **overrides) -> "SweepConfig":
 # The dtype a sweep's model is loaded in and its accelerator's vector unit
 # computes in.
 DTYPE = torch.bfloat16
-
-
-def reducer_lanes(pe, weight_spec) -> Optional[int]:
-    """The reducer lanes of the build a point whose weights are
-    ``weight_spec`` runs on, a ``pe`` array: halved on the MXNF4 build
-    (4-bit lookup-table codes, ``lut4``), ``None`` (the vector unit's
-    width) on any other."""
-    if weight_spec is None or not weight_spec.startswith("lut4"):
-        return None
-    return pe[1] // MXNF4_COLUMNS_PER_REDUCER_LANE
 
 
 def dtype_spec(bits: int, group: int) -> Optional[str]:
@@ -1144,7 +1123,7 @@ def run_points_parallel(
 
 
 # -------------------------------------------------------------------------
-# Per-module operator breakdown (copied from test_llama_report.py)
+# Per-module operator breakdown
 # -------------------------------------------------------------------------
 # The decoder layer an op belongs to, as its name carries it
 # (``model_layers_3_mlp_down_proj``, ``model_model_layers_3_...``).

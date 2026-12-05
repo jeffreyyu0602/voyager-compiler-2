@@ -24,6 +24,7 @@ from voyager_compiler.codegen.tiling import (
     CannotFuse,
     Cost,
     INPUT_DIMS,
+    PING_PONG_SLOTS,
     InputSpec,
     Loop,
     MatrixSpace,
@@ -2560,17 +2561,15 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
         take (``ListFacts.slot_choices``)?
 
         A kernel input or output ping-pongs unless a single tile serves
-        the whole sweep, its slots in ``num_slots`` separate banks, so a
-        load overlaps the compute reading the other slot.  A scratch tile
+        the whole sweep, its two slots in separate banks, so a load
+        overlaps the compute reading the other slot.  A scratch tile
         has one slot; one a pass on another unit reads may take a second,
         which lets the next tile's writer start while this tile's reader
         still holds the first.
         """
         slots = {
             spec.name: (
-                1
-                if isinstance(spec, ScratchSpec)
-                else buffer_slots(spec, grid, self.config.num_slots)
+                1 if isinstance(spec, ScratchSpec) else buffer_slots(spec, grid)
             )
             for spec in buffers
         }
@@ -2587,7 +2586,7 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
             offered = second_slot_candidates(passes, grid, self.lag)
         if not offered:
             return (slots,)
-        return slots, {**slots, **{name: 2 for name in offered}}
+        return slots, {**slots, **dict.fromkeys(offered, PING_PONG_SLOTS)}
 
     def _grid_loops(self, tile):
         """The mapping's output loop each grid dim of ``tile`` steps:
@@ -2628,8 +2627,8 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
         price (``_fit_loads``).
 
         A kernel input or output ping-pongs unless a single tile serves
-        the whole sweep, its slots in ``num_slots`` separate banks, so a
-        load overlaps the compute reading the other slot.  A scratch tile
+        the whole sweep, its two slots in separate banks, so a load
+        overlaps the compute reading the other slot.  A scratch tile
         has one slot; one a pass on another unit reads may take a second,
         which lets the next tile's writer start while this tile's reader
         still holds the first, and both placements are then offered, the

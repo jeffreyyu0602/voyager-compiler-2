@@ -184,7 +184,6 @@ class Case:
     attn: str = "eager"
     mha: bool = False
     merge_linears: bool = False
-    double_buffered: bool = False
     quantize_mask: bool = False
     bool_mask: bool = True
     logits_to_keep: int = 1
@@ -196,8 +195,9 @@ class Case:
 
 def grid():
     """The approved grid: every scheme with and without the residual, under
-    eager and flash attention; KIVI only with it.  NVFP4's compiled
-    programs fail on its global scale, a lowering not written yet."""
+    eager and flash attention; KIVI only with it.  NVFP4 does not compile:
+    its ``quantize_mx`` blocks 16 elements, but the 64-column array's vector
+    unit makes one scale per 64."""
     cases = []
     for scheme in INFERENCE:
         for residual in (128, None):
@@ -207,9 +207,10 @@ def grid():
                 marks = ()
                 if scheme == "nvfp4":
                     marks = pytest.mark.xfail(
-                        raises=RuntimeError,
+                        raises=NotImplementedError,
                         strict=True,
-                        reason="NVFP4's global scale is not lowered",
+                        reason="NVFP4's quantize_mx blocks 16 elements; the "
+                        "vector unit makes one scale per 64",
                     )
                 cases.append(
                     pytest.param(
@@ -225,7 +226,6 @@ def grid():
 VARIANTS = {
     "mha": Case("kivi", 128, mha=True),
     "merge_linears": Case("kivi", 128, merge_linears=True),
-    "double_buffered": Case("kivi", 128, double_buffered=True),
     "quantize_mask": Case("kivi", 128, quantize_mask=True),
     "bool_mask_off": Case("mxnf4", attn="sdpa", bool_mask=False),
     "logits_all": Case("kivi", 128, logits_to_keep=0),
@@ -478,8 +478,6 @@ def compile_args(case: Case):
     its hardware (``accelerator_config``), model dtype and the transform
     and compile options."""
     flags = f"{COMPILE_FLAGS} --matrix_input_dtype {MATRIX_INPUTS[case.scheme]}"
-    if case.double_buffered:
-        flags += " --double_buffered_l2"
     args = add_compile_args(add_quantization_args()).parse_args(
         shlex.split(flags)
     )

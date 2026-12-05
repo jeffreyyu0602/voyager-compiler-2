@@ -15,7 +15,9 @@ translates it into NKI, deciding nothing.
    `kernels.py`, `program.py` and `manifest.json`.
 3. `record(gm, args, manifest, out_dir/"tensors.pt")` saves every HBM
    box's value as Voyager's bufferized graph computes it: the reference.
-4. In the `trn` env (`source ~/claude/trn/env.sh`):
+4. In the Neuron SDK's Python environment (Neuron SDK 2.31.1 with NKI and
+   torch 2.9; it cannot import `voyager_compiler`, so these scripts run by
+   path):
    - `runtime/check.py <dir>` simulates each kernel on CPU against the
      reference (`--program` runs the whole step, `--neff --target trn2`
      compiles each distinct kernel for that target, under
@@ -27,6 +29,14 @@ translates it into NKI, deciding nothing.
 `benchmarks/trainium/compile_lm.py` does steps 1-3 for a causal LM and
 writes `predicted.json`, the latency the tile search predicted for each
 kernel.
+
+`test/ci/trainium.py` runs steps 1-4 on a fixed set of design
+points and compares each point's outputs with its previous run's. It takes
+two inputs of your own: `--neuron_env`, a shell script that activates the
+Neuron SDK environment (every step after the build sources it), and, for
+`--device`, `--run_point`, a script that uploads a point's traced step to a
+Trainium host, runs it there and fetches the device's `run.json`
+(`test/ci/trainium.py --help` gives its calling convention).
 
 ## Design rules
 

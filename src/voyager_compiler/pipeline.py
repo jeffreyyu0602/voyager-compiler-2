@@ -339,13 +339,13 @@ def compile(
             program.  It runs every step of the program in the FX
             interpreter, so a compile too large to run that way, such as a
             full-size model at a long context, turns it off.
+        check_kernels: Grade each value fusion made and each kernel's
+            results against the values they replace (``NumericsCheck``).
+            A result beyond its limit is printed; any other error raises.
         stored: The record of ``model``'s set (``Program.stored``): its
             tensors in each program and what the programs compiled before
             it store, read by ``fuse_kernels`` and ``plan_memory``; None
             for a program compiled alone.
-        check_kernels: Grade each value fusion made and each kernel's
-            results against the values they replace (``NumericsCheck``).
-            A result beyond its limit is printed; any other error raises.
         replay: The kernels a decisions file records for ``model``
             (``fuse_kernels``' ``replay``), or ``None``.  What the replay
             took is printed (``ReplayLog.lines``) and written into

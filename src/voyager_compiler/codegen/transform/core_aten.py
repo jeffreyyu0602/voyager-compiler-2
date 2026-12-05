@@ -10,8 +10,10 @@ an op that table leaves whole, torch's reference decomposition of it
 runs whatever the memory layout of its values.  An op that becomes a
 single op keeps its node, with its name and metadata; the ops before it in
 its decomposition are inserted ahead of it.  An op that writes in place is
-left as it is.  Every other node -- quantized ops, ``operator`` calls,
-control flow -- is not ATen and is kept.
+left as it is.  A torch prim is outside the op set too: the two a graph
+meets lower by the table (``lowering_decompositions``), and an op whose
+decomposition holds any other has no lowering.  Every other node --
+quantized ops, ``operator`` calls, control flow -- is kept.
 """
 
 import torch
@@ -20,6 +22,7 @@ from torch.fx import GraphModule
 
 from voyager_compiler.codegen.aten_classifier import is_voyager_op
 from voyager_compiler.export_utils import (
+    DECOMPOSED_FROM_META,
     decompose_node,
     lowering_decompositions,
 )
@@ -81,19 +84,7 @@ def _lower(model: GraphModule, table: dict) -> None:
             )
             if by_reference:
                 table[target] = reference_decompositions[target]
-            before = set(graph.nodes)
             decompose_node(model, node, table)
-            if by_reference and any(
-                getattr(made.target, "namespace", None) == "prims"
-                for made in graph.nodes
-                if made not in before or made is node
-            ):
-                # The reference bottoms out in a torch prim where ATen has
-                # no op for it: the op has no lowering into the op set.
-                raise ValueError(
-                    f"transform: {target} is not in Voyager's op set "
-                    "(core ATen + kept ops)"
-                )
         left = _outside_op_set(graph)
         if {n.target for n in left} >= {n.target for n in pending}:
             break
@@ -105,9 +96,13 @@ def _lower(model: GraphModule, table: dict) -> None:
         node.target = _RESHAPE
     for node in graph.nodes:
         if node.op == "call_function" and not is_voyager_op(node.target):
+            origin = ""
+            if DECOMPOSED_FROM_META in node.meta:
+                target, name = node.meta[DECOMPOSED_FROM_META]
+                origin = f" (from {target} in node {name})"
             raise ValueError(
-                f"transform: {node.target} is not in Voyager's op set "
-                "(core ATen + kept ops)"
+                f"transform: {node.target}{origin} is not in Voyager's op "
+                "set (core ATen + kept ops)"
             )
     graph.lint()
     model.recompile()

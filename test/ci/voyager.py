@@ -20,20 +20,20 @@ and its build serves the checks ``--check`` names:
 A CI model's command loads no checkpoint: it is built with random weights
 from its committed config (``CI_CONFIGS``), unless ``--real_weights``.
 
-A run writes ``<output_dir>/<time>/``: each build under ``<label>/`` (a
-replayed build under ``replayed/<label>/``), ``report.txt`` and
-``results.json`` (per entry: its build, numeric findings and replay
-comparison).  Nothing is written outside
-``<output_dir>``: bytecode goes to ``<output_dir>/pycache``.  The run exits
-non-zero when an entry does not compile or fails its numeric check, or at
-once when another run holds ``<output_dir>``.  SIGTERM, SIGHUP or Ctrl-C
-ends its compiles and waits for them.
+A run writes ``<output_dir>/<time>/``: each build under ``<label>/`` (a replayed
+build under ``replayed/<label>/``), ``report.txt`` and ``results.json`` (per
+entry: its build, numeric findings and replay comparison).  Nothing is written
+outside ``<output_dir>``: bytecode goes to ``<output_dir>/pycache``.  The run
+exits non-zero when an entry does not compile or fails its numeric check (an
+entry failing as its ``expected_failure`` expects does not; one that then passes
+does), or at once when another run holds ``<output_dir>``.  SIGTERM, SIGHUP or
+Ctrl-C ends its compiles and waits for them.
 
 Usage (from the repo root, with the conda env active)::
 
-    python test/run_ci.py <output_dir> [--check numerics baseline]
+    python test/ci/voyager.py <output_dir> [--check numerics baseline]
         [--decisions DIR] [--jobs N] [--threads T] [--only LABEL]
-    python test/run_ci.py --list
+    python test/ci/voyager.py --list
 """
 
 import argparse
@@ -60,8 +60,11 @@ sys.dont_write_bytecode = True
 
 import canon_model  # noqa: E402
 
-# Repo root = parent of this file's directory (test/run_ci.py -> repo root).
-REPO_ROOT = Path(__file__).resolve().parent.parent
+# test/ci/voyager.py -> the repo root.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+# ``models/connected.py`` lives in test/, which is not on the path when this
+# file (in test/ci/) is the script or is imported by ``trainium.py``.
+sys.path.insert(0, str(REPO_ROOT / "test"))
 COMPILE_MODEL = REPO_ROOT / "scripts" / "compile_model.py"
 
 
@@ -254,7 +257,9 @@ class Command:
     network: str = ""  # output/label name (defaults to model)
     extra: str = ""  # any per-command extra flags
     # A regex its run.log matches when it fails as expected: a compiler
-    # limit not yet lifted (XFAIL, which does not fail the run).
+    # limit not yet lifted (XFAIL, which does not fail the run).  A build
+    # that then passes its check is XPASS, which fails the run: the
+    # expectation outlived its limit.
     expected_failure: str = ""
 
 
@@ -289,6 +294,55 @@ def _with_sdpa_twins(commands):
                     extra=command.extra + _SDPA,
                 )
             )
+    return twinned
+
+
+# A command compiled again accumulating in float32, its vector unit in
+# float32 and its float32 casts kept: the twin of an entry whose --debug
+# check warns because its bfloat16 accumulation rounds, so the numerics are
+# also checked where that rounding is gone.
+_FLOAT32 = " --accumulation_dtype float32 --vector_unit_dtype float32"
+# A training twin keeps its model in bfloat16: transformers' float32
+# fallback of a mixture of experts' grouped GEMM does not trace in a
+# training step.
+_TRAINING_MODEL_DTYPE = " --model_dtype bfloat16"
+# The entries that get that twin, by label.
+_FLOAT32_TWINNED = (
+    "deepseek-r1/MXINT8/64x64",
+    "flux-3-klein/MXINT8/64x64",
+    "gemma-4-e4b/MXINT8/64x64",
+    "glm-5/MXINT8/64x64",
+    "gpt-oss-20b/MXINT8/64x64",
+    "lfm3-1.7b/MXINT8/64x64",
+    "modernbert-large/MXINT8/64x64",
+    "whisper-large-v3/MXINT8/64x64",
+    "nanowhale-100m_training/BF16/64x64",
+    "nanowhale-100m_training/FP8/64x64",
+    "nemotron-3-nano-4b_training/FP8/64x64",
+    "nemotron-3-nano-4b_training/MXFP4/64x64",
+)
+
+
+def _with_float32_twins(commands):
+    """``commands`` with, behind each command labelled in
+    ``_FLOAT32_TWINNED``, its float32 twin, its network named
+    ``<network>_float32``."""
+    twinned = []
+    for command in commands:
+        twinned.append(command)
+        if _label(command) not in _FLOAT32_TWINNED:
+            continue
+        flags = [f for f in shlex.split(command.extra) if f != _FP16]
+        extra = shlex.join(flags) + _FLOAT32
+        if "--stage training" in command.extra:
+            extra += _TRAINING_MODEL_DTYPE
+        twinned.append(
+            replace(
+                command,
+                network=f"{command.network or command.model}_float32",
+                extra=extra,
+            )
+        )
     return twinned
 
 
@@ -371,7 +425,7 @@ def _probe(model, scheme, stage, extra):
     )
 
 
-COMMANDS = (
+COMMANDS = _with_float32_twins(
     [
         # -- image and encoder models --
         Command("resnet18", "E4M3", "32,64", extra=_CALIBRATE),
@@ -523,6 +577,9 @@ assert len({_label(c) for c in COMMANDS}) == len(COMMANDS), (
     "COMMANDS have duplicate <network>/<scheme>/<unrolling> labels; give "
     "colliding commands distinct 'network' names"
 )
+assert set(_FLOAT32_TWINNED) <= {
+    _label(c) for c in COMMANDS
+}, "_FLOAT32_TWINNED names a label no command has"
 
 
 def matches(label, pattern):
@@ -631,7 +688,7 @@ def locked(folder):
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         handle.close()
-        raise SystemExit(f"another run_ci.py is using {folder}")
+        raise SystemExit(f"another CI run is using {folder}")
     try:
         yield
     finally:
@@ -808,8 +865,9 @@ def numeric_findings(build, expected_failure=""):
     Args:
         build: The ``Build``.
         expected_failure: The regex its run.log matches when it fails as
-            the command expects (XFAIL); a build that then compiles is
-            XPASS.  Empty for a command expected to compile.
+            the command expects (XFAIL); a build that then compiles and
+            passes its check (PASS or WARN) is XPASS.  Empty for a command
+            expected to compile.
 
     Returns:
         ``compiled``; ``error`` (the end of its run.log) when it did not
@@ -822,7 +880,8 @@ def numeric_findings(build, expected_failure=""):
         connected check's violations); and its ``verdict``: PASS when it
         compiled, verified with no finding and connected, WARN (passed
         with warnings) when only findings stand against it, else FAILED,
-        or XFAIL / XPASS against ``expected_failure``.
+        or XFAIL / XPASS against ``expected_failure`` (a FAILED build
+        stays FAILED).
     """
     found = {"compiled": not build.broken}
     if build.broken:
@@ -843,7 +902,7 @@ def numeric_findings(build, expected_failure=""):
         found["verdict"] = "FAILED"
     else:
         found["verdict"] = "WARN" if build.status == "warnings" else "PASS"
-    if expected_failure:
+    if expected_failure and found["verdict"] != "FAILED":
         found["verdict"] = "XPASS"
     return found
 
@@ -964,10 +1023,13 @@ def report_lines(results):
 
 
 def failed(entry):
-    """Whether an entry fails the run: it does not compile, or fails its
-    numeric check (an entry passed with warnings does not)."""
-    verdict = entry.get("numerics", {}).get("verdict")
-    return entry["status"] in BROKEN or verdict == "FAILED"
+    """Whether an entry fails the run: its numeric verdict is FAILED or
+    XPASS, or, when the numeric check was not made, it does not compile.
+    An entry passed with warnings (WARN) or failing as expected (XFAIL)
+    does not."""
+    if "numerics" not in entry:
+        return entry["status"] in BROKEN
+    return entry["numerics"]["verdict"] in ("FAILED", "XPASS")
 
 
 def run(args, out, commands):

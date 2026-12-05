@@ -1,28 +1,34 @@
 # Kernel-fusion tests: design
 
-The pattern tests of kernel fusion (`fuse_kernels`) on Voyager. They check
-which ops share a kernel and the DRAM bytes each kernel moves, not its speed;
-where a row states a pass list, the kernel must run in it.
+The pattern tests of kernel fusion (`fuse_kernels`) on Voyager. Categories 1
+to 7 check which ops share a kernel and the DRAM bytes each kernel moves, not
+its speed; where a row states a pass list, the kernel must run in it.
+Category 8 checks the priced merge decision against cycles measured on the
+Sphinx SoC RTL.
 
-The tests are `test/codegen/fusion/test_fusion_{1..7}_*.py`, 186 tests in
-seven categories, one file per category. Each is a small model built from a
+The tests are `test/codegen/fusion/test_fusion_{1..8}_*.py`, 197 tests in
+eight categories, one file per category. Each is a small model built from a
 template, with ops plugged into its slots.
 
 | Category | File | Tests | What it covers |
 |---|---|---|---|
-| [1. No anchor](#category-1-no-anchor-pointwise-chains-and-siblings) | `test_fusion_1_no_anchor.py` | 28 | pointwise chains, siblings, copies into readers |
+| [1. No anchor](#category-1-no-anchor-pointwise-chains-and-siblings) | `test_fusion_1_no_anchor.py` | 29 | pointwise chains, siblings, copies into readers |
 | [2. One anchor](#category-2-one-anchor-with-a-prologue-andor-an-epilogue) | `test_fusion_2_anchor.py` | 91 | prologues, epilogues and ops beside a GEMM, conv, GEMV, SpMM-corrected GEMM, norm or softmax; pools in a conv's tail; split K |
 | [3. Reductions](#category-3-reductions-inside-a-group) | `test_fusion_3_reductions.py` | 18 | row reductions and reductions to one value inside a group |
-| [4. Two anchors](#category-4-two-anchors) | `test_fusion_4_two_anchors.py` | 11 | one matrix op per kernel, flash attention, sibling stacking |
+| [4. Two anchors](#category-4-two-anchors) | `test_fusion_4_two_anchors.py` | 13 | one matrix op per kernel, flash attention, sibling stacking |
 | [5. Layout ops](#category-5-layout-ops) | `test_fusion_5_layout.py` | 21 | views, head splits, transposes and repeats, cats and slices |
 | [6. Special groups](#category-6-special-groups) | `test_fusion_6_special.py` | 5 | outlier quantize, cache writes, `cond` branches |
 | [7. Merge machinery](#category-7-merge-machinery) | `test_fusion_7_merge.py` | 12 | host ops, merge order, cycles, group size, fit, the DRAM rule |
+| [8. Speed](#category-8-speed) | `test_fusion_8_speed.py` | 8 | the priced merge decision and the predicted cycles against the Sphinx SoC RTL |
 
 The Why column cites two READMEs by section:
 `src/voyager_compiler/backend/voyager/README.md` ("Voyager README") and
 `src/voyager_compiler/codegen/fusion/README.md` ("fusion README").
 
 ## How the tests compile
+
+This section and the three checks below are categories 1 to 7's; category 8
+compiles priced (its own section).
 
 Each test builds its model in bf16 as the one stage of a `Program`, quantizes
 it under its scheme, lowers it with `Program.transform` (NHWC convs) and
@@ -124,7 +130,7 @@ revisits, and writes each result once.
 
 ## Category 1: no anchor (pointwise chains and siblings)
 
-`test_fusion_1_no_anchor.py`, 28 tests.
+`test_fusion_1_no_anchor.py`, 29 tests.
 
 With no matrix op, norm, softmax or pool, the widest stream's shape is the
 iteration space. Views move to the kernel boundary, broadcasts are allowed,
@@ -133,11 +139,12 @@ and slices are windows on the tile.
 | Rule and test | Example | Expected | Why |
 |---|---|---|---|
 | R1.1 one chain per vector-unit row, 20 cases (BF unless noted) | tensor add then mul; stream − tensor; tensor − stream; mac `relu(0.5x + y)*z`; constant add/sub; constant mul/div/neg; div by a tensor; square; exp then relu; silu then qmx (NF4); silu then a tensor mul; `x + dq(r)` (NF4); per-channel dequant + relu (NF4); constant zero point + relu (NF4); broadcast row and column; one-element operand; relu read by a quantize and a qmx (NF4); input-scale dequant + relu + add (NF4); max as `a + relu(b − a)`; int1-mask `where` + add (NF4) | one kernel | Each op is a vector-pipeline stage on a fetch-0 stream (Voyager README, Which stage an op takes; Operands, fetches and the store) |
-| R1.1 fetch dtypes [D] | `relu(dq(int8 codes))` under MI8 | no kernel fetches the int8 codes | The MXINT8 vector unit reads bf16 and scales only |
+| R1.1 fetch dtypes | `relu(dq(int8 codes))` under MI8 | no kernel fetches the int8 codes | The MXINT8 vector unit reads bf16 and scales only |
 | R1.1b | `relu(x) + x.t()` | NOT BUILT, iteration space | One input reaches an op through two address maps (fusion README, One loop per kernel: The iteration shape) |
 | R1.2 | `relu(x), x*0.5` | one kernel | Siblings share one load |
 | R1.2a | `relu(x)` and `exp(x.reshape(256,64)*0.5)` | one kernel | The reshape moves to the boundary: one boundary shape |
 | R1.3 | `x*0.5` read by `relu` and by `exp` through a transpose | copied into both readers | The readers cannot share a kernel, so no merge is left and the copy is tried. The copy is legal (≤ 30 pointwise ops, 2–4 readers, no reduction). The exp's copy is placed behind the transpose: `exp(x.t()*0.5)` (fusion README, Special rules) |
+| R1.3 | the chain `x*0.5 + 1` read by `relu` and by `exp` through a transpose | the whole chain copied into both readers; neither `x*0.5` nor the sum written to DRAM | As above, with every op of the chain copied: a kernel that holds a copy of the whole chain reads none of it from DRAM |
 | R1.3 | `x*0.5` read by a qmx and by `exp` through a transpose | copied into both readers | As above; the qmx's kernel returns `x*0.5`, still read by the other reader when it is built, beside the qmx's scales and codes, and normalizes them as one group (fusion README, Special rules) |
 | R1.4 | `relu(x).sum(-1, keepdim)*x` | one kernel | The reduced row is whole in the tile |
 | R1.4 | the same over a row of 65536 | R fit | One reduce pass folds at most 1023 reducer vectors, so no tiling holds the row whole (Voyager README, The reduce limit) |
@@ -172,8 +179,8 @@ space.
 | R2.3 | `x / x.sum(-1, keepdim)` read by two sibling linears (BF) | one kernel: the sum and the divide, the stack's prologue | Merges go before copies: the sum joins the divide (its reader), the linears stack, and the divide then has one reader. The reduction itself is never copied |
 | R2.4–R2.7 epilogues, 17 cases | add + relu (E4); channel scale (P8); fetch-0 slice operand (MI8); gelu + qmx (MI8); per-tensor quantize (E4); qmx (NF4); extra output `(relu, quantize)` (BF); dequant + relu + quantize (I8); `r − y` and `0.5y + r` (BF); bf16 residual (BF); layer_norm after the GEMM (BF); softmax + qmx (NF4); row sum with N = OC and N > OC (BF); `qmx(relu(linear_mx(qmx(x*g)) + r))` (MI8); MX + codebook decode (NF4) | one kernel | Pointwise ops ride the matrix pass on the vector stages it leaves free; a norm, softmax or sum never rides and takes passes of its own (Voyager README, What rides a matrix op; Ops the toolchain expands) |
 | R2.6, 2 cases | bert's output block: `layer_norm(y + r)` returned and quantized (NF4); Llama's o_proj: `h = r + y` returned, `rms_norm(h)` + qmx (NF4) | one kernel | A norm after a GEMM takes vector passes of its own in the GEMM's kernel; a returned sum is read from its output tile |
-| R2.4b | qmx epilogue (NF4) on a scratchpad that cuts N (64 KiB) | the GEMM and the qmx one kernel, and the data tile is whole 64-element blocks; the input quantize R DRAM (merged 332800 B vs apart 183808 B) | One MX scale per block, so a tile holds whole blocks (fusion README, Special rules: `quantize_mx`) |
-| R2.5 [D] | `y − dq(r)` (NF4) | one kernel, correct numbers | The subtract of a scaled side operand is stage 0's mac with the scale negated (Voyager README, Which stage an op takes) |
+| R2.4b | qmx epilogue (NF4) on a scratchpad that cuts N (64 KiB) | the GEMM and the qmx one kernel, and the data tile is whole 64-element blocks; the input quantize R DRAM (merged moves more DRAM than apart) | One MX scale per block, so a tile holds whole blocks (fusion README, Special rules: `quantize_mx`) |
+| R2.5 | `y − dq(r)` (NF4) | one kernel, correct numbers | The subtract of a scaled side operand is stage 0's mac with the scale negated (Voyager README, Which stage an op takes) |
 | R2.5 | NF4 basic, downsample and identity blocks with the fp8 residual | no grouping claimed; numerics and DRAM checked | — |
 | R2.5 | NF4 basic block into the next conv, fp8 residual: the sum has one output | the second conv, the residual's dequantize, the add, the relu and the next conv's qmx are one kernel | The fp8 dequantize and add ride the matrix pass when the sum has one output (Voyager README, Placement: dequantize on the input side) |
 | R2.6 | eager scores `softmax(q@kᵀ*s + mask)` (BF) | one kernel | The scale and mask ride; the softmax follows |
@@ -183,7 +190,7 @@ space.
 | R2.11 | `y = x*2; return l(y), amax(abs(y), -1, keepdim)`, K = N = 512 (BF) | one kernel; the search cuts N; the amax written once | A reduction beside the GEMM runs on the last N step of each row tile |
 | R2.11 | `y = x*2; return l(y), amax(abs(y))`, 256 rows, K = N = 512 (BF, 256 KiB: at 128 KiB the amax stays apart) | one kernel; the search cuts M and N | A full reduction beside the GEMM writes its partials on the last N step of each of its tiles and folds them on the last step (Voyager README, The reducer and the accumulator: Across tiles) |
 | R2.11 | `r = mean(x*x, -1, keepdim); return l(x*r), exp(r)*3`, K = 256, N = 512 (BF) | one kernel; passes `V[mul, mean]` → `V[mul]` → `M[linear]` → `V[exp, mul]`, every step | The exp chain reads no value along K, so it runs with the epilogue on the result's tiles and reads `r` as the prologue made it: the mean is computed once |
-| Split K, 9 cases (scratchpad 64 KiB, K = 2048) | relu; residual (I8); qmx (NF4); fp32 accumulate; bias; tensor add + relu; silu; double-buffered accumulator (NF4); residual add + layer_norm, bert's output block (NF4) | one kernel, input quantize included; the search must split K. bert's output block: the add and the norm R DRAM (merged 548864 B vs apart 362496 B) | The quantize is a prologue, so each K slice is quantized once; the tail rides the last round (Voyager README, What rides a matrix op: Split K) |
+| Split K, 9 cases (scratchpad 64 KiB, K = 2048) | relu; residual (I8); qmx (NF4); fp32 accumulate; bias; tensor add + relu; silu; double-buffered accumulator (NF4); residual add + layer_norm, bert's output block (NF4) | one kernel, input quantize included; the search must split K. bert's output block: the add and the norm R DRAM (merged moves more DRAM than apart) | The quantize is a prologue, so each K slice is quantized once; the tail rides the last round (Voyager README, What rides a matrix op: Split K) |
 
 ### Conv
 
@@ -218,13 +225,13 @@ space.
 | R2.9, 3 cases | `layer_norm(x + r)*g` + qmx (NF4); rms_norm + qmx (NF4); `softmax(s*x + m)` + quantize (I8) | one kernel | The reduced dim is whole in the tile; a softmax or norm opens a pass that reads a buffer, so a prologue is stored first (Voyager README, Which stage an op takes; Ops the toolchain expands) |
 | R2.9c | `rms_norm(x)*g`, both `[512, 1024]` (BF) | one kernel | Legal and fits |
 | R2.9b | training `batch_norm` | on the host, in no kernel | Its batch statistics have no vector-unit chain (the decomposition is inference-only), so the placement rules put it on the host (Voyager README, Ops no unit computes) |
-| R2.9 [D] | `softmax(x*0.5, 0)` | not run as a softmax by the vector unit, or `NotImplementedError` | The toolchain softmax is last-dim only |
+| R2.9 | `softmax(x*0.5, 0)` | not run as a softmax by the vector unit, or `NotImplementedError` | The toolchain softmax is last-dim only |
 
 ### Conv with a pool in its tail
 
 | Rule and test | Example | Expected | Why |
 |---|---|---|---|
-| R2.10, 4 cases | global avg pool after 1x1 + relu (MI8); max pool after 3x3 + relu (BF); avg pool after a split-K 1x1 (NF4); global avg pool after hardtanh (MI8) | one kernel, input quantize included; the pool after split K R DRAM (merged 200832 B vs apart 183424 B) | The pool is a later vector pass on the conv's tile (Voyager README, Which stage an op takes; fusion README, Special rules: Pools) |
+| R2.10, 4 cases | global avg pool after 1x1 + relu (MI8); max pool after 3x3 + relu (BF); avg pool after a split-K 1x1 (NF4); global avg pool after hardtanh (MI8) | one kernel, input quantize included; the pool after split K R DRAM (merged moves more DRAM than apart) | The pool is a later vector pass on the conv's tile (Voyager README, Which stage an op takes; fusion README, Special rules: Pools) |
 | R2.10 | 3x3 conv cut into row tiles (128 KiB) + 3x3/2 max pool | R fit | A pool whose windows cross a cut tile stays apart (fusion README, Special rules: Pools) |
 
 ## Category 3: reductions inside a group
@@ -247,7 +254,7 @@ space.
 
 ## Category 4: two anchors
 
-`test_fusion_4_two_anchors.py`, 11 tests.
+`test_fusion_4_two_anchors.py`, 13 tests.
 
 | Rule and test | Example | Expected | Why |
 |---|---|---|---|
@@ -257,9 +264,10 @@ space.
 | R4.3 | q, k, v of one decode token (NF4) | stacked into one GEMM | Same activation, same weight dtype (fusion README, Special rules: Sibling stacking) |
 | R4.3 | Llama's MLP `down(silu(gate(x)) * up(x))`, 64 rows (MI8) | gate and up stacked (interleaved) into one GEMM, whose kernel runs the silu, the product and down's qmx; down a kernel of its own | Legal stack; the GLU is its epilogue (R2.4); one matrix op per kernel (R4.1) |
 | R4.3 | Llama's q, k, v split into heads (4, 2, 2 of 64), one decode token (NF4) | stacked into one GEMM, one kernel with the input's quantize | Each head transpose moves dims of one element, so each result is a contiguous run of the stacked tile |
-| R4.3 | the same at 64 prefill tokens (NF4) | stacked into one GEMM, one kernel with the input's quantize; vector permute passes put k and v in head order | Unpriced, a stack stands when it moves no more DRAM than its sides apart: stacked 165888 B vs apart 191232 B |
+| R4.3 | the same at 64 prefill tokens (NF4) | stacked into one GEMM, one kernel with the input's quantize; vector permute passes put k and v in head order | Unpriced, a stack stands when it moves no more DRAM than its sides apart: stacked, one kernel reads the input once; apart, each GEMM reads the quantized input from DRAM |
+| R4.3, 2 cases | `silu(gate(x)) * up(x)` and a third linear of `x`, 64 rows (I8, E4) | gate and up stacked into one GEMM; the third linear a kernel of its own; the input's per-tensor quantize copied into the stack's kernel, so no kernel writes the quantized input | A stacked part reads its input in the stack's kernel, which holds its own copy of the quantize |
 | R4.3c | gate and up, one token, bf16 | stacked into one GEMV, whose kernel runs the silu and the product | Vector-unit GEMVs stack like any legal merge, by the usual rule |
-| R4.3 [D] | three siblings, one left in bf16, one token (NF4) | a refusal naming the two units: the bf16 GEMV on the vector unit, the MXNF4 ones on the matrix-vector unit | GEMVs on two units never stack (fusion README, Special rules: Sibling stacking) |
+| R4.3 | three siblings, one left in bf16, one token (NF4) | a refusal naming the two units: the bf16 GEMV on the vector unit, the MXNF4 ones on the matrix-vector unit | GEMVs on two units never stack (fusion README, Special rules: Sibling stacking) |
 
 ## Category 5: layout ops
 
@@ -271,7 +279,7 @@ space.
 | R5.1a | `exp(relu(x).t().reshape(3,8))` | NOT BUILT, iteration space | A reshape that cuts a digit has no address map (fusion README, One loop per kernel: The iteration shape) |
 | R5.2 | `relu(x).t() + y` | NOT BUILT, iteration space | A transpose between elementwise ops |
 | R5.3, 5 cases | head split of a GEMM with heads of 64, 192 and 32; head split + qmx (MI8); Llama prefill's V heads returned (the cache) and quantized (NF4) | one kernel | The writer splits a power-of-two head that keeps the last dim; otherwise a vector permute (fetch 0) or the host (Voyager README, Operands, fetches and the store) |
-| R5.3 | head split on a projection cut into row tiles and K rounds (NF4, K = 2048, 64 KiB) | the GEMM and the split one kernel; the input quantize R DRAM (merged 1097728 B vs apart 903168 B) | The last round writes each tile in head order |
+| R5.3 | head split on a projection cut into row tiles and K rounds (NF4, K = 2048, 64 KiB) | the GEMM and the split one kernel; the input quantize R DRAM (merged moves more DRAM than apart) | The last round writes each tile in head order |
 | R5.4 | `linear(x.t())`; GQA repeat in `q@repeat(k)ᵀ` | one kernel | A transpose folds into the load, a repeat into the tile address (Voyager README, What rides a matrix op: Operands) |
 | R5.5, 6 cases | `cat(relu(a), exp(b))*2`; rotary; rotary + qmx over a head of 128, halves of whole 64-blocks (NF4); `relu(x[:, :128]) + x[:, 128:]`; `relu(x.permute(1,0,2))`; strided slice `relu(x[:, ::2])` | one kernel | Cat pieces are written densely (fusion README, Fusion Pattern: Layout ops). Only fetch 0 slices or permutes, one of the two on a read, and a slice steps along the last dim only by 1 (Voyager README, Operands, fetches and the store), so the element-strided `x[:, ::2]` of a DRAM input is gathered by the DMA on its load, never copied on the CPU: no CPU op, one kernel, half of `x` read |
 | R5.5 | rotary on q_proj's heads (NF4) | NOT BUILT, iteration space; the rotary is a kernel of its own | The heads' halves and the whole-head tables are two loops of different extents |
@@ -301,6 +309,30 @@ space.
 | R7.4 | 30 binary ops over 3 inputs | one kernel | No group-size cap (fusion README, How Inductor does it) |
 | R7.4 | 31 adds over 32 inputs | R legal passes, naming the counters | The SoC has 32 sync counters, one kept for the SoC emitter (Voyager README, Units: Sync counters) |
 | R7.6 | `relu(x).sum(-1)*x` over a 65536 row | the group splits; R fit | A group failing fit splits into its last merge's sides |
-| R7.7 | `exp(relu(x))`, `[64, 256]` bf16 | one kernel | Unpriced, a merge stands when it moves no more DRAM than its sides apart: 65536 B merged vs 131072 B apart |
-| R7.7 | input quantize of an NF4 `[64, 256] @ [256, 512]` on 64 KiB | R DRAM | Merged moves 368640 B, apart 182784 B |
+| R7.7 | `exp(relu(x))`, `[64, 256]` bf16 | one kernel | Unpriced, a merge stands when it moves no more DRAM than its sides apart: merged, relu's result never goes to DRAM |
+| R7.7 | input quantize of an NF4 `[64, 256] @ [256, 512]` on 64 KiB | R DRAM | Merged moves more DRAM than apart |
 | R7.8 | `y = x*2; return matmul(y, y.t()), y*3`, `[128, 512]`, priced, on the tiny accelerator (`compile_and_read`), whose GEMM layout reads `y.t()` as `y` | one kernel, correct results | `y` is both operands, each read from a buffer of its own (the second computed again); a tiling whose buffer holds both beside the pass of `y*3` cannot be priced and is left out of the search ("not priced"); another tiling is priced (fusion README, Checks: Fit) |
+
+## Category 8: speed
+
+`test_fusion_8_speed.py`, 8 tests.
+
+These compile with every merge priced (`--benchmark_fusion`, the compiler's
+default) at the Sphinx SoC geometry (`SPHINX_SOC`), and check the decision
+against the faster mapping the SoC RTL measured (`sims/vcs/run_soc.py`),
+plus the numerics. The SoC testbench moves DRAM data at no bus cost, so its
+cycles count passes, overlap, tiles and dispatches, not DRAM traffic. A case
+whose measured gap is inside the merge rule's margin expects the merge: of
+the options within 1 % of the fastest one's latency, the one moving the
+fewest DRAM bytes wins (`pick`).
+
+| Test | Example | Expected | Why (SoC cycles) |
+|---|---|---|---|
+| R2.9c within the margin | `rms_norm(x)*g`, `[256, 1024]` (BF) | one kernel | Merged 51368, apart 51008: 0.7 % slower, inside the margin, and the merge saves the norm output's round trip |
+| Equal speed | `relu(exp(x))`, `[256, 1024]` (BF) | one kernel | 34208 merged and apart; the merge saves DRAM |
+| R2.3 at Sphinx | `s = x*0.5` read by two NF4 linears sharing one qmx | the mul and the qmx one kernel | The mul inside the qmx pass costs nothing (7303 either way); stored apart it takes a pass of 4456 |
+| R7.2 at Sphinx | `l0(a) + l1(b)`, a `[256, 256]` and a one-row product (NF4) | the add joins `l0` | Riding the big GEMM 16195, apart 17243 |
+| Split-K prologue | the input qmx of an NF4 GEMM with K = 2048 | the qmx and the GEMM one kernel | Fused 10136, apart 8888 + 3267: each K slice's quantize overlaps the matrix passes |
+| Conv kernel prediction | two NF4 identity blocks with the fp8 residual, 64 channels on 8x8, DRAM free | `b2` runs M[conv] then two vector passes; its prediction is at most the fixed latencies the model leaves out below the SoC | SoC 2346; the matrix pass ends the array skew (192) plus its 256-beat store after its last row |
+| Riding half | the same blocks: the dequantize and add riding `c1`'s conv | the riding pass takes its 256-beat store plus the 64-cycle launch from its first row | The SoC's riding pass filled and drained the vector pipeline (55 + 4) |
+| Priced record | `l1(relu(l0(x)))` (BF, at its default geometry, not the SoC's) | the record lists the option the relu did not take, with its price | Every merge is priced as it is tried |

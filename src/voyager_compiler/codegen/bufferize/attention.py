@@ -704,11 +704,11 @@ class FA3Pipeline(torch.nn.Module):
         """Product ``name``, ``a @ b``, as the vector unit runs it: a dot
         product per output, one dispatch per row of ``a``, so a loop over
         its rows.  Its operands are floats: the vector unit takes no MX
-        codes (``attention_step_refusal``).  Each row's result goes to ``epilogue(result, rows,
-        tiles)``: ``rows`` is that row of each tile of ``viewed``, ``tiles``
-        the ``whole`` ones.  The loop takes every tile it reads as an
-        input, its shape read before it: a tile the step loop picks has
-        none inside it."""
+        codes (``attention_step_refusal``).  Each row's result goes to
+        ``epilogue(result, rows, tiles)``: ``rows`` is that row of each tile
+        of ``viewed``, ``tiles`` the ``whole`` ones.  The loop takes every
+        tile it reads as an input, its shape read before it: a tile the step
+        loop picks has none inside it."""
         count = a.shape[-2]
         shapes = [list(tile.shape) for tile in (a, *viewed)]
 
@@ -1511,8 +1511,7 @@ class FA3Pipeline(torch.nn.Module):
         steps, sweep, kv = while_loop(cond_fn, body_fn, (1, sweep1, 1 - sweep1))
 
         # ---- epilogue: the final tile's leftover P@V + finalize --------
-        # It reads only what the loop returns, so it is right for however
-        # many steps ran (a ``MAX_TILES`` cut): the last step ran in the
+        # It reads only what the loop returns: the last step ran in the
         # sweep the loop left, or in the one before when it ended a sweep
         # (``kv`` back at 0; ``kv <= N``, so the floor is 1 iff ``kv > 0``).
         last_sweep = sweep - 1 + (kv + self.N - 1) // self.N

@@ -281,9 +281,6 @@ KEPT_DATA_MOVEMENT = frozenset(
     }
 )
 
-# The one ``prims`` op a lowered graph computes with: the fused multiply-add
-# a reference decomposition writes (``lerp``'s).
-_PRIMS_ELEMENTWISE = frozenset({torch.ops.prims.fma.default})
 
 # Outside core ATen but in a lowered graph: the copy of a buffer's final
 # contents back into it (``functionalize_buffer_writes``), and the scalar
@@ -331,6 +328,9 @@ _QUANTIZED_ELEMENTWISE_OPS = ("dequantize", "quantize", "vmap")
 CORE_OPS = CORE_ELEMENTWISE | CORE_COMPUTE | CORE_DATA_MOVEMENT
 CLASSIFIED_KEPT_OPS = KEPT_ELEMENTWISE | KEPT_COMPUTE | KEPT_DATA_MOVEMENT
 _OP_SET = CORE_OPS | KEPT_OPS | _BUFFER_WRITE_AND_ASSERTION
+# The namespaces whose ops are either in the op set or lowered into it: no
+# torch prim is in it.
+_LOWERED_NAMESPACES = ("aten", "prims")
 
 
 def _quantized(names) -> set:
@@ -348,7 +348,6 @@ def _elementwise_ops() -> frozenset:
     return (
         CORE_ELEMENTWISE
         | KEPT_ELEMENTWISE
-        | _PRIMS_ELEMENTWISE
         | _SCALAR_WHERE
         | _quantized(_QUANTIZED_ELEMENTWISE_OPS)
     )
@@ -366,9 +365,12 @@ def _compute_ops() -> frozenset:
 
 def is_voyager_op(target) -> bool:
     """Is ``target`` an op ``transform()`` takes as it is: an op of Voyager's
-    op set, or anything but an ATen op (a quantized op, an ``operator``
-    call, control flow)?"""
-    if not isinstance(target, OpOverload) or target.namespace != "aten":
+    op set, or anything but an ATen op or a torch prim (a quantized op, an
+    ``operator`` call, control flow)?"""
+    if (
+        not isinstance(target, OpOverload)
+        or target.namespace not in _LOWERED_NAMESPACES
+    ):
         return True
     return target in _OP_SET
 

@@ -209,7 +209,7 @@ RELAYOUTS = ("aten::permute", "aten::view", "aten::reshape")
 # and what it writes to the types of its operands and destination, so a cast
 # is folded into the accesses of its neighbours, as the planner prices it
 # (``hardware.computes``).
-CASTS = ("aten::_to_copy", "prims::convert_element_type")
+CASTS = ("aten::_to_copy",)
 EXPAND = "aten::expand"
 # The GEMMs on a CK weight, each storing its operands as its ``layout``
 # says (``_gemm_layout``).

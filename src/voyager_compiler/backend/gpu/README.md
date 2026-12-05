@@ -11,14 +11,14 @@ linears. The Voyager backend is untouched and imports nothing from here.
 | Voyager | `Program.transform()` / `.compile()` (unchanged) |
 | GPU | `voyager_compiler.backend.gpu.lower()` on the graph `convert_pt2e` produces |
 
-`benchmarks/gpu/run_lm.py` drives the GPU backend for Llama.
-`scripts/compile_model.py` is for Voyager compilation only.
+`scripts/compile_model.py` is for Voyager compilation only; the GPU
+backend is called from Python (see "How to run").
 
 ## What is shared and what is custom
 
 | Stage | GPU | Note |
 |---|---|---|
-| Model loading, export and quantization (`clm.load_model`, `clm.quantize_model` from `scripts/models/clm.py`) | shared as is | run under `with torch.device(gpu):`, so the inputs it builds land on the GPU |
+| Model loading, export and quantization (`clm.load_model` and the `CausalLM` family's `program` and `calibration` from `scripts/models/clm.py`) | shared as is | run under `with torch.device(gpu):`, so the inputs it builds land on the GPU |
 | Quantization specs, quantizer, `prepare_pt2e`, `convert_pt2e` | shared as is | |
 | `transform()`, `compile()` | not used | cuBLAS tiles each GEMM; PyTorch's allocator places memory |
 | FP8 GEMMs (`fp8.py`, `lower()`) | custom | |
@@ -134,21 +134,19 @@ per GEMM node, `"fp8"`, `"nvfp4"` or why it was left alone:
 
 ## How to run
 
-Pick a GPU with no other job on it.
+Pick a GPU with no other job on it. The repository has no driver script
+for the GPU backend; a run is three steps in Python:
 
-```
-# Llama-3.1-8B in BF16, per-tensor FP8 and NVFP4; --schemes also takes
-# fp8_channel, and --implementation te runs the same schemes on TE
-python benchmarks/gpu/run_lm.py --out_dir <dir> \
-    --schemes bf16 fp8_tensor nvfp4 [--stages prefill decode ppl] \
-    [--device cuda:<gpu>]
-```
-
-`run_lm.py` reports per scheme and stage: GEMMs lowered, codes that differ
-from the fake-quant graph, the worst site error, the logits' error against
-the fake-quant graph and against the HF model in BF16, latency under
-`torch.compile` without and with a CUDA graph (`prefill`, `decode`), and
-wikitext-2 perplexity of the fake-quant and the lowered graph (`ppl`).
+1. Build, calibrate and convert the model as `driver.py` does for Voyager
+   (for a causal LM, the `clm` family in `scripts/models/clm.py`), under
+   `with torch.device(gpu):`, and stop before `transform()`.
+2. Call `check_sites(model, args)` on the converted graph: per GEMM, how
+   many FP8 or NVFP4 codes differ from the fake-quant graph's and the
+   site's output error.
+3. Call `lower(model)`: it rewrites the graph in place and returns, per
+   GEMM, `"fp8"`, `"nvfp4"` or why it was left alone. Run the lowered
+   graph eagerly or under `torch.compile` and compare its output with the
+   converted graph's.
 
 ## Training
 
@@ -161,19 +159,18 @@ codes; a weight in 16x16 NVFP4 blocks is cast once
 (`quantize_nvfp4_square`) and packed both ways, so the input gradient reads
 the forward's codes. Stochastic rounding keeps the program's seeds, and the
 random Hadamard transform's rotations stay in front of the casts.
-`benchmarks/gpu/train_lm.py` times the lowered program against TE.
 
 ## Status
 
-- `run_lm.py` on AMD-Llama-135m cut to 2 layers, per-tensor FP8, eager
+- AMD-Llama-135m cut to 2 layers, per-tensor FP8, eager
   attention: prefill lowers all 15 linears and 4 attention matmuls, decode
   the 15 linears and the 2 main-cache QK^T matmuls; FP8 codes match the
   fake-quant graph's, worst site error 7.6e-3.
 - On an RTX PRO 6000 (sm_120, 2026-10-13): the real FP8 and NVFP4 GEMMs
   pass their checks against the emulators, and Llama-3.1-8B prefill and
   decode lower every linear (NVFP4: 0 codes differing from the fake-quant
-  graph's). Results: `~/claude/runpod/results`. That run predates the
-  removal of the single-level NVFP4 GEMM and `linear_mx`'s float32 alpha.
+  graph's). That run predates the removal of the single-level NVFP4 GEMM
+  and `linear_mx`'s float32 alpha.
 
 ## Open items
 

@@ -1,14 +1,18 @@
-"""Speed tests: every merge priced (``benchmark_fusion``, the compiler's
-default), on the six cases measured on the Sphinx SoC RTL
-(``sims/vcs/run_soc.py``; each test names its cycles).  Each test compiles
-at the SoC geometry (``SPHINX_SOC``) with ``benchmark_fusion`` and checks
-that the merge decision matches the faster mapping the SoC measured, and
-that the numerics hold.
+"""Pattern tests, category 8 of README.md: speed.
+
+Every merge priced (``benchmark_fusion``, the compiler's default), on the
+cases measured on the Sphinx SoC RTL (simulated with
+``sims/vcs/run_soc.py`` of https://github.com/jeffreyyu0602/sphinx; each
+test names its cycles).  Each test compiles with ``benchmark_fusion`` at
+the SoC geometry (``SPHINX_SOC``; the priced-record test at its scheme's
+default) and checks that the merge decision matches the faster mapping the
+SoC measured, and that the numerics hold.
 
 The SoC testbench moves DRAM data at no bus cost, so its cycles count
 passes, overlap, tiles and dispatches, not DRAM traffic. A case whose
-measured gap is inside the merge rule's margin (a merge at most 1 %
-slower stands when it saves at least 1 % of DRAM) expects the merge.
+measured gap is inside the merge rule's margin expects the merge: of the
+options within 1 % of the fastest one's latency, the one moving the
+fewest DRAM bytes wins (``pick``).
 
     python -m pytest test/codegen/fusion/test_fusion_8_speed.py
 """
@@ -19,8 +23,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from fusion_common import grouping
 from fusion_record import (
-    grouping,
     kernel_of,
     numerics_failures,
     refusals,
@@ -90,9 +94,9 @@ def test_rms_norm_times_g_merges_within_the_margin(tmp_path):
 
 
 def test_relu_exp_merges(tmp_path):
-    """R7.5, ``relu(exp(x))`` on ``[256, 1024]``. SoC: 34208 cycles merged
-    and apart (the same passes and tiles), and the merge saves DRAM, so it
-    stands."""
+    """The merge rule, ``relu(exp(x))`` on ``[256, 1024]``. SoC: 34208 cycles
+    merged and apart (the same passes and tiles), and the merge saves DRAM, so
+    it stands."""
     run = speed_case(
         "speed: relu(exp(x))",
         lambda: Pointwise(lambda q, x: F.relu(torch.exp(x))),
@@ -170,9 +174,9 @@ class IdentityBlocks(torch.nn.Module):
 
 @pytest.fixture(scope="module")
 def identity_blocks_free_dram(tmp_path_factory):
-    """B6b's identity blocks compiled at the SoC geometry with DRAM free."""
+    """The identity blocks compiled at the SoC geometry with DRAM free."""
     return speed_case(
-        "speed: B6b identity block, DRAM free",
+        "speed: identity blocks, DRAM free",
         IdentityBlocks,
         lambda: (bf16(1, 64, 8, 8),),
         "NF4",
@@ -191,15 +195,15 @@ def compute_records(run, kernel):
 
 
 def test_conv_kernel_prediction_matches_the_soc(identity_blocks_free_dram):
-    """B6b's conv kernel, M[conv] then two vector passes, against the SoC
-    RTL run of that mapping with DRAM free (2346 cycles).  The waveform
-    shows a partial sum taking two cycles per row down the 64 x 64 array
-    and an input a cycle per column across it, so the matrix pass is done
-    the skew, 2 x 64 + 64 = 192, plus its 256-beat store after its last
-    row enters the array.  The prediction stays below the SoC by no more
-    than the fixed latencies the model leaves out: the matrix pass's start
-    (27), the array's own pipeline (21), its accumulator handoff (14) and
-    23 per vector pass beyond the 64-cycle launch."""
+    """The identity blocks' conv kernel ``b2``, M[conv] then two vector passes,
+    against the SoC RTL run of that mapping with DRAM free (2346 cycles).  The
+    waveform shows a partial sum taking two cycles per row down the 64 x 64
+    array and an input a cycle per column across it, so the matrix pass is done
+    the skew, 2 x 64 + 64 = 192, plus its 256-beat store after its last row
+    enters the array.  The prediction stays below the SoC by no more than the
+    fixed latencies the model leaves out: the matrix pass's start (27), the
+    array's own pipeline (21), its accumulator handoff (14) and 23 per vector
+    pass beyond the 64-cycle launch."""
     run = identity_blocks_free_dram
     kernel = next(k for k in run.kernels if k["name"].startswith("b2"))
     units = [p["units"] for p in kernel["passes"]]
@@ -213,8 +217,9 @@ def test_conv_kernel_prediction_matches_the_soc(identity_blocks_free_dram):
 def test_riding_half_pays_the_launch(identity_blocks_free_dram):
     """The vector half riding c1's conv (dequantize, add) fills the vector
     pipeline before its first store and drains it after its last, as the
-    SoC RTL's riding pass in B6b's mapping A did (55 + 4 cycles): from
-    its first row it takes its 256-beat store plus the 64-cycle launch."""
+    riding pass did in the SoC RTL run of these blocks (55 + 4 cycles):
+    from its first row it takes its 256-beat store plus the 64-cycle
+    launch."""
     run = identity_blocks_free_dram
     riding = compute_records(run, "c1_fused")["vector"]
     assert riding.rides
@@ -241,7 +246,7 @@ def test_prologue_quantize_joins_a_split_k_gemm(tmp_path):
 
 
 def test_benchmark_fusion_records_the_option_not_chosen(tmp_path):
-    """R7.5: under ``--benchmark_fusion`` every merge is priced as it is
+    """Under ``--benchmark_fusion`` every merge is priced as it is
     tried: an op two kernels could take joins one, and the record lists
     the other with its price.  The relu between two linears could be the
     first's epilogue or the second's prologue."""

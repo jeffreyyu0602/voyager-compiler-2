@@ -4,8 +4,8 @@ Candidates (CPU-routed ops join nothing, R7.1), the order merges are tried
 in (R7.2), no cycle (R7.3), no group-size cap but the 31 sync counters
 (R7.4), settling a group that fails fit at the end (R7.6), an unpriced
 merge judged by its DRAM bytes (R7.7) and a tiling the cost model cannot
-price left out of the search (R7.8, priced). The cost check (R7.5) is the
-speed tests' (``test_fusion_8_speed.py``).
+price left out of the search (R7.8, priced). The cost check is the speed
+tests' (``test_fusion_8_speed.py``).
 Each test compiles end to end with ``benchmark_fusion`` off (merges
 decided by legality and DRAM saving, no pricing) and checks numerics, the
 final grouping (every candidate merge made or refused for legality,
@@ -184,9 +184,8 @@ def test_settle_splits_a_group_failing_fit(tmp_path):
 def test_a_merge_that_saves_dram_stands(tmp_path):
     """R7.7: unpriced, a merge stands when the merged kernel moves no more
     DRAM than its two sides apart.  ``exp(relu(x))`` over ``[64, 256]``
-    bf16: apart, relu reads 32768 B and writes 32768 B and exp reads them
-    back and writes 32768 B (131072 B); merged, one kernel reads x and
-    writes the result (65536 B)."""
+    bf16: apart, relu's result goes to DRAM and back; merged, one kernel
+    reads x and writes the result."""
     case = Case(
         "R7.7: a merge that saves DRAM",
         lambda: Pointwise(lambda q, a: torch.exp(F.relu(a))),
@@ -199,8 +198,8 @@ def test_a_merge_that_adds_dram_is_refused(tmp_path):
     """R7.7: unpriced, a merge that moves more DRAM than its two sides
     apart is refused ("DRAM").  The input quantize of an MXNF4 GEMM
     ``[64, 256] @ [256, 512]`` on a 64 KiB scratchpad: merged, the
-    kernel's searched tiling moves 368640 B; apart, the quantize and the
-    GEMM move 182784 B."""
+    kernel's searched tiling moves more DRAM than the quantize and the
+    GEMM apart."""
     case = Case(
         "R7.7: a merge that adds DRAM",
         lambda: Gemm(256, 512),

@@ -573,15 +573,10 @@ def _holds_tensor(value) -> bool:
     return isinstance(value, torch.Tensor)
 
 
-# The ops that convert a tensor to another dtype, in every form a graph
-# spells one: the exported model's ``to`` and the ``_to_copy`` /
-# ``convert_element_type`` of a training graph's decomposition.
-CAST_OPS = frozenset(
-    {
-        aten._to_copy.default,
-        torch.ops.prims.convert_element_type.default,
-    }
-)
+# The ops that convert a tensor to another dtype in a lowered graph: the
+# ``_to_copy`` an exported model's ``to``, and a training graph's
+# ``prims.convert_element_type`` (``lowering_decompositions``), become.
+CAST_OPS = frozenset({aten._to_copy.default})
 
 
 def is_float_cast(node: Node) -> bool:

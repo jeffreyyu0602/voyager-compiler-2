@@ -49,6 +49,7 @@ from voyager_compiler.codegen.tiling.matrix_search import (
 )
 from voyager_compiler.codegen.tiling.pass_list import (
     HOST_UNIT,
+    PING_PONG_SLOTS,
     InputSpec,
     Instruction,
     MemoryLevel,
@@ -156,6 +157,7 @@ __all__ = [
     "OpModel",
     "OpUnit",
     "OutputSpec",
+    "PING_PONG_SLOTS",
     "Pass",
     "PassPlanner",
     "PassTiming",

@@ -5,9 +5,10 @@ A single-element constant that an elementwise op combines with full tensors
 an immediate of the op's scalar overload.  A single element the model adds
 to a constant index vector at run time (a decode step's chunk offsets)
 becomes the start of an ``arange`` the control processor writes, on a target
-whose control processor holds scalars.  Every other one-element op the model computes is left as the
-tensor op it is: the target's routing gives it to the control processor
-(``Backend.unit_of``), and the emitter writes its result as a scalar.
+whose control processor holds scalars.  Every other one-element op the model
+computes is left as the tensor op it is: the target's routing gives it to
+the control processor (``Backend.unit_of``), and the emitter writes its
+result as a scalar.
 """
 
 import logging
@@ -172,7 +173,8 @@ def scalarize_single_elements(
     def shifted_index_vector(node):
         """``(vector, shift)`` when ``node`` adds ``shift``, a single
         element that is not a constant, to constant index vector
-        ``vector``; else ``None``."""
+        ``vector`` (either side, ``alpha`` scaling the second); else
+        ``None``."""
         if node.target not in _ADDS or len(node.args) != 2:
             return None
         for vector, shift in (node.args, reversed(node.args)):
@@ -185,30 +187,65 @@ def scalarize_single_elements(
                 return vector, shift
         return None
 
+    def write_shifted_vector(node, vector, shift):
+        """Replace ``node``, the add of ``shift`` to index vector
+        ``vector`` (``shifted_index_vector``), with the ``arange`` the
+        control processor writes from ``shift`` read once as a scalar,
+        rather than a unit adding the shift to each index.  ``alpha``
+        scales the add's second operand, and the vector takes the add's
+        result shape.
+
+        Raises:
+            NotImplementedError: The ``arange`` does not come out at the
+                add's result dtype and shape (a fractional ``alpha``
+                stepping a floating-point vector).
+        """
+        first, step, size = _index_vector(model, vector)
+        alpha = node.kwargs.get("alpha", 1)
+        result = node.value
+        with graph.inserting_before(node):
+            new = [
+                graph.call_function(aten._local_scalar_dense.default, (shift,))
+            ]
+            if vector is node.args[1]:
+                first, step = first * alpha, step * alpha
+            elif alpha != 1:
+                new.append(graph.call_function(operator.mul, (new[-1], alpha)))
+            start = graph.call_function(operator.add, (new[-1], first))
+            end = graph.call_function(operator.add, (start, step * size))
+            new += [start, end]
+            new.append(
+                graph.call_function(
+                    aten.arange.start_step,
+                    (start, end, step),
+                    {"dtype": result.dtype, "device": result.device},
+                )
+            )
+            if result.shape != (size,):
+                new.append(
+                    graph.call_function(
+                        aten.reshape.default, (new[-1], list(result.shape))
+                    )
+                )
+        for added in new:
+            propagate_shape(added, model)
+        rewritten = new[-1].value
+        if rewritten.dtype != result.dtype or rewritten.shape != result.shape:
+            raise NotImplementedError(
+                f"{node.name}: {shift.name} + an index vector rewritten as an "
+                f"arange gives {rewritten.dtype} {tuple(rewritten.shape)}, not "
+                f"the add's {result.dtype} {tuple(result.shape)}"
+            )
+        node.replace_all_uses_with(new[-1])
+        graph.erase_node(node)
+
     inlined = 0
     for node in list(graph.nodes):
         if node.op != "call_function":
             continue
         shifted = shifted_index_vector(node) if cpu_holds_scalars else None
         if shifted is not None:
-            # The CPU writes the vector from its first index, a scalar it
-            # reads once, rather than a unit adding the shift to each.
-            first, step, size = _index_vector(model, shifted[0])
-            with graph.inserting_before(node):
-                shift = graph.call_function(
-                    aten._local_scalar_dense.default, (shifted[1],)
-                )
-                start = graph.call_function(operator.add, (shift, first))
-                end = graph.call_function(operator.add, (start, step * size))
-                vector = graph.call_function(
-                    aten.arange.start_step,
-                    (start, end, step),
-                    {"dtype": node.value.dtype, "device": node.value.device},
-                )
-            for new in (shift, start, end, vector):
-                propagate_shape(new, model)
-            node.replace_all_uses_with(vector)
-            graph.erase_node(node)
+            write_shifted_vector(node, *shifted)
         elif node.target in _SCALAR_OVERLOADS and inline_constants(node):
             inlined += 1
     graph.lint()

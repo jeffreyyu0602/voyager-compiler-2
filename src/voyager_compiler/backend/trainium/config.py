@@ -217,7 +217,6 @@ def _core(target, sbuf_bytes, dram_bandwidth):
         frequency=2.4,
         scratchpad_size=sbuf_bytes,
         scratchpad_offset=PARTITIONS * (STEP_PINNED_SBUF + HOISTED_SBUF),
-        double_buffered_l2=True,
         dram_size=12.0,
         dram_bandwidth=dram_bandwidth,
         dram_access_latency=1300.0,

@@ -350,9 +350,9 @@ def _on_datapath(n: Node) -> bool:
     so the buffer primitives are the boundary: everything outside the two
     compute namespaces stops the walk (``voyager.*``, the HOPs, ``getitem``,
     loop-counter arithmetic), as does everything that is not a
-    ``call_function`` (placeholders, ``get_attr``).  A cast is on it in
-    every form (``CAST_OPS``), the ``prims`` one included.  Target-based,
-    not value-based -- the freshly exported body carries no shapes yet.
+    ``call_function`` (placeholders, ``get_attr``).  A cast (``CAST_OPS``)
+    is on it.  Target-based, not value-based -- the freshly exported body
+    carries no shapes yet.
 
     ``_local_scalar_dense`` is the datapath -> control-processor boundary and
     stops the walk with them.  What it reads out of a buffer is an index, a
@@ -469,10 +469,57 @@ def outline_dps_ops(gm: GraphModule) -> None:
     gm.recompile()
 
 
+# torch's symbolic scalar functions (``_is_operator_or_sym_call``).
+_SYM_OPS = (
+    torch.sym_float,
+    torch.sym_int,
+    torch.sym_ite,
+    torch.sym_max,
+    torch.sym_min,
+    torch.sym_not,
+)
+
+
+def _is_operator_or_sym_call(node: Node) -> bool:
+    """Is ``node`` a call of a Python ``operator`` function (``add``,
+    ``mod``, ``lt``, ``getitem``) or of a torch ``sym_*`` one?  Each is a
+    pure scalar op the emitter writes as a cpu prim."""
+    if node.op != "call_function":
+        return False
+    return (
+        getattr(node.target, "__module__", None) == "_operator"
+        or node.target in _SYM_OPS
+    )
+
+
+def erase_unread_scalar_ops(gm: GraphModule) -> list:
+    """Erase every ``operator`` or ``sym_*`` call nothing reads
+    (``_is_operator_or_sym_call``), in ``gm`` and every loop and cond body
+    it holds: the control processor would compute each for nothing.  A
+    graph is swept from its end, so an op read only by erased ones goes
+    too.
+
+    Returns:
+        The graph modules it erased nodes from, to be recompiled.
+    """
+    changed = []
+    for module in gm.modules():
+        if not isinstance(module, GraphModule):
+            continue
+        unread = False
+        for node in reversed(list(module.graph.nodes)):
+            if _is_operator_or_sym_call(node) and not node.users:
+                module.graph.erase_node(node)
+                unread = True
+        if unread:
+            changed.append(module)
+    return changed
+
+
 def _strip_assert_scalars(gm: torch.fx.GraphModule) -> None:
-    """Drop export's deferred ``aten._assert_scalar`` range-checks — and the
-    ``getitem`` / ``ge`` / ``le`` nodes that feed only them — recursing into
-    ``while_loop`` / ``cond`` body subgraphs.
+    """Drop export's deferred ``aten._assert_scalar`` range-checks, in
+    ``gm`` and every ``while_loop`` / ``cond`` body it holds, and then every
+    scalar op left unread (``erase_unread_scalar_ops``).
 
     A guarded ``torch.cond`` (the async-DMA wait guards) returns an ``int``
     (1 / 0) to stay alive; export materializes that as an unbacked symint and
@@ -481,26 +528,18 @@ def _strip_assert_scalars(gm: torch.fx.GraphModule) -> None:
     wait's side effect); only its dead int-output scaffolding is removed.
     """
     assert_op = torch.ops.aten._assert_scalar.default
-    for n in list(gm.graph.nodes):
-        if n.op == "call_function" and n.target is assert_op:
-            gm.graph.erase_node(n)
-    # Reverse sweep: the bool (``ge`` / ``le``) feeds only the now-gone assert,
-    # then the cond's ``getitem`` feeds only those bools — erase once userless.
-    sweep = {operator.ge, operator.le, operator.getitem}
-    changed = True
-    while changed:
-        changed = False
-        for n in reversed(list(gm.graph.nodes)):
-            if n.op == "call_function" and n.target in sweep and not n.users:
-                gm.graph.erase_node(n)
-                changed = True
-    for n in gm.graph.nodes:
-        if n.op == "get_attr":
-            sub = getattr(gm, str(n.target), None)
-            if isinstance(sub, torch.fx.GraphModule):
-                _strip_assert_scalars(sub)
-    gm.graph.lint()
-    gm.recompile()
+    for module in gm.modules():
+        if not isinstance(module, GraphModule):
+            continue
+        for node in module.graph.find_nodes(
+            op="call_function", target=assert_op
+        ):
+            module.graph.erase_node(node)
+    erase_unread_scalar_ops(gm)
+    for module in gm.modules():
+        if isinstance(module, GraphModule):
+            module.graph.lint()
+            module.recompile()
 
 
 def _unpack_scratch_results(gm: torch.fx.GraphModule) -> None:

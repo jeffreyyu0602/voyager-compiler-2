@@ -3,7 +3,7 @@ of README.md with ops plugged into their slots, and one end-to-end run.
 
 A pattern test builds a small model from a template (``Pointwise``,
 ``Gemm``, ``Conv``...), compiles it with ``run_pattern`` under one of the
-CI schemes (``SCHEMES``, as ``test/run_ci.py`` sets them), and reads back
+CI schemes (``SCHEMES``, as ``test/ci/voyager.py`` sets them), and reads back
 what the compile decided: the fusion record, ``kernels.json``, each
 kernel's DRAM traffic and the graph as fusion received it (``GraphView``).
 The compile runs with ``benchmark_fusion`` off, so a merge stands when
@@ -21,7 +21,6 @@ from typing import Callable, Optional
 from unittest import mock
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 
 from voyager_compiler import (
     Program,
@@ -32,6 +31,7 @@ from voyager_compiler import (
 )
 from voyager_compiler import pipeline
 from voyager_compiler.codegen.bufferize import kernel_check
+from voyager_compiler.codegen.fusion.kernel_fusion import STACKED_LINEARS_META
 from voyager_compiler.codegen.transform.rewrites import (
     replace_conv2d_with_im2col,
 )
@@ -43,7 +43,15 @@ from voyager_compiler.hardware_config import (
 )
 from voyager_compiler.quantization import parse_dtype
 from voyager_compiler.quantization.dtypes import quantize_to_nf
-from voyager_compiler.shape_prop import constant_value
+
+from fusion_common import (
+    CALIBRATION_RUNS,
+    STAGE,
+    as_tuple,
+    held_values,
+    identical,
+    install_deferred_constants,
+)
 
 BF16 = torch.bfloat16
 _COND = torch.ops.higher_order.cond
@@ -51,39 +59,33 @@ _COND = torch.ops.higher_order.cond
 # (``mark_origins``).
 ORIGIN_META = "pattern_origin"
 
-# run_ci's DEFAULT_TILER_ARGS: every scheme's scratchpad and bank count.
+# The CI's DEFAULT_TILER_ARGS: every scheme's scratchpad and bank count.
 CI_SCRATCHPAD_BYTES = 2 * 1024 * 1024
 CI_SCRATCHPAD_BANKS = 16
-# run_ci's SCHEME_UNIT_WIDTHS for MXNF4 (Sphinx), as multiples of the
+# The CI's SCHEME_UNIT_WIDTHS for MXNF4 (Sphinx), as multiples of the
 # array's columns.
 SPHINX_REDUCER_RATIO = 0.5
 SPHINX_ACCUMULATOR_RATIO = 0.5
 SPHINX_MVM_RATIO = 2
-# A per-tensor scale is set from the amaxes seen before a run, so the
-# second calibration run quantizes with one (run_ci's --calibration_steps).
-CALIBRATION_RUNS = 2
-# The name of the one stage of a pattern's ``Program``.
-STAGE = "model"
-
 CI_LAYOUT = dict(conv2d_layout="NHWC,HWIO->NHWC", gemm_layout="xc,ck->xk")
 
 
 @dataclass(frozen=True)
 class Scheme:
-    """One run_ci scheme as the pattern tests compile it.
+    """One CI scheme as the pattern tests compile it.
 
     Attributes:
         name: The README.md abbreviation (``E4``, ``NF4``...).
-        array: The PE array side (run_ci's ``--pe_array_size``).
+        array: The PE array side (the CI's ``--pe_array_size``).
         spec: The spec string of every GEMM operand; ``None`` for bf16.
-        input_bytes: One activation element's bytes (run_ci's
+        input_bytes: One activation element's bytes (the CI's
             ``SCHEME_INPUT_BYTES``), which sets the scratchpad word.
         matrix_inputs: The element dtypes the build's matrix unit takes,
-            by name (run_ci's ``SCHEME_MATRIX_INPUTS``,
+            by name (the CI's ``SCHEME_MATRIX_INPUTS``,
             ``--matrix_input_dtype``): a GEMM reading another runs on the
             vector unit or the host.
         accumulation_dtype: The dtype the build's GEMMs accumulate in and a
-            bias is stored in (run_ci's ``--accumulation_dtype``; INT8's
+            bias is stored in (the CI's ``--accumulation_dtype``; INT8's
             int24), by name.
         sphinx: The Sphinx build's unit widths and double-buffered
             accumulator (MXNF4).
@@ -123,7 +125,7 @@ SCHEMES = {
         sphinx=True,
         residual="fp8_e4m3",
     ),
-    # MXNF4 with the outlier CSR (run_ci's llama_prefill_spmm): int6
+    # MXNF4 with the outlier CSR (the CI's llama_outlier_filter): int6
     # activations beside the lookup-table weights.
     "SPMM": Scheme(
         "SPMM",
@@ -142,10 +144,10 @@ SCHEMES = {
     ),
 }
 # What a scheme's training step's matrix unit takes beyond its inference,
-# by ``SCHEMES`` key: FP8's e5m2 gradients (run_ci's
+# by ``SCHEMES`` key: FP8's e5m2 gradients (the CI's
 # ``_TRAINING_MATRIX_INPUTS``).
 TRAINING_MATRIX_INPUTS = {"F8": ("fp8_e5m2",)}
-# run_ci's training schemes (FP8, MXFP4), by ``SCHEMES`` key: the spec of
+# The CI's training schemes (FP8, MXFP4), by ``SCHEMES`` key: the spec of
 # the activations and weights, and the spec of the gradients (``--error``).
 TRAINING_SPECS = {
     "F8": (
@@ -170,7 +172,6 @@ SPHINX_SOC = AcceleratorConfig(
     accumulation_dtype="bfloat16",
     matrix_input_dtypes=("lut4_to_int6",),
     pe_array_size=(64, 64),
-    double_buffered_l2=True,
     scratchpad_size=2097152,
     scratchpad_offset=262144,
     scratchpad_banks=16,
@@ -187,7 +188,7 @@ SPHINX_SOC = AcceleratorConfig(
 
 
 def accelerator(scheme, **overrides):
-    """The Voyager run_ci compiles ``scheme`` for: a bfloat16 vector unit,
+    """The Voyager CI compiles ``scheme`` for: a bfloat16 vector unit,
     the scheme's accumulation dtype and matrix input dtypes, its array, the
     CI scratchpad and banks, a word of one input beat, and under MXNF4 the
     Sphinx unit widths and double-buffered accumulator.
@@ -256,7 +257,7 @@ def lower_for(
     """``model`` as the one stage (``STAGE``) of a ``Program``: exported,
     quantized under ``scheme`` (unless bf16) through the PT2E flow, its
     matrix-unit GEMMs' results typed as the build's matrix unit outputs
-    them, and run through ``Program.transform``, with run_ci's layouts, as
+    them, and run through ``Program.transform``, with the CI's layouts, as
     ``compile_model.py`` does.
 
     Args:
@@ -652,6 +653,29 @@ def copied_from(graph_module, graph):
     return found
 
 
+def replaced_in(graph_module, record):
+    """The kernel computing each op that fusion replaced outside every
+    kernel of grouped ``graph_module``: a linear stacked with others, which
+    the stacked linear's ``STACKED_LINEARS_META`` lists as a part standing
+    in for it (``record.stands_for``), by the replaced op's name, the
+    stacked linear's kernel's name."""
+    found = {}
+    for kernel in _kernel_nodes(graph_module):
+        if kernel.op == "call_module":
+            members = kernel.meta["submodule"].graph.nodes
+        else:
+            members = [kernel]
+        for member in members:
+            parts, _ = member.meta.get(STACKED_LINEARS_META, ((), None))
+            for part in parts:
+                # A stack stacked again stands for the views of the first.
+                replaced = part.result
+                while replaced in record.stands_for:
+                    replaced = record.stands_for[replaced]
+                found[replaced.name] = kernel.name
+    return found
+
+
 def kernel_loads(graph_module):
     """The buffers each kernel of grouped ``graph_module`` loads from
     DRAM, by kernel name: every distinct ``InputSpec`` of its pass list
@@ -697,6 +721,9 @@ class PatternRun:
             producer, a stacked linear), by name (``created_ops``).
         copied_from: The graph op each copy fusion made copies, by the
             copy's name (``copied_from``).
+        replaced_in: The kernel computing each graph op fusion replaced
+            outside every kernel (a stacked linear's part), by the op's
+            name (``replaced_in``).
         kernels: ``kernels.json``'s kernels, in program order.
         traffic: Each kernel's ``(bytes read, bytes written)`` in DRAM, as
             the estimator counts the built program's DMAs.
@@ -715,6 +742,7 @@ class PatternRun:
     loads: dict
     created: dict
     copied_from: dict
+    replaced_in: dict
     kernels: list
     traffic: dict
     schedule: object
@@ -722,26 +750,6 @@ class PatternRun:
     values: tuple
     output_dir: Path = field(default=None)
     grading: object = None
-
-
-def _as_tuple(results):
-    """A graph's results as a flat tuple of tensors."""
-    if isinstance(results, torch.Tensor):
-        return (results,)
-    flat = []
-    for result in results:
-        if result is not None:
-            flat.extend(_as_tuple(result))
-    return tuple(flat)
-
-
-def _install_deferred_constants(graph_module):
-    """Computes the constants ``transform()`` deferred to ``compile()``, so
-    the uncompiled graph runs on real values."""
-    for module in graph_module.modules():
-        if isinstance(module, torch.fx.GraphModule):
-            for node in module.graph.find_nodes(op="get_attr"):
-                constant_value(module, node)
 
 
 def run_pattern(
@@ -797,27 +805,6 @@ def run_pattern(
     return compile_pattern(program, STAGE, scheme, output_dir, compile_options)
 
 
-def _held_values(module):
-    """A copy of each buffer of ``module`` that holds values, by name.  A
-    deferred constant ``transform()`` has not installed yet is a fake
-    tensor no run writes, so it is left out."""
-    return {
-        name: buffer.clone()
-        for name, buffer in module.named_buffers()
-        if not isinstance(buffer, FakeTensor)
-    }
-
-
-def _identical(first, second):
-    """Whether tensors ``first`` and ``second`` hold the same values, a NaN
-    equal to a NaN (a quantize's code table holds some)."""
-    if first.shape != second.shape or first.dtype != second.dtype:
-        return False
-    if not first.is_floating_point():
-        return torch.equal(first, second)
-    return torch.allclose(first, second, rtol=0, atol=0, equal_nan=True)
-
-
 def _run_on_copies(graph_module, inputs):
     """Runs ``graph_module`` on copies of ``inputs``.
 
@@ -829,8 +816,8 @@ def _run_on_copies(graph_module, inputs):
     copies = tuple(
         x.clone() if isinstance(x, torch.Tensor) else x for x in inputs
     )
-    results = _as_tuple(graph_module(*copies))
-    return results, copies, _held_values(graph_module)
+    results = as_tuple(graph_module(*copies))
+    return results, copies, held_values(graph_module)
 
 
 def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
@@ -868,12 +855,13 @@ def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
         captured["loads"] = kernel_loads(model)
         captured["created"] = created_ops(model, captured["graph"])
         captured["copied_from"] = copied_from(model, captured["graph"])
+        captured["replaced_in"] = replaced_in(model, captured["record"])
         return captured["record"]
 
     with torch.no_grad():
-        _install_deferred_constants(graph_module)
+        install_deferred_constants(graph_module)
         grading = kernel_check.output_grading(graph_module)
-        state = _held_values(graph_module)
+        state = held_values(graph_module)
         reference, reference_inputs, reference_state = _run_on_copies(
             graph_module, inputs
         )
@@ -887,13 +875,12 @@ def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
             for index, (before, after) in enumerate(
                 zip(inputs, reference_inputs)
             )
-            if isinstance(before, torch.Tensor)
-            and not _identical(before, after)
+            if isinstance(before, torch.Tensor) and not identical(before, after)
         ]
         written_buffers = [
             name
             for name, value in reference_state.items()
-            if not _identical(value, state[name])
+            if not identical(value, state[name])
         ]
         with mock.patch.object(pipeline, "fuse_kernels", recording_fuse):
             program.compile(
@@ -918,6 +905,7 @@ def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
         loads=captured["loads"],
         created=captured["created"],
         copied_from=captured["copied_from"],
+        replaced_in=captured["replaced_in"],
         kernels=kernels["kernels"],
         traffic={
             row.kernel: (row.read_bytes, row.write_bytes)

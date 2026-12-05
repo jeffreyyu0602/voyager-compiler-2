@@ -108,6 +108,13 @@ def _shifted(offsets, shift):
     return [o if s == 0 else o + s for o, s in zip(offsets, shift)]
 
 
+def _slot_of(ordinal, num_slots):
+    """Which of a buffer's ``num_slots`` slots does its tile ``ordinal``
+    take: ``ordinal % num_slots``, or slot 0 of a single-slot buffer, which
+    leaves the control processor nothing to compute."""
+    return 0 if num_slots == 1 else ordinal % num_slots
+
+
 @dataclass
 class _Window:
     """The ``num_slots``-dependent slice of a grid step's context: the current
@@ -421,11 +428,11 @@ class _BufferedRef:
         w = ctx.windows[nb]
         has_fetch = w.has_fetch if self.D > 0 else True
         if self._advances_every_step():
-            copy_slot = (ctx.step + self.D) % nb
+            copy_slot = _slot_of(ctx.step + self.D, nb)
             should_copy = has_fetch
             next_count = None
         else:
-            copy_slot = load_count % nb
+            copy_slot = _slot_of(load_count, nb)
             differ = self._indices_differ(w.prev_edge, w.fetch_idx)
             # No prefetch-ahead (``D == 0``): copy on the first step or a
             # block change (no prologue primes the first block).  Otherwise
@@ -434,9 +441,6 @@ class _BufferedRef:
                 (w.first | differ) if self.D == 0 else (has_fetch & differ)
             )
             next_count = torch.sym_ite(should_copy, load_count + 1, load_count)
-        # ``_check`` against the slot's own size lets the select bound
-        # resolve on the unbacked step (needed for num_slots >= 3).
-        torch._check(copy_slot < self.slots.size(0))
         effect_cond(
             should_copy,
             lambda: self._load_tile(src, copy_slot, w.fetch_idx),
@@ -451,8 +455,7 @@ class _BufferedRef:
         if self._advances_every_step():
             rs = ctx.windows[self.num_slots].cur_slot
         else:
-            rs = wait_count % self.num_slots
-        torch._check(rs < self.slots.size(0))
+            rs = _slot_of(wait_count, self.num_slots)
         return get_slot(self.slots, rs)
 
     def advance_consumer(self, ctx, wait_count):
@@ -469,9 +472,7 @@ class _BufferedRef:
         """
         if self.stored_from is not None:
             return self._stored_tile(None)
-        slot = store_count % self.num_slots
-        torch._check(slot < self.slots.size(0))
-        return get_slot(self.slots, slot)
+        return get_slot(self.slots, _slot_of(store_count, self.num_slots))
 
     def copy_out(self, ctx, dst, store_count, out_slot):
         """Phase 5 (``lag == 0``) — store the completed output tile
@@ -500,7 +501,7 @@ class _BufferedRef:
         """
         slot = None
         if self.stored_from is None:
-            slot = (store_count - 1) % self.num_slots
+            slot = _slot_of(store_count - 1, self.num_slots)
         if self._advances_every_step():
             should_store = ctx.step >= 1
             next_count = store_count + 1
@@ -630,7 +631,7 @@ class PipelinedKernel(torch.nn.Module):
         windows = {}
         for count in distinct_counts:
             d = max(0, count - 1 - self.lag)
-            cur_slot = step % count
+            cur_slot = _slot_of(step, count)
             fetch_step = step + d
             has_fetch = fetch_step < self.num_steps
             first = None
@@ -935,9 +936,8 @@ class PipelinedKernel(torch.nn.Module):
             (0,) * num_outputs,
         )
         final = while_loop(cond_fn, body_fn, init)
-        # The epilogue reads only what the loop returns, so it is right for
-        # however many steps ran: all of them, or the first few of a run cut
-        # short (``MAX_TILES``).
+        # The epilogue reads the steps run and the store counters from what
+        # the loop returns.
         steps, final_store_counts = final[0], final[3]
 
         # Epilogue.  A lagged kernel still has to store the last step's
@@ -948,7 +948,7 @@ class PipelinedKernel(torch.nn.Module):
                 ref = out_refs[i]
                 slot = None
                 if ref.stored_from is None:
-                    slot = (final_store_counts[i] - 1) % ref.num_slots
+                    slot = _slot_of(final_store_counts[i] - 1, ref.num_slots)
                 ref._store_tile(ref._stored_tile(slot), out_bufs[i], coord)
 
         return results[0] if len(results) == 1 else tuple(results)

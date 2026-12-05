@@ -1,38 +1,42 @@
 #!/usr/bin/env python
 """Regression CI for the Trainium backend.
 
-Compiles a fixed set of one-layer design points with ``compile_lm.py``,
-checks each one's kernels in the NKI CPU simulator (``check.py
---distinct``) and drops every point's outputs into a date+time folder under
-a user-supplied output location.  Each point's Trainium ``model.txt``,
-``layers.txt`` and ``kernels.txt`` (its distinct kernels, named by a digest
-of their NKI source, with their call counts) are compared with the previous
-run's. The Voyager CI, ``test/run_ci.py``, instead compiles a baseline
-commit and your code side by side; this script takes only its ``--only``
-matching and its output listing from it.
+Compiles a fixed set of one-layer design points with
+``benchmarks/trainium/compile_lm.py``, checks each one's kernels in the NKI CPU
+simulator (``check.py --distinct``) and drops every point's outputs into a
+date+time folder under a user-supplied output location.  Each point's Trainium
+``model.txt``, ``layers.txt`` and ``kernels.txt`` (its distinct kernels, named
+by a digest of their NKI source, with their call counts) are compared with the
+previous run's. The Voyager CI beside it, ``voyager.py``, instead checks each
+build's numerics and replays recorded decisions; this script takes only its
+``--only`` matching and its output listing from it.
 
 Usage (from the repo root, in the Voyager env)::
 
-    python benchmarks/trainium/run_ci.py <output_dir> [--jobs 3] \\
-        [--cores 32-63] [--only SUBSTR] [--neff] [--trace] [--device]
-    python benchmarks/trainium/run_ci.py --list
+    python test/ci/trainium.py <output_dir> \\
+        --neuron_env <script> [--jobs 3] [--cores 32-63] [--only SUBSTR] \\
+        [--neff] [--trace] [--device --run_point <script>]
+    python test/ci/trainium.py --list
 
-``--neff`` also compiles each distinct kernel to a NEFF for its target,
-``--trace`` traces the whole step into one NEFF (``trace.py``) and reports
-its SB spills, and ``--device`` runs the traced step on the Trn2 host
-(``~/claude/trn/host/run_point.sh``), which must already be up: the CI never
-starts it.  The device runs one point at a time and is a Trn2, so
-``--device`` takes only ``trn2`` points.  The device's ``run.json`` is
-copied into the point's folder and its latency reported.  Every step runs
-under ``taskset`` on its job's share of ``--cores``, at ``nice`` 10, with no
-GPU.  A point passes when every step does; its ``tensors.pt`` (2.5 GB for
-Llama-3.1-8B) is then deleted, and kept when a step fails.  Exits non-zero
-on any FAILED or MISMATCH.
+Every step but the build runs in the Neuron SDK environment, which
+``--neuron_env`` names: a shell script the CI sources to activate the SDK's
+Python environment (neuronx-cc and NKI).  ``--neff`` also compiles each
+distinct kernel to a NEFF for its target, ``--trace`` traces the whole step
+into one NEFF (``trace.py``) and reports its SB spills, and ``--device``
+runs the traced step on a Trn2 host through ``--run_point``, a script of
+your own that uploads the point's traced step, runs it there and fetches
+the device's ``run.json`` (its contract is in ``--help``).  The host must
+already be up: the CI never starts it.  The device runs one point at a time
+and is a Trn2, so ``--device`` takes only ``trn2`` points.  The device's
+``run.json`` is copied into the point's folder and its latency reported.
+Every step runs under ``taskset`` on its job's share of ``--cores``, at
+``nice`` 10, with no GPU.  A point passes when every step does; its
+``tensors.pt`` (2.5 GB for Llama-3.1-8B) is then deleted, and kept when a
+step fails.  Exits non-zero on any FAILED or MISMATCH.
 """
 
 import argparse
 import difflib
-import importlib.util
 import json
 import os
 import queue
@@ -49,23 +53,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-# The Voyager CI shares this script's file name, so it is loaded by path.
-_SPEC = importlib.util.spec_from_file_location(
-    "voyager_ci", REPO_ROOT / "test" / "run_ci.py"
-)
-voyager_ci = importlib.util.module_from_spec(_SPEC)
-sys.modules["voyager_ci"] = voyager_ci
-_SPEC.loader.exec_module(voyager_ci)
+import voyager as voyager_ci
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPILE_LM = REPO_ROOT / "benchmarks" / "trainium" / "compile_lm.py"
 RUNTIME = REPO_ROOT / "src" / "voyager_compiler" / "backend" / "trainium"
 CHECK = RUNTIME / "runtime" / "check.py"
 TRACE = RUNTIME / "runtime" / "trace.py"
-TRN_ENV = Path("~/claude/trn/env.sh").expanduser()
-RUN_POINT = Path("~/claude/trn/host/run_point.sh").expanduser()
-# Where ``run_point.sh`` leaves each run's ``run.json``.
-HOST_RUNS = RUN_POINT.parent / "runs"
 # The Trn2 host has one NeuronCore: one point runs on it at a time.
 DEVICE = threading.Lock()
 
@@ -335,7 +329,7 @@ def steps(point, dest, args, run_name):
     The build always runs, then the simulator check; ``--neff``, ``--trace``
     and ``--device`` add their steps, and ``--device`` implies ``--trace``,
     since the device runs the traced step.  Every step but the build runs in
-    the Neuron env.
+    the Neuron env ``--neuron_env`` activates.
 
     Args:
         point: The design point.
@@ -359,7 +353,6 @@ def steps(point, dest, args, run_name):
         f"--out={dest}",
     ]
     out = shlex.quote(str(dest))
-    run_json = shlex.quote(str(HOST_RUNS / run_name / "run.json"))
     trn = [
         ("check", f"python {CHECK} {out} --distinct"),
         ("neff", f"python {CHECK} {out} --neff --target {point.target}"),
@@ -368,17 +361,23 @@ def steps(point, dest, args, run_name):
             f"python {TRACE} {out} --phase {point.phase} "
             f"--target {point.target} --weights-from {point.model}",
         ),
-        (
-            "device",
-            f"bash {RUN_POINT} {out} {run_name} && cp {run_json} {out}/",
-        ),
     ]
     wanted = {"check"}
-    wanted |= {n for n in ("neff", "trace", "device") if getattr(args, n)}
+    wanted |= {n for n in ("neff", "trace") if getattr(args, n)}
     if args.device:
-        wanted.add("trace")
+        # The --run_point script leaves each run's run.json under runs/ in
+        # its own folder.
+        run_point_script = Path(args.run_point)
+        run_json = run_point_script.parent / "runs" / run_name / "run.json"
+        device = (
+            f"bash {shlex.quote(str(run_point_script))} {out} {run_name} "
+            f"&& cp {shlex.quote(str(run_json))} {out}/"
+        )
+        trn.append(("device", device))
+        wanted |= {"trace", "device"}
+    neuron_env = shlex.quote(args.neuron_env)
     return [("build", build)] + [
-        (name, ["bash", "-c", f"source {TRN_ENV} >/dev/null && {command}"])
+        (name, ["bash", "-c", f"source {neuron_env} >/dev/null && {command}"])
         for name, command in trn
         if name in wanted
     ]
@@ -544,7 +543,7 @@ def main():
         action="append",
         metavar="SUBSTR",
         help="run only the points whose label it selects (repeatable; "
-        "matched as test/run_ci.py matches)",
+        "matched as test/ci/voyager.py matches)",
     )
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--jobs", type=int, default=3)
@@ -560,6 +559,21 @@ def main():
     parser.add_argument("--neff", action="store_true")
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--device", action="store_true")
+    parser.add_argument(
+        "--neuron_env",
+        metavar="SCRIPT",
+        help="a shell script that activates the Neuron SDK environment "
+        "(neuronx-cc, NKI); every step but the build sources it. Required "
+        "unless --list",
+    )
+    parser.add_argument(
+        "--run_point",
+        metavar="SCRIPT",
+        help="--device's script, run as 'bash SCRIPT <point_dir> "
+        "<run_name>': it uploads the point's traced step to the Trn2 host, "
+        "runs it and leaves the device's run.json at "
+        "runs/<run_name>/run.json in SCRIPT's folder. Required with --device",
+    )
     args = parser.parse_args()
 
     points = [
@@ -569,6 +583,9 @@ def main():
         or any(voyager_ci.matches(p.label, s) for s in args.only)
     ]
     if args.list:
+        # Show the inputs not given as placeholders.
+        args.neuron_env = args.neuron_env or "<neuron_env>"
+        args.run_point = args.run_point or "<run_point>"
         for point in points:
             print(point.label)
             dest = Path("<run_dir>") / point.label
@@ -577,6 +594,10 @@ def main():
         return 0
     if not args.output_dir:
         parser.error("output_dir is required (unless --list)")
+    if not args.neuron_env:
+        parser.error("--neuron_env is required (unless --list)")
+    if args.device and not args.run_point:
+        parser.error("--device needs --run_point")
     if not points:
         parser.error(f"--only {args.only} matched no points")
     trn3 = [p.label for p in points if p.target != "trn2"]

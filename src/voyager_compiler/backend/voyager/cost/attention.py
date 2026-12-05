@@ -613,11 +613,7 @@ def attention_tile_latency(
         dmas.append((dram_cycles(mask_bytes, config), steps))
         traffic += steps * mask_bytes
 
-    if config.double_buffered_l2:
-        latency = sweep_cycles(dmas, steps, interior)
-    else:
-        latency = sum(count * cycles for cycles, count in dmas)
-        latency += steps * interior
+    latency = sweep_cycles(dmas, steps, interior)
     latency += boundaries * (boundary_step - interior)
     single_finishes = _single_finishes(node, tiles, grid)
     out = vector_passes(node, tiles, config)[(tq * tiles["query"][-1], False)]

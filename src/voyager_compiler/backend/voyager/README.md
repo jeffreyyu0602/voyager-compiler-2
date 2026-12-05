@@ -7,8 +7,12 @@ share one tile loop, and what each tiling costs.
 Paths are relative to this folder, except those starting with `codegen/`,
 `quantization/` or naming a top-level module (`hardware_config.py`,
 `cli_args.py`), which are relative to `src/voyager_compiler/`. Hardware paths
-(`src/`, `toolchain/`, `soc/`, `runtime/`) are in the accelerator generator,
-cloned at `/sim/jeffreyy/sphinx-compiler`.
+(`src/`, `toolchain/`, `soc/`, `runtime/`) are in the Voyager accelerator
+repository, https://github.com/jeffreyyu0602/voyager-lite. A question about
+what the hardware does is settled there, by reading its RTL and running its
+simulations; effects that only the whole SoC shows, such as scratchpad bank
+sharing, are measured with the Sphinx SoC repository,
+https://github.com/jeffreyyu0602/sphinx (its `sims/vcs/run_soc.py`).
 
 ## Terms
 
@@ -161,57 +165,61 @@ Replication supports per-tensor only, and an MX convolution must be padded.
 
 ### Where the rules live
 
-- Model dtype default: `cli_args.py:70`.
+- Model dtype default: `cli_args.model_dtype`.
 - GEMM results typed in the accumulation dtype:
-  `quantization/quantize_pt2e.py:736`.
+  `quantization/quantize_pt2e.py` `type_gemm_results`.
 - An integer accumulation fused with its dequantize before any other merge:
-  `codegen/fusion/kernel_fusion.py:1961`.
-- The unit of each op: `units.py:100` (`unit_of`).
+  `codegen/fusion/kernel_fusion.py` `_Grouping.merge_integer_accumulations`.
+- The unit of each op: `units.unit_of`.
 - The vector unit's dtype check, dequantizes and casts included:
-  `units.py:264`.
-- 16-bit floats on FP32 hardware: `units.py:252` (`unit_takes`).
-- The matrix unit's input dtypes: `units.py:386`, `hardware_config.py:110`.
-- A K split's add on the vector unit or the host: `plan/matrix.py:1271`.
-- Flash attention's step check: `units.py:339`, raised at `model.py:353`.
-- An MX conv padded to whole blocks: `codegen/transform/padding.py:685`.
+  `units._dtype_refusal`.
+- 16-bit floats on FP32 hardware: `units.unit_takes`.
+- The matrix unit's input dtypes: `units.matrix_unit_takes`,
+  `AcceleratorConfig.matrix_input_dtypes` (`hardware_config.py`).
+- A K split's add on the vector unit or the host: `plan/matrix.py`
+  `MatrixPlanner.drafts`.
+- Flash attention's step check: `units.attention_step_refusal`, raised in
+  `VoyagerModel.prepare_attention`.
+- An MX conv padded to whole blocks: `codegen/transform/padding.py`
+  `pad_matrix_op_dimensions`.
 
 ## Units
 
 - The units are the systolic array (`MATRIX`), the matrix-vector unit
-  (`MVM`), the SpMM unit (`SPMM`) and the vector unit (`VECTOR_UNIT`)
-  (`units.py:49`).
+  (`MVM`), the SpMM unit (`SPMM`) and the vector unit (`VECTOR_UNIT`),
+  constants of `units.py`.
 - The SpMM unit runs `spmm_csr`; a conv runs on the systolic array.
 - A GEMM is one row when `is_fully_connected`: a linear's leading dims fold
   into its rows; a batched matmul's batch dims step one element at a time.
 - A grouped or depthwise conv is emitted as a matrix-unit conv, but no unit
   of today's SoC runs it: only the depthwise-conv unit maps it, and that
-  unit is not in the SoC (`units.py:106-112`).
+  unit is not in the SoC (`units.unit_of`).
 - The host runs scalar work (an op whose result and tensor operands each
   hold one element), a clone between DRAM buffers, and any op no vector
-  pass computes (`units.py:140-151`).
+  pass computes (`units.unit_of`, `units._cpu_reason`).
 - Scalar work stays the tensor op it is. The host holds its result in a
   local variable with no buffer (`Backend.cpu_holds_scalars`,
-  `config.py:74`); a vector op reads it as an immediate.
+  set in `config.backend`); a vector op reads it as an immediate.
 - Flash attention, the outlier quantize and the SpMM each have a planner of
-  their own, never a vector pass (`units.py:81`).
+  their own, never a vector pass (`units._OWN_PLANNER_OPS`).
 
 ### Sync counters
 
-- The SoC has 32 counters (`units.py:53`; `soc/src/main/scala/Voyager.scala`,
-  `numCounters`).
+- The SoC has 32 counters (`units.NUM_COUNTERS`;
+  `soc/src/main/scala/Voyager.scala`, `numCounters`).
 - Counter 31 is kept for the SoC emitter, which orders the passes inside one
-  op on it (`units.py:57`).
+  op on it (`units.INTRA_OP_COUNTER`).
 - A kernel needs one counter per DMA stream, one for the vector unit and one
   shared by the matrix-class units; more than 31 has no pass list
-  (`model.py:264`).
+  (`VoyagerModel._check_counters`).
 - A unit's passes start in dispatch order once their counter waits hold; a
-  unit queues at most 16 waits (`units.py:59`).
+  unit queues at most 16 waits (`units.WAITS_PER_UNIT`).
 
 ## The vector pipeline
 
 One fixed pipeline: the input scale, stages 0 to 3, the reducer and the
 accumulator. Each stage is on or off, and a value goes through the stages in
-this order only (`stages.py:1-24`; RTL `src/Params.h`,
+this order only (`stages.py` module docstring; RTL `src/Params.h`,
 `src/vector_unit/VectorPipeline.h`).
 
 - Stage 3 runs only on the way to the output: a value bound for the reducer
@@ -222,10 +230,9 @@ this order only (`stages.py:1-24`; RTL `src/Params.h`,
 
 ### Which stage an op takes
 
-`stages.classify` (`stages.py:268`) names each op's rule. `Pipeline.take`
-(`stages.py:541`) puts the op on the first stage in the table that takes it
-and lies after every stage already used. An op with no such stage opens the
-next pass.
+`stages.classify` names each op's rule. `stages.Pipeline.take` puts the op
+on the first stage in the table that takes it and lies after every stage
+already used. An op with no such stage opens the next pass.
 
 - `x` is the value going down the pipeline; `y` is the op's other operand.
 - A constant `y` (a number or a one-element tensor) is an immediate of the
@@ -241,7 +248,7 @@ next pass.
 | 1 | exp, abs, relu | none | `exp`, `abs`, `relu` |
 | 2 | add, mul, square, poly, mac | fetch 2 | `add`, `mul`, `x - y`, `neg`, `div` by a constant<br>`x * x`, `pow(x, 2)`: stage 2 only<br>`dequantize` after the first op: its zero point or its scale |
 | 3 | mul, div, `quantize_mx`, `quantize_mx_outlier` | fetch 2 | `mul`, `neg`, `div` by a constant<br>`x / y` with a tensor `y`: stage 3 only<br>`dequantize` after the first op: its scale<br>`quantize`, with a constant or a tensor scale<br>`quantize_mx`, with no tensor operand; when its scales group along another axis than the last, it opens a pass that reads a buffer |
-| 0 to 2 at once | | none | an activation (`gelu`, `silu`, ...; `stages.py:51`): a polynomial over stages 0 to 2; only the input scale may come before it<br>a softmax, log-softmax, layer norm or RMS norm (`stages.py:73`): opens a pass that reads a buffer, run as several launches (see "Ops the toolchain expands") |
+| 0 to 2 at once | | none | an activation (`gelu`, `silu`, ...; `stages.ACTIVATION_OPS`): a polynomial over stages 0 to 2; only the input scale may come before it<br>a softmax, log-softmax, layer norm or RMS norm (`stages.EXPANDED_OPS`): opens a pass that reads a buffer, run as several launches (see "Ops the toolchain expands") |
 | reducer | sum or max of the last dims | none | `sum`, `mean`, `amax` over the last dims; post-ops in "The reducer and the accumulator" |
 | accumulator | sum or max of the other dims | none | `sum`, `mean`, `amax` over the other dims; post-ops in "The reducer and the accumulator" |
 | no stage | | | casts, views, `clone`, `expand`<br>`permute`, `transpose`: fetch 0 reads `x` permuted, only ahead of the first op; a permute that moves only dims of size one is a view<br>a head-split `permute` of a matrix op's result: the matrix op's store<br>a slice of a kernel input: fetch 0 reads the window, as the pass's first operand |
@@ -266,8 +273,9 @@ next pass.
 - Fetch 0 carries the pass's input.
 - Only fetch 0 slices or permutes, and only one of the two on a read.
 - A fetch permute keeps the last dim (whole lane groups) or swaps the last
-  two dims (`stages.fetch_permutes`, `stages.py:161`).
-- A slice steps along the last dim only by 1 (`plan/vector.py:141`).
+  two dims (`stages.fetch_permutes`).
+- A slice steps along the last dim only by 1 (`plan/vector.py`
+  `refuse_unfetchable_slices`).
 - Fetch 1 and fetch 2 read a dense block, or repeat whole vectors.
 - A fetch spreads one element over every lane of a vector, a value per row
   broadcast along the last dim (section 2), so an elementwise op reads such
@@ -294,14 +302,15 @@ next pass.
 - The reducer has no add: a constant `add` behind it is a later pass.
 - The accumulator has no post-op of its own; its result re-enters the
   pipeline, so a constant `add` or `sub`, then one constant `mul` or `div`,
-  may follow it (`stages.py:701`). It has no square root and no reciprocal.
+  may follow it (`stages.Pipeline._place_after_reducer`). It has no square
+  root and no reciprocal.
 - A row reduction the kernel only divides by is stored as its reciprocal
-  (`plan/vector.py:1269`).
+  (`plan/vector.py` `Planner._write`).
 
 **The reduce limit**
 
 - One reduce pass folds at most 1023 vectors (`REDUCE_LIMIT`,
-  `stages.py:103`; RTL `reduce_count` is 10 bits).
+  `stages.py`; RTL `reduce_count` is 10 bits).
 - The reducer counts vectors of `reducer_lanes` elements; the accumulator
   counts one vector per reduced element.
 - Trailing dims merge into one reduce pass while the row stays within the
@@ -313,7 +322,7 @@ next pass.
 **Across tiles**
 
 - A minimum, a variance or a product holds its reduced dims whole in a tile
-  (`plan/vector.py:387`).
+  (`plan/vector.py` `Planner.hold_reductions_whole`).
 - A reduction the grid splits carries no running value: the reducer and
   the accumulator restart for every value. Each step folds its tile's first
   group of dims and writes the partials to a slot of its own; the last step
@@ -326,7 +335,7 @@ next pass.
 
 ### How passes form
 
-`Planner.schedule` (`plan/vector.py:586`) splits a kernel's ops into passes.
+`Planner.schedule` (`plan/vector.py`) splits a kernel's ops into passes.
 
 - A pass stays open while its result is on the pipeline.
 - An op joins the newest open pass that holds its operand and has a stage
@@ -346,17 +355,18 @@ next pass.
   operand.
 - A merge with no pass list is refused.
 - A value no fetch or store can read where it is kept makes the merge
-  illegal; no pass copies it (`plan/vector.py:115`).
+  illegal; no pass copies it (`plan/vector.py` `refuse_read_through_copy`).
 - A vector pass never writes the tile it reads: an in-place chain
-  alternates between the buffer and a staging twin (`plan/vector.py:491`,
-  `codegen/tiling/pass_planner.py:995`).
+  alternates between the buffer and a staging twin
+  (`Planner.stages_in_place`, `plan/vector.py`;
+  `PassPlanner._stage_in_place`, `codegen/tiling/pass_planner.py`).
 - Scalar ops inside a pass are split into passes of their own that the host
-  runs (`plan/vector.py:239`).
+  runs (`plan/vector.py` `Planner._split_scalar_work`).
 
 ### Ops the toolchain expands
 
 The toolchain runs some ops as several launches, each paying the launch
-cycles (`cost/pricing.py:299`):
+cycles (`cost/pricing.py` `internal_passes`):
 
 | Op | Launches |
 |---|---|
@@ -368,17 +378,18 @@ cycles (`cost/pricing.py:299`):
 - The softmax and layer norm mappers recompute `sub` (and `exp`) in their
   later launches instead of storing it.
 - A softmax or norm holds its reduced dims whole in a tile.
-- A softmax or log-softmax no tile holds a row of is rewritten before tiling
-  as `amax`, `sum(exp(x - max))` and the normalize, the reductions split
-  across tiles; the log runs on the host (`decompositions.py:347`).
+- A softmax or log-softmax over a dim other than the last, or one no tile
+  holds a row of, is rewritten before tiling as `amax`, `sum(exp(x - max))`
+  and the normalize, the reductions split across tiles; the log runs on the
+  host (`decompositions.split_unfoldable_softmaxes`).
 
 ### Ops no unit computes
 
 An op no vector pass computes even alone goes elsewhere, in this order:
 
 1. **Rewritten into vector ops** when `DECOMPOSITIONS`
-   (`decompositions.py:304`) lists it: `rsub`, `addcmul`, `addcdiv`, `fma`,
-   `lerp` with a scalar weight, a clamp at zero, `maximum`, `amin` (as
+   (`decompositions.py`) lists it: `rsub`, `addcmul`, `addcdiv`, `lerp`
+   with a scalar weight, a clamp at zero, `maximum`, `amin` (as
    `-amax(-x)`), `var`, `native_layer_norm`, the inference batch norms and
    the group norms.
 2. **Read from a constant table** when its producers read only constants
@@ -387,7 +398,7 @@ An op no vector pass computes even alone goes elsewhere, in this order:
 3. **Run on the host** otherwise (`OpUnit.cpu_reason` says why). It stays
    out of every group, lives in DRAM and is emitted as `op: "cpu"`. The host
    prices an op at 10 cycles per result element, 100 for a transcendental
-   (`cost/pricing.py:2088`).
+   (`cost/pricing.py` `cpu_op_cycles`).
 
 **The rewrites**
 
@@ -415,23 +426,23 @@ An op no vector pass computes even alone goes elsewhere, in this order:
 | `reducer_lanes` | `--reducer_width` | `vector_lanes` |
 | `accumulator_lanes` | `--accumulator_width` | `vector_lanes` |
 
-(`hardware_config.py:132-135`)
+(`AcceleratorConfig` and its `__post_init__`, `hardware_config.py`)
 
 - `vector_lanes`: elements the pipeline computes per cycle. A tile's last
   dim is whole lane groups; a row statistic is stored one lane group wide.
 - `reducer_lanes`: elements of one reducer vector (see "The reduce limit").
 - `accumulator_lanes`: channels a pool fetches per request.
 - `matrix_vector_lanes`: the chunk the MVM fetches each output's reduction
-  in. An MVM GEMV's reduction pads to it (`units.py:483`,
-  `codegen/transform/padding.py:693`) and is tiled in whole chunks
-  (`plan/matrix.py:526`).
+  in. An MVM GEMV's reduction pads to it (`units.reduction_width`,
+  `codegen/transform/padding.py` `pad_matrix_op_dimensions`) and is tiled
+  in whole chunks (`MatrixPlanner.grid_limits`, `plan/matrix.py`).
 
 ## What rides a matrix op
 
-`MatrixPlanner` (`plan/matrix.py:125`) plans a kernel around one GEMM, GEMV
+`MatrixPlanner` (`plan/matrix.py`) plans a kernel around one GEMM, GEMV
 or conv. The matrix op's pass is the unit that produces its values; tail ops
 ride it through the vector stages the unit leaves free
-(`plan/matrix.py:1095`).
+(`MatrixPlanner.producer`).
 
 | Matrix op | Units | Left to the tail |
 |---|---|---|
@@ -446,9 +457,9 @@ ride it through the vector stages the unit leaves free
   kernel.
 - With nothing riding, the matrix unit writes memory and the vector unit
   stays free. Any op but a renaming view adds the vector unit to the pass
-  (`plan/matrix.py:1394`).
+  (`MatrixPlanner._rides`).
 - A GEMM with outliers never runs on a one-row tile: the mapper runs it as
-  a GEMV, where no SpMM output is added (`plan/matrix.py:1109`).
+  a GEMV, where no SpMM output is added (`MatrixPlanner._unit_pipeline`).
 
 ### Bias and product scale
 
@@ -457,7 +468,7 @@ ride it through the vector stages the unit leaves free
   through fetch 2.
 - A `linear_mx`'s product scale `alpha` is a one-element multiply at stage
   0, ahead of the bias; the vector unit then joins the matrix pass
-  (`plan/matrix.py:1067`).
+  (`MatrixPlanner.producer`).
 - A sparse GEMM's stage 0 adds the sparse correction, so `alpha` is built
   on dense GEMMs only.
 
@@ -476,20 +487,20 @@ ride it through the vector stages the unit leaves free
 - A kernel input read with two tile shapes gets one buffer per shape.
 - A weight dequantize rides the matrix pass only on an MVM GEMV, on the
   weight, with its scale grouping a block of output features per reduction
-  position (`plan/matrix.py:300`). Otherwise it is a vector pass that writes
-  the decoded weight tile.
+  position (`MatrixPlanner._dequantize_rides`). Otherwise it is a vector
+  pass that writes the decoded weight tile.
 - A riding dequantize whose block is not the vector lanes is logged as a
   warning.
 - A GEMM's reduction pads to whole array rows, MX blocks and its unit's
   reduction width; its output features pad to whole array columns
-  (`codegen/transform/padding.py:693`).
+  (`codegen/transform/padding.py` `pad_matrix_op_dimensions`).
 - A grouped conv, or a non-MX conv over 3 input channels, is built with no
-  mapping: the toolchain tiles it (`model.py:189`).
+  mapping: the toolchain tiles it (`VoyagerModel._built_whole`).
 
 ### Split K
 
 A tiling that cuts the reduction runs one matrix pass per round, guarded on
-the K grid index (`plan/matrix.py:1241`):
+the K grid index (`MatrixPlanner.drafts`):
 
 | Round | Steps | Writes |
 |---|---|---|
@@ -514,20 +525,21 @@ the K grid index (`plan/matrix.py:1241`):
 ## Outlier GEMMs
 
 - `quantize_mx_outlier` runs once per row block and K slice
-  (`plan/outlier.py:90`). The ops ahead of it run on a row block's first
-  slice into a scratch tile that every slice step reads.
+  (`OutlierPlanner.drafts`, `plan/outlier.py`). The ops ahead of it run on
+  a row block's first slice into a scratch tile that every slice step reads.
 - Its CSR blocks are packed end to end; its builder stores each block at a
   run-time position (`bufferize/quantize_mx_outlier.py`).
 - The consuming GEMM gathers its row tile's blocks on chip before each step
   (`bufferize/sparse_gemm.py`).
 - A CSR's row blocks divide its consumer's row tile.
 - A CSR is cut once, to the tiles of the first GEMM that consumes it; other
-  consumers are pinned to those tiles (`plan/matrix.py:590`).
+  consumers are pinned to those tiles (`MatrixPlanner.csr_tile`,
+  `plan/matrix.py`).
 - The SpMM unit drains each column block at no fewer than 9 cycles a row
-  (`SPMM_ROW_INPUT_FLOOR`, `cost/gemm.py:124`); its CSR reads and gathers
-  are streams of the array block's phase (`cost/gemm.py:1472`).
+  (`SPMM_ROW_INPUT_FLOOR`, `cost/gemm.py`); its CSR reads and gathers are
+  streams of the array block's phase (`RuntimeCalculator._drain_streams`).
 - A tiling must fit the SpMM unit's 32-row weight-scale buffer
-  (`cost/gemm.py:131`).
+  (`SPMM_SCALE_ROWS`, checked in `VoyagerGemm.fit`, `cost/gemm.py`).
 
 ## Scratchpad banks and pricing
 
@@ -535,25 +547,24 @@ the K grid index (`plan/matrix.py:1241`):
 - A requester issues one request a cycle, however many banks its buffer
   spans.
 - A phase costs the largest of its slowest unit's cycles, any stream's
-  beats and its busiest bank's beats (`banks.phase_cycles`,
-  `banks.py:160`).
+  beats and its busiest bank's beats (`banks.phase_cycles`).
 - A read stream loses 8 cycles each time it moves to another bank
-  (`BANK_SWITCH_CYCLES`, `cost/pricing.py:75`).
+  (`BANK_SWITCH_CYCLES`, `cost/pricing.py`).
 
 Where each kernel lists its phases:
 
 | Kernel | Phases |
 |---|---|
-| GEMM, conv on the array | `RuntimeCalculator.streams` (`cost/gemm.py:1247`) |
-| vector pass | one per launch (`cost/pricing.py:326`) |
-| GEMV | `cost/pricing.py:753` |
-| pool | `cost/pricing.py:625` |
-| array pass no mapping tiled | `cost/pricing.py:1902` |
-| flash attention | one interior step (`cost/attention.py:208`) |
+| GEMM, conv on the array | `RuntimeCalculator.streams` (`cost/gemm.py`) |
+| vector pass | one per launch (`vector_pass_phases`, `cost/pricing.py`) |
+| GEMV | `gemv_pass_streams` (`cost/pricing.py`) |
+| pool | `pool_pass_streams` (`cost/pricing.py`) |
+| array pass no mapping tiled | `array_pass_streams` (`cost/pricing.py`) |
+| flash attention | one interior step (`interior_phase`, `cost/attention.py`) |
 
 ### Bank grouping
 
-One rule for every kernel (`banks.group_buffers`, `banks.py:251`):
+One rule for every kernel (`banks.group_buffers`):
 
 - Each buffer starts in a group of its own.
 - A group takes its bytes rounded up to whole banks, once per slot of its
@@ -570,44 +581,45 @@ One rule for every kernel (`banks.group_buffers`, `banks.py:251`):
 
 - A vector pass sharing a bank group with a matrix-class pass of another
   step loses the beats on their busiest shared bank beyond their overlap
-  (`cost/pricing.py:1019`, `:1094`).
+  (`cost/pricing.py` `beside_phases`, `beside_lost`).
 - A finished GEMM block's output burst can delay the next block's operand
-  fetch on a shared bank (`cost/gemm.py:890`).
+  fetch on a shared bank (`RuntimeCalculator._tail_stall`).
 - The SpMM unit's CSR reads cost the array a cycle each while its input or
-  input scales wait on the same bank (`cost/gemm.py:1593`).
+  input scales wait on the same bank
+  (`RuntimeCalculator._csr_collision_floor`).
 
 ### Prices
 
 - A DMA costs its latency plus its bytes at the DRAM rate
-  (`hardware_config.py:299`).
+  (`hardware_config.dram_cycles`).
 - A GEMV takes its reduction in chunks of the MVM width
-  (`cost/pricing.py:924`).
+  (`cost/pricing.py` `gemv_cycles`).
 - Each pass's price is stamped on its dispatch for the estimator;
   `cost/step_program.py` times a kernel's program by the estimator's rules.
 
 ## Grouping
 
-`fuse_kernels` (`codegen/fusion/kernel_fusion.py:2391`) knows no target. A
+`fuse_kernels` (`codegen/fusion/kernel_fusion.py`) knows no target. A
 merge passes these checks in order: no cycle, membership (`can_fuse`), one
 iteration space, a pass list (`select_instructions`), a fit, and the merge
 rule. Voyager adds:
 
 | Kernel | Rule | Code |
 |---|---|---|
-| outlier quantize | never joins a matrix op | `model.py:312` |
-| outlier quantize | ends its group | `model.py:318` |
-| softmax or norm | never a matrix op's prologue | `model.py:325` |
-| conv wider than one tap | takes no prologue | `model.py:333` |
-| `cat` beside an outlier quantize | not built | `model.py:232` |
-| expand read across a vector's lanes | no pass list | `model.py:115` |
-| more than 31 counters | no pass list | `model.py:264` |
-| softmax off the last dim + outlier quantize | apart | `plan/outlier.py:118` |
+| outlier quantize | never joins a matrix op | `VoyagerModel.can_fuse` |
+| outlier quantize | ends its group | `VoyagerModel.can_fuse` |
+| softmax or norm | never a matrix op's prologue | `VoyagerModel.can_fuse` |
+| conv wider than one tap | takes no prologue | `VoyagerModel.can_fuse` |
+| `cat` beside an outlier quantize | not built | `VoyagerModel.select_instructions` |
+| expand read across a vector's lanes | no pass list | `model._check_lane_spread` |
+| more than 31 counters | no pass list | `VoyagerModel._check_counters` |
+| softmax off the last dim + outlier quantize | apart | `OutlierPlanner.__init__` (`plan/outlier.py`) |
 
 - A flash attention joins no group; it is tiled on its own.
 - A `cat` in a vector or pool kernel moves to its results, each piece a
-  buffer of its own (`codegen/tiling/kernel_graph.py:517`).
+  buffer of its own (`codegen/tiling/kernel_graph.py` `split_at_cat`).
 - Stacked gate and up weights interleave in blocks of one lane group
-  (`model.py:290`).
+  (`VoyagerModel.interleave_block`).
 - Every REJECTED or NOT BUILT line of the grouping log names its check and
   why; a hardware limit cites its RTL source, a decided rule its README
   section.
@@ -616,5 +628,5 @@ rule. Voyager adds:
 
 - Which unit should write an expand spread over a vector's lanes (KIVI's
   MX scale over a key or value block)? Today the parent writes it on the
-  host (`model.py:115`).
+  host (`model._check_lane_spread`).
 - `toolchain/LayerNorm.h` never adds eps in its variance pass.

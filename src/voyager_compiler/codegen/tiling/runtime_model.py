@@ -326,16 +326,13 @@ LINKED_RESULTS_META = "linked_results"
 
 def kernel_store_lag(config, ops):
     """How many steps a kernel's stores trail its compute: the backend's
-    ``store_lag`` for a kernel holding a matrix op on a double-buffered
-    scratchpad, else 0.  The fit and the builder both take a kernel's lag
-    from here.
+    ``store_lag`` for a kernel holding a matrix op, else 0.  The fit and the
+    builder both take a kernel's lag from here.
 
     Args:
         config: The ``AcceleratorConfig``.
         ops: The kernel's compute ops.
     """
-    if not config.double_buffered_l2:
-        return 0
     if not any(is_gemm_op(op) for op in ops):
         return 0
     return config.backend().store_lag

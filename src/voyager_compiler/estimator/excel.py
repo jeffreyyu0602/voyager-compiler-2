@@ -810,8 +810,6 @@ def _architecture(wb, result: ScheduleResult):
         ),
         ("scratchpad_bank_bytes", maybe(cost.scratchpad_bank_bytes, int)),
         ("scratchpad_word_bytes", maybe(cost.scratchpad_word_bytes, int)),
-        ("double_buffered_l2", bool(cost.double_buffered_l2)),
-        ("num_slots", int(cost.num_slots)),
         ("-- L3 DRAM --", ""),
         ("dram_size_gb", maybe(cost.dram_size, float)),
         ("dram_bandwidth_gbs", maybe(cost.dram_bandwidth, float)),

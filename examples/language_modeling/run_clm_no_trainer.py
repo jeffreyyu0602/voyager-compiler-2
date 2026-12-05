@@ -18,9 +18,9 @@ Adapted from Hugging Face's ``run_clm_no_trainer.py``, with the data loading
 and optimizer setup of Karpathy's build-nanogpt.  The model is built from
 ``--config_name`` with random weights, or loaded from the pretrained
 ``--model_name_or_path`` to continue its training with a fresh optimizer,
-and trains on the shards ``pretokenize.py`` writes, read in order in
-fixed-size batches, so every run sees the same tokens and a resumed run
-continues exactly.
+and trains on the token shards of ``--data_dir`` (their format is in its
+help), read in order in fixed-size batches, so every run sees the same
+tokens and a resumed run continues exactly.
 
 The defaults follow SmolLM2-135M's pretraining recipe
 (``huggingface/smollm``, ``text/pretraining/smollm2/config_smollm2_135M.yaml``):
@@ -60,11 +60,12 @@ to ``--max_grad_norm``; the model computes in ``--vector_unit_dtype``.
 Lookup-table formats (``lut<I>_to_<E>``) are refitted to the training
 tensors every ``--codebook_refit_steps`` steps by ``CodebookRefitter``.
 
-Example::
+Example, where ``<shards>`` is the directory of token shards
+(``--data_dir``) and ``<output_dir>`` where the checkpoints go::
 
     python examples/language_modeling/run_clm_no_trainer.py \\
-        --data_dir ~/claude/datasets/fineweb-edu-10BT-smollm2 \\
-        --output_dir ~/claude/pretrain/mxint8 --max_train_steps 5000 \\
+        --data_dir <shards> --output_dir <output_dir> \\
+        --max_train_steps 5000 \\
         --activation int8,qs=microscaling,bs=32 \\
         --weight int8,qs=microscaling,bs=32 \\
         --error int8,qs=microscaling,bs=32
@@ -117,7 +118,11 @@ def parse_args():
     parser.add_argument(
         "--data_dir",
         required=True,
-        help="Directory of token shards written by pretokenize.py.",
+        help="Directory of token shards: a meta.json naming the token "
+        "dtype (a numpy dtype, 'dtype'), the tokenizer ('tokenizer') and "
+        "the shards in order ('shards': [{'file': <name>}, ...]), and each "
+        "shard a flat array of token ids in that dtype.  The first shard is "
+        "the validation split.",
     )
     parser.add_argument(
         "--config_name",

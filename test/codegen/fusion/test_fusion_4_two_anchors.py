@@ -16,7 +16,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from fusion_record import assert_pattern, grouping, kernel_of, refusals
+from fusion_common import grouping
+from fusion_record import assert_pattern, kernel_of, refusals
 from pattern_templates import Case, Linears, Pointwise, bf16
 
 WIDTH = 256
@@ -145,7 +146,7 @@ def qkv(q, linears, x):
 
 
 def test_qkv_stack_contiguously_in_decode(tmp_path):
-    """R4.3 (D5): q, k and v of one decode token read one activation the
+    """R4.3: q, k and v of one decode token read one activation the
     same way with one weight dtype: stacked contiguously into one GEMM."""
     case = Case(
         "R4.3: q/k/v contiguous stack",
@@ -189,7 +190,7 @@ def qkv_case(rule, tokens):
 
 
 def test_qkv_heads_of_one_token_are_stored_from_the_stacked_tile(tmp_path):
-    """R4.3 (D5) with Llama's head split, at one decode token: each head
+    """R4.3 with Llama's head split, at one decode token: each head
     transpose moves only dims of one element, so q, k and v are each one
     contiguous run of the stacked tile.  The three stack into one GEMM,
     and it and the input's quantize are the one kernel."""
@@ -202,13 +203,12 @@ def test_qkv_heads_of_one_token_are_stored_from_the_stacked_tile(tmp_path):
 def test_qkv_heads_of_a_prefill_stack_by_dram(tmp_path):
     """R4.3 with Llama's head split, at 64 prefill tokens: each head of q,
     k and v is a strided window of the stacked tile, so the stacked kernel
-    puts each part in head order with a vector permute pass (fetch 0,
-    H13).  Unpriced, a stack stands when it moves no more DRAM than its
-    sides apart (owner, 2026-11-28).  Measured: stacked, one kernel reads
-    100352 B and writes 65536 B (165888 B); apart, the quantize with q, k
-    and v read 117248 B and write 73984 B (191232 B), each GEMM reading
-    the quantized input.  So q, k and v stack into one GEMM, one kernel
-    with the input's quantize."""
+    puts each part in head order with a vector permute pass on fetch 0
+    (Voyager README, Operands, fetches and the store).  Unpriced, a stack
+    stands when it moves no more DRAM than its sides apart.  Stacked, one
+    kernel reads the input once; apart, each GEMM reads the quantized input
+    the quantize wrote, which moves more.  So q, k and v stack into one
+    GEMM, one kernel with the input's quantize."""
     run = qkv_case("R4.3: q/k/v into heads, a prefill", PREFILL_TOKENS).run(
         tmp_path
     )
@@ -255,6 +255,35 @@ def test_gate_up_stack_interleaved(tmp_path):
     assert_pattern(run, merged=[silu, product, quantize])
 
 
+def glu_beside_a_third_linear(q, linears, x):
+    """``silu(gate(x)) * up(x)`` and a third linear of ``x``."""
+    gate, up, other = linears
+    return F.silu(gate(x)) * up(x), other(x)
+
+
+@pytest.mark.parametrize("scheme", ["I8", "E4"])
+def test_stack_reading_a_per_tensor_quantized_input(tmp_path, scheme):
+    """R4.3: gate and up stack under a per-tensor scheme, and a third
+    linear of the same input stays a kernel of its own.  The input's
+    quantize is copied into the stack's kernel and stays in the third
+    linear's, so no kernel writes the quantized input to DRAM: a stacked
+    part reads its input in the stack's kernel."""
+    case = Case(
+        f"R4.3: stack beside a third linear, {scheme}",
+        lambda: Linears([(64, 128)] * 3, glu_beside_a_third_linear),
+        lambda: (bf16(64, 64),),
+        scheme,
+    )
+    run = case.run(tmp_path)
+    stacked = [
+        k for k in run.kernels if any("stacked" in op for op in k["ops"])
+    ]
+    assert len(stacked) == 1, f"gate/up not stacked: {grouping(run)}"
+    (other,) = [op for op in matrix_ops(run) if kernel_of(run, op)]
+    assert kernel_of(run, other) is not stacked[0], grouping(run)
+    assert_pattern(run, merged=None)
+
+
 def test_gate_up_stack_for_one_token(tmp_path):
     """R4.3c: one token in bf16: gate and up are GEMVs on the vector unit,
     which stack like any legal merge; the stacked GEMV's kernel runs the
@@ -276,7 +305,7 @@ def test_gate_up_stack_for_one_token(tmp_path):
 
 
 def test_siblings_of_two_weight_dtypes_refused_naming_it(tmp_path):
-    """[D] R4.3: of three sibling GEMVs, one left in bf16 runs on the
+    """R4.3: of three sibling GEMVs, one left in bf16 runs on the
     vector unit and the two MXNF4 ones on the matrix-vector unit; GEMVs on
     two units do not stack, and the refusal names both units."""
     case = Case(

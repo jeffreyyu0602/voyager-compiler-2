@@ -41,8 +41,8 @@ the lowering can be checked numerically against the original model.
 
 ## Installation
 
-Python 3.10 or newer. The pinned PyTorch stack (`torch==2.12.1`,
-`torchao==0.17.0`, `transformers==5.13.0`) is required. Install it with:
+Python 3.10 or newer. The pinned PyTorch stack (`torch==2.13.0`,
+`torchao==0.17.0`, `transformers==5.22.2`) is required. Install it with:
 
 ```bash
 git clone https://github.com/jeffreyyu0602/voyager-compiler-2.git
@@ -132,7 +132,8 @@ The driver's first argument picks the model:
 | `vit` | ViT-B/16 (`google/vit-base-patch16-224`) |
 | `clm` | A causal LM (default Llama-3.1-8B), the stage `--stage` names: `prefill`, `decode` or `training` |
 | `kernels` | A prior-work benchmark kernel (`--kernel`), compiled unquantized |
-| a model under `test/models/configs` (`whisper-large-v3`, `sam3.1`, `qwen3.5-9b`, …) | Built from its committed config with random weights (`--random_weights`) and cut to a few layers of each kind; `test/run_ci.py` compiles each in BF16, FP8 and MXFP4, and its `--list` names them all |
+| a model under `test/models/configs` (`whisper-large-v3`, `smolvla`, `qwen3.5-9b`, …) | Built from its committed config with random weights (`--random_weights`) and cut to a few layers of each kind; `test/ci/voyager.py` compiles each in BF16, FP8 and MXINT8 (and the `nanowhale-100m` and `nemotron-3-nano-4b` training steps in BF16, FP8 and MXFP4), and its `--list` names them all |
+| `sam3.1` | transformers' default `Sam3Config` standing in for SAM 3.1, with random weights (`--random_weights`) and cut to a few layers of each kind; it has no committed config and no CI entry |
 
 `--model_name_or_path` loads a different checkpoint; with `--random_weights`
 the model is built from that config alone, with random weights and random
@@ -167,7 +168,7 @@ a gradient program and an AdamW update program, written to `gradient/` and
 
 ### Known-good configurations
 
-These are the schemes the model checks (`test/run_ci.py`) compile on every
+These are the schemes the model checks (`test/ci/voyager.py`) compile on every
 change:
 
 | Scheme | Flags |
@@ -194,14 +195,14 @@ Calibration runs exactly `--calibration_steps` rounds (none by default). A
 per-tensor scale comes from the rounds before the one it quantizes, so a
 command with one -- the FP8 and INT8 schemes, or an image model's first layer
 and `--residual` under an MX scheme -- passes `--calibration_steps 2` or more;
-run_ci's commands do.
+the model checks' commands do.
 
 The table's schemes all add `--conv2d_layout 'NHWC,HWIO->NHWC'
 --gemm_layout 'xc,ck->xk' --scratchpad_size 2097152 --scratchpad_banks 16`.
 They also set `--scratchpad_word_bytes` to the PE array's column count times
 the activation width in bytes: one byte for the 8-bit schemes, half a byte for
 MXNF4. To see every command in full, run
-`python test/run_ci.py --list`. For example, one Llama-3.1-8B decoder layer
+`python test/ci/voyager.py --list`. For example, one Llama-3.1-8B decoder layer
 with MXNF4 on a 64×64 array:
 
 ```bash
@@ -269,6 +270,7 @@ The driver is a thin wrapper around this flow:
 import torch
 
 import voyager_compiler as vc
+from voyager_compiler.codegen.bufferize import kernel_check
 
 torch.set_grad_enabled(False)
 
@@ -279,12 +281,16 @@ model = torch.nn.Sequential(
 ).bfloat16()
 example_args = (torch.randn(1, 128, 256, dtype=torch.bfloat16),)
 
-# The hardware: a 16x16 array with a 2 MB, 16-bank scratchpad.
+# The hardware: a 16x16 array with a 2 MB, 16-bank scratchpad, a bfloat16
+# vector unit and an int8 matrix unit accumulating in bfloat16.
 config = vc.AcceleratorConfig(
     pe_array_size=(16, 16),
     scratchpad_size=2 * 1024 * 1024,
     scratchpad_banks=16,
     scratchpad_word_bytes=16,
+    vector_unit_dtype=torch.bfloat16,
+    accumulation_dtype="bfloat16",
+    matrix_input_dtypes=("int8",),
 )
 
 # 1. Quantize with PT2E: MXINT8 activations and weights.
@@ -300,8 +306,13 @@ reference = program.run("model", *example_args)
 program.transform(conv2d_layout="NHWC,HWIO->NHWC", gemm_layout="xc,ck->xk")
 program.compile({"model": "out"})
 
-# 3. The lowered program still runs and matches the quantized model.
-torch.testing.assert_close(program.run("model", *example_args), reference)
+# 3. The lowered program still runs and matches the quantized model by the
+# --debug check's rule: a tiled compile reassociates bfloat16 sums, so it
+# matches within the check's limit, not bit for bit.
+grading = kernel_check.output_grading(program.graphs["model"])
+got = (program.run("model", *example_args),)
+grades = kernel_check.grade_outputs(grading, (reference,), got)
+assert all(grade.passed for grade in grades), grades
 ```
 
 A `Program` holds a model's stages (`Stage`: a module and its example
@@ -343,8 +354,8 @@ scratchpad, and DRAM. On the command line the same fields are flags:
 `--pe_array_size`, `--vector_unit_width`, `--scratchpad_size`,
 `--scratchpad_banks`, `--scratchpad_word_bytes`, `--dram_bandwidth`,
 `--frequency`, and so on (see `python scripts/compile_model.py --help`).
-The tile search needs `scratchpad_size` and `scratchpad_banks`. Double
-buffering is on by default; turn it off with `--no-double_buffered_l2`.
+The tile search needs `scratchpad_size` and `scratchpad_banks`. Every
+scratchpad buffer the sweep moves is double-buffered: it takes two slots.
 
 ## The `voyager` IR
 
@@ -419,7 +430,7 @@ studies:
 
 ## Regression testing and model tests
 
-`test/run_ci.py` compiles one fixed list of model, scheme and PE-array
+`test/ci/voyager.py` compiles one fixed list of model, scheme and PE-array
 combinations covering the schemes above and every end-to-end model
 (`--list` prints them) from the working tree, a CI model with random
 weights from its committed config, and makes the checks `--check` names on
@@ -430,7 +441,7 @@ each build:
   program (`test/models/connected.py`).
 - `baseline` compiles each entry that has decisions recorded in
   `--decisions <dir>` once more with them replayed, and compares the two
-  builds: whether `model.txt` changed (after `test/canon_model.py` renames
+  builds: whether `model.txt` changed (after `test/ci/canon_model.py` renames
   its FX-numbered values), the predicted latency and DRAM bytes of each,
   and the kernels the replay could not follow.
 
@@ -438,13 +449,16 @@ Each run writes every build, `report.txt` and `results.json` (every
 entry's findings) under `<output_dir>/<time>/`:
 
 ```bash
-python test/run_ci.py ci_runs                                  # numerics
-python test/run_ci.py ci_runs --only resnet18                  # a subset
-python test/run_ci.py ci_runs --check baseline --decisions <dir>
+python test/ci/voyager.py ci_runs                              # numerics
+python test/ci/voyager.py ci_runs --only resnet18              # a subset
+python test/ci/voyager.py ci_runs --check baseline --decisions <dir>
 ```
 
 It exits non-zero when an entry does not compile or fails its numerics
-check, or when another run is using the same output folder.
+check, or when another run is using the same output folder. A command's
+`expected_failure` (a compiler limit not yet lifted) turns its expected
+failure into XFAIL, which passes, and a build that then passes into XPASS,
+which fails the run until the expectation is removed.
 
 ## Development workflow
 
@@ -463,13 +477,17 @@ Before every push, rebase on origin/main and then, in this order:
    Pass `--jobs` and `--threads` to fit the cores you have.
 
    ```bash
-   python test/run_ci.py ci_runs --jobs 6 --threads 4
+   python test/ci/voyager.py ci_runs --jobs 6 --threads 4
    ```
 
 3. **Every change is recorded in `CHANGELOG.md`.** Every commit that
    changes `model.txt`, predicted latency or DRAM traffic, or the numerics,
-   gets an entry that says what changed and why. A change you cannot
-   explain is a bug to fix, not an entry.
+   gets an entry that says what changed and why. The model checks compile
+   only the working tree, so build the entries a change touches on its
+   parent commit too and compare each pair: `python test/ci/canon_model.py
+   OLD.txt NEW.txt --diff` for `model.txt`, and the `[report]` line of each
+   `run.log` for the predicted cost. A change you cannot explain is a bug to
+   fix, not an entry.
 
 4. **Commit the change log last.** Entries name commits by hash, so write
    them after the final rebase, and commit `CHANGELOG.md` on top of the
@@ -499,10 +517,9 @@ src/voyager_compiler/
   hardware_config.py AcceleratorConfig
   driver.py          the front end every model compiles through
 scripts/             compile_model.py (driver), models/ (one family per model) and dataset/
-test/                tests by subsystem, models/ (configs and the connected check), run_ci.py (regression suite and model tests)
+test/                tests by subsystem, models/ (configs and the connected check), ci/ (the Voyager and Trainium CI)
 benchmarks/          design-space sweeps, Trainium drivers
 examples/            accuracy studies
-tools/               ATen op classifier generator, model.txt cleaner
 ```
 
 ## Citation

@@ -30,7 +30,6 @@ DEFAULT_INPUT_BUFFER_SIZE = 1024
 DEFAULT_WEIGHT_BUFFER_SIZE = 1024
 DEFAULT_ACCUM_BUFFER_SIZE = 1024
 DEFAULT_SCRATCHPAD_OFFSET = 0
-DEFAULT_DOUBLE_BUFFERED_L2 = True
 DEFAULT_DRAM_SIZE_GB = 16.0
 DEFAULT_DRAM_BANDWIDTH_GBS = 64.0
 DEFAULT_DRAM_ACCESS_LATENCY_NS = 100.0
@@ -92,21 +91,8 @@ class AcceleratorConfig:
     of the Voyager accelerator template described in the paper.
     """
 
-    # The dtype the build's vector unit computes in (``VECTOR_DATATYPE``,
-    # ``src/ArchitectureParams.h``): an op in another runs on the host CPU.
-    # None for a config with no vector unit of one dtype: one with no units
-    # (``NO_HARDWARE``), or a Trainium core, whose engines compute each.
     vector_unit_dtype: Optional[torch.dtype]
-    # The dtype the build's GEMMs and reductions accumulate in and a bias is
-    # stored in, by name (``ACCUM_DATATYPE``; ``"int24"`` is no torch dtype):
-    # Voyager's from ``--accumulation_dtype``, a Trainium core's float32, a
-    # constant of the core.  None only for ``NO_HARDWARE``.
     accumulation_dtype: Optional[str]
-    # The dtypes the build's matrix unit takes its inputs in, by the names
-    # ``--activation`` and ``--weight`` give them (``lut4_to_int6``,
-    # ``fp8_e4m3``, ``bfloat16``): Voyager's from ``--matrix_input_dtype``.
-    # None for a config with no matrix unit of its own list: ``NO_HARDWARE``,
-    # or a Trainium core, whose engines place each op themselves.
     matrix_input_dtypes: Optional[Tuple[str, ...]]
     # Compute
     pe_array_size: Tuple[int, int] = DEFAULT_PE_ARRAY_SIZE
@@ -128,7 +114,6 @@ class AcceleratorConfig:
     scratchpad_offset: int = DEFAULT_SCRATCHPAD_OFFSET  # bytes at the base
     scratchpad_banks: Optional[int] = None
     scratchpad_word_bytes: Optional[int] = None
-    double_buffered_l2: bool = DEFAULT_DOUBLE_BUFFERED_L2
     # L3 DRAM
     dram_size: Optional[float] = DEFAULT_DRAM_SIZE_GB
     dram_bandwidth: Optional[float] = DEFAULT_DRAM_BANDWIDTH_GBS
@@ -209,11 +194,6 @@ class AcceleratorConfig:
         return self.dram_bytes_per_cycle
 
     @property
-    def num_slots(self) -> int:
-        """Banks one buffer occupies: two when it is ping-ponged, else one."""
-        return 2 if self.double_buffered_l2 else 1
-
-    @property
     def scratchpad_bank_bytes(self) -> Optional[int]:
         if self.scratchpad_banks is None:
             return None
@@ -249,8 +229,8 @@ class AcceleratorConfig:
     def runtime_model(self):
         """The runtime model the tile search fits and prices this
         accelerator's tilings with (``backend/voyager/config.py``)."""
-        # Imported here to keep the config a leaf that loads nothing of the
-        # compiler: cli_args reads its defaults before the compiler loads.
+        # Imported here to break a circular import: the backend's modules
+        # import this one (``dram_cycles``, ``float_accumulator``).
         from voyager_compiler.backend.voyager import config
 
         return config.runtime_model(self)
@@ -258,7 +238,7 @@ class AcceleratorConfig:
     def backend(self):
         """This target's hooks into ``compile()``
         (``backend/voyager/config.py``)."""
-        # Imported here to keep the config a leaf, as in ``runtime_model``.
+        # Imported here to break a circular import, as in ``runtime_model``.
         from voyager_compiler.backend.voyager import config
 
         return config.backend(self)
@@ -287,7 +267,6 @@ class AcceleratorConfig:
             scratchpad_offset=args.scratchpad_offset,
             scratchpad_banks=args.scratchpad_banks,
             scratchpad_word_bytes=args.scratchpad_word_bytes,
-            double_buffered_l2=args.double_buffered_l2,
             dram_size=args.dram_size,
             dram_bandwidth=args.dram_bandwidth,
             dram_access_latency=args.dram_access_latency,

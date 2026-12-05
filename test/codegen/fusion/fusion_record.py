@@ -27,6 +27,8 @@ import torch
 
 from voyager_compiler.codegen.bufferize import kernel_check
 
+from fusion_common import grouping
+
 # Every compute op of the graph in one kernel.
 ALL = "all"
 # The matrix-class op and every compute op downstream of it in one kernel.
@@ -125,11 +127,6 @@ def one_kernel(run, ops):
     if kernel is None or any(kernel_of(run, op) is not kernel for op in ops):
         return None
     return kernel
-
-
-def grouping(run):
-    """Each kernel's ops, in program order."""
-    return [kernel["ops"] for kernel in run.kernels]
 
 
 def refusals(run, check=None, phrase=""):
@@ -379,18 +376,32 @@ def _read_sources(run, name, members):
     return [(smallest, source)]
 
 
-def _reads_a_copy(run, name, reader):
-    """Whether ``reader`` reads a copy of ``name`` that fusion made in its
-    kernel (``copies_of``)."""
-    kernel = kernel_of(run, reader)
-    return kernel is not None and bool(copies_of(run, name, kernel))
+def _kernel_computing(run, op):
+    """The kernel computing graph op ``op``'s value: the one holding it,
+    or, for an op fusion replaced outside every kernel (a stacked linear's
+    part), the one holding its replacement (``run.replaced_in``); ``None``
+    when neither (a CPU op, a host view, a copied producer)."""
+    kernel = kernel_of(run, op)
+    if kernel is None and op in run.replaced_in:
+        name = run.replaced_in[op]
+        kernel = next(k for k in run.kernels if k["name"] == name)
+    return kernel
 
 
-def _copied_elsewhere(run, name, members):
-    """Whether fusion copied op ``name`` into a kernel other than the one
-    holding ``members`` (``copies_of``)."""
+def _holds_a_copy(run, names, kernel):
+    """Whether ``kernel`` holds a copy fusion made of any graph op of
+    ``names`` (``copies_of``)."""
+    return kernel is not None and any(
+        copies_of(run, name, kernel) for name in names
+    )
+
+
+def _copied_without(run, reader, names, members):
+    """Whether fusion copied member ``reader`` into a kernel other than the
+    one holding ``members`` that holds no copy of any op of ``names``: that
+    copy reads their value from DRAM."""
     return any(
-        copies_of(run, name, kernel)
+        copies_of(run, reader, kernel) and not _holds_a_copy(run, names, kernel)
         for kernel in run.kernels
         if not members & set(kernel["ops"])
     )
@@ -398,21 +409,22 @@ def _copied_elsewhere(run, name, members):
 
 def _leaves(run, name, members, origin=None):
     """Whether ``name``'s value, or a view or cat of it, is a graph result
-    or is read by an op outside ``members`` (other than through a copy of
-    it, or of the value ``origin`` it is a view of, that fusion made in the
-    reader's kernel), or by a member fusion copied into another kernel,
-    which reads it from DRAM."""
+    or is read from DRAM: by an op outside ``members`` (other than through
+    a copy of it, or of the value ``origin`` it is a view of, that fusion
+    made in the reader's kernel), or by a copy of a member that fusion made
+    in another kernel without copying ``name`` (or ``origin``) there too.
+    An op fusion replaced (a stacked linear's part) reads from the kernel
+    computing its replacement."""
     origin = origin or name
     if name in run.graph.results:
         return True
     for reader in run.graph.readers(name):
-        if reader in members:
-            if _copied_elsewhere(run, reader, members):
+        kernel = _kernel_computing(run, reader)
+        if kernel is not None and set(kernel["ops"]) == members:
+            if _copied_without(run, reader, {name, origin}, members):
                 return True
             continue
-        if _reads_a_copy(run, name, reader) or _reads_a_copy(
-            run, origin, reader
-        ):
+        if _holds_a_copy(run, {name, origin}, kernel):
             continue
         connector = is_layout(run, reader) or op_kind(run, reader) == "cat"
         if not connector or _leaves(run, reader, members, origin):

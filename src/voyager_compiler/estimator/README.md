@@ -108,7 +108,7 @@ matrix pass's start handshake, its last row into the array and its done.
   `accelerator_latency`): CPU time is the cycles the CPU spends computing
   those ops itself; accelerator time is the rest of the total, the
   accelerator's work with the CPU's dispatches and waits around it. The
-  Summary sheet, the `[report]` line, `run_ci.py` and the benchmark
+  Summary sheet, the `[report]` line, the Voyager CI and the benchmark
   workbooks print both beside the total.
 - Which passes an op has follows the price its builder stamped on it
   (`PassTerms.engine`, `.vector`, `.spmm`): a matrix-class pass on `mma` or
@@ -273,7 +273,7 @@ Terms:
   latency beyond `skew`, the vector unit's first write after its first
   row) and the vector unit's drain after the matrix done.
 - Against the RTL (SphinxConfig, the measured passes replayed with their
-  start and riding-start stamps, `fusion_research/reports/fixes_r3.md`):
+  start and riding-start stamps):
   riding done within 1 / 2 / 5 % on 43 / 64 / 89 of 107 passes, mean
   2.84 %; parked GEMMs' last-tile drain (o_proj, down, bert output_dense)
   within −0.5..+1.3 %; direct-path first rows within −161..+159 cycles
@@ -313,10 +313,7 @@ lands at start + latency + bytes / bandwidth, and posts on landing.
   Trainium) `Cost.compute` is one float. Every array op carries it (23 of
   23 in llama_prefill).
 - **Ramps once.** The GEMM cost prices each step at `steady` and adds the
-  ramps (`buffer_fill + skew + drain`) once to the latency, on the
-  single-buffered path and on both double-buffered sweeps.
-- **The 1-slot boundary** costs `exposed = completion + refill`: the
-  previous tile's skew and drain plus the next tile's cold fill.
+  ramps (`buffer_fill + skew + drain`) once to the latency of the sweep.
 - **Attention** charges a mapped product `steady + (buffer_fill + skew +
   drain)`. Each product is one step (`steps * batch` = 1), so this is the
   ramp once per product (it holds on all 176 products of the sdpa compiles

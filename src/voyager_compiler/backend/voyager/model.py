@@ -17,6 +17,7 @@ import torch
 
 from voyager_compiler.codegen.node_info import (
     csr_quantize_node,
+    is_kernel_node,
     is_pooling,
     op_name,
 )
@@ -65,6 +66,30 @@ def _ops_of(kernel):
         return [kernel]
     submodule = kernel.meta["submodule"]
     return [n for n in submodule.graph.nodes if n.op == "call_function"]
+
+
+def _feeds_matrix_op(producer, consumer):
+    """Does a value kernel ``producer`` computes reach an operand of
+    ``consumer``'s matrix op, directly, through views or through other ops
+    of ``consumer``?  Both are read as the model nodes they stand for: a
+    bare op, or the nodes a merged group's trial copies
+    (``meta["trial_of"]``).  A sibling reading only the same inputs does
+    not reach it."""
+    sources = set(producer.meta.get("trial_of") or (producer,))
+    members = set(consumer.meta.get("trial_of") or (consumer,))
+    stack = [op for op in members if is_gemm_op(op)]
+    seen = set(stack)
+    while stack:
+        node = stack.pop()
+        for operand in node.all_input_nodes:
+            if operand in sources:
+                return True
+            if operand in seen:
+                continue
+            seen.add(operand)
+            if operand in members or not is_kernel_node(operand):
+                stack.append(operand)
+    return False
 
 
 # The loop orders a GEMM / conv's nest is pinned to, as ``MatrixSpace``
@@ -302,7 +327,9 @@ class VoyagerModel(RuntimeModel):
         cites the section.  An outlier quantize ends a group and never joins
         a matrix op, whose tiling it would restrict.  A softmax or a norm is
         never a matrix op's prologue, and a conv wider than one tap takes no
-        prologue.
+        prologue; ``producer`` is a prologue only when its value reaches the
+        matrix op (``_feeds_matrix_op``), so a sibling beside it is judged
+        alike in either graph order.
 
         Returns:
             ``(True, "")`` when the pair may share a group, else
@@ -322,7 +349,11 @@ class VoyagerModel(RuntimeModel):
                 "an outlier quantize ends its group (decided: fusion "
                 "README, Special rules, quantize_mx_outlier)"
             )
-        if not matrix[1] or matrix[0]:
+        if (
+            not matrix[1]
+            or matrix[0]
+            or not _feeds_matrix_op(producer, consumer)
+        ):
             return True, ""
         expanded = sorted({op_name(op) for op in first} & _ROW_OPS)
         if expanded:

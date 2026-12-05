@@ -377,7 +377,9 @@ There are two modes:
 
 - **Default (`--benchmark_fusion`).** Every merge is searched and priced
   as it is tried, and kept by the rule above. An op that could join
-  several kernels joins the one `pick` chooses; the record lists the
+  several kernels joins the one `pick` chooses; the record lists each
+  option not chosen as a "cost" refusal, with its cycles and DRAM bytes
+  beside the chosen one's.
 - **`--no-benchmark_fusion`.** Nothing is priced, for tests. A merge, a
   stack or a copy into readers stands when its checks pass, the merged
   kernel has a tiling, and that tiling moves no more DRAM bytes than the

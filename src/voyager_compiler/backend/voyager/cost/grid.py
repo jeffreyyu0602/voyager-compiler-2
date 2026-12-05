@@ -20,6 +20,7 @@ from voyager_compiler.codegen.node_info import (
 )
 from voyager_compiler.codegen.tiling import (
     NO_PASS_LIST,
+    PING_PONG_SLOTS,
     CannotFuse,
     Cost,
     InputSpec,
@@ -86,13 +87,13 @@ __all__ = [
 SCRATCHPAD_LIMIT = "the scratchpad's banks"
 
 
-def buffer_slots(spec, grid, num_slots):
-    """Slots a kernel input or output of ``spec`` takes: ``num_slots``, but
-    one for a buffer the sweep moves a single tile of, which has no next
+def buffer_slots(spec, grid):
+    """Slots a kernel input or output of ``spec`` takes: ``PING_PONG_SLOTS``,
+    but one for a buffer the sweep moves a single tile of, which has no next
     tile to hold."""
     if buffer_transfers(spec, grid) <= 1:
         return 1
-    return num_slots
+    return PING_PONG_SLOTS
 
 
 class VoyagerGrid(OpModel):
@@ -155,7 +156,7 @@ class VoyagerGrid(OpModel):
         grid = self.make_passes.tile(tiling).grid
         slots = {
             spec.name: (
-                buffer_slots(spec, grid, config.num_slots)
+                buffer_slots(spec, grid)
                 if isinstance(spec, (InputSpec, OutputSpec))
                 else 1
             )
@@ -222,7 +223,6 @@ class VoyagerGrid(OpModel):
             placement: Its placement, every scratch tile in one slot.
             sizes: Each buffer's bytes per slot, by name.
         """
-        config = self.config
         if not self.lag:
             return placement
         offered = second_slot_candidates(
@@ -230,7 +230,7 @@ class VoyagerGrid(OpModel):
         )
         if not offered:
             return placement
-        slots = {**placement.slots, **dict.fromkeys(offered, config.num_slots)}
+        slots = {**placement.slots, **dict.fromkeys(offered, PING_PONG_SLOTS)}
         wider = self._place(tiling, buffers, passes, sizes, slots)
         if wider is None:
             return placement

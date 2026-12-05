@@ -93,13 +93,6 @@ def _addcdiv(node, emit):
     return emit(aten.add.Tensor, source, quotient)
 
 
-def _fma(node, emit):
-    """``a * b + c``."""
-    first, second, addend = node.args
-    product = emit(aten.mul.Tensor, first, second)
-    return emit(aten.add.Tensor, product, addend)
-
-
 def _lerp(node, emit):
     """``start + w * (end - start)`` below ``_LERP_SWITCH``, else ``end -
     (end - start) * (1 - w)``: ATen's formula, chosen once for a scalar
@@ -306,7 +299,6 @@ DECOMPOSITIONS = {
     aten.rsub.Tensor: _rsub,
     aten.addcmul.default: _addcmul,
     aten.addcdiv.default: _addcdiv,
-    torch.ops.prims.fma.default: _fma,
     aten.lerp.Scalar: _lerp,
     aten.clamp.default: _clamp,
     aten.maximum.default: _maximum,

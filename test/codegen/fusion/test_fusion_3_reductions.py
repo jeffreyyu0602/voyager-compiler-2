@@ -23,16 +23,15 @@ from voyager_compiler import Program, Stage, get_default_quantizer
 from voyager_compiler.program import GRADIENT
 from voyager_compiler.quantization import TRAINING
 
+from fusion_common import CALIBRATION_RUNS, grouping
 from fusion_record import (
     ALL,
     assert_pattern,
-    grouping,
     kernel_of,
     upstream_matrix_op,
 )
 from pattern_templates import (
     BF16,
-    CALIBRATION_RUNS,
     CI_LAYOUT,
     SCHEMES,
     TRAINING_MATRIX_INPUTS,
@@ -260,7 +259,7 @@ def adamw_step(q, param, grad, moment, variance):
 
 
 def test_adamw_step(tmp_path):
-    """R3.2 multi-output (I9): an AdamW step writes several state outputs,
+    """R3.2 multi-output: an AdamW step writes several state outputs,
     one per pass; the elementwise sqrt has no op code (Params.h:606-633)
     and runs on the CPU between the kernels."""
     case = Case(

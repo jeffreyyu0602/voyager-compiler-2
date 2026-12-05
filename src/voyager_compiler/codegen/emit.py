@@ -9,9 +9,7 @@ nodes), grouped here because they share the same traversal concerns:
   * ``print_bufferized_graph`` FX graph -> indented text
 
 The protobuf is the ``voyager`` schema (``voyager_ir.proto``), which models
-this dialect directly and so *replaces* — rather than reuses — the legacy
-``param.proto`` emitter (``codegen/mapping.py``, still used by the
-non-bufferized path).  Three ideas carry the whole translation:
+this dialect directly.  Three ideas carry the whole translation:
 
   * **Every instruction stands alone.**  A ``TensorBox`` — a model input, a
     weight, a ``voyager.alloc`` — declares an allocation.
@@ -131,40 +129,31 @@ def _target_name(target, short: bool = False) -> str:
 # ``flush_tensor_files`` blocks until they are all on disk.
 
 
-# Global variable to store the custom save function
-_custom_save_function = None
-
-
-def register_save_function(custom_function):
-    """
-    Decorator to register a custom function for saving tensors.
-    The custom function should accept two arguments: tensor and filename.
-    """
-    global _custom_save_function
-    if not callable(custom_function):
-        raise ValueError("The custom function must be callable.")
-    _custom_save_function = custom_function
-    print(f"Custom save function '{custom_function.__name__}' registered.")
-    return custom_function
-
-
 _executor = ThreadPoolExecutor(max_workers=os.cpu_count() or 4)
 
 
 def _write_numpy(np_array: np.ndarray, filename: str, shape: tuple):
-    """Worker function: write the tensor and log when done."""
+    """Write ``np_array``, a tensor of ``shape``, to ``filename``.
+
+    Raises:
+        OSError: The file could not be written; the message names the
+            tensor's shape and the file.
+    """
     try:
         np_array.tofile(filename)
-        logger.info(f"✅ Saved tensor {shape} -> {filename}")
-    except Exception as e:
-        logger.error(f"❌ Failed to save tensor {shape} -> {filename}: {e}")
+    except OSError as error:
+        raise OSError(
+            f"could not save the tensor {shape} to {filename}: {error}"
+        ) from error
+    logger.info(f"Saved tensor {shape} -> {filename}")
 
 
 _pending_writes = []
 
 
-def _save_tensor(tensor: torch.Tensor, filename: str):
-    """Asynchronously save tensor to a binary file."""
+def save_tensor(tensor: torch.Tensor, filename: str):
+    """Queue ``tensor``, as float32, to be written to binary file
+    ``filename`` (``flush_tensor_files`` waits for it)."""
     t = tensor.detach().cpu().contiguous().to(torch.float32)
     np_array = t.numpy()
     _pending_writes.append(
@@ -175,21 +164,15 @@ def _save_tensor(tensor: torch.Tensor, filename: str):
 def flush_tensor_files():
     """Block until every queued tensor file is on disk — the writes are handed
     to a thread pool, so a caller that reads ``tensor_files/`` as soon as
-    ``compile`` returns would otherwise race them."""
-    for future in _pending_writes:
-        future.result()
+    ``compile`` returns would otherwise race them.
+
+    Raises:
+        OSError: A write failed (``_write_numpy``).
+    """
+    pending = list(_pending_writes)
     _pending_writes.clear()
-
-
-def save_tensor(tensor, filename):
-    """
-    Save the tensor to a file using the custom save function if defined,
-    otherwise use the default _save_tensor function.
-    """
-    if _custom_save_function is not None:
-        _custom_save_function(tensor, filename)
-    else:
-        _save_tensor(tensor, filename)
+    for future in pending:
+        future.result()
 
 
 # ===========================================================================
@@ -1224,11 +1207,10 @@ class _Emitter:
         the induction variable; the remaining carried values are scalar
         iteration arguments (the software pipeline's producer / consumer
         cursors).  When the enclosing region reads the step counter's exit
-        value (a kernel epilogue does: the steps actually run, which a
-        ``MAX_TILES`` cut lowers), the counter is also emitted as a last
-        iteration argument, since ``ForLoop`` gives the induction variable no
-        exit value.  Buffers are *not* carried — they are referenced by name —
-        so nothing but scalars is yielded."""
+        value (a kernel epilogue does: the steps run), the counter is also
+        emitted as a last iteration argument, since ``ForLoop`` gives the
+        induction variable no exit value.  Buffers are *not* carried — they
+        are referenced by name — so nothing but scalars is yielded."""
         extents = loop_extents(node)
         if len(extents) != 1:
             raise ValueError(

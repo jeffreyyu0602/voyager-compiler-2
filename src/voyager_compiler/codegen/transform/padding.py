@@ -4,7 +4,7 @@ import operator
 
 import torch
 import torch.nn.functional as F
-from torch.fx import GraphModule, Node
+from torch.fx import GraphModule, Node, map_arg
 
 from voyager_compiler.codegen.aten_classifier import is_elementwise_op
 from voyager_compiler.codegen.node_info import (
@@ -12,6 +12,7 @@ from voyager_compiler.codegen.node_info import (
     _BROADCAST_OPS,
     contents_readers,
     index_write,
+    is_computed_from_no_input,
     is_depthwise_conv,
     operand_kwargs,
     written_back,
@@ -39,6 +40,12 @@ __all__ = [
     "pad_softmax_lanes",
     "pad_vector_op_dimensions",
 ]
+
+# On a slice padding inserts: the one value every element it drops holds.
+# A pad may cancel the slice only when it fills with that value; a slice
+# without it (the model's own, or one whose dropped elements are not one
+# known value) never cancels.
+DROPPED_VALUE = "dropped_value"
 
 
 def slicing_and_padding_cancel_out(shape, slice_dim, start, end, pad):
@@ -162,9 +169,11 @@ def _relayout_chain_above(node, dim):
     return chain, curr, dim, dims
 
 
-def _find_cancelling_slice(node, pad):
+def _find_cancelling_slice(node, pad, pad_value):
     """``(slice, chain, dims)`` for the slice above ``node`` that ``pad``
-    exactly undoes, or ``(None, [], [])``."""
+    filling with ``pad_value`` exactly undoes: same dim and amounts, and
+    every element the slice dropped holds ``pad_value``
+    (``DROPPED_VALUE``).  ``(None, [], [])`` when there is none."""
     dim = _padded_dim(pad)
     if dim is None:
         return None, [], []
@@ -175,6 +184,8 @@ def _find_cancelling_slice(node, pad):
         # without rebuilding the pad, which the cancel check does not do.
         return None, [], []
     if curr.target is not torch.ops.aten.slice.Tensor:
+        return None, [], []
+    if DROPPED_VALUE not in curr.meta or curr.meta[DROPPED_VALUE] != pad_value:
         return None, [], []
     if not slicing_and_padding_cancel_out(
         curr.args[0].value.shape, *curr.args[1:], pad
@@ -280,7 +291,7 @@ def _insert_pad(model, node, pad, pad_value, fold_cache=False):
     after L2 tiling and the layout pass have read a pad that was never
     needed, and tiling is what it would mislead.
     """
-    cancel, chain, dims = _find_cancelling_slice(node, pad)
+    cancel, chain, dims = _find_cancelling_slice(node, pad, pad_value)
     if cancel is not None:
         logger.info(f"Padding {node} cancels the slice {cancel}")
         if not chain:
@@ -493,15 +504,95 @@ def _crossable(node, user, slice_args):
     return True
 
 
-def slice_output(model, node, slice_args):
-    frontier = [node]
+def _padded_inputs(node, dropped, user, slice_args):
+    """The tensors ``user`` reads widened once it crosses the slice of
+    ``node`` (``_crossable``), each with the value its dropped elements
+    hold: ``node`` itself, holding ``dropped``, and the source of each of
+    ``user``'s operands sliced by ``slice_args``, holding that slice's
+    ``DROPPED_VALUE`` (``None`` when it has none)."""
+    padded = {}
+    for operand in user.all_input_nodes:
+        if operand is node:
+            padded[node] = dropped
+        elif (
+            operand.target == torch.ops.aten.slice.Tensor
+            and operand.args[1:] == slice_args
+        ):
+            padded[operand.args[0]] = operand.meta.get(DROPPED_VALUE)
+    return padded
+
+
+def _value_in_dropped(op, padded, slice_args):
+    """What does ``op``, reading its widened tensors whole, compute in the
+    elements a slice below it drops?
+
+    ``op`` is evaluated once on tensors of its operands' own shapes: each
+    widened operand filled with its dropped value, and every other operand,
+    which must be a constant, as it is.  The result's elements outside the
+    slice are then read.
+
+    Args:
+        op: An op ``_crossable`` let read its operands unsliced.
+        padded: Each widened operand -> the value its dropped elements
+            hold, ``None`` when that is not one known value.
+        slice_args: The slice's ``(dim, start, end)``.
+
+    Returns:
+        The one value, or ``None`` when a widened operand's is unknown,
+        another operand is computed at run time, or the dropped elements
+        hold more than one value.
+    """
+    if any(value is None for value in padded.values()):
+        return None
+    if any(
+        operand not in padded and not is_computed_from_no_input(operand)
+        for operand in op.all_input_nodes
+    ):
+        return None
+
+    def filled(operand):
+        if operand in padded:
+            value = operand.value
+            return torch.full(value.shape, padded[operand], dtype=value.dtype)
+        return operand.value
+
+    args, kwargs = map_arg((op.args, op.kwargs), filled)
+    result = op.target(*args, **kwargs)
+    dim, start, end = slice_args
+    dropped = torch.cat(
+        [
+            result.narrow(dim, 0, start),
+            result.narrow(dim, end, result.shape[dim] - end),
+        ],
+        dim,
+    )
+    values = dropped.unique()
+    return values.item() if values.numel() == 1 else None
+
+
+def slice_output(model, node, slice_args, dropped):
+    """Slice ``node``'s padded output back to its traced extent for each
+    reader that needs it: the slice sinks past the readers that keep every
+    element to itself (``_crossable``), nearer a pad that may cancel it.
+
+    Args:
+        model: The graph module, rewritten in place.
+        node: The op whose output grew.
+        slice_args: The slice's ``(dim, start, end)``.
+        dropped: The value every element the slice drops holds in
+            ``node``'s output, ``None`` when it is not one known value.
+            Each crossed reader recomputes it (``_value_in_dropped``).
+    """
+    frontier = [(node, dropped)]
 
     while frontier:
-        node = frontier.pop()
+        node, dropped = frontier.pop()
         needs_slice = []
         for user in list(node.users.keys()):
+            padded = _padded_inputs(node, dropped, user, slice_args)
             if _crossable(node, user, slice_args):
-                frontier.append(user)
+                dropped_value = _value_in_dropped(user, padded, slice_args)
+                frontier.append((user, dropped_value))
             else:
                 needs_slice.append(user)
         if not needs_slice:
@@ -514,6 +605,8 @@ def slice_output(model, node, slice_args):
 
         propagate_shape(slice_node)
         slice_node.meta["dtype"] = node.meta.get("dtype")
+        if dropped is not None:
+            slice_node.meta[DROPPED_VALUE] = dropped
 
         for n in needs_slice:
             n.replace_input_with(node, slice_node)
@@ -630,7 +723,9 @@ def _pad_attention_tokens(model, node, multiple, fold_cache):
         )
     propagate_shape(node)
     if query_pad:
-        slice_output(model, node, (node.value.dim() - 2, 0, queries))
+        # A padded query row attends over the keys like a real one: its
+        # output rows hold no one known value.
+        slice_output(model, node, (node.value.dim() - 2, 0, queries), None)
 
 
 def pad_matrix_op_dimensions(
@@ -750,8 +845,10 @@ def pad_matrix_op_dimensions(
 
         propagate_shape(node)
         if padding_oc:
+            # The padded output channels read zero weights (and a zero
+            # bias), so they hold 0.
             slice_dim = 1 if is_conv else -1
-            slice_output(model, node, (slice_dim, 0, oc))
+            slice_output(model, node, (slice_dim, 0, oc), 0)
 
     model.graph.lint()
     model.graph.eliminate_dead_code()
@@ -855,6 +952,8 @@ def pad_softmax_lanes(model, node, vector_lanes):
     slice_node.replace_input_with(slice_node, node)
     propagate_shape(slice_node)
     slice_node.meta["dtype"] = node.meta.get("dtype")
+    # The -inf lanes' exponentials are 0.
+    slice_node.meta[DROPPED_VALUE] = 0
 
 
 def pad_vector_op_dimensions(
@@ -865,8 +964,9 @@ def pad_vector_op_dimensions(
     """Pad vector ops so their last dim fills whole lane groups.
 
     Each softmax and dynamic quantize pads its last dim to a multiple of
-    ``vector_lanes``, and each pad that undoes a slice above it is dropped
-    with the slice.
+    ``vector_lanes``, and each pad that undoes a slice above it, filling
+    with the value every element the slice dropped holds
+    (``DROPPED_VALUE``), is dropped with the slice.
 
     Args:
         model: The graph to transform.
@@ -889,13 +989,11 @@ def pad_vector_op_dimensions(
         if node.target is not torch.ops.aten.constant_pad_nd.default:
             continue
 
-        # A slice drops lanes holding zero; a -inf fill masks them instead
-        # (softmax), so it changes their value and is no round trip.
-        if not math.isfinite(get_arg_value(node, 2, "value") or 0):
-            continue
-
         pad = get_arg_value(node, 1, "pad")
-        cancel, chain, dims = _find_cancelling_slice(node.args[0], pad)
+        pad_value = get_arg_value(node, 2, "value") or 0
+        cancel, chain, dims = _find_cancelling_slice(
+            node.args[0], pad, pad_value
+        )
         if cancel is None:
             continue
 

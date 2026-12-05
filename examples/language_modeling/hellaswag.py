@@ -7,10 +7,11 @@ lighteval report.  The context and endings are cleaned as lm-eval cleans
 them.  The model is a Hugging Face model id (at ``--revision``) or a
 checkpoint ``run_clm_no_trainer.py`` saved, rebuilt from ``--config_name``.
 
-Example::
+Example, where ``<output_dir>`` is the ``--output_dir`` of a
+``run_clm_no_trainer.py`` run, which saves ``step_<N>.pt`` there::
 
     python examples/language_modeling/hellaswag.py \\
-        --checkpoint ~/claude/pretrain/bf16_2b/step_1000.pt
+        --checkpoint <output_dir>/step_1000.pt
     python examples/language_modeling/hellaswag.py \\
         --model allenai/DataDecide-fineweb-edu-150M \\
         --revision step5000-seed-default

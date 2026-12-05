@@ -126,23 +126,41 @@ def _dropout(input, p, train):
     return input
 
 
+def _fma(a, b, c):
+    """``prims.fma`` in core ATen: ``a * b + c``, rounded after each op."""
+    return torch.ops.aten.add.Tensor(torch.ops.aten.mul.Tensor(a, b), c)
+
+
+def _convert_element_type(a, dtype):
+    """``prims.convert_element_type`` in core ATen: ``_to_copy`` to
+    ``dtype``."""
+    return torch.ops.aten._to_copy.default(a, dtype=dtype)
+
+
 def lowering_decompositions() -> dict:
     """The decomposition table that lowers a graph to core ATen and
     ``KEPT_OPS``: torch's default table without the kept ops, ``cumprod``,
-    which torch only lowers into a prim, and ``dropout``, which it has no
-    entry for."""
+    which torch only lowers into a prim, ``dropout``, which it has no entry
+    for, and the two torch prims a graph meets (``fma``, which a reference
+    decomposition writes, and ``convert_element_type``, a training graph's
+    cast), which no op set holds."""
     table = torch.export.default_decompositions()
     for op in KEPT_OPS:
         table.pop(op, None)
     table = dict(table.items())
     table[torch.ops.aten.cumprod.default] = _cumprod
     table[torch.ops.aten.dropout.default] = _dropout
+    table[torch.ops.prims.fma.default] = _fma
+    table[torch.ops.prims.convert_element_type.default] = _convert_element_type
     return table
 
 
 # Meta a decomposition's ops do not inherit from the op they replace: the
 # value is their own, and the stored dtype is the result's only.
 _OWN_META = ("val", "dtype")
+# On an op a decomposition made: ``(target, name)`` of the model's op it
+# came from, kept through later rounds' decompositions.
+DECOMPOSED_FROM_META = "decomposed_from"
 
 
 def _value(node: Node):
@@ -151,9 +169,11 @@ def _value(node: Node):
 
 
 def _stamp(made: Node, replaced: Node, model: GraphModule) -> None:
-    """Give ``made``, an op standing in for ``replaced``, its metadata and
-    its own value, as ``.value`` and ``meta["val"]``."""
+    """Give ``made``, an op standing in for ``replaced``, its metadata, the
+    model op it came from (``DECOMPOSED_FROM_META``) and its own value, as
+    ``.value`` and ``meta["val"]``."""
     made.meta = {k: v for k, v in replaced.meta.items() if k not in _OWN_META}
+    made.meta.setdefault(DECOMPOSED_FROM_META, (replaced.target, replaced.name))
     propagate_shape(made, model)
     made.meta["val"] = made.value
 
@@ -167,8 +187,8 @@ def decompose_node(model: GraphModule, node: Node, table: dict) -> None:
     becomes a ``reshape``, which no memory layout makes illegal, and a
     check of the operands' values (``_assert_async``) is dropped.  A
     decomposition ending in one op leaves that op in ``node`` itself,
-    keeping its name; the other ops are inserted ahead of it with
-    ``node``'s metadata.
+    keeping its name, unless another op of the decomposition reads it; the
+    other ops are inserted ahead of it with ``node``'s metadata.
 
     Args:
         model: The graph module holding ``node``, its values recorded
@@ -241,7 +261,14 @@ def _splice(model, node, traced, operands):
     graph = model.graph
     env = dict(zip(traced.find_nodes(op="placeholder"), operands))
     (result,) = next(iter(reversed(traced.nodes))).args
-    single = isinstance(result, Node) and result.op == "call_function"
+    # The last op takes over ``node``, its name and its readers, only when
+    # the output is all that reads it: an op of the decomposition reading
+    # it needs its copy ahead of ``node``.
+    single = (
+        isinstance(result, Node)
+        and result.op == "call_function"
+        and len(result.users) == 1
+    )
     reused = result if single else None
     for op in traced.nodes:
         if op.op != "call_function" or op is reused:
@@ -251,6 +278,7 @@ def _splice(model, node, traced, operands):
         _stamp(made, node, model)
         env[op] = made
     if reused is not None:
+        node.meta.setdefault(DECOMPOSED_FROM_META, (node.target, node.name))
         node.target = reused.target
         node.args = torch.fx.map_arg(reused.args, lambda n: env[n])
         node.kwargs = torch.fx.map_arg(reused.kwargs, lambda n: env[n])
@@ -416,6 +444,7 @@ def rewrite_gemms(model: GraphModule) -> None:
 
 
 __all__ = [
+    "DECOMPOSED_FROM_META",
     "KEPT_OPS",
     "WHOLE_CACHE_OP",
     "convert_scalar_args_to_attrs",

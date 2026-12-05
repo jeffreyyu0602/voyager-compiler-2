@@ -1,9 +1,8 @@
-"""The prior-work benchmark kernels codex measured on Trn2
+"""The prior-work benchmark kernels measured on Trn2
 (``compile_model.py kernels --kernel <name> --model_dtype float32``),
 each compiled unquantized as a model of its own.
 
-The kernels and shapes are codex's (``voyager-compiler-trainium-isa-10-09``
-docs), all FP32 there:
+The kernels and their shapes, all FP32 in the prior work:
 
 - ``layernorm``: a LayerNorm over ``[4096, 8192]``.
 - ``swiglu``: ``down(silu(gate(x)) * up(x))``, ``x`` ``[4096, 1024]``, 3072
@@ -24,8 +23,9 @@ inputs, and the norm's weight and ``W`` are parameters.  Grouping
 (``fuse_kernels``, the target's own rules) decides which of the add, the
 norm and the GEMM share a kernel.
 
-``rmsnorm``, an RMSNorm (eps 1e-5) over ``[4096, 8192]``, is not codex's:
-it is the ``layernorm`` kernel's shape for the norm Llama uses.
+``rmsnorm``, an RMSNorm (eps 1e-5) over ``[4096, 8192]``, is not one of
+the prior-work kernels: it is the ``layernorm`` kernel's shape for the norm
+Llama uses.
 """
 
 import torch

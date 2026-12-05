@@ -1,7 +1,8 @@
 """Check a translation's NKI kernels in the NKI CPU simulator.
 
-Runs in the ``trn`` env (Neuron SDK, torch 2.9), which cannot import
-``voyager_compiler``; run it by path, with ``~/claude/trn/env.sh`` sourced:
+Runs in the Neuron SDK's Python environment (with NKI and torch 2.9),
+which cannot import ``voyager_compiler``; activate that environment and run
+it by path:
 
     python check.py <dir>              # simulate every kernel call
     python check.py <dir> --distinct   # one call of each distinct kernel

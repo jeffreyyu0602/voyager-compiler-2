@@ -58,7 +58,7 @@ DTYPES = {
 
 def compile_model_argv(args):
     """The ``compile_model.py`` command line of ``args``: the step at
-    ``run_ci.py``'s BF16 LLM flags, the layouts given, and under a
+    the Voyager CI's BF16 LLM flags, the layouts given, and under a
     ``--dtype`` the linear layers alone quantized, accumulating in
     float32."""
     argv = [

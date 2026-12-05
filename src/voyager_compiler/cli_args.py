@@ -4,7 +4,6 @@ import torch
 
 from voyager_compiler.hardware_config import (
     DEFAULT_ACCUM_BUFFER_SIZE,
-    DEFAULT_DOUBLE_BUFFERED_L2,
     DEFAULT_DRAM_ACCESS_LATENCY_NS,
     DEFAULT_DRAM_BANDWIDTH_GBS,
     DEFAULT_DRAM_ENERGY_PJ_PER_BIT,
@@ -416,12 +415,6 @@ def add_compile_args(parser=None):
         default=None,
         help="Bytes in one scratchpad bank word, which a bank moves per "
         "cycle; allocations are aligned to it.",
-    )
-    parser.add_argument(
-        "--double_buffered_l2",
-        action=argparse.BooleanOptionalAction,
-        default=DEFAULT_DOUBLE_BUFFERED_L2,
-        help="Overlap DRAM I/O with compute (ping-pong); halves L2 for tiling.",
     )
     parser.add_argument(
         "--input_buffer_size",

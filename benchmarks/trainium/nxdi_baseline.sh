@@ -9,8 +9,9 @@
 # or trn3) and needs only the model's config: it runs on a CPU-only
 # machine.  benchmark loads them on a NeuronCore of that target with the
 # checkpoint's weights and writes benchmark_report.json (prefill and decode
-# latency percentiles).  Source ~/claude/trn/env.sh first (Neuron SDK
-# 2.31.1), then set the target: env.sh sets trn3.
+# latency percentiles).  Run it in the Neuron SDK 2.31.1 environment
+# (activate the SDK's Python environment with NxD Inference installed), with
+# NEURON_PLATFORM_TARGET_OVERRIDE set to the target.
 #
 # Design point: batch 1 on one NeuronCore (no tensor parallelism), a
 # 1024-token context, 128 generated tokens, BF16, greedy on-device sampling.

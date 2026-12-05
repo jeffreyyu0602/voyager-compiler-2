@@ -27,6 +27,7 @@ from voyager_compiler.codegen.node_info import (
 )
 from voyager_compiler.codegen.tiling import (
     HOST_UNIT,
+    PING_PONG_SLOTS,
     InputSpec,
     MemoryLevel,
     OpUnit,
@@ -502,7 +503,7 @@ def place(op_model, passes, grid, parts=None, spread=False, strips=None):
 
     def moved_slots(spec):
         if buffer_transfers(spec, grid) > 1:
-            return config.num_slots
+            return PING_PONG_SLOTS
         return 1
 
     scratch, slots, needed = [], {}, 0
