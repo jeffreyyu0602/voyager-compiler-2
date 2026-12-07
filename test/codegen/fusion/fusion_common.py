@@ -463,8 +463,3 @@ def assert_graded_outputs(grading, expected, built):
         if not grade.passed
     ]
     assert not failing, "\n".join(failing)
-
-
-def grouping(compiled):
-    """Each kernel's ops, in program order: ``kernels.json``'s ``ops``."""
-    return [kernel["ops"] for kernel in compiled.kernels]

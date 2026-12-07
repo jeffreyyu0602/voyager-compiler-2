@@ -2,9 +2,9 @@
 
 Candidates (CPU-routed ops join nothing, R7.1), the order merges are tried
 in (R7.2), no cycle (R7.3), no group-size cap but the 31 sync counters
-(R7.4), settling a group that fails fit at the end (R7.6), an unpriced
-merge judged by its DRAM bytes (R7.7) and a tiling the cost model cannot
-price left out of the search (R7.8, priced). The cost check is the speed
+(R7.4), settling a group that fails fit at the end (R7.5), an unpriced
+merge refused for the DRAM it adds (R7.6) and a tiling the cost model
+cannot price left out of the search (R7.7, priced). The cost check is the speed
 tests' (``test_fusion_8_speed.py``).
 Each test compiles end to end with ``benchmark_fusion`` off (merges
 decided by legality and DRAM saving, no pricing) and checks numerics, the
@@ -19,10 +19,18 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from fusion_common import compile_and_read, grouping
-from fusion_record import ALL, TAIL, assert_pattern, kernel_of
+from fusion_common import compile_and_read
+from fusion_record import (
+    ALL,
+    TAIL,
+    assert_pattern,
+    grouping,
+    kernel_of,
+    ops_of_kind,
+)
 from pattern_templates import (
     SCHEMES,
+    SMALL_SCRATCHPAD_BYTES,
     Case,
     Gemm,
     Linears,
@@ -39,7 +47,7 @@ COUNTERS = 31
 LONG_ROW = 64 * 1024
 
 
-def x(*_):
+def x():
     return (bf16(ROWS, WIDTH),)
 
 
@@ -63,7 +71,7 @@ CPU_OPS = [
     "op,arity,body", CPU_OPS, ids=[op for op, _, _ in CPU_OPS]
 )
 def test_cpu_routed_op_joins_nothing(op, arity, body, tmp_path):
-    """R7.1 (J1): an op with no op code (sin, a compare's where, floor
+    """R7.1: an op with no op code (sin, a compare's where, floor
     div, elementwise sqrt) runs on the CPU between the kernels around it
     and joins no kernel."""
     case = Case(
@@ -100,10 +108,10 @@ def test_the_larger_saving_merges_first(tmp_path):
         lambda: (bf16(ROWS, WIDTH), bf16(1, WIDTH)),
     )
     run = case.run(tmp_path)
-    big, small = [n for n, v in run.graph.nodes.items() if v.op == "linear"]
+    big, small = ops_of_kind(run, "linear")
     if run.graph.nodes[big].shape[0] < run.graph.nodes[small].shape[0]:
         big, small = small, big
-    add = [n for n, v in run.graph.nodes.items() if v.op == "add"][0]
+    (add,) = ops_of_kind(run, "add")
     assert_pattern(run, merged=[big, add])
 
 
@@ -144,7 +152,7 @@ def test_a_chain_of_30_binary_ops_merges(tmp_path):
 
 
 def test_31_adds_over_32_inputs_split_on_counters(tmp_path):
-    """R7.4 (M1): 31 adds over 32 inputs need more than the 31 sync
+    """R7.4: 31 adds over 32 inputs need more than the 31 sync
     counters in one kernel, so the group splits: refused by the pass
     list ("legal passes"), naming the counters."""
 
@@ -167,12 +175,15 @@ def test_31_adds_over_32_inputs_split_on_counters(tmp_path):
 
 
 def test_settle_splits_a_group_failing_fit(tmp_path):
-    """R7.6: a group failing fit at the end splits into its last merge's
-    sides, each judged: ``relu(x).sum(-1) * x`` over
-    a row no tiling holds whole splits, and the sides that fit stay
-    merged."""
+    """R7.5: a group failing fit at the end splits into its last merge's
+    sides, each judged: ``relu(x).sum(-1, keepdim=True) * x`` over a row
+    of 65536 splits, and the sides that fit stay merged.  One reduce
+    launch sums at most 1023 inputs of the reducer's width (Params.h:635;
+    ArchitectureParams.h REDUCER_WIDTH, 64 lanes in the BF build), so the
+    row is never whole in one pass and the sum spread back over it fits no
+    tiling: refused by fit."""
     case = Case(
-        "R7.6: settle",
+        "R7.5: settle",
         lambda: Pointwise(lambda q, a: F.relu(a).sum(-1, keepdim=True) * a),
         lambda: (bf16(2, LONG_ROW),),
     )
@@ -181,31 +192,22 @@ def test_settle_splits_a_group_failing_fit(tmp_path):
     assert_pattern(run, merged=None, refused=("fit", ""))
 
 
-def test_a_merge_that_saves_dram_stands(tmp_path):
-    """R7.7: unpriced, a merge stands when the merged kernel moves no more
-    DRAM than its two sides apart.  ``exp(relu(x))`` over ``[64, 256]``
-    bf16: apart, relu's result goes to DRAM and back; merged, one kernel
-    reads x and writes the result."""
-    case = Case(
-        "R7.7: a merge that saves DRAM",
-        lambda: Pointwise(lambda q, a: torch.exp(F.relu(a))),
-        x,
-    )
-    assert_pattern(case.run(tmp_path), merged=ALL)
-
-
 def test_a_merge_that_adds_dram_is_refused(tmp_path):
-    """R7.7: unpriced, a merge that moves more DRAM than its two sides
-    apart is refused ("DRAM").  The input quantize of an MXNF4 GEMM
-    ``[64, 256] @ [256, 512]`` on a 64 KiB scratchpad: merged, the
-    kernel's searched tiling moves more DRAM than the quantize and the
-    GEMM apart."""
+    """R7.6: unpriced, a merge stands when the merged kernel moves no more
+    DRAM than its two sides apart, so one that moves more is refused
+    ("DRAM").  The input quantize of an MXNF4 GEMM ``[64, 256] @ [256,
+    512]`` on a 64 KiB scratchpad: merged, the kernel's searched tiling
+    moves more DRAM than the quantize and the GEMM apart."""
     case = Case(
-        "R7.7: a merge that adds DRAM",
+        "R7.6: a merge that adds DRAM",
         lambda: Gemm(256, 512),
         lambda: (bf16(64, 256),),
         "NF4",
-        {"config": accelerator(SCHEMES["NF4"], scratchpad_size=64 * 1024)},
+        {
+            "config": accelerator(
+                SCHEMES["NF4"], scratchpad_size=SMALL_SCRATCHPAD_BYTES
+            )
+        },
     )
     run = case.run(tmp_path)
     assert_pattern(run, merged=TAIL, refused=("DRAM", ""))
@@ -220,7 +222,7 @@ class SquaredWithASibling(torch.nn.Module):
 
 
 def test_a_tiling_the_cost_model_cannot_price_is_left_out(tmp_path):
-    """R7.8: priced, the search leaves out a tiling the cost model cannot
+    """R7.7: priced, the search leaves out a tiling the cost model cannot
     price and goes on.  ``y = x*2; return matmul(y, y.t()), y*3`` on the
     tiny accelerator, whose GEMM layout reads ``y.t()`` as ``y``: ``y`` is
     both operands, each read from a buffer of its own (the second computed

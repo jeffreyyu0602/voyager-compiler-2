@@ -25,6 +25,7 @@ from voyager_compiler.codegen.node_info import (
     is_window,
     window_step,
     keeps_dims,
+    moved_dims,
     op_name,
     permutation,
     reduced_dims,
@@ -44,6 +45,7 @@ from voyager_compiler.codegen.tiling import (
     guards_imply,
     pool_window,
     kernel_buffers,
+    load_moves,
     reduction_rounds,
     window_of,
 )
@@ -51,17 +53,22 @@ from voyager_compiler.ops.layout import NHWC_OP_VARIANTS
 from voyager_compiler.shape_prop import get_arg_value
 from ..stages import (
     ACCUMULATE,
+    FLAT_RANK_LIMIT,
     FULL,
+    MAX_FETCH_LOOP,
     REDUCE,
     REDUCE_KINDS,
     REDUCE_LIMIT,
     REDUCER_OPS,
+    TILED,
+    TILED_DIMS_LIMIT,
     Pipeline,
     blocks_along_last_axis,
     classify,
-    fetch_permutes,
+    fetch_mode,
     opening_refusal,
     reduces_trailing_dims,
+    squeezed_permute,
 )
 
 VECTOR = ("vector",)
@@ -83,6 +90,7 @@ _REGIONS = {
 _MUL = torch.ops.aten.mul.Tensor
 _SUM = torch.ops.aten.sum.dim_IntList
 _VIEW = torch.ops.aten.view.default
+_PERMUTE = torch.ops.aten.permute.default
 _RECIPROCAL = torch.ops.aten.reciprocal.default
 # What a vector pass reads in place: the first fetch stream alone slices or
 # permutes, never both, along one dim; the other streams read dense blocks.
@@ -99,6 +107,20 @@ _LAST_DIM_STEP_LIMIT = (
     "src/vector_unit/VectorFetch.h, VectorFetch::send_request_0: the "
     "slice's start and step scale the loop index; toolchain/VectorOps.h "
     "counts the last dim in vectors of OC_DIMENSION)"
+)
+# What fetch 0 reads permuted (``stages.fetch_mode``).
+_PERMUTE_FETCH_LIMIT = (
+    f"fetch 0 reads a permuted tile whose dims are at most {MAX_FETCH_LOOP} "
+    "and, with its dims of one element dropped, keeps the last dim (a "
+    "multiple of the PE array's columns, OC_DIMENSION, rank at most "
+    f"{FLAT_RANK_LIMIT}) or swaps the last two (both multiples of "
+    f"OC_DIMENSION, rank at most {TILED_DIMS_LIMIT}) (RTL "
+    "src/vector_unit/VectorFetch.h, VectorFetch::send_request_0; "
+    "toolchain/VectorOps.h, map_vector_operations)"
+)
+# The dtype a permute reads on Voyager: the build's vector unit dtype.
+_PERMUTE_DTYPE_LIMIT = (
+    "a permute or transpose runs only on a value of the vector unit's dtype"
 )
 # What a store reads in place: one contiguous run of a tile.
 _STORE_LIMIT = (
@@ -134,27 +156,39 @@ def refuse_read_through_copy(kernel, reason):
     raise CannotFuse(reason)
 
 
-def refuse_unfetchable_slices(kernel, ops):
-    """Check that each op of ``ops`` reads its slices where they are kept.
+def refuse_unfetchable_reads(kernel, ops, config, loaded):
+    """Check that each op of ``ops`` reads its slices and permutes where
+    they are kept.
 
-    Only fetch stream 0 slices, and it slices or permutes a read, never
-    both (``_FETCH_LIMIT``).  So an op may read one slice, and a permute
-    may read a slice only when it moves no element of it.  A slice's step
-    counts the fetch's loop along its dim, which along the last dim walks
-    whole vectors (``_LAST_DIM_STEP_LIMIT``), so a slice stepping elements
-    of the last dim is no fetch.
+    Only fetch stream 0 slices or permutes, and it slices or permutes a
+    read, never both (``_FETCH_LIMIT``).  So an op may read one slice, and a
+    permute may read a slice only when it moves no element of it.  A
+    slice's step counts the fetch's loop along its dim, which along the
+    last dim walks whole vectors (``_LAST_DIM_STEP_LIMIT``), so a slice
+    stepping elements of the last dim is no fetch.  A permute that moves
+    elements reads a value of the vector unit's dtype
+    (``_PERMUTE_DTYPE_LIMIT``); which tiles it reads permuted is the
+    planner's (``Planner.permute_kind``).
 
     Args:
         kernel: The ``KernelGraph``.
         ops: The kernel's ops that run as vector passes.
+        config: The ``AcceleratorConfig``: its ``vector_unit_dtype``.
+        loaded: The values a kernel input's load moves
+            (``PassPlanner.load_moves``): their slices are the load's, no
+            fetch's.
 
     Raises:
         CannotFuse: An op reads two slices, a slice steps along the last
-            dim, or a permute moves the elements of a slice
+            dim, a permute moves the elements of a slice, or a permute
+            moves elements of another dtype than the vector unit's
             (``refuse_read_through_copy``).
     """
+    vector_dtype = str(config.vector_unit_dtype).removeprefix("torch.")
     for op in ops:
-        slices = [a for a in op.all_input_nodes if is_window(a)]
+        slices = [
+            a for a in op.all_input_nodes if is_window(a) and a not in loaded
+        ]
         if len(slices) > 1:
             refuse_read_through_copy(
                 kernel,
@@ -171,17 +205,41 @@ def refuse_unfetchable_slices(kernel, ops):
                     f"{window_step(window)} along the last dim; "
                     f"{_LAST_DIM_STEP_LIMIT}",
                 )
-        if not slices or op_name(op) not in PERMUTE_OP_NAMES:
+        if op_name(op) not in PERMUTE_OP_NAMES:
             continue
-        sizes = kernel.shapes[slices[0]]
-        order = permutation(op, len(sizes))
-        moved = [dim for dim in order if sizes[dim] > 1]
-        if moved != sorted(moved):
+        source = op.args[0]
+        sizes = kernel.shapes[source]
+        if not moved_dims(permutation(op, len(sizes)), sizes):
+            continue
+        if slices:
             refuse_read_through_copy(
                 kernel,
                 f"{op.name} permutes the slice {slices[0].name}; "
                 f"{_FETCH_LIMIT}",
             )
+        dtype = kernel.logical.get(source) or str(kernel.dtypes[source])
+        if dtype.removeprefix("torch.") != vector_dtype:
+            refuse_read_through_copy(
+                kernel,
+                f"{op.name} permutes {source.name}, of {dtype}; "
+                f"{_PERMUTE_DTYPE_LIMIT} ({vector_dtype})",
+            )
+
+
+def _is_contiguous_run(sizes, shape):
+    """Whether a window of ``sizes`` cut from a row-major buffer of
+    ``shape`` is one contiguous run of it: dims of one element, then at
+    most one partial dim, then whole dims."""
+    rank = len(shape)
+    partial = next(
+        (d for d in range(rank) if sizes[d] not in (1, shape[d])), None
+    )
+    if partial is None:
+        cut = [d for d in range(rank) if sizes[d] != shape[d]]
+        partial = cut[-1] if cut else 0
+    return all(sizes[d] == 1 for d in range(partial)) and all(
+        sizes[d] == shape[d] for d in range(partial + 1, rank)
+    )
 
 
 @dataclass(eq=False)
@@ -225,12 +283,97 @@ class Planner(PassPlanner):
         scratch tile of its own."""
         self._load_outside_pieces(drafts, tile)
         passes = super()._passes(drafts, tile)
+        self._refuse_pitched_permutes(drafts, tile)
         made = list(kernel_buffers(passes))
         return tuple(
             part
             for kernel_pass in passes
             for part in self._split_scalar_work(kernel_pass, tile, made)
         )
+
+    def _pass(self, draft, buffers, tile, stores):
+        """What ``Pass`` does ``draft`` make, each permute that moves
+        elements on a vector pass spelled on its tile with the dims of one
+        element dropped (``_squeezed_steps``)?
+
+        On a vector pass fetch 0 reads every such permute, and the mapper
+        judges it on the dims as the pass writes them
+        (``map_vector_operations``, ``toolchain/VectorOps.h``), which is
+        the spelling ``stages.fetch_mode`` judges.  A producing unit's pass
+        (a matrix-class unit's) keeps its permutes as written: its writer
+        stores them (``MatrixPlanner.permute_kind``).
+        """
+        if tuple(draft.units) != VECTOR:
+            return super()._pass(draft, buffers, tile, stores)
+        steps = []
+        for step in draft.steps:
+            if (
+                isinstance(step, torch.fx.Node)
+                and op_name(step) in PERMUTE_OP_NAMES
+                and self.moves_elements(step, tile)
+            ):
+                steps += self._squeezed_steps(step, tile)
+            else:
+                steps.append(step)
+        squeezed = replace(draft, steps=steps)
+        return super()._pass(squeezed, buffers, tile, stores)
+
+    def _squeezed_steps(self, permute, tile):
+        """Which steps spell ``permute`` on ``tile`` with the dims of one
+        element dropped (``stages.squeezed_permute``)?  A view of its
+        source's tile to the dims longer than one element, the permute of
+        those, and a view to its result's tile, the last naming its result
+        by ``permute``; the emitter folds the first view into the permute's
+        operand and the second into its destination.  ``[permute]`` itself
+        when its source's tile has no dim of one element."""
+        source = permute.args[0]
+        sizes = self.tile_of(source, tile)
+        squeezed, order = squeezed_permute(
+            permutation(permute, len(sizes)), sizes
+        )
+        if len(squeezed) == len(sizes):
+            return [permute]
+        viewed, permuted = Token(f"{source.name}_squeezed"), Token("permuted")
+        return [
+            Call(_VIEW, (source, squeezed), {}, viewed),
+            Call(_PERMUTE, (viewed, order), {}, permuted, permute),
+            Call(
+                _VIEW,
+                (permuted, list(self.tile_of(permute, tile))),
+                {},
+                permute,
+                permute,
+            ),
+        ]
+
+    def _refuse_pitched_permutes(self, drafts, tile):
+        """Refuse a tiling on which a permute that moves elements reads its
+        tile as a window of a whole input's buffer that is no contiguous
+        run of it (``_window_reads_of_whole_inputs``): fetch 0 reads a
+        permute from a dense buffer, a whole one or a contiguous run, never
+        a pitched window (``toolchain/VectorOps.h``,
+        ``map_vector_operations``).
+
+        Raises:
+            CannotFuse: Such a permute is on one of ``drafts``.
+        """
+        for draft in drafts:
+            for step in draft.steps:
+                if not isinstance(step, torch.fx.Node):
+                    continue
+                if op_name(step) not in PERMUTE_OP_NAMES:
+                    continue
+                window = draft.windows.get(step.args[0])
+                if window is None or not self.moves_elements(step, tile):
+                    continue
+                _, sizes = window
+                shape = self.kernel.shapes[step.args[0]]
+                if not _is_contiguous_run(sizes, shape):
+                    raise CannotFuse(
+                        f"{step.name} permutes a pitched window of "
+                        f"{step.args[0].name}; fetch 0 reads a permute "
+                        "from a whole buffer or a contiguous run of it"
+                    )
 
     def _split_scalar_work(self, kernel_pass, tile, made):
         """``kernel_pass`` as consecutive passes, each a run of its ops
@@ -433,26 +576,37 @@ class Planner(PassPlanner):
     def dma_streams(self):
         """How many DMA streams does the sync pass give the kernel?
 
-        A store per kernel result, and a load per kernel input an op reads
-        (a lookup table or a constant one-element value, passed whole, is
-        none), with one more per slice of an input, which a tile cutting
-        the sliced dim loads as a run of its own.  The count is fixed by
-        the kernel's structure: it is the most any tiling of it needs.
+        A store per kernel result, and a load per kernel input an op reads (a
+        lookup table or a constant one-element value, passed whole, is none),
+        with one more per load that moves the input (``load_moves``) and per
+        slice of an input, which a tile cutting the sliced dim loads as a run of
+        its own.  The count is fixed by the kernel's structure: it is the most
+        any tiling of it needs.
         """
         kernel = self.kernel
         streams = len(kernel.results)
+        moved = {move.nodes[0] for move in self.load_moves.values()}
         for placeholder in kernel.inputs:
             if placeholder in kernel.whole:
                 continue
             readers = self.tile_readers(placeholder)
-            slices = sum(1 for reader in readers if is_window(reader))
-            streams += slices + (slices < len(readers))
+            # A load that moves the input, and a slice a tile cutting the
+            # sliced dim loads as a run of its own, are each a stream.
+            apart = sum(
+                1 for reader in readers if reader in moved or is_window(reader)
+            )
+            streams += apart + (apart < len(readers))
         return streams
 
     def tile_readers(self, placeholder):
         """The ops that read kernel input ``placeholder`` from its own
         tile, or from a slice of it."""
         return self.kernel.readers(placeholder)
+
+    def fetched_window(self, value):
+        """Is ``value`` a slice fetch 0 reads as a window of the buffer of
+        what it slices: a slice no load moves (``load_moves``)?"""
+        return is_window(value) and value not in self.load_moves
 
     def _begin(self):
         super()._begin()
@@ -566,18 +720,37 @@ class Planner(PassPlanner):
 
     def permute_kind(self, op, tile):
         """Which stage rule does the ``permute`` / ``transpose`` ``op``
-        take on ``tile``?  ``"rename"`` when it only moves dims of one
-        element, ``"permute"`` when the first stream's fetcher reads the
-        tile permuted so (``stages.fetch_permutes``), else ``"alone"``: a
-        pass of its own that no fetcher reads today."""
+        take on ``tile``?
+
+        ``"rename"`` when it only moves dims of one element.  When the
+        first stream's fetcher reads the tile permuted so
+        (``stages.fetch_mode``; its dtype is checked once,
+        ``refuse_unfetchable_reads``): ``"tiled_permute"`` in tiled mode on a
+        source of other than ``pe_array_size[1]`` rows (the build's
+        ``OC_DIMENSION``) once its dims of one element are dropped
+        (``squeezed_permute``), whose vectors no operand stream follows
+        (``Pipeline``), else ``"permute"``.  Otherwise ``"alone"``: no
+        fetcher reads it.
+
+        Tiled mode reads ``OC_DIMENSION`` source rows per block and the
+        blocks along the rows innermost (``map_vector_operations``,
+        ``toolchain/VectorOps.h``; ``VectorFetch::feed_data_0``,
+        ``src/vector_unit/VectorFetch.h``), so its vectors come row-major,
+        as fetches 1 and 2 deliver theirs, only when the source has one
+        block of rows.
+        """
         if not self.moves_elements(op, tile):
             return "rename"
-        source = op.args[0]
-        order = permutation(op, len(self.kernel.shapes[source]))
-        sizes = self.tile_of(source, tile)
-        if fetch_permutes(order, sizes, self.config.vector_lanes):
-            return "permute"
-        return "alone"
+        pack = self.config.pe_array_size[1]
+        sizes = self.tile_of(op.args[0], tile)
+        order = permutation(op, len(sizes))
+        mode = fetch_mode(order, sizes, pack)
+        if mode is None:
+            return "alone"
+        squeezed, _ = squeezed_permute(order, sizes)
+        if mode == TILED and squeezed[-2] != pack:
+            return "tiled_permute"
+        return "permute"
 
     def schedule(self, ops, tile, draft=None, value=None, guards=()):
         """Split ``ops`` into passes by the pipeline's stage rule.
@@ -644,7 +817,7 @@ class Planner(PassPlanner):
             # through a slice, the newest first.
             operands = set()
             for operand in op.all_input_nodes:
-                while is_window(operand):
+                while self.fetched_window(operand):
                     operand = operand.args[0]
                 operands.add(operand)
             read = [
@@ -661,7 +834,9 @@ class Planner(PassPlanner):
                 continue
             if self._rename_written(op, tile):
                 continue
-            window = next((a for a in op.all_input_nodes if is_window(a)), None)
+            window = next(
+                (a for a in op.all_input_nodes if self.fetched_window(a)), None
+            )
             taker = None
             for open_pass in reversed(open_passes):
                 if self._takes_unstaged(op, ops, open_pass, tile):
@@ -908,8 +1083,7 @@ class Planner(PassPlanner):
         if op_name(op) in PERMUTE_OP_NAMES and kind == "alone":
             raise CannotFuse(
                 f"{op.name} is a permute no fetcher reads on this "
-                "tiling: it moves the last dim and is no swap of the "
-                "last two, or keeps a last dim no multiple of the lanes"
+                f"tiling; {_PERMUTE_FETCH_LIMIT}"
             )
         refusal = opening_refusal(kernel, op, kind, side, draft.stream)
         if refusal is not None:
@@ -1135,7 +1309,7 @@ class Planner(PassPlanner):
         for reader in readers:
             if reader is op:
                 continue
-            if any(is_window(a) for a in reader.all_input_nodes):
+            if any(self.fetched_window(a) for a in reader.all_input_nodes):
                 # The reader's pass opens on the slice it reads.
                 return False
             pipeline = Pipeline()
@@ -1886,13 +2060,57 @@ class VectorPlanner(Planner):
 
     def __init__(self, kernel, config):
         super().__init__(kernel, config)
-        refuse_unfetchable_slices(kernel, kernel.ops)
+        self.load_moves = load_moves(kernel)
+        refuse_unfetchable_reads(kernel, self.computed, config, self.load_moves)
         self.shape = kernel.loop_shape
-        ops = kernel.ops
         for anchor in kernel.loop_anchors:
             self.axes[anchor] = tuple(range(len(self.shape)))
-        assign_axes(kernel, ops, self.axes, self.whole_axes)
-        self.hold_reductions_whole(ops)
+        assign_axes(kernel, kernel.ops, self.axes, self.whole_axes)
+        self.hold_reductions_whole(self.computed)
+        for op in self.computed:
+            if op_name(op) in PERMUTE_OP_NAMES:
+                self._refuse_unfetched_permute(op)
+
+    @property
+    def computed(self):
+        """The kernel's ops its passes compute, in order: all but the data
+        moves its inputs' loads do (``load_moves``), and with each value
+        ``assign_axes`` made again for a reader (``KernelGraph.read_again``)."""
+        moves = {n for move in self.load_moves.values() for n in move.nodes}
+        return [op for op in self.kernel.ops if op not in moves]
+
+    def _refuse_unfetched_permute(self, op):
+        """Refuse the kernel when fetch 0 reads permute ``op`` on no tile.
+
+        Every tile holds the dims a permute moves whole (``grid_limits``),
+        so the permute is judged (``stages.fetch_mode``) on the tile that
+        holds those whole and every other dim at its fewest elements: one,
+        or for the last dim longer than one element the fetch's pack of
+        ``pe_array_size[1]`` elements.  A permute that fails there fails
+        on every tile: a larger tile only adds dims longer than one element
+        that the permute keeps in place, or makes that last dim longer, and
+        neither turns a refused spelling into a fetched one.
+
+        Raises:
+            CannotFuse: Fetch 0 reads the permute on no tile
+                (``refuse_read_through_copy``).
+        """
+        sizes = self.kernel.shapes[op.args[0]]
+        order = permutation(op, len(sizes))
+        moved = moved_dims(order, sizes)
+        if not moved:
+            return
+        pack = self.config.pe_array_size[1]
+        fewest = [size if dim in moved else 1 for dim, size in enumerate(sizes)]
+        last = max(dim for dim, size in enumerate(sizes) if size > 1)
+        if last not in moved:
+            fewest[last] = min(sizes[last], pack)
+        if fetch_mode(order, fewest, pack) is None:
+            refuse_read_through_copy(
+                self.kernel,
+                f"{op.name} permutes dims {moved} of {tuple(sizes)}, which "
+                f"every tile holds whole; {_PERMUTE_FETCH_LIMIT}",
+            )
 
     def tile(self, tiling):
         if not isinstance(tiling, GridTiling):
@@ -1905,7 +2123,7 @@ class VectorPlanner(Planner):
         )
 
     def drafts(self, tile):
-        return self.schedule(self.kernel.ops, tile)
+        return self.schedule(self.computed, tile)
 
     def grid_limits(self, lanes):
         """What the grid search may cut the kernel into: tiles of whole
@@ -1925,7 +2143,8 @@ class VectorPlanner(Planner):
         if self.shape and self.shape[-1] > 1:
             multiples[-1] = math.lcm(multiples[-1], lanes)
         held, reduces = None, False
-        for op in kernel.ops:
+        # A load does each move of ``load_moves`` on any block it reads.
+        for op in self.computed:
             name = op_name(op)
             source = op.args[0] if op.args else None
             # An op whose first argument is a constant, or a value the
@@ -1965,13 +2184,8 @@ class VectorPlanner(Planner):
                 # A window is a fixed run of its tile.
                 dims = [get_arg_value(op, 1, "dim", 0)]
             elif name in PERMUTE_OP_NAMES:
-                dims = [
-                    d
-                    for d, (old, new) in enumerate(
-                        zip(source_axes, self.axes[op])
-                    )
-                    if old != new
-                ]
+                sizes = kernel.shapes[source]
+                dims = moved_dims(permutation(op, len(sizes)), sizes)
             else:
                 reduces |= name in REDUCER_OPS
                 continue
@@ -1998,7 +2212,13 @@ class PoolPlanner(PoolPassPlanner, Planner):
 
     def __init__(self, kernel, config):
         super().__init__(kernel, config)
-        refuse_unfetchable_slices(kernel, kernel.ops)
+        if load_moves(kernel):
+            raise CannotFuse(
+                "a data move on an input of a kernel a pool opens; its load "
+                "is not built",
+                not_built=True,
+            )
+        refuse_unfetchable_reads(kernel, kernel.ops, config, ())
         self.hold_reductions_whole(self.later_ops)
 
     def grid_limits(self, lanes):

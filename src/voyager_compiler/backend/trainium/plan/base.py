@@ -189,19 +189,18 @@ class TrainiumPlanner(PassPlanner):
         }
 
     def restate(self, op, tile):
-        """``PassPlanner.restate``, refusing a permute that moves more than
-        two dims of its tile: a swap of two is the one relayout the
-        translator re-maps a tile through.
+        """``PassPlanner.restate``, refusing a permute that moves elements of
+        its tile and, as written, moves more than two dims: a swap of two
+        is the one relayout the translator re-maps a tile through.
 
         Raises:
             CannotFuse: A permute moving more than two dims of its tile.
         """
         if op_name(op) == "permute" and self.moves_elements(op, tile):
-            rank = len(op.args[1])
-            moved = [
-                d for d, source in enumerate(op.args[1]) if source % rank != d
-            ]
-            if len(moved) != 2:
+            # The translator re-maps a permute that, as written, swaps
+            # exactly two dims (``translate._swapped_dims``).
+            order = permutation(op, len(op.args[1]))
+            if sum(source != d for d, source in enumerate(order)) != 2:
                 raise CannotFuse(
                     "a permute of more than two dims of a tile", not_built=True
                 )
@@ -213,11 +212,10 @@ class TrainiumPlanner(PassPlanner):
 
         Each value such a chain makes for an op to read, or for the kernel
         to return, is checked against the value the chain starts from
-        (``crosses_partitions``).  A returned value made from one row may
-        cross: the translator holds it on one partition
-        (``translate.Kernel.one_partition``) and its store moves the
-        elements.  A chain of permutes alone is left to ``restate`` and
-        TensorE.
+        (``crosses_partitions``), a chain of permutes alone too.  A
+        returned value made from one row may cross: the translator holds it
+        on one partition (``translate.Kernel.one_partition``) and its store
+        moves the elements.  A swap of the last two dims is TensorE's.
 
         Args:
             ops: The kernel's ops that run on chip, in graph order: not the
@@ -250,8 +248,6 @@ class TrainiumPlanner(PassPlanner):
                     step = ("permute", tuple(permutation(start, rank)))
                 steps.insert(0, step)
                 start = source
-            if all(kind == "permute" for kind, _ in steps):
-                continue
             shape = tuple(kernel.shapes[start])
             if not crosses_partitions(shape, tuple(steps)):
                 continue
@@ -321,7 +317,7 @@ class TrainiumPlanner(PassPlanner):
                 draft.units = (FORM_ENGINES[instruction.form],)
                 draft.regions = ()
             elif self._on_tensor_engine(group, tile):
-                self._through_tensor_engine(draft, group[0])
+                self._through_tensor_engine(draft, group[0], tile)
             drafts.append(draft)
         return drafts
 
@@ -416,16 +412,32 @@ class TrainiumPlanner(PassPlanner):
             and self.moves_elements(group[0], tile)
         )
 
-    def _through_tensor_engine(self, draft, op):
+    def _through_tensor_engine(self, draft, op, tile):
         """Make ``draft``, a transpose of a finished tile's last two dims,
         TensorE's: its blocks of 128 rows side by side through two PSUM
-        tiles of half a bank (``half_bank_blocks``), then copied out."""
+        tiles of half a bank (``half_bank_blocks``), then copied out.
+
+        Raises:
+            CannotFuse: The tile holds a batch of matrices (a leading dim
+                longer than one) and a swapped dim is no multiple of the
+                partitions: the translator walks a batch's rows only in
+                whole blocks (``translate.Kernel._rows_ap``).
+        """
         kernel, config = self.kernel, self.config
         source = op.args[0]
+        sizes = self.tile_of(source, tile)
+        p = config.partitions
+        batched = math.prod(sizes[:-2]) > 1
+        if batched and (sizes[-1] % p or sizes[-2] % p):
+            raise CannotFuse(
+                f"{op.name} transposes a batch of {tuple(sizes)} on "
+                f"TensorE, whose rows are no whole blocks of {p}; the "
+                "translator's transpose of such a batch is not built",
+                not_built=True,
+            )
         dtype = kernel.dtypes[source]
         logical = kernel.logical[source]
         bits = get_dtype_width(logical or dtype)
-        p = config.partitions
         shape = (p, half_bank_blocks(config, bits) * p)
         box = ScratchSpec(shape, dtype, 2, LOCAL, STAGED_TRANSPOSES, logical)
         draft.regions = ((STAGED_TRANSPOSES, box),)

@@ -43,7 +43,9 @@ from voyager_compiler.codegen.bufferize.utils import (
     voyager,
 )
 from voyager_compiler.codegen.node_info import (
+    inverse_permutation,
     is_kernel_node,
+    kernel_inputs,
     is_nop,
     subgraph_module,
 )
@@ -283,31 +285,44 @@ class _BufferedRef:
     def _load_tile(self, src, slot, grid_idx):
         """Async-DMA ``src``'s tile at ``grid_idx`` into SRAM slot ``slot``,
         carrying the input halo (``strides`` / ``pad`` / ``pad_value``).  A
-        piece of an input is loaded from its run of it (``region``).  A
-        spec with a ``load`` issues the copy itself.
+        piece of an input is loaded from its window of it (``region``): the
+        offsets shift by the window's start, or, for a window that steps,
+        index it as a ``voyager.subview`` of ``src``.  A tile holding the
+        input's dims in another order is named by its block in the input's
+        own dims, which the DMA lands through its ``permutation``.  A spec
+        with a ``load`` issues the copy itself.
         """
         dst = get_slot(self.slots, slot)
         spec = self.spec
         offsets = block_address(spec, self.grid, grid_idx)
-        if spec.transposed:
-            # The spec is in matmul (Kᵀ) order but the DRAM buffer is its
-            # (N, K) transpose; swap the fetch's last two dims so the DMA
-            # slices it in its own order (``async_load`` ``.mT``s it back).
-            offsets[-2], offsets[-1] = offsets[-1], offsets[-2]
+        pad = spec.pad
+        if spec.permutation is not None:
+            # Tile dim ``i`` holds input dim ``permutation[i]``.
+            inverse = inverse_permutation(spec.permutation)
+            offsets = [offsets[i] for i in inverse]
+            if pad is not None:
+                pad = [pad[i] for i in inverse]
         if spec.region is not None:
-            offsets = _shifted(offsets, spec.region[0])
+            start, sizes, steps = spec.region
+            if all(step == 1 for step in steps):
+                offsets = _shifted(offsets, start)
+            else:
+                src = voyager.subview(
+                    src, list(start), list(sizes), list(steps)
+                )
         if spec.interleave is not None:
             self._load_interleaved(src, dst, offsets)
             return
         copy = voyager.async_load
         if spec.load is not None:
             copy = functools.partial(spec.load, self.load_buffers, slot)
+        permutation = spec.permutation
         copy(
             src,
             dst,
             offsets,
-            transpose=spec.transposed,
-            pad=spec.pad,
+            permutation=None if permutation is None else list(permutation),
+            padding=None if pad is None else list(pad),
             value=spec.pad_value,
         )
 
@@ -320,9 +335,9 @@ class _BufferedRef:
         within one block is one copy.
 
         Raises:
-            NotImplementedError: The spec also pads its tile, cuts it from
-                a region of the input or issues its own copy: an interleaved
-                load of either kind is not built.
+            NotImplementedError: The spec also pads its tile, cuts it from a
+                window of the input or issues its own copy: an interleaved load
+                of either kind is not built.
         """
         spec = self.spec
         for setting in ("pad", "region", "load"):
@@ -332,7 +347,10 @@ class _BufferedRef:
                     f"{setting} is not built"
                 )
         interleave = spec.interleave
-        sizes = block_extent(spec.tile_sizes, spec.transposed)
+        permutation = spec.permutation
+        if permutation is not None:
+            permutation = list(permutation)
+        sizes = block_extent(spec.tile_sizes, permutation)
         rank = len(sizes)
         dim = interleave.dim % rank
         run = min(sizes[dim], interleave.block)
@@ -347,7 +365,7 @@ class _BufferedRef:
                 shape = list(dst.shape[-rank:])
                 shape[tile_dim] = run
                 window = voyager.subview(dst, at, shape, [1] * rank)
-            voyager.async_load(src, window, starts, transpose=spec.transposed)
+            voyager.async_load(src, window, starts, permutation=permutation)
 
     def _finishes(self, ctx):
         """Whether this output's tile is complete after step ``ctx.cur``:
@@ -1530,7 +1548,7 @@ def build_kernel(node, ctx, extension=None):
         for spec in buffers
         if isinstance(spec, ScratchSpec) and spec.name not in own_names
     ]
-    inputs = tuple(n.value.clone() for n in node.all_input_nodes)
+    inputs = tuple(n.value.clone() for n in kernel_inputs(node))
     written = [spec for spec in out_specs if spec.stored_from is None]
     declared_dma = [
         spec for entry in in_specs for spec in _input_pieces(entry)

@@ -127,6 +127,7 @@ from voyager_compiler.codegen.bufferize.utils import (
     voyager,
 )
 from voyager_compiler.codegen.node_info import (
+    last_two_swapped,
     quant_param_arg_nodes,
 )
 from voyager_compiler.codegen.subgraph import create_and_insert_subgraph
@@ -504,7 +505,7 @@ class FA3Pipeline(torch.nn.Module):
             src,
             get_slot(slots, slot),
             self._block_address(coords, self.gq, self.grid[self.gq], tile[0]),
-            pad=[0] * (self.nb + len(tile)) if pad else None,
+            padding=[0] * (self.nb + len(tile)) if pad else None,
         )
 
     def _load_step(
@@ -519,22 +520,22 @@ class FA3Pipeline(torch.nn.Module):
         rows=None,
     ):
         """DMA ``src``'s ``tile`` at ``coords``' key block into
-        ``slots[slot]``.  ``tile`` is the DRAM block in the buffer's own
-        order; ``transposed`` has the DMA ``.mT`` it into the slot (the Kᵀ
-        tiles, as ``PipelinedKernel._load_tile`` does).  ``pad`` has the
-        DMA zero-fill what ``tile`` extends past the source's edge (a
-        column-padded head); ``rows`` lands the block in the slot's top
-        ``rows`` rows (a row-padded head, whose pad rows are zeroed
-        once)."""
+        ``slots[slot]``.  ``tile`` is the DRAM block in the buffer's own order;
+        ``transposed`` has the DMA land it with its last two dims swapped (the
+        Kᵀ tiles, as ``PipelinedKernel._load_tile`` does).  ``pad`` has the DMA
+        zero-fill what ``tile`` extends past the source's edge (a column-padded
+        head); ``rows`` lands the block in the slot's top ``rows`` rows (a
+        row-padded head, whose pad rows are zeroed once)."""
         dst = get_slot(slots, slot)
         if rows is not None:
             dst = self._rows(dst, rows)
+        rank = self.nb + len(tile)
         voyager.async_load(
             src,
             dst,
             self._block_address(coords, self.gkv, self.grid[self.gkv], tile[0]),
-            transpose=transposed,
-            pad=[0] * (self.nb + len(tile)) if pad else None,
+            permutation=last_two_swapped(rank) if transposed else None,
+            padding=[0] * rank if pad else None,
         )
 
     def _load_mask(self, mask, slots, slot, coords):
@@ -1099,15 +1100,19 @@ class FA3Pipeline(torch.nn.Module):
             res.q,
             get_slot(res.q_slots, slot),
             self._block_address(coords, self.gq, self.grid[self.gq], tq),
-            pad=pad,
+            padding=pad,
         )
         # K and V are loaded whole along the keys.
         whole = self._block_address(coords, self.gkv, 1, length)
         k_tile = get_slot(res.k_slots, slot)
         if d_pad != d:
             k_tile = self._rows(k_tile, d)
-        voyager.async_load(res.k, k_tile, whole, transpose=True)
-        voyager.async_load(res.v, get_slot(res.v_slots, slot), whole, pad=pad)
+        voyager.async_load(
+            res.k, k_tile, whole, permutation=last_two_swapped(len(whole))
+        )
+        voyager.async_load(
+            res.v, get_slot(res.v_slots, slot), whole, padding=pad
+        )
         dyn = [(j, g) for j, g in self.mask_dyn if g != self.gkv]
         self._load_mask_block(
             res.mask, get_slot(res.m_slots, slot), dyn, coords, length

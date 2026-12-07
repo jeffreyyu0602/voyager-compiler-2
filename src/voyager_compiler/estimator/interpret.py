@@ -407,19 +407,21 @@ def _dram_view(node, bind: Dict[Node, Node], env):
 
 
 def _moved_block(node: Node, is_load: bool, fill, env):
-    """``(offsets, sizes)`` of the block copy ``node`` moves out
-    of (``is_load``) or into its DRAM operand, along each of that operand's
-    dims, as the op itself moves it: a padded load reads only the part of
-    its block inside its source (``padded_load_block``), and a ``count``
-    cuts the block.  A copy stamped with a CSR fill moves that share of
-    its whole block instead: its ``count`` is read off a buffer the walk
-    holds no values of, so it resolves to a stand-in zero
-    (``shape_prop.run_op``)."""
+    """``(offsets, sizes)`` of the block copy ``node`` moves out of
+    (``is_load``) or into its DRAM operand, along each of that operand's dims,
+    as the op itself moves it: a padded load reads only the part of its block
+    inside its source (``padded_load_block``), and a ``count`` cuts the block.
+    A copy stamped with a CSR fill moves that share of its whole block instead:
+    its ``count`` is read off a buffer the walk holds no values of, so it
+    resolves to a stand-in zero (``shape_prop.run_op``).  A load that steps
+    through its source is priced as a plain load of the elements it reads, from
+    its first one (decided: owner, a load doing a move costs the bytes it
+    moves)."""
     a = copy_args(node)
     operand, tile = (a["src"], a["dst"]) if is_load else (a["dst"], a["src"])
-    sizes = block_extent(_shape(tile), a["transpose"])
+    sizes = block_extent(_shape(tile), a["permutation"])
     offsets = [int(_resolve(o, env)) for o in a["offsets"]]
-    pad = a["pad"]
+    pad = a["padding"]
     if pad is not None:
         return padded_load_block(offsets, sizes, pad, _shape(operand))
     if a["count"] is not None and fill is None:

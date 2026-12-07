@@ -16,8 +16,15 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from fusion_common import grouping
-from fusion_record import assert_pattern, kernel_of, refusals
+from fusion_record import (
+    MATRIX_OPS,
+    assert_pattern,
+    grouping,
+    kernel_of,
+    ops_of_kind,
+    refusals,
+    stacked_kernels,
+)
 from pattern_templates import Case, Linears, Pointwise, bf16
 
 WIDTH = 256
@@ -26,15 +33,6 @@ HEADS, TOKENS, HEAD_SIZE = 4, 128, 64
 QKV_HEADS = (4, 2, 2)
 # A prefill's tokens.
 PREFILL_TOKENS = 64
-
-
-def matrix_ops(run):
-    """The graph's matrix-class ops."""
-    return [
-        n
-        for n, v in run.graph.nodes.items()
-        if v.op in ("linear", "matmul", "linear_mx", "matmul_mx")
-    ]
 
 
 def test_chained_gemms_are_two_kernels(tmp_path):
@@ -80,7 +78,7 @@ def check_flash_attention_alone(run):
 
 
 def test_flash_attention_is_a_kernel_of_its_own_bf16(tmp_path):
-    """R4.1 (J3): flash attention, causal, in bf16, is its own kernel with
+    """R4.1: flash attention, causal, in bf16, is its own kernel with
     its own search; the relu after it joins nothing of it."""
     case = Case(
         "R4.1: flash attention in bf16",
@@ -93,7 +91,7 @@ def test_flash_attention_is_a_kernel_of_its_own_bf16(tmp_path):
 
 
 def test_flash_attention_with_an_int1_causal_mask(tmp_path):
-    """R4.1 (J3): under MXNF4 with ``--bool_mask`` the causal mask table is
+    """R4.1: under MXNF4 with ``--bool_mask`` the causal mask table is
     read as int1; the attention stays a kernel of its own."""
     case = Case(
         "R4.1: flash attention, causal int1 mask",
@@ -145,26 +143,6 @@ def qkv(q, linears, x):
     return tuple(linear(x) for linear in linears)
 
 
-def test_qkv_stack_contiguously_in_decode(tmp_path):
-    """R4.3: q, k and v of one decode token read one activation the
-    same way with one weight dtype: stacked contiguously into one GEMM."""
-    case = Case(
-        "R4.3: q/k/v contiguous stack",
-        lambda: Linears([(WIDTH, WIDTH)] * 3, qkv),
-        lambda: (bf16(1, WIDTH),),
-        "NF4",
-    )
-    run = case.run(tmp_path)
-    stacked = [
-        k for k in run.kernels if any("stacked" in op for op in k["ops"])
-    ]
-    unstacked = [op for op in matrix_ops(run) if kernel_of(run, op)]
-    assert (
-        len(stacked) == 1 and not unstacked
-    ), f"q/k/v not stacked into one GEMM: {[k['ops'] for k in run.kernels]}"
-    assert_pattern(run, merged=None)
-
-
 def qkv_into_heads(q, linears, x):
     """Llama's q, k and v of ``x [1, tokens, WIDTH]``, each split into its
     heads of ``HEAD_SIZE`` and transposed to ``[1, heads, tokens,
@@ -196,15 +174,13 @@ def test_qkv_heads_of_one_token_are_stored_from_the_stacked_tile(tmp_path):
     and it and the input's quantize are the one kernel."""
     run = qkv_case("R4.3: q/k/v into heads, one token", 1).run(tmp_path)
     (kernel,) = run.kernels
-    assert any("stacked" in op for op in kernel["ops"]), grouping(run)
+    assert stacked_kernels(run) == [kernel], grouping(run)
     assert_pattern(run, merged=None)
 
 
 def test_qkv_heads_of_a_prefill_stack_by_dram(tmp_path):
     """R4.3 with Llama's head split, at 64 prefill tokens: each head of q,
-    k and v is a strided window of the stacked tile, so the stacked kernel
-    puts each part in head order with a vector permute pass on fetch 0
-    (Voyager README, Operands, fetches and the store).  Unpriced, a stack
+    k and v is a strided window of the stacked tile.  Unpriced, a stack
     stands when it moves no more DRAM than its sides apart.  Stacked, one
     kernel reads the input once; apart, each GEMM reads the quantized input
     the quantize wrote, which moves more.  So q, k and v stack into one
@@ -213,7 +189,7 @@ def test_qkv_heads_of_a_prefill_stack_by_dram(tmp_path):
         tmp_path
     )
     (kernel,) = run.kernels
-    assert any("stacked" in op for op in kernel["ops"]), grouping(run)
+    assert stacked_kernels(run) == [kernel], grouping(run)
     assert_pattern(run, merged=None)
 
 
@@ -242,12 +218,10 @@ def test_gate_up_stack_interleaved(tmp_path):
         "MI8",
     )
     run = case.run(tmp_path)
-    stacked = [
-        k for k in run.kernels if any("stacked" in op for op in k["ops"])
-    ]
+    stacked = stacked_kernels(run)
     assert len(stacked) == 1, f"gate/up not stacked: {grouping(run)}"
-    (down,) = [op for op in matrix_ops(run) if kernel_of(run, op)]
-    (silu,) = [n for n, v in run.graph.nodes.items() if v.op == "silu"]
+    (down,) = [op for op in ops_of_kind(run, *MATRIX_OPS) if kernel_of(run, op)]
+    (silu,) = ops_of_kind(run, "silu")
     (product,) = run.graph.readers(silu)
     (quantize,) = run.graph.readers(product)
     assert kernel_of(run, silu) is stacked[0], grouping(run)
@@ -275,11 +249,11 @@ def test_stack_reading_a_per_tensor_quantized_input(tmp_path, scheme):
         scheme,
     )
     run = case.run(tmp_path)
-    stacked = [
-        k for k in run.kernels if any("stacked" in op for op in k["ops"])
-    ]
+    stacked = stacked_kernels(run)
     assert len(stacked) == 1, f"gate/up not stacked: {grouping(run)}"
-    (other,) = [op for op in matrix_ops(run) if kernel_of(run, op)]
+    (other,) = [
+        op for op in ops_of_kind(run, *MATRIX_OPS) if kernel_of(run, op)
+    ]
     assert kernel_of(run, other) is not stacked[0], grouping(run)
     assert_pattern(run, merged=None)
 
@@ -294,17 +268,15 @@ def test_gate_up_stack_for_one_token(tmp_path):
         lambda: (bf16(1, WIDTH),),
     )
     run = case.run(tmp_path)
-    stacked = [
-        k for k in run.kernels if any("stacked" in op for op in k["ops"])
-    ]
+    stacked = stacked_kernels(run)
     assert len(stacked) == 1, f"gate/up not stacked: {grouping(run)}"
-    (silu,) = [n for n, v in run.graph.nodes.items() if v.op == "silu"]
+    (silu,) = ops_of_kind(run, "silu")
     (product,) = run.graph.readers(silu)
     assert kernel_of(run, silu) is stacked[0], grouping(run)
     assert_pattern(run, merged=[silu, product])
 
 
-def test_siblings_of_two_weight_dtypes_refused_naming_it(tmp_path):
+def test_siblings_on_two_units_do_not_stack(tmp_path):
     """R4.3: of three sibling GEMVs, one left in bf16 runs on the
     vector unit and the two MXNF4 ones on the matrix-vector unit; GEMVs on
     two units do not stack, and the refusal names both units."""

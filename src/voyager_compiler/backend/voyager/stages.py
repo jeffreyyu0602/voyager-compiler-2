@@ -34,6 +34,7 @@ from voyager_compiler.codegen.node_info import (
     CAST_OPS,
     PERMUTE_OP_NAMES,
     is_pooling,
+    last_two_swapped,
     op_name,
     permutation,
     reduced_dims,
@@ -143,6 +144,12 @@ _MINIMUM_REDUCTIONS = frozenset(
 # and of any other dims, which the accumulator folds.
 REDUCE, ACCUMULATE = "reduce", "accumulate"
 REDUCE_KINDS = (REDUCE, ACCUMULATE)
+# The stage rules of a permute the first stream's fetch reads: one whose
+# vectors the operand streams follow, and one fetch 0's tiled mode reads in
+# tile order, beside which no operand stream runs (``Pipeline``).
+_FETCH_PERMUTE_KINDS = ("permute", "tiled_permute")
+# The stage rules that take no stage: a cast and the relayouts.
+_UNSTAGED_KINDS = ("cast", "rename", "store_permute") + _FETCH_PERMUTE_KINDS
 # The stage rule of an op no stage computes: a minimum over dims, or an op
 # no row of the table lists (``cos``, ``where``, ``le``, ...).  The control
 # CPU runs it (``vector_refusal``).
@@ -158,28 +165,87 @@ def reduces_trailing_dims(kernel, op):
     return dims == list(range(rank - len(dims), rank))
 
 
-def fetch_permutes(order, sizes, lanes):
-    """Can the first stream's fetcher read a tile of ``sizes`` permuted as
-    ``order``?  It permutes whole vectors of ``lanes`` elements, so the
-    permute keeps the last dim, a multiple of the lanes (fetch 0's flat
-    mode, ``has_permute``: one vector per index; the mapper's
-    ``map_vector_ops``, ``toolchain/VectorOps.h``), or it swaps the last
-    two dims (its tiled mode, ``has_transpose``;
-    ``VectorFetch::send_request_0``, ``src/vector_unit/VectorFetch.h``); a
-    dim of one element moves freely.
+# Fetch 0's two ways of reading a tile permuted
+# (``VectorFetch::send_request_0``, ``src/vector_unit/VectorFetch.h``): flat
+# mode (``has_permute``) reorders whole vectors of the last dim, tiled mode
+# (``has_transpose``) swaps the last two dims.
+FLAT, TILED = "flat", "tiled"
+# The toolchain's loop limit, which it checks on every dim of a permuted
+# read's source (``map_vector_operations``, ``toolchain/VectorOps.h``).  The
+# same for every build: a literal ``constexpr`` outside any configuration
+# ``#if`` (``MAX_VECTOR_LOOP_VALUE = (1 << 11) - 1``, ``toolchain/Common.h``
+# line 19).
+MAX_FETCH_LOOP = (1 << 11) - 1
+# Flat mode walks at most six dims (``pad_shape_to_ndim(input_shape, 6)``,
+# ``toolchain/VectorOps.h`` line 220; the RTL's six fetch loops,
+# ``vector_fetch_0_permute_dims[6]``, ``src/Params.h`` line 921); tiled mode
+# squeezes the source to three (``pad_shape_to_ndim(input_shape, 3)``,
+# ``toolchain/VectorOps.h`` line 357).  Both literals, the same for every
+# build.
+FLAT_RANK_LIMIT = 6
+TILED_DIMS_LIMIT = 3
+
+
+def squeezed_permute(order, sizes):
+    """How does a vector pass spell the permute ``order`` of a tile of
+    ``sizes``: on the tile with its dims of one element dropped, the
+    permute of a view to the dims longer than one element
+    (``plan.vector.Planner._pass``)?
+
+    For example a tile ``[1, 640, 1, 64]`` permuted by ``[0, 2, 3, 1]`` is
+    the ``[640, 64]`` tile permuted by ``[1, 0]``.
 
     Args:
         order: The source dim each result dim takes.
         sizes: The source tile.
-        lanes: The elements one fetched vector holds.
+
+    Returns:
+        ``(sizes, order)``: the source tile's dims longer than one element,
+        in order, and the order the permute takes them in.
     """
-    moved = [dim for dim in order if sizes[dim] > 1]
-    in_place = sorted(moved)
-    if not moved:
-        return True
-    if moved[-1] == in_place[-1]:
-        return sizes[-1] % lanes == 0
-    return moved == in_place[:-2] + [in_place[-1], in_place[-2]]
+    kept = [dim for dim, size in enumerate(sizes) if size > 1]
+    squeezed_order = [kept.index(dim) for dim in order if sizes[dim] > 1]
+    return [sizes[dim] for dim in kept], squeezed_order
+
+
+def fetch_mode(order, sizes, pack):
+    """In which mode does the first stream's fetcher read a tile of
+    ``sizes`` permuted as ``order``, spelled on the tile with its dims of
+    one element dropped (``squeezed_permute``)?  ``None`` when it cannot.
+
+    Every dim of the source is at most ``MAX_FETCH_LOOP`` elements.  On the
+    squeezed tile, flat mode keeps the last dim last, a multiple of
+    ``pack``, at a rank of at most ``FLAT_RANK_LIMIT`` (``has_permute``:
+    one vector per index).  Tiled mode is exactly a swap of the last two
+    dims, both multiples of ``pack``, at a rank of at most
+    ``TILED_DIMS_LIMIT`` (``has_transpose``).  The mapper's
+    ``map_vector_operations`` (``toolchain/VectorOps.h``) refuses any
+    other, judging the dims as the pass writes them.
+
+    Args:
+        order: The source dim each result dim takes, a permute that moves
+            elements (``moved_dims``).
+        sizes: The source tile.
+        pack: The elements of the last dim one fetch request walks: the
+            build's ``OC_DIMENSION``, ``AcceleratorConfig.pe_array_size[1]``
+            (``toolchain/VectorOps.h`` lines 330 and 362).
+
+    Returns:
+        ``FLAT``, ``TILED`` or ``None``.
+    """
+    if any(size > MAX_FETCH_LOOP for size in sizes):
+        return None
+    sizes, order = squeezed_permute(order, sizes)
+    rank = len(sizes)
+    if order[-1] == rank - 1:
+        if sizes[-1] % pack or rank > FLAT_RANK_LIMIT:
+            return None
+        return FLAT
+    if order != last_two_swapped(rank):
+        return None
+    if rank > TILED_DIMS_LIMIT or sizes[-1] % pack or sizes[-2] % pack:
+        return None
+    return TILED
 
 
 def lane_spread(kernel, lanes):
@@ -322,7 +388,8 @@ def classify(kernel, op, stream):
         ``"cast"``, ``"rename"``, ``"permute"``, ``"alone"`` for an op the
         table runs in a pass of its own, or
         ``UNPLACED`` for one no stage computes; a planner may also place a
-        ``"store_permute"``) and ``side`` is how many tensor operands arrive
+        ``"store_permute"`` or a ``"tiled_permute"``, judging a permute on
+        its tile) and ``side`` is how many tensor operands arrive
         beside the stream.  A one-element operand is an immediate of the
         instruction, never a fetched stream, so ``side`` leaves it out.
     """
@@ -516,6 +583,9 @@ class Pipeline:
             op that needs the whole pipeline may open the pass and a
             reduction may end it.
         placed: Ops placed so far.
+        converted: A cast is placed.
+        permuted: The first stream's read permutes, so only stage ops
+            follow.
         sliced: The first stream is read through a window of its buffer;
             the planner sets it.
         reduced: The value left the pipeline through the reducer or the
@@ -542,6 +612,8 @@ class Pipeline:
         self.tensor_at_first = tensor_at_first
         self.reads_buffer = reads_buffer
         self.placed = 0
+        self.converted = False
+        self.permuted = False
         self.sliced = False
         self.reduced = False
         self.accumulated = False
@@ -588,7 +660,7 @@ class Pipeline:
         if not trial._place(kind, side, last_axis_blocks):
             return False
         # A cast or a relayout takes no stage.
-        if kind not in ("cast", "rename", "permute", "store_permute"):
+        if kind not in _UNSTAGED_KINDS:
             trial.placed += 1
         self.__dict__.update(trial.__dict__)
         return True
@@ -612,12 +684,22 @@ class Pipeline:
         return True
 
     def _place(self, kind, side, last_axis_blocks):
-        if kind in ("cast", "rename"):
+        if kind == "rename":
             return True
-        if kind == "permute":
-            # Only the first stream's fetch permutes, and it slices or
-            # permutes one read, never both.
-            return self.reads_buffer and not self.placed and not self.sliced
+        if kind == "cast":
+            self.converted = True
+            return True
+        if kind in _FETCH_PERMUTE_KINDS:
+            return self._place_permute(kind)
+        if self.permuted and (
+            kind in REDUCE_KINDS + ("alone", "expanded")
+            or (kind == "quantize_mx" and not last_axis_blocks)
+        ):
+            # The mapper reads a permute only at the head of a vector op
+            # whose stages follow (``map_vector_operations``,
+            # ``toolchain/VectorOps.h``): no reduction, no op the table
+            # runs alone and no scales grouped across the stream.
+            return False
         if kind == "store_permute":
             # A producing unit's own writer stores its tile permuted; a
             # pass reading a buffer permutes on the read instead.
@@ -731,6 +813,28 @@ class Pipeline:
             self.stage = FULL
             return True
         return False
+
+    def _place_permute(self, kind):
+        """A permute the first stream's fetch reads: only it permutes, it
+        slices or permutes one read, never both, and the permute is the
+        first op of the pass, no cast ahead of it.  Fetch 0's tiled mode
+        delivers vectors in tile order while fetches 1 and 2 deliver them
+        row-major, so a ``"tiled_permute"`` leaves no operand stream (RTL
+        ``VectorFetch::send_request_0`` to ``send_request_2``,
+        ``src/vector_unit/VectorFetch.h``).
+
+        Returns:
+            Whether the permute was placed.
+        """
+        if not self.reads_buffer or self.placed or self.sliced:
+            return False
+        if self.converted or self.permuted:
+            return False
+        self.permuted = True
+        if kind == "tiled_permute":
+            self.side_at_first = False
+            self.side_at_later = False
+        return True
 
     def _place_after_reducer(self, kind, side):
         """An op behind the reducer: a square root, a reciprocal (``rsqrt``

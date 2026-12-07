@@ -76,16 +76,17 @@ class MemoryLevel(IntEnum):
 class InputSpec:
     """Per-operand tile spec: a kernel input loaded from DRAM.
 
-    A whole (un-indexed) operand — a constant one-element value, or a
-    quantization codebook / qmap — has **no** spec (``None`` in a spec list,
-    its input position in a ``Pass``), not an InputSpec: it is passed
+    A whole (un-indexed) operand -- a constant one-element value, or a
+    quantization codebook / qmap -- has **no** spec (``None`` in a spec
+    list, its input position in a ``Pass``), not an InputSpec: it is passed
     through, never tiled or DMA-loaded.  So an InputSpec always describes a
-    genuinely tiled operand.
+    genuinely tiled operand.  ``region`` is stated per dim of the input;
+    every other per-dim field is per dim of the tile.
 
     Fields:
       ``tile_sizes``   per-dim tile sizes for this operand.
-      ``index_map``    grid dim each operand dim maps to, or ``None`` for
-                       an axis loaded whole / mapped to no grid dim (e.g. a
+      ``index_map``    grid dim each operand dim maps to, or ``None`` for an
+                       axis loaded whole / mapped to no grid dim (e.g. a
                        conv weight's kH/kW, never tiled).
       ``is_broadcast`` dim is size 1 in operand, >1 in output.
       ``repeat``       grid steps this operand's dim holds still for: its
@@ -101,11 +102,13 @@ class InputSpec:
       ``pad``          per-dim low padding (start -= pad).
       ``pad_value``    out-of-bounds fill for a padded load.
       ``bounds``       a padded load's source extent along each dim, which
-                       its block is clipped to: the load moves only the
-                       part inside the source (``padded_load_block``).
-                       Set with ``pad``.
-      ``transposed``   load swaps the tile's last two dims (a fused weight
-                       ᵀ).
+                       its block is clipped to: the load moves only the part
+                       inside the source (``padded_load_block``).  Set with
+                       ``pad``.
+      ``permutation``  the permutation the load lands its block through:
+                       tile dim ``i`` holds dim ``permutation[i]`` of the
+                       input (a fused weight's ``ᵀ``, a permute of a kernel
+                       input); ``None`` => the input's own order.
       ``num_slots``    the buffer's slot count: unset in a pass list (the
                        kernel's ``Placement.slots`` holds it); the builder
                        sets it on the copy it hands the scheduler.
@@ -121,19 +124,21 @@ class InputSpec:
       ``logical_dtype`` the stored (quantized) dtype of the elements, when
                        it differs from ``dtype``; it sizes the tile.
       ``source``       the name of the kernel input the tile is loaded
-                       from, when the buffer is not named after it: a
-                       piece of an input (``None`` => ``name``).
-      ``region``       ``(offsets, sizes)`` of the run of the kernel input
-                       the buffer's tiles are cut from, whose offsets the
-                       load adds to its own (``None`` => the whole
-                       input).
+                       from, when the buffer is not named after it: a piece
+                       of an input (``None`` => ``name``).
+      ``region``       ``(offsets, sizes, strides)`` of the window of the
+                       kernel input the buffer's tiles are cut from, as a
+                       ``voyager.subview`` names it: from ``offsets``, ``sizes``
+                       elements, every ``strides``-th one, per dim (``None`` =>
+                       the whole input).  The tile's offsets count elements of
+                       the window.
       ``interleave``   the ``node_info.Interleave`` the tiles are read
                        through: the kernel input holds several parts in
-                       interleaved blocks along the interleave's dim (a
-                       dim of the input, before ``transposed`` swaps the
-                       tile), and the buffer is one part of it, each tile
-                       loaded one block run at a time
-                       (``interleaved_copies``); ``None`` => none.
+                       interleaved blocks along the interleave's dim (a dim
+                       of the input, before ``permutation`` moves it), and
+                       the buffer is one part of it, each tile loaded one
+                       block run at a time (``interleaved_copies``);
+                       ``None`` => none.
     """
 
     tile_sizes: Tuple[int, ...]
@@ -144,7 +149,7 @@ class InputSpec:
     pad: Optional[Tuple[int, ...]] = None
     pad_value: Optional[float] = None
     bounds: Optional[Tuple[int, ...]] = None
-    transposed: bool = False
+    permutation: Optional[Tuple[int, ...]] = None
     num_slots: Optional[int] = None
     load: Optional[Callable] = None
     load_buffers: Optional[Callable] = None
@@ -152,7 +157,7 @@ class InputSpec:
     dtype: Optional[torch.dtype] = None
     logical_dtype: Optional[str] = None
     source: Optional[str] = None
-    region: Optional[Tuple[Tuple[int, ...], Tuple[int, ...]]] = None
+    region: Optional[Tuple[Tuple[int, ...], ...]] = None
     interleave: Optional[object] = None
 
     @property
@@ -162,14 +167,13 @@ class InputSpec:
 
 
 def interleaved_dim(spec):
-    """The dim of ``spec``'s tile its ``interleave`` runs along: the
-    input's interleaved dim, swapped with its neighbour for a tile the load
-    transposes."""
+    """The dim of ``spec``'s tile its ``interleave`` runs along: the input's
+    interleaved dim, where the load's ``permutation`` puts it."""
     rank = len(spec.tile_sizes)
     dim = spec.interleave.dim % rank
-    if spec.transposed and dim >= rank - 2:
-        dim = 2 * rank - 3 - dim
-    return dim
+    if spec.permutation is None:
+        return dim
+    return list(spec.permutation).index(dim)
 
 
 def interleaved_copies(spec):

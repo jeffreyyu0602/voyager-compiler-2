@@ -22,7 +22,7 @@ addresses alone:
 ``check`` returns the boxes by class (weights, the state ``state`` matches,
 such as ``STATE``, and the other constants) with each program's address and
 size, and the violations; ``report`` prints them as tables.
-``test/ci/voyager.py --check numerics`` runs it on every build of several
+``test/models/voyager.py --check numerics`` runs it on every build of several
 programs.
 """
 

@@ -259,10 +259,11 @@ def load_transposed(buffers, slot, src, dst, offsets, **copy):
         dst: The slot's tile.
         offsets: Where the tile as stored starts in ``src``.
         **copy: The rest of ``voyager.async_load``'s arguments; its
-            ``transpose`` is the contract's, true.
+            ``permutation``, the swap of the last two dims, is the
+            contract's.
     """
-    copy.pop("transpose")
-    sizes = block_extent(dst.shape, True)
+    order = copy.pop("permutation")
+    sizes = block_extent(dst.shape, order)
     slots, staging, psum = buffers
     if slots > 1:
         stage = get_slot(staging.view(slots, *sizes), slot)

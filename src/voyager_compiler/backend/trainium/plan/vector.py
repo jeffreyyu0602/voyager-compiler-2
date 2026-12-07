@@ -12,9 +12,13 @@ import torch
 from voyager_compiler.codegen.node_info import (
     PERMUTE_OP_NAMES,
     is_nop,
+    moved_dims,
     op_name,
+    permutation,
+    swaps_last_two_dims,
 )
 from voyager_compiler.codegen.tiling import (
+    CannotFuse,
     Draft,
     GridLimits,
     GridTiling,
@@ -162,6 +166,8 @@ class TrainiumVectorPlanner(TrainiumPlanner):
         self.flat = may_cut_across_partitions(
             [op_name(op) for op in ops if not is_nop(op)]
         )
+        if self.flat:
+            self._refuse_permutes_cut_across_partitions(ops)
         self.stored_inputs = [
             placeholder
             for placeholder in kernel.inputs
@@ -174,6 +180,29 @@ class TrainiumVectorPlanner(TrainiumPlanner):
         self.kmajor = next(
             (op for op in ops if op.target is RMS_NORM_KMAJOR), None
         )
+
+    def _refuse_permutes_cut_across_partitions(self, ops):
+        """Refuse a permute among ``ops`` that moves elements of its value
+        off TensorE (no swap of the last two dims) in a ``flat`` kernel:
+        the translator cuts such a kernel's tiles row-major across the
+        partitions (``Layout.spread``), where any reorder moves elements
+        across them, which no Trainium pass does.
+
+        Raises:
+            CannotFuse: Such a permute is among ``ops``.
+        """
+        for op in ops:
+            if op_name(op) not in PERMUTE_OP_NAMES or swaps_last_two_dims(op):
+                continue
+            sizes = self.kernel.shapes[op.args[0]]
+            if moved_dims(permutation(op, len(sizes)), sizes):
+                raise CannotFuse(
+                    f"{op.name} reorders the elements of a kernel of "
+                    "elementwise ops, whose tiles the translator cuts across "
+                    "the partitions; laying such a kernel out in rows is not "
+                    "built",
+                    not_built=True,
+                )
 
     def tile(self, tiling):
         if not isinstance(tiling, GridTiling):
@@ -207,13 +236,8 @@ class TrainiumVectorPlanner(TrainiumPlanner):
                 source_axes = self.axes.get(source, ())
             dims = self.reduced(op)
             if op_name(op) in PERMUTE_OP_NAMES:
-                dims = [
-                    d
-                    for d, (old, new) in enumerate(
-                        zip(source_axes, self.axes[op])
-                    )
-                    if old != new
-                ]
+                sizes = self.kernel.shapes[source]
+                dims = moved_dims(permutation(op, len(sizes)), sizes)
             for dim in dims:
                 axis = source_axes[dim]
                 if axis is None:

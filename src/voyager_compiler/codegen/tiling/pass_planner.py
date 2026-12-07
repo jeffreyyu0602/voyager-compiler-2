@@ -25,7 +25,9 @@ from voyager_compiler.codegen.node_info import (
     is_depthwise_conv1d,
     is_pooling,
     is_window,
+    moved_dims,
     op_name,
+    permutation,
     window_start,
     window_step,
 )
@@ -225,6 +227,9 @@ class Draft:
         stream: The backend's own state of the pass as the ops so far
             left it.
         in_place: The pass may write over a buffer it reads whole.
+        rereads: The values the pass reads again after it starts writing
+            (a matrix op's operands): it never writes over their buffers,
+            even in place.
         instruction: The one instruction of its target the pass's ops
             are, its ops keyed by the values they make
             (``Pass.instruction``); ``None`` for none.
@@ -240,6 +245,7 @@ class Draft:
     loads: list = field(default_factory=list)
     stream: object = None
     in_place: bool = True
+    rereads: tuple = ()
     instruction: object = None
 
     def read(self, value):
@@ -351,17 +357,35 @@ def _stepped(spec, grid):
 def _plain(spec):
     """Is input ``spec`` a plain load: its tiles cut from the whole input,
     one block per step at the block's own index, with no stride, pad,
-    transpose, interleave or load of its own?"""
+    permutation, window, interleave or load of its own?"""
     return (
         isinstance(spec, InputSpec)
         and all(r == 1 for r in spec.repeat or ())
         and spec.strides is None
         and spec.pad is None
-        and not spec.transposed
+        and spec.permutation is None
         and spec.load is None
         and spec.region is None
         and spec.interleave is None
     )
+
+
+def _share_alike_loads(buffers):
+    """Have the values of ``buffers`` loaded alike share the first one's
+    buffer, which is then loaded once: from one kernel input, in one dim
+    order, run, step and pad, cut into the same tiles at every step (an
+    operand's transposed load and a load moving the input as it does).
+    ``buffers`` is updated in place."""
+    made = []
+    for value, spec in list(buffers.items()):
+        if not isinstance(spec, InputSpec):
+            continue
+        key = replace(spec, name="", source=spec.source or spec.name)
+        first = next((kept for alike, kept in made if alike == key), None)
+        if first is None:
+            made.append((key, spec))
+        else:
+            buffers[value] = first
 
 
 def _window_in_whole(spec, whole, shape):
@@ -411,6 +435,9 @@ class PassPlanner:
             of several axes is contiguous only so (``view_axes``), and a
             value holding one element for the whole axis steps along it
             only so (``assign_axes``).
+        load_moves: Each value a kernel input's load moves -> its ``LoadMove``,
+            loaded into a tile of its own (``load_move_spec``); none unless the
+            backend's planner has its loads do the moves.
     """
 
     def __init__(self, kernel, config):
@@ -418,6 +445,7 @@ class PassPlanner:
         self.config = config
         self.axes = {}
         self.whole_axes = set()
+        self.load_moves = {}
         self._lists = {}
 
     def __call__(self, tiling):
@@ -604,7 +632,7 @@ class PassPlanner:
         if placeholder in kernel.input_pieces:
             whole, offsets = kernel.input_pieces[placeholder]
             spec.source = kernel.names[whole]
-            spec.region = (tuple(offsets), tuple(shape))
+            spec.region = (tuple(offsets), tuple(shape), (1,) * len(shape))
         return spec
 
     def output_spec(self, value, tile):
@@ -655,10 +683,11 @@ class PassPlanner:
         size, a scratch tile of them, or a new scratch tile.  It takes a
         tile another value holds only when the two do not live at once, a
         pass writing over a buffer only when it reads the whole of the old
-        value and may run in place (``Draft.in_place``).  An input tile is
-        never written: a DMA loads it, and a tile held across grid steps is
-        read again.  A value a result is stored from a window of
-        (``window_stores``) holds a scratch tile to the end of the step,
+        value, may run in place (``Draft.in_place``) and does not read the
+        old value again after it starts writing (``Draft.rereads``).  An
+        input tile is never written: a DMA loads it, and a tile held across
+        grid steps is read again.  A value a result is stored from a window
+        of (``window_stores``) holds a scratch tile to the end of the step,
         when the store reads it, and that pass carries the store.  A value
         no pass reads, which the builder stores after the passes (an
         outlier quantize's CSR), also holds its tile to the end of the step.
@@ -679,7 +708,10 @@ class PassPlanner:
         read, slices = set(), []
         for draft in drafts:
             for value in draft.reads:
-                if not (isinstance(value, Node) and is_window(value)):
+                if (
+                    not (isinstance(value, Node) and is_window(value))
+                    or value in self.load_moves
+                ):
                     read.add(value)
                     continue
                 slices.append((draft, value))
@@ -725,6 +757,7 @@ class PassPlanner:
         for draft, window in slices:
             if window.args[0].op == "placeholder":
                 self._read_input_slice(draft, window, buffers, tile)
+        _share_alike_loads(buffers)
 
         # Each result stored from a window -> the value it is a window of.
         stored_from = {
@@ -813,8 +846,14 @@ class PassPlanner:
 
         def overwrites(index, old):
             """Whether pass ``index`` may write over ``old``'s buffer: it
-            runs in place and reads ``old`` whole."""
-            return drafts[index].in_place and (index, old) not in windowed
+            runs in place, reads ``old`` whole and not again after it
+            starts writing."""
+            draft = drafts[index]
+            return (
+                draft.in_place
+                and old not in draft.rereads
+                and (index, old) not in windowed
+            )
 
         def free_for(spec, value, start, stop):
             low, high = span(value, start, stop)
@@ -1145,7 +1184,7 @@ class PassPlanner:
             dtype=kernel.dtypes[window],
             logical_dtype=kernel.logical[window],
             source=kernel.names[loaded_from],
-            region=(tuple(offsets), tuple(shape)),
+            region=(tuple(offsets), tuple(shape), (1,) * len(shape)),
         )
 
     def _read_window(self, draft, window, source, buffers, tile):
@@ -1214,6 +1253,39 @@ class PassPlanner:
         for an input no pass reads as a tile."""
         return self.input_spec(placeholder, tile)
 
+    def load_move_spec(self, value, tile):
+        """The ``InputSpec`` of the tile of ``value``, a kernel input moved
+        by its load (``load_moves``): the moved value's tile, loaded from
+        the input through the move's permutation, window and pad."""
+        kernel = self.kernel
+        move = self.load_moves[value]
+        source = self._loaded_from(move)
+        return InputSpec(
+            self.tile_of(value, tile),
+            self.index_map(value, tile),
+            tuple(size == 1 for size in kernel.shapes[value]),
+            pad=move.pad,
+            pad_value=None if move.pad is None else move.pad_value,
+            bounds=move.bounds,
+            permutation=move.permutation,
+            region=move.region,
+            name=self.load_move_name(value),
+            dtype=kernel.dtypes[move.source],
+            logical_dtype=kernel.logical[move.source],
+            source=kernel.names[source],
+        )
+
+    def _loaded_from(self, move):
+        """The kernel input ``move``'s load reads: a second read of an input
+        is loaded from the input."""
+        return self.kernel.input_reads.get(move.source, move.source)
+
+    def load_move_name(self, value):
+        """The name of the buffer the load moving ``value`` lands its tiles
+        in (``load_move_spec``): the input's name and the value's."""
+        source = self._loaded_from(self.load_moves[value])
+        return self.made_name(f"{self.kernel.names[source]}_{value.name}")
+
     def spec_of_output(self, result, tile):
         """The buffer kernel result ``result`` is stored from; ``None``
         for a result the shared loop does not store."""
@@ -1221,8 +1293,11 @@ class PassPlanner:
 
     def fixed_buffers(self, tile):
         """``{value: spec}`` of the values whose buffer the kernel's own
-        rule fixes; none by default."""
-        return {}
+        rule fixes: each value a kernel input's load moves
+        (``load_move_spec``), and what a backend's planner adds."""
+        return {
+            value: self.load_move_spec(value, tile) for value in self.load_moves
+        }
 
     def _entry(self, value, draft, buffers):
         """What a pass names ``value``'s buffer by: its spec, or the
@@ -1312,19 +1387,10 @@ class PassPlanner:
 
     def moves_elements(self, op, tile):
         """Whether a ``permute`` / ``transpose`` ``op`` reorders the
-        elements of its tile."""
-        source = op.args[0]
-        before = [
-            axis
-            for axis, size in zip(self.axes[source], self.tile_of(source, tile))
-            if size > 1
-        ]
-        after = [
-            axis
-            for axis, size in zip(self.axes[op], self.tile_of(op, tile))
-            if size > 1
-        ]
-        return before != after
+        elements of its tile: it takes a dim of its source's tile longer
+        than one element out of order (``moved_dims``)."""
+        sizes = self.tile_of(op.args[0], tile)
+        return bool(moved_dims(permutation(op, len(sizes)), sizes))
 
     def restate(self, op, tile):
         """``(args, kwargs[, target])`` of kernel ``op`` on a tile, or

@@ -7,7 +7,7 @@ and its build serves the checks ``--check`` names:
 
 - ``numerics`` (the default): the build compiles, its ``--debug`` check
   holds and its programs, when there are several, form one connected
-  program (``models/connected.py``).
+  program (``connected.py``).
 - ``baseline``: the entry is compiled again with the fusion and tiling
   decisions recorded for it in ``--decisions`` replayed
   (``compile_model.py --replay_decisions``), and the two builds of this
@@ -31,9 +31,9 @@ Ctrl-C ends its compiles and waits for them.
 
 Usage (from the repo root, with the conda env active)::
 
-    python test/ci/voyager.py <output_dir> [--check numerics baseline]
+    python test/models/voyager.py <output_dir> [--check numerics baseline]
         [--decisions DIR] [--jobs N] [--threads T] [--only LABEL]
-    python test/ci/voyager.py --list
+    python test/models/voyager.py --list
 """
 
 import argparse
@@ -60,11 +60,8 @@ sys.dont_write_bytecode = True
 
 import canon_model  # noqa: E402
 
-# test/ci/voyager.py -> the repo root.
+# test/models/voyager.py -> the repo root.
 REPO_ROOT = Path(__file__).resolve().parents[2]
-# ``models/connected.py`` lives in test/, which is not on the path when this
-# file (in test/ci/) is the script or is imported by ``trainium.py``.
-sys.path.insert(0, str(REPO_ROOT / "test"))
 COMPILE_MODEL = REPO_ROOT / "scripts" / "compile_model.py"
 
 
@@ -842,12 +839,12 @@ def compile_command(command, run_dir, args, extra=()):
 
 
 def connected_violations(dest):
-    """What breaks the connected check (``models/connected.py``) among the
+    """What breaks the connected check (``connected.py``) among the
     programs a build wrote: one line per violation, none for a single
     program.  A program is named by its folder, the top one ``(top)``."""
     # Deferred: connected loads torch and the compiler package, which only
     # the numeric check needs.
-    from models import connected
+    import connected
 
     folders = {}
     for path in outputs(dest, ("model.txt",)):

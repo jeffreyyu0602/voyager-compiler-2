@@ -3,7 +3,8 @@
 ``read_kernel`` copies a kernel -- a bare op or a merged group's submodule --
 into one flat graph with the facts a pass list needs beside it: every value's
 shape and dtypes, the inputs passed whole, the results.  ``split_at_cat``
-rewrites such a kernel with its ``cat`` moved to its results.  Nothing here
+rewrites such a kernel with its ``cat`` moved to its results, and
+``load_moves`` names the data moves on its inputs one load can do.  Nothing here
 knows a target: which ops share a pass, on which unit, is the backend's rule.
 """
 
@@ -18,11 +19,16 @@ from voyager_compiler.codegen.iteration_space import loop_anchor
 from voyager_compiler.codegen.node_info import (
     BLOCK_QUANTIZE_OP_NAMES,
     is_computed_from_no_input,
+    is_data_move,
     is_elementwise_node,
     is_window,
+    kernel_inputs,
     op_name,
     out_of_place,
+    permutation,
     quant_param_arg_nodes,
+    window_start,
+    window_step,
 )
 from voyager_compiler.codegen.tiling.runtime_model import (
     CannotFuse,
@@ -295,7 +301,7 @@ def read_kernel(node):
     """
     graph = Graph()
     kernel = KernelGraph(node, graph, [], {}, {}, [])
-    outer_inputs = list(node.all_input_nodes)
+    outer_inputs = kernel_inputs(node)
 
     if node.op == "call_module":
         submodule = node.meta.get("submodule")
@@ -308,11 +314,16 @@ def read_kernel(node):
     remap = {}
     if node.op == "call_module":
         placeholders = [n for n in source_nodes if n.op == "placeholder"]
+        first_read = {}
         for placeholder, outer in zip(placeholders, outer_inputs):
             new = graph.placeholder(placeholder.name)
             remap[placeholder] = new
             kernel.names[new] = placeholder.name
             _record(kernel, new, outer.value, outer.meta.get("dtype"))
+            # A value passed again is a second read of the first input.
+            first = first_read.setdefault(outer, new)
+            if first is not new:
+                kernel.input_reads[new] = first
     else:
         for position, outer in enumerate(outer_inputs):
             new = graph.placeholder(f"in{position}")
@@ -362,6 +373,161 @@ def read_kernel(node):
             outer = outer_of[placeholder]
             kernel.whole[placeholder] = is_computed_from_no_input(outer)
     return kernel
+
+
+@dataclass(frozen=True)
+class LoadMove:
+    """A chain of data moves on a kernel input (``is_data_move``), which the
+    input's DMA load does as it copies (fusion README, Layout ops): the
+    kernel reads the moved value from the tile the load lands.
+
+    Attributes:
+        source: The kernel input's placeholder.
+        nodes: The moves, the one reading ``source`` first; the last is the
+            moved value the kernel's ops read.
+        permutation: Dim ``i`` of the moved value holds dim
+            ``permutation[i]`` of the input; ``None`` for the input's own
+            order.
+        region: ``(offsets, sizes, strides)`` of the window of the input the
+            moves keep, per dim of the input, as a ``voyager.subview`` names it:
+            from ``offsets``, ``sizes`` elements, every ``strides``-th one;
+            ``None`` for the whole input.
+        pad: The fill before the input's first element, per dim of the moved
+            value; ``None`` for no pad.
+        bounds: The input's extent, per dim of the moved value, which a
+            padded block is clipped to; ``None`` for no pad.
+        pad_value: The fill a pad writes.
+    """
+
+    source: Node
+    nodes: tuple
+    permutation: tuple = None
+    region: tuple = None
+    pad: tuple = None
+    bounds: tuple = None
+    pad_value: float = 0.0
+
+
+def load_moves(kernel):
+    """Which values of ``kernel`` are a kernel input moved by its load?
+
+    Each chain of data moves (``is_data_move``) from a kernel input not passed
+    whole, each move but the last read by the next alone, is one load of the
+    input (``LoadMove``), its last move the value the kernel reads.  Two
+    exceptions read the input otherwise: a chain of slices of an input the
+    kernel also reads whole, under any of its placeholders, is a window of that
+    input's tile, which is loaded once (``PassPlanner._read_input_slice``); and
+    a chain the kernel returns is computed by a pass.
+
+    Returns:
+        ``{last move: LoadMove}``.
+
+    Raises:
+        CannotFuse: A chain no one copy does (``_composed_load``), which is
+            not built.
+    """
+    read_whole = {
+        kernel.input_reads.get(placeholder, placeholder)
+        for placeholder in kernel.inputs
+        if any(
+            not is_data_move(reader) for reader in kernel.readers(placeholder)
+        )
+    }
+    found = {}
+    for placeholder in kernel.inputs:
+        if placeholder in kernel.whole:
+            continue
+        for first in kernel.readers(placeholder):
+            if not is_data_move(first) or first.args[0] is not placeholder:
+                continue
+            chain = [first]
+            while True:
+                readers = kernel.readers(chain[-1])
+                if (
+                    len(readers) != 1
+                    or not is_data_move(readers[0])
+                    or readers[0].args[0] is not chain[-1]
+                ):
+                    break
+                chain.append(readers[0])
+            if chain[-1] in kernel.results:
+                continue
+            source = kernel.input_reads.get(placeholder, placeholder)
+            if source in read_whole and all(map(is_window, chain)):
+                continue
+            found[chain[-1]] = _composed_load(kernel, placeholder, chain)
+    return found
+
+
+def _composed_load(kernel, placeholder, chain):
+    """The one load of kernel input ``placeholder`` that does the moves
+    ``chain`` (``LoadMove``): the permutes compose into one permutation, the
+    slices into one window of the input with a step per dim, the pads into one
+    fill around it.
+
+    Raises:
+        CannotFuse: A pad that crops (a negative pad), pads of two fill
+            values, a pad of a dim a slice cut, or a pad with a step; one
+            copy of none of these is built.
+    """
+    shape = kernel.shapes[placeholder]
+    rank = len(shape)
+    order = list(range(rank))
+    starts, steps, counts = [0] * rank, [1] * rank, list(shape)
+    low, padded, fill = [0] * rank, set(), None
+
+    def refuse(move, why):
+        raise CannotFuse(
+            f"{move.name} on kernel input {placeholder.name}: {why}; a load "
+            "doing it is not built",
+            not_built=True,
+        )
+
+    for move in chain:
+        if move.target is torch.ops.aten.permute.default:
+            dims = permutation(move, rank)
+            order = [order[d] for d in dims]
+        elif is_window(move):
+            sliced = get_arg_value(move, 1, "dim", 0) % rank
+            dim = order[sliced]
+            if dim in padded:
+                refuse(move, "a slice of a padded dim")
+            start = window_start(move, counts[dim])
+            starts[dim] += start * steps[dim]
+            steps[dim] *= window_step(move)
+            counts[dim] = kernel.shapes[move][sliced]
+        else:
+            pads = get_arg_value(move, 1, "pad")
+            value = float(get_arg_value(move, 2, "value", 0.0) or 0.0)
+            if fill is not None and value != fill:
+                refuse(move, f"a fill of {value} over one of {fill}")
+            fill = value
+            for index in range(len(pads) // 2):
+                dim = order[rank - 1 - index]
+                before, after = pads[2 * index], pads[2 * index + 1]
+                if before < 0 or after < 0:
+                    refuse(move, "a pad that crops")
+                if not before and not after:
+                    continue
+                if counts[dim] != shape[dim]:
+                    refuse(move, "a pad of a dim a slice cut")
+                low[dim] += before
+                padded.add(dim)
+    if fill is not None and any(step != 1 for step in steps):
+        refuse(chain[-1], "a pad and a step in one load")
+    whole = (
+        starts == [0] * rank and counts == list(shape) and steps == [1] * rank
+    )
+    region = None if whole else (tuple(starts), tuple(counts), tuple(steps))
+    return LoadMove(
+        placeholder,
+        tuple(chain),
+        permutation=None if order == list(range(rank)) else tuple(order),
+        region=region,
+        pad=None if fill is None else tuple(low[d] for d in order),
+        bounds=None if fill is None else tuple(counts[d] for d in order),
+        pad_value=0.0 if fill is None else fill,
+    )
 
 
 def matrix_op_followers(kernel, anchor, ahead):

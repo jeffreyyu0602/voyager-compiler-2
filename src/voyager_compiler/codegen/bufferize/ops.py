@@ -47,6 +47,7 @@ from torch._ops import HigherOrderOperator, OpOverload
 from torch.library import Library, impl
 from torch.overrides import TorchFunctionMode
 
+from voyager_compiler.codegen.node_info import inverse_permutation
 from voyager_compiler.codegen.tiling import MemoryLevel
 
 # "DEF" creates/owns the namespace.  Keep a module-level handle alive.
@@ -612,19 +613,28 @@ def _insert_fake(src: torch.Tensor, dst: torch.Tensor) -> None:
 # ``src`` starting at element ``offsets`` (one per dim of ``src``, 0 along a
 # dim no loop walks) into on-chip tile ``dst``; ``async_store(src, dst,
 # offsets, counter)`` copies tile ``src`` into the block of ``dst`` at
-# ``offsets``.  The block is the tile's shape, its last two dims swapped
-# under a load's ``transpose``.  Each adds 1 to ``counter`` once the tile
-# has landed; the copies on one counter land in issue order.  The builders
-# issue every copy with no counter; the sync pass gives each its stream's.
+# ``offsets``.  The block is the tile's shape, read back through a load's
+# ``permutation`` (below).  Each adds 1 to ``counter`` once the tile has landed;
+# the copies on one counter land in issue order.  The builders issue every
+# copy with no counter; the sync pass gives each its stream's.
 # ``async_wait(counter, threshold)`` blocks the CPU until ``counter >=
 # threshold``.  All take a 0-d int64 ``counter`` (``None`` for a copy no pass
 # has synchronized), **return nothing**, and declare it **mutable**
 # (``Tensor(a!)`` / ``Tensor(b!)``) so the graph keeps their order.
 #
-# A load's ``pad`` starts its block that many elements before ``offsets``
-# along each dim, and the block may run past the source's end: the load
-# reads the part inside the source and fills the rest of its tile with
-# ``value`` (0 when ``None``).
+# A load may move its block as it copies it, every list one entry per dim of
+# ``src``:
+#
+# - ``permutation``: the tile is ``block.permute(permutation)`` (``None``:
+#   the block as it is), so along dim ``i`` the tile is as long as the block
+#   along ``permutation[i]``;
+# - ``padding``: the block starts that many elements before ``offsets`` along
+#   each dim, and may run past the source's end: the load reads the part
+#   inside the source and fills the rest of its tile with ``value`` (0 when
+#   ``None``).
+#
+# A load that reads every k-th element reads it through its source: a stepped
+# ``voyager.subview`` window.
 #
 # ``count`` (default: the whole tile) is how much of the block actually moves,
 # a leading region of both the block and the tile, and may be a runtime
@@ -636,8 +646,8 @@ def _insert_fake(src: torch.Tensor, dst: torch.Tensor) -> None:
 # ---------------------------------------------------------------------------
 voyager_lib.define(
     "async_load(Tensor src, Tensor(a!) dst, SymInt[] offsets, "
-    "Tensor(b!)? counter=None, bool transpose=False, SymInt[]? pad=None, "
-    "float? value=None, SymInt[]? count=None) -> ()"
+    "Tensor(b!)? counter=None, int[]? permutation=None, "
+    "SymInt[]? padding=None, float? value=None, SymInt[]? count=None) -> ()"
 )
 voyager_lib.define(
     "async_store(Tensor src, Tensor(a!) dst, SymInt[] offsets, "
@@ -645,13 +655,16 @@ voyager_lib.define(
 )
 
 
-def block_extent(tile_shape, transpose):
-    """How far does a copy's block reach along each dim of the buffer it
-    indexes?  The tile's shape, its last two dims swapped under
-    ``transpose``."""
+def block_extent(tile_shape, permutation=None):
+    """How many elements does a copy's block read along each dim of the
+    buffer it indexes?  The tile's shape, read back through the load's
+    ``permutation`` (``async_load``): the block is as long along
+    ``permutation[i]`` as the tile is along dim ``i``."""
     extent = list(tile_shape)
-    if transpose:
-        extent[-2], extent[-1] = extent[-1], extent[-2]
+    if permutation is None:
+        return extent
+    for tile_dim, source_dim in enumerate(permutation):
+        extent[source_dim] = tile_shape[tile_dim]
     return extent
 
 
@@ -690,42 +703,51 @@ def padded_load_block(offsets, sizes, pad, extents):
     return starts, moved
 
 
-def copy_block(buffer, tile, offsets, transpose=False, pad=None, count=None):
+def copy_block(
+    buffer, tile, offsets, permutation=None, padding=None, count=None
+):
     """Which memory does a copy between DRAM ``buffer`` and on-chip
     ``tile`` move, the block at ``offsets`` of ``buffer``?
 
-    A padded load moves only the part of its block inside ``buffer``
-    (``padded_load_block``) and fills the rest of its tile; a ``count``
-    cuts the block and the tile to their leading region (a transposing
-    copy moves its whole tile).  The arguments are the copy's own.
+    The block lands in ``tile`` through the load's ``permutation``
+    (``async_load``).  A padded load moves only the part of its block inside
+    ``buffer`` (``padded_load_block``) and fills the rest of its tile; a
+    ``count`` cuts the block and the tile to their leading region (a copy that
+    permutes dims moves its whole tile).  The arguments are the copy's own.
 
     Returns:
-        ``(block, landing)``: the view of ``buffer`` the copy moves and the
-        view of ``tile`` the moved data occupies.
+        ``(block, landing)``: the view of ``buffer`` the copy moves, in
+        ``buffer``'s dim order, and the view of ``tile`` the moved data
+        occupies, in that order too.
 
     Raises:
         ValueError: ``offsets`` or the tile does not have one entry per dim
             of ``buffer``.
     """
-    extent = block_extent(tile.shape, transpose)
+    extent = block_extent(tile.shape, permutation)
     if not len(offsets) == len(extent) == buffer.dim():
         raise ValueError(
             f"a copy between a {list(buffer.shape)} buffer and a "
             f"{list(tile.shape)} tile at {len(offsets)} offsets: the "
             "offsets and the tile need one entry per dim of the buffer"
         )
-    if pad is not None:
-        starts, moved = padded_load_block(offsets, extent, pad, buffer.shape)
+    if permutation is not None:
+        # The tile seen in the buffer's dim order.
+        tile = tile.permute(inverse_permutation(permutation))
+    if padding is not None:
+        starts, moved = padded_load_block(
+            offsets, extent, padding, buffer.shape
+        )
         block, landing = [], []
-        for start, size, offset, padding in zip(starts, moved, offsets, pad):
+        for start, size, offset, low in zip(starts, moved, offsets, padding):
             block.append(slice(start, start + size))
-            into = start - (offset - padding)
+            into = start - (offset - low)
             landing.append(slice(into, into + size))
         return buffer[tuple(block)], tile[tuple(landing)]
     block = buffer[
         tuple(slice(o, o + size) for o, size in zip(offsets, extent))
     ]
-    if transpose or count is None:
+    if permutation is not None or count is None:
         return block, tile
     payload = tuple(slice(0, size) for size in count)
     return block[payload], tile[payload]
@@ -757,20 +779,20 @@ def async_load(
     dst: torch.Tensor,
     offsets: Tuple[int, ...],
     counter: Optional[torch.Tensor] = None,
-    transpose: bool = False,
-    pad: Optional[Tuple[int, ...]] = None,
+    permutation: Optional[Tuple[int, ...]] = None,
+    padding: Optional[Tuple[int, ...]] = None,
     value: Optional[float] = None,
     count: Optional[Tuple[int, ...]] = None,
 ) -> None:
     if _race_check is not None:
         _race_check.before_write(dst)
-    block, landing = copy_block(src, dst, offsets, transpose, pad, count)
-    if pad is not None:
+    block, landing = copy_block(src, dst, offsets, permutation, padding, count)
+    if padding is not None:
         dst.fill_(0 if value is None else value)
-    landing.copy_(block.mT if transpose else block)
+    landing.copy_(block)
     # A padded load writes its whole tile: the fill, then the block.
     _post_copy(
-        counter, block, dst if pad is not None else landing, "async_load"
+        counter, block, dst if padding is not None else landing, "async_load"
     )
 
 
@@ -780,8 +802,8 @@ def _async_load_fake(
     dst: torch.Tensor,
     offsets: Tuple[int, ...],
     counter: Optional[torch.Tensor] = None,
-    transpose: bool = False,
-    pad: Optional[Tuple[int, ...]] = None,
+    permutation: Optional[Tuple[int, ...]] = None,
+    padding: Optional[Tuple[int, ...]] = None,
     value: Optional[float] = None,
     count: Optional[Tuple[int, ...]] = None,
 ) -> None:
@@ -824,10 +846,10 @@ COPY_OPS = (
 def copy_args(node) -> dict:
     """What are copy node ``node``'s arguments (``async_load`` /
     ``async_store``), by name?  Each argument it leaves unset takes its
-    default; ``transpose``, ``pad`` and ``value``, which only a load has,
-    read as unset on a store."""
+    default; ``permutation``, ``padding`` and ``value``, which only a load
+    has, read as unset on a store."""
     arguments = node.target._schema.arguments
-    named = {"transpose": False, "pad": None, "value": None}
+    named = {"permutation": None, "padding": None, "value": None}
     named.update(
         (a.name, a.default_value if a.has_default_value() else None)
         for a in arguments

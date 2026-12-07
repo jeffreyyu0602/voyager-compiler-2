@@ -1812,7 +1812,7 @@ class _DramReplay:
             dram = self._dram(dram_arg, env)
             numbers = {
                 k: self._value(args[k], env)
-                for k in ("offsets", "pad", "count")
+                for k in ("offsets", "padding", "count")
             }
             if any(
                 v is _UNKNOWN or v is _TENSOR for v in tree_flatten(numbers)[0]
@@ -1826,8 +1826,8 @@ class _DramReplay:
                 dram,
                 chip,
                 numbers["offsets"],
-                args["transpose"],
-                numbers["pad"],
+                args["permutation"],
+                numbers["padding"],
                 numbers["count"],
             )
             return _block_runs(block)

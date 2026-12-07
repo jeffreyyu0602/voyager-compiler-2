@@ -19,11 +19,13 @@ from torch.fx import GraphModule, Node
 from voyager_compiler.codegen.aten_classifier import is_elementwise_op
 from voyager_compiler.codegen.node_info import (
     AXES_ARG_INDEX_MAP,
+    BLOCK_QUANTIZE_OP_NAMES,
     QUANTIZE_FAMILY_OPS,
     is_depthwise_conv,
     is_fully_connected,
     is_nop,
     is_reshape_op,
+    op_name,
     quant_param_arg_nodes,
     set_gemm_layout,
     last_two_swapped,
@@ -464,6 +466,67 @@ ALLOWED_UPSTREAM_OPS: Set[any] = {
 }
 
 
+# The keyword each reshape names its shape by.
+RESHAPE_SHAPE_KEYWORD = {
+    torch.ops.aten.reshape.default: "shape",
+    torch.ops.aten.view.default: "size",
+}
+
+# The shape-only ops that name no dim and no size: each hands its input on
+# element for element.
+DIMLESS_NOPS = (
+    torch.ops.aten.alias.default,
+    torch.ops.aten.clone.default,
+    torch.ops.aten.lift_fresh_copy.default,
+    torch.ops.aten._to_copy.default,
+)
+
+
+def _keeps_last_two_dims(node: Node) -> bool:
+    """Does ``node``, an op that moves no element (``is_nop``), hand its
+    input's last two dims on as its result's last two?  Such an op computes
+    its result with those dims swapped from an input with them swapped, a
+    reshape once its shape is restated (``_remap_dim_args_after_transpose``).
+
+    A ``reshape`` or ``view`` does when the last two sizes are the same on
+    both sides; a ``squeeze`` or ``unsqueeze`` when every dim it names is
+    ahead of them; an op naming no dim and no size always.  False for an op
+    that is no ``is_nop``, and for any other one naming dims or sizes
+    (``as_strided``, a slice of the whole tensor, an ``expand`` to the same
+    shape), whose restating is not built."""
+    if not is_nop(node):
+        return False
+    source, result = node.args[0].value, node.value
+    if node.target in RESHAPE_SHAPE_KEYWORD:
+        return (
+            source.ndim >= 2
+            and result.ndim >= 2
+            and source.shape[-2:] == result.shape[-2:]
+        )
+    dim = get_arg_value(node, 1, "dim")
+    if node.target is torch.ops.aten.unsqueeze.default:
+        return dim % result.ndim < result.ndim - 2
+    if node.target is torch.ops.aten.squeeze.dim:
+        return dim % source.ndim < source.ndim - 2
+    if node.target is torch.ops.aten.squeeze.dims:
+        return all(d % source.ndim < source.ndim - 2 for d in dim)
+    return node.target in DIMLESS_NOPS
+
+
+def _every_result_read_transposed(node: Node) -> bool:
+    """Whether every result of ``node`` is read only through transposes.
+
+    Each reader of ``node`` must be a result pick (``getitem``) whose own
+    readers all swap the last two dims, so that turning ``node`` cancels
+    all of them at once."""
+    return all(
+        pick.target is operator.getitem
+        and pick.users
+        and all(swaps_last_two_dims(reader) for reader in pick.users)
+        for pick in node.users
+    )
+
+
 def find_upstream_transpose_or_param(
     node: torch.fx.Node,
 ) -> Optional[List[torch.fx.Node]]:
@@ -474,7 +537,13 @@ def find_upstream_transpose_or_param(
     A relayout op's non-data inputs are quantization tables
     (``quant_param_arg_nodes``) and are excluded; a node left with more than
     one input is a merge, not a relayout, so the walk stops -- keeping the
-    result the single chain the eliminators consume."""
+    result the single chain ``cancel_transposes`` consumes.  The walk steps
+    from a result pick (``getitem``) to the op with several results only
+    when every one of its results is read only through a transpose
+    (``_every_result_read_transposed``); it stops otherwise.  It steps
+    through an op that moves no element (a reshape, a squeeze) only when
+    the op keeps the last two dims (``_keeps_last_two_dims``): any other
+    does not compute its result transposed from a transposed input."""
     if not swaps_last_two_dims(node):
         return None
 
@@ -484,7 +553,16 @@ def find_upstream_transpose_or_param(
         if swaps_last_two_dims(curr) or curr.op == "get_attr":
             return chain + [curr]
 
-        if not (curr.target in ALLOWED_UPSTREAM_OPS or is_nop(curr)):
+        if curr.target is operator.getitem:
+            if not _every_result_read_transposed(curr.args[0]):
+                return None
+            chain.append(curr)
+            curr = curr.args[0]
+            continue
+
+        if not (
+            curr.target in ALLOWED_UPSTREAM_OPS or _keeps_last_two_dims(curr)
+        ):
             return None
 
         data_inputs = [
@@ -542,122 +620,178 @@ def _insert_transposed_input(arg: Node, model: GraphModule):
     )
 
 
+def _restate_arg(node: Node, index: int, keyword: str, value) -> None:
+    """Write ``value`` to the argument ``node`` passes at position ``index``
+    or, when it passes fewer, as ``keyword``."""
+    if len(node.args) > index:
+        node.update_arg(index, value)
+    else:
+        node.update_kwarg(keyword, value)
+
+
 def _remap_dim_args_after_transpose(node: Node) -> None:
     """Restate a node's dim-referencing arg after a cancelling
     ``transpose(-2, -1)`` around it is removed: a quantize's blocked ``axes``
-    through the inverse permutation, or a ``pad``'s pairs by swapping the last
+    through the inverse permutation, a ``pad``'s pairs by swapping the last
     two dims (pad is last-dim-first, so a last-dim-only pad grows a zero pair
-    for the second-last first)."""
+    for the second-last first), or a ``reshape`` or ``view``'s shape by
+    swapping its last two sizes (it keeps the last two dims,
+    ``_keeps_last_two_dims``)."""
     if (index := AXES_ARG_INDEX_MAP.get(node.target)) is not None:
-        rank = len(node.shape)
+        named = get_arg_value(node, index, "axes")
+        # A per-tensor quantize names no axes.
+        if named is None:
+            return
+        # The axes index the quantized input; a quantize with several
+        # results records one shape per result, not the input's.
+        rank = node.args[0].value.ndim
         swap = {rank - 2: rank - 1, rank - 1: rank - 2}
-        axes = (a % rank for a in node.args[index])
-        node.update_arg(index, tuple(swap.get(a, a) for a in axes))
+        axes = tuple(swap.get(a % rank, a % rank) for a in named)
+        _restate_arg(node, index, "axes", axes)
     elif node.target is torch.ops.aten.constant_pad_nd.default:
         pad = list(get_arg_value(node, 1, "pad"))
         while len(pad) < 4:
             pad.append(0)
         pad[0:2], pad[2:4] = pad[2:4], pad[0:2]
-        node.update_arg(1, tuple(pad))
+        _restate_arg(node, 1, "pad", tuple(pad))
+    elif (keyword := RESHAPE_SHAPE_KEYWORD.get(node.target)) is not None:
+        shape = list(get_arg_value(node, 1, keyword))
+        shape[-2:] = shape[-1], shape[-2]
+        _restate_arg(node, 1, keyword, shape)
 
 
-def eliminate_canceling_transposes(
+def _table_turned(table: Node, model: GraphModule) -> Node:
+    """How does a quantize read its region-grid lookup table ``table``
+    (``[*counts, k]``, one count per input axis, ``encode``) once its
+    input has the last two dims swapped?  A grid leaving both of those axes
+    whole serves their elements alike and is returned as it is; any other
+    is read with those two counts swapped: a constant through a view
+    (``constant_view``), a computed table through a ``permute``."""
+    shape = table.shape
+    if shape[-3] == shape[-2] == 1:
+        return table
+    rank = len(shape)
+    dims = [*range(rank - 3), rank - 2, rank - 3, rank - 1]
+    if _is_constant(table, model):
+        name = table.name + "_regions_T"
+        return constant_view(model, table, shape, dims, name)
+    with model.graph.inserting_after(table):
+        turned = model.graph.call_function(
+            torch.ops.aten.permute.default, (table, dims)
+        )
+    turned.meta["dtype"] = table.meta.get("dtype")
+    propagate_shape(turned, model)
+    return turned
+
+
+def _turn_node(
+    node: Node,
     model: GraphModule,
-    chain: List[Node],
     transposed_nodes: Dict[Node, Node],
-) -> bool:
-    """
-    Optimizes a chain like [select_3, select_2, quantize_default_1, transpose_3]
-    when there's a matching matmul-side transpose (user of chain[0]).
+    swapped_operands: Set[Node],
+) -> None:
+    """How must ``node`` read its operands to compute its result with the
+    last two dims swapped?  Rewrites it so: every operand of rank 2 or more
+    not in ``swapped_operands`` is read transposed, a lookup table as
+    ``_table_turned`` reads it, and the dims ``node`` names are restated.
 
-    Steps:
-      1. Check if the two transposes cancel (considering selects).
-      2. If yes, detach intermediate nodes and remove the redundant transpose.
-
-    Returns:
-        bool: True if optimization was applied, else False.
+    Args:
+        node: The node, rewritten in place.
+        model: The graph holding it.
+        transposed_nodes: Each operand already read transposed, mapped to
+            its transposed form; extended with those this call adds.
+        swapped_operands: Operands that already arrive swapped.
     """
+    tables = quant_param_arg_nodes(node)
+    for arg in node.all_input_nodes:
+        if arg in swapped_operands or arg.value.ndim < 2:
+            continue
+        if arg in tables:
+            node.replace_input_with(arg, _table_turned(arg, model))
+            continue
+        if arg not in transposed_nodes:
+            transposed_nodes[arg] = _insert_transposed_input(arg, model)
+        node.replace_input_with(arg, transposed_nodes[arg])
+    _remap_dim_args_after_transpose(node)
+
+
+def cancel_transposes(
+    model: GraphModule,
+    path: List[Node],
+    transposed_nodes: Dict[Node, Node],
+) -> None:
+    """Cancel the transpose ending ``path`` against the anchor starting it.
+
+    ``path`` is ``find_upstream_transpose_or_param``'s chain in graph order,
+    ``[anchor, *ops, transpose]``.  The anchor is another transpose of the
+    last two dims, or a constant, read through a view asking for it stored
+    transposed (``constant_view``).  Each op between them is rewritten to
+    compute its result transposed: it reads the anchor's input, its other
+    operands of rank 2 or more read transposed, and the dims it names are
+    restated; an op that another reader shares is first duplicated for the
+    path.  When the path passes through a result pick (``getitem``), the
+    op with several results turns once, for all its readers, and every
+    transpose reading one of its results is removed.  Nothing changes when
+    the anchor is a buffer the graph writes or another program of its set
+    writes, or when a ``select`` on the path picks a dim other than the
+    leading one.
+
+    Args:
+        model: The graph, rewritten in place.
+        path: The chain from the anchor to the transpose, in graph order.
+        transposed_nodes: Each operand already read transposed, mapped to
+            its transposed form; extended with those this call adds.
+    """
+    anchor = path[0]
+    if not (swaps_last_two_dims(anchor) or _is_constant(anchor, model)):
+        return
+
+    selects = [n for n in path if n.target == torch.ops.aten.select.int]
+    rank = len(anchor.shape)
+    if rank < len(selects) + 2 or any(
+        get_arg_value(n, 1, "dim") != 0 for n in selects
+    ):
+        return
+
     graph = model.graph
+    # A pick is read only through transposes, so the walk meets it just
+    # below the transpose it started from, or not at all.
+    if path[-2].target is operator.getitem:
+        picks = list(path[-2].args[0].users)
+        transposes = [reader for pick in picks for reader in pick.users]
+        # The op with several results ends the list, so it is never
+        # duplicated: every one of its readers turns with it.
+        turned = _duplicate_shared_nodes(graph, path[1:-2])
+    else:
+        picks = []
+        transposes = [path[-1]]
+        turned = _duplicate_shared_nodes(graph, path[1:])
 
-    up_t = chain[0]
-    down_t = chain[-1]
-    if not swaps_last_two_dims(up_t):
-        return False
-
-    # Ensure selects are on first dimension only
-    selects = [n for n in chain if n.target == torch.ops.aten.select.int]
-    rank = len(up_t.shape)
-    if rank < len(selects) + 2 or any(n.args[1] != 0 for n in selects):
-        return False
-
-    # We don't need to duplicate the upstream transpose node
-    chain = _duplicate_shared_nodes(graph, chain[1:])
-
-    # Rewrite graph to remove cancelling transposes
-    for n in chain:
-        for arg in n.all_input_nodes:
-            if arg == up_t:
-                n.replace_input_with(up_t, up_t.args[0])
-                continue
-            if arg in chain or arg.value.ndim < 2:
-                continue
-            if arg not in transposed_nodes:
-                transposed_nodes[arg] = _insert_transposed_input(arg, model)
-            n.replace_input_with(arg, transposed_nodes[arg])
-        _remap_dim_args_after_transpose(n)
+    swapped = set(turned)
+    for n in turned:
+        _turn_node(n, model, transposed_nodes, swapped)
         propagate_shape(n, model)
 
-    down_t.replace_all_uses_with(down_t.args[0])
-    graph.erase_node(down_t)
+    for pick in picks:
+        propagate_shape(pick, model)
 
-    if not up_t.users:
-        graph.erase_node(up_t)
+    erased = set(transposes)
+    for transpose in transposes:
+        transpose.replace_all_uses_with(transpose.args[0])
+        graph.erase_node(transpose)
 
-    logger.info(f"Eliminated redundant transposes: {up_t} and {down_t}")
+    if not anchor.users:
+        graph.erase_node(anchor)
+        erased.add(anchor)
 
-    return True
+    # A turned node or pick now holds what its transposed form held, and
+    # an erased node can no longer be read.
+    stale = erased | set(turned) | set(picks)
+    for operand, transposed in list(transposed_nodes.items()):
+        if operand in stale or transposed in stale:
+            del transposed_nodes[operand]
 
-
-def fold_transpose_into_constant(
-    model: GraphModule,
-    chain: List[Node],
-    transposed_nodes: Dict[Node, Node],
-) -> bool:
-    graph = model.graph
-
-    attr_node = chain[0]
-    down_t = chain[-1]
-    if attr_node.op != "get_attr" or attr_node.target in state_buffers(model):
-        return False
-
-    # Ensure selects are on first dimension only
-    selects = [n for n in chain if n.target == torch.ops.aten.select.int]
-    rank = len(attr_node.shape)
-    if rank < len(selects) + 2 or any(n.args[1] != 0 for n in selects):
-        return False
-
-    # We don't need to duplicate the transpose node
-    chain = _duplicate_shared_nodes(model.graph, chain[1:])
-
-    for n in chain:
-        for arg in n.all_input_nodes:
-            if arg in chain or arg.value.ndim < 2:
-                continue
-            if arg not in transposed_nodes:
-                transposed_nodes[arg] = _insert_transposed_input(arg, model)
-            n.replace_input_with(arg, transposed_nodes[arg])
-        _remap_dim_args_after_transpose(n)
-        propagate_shape(n, model)
-
-    down_t.replace_all_uses_with(down_t.args[0])
-    graph.erase_node(down_t)
-
-    if not attr_node.users:
-        graph.erase_node(attr_node)
-
-    logger.info(f"Folded {down_t} into constant: {attr_node}")
-
-    return True
+    logger.info(f"Cancelled {transposes} against {anchor}")
 
 
 def _duplicate_shared_nodes(
@@ -718,14 +852,15 @@ def _insert_transpose_op(
     dq = chain[-1]
     selects = [n for n in chain if n.target == torch.ops.aten.select.int]
     if dq.target != torch.ops.quantized_ops.dequantize.default or any(
-        n.args[1] != 0 for n in selects
+        get_arg_value(n, 1, "dim") != 0 for n in selects
     ):
         dq = None
     else:
         # Every head shares the decode, so give this GEMM one of its own to
         # turn; once all of them are turned the copies are identical again and
-        # ``deduplicate_nodes`` folds them back.
-        chain = _duplicate_shared_nodes(model.graph, chain)
+        # ``deduplicate_nodes`` folds them back.  The GEMM ends the list so
+        # that the operand it reads is copied too when another op reads it.
+        chain = _duplicate_shared_nodes(model.graph, [*chain, user])[:-1]
         dq = chain[0]
 
     # Transpose what the decode reads, or what the GEMM reads if there is none.
@@ -742,13 +877,7 @@ def _insert_transpose_op(
     consumer.replace_input_with(src, new_node)
 
     if dq is not None:
-        for arg in list(dq.all_input_nodes):
-            if arg is new_node or arg.value.ndim < 2:
-                continue
-            if arg not in transposed_nodes:
-                transposed_nodes[arg] = _insert_transposed_input(arg, model)
-            dq.replace_input_with(arg, transposed_nodes[arg])
-        _remap_dim_args_after_transpose(dq)
+        _turn_node(dq, model, transposed_nodes, {new_node})
         # The decode -- and every select over it -- now hands on a transposed
         # tensor, which is the one the GEMM wanted.
         for n in chain:
@@ -761,8 +890,7 @@ def _insert_transpose_op(
     node_order = {n: i for i, n in enumerate(model.graph.nodes)}
     path = sorted(path, key=lambda n: node_order[n])
 
-    eliminate_canceling_transposes(model, path, transposed_nodes)
-    fold_transpose_into_constant(model, path, transposed_nodes)
+    cancel_transposes(model, path, transposed_nodes)
 
 
 def _node_layout(node: Node, gemm_weight: str, gemv_weight: str) -> str:
@@ -949,7 +1077,9 @@ class _Reader:
         op: The reading op.
         kind: ``"gemv"`` or ``"gemm"`` for a matrix-vector or matrix-matrix
             GEMM reading the constant as its weight or the weight's scale,
-            which transposes it in its load; None for any other op.
+            directly or through a block quantize whose codes and scales are
+            the GEMM's weight and scale; the GEMM's load, or the quantize's,
+            transposes it.  None for any other op.
     """
 
     def __init__(self, graph, constant, view, op):
@@ -959,11 +1089,21 @@ class _Reader:
         self.op = op
         self.form = None if view is None else _view_form(constant, view)
         operand = constant if view is None else view
+        gemm, read = op, {operand}
+        if op_name(op) in BLOCK_QUANTIZE_OP_NAMES and op.args[0] is operand:
+            # A weight quantized at run time reaches its GEMM as the
+            # quantize's results.
+            read = set(op.users)
+            gemms = {user for piece in op.users for user in piece.users}
+            gemm = next(iter(gemms)) if len(gemms) == 1 else None
         self.kind = None
-        if (is_linear(op) or is_matmul(op)) and operand is not op.args[0]:
-            weight = get_arg_value(op, 1, "weight")
-            if operand is weight or op.kwargs.get("weight_scale") is operand:
-                self.kind = "gemv" if is_fully_connected(op) else "gemm"
+        if gemm is None or not (is_linear(gemm) or is_matmul(gemm)):
+            return
+        if gemm.args[0] in read:
+            return
+        weight = get_arg_value(gemm, 1, "weight")
+        if weight in read or gemm.kwargs.get("weight_scale") in read:
+            self.kind = "gemv" if is_fully_connected(gemm) else "gemm"
 
 
 def _view_form(constant: Node, view: Node):

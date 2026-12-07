@@ -69,7 +69,10 @@ from voyager_compiler.codegen.node_info import (
     composed_window_offset,
     index_write,
     is_nop,
+    names_before_write,
+    reads_before_write,
     store_destination,
+    viewed_buffer,
 )
 from voyager_compiler.shape_prop import (
     fetch_attr,
@@ -151,6 +154,29 @@ def _leading_unit_dims(shape, dim) -> bool:
     return all(s == 1 for s in shape[:dim])
 
 
+def _read_past_store(source: Node, node: Node) -> bool:
+    """Whether a write into the buffer ``source`` names stands between
+    ``node``, a piece of ``source`` a host op takes, and a read of ``node``: a
+    store into a name of the buffer, or a ``cond`` taking one, which may write
+    it in place (``_store_cond``).  As a window of the buffer, ``node`` would
+    show the read the written contents; as the host op it is, it copies them
+    where it stands."""
+    root = _buffer_root(source)
+    if root is None:
+        return False
+    order = {n: i for i, n in enumerate(node.graph.nodes)}
+    writes = [
+        order[user]
+        for name in names_before_write(root)
+        for user in name.users
+        if order[user] > order[node]
+        and (store_destination(user) is name or user.target is _COND)
+    ]
+    return bool(writes) and any(
+        order[reader] > min(writes) for reader in reads_before_write(node)
+    )
+
+
 def _fold_select(model: GraphModule, node: Node) -> None:
     source, dim, index = node.args
     value = getattr(source, "value", None)
@@ -163,6 +189,8 @@ def _fold_select(model: GraphModule, node: Node) -> None:
     # of the selected one makes the bytes several disjoint runs, which one
     # window cannot express.
     if shape[dim] == 1 or not _leading_unit_dims(shape, dim):
+        return
+    if _read_past_store(source, node):
         return
     offsets = [0] * len(shape)
     offsets[dim] = index
@@ -201,6 +229,8 @@ def _fold_split(model: GraphModule, node: Node) -> None:
         u.op != "call_function" or u.target is not operator.getitem
         for u in users
     ):
+        return
+    if any(_read_past_store(source, user) for user in users):
         return
 
     graph = model.graph
@@ -259,6 +289,8 @@ def _fold_slice(model: GraphModule, node: Node) -> None:
         store_destination(user) is node for user in node.users
     )
     if not written and (step != 1 or not _leading_unit_dims(shape, dim)):
+        return
+    if _read_past_store(source, node):
         return
     offsets = [0] * len(shape)
     offsets[dim] = start
@@ -599,20 +631,6 @@ def _redirect(graph, storage: Node, window: Node, before: Node) -> Node:
     return dest
 
 
-def _names_of(buffer: Node) -> list:
-    """``buffer`` and every view that names its bytes, transitively."""
-    names, frontier = [buffer], [buffer]
-    while frontier:
-        node = frontier.pop()
-        for user in node.users:
-            if (user.target is _SUBVIEW or is_nop(user)) and (
-                user.args[0] is node
-            ):
-                names.append(user)
-                frontier.append(user)
-    return names
-
-
 def _space(buffer: Node) -> int:
     """The memory level a buffer root lives in: an ``alloc``'s level
     argument; an input or a weight is in DRAM."""
@@ -660,34 +678,27 @@ def _buffer_root(node: Node) -> Optional[Node]:
     return None
 
 
-def _read_after(gm: GraphModule, root: Node, node: Node) -> bool:
-    """Whether anything reads buffer ``root``, under any name, after
-    ``node``; a store into one of its names (``store_destination``)
-    reads nothing."""
-    order = {n: i for i, n in enumerate(gm.graph.nodes)}
-    return any(
-        order[user] > order[node] and store_destination(user) is not name
-        for name in _names_of_buffer(gm, root)
-        for user in name.users
-    )
-
-
 def _store_scatter(gm: GraphModule, node: Node, writable) -> None:
     """Make scatter ``node`` (``FUNCTIONAL_WRITES``) a store into the buffer
-    its input names, when that buffer is one the graph may write -- an
-    ``alloc`` it made, or a buffer or input of ``writable``, by target --
-    and nothing reads its old contents after ``node``: an ``index_put_``
-    of the same indices, or a ``copy_`` into the window a ``slice`` /
-    ``select`` names.  Its result is the buffer then.  Any other scatter
-    stays a host op computing the new contents into storage of its own."""
+    its input names, when that buffer is one the graph may write -- an ``alloc``
+    it made, or a buffer or input of ``writable``, by target -- and nothing
+    reads its old contents, under any name (``reads_before_write``), after
+    ``node``: an ``index_put_`` of the same indices, or a ``copy_`` into the
+    window a ``slice`` / ``select`` names.  Its result is the buffer then.  Any
+    other scatter stays a host op computing the new contents into storage of its
+    own."""
     base, *rest = node.args
     root = _buffer_root(base)
-    if (
-        root is None
-        or (root.target is not _ALLOC and root.target not in writable)
-        or _read_after(gm, root, node)
+    if root is None or (
+        root.target is not _ALLOC and root.target not in writable
     ):
         return
+    order = {n: i for i, n in enumerate(gm.graph.nodes)}
+    if any(
+        order[reader] > order[node] for reader in reads_before_write(root, node)
+    ):
+        return
+    _copy_host_views(gm, root, node)
     graph = gm.graph
     if node.target is _INDEX_PUT:
         with graph.inserting_before(node):
@@ -815,11 +826,12 @@ def _fold_copy(model: GraphModule, node: Node) -> None:
     first_store = min(storage.users, key=order.__getitem__)
     if any(
         order[user] > order[first_store]
-        for name in _names_of(root)
+        for name in names_before_write(root, node)
         for user in name.users
         if user is not node
     ):
         return
+    _copy_host_views(model, root, first_store)
     _redirect(graph, storage, dst, before=first_store)
     node.replace_all_uses_with(dst)
     graph.erase_node(node)
@@ -913,17 +925,55 @@ def _scalar_copy(node, before: Node, scope, copies: dict):
     return copies[node]
 
 
-def _names_of_buffer(gm: GraphModule, root: Node) -> list:
-    """Every name ``root``'s buffer has in ``gm``: each ``get_attr`` of the
-    same target, when it is one, and their views."""
-    roots = [root]
-    if root.op == "get_attr":
-        roots = [
-            n
-            for n in gm.graph.nodes
-            if n.op == "get_attr" and n.target == root.target
-        ]
-    return [name for r in roots for name in _names_of(r)]
+def _aliases_its_operand(node: Node) -> bool:
+    """Whether torch runs ``node`` as a view of its operand -- an ATen op
+    whose result aliases an input (``permute``, a strided ``slice``) --
+    while the program gives its result a buffer of its own
+    (``viewed_buffer``): the host copies the operand there."""
+    schema = getattr(node.target, "_schema", None)
+    if node.op != "call_function" or schema is None:
+        return False
+    aliases = any(
+        ret.alias_info is not None and not ret.alias_info.is_write
+        for ret in schema.returns
+    )
+    return aliases and viewed_buffer(node) is None
+
+
+def _copy_host_views(gm: GraphModule, root: Node, write: Node) -> None:
+    """Keep the old contents of ``root``'s buffer, which a fold now writes
+    in place at ``write``, in each host copy taken of them before it.
+
+    The program copies a host op's operand into a buffer of its own where the op
+    stands (``_aliases_its_operand``), but the executed graph runs the op as
+    torch's view of the buffer, which would show the new contents to a reader
+    after ``write``.  Such an op's readers read a clone of its result instead
+    (of each piece, for an op of several results such as ``split``): a copy in
+    the executed graph, and in the program a name of the same buffer
+    (``is_nop``)."""
+    graph = gm.graph
+    order = {n: i for i, n in enumerate(graph.nodes)}
+    for name in names_before_write(root, write):
+        for user in list(name.users):
+            if order[user] > order[write] or not _aliases_its_operand(user):
+                continue
+            pieces = [user]
+            if isinstance(getattr(user, "value", None), (list, tuple)):
+                pieces = [p for p in user.users if p.target is operator.getitem]
+            for piece in pieces:
+                readers = list(piece.users)
+                if not any(order[reader] > order[write] for reader in readers):
+                    continue
+                with graph.inserting_after(piece):
+                    copy = graph.call_function(
+                        _CLONE,
+                        (piece,),
+                        {"memory_format": torch.contiguous_format},
+                    )
+                set_node_value(copy, piece.value.clone())
+                copy.meta["dtype"] = piece.meta.get("dtype")
+                for reader in readers:
+                    reader.replace_input_with(piece, copy)
 
 
 def _fold_index_put(gm: GraphModule, node: Node) -> None:
@@ -980,12 +1030,13 @@ def _fold_index_put(gm: GraphModule, node: Node) -> None:
         first_store = min(storage.users, key=order.__getitem__)
         redirect = not any(
             order[first_store] < order[user] < order[node]
-            for name in _names_of_buffer(gm, root)
+            for name in names_before_write(root, node)
             for user in name.users
         )
     # The window stands in the layer that stores into it, just before its
     # first store, and a runtime start is recomputed there.
     anchor = first_store if redirect else node
+    _copy_host_views(gm, root, anchor)
     scope = anchor.meta.get("scope")
     start = _scalar_copy(start, anchor, scope, {})
     # A ``get_attr`` belongs to no layer: one standing later moves to the top.

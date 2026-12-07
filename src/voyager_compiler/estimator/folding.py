@@ -264,7 +264,7 @@ class Structure:
             t = node.target
             if t is WHILE_LOOP:
                 raise Unsupported("nested while_loop")
-            if t is _ASYNC_LOAD and copy_args(node)["pad"] is not None:
+            if t is _ASYNC_LOAD and copy_args(node)["padding"] is not None:
                 self.padded_loads.append(node)
             if t is COND:
                 self.sinks.append(node.args[0])
@@ -437,10 +437,10 @@ class Structure:
         """The extents padded ``async_load`` ``load`` moves along each dim
         for iterations ``[lo, hi)`` (``padded_load_block``)."""
         args = copy_args(load)
-        sizes = block_extent(_shape(args["dst"]), args["transpose"])
+        sizes = block_extent(_shape(args["dst"]), args["permutation"])
         offsets = [self._value(o, envv, lo, hi) for o in args["offsets"]]
         _, moved = padded_load_block(
-            offsets, sizes, args["pad"], _shape(args["src"])
+            offsets, sizes, args["padding"], _shape(args["src"])
         )
         return moved
 

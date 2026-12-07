@@ -27,6 +27,7 @@ from voyager_compiler.codegen.node_info import (
     ancestors,
     gemm_layout,
     get_dtype_width,
+    last_two_swapped,
     reads_kmajor,
     swaps_last_two_dims,
     weight_transforms,
@@ -540,7 +541,8 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             dtype=kernel.dtypes[placeholder],
             logical_dtype=kernel.logical[placeholder],
         )
-        spec.transposed = transposed
+        if transposed:
+            spec.permutation = tuple(last_two_swapped(len(spec.tile_sizes)))
         spec.repeat = self.repeat.get(role)
         return spec
 
@@ -764,7 +766,7 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             if source.op != "placeholder":
                 continue
             spec = self._operand_spec(source, role, tile)
-            if spec.transposed:
+            if spec.permutation is not None:
                 loads.append((load_role, role, spec))
         if not loads:
             return ()

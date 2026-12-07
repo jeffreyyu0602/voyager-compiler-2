@@ -485,9 +485,16 @@ class RuntimeModel(ABC):
         bytes_break_ties: Latencies within the runtime tolerance count as
             equal and the fewer DRAM bytes win (``pick``); else latency
             alone decides every search and every merge.
+        moving_loads: The target's DMA load of a kernel input does the data
+            moves on it (``is_data_move``: a slice, a permute, a constant
+            pad) as it copies, so a kernel takes every such move on a value
+            it loads and a group reads a moved input as its load (fusion
+            README, Layout ops).  Off, a move stays a host op, but for the
+            ones every target takes (``_Grouping._matrix_views``).
     """
 
     bytes_break_ties = True
+    moving_loads = False
 
     def __init__(self, config):
         self.config = config

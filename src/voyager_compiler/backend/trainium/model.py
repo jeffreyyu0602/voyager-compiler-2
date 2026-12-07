@@ -45,6 +45,7 @@ from collections import Counter
 import torch
 
 from voyager_compiler.codegen.node_info import (
+    inverse_permutation,
     is_fully_connected,
     is_pooling,
     op_name,
@@ -397,8 +398,11 @@ class TrainiumModel(RuntimeModel):
             depth, other, scales, _ = mx[spec.name]
             return self.mx_dma_ns(depth, other, scales)
         tile = tuple(spec.tile_sizes)
-        if getattr(spec, "transposed", False):
-            tile = tile[:-2] + (tile[-1], tile[-2])
+        order = getattr(spec, "permutation", None)
+        if order is not None:
+            # The tile as stored: dim ``d`` of the input is tile dim
+            # ``inverse[d]``.
+            tile = tuple(tile[i] for i in inverse_permutation(order))
         rows, cols = rows_cols(tile)
         count = _dma_count(tile, full, self.config.partitions)
         copies = 1

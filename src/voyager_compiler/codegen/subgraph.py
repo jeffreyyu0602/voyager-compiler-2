@@ -14,12 +14,14 @@ from torch.fx.node import map_arg
 from transformers.utils.import_utils import is_torch_greater_or_equal
 
 from voyager_compiler.codegen.iteration_space import (
+    NormalizationConfig,
     NormalizationError,
     normalize_group,
 )
 from voyager_compiler.codegen.node_info import (
     NORM_OPS,
     is_nop,
+    kernel_inputs,
     is_reshape_op,
     swaps_last_two_dims,
 )
@@ -32,6 +34,10 @@ from voyager_compiler.shape_prop import (
     propagate_shape,
     set_node_value,
 )
+
+# ``Node.meta`` key of a normalized group's call: its
+# ``NormalizationResult`` (``create_and_insert_subgraph``).
+NORMALIZED_META = "normalized"
 
 
 def copy_graph_module(
@@ -74,26 +80,26 @@ def copy_graph_module(
 
 
 # Stamped on a placeholder of an exported nest: the position, among the
-# replaced node's ``all_input_nodes``, of the operand it stands for.  Set at
-# export, before unused placeholders are erased, so a splice binds each
-# remaining placeholder to its own operand.
+# replaced node's inputs (``kernel_inputs``), of the operand it stands for.
+# Set at export, before unused placeholders are erased, so a splice binds
+# each remaining placeholder to its own operand.
 KERNEL_INPUT = "kernel_input"
 
 
 def placeholder_operands(replacement, source):
     """Which operand of ``source`` does each placeholder of ``replacement``
     stand for?  A placeholder stamped with ``KERNEL_INPUT`` stands for the
-    operand at that position of ``source.all_input_nodes``.  When none is
-    stamped, the placeholders stand for the operands in order, and any
-    placeholder past the last operand stands for ``None`` (an optional
-    operand the call leaves out).
+    operand at that position of ``source``'s inputs (``kernel_inputs``).  When
+    none is stamped, the placeholders stand for the operands in order, and any
+    placeholder past the last operand stands for ``None`` (an optional operand
+    the call leaves out).
 
     Raises:
         ValueError: Only some placeholders are stamped, or one names a
             position ``source`` has no operand at.
     """
     placeholders = [n for n in replacement.graph.nodes if n.op == "placeholder"]
-    operands = source.all_input_nodes
+    operands = kernel_inputs(source)
     stamped = [p for p in placeholders if KERNEL_INPUT in p.meta]
     if not stamped:
         padded = operands + [None] * (len(placeholders) - len(operands))
@@ -338,7 +344,7 @@ def create_and_insert_subgraph(
     nodes: List[Node],
     model: torch.nn.Module,
     node_order: Dict[Node, int] = None,
-    normalize_iteration_space: bool = False,
+    normalization: Optional[NormalizationConfig] = None,
     results: Optional[List[Node]] = None,
 ) -> Node:
     """Outline ``nodes`` into a submodule of ``model`` called where the last
@@ -348,8 +354,10 @@ def create_and_insert_subgraph(
         nodes: The nodes to outline; sorted in place into program order.
         model: The module whose graph holds them.
         node_order: Each node's position in the graph; computed if ``None``.
-        normalize_iteration_space: Whether to normalize the group to its
-            anchor's iteration space, leaving it unfused if it cannot.
+        normalization: How to normalize the group to its anchor's iteration
+            space (``normalize_group``), leaving it unfused if it cannot; its
+            ``NormalizationResult`` is recorded on the call as
+            ``meta[NORMALIZED_META]``.  ``None`` leaves the group as it is.
         results: The nodes whose values the call returns, each read through
             a ``getitem`` when there are several; ``None`` for the last
             node's alone.
@@ -408,9 +416,11 @@ def create_and_insert_subgraph(
 
     # Normalize the fused submodule to the anchor's iteration space; leave
     # the group unfused if it cannot share one iteration space.
-    if normalize_iteration_space:
+    if normalization is not None:
         try:
-            normalize_group(model, new_node)
+            new_node.meta[NORMALIZED_META] = normalize_group(
+                model, new_node, normalization
+            )
         except NormalizationError:
             # Each result's readers read it again, the picks of several
             # results first.

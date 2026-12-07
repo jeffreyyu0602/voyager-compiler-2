@@ -13,10 +13,10 @@ build's numerics and replays recorded decisions; this script takes only its
 
 Usage (from the repo root, in the Voyager env)::
 
-    python test/ci/trainium.py <output_dir> \\
+    python test/models/trainium.py <output_dir> \\
         --neuron_env <script> [--jobs 3] [--cores 32-63] [--only SUBSTR] \\
         [--neff] [--trace] [--device --run_point <script>]
-    python test/ci/trainium.py --list
+    python test/models/trainium.py --list
 
 Every step but the build runs in the Neuron SDK environment, which
 ``--neuron_env`` names: a shell script the CI sources to activate the SDK's
@@ -543,7 +543,7 @@ def main():
         action="append",
         metavar="SUBSTR",
         help="run only the points whose label it selects (repeatable; "
-        "matched as test/ci/voyager.py matches)",
+        "matched as test/models/voyager.py matches)",
     )
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--jobs", type=int, default=3)

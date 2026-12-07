@@ -37,7 +37,7 @@ from transformers import (
     LlamaForCausalLM,
 )
 
-_REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+_REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(_REPO, "scripts"))
 sys.path.append(os.path.join(_REPO, "examples", "language_modeling"))
 

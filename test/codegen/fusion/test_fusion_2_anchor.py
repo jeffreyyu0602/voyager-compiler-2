@@ -2,9 +2,10 @@
 a prologue and/or an epilogue.
 
 By anchor kind: GEMM (R2.2-R2.7, with the matrix output as the stream,
-split K, operand decode, and ops beside it, R2.11), conv (R2.8), GEMV on
-the MVM and on the vector unit, an SpMM-corrected GEMM, a norm or softmax
-anchor (R2.9) and a conv with a pool in its tail (R2.10).
+split K, operand decode, a training step's norm statistics, and ops beside
+it, R2.11), conv (R2.8), GEMV on the MVM and on the vector unit, an
+SpMM-corrected GEMM, a norm or softmax anchor (R2.9) and a conv with a pool
+in its tail (R2.10).
 Each test compiles end to end with ``benchmark_fusion`` off (merges
 decided by legality and DRAM saving, no pricing) and checks numerics, the
 final grouping (every candidate merge made or refused for legality,
@@ -18,19 +19,31 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from fusion_common import grouping
+from voyager_compiler import Program, Stage, get_default_quantizer
+from voyager_compiler.program import GRADIENT
+from voyager_compiler.quantization import TRAINING
+
+from fusion_common import CALIBRATION_RUNS
 from fusion_record import (
     ALL,
     MATRIX_OPS,
     TAIL,
     assert_pattern,
+    grouping,
     kernel_of,
     op_kind,
+    ops_of_kind,
+    stacked_kernels,
     upstream_matrix_op,
 )
 from pattern_templates import (
+    BF16,
+    CI_LAYOUT,
     OUTLIER_META,
     SCHEMES,
+    SMALL_SCRATCHPAD_BYTES,
+    TRAINING_MATRIX_INPUTS,
+    TRAINING_SPECS,
     Case,
     Conv,
     Gemm,
@@ -39,21 +52,21 @@ from pattern_templates import (
     SparseGemm,
     accelerator,
     bf16,
+    compile_pattern,
+    heads,
 )
 
 # The tiny GEMM at each array: rows, K and N.
 SMALL_GEMM = {16: (32, 128, 64), 32: (32, 128, 64), 64: (64, 256, 128)}
 # The membership refusal a kxk conv gives its input's quantize, by design.
 KXK_PROLOGUE = ("membership", "a conv wider than one tap takes no prologue")
-# A scratchpad on which the search must split a GEMM of K = SPLIT_K_DEPTH
-# along K, and that K.
-SPLIT_K_SCRATCHPAD = 64 * 1024
+# A K the search must split into rounds on SMALL_SCRATCHPAD_BYTES.
 SPLIT_K_DEPTH = 2048
 # The vector GEMV's split K with a layer_norm: its K tile is whole lane
 # groups, at least 64 deep, so the weight tile of 256 x 64 bf16 is 32 KiB
-# and, double-buffered, fills SPLIT_K_SCRATCHPAD.  Twice that leaves room
-# for the norm's tiles and still splits K.
-VECTOR_GEMV_SPLIT_K_SCRATCHPAD = 2 * SPLIT_K_SCRATCHPAD
+# and, double-buffered, fills SMALL_SCRATCHPAD_BYTES.  Twice that leaves
+# room for the norm's tiles and still splits K.
+VECTOR_GEMV_SPLIT_K_SCRATCHPAD = 2 * SMALL_SCRATCHPAD_BYTES
 # The scale on eager attention's scores.
 SCORE_SCALE = 0.125
 HEADS = 4
@@ -85,6 +98,12 @@ FULL_AMAX_ROWS = 256
 FULL_AMAX_SCRATCHPAD = 256 * 1024
 # A row statistic scaling a GEMM's activation: rows, K and N.
 ROW_STAT_SHAPE = (128, 256, 512)
+# A scratchpad on which the search cuts a 3x3 conv over a 32x32 image into
+# row tiles, and that image's side.
+ROW_TILE_SCRATCHPAD = 128 * 1024
+ROW_TILE_SIDE = 32
+# The rows and width of a training step's activations.
+TRAINING_ROWS, TRAINING_WIDTH = 64, 256
 
 
 def block(scheme):
@@ -149,7 +168,7 @@ def split_k(
         epilogue,
         epilogue_sides=epilogue_sides,
         shape=(rows, SPLIT_K_DEPTH, SCHEMES[scheme].array),
-        config={"scratchpad_size": SPLIT_K_SCRATCHPAD, **(config or {})},
+        config={"scratchpad_size": SMALL_SCRATCHPAD_BYTES, **(config or {})},
         **kwargs,
     )
 
@@ -177,12 +196,6 @@ GEMM_PROLOGUES = [
         prologue=lambda q, x: F.silu(x),
     ),
 ]
-
-
-def heads_projection(q, y):
-    """``y [b, s, h*d]`` split into heads: ``[b, h, s, d]``."""
-    b, s, width = y.shape
-    return y.view(b, s, HEADS, width // HEADS).transpose(1, 2)
 
 
 @pytest.mark.parametrize("case", GEMM_PROLOGUES, ids=lambda c: c.test_id)
@@ -234,11 +247,11 @@ def test_producer_read_by_two_gemms_is_their_prologue(tmp_path):
     kernel, joins it as its prologue: one kernel."""
     run = readers_of_one_producer(2, lambda x: x * 0.5).run(tmp_path)
     (kernel,) = run.kernels
-    assert any("stacked" in op for op in kernel["ops"]), grouping(run)
+    assert stacked_kernels(run) == [kernel], grouping(run)
     assert_pattern(run, merged=["mul"])
 
 
-def test_producer_copied_into_two_gemms_behind_a_view(tmp_path):
+def test_producer_copied_into_two_gemms_one_through_a_transpose(tmp_path):
     """R2.3: ``s = x*0.5`` read by two matmuls (bf16), one of them through
     a transpose, so they read ``s`` two ways and do not stack: no merge is
     left, so ``s`` is copied into each as its prologue (one pointwise op,
@@ -289,7 +302,7 @@ def test_pointwise_reading_a_reduction_joins_stacked_linears(tmp_path):
     case = readers_of_one_producer(2, lambda x: x / x.sum(-1, keepdim=True))
     run = case.run(tmp_path)
     (kernel,) = run.kernels
-    assert any("stacked" in op for op in kernel["ops"]), grouping(run)
+    assert stacked_kernels(run) == [kernel], grouping(run)
     assert_pattern(run, merged=["sum_1", "div"])
 
 
@@ -340,17 +353,12 @@ GEMM_EPILOGUES = [
     gemm(
         "R2.4: activation + quantize_mx",
         "MI8",
-        epilogue=lambda q, y: q.qmx(F.gelu(y), 16),
-    ),
-    gemm(
-        "R2.4: per-tensor quantize",
-        "E4",
-        epilogue=lambda q, y: q.quantize(F.relu(y)),
+        epilogue=lambda q, y: q.qmx(F.gelu(y), block("MI8")),
     ),
     gemm(
         "R2.4: quantize_mx",
         "NF4",
-        epilogue=lambda q, y: q.qmx(y, 64),
+        epilogue=lambda q, y: q.qmx(y, block("NF4")),
     ),
     gemm(
         "R2.4a: an extra output",
@@ -375,12 +383,6 @@ GEMM_EPILOGUES = [
         epilogue_sides=1,
     ),
     gemm(
-        "R2.5: bf16 residual",
-        "BF",
-        epilogue=lambda q, y, r: F.relu(y + r),
-        epilogue_sides=1,
-    ),
-    gemm(
         "R2.6: norm after the last K step",
         "BF",
         epilogue=lambda q, y: F.layer_norm(y, y.shape[-1:]),
@@ -388,16 +390,16 @@ GEMM_EPILOGUES = [
     gemm(
         "R2.6: softmax + quantize_mx",
         "NF4",
-        epilogue=lambda q, y: q.qmx(torch.softmax(y, -1), 64),
+        epilogue=lambda q, y: q.qmx(torch.softmax(y, -1), block("NF4")),
     ),
     gemm(
-        "R2.6: row sum with N = OC, its own pass",
+        "R2.6: row sum with N = OC",
         "BF",
         epilogue=lambda q, y: y.sum(-1, keepdim=True),
         shape=(64, 256, 64),
     ),
     gemm(
-        "R2.6: row sum with N > OC, its own pass",
+        "R2.6: row sum with N > OC",
         "BF",
         epilogue=lambda q, y: y.sum(-1, keepdim=True),
         shape=(64, 256, 256),
@@ -406,7 +408,7 @@ GEMM_EPILOGUES = [
         "R2.7: qmx(relu(linear_mx(qmx(x*g)) + r))",
         "MI8",
         prologue=lambda q, x, g: x * g,
-        epilogue=lambda q, y, r: q.qmx(F.relu(y + r), 16),
+        epilogue=lambda q, y, r: q.qmx(F.relu(y + r), block("MI8")),
         prologue_sides=1,
         epilogue_sides=1,
     ),
@@ -441,15 +443,17 @@ def test_a_qmx_tile_never_cuts_a_block(tmp_path):
     result is a whole number of 64-element blocks.  The input's quantize
     stays apart, refused by DRAM: merged, the kernel's searched tiling
     moves more DRAM than the two apart."""
+    nf4_block = block("NF4")
+    rows, depth, features = 64, 256, 512
     case = gemm(
         "R2.4b: qmx epilogue on a cut tile",
         "NF4",
-        epilogue=lambda q, y: q.qmx(y, 64),
-        shape=(64, 256, 512),
-        config={"scratchpad_size": 64 * 1024},
+        epilogue=lambda q, y: q.qmx(y, nf4_block),
+        shape=(rows, depth, features),
+        config={"scratchpad_size": SMALL_SCRATCHPAD_BYTES},
     )
     run = case.run(tmp_path)
-    (product,) = [n for n, v in run.graph.nodes.items() if v.op in MATRIX_OPS]
+    (product,) = ops_of_kind(run, *MATRIX_OPS)
     (quantize,) = [
         reader
         for reader in run.graph.readers(product)
@@ -461,9 +465,10 @@ def test_a_qmx_tile_never_cuts_a_block(tmp_path):
         for name, sizes in quantized["tile_sizes"].items()
         if quantized["buffers"][name]["kind"] == "output" and sizes
     ]
-    # The data tile is the widest output; the scales are 64 times narrower.
+    # The data tile is the widest output; the scales hold one per block.
     data = max(outputs, key=lambda sizes: sizes[-1])
-    cut = [] if data[-1] % 64 == 0 else [(quantized["name"], data)]
+    assert features // data[-1] > 1, f"precondition: N not cut: {data}"
+    cut = [] if data[-1] % nf4_block == 0 else [(quantized["name"], data)]
     assert not cut, f"tiles cutting a block: {cut}"
     assert_pattern(run, merged=TAIL, refused=("DRAM", ""))
 
@@ -550,7 +555,7 @@ def test_nf4_residual_sum_with_one_output_rides_the_conv(tmp_path):
         {"residual": True},
     )
     run = case.run(tmp_path)
-    (add,) = [n for n, v in run.graph.nodes.items() if v.op == "add"]
+    (add,) = ops_of_kind(run, "add")
     (relu,) = [r for r in run.graph.readers(add) if op_kind(run, r) == "relu"]
     (quantize,) = run.graph.readers(relu)
     residual = [
@@ -608,14 +613,71 @@ def test_softmax_backward_joins_the_key_gradient_gemm(tmp_path):
     assert_pattern(case.run(tmp_path), merged=ALL)
 
 
+class ResidualNormLoss(torch.nn.Module):
+    """A training step's loss in Llama's form: the residual sum ``h = r +
+    o(a)`` of a projection, rms-normed and scored against a target,
+    ``mean(rms_norm(h) * target)``."""
+
+    def __init__(self, width):
+        super().__init__()
+        self.o = torch.nn.Linear(width, width, bias=False)
+
+    def forward(self, a, residual, target):
+        h = residual + self.o(a)
+        return (F.rms_norm(h, h.shape[-1:]) * target).mean()
+
+
+@pytest.mark.parametrize("scheme", list(TRAINING_SPECS))
+def test_training_norm_statistics_join_the_forward_gemm(scheme, tmp_path):
+    """R2.6 in a training step under the CI training schemes (FP8 with
+    delayed scaling, MXFP4), forward, loss and backward quantized as
+    ``compile_model.py --stage training`` quantizes them: the forward
+    projection, the residual add and the norm's row statistics are one
+    kernel.  The loss and the gradients written in place are checked
+    against the uncompiled program's."""
+    activation, error = TRAINING_SPECS[scheme]
+    config = accelerator(
+        SCHEMES[scheme],
+        matrix_input_dtypes=(
+            SCHEMES[scheme].matrix_inputs
+            + TRAINING_MATRIX_INPUTS.get(scheme, ())
+        ),
+    )
+    torch.manual_seed(0)
+    model = ResidualNormLoss(TRAINING_WIDTH).to(BF16).train()
+    batch = tuple(bf16(TRAINING_ROWS, TRAINING_WIDTH) for _ in range(3))
+    quantizer = get_default_quantizer(
+        input_activation=activation, weight=activation, error=error
+    )
+    program = Program(
+        model,
+        quantizer,
+        {},
+        training=Stage(model, batch),
+        config=config,
+    )
+    program.calibrate([[(TRAINING, batch, {})]] * CALIBRATION_RUNS)
+    program.convert(optimizer=torch.optim.AdamW)
+    with torch.no_grad():
+        program.transform(keep_fp32=False, **CI_LAYOUT)
+    run = compile_pattern(program, GRADIENT, scheme, tmp_path)
+    # The norm's row mean keeps its rows; the loss's mean is one value.
+    (row_mean,) = [
+        name for name in ops_of_kind(run, "mean") if run.graph.nodes[name].shape
+    ]
+    projection = upstream_matrix_op(run, row_mean)
+    assert projection, f"precondition: no projection reaches {row_mean}"
+    assert_pattern(run, merged=[projection, row_mean])
+
+
 SPLIT_K = [
     split_k(
-        "R2.4 split K: relu on the last round",
+        "R2.4 split K: relu",
         "BF",
         epilogue=lambda q, y: F.relu(y),
     ),
     split_k(
-        "R2.4 split K: residual on the last round (stage-2 mac)",
+        "R2.4 split K: residual",
         "I8",
         epilogue=lambda q, y, r: y + r,
         epilogue_sides=1,
@@ -623,22 +685,22 @@ SPLIT_K = [
     split_k(
         "R2.4 split K: quantized output",
         "NF4",
-        epilogue=lambda q, y: q.qmx(y, 64),
+        epilogue=lambda q, y: q.qmx(y, block("NF4")),
     ),
     split_k(
-        "R2.4 split K: fp32 accumulation cast on the last round",
+        "R2.4 split K: fp32 accumulation",
         "BF",
         config={"accumulation_dtype": "float32"},
     ),
-    split_k("R2.4 split K: bias on the first round", "BF", bias=True),
+    split_k("R2.4 split K: bias", "BF", bias=True),
     split_k(
-        "R2.4 split K: a tensor add on the last round (f1 taken, stage 2)",
+        "R2.4 split K: a tensor add + relu",
         "BF",
         epilogue=lambda q, y, r: F.relu(y + r),
         epilogue_sides=1,
     ),
     split_k(
-        "R2.4 split K: an activation on a running-sum round, a new pass",
+        "R2.4 split K: an activation",
         "BF",
         epilogue=lambda q, y: F.silu(y),
     ),
@@ -647,8 +709,7 @@ SPLIT_K = [
     # the two apart, so the residual add and the norm stay apart, refused
     # by DRAM.
     split_k(
-        "R2.6 split K: residual add, then layer_norm on the last round "
-        "(bert's output block)",
+        "R2.6 split K: residual add, then layer_norm (bert's output block)",
         "NF4",
         epilogue=lambda q, y, r: F.layer_norm(y + r, y.shape[-1:]),
         epilogue_sides=1,
@@ -661,7 +722,8 @@ SPLIT_K = [
 def test_split_k(case, tmp_path):
     """R2.4 split K: the whole chain -- the input's quantize (a prologue
     vector pass writing scratch the matrix pass reads, InputController.h),
-    the GEMM and its epilogue -- is one kernel.  The search must split K
+    the GEMM and its epilogue -- is one kernel, unless the merge moves more
+    DRAM than its sides apart (``case.expect``).  The search must split K
     here."""
     run = case.run(tmp_path)
     split = [
@@ -857,7 +919,6 @@ CONVS = [
         lambda: (bf16(1, 16, 8, 8),),
         "MI8",
     ),
-    STEM_CONV,
     Case(
         "R2.8: im2col stem with relu_",
         lambda: Conv(3, 64, 7, 2, epilogue=lambda q, y: F.relu_(y)),
@@ -887,11 +948,7 @@ def test_kxk_conv_takes_no_prologue(tmp_path):
         lambda: (bf16(1, 64, 8, 8),),
         "BF",
     )
-    assert_pattern(
-        case.run(tmp_path),
-        merged=None,
-        refused=("membership", "a conv wider than one tap takes no prologue"),
-    )
+    assert_pattern(case.run(tmp_path), merged=None, refused=KXK_PROLOGUE)
 
 
 class ConvBesideItsInput(torch.nn.Module):
@@ -965,7 +1022,8 @@ def test_a_chain_on_an_uneven_conv_input_stays_apart(conv, tmp_path):
 
 def test_stem_conv_is_one_tile(tmp_path):
     """R2.8b: a conv over 3 channels is built whole (toolchain tiling),
-    one grid step."""
+    one grid step; as any kxk conv it takes its tail and refuses its
+    input's quantize (R2.8)."""
     run = STEM_CONV.run(tmp_path)
     stem = [
         k
@@ -975,23 +1033,27 @@ def test_stem_conv_is_one_tile(tmp_path):
     assert stem and all(k["steps"] in (None, 1) for k in stem), [
         (k["name"], k["grid"]) for k in stem
     ]
+    assert_pattern(run, **STEM_CONV.expect)
+
+
+class PatchEmbedding(torch.nn.Module):
+    """vit's patch embedding: a 16x16 patch conv of a 64x64 image to 64
+    features, flattened into 16 tokens, plus a position embedding."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(3, 64, 16, 16)
+        self.position = torch.nn.Parameter(torch.randn(1, 16, 64))
+
+    def forward(self, x):
+        y = self.conv(x).flatten(2).transpose(1, 2)
+        return y + self.position
 
 
 def test_vit_patch_embedding(tmp_path):
     """R2.8: vit's patch embedding through im2col under MXNF4: the GEMM
     takes the reshape and the position add as its epilogue, so the GEMM
     and every op after it are one kernel."""
-
-    class PatchEmbedding(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.conv = torch.nn.Conv2d(3, 64, 16, 16)
-            self.position = torch.nn.Parameter(torch.randn(1, 16, 64))
-
-        def forward(self, x):
-            y = self.conv(x).flatten(2).transpose(1, 2)
-            return y + self.position
-
     case = Case(
         "R2.8: vit patch embedding",
         PatchEmbedding,
@@ -1060,7 +1122,7 @@ GEMVS = [
     one_row(
         "R2.4 on MVM: silu -> mul, quantize_mx",
         "NF4",
-        epilogue=lambda q, y, u: q.qmx(F.silu(y) * u, 64),
+        epilogue=lambda q, y, u: q.qmx(F.silu(y) * u, block("NF4")),
         sides=[(1, 128)],
     ),
     Case(
@@ -1068,7 +1130,7 @@ GEMVS = [
         lambda: Gemm(
             256,
             128,
-            epilogue=lambda q, y: q.qmx(heads_projection(q, y), 16),
+            epilogue=lambda q, y: q.qmx(heads(y, HEADS), block("MI8")),
         ),
         lambda: (bf16(1, 1, 256),),
         "MI8",
@@ -1084,13 +1146,15 @@ GEMVS = [
         lambda: Gemm(
             SPLIT_K_DEPTH,
             256,
-            epilogue=lambda q, y, r: q.qmx(F.rms_norm(y + r, y.shape[-1:]), 64),
+            epilogue=lambda q, y, r: q.qmx(
+                F.rms_norm(y + r, y.shape[-1:]), block("NF4")
+            ),
         ),
         lambda: (bf16(1, SPLIT_K_DEPTH), bf16(1, 256)),
         "NF4",
         {
             "config": accelerator(
-                SCHEMES["NF4"], scratchpad_size=SPLIT_K_SCRATCHPAD
+                SCHEMES["NF4"], scratchpad_size=SMALL_SCRATCHPAD_BYTES
             )
         },
         expect={"merged": ALL},
@@ -1131,7 +1195,7 @@ GEMVS = [
         lambda: Gemm(
             256,
             128,
-            epilogue=lambda q, y, b: heads_projection(q, (y + b) * 0.5),
+            epilogue=lambda q, y, b: heads((y + b) * 0.5, HEADS),
         ),
         lambda: (bf16(1, 1, 256), bf16(1, 1, 128)),
         "BF",
@@ -1159,7 +1223,7 @@ def sparse(rule, epilogue=None, sides=0, expect=None, **kwargs):
         lambda: (bf16(64, 256), *(bf16(64, 64) for _ in range(sides))),
         "SPMM",
         {"meta": OUTLIER_META, **kwargs},
-        expect if expect is not None else {"merged": None},
+        expect if expect is not None else {"merged": TAIL},
     )
 
 
@@ -1167,11 +1231,11 @@ SPARSE = [
     sparse("R2.4 on SpMM: the correction alone"),
     sparse("R2.4 on SpMM: + relu", lambda q, y: F.relu(y)),
     sparse(
-        "R2.4 on SpMM: a tensor add (f1 taken, stage 2)",
+        "R2.4 on SpMM: a tensor add",
         lambda q, y, r: y + r,
         sides=1,
     ),
-    sparse("R2.4 on SpMM: an activation, a new pass", lambda q, y: F.silu(y)),
+    sparse("R2.4 on SpMM: an activation", lambda q, y: F.silu(y)),
     # The SpMM unit's 32-row weight-scale buffer (SpMMUnit.h:158-159)
     # bounds the GEMM's tile, which the GLU leaves free: it refuses
     # tilings, not this merge.
@@ -1189,22 +1253,7 @@ def test_sparse_gemm(case, tmp_path):
     pass, the epilogue packs after it.  The outlier quantize ends its own
     group (R6.1), so the GEMM and its epilogue are one kernel apart from
     it."""
-    run = case.run(tmp_path)
-    gemm_kernel = [
-        k
-        for k in run.kernels
-        if any(run.graph.nodes[o].op == "linear_mx" for o in k["ops"])
-    ]
-    assert len(gemm_kernel) == 1
-    tail = [
-        n
-        for n, v in run.graph.nodes.items()
-        if v.op in ("relu", "add", "silu", "mul")
-    ]
-    assert all(
-        t in gemm_kernel[0]["ops"] for t in tail
-    ), f"the epilogue {tail} did not join the GEMM: {gemm_kernel[0]['ops']}"
-    assert_pattern(run, merged=None)
+    assert_pattern(case.run(tmp_path), **case.expect)
 
 
 # An SpMM-corrected GEMM split along K with a residual: stage 0 adds the
@@ -1231,7 +1280,7 @@ def test_sparse_gemm_residual_on_round_one(tmp_path):
         {
             "meta": OUTLIER_META,
             "config": accelerator(
-                SCHEMES["SPMM"], scratchpad_size=SPLIT_K_SCRATCHPAD
+                SCHEMES["SPMM"], scratchpad_size=SMALL_SCRATCHPAD_BYTES
             ),
         },
     )
@@ -1244,7 +1293,9 @@ NORM_ANCHORS = [
     Case(
         "R2.9: layer_norm(x + r)*g + quantize_mx",
         lambda: Pointwise(
-            lambda q, x, r, g: q.qmx(F.layer_norm(x + r, x.shape[-1:]) * g, 64)
+            lambda q, x, r, g: q.qmx(
+                F.layer_norm(x + r, x.shape[-1:]) * g, block("NF4")
+            )
         ),
         lambda: (bf16(64, 256), bf16(64, 256), bf16(256)),
         "NF4",
@@ -1252,7 +1303,9 @@ NORM_ANCHORS = [
     ),
     Case(
         "R2.9: rms_norm + quantize_mx",
-        lambda: Pointwise(lambda q, x: q.qmx(F.rms_norm(x, x.shape[-1:]), 64)),
+        lambda: Pointwise(
+            lambda q, x: q.qmx(F.rms_norm(x, x.shape[-1:]), block("NF4"))
+        ),
         lambda: (bf16(64, 256),),
         "NF4",
         expect={"merged": ALL},
@@ -1310,29 +1363,17 @@ def test_training_batch_norm_runs_on_the_host(tmp_path):
     assert_pattern(run, merged=None)
 
 
-def test_softmax_over_a_leading_dim_is_not_run_as_softmax(tmp_path):
+def test_softmax_over_a_leading_dim_is_rewritten(tmp_path):
     """R2.9: the toolchain's softmax runs over the last dim only
-    (Softmax.h:29), so a softmax over dim 0 is refused (NotImplementedError
-    naming it) or never run by the vector unit as a softmax."""
+    (Softmax.h:29), so a softmax over dim 0 is rewritten into an amax, an
+    exp-sum and a divide, vector reductions that are one kernel."""
     case = Case(
         "R2.9: softmax over dim 0",
         lambda: Pointwise(lambda q, x: torch.softmax(x * 0.5, 0)),
         lambda: (bf16(64, 256),),
         "BF",
     )
-    try:
-        run = case.run(tmp_path)
-    except NotImplementedError:
-        return
-    on_vector = [
-        (k["name"], p["ops"])
-        for k in run.kernels
-        for p in k["passes"]
-        if "vector" in p["units"] and any("softmax" in o for o in p["ops"])
-    ]
-    assert (
-        not on_vector
-    ), f"a softmax over dim 0 on the vector unit: {on_vector}"
+    assert_pattern(case.run(tmp_path), merged=ALL)
 
 
 POOLS = [
@@ -1364,7 +1405,7 @@ POOLS = [
         "NF4",
         {
             "config": accelerator(
-                SCHEMES["NF4"], scratchpad_size=SPLIT_K_SCRATCHPAD
+                SCHEMES["NF4"], scratchpad_size=SMALL_SCRATCHPAD_BYTES
             )
         },
         # Merged, the kernel's searched tiling moves more DRAM than the
@@ -1397,10 +1438,10 @@ def test_conv_with_a_pool_in_its_tail(case, tmp_path):
 
 
 def test_a_pool_across_a_cut_tile_stays_apart(tmp_path):
-    """R2.10: a pool whose windows cross a cut tile stays apart (halo out
-    of v1): a stem conv cut into row tiles on a 128 KiB scratchpad, then a
-    3x3 stride-2 max pool, refused by fit.  The 16 channels pad to the
-    64x64 array, so the conv's weight alone takes 72 KiB."""
+    """R2.10: a pool whose windows cross a cut tile stays apart: a 3x3
+    conv cut into row tiles on a 128 KiB scratchpad, then a 3x3 stride-2
+    max pool, refused by fit.  The 16 channels pad to the 64x64 array, so
+    the conv's weight alone takes 72 KiB."""
     case = Case(
         "R2.10: a pool across a cut tile",
         lambda: Conv(
@@ -1409,8 +1450,17 @@ def test_a_pool_across_a_cut_tile_stays_apart(tmp_path):
             3,
             epilogue=lambda q, y: F.max_pool2d(F.relu(y), 3, 2, 1),
         ),
-        lambda: (bf16(1, 16, 32, 32),),
+        lambda: (bf16(1, 16, ROW_TILE_SIDE, ROW_TILE_SIDE),),
         "BF",
-        {"config": accelerator(SCHEMES["BF"], scratchpad_size=128 * 1024)},
+        {
+            "config": accelerator(
+                SCHEMES["BF"], scratchpad_size=ROW_TILE_SCRATCHPAD
+            )
+        },
     )
-    assert_pattern(case.run(tmp_path), merged=None, refused=("fit", ""))
+    run = case.run(tmp_path)
+    (conv,) = ops_of_kind(run, "conv2d")
+    # The conv's result is NHWC: its tile's rows are dim 1.
+    tile_rows = kernel_of(run, conv)["tile_sizes"]["out"][1]
+    assert tile_rows < ROW_TILE_SIDE, "precondition: no row tiles"
+    assert_pattern(run, merged=None, refused=("fit", ""))

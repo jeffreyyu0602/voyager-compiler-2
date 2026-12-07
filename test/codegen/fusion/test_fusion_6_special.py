@@ -1,8 +1,9 @@
-"""Pattern tests, category 6 of README.md: special groups (R6.1).
+"""Pattern tests, category 6 of README.md: special groups.
 
-An outlier quantize ends its group and never joins a matrix op; its CSR is
-cut once for every consumer; a cache write joins no group; each top-level
-``cond`` branch is grouped as a module of its own.
+An outlier quantize ends its group and never joins a matrix op, and a data
+move on its kernel's inputs is not built (R6.1); its CSR is cut once for
+every consumer (R6.2); a cache write joins no group (R6.3); each top-level
+``cond`` branch is grouped as a module of its own (R6.4).
 Each test compiles end to end with ``benchmark_fusion`` off (merges
 decided by legality and DRAM saving, no pricing) and checks numerics, the
 final grouping (every candidate merge made or refused for legality,
@@ -18,8 +19,10 @@ import torch.nn.functional as F
 from fusion_record import (
     assert_pattern,
     cost_refusals,
+    grouping,
     kernel_of,
     numerics_failures,
+    ops_of_kind,
     refusals,
 )
 from pattern_templates import (
@@ -44,6 +47,14 @@ class NormedSparseGemm(SparseGemm):
 
     def forward(self, x):
         return super().forward(F.rms_norm(x, x.shape[-1:]))
+
+
+class TransposedNormedSparseGemm(SparseGemm):
+    """``linear_mx(quantize_mx_outlier(rms_norm(x.t())))``: the norm reads
+    its kernel input through a transpose."""
+
+    def forward(self, x):
+        return super().forward(F.rms_norm(x.t(), x.shape[:1]))
 
 
 class SharedCsr(torch.nn.Module):
@@ -74,16 +85,12 @@ class SharedCsr(torch.nn.Module):
         )
 
 
-def outlier_ops(run):
-    return [
-        n for n, v in run.graph.nodes.items() if v.op == "quantize_mx_outlier"
-    ]
-
-
 def test_an_outlier_quantize_ends_its_group(tmp_path):
-    """R6.1: the outlier quantize never joins its consumer GEMM (refused by
-    membership); the norm before it joins it (legal and fits,
-    ``test_the_outlier_kernel_writes_its_csr``)."""
+    """R6.1: Llama's input norm into its outlier quantize
+    (llama_prefill_spmm): the outlier quantize never joins its consumer
+    GEMM (refused by membership), and no kernel holds both; the merge of
+    the norm and the quantize is legal and fits, so with no cost check it
+    stands, and the kernel ``rms -> qmx_outlier`` writes the CSR."""
     case = Case(
         "R6.1: an outlier quantize ends its group",
         lambda: NormedSparseGemm(WIDTH, 64, BLOCK),
@@ -92,45 +99,46 @@ def test_an_outlier_quantize_ends_its_group(tmp_path):
         {"meta": OUTLIER_META},
     )
     run = case.run(tmp_path)
-    quantize = outlier_ops(run)[0]
-    gemm = [n for n, v in run.graph.nodes.items() if v.op == "linear_mx"][0]
-    assert kernel_of(run, quantize) is not kernel_of(run, gemm)
+    (quantize,) = ops_of_kind(run, "quantize_mx_outlier")
+    (norm,) = ops_of_kind(run, "rms_norm")
+    (gemm,) = ops_of_kind(run, "linear_mx")
+    assert kernel_of(run, quantize) is not kernel_of(run, gemm), grouping(run)
     assert_pattern(
         run,
-        merged=None,
+        merged=[norm, quantize],
         refused=("membership", "an outlier quantize never joins a matrix op"),
     )
 
 
-def test_the_outlier_kernel_writes_its_csr(tmp_path):
-    """R6.1 (E6): Llama's input norm into its outlier quantize
-    (llama_prefill_spmm): the merge of the norm and the quantize is legal
-    and fits, so with no cost check it stands, and the kernel ``rms ->
-    qmx_outlier`` writes the CSR with no GEMM in it."""
+def test_a_move_on_an_outlier_kernel_input_is_not_built(tmp_path):
+    """R6.1a: an outlier quantize's kernel loads its inputs as they are
+    stored: ``rms_norm(x.t())`` ahead of it reads ``x`` through a
+    transpose, a load that is not built (Voyager README, Grouping), so the
+    norm stays a kernel of its own and the values are right."""
     case = Case(
-        "R6.1: the outlier kernel rms -> qmx_outlier",
-        lambda: NormedSparseGemm(WIDTH, 64, BLOCK),
-        lambda: (bf16(ROWS, WIDTH),),
+        "R6.1a: a transpose on an outlier kernel's input",
+        lambda: TransposedNormedSparseGemm(WIDTH, 64, BLOCK),
+        lambda: (bf16(WIDTH, ROWS),),
         "SPMM",
         {"meta": OUTLIER_META},
     )
-    run = case.run(tmp_path)
-    quantize = outlier_ops(run)[0]
-    (norm,) = [n for n, v in run.graph.nodes.items() if v.op == "rms_norm"]
-    kernel = kernel_of(run, quantize)
-    assert kernel is not None
-    assert all(
-        run.graph.nodes[o].op != "linear_mx" for o in kernel["ops"]
-    ), kernel["ops"]
-    assert_pattern(run, merged=[norm, quantize])
+    assert_pattern(
+        case.run(tmp_path),
+        merged=None,
+        refused=(
+            "legal passes",
+            "a data move on an input of an outlier quantize's kernel",
+            "not_built",
+        ),
+    )
 
 
 def test_a_shared_csr_is_cut_once(tmp_path):
-    """R6.1: one CSR read by two GEMMs is cut once, to the first
+    """R6.2: one CSR read by two GEMMs is cut once, to the first
     consumer's tiles; the second is pinned to them (or the record names
     the "CSR tiles" it cannot pin, NOT BUILT); both compute right."""
     case = Case(
-        "R6.1: a shared CSR",
+        "R6.2: a shared CSR",
         SharedCsr,
         lambda: (bf16(ROWS, WIDTH),),
         "SPMM",
@@ -156,20 +164,18 @@ class CacheStore(torch.nn.Module):
 
 
 def test_a_cache_write_joins_no_group(tmp_path):
-    """R6.1: a cache write (``index_copy_`` into model state) is a host
+    """R6.3: a cache write (``index_copy_`` into model state) is a host
     store and joins no group; the ops around it merge by the ordinary
     rules."""
     case = Case(
-        "R6.1: a cache write",
+        "R6.3: a cache write",
         CacheStore,
         lambda: (bf16(ROWS, WIDTH), torch.tensor([1])),
     )
     run = case.run(tmp_path)
-    writes = [
-        n
-        for n, v in run.graph.nodes.items()
-        if v.op in ("index_copy", "index_copy_", "copy", "copy_", "index_put")
-    ]
+    writes = ops_of_kind(
+        run, "index_copy", "index_copy_", "copy", "copy_", "index_put"
+    )
     joined = [
         w
         for w in writes
@@ -195,13 +201,13 @@ class Branches(torch.nn.Module):
 
 
 def test_each_cond_branch_is_grouped_on_its_own(tmp_path):
-    """R6.1: each top-level ``cond`` branch is grouped as a module of its
+    """R6.4: each top-level ``cond`` branch is grouped as a module of its
     own, so each branch's chain is one kernel and no kernel spans a branch
     and its parent.  The predicate is tensor data, so the estimator prices
     the cond at its slower branch: its records hold that branch's ops and
     none of the other's."""
     case = Case(
-        "R6.1: a cond branch",
+        "R6.4: a cond branch",
         lambda: Pointwise(lambda q, a: Branches()(a)),
         lambda: (bf16(ROWS, WIDTH),),
     )

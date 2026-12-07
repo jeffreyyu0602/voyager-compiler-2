@@ -543,7 +543,7 @@ def propagate_logical_dtypes(
 # A built nest is a pure function of the node's *shapes* / structure — the
 # weight / scale / codebook operands are placeholders wired at the splice site,
 # never baked in (``replace_node_with_graph_module`` maps placeholders ->
-# ``all_input_nodes``).  So identical layers (every Llama block is the same)
+# ``kernel_inputs``).  So identical layers (every Llama block is the same)
 # build to identical nests; caching by a structural + shape/dtype signature
 # skips the dominant ``export`` cost for every repeat.
 #

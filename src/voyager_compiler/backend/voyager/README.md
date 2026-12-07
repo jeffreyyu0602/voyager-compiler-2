@@ -109,8 +109,9 @@ reductions go to the vector unit.
 - **Flash attention.** No special handling.
   - It is built only when the user passes `--attn_implementation sdpa`,
     which the user does only when all of it can run on the accelerator.
-  - The compiler builds it without a check or a fallback.
-  - Each of its steps is placed by these rules; a step may run on the host.
+  - Each of its steps is placed by these rules. A step no unit runs is
+    not built: the compiler raises `NotImplementedError`, as it does for
+    an unquantized attention whose scores' dtype is not its value's.
   - Without the flag, attention is separate ops, each placed by these
     rules.
 
@@ -251,7 +252,7 @@ already used. An op with no such stage opens the next pass.
 | 0 to 2 at once | | none | an activation (`gelu`, `silu`, ...; `stages.ACTIVATION_OPS`): a polynomial over stages 0 to 2; only the input scale may come before it<br>a softmax, log-softmax, layer norm or RMS norm (`stages.EXPANDED_OPS`): opens a pass that reads a buffer, run as several launches (see "Ops the toolchain expands") |
 | reducer | sum or max of the last dims | none | `sum`, `mean`, `amax` over the last dims; post-ops in "The reducer and the accumulator" |
 | accumulator | sum or max of the other dims | none | `sum`, `mean`, `amax` over the other dims; post-ops in "The reducer and the accumulator" |
-| no stage | | | casts, views, `clone`, `expand`<br>`permute`, `transpose`: fetch 0 reads `x` permuted, only ahead of the first op; a permute that moves only dims of size one is a view<br>a head-split `permute` of a matrix op's result: the matrix op's store<br>a slice of a kernel input: fetch 0 reads the window, as the pass's first operand |
+| no stage | | | casts, views, `clone`, `expand`<br>a slice, `permute` or constant pad of a kernel input: its DMA load (see Reads)<br>`permute`, `transpose` of a computed value: fetch 0 reads `x` permuted, only ahead of the first op; a permute that moves only dims of size one is a view<br>a head-split `permute` of a matrix op's result: the matrix op's store<br>a slice of a kernel input the kernel also reads whole: fetch 0 reads the window, as the pass's first operand |
 | a pass of its own | every stage; reads `x` from a buffer | up to two | `dequantize` with a tensor scale or zero point<br>`y / x`<br>`reciprocal` not right after a reduction<br>a pool |
 | host | | | `div` with a rounding mode<br>`min` over dims<br>any op not listed above (`cos`, `where`, `le`, ...)<br>an op rewritten first, such as `amin`, never reaches this rule: see "Ops no unit computes" |
 
@@ -270,12 +271,61 @@ already used. An op with no such stage opens the next pass.
 
 **Reads**
 
+- A kernel input's DMA load does the data moves on it
+  (`kernel_graph.load_moves`): a chain of permutes, slices (a step per
+  dim) and constant pads lands as one tile of the moved value:
+  `voyager.async_load` reads a window of the input, a step per dim being
+  the window's strides (`voyager.subview`), permutes it by `permutation`
+  and pads it by `padding` and `value`. A pass
+  reads that tile as it reads any input tile. Not built: a slice of a
+  padded dim, a pad of a sliced dim, a pad that crops, pads of two fill
+  values, a pad with a step. The load is priced as a plain load of the
+  bytes it moves (decided: owner, the DMA is pipelined). Loads alike
+  share one buffer.
+- A slice of a kernel input the kernel also reads whole is a window of
+  that input's tile, which fetch 0 reads (below).
 - Fetch 0 carries the pass's input.
 - Only fetch 0 slices or permutes, and only one of the two on a read.
-- A fetch permute keeps the last dim (whole lane groups) or swaps the last
-  two dims (`stages.fetch_permutes`).
+- A permuted read (`stages.fetch_mode`, the toolchain's
+  `map_vector_operations`), with `C` the build's `OC_DIMENSION`
+  (`pe_array_size[1]`), the elements of the last dim one fetch request
+  walks:
+  - is the pass's first op, no cast ahead of it, on a dense buffer;
+  - reads a value of the vector unit's dtype (`vector_unit_dtype`) only:
+    inside a merged kernel, a permute of any other dtype refuses the merge
+    (a permute of a kernel input, of any dtype, is done by the load);
+  - every dim of the source at most 2047 (the toolchain's loop limit, the
+    same for every build);
+  - is written on its tile with the dims of 1 dropped
+    (`stages.squeezed_permute`, `Planner._pass`): a view of the source tile
+    to its dims longer than 1, the permute of those, and a view to the
+    result tile; the emitter folds the first view into the permute's
+    operand (its `output_shape`) and the second into its destination, which
+    keeps the result tile's shape. A tile with no dim of 1 keeps the
+    permute as written. The toolchain judges the dims as written; the
+    modes below are judged on the squeezed tile, so `[1, 640, 1, 64]`
+    permuted by `[0, 2, 3, 1]` is the tiled `[640, 64]` permuted by
+    `[1, 0]` (a `[1, 640, 4, 64]` value under a tile of one row of dim 2;
+    run on the BF16 64x64 SystemC model, flat mode not simulated);
+  - flat mode keeps the last dim last, a multiple of `C`, rank at most 6;
+  - tiled mode is exactly a swap of the last two dims, both multiples of
+    `C`, rank at most 3. It reads the source in blocks of `C` rows, so
+    its vectors come in tile order while fetches 1 and 2 deliver
+    row-major: the pass reads no tensor operand beside it unless the
+    source has `C` rows (read from the RTL, not simulated);
+  - only stage ops follow it: no reduction, no op the table runs alone, no
+    expanded op, no `quantize_mx` whose blocks run along another axis.
+- A permute that fetch 0 cannot read on any tile refuses the merge (legal
+  passes): every tile holds the dims a permute moves whole.
+- Tiled mode fills a transpose buffer of `B = min(vector_lanes, 1024 / C,
+  C)` rows, then drains it (`pricing.tiled_fetch_cycles`): it reads `C`
+  source rows of `B` elements, one request each in the scratchpad port
+  beats they take, then pushes `B * C / vector_lanes` vectors, one a
+  cycle. On Sphinx (`C` = 64 lanes, bf16, a 32-byte port) that is 64 reads
+  and 16 drain cycles per 16 vectors, 5 cycles a vector. A flat permuted
+  read costs a plain read's.
 - A slice steps along the last dim only by 1 (`plan/vector.py`
-  `refuse_unfetchable_slices`).
+  `refuse_unfetchable_reads`).
 - Fetch 1 and fetch 2 read a dense block, or repeat whole vectors.
 - A fetch spreads one element over every lane of a vector, a value per row
   broadcast along the last dim (section 2), so an elementwise op reads such
@@ -287,8 +337,12 @@ already used. An op with no such stage opens the next pass.
 
 - A pass writes one output, densely: a window of a buffer only when the
   window is one contiguous run of it.
-- The store permutes only a head split: the last dim kept and a power-of-two
-  head. Any other permute is a later pass's permuted read.
+- The store permutes only a head split: `[0, 2, 1, 3]` on a 4-D value
+  whose last dim is a power of two. Any other permute is a later pass's
+  permuted read.
+- A microscaling quantize blocks exactly `C` elements, one scale per
+  matrix-unit output row (`src/vector_unit/VectorPipeline.h`); another
+  block size raises `NotImplementedError`.
 - A value and its quantized copy are two passes; `quantize_mx`'s codes and
   scales are one op's two results.
 
@@ -322,7 +376,10 @@ already used. An op with no such stage opens the next pass.
 **Across tiles**
 
 - A minimum, a variance or a product holds its reduced dims whole in a tile
-  (`plan/vector.py` `Planner.hold_reductions_whole`).
+  (`plan/vector.py` `Planner.hold_reductions_whole`). So does a reduction
+  whose result meets a value tiled along a reduced axis, as in an RMS
+  norm's `x * rsqrt(mean(x**2))`: a split reduction is finished on its last
+  step only, so the earlier steps' tiles would never meet it.
 - A reduction the grid splits carries no running value: the reducer and
   the accumulator restart for every value. Each step folds its tile's first
   group of dims and writes the partials to a slot of its own; the last step
@@ -360,6 +417,14 @@ already used. An op with no such stage opens the next pass.
   alternates between the buffer and a staging twin
   (`Planner.stages_in_place`, `plan/vector.py`;
   `PassPlanner._stage_in_place`, `codegen/tiling/pass_planner.py`).
+- A matrix pass never writes over the matrix op's operands
+  (`Draft.rereads`): each output element reads a whole input row, and the
+  matrix unit fetches its input again for each outer step over output
+  channels while the previous step's output is written, so in place a later
+  step reads outputs. An op riding the pass (a split K's running sum) may
+  write in place: it reads each element before the write that lands on it
+  (`MatrixPlanner.drafts`, `plan/matrix.py`; RTL
+  `src/matrix_unit/InputController.h`).
 - Scalar ops inside a pass are split into passes of their own that the host
   runs (`plan/vector.py` `Planner._split_scalar_work`).
 
@@ -475,7 +540,13 @@ ride it through the vector stages the unit leaves free
 ### Operands
 
 - A transpose of an operand folds into its load; a repeat folds into its
-  tile address.
+  tile address. Any data move on a GEMM's activation or weight is its load
+  too (Reads), and so is a permute or a pad (of the conv's own padding's
+  fill) on a conv's input, whose halo load does them; another move on a
+  conv's input or a GEMM's bias, scales or CSR arrays is not built
+  (`MatrixPlanner._input_load_moves`). A data move on an input of the
+  prologue or of the ops behind or beside the matrix op is that input's
+  load.
 - A head-split permute of the result folds into the producing unit's store.
 - Prologue ops are vector passes ahead of the matrix pass, split by the
   stage rule.
@@ -614,6 +685,7 @@ rule. Voyager adds:
 | expand read across a vector's lanes | no pass list | `model._check_lane_spread` |
 | more than 31 counters | no pass list | `VoyagerModel._check_counters` |
 | softmax off the last dim + outlier quantize | apart | `OutlierPlanner.__init__` (`plan/outlier.py`) |
+| data move on an input of an outlier quantize's kernel | not built | `OutlierPlanner.__init__` (`plan/outlier.py`) |
 
 - A flash attention joins no group; it is tiled on its own.
 - A `cat` in a vector or pool kernel moves to its results, each piece a

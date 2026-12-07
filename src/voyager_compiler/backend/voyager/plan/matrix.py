@@ -25,6 +25,7 @@ from voyager_compiler.codegen.node_info import (
     activation_transforms,
     ancestors,
     is_channels_last,
+    last_two_swapped,
     op_name,
     permutation,
     quant_param_arg_nodes,
@@ -47,6 +48,7 @@ from voyager_compiler.codegen.tiling import (
     assign_axes,
     interleaved_dim,
     l3_order,
+    load_moves,
     matrix_axes,
     matrix_op_followers,
     matrix_op_sides,
@@ -72,7 +74,7 @@ from .vector import (
     Planner,
     Tile,
     Token,
-    refuse_unfetchable_slices,
+    refuse_unfetchable_reads,
 )
 from ..cost.pricing import ConvPass, conv_tile_limits
 from ..stages import UNARY, Pipeline
@@ -156,8 +158,11 @@ class MatrixPlanner(Planner):
         self.view_loads = {}
         self._read_operands_of_anchor()
         self._read_again_behind()
+        self.load_moves = self._input_load_moves()
         rest = self._split_ops()
-        refuse_unfetchable_slices(kernel, self.prologue + rest)
+        refuse_unfetchable_reads(
+            kernel, self.prologue + rest, config, self.load_moves
+        )
         self._assign_axes()
         self._refuse_beside_operand_loads()
         self._require_whole_blocks()
@@ -168,6 +173,10 @@ class MatrixPlanner(Planner):
             for source, role in self.operands.items()
             if source in kernel.names
         }
+        # An operand its load moves is read from the load's own buffer.
+        for value in self.load_moves:
+            if value in self.operands:
+                self.roles[self.load_move_name(value)] = self.operands[value]
 
     # ------------------------------------------------------------------
     # Reading the kernel
@@ -322,7 +331,13 @@ class MatrixPlanner(Planner):
             for source in self.operands
             if source in kernel.names and source not in kernel.whole
         ]
+        # A swap an operand's load folds in that another op reads too is
+        # loaded again for it (``_input_load_moves``).
+        again = sum(
+            move.nodes[0] in self.absorbed for move in self.load_moves.values()
+        )
         streams = super().dma_streams() + len(operands) + len(self.view_loads)
+        streams += again
         if self.gathered_data is not None:
             streams += 1
         return streams
@@ -396,28 +411,83 @@ class MatrixPlanner(Planner):
         upstream = self._upstream()
         self._read_views_as_loads(upstream)
         apart = self.absorbed | {anchor, self.riding_dequantize}
+        apart |= {n for move in self.load_moves.values() for n in move.nodes}
         self.prologue = [op for op in ops if op in upstream and op not in apart]
         return [op for op in ops if op not in upstream and op not in apart]
 
+    def _input_load_moves(self):
+        """The kernel inputs moved by their loads (``load_moves``) the
+        kernel's ops read from the tile the load lands: a prologue op, an op
+        beside or behind the matrix op, a GEMM's activation or weight, whose
+        tile the load lands in the order the GEMM reads it, or a conv's input
+        permuted or padded with the fill of the conv's own padding, which its
+        halo load does too (``_conv_operand_spec``).  A swap of the last two
+        dims the matrix op reads directly is its operand's own load
+        (``_read_operands_of_anchor``), and is loaded again for any other op
+        that reads it.
+
+        Raises:
+            CannotFuse: Another move a conv reads directly, or one on a
+                GEMM's other operands (a bias, a scale, a CSR array), whose
+                load in the operand's tiles is not built.
+        """
+        loading = self.absorbed | {self.anchor, self.riding_dequantize}
+        found = {}
+        for value, move in load_moves(self.kernel).items():
+            others = [r for r in self.kernel.readers(value) if r not in loading]
+            if set(move.nodes) <= self.absorbed and not others:
+                # The swap an operand's own load folds in.
+                continue
+            role = self.operands.get(value)
+            conv_input = (
+                self.conv
+                and role == "x"
+                and move.region is None
+                and (
+                    move.pad is None
+                    or move.pad_value == self._conv_input_fill()
+                )
+            )
+            gemm_operand = not self.conv and role in ("x", "w")
+            if role is not None and not (gemm_operand or conv_input):
+                name = _OPERAND_NAMES.get(role, f"{role} operand")
+                built = (
+                    "a permute or a pad of the conv's own fill"
+                    if self.conv and role == "x"
+                    else "the swap of its last two dims"
+                )
+                raise CannotFuse(
+                    f"{value.name} moves kernel input {move.source.name} "
+                    f"into the matrix op's {name}; a load of that operand's "
+                    f"tiles doing other than {built} is not built",
+                    not_built=True,
+                )
+            found[value] = move
+        return found
+
     def _read_views_as_loads(self, upstream):
-        """Fold into its load each transpose or repeat over a kernel input
-        that a prologue op reads: the fetch swaps a tile's last two dims
-        (``has_transpose`` in ``VectorFetch::send_request_0`` and its
-        transpose buffer in ``pack_response_0`` and ``feed_data_0``,
-        ``src/vector_unit/VectorFetch.h``), and a repeat is the load's
-        block index (``InputSpec.repeat``), as on the matrix op's own
-        operands.  The view's end is then read as an input tile
-        (``view_loads``).  A dequantize over a kernel input is no view: it
-        computes, so it stays a prologue op, and the views under it fold
-        into the load of its codes."""
+        """Fold into its load each repeat or interleaved window over a
+        kernel input that a prologue op reads, with a transpose over it: a
+        repeat is the load's block index (``InputSpec.repeat``), as on the
+        matrix op's own operands, and the load lands the tile transposed.
+        The view's end is then read as an input tile (``view_loads``).  A
+        chain of data moves alone is a load move (``load_moves``).  A
+        dequantize over a kernel input is no view: it computes, so it stays
+        a prologue op, and the views under it fold into the load of its
+        codes."""
+        moved = {n for move in self.load_moves.values() for n in move.nodes}
         # Readers first, so a view's whole chain is folded at its end.
         for op in reversed(self.kernel.ops):
-            if op not in upstream or op in self.absorbed:
+            if op not in upstream or op in self.absorbed or op in moved:
                 continue
             if op is self.anchor or op is self.riding_dequantize:
                 continue
             for operand in op.all_input_nodes:
-                if operand.op == "placeholder" or operand in self.view_loads:
+                if (
+                    operand.op == "placeholder"
+                    or operand in self.view_loads
+                    or operand in self.load_moves
+                ):
                     continue
                 source, transposed, repeat, dequantize, interleave = (
                     weight_transforms(operand)
@@ -995,7 +1065,8 @@ class MatrixPlanner(Planner):
             dtype=kernel.dtypes[placeholder],
             logical_dtype=kernel.logical[placeholder],
         )
-        spec.transposed = self.transposed.get(role, False)
+        if self.transposed.get(role, False):
+            spec.permutation = tuple(last_two_swapped(len(spec.tile_sizes)))
         spec.repeat = self.repeat.get(role)
         spec.interleave = self.interleave.get(role)
         _check_interleaved_tile(spec)
@@ -1077,14 +1148,16 @@ class MatrixPlanner(Planner):
             repeat[dim] = count // sizes[dim]
             sizes[dim] = 1
         shape = kernel.shapes[source]
+        order = None
         if transposed:
-            shape = shape[:-2] + (shape[-1], shape[-2])
+            order = tuple(last_two_swapped(len(shape)))
+            shape = tuple(shape[d] for d in order)
         spec = InputSpec(
             tuple(sizes),
             self.index_map(view, tile),
             tuple(size == 1 for size in shape),
             repeat=tuple(repeat),
-            transposed=transposed,
+            permutation=order,
             name=self.made_name(f"{kernel.names[source]}_{view.name}"),
             dtype=kernel.dtypes[source],
             logical_dtype=kernel.logical[source],
@@ -1096,6 +1169,11 @@ class MatrixPlanner(Planner):
 
     def fixed_buffers(self, tile):
         fixed = super().fixed_buffers(tile)
+        if self.conv:
+            # A conv's input its load moves is its halo tile, moved.
+            for value in self.load_moves:
+                if self.operands.get(value) == "x":
+                    fixed[value] = self._conv_operand_spec(value, "x", tile)
         for view in self.view_loads:
             fixed[view] = self.view_load_spec(view, tile)
         if self.gathered_data is None:
@@ -1152,19 +1230,25 @@ class MatrixPlanner(Planner):
         halo_w = (tile_x - 1) * stride_w + dil_w * (kernel_w - 1) + 1
         rounds = tile.grid[grid_k]
         named = dict(
-            name=kernel.names[placeholder],
             dtype=kernel.dtypes[placeholder],
             logical_dtype=kernel.logical[placeholder],
         )
+        # An input its load moves is cut from the input under the move.
+        move = self.load_moves.get(placeholder)
+        bounds = tuple(kernel.shapes[placeholder])
+        if move is None:
+            named["name"] = kernel.names[placeholder]
+        else:
+            source = kernel.input_reads.get(move.source, move.source)
+            named["name"] = self.load_move_name(placeholder)
+            named["source"] = kernel.names[source]
+            named["permutation"] = move.permutation
+            bounds = move.bounds or bounds
         if role in ("x", "input_scale"):
             channels = tile_k if role == "x" else tile_k // block
-            code = anchor.kwargs.get("input_code")
-            pad_value = 0.0
-            if role == "input_scale":
-                pad_value = 1.0
-            elif hasattr(code, "op"):
-                # The padding decodes to zero: the code nearest it.
-                pad_value = float(code.value.abs().argmin())
+            pad = project((0, 0, pad_h, pad_w), dims)
+            if move is not None and move.pad is not None:
+                pad = tuple(own + moved for own, moved in zip(pad, move.pad))
             return InputSpec(
                 project((batch, channels, halo_h, halo_w), dims),
                 project((grid_b, grid_k, grid_y, grid_x), dims),
@@ -1173,9 +1257,11 @@ class MatrixPlanner(Planner):
                     (batch, channels, tile_y * stride_h, tile_x * stride_w),
                     dims,
                 ),
-                pad=project((0, 0, pad_h, pad_w), dims),
-                pad_value=pad_value,
-                bounds=tuple(kernel.shapes[placeholder]),
+                pad=pad,
+                pad_value=(
+                    1.0 if role == "input_scale" else self._conv_input_fill()
+                ),
+                bounds=bounds,
                 **named,
             )
         if role == "w":
@@ -1201,6 +1287,14 @@ class MatrixPlanner(Planner):
             (False,) * 4,
             **named,
         )
+
+    def _conv_input_fill(self):
+        """What a conv's input is padded with on load: 0, or for an input of
+        codes the code that decodes nearest to 0."""
+        code = self.anchor.kwargs.get("input_code")
+        if hasattr(code, "op"):
+            return float(code.value.abs().argmin())
+        return 0.0
 
     def _conv_call(self, tile, target, weight, bias, kwargs, partial):
         """A conv on one round's tiles: the padding is in the load, so the
@@ -1454,8 +1548,19 @@ class MatrixPlanner(Planner):
             units, pipeline = self.producer(
                 tile, first and "bias" in self.sources
             )
+            # The matrix op reads its operands again after the pass starts
+            # writing: each output element reads a whole input row, and the
+            # matrix unit fetches its input once per outer step over output
+            # channels while the step before writes its output
+            # (src/matrix_unit/InputController.h ``fetcher``,
+            # MatrixUnitOutputController.h).  An op riding the pass reads
+            # each element only ahead of the write that lands on it.
             draft = Draft(
-                steps=steps, reads=list(reads), guards=guards, stream=pipeline
+                steps=steps,
+                reads=list(reads),
+                guards=guards,
+                stream=pipeline,
+                rereads=tuple(reads),
             )
             if self.gathered_data is not None:
                 # The table of block positions the gather reads on chip.

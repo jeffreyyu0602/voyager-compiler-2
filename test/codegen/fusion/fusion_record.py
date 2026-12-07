@@ -6,9 +6,9 @@ by legality and DRAM bytes, never latency, so
 
 - every candidate pair -- each producer -> consumer pair and each pair of
   readers of one value -- is fused, or refused for legality (fit,
-  membership, cycle, iteration space, legal passes) or for moving more
-  DRAM merged than apart, never for cost (``untried_pairs``,
-  ``cost_refusals``);
+  membership, cycle, stored weight, iteration space, legal passes, buffer
+  write) or for moving more DRAM merged than apart, never for cost
+  (``untried_pairs``, ``cost_refusals``);
 - each kernel moves the DRAM bytes its grouping and tiling imply: the
   buffers it loads are the inputs the graph gives it, each reloaded only
   as its tile grid revisits it, and it writes each result once; the bytes
@@ -26,8 +26,6 @@ from collections import Counter
 import torch
 
 from voyager_compiler.codegen.bufferize import kernel_check
-
-from fusion_common import grouping
 
 # Every compute op of the graph in one kernel.
 ALL = "all"
@@ -78,6 +76,31 @@ NEVER_COPIED = {"linear", "matmul", "conv2d", "linear_mx", "matmul_mx"}
 # The check name of a refusal made for speed; with the cost check off it
 # must never appear.
 COST_CHECK = "cost"
+# The ops that move a value's elements into another order, and the order a
+# ``t`` takes, which its arguments do not name.
+PERMUTE_OPS = {"permute", "transpose", "t"}
+T_ORDER = (1, 0)
+
+
+def grouping(compiled):
+    """Each kernel's ops, in program order: ``kernels.json``'s ``ops``."""
+    return [kernel["ops"] for kernel in compiled.kernels]
+
+
+def ops_of_kind(run, *kinds):
+    """The graph's ops whose short op name (``add``, ``linear_mx``) is one
+    of ``kinds``, in program order."""
+    return [name for name, node in run.graph.nodes.items() if node.op in kinds]
+
+
+def stacked_kernels(run):
+    """The kernels holding a linear fusion stacked from siblings, in
+    program order."""
+    return [
+        kernel
+        for kernel in run.kernels
+        if any("stacked" in op for op in kernel["ops"])
+    ]
 
 
 def op_kind(run, name):
@@ -227,7 +250,7 @@ def candidate_pairs(run):
     each producer -> consumer pair of kernel ops and each pair of kernel
     ops reading one value, looking through view, reshape, slice, cat and
     expand (fusion README "Candidates").  A flash attention joins nothing
-    (R7.1) and forms no pair."""
+    (R4.1) and forms no pair."""
     placed = {
         op
         for kernel in run.kernels
@@ -350,13 +373,27 @@ def _computed_inside(run, node, members):
     return False
 
 
-def _read_sources(run, name, members):
+def _element_order(node):
+    """How permute-class op ``node`` orders its source's dims: its op and
+    arguments, a ``t``'s order spelled out; ``None`` for another op."""
+    if node.op not in PERMUTE_OPS:
+        return None
+    if node.op == "t":
+        return ("t", T_ORDER)
+    return (node.op, tuple(map(str, node.scalars)))
+
+
+def _read_sources(run, name, members, pads=frozenset()):
     """What a kernel loads for operand ``name``: ``(smallest view, source
-    value)`` per value in memory it reaches, walking up layout ops and
-    cats (a slice reads only its part, a broadcast reads its source).  A
-    value made inside the kernel or a one-element immediate is no load."""
+    value, order)`` per value in memory it reaches, walking up layout ops,
+    the constant pads its loads do (``pads``, ``PatternRun.pads``) and cats
+    (a slice reads only its part, a broadcast reads its source, a pad reads
+    its source and fills its padding on chip; a pad left on the host is a
+    value in memory).  ``order`` names the permutes on the way, outermost
+    first: views read in one order share a load.  A value made inside the
+    kernel or a one-element immediate is no load."""
     chain = [run.graph.nodes[name]]
-    while is_layout(run, chain[-1].name):
+    while is_layout(run, chain[-1].name) or chain[-1].name in pads:
         if _computed_inside(run, chain[-1], members):
             break
         chain.append(run.graph.nodes[chain[-1].inputs[0]])
@@ -367,13 +404,16 @@ def _read_sources(run, name, members):
         return [
             found
             for piece in source.inputs
-            for found in _read_sources(run, piece, members)
+            for found in _read_sources(run, piece, members, pads)
         ]
     sized = [n for n in chain if n.shape is not None]
     if not sized or math.prod(sized[-1].shape) <= 1:
         return []
     smallest = min(sized, key=lambda n: math.prod(n.shape))
-    return [(smallest, source)]
+    order = tuple(
+        moved for moved in map(_element_order, chain) if moved is not None
+    )
+    return [(smallest, source, order)]
 
 
 def _kernel_computing(run, op):
@@ -445,28 +485,95 @@ def _results_of(run, member):
     ]
 
 
+def _pointwise_inside(run, name, members, rank):
+    """The members computing ``name`` when each is a ``rank``-d op a view
+    commutes with (``NodeView.commutes``) read by one op alone, down to the
+    kernel's inputs, which a move behind them is lifted onto (fusion README, One
+    loop per kernel, step 4); ``None`` when one is not."""
+    if name not in members:
+        return []
+    node = run.graph.nodes[name]
+    if not node.commutes or len(node.users) != 1 or len(node.shape) != rank:
+        return None
+    found = [name]
+    for operand in node.inputs:
+        inside = _pointwise_inside(run, operand, members, rank)
+        if inside is None:
+            return None
+        found += inside
+    return found
+
+
+def _lifted_slices(run, members):
+    """Each member of the kernel holding ``members`` whose operands a chain
+    of slices of a member's value is lifted onto -> the slices, the first cut
+    first: slices read only by members, of a value pointwise members compute
+    from the kernel's inputs (``_pointwise_inside``)."""
+    found = {}
+    for node in run.graph.nodes.values():
+        if node.op != "slice" or node.inputs[0] not in members:
+            continue
+        chain = [node]
+        while True:
+            readers = run.graph.readers(chain[-1].name)
+            nested = [r for r in readers if run.graph.nodes[r].op == "slice"]
+            if len(readers) != 1 or not nested:
+                break
+            chain.append(run.graph.nodes[nested[0]])
+        if not all(r in members for r in run.graph.readers(chain[-1].name)):
+            continue
+        source = run.graph.nodes[node.inputs[0]]
+        inside = _pointwise_inside(run, source.name, members, len(source.shape))
+        for member in inside or ():
+            found[member] = chain
+    return found
+
+
+def _sliced_elements(shape, rank, slices):
+    """The elements of an operand of ``shape`` a pointwise op of ``rank``
+    dims reads once ``slices`` are lifted onto it: each slice cuts the dim
+    it slices, unless the operand broadcasts along it."""
+    aligned = [1] * (rank - len(shape)) + list(shape)
+    for cut in slices:
+        dim = cut.scalars[0] % rank
+        if aligned[dim] != 1:
+            aligned[dim] = cut.shape[dim]
+    return math.prod(aligned)
+
+
 def expected_traffic(run, kernel):
-    """``(bytes read, bytes written)`` of ``kernel`` from the tensor sizes
-    of the graph fusion received: each value in memory read once (the
-    views of one value together at most all of it), each result written
-    once.  A lookup table its op reads (``NodeView.tables``) is held by
+    """``(bytes read, bytes written)`` of ``kernel`` from the tensor sizes of
+    the graph fusion received: each value in memory, a pad the kernel's load
+    does read through (``PatternRun.pads``), read once per element order its
+    views read it in (the views of one order together at most all of it), only
+    the part a slice lifted onto it keeps (``_lifted_slices``), each result
+    written once.  A lookup table its op reads (``NodeView.tables``) is held by
     the unit, not loaded."""
     members = set(kernel["ops"])
+    pads = run.pads.get(kernel["name"], set())
+    lifted = _lifted_slices(run, members)
     elements = {}
     for member in kernel["ops"]:
         node = run.graph.nodes[member]
         for operand in node.inputs:
             if operand in node.tables:
                 continue
-            for smallest, source in _read_sources(run, operand, members):
-                views = elements.setdefault(source.name, {})
-                views[smallest.name] = math.prod(smallest.shape)
+            for smallest, source, order in _read_sources(
+                run, operand, members, pads
+            ):
+                views = elements.setdefault((source.name, order), {})
+                read = math.prod(smallest.shape)
+                if member in lifted and smallest is source:
+                    read = _sliced_elements(
+                        source.shape, len(node.shape), lifted[member]
+                    )
+                views[smallest.name] = read
     read = sum(
         _bytes(
             run.graph.nodes[source],
             min(sum(views.values()), math.prod(run.graph.nodes[source].shape)),
         )
-        for source, views in elements.items()
+        for (source, _), views in elements.items()
     )
     written = sum(
         _bytes(run.graph.nodes[value])
@@ -533,6 +640,26 @@ def _is_sparse_gemm(run, name):
             for operand in node.inputs
         )
     )
+
+
+def host_copies(run):
+    """Which ops outside every kernel move DRAM bytes, and how many?
+
+    Each op the estimator charges DRAM traffic to (``run.traffic``, the rows
+    ``dram_failures`` reads) that no kernel of ``kernels.json`` is: a slice,
+    permute or pad copied on the host, a cache write, an op the control CPU
+    computes. A view moves no bytes and is not listed.
+
+    Returns:
+        ``{op name: (bytes read, bytes written)}``; empty when every byte is
+        moved by a kernel.
+    """
+    kernels = {kernel["name"] for kernel in run.kernels}
+    return {
+        name: (read, written)
+        for name, (read, written) in run.traffic.items()
+        if name not in kernels and (read or written)
+    }
 
 
 def dram_failures(run):
@@ -651,6 +778,7 @@ def assert_pattern(
     merged=ALL,
     refused=None,
     passes=None,
+    no_host_copy=False,
 ):
     """Make the three checks of a pattern test, failing with all that
     fail.
@@ -658,9 +786,11 @@ def assert_pattern(
     1. Numerics: the compiled graph's results match the uncompiled
        graph's.
     2. Grouping: the ops ``merged`` names share one kernel, the refusal
-       ``refused`` names is on the record, every candidate pair is fused
-       or refused, and no refusal is for cost; where the hardware's pass
-       list is stated (``passes``), the kernel runs in it.
+       ``refused`` names is on the record, every candidate pair is fused or
+       refused, and no refusal is for cost; where the hardware's pass list is
+       stated (``passes``), the kernel runs in it; with ``no_host_copy``, no op
+       outside the kernels moves DRAM bytes but a move whose value is a graph
+       result.
     3. DRAM bytes: each kernel loads the inputs its grouping gives it,
        reloading them only as its tiling revisits them, and writes each
        result once (``dram_failures``).
@@ -676,6 +806,9 @@ def assert_pattern(
             hardware runs the kernel holding the op of kind ``kind`` in,
             counted per round by ``pass_shape``; ``None`` for no pass
             claim.
+        no_host_copy: Claim that every slice, permute and pad a kernel reads is
+            done by a kernel (``host_copies``); a move whose value the graph
+            returns may stay on the host.
     """
     failures = numerics_failures(run)
     if merged is not None:
@@ -702,6 +835,16 @@ def assert_pattern(
             )
     if passes is not None:
         failures += pass_failures(run, *passes)
+    if no_host_copy:
+        copied = {
+            name: moved
+            for name, moved in host_copies(run).items()
+            if name not in run.graph.results
+        }
+        if copied:
+            failures.append(
+                f"copied on the host (bytes read, written): {copied}"
+            )
     failures += [f"never tried: {pair}" for pair in untried_pairs(run)]
     failures += [f"refused for cost: {r}" for r in cost_refusals(run)]
     failures += dram_failures(run)

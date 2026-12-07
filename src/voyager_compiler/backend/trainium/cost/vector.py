@@ -115,7 +115,7 @@ def rms_norm_spread_busy(model, free):
 
 def on_reading_partitions(tile, out_tile):
     """Whether each row of an operand's ``tile`` lies on the partition of
-    every row of a vector op's output tile ``out_tile`` that reads it, as
+    every row of the output tile ``out_tile`` of the vector op reading it, as
     the translator lays it out: a tile of fewer rows than the partitions
     the output takes copied onto each, row ``p % rows`` onto partition
     ``p`` (``translate.Layout.replicated``), any other with row ``j`` on
@@ -128,6 +128,26 @@ def on_reading_partitions(tile, out_tile):
     reads = np.broadcast_to(index, out_tile[:-1]).ravel()
     partitions = np.arange(out_rows) % PARTITIONS
     return np.array_equal(reads % PARTITIONS, partitions % rows)
+
+
+def _input_reads(planner, tile):
+    """``(operand tile, reader tile)`` of each read of a kernel input: the
+    tile of the value an op reads -- the input, or the input through the
+    relayouts between them -- and the tile of the op's result."""
+    kernel = planner.kernel
+    reads = []
+    pending = [p for p in kernel.inputs if p not in kernel.whole]
+    while pending:
+        value = pending.pop()
+        for reader in kernel.readers(value):
+            if not computes(reader):
+                pending.append(reader)
+                continue
+            result = kernel.values_of(reader)[-1]
+            reads.append(
+                (planner.tile_of(value, tile), planner.tile_of(result, tile))
+            )
+    return reads
 
 
 def _moves(passes, grid):
@@ -182,27 +202,23 @@ class TrainiumVector(OpModel):
     def fit(self, tiling):
         """The kernel's ``TrainiumPlacement`` under ``tiling`` (``place``),
         its tiles laid out as ``layout`` says; ``None`` when the tiling has
-        no pass list, its buffers do not fit, or an operand's rows do not
-        lie on the partitions of the output rows reading them
+        no pass list, its buffers do not fit, or a kernel input's rows do
+        not lie on the partitions of the output rows of the op reading them
         (``on_reading_partitions``), the reason recorded
         (``OpModel.refuse``)."""
+        planner = self.make_passes
         try:
-            passes = self.make_passes(tiling)
+            passes = planner(tiling)
         except CannotFuse as refusal:
             return self.refuse(f"{NO_PASS_LIST}: {refusal.reason}")
-        out_tile = _output_tile(passes)
-        loads = [
-            spec
-            for spec in kernel_buffers(passes)
-            if isinstance(spec, InputSpec)
-        ]
+        tile = planner.tile(tiling)
         if not all(
-            on_reading_partitions(tuple(spec.tile_sizes), out_tile)
-            for spec in loads
+            on_reading_partitions(tuple(read), tuple(reader))
+            for read, reader in _input_reads(planner, tile)
         ):
             return self.refuse(READING_PARTITIONS_LIMIT)
-        parts, spread = self.make_passes.row_parts(out_tile)
-        grid = self.make_passes.tile(tiling).grid
+        parts, spread = planner.row_parts(_output_tile(passes))
+        grid = tile.grid
         return place(self, passes, grid, parts, spread)
 
     def busy(self, passes, rows, cols, spread):

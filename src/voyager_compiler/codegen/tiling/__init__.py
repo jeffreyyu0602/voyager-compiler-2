@@ -28,7 +28,9 @@ from voyager_compiler.codegen.tiling.attention_search import (
     tile_attention,
 )
 from voyager_compiler.codegen.tiling.kernel_graph import (
+    LoadMove,
     followed_axes,
+    load_moves,
     matrix_op_followers,
     matrix_op_sides,
     read_kernel,
@@ -145,6 +147,7 @@ __all__ = [
     "HOST_UNIT",
     "INPUT_DIMS",
     "InputSpec",
+    "LoadMove",
     "Instruction",
     "LINKED_RESULTS_META",
     "Loop",
@@ -210,6 +213,7 @@ __all__ = [
     "search_tiling",
     "split_at_cat",
     "followed_axes",
+    "load_moves",
     "matrix_op_followers",
     "matrix_op_sides",
     "step_classes",

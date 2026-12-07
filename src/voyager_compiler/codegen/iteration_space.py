@@ -16,7 +16,9 @@ from voyager_compiler.codegen.node_info import (
     QUANTIZE_FAMILY_OPS,
     SOFTMAX_OPS,
     ancestors,
+    commutes_with_views,
     is_aliasing_op,
+    is_data_move,
     is_elementwise_node,
     is_elementwise_op,
     is_global_pool,
@@ -25,6 +27,8 @@ from voyager_compiler.codegen.node_info import (
     is_reduction,
     is_reshape_op,
     is_window,
+    moved_dims,
+    permutation,
     quant_param_arg_nodes,
     reduction_dims_as_written,
     reshape_preserves_full_blocks,
@@ -188,10 +192,12 @@ _PASS_THROUGH_OPS = NORM_OPS | SOFTMAX_OPS | QUANTIZE_FAMILY_OPS | CAST_OPS
 # anchor as the other norms are.
 _KMAJOR_RMS_NORM = torch.ops.quantized_ops.rms_norm_kmajor.default
 
-# The ops that keep a part of a value along one dim, or join parts: they stay
-# in the child, on a dim no boundary view regroups.
+# The ops that keep a part of a value along one dim, join parts, or pad a
+# value: they stay in the child, on a dim no boundary view regroups.
 _SLICE = torch.ops.aten.slice.Tensor
 _CAT = torch.ops.aten.cat.default
+_PAD = torch.ops.aten.constant_pad_nd.default
+_PERMUTE = torch.ops.aten.permute.default
 
 # The shape ops that name their output shape outright.
 _VIEW_OPS = (torch.ops.aten.view.default, torch.ops.aten.reshape.default)
@@ -200,7 +206,13 @@ _RESHAPE = torch.ops.aten.reshape.default
 
 
 class NormalizationError(RuntimeError):
-    """Raised when a fused child cannot use one iteration space."""
+    """Raised when a fused child cannot use one iteration space.
+
+    Attributes:
+        node: The node the refusal blames, or ``None``.
+        lifted: How many moves ``normalize_group`` lifted to the group's
+            inputs before it refused (``_lift_moves``).
+    """
 
     def __init__(self, message: str, *, node: Optional[fx.Node] = None) -> None:
         if node is not None:
@@ -210,6 +222,7 @@ class NormalizationError(RuntimeError):
             )
         super().__init__(message)
         self.node = node
+        self.lifted = 0
 
 
 def _keeps_input_shape(item: fx.Node) -> bool:
@@ -291,6 +304,252 @@ def _boundary_shape(value: AddressMap, shape: Shape, node: fx.Node) -> Shape:
             node=node,
         )
     return boundary
+
+
+def _flat_digits(value: AddressMap) -> list:
+    """Each digit of ``value`` longer than one, as ``(radix, weight,
+    stride)``: ``weight`` is the digit's weight in the row-major flat index
+    of ``value``'s positions, ``stride`` its weight in the address."""
+    digits = []
+    weight = 1
+    for dim in reversed(value.dims):
+        for radix, stride in reversed(dim):
+            if radix > 1:
+                digits.append((radix, weight, stride))
+            weight *= radix
+    return digits
+
+
+def _compose(
+    value: AddressMap, table: Sequence[Tuple[int, int, int]]
+) -> AddressMap:
+    """``value`` with each address it reads sent through ``table``.
+
+    ``table`` holds ``(radix, weight, stride)`` entries, each sending the
+    ``radix`` values of the address digit of weight ``weight`` to that
+    many steps of ``stride``.  A digit of ``value`` is cut where the
+    entries it spans meet; a zero-stride digit stays one.
+
+    Raises:
+        ValueError: If a digit of ``value`` reads an address no entry
+            sends, or crosses an entry at no multiple of its radix.
+    """
+    dims = []
+    for dim in value.dims:
+        digits = []
+        for radix, stride in dim:
+            if radix == 1 or stride == 0:
+                digits.append((radix, stride))
+                continue
+            inner = []
+            at, left = stride, radix
+            while left > 1:
+                entry = next(
+                    (
+                        (r, w, s)
+                        for r, w, s in table
+                        if w <= at < w * r and at % w == 0
+                    ),
+                    None,
+                )
+                if entry is None:
+                    raise ValueError(f"no entry sends address {at}")
+                entry_radix, weight, entry_stride = entry
+                offset = at // weight
+                span = entry_radix // offset
+                if entry_radix % offset or (left > span and left % span):
+                    raise ValueError(f"a digit crosses an entry at {at}")
+                taken = min(left, span)
+                inner.append((taken, entry_stride * offset))
+                at *= taken
+                left //= taken
+            digits.extend(reversed(inner))
+        dims.append(tuple(digits))
+    return AddressMap(tuple(dims))
+
+
+def _inverse(value: AddressMap) -> Optional[list]:
+    """The table (``_compose``) sending each address ``value`` reads back
+    to its flat position, or ``None`` when ``value`` reads an address at
+    more than one position (a zero-stride digit)."""
+    digits = _flat_digits(value)
+    if any(stride == 0 for _, _, stride in digits):
+        return None
+    return [(radix, stride, weight) for radix, weight, stride in digits]
+
+
+def _dim_order(value: AddressMap) -> Optional[Tuple[int, ...]]:
+    """The order of ``value``'s dims, largest stride first, that reads it
+    in address order: each dim that moves must be one digit.  A dim of one
+    position or read at stride 0 keeps its place.  ``None`` when a dim
+    that moves is several digits."""
+    movable = [
+        d
+        for d, digits in enumerate(value.dims)
+        if any(radix > 1 and stride != 0 for radix, stride in digits)
+    ]
+    ranked = sorted(
+        movable, key=lambda d: -max(stride for _, stride in value.dims[d])
+    )
+    order = list(range(len(value.dims)))
+    for position, dim in zip(movable, ranked):
+        if position != dim and len(value.dims[dim]) != 1:
+            return None
+        order[position] = dim
+    return tuple(order)
+
+
+def _reading(
+    value: AddressMap, shape: Shape, node: fx.Node
+) -> Tuple[Shape, Optional[Tuple[int, ...]]]:
+    """How an input reaching a stream as ``value`` is read: its boundary
+    shape and the order of the stream's dims it is read in.
+
+    In loop order (``None``) when ``value`` reads it row-major regrouped to
+    the stream's ``shape`` (``_boundary_shape``).  Otherwise in its own
+    order: ``value``'s dims put in address order (``_dim_order``) must read
+    it row-major, and the boundary shape is stated in that order.
+
+    Raises:
+        NormalizationError: Blaming ``node``, if neither reads it.
+    """
+    try:
+        return _boundary_shape(value, shape, node), None
+    except NormalizationError:
+        order = _dim_order(value)
+        if order is None or order == tuple(range(len(order))):
+            raise
+    own = value.permute(order)
+    return _boundary_shape(own, own.shape, node), order
+
+
+def _loop_maps(
+    anchor: Optional[fx.Node],
+    ends: Sequence[fx.Node],
+    placeholders: Sequence[fx.Node],
+    iteration_shape: Shape,
+) -> Dict[fx.Node, AddressMap]:
+    """Each stream end's loop map: the loop position each of its positions
+    is computed at.
+
+    With a strong ``anchor`` it is the anchor's address map at the end;
+    without one, the identity for the widest end.  An end with no such
+    map takes one through an input it reads bijectively, as an end whose
+    map is known does: that end's input map inverted, then its loop map.
+    An end that runs at another shape than ``iteration_shape``
+    (``_stream_shape``) or reads a part of the anchor's output has none.
+    """
+    runs = [
+        end
+        for end in ends
+        if _stream_shape(end, anchor, iteration_shape) == iteration_shape
+    ]
+    # A table, read by value, or a scalar links no positions.
+    tables = set()
+    for node in ends[0].graph.nodes:
+        tables |= quant_param_arg_nodes(node)
+    placeholders = [
+        p for p in placeholders if p not in tables and math.prod(p.shape) > 1
+    ]
+    maps = {}
+    if anchor is None:
+        widest = _anchor_value(None, ends)
+        maps[widest] = AddressMap.arange(widest.shape)
+    else:
+        for end in runs:
+            stream = _propagate(anchor, end, anchor)
+            if stream is not None and not _reads_a_part(
+                stream, iteration_shape
+            ):
+                maps[end] = stream
+    reads = {
+        end: {p: _propagate(p, end, anchor) for p in placeholders}
+        for end in runs
+    }
+    linked = True
+    while linked:
+        linked = False
+        for end in runs:
+            if end in maps:
+                continue
+            loop_map = _linked_map(end, maps, reads)
+            if loop_map is not None:
+                maps[end] = loop_map
+                linked = True
+    return maps
+
+
+def _linked_map(
+    end: fx.Node,
+    maps: Dict[fx.Node, AddressMap],
+    reads: Dict[fx.Node, Dict[fx.Node, Optional[AddressMap]]],
+) -> Optional[AddressMap]:
+    """``end``'s loop map through an input it and an end of ``maps`` both
+    read bijectively (``_loop_maps``), or ``None`` when no input links
+    them.
+
+    Args:
+        end: The stream end.
+        maps: Each end whose loop map is known -> that map.
+        reads: Each end -> each input's address map at it, ``None`` for an
+            input it does not read.
+    """
+    for known, loop_map in maps.items():
+        if known not in reads:
+            continue
+        for placeholder, seen in reads[end].items():
+            known_seen = reads[known].get(placeholder)
+            if seen is None or known_seen is None:
+                continue
+            inverse = _inverse(known_seen)
+            if inverse is None:
+                continue
+            try:
+                to_known = _compose(seen, inverse)
+                found = _compose(to_known, _flat_digits(loop_map))
+            except ValueError:
+                continue
+            if _inverse(found) is not None:
+                return found
+    return None
+
+
+def _end_orders(
+    anchor: Optional[fx.Node],
+    ends: Sequence[fx.Node],
+    placeholders: Sequence[fx.Node],
+    iteration_shape: Shape,
+) -> Dict[fx.Node, Tuple[int, ...]]:
+    """Each stream end whose dims run in another order than the loop's ->
+    that order: its loop map (``_loop_maps``), its dims put in it
+    (``_dim_order``), reads the iteration shape in order.  An end the loop
+    reads in order, or in no order, is left out; a group with no permute
+    that moves elements has none."""
+    graph = ends[0].graph
+    if not any(
+        is_reshape_op(node)
+        and moved_dims(
+            permutation(node, len(node.args[0].shape)), node.args[0].shape
+        )
+        for node in graph.nodes
+    ):
+        return {}
+    orders = {}
+    for end, loop_map in _loop_maps(
+        anchor, ends, placeholders, iteration_shape
+    ).items():
+        order = _dim_order(loop_map)
+        if order is None or order == tuple(range(len(order))):
+            continue
+        try:
+            boundary = _boundary_shape(
+                loop_map.permute(order), iteration_shape, end
+            )
+        except NormalizationError:
+            continue
+        if boundary == tuple(iteration_shape):
+            orders[end] = order
+    return orders
 
 
 def _narrowed(window: fx.Node, value: AddressMap) -> AddressMap:
@@ -381,11 +640,11 @@ def _propagate(
         elif (
             is_reduction(node)
             or is_pooling(node)
-            or node.target in (_SLICE, _CAT)
+            or node.target in (_SLICE, _CAT, _PAD)
         ):
-            # Each starts a new stream: the iteration shape with its
-            # reduced dims set to 1, the windows a pool reads, or a part of
-            # an input along a dim the child keeps whole.
+            # Each starts a new stream: the iteration shape with its reduced
+            # dims set to 1, the windows a pool reads, or a part of an input, or
+            # an input padded, along a dim the child keeps whole.
             env[node] = None
         elif is_nop(node) or node.target in _PASS_THROUGH_OPS:
             env[node] = env.get(node.args[0])
@@ -871,10 +1130,13 @@ def _boundaries(
     anchor: Optional[fx.Node],
     ends: Sequence[fx.Node],
     iteration_shape: Shape,
+    orders: Dict[fx.Node, Tuple[int, ...]],
 ) -> set:
-    """The boundary shapes the streams ending at ``ends`` read input
-    ``placeholder`` at: each stream's shape (``_stream_shape``) with the
-    dims the input broadcasts along set to 1.
+    """How the streams ending at ``ends`` read input ``placeholder``, each
+    as ``(boundary shape, order)`` (``_reading``): with the end's dims put
+    in loop order (``orders``), each stream's shape (``_stream_shape``)
+    with the dims the input broadcasts along set to 1, or the input's own
+    dims in another order.
 
     Raises:
         NormalizationError: If a stream reads it in no such shape.
@@ -882,9 +1144,12 @@ def _boundaries(
     boundaries = set()
     for end in ends:
         seen = _propagate(placeholder, end, anchor)
-        if seen is not None:
-            shape = _stream_shape(end, anchor, iteration_shape)
-            boundaries.add(_boundary_shape(seen, shape, placeholder))
+        if seen is None:
+            continue
+        if end in orders:
+            seen = seen.permute(orders[end])
+        shape = _stream_shape(end, anchor, iteration_shape)
+        boundaries.add(_reading(seen, shape, placeholder))
     return boundaries
 
 
@@ -894,8 +1159,11 @@ def _input_shapes(
     ends: Sequence[fx.Node],
     reduced: Sequence[fx.Node],
     iteration_shape: Shape,
+    orders: Dict[fx.Node, Tuple[int, ...]],
 ) -> Dict[str, Tuple[Shape, Shape]]:
-    """Each input the streams read -> its traced and boundary shape.
+    """Each input the streams read -> its traced and boundary shape; an
+    input read in its own dim order (``_reading``) has its boundary shape
+    in that order.
 
     A quantization table (indexed by value), a scalar of at most the
     iteration rank, and an input no stream of the iteration shape reads
@@ -908,12 +1176,14 @@ def _input_shapes(
         anchor: The strong anchor, or ``None`` in an anchorless group.
         ends: The values each stream of the iteration shape ends at.
         reduced: The results downstream of a reduction.
+        orders: Each end whose dims run in another order than the loop's
+            -> that order (``_end_orders``).
 
     Raises:
         NormalizationError: If an anchor input is read by the tail at
-            another shape, an input has no boundary shape or two different
-            ones, or a value downstream of a reduction reads an input a
-            stream of the iteration shape reads too.
+            another shape or order, an input has no boundary shape or two
+            different readings, or a value downstream of a reduction reads
+            an input a stream of the iteration shape reads too.
     """
     anchor_inputs = ancestors(anchor)
     quant_tables = set()
@@ -927,7 +1197,9 @@ def _input_shapes(
         broadcasts = placeholder in quant_tables or scalar
         if broadcasts and placeholder not in anchor_inputs:
             continue
-        boundaries = _boundaries(placeholder, anchor, ends, iteration_shape)
+        boundaries = _boundaries(
+            placeholder, anchor, ends, iteration_shape, orders
+        )
         read_after_reduction = any(
             _propagate(placeholder, value, anchor) is not None
             for value in reduced
@@ -944,7 +1216,7 @@ def _input_shapes(
             # The anchor reads it as traced; the tail reads it at that
             # shape too (``_read_anchor_inputs_again`` gave a tail that
             # reads it at another its own placeholder).
-            if boundaries != {tuple(shape)}:
+            if boundaries != {(tuple(shape), None)}:
                 raise NormalizationError(
                     "An anchor operand the tail reads at another shape kept "
                     "one placeholder",
@@ -953,10 +1225,12 @@ def _input_shapes(
             continue
         if len(boundaries) > 1:
             raise NormalizationError(
-                f"Two streams read the input as {sorted(boundaries)}",
+                "Two streams read the input as "
+                f"{sorted(boundaries, key=str)}",
                 node=placeholder,
             )
-        shapes[placeholder.name] = (shape, boundaries.pop())
+        ((boundary, _),) = boundaries
+        shapes[placeholder.name] = (shape, boundary)
     return shapes
 
 
@@ -965,14 +1239,19 @@ def _read_anchor_inputs_again(
     anchor: Optional[fx.Node],
     ends: Sequence[fx.Node],
     iteration_shape: Shape,
+    orders: Dict[fx.Node, Tuple[int, ...]],
 ) -> list:
     """Give the tail a placeholder of its own for each anchor input it
-    reads at another shape than the anchor does.
+    reads at another shape or order than the anchor does.
 
     The anchor's operand prelude reads its inputs as traced, while the tail
     reads them at their boundary shape: an input both read at two shapes is
     two reads, each with its own placeholder, so the parent passes it twice,
     once through the view to the boundary.
+
+    Args:
+        orders: Each end whose dims run in another order than the loop's
+            -> that order (``_end_orders``).
 
     Returns:
         ``(new placeholder, original placeholder)`` per input read again.
@@ -983,8 +1262,10 @@ def _read_anchor_inputs_again(
     for placeholder in placeholders:
         if placeholder not in prelude:
             continue
-        boundaries = _boundaries(placeholder, anchor, ends, iteration_shape)
-        if not boundaries or boundaries == {tuple(placeholder.shape)}:
+        boundaries = _boundaries(
+            placeholder, anchor, ends, iteration_shape, orders
+        )
+        if not boundaries or boundaries == {(tuple(placeholder.shape), None)}:
             continue
         readers = [
             user
@@ -1594,19 +1875,262 @@ def _join_moved_cats(
                 reader.replace_input_with(reads[r], cat)
 
 
-@dataclass(frozen=True)
-class NormalizationResult:
-    """What one ``normalize_group`` call chose.
+def _on_input(value: fx.Node) -> bool:
+    """Whether ``value`` is a group input, or a slice, permute or view of
+    one, as a move lifted onto an input reads it."""
+    while value.op == "call_function" and value.target in (
+        _SLICE,
+        _PERMUTE,
+        torch.ops.aten.view.default,
+    ):
+        value = value.args[0]
+    return value.op in ("placeholder", "get_attr")
 
-    Attributes:
-        iteration_shape: The group's iteration shape.
-        input_shapes: Each reshaped input -> its traced and boundary shape.
-        output_shapes: Each output's returned and traced shape.
+
+def _lifts_to_inputs(value: fx.Node, rank: int) -> bool:
+    """Whether a move of a ``rank``-d value behind ``value`` reaches the
+    group's inputs when lifted over it: ``value`` is a pointwise op a view
+    commutes with (``commutes_with_views``) of that rank, read by one op alone,
+    and so is each operand not on a group input (``_on_input``), down to the
+    inputs."""
+    if _on_input(value):
+        return True
+    if value.op != "call_function" or not commutes_with_views(value):
+        return False
+    if len(value.users) != 1 or len(value.shape) != rank:
+        return False
+    return all(_lifts_to_inputs(arg, rank) for arg in value.all_input_nodes)
+
+
+def _moved_operand(
+    graph: fx.Graph, move: fx.Node, operand, rank: int
+) -> object:
+    """``operand``, an operand of the pointwise op ``move`` reads, taken
+    through ``move`` as the op's result is (``_lift_move``).
+
+    An operand of lower rank is first viewed with leading dims of one, as it
+    broadcasts.  A permute of only dims of one element is the view it is, and a
+    slice of a dim the operand broadcasts along is none.  A scalar, and a
+    one-element tensor, which broadcasts in any shape, are taken as they are.
+    """
+    if not isinstance(operand, fx.Node):
+        return operand
+    shape = tuple(operand.shape)
+    if math.prod(shape) == 1 and len(shape) <= rank:
+        return operand
+
+    def add(target, args):
+        node = graph.call_function(target, args)
+        node.meta["dtype"] = operand.meta.get("dtype")
+        propagate_shape(node)
+        return node
+
+    node = operand
+    aligned = (1,) * (rank - len(shape)) + shape
+    if aligned != shape:
+        node = add(torch.ops.aten.view.default, (node, list(aligned)))
+    if move.target is _PERMUTE:
+        order = permutation(move, rank)
+        permuted = [aligned[d] for d in order]
+        if moved_dims(order, aligned):
+            return add(_PERMUTE, (node, order))
+        if permuted != list(aligned):
+            return add(torch.ops.aten.view.default, (node, permuted))
+        return node
+    dim = get_arg_value(move, 1, "dim", 0) % rank
+    if aligned[dim] == 1:
+        return node
+    window = [
+        get_arg_value(move, index, name, default)
+        for index, name, default in ((2, "start", None), (3, "end", None))
+    ]
+    return add(_SLICE, (node, dim, *window, window_step(move)))
+
+
+def _lift_move(child: fx.GraphModule, move: fx.Node) -> None:
+    """Take ``move``, a slice or permute of a pointwise op's result, onto the
+    op's operands (``_moved_operand``), and on through each operand that is a
+    pointwise op, down to the group's inputs: the op then computes the moved
+    value."""
+    graph = child.graph
+    op = move.args[0]
+    rank = len(op.shape)
+    # Each operand taken through the move once, however often the op reads it,
+    # and the moves made on operands that are pointwise ops of the group.
+    taken, onward = {}, []
+
+    def moved(operand):
+        if operand in taken:
+            return taken[operand]
+        new = _moved_operand(graph, move, operand, rank)
+        taken[operand] = new
+        if (
+            isinstance(operand, fx.Node)
+            and operand.op == "call_function"
+            and commutes_with_views(operand)
+            and new.target in (_PERMUTE, _SLICE)
+        ):
+            onward.append(new)
+        return new
+
+    with graph.inserting_before(move):
+        args, kwargs = fx.map_arg((op.args, op.kwargs), moved)
+        lifted = graph.call_function(op.target, args, kwargs)
+    lifted.meta = dict(op.meta)
+    propagate_shape(lifted)
+    move.replace_all_uses_with(lifted)
+    graph.erase_node(move)
+    graph.erase_node(op)
+    for new in onward:
+        _lift_move(child, new)
+
+
+def _lift_moves(child: fx.GraphModule) -> int:
+    """Lift each slice, and each permute that moves elements, behind
+    pointwise ops to the group's inputs, where the inputs' loads do it (fusion
+    README, One loop per kernel, step 4): every tensor operand of the ops it
+    passes takes the move.  A move is lifted only when it reaches the group's
+    inputs (``_lifts_to_inputs``); otherwise it stays where the graph puts it.
+
+    Returns:
+        How many moves were lifted.
     """
 
-    iteration_shape: Shape
-    input_shapes: Dict[str, Tuple[Shape, Shape]]
-    output_shapes: Tuple[Tuple[Shape, Shape], ...]
+    def liftable(move):
+        if move.target not in (_PERMUTE, _SLICE) or not is_data_move(move):
+            return False
+        value = move.args[0]
+        return not _on_input(value) and _lifts_to_inputs(
+            value, len(value.shape)
+        )
+
+    lifted = 0
+    while True:
+        move = next(filter(liftable, child.graph.nodes), None)
+        if move is None:
+            break
+        _lift_move(child, move)
+        lifted += 1
+    if lifted:
+        child.graph.lint()
+        child.recompile()
+    return lifted
+
+
+@dataclass(frozen=True)
+class _MovedInput:
+    """The value a group input's load gives, read in its place while the
+    group is normalized (``_read_moved_inputs``): the moves' result, laid
+    out row-major in the tile the load lands.
+
+    Attributes:
+        end: The last move of the chain.
+        value: Its value, traced.
+    """
+
+    end: fx.Node
+    value: torch.Tensor
+
+
+def _read_moved_inputs(
+    child: fx.GraphModule, arg_of: Dict[fx.Node, object]
+) -> Dict[fx.Node, fx.Node]:
+    """Read each chain of data moves (``is_data_move``) on a group input that
+    holds a permute moving elements as an input of its own: the input's load
+    does the moves, so the group reads the moved value, and a view behind it
+    only regroups that value.  A new placeholder stands for the chain's last
+    move while the group is normalized, its argument a ``_MovedInput``; the
+    chain reads its input through a placeholder of its own when another op reads
+    the input too, so no boundary view of the input reaches it.  A chain the
+    group returns stays as it is.
+
+    Args:
+        child: The group.
+        arg_of: Each placeholder's argument; the new ones are added.
+
+    Returns:
+        Each placeholder a chain reads its input through -> the input's
+        placeholder.
+    """
+    graph = child.graph
+    output = next(n for n in graph.nodes if n.op == "output")
+    own_reads = {}
+    for placeholder in [n for n in graph.nodes if n.op == "placeholder"]:
+        for first in list(placeholder.users):
+            if not is_data_move(first) or first.args[0] is not placeholder:
+                continue
+            chain = [first]
+            while len(chain[-1].users) == 1:
+                (reader,) = chain[-1].users
+                if not is_data_move(reader) or reader.args[0] is not chain[-1]:
+                    break
+                chain.append(reader)
+            end = chain[-1]
+            if (
+                not any(node.target is _PERMUTE for node in chain)
+                or output in end.users
+            ):
+                continue
+            if len(placeholder.users) > 1:
+                with graph.inserting_before(first):
+                    own = graph.placeholder(f"{placeholder.name}_moved")
+                own.meta = dict(placeholder.meta)
+                set_node_value(own, placeholder.value)
+                arg_of[own] = arg_of[placeholder]
+                first.replace_input_with(placeholder, own)
+                own_reads[own] = placeholder
+            # Ahead of every reader of the chain.
+            with graph.inserting_after(end):
+                stand_in = graph.placeholder(f"{end.name}_loaded")
+            stand_in.meta = dict(end.meta)
+            value = end.value.contiguous()
+            set_node_value(stand_in, value)
+            arg_of[stand_in] = _MovedInput(end, value)
+            end.replace_all_uses_with(stand_in)
+    return own_reads
+
+
+def _restore_moved_inputs(
+    child: fx.GraphModule,
+    stand_ins: Dict[fx.Node, _MovedInput],
+    inputs: Dict[fx.Node, object],
+) -> None:
+    """Have the readers of each placeholder standing for a chain of moves
+    (``_read_moved_inputs``) read the chain again, through a reshape to the
+    shape the placeholder was given (``inputs``) where that differs, and drop
+    the placeholder.  A second read of one chain at another shape
+    (``_read_anchor_inputs_again``) reads a copy of it: a load of its own.
+
+    Args:
+        child: The group.
+        stand_ins: Each placeholder standing for a chain -> its argument.
+        inputs: Each placeholder's value; those of ``stand_ins`` dropped.
+    """
+    graph = child.graph
+    read_once = set()
+    for stand_in, moved in stand_ins.items():
+        end = moved.end
+        if end in read_once:
+            chain = [end]
+            while chain[0].args[0].op != "placeholder":
+                chain.insert(0, chain[0].args[0])
+            copies = {}
+            with graph.inserting_after(end):
+                for node in chain:
+                    copies[node] = graph.node_copy(
+                        node, lambda arg: copies.get(arg, arg)
+                    )
+                    set_node_value(copies[node], node.value)
+            end = copies[end]
+        read_once.add(moved.end)
+        read = end
+        shape = tuple(inputs.pop(stand_in).shape)
+        if shape != tuple(end.shape):
+            with graph.inserting_after(end):
+                read = graph.call_function(_RESHAPE, (end, list(shape)))
+            propagate_shape(read, child)
+        stand_in.replace_all_uses_with(read)
+        graph.erase_node(stand_in)
 
 
 @dataclass
@@ -1618,14 +2142,42 @@ class NormalizationConfig:
             no view of its boundary shape instead of copying it.
         parent_shape_method: The parent op, ``"view"`` or ``"reshape"``,
             that reshapes inputs to the boundary and outputs back.
+        moves_at_inputs: The group's input loads do data moves: a chain of
+            them holding a permute on an input is how that input is read
+            (``_read_moved_inputs``).  Off, such a permute is an op of the
+            group, read through the input's address map.
+        lift_moves: Lift each slice and permute behind pointwise ops to the
+            group's inputs (``_lift_moves``), where their loads do it.
     """
 
     require_contiguous_inputs: bool = True
     parent_shape_method: str = "view"
+    moves_at_inputs: bool = False
+    lift_moves: bool = False
 
     def __post_init__(self) -> None:
         if self.parent_shape_method not in {"view", "reshape"}:
             raise ValueError("parent_shape_method must be 'view' or 'reshape'")
+
+
+@dataclass(frozen=True)
+class NormalizationResult:
+    """What one ``normalize_group`` call chose.
+
+    Attributes:
+        iteration_shape: The group's iteration shape.
+        input_shapes: Each reshaped input -> its traced and boundary shape.
+        output_shapes: Each output's returned and traced shape.
+        config: The configuration it ran under.
+        lifted: How many moves it lifted to the group's inputs
+            (``_lift_moves``).
+    """
+
+    iteration_shape: Shape
+    input_shapes: Dict[str, Tuple[Shape, Shape]]
+    output_shapes: Tuple[Tuple[Shape, Shape], ...]
+    config: NormalizationConfig
+    lifted: int
 
 
 def normalize_group(
@@ -1635,32 +2187,35 @@ def normalize_group(
 ) -> NormalizationResult:
     """Rewrite fused ``call_node`` and its parent to one iteration shape.
 
-    Each fused group runs one loop nest, so every value must be the
-    iteration shape, a broadcast of it, a reduction of it, or its blocks.
-    The iteration shape is the strong anchor's (``_strong_anchor``), else
-    the widest stream's.  A stream ends at each result's core, beneath a
-    trailing relayout or the quantize it is picked from, and at the input
-    of each reduction and of each per-block pick (``_streams``); every
-    stream from the anchor must read its output in order, once per
-    position, and every input a boundary shape row-major, broadcast to the
-    iteration shape (exemptions in ``_input_shapes``); a slice of the
-    anchor's output reads a part of it, the stream behind it running at
-    the slice's shape, and one a matrix op's result does not reach runs at
-    its own (``_stream_shape``).  Shape ops move from the child to parent
-    views; reductions, pools, slices and cats stay, restated on dims no
-    view regroups, with the views a slice of the anchor's output cuts
-    (``_views_sliced``); an op no restatement fits runs at its traced
-    shapes behind reshapes of its operands; an output relayout that moves
-    elements stays, and any other change of a result's shape is undone by a
-    parent view.
-    The parent changes only after every check, so a rejection leaves it
-    intact.  The child carries ``ShapeProp`` values and binds placeholders
-    by position.
+    Each fused group runs one loop nest, so every value must be the iteration
+    shape, a broadcast of it, a reduction of it, or its blocks.  The iteration
+    shape is the strong anchor's (``_strong_anchor``), else the widest stream's.
+    A stream ends at each result's core, beneath a trailing relayout or the
+    quantize it is picked from, and at the input of each reduction and of each
+    per-block pick (``_streams``).  An end may run its dims in another order
+    than the loop (``_end_orders``); with its dims in loop order, every stream
+    from the anchor must read its output in order, once per position, and every
+    input a boundary shape row-major, broadcast to the iteration shape, or in
+    its own dim order (``_reading``; exemptions in ``_input_shapes``); a slice
+    of the anchor's output reads a part of it, the stream behind it running at
+    the slice's shape, and one a matrix op's result does not reach runs at its
+    own (``_stream_shape``).  Shape ops move from the child to parent views;
+    reductions, pools, slices and cats stay, restated on dims no view regroups,
+    with the views a slice of the anchor's output cuts (``_views_sliced``); an
+    op no restatement fits runs at its traced shapes behind reshapes of its
+    operands; an output relayout that moves elements stays, and any other change
+    of a result's shape is undone by a parent view.  Under ``config``, a slice
+    or permute behind pointwise ops is first lifted to the inputs
+    (``_lift_moves``), and a chain of data moves holding a permute on an input
+    is read as that input's load (``_read_moved_inputs``).  The parent changes
+    only after every check, so a rejection leaves it intact.  The child carries
+    ``ShapeProp`` values and binds placeholders by position.
 
     Args:
         parent: The graph module holding ``call_node``.
         call_node: The fused ``call_module`` node.
-        config: How the parent reshapes inputs and outputs.
+        config: How the parent reshapes inputs and outputs, and whether the
+            inputs' loads do data moves.
 
     Returns:
         The iteration shape and the shapes moved to the boundary.
@@ -1669,8 +2224,25 @@ def normalize_group(
         NormalizationError: If the group cannot use one iteration space.
     """
     config = config or NormalizationConfig()
-    method = config.parent_shape_method
     child = parent.get_submodule(str(call_node.target))
+    lifted = _lift_moves(child) if config.lift_moves else 0
+    try:
+        return _normalized(parent, call_node, child, config, lifted)
+    except NormalizationError as refusal:
+        refusal.lifted = lifted
+        raise
+
+
+def _normalized(
+    parent: fx.GraphModule,
+    call_node: fx.Node,
+    child: fx.GraphModule,
+    config: NormalizationConfig,
+    lifted: int,
+) -> NormalizationResult:
+    """``normalize_group`` of ``call_node``, whose group ``child`` had
+    ``lifted`` moves lifted to its inputs."""
+    method = config.parent_shape_method
     placeholders = [n for n in child.graph.nodes if n.op == "placeholder"]
     output_node = next(n for n in child.graph.nodes if n.op == "output")
     returned = output_node.args[0]
@@ -1698,6 +2270,9 @@ def normalize_group(
             if isinstance(returned, (tuple, list))
             else [returned]
         )
+    own_reads = {}
+    if config.moves_at_inputs:
+        own_reads = _read_moved_inputs(child, arg_of)
     # A dynamic quantize returned whole returns each of its results.
     counts = [
         len(node.shape) if node.target in DYNAMIC_QUANTIZE_OPS else 1
@@ -1717,6 +2292,8 @@ def normalize_group(
             node=output_node,
         )
     iteration_shape = tuple(_anchor_value(anchor, ends).shape)
+    placeholders = [n for n in child.graph.nodes if n.op == "placeholder"]
+    orders = _end_orders(anchor, ends, placeholders, iteration_shape)
     if anchor is not None:
         streams = [_propagate(anchor, end, anchor) for end in ends]
         if all(stream is None for stream in streams):
@@ -1724,9 +2301,11 @@ def normalize_group(
                 "The fused output does not depend on the strong anchor",
                 node=anchor,
             )
-        for stream in streams:
+        for end, stream in zip(ends, streams):
             if stream is None or _reads_a_part(stream, iteration_shape):
                 continue
+            if end in orders:
+                stream = stream.permute(orders[end])
             boundary = _boundary_shape(stream, iteration_shape, anchor)
             if boundary != iteration_shape:
                 raise NormalizationError(
@@ -1734,25 +2313,27 @@ def normalize_group(
                     "anchor-produced stream",
                     node=anchor,
                 )
-    read_again = _read_anchor_inputs_again(child, anchor, ends, iteration_shape)
+    read_again = _read_anchor_inputs_again(
+        child, anchor, ends, iteration_shape, orders
+    )
     # A second read takes the input's own argument.
     for again, original in read_again:
         arg_of[again] = arg_of[original]
     placeholders = [n for n in child.graph.nodes if n.op == "placeholder"]
     call_args = [arg_of[placeholder] for placeholder in placeholders]
     input_shapes = _input_shapes(
-        placeholders, anchor, ends, reduced, iteration_shape
+        placeholders, anchor, ends, reduced, iteration_shape, orders
     )
 
     # The value each placeholder takes once the parent's views run.
     views = {}
     inputs = {}
-    for index, (placeholder, arg) in enumerate(zip(placeholders, call_args)):
+    for placeholder, arg in zip(placeholders, call_args):
         inputs[placeholder] = getattr(arg, "value", arg)
         shape, boundary = input_shapes.get(placeholder.name, (None, None))
         if shape == boundary:
             continue
-        views[index] = boundary
+        views[placeholder] = boundary
         try:
             inputs[placeholder] = arg.value.view(boundary)
         # A strided value that cannot be viewed raises RuntimeError as a
@@ -1764,7 +2345,26 @@ def normalize_group(
                 ) from exc
             inputs[placeholder] = arg.value.reshape(boundary)
 
+    stand_ins = {
+        placeholder: arg
+        for placeholder, arg in zip(placeholders, call_args)
+        if isinstance(arg, _MovedInput)
+    }
+    # A chain of moves reads its input through the input's own placeholder
+    # when no view regroups the input: the group then takes it once.
+    for own, placeholder in own_reads.items():
+        if placeholder not in views:
+            own.replace_all_uses_with(placeholder)
+            child.graph.erase_node(own)
+            del inputs[own]
     _rewrite_child(child, anchor, relayout, inputs)
+    _restore_moved_inputs(child, stand_ins, inputs)
+    call_args = [
+        arg
+        for placeholder, arg in zip(placeholders, call_args)
+        if placeholder in inputs
+    ]
+    placeholders = [p for p in placeholders if p in inputs]
     child.graph.eliminate_dead_code()
     child.graph.lint()
     child.recompile()
@@ -1797,9 +2397,11 @@ def normalize_group(
             for arg in call_args
         ]
     with parent.graph.inserting_before(call_node):
-        for index, boundary in views.items():
+        for index, placeholder in enumerate(placeholders):
+            if placeholder not in views:
+                continue
             view = parent.graph.call_function(
-                _RELAYOUT_OPS[method], (args[index], list(boundary))
+                _RELAYOUT_OPS[method], (args[index], list(views[placeholder]))
             )
             # Shallow copy: a deepcopy would touch a FakeTensor ``val``.
             view.meta = dict(args[index].meta)
@@ -1817,4 +2419,6 @@ def normalize_group(
         iteration_shape=tuple(iteration_shape),
         input_shapes=input_shapes,
         output_shapes=output_shapes,
+        config=config,
+        lifted=lifted,
     )

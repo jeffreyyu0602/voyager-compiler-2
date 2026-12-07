@@ -132,7 +132,7 @@ The driver's first argument picks the model:
 | `vit` | ViT-B/16 (`google/vit-base-patch16-224`) |
 | `clm` | A causal LM (default Llama-3.1-8B), the stage `--stage` names: `prefill`, `decode` or `training` |
 | `kernels` | A prior-work benchmark kernel (`--kernel`), compiled unquantized |
-| a model under `test/models/configs` (`whisper-large-v3`, `smolvla`, `qwen3.5-9b`, …) | Built from its committed config with random weights (`--random_weights`) and cut to a few layers of each kind; `test/ci/voyager.py` compiles each in BF16, FP8 and MXINT8 (and the `nanowhale-100m` and `nemotron-3-nano-4b` training steps in BF16, FP8 and MXFP4), and its `--list` names them all |
+| a model under `test/models/configs` (`whisper-large-v3`, `smolvla`, `qwen3.5-9b`, …) | Built from its committed config with random weights (`--random_weights`) and cut to a few layers of each kind; `test/models/voyager.py` compiles each in BF16, FP8 and MXINT8 (and the `nanowhale-100m` and `nemotron-3-nano-4b` training steps in BF16, FP8 and MXFP4), and its `--list` names them all |
 | `sam3.1` | transformers' default `Sam3Config` standing in for SAM 3.1, with random weights (`--random_weights`) and cut to a few layers of each kind; it has no committed config and no CI entry |
 
 `--model_name_or_path` loads a different checkpoint; with `--random_weights`
@@ -168,7 +168,7 @@ a gradient program and an AdamW update program, written to `gradient/` and
 
 ### Known-good configurations
 
-These are the schemes the model checks (`test/ci/voyager.py`) compile on every
+These are the schemes the model checks (`test/models/voyager.py`) compile on every
 change:
 
 | Scheme | Flags |
@@ -202,7 +202,7 @@ The table's schemes all add `--conv2d_layout 'NHWC,HWIO->NHWC'
 They also set `--scratchpad_word_bytes` to the PE array's column count times
 the activation width in bytes: one byte for the 8-bit schemes, half a byte for
 MXNF4. To see every command in full, run
-`python test/ci/voyager.py --list`. For example, one Llama-3.1-8B decoder layer
+`python test/models/voyager.py --list`. For example, one Llama-3.1-8B decoder layer
 with MXNF4 on a 64×64 array:
 
 ```bash
@@ -430,7 +430,7 @@ studies:
 
 ## Regression testing and model tests
 
-`test/ci/voyager.py` compiles one fixed list of model, scheme and PE-array
+`test/models/voyager.py` compiles one fixed list of model, scheme and PE-array
 combinations covering the schemes above and every end-to-end model
 (`--list` prints them) from the working tree, a CI model with random
 weights from its committed config, and makes the checks `--check` names on
@@ -441,7 +441,7 @@ each build:
   program (`test/models/connected.py`).
 - `baseline` compiles each entry that has decisions recorded in
   `--decisions <dir>` once more with them replayed, and compares the two
-  builds: whether `model.txt` changed (after `test/ci/canon_model.py` renames
+  builds: whether `model.txt` changed (after `test/models/canon_model.py` renames
   its FX-numbered values), the predicted latency and DRAM bytes of each,
   and the kernels the replay could not follow.
 
@@ -449,9 +449,9 @@ Each run writes every build, `report.txt` and `results.json` (every
 entry's findings) under `<output_dir>/<time>/`:
 
 ```bash
-python test/ci/voyager.py ci_runs                              # numerics
-python test/ci/voyager.py ci_runs --only resnet18              # a subset
-python test/ci/voyager.py ci_runs --check baseline --decisions <dir>
+python test/models/voyager.py ci_runs                              # numerics
+python test/models/voyager.py ci_runs --only resnet18              # a subset
+python test/models/voyager.py ci_runs --check baseline --decisions <dir>
 ```
 
 It exits non-zero when an entry does not compile or fails its numerics
@@ -477,14 +477,14 @@ Before every push, rebase on origin/main and then, in this order:
    Pass `--jobs` and `--threads` to fit the cores you have.
 
    ```bash
-   python test/ci/voyager.py ci_runs --jobs 6 --threads 4
+   python test/models/voyager.py ci_runs --jobs 6 --threads 4
    ```
 
 3. **Every change is recorded in `CHANGELOG.md`.** Every commit that
    changes `model.txt`, predicted latency or DRAM traffic, or the numerics,
    gets an entry that says what changed and why. The model checks compile
    only the working tree, so build the entries a change touches on its
-   parent commit too and compare each pair: `python test/ci/canon_model.py
+   parent commit too and compare each pair: `python test/models/canon_model.py
    OLD.txt NEW.txt --diff` for `model.txt`, and the `[report]` line of each
    `run.log` for the predicted cost. A change you cannot explain is a bug to
    fix, not an entry.

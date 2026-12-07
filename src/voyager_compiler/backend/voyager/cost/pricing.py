@@ -22,12 +22,15 @@ from torch.nn.modules.utils import _pair
 
 from voyager_compiler.codegen.bufferize.ops import padded_load_block
 from voyager_compiler.codegen.node_info import (
+    PERMUTE_OP_NAMES,
     VIEW_OP_NAMES,
     get_dtype_width,
     is_nop,
     is_relayout_op,
+    moved_dims,
     node_dtype_bits,
     op_name,
+    permutation,
     require_allocation,
     tensor_alloc_bytes,
     weight_transforms,
@@ -59,7 +62,7 @@ from ..banks import (
     planned_bank_shares,
     slot_layouts,
 )
-from ..stages import REDUCER_OPS
+from ..stages import REDUCER_OPS, TILED, fetch_mode
 from ..units import MATRIX, MVM, PE_LATENCY
 
 # Cycles a pass costs the vector unit whatever it holds: params, instruction
@@ -68,6 +71,42 @@ from ..units import MATRIX, MVM, PE_LATENCY
 # array pays it too: its first row still fills the pipeline before its
 # first store, and its last store drains before its done.
 KERNEL_LAUNCH_OVERHEAD = 64
+
+# The elements fetch 0's transpose buffer holds: its rows are
+# ``min(VECTOR_UNIT_WIDTH, 1024 / OC_DIMENSION, OC_DIMENSION)``.  The same
+# for every build: a literal in the RTL (``MAX_BUFSIZE``,
+# ``src/vector_unit/VectorFetch.h`` line 14) and in the toolchain
+# (``BUFSIZE``, ``toolchain/VectorOps.h`` line 175), outside any
+# configuration ``#if``.
+_TRANSPOSE_BUFFER_ELEMENTS = 1024
+
+
+def tiled_fetch_cycles(config):
+    """How many cycles does fetch 0 take per output vector in tiled mode?
+
+    The fetch fills its transpose buffer, then drains it, one after the
+    other (``VectorFetch::feed_data_0``, ``src/vector_unit/VectorFetch.h``).
+    With ``C`` the build's ``OC_DIMENSION`` (``pe_array_size[1]``) and
+    ``B`` the buffer's rows (``_TRANSPOSE_BUFFER_ELEMENTS``), the fill reads
+    ``C`` source rows of ``B`` elements, one request each, in the beats of
+    a scratchpad bank port that ``B`` values of the vector unit's dtype
+    take (``vector_fetch_0_num_beats``, ``toolchain/VectorOps.h``; a
+    permute reads only that dtype, ``plan.vector.refuse_unfetchable_reads``),
+    and the drain pushes ``B * C / vector_lanes`` vectors, one a cycle.  On
+    Sphinx (``C`` = 64 lanes, bf16, a 32-byte port): 64 reads and 16 drain
+    cycles per 16 vectors, 5 cycles a vector, as the RTL ran it.
+
+    Args:
+        config: The ``AcceleratorConfig``.
+    """
+    pack = config.pe_array_size[1]
+    lanes = config.vector_lanes
+    rows = min(lanes, _TRANSPOSE_BUFFER_ELEMENTS // pack, pack)
+    row_bytes = rows * get_dtype_width(config.vector_unit_dtype) / 8
+    beats = math.ceil(row_bytes / config.scratchpad_bytes_per_cycle)
+    vectors = rows * pack // lanes
+    return (pack * beats + vectors) / vectors
+
 
 # Cycles a read stream loses each time consecutive requests move to another
 # scratchpad bank.  The SoC's read masters take their responses in order, so
@@ -325,6 +364,40 @@ def _placeholder_entry(kernel_pass, operand):
     return kernel_pass.in_specs[placeholders.index(operand)]
 
 
+def _value_tile(kernel_pass, value):
+    """The tile sizes of graph value ``value`` of ``kernel_pass``: its
+    spec entry's for a placeholder, the shape a view names (its restated
+    tile) for a view; ``None`` for any other value."""
+    if value.op == "placeholder":
+        placeholders = [
+            n for n in kernel_pass.graph.nodes if n.op == "placeholder"
+        ]
+        return _sizes(kernel_pass.in_specs[placeholders.index(value)])
+    if op_name(value) in VIEW_OP_NAMES:
+        return tuple(value.args[1])
+    return None
+
+
+def reads_tiled(kernel_pass, config):
+    """Does fetch 0 of vector pass ``kernel_pass`` read in tiled mode: is
+    the pass's first op, behind views, a permute that moves elements and
+    that fetch 0 reads swapping the last two dims (``stages.fetch_mode``)?
+    """
+    for node in kernel_pass.graph.nodes:
+        if node.op != "call_function" or op_name(node) in VIEW_OP_NAMES:
+            continue
+        if op_name(node) not in PERMUTE_OP_NAMES:
+            return False
+        sizes = _value_tile(kernel_pass, node.args[0])
+        if sizes is None:
+            return False
+        order = permutation(node, len(sizes))
+        return bool(moved_dims(order, sizes)) and (
+            fetch_mode(order, sizes, config.pe_array_size[1]) == TILED
+        )
+    return False
+
+
 def vector_pass_phases(kernel_pass, config):
     """What does each internal pass of vector pass ``kernel_pass`` stream?
 
@@ -342,9 +415,10 @@ def vector_pass_phases(kernel_pass, config):
 
     An internal pass's own cycles are its lane groups at the unit's rate: a
     lane group costs the greater of its read cycles, the bus beats its
-    widest operand streamed per lane group is fetched in, and its write
-    cycles at one scratchpad bank port (``lane_group_cycles``); a pass that
-    writes no tile (a reduction, a statistic) runs at the read rate.
+    widest operand streamed per lane group is fetched in or fetch 0's
+    tiled-mode rate (``reads_tiled``), and its write cycles at one
+    scratchpad bank port (``lane_group_cycles``); a pass that writes no
+    tile (a reduction, a statistic) runs at the read rate.
 
     Args:
         kernel_pass: A ``Pass`` the vector unit runs alone.
@@ -374,7 +448,11 @@ def vector_pass_phases(kernel_pass, config):
     others = [e for e in writes if e is not values and e not in scales]
     write_bits = _bits(window_of(values)[0]) if values else 0
     read_cycles, write_cycles = lane_group_cycles(
-        read_bits, write_bits, len(scales), config
+        read_bits,
+        write_bits,
+        len(scales),
+        reads_tiled(kernel_pass, config),
+        config,
     )
 
     def phase(writes_tile, reads, written):
@@ -499,18 +577,21 @@ def _block_scales(kernel_pass, writes, values):
     return scales
 
 
-def lane_group_cycles(read_bits, write_bits, scale_writes, config):
+def lane_group_cycles(read_bits, write_bits, scale_writes, tiled, config):
     """How many cycles does one lane group of a vector pass take at the
     unit's own rate?  ``(read cycles, write cycles)``: the bus beats its
     widest operand of ``read_bits`` is fetched in, at one scratchpad bank
-    port, and the writes of its data of ``write_bits`` (split by the bus
-    where a record ends mid-beat) plus one per block scale,
-    ``scale_writes`` of them; ``write_bits`` 0 for a pass that writes no
-    tile."""
+    port, or when fetch 0 reads in tiled mode (``tiled``) its
+    ``tiled_fetch_cycles`` if more; and the writes of its data of
+    ``write_bits`` (split by the bus where a record ends mid-beat) plus
+    one per block scale, ``scale_writes`` of them; ``write_bits`` 0 for a
+    pass that writes no tile."""
     lanes = config.vector_lanes
     bytes_per_cycle = config.scratchpad_bytes_per_cycle
     beat = max(1, round(bytes_per_cycle))
     read_cycles = math.ceil(lanes * read_bits / 8 / bytes_per_cycle)
+    if tiled:
+        read_cycles = max(read_cycles, tiled_fetch_cycles(config))
     write_cycles = 0.0
     if write_bits:
         write_cycles = record_writes(lanes * write_bits, beat) + scale_writes

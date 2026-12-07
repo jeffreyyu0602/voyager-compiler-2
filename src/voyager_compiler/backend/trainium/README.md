@@ -30,13 +30,13 @@ translates it into NKI, deciding nothing.
 writes `predicted.json`, the latency the tile search predicted for each
 kernel.
 
-`test/ci/trainium.py` runs steps 1-4 on a fixed set of design
+`test/models/trainium.py` runs steps 1-4 on a fixed set of design
 points and compares each point's outputs with its previous run's. It takes
 two inputs of your own: `--neuron_env`, a shell script that activates the
 Neuron SDK environment (every step after the build sources it), and, for
 `--device`, `--run_point`, a script that uploads a point's traced step to a
 Trainium host, runs it there and fetches the device's `run.json`
-(`test/ci/trainium.py --help` gives its calling convention).
+(`test/models/trainium.py --help` gives its calling convention).
 
 ## Design rules
 

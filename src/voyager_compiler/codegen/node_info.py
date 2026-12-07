@@ -628,6 +628,18 @@ def is_compute_node(node: Node) -> bool:
     return node.op == "call_module" or is_compute_op(node)
 
 
+def kernel_inputs(node: Node) -> list:
+    """The values kernel ``node`` takes, one per input it reads, in order: a
+    group's ``call_module`` one per argument, as its submodule's placeholders
+    stand for them (it may take a value twice, read at two tile maps); a bare op
+    its distinct operands (``all_input_nodes``)."""
+    if node.op != "call_module":
+        return list(node.all_input_nodes)
+    inputs = []
+    torch.fx.map_arg(node.args, inputs.append)
+    return inputs
+
+
 def is_kernel_node(node: Node) -> bool:
     """Is ``node``, in a graph not yet bufferized, an op that runs as a
     kernel or inside one: a compute node, or a cast between floating-point
@@ -847,6 +859,52 @@ def viewed_buffer(node: Node) -> Optional[Node]:
     return None
 
 
+def names_before_write(name: Node, write: Optional[Node] = None) -> list:
+    """Which nodes name the contents ``name`` names before ``write``?
+
+    ``name`` (with every ``get_attr`` of its target, when it is one) and each
+    node reached from those, other than ``write``, that names the same bytes: a
+    view of one (``viewed_buffer``: a window, a nop, a store's result) or a
+    functional write of one (``FUNCTIONAL_WRITES``), whose result is those bytes
+    updated in place where bufferization stores it.  A name reached only through
+    ``write`` holds its update.
+    """
+    starts = [name]
+    if name.op == "get_attr":
+        starts = list(name.graph.find_nodes(op="get_attr", target=name.target))
+    names, frontier = dict.fromkeys(starts), list(starts)
+    while frontier:
+        node = frontier.pop()
+        for user in node.users:
+            if user is write or user in names:
+                continue
+            if viewed_buffer(user) is node or (
+                user.target in FUNCTIONAL_WRITES and user.args[0] is node
+            ):
+                names[user] = None
+                frontier.append(user)
+    return list(names)
+
+
+def reads_before_write(name: Node, write: Optional[Node] = None) -> list:
+    """Which nodes read the contents ``name`` names before ``write``
+    (``names_before_write``)?  Each node other than ``write`` that takes one of
+    those names as an operand, except a view of it and a store into it; a
+    functional write of one reads it, as it copies it wherever it is not
+    stored in place."""
+    names = names_before_write(name, write)
+    named = set(names)
+    reads = {}
+    for node in names:
+        for user in node.users:
+            if user is write or store_destination(user) is node:
+                continue
+            if user in named and user.target not in FUNCTIONAL_WRITES:
+                continue
+            reads[user] = None
+    return list(reads)
+
+
 def passed_whole(node: Node, codebooks: set) -> bool:
     """Is ``node`` an operand handed to its op whole rather than tiled into a
     slot, and so exempt from the Scratchpad rule: a codebook / qmap (a
@@ -878,6 +936,7 @@ SAME_DIMS_OP_NAMES = frozenset(
         "_to_copy",
         "clone",
         "slice",
+        "constant_pad_nd",
     }
 )
 # Ops whose results are ``(scales, codes, ...)`` of their first operand.
@@ -908,6 +967,33 @@ def op_name(node):
     if name.endswith("_") and not name.startswith("_"):
         return name[:-1]
     return name
+
+
+def is_data_move(node):
+    """Is ``node`` a data move a DMA load can do as it copies (fusion
+    README, Layout ops): a slice (a step per dim included), a permute that
+    moves elements, or a constant pad?  A permute of dims of one element
+    only is a view and no move."""
+    if node.op != "call_function":
+        return False
+    if node.target in (aten.slice.Tensor, aten.constant_pad_nd.default):
+        return True
+    return node.target is aten.permute.default and not moves_only_unit_dims(
+        node
+    )
+
+
+def commutes_with_views(node):
+    """Does ``node`` commute with a view that moves or picks elements (a
+    permute, a view or reshape, a slice, an expand), so the view may be
+    taken through it onto its operands?  An ATen pointwise op does: each
+    result element reads the elements at its position of operands that
+    broadcast by position.  A ``quantized_ops`` op does not: it reads block
+    scales and codebooks, which a view would misplace."""
+    return (
+        is_elementwise_node(node)
+        and getattr(node.target, "namespace", None) == "aten"
+    )
 
 
 def is_window(node):
@@ -959,6 +1045,29 @@ def permutation(node, rank):
     order = list(range(rank))
     order[first], order[second] = order[second], order[first]
     return order
+
+
+def inverse_permutation(order):
+    """The dim order that undoes a permute by ``order``: entry ``d`` is
+    where dim ``d`` of the permute's source lands in its result."""
+    inverse = [0] * len(order)
+    for position, dim in enumerate(order):
+        inverse[dim] = position
+    return inverse
+
+
+def moved_dims(order, sizes):
+    """Which dims of a value of ``sizes`` does a permute by ``order`` take
+    out of order?  The dims longer than one element whose place among such
+    dims changes, in the permute's result order; empty when it moves no
+    element (it reorders dims of one element only).
+
+    Args:
+        order: The source dim each result dim takes (``permutation``).
+        sizes: The source's sizes: a whole value's, or a tile's.
+    """
+    kept = [dim for dim in order if sizes[dim] > 1]
+    return [dim for dim, place in zip(kept, sorted(kept)) if dim != place]
 
 
 def is_global_pool(node):

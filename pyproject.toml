@@ -60,11 +60,10 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 # The test directories are not packages: the end-to-end fusion tests in
-# test/codegen and test/backend import the shared helpers and models from
-# the first two, and a KIVI decode's quantizer settings from the third.
+# test/codegen import the shared helpers and models from the first, and a
+# KIVI decode's quantizer settings from the second.
 pythonpath = [
     "test/codegen/fusion",
-    "test/backend",
     "examples/language_modeling",
 ]
 

@@ -1069,8 +1069,19 @@ class Kernel:
         """``voyager::async_load`` (``load``) / ``async_store``: the block
         of the HBM view at ``offsets`` to or from an SBUF slot."""
         src, dst = self._view(kw["src"]), self._view(kw["dst"])
-        if any(kw.get("pad") or ()) or kw.get("count"):
+        if any(kw.get("padding") or ()) or kw.get("count"):
             raise NotImplementedError("padded or partial transfer")
+        # A load lands its block as stored, or with its last two dims
+        # swapped (``permutation``), which is all the Trainium planners load.
+        order = kw.get("permutation")
+        transpose = order is not None
+        if transpose:
+            rank = len(order)
+            swapped = [*range(rank - 2), rank - 1, rank - 2]
+            if list(order) != swapped:
+                raise NotImplementedError(
+                    f"a transfer landing its block in dim order {list(order)}"
+                )
         hbm, sbuf = (src, dst) if load else (dst, src)
         if hbm.box.level != DRAM or sbuf.box.level != SCRATCHPAD:
             raise NotImplementedError("a transfer not between HBM and SBUF")
@@ -1082,7 +1093,6 @@ class Kernel:
             return
         # The block is the tile's shape, its last two dims swapped under
         # ``transpose``.
-        transpose = kw.get("transpose")
         sizes = list(sbuf.shape)
         if transpose:
             sizes[-2], sizes[-1] = sizes[-1], sizes[-2]

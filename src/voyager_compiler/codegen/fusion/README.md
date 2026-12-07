@@ -15,9 +15,11 @@ no group either: it is tiled on its own by the attention search.
 
 A candidate is a producer and a kernel that reads it, or two kernels that read
 one tensor, possibly through connectors (view, reshape, slice, cat, expand,
-`getitem`). Candidates go largest DRAM saving first, counted from shapes and
-dtypes: a producer and its reader save the tensor's store and load when
-nothing else reads it (its load otherwise), two readers one load. A pointwise
+`getitem`, and the data moves a reader's load does). Candidates go largest
+DRAM saving first, counted from shapes and dtypes: a producer and its reader
+save the reader's load (the slices it reads, or the whole tensor) and, when
+nothing else reads it, the tensor's
+store; two readers save one load. A pointwise
 producer that may be copied into its readers is held back from merging into
 them until its copy is decided (see Special rules).
 
@@ -115,9 +117,51 @@ per input tile, however many steps the grid takes along N.
 
 A view that only regroups elements is not an op of a kernel: the normalizer
 moves it to the kernel's boundary, where it is a view in the parent graph.
+A data move is a slice (a step per dim included), a permute that moves
+elements or a constant pad (`is_data_move`).
 
-- A matrix kernel always takes the transposes and repeats on its operands
-  and the multi-head permute of its result (`_take_views`), merged or not.
+- **A kernel takes every data move on a value it loads, and the load does
+  the move** (`_take_views`), merged or not: each chain of moves, with
+  the views between them, from the value's source to the kernel's op. The
+  kernel reads the moved value, so a view behind the move only regroups
+  the loaded tile: `relu(x.permute(1, 0, 2).reshape(32, 4096))` is one
+  kernel whose load does the permute, and `relu(a) + a.t()` is one kernel
+  that loads `a` twice. On Voyager a load lands its block with its dims
+  permuted, from a window of its source (a step per dim), padded
+  (`voyager.async_load`), and is priced as a plain load of the bytes it
+  moves (decided: owner). A move whose source position depends on data
+  (a gather, an index by a tensor) is no data move: it stays a host op.
+- A move several kernels read is copied for each reader kernel; a reader
+  that is no kernel keeps the host op. Copies that meet again in one
+  merged kernel are one, so the value is loaded once (`relu(a), exp(a)`
+  with `a = x.t()`). A copy no kernel takes joins its original again, so
+  no more host ops are left than without the copies.
+- A move whose kernel stands after a write into the buffer or input it
+  reads, and is the only reader of it after the write, is given back to
+  the host at the commit (NOT BUILT, "buffer write"): the host op copies
+  what it reads where it stands, ahead of the write, so the write can stay
+  in place. Bufferization keeps a write out of place while anything reads
+  the buffer's old contents after it, under any name (an earlier store's
+  result included); a host slice, select or split piece read past a write
+  stays a copy, never a window of the buffer.
+- A chain of moves the kernel returns is computed by a pass, not loaded.
+- A GEMM's activation and weight load every move too, in the order the
+  GEMM reads them, and a conv's input a permute and a pad of its own
+  padding's fill (the halo load pads it); its other operands (a bias, a
+  scale, a CSR array) load a swap of their last two dims only (and a
+  repeat of a dim, `_matrix_views`), another move on them being not built
+  and left a host op. The inputs of its prologue and of the ops behind or
+  beside it load every move. The window of one linear's part of an
+  interleaved stack folds into an operand's load too. The multi-head
+  permute of its result folds into the result's store.
+- On a target whose load does no data move (Trainium) a move stays a host
+  op, recorded as not built, but for a matrix op's operand transpose.
+- A move behind a reduction or a matrix op stays inside the merged kernel,
+  where fetch 0 reads it (`relu(s), exp(s.t())`); the merge is refused
+  when no pass list runs the permute (legal passes), and the reader's
+  kernel then loads the stored value through the move. A permute holds
+  the dims it moves whole in a tile, so the merge fits only when those
+  dims fit one tile.
 - A slice read only by a kernel that also reads the value whole is a
   window of that value's tile, which is loaded once. The same holds when
   one op reads an input whole and another reads it tile by tile
@@ -141,10 +185,11 @@ moves it to the kernel's boundary, where it is a view in the parent graph.
   once to all of them against the producer and the readers apart; one
   failure drops every copy and frees the producer to merge into one
   reader. A reduction is never copied.
-- **A copy behind views.** A pointwise op commutes with a permute, a view
-  or reshape, a slice and an expand, so a reader's copy is placed behind
-  them: `exp(s.t())` with `s = x * 0.5` becomes `exp(x.t() * 0.5)`. No copy
-  goes behind a `cat`, an `as_strided` or a `getitem`, and a
+- **A copy behind views.** An ATen pointwise op commutes with a permute,
+  a view or reshape, a slice and an expand (`commutes_with_views`, which
+  the normalizer's lift of moves reads too), so a reader's copy is placed
+  behind them: `exp(s.t())` with `s = x * 0.5` becomes `exp(x.t() * 0.5)`.
+  No copy goes behind a `cat`, an `as_strided` or a `getitem`, and a
   `quantized_ops` op is not copied behind a view (it reads block scales
   and codebooks by position).
 - **Sibling stacking.** Linears that read one activation the same way,
@@ -224,21 +269,52 @@ The normalizer then checks the group and rewrites it:
    address map (`AddressMap`) through the group: for each position of a
    value, which element of the input it holds. A permute reorders the
    map, an expand repeats it, and a view or reshape regroups it.
-2. **Check the maps.** Every input must reach its ops as a row-major
-   broadcast of the iteration shape. A value a matrix op's result does
-   not reach is checked at its own shape instead (`[M, K]` for a chain on
-   a linear's activation, not the result's `[M, N]`); which of these the
-   kernel builds is the planner's call (Ops beside a matrix op).
-   Everything behind the anchor must read the anchor's result in order,
-   once per position. One input must not reach an op through two
-   different maps. `relu(x.flatten(1)) * 2` passes: the flatten only
-   regroups. `relu(x) + x.t()` is refused: `x` reaches the add through two
-   maps.
-3. **Rewrite the group so its ops run at the iteration shape.** Views
+2. **Order each value the group ends in.** Each such end gets a loop
+   map: which loop position each of its positions is computed at. With an
+   anchor it is the anchor's address map at the end; without one, the
+   widest end's is the identity, and another end takes its map through an
+   input both read whole (that end's input map inverted, then its loop
+   map). An end may run its dims in another order than the loop: its dims
+   sorted by loop stride must read the iteration shape in order, each dim
+   that moves being one digit of the map. In `relu(s), exp(s.t())` the
+   exp runs its dims in the order (1, 0).
+3. **Check the maps.** With each end's dims put in loop order, every
+   input must reach its ops as a row-major broadcast of the iteration
+   shape, or be read with its own dims in another order, each dim that
+   moves one digit; its boundary shape is then stated in its own order
+   (`x` of `relu(x).t() + y`). Every end reads an input at one boundary
+   shape and in one order: `s*y, s.t()*y` returned together is refused. A
+   value a matrix op's result does not reach is checked at its own shape
+   instead (`[M, K]` for a chain on a linear's activation, not the
+   result's `[M, N]`); which of these the kernel builds is the planner's
+   call (Ops beside a matrix op). Everything behind the anchor must read
+   the anchor's result once per position, in loop order. One input must
+   not reach an op through two different maps. `relu(x.flatten(1)) * 2`
+   passes: the flatten only regroups. A chain of data moves holding a
+   permute on an input is that input's load, on a target whose load moves
+   data: the group reads the moved value as an input of its own, so
+   `relu(x) + x.t()` reads two inputs and passes, and a view behind the
+   moved value only regroups it. A view behind a permute of a computed
+   value that merges dims the permute reordered has no address map in
+   order, so `r = relu(a); r, r.t().flatten() + b` is refused.
+4. **Rewrite the group so its ops run at the iteration shape.** Views
    that only regroup move out into the parent graph. Reductions, pools,
-   slices and cats stay, restated on the new dims. A permute that moves
-   elements (a head split) stays, and the store writes it. A cat with a
-   single piece computed from the anchor moves out to the parent.
+   slices, pads and cats stay, restated on the new dims. On a target
+   whose load moves data, a slice or permute behind pointwise ops is
+   lifted to the group's inputs, before the maps are tracked, where their
+   loads do it (`_lift_moves`): every tensor operand of the ops it passes
+   takes the move, so `exp((x * w).t())` loads `x` and `w` transposed and
+   runs one pass; a scalar stays as it is, and an operand of lower rank or
+   of size one along a dim takes the move as it broadcasts. It passes
+   only the pointwise ops a view commutes with (`commutes_with_views`, as
+   for a copy behind views, Special rules), only when no value ahead of it
+   has a reader that does not go through it, and only when it then
+   reaches the group's inputs; a pad is never lifted. When the backend
+   has no pass list for the lifted group, the group is tried as the graph
+   puts it. Any other permute that moves elements stays where the graph
+   puts it: the store writes it (a head split) or a pass reads it (the
+   backend's call, Layout ops). A cat with a single piece computed from
+   the anchor moves out to the parent.
 
 Nothing changes until every check has passed, so a refused group stays
 unmerged and leaves the graph as it was.

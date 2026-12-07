@@ -3,9 +3,10 @@ of README.md with ops plugged into their slots, and one end-to-end run.
 
 A pattern test builds a small model from a template (``Pointwise``,
 ``Gemm``, ``Conv``...), compiles it with ``run_pattern`` under one of the
-CI schemes (``SCHEMES``, as ``test/ci/voyager.py`` sets them), and reads back
-what the compile decided: the fusion record, ``kernels.json``, each
-kernel's DRAM traffic and the graph as fusion received it (``GraphView``).
+CI schemes (``SCHEMES``, as ``test/models/voyager.py`` sets them), and
+reads back what the compile decided: the fusion record, ``kernels.json``,
+each kernel's DRAM traffic and the graph as fusion received it
+(``GraphView``).
 The compile runs with ``benchmark_fusion`` off, so a merge stands when
 it is legal and fits and competing merges go by DRAM saving; the speed
 tests pass ``compile_options={"benchmark_fusion": True}`` (the compiler's
@@ -32,6 +33,10 @@ from voyager_compiler import (
 from voyager_compiler import pipeline
 from voyager_compiler.codegen.bufferize import kernel_check
 from voyager_compiler.codegen.fusion.kernel_fusion import STACKED_LINEARS_META
+from voyager_compiler.codegen.node_info import (
+    commutes_with_views,
+    kernel_inputs,
+)
 from voyager_compiler.codegen.transform.rewrites import (
     replace_conv2d_with_im2col,
 )
@@ -62,6 +67,9 @@ ORIGIN_META = "pattern_origin"
 # The CI's DEFAULT_TILER_ARGS: every scheme's scratchpad and bank count.
 CI_SCRATCHPAD_BYTES = 2 * 1024 * 1024
 CI_SCRATCHPAD_BANKS = 16
+# The smallest scratchpad a test shrinks the CI's to, on which the search
+# cuts its GEMM into tiles or K rounds.
+SMALL_SCRATCHPAD_BYTES = 64 * 1024
 # The CI's SCHEME_UNIT_WIDTHS for MXNF4 (Sphinx), as multiples of the
 # array's columns.
 SPHINX_REDUCER_RATIO = 0.5
@@ -313,6 +321,8 @@ class NodeView:
             one, else ``dtype``.
         tables: The inputs it reads as a lookup table (``TABLE_ARGUMENTS``),
             by name.
+        commutes: An op a view commutes with (``commutes_with_views``): a
+            slice behind it is lifted onto its operands.
     """
 
     name: str
@@ -325,6 +335,7 @@ class NodeView:
     is_input: bool = False
     stored_dtype: object = None
     tables: tuple = ()
+    commutes: bool = False
 
 
 # The arguments of the quantized ops that are lookup tables: code maps a
@@ -447,6 +458,7 @@ def view_of(graph_module):
             stored_dtype=node.meta.get("dtype")
             or (None if tensor is None else tensor.dtype),
             tables=_table_inputs(node),
+            commutes=node.op == "call_function" and commutes_with_views(node),
         )
     outputs = [n for n in graph_module.graph.nodes if n.op == "output"]
     results = _flat_nodes(outputs[0].args) if outputs else []
@@ -519,9 +531,10 @@ def _kernel_nodes(graph_module):
 
 
 def _buffer_sources(node):
-    """Kernel ``node``'s inputs by the names its buffers know them by: a
-    group's submodule placeholders, a bare op's positions (``in0``...)."""
-    outer = list(node.all_input_nodes)
+    """Kernel ``node``'s inputs (``kernel_inputs``) by the names its buffers
+    know them by: a group's submodule placeholders, a bare op's positions
+    (``in0``...)."""
+    outer = kernel_inputs(node)
     if node.op == "call_module":
         names = [
             n.name
@@ -533,25 +546,28 @@ def _buffer_sources(node):
     return dict(zip(names, outer))
 
 
-def _fits(extent, tile, blocks, stride, pad):
+def _fits(extent, tile, blocks, stride, pad, padded):
     """Whether ``blocks`` tiles of ``tile`` elements, ``stride`` apart from
-    ``-pad``, can walk a tensor dim of ``extent`` elements: the last tile
-    starts inside it, and a tile is no longer than the dim and its padding
-    on both sides.  A strided conv's tiles may stop short of the end."""
+    ``-pad``, can walk a tensor dim of ``extent`` elements: the last tile starts
+    inside it, and a tile is no longer than the dim and its padding on both
+    sides, but a ``padded`` load's, whose fill may run past the dim's end by
+    more than ``pad`` (a pad on the high side only).  A strided conv's tiles may
+    stop short of the end."""
     last_start = (blocks - 1) * stride - pad
-    return last_start < extent and tile <= extent + 2 * pad
+    return last_start < extent and (padded or tile <= extent + 2 * pad)
 
 
 def _load_of(spec, source, grid):
     """``spec``, an ``InputSpec``, as a ``Load`` of ``source``, the kernel
     input node it is cut from.
 
-    The spec's dims follow the kernel's view of the input, which may swap
-    its last two dims (a transposed weight); the extent is the input's
-    shape or that swap, whichever its tiles can walk, the swap first for a
-    spec whose load transposes the tile.  A buffer of another
-    rank than its input is laid out by the kernel (an outlier CSR, cut per
-    K slice): its extent is its tiles' whole walk.
+    The spec's dims follow the kernel's view of the input.  A spec that says
+    which elements its load reads states its extent: a padded load's ``bounds``,
+    else the run it reads (``region``, the whole input without one) through the
+    ``permutation`` it lands it in.  Otherwise the extent is the input's shape
+    or its last two dims swapped.  The tiles must walk the extent (``_fits``).
+    A buffer of another rank than its input is laid out by the kernel (an
+    outlier CSR, cut per K slice): its extent is its tiles' whole walk.
 
     Raises:
         ValueError: Neither orientation of the input's shape, of the
@@ -571,8 +587,15 @@ def _load_of(spec, source, grid):
         for span, held in zip(spans, repeat)
     ]
     shape = tuple(tensor.shape)
-    if spec.region is not None:
-        candidates = [tuple(spec.region[1])]
+    stated = None
+    if spec.bounds is not None:
+        stated = tuple(spec.bounds)
+    elif spec.region is not None or spec.permutation is not None:
+        run = shape if spec.region is None else tuple(spec.region[1])
+        order = spec.permutation or range(len(run))
+        stated = tuple(run[d] for d in order)
+    if stated is not None:
+        candidates = [stated]
     elif len(shape) != rank:
         candidates = [
             tuple(
@@ -582,11 +605,10 @@ def _load_of(spec, source, grid):
         ]
     else:
         candidates = [shape, shape[:-2] + shape[:-3:-1]]
-        if spec.transposed:
-            candidates.reverse()
+    padded = spec.bounds is not None
     for extent in candidates:
         if all(
-            _fits(*dims)
+            _fits(*dims, padded)
             for dims in zip(extent, spec.tile_sizes, blocks, strides, pad)
         ):
             return Load(
@@ -618,6 +640,24 @@ def created_ops(graph_module, graph):
         for member in members:
             if member.op == "call_function" and member.name not in graph.nodes:
                 found[member.name] = short_name(member.target)
+    return found
+
+
+def loaded_pads(graph_module):
+    """The graph's constant pads each kernel of grouped ``graph_module``
+    holds, which its loads do, by kernel name: named by the graph op each
+    copies (``meta[ORIGIN_META]``, ``mark_origins``)."""
+    found = {}
+    for node in _kernel_nodes(graph_module):
+        submodule = node.meta.get("submodule")
+        members = submodule.graph.nodes if submodule is not None else []
+        found[node.name] = {
+            member.meta[ORIGIN_META]
+            for member in members
+            if member.op == "call_function"
+            and short_name(member.target) == "constant_pad_nd"
+            and ORIGIN_META in member.meta
+        }
     return found
 
 
@@ -724,6 +764,8 @@ class PatternRun:
         replaced_in: The kernel computing each graph op fusion replaced
             outside every kernel (a stacked linear's part), by the op's
             name (``replaced_in``).
+        pads: The graph's constant pads each kernel's loads do, by kernel
+            name (``loaded_pads``).
         kernels: ``kernels.json``'s kernels, in program order.
         traffic: Each kernel's ``(bytes read, bytes written)`` in DRAM, as
             the estimator counts the built program's DMAs.
@@ -743,6 +785,7 @@ class PatternRun:
     created: dict
     copied_from: dict
     replaced_in: dict
+    pads: dict
     kernels: list
     traffic: dict
     schedule: object
@@ -856,6 +899,7 @@ def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
         captured["created"] = created_ops(model, captured["graph"])
         captured["copied_from"] = copied_from(model, captured["graph"])
         captured["replaced_in"] = replaced_in(model, captured["record"])
+        captured["pads"] = loaded_pads(model)
         return captured["record"]
 
     with torch.no_grad():
@@ -906,6 +950,7 @@ def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
         created=captured["created"],
         copied_from=captured["copied_from"],
         replaced_in=captured["replaced_in"],
+        pads=captured["pads"],
         kernels=kernels["kernels"],
         traffic={
             row.kernel: (row.read_bytes, row.write_bytes)
@@ -1241,6 +1286,12 @@ def codes(*shape):
 def mask(*shape):
     """A random boolean mask of ``shape``."""
     return torch.rand(*shape) > 0.5
+
+
+def heads(y, count):
+    """``y [b, s, h*d]`` split into ``count`` heads: ``[b, h, s, d]``."""
+    b, s, width = y.shape
+    return y.view(b, s, count, width // count).transpose(1, 2)
 
 
 @dataclass(frozen=True)

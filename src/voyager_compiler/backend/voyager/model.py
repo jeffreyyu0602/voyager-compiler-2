@@ -183,6 +183,11 @@ class VoyagerModel(RuntimeModel):
             the context product emits it.
     """
 
+    # A load lands its block in any dim order, from any run of its source with a
+    # step per dim, padded (``voyager.async_load``); it is priced as a plain
+    # load of the bytes it moves (decided: owner).
+    moving_loads = True
+
     def __init__(self, config):
         super().__init__(config)
         self.matrix_space = _matrix_space(config)

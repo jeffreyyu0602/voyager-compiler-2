@@ -23,10 +23,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from fusion_common import grouping
 from fusion_record import (
+    COST_CHECK,
+    grouping,
     kernel_of,
     numerics_failures,
+    ops_of_kind,
     refusals,
 )
 from pattern_templates import (
@@ -54,16 +56,6 @@ def speed_case(rule, model, inputs, scheme, **kwargs):
     return Case(rule, model, inputs, scheme, {**SPEED, **kwargs})
 
 
-def ops_named(run, *prefixes):
-    """The graph's ops (not its inputs or weights) whose name starts with
-    one of ``prefixes``."""
-    return [
-        name
-        for name, node in run.graph.nodes.items()
-        if not node.is_input and name.startswith(prefixes)
-    ]
-
-
 def assert_same_kernel(run, *ops):
     """One kernel holds every op of ``ops``."""
     holders = {id(kernel_of(run, op)) for op in ops}
@@ -89,7 +81,7 @@ def test_rms_norm_times_g_merges_within_the_margin(tmp_path):
         lambda: (bf16(256, 1024), bf16(256, 1024)),
         "BF",
     ).run(tmp_path)
-    assert_same_kernel(run, *ops_named(run, "rms_norm", "mul"))
+    assert_same_kernel(run, *ops_of_kind(run, "rms_norm", "mul"))
     assert_numerics(run)
 
 
@@ -103,7 +95,7 @@ def test_relu_exp_merges(tmp_path):
         lambda: (bf16(256, 1024),),
         "BF",
     ).run(tmp_path)
-    assert_same_kernel(run, *ops_named(run, "exp", "relu"))
+    assert_same_kernel(run, *ops_of_kind(run, "exp", "relu"))
     assert_numerics(run)
 
 
@@ -124,7 +116,7 @@ def test_producer_joins_the_shared_quantize(tmp_path):
         lambda: (bf16(256, 256),),
         "NF4",
     ).run(tmp_path)
-    assert_same_kernel(run, *ops_named(run, "mul", "quantize_mx_default"))
+    assert_same_kernel(run, *ops_of_kind(run, "mul", "quantize_mx"))
     assert_numerics(run)
 
 
@@ -144,7 +136,7 @@ def test_add_joins_the_bigger_gemm(tmp_path):
         lambda: (bf16(256, 256), bf16(1, 256)),
         "NF4",
     ).run(tmp_path)
-    assert_same_kernel(run, "linears_0", *ops_named(run, "add"))
+    assert_same_kernel(run, "linears_0", *ops_of_kind(run, "add"))
     assert_numerics(run)
 
 
@@ -238,18 +230,18 @@ def test_prologue_quantize_joins_a_split_k_gemm(tmp_path):
         lambda: (bf16(64, 2048),),
         "NF4",
     ).run(tmp_path)
-    (gemm,) = ops_named(run, "linear")
+    (gemm,) = ops_of_kind(run, "linear_mx")
     rounds = {p["runs_when"] for p in kernel_of(run, gemm)["passes"]}
     assert rounds != {"every step"}, "precondition: K was not split"
-    assert_same_kernel(run, *ops_named(run, "quantize_mx", "linear"))
+    assert_same_kernel(run, *ops_of_kind(run, "quantize_mx", "linear_mx"))
     assert_numerics(run)
 
 
 def test_benchmark_fusion_records_the_option_not_chosen(tmp_path):
     """Under ``--benchmark_fusion`` every merge is priced as it is
     tried: an op two kernels could take joins one, and the record lists
-    the other with its price.  The relu between two linears could be the
-    first's epilogue or the second's prologue."""
+    the other as a cost refusal with its price.  The relu between two
+    linears could be the first's epilogue or the second's prologue."""
 
     def body(q, linears, a):
         return linears[1](F.relu(linears[0](a)))
@@ -261,6 +253,11 @@ def test_benchmark_fusion_records_the_option_not_chosen(tmp_path):
         "BF",
         config=None,
     ).run(tmp_path)
-    relu = ops_named(run, "relu")[0]
-    entries = [entry for entry in refusals(run) if relu in entry[1] + entry[2]]
-    assert entries, f"the record lists no option for {relu}"
+    (relu,) = ops_of_kind(run, "relu")
+    entries = [
+        entry
+        for entry in refusals(run, check=COST_CHECK, phrase="priced")
+        if relu in entry[1] + entry[2]
+    ]
+    assert entries, f"the record lists no priced option for {relu}"
+    assert_numerics(run)

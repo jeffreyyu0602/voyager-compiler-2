@@ -16,19 +16,15 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from fusion_common import grouping
-from fusion_record import ALL, assert_pattern, copies_of
+from fusion_record import ALL, assert_pattern, ops_of_kind
 from pattern_templates import Case, Pointwise, bf16, codes, mask
 
 ROWS, WIDTH = 64, 256
-# A row the reducer cannot sum in one launch: more than 1023 inputs of
-# REDUCER_WIDTH (64 in the BF build; Params.h:635, 10-bit reduce_count).
-LONG_ROW = 64 * 1024
-# The MI8 and NF4 blocks: one array row of 16 and 64 elements.
-MI8_BLOCK, NF4_BLOCK = 16, 64
+# The NF4 block: one array row of 64 elements.
+NF4_BLOCK = 64
 
 
-def x(*_):
+def x():
     """One ``[64, 256]`` stream."""
     return (bf16(ROWS, WIDTH),)
 
@@ -51,12 +47,12 @@ def two_quantized_copies(q, a):
 
 ROW_CHAINS = [
     Case(
-        "R1.1: tensor add at stage 0, tensor mul at stage 2",
+        "R1.1: tensor add then tensor mul",
         lambda: Pointwise(lambda q, a, b, c: (a + b) * c),
         xyz,
     ),
     Case(
-        "R1.1: stream - tensor at stages 0 and 2",
+        "R1.1: stream - tensor",
         lambda: Pointwise(lambda q, a, b, c: F.relu(a - b) - c),
         xyz,
     ),
@@ -71,27 +67,27 @@ ROW_CHAINS = [
         xyz,
     ),
     Case(
-        "R1.1: constant add at stage 0 and sub at stage 2",
+        "R1.1: constant add and sub",
         lambda: Pointwise(lambda q, a: F.relu(a + 1.0) - 2.0),
         x,
     ),
     Case(
-        "R1.1: constant mul, div and neg at stages 0, 2 and 3",
+        "R1.1: constant mul, div and neg",
         lambda: Pointwise(lambda q, a: -(torch.exp(a * 2.0) / 4.0)),
         x,
     ),
     Case(
-        "R1.1: div by a tensor at stage 3",
+        "R1.1: div by a tensor",
         lambda: Pointwise(lambda q, a, b: F.relu(a) / b),
         lambda: (bf16(ROWS, WIDTH), bf16(ROWS, WIDTH, low=0.5)),
     ),
     Case(
-        "R1.1: square at stage 2",
+        "R1.1: square",
         lambda: Pointwise(lambda q, a: torch.pow(F.relu(a), 2)),
         x,
     ),
     Case(
-        "R1.1: exp then relu, both stage 1",
+        "R1.1: exp then relu",
         lambda: Pointwise(lambda q, a: F.relu(torch.exp(a))),
         x,
     ),
@@ -102,7 +98,7 @@ ROW_CHAINS = [
         "NF4",
     ),
     Case(
-        "R1.1: activation then a tensor op, a new pass",
+        "R1.1: activation then a tensor op",
         lambda: Pointwise(lambda q, a, b: F.silu(a) * b),
         xy,
     ),
@@ -141,7 +137,7 @@ ROW_CHAINS = [
         "NF4",
     ),
     Case(
-        "R1.1: input-scale dequantize opening a pass",
+        "R1.1: input-scale dequantize then a tensor add",
         lambda: Pointwise(lambda q, c, b: F.relu(q.dequantize(c)) + b),
         lambda: (codes(ROWS, WIDTH), bf16(ROWS, WIDTH)),
         "NF4",
@@ -170,8 +166,8 @@ def test_one_chain_per_vector_row(case, tmp_path):
 def test_int8_codes_are_not_fetched_under_mxint8(tmp_path):
     """R1.1 fetch dtypes: the MXINT8 build's fetch units read bf16 and
     MX scales only (ArchitectureParams.h:125-126), so no vector pass may
-    read the int8 codes a dequantize takes; the op runs off the vector
-    unit or the read is refused, naming the dtype."""
+    read the int8 codes a dequantize takes: the dequantize runs off the
+    vector unit, in no kernel."""
     case = Case(
         "R1.1: int8 codes under MI8",
         lambda: Pointwise(lambda q, c: F.relu(q.dequantize(c))),
@@ -179,31 +175,28 @@ def test_int8_codes_are_not_fetched_under_mxint8(tmp_path):
         "MI8",
     )
     run = case.run(tmp_path)
-    dequantize = [n for n in run.graph.nodes if n.startswith("dequantize")]
     reading_int8 = [
         kernel["name"]
         for kernel in run.kernels
         for op in kernel["ops"]
-        if op in dequantize
+        if op in ops_of_kind(run, "dequantize")
     ]
     assert (
         not reading_int8
     ), f"vector kernels {reading_int8} fetch int8 codes under MXINT8"
+    assert_pattern(run, merged=None)
 
 
-def test_one_input_through_two_maps_is_not_built(tmp_path):
+def test_one_input_through_two_maps_is_loaded_twice(tmp_path):
     """R1.1b: ``x + x.t()`` reads one input through two address maps; the
-    normalizer refuses it and the record lists it as NOT BUILT."""
+    load of ``x.t()`` does the transpose, so the kernel reads it as an input of
+    its own: one kernel, which loads ``x`` twice."""
     case = Case(
         "R1.1b: x + x.t()",
         lambda: Pointwise(lambda q, a: F.relu(a) + a.t()),
         lambda: (bf16(WIDTH, WIDTH),),
     )
-    assert_pattern(
-        case.run(tmp_path),
-        merged=None,
-        refused=("iteration space", "", "not_built"),
-    )
+    assert_pattern(case.run(tmp_path), merged=ALL)
 
 
 def test_two_readers_share_one_load(tmp_path):
@@ -233,57 +226,110 @@ def test_two_readers_through_a_regrouping_view_share_one_load(tmp_path):
     assert_pattern(case.run(tmp_path), merged=ALL)
 
 
+def scaled_by_a_shared_immediate(q, a, b, s):
+    """``a*s + 1`` and ``b*s``: two chains sharing only ``s``, one
+    element."""
+    return a * s + 1.0, b * s
+
+
+def test_siblings_sharing_only_an_immediate_stay_apart(tmp_path):
+    """R1.2b: ``a*s + 1`` and ``b*s`` share only ``s``, a one-element value
+    passed whole, which gives no dim of the one a loop axis: nothing links
+    the two loops, so the merge is refused (fusion README, Loop axes,
+    step 4) and they stay two kernels."""
+    case = Case(
+        "R1.2b: a*s + 1, b*s with a one-element s",
+        lambda: Pointwise(scaled_by_a_shared_immediate),
+        lambda: (bf16(ROWS, WIDTH), bf16(ROWS, WIDTH), bf16(1)),
+    )
+    assert_pattern(
+        case.run(tmp_path),
+        merged=None,
+        refused=("legal passes", "no op links", "not_built"),
+    )
+
+
 def scaled_read_two_ways(q, a):
     """``s = a*0.5`` read by ``relu(s)`` and by ``exp(s.t())``."""
     scaled = a * 0.5
     return F.relu(scaled), torch.exp(scaled.t())
 
 
-def test_pointwise_producer_copied_into_readers_that_cannot_merge(tmp_path):
-    """R1.3: ``s = x*0.5`` read by two pointwise kernels that cannot share
-    one (each reads ``s`` at a different shape) is copied into both, so
+def test_readers_of_a_producer_merge_across_a_transpose(tmp_path):
+    """R1.3: ``s = x*0.5`` read by ``relu(s)`` and by ``exp(s.t())``: the
+    readers share one loop, the exp's in transposed order, and fetch 0
+    reads the transpose, so ``x*0.5`` and both readers are one kernel and
     ``s`` never goes to DRAM."""
     case = Case(
-        "R1.3: x*0.5 copied into two readers",
+        "R1.3: x*0.5 read plainly and transposed",
         lambda: Pointwise(scaled_read_two_ways),
         lambda: (bf16(WIDTH, WIDTH),),
     )
-    run = case.run(tmp_path)
-    (scaled,) = [n for n, v in run.graph.nodes.items() if v.op == "mul"]
-    holders = [
-        kernel["name"]
-        for kernel in run.kernels
-        if scaled in kernel["ops"] or copies_of(run, scaled, kernel)
-    ]
-    assert len(holders) == 2, f"not copied into both readers: {grouping(run)}"
-    assert_pattern(run, merged=None)
+    assert_pattern(case.run(tmp_path), merged=ALL)
 
 
 def scaled_quantized_and_read_transposed(q, a):
     """``s = a*0.5`` read by ``qmx(s)`` and by ``exp(s.t())``."""
     scaled = a * 0.5
-    return *q.qmx(scaled, 64), torch.exp(scaled.t())
+    return *q.qmx(scaled, NF4_BLOCK), torch.exp(scaled.t())
 
 
-def test_producer_copied_into_a_quantize_and_another_reader(tmp_path):
-    """R1.3: ``s = x*0.5`` read by a ``quantize_mx`` and by ``exp(s.t())``
-    is copied into both readers; the quantize's kernel returns ``s`` (still
-    read by the other reader then) beside the quantize's scales and codes,
-    and normalizes as one."""
+def test_a_quantize_and_a_transposed_reader_merge(tmp_path):
+    """R1.3: ``s = x*0.5`` read by a ``quantize_mx`` and by ``exp(s.t())``:
+    the readers share one loop, the exp's in transposed order, so
+    ``x*0.5``, the quantize and the exp are one kernel."""
     case = Case(
-        "R1.3: x*0.5 copied into a qmx and a transposed reader",
+        "R1.3: x*0.5 read by a qmx and transposed",
         lambda: Pointwise(scaled_quantized_and_read_transposed),
         lambda: (bf16(WIDTH, WIDTH),),
     )
-    run = case.run(tmp_path)
-    (scaled,) = [n for n, v in run.graph.nodes.items() if v.op == "mul"]
-    holders = [
-        kernel["name"]
-        for kernel in run.kernels
-        if scaled in kernel["ops"] or copies_of(run, scaled, kernel)
-    ]
-    assert len(holders) == 2, f"not copied into both readers: {grouping(run)}"
-    assert_pattern(run, merged=None)
+    assert_pattern(case.run(tmp_path), merged=ALL)
+
+
+def one_operand_read_two_ways(q, a, b):
+    """``s = relu(a)`` read as ``s*b`` and as ``s.t()*b``."""
+    activated = F.relu(a)
+    return activated * b, activated.t() * b
+
+
+def test_readers_reading_an_operand_two_ways_stay_apart(tmp_path):
+    """R1.3a: ``s*y`` and ``s.t()*y`` returned together, ``s = relu(x)``:
+    the readers would run in two orders, so ``y`` would reach them at one
+    boundary shape in two orders, which the iteration space does not hold
+    (fusion README, Check the maps): refused, not built."""
+    case = Case(
+        "R1.3a: s*y, s.t()*y",
+        lambda: Pointwise(one_operand_read_two_ways),
+        lambda: (bf16(WIDTH, WIDTH), bf16(WIDTH, WIDTH)),
+    )
+    assert_pattern(
+        case.run(tmp_path),
+        merged=None,
+        refused=("iteration space", "", "not_built"),
+    )
+
+
+def flattened_after_a_transpose(q, a, b):
+    """``r = relu(a)`` returned, and ``r.t().flatten() + b``."""
+    activated = F.relu(a)
+    return activated, activated.t().flatten() + b
+
+
+def test_a_view_merging_permuted_dims_is_refused(tmp_path):
+    """R1.3b: ``r, r.t().flatten() + b`` with ``r = relu(x)``: the flatten
+    merges the dims the transpose reordered, so the add's read of ``r`` has
+    no address map in loop order (fusion README, Check the maps): refused
+    by the iteration space, not built."""
+    case = Case(
+        "R1.3b: r, r.t().flatten() + b",
+        lambda: Pointwise(flattened_after_a_transpose),
+        lambda: (bf16(ROWS, WIDTH), bf16(ROWS * WIDTH)),
+    )
+    assert_pattern(
+        case.run(tmp_path),
+        merged=None,
+        refused=("iteration space", "", "not_built"),
+    )
 
 
 def chain_read_two_ways(q, a):
@@ -292,25 +338,17 @@ def chain_read_two_ways(q, a):
     return F.relu(shifted), torch.exp(shifted.t())
 
 
-def test_whole_producer_chain_copied_into_readers(tmp_path):
+def test_readers_of_a_chain_merge_across_a_transpose(tmp_path):
     """R1.3: the chain ``s = x*0.5 + 1`` read by ``relu(s)`` and by
-    ``exp(s.t())`` is copied whole into both readers: each kernel computes
-    ``x*0.5`` and ``s`` itself, so neither goes to DRAM."""
+    ``exp(s.t())``: the readers share one loop, the exp's in transposed
+    order, so the chain and both readers are one kernel and neither
+    ``x*0.5`` nor ``s`` goes to DRAM."""
     case = Case(
-        "R1.3: x*0.5 + 1 copied whole into two readers",
+        "R1.3: x*0.5 + 1 read plainly and transposed",
         lambda: Pointwise(chain_read_two_ways),
         x,
     )
-    run = case.run(tmp_path)
-    chain = [n for n, v in run.graph.nodes.items() if v.op in ("mul", "add")]
-    for op in chain:
-        holders = [
-            kernel["name"]
-            for kernel in run.kernels
-            if op in kernel["ops"] or copies_of(run, op, kernel)
-        ]
-        assert len(holders) == 2, f"{op} not in both readers: {grouping(run)}"
-    assert_pattern(run, merged=None)
+    assert_pattern(case.run(tmp_path), merged=ALL)
 
 
 def test_pointwise_around_a_row_reduction(tmp_path):
@@ -322,17 +360,3 @@ def test_pointwise_around_a_row_reduction(tmp_path):
         x,
     )
     assert_pattern(case.run(tmp_path), merged=ALL)
-
-
-def test_a_row_longer_than_the_reducer_is_refused_by_fit(tmp_path):
-    """R1.4: one reduce launch sums at most 1023 inputs of the reducer's
-    width (Params.h:635; ArchitectureParams.h REDUCER_WIDTH, 64 lanes in
-    the BF build), so a row of 65536 elements is never whole in one pass
-    and the sum spread back over the row fits no tiling: refused by
-    fit."""
-    case = Case(
-        "R1.4: a row over 1023 vectors",
-        lambda: Pointwise(lambda q, a: F.relu(a).sum(-1, keepdim=True) * a),
-        lambda: (bf16(2, LONG_ROW),),
-    )
-    assert_pattern(case.run(tmp_path), merged=None, refused=("fit", ""))

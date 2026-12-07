@@ -30,6 +30,7 @@ from voyager_compiler.codegen.tiling import (
     ScratchSpec,
     assign_axes,
     kernel_buffers,
+    load_moves,
     reduction_rounds,
 )
 from voyager_compiler.shape_prop import get_arg_value
@@ -41,7 +42,7 @@ from .vector import (
     Planner,
     Tile,
     Token,
-    refuse_unfetchable_slices,
+    refuse_unfetchable_reads,
 )
 
 _LOCAL_SCALAR = torch.ops.aten._local_scalar_dense.default
@@ -102,7 +103,13 @@ class OutlierPlanner(Planner):
 
     def __init__(self, kernel, config):
         super().__init__(kernel, config)
-        refuse_unfetchable_slices(kernel, kernel.ops[:-1])
+        if load_moves(kernel):
+            raise CannotFuse(
+                "a data move on an input of an outlier quantize's kernel; "
+                "its load is not built",
+                not_built=True,
+            )
+        refuse_unfetchable_reads(kernel, kernel.ops[:-1], config, ())
         ops = kernel.ops
         self.quantize = ops[-1]
         self.prefix = ops[:-1]
