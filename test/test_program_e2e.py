@@ -1004,7 +1004,7 @@ def test_lowered_kivi_cache_runs_on_gpu():
         program = quantize_generator(
             tiny_llama(False, "eager").to("cuda"),
             "mxlut4_int6_e5m3_attn_head_int6",
-            "mxlut4_int6_e5m3_a_int6",
+            "mxlut4_int6_e5m3_act_int6",
             True,
             128,
             None,

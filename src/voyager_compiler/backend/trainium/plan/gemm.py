@@ -46,8 +46,10 @@ from voyager_compiler.codegen.tiling import (
     TileConstraint,
     Token,
     assign_axes,
+    load_moves,
     matrix_axes,
     matrix_op_sides,
+    repeated_loads,
     seed_axes_backward,
     guard,
     l3_order,
@@ -187,9 +189,11 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
     def _read_operands(self):
         """Find the buffer each operand of the matmul is read from, beneath
         the views a load folds in: a transpose (the load swaps the tile's
-        last two dims) and a repeat (several grid steps read one tile).  A
-        dequantize on the weight is an instruction ahead of the matmul."""
+        last two dims) and a repeat (several grid steps read one tile,
+        ``repeated_loads``).  A dequantize on the weight is an instruction
+        ahead of the matmul."""
         anchor = self.anchor
+        repeated = repeated_loads(load_moves(self.kernel))
         self.sources, self.transposed, self.repeat = {}, {}, {}
         self.absorbed = set()
 
@@ -198,14 +202,9 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         self.sources["x"] = activation
         self.transposed["x"] = transposed
 
-        weight, transposed, repeat, dequantize, interleave = weight_transforms(
-            anchor.args[1]
+        weight, transposed, repeat, dequantize = weight_transforms(
+            anchor.args[1], repeated
         )
-        if interleave is not None:
-            raise CannotFuse(
-                "a weight read as interleaved blocks of a stacked one",
-                not_built=True,
-            )
         if dequantize is not None:
             if transposed or repeat:
                 raise CannotFuse(
@@ -226,17 +225,11 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             value = anchor.kwargs.get(name)
             if not hasattr(value, "op"):
                 continue
-            source, flipped, repeated, _, interleave = weight_transforms(value)
-            if interleave is not None:
-                raise CannotFuse(
-                    "a weight scale read as interleaved blocks of a stacked "
-                    "one",
-                    not_built=True,
-                )
+            source, flipped, repeat, _ = weight_transforms(value, repeated)
             self._absorb(value, source)
             self.sources[name] = source
             self.transposed[name] = flipped
-            self.repeat[name] = repeated
+            self.repeat[name] = repeat
         self.role_of = {source: role for role, source in self.sources.items()}
         if len(self.role_of) != len(self.sources):
             raise CannotFuse(

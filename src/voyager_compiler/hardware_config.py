@@ -34,13 +34,6 @@ DEFAULT_DRAM_SIZE_GB = 16.0
 DEFAULT_DRAM_BANDWIDTH_GBS = 64.0
 DEFAULT_DRAM_ACCESS_LATENCY_NS = 100.0
 DEFAULT_DRAM_ENERGY_PJ_PER_BIT = 6.25
-# Passes a unit holds whose parameters the CPU has written but that have not
-# started.  Each unit's parameter words enter through a one-entry queue
-# (``Queue(UInt(64.W), 1)``, ``<unit>_params_in_q`` in
-# ``soc/src/main/scala/Voyager.scala``) behind a deserializer that holds one
-# whole pass, so the CPU's write of the next pass's words blocks until the
-# held pass starts.
-DEFAULT_PARAMS_QUEUE_DEPTH = 1
 
 
 def float_accumulator(name: Optional[str]) -> Optional[torch.dtype]:
@@ -94,6 +87,7 @@ class AcceleratorConfig:
     vector_unit_dtype: Optional[torch.dtype]
     accumulation_dtype: Optional[str]
     matrix_input_dtypes: Optional[Tuple[str, ...]]
+    vector_input_dtypes: Optional[Tuple[str, ...]] = None
     # Compute
     pe_array_size: Tuple[int, int] = DEFAULT_PE_ARRAY_SIZE
     vector_lanes: Optional[int] = None  # None -> pe_array_size[1]
@@ -101,9 +95,6 @@ class AcceleratorConfig:
     reducer_lanes: Optional[int] = None  # None -> vector_lanes
     accumulator_lanes: Optional[int] = None  # None -> vector_lanes
     frequency: float = DEFAULT_FREQUENCY_GHZ  # accelerator clock
-    # Dispatch: passes per unit queued but not started before the CPU
-    # blocks.
-    params_queue_depth: int = DEFAULT_PARAMS_QUEUE_DEPTH
     # L1 systolic buffers (# elements)
     input_buffer_size: Optional[int] = DEFAULT_INPUT_BUFFER_SIZE
     weight_buffer_size: Optional[int] = DEFAULT_WEIGHT_BUFFER_SIZE
@@ -142,11 +133,6 @@ class AcceleratorConfig:
             object.__setattr__(self, "reducer_lanes", self.vector_lanes)
         if self.accumulator_lanes is None:
             object.__setattr__(self, "accumulator_lanes", self.vector_lanes)
-        if self.params_queue_depth < 1:
-            raise ValueError(
-                f"params_queue_depth {self.params_queue_depth}: a unit holds "
-                "at least the pass it starts next"
-            )
         if self.scratchpad_offset < 0:
             raise ValueError(
                 f"scratchpad_offset {self.scratchpad_offset} is negative"
@@ -252,13 +238,17 @@ class AcceleratorConfig:
             vector_unit_dtype=args.vector_unit_dtype,
             accumulation_dtype=accumulation_dtype(args),
             matrix_input_dtypes=tuple(args.matrix_input_dtype),
+            vector_input_dtypes=(
+                tuple(args.vector_input_dtype)
+                if args.vector_input_dtype is not None
+                else None
+            ),
             pe_array_size=args.pe_array_size,
             vector_lanes=args.vector_unit_width,
             matrix_vector_lanes=args.matrix_vector_unit_width,
             reducer_lanes=args.reducer_width,
             accumulator_lanes=args.accumulator_width,
             frequency=args.frequency,
-            params_queue_depth=args.params_queue_depth,
             input_buffer_size=args.input_buffer_size,
             weight_buffer_size=args.weight_buffer_size,
             accum_buffer_size=args.accum_buffer_size,

@@ -26,7 +26,6 @@ import torch.nn.functional as F
 from fusion_record import (
     ALL,
     MATRIX_OPS,
-    TAIL,
     assert_pattern,
     grouping,
     kernel_of,
@@ -268,8 +267,8 @@ def test_head_split_on_a_projection_cut_along_heads_and_k(tmp_path):
     projection's output features into tiles of one head and its K into
     rounds, the head split stays in its kernel -- the last round writes
     each tile in head order -- so the GEMM and the split are one kernel.
-    The input's quantize stays apart, refused by DRAM: merged, the
-    kernel's searched tiling moves more DRAM than the two apart."""
+    The input's quantize joins as a prologue: merged, the kernel's
+    searched tiling moves less DRAM than the two apart."""
     case = Case(
         "R5.3: head split on a projection cut along heads and K",
         lambda: Gemm(CUT_DEPTH, WIDTH, epilogue=lambda q, y: heads(y, 4)),
@@ -291,7 +290,7 @@ def test_head_split_on_a_projection_cut_along_heads_and_k(tmp_path):
         "precondition: the search did not cut the projection along its "
         f"heads and K: grid {kernel['grid']}"
     )
-    assert_pattern(run, merged=TAIL, refused=("DRAM", ""))
+    assert_pattern(run)
 
 
 def test_rotary_never_joins_its_projection(tmp_path):

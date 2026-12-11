@@ -46,10 +46,13 @@ compute.  ``async_wait`` blocks the program clock until its wait resolves;
 a commit's passes wait per unit before they start.  A post carries its
 pass's done.
 
-The program dispatches each op to its units through their params queues
-(``_dispatch``): a unit holds at most ``params_queue_depth`` passes that
-have not taken their start handshake, and a dispatch to a full one blocks
-the program clock until the oldest takes it.
+The CPU configures in program order, the program clock moving by the
+cycles it takes: a dispatch's sync commands, then its passes' records, each
+pass starting once its own is in (``_configure``).  A record goes in through
+its unit's params path, which holds ``held_passes`` passes that have not
+taken their start handshake: past the words the path still takes
+(``record_write_cycles``), the CPU waits for the oldest of them to take it.
+A copy's request costs the CPU nothing.
 
 Every timestamp the machine holds -- the clocks, the unit-free cycles, the
 posted completions and the parked commits' floors -- is exposed by
@@ -67,6 +70,12 @@ import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from voyager_compiler.backend.voyager.cost.pricing import (
+    CPU_SYNC_COMMAND_CYCLES,
+    CPU_VECTOR_PASS_CYCLES,
+    held_passes,
+    record_write_cycles,
+)
 from voyager_compiler.codegen.bufferize.ops import UNITS
 from voyager_compiler.estimator.cost import op_info
 from voyager_compiler.estimator.dram import DmaPrice, DramPricer
@@ -144,12 +153,11 @@ class ResourceState:
         # raising start when its waits hold (``send_params`` in
         # ``MatrixUnit``, ``MatrixVectorUnit`` and ``SpMMUnit``).
         self.lane_starts = {lane: 0 for lane in MATRIX_LANES}
-        # Each unit's params queue: the start handshakes of the last
-        # ``params_queue_depth`` passes dispatched to it that have run,
-        # oldest first (``_dispatch``).
+        # Each unit's params path: the start handshakes of the last
+        # ``held_passes`` passes dispatched to it that have run, oldest
+        # first (``_releases``).
         self.handshakes = {
-            lane: [_NO_HANDSHAKE] * cost.params_queue_depth
-            for lane in COMPUTE_UNITS
+            lane: [_NO_HANDSHAKE] * held_passes(lane) for lane in COMPUTE_UNITS
         }
         # While a committed body runs: the start handshakes of its passes,
         # per unit.
@@ -275,74 +283,109 @@ class ResourceState:
             self.trace.append((T_PARAMS, id(node), issued - base, until - base))
         return until
 
-    def _dispatch(self, node, lanes, path) -> int:
-        """When does the CPU get to dispatch ``node``'s first pass on each
-        of its units, ``lanes`` (``{unit: passes}``), blocking on their
-        params queues?
-
-        A unit holds at most ``params_queue_depth`` passes that have not
-        taken their start handshake; the CPU's write of one more blocks
-        until the oldest of them takes it, and the CPU issues in program
-        order, so every later dispatch and DMA waits behind it.  A parked
-        commit's passes count as not started.  The clock moves to the
-        dispatch (``_block_cpu``).
+    def _releases(self, node, lanes) -> dict:
+        """When may the CPU write past the free part of ``node``'s first
+        record on each of its units, ``lanes`` (``{unit: passes}``)?  At
+        the start handshake of the oldest pass the unit's params path holds
+        (``held_passes``); a parked commit's passes count as held, not
+        started.
 
         Raises:
-            ValueError: The CPU would block on a pass of a parked commit,
+            ValueError: The path holds that many passes of parked commits,
                 which only a later program event can start: the emitted
-                schedule would deadlock on the params queue.
+                schedule would deadlock on the params path.
         """
-        dispatch = self.clock()
-        depth = self.cost.params_queue_depth
+        releases = {}
         for lane in lanes:
+            held = held_passes(lane)
             parked = sum(pc.lanes.get(lane, 0) for pc in self.pending_commits)
-            if parked >= depth:
+            if parked >= held:
                 raise ValueError(
                     f"{node.name}: its dispatch to the {lane} unit blocks "
-                    f"behind {parked} passes of parked commits, a queue of "
-                    f"{depth}; their waits are posted only later in program "
-                    f"order, so the emitted schedule would deadlock"
+                    f"behind {parked} passes of parked commits, a params "
+                    f"path holding {held}; their waits are posted only later "
+                    f"in program order, so the emitted schedule would "
+                    f"deadlock"
                 )
-            dispatch = max(dispatch, self.handshakes[lane][parked - depth])
-        return self._block_cpu(node, dispatch, path)
+            releases[lane] = self.handshakes[lane][parked - held]
+        return releases
+
+    def _write_record(self, node, lane, release, path) -> int:
+        """Hold the CPU while it writes one pass's record to ``lane``: the
+        free part (``record_write_cycles``), a ``params_wait`` until
+        ``release`` when that is later, then the rest.  Returns the cycle
+        the record is in."""
+        free, rest = record_write_cycles(lane)
+        self._block_cpu(node, self.clock() + free, path, "configure")
+        self._block_cpu(node, release, path)
+        return self._block_cpu(node, self.clock() + rest, path, "configure")
+
+    def _configure(self, node, lanes, sync_commands, path) -> dict:
+        """When can each unit's pass of ``node`` start?  The CPU writes its
+        ``sync_commands`` waits and post, then each matrix-class pass's
+        record and each vector pass's record (``_write_record``), a wait and
+        a post between two of a vector-only op's records; a pass starts once
+        its own record is in.  Only the first record on a unit waits on its
+        params path here: an op's later internal passes wait on its own
+        earlier ones (``_write_own_passes``).  Returns the cycle per unit of
+        ``UNITS``."""
+        syncs = sync_commands * CPU_SYNC_COMMAND_CYCLES
+        self._block_cpu(node, self.clock() + syncs, path, "configure")
+        releases = self._releases(node, lanes)
+        for lane, passes in lanes.items():
+            if lane in MATRIX_LANES:
+                for _ in range(passes):
+                    self._write_record(node, lane, releases[lane], path)
+        floors = {_MATRIX: self.clock(), _VECTOR: self.clock()}
+        vector_passes = lanes.get("vector", 0)
+        if vector_passes:
+            floors[_VECTOR] = self._write_record(
+                node, "vector", releases["vector"], path
+            )
+            later = (vector_passes - 1) * (
+                2 * CPU_SYNC_COMMAND_CYCLES + CPU_VECTOR_PASS_CYCLES
+            )
+            self._block_cpu(node, self.clock() + later, path, "configure")
+        return floors
 
     def _write_own_passes(self, pc, path) -> None:
         """Hold the CPU while it writes the rest of committed op ``pc``'s
-        passes: on a unit it runs more passes than the queue holds, its
-        ``k``-th pass's parameters wait until its ``(k - depth)``-th pass
-        takes its handshake (a layer norm's four internal passes, a
-        quantize's scale pass ahead of its quantize pass).
+        passes: on a unit it runs more passes than its params path holds,
+        the rest of its last record goes in only once the pass
+        ``held_passes`` before it takes its handshake (a layer norm's four
+        internal passes, a quantize's scale pass ahead of its quantize
+        pass).
 
         Raises:
             ValueError: ``pc`` is parked, so its passes start only after a
                 later program event: the emitted schedule would deadlock.
         """
-        depth = self.cost.params_queue_depth
-        own = {lane: n for lane, n in pc.lanes.items() if n > depth}
+        own = {lane: n for lane, n in pc.lanes.items() if n > held_passes(lane)}
         if not own:
             return
         if any(parked is pc for parked in self.pending_commits):
             raise ValueError(
-                f"{pc.node.name}: its own passes fill the params queue, but "
+                f"{pc.node.name}: its own passes fill the params path, but "
                 f"it is parked until a later program event: the emitted "
                 f"schedule would deadlock"
             )
         until = max(
-            pc.handshakes[lane][count - depth - 1]
+            pc.handshakes[lane][count - held_passes(lane) - 1]
+            + record_write_cycles(lane)[1]
             for lane, count in own.items()
         )
         self._block_cpu(pc.node, until, path)
 
     def _handshake(self, lane: str, handshake: int) -> None:
         """Enter a pass that took its start handshake at ``handshake`` into
-        ``lane``'s params queue, the oldest entry leaving it."""
+        ``lane``'s params path, the oldest entry leaving it."""
         queue = self.handshakes[lane]
         queue.append(handshake)
         del queue[0]
 
     def _take_handshakes(self, op, passes) -> None:
         """Stamp the start handshakes of op ``op``'s ``passes`` -- ``(unit,
-        ready, start, end, ...)`` -- on their units' params queues (the SpMM
+        ready, start, end, ...)`` -- on their units' params paths (the SpMM
         unit's too when it runs an outlier correction beside the array), or
         hold them for the commit whose body is running.
 
@@ -380,14 +423,14 @@ class ResourceState:
         docstring) and return its main pass's record: the matrix-class
         pass, else the vector pass.  A committed op leaves the program clock
         and hands its post to the commit; a synchronous one advances the
-        clock to its post.  A synchronous op is dispatched here, through the
-        params queues of its units (``_dispatch``); a committed one was
-        dispatched with its commit.  A synchronous op's own later passes
-        need no wait: the clock moves on to its done."""
+        clock to its post.  A synchronous op is configured here
+        (``_configure``); a committed one was configured with its commit.
+        A synchronous op's own later passes need no wait: the clock moves on
+        to its done."""
         op = self.get_op(node)
         if not self.in_commit:
             lanes = {lane: op.hardware_passes(lane) for lane in op.units}
-            self._dispatch(node, lanes, path)
+            self._configure(node, lanes, 0, path)
         terms = op.terms
         fill, span, tail = op.pass_terms
         # The systolic skew opening a matrix-class pass's tail: its first
@@ -626,19 +669,22 @@ class ResourceState:
             return None
         return posts[threshold - 1] if threshold >= 1 else 0
 
-    def register_commit(self, node, waits, run, lanes, path) -> None:
+    def register_commit(
+        self, node, waits, sync_commands, run, lanes, path
+    ) -> None:
         """Dispatch a committed op whose passes run on the units ``lanes``
-        (``{unit: passes}``; ``_dispatch``, which may block the CPU on their
-        params queues) and park it: record its waits (``(unit, counter,
-        threshold)`` each) and the ``run`` thunk that walks its body, then
-        try to resolve it at once.  In the common case every wait already
-        holds (the copy_in that feeds it ran just before), so it runs
-        immediately; otherwise it waits for the posts.  Either way it starts
-        no earlier than the cycle it is dispatched at.  The CPU then writes
-        the op's later passes (``_write_own_passes``).
+        (``{unit: passes}``; ``_configure``, which holds the CPU while it
+        writes the op's ``sync_commands`` waits and posts and its records,
+        and while their params paths are full) and park it:
+        record its waits (``(unit, counter, threshold)`` each) and the
+        ``run`` thunk that walks its body, then try to resolve it at once.
+        In the common case every wait already holds (the copy_in that feeds
+        it ran just before), so it runs immediately; otherwise it waits for
+        the posts.  Either way each unit's pass starts no earlier than its
+        record is in.  The CPU then writes the op's later passes
+        (``_write_own_passes``).
         """
-        issued = self._dispatch(node, lanes, path)
-        floors = {unit: issued for unit in UNITS}
+        floors = self._configure(node, lanes, sync_commands, path)
         pending = _PendingCommit(node, list(waits), floors, run, dict(lanes))
         self.pending_commits.append(pending)
         if self.trace is not None:
@@ -837,7 +883,7 @@ class ResourceState:
         """Every cycle stamp the state carries forward, in one fixed order:
         the program and commit clocks, each unit's free time, each
         matrix-class unit's last compute start and the start handshakes
-        each params queue holds."""
+        each params path holds."""
         return (
             self.now,
             self.commit_now,
@@ -862,9 +908,10 @@ class ResourceState:
         ) = (next(values) for _ in range(6))
         for lane in MATRIX_LANES:
             self.lane_starts[lane] = next(values)
-        depth = self.cost.params_queue_depth
         for lane in COMPUTE_UNITS:
-            self.handshakes[lane] = [next(values) for _ in range(depth)]
+            self.handshakes[lane] = [
+                next(values) for _ in range(held_passes(lane))
+            ]
 
     def snapshot(self) -> tuple:
         """Every timestamp the state holds, as nested tuples that compare by

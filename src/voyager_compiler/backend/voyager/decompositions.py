@@ -26,11 +26,14 @@ no exact chain: a relu shifted by the bound rounds the input away beside a
 large bound, and ``hardtanh``'s polynomial gives NaN on an infinite input
 (``0 * inf`` in ``vepoly``, ``src/vector_unit/ApproximationUnit.h``).
 
-One entry breaks the rule, by the owner's choice: an elementwise
-``maximum``, which no stage computes and a flash attention's running max
-needs, is ``a + relu(b - a)``.  It is exact where ``b`` is not above
-``a``; elsewhere ``b - a`` rounds, which loses ``b`` beside a much larger
-``a``, and a ``-inf`` ``a`` gives NaN.
+Two entries break the rule, by the owner's choice.  A whole power
+``x ** n`` is ``x`` itself for ``n = 1`` and a chain of multiplies by
+repeated squaring above 2: ATen's own ``x * x * x`` for ``n = 3``, but
+above that ATen calls ``std::pow``, which rounds once where the chain
+rounds each product.  An elementwise ``maximum``, which no stage computes
+and a flash attention's running max needs, is ``a + relu(b - a)``.  It is
+exact where ``b`` is not above ``a``; elsewhere ``b - a`` rounds, which
+loses ``b`` beside a much larger ``a``, and a ``-inf`` ``a`` gives NaN.
 
 Beside the table, ``split_unfoldable_softmaxes`` rewrites a softmax the
 vector unit computes only over a last-dim row a tile holds whole.
@@ -71,6 +74,32 @@ def _rsub(node, emit):
     else:
         scaled = emit(aten.mul.Tensor, source, -alpha)
     return emit(aten.add.Tensor, scaled, other)
+
+
+def _whole_power(node, emit):
+    """``x ** n`` for a whole ``n`` other than 2, by repeated squaring:
+    ``x`` itself for ``n = 1``, else the product of the squares ``x``,
+    ``x^2``, ``x^4``, ... the set bits of ``n`` name, lowest first.
+    ``None`` for ``n = 2``, the square a stage computes, and for an
+    exponent that is not a whole number of at least 1."""
+    source, exponent = node.args
+    if isinstance(exponent, bool) or not isinstance(exponent, (int, float)):
+        return None
+    if exponent < 1 or exponent == 2 or not float(exponent).is_integer():
+        return None
+    remaining = int(exponent)
+    square, power = source, None
+    while remaining:
+        if remaining & 1:
+            power = (
+                square
+                if power is None
+                else emit(aten.mul.Tensor, power, square)
+            )
+        remaining >>= 1
+        if remaining:
+            square = emit(aten.mul.Tensor, square, square)
+    return power
 
 
 def _addcmul(node, emit):
@@ -297,6 +326,7 @@ def _native_group_norm(node, emit):
 DECOMPOSITIONS = {
     aten.rsub.Scalar: _rsub,
     aten.rsub.Tensor: _rsub,
+    aten.pow.Tensor_Scalar: _whole_power,
     aten.addcmul.default: _addcmul,
     aten.addcdiv.default: _addcdiv,
     aten.lerp.Scalar: _lerp,

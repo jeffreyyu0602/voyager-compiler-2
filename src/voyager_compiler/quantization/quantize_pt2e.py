@@ -65,6 +65,7 @@ from voyager_compiler.quantization.quantizer.xnnpack_quantizer_utils import (
 )
 from voyager_compiler.shape_prop import (
     OWNER,
+    RUN_TIME_WEIGHT_QUANTIZE,
     VALUE_DEPENDENT_SHAPE,
     ShapeProp,
     buffers_written_by,
@@ -2405,6 +2406,13 @@ def _convert_graph(
             )
         if isinstance(mod, MXFakeQuantize) and mod.stochastic_rounding:
             raise NotImplementedError("Stochastic rounding has no lowering yet")
+        # A weight left to run time keeps its quantize past the constant
+        # fold: the ops the rewrite adds on it are marked.
+        weight = node.args[0]
+        run_time = weight.op == "get_attr" and (
+            model.meta["weight_plan"].get(weight.target) == "dynamic"
+        )
+        readers = set(weight.users)
         if isinstance(mod, MXFakeQuantize):
             replace_observer_with_quantize_mx_node_decomposed(
                 model, node, modules
@@ -2417,6 +2425,9 @@ def _convert_graph(
             _replace_observer_with_quantize_dequantize_node_decomposed(
                 model, node, modules, output_dtype, float_accumulation
             )
+        if run_time:
+            for user in set(weight.users) - readers:
+                user.meta[RUN_TIME_WEIGHT_QUANTIZE] = True
 
     if eliminate_no_effect:
         _eliminate_dequantize_with_no_effect(model, output_dtype)

@@ -5,28 +5,23 @@ and their output allocs exist, and emit resolves every reference through
 the graph itself (sub-graph placeholders bind positionally), so rewiring
 here reaches everything the builders made.
 
-``aten.select`` / ``aten.slice`` (read side): when every dim before the
-named one has extent 1, the named bytes are one contiguous run of the
-source, so the op is pure addressing -- replace it with a
-``voyager.subview`` and emit folds the window into each consumer's
-``TensorBoxRef``.  A select on an extent-1 dim and a
-whole-extent slice are already nops (``is_nop``); a non-contiguous one
-stays an op, unless only stores write through it: a store writes each
-element where its window names it, so a written slice is a window of any
-step.
+``aten.select`` / ``aten.slice`` (read side): a select of a dim with only
+extent-1 dims before it, and a slice of step 1 along any dim
+(``is_read_in_place``: one run of the source, or equal runs a fixed pitch
+apart), are pure addressing -- replace the op with a ``voyager.subview``
+and emit folds the window into each consumer's ``TensorBoxRef``.  A
+select on an extent-1 dim and a whole-extent slice are already nops
+(``is_nop``); any other select or slice stays an op, unless only stores
+write through it: a store writes each element where its window names it,
+so a written slice is a window of any step.
 
 A window of another window in one graph (a tile of a slot), or of a view
-of one (a split piece read as heads, then cut again), is restated over the
+of one (a slice read as heads, then cut again), is restated over the
 buffer the first window windows, presented at the dims the view regroups
 it into, when the region is one window of that buffer; a fold whose
 region is not stays an op, and a builder's window that is not raises.
 Emit then writes each window of a graph as it is given, and composes only
 a region operand's window it binds (``emit._compose_window``).
-
-``aten.split_with_sizes`` (read side): each piece is a
-window of its size at the running offset along the split dim.  A subview
-windows every dim, so the pieces need no extent-1 dims ahead of the split
-one.
 
 ``aten.cat`` (write side): when every dim before the join dim has extent
 1, each source occupies one contiguous window of the result.  Allocate the
@@ -69,6 +64,7 @@ from voyager_compiler.codegen.node_info import (
     composed_window_offset,
     index_write,
     is_nop,
+    is_read_in_place,
     names_before_write,
     reads_before_write,
     store_destination,
@@ -97,21 +93,19 @@ _INDEX_PUT = torch.ops.aten.index_put.default
 _INDEX_PUT_ = torch.ops.aten.index_put_.default
 _SLICE_SCATTER = torch.ops.aten.slice_scatter.default
 _SLICE = torch.ops.aten.slice.Tensor
-_SPLIT = torch.ops.aten.split_with_sizes.default
 _SUBVIEW = torch.ops.voyager.subview.default
 _WHILE_LOOP = torch.ops.higher_order.while_loop
 
 
 def lower_views(model: GraphModule) -> GraphModule:
-    """Rewrite foldable ``select`` / ``slice`` / ``split_with_sizes`` /
-    ``cat`` / ``copy_`` nodes, and every graph's foldable
-    ``index_put_``, into subview windows, once the functional writes are
-    stores (``_store_writes``, ``_store_cond``).  A window
-    carries the logical (quantized) dtype of the buffer it views, so its
-    bytes are sized like the buffer's.  A write that does not fold stays a
-    host op writing its destination in place.  A window over a view of
-    another window is restated over that window's buffer
-    (``_restate_windows``).
+    """Rewrite foldable ``select`` / ``slice`` / ``cat`` / ``copy_``
+    nodes, and every graph's foldable ``index_put_``, into subview windows,
+    once the functional writes are stores (``_store_writes``,
+    ``_store_cond``).  A window carries the logical (quantized) dtype of
+    the buffer it views, so its bytes are sized like the buffer's.  A write
+    that does not fold stays a host op writing its destination in place.  A
+    window over a view of another window is restated over that window's
+    buffer (``_restate_windows``).
 
     Raises:
         NotImplementedError: A write names no buffer (``_written_root``),
@@ -129,8 +123,6 @@ def lower_views(model: GraphModule) -> GraphModule:
             _fold_select(model, node)
         elif node.target is _SLICE:
             _fold_slice(model, node)
-        elif node.target is _SPLIT:
-            _fold_split(model, node)
         elif node.target is _CAT:
             _fold_join(model, node)
         elif node.target is _COPY:
@@ -212,53 +204,6 @@ def _fold_select(model: GraphModule, node: Node) -> None:
     graph.erase_node(node)
 
 
-def _fold_split(model: GraphModule, node: Node) -> None:
-    source = node.args[0]
-    dim = get_arg_value(node, 2, "dim", 0)
-    value = getattr(source, "value", None)
-    if not isinstance(value, torch.Tensor):
-        return
-    shape = list(value.shape)
-    dim = dim + len(shape) if dim < 0 else dim
-    # The pieces' own extents, so one rule serves explicit sizes and chunks.
-    split_sizes = [piece.shape[dim] for piece in node.value]
-    # The pieces are reached one at a time; a split consumed whole (a list
-    # handed to another op) names no single window.
-    users = list(node.users)
-    if any(
-        u.op != "call_function" or u.target is not operator.getitem
-        for u in users
-    ):
-        return
-    if any(_read_past_store(source, user) for user in users):
-        return
-
-    graph = model.graph
-    pieces = []
-    for user in users:
-        index = user.args[1]
-        index = index + len(split_sizes) if index < 0 else index
-        offsets = [0] * len(shape)
-        offsets[dim] = sum(split_sizes[:index])
-        sizes = list(shape)
-        sizes[dim] = split_sizes[index]
-        with graph.inserting_before(user):
-            subview = graph.call_function(
-                _SUBVIEW, (source, offsets, sizes, [1] * len(shape))
-            )
-        set_node_value(subview, user.value)
-        subview.meta["dtype"] = source.meta.get("dtype")
-        pieces.append(subview)
-    if not all(_restate(graph, piece) for piece in pieces):
-        for piece in pieces:
-            graph.erase_node(piece)
-        return
-    for user, piece in zip(users, pieces):
-        user.replace_all_uses_with(piece)
-        graph.erase_node(user)
-    graph.erase_node(node)
-
-
 def _fold_slice(model: GraphModule, node: Node) -> None:
     source = node.args[0]
     dim = get_arg_value(node, 1, "dim", 0)
@@ -281,14 +226,13 @@ def _fold_slice(model: GraphModule, node: Node) -> None:
     # A whole-extent slice is already a nop (``is_prunable_op``).
     if (start, end, step) == (0, extent, 1):
         return
-    # A read takes its window as one run of bytes: a step, or a non-unit
-    # dim ahead of the sliced one, cuts it into several.  A store writes
-    # each element where the window names it, so a slice only written
-    # through is a window of any stride.
+    # A read takes a window of step 1 in place (``is_read_in_place``).  A
+    # store writes each element where the window names it, so a slice only
+    # written through is a window of any stride.
     written = bool(node.users) and all(
         store_destination(user) is node for user in node.users
     )
-    if not written and (step != 1 or not _leading_unit_dims(shape, dim)):
+    if not written and not is_read_in_place(node):
         return
     if _read_past_store(source, node):
         return
@@ -925,55 +869,67 @@ def _scalar_copy(node, before: Node, scope, copies: dict):
     return copies[node]
 
 
-def _aliases_its_operand(node: Node) -> bool:
-    """Whether torch runs ``node`` as a view of its operand -- an ATen op
-    whose result aliases an input (``permute``, a strided ``slice``) --
-    while the program gives its result a buffer of its own
-    (``viewed_buffer``): the host copies the operand there."""
+def _is_torch_view(node: Node) -> bool:
+    """Whether torch runs ``node`` as a view of its operand: an ATen op whose
+    result aliases an input (``permute``, ``slice``, ``reshape``)."""
     schema = getattr(node.target, "_schema", None)
     if node.op != "call_function" or schema is None:
         return False
-    aliases = any(
+    return any(
         ret.alias_info is not None and not ret.alias_info.is_write
         for ret in schema.returns
     )
-    return aliases and viewed_buffer(node) is None
 
 
 def _copy_host_views(gm: GraphModule, root: Node, write: Node) -> None:
     """Keep the old contents of ``root``'s buffer, which a fold now writes
     in place at ``write``, in each host copy taken of them before it.
 
-    The program copies a host op's operand into a buffer of its own where the op
-    stands (``_aliases_its_operand``), but the executed graph runs the op as
-    torch's view of the buffer, which would show the new contents to a reader
-    after ``write``.  Such an op's readers read a clone of its result instead
-    (of each piece, for an op of several results such as ``split``): a copy in
-    the executed graph, and in the program a name of the same buffer
+    Where a name of the buffer is read by a torch view that the program gives
+    a buffer of its own (``viewed_buffer`` is ``None``: a ``permute``, a
+    strided ``slice``), the program copies the old contents, but the executed
+    graph still aliases the buffer -- through that view and every torch view
+    of it, nops included (an ``unsqueeze`` of a ``slice``).  Each such view
+    read after ``write`` is read through a clone of it instead (of each
+    piece, for an op of several results such as ``split``): a copy in the
+    executed graph, and in the program a name of the same buffer
     (``is_nop``)."""
     graph = gm.graph
     order = {n: i for i, n in enumerate(graph.nodes)}
-    for name in names_before_write(root, write):
-        for user in list(name.users):
-            if order[user] > order[write] or not _aliases_its_operand(user):
+    pending = [
+        user
+        for name in names_before_write(root, write)
+        for user in name.users
+        if (
+            order[user] < order[write]
+            and _is_torch_view(user)
+            and viewed_buffer(user) is None
+        )
+    ]
+    seen = set()
+    while pending:
+        view = pending.pop()
+        if view in seen:
+            continue
+        seen.add(view)
+        pieces = [view]
+        if isinstance(getattr(view, "value", None), (list, tuple)):
+            pieces = [p for p in view.users if p.target is operator.getitem]
+        for piece in pieces:
+            readers = list(piece.users)
+            if not any(order[reader] > order[write] for reader in readers):
+                pending += [r for r in readers if _is_torch_view(r)]
                 continue
-            pieces = [user]
-            if isinstance(getattr(user, "value", None), (list, tuple)):
-                pieces = [p for p in user.users if p.target is operator.getitem]
-            for piece in pieces:
-                readers = list(piece.users)
-                if not any(order[reader] > order[write] for reader in readers):
-                    continue
-                with graph.inserting_after(piece):
-                    copy = graph.call_function(
-                        _CLONE,
-                        (piece,),
-                        {"memory_format": torch.contiguous_format},
-                    )
-                set_node_value(copy, piece.value.clone())
-                copy.meta["dtype"] = piece.meta.get("dtype")
-                for reader in readers:
-                    reader.replace_input_with(piece, copy)
+            with graph.inserting_after(piece):
+                copy = graph.call_function(
+                    _CLONE,
+                    (piece,),
+                    {"memory_format": torch.contiguous_format},
+                )
+            set_node_value(copy, piece.value.clone())
+            copy.meta["dtype"] = piece.meta.get("dtype")
+            for reader in readers:
+                reader.replace_input_with(piece, copy)
 
 
 def _fold_index_put(gm: GraphModule, node: Node) -> None:

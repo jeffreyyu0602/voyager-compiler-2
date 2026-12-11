@@ -13,6 +13,12 @@ from voyager_compiler.codegen.bufferize import BuilderRule
 from voyager_compiler.codegen.tiling import OpUnit
 
 
+def no_fusion_partner(op: Node) -> Optional[Node]:
+    """The fusion partner of a target whose units pass every value through
+    memory: ``None`` for every ``op``."""
+    return None
+
+
 def no_reduction_width(op: Node) -> int:
     """The reduction width of a target whose units add none beside the PE
     array's rows and the MX block: 1 for every GEMM ``op``."""
@@ -74,6 +80,13 @@ class Backend:
             ``decompositions`` or tabulates it when it can
             (``fold_constant_generators``), op fusion keeps it out of every
             kernel, and bufferization leaves it whole in DRAM.
+        fusion_partner: Which op an op must share a kernel with, as the
+            target cannot pass the value between them through memory or
+            builds the two as one fixed pattern, or ``None``: a pure
+            function of the op as it stands in its graph before grouping.
+            Op fusion merges each such pair before any merge chosen by cost
+            and before any load takes a move; a partner that is a data
+            move is taken by the other op's kernel.
         cpu_holds_scalars: Whether the control CPU keeps a one-element
             result it computes, and only ops read, in a local variable of
             its program, which the IR names as a scalar; False for a
@@ -109,6 +122,7 @@ class Backend:
 
     builders: tuple[BuilderRule, ...]
     unit_of: Callable[[Node], OpUnit]
+    fusion_partner: Callable[[Node], Optional[Node]] = no_fusion_partner
     cpu_holds_scalars: bool = False
     decompositions: Mapping[object, Callable] = field(default_factory=dict)
     reduction_width: Callable[[Node], int] = no_reduction_width

@@ -34,6 +34,7 @@ from voyager_compiler.codegen.tiling.kernel_graph import (
     matrix_op_followers,
     matrix_op_sides,
     read_kernel,
+    repeated_loads,
     split_at_cat,
 )
 from voyager_compiler.codegen.tiling.loop_space import (
@@ -60,8 +61,6 @@ from voyager_compiler.codegen.tiling.pass_list import (
     Pass,
     ScratchSpec,
     Window,
-    interleaved_copies,
-    interleaved_dim,
     kernel_buffers,
     scratch_slot_moves,
     scratch_steps_per_block,
@@ -197,8 +196,6 @@ __all__ = [
     "guard",
     "guards_imply",
     "reduction_rounds",
-    "interleaved_copies",
-    "interleaved_dim",
     "kernel_buffers",
     "l3_loads",
     "l3_order",
@@ -209,6 +206,7 @@ __all__ = [
     "pick",
     "prefetch_tilings",
     "read_kernel",
+    "repeated_loads",
     "price_tiling",
     "search_tiling",
     "split_at_cat",

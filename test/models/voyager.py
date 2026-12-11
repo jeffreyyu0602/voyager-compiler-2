@@ -82,7 +82,7 @@ COMPILE_MODEL = REPO_ROOT / "scripts" / "compile_model.py"
 # vector unit makes one scale per array row.
 SCHEME_ARGS = {
     "E4M3": (
-        "--activation fp8_e4m3 --weight fp8_e4m3 "
+        "--activation fp8_e4m3_ieee --weight fp8_e4m3_ieee "
         "--conv2d_layout NHWC,HWIO->NHWC --gemm_layout xc,ck->xk"
     ),
     "P8_1": (
@@ -103,9 +103,12 @@ SCHEME_ARGS = {
     "MXNF4": (
         "--activation lut4_to_int6,qs=microscaling,bs={block},scale=fp8_e5m3 "
         "--weight lut4_to_int6,qs=microscaling,bs={block},scale=fp8_e5m3 "
-        "--residual fp8_e4m3 --quantize_fc --conv2d_layout NHWC,HWIO->NHWC "
-        "--gemm_layout xc,ck->xk --scratchpad_size 2097152 "
-        "--scratchpad_banks 16 --conv2d_im2col"
+        "--residual fp8_e4m3_ieee --quantize_fc "
+        "--conv2d_layout NHWC,HWIO->NHWC --gemm_layout xc,ck->xk "
+        "--scratchpad_size 2097152 --scratchpad_banks 16 --conv2d_im2col"
+        # The codes the Sphinx vector unit reads (``VU_INPUT_TYPES``,
+        # ``src/ArchitectureParams.h``): MX scales, the residual and a mask.
+        " --vector_input_dtype fp8_e5m3 fp8_e4m3_ieee int1"
         # The Sphinx accelerator double-buffers its accumulation buffer.
         " --double_buffered_accum_buffer"
     ),
@@ -113,8 +116,8 @@ SCHEME_ARGS = {
     # Training schemes: the gradients (--error) are quantized too.  FP8 is
     # e4m3 forward and e5m2 gradients with per-tensor delayed scaling.
     "FP8": (
-        "--activation fp8_e4m3,qs=per_tensor_symmetric,ahl=16 "
-        "--weight fp8_e4m3,qs=per_tensor_symmetric,ahl=16 "
+        "--activation fp8_e4m3_ieee,qs=per_tensor_symmetric,ahl=16 "
+        "--weight fp8_e4m3_ieee,qs=per_tensor_symmetric,ahl=16 "
         "--error fp8_e5m2,qs=per_tensor_symmetric,ahl=16 "
         "--conv2d_layout NHWC,HWIO->NHWC --gemm_layout xc,ck->xk"
     ),
@@ -157,19 +160,21 @@ assert SCHEME_INPUT_BYTES.keys() == SCHEME_ARGS.keys()
 # quantization differs (``--qconfig``) names its own list in its extra
 # flags.
 SCHEME_MATRIX_INPUTS = {
-    "E4M3": "fp8_e4m3",
+    "E4M3": "fp8_e4m3_ieee",
     "P8_1": "posit8_1",
     "INT8": "int8",
     "MXINT8": "int8",
     "MXNF4": "lut4_to_int6",
     "BF16": "bfloat16",
-    "FP8": "fp8_e4m3",
+    "FP8": "fp8_e4m3_ieee",
     "MXFP4": "fp4_e2m1",
 }
 assert SCHEME_MATRIX_INPUTS.keys() == SCHEME_ARGS.keys()
 # What a scheme's training step takes beyond its inference: FP8's gradients
 # are e5m2 (``--error``).
-_TRAINING_MATRIX_INPUTS = {"FP8": " --matrix_input_dtype fp8_e4m3 fp8_e5m2"}
+_TRAINING_MATRIX_INPUTS = {
+    "FP8": " --matrix_input_dtype fp8_e4m3_ieee fp8_e5m2"
+}
 
 # Unit widths, as multiples of the PE array's column count, for a scheme
 # whose hardware build sizes a unit differently from the array: the MXNF4
@@ -197,7 +202,7 @@ _LLM = (
 )
 # ``--qconfig`` takes the prefill's table, then the decode's.  The decode's:
 # NF4 weights under int6 activations.
-_A_INT6 = "mxlut4_int6_e5m3_a_int6"
+_A_INT6 = "mxlut4_int6_e5m3_act_int6"
 _A_INT6_INPUTS = " --matrix_input_dtype lut4_to_int6 int6"
 # The prefill's: NF4 linears, int6 attention and lm_head activation.
 _LLM_MP = (
@@ -797,8 +802,7 @@ def compile_command(command, run_dir, args, extra=()):
         The ``Build``.
     """
     _, dest, argv = _build(command, run_dir)
-    if "--stage training" not in command.extra:
-        argv.append("--report")
+    argv.append("--report")
     if not args.real_weights and "--random_weights" not in argv:
         argv.append("--random_weights")
         if command.model in CI_CONFIGS:

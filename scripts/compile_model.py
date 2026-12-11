@@ -229,8 +229,6 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     family.check_args(args, parser)
     training = args.stage == "training"
-    if training and args.report:
-        parser.error("--report takes one graph; a training step compiles two")
     if training and args.attn_implementation == "sdpa":
         parser.error("training has no fused attention backward: use eager")
     if args.report and args.target in TRAINIUM_TARGETS:

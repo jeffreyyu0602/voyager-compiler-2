@@ -36,10 +36,8 @@ from voyager_compiler.codegen.node_info import (
     weight_transforms,
 )
 from voyager_compiler.codegen.tiling import (
-    InputSpec,
     Loop,
     ScratchSpec,
-    interleaved_copies,
     kernel_buffers,
     scratch_slot_moves,
     window_of,
@@ -63,7 +61,7 @@ from ..banks import (
     slot_layouts,
 )
 from ..stages import REDUCER_OPS, TILED, fetch_mode
-from ..units import MATRIX, MVM, PE_LATENCY
+from ..units import MATRIX, MVM, PE_LATENCY, VECTOR_UNIT
 
 # Cycles a pass costs the vector unit whatever it holds: params, instruction
 # issue and pipeline fill/drain.  Fixed per pass, so a tile too small to
@@ -90,9 +88,9 @@ def tiled_fetch_cycles(config):
     ``B`` the buffer's rows (``_TRANSPOSE_BUFFER_ELEMENTS``), the fill reads
     ``C`` source rows of ``B`` elements, one request each, in the beats of
     a scratchpad bank port that ``B`` values of the vector unit's dtype
-    take (``vector_fetch_0_num_beats``, ``toolchain/VectorOps.h``; a
-    permute reads only that dtype, ``plan.vector.refuse_unfetchable_reads``),
-    and the drain pushes ``B * C / vector_lanes`` vectors, one a cycle.  On
+    take (``vector_fetch_0_num_beats``, ``toolchain/VectorOps.h``), whatever
+    dtype the permute reads (``plan.vector.permutable_dtypes``), and the
+    drain pushes ``B * C / vector_lanes`` vectors, one a cycle.  On
     Sphinx (``C`` = 64 lanes, bf16, a 32-byte port): 64 reads and 16 drain
     cycles per 16 vectors, 5 cycles a vector, as the RTL ran it.
 
@@ -2116,17 +2114,9 @@ def transfer_bytes(spec, block=None):
 
 def transfer_cycles(spec, config, block=None):
     """How many cycles does the DRAM take to move one tile of ``spec``
-    (``dma_cycles`` of its ``transfer_bytes``)?  ``block`` is
+    (``dram_cycles`` of its ``transfer_bytes``)?  ``block`` is
     ``transfer_bytes``'."""
-    return dma_cycles(spec, config, transfer_bytes(spec, block))
-
-
-def dma_cycles(spec, config, n_bytes):
-    """How many cycles does the DRAM take to move ``n_bytes`` of a tile of
-    ``spec``: one access per copy the tile's load issues
-    (``interleaved_copies``), each of its share of the bytes."""
-    copies = interleaved_copies(spec) if isinstance(spec, InputSpec) else 1
-    return copies * dram_cycles(n_bytes / copies, config)
+    return dram_cycles(transfer_bytes(spec, block), config)
 
 
 def padded_blocks(spec, grid):
@@ -2237,3 +2227,81 @@ def host_pass_cycles(kernel_pass) -> int:
         for op in kernel_pass.graph.nodes
         if op.op == "call_function" and not is_nop(op)
     )
+
+
+# Cycles the SoC's control CPU spends on the firmware calls that configure
+# the units, measured on the Sphinx SoC RTL.  A call is a run of 64-bit MMIO
+# writes of about 23 cycles each, so these hold for Sphinx's records (their
+# widths below) on its Rocket core and bus only.
+# A vector pass's record: its dispatch write, then its params and its
+# instruction words, read with the core's cycle counter around the two calls
+# (2026_12_09_12_03_16 in the compiler's SoC tree: 1144, less the 45 cycles
+# a read costs).  b2's commit trace (2026_12_09_13_41_02) agrees: 1088 and
+# 1097.
+CPU_VECTOR_PASS_CYCLES = 1099
+# A matrix-class pass's record: its dispatch write and its params words (465
+# less a read's 45; b2's trace: 423).  The matrix-vector and SpMM units take
+# a record of the same width through the same call
+# (run_voyager_operation.c), not measured apart.
+CPU_MATRIX_PASS_CYCLES = 420
+# A sync wait or post: one MMIO write and its call.  The mean of the 32 sync
+# commands the two runs above issue, each from the previous call's return to
+# its own: 12 in 404 cycles (two runs of six, 263 and 231 less a read's 45
+# each) and 20 in 632 (b2's commits of 8, 5 and 7: 263, 152 and 217; 23 to
+# 51 each).
+CPU_SYNC_COMMAND_CYCLES = 32
+# Sphinx's records in 64-bit words (``voyager_params.h``, generated per
+# build from the widths of ``src/Params.h``): a vector pass's params (925
+# bits) and instructions (1887 bits), a matrix-class pass's params (1080).
+VECTOR_PARAMS_WORDS = 15
+VECTOR_INSTRUCTION_WORDS = 30
+MATRIX_PARAMS_WORDS = 17
+# Words of a record the CPU writes past a unit's blocked deserializer: one
+# in the wrapper's one-word queue (``Queue(UInt(64.W), 1)``,
+# ``soc/src/main/scala/Voyager.scala``) and one whose store the core has
+# retired onto the bus (the vector record's 17th word retires at the normal
+# pace and its 18th stalls, 2026_12_09_14_20_30).
+WORDS_PAST_DESERIALIZER = 2
+
+
+def held_passes(unit: str) -> int:
+    """How many whole passes does ``unit``'s params path hold that have not
+    taken their start handshake?  A matrix-class unit holds two: one at its
+    dispatch thread's start handshake (``send_params``) and one in its
+    deserializer, blocked handing it over.  The vector unit holds one, at
+    ``send_instructions``' handshake; its deserializer blocks after taking
+    the next record's params words (``record_write_cycles``).  Every Voyager
+    build is built so (``ParamsDeserializer.h``, ``MatrixUnit.h``,
+    ``VectorUnit.h``)."""
+    return 1 if unit == VECTOR_UNIT else 2
+
+
+def record_write_cycles(unit: str) -> tuple:
+    """How long does the CPU take to write one pass's record to ``unit``,
+    split where it stalls while the unit's params path is full
+    (``held_passes``)?  The CPU writes the dispatch word and the first
+    words freely: those the unit's deserializer takes before it blocks (a
+    vector record's params words; none of a matrix-class record, whose
+    deserializer holds a whole one) and ``WORDS_PAST_DESERIALIZER``.  The
+    next word waits for the oldest held pass's start handshake: on the
+    Sphinx SoC RTL a vector record's 18th word retires 25 cycles after it,
+    one write's time.  Each write takes an equal share of the record's
+    measured cycles.
+
+    Args:
+        unit: The unit the record configures: ``"vector"`` or a
+            matrix-class unit.
+
+    Returns:
+        ``(free, rest)``: the cycles of the part written freely and of the
+        rest, which follows the oldest held pass's start handshake.
+    """
+    if unit == VECTOR_UNIT:
+        cycles = CPU_VECTOR_PASS_CYCLES
+        words = VECTOR_PARAMS_WORDS + VECTOR_INSTRUCTION_WORDS
+        taken = VECTOR_PARAMS_WORDS
+    else:
+        cycles, words, taken = CPU_MATRIX_PASS_CYCLES, MATRIX_PARAMS_WORDS, 0
+    free_writes = 1 + taken + WORDS_PAST_DESERIALIZER
+    free = cycles * free_writes // (1 + words)
+    return free, cycles - free

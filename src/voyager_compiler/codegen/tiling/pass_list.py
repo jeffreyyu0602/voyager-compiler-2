@@ -132,13 +132,13 @@ class InputSpec:
                        elements, every ``strides``-th one, per dim (``None`` =>
                        the whole input).  The tile's offsets count elements of
                        the window.
-      ``interleave``   the ``node_info.Interleave`` the tiles are read
-                       through: the kernel input holds several parts in
-                       interleaved blocks along the interleave's dim (a dim
-                       of the input, before ``permutation`` moves it), and
-                       the buffer is one part of it, each tile loaded one
-                       block run at a time (``interleaved_copies``);
-                       ``None`` => none.
+      ``landed``       the ``InputSpec`` of the tile the load lands when views
+                       behind its moves regroup it (a ``LoadMove``'s
+                       ``landed`` value): the same elements in the same order,
+                       which this spec's tile names in the views' shape; its
+                       ``permutation`` and ``region`` describe the load, which
+                       then leaves this spec's own unset.  ``None`` => the load
+                       lands this spec's tile.
     """
 
     tile_sizes: Tuple[int, ...]
@@ -158,32 +158,12 @@ class InputSpec:
     logical_dtype: Optional[str] = None
     source: Optional[str] = None
     region: Optional[Tuple[Tuple[int, ...], ...]] = None
-    interleave: Optional[object] = None
+    landed: Optional["InputSpec"] = None
 
     @property
     def shape(self):
         """The tile's shape, as the other two spec classes spell it."""
         return tuple(self.tile_sizes)
-
-
-def interleaved_dim(spec):
-    """The dim of ``spec``'s tile its ``interleave`` runs along: the input's
-    interleaved dim, where the load's ``permutation`` puts it."""
-    rank = len(spec.tile_sizes)
-    dim = spec.interleave.dim % rank
-    if spec.permutation is None:
-        return dim
-    return list(spec.permutation).index(dim)
-
-
-def interleaved_copies(spec):
-    """How many DMAs does one tile of ``spec`` take?  One run of the
-    interleaved part's blocks per block the tile holds, each a copy of its
-    own, else (a tile within one block, or no interleave) one."""
-    if spec.interleave is None:
-        return 1
-    extent = spec.tile_sizes[interleaved_dim(spec)]
-    return max(1, extent // spec.interleave.block)
 
 
 @dataclass

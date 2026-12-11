@@ -22,6 +22,7 @@ from voyager_compiler.codegen.node_info import (
     is_pooling,
     is_reduction,
     is_scalar_work,
+    is_view,
     is_window,
     window_step,
     keeps_dims,
@@ -50,6 +51,7 @@ from voyager_compiler.codegen.tiling import (
     window_of,
 )
 from voyager_compiler.ops.layout import NHWC_OP_VARIANTS
+from voyager_compiler.quantization import stored_dtype_name
 from voyager_compiler.shape_prop import get_arg_value
 from ..stages import (
     ACCUMULATE,
@@ -70,6 +72,7 @@ from ..stages import (
     reduces_trailing_dims,
     squeezed_permute,
 )
+from ..units import MATRIX, MVM, unit_of
 
 VECTOR = ("vector",)
 HOST = ()
@@ -118,9 +121,23 @@ _PERMUTE_FETCH_LIMIT = (
     "src/vector_unit/VectorFetch.h, VectorFetch::send_request_0; "
     "toolchain/VectorOps.h, map_vector_operations)"
 )
-# The dtype a permute reads on Voyager: the build's vector unit dtype.
+# The dtypes a permute inside a fused kernel reads on Voyager
+# (``permutable_dtypes``).
 _PERMUTE_DTYPE_LIMIT = (
-    "a permute or transpose runs only on a value of the vector unit's dtype"
+    "a permute or transpose runs only on a value of a dtype the build uses: "
+    "its vector unit's dtype, one of its matrix input dtypes, or the scale "
+    "dtype of an MX input of one"
+)
+# The MX quantizes: their last two results are the block scales and the
+# codes.
+_MX_QUANTIZE_OP_NAMES = frozenset({"quantize_mx", "quantize_mx_outlier"})
+# What a unit's read takes in place: a dense row-major tile from one base
+# address, so a view of the tile that only regroups it.
+_REGROUP_LIMIT = (
+    "a unit reads a dense row-major tile from one base address, so it "
+    "reads in place only a view that regroups the tile (RTL "
+    "src/matrix_unit/InputController.h, InputController::fetcher; "
+    "src/vector_unit/VectorFetch.h, VectorFetch::send_request_0/1/2)"
 )
 # What a store reads in place: one contiguous run of a tile.
 _STORE_LIMIT = (
@@ -130,11 +147,10 @@ _STORE_LIMIT = (
 )
 
 
-def refuse_read_through_copy(kernel, reason):
+def refuse_read_through_copy(kernel, reason, not_built=False):
     """Refuse ``kernel``, a pass or a store of which cannot read a value
     where it is kept: the merge that formed it has no pass list.  No pass
-    copies the value into a buffer the read reaches, so the merge is
-    illegal.
+    copies the value into a buffer the read reaches.
 
     Such a value only arises inside a merge: a bare kernel loads its
     inputs by DMA, which cuts any run of a tensor.
@@ -142,6 +158,8 @@ def refuse_read_through_copy(kernel, reason):
     Args:
         kernel: The ``KernelGraph``.
         reason: Which value, and the limit its read meets.
+        not_built: The limit is the compiler's, which builds no pass that
+            only copies, rather than the hardware's.
 
     Raises:
         CannotFuse: ``kernel`` is a merged group.
@@ -153,7 +171,7 @@ def refuse_read_through_copy(kernel, reason):
             f"{kernel.node.name}: a bare kernel that cannot read a value "
             f"where it is kept: {reason}"
         )
-    raise CannotFuse(reason)
+    raise CannotFuse(reason, not_built=not_built)
 
 
 def refuse_unfetchable_reads(kernel, ops, config, loaded):
@@ -166,14 +184,15 @@ def refuse_unfetchable_reads(kernel, ops, config, loaded):
     slice's step counts the fetch's loop along its dim, which along the
     last dim walks whole vectors (``_LAST_DIM_STEP_LIMIT``), so a slice
     stepping elements of the last dim is no fetch.  A permute that moves
-    elements reads a value of the vector unit's dtype
-    (``_PERMUTE_DTYPE_LIMIT``); which tiles it reads permuted is the
-    planner's (``Planner.permute_kind``).
+    elements reads a value of a dtype the build uses
+    (``permutable_dtypes``); which tiles it reads permuted is the planner's
+    (``Planner.permute_kind``).
 
     Args:
         kernel: The ``KernelGraph``.
         ops: The kernel's ops that run as vector passes.
-        config: The ``AcceleratorConfig``: its ``vector_unit_dtype``.
+        config: The ``AcceleratorConfig``: its ``vector_unit_dtype`` and
+            ``matrix_input_dtypes``.
         loaded: The values a kernel input's load moves
             (``PassPlanner.load_moves``): their slices are the load's, no
             fetch's.
@@ -181,10 +200,9 @@ def refuse_unfetchable_reads(kernel, ops, config, loaded):
     Raises:
         CannotFuse: An op reads two slices, a slice steps along the last
             dim, a permute moves the elements of a slice, or a permute
-            moves elements of another dtype than the vector unit's
+            moves elements of a dtype the build does not use
             (``refuse_read_through_copy``).
     """
-    vector_dtype = str(config.vector_unit_dtype).removeprefix("torch.")
     for op in ops:
         slices = [
             a for a in op.all_input_nodes if is_window(a) and a not in loaded
@@ -217,13 +235,53 @@ def refuse_unfetchable_reads(kernel, ops, config, loaded):
                 f"{op.name} permutes the slice {slices[0].name}; "
                 f"{_FETCH_LIMIT}",
             )
-        dtype = kernel.logical.get(source) or str(kernel.dtypes[source])
-        if dtype.removeprefix("torch.") != vector_dtype:
+        dtype = _stored_dtype(kernel, source)
+        allowed = permutable_dtypes(kernel, config)
+        if dtype not in allowed:
             refuse_read_through_copy(
                 kernel,
                 f"{op.name} permutes {source.name}, of {dtype}; "
-                f"{_PERMUTE_DTYPE_LIMIT} ({vector_dtype})",
+                f"{_PERMUTE_DTYPE_LIMIT} ({', '.join(sorted(allowed))})",
             )
+
+
+def permutable_dtypes(kernel, config):
+    """Which dtypes may a permute inside ``kernel`` read: the dtypes the
+    build uses?
+
+    The vector unit's dtype, each matrix input dtype
+    (``AcceleratorConfig.matrix_input_dtypes``) by the name its values are
+    stored in (``stored_dtype_name``: a lookup table's ``int<I>`` indices),
+    and the block scale dtype of each MX quantize of ``kernel`` whose codes
+    are stored in one of those matrix input dtypes, as its quantization
+    spec set it.
+
+    Args:
+        kernel: The ``KernelGraph``.
+        config: The ``AcceleratorConfig``.
+
+    Returns:
+        The set of dtype names (``bfloat16``, ``fp4_e2m1``, ``fp8_e8m0``).
+    """
+    matrix_inputs = {
+        stored_dtype_name(name) for name in config.matrix_input_dtypes
+    }
+    vector_dtype = str(config.vector_unit_dtype).removeprefix("torch.")
+    dtypes = matrix_inputs | {vector_dtype}
+    for op in kernel.ops:
+        if op_name(op) not in _MX_QUANTIZE_OP_NAMES:
+            continue
+        *_, scales, codes = kernel.values_of(op)
+        if _stored_dtype(kernel, codes) in matrix_inputs:
+            dtypes.add(_stored_dtype(kernel, scales))
+    return dtypes
+
+
+def _stored_dtype(kernel, value):
+    """The name of the dtype ``kernel`` stores tensor ``value`` in: its
+    quantized dtype, else its element type's (``bfloat16``)."""
+    dtype = kernel.logical.get(value) or str(kernel.dtypes[value])
+    return dtype.removeprefix("torch.")
 
 
 def _is_contiguous_run(sizes, shape):
@@ -631,9 +689,10 @@ class Planner(PassPlanner):
         self._outside_pieces = {}
         # Each value a finished pass writes to its own buffer -> that pass.
         self._writer_of = {}
-        # The passes that only renamed a result the store then reads where
-        # it is (``_stores_in_place``): none is built.
-        self._stored_in_place = set()
+        # The passes that only renamed a value its readers and the store
+        # then read where the renamed value is kept
+        # (``_read_renamed_in_place``): none is built.
+        self._read_in_place = set()
         # The dequantizes an add's stage mac applies to the codes it
         # fetches (``_scales_side_operand``): their input is the buffer.
         self._side_dequantized = set()
@@ -780,8 +839,8 @@ class Planner(PassPlanner):
 
         Returns:
             The passes in the order they ended, each behind the passes
-            whose results it reads; none that only renamed a result the
-            store reads where it is kept.
+            whose results it reads; none that only renamed a value its
+            readers and the store read where it is kept.
         """
         # The open passes, the oldest result first, and the ended ones.
         open_passes, ended = [], []
@@ -862,7 +921,7 @@ class Planner(PassPlanner):
             end(open_pass)
         for window in returned_windows:
             self._store_returned_window(window, ended, tile)
-        return [d for d in ended if d not in self._stored_in_place]
+        return [d for d in ended if d not in self._read_in_place]
 
     def _needs_buffer(self, value, draft):
         """Must ``draft`` write ``value``, the value on its pipeline,
@@ -918,7 +977,8 @@ class Planner(PassPlanner):
         other operands are in buffers, none a slice, with a stage and a
         stream free.  The op's result is then the value on the pipeline,
         and a value other ops read too is theirs to compute again
-        (``_recomputed``).
+        (``_recomputed``).  A permute no fetcher reads on this tiling
+        (``permute_kind``'s ``"alone"``) joins no pass, as it opens none.
 
         Args:
             op: The op.
@@ -940,6 +1000,9 @@ class Planner(PassPlanner):
         if not self._flows_on(value, op, draft, deferred, tile):
             return False
         kind, side = self.classify(op, value, tile)
+        if op_name(op) in PERMUTE_OP_NAMES and kind == "alone":
+            # No fetcher reads it on any pass: opening one says why.
+            return False
         # What computes the value, for its other readers.
         ahead = (draft.steps + deferred, list(draft.reads))
         reduced = None
@@ -1394,34 +1457,22 @@ class Planner(PassPlanner):
     def _write(self, draft, value, tile):
         """End ``draft`` under ``tile``: it writes ``value``, each result
         of it for a multi-output op, a cat's piece into its window of the
-        cat's buffer.  A pass that only renames a result the store reads
-        where it is kept writes nothing, and is dropped
-        (``_stores_in_place``).
+        cat's buffer.  A pass that only renames a value writes nothing, and
+        is dropped: its readers and the store read the value where the
+        value it renames is kept (``_read_renamed_in_place``).
 
         Raises:
-            CannotFuse: A pass that only renames a value its readers or the
-                store cannot read where it is kept
-                (``refuse_read_through_copy``).
+            CannotFuse: As ``_read_renamed_in_place``.
         """
         if value is None or draft.writes:
             return
         kernel = self.kernel
         if self._moves_only(draft, tile):
-            if self._stores_in_place(draft, value, tile):
-                self._stored_in_place.add(draft)
-                return
-            # The pass computes nothing: ``value`` is a view that its
-            # readers, or the store, cannot read where the viewed value is
-            # kept, and only a copy would make it readable.
-            readers = kernel.readers(value)
-            limit = _FETCH_LIMIT if readers else _STORE_LIMIT
-            reader = readers[0].name if readers else "the store"
-            viewed = getattr(draft.reads[0], "name", draft.reads[0])
-            refuse_read_through_copy(
-                kernel,
-                f"{reader} cannot read {value.name}, a view of {viewed}, "
-                f"where it is kept; {limit}",
-            )
+            # The pass computes nothing: its value is read where the value
+            # it renames is kept, or refused.
+            self._read_renamed_in_place(draft, value, tile)
+            self._read_in_place.add(draft)
+            return
         readers = [] if isinstance(value, Token) else kernel.readers(value)
         divides = readers and all(
             op_name(r) == "div"
@@ -1470,28 +1521,32 @@ class Planner(PassPlanner):
             draft.in_place = False
             self._windowed_pieces.add(written)
 
-    def _stores_in_place(self, draft, value, tile):
-        """Can the store read kernel result ``value``, which ``draft`` only
-        renames out of the one value it reads, where that value is kept?
-        When so, record the store (``window_stores``).
+    def _read_renamed_in_place(self, draft, value, tile):
+        """Have the readers of ``value`` and its store read it where the one
+        value ``draft`` reads is kept, ``draft`` only renaming that value
+        into ``value``: record a reader's read in ``view_reads``, the
+        store's in ``window_stores``.
 
-        It cannot when a reader in the kernel reads the result, or the
-        store cannot read the run (``_store_from``).  The planner reads a
-        renamed window only on the pass that fetches it (``schedule``), as
-        only the first stream's fetch slices, and it slices or permutes one
-        read (``VectorFetch::send_request_0``,
-        ``src/vector_unit/VectorFetch.h``); the matrix unit reads dense
-        tiles.
+        A reader in the kernel reads it so when the renames only regroup
+        the value: views, and permutes that move no element of the tile.
+        The regrouped tile is the same bytes at the same addresses, and
+        every unit reads a dense tile from one base address: the matrix
+        unit (``InputController::fetcher``, ``src/matrix_unit/
+        InputController.h``: one ``input_offset`` plus the row-major index
+        of its loop counters), and each fetch stream of the vector unit
+        (``VectorFetch::send_request_0/1/2``, ``src/vector_unit/
+        VectorFetch.h``: its ``vector_fetch_*_offset`` plus the index of
+        its loop counters).  A kernel result is stored from the kept
+        value's tile when the store reads it in one run (``_store_from``).
 
         Raises:
             NotImplementedError: ``draft`` reads no one kernel value.
-            CannotFuse: As ``_store_from``.
+            CannotFuse: A reader in the kernel reads a rename that is no
+                regroup (an expand), or the store cannot read the result
+                where it is kept (``refuse_read_through_copy``); or as
+                ``_store_from``.
         """
         kernel = self.kernel
-        if value not in kernel.results or kernel.readers(value):
-            return False
-        if self.spec_of_output(value, tile) is None:
-            return False
         if len(draft.reads) != 1 or not isinstance(
             draft.reads[0], torch.fx.Node
         ):
@@ -1499,7 +1554,48 @@ class Planner(PassPlanner):
                 f"{kernel.node.name}: a pass that only renames "
                 f"{value.name} reads {draft.reads}, not one kernel value"
             )
-        return self._store_from(value, draft.reads[0], tile)
+        (source,) = draft.reads
+        views = list(draft.steps)
+        if source in self.view_reads:
+            # The value it renames is itself read where its source is kept.
+            source, ahead = self.view_reads[source]
+            views = ahead + views
+        readers = kernel.readers(value)
+        regroups = all(
+            is_view(step) or op_name(step) in PERMUTE_OP_NAMES for step in views
+        )
+        if (
+            readers
+            and not regroups
+            and all(
+                unit_of(r, self.config).unit in (MATRIX, MVM) for r in readers
+            )
+        ):
+            # The vector fetch's limits do not apply to a matrix-class
+            # unit's operand.
+            refuse_read_through_copy(
+                kernel,
+                f"{readers[0].name} reads {value.name}, a view of "
+                f"{source.name}, as a matrix-unit operand; a pass that only "
+                "copies a view into a buffer is not built",
+                not_built=True,
+            )
+        if readers and not regroups:
+            refuse_read_through_copy(
+                kernel,
+                f"{readers[0].name} cannot read {value.name}, a view of "
+                f"{source.name}, where it is kept; {_REGROUP_LIMIT}",
+            )
+        if value in kernel.results and not self._store_from(
+            value, source, tile
+        ):
+            refuse_read_through_copy(
+                kernel,
+                f"the store cannot read {value.name}, a view of "
+                f"{source.name}, where it is kept; {_STORE_LIMIT}",
+            )
+        if readers:
+            self.view_reads[value] = (source, views)
 
     def _store_from(self, value, source, tile):
         """Can the store read kernel result ``value`` from ``source``, the
@@ -1726,8 +1822,9 @@ class Planner(PassPlanner):
 
         Raises:
             CannotFuse: One dim alone is over the limit, which a pass may
-                fold no more of (``reduce_count``, ``src/Params.h``);
-                folding it over several passes is not built.
+                fold no more of (``reduce_count``, ``src/Params.h``); a
+                tile's row is cut into dims that fit first
+                (``_row_digits``).
         """
         lanes = self.config.reducer_lanes
         groups, remaining = [], list(sizes)
@@ -1750,12 +1847,57 @@ class Planner(PassPlanner):
             remaining = remaining[: len(remaining) - taken]
         return groups
 
+    def _row_digits(self, sizes):
+        """The reduced dims of a tile, ``sizes`` outermost first, with each
+        dim over the ``REDUCE_LIMIT`` vectors of ``config.reducer_lanes``
+        one reduce pass folds cut into digits that fit: the innermost digit
+        is the dim's largest factor that fits (whole vectors, when the dim
+        is), and the rest is cut again while it does not.  A tile holds a
+        reduced dim contiguously, so the cut is a view of the tile, and
+        each digit is folded by a reduce pass (``_reduce_groups``).
+
+        Raises:
+            CannotFuse: A dim with no factor but 1 that fits, which no view
+                cuts into rows a pass folds; that is not built.
+        """
+        lanes = self.config.reducer_lanes
+        widest = REDUCE_LIMIT * lanes
+        digits = []
+        for size in sizes:
+            inner = []
+            while size > widest:
+                factor = max(
+                    (
+                        f
+                        for d in range(1, math.isqrt(size) + 1)
+                        if size % d == 0
+                        for f in (d, size // d)
+                        if f <= widest and (size % lanes or f % lanes == 0)
+                    ),
+                    default=1,
+                )
+                if factor == 1:
+                    raise CannotFuse(
+                        f"a row of {size} elements is over the "
+                        f"{REDUCE_LIMIT} vectors of {lanes} one reduce pass "
+                        "folds (RTL src/Params.h, reduce_count), and no "
+                        "factor of it fits one pass; a row cut otherwise is "
+                        "not built",
+                        not_built=True,
+                    )
+                inner.insert(0, factor)
+                size //= factor
+            digits += [size, *inner]
+        return digits
+
     def reduce(self, op, tile, draft, deferred, guards):
         """End the open pass ``draft`` in the reduction ``op``.
 
         A reduction over dims a tile holds whole is one reduce pass per
         group of trailing dims (``_reduce_groups``), each reading the row
-        values the one before wrote.  One whose dims the grid splits folds
+        values the one before wrote; a dim longer than one pass folds is
+        first cut into digits that fit (``_row_digits``), a view of the
+        tile.  One whose dims the grid splits folds
         its first group on every step, writing the step's partials to a
         slot of their own, and folds the slots on the last step
         (``_split_reduction``).
@@ -1792,7 +1934,22 @@ class Planner(PassPlanner):
             if source_axes[d] is not None and tile.count(source_axes[d]) > 1
         ]
         if trailing:
-            groups = self._reduce_groups([source_tile[d] for d in dims])
+            sizes = [source_tile[d] for d in dims]
+            # The dims a pass reads the tile's row as: a reduced dim one
+            # pass cannot fold is cut into digits, a view of the tile.
+            shape = list(source_tile[: rank - len(dims)])
+            shape += self._row_digits(sizes)
+            cut = len(shape) != rank
+            if cut and split:
+                raise CannotFuse(
+                    f"{name} folds a row of {sizes} on each of the steps the "
+                    "grid splits it over, a dim of which is over the "
+                    f"{REDUCE_LIMIT} vectors one reduce pass folds (RTL "
+                    "src/Params.h, reduce_count): cutting the row into "
+                    "digits on a split reduction is not built",
+                    not_built=True,
+                )
+            groups = self._reduce_groups(shape[rank - len(dims) :])
         else:
             # A reduction of leading dims is the accumulator's: it folds
             # one accumulator vector per reduced element, so its count
@@ -1815,6 +1972,9 @@ class Planner(PassPlanner):
         draft.steps += deferred
         drafts = [draft]
         value, remaining = source, list(dims)
+        if trailing and cut:
+            value = Token("digits")
+            draft.steps.append(Call(_VIEW, (source, shape), {}, value))
         reducer = op.target if name == "amax" else _SUM
         for position, count in enumerate(groups):
             last = position == len(groups) - 1
@@ -1835,13 +1995,11 @@ class Planner(PassPlanner):
             keep = keeps_dims(op) and not trailing
             draft.steps.append(Call(reducer, (value, group, keep), {}, row))
             if not last:
+                # Only a reduction of trailing dims folds over several
+                # passes, each dropping the dims it reduced.
                 draft.writes.append((row, row))
-                self._row_shapes[row] = self._row_shape(
-                    source_tile,
-                    dims,
-                    remaining,
-                    kernel.dtypes[source],
-                )
+                shape = shape[: len(shape) - count]
+                self._row_shapes[row] = (tuple(shape), kernel.dtypes[source])
             value = row
         last_draft = drafts[-1]
         scale = 1.0 / elements if name == "mean" else None
@@ -1865,15 +2023,6 @@ class Planner(PassPlanner):
         last_draft.steps[-1].value = op
         last_draft.steps[-1].source = op
         return drafts
-
-    def _row_shape(self, source_tile, dims, remaining, dtype):
-        """``(shape, dtype)`` of the row values a reduce pass leaves for
-        the next: the tile with the dims reduced so far dropped."""
-        dropped = set(dims) - set(remaining)
-        shape = tuple(
-            size for d, size in enumerate(source_tile) if d not in dropped
-        )
-        return shape, dtype
 
     def _split_reduction(
         self, op, tile, draft, value, split, deferred, scale, guards

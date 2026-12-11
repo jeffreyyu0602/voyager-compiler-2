@@ -473,6 +473,10 @@ def is_prunable_op(node: Node) -> bool:
             and all(x == 1 or x == -1 for x in node.args[1])
         )
 
+    # A pad of zero width on every side keeps its input as it is.
+    if node.target in (aten.constant_pad_nd.default, aten.pad.default):
+        return not any(node.args[1])
+
     # A same-dtype cast is a pure pass-through.
     if node.target == torch.ops.aten._to_copy.default:
         dtype = get_arg_value(node, 1, "dtype")
@@ -487,9 +491,11 @@ def is_nop(node: Node) -> bool:
     """
     The following operations do not require any computation nor handling
     on the memory placement side. Generate a NOP instruction for these ops
-    to keep the compute graph intact.
+    to keep the compute graph intact.  A permute that moves only dims of
+    one element (``moves_only_unit_dims``) is one: it renames dims and
+    leaves every element where it was, as a reshape does.
     """
-    if is_prunable_op(node):
+    if is_prunable_op(node) or moves_only_unit_dims(node):
         return True
 
     # A select operation that selects the entire tensor
@@ -983,6 +989,17 @@ def is_data_move(node):
     )
 
 
+def is_view(node):
+    """Whether ``node`` only regroups or renames its operand's elements: a
+    view, a reshape, a squeeze, a permute of dims of one element
+    (``is_nop``); no ``as_strided``, which may move them."""
+    if node.op != "call_function":
+        return False
+    if node.target is aten.as_strided.default:
+        return False
+    return is_nop(node)
+
+
 def commutes_with_views(node):
     """Does ``node`` commute with a view that moves or picks elements (a
     permute, a view or reshape, a slice, an expand), so the view may be
@@ -1001,6 +1018,20 @@ def is_window(node):
     ``window_step``-th element of it: a ``slice``, which a pass reads as a
     window of the operand's buffer."""
     return node.op == "call_function" and node.target is aten.slice.Tensor
+
+
+def is_read_in_place(node):
+    """Whether a reader reads the ``slice`` ``node`` where it lies in its
+    operand's buffer, as a window of it, rather than from a copy: a slice of
+    step 1 with literal bounds, one run of the buffer or equal runs a fixed
+    pitch apart, which a load reads by address and the runtime resolves for
+    a host op (``resolve_window``, runtime/GraphUtils.cc).  View lowering
+    folds it into a ``voyager.subview`` (``lower_views``), unless a write
+    lands in the buffer before a read of it."""
+    if not is_window(node) or window_step(node) != 1:
+        return False
+    bounds = (get_arg_value(node, 2, "start"), get_arg_value(node, 3, "end"))
+    return not any(isinstance(bound, Node) for bound in bounds)
 
 
 def composed_window_offset(carried, offset, stride):
@@ -1264,44 +1295,21 @@ def _repeat_through(source: Node, ops, out: torch.Tensor):
     return tuple(repeat)
 
 
-def repeat_of(node: Node):
-    """Is ``node`` a smaller tensor with one dim repeated?  Returns that tensor,
-    the ops that repeat it, and by how much — ``(source, ops, repeat)`` — or
-    ``None``.
-
-    Grouped-query attention is the case that matters.  8 KV heads reach the
-    attention matmul as 32, spelled ``unsqueeze -> expand -> reshape``, and
-    those ops copy every head 4 times into DRAM.  Recognized, they need not run:
-    the GEMM reads head ``h // 4`` of the 8-head tensor (``InputSpec.repeat``)
-    and the copies never happen.
-
-    Walks up the relayout ops above ``node`` and asks ``_repeat_through`` where
-    the repeat starts, trying the *deepest* candidate first.  Deeper is better —
-    more ops fold away — but the chain does not always reach all the way down:
-    in prefill a head transpose sits under the broadcast, and a transpose is not
-    a repeat.  So it settles on the deepest source the ops above it are still a
-    pure repeat of.  Those fold into the tile address; whatever is below keeps
-    its own buffer.
-    """
-    out = _tensor_value(node)
+def repeated_dims(source: Node, ops):
+    """How much do ``ops``, applied to ``source`` one after another, repeat
+    its dims?  ``(1, 4, 1)`` when they repeat dim 1 four times, each element
+    ``i`` of it read as ``i // 4`` (``_repeat_through``); ``None`` when they
+    do anything else."""
+    out = _tensor_value(ops[-1])
     if out is None:
         return None
+    return _repeat_through(source, ops, out)
 
-    chain = []
-    src = node
-    while is_relayout_op(src) and len(src.users) == 1:
-        chain.append(src)
-        src = src.args[0]
-    if not chain:
-        return None
-    chain.reverse()
 
-    for i, source in enumerate([src, *chain[:-1]]):
-        ops = chain[i:]
-        repeat = _repeat_through(source, ops, out)
-        if repeat is not None:
-            return source, ops, repeat
-    return None
+def is_broadcast_op(node: Node) -> bool:
+    """Whether ``node`` is an ``expand`` or a ``repeat``, which share or copy
+    its operand's elements along a dim."""
+    return node.op == "call_function" and node.target in _BROADCAST_OPS
 
 
 @dataclass(frozen=True)
@@ -1317,16 +1325,6 @@ class Interleave:
     count: int
     index: int
 
-    def start(self, feature):
-        """The source position of the window's feature ``feature``, an int
-        or a ``SymInt``."""
-        group = self.count * self.block
-        return (
-            feature // self.block * group
-            + self.index * self.block
-            + feature % self.block
-        )
-
 
 def interleaved_window_steps(shape, interleave: "Interleave", size: int):
     """The views that read part ``interleave.index`` (``size`` features) of
@@ -1334,8 +1332,8 @@ def interleaved_window_steps(shape, interleave: "Interleave", size: int):
     the view of that dim as ``[groups, count * block]``, the slice of the
     part's block of each group, and the reshape back.  Returns each as
     ``(target, arguments after the operand)``, in order.
-    ``interleaved_window`` reads these very steps back into the
-    ``Interleave``: the two are one format, written here and read there."""
+    A later program reads the part through these views, which its load
+    does (``load_moves``)."""
     dim = interleave.dim % len(shape)
     block, count = interleave.block, interleave.count
     shape = list(shape)
@@ -1348,64 +1346,6 @@ def interleaved_window_steps(shape, interleave: "Interleave", size: int):
         (torch.ops.aten.slice.Tensor, (dim + 1, *span)),
         (torch.ops.aten.reshape.default, (whole,)),
     ]
-
-
-def interleaved_window(node: Node):
-    """Is ``node`` one part of a tensor whose parts interleave in blocks
-    along one dim -- the steps ``interleaved_window_steps`` writes: the view
-    of the source as ``[groups, count * block]`` along it, a slice of one
-    block of each group, and the reshape back -- as a later program reads a
-    weight an earlier one stacked interleaved (``StoredWeights``)?  Returns
-    ``(source, ops, Interleave)``, the ops being the three views, or
-    ``None``.  Each view has one reader."""
-    if (
-        not isinstance(node, Node)
-        or node.target is not torch.ops.aten.reshape.default
-    ):
-        return None
-    window = node.args[0]
-    if (
-        not isinstance(window, Node)
-        or window.target is not torch.ops.aten.slice.Tensor
-    ):
-        return None
-    view = window.args[0]
-    if (
-        not isinstance(view, Node)
-        or view.target is not torch.ops.aten.view.default
-    ):
-        return None
-    if any(len(n.users) != 1 for n in (view, window)):
-        return None
-    source = view.args[0]
-    if _tensor_value(source) is None or window.args[3:4] == (None,):
-        return None
-    shape = tuple(_tensor_value(source).shape)
-    blocks = tuple(_tensor_value(view).shape)
-    rank = len(shape)
-    if len(blocks) != rank + 1:
-        return None
-    dim = next((d for d in range(rank) if shape[d] != blocks[d]), rank - 1)
-    if blocks[:dim] != shape[:dim] or blocks[dim + 2 :] != shape[dim + 1 :]:
-        return None
-    if blocks[dim] * blocks[dim + 1] != shape[dim]:
-        return None
-    sliced = get_arg_value(window, 1, "dim", 0) % (rank + 1)
-    start = get_arg_value(window, 2, "start", 0) or 0
-    end = min(get_arg_value(window, 3, "end", None), blocks[dim + 1])
-    step = get_arg_value(window, 4, "step", 1)
-    block = end - start
-    if sliced != dim + 1 or step != 1 or block <= 0 or start % block:
-        return None
-    if blocks[dim + 1] % block:
-        return None
-    whole = shape[:dim] + (blocks[dim] * block,) + shape[dim + 1 :]
-    if tuple(_tensor_value(node).shape) != whole:
-        return None
-    interleave = Interleave(
-        dim, block, blocks[dim + 1] // block, start // block
-    )
-    return source, [view, window, node], interleave
 
 
 def last_two_swapped(rank: int) -> list:
@@ -1455,31 +1395,33 @@ def weight_is_ck(node: Node) -> bool:
     return gemm_layout(node).weight == "ck"
 
 
-def weight_transforms(node: Node):
+def weight_transforms(node: Node, repeated=None):
     """The transforms fused onto a GEMM weight, and the operand beneath them.
 
     An attention ``Q @ Kᵀ`` fuses ``K.transpose(-2, -1)`` onto the weight, and
-    GQA fuses the repeat that turns 8 KV heads into 32.  Neither is emitted:
+    GQA the repeat that turns 8 KV heads into 32.  Neither is emitted:
     ``transposed`` folds into the DMA (the fetch swaps its last two dims and
     ``async_load`` ``.mT``s the tile into the bank), ``repeat`` into the
     block offset (``grid_index // repeat[d]`` blocks in, so four query heads
-    share one KV tile).
+    share one KV tile).  A repeat is the load's (``repeated_loads``).
 
     A ``dequantize`` -- a KIVI KV cache, packed in DRAM -- does *not* fold into
     the addressing, because it computes: it comes back for the builder to run on
     the fetched tile, which is what lets the cache stay packed all the way into
     the bank.
 
-    A later program of a set reads a weight an earlier one stacked
-    interleaved through the window of its blocks (``interleaved_window``):
-    the load reads those blocks of the stacked tensor (``Interleave``).
-
     Only transforms over an external operand — a placeholder, i.e. something
     the fused submodule is handed rather than computes — count; anything else
     comes back unchanged.
 
+    Args:
+        node: The GEMM's operand.
+        repeated: The values a kernel input's load repeats, its last two
+            dims then swapped or not -> ``(input, swapped, repeat)``
+            (``repeated_loads``); None for none.
+
     Returns:
-        ``(node, transposed, repeat, dequant, interleave)``: the operand the
+        ``(node, transposed, repeat, dequant)``: the operand the
         transforms read, followed by the transforms themselves.
     """
     inner = node
@@ -1487,6 +1429,10 @@ def weight_transforms(node: Node):
     if inner.target is torch.ops.quantized_ops.dequantize.default:
         dequant = inner
         inner = inner.args[0]
+
+    if repeated and inner in repeated:
+        source, swapped, repeat = repeated[inner]
+        return source, swapped, repeat, dequant
 
     # A ``Kᵀ`` sits under the decode, never over it (``_insert_transpose_op``
     # hoists it there).  The decode is none the wiser: the tile the fetch
@@ -1496,19 +1442,9 @@ def weight_transforms(node: Node):
         inner = inner.args[0]
 
     if inner.op == "placeholder":
-        return inner, transposed, None, dequant, None
+        return inner, transposed, None, dequant
 
-    found = repeat_of(inner)
-    if found is not None and found[0].op == "placeholder":
-        source, _, repeat = found
-        return source, transposed, repeat, dequant, None
-
-    found = interleaved_window(inner)
-    if found is not None and found[0].op == "placeholder":
-        source, _, interleave = found
-        return source, transposed, None, dequant, interleave
-
-    return node, False, None, None, None
+    return node, False, None, None
 
 
 def activation_transforms(node: Node):

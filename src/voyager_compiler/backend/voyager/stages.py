@@ -439,7 +439,8 @@ def classify(kernel, op, stream):
             return "square", side
         if exponent in _ROOT_POWERS:
             return _ROOT_POWERS[exponent], side
-        # No stage raises to another power: the control CPU does.
+        # No stage raises to another power: a whole power is a chain of
+        # multiplies (``decompositions``), any other the control CPU's.
         return UNPLACED, side
     if name == "mul" and len(op.args) > 1 and op.args[0] is op.args[1]:
         return "square", 0
@@ -691,14 +692,11 @@ class Pipeline:
             return True
         if kind in _FETCH_PERMUTE_KINDS:
             return self._place_permute(kind)
-        if self.permuted and (
-            kind in REDUCE_KINDS + ("alone", "expanded")
-            or (kind == "quantize_mx" and not last_axis_blocks)
-        ):
+        if self.permuted and kind in REDUCE_KINDS + ("alone", "expanded"):
             # The mapper reads a permute only at the head of a vector op
             # whose stages follow (``map_vector_operations``,
-            # ``toolchain/VectorOps.h``): no reduction, no op the table
-            # runs alone and no scales grouped across the stream.
+            # ``toolchain/VectorOps.h``): no reduction and no op the table
+            # runs alone.
             return False
         if kind == "store_permute":
             # A producing unit's own writer stores its tile permuted; a

@@ -188,14 +188,20 @@ def compute_records(run, kernel):
 
 def test_conv_kernel_prediction_matches_the_soc(identity_blocks_free_dram):
     """The identity blocks' conv kernel ``b2``, M[conv] then two vector passes,
-    against the SoC RTL run of that mapping with DRAM free (2346 cycles).  The
-    waveform shows a partial sum taking two cycles per row down the 64 x 64
-    array and an input a cycle per column across it, so the matrix pass is done
-    the skew, 2 x 64 + 64 = 192, plus its 256-beat store after its last row
-    enters the array.  The prediction stays below the SoC by no more than the
-    fixed latencies the model leaves out: the matrix pass's start (27), the
-    array's own pipeline (21), its accumulator handoff (14) and 23 per vector
-    pass beyond the 64-cycle launch."""
+    against the SoC RTL run of that mapping with DRAM free and the done
+    interrupt off (6544 cycles).  The reference, 4607, leaves out the CPU's
+    work the model does not price: its 12 counter resets and 4 buffer zeroes
+    before the kernel (950), the 6 load requests (848; the 3 store requests
+    are hidden under the last vector pass and the testbench's settle window)
+    and the 4 satisfied waits after its last held one (139).  The waveform
+    shows a partial sum taking two cycles per row down the 64 x 64 array and
+    an input a cycle per column across it, so the matrix pass is done the
+    skew, 2 x 64 + 64 = 192, plus its 256-beat store after its last row
+    enters the array.  The prediction stays below the reference by no more
+    than what the model leaves out: the testbench's 1000-cycle settle after
+    the last vector pass's done before it serves the stores, the 23-cycle
+    poll that sees them, that pass's 22 cycles beyond its priced 320 and
+    the 2 it starts after its record."""
     run = identity_blocks_free_dram
     kernel = next(k for k in run.kernels if k["name"].startswith("b2"))
     units = [p["units"] for p in kernel["passes"]]
@@ -203,7 +209,7 @@ def test_conv_kernel_prediction_matches_the_soc(identity_blocks_free_dram):
     matrix = compute_records(run, "b2")["mma"]
     assert matrix.done - matrix.end == 192 + 256
     predicted = round(kernel["pred_ms"] * 1e6)
-    assert 0 <= 2346 - predicted <= 27 + 21 + 14 + 2 * 23, predicted
+    assert 0 <= 4607 - predicted <= 1000 + 23 + 22 + 2, predicted
 
 
 def test_riding_half_pays_the_launch(identity_blocks_free_dram):

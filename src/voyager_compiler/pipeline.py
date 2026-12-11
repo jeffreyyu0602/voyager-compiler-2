@@ -36,7 +36,9 @@ from voyager_compiler.codegen import (
     remove_fp32_casts,
     remove_prunable_ops,
     rename_nodes_with_param_names,
+    reshape_vector_activations,
     scalarize_single_elements,
+    slice_split_pieces,
     specialize_symbolic_sizes,
     split_token_blocked_caches,
     store_prompt_chunks,
@@ -182,6 +184,7 @@ def transform(
     # Functionalized first, so the lowering meets no in-place op.
     functionalize_buffer_writes(model)
     lower_to_core_aten(model)
+    slice_split_pieces(model)
     if not keep_fp32:
         remove_fp32_casts(model)
         # A GEMM the narrowing leaves on 16-bit inputs outputs the
@@ -197,6 +200,7 @@ def transform(
     fold_constant_generators(model)
     remove_prunable_ops(model)
     normalize_attention_operands(model)
+    reshape_vector_activations(model)
     read_expands_unexpanded(model, lanes)
     # A null config models no hardware: no unit to judge, no width to pad.
     backend = config.backend() if config.pe_array_size is not None else None

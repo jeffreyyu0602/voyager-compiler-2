@@ -177,15 +177,20 @@ def test_31_adds_over_32_inputs_split_on_counters(tmp_path):
 def test_settle_splits_a_group_failing_fit(tmp_path):
     """R7.5: a group failing fit at the end splits into its last merge's
     sides, each judged: ``relu(x).sum(-1, keepdim=True) * x`` over a row
-    of 65536 splits, and the sides that fit stay merged.  One reduce
-    launch sums at most 1023 inputs of the reducer's width (Params.h:635;
-    ArchitectureParams.h REDUCER_WIDTH, 64 lanes in the BF build), so the
-    row is never whole in one pass and the sum spread back over it fits no
-    tiling: refused by fit."""
+    of 65536 on a 64 KiB scratchpad splits, and the sides that fit stay
+    merged.  The sum is spread back over the whole row, so the merged
+    kernel's tile must hold a whole bfloat16 row, 128 KiB, which no tiling
+    of a 64 KiB scratchpad holds: refused by fit."""
     case = Case(
         "R7.5: settle",
         lambda: Pointwise(lambda q, a: F.relu(a).sum(-1, keepdim=True) * a),
         lambda: (bf16(2, LONG_ROW),),
+        "BF",
+        {
+            "config": accelerator(
+                SCHEMES["BF"], scratchpad_size=SMALL_SCRATCHPAD_BYTES
+            )
+        },
     )
     run = case.run(tmp_path)
     assert len(run.kernels) >= 2, [k["ops"] for k in run.kernels]

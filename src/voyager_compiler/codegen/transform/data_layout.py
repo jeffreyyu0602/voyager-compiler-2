@@ -19,13 +19,11 @@ from torch.fx import GraphModule, Node
 from voyager_compiler.codegen.aten_classifier import is_elementwise_op
 from voyager_compiler.codegen.node_info import (
     AXES_ARG_INDEX_MAP,
-    BLOCK_QUANTIZE_OP_NAMES,
     QUANTIZE_FAMILY_OPS,
     is_depthwise_conv,
     is_fully_connected,
     is_nop,
     is_reshape_op,
-    op_name,
     quant_param_arg_nodes,
     set_gemm_layout,
     last_two_swapped,
@@ -1077,9 +1075,7 @@ class _Reader:
         op: The reading op.
         kind: ``"gemv"`` or ``"gemm"`` for a matrix-vector or matrix-matrix
             GEMM reading the constant as its weight or the weight's scale,
-            directly or through a block quantize whose codes and scales are
-            the GEMM's weight and scale; the GEMM's load, or the quantize's,
-            transposes it.  None for any other op.
+            which transposes it in its load; None for any other op.
     """
 
     def __init__(self, graph, constant, view, op):
@@ -1089,21 +1085,11 @@ class _Reader:
         self.op = op
         self.form = None if view is None else _view_form(constant, view)
         operand = constant if view is None else view
-        gemm, read = op, {operand}
-        if op_name(op) in BLOCK_QUANTIZE_OP_NAMES and op.args[0] is operand:
-            # A weight quantized at run time reaches its GEMM as the
-            # quantize's results.
-            read = set(op.users)
-            gemms = {user for piece in op.users for user in piece.users}
-            gemm = next(iter(gemms)) if len(gemms) == 1 else None
         self.kind = None
-        if gemm is None or not (is_linear(gemm) or is_matmul(gemm)):
-            return
-        if gemm.args[0] in read:
-            return
-        weight = get_arg_value(gemm, 1, "weight")
-        if weight in read or gemm.kwargs.get("weight_scale") in read:
-            self.kind = "gemv" if is_fully_connected(gemm) else "gemm"
+        if (is_linear(op) or is_matmul(op)) and operand is not op.args[0]:
+            weight = get_arg_value(op, 1, "weight")
+            if operand is weight or op.kwargs.get("weight_scale") is operand:
+                self.kind = "gemv" if is_fully_connected(op) else "gemm"
 
 
 def _view_form(constant: Node, view: Node):

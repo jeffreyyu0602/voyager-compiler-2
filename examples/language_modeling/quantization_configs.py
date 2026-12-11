@@ -85,11 +85,11 @@ QUANTIZATION_CONFIGS["mxlut4_int6_e5m3"] = {
 
 # Attribution configs: quantize one side at a time, so the weight term, the
 # activation term, and the interaction between them can be separated.
-QUANTIZATION_CONFIGS["mxlut4_int6_e5m3_w_only"] = {
+QUANTIZATION_CONFIGS["mxlut4_int6_e5m3_wt_only"] = {
     torch.nn.Linear: [None, MXLUT4_INT6_E5M3_SPEC],
     torch.ops.aten.matmul.default: [None, None],
 }
-QUANTIZATION_CONFIGS["mxlut4_int6_e5m3_a_only"] = {
+QUANTIZATION_CONFIGS["mxlut4_int6_e5m3_act_only"] = {
     torch.nn.Linear: [MXLUT4_INT6_E5M3_SPEC, None],
     torch.ops.aten.matmul.default: [
         MXLUT4_INT6_E5M3_SPEC,
@@ -114,7 +114,7 @@ QUANTIZATION_CONFIGS["mxlut4_int6_e5m3_attn_head_int6"] = {
 }
 
 # NF4 weights under int6 activations everywhere
-QUANTIZATION_CONFIGS["mxlut4_int6_e5m3_a_int6"] = {
+QUANTIZATION_CONFIGS["mxlut4_int6_e5m3_act_int6"] = {
     torch.nn.Linear: [MXINT6_E5M3_SPEC, MXLUT4_INT6_E5M3_SPEC],
     torch.ops.aten.matmul.default: [MXINT6_E5M3_SPEC, MXINT6_E5M3_RHS_SPEC],
 }

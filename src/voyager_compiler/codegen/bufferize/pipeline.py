@@ -23,7 +23,6 @@ from torch.fx import traceback as fx_traceback
 
 from voyager_compiler.codegen.bufferize.ops import (
     MemoryLevel,
-    block_extent,
     oracle_disabled,
     with_scratch,
 )
@@ -54,8 +53,6 @@ from voyager_compiler.codegen.tiling import (
     OutputSpec,
     ScratchSpec,
     Window,
-    interleaved_copies,
-    interleaved_dim,
     kernel_buffers,
     kernel_store_lag,
     read_kernel,
@@ -290,10 +287,15 @@ class _BufferedRef:
         index it as a ``voyager.subview`` of ``src``.  A tile holding the
         input's dims in another order is named by its block in the input's
         own dims, which the DMA lands through its ``permutation``.  A spec
-        with a ``load`` issues the copy itself.
+        with a ``load`` issues the copy itself.  A tile its views regroup
+        (``InputSpec.landed``) is loaded as the landed tile, into the slot
+        viewed in the landed tile's shape.
         """
         dst = get_slot(self.slots, slot)
         spec = self.spec
+        if spec.landed is not None:
+            spec = spec.landed
+            dst = dst.view(list(spec.tile_sizes))
         offsets = block_address(spec, self.grid, grid_idx)
         pad = spec.pad
         if spec.permutation is not None:
@@ -310,9 +312,6 @@ class _BufferedRef:
                 src = voyager.subview(
                     src, list(start), list(sizes), list(steps)
                 )
-        if spec.interleave is not None:
-            self._load_interleaved(src, dst, offsets)
-            return
         copy = voyager.async_load
         if spec.load is not None:
             copy = functools.partial(spec.load, self.load_buffers, slot)
@@ -325,47 +324,6 @@ class _BufferedRef:
             padding=None if pad is None else list(pad),
             value=spec.pad_value,
         )
-
-    def _load_interleaved(self, src, dst, offsets):
-        """Load the tile of an interleaved part (``InputSpec.interleave``)
-        whose block starts at ``offsets`` in ``src`` (in the source's dim
-        order, as ``_load_tile`` swapped them): one copy per block run the
-        tile holds (``interleaved_copies``), each from where the interleave
-        puts the run's first feature, into its window of ``dst``; a tile
-        within one block is one copy.
-
-        Raises:
-            NotImplementedError: The spec also pads its tile, cuts it from a
-                window of the input or issues its own copy: an interleaved load
-                of either kind is not built.
-        """
-        spec = self.spec
-        for setting in ("pad", "region", "load"):
-            if getattr(spec, setting) is not None:
-                raise NotImplementedError(
-                    f"{spec.name}: an interleaved part's load with a "
-                    f"{setting} is not built"
-                )
-        interleave = spec.interleave
-        permutation = spec.permutation
-        if permutation is not None:
-            permutation = list(permutation)
-        sizes = block_extent(spec.tile_sizes, permutation)
-        rank = len(sizes)
-        dim = interleave.dim % rank
-        run = min(sizes[dim], interleave.block)
-        tile_dim = interleaved_dim(spec)
-        for copy in range(interleaved_copies(spec)):
-            starts = list(offsets)
-            starts[dim] = interleave.start(offsets[dim] + copy * run)
-            window = dst
-            if run != sizes[dim]:
-                at = [0] * rank
-                at[tile_dim] = copy * run
-                shape = list(dst.shape[-rank:])
-                shape[tile_dim] = run
-                window = voyager.subview(dst, at, shape, [1] * rank)
-            voyager.async_load(src, window, starts, permutation=permutation)
 
     def _finishes(self, ctx):
         """Whether this output's tile is complete after step ``ctx.cur``:

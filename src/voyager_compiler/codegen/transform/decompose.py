@@ -36,7 +36,8 @@ def decompose_unsupported_ops(model: GraphModule, decompositions, unsupported):
             ``entry(node, emit)``, which builds the chain with ``emit(target,
             *args)`` and returns its result -- for an op of several
             results, a tuple of one node per result, ``None`` for a result
-            no op reads -- or returns ``None``, building nothing, for an
+            no op reads; for an identity, the operand itself, which keeps
+            its own meta -- or returns ``None``, building nothing, for an
             instance it does not rewrite.
         unsupported: Whether no unit computes an op as it stands: in a
             model graph, whether ``Backend.unit_of`` gives a
@@ -75,7 +76,8 @@ def decompose_unsupported_ops(model: GraphModule, decompositions, unsupported):
         if isinstance(result, tuple):
             _replace_results(node, result)
         else:
-            result.meta["dtype"] = node.meta.get("dtype")
+            if result not in node.all_input_nodes:
+                result.meta["dtype"] = node.meta.get("dtype")
             node.replace_all_uses_with(result)
         graph.erase_node(node)
     graph.lint()

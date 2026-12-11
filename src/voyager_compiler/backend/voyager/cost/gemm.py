@@ -35,7 +35,6 @@ from voyager_compiler.codegen.tiling import (
     WEIGHT_DIMS,
     batch_loads,
     buffer_transfers,
-    gemm_batch,
     guarded_steps,
     kernel_buffers,
     kernel_store_lag,
@@ -2323,7 +2322,7 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
             weight_dtype_width=node_dtype_bits(anchor.args[1]),
             sram_bandwidth=sram_bandwidth,
             outlier_rate=outlier_rate,
-            batch=gemm_batch(anchor),
+            batch=planner.looped_batch(),
             input_scale_width=node_dtype_bits(
                 anchor.kwargs.get("input_scale"), 0
             ),

@@ -45,7 +45,8 @@ def runtime_model(config):
 def backend(config):
     """Voyager's hooks into ``compile()``: a ``Backend`` with the shared
     builders and Voyager's two CSR builders, its units and counters
-    (``units.py``; the CPU runs an op no unit computes), its decomposition
+    (``units.py``; the CPU runs an op no unit computes), the ops that must
+    share a kernel (``units.fusion_partner``), its decomposition
     table, which rewrites such ops into vector ops (``decompositions.py``),
     the reduction width its matrix-vector unit adds, and its own rewrite,
     a softmax no tile holds a row of split into its sweeps
@@ -71,6 +72,7 @@ def backend(config):
     return Backend(
         (SPARSE_GEMM_RULE, *leading, QUANTIZE_MX_OUTLIER_RULE, catch_all),
         functools.partial(units.unit_of, config=config),
+        fusion_partner=functools.partial(units.fusion_partner, config=config),
         cpu_holds_scalars=True,
         decompositions=DECOMPOSITIONS,
         reduction_width=functools.partial(

@@ -1408,9 +1408,6 @@ POOLS = [
                 SCHEMES["NF4"], scratchpad_size=SMALL_SCRATCHPAD_BYTES
             )
         },
-        # Merged, the kernel's searched tiling moves more DRAM than the
-        # two apart: the pool stays apart, refused by DRAM.
-        expect={"merged": None, "refused": ("DRAM", "")},
     ),
     Case(
         "R2.10: a pool after hardtanh",
@@ -1432,9 +1429,8 @@ POOLS = [
 def test_conv_with_a_pool_in_its_tail(case, tmp_path):
     """R2.10: the conv anchors and the pool is a later vector pass on the
     conv's tile; with the 1x1 convs here the input's quantize joins as a
-    prologue, so the whole chain is one kernel, unless the merge moves more
-    DRAM than its sides apart (``case.expect``)."""
-    assert_pattern(case.run(tmp_path), **{"merged": ALL, **case.expect})
+    prologue, so the whole chain is one kernel."""
+    assert_pattern(case.run(tmp_path))
 
 
 def test_a_pool_across_a_cut_tile_stays_apart(tmp_path):

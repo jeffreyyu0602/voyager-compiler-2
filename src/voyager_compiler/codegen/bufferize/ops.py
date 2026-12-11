@@ -790,10 +790,11 @@ def async_load(
     if padding is not None:
         dst.fill_(0 if value is None else value)
     landing.copy_(block)
-    # A padded load writes its whole tile: the fill, then the block.
-    _post_copy(
-        counter, block, dst if padding is not None else landing, "async_load"
-    )
+    # A padded load writes its whole tile: the fill, then the block.  A
+    # permuting one writes it whole too, and its landing is a permuted view,
+    # which the race check would skip as not contiguous.
+    whole_tile = padding is not None or permutation is not None
+    _post_copy(counter, block, dst if whole_tile else landing, "async_load")
 
 
 @torch.library.register_fake("voyager::async_load")

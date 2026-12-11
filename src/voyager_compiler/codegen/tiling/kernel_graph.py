@@ -10,7 +10,7 @@ knows a target: which ops share a pass, on which unit, is the backend's rule.
 
 import math
 import operator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import torch
 from torch.fx import Graph, GraphModule, Node
@@ -18,15 +18,19 @@ from torch.fx import Graph, GraphModule, Node
 from voyager_compiler.codegen.iteration_space import loop_anchor
 from voyager_compiler.codegen.node_info import (
     BLOCK_QUANTIZE_OP_NAMES,
+    is_broadcast_op,
     is_computed_from_no_input,
     is_data_move,
     is_elementwise_node,
+    is_view,
     is_window,
     kernel_inputs,
+    last_two_swapped,
     op_name,
     out_of_place,
     permutation,
     quant_param_arg_nodes,
+    repeated_dims,
     window_start,
     window_step,
 )
@@ -379,12 +383,15 @@ def read_kernel(node):
 class LoadMove:
     """A chain of data moves on a kernel input (``is_data_move``), which the
     input's DMA load does as it copies (fusion README, Layout ops): the
-    kernel reads the moved value from the tile the load lands.
+    kernel reads the moved value from the tile the load lands, through the
+    views behind the moves, which regroup the landed tile, and a permute
+    behind those views, which the load lands its tile through too.
 
     Attributes:
         source: The kernel input's placeholder.
-        nodes: The moves, the one reading ``source`` first; the last is the
-            moved value the kernel's ops read.
+        nodes: The moves, the one reading ``source`` first, then the views
+            behind them, then ``late_permute`` and the views behind it; the
+            last is the value the kernel's ops read.
         permutation: Dim ``i`` of the moved value holds dim
             ``permutation[i]`` of the input; ``None`` for the input's own
             order.
@@ -397,6 +404,20 @@ class LoadMove:
         bounds: The input's extent, per dim of the moved value, which a
             padded block is clipped to; ``None`` for no pad.
         pad_value: The fill a pad writes.
+        landed: The last move, whose value the load lands and the views
+            behind it regroup; ``None`` when the chain ends with a move.
+        landed_dims: For each dim of the tile the load lands, the dim of the
+            last move's value it holds, ``None`` for an input dim of one
+            element a view between the moves dropped; ``None`` when the load
+            lands that value's own dims (no such view, ``_composed_load``).
+        repeat: How many times the chain repeats each dim of the tile the
+            load lands, which the load reads by block index (element ``i``
+            of a dim repeated ``r`` times is the input's ``i // r``, a GQA
+            head's KV head, ``InputSpec.repeat``); ``None`` for no repeat.
+        late_permute: A permute behind the views behind the last move;
+            ``None`` for none.  The load lands each tile through it as
+            well, when the views regroup that tile without splitting what
+            the permute moves apart (``PassPlanner.load_move_spec``).
     """
 
     source: Node
@@ -406,14 +427,29 @@ class LoadMove:
     pad: tuple = None
     bounds: tuple = None
     pad_value: float = 0.0
+    landed: Node = None
+    landed_dims: tuple = None
+    repeat: tuple = None
+    late_permute: Node = None
+
+
+_PERMUTE = torch.ops.aten.permute.default
+_REPEAT = torch.ops.aten.repeat.default
 
 
 def load_moves(kernel):
     """Which values of ``kernel`` are a kernel input moved by its load?
 
-    Each chain of data moves (``is_data_move``) from a kernel input not passed
-    whole, each move but the last read by the next alone, is one load of the
-    input (``LoadMove``), its last move the value the kernel reads.  Two
+    Each chain of data moves (``is_data_move``), permutes and repeats
+    (``_repeat_run``) from a kernel input not passed whole, holding a move or
+    a ``repeat``, each but the last read by the next alone, is one load of
+    the input (``LoadMove``), with the views behind its last move
+    (``is_view``), each read by the next alone and none a kernel result,
+    then a permute behind those views and the views behind it, alike: the
+    last node is the value the kernel reads, the landed tile permuted and
+    regrouped.  A move that only moves read is first made again for each of
+    them but one (``_load_each_branch``), so each branch is a load of its
+    own.  Two
     exceptions read the input otherwise: a chain of slices of an input the
     kernel also reads whole, under any of its placeholders, is a window of that
     input's tile, which is loaded once (``PassPlanner._read_input_slice``); and
@@ -434,47 +470,251 @@ def load_moves(kernel):
         )
     }
     found = {}
+    # A branch made again is read from a placeholder ``read_again`` appends
+    # to ``kernel.inputs``, which this loop then reaches.
     for placeholder in kernel.inputs:
         if placeholder in kernel.whole:
             continue
         for first in kernel.readers(placeholder):
-            if not is_data_move(first) or first.args[0] is not placeholder:
+            if first.args[0] is not placeholder:
                 continue
-            chain = [first]
-            while True:
-                readers = kernel.readers(chain[-1])
-                if (
-                    len(readers) != 1
-                    or not is_data_move(readers[0])
-                    or readers[0].args[0] is not chain[-1]
-                ):
-                    break
-                chain.append(readers[0])
-            if chain[-1] in kernel.results:
+            chain, runs = _moves_from(kernel, first)
+            while _load_each_branch(kernel, chain):
+                chain, runs = _moves_from(kernel, first)
+            # An expand without a move is a broadcast the kernel's ops read
+            # as one; a repeat copies, and a view regrouping an expand's
+            # copies (GQA's unsqueeze -> expand -> reshape) leaves no
+            # broadcast, so only a load reads either.
+            copying = [
+                n for n in chain if is_data_move(n) or n.target is _REPEAT
+            ]
+            copying += [ops[-1] for ops, _ in runs.values() if is_view(ops[-1])]
+            if not copying or chain[-1] in kernel.results:
                 continue
             source = kernel.input_reads.get(placeholder, placeholder)
             if source in read_whole and all(map(is_window, chain)):
                 continue
-            found[chain[-1]] = _composed_load(kernel, placeholder, chain)
+            views = _views_behind(kernel, chain[-1])
+            late_permute = None
+            if views:
+                late_permute = _late_permute(kernel, views[-1])
+            if late_permute is not None:
+                views += [late_permute] + _views_behind(kernel, late_permute)
+            load = _composed_load(kernel, placeholder, chain, runs)
+            if views or load.landed_dims is not None:
+                load = replace(
+                    load,
+                    nodes=load.nodes + tuple(views),
+                    landed=chain[-1],
+                    late_permute=late_permute,
+                )
+            found[load.nodes[-1]] = load
     return found
 
 
-def _composed_load(kernel, placeholder, chain):
+def _load_each_branch(kernel, chain):
+    """Make the last node of ``chain``, moves from a kernel input
+    (``_moves_from``), again for each reader but the first
+    (``KernelGraph.read_again``) when it has several and each is a move or
+    a permute reading it: every branch is then a chain of its own, a load
+    that does the shared moves and its reader's (one transposing load per
+    piece of a transposed value cut in pieces).  A node the kernel returns
+    is computed by a pass and keeps its readers.
+
+    Returns:
+        Whether a node was made again.
+    """
+    if not chain or chain[-1] in kernel.results:
+        return False
+    shared = chain[-1]
+    readers = kernel.readers(shared)
+    if len(readers) < 2 or not all(
+        (is_data_move(reader) or reader.target is _PERMUTE)
+        and reader.args[0] is shared
+        for reader in readers
+    ):
+        return False
+    for reader in readers[1:]:
+        kernel.read_again(shared, [reader])
+    return True
+
+
+def repeated_loads(moves):
+    """Which loads of ``moves`` (``load_moves``) only repeat dims of their
+    input, its last two dims then swapped or not: a GQA head's KV head,
+    read as V or as Kᵀ.
+
+    Returns:
+        ``{value: (input, swapped, repeat)}``: the input's placeholder,
+        whether the load swaps the last two dims, and ``LoadMove.repeat``.
+    """
+    found = {}
+    for value, move in moves.items():
+        if (
+            move.repeat is None
+            or move.region is not None
+            or move.pad is not None
+            or move.landed is not None
+        ):
+            continue
+        rank = len(move.repeat)
+        swap = tuple(last_two_swapped(rank))
+        if move.permutation not in (None, swap):
+            continue
+        swapped = move.permutation == swap
+        found[value] = (move.source, swapped, move.repeat)
+    return found
+
+
+def _views_behind(kernel, node):
+    """The views behind ``node`` (``is_view``), each read by the next
+    alone, up to the last one that is no kernel result."""
+    views = _chain_from(kernel, node, is_view)[1:]
+    while views and views[-1] in kernel.results:
+        views.pop()
+    return views
+
+
+def _late_permute(kernel, view):
+    """The permute that alone reads ``view`` and moves data
+    (``is_data_move``), when it is no kernel result; else ``None``."""
+    readers = kernel.readers(view)
+    if len(readers) != 1:
+        return None
+    (reader,) = readers
+    if (
+        reader.target is not _PERMUTE
+        or not is_data_move(reader)
+        or reader.args[0] is not view
+        or reader in kernel.results
+    ):
+        return None
+    return reader
+
+
+def _is_unit_view(kernel, node):
+    """Whether ``node`` is a view (``is_view``) that only adds or drops dims
+    of one element: its operand's other dims, in order, are its own."""
+    if not is_view(node):
+        return False
+    source = kernel.shapes[node.args[0]]
+    kept = [n for n in kernel.shapes[node] if n != 1]
+    return [n for n in source if n != 1] == kept
+
+
+def _moves_from(kernel, first):
+    """The moves and repeats from ``first`` on, each but the last read by
+    the next alone: data moves and permutes (one that only renames dims of
+    one element included), runs of views and broadcasts that repeat one dim
+    (``_repeat_run``), and the views between two of them that only add or
+    drop dims of one element (``_is_unit_view``); it ends with a move or a
+    repeat, and is empty when ``first`` starts neither.
+
+    Returns:
+        ``(chain, runs)``: the chain, and the ops of each repeat run in it
+        with their repeat (``repeated_dims``), by the run's first op.
+    """
+    chain, runs, step = [], {}, first
+    while step is not None:
+        if is_data_move(step) or step.target is _PERMUTE:
+            chain.append(step)
+        elif (run := _repeat_run(kernel, step)) is not None:
+            runs[step] = run
+            chain += run[0]
+        else:
+            views = _chain_from(
+                kernel, step, lambda node: _is_unit_view(kernel, node)
+            )
+            after = _only_reader(kernel, views[-1])
+            if (
+                not chain
+                or not _is_unit_view(kernel, step)
+                or any(view in kernel.results for view in views)
+                or after is None
+                or not (is_data_move(after) or _repeat_run(kernel, after))
+            ):
+                return chain, runs
+            chain += views
+            step = after
+            continue
+        step = _only_reader(kernel, chain[-1])
+    return chain, runs
+
+
+def _only_reader(kernel, node):
+    """The one node of ``kernel`` that reads ``node``, as its first operand;
+    ``None`` when there is no such single reader."""
+    readers = kernel.readers(node)
+    if len(readers) != 1 or readers[0].args[0] is not node:
+        return None
+    return readers[0]
+
+
+def _repeat_run(kernel, first):
+    """The views and broadcasts from ``first`` on, each read by the next
+    alone, that repeat one dim of ``first``'s operand and nothing else: the
+    longest such run holding a broadcast (GQA's ``unsqueeze -> expand ->
+    reshape``, a ``repeat`` of a dim of one element), and its repeat
+    (``repeated_dims``).  ``None`` when no run from ``first`` does."""
+
+    def relayout(node):
+        return is_view(node) or is_broadcast_op(node)
+
+    if not relayout(first):
+        return None
+    run = _chain_from(kernel, first, relayout)
+    for end in range(len(run), 0, -1):
+        ops = run[:end]
+        if not any(map(is_broadcast_op, ops)):
+            return None
+        repeat = repeated_dims(first.args[0], ops)
+        if repeat is not None:
+            return ops, repeat
+    return None
+
+
+def _chain_from(kernel, first, takes):
+    """``first``, then each node ``takes`` accepts that alone reads the one
+    before it, in order."""
+    chain = [first]
+    while True:
+        readers = kernel.readers(chain[-1])
+        if (
+            len(readers) != 1
+            or not takes(readers[0])
+            or readers[0].args[0] is not chain[-1]
+        ):
+            return chain
+        chain.append(readers[0])
+
+
+def _composed_load(kernel, placeholder, chain, runs):
     """The one load of kernel input ``placeholder`` that does the moves
     ``chain`` (``LoadMove``): the permutes compose into one permutation, the
     slices into one window of the input with a step per dim, the pads into one
-    fill around it.
+    fill around it, and the repeat runs (``runs``, as ``_moves_from`` gives
+    them) into a repeat per dim, read by block index.  A view between two
+    moves that only adds or drops dims of one element (``_is_unit_view``)
+    is carried through: the load lands the input's dims, a dropped one where
+    its order puts it last, and the dims of the chain's last value are read
+    off that tile (``landed_dims``).
 
     Raises:
         CannotFuse: A pad that crops (a negative pad), pads of two fill
-            values, a pad of a dim a slice cut, or a pad with a step; one
-            copy of none of these is built.
+            values, a pad of a dim a slice cut, a pad with a step, a slice,
+            pad or repeat of a dim a view added, a slice or pad of a
+            repeated dim, or a repeat of a padded dim; one copy of none of
+            these is built.
     """
     shape = kernel.shapes[placeholder]
     rank = len(shape)
-    order = list(range(rank))
+    # The input dim each dim of the current value is; ``None`` for a dim of
+    # one element a view added.  Input dims a view dropped are ``hidden``.
+    current, hidden = list(range(rank)), []
     starts, steps, counts = [0] * rank, [1] * rank, list(shape)
     low, padded, fill = [0] * rank, set(), None
+    # How many times each input dim is repeated.
+    repeats = [1] * rank
 
     def refuse(move, why):
         raise CannotFuse(
@@ -483,15 +723,51 @@ def _composed_load(kernel, placeholder, chain):
             not_built=True,
         )
 
-    for move in chain:
-        if move.target is torch.ops.aten.permute.default:
-            dims = permutation(move, rank)
-            order = [order[d] for d in dims]
+    def input_dim(move, dim):
+        found = current[dim]
+        if found is None:
+            refuse(move, "a move of a dim a view added")
+        return found
+
+    position = 0
+    while position < len(chain):
+        move = chain[position]
+        position += 1
+        if move in runs:
+            ops, repeat = runs[move]
+            position += len(ops) - 1
+            for dim, count in enumerate(repeat):
+                if count == 1:
+                    continue
+                dim = input_dim(move, dim)
+                if dim in padded:
+                    refuse(move, "a repeat of a padded dim")
+                repeats[dim] *= count
+        elif move.target is _PERMUTE:
+            dims = permutation(move, len(current))
+            current = [current[d] for d in dims]
+        elif is_view(move):
+            kept = iter(
+                d
+                for d, size in zip(current, kernel.shapes[move.args[0]])
+                if size != 1
+            )
+            hidden += [
+                d
+                for d, size in zip(current, kernel.shapes[move.args[0]])
+                if size == 1 and d is not None
+            ]
+            current = [
+                next(kept) if size != 1 else None
+                for size in kernel.shapes[move]
+            ]
         elif is_window(move):
-            sliced = get_arg_value(move, 1, "dim", 0) % rank
-            dim = order[sliced]
+            sliced = get_arg_value(move, 1, "dim", 0) % len(current)
+            dim = input_dim(move, sliced)
             if dim in padded:
                 refuse(move, "a slice of a padded dim")
+            if repeats[dim] != 1:
+                refuse(move, "a slice of a repeated dim")
             start = window_start(move, counts[dim])
             starts[dim] += start * steps[dim]
             steps[dim] *= window_step(move)
@@ -503,18 +779,25 @@ def _composed_load(kernel, placeholder, chain):
                 refuse(move, f"a fill of {value} over one of {fill}")
             fill = value
             for index in range(len(pads) // 2):
-                dim = order[rank - 1 - index]
                 before, after = pads[2 * index], pads[2 * index + 1]
-                if before < 0 or after < 0:
-                    refuse(move, "a pad that crops")
                 if not before and not after:
                     continue
+                dim = input_dim(move, len(current) - 1 - index)
+                if before < 0 or after < 0:
+                    refuse(move, "a pad that crops")
                 if counts[dim] != shape[dim]:
                     refuse(move, "a pad of a dim a slice cut")
+                if repeats[dim] != 1:
+                    refuse(move, "a pad of a repeated dim")
                 low[dim] += before
                 padded.add(dim)
     if fill is not None and any(step != 1 for step in steps):
         refuse(chain[-1], "a pad and a step in one load")
+    order = [d for d in current if d is not None] + hidden
+    landed_dims = None
+    if hidden or None in current:
+        positions = [p for p, d in enumerate(current) if d is not None]
+        landed_dims = tuple(positions + [None] * len(hidden))
     whole = (
         starts == [0] * rank and counts == list(shape) and steps == [1] * rank
     )
@@ -527,6 +810,10 @@ def _composed_load(kernel, placeholder, chain):
         pad=None if fill is None else tuple(low[d] for d in order),
         bounds=None if fill is None else tuple(counts[d] for d in order),
         pad_value=0.0 if fill is None else fill,
+        landed_dims=landed_dims,
+        repeat=(
+            None if repeats == [1] * rank else tuple(repeats[d] for d in order)
+        ),
     )
 
 

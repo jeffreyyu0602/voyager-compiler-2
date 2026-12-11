@@ -1,15 +1,15 @@
 # The Voyager backend
 
 This folder tells the shared lowering (`codegen/`) what a Voyager accelerator
-can do: which unit runs each op, which ops share one pass, which kernels
-share one tile loop, and what each tiling costs.
+can do: which unit runs each op, which ops share one pass, which kernels share
+one tile loop, and what each tiling costs.
 
 Paths are relative to this folder, except those starting with `codegen/`,
 `quantization/` or naming a top-level module (`hardware_config.py`,
 `cli_args.py`), which are relative to `src/voyager_compiler/`. Hardware paths
 (`src/`, `toolchain/`, `soc/`, `runtime/`) are in the Voyager accelerator
-repository, https://github.com/jeffreyyu0602/voyager-lite. A question about
-what the hardware does is settled there, by reading its RTL and running its
+repository, https://github.com/jeffreyyu0602/voyager-lite. A question about what
+the hardware does is settled there, by reading its RTL and running its
 simulations; effects that only the whole SoC shows, such as scratchpad bank
 sharing, are measured with the Sphinx SoC repository,
 https://github.com/jeffreyyu0602/sphinx (its `sims/vcs/run_soc.py`).
@@ -57,79 +57,80 @@ https://github.com/jeffreyyu0602/sphinx (its `sims/vcs/run_soc.py`).
   `--weight` dtype. Without the flag, each takes the dtype it consumes.
 - A GEMM's accumulation is in `--accumulation_dtype`, including a K split's
   explicit adds.
-- An integer accumulation (e.g. INT8's int24) is never written to memory:
-  the GEMM's dequantize is fused into it.
+- An integer accumulation (e.g. INT8's int24) is never written to memory: the
+  GEMM's dequantize is fused into it.
   - In a K split, the fused dequantize runs on each round's partial, so the
     partial written and the explicit add are in the dequantized dtype.
-- Every other op computes in the dtype of what it consumes, by PyTorch's
-  type rules and the model's own casts.
+- Every other op computes in the dtype of what it consumes, by PyTorch's type
+  rules and the model's own casts.
 - Quantization and autocast can make a model mixed precision.
 
 ### 2. The hardware
 
-- **Matrix unit:** accumulates and outputs in `--accumulation_dtype`,
-  through its own ports. We assume this for now.
+- **Matrix unit:** accumulates and outputs in `--accumulation_dtype`, through
+  its own ports. We assume this for now.
 - **Vector unit:** runs, accumulates and outputs in `--vector_unit_dtype`.
-- **Vector unit:** can also read and write `--accumulation_dtype` (assumed
-  for now), so every cast between the two runs on the vector unit.
+- **Vector unit:** can also read and write `--accumulation_dtype` (assumed for
+  now), so every cast between the two runs on the vector unit.
 - **Vector unit:** a fetch reads a value broadcast along the last dim, one
-  element per row spread over every lane of its vectors (a `[rows, 1]`
-  value read as `[rows, width]`, width a whole number of vectors), with
-  no expanded copy loaded (the owner's assumption, 2026-11-29).
+  element per row spread over every lane of its vectors (a `[rows, 1]` value
+  read as `[rows, width]`, width a whole number of vectors), with no expanded
+  copy loaded (the owner's assumption, 2026-11-29).
 - BF16 and FP16 can run on FP32 hardware, not the reverse.
 
 ### 3. Placement
 
-Each op goes to its unit if that unit supports the op's dtype; otherwise it
-runs on the host. Matrix ops go to the matrix unit; vector ops and
-reductions go to the vector unit.
+Each op goes to its unit if that unit supports the op's dtype; otherwise it runs
+on the host. Matrix ops go to the matrix unit; vector ops and reductions go to
+the vector unit.
 
 - **GEMM.** The matrix unit's input dtypes are those `--matrix_input_dtype`
-  lists (required; one dtype or a list, e.g. `lut4_to_int6 int6`). A GEMM
-  whose inputs are not in those dtypes runs on the vector unit if the
-  vector unit supports their dtype (e.g. BF16 inputs on a BF16 or FP32
-  vector unit), else on the host.
-- **Per-tensor quantized operand.** Runs on an MX matrix unit when its
-  element dtype matches the MX element dtype: int8 per-tensor runs on MXINT8
-  hardware, not on MXNF4 hardware.
-- **GEMV** (a one-row GEMM, such as an `fc` head). Unquantized, it runs on
-  the vector unit, in the vector unit's dtype; quantized, on the
-  matrix-vector unit.
+  lists (required; one dtype or a list, e.g. `lut4_to_int6 int6`). A GEMM whose
+  inputs are not in those dtypes runs on the vector unit if the vector unit
+  supports their dtype (e.g. BF16 inputs on a BF16 or FP32 vector unit), else on
+  the host.
+- **Per-tensor quantized operand.** Runs on an MX matrix unit when its element
+  dtype matches the MX element dtype: int8 per-tensor runs on MXINT8 hardware,
+  not on MXNF4 hardware.
+- **GEMV** (a one-row GEMM, such as an `fc` head). Unquantized, it runs on the
+  vector unit, in the vector unit's dtype; quantized, on the matrix-vector unit.
 - **Quantize.** Placed like any op, by its input dtype.
-- **Dequantize on a GEMM's output side.** Runs on the vector unit (its stage
-  0) only from `--accumulation_dtype` to `--vector_unit_dtype`; any other
+- **Dequantize on a GEMM's output side.** Runs on the vector unit (its stage 0)
+  only from `--accumulation_dtype` to `--vector_unit_dtype`; any other
   output-side dequantize runs on the host.
-- **Dequantize on the input side**, fused into the op that consumes it. No
-  strict rule yet: it is mapped without an executability check, and the
-  quantization scheme the user sets is what guarantees it runs. Examples:
-  - the `--residual` FP8 dequantize, fused with the residual add on the
-    vector unit;
+- **Dequantize on the input side**, fused into the op that consumes it. The
+  vector unit decodes codes in the dtypes `--vector_input_dtype` lists (every
+  dtype when it lists none). Codes it cannot decode are decoded by the fetch of
+  the GEMM that reads them, so the dequantize must share that GEMM's kernel;
+  when no GEMM reads them, the dequantize runs on the host. Examples:
+  - the `--residual` FP8 dequantize, fused with the residual add on the vector
+    unit;
   - the 1-bit mask, fetched and dequantized in the vector unit;
-  - the KIVI 2-bit cache, dequantized in the matrix-vector unit.
+  - the KIVI 2-bit cache, dequantized in the matrix-vector unit's fetch in
+    decode, and on the host where a quantize reads it (the prefill's stored
+    prompt, decode's cache fold).
 - **Flash attention.** No special handling.
-  - It is built only when the user passes `--attn_implementation sdpa`,
-    which the user does only when all of it can run on the accelerator.
-  - Each of its steps is placed by these rules. A step no unit runs is
-    not built: the compiler raises `NotImplementedError`, as it does for
-    an unquantized attention whose scores' dtype is not its value's.
-  - Without the flag, attention is separate ops, each placed by these
-    rules.
+  - It is built only when the user passes `--attn_implementation sdpa`, which
+    the user does only when all of it can run on the accelerator.
+  - Each of its steps is placed by these rules. A step no unit runs is not
+    built: the compiler raises `NotImplementedError`, as it does for an
+    unquantized attention whose scores' dtype is not its value's.
+  - Without the flag, attention is separate ops, each placed by these rules.
 
 ### 4. Compile any flag combination
 
-Compile any flag combination, even if no Voyager hardware build matches it
-yet.
+Compile any flag combination, even if no Voyager hardware build matches it yet.
 
 ### 5. Quantized convolution inputs
 
 Replication supports per-tensor only, and an MX convolution must be padded.
 
-- Replication is used only when the quantization scheme passed in is
-  per-tensor and the convolution fits whole (replication is never tiled).
-- The scheme is never changed to make replication possible, and
-  replication is never chosen because a convolution does not fit.
-- An MX convolution is padded to whole MX blocks and tiled like any
-  convolution, splitting the kernel window when it does not fit whole.
+- Replication is used only when the quantization scheme passed in is per-tensor
+  and the convolution fits whole (replication is never tiled).
+- The scheme is never changed to make replication possible, and replication is
+  never chosen because a convolution does not fit.
+- An MX convolution is padded to whole MX blocks and tiled like any convolution,
+  splitting the kernel window when it does not fit whole.
 - A stem converted by `--conv2d_im2col` is an ordinary GEMM and uses the MX
   scheme passed in. A family's per-tensor first layer applies only to a stem
   that is not im2col'd.
@@ -138,39 +139,41 @@ Replication supports per-tensor only, and an MX convolution must be padded.
 
 `--accumulation_dtype float32`, `--vector_unit_dtype bfloat16`.
 
-- **GEMM:** inputs per `--activation` and `--weight`, else BF16. It
-  accumulates in FP32 on the matrix unit and outputs FP32.
+- **GEMM:** inputs per `--activation` and `--weight`, else BF16. It accumulates
+  in FP32 on the matrix unit and outputs FP32.
 - **Its consumer:** computes in FP32, because it consumes the GEMM's FP32
   output. The BF16 vector unit can't run it, so it runs on the host.
-- **K split:** each round's partial is written to the scratchpad in FP32.
-  The explicit add is FP32, which the BF16 vector unit can't run, so it
-  runs on the host.
-- **The rest of the vector ops:** ops downstream of a GEMM's FP32 output
-  stay FP32 (until the model casts down) and run on the host; ops on BF16
-  inputs run on the vector unit.
+- **K split:** each round's partial is written to the scratchpad in FP32. The
+  explicit add is FP32, which the BF16 vector unit can't run, so it runs on the
+  host.
+- **The rest of the vector ops:** ops downstream of a GEMM's FP32 output stay
+  FP32 (until the model casts down) and run on the host; ops on BF16 inputs run
+  on the vector unit.
 - **An FP32 softmax:** runs on the host.
 
 ### Example: FP32 accumulation, FP32 vector unit, FP32 model
 
 `--accumulation_dtype float32`, `--vector_unit_dtype float32`.
 
-- **GEMM:** inputs per `--activation` and `--weight`, else FP32. It
-  accumulates in FP32 on the matrix unit and outputs FP32.
-- **Its consumer:** computes in the dtype of what it consumes (FP32) and
-  runs on the FP32 vector unit.
-- **K split:** each round's partial is written to the scratchpad in FP32.
-  The explicit add is FP32, so it runs on the FP32 vector unit.
-- **The rest of the vector ops:** compute in whatever dtype the model gives
-  them (its casts decide: FP32, BF16 or FP16). All run on the FP32 vector
-  unit, since BF16 and FP16 compute on FP32 hardware.
+- **GEMM:** inputs per `--activation` and `--weight`, else FP32. It accumulates
+  in FP32 on the matrix unit and outputs FP32.
+- **Its consumer:** computes in the dtype of what it consumes (FP32) and runs on
+  the FP32 vector unit.
+- **K split:** each round's partial is written to the scratchpad in FP32. The
+  explicit add is FP32, so it runs on the FP32 vector unit.
+- **The rest of the vector ops:** compute in whatever dtype the model gives them
+  (its casts decide: FP32, BF16 or FP16). All run on the FP32 vector unit, since
+  BF16 and FP16 compute on FP32 hardware.
 
 ### Where the rules live
 
 - Model dtype default: `cli_args.model_dtype`.
-- GEMM results typed in the accumulation dtype:
-  `quantization/quantize_pt2e.py` `type_gemm_results`.
-- An integer accumulation fused with its dequantize before any other merge:
-  `codegen/fusion/kernel_fusion.py` `_Grouping.merge_integer_accumulations`.
+- GEMM results typed in the accumulation dtype: `quantization/quantize_pt2e.py`
+  `type_gemm_results`.
+- The ops that must share a kernel (an integer accumulation and its dequantize;
+  codes the vector unit cannot decode and the GEMM that decodes them):
+  `units.fusion_partner`, merged before any other merge by
+  `codegen/fusion/kernel_fusion.py` `_Grouping.merge_required_pairs`.
 - The unit of each op: `units.unit_of`.
 - The vector unit's dtype check, dequantizes and casts included:
   `units._dtype_refusal`.
@@ -186,21 +189,21 @@ Replication supports per-tensor only, and an MX convolution must be padded.
 
 ## Units
 
-- The units are the systolic array (`MATRIX`), the matrix-vector unit
-  (`MVM`), the SpMM unit (`SPMM`) and the vector unit (`VECTOR_UNIT`),
-  constants of `units.py`.
+- The units are the systolic array (`MATRIX`), the matrix-vector unit (`MVM`),
+  the SpMM unit (`SPMM`) and the vector unit (`VECTOR_UNIT`), constants of
+  `units.py`.
 - The SpMM unit runs `spmm_csr`; a conv runs on the systolic array.
-- A GEMM is one row when `is_fully_connected`: a linear's leading dims fold
-  into its rows; a batched matmul's batch dims step one element at a time.
-- A grouped or depthwise conv is emitted as a matrix-unit conv, but no unit
-  of today's SoC runs it: only the depthwise-conv unit maps it, and that
-  unit is not in the SoC (`units.unit_of`).
-- The host runs scalar work (an op whose result and tensor operands each
-  hold one element), a clone between DRAM buffers, and any op no vector
-  pass computes (`units.unit_of`, `units._cpu_reason`).
-- Scalar work stays the tensor op it is. The host holds its result in a
-  local variable with no buffer (`Backend.cpu_holds_scalars`,
-  set in `config.backend`); a vector op reads it as an immediate.
+- A GEMM is one row when `is_fully_connected`: a linear's leading dims fold into
+  its rows; a batched matmul's batch dims step one element at a time.
+- A grouped or depthwise conv is emitted as a matrix-unit conv, but no unit of
+  today's SoC runs it: only the depthwise-conv unit maps it, and that unit is
+  not in the SoC (`units.unit_of`).
+- The host runs scalar work (an op whose result and tensor operands each hold
+  one element), a clone between DRAM buffers, and any op no vector pass computes
+  (`units.unit_of`, `units._cpu_reason`).
+- Scalar work stays the tensor op it is. The host holds its result in a local
+  variable with no buffer (`Backend.cpu_holds_scalars`, set in
+  `config.backend`); a vector op reads it as an immediate.
 - Flash attention, the outlier quantize and the SpMM each have a planner of
   their own, never a vector pass (`units._OWN_PLANNER_OPS`).
 
@@ -208,13 +211,13 @@ Replication supports per-tensor only, and an MX convolution must be padded.
 
 - The SoC has 32 counters (`units.NUM_COUNTERS`;
   `soc/src/main/scala/Voyager.scala`, `numCounters`).
-- Counter 31 is kept for the SoC emitter, which orders the passes inside one
-  op on it (`units.INTRA_OP_COUNTER`).
+- Counter 31 is kept for the SoC emitter, which orders the passes inside one op
+  on it (`units.INTRA_OP_COUNTER`).
 - A kernel needs one counter per DMA stream, one for the vector unit and one
   shared by the matrix-class units; more than 31 has no pass list
   (`VoyagerModel._check_counters`).
-- A unit's passes start in dispatch order once their counter waits hold; a
-  unit queues at most 16 waits (`units.WAITS_PER_UNIT`).
+- A unit's passes start in dispatch order once their counter waits hold; a unit
+  queues at most 16 waits (`units.WAITS_PER_UNIT`).
 
 ## The vector pipeline
 
@@ -223,24 +226,24 @@ accumulator. Each stage is on or off, and a value goes through the stages in
 this order only (`stages.py` module docstring; RTL `src/Params.h`,
 `src/vector_unit/VectorPipeline.h`).
 
-- Stage 3 runs only on the way to the output: a value bound for the reducer
-  or the accumulator leaves after stage 2.
+- Stage 3 runs only on the way to the output: a value bound for the reducer or
+  the accumulator leaves after stage 2.
 - Every vector pass pays 64 launch cycles (`KERNEL_LAUNCH_OVERHEAD`,
-  `cost/pricing.py`), a half riding the systolic array included: its
-  pipeline still fills before its first store and drains after its last.
+  `cost/pricing.py`), a half riding the systolic array included: its pipeline
+  still fills before its first store and drains after its last.
 
 ### Which stage an op takes
 
-`stages.classify` names each op's rule. `stages.Pipeline.take` puts the op
-on the first stage in the table that takes it and lies after every stage
-already used. An op with no such stage opens the next pass.
+`stages.classify` names each op's rule. `stages.Pipeline.take` puts the op on
+the first stage in the table that takes it and lies after every stage already
+used. An op with no such stage opens the next pass.
 
 - `x` is the value going down the pipeline; `y` is the op's other operand.
 - A constant `y` (a number or a one-element tensor) is an immediate of the
   instruction, never a fetch; a tensor `y` comes through the fetch in the
   stage's row.
-- "First op" is the first op that takes a stage: casts and views ahead of it
-  do not count.
+- "First op" is the first op that takes a stage: casts and views ahead of it do
+  not count.
 
 | Stage | Hardware ops | Tensor `y` | Ops it takes |
 |---|---|---|---|
@@ -252,7 +255,7 @@ already used. An op with no such stage opens the next pass.
 | 0 to 2 at once | | none | an activation (`gelu`, `silu`, ...; `stages.ACTIVATION_OPS`): a polynomial over stages 0 to 2; only the input scale may come before it<br>a softmax, log-softmax, layer norm or RMS norm (`stages.EXPANDED_OPS`): opens a pass that reads a buffer, run as several launches (see "Ops the toolchain expands") |
 | reducer | sum or max of the last dims | none | `sum`, `mean`, `amax` over the last dims; post-ops in "The reducer and the accumulator" |
 | accumulator | sum or max of the other dims | none | `sum`, `mean`, `amax` over the other dims; post-ops in "The reducer and the accumulator" |
-| no stage | | | casts, views, `clone`, `expand`<br>a slice, `permute` or constant pad of a kernel input: its DMA load (see Reads)<br>`permute`, `transpose` of a computed value: fetch 0 reads `x` permuted, only ahead of the first op; a permute that moves only dims of size one is a view<br>a head-split `permute` of a matrix op's result: the matrix op's store<br>a slice of a kernel input the kernel also reads whole: fetch 0 reads the window, as the pass's first operand |
+| no stage | | | casts, views, `clone`, `expand`<br>a slice, `permute` or constant pad of a kernel input: its DMA load (see Loads)<br>`permute`, `transpose` of a computed value: fetch 0 reads `x` permuted, only ahead of the first op; a permute that moves only dims of size one is a view<br>a head-split `permute` of a matrix op's result: the matrix op's store<br>a slice of a kernel input the kernel also reads whole: fetch 0 reads the window, as the pass's first operand |
 | a pass of its own | every stage; reads `x` from a buffer | up to two | `dequantize` with a tensor scale or zero point<br>`y / x`<br>`reciprocal` not right after a reduction<br>a pool |
 | host | | | `div` with a rounding mode<br>`min` over dims<br>any op not listed above (`cos`, `where`, `le`, ...)<br>an op rewritten first, such as `amin`, never reaches this rule: see "Ops no unit computes" |
 
@@ -264,85 +267,83 @@ already used. An op with no such stage opens the next pass.
 
 - At most two per pass, and one per op outside a pass of its own.
 - Fetch 2 feeds stage 2 or stage 3, not both.
-- None at stage 3 behind an activation: the polynomial writes its constant
-  term over stage 3's fetched operand.
+- None at stage 3 behind an activation: the polynomial writes its constant term
+  over stage 3's fetched operand.
 - None at stage 3 behind a softmax, log-softmax, layer norm or RMS norm.
 - None at stage 0 behind a dot product: its weight holds fetch 1.
 
-**Reads**
+**Loads**
 
-- A kernel input's DMA load does the data moves on it
-  (`kernel_graph.load_moves`): a chain of permutes, slices (a step per
-  dim) and constant pads lands as one tile of the moved value:
-  `voyager.async_load` reads a window of the input, a step per dim being
-  the window's strides (`voyager.subview`), permutes it by `permutation`
-  and pads it by `padding` and `value`. A pass
-  reads that tile as it reads any input tile. Not built: a slice of a
-  padded dim, a pad of a sliced dim, a pad that crops, pads of two fill
-  values, a pad with a step. The load is priced as a plain load of the
-  bytes it moves (decided: owner, the DMA is pipelined). Loads alike
-  share one buffer.
-- A slice of a kernel input the kernel also reads whole is a window of
-  that input's tile, which fetch 0 reads (below).
-- Fetch 0 carries the pass's input.
-- Only fetch 0 slices or permutes, and only one of the two on a read.
-- A permuted read (`stages.fetch_mode`, the toolchain's
-  `map_vector_operations`), with `C` the build's `OC_DIMENSION`
-  (`pe_array_size[1]`), the elements of the last dim one fetch request
-  walks:
-  - is the pass's first op, no cast ahead of it, on a dense buffer;
-  - reads a value of the vector unit's dtype (`vector_unit_dtype`) only:
-    inside a merged kernel, a permute of any other dtype refuses the merge
-    (a permute of a kernel input, of any dtype, is done by the load);
-  - every dim of the source at most 2047 (the toolchain's loop limit, the
-    same for every build);
-  - is written on its tile with the dims of 1 dropped
-    (`stages.squeezed_permute`, `Planner._pass`): a view of the source tile
-    to its dims longer than 1, the permute of those, and a view to the
-    result tile; the emitter folds the first view into the permute's
-    operand (its `output_shape`) and the second into its destination, which
-    keeps the result tile's shape. A tile with no dim of 1 keeps the
-    permute as written. The toolchain judges the dims as written; the
-    modes below are judged on the squeezed tile, so `[1, 640, 1, 64]`
-    permuted by `[0, 2, 3, 1]` is the tiled `[640, 64]` permuted by
-    `[1, 0]` (a `[1, 640, 4, 64]` value under a tile of one row of dim 2;
-    run on the BF16 64x64 SystemC model, flat mode not simulated);
-  - flat mode keeps the last dim last, a multiple of `C`, rank at most 6;
-  - tiled mode is exactly a swap of the last two dims, both multiples of
-    `C`, rank at most 3. It reads the source in blocks of `C` rows, so
-    its vectors come in tile order while fetches 1 and 2 deliver
-    row-major: the pass reads no tensor operand beside it unless the
-    source has `C` rows (read from the RTL, not simulated);
-  - only stage ops follow it: no reduction, no op the table runs alone, no
-    expanded op, no `quantize_mx` whose blocks run along another axis.
-- A permute that fetch 0 cannot read on any tile refuses the merge (legal
-  passes): every tile holds the dims a permute moves whole.
-- Tiled mode fills a transpose buffer of `B = min(vector_lanes, 1024 / C,
-  C)` rows, then drains it (`pricing.tiled_fetch_cycles`): it reads `C`
-  source rows of `B` elements, one request each in the scratchpad port
-  beats they take, then pushes `B * C / vector_lanes` vectors, one a
-  cycle. On Sphinx (`C` = 64 lanes, bf16, a 32-byte port) that is 64 reads
-  and 16 drain cycles per 16 vectors, 5 cycles a vector. A flat permuted
-  read costs a plain read's.
-- A slice steps along the last dim only by 1 (`plan/vector.py`
-  `refuse_unfetchable_reads`).
+- **A kernel input's DMA load does the data moves on it.** A chain of permutes,
+  slices (a step per dim) and constant pads lands as one tile of the moved
+  value, which a pass reads like any input tile. `voyager.async_load` reads a
+  window of the input (a step per dim is the window's stride,
+  `voyager.subview`), permutes it by `permutation` and pads it by `padding` and
+  `value`.
+- Not built: a slice of a padded dim, a pad of a sliced dim, a pad that crops,
+  pads of two fill values, a pad with a step.
+- The load is priced as a plain load of the bytes it moves (decided: owner, the
+  DMA is pipelined). Loads alike share one buffer.
+
+**Fetches**
+
+- Fetch 0 carries the pass's input. Only fetch 0 slices or permutes, and only
+  one of the two on a read.
+- A slice steps along the last dim only by 1.
+- A slice of a kernel input the kernel also reads whole is a window of that
+  input's tile, which fetch 0 reads.
 - Fetch 1 and fetch 2 read a dense block, or repeat whole vectors.
-- A fetch spreads one element over every lane of a vector, a value per row
-  broadcast along the last dim (section 2), so an elementwise op reads such
-  an expand's source (`read_expands_unexpanded`). No fetch repeats an
-  element over part of a vector beside other elements: an expand read that
-  way has no pass list (`stages.lane_spread`).
+- A fetch spreads one element over every lane of a vector (a value per row
+  broadcast along the last dim, section 2), so an elementwise op reads such an
+  expand's source. No fetch repeats an element over part of a vector beside
+  other elements: an expand read that way has no pass list.
+
+**Permuted reads**
+
+Fetch 0 reads a permuted value in flat or tiled mode. `C` is the build's
+`OC_DIMENSION` (`pe_array_size[1]`): the elements of the last dim one fetch
+request walks.
+
+- **The permute is the pass's first op**, with no cast ahead of it, on a dense
+  buffer. Only stage ops follow it: no reduction, no op the table runs alone, no
+  expanded op. A `quantize_mx` whose blocks run along another axis follows it
+  too: its scale pass reads the buffer through the same permute.
+- **Its dtype is one the build uses**: the vector unit's (`vector_unit_dtype`),
+  a matrix input dtype (`matrix_input_dtypes`; a lookup table's by its stored
+  indices), or the block scale dtype of an MX quantize in the kernel whose codes
+  are of a matrix input dtype (MXFP4's `fp8_e8m0`). Inside a merged kernel, a
+  permute of any other dtype refuses the merge; a permute of a kernel input, of
+  any dtype, is done by the load.
+- **Every dim of the source is at most 2047** (the toolchain's loop limit, the
+  same for every build).
+- **Dims of 1 are dropped before the permute.** The pass writes the permute as a
+  view to the dims longer than 1, the permute of those, and a view back to the
+  result tile; the emitter folds both views away.
+- **Flat mode** keeps the last dim last, a multiple of `C`, rank at most 6. It
+  costs a plain read's.
+- **Tiled mode** is exactly a swap of the last two dims, both multiples of `C`,
+  rank at most 3. It reads the source in blocks of `C` rows, so its vectors come
+  in tile order while fetches 1 and 2 deliver row-major: the pass reads no
+  tensor operand beside it unless the source has `C` rows (read from the RTL,
+  not simulated).
+- **Tiled mode's cost**: it fills a transpose buffer of
+  `B = min(vector_lanes, 1024 / C, C)` rows, then drains it. It reads `C` source
+  rows of `B` elements, one request each in the scratchpad port beats they take,
+  then pushes `B * C / vector_lanes` vectors, one a cycle. On Sphinx (`C` = 64
+  lanes, bf16, a 32-byte port) that is 64 reads and 16 drain cycles per 16
+  vectors: 5 cycles a vector.
+- **A permute fetch 0 cannot read on any tile refuses the merge** (legal
+  passes): every tile holds the dims a permute moves whole.
 
 **The store**
 
-- A pass writes one output, densely: a window of a buffer only when the
-  window is one contiguous run of it.
-- The store permutes only a head split: `[0, 2, 1, 3]` on a 4-D value
-  whose last dim is a power of two. Any other permute is a later pass's
-  permuted read.
-- A microscaling quantize blocks exactly `C` elements, one scale per
-  matrix-unit output row (`src/vector_unit/VectorPipeline.h`); another
-  block size raises `NotImplementedError`.
+- A pass writes one output, densely: a window of a buffer only when the window
+  is one contiguous run of it.
+- The store permutes only a head split: `[0, 2, 1, 3]` on a 4-D value whose last
+  dim is a power of two. Any other permute is a later pass's permuted read.
+- A microscaling quantize blocks exactly `C` elements, one scale per matrix-unit
+  output row (`src/vector_unit/VectorPipeline.h`); another block size raises
+  `NotImplementedError`.
 - A value and its quantized copy are two passes; `quantize_mx`'s codes and
   scales are one op's two results.
 
@@ -350,88 +351,92 @@ already used. An op with no such stage opens the next pass.
 
 **Post-ops** (none takes a tensor operand)
 
-- Behind the reducer, in this order: `sqrt`, `reciprocal`, one constant `mul`
-  or `div`.
+- Behind the reducer, in this order: `sqrt`, `reciprocal`, one constant `mul` or
+  `div`.
 - `rsqrt` is `sqrt` then `reciprocal`; `mean` is `sum` then a scale.
 - The reducer has no add: a constant `add` behind it is a later pass.
-- The accumulator has no post-op of its own; its result re-enters the
-  pipeline, so a constant `add` or `sub`, then one constant `mul` or `div`,
-  may follow it (`stages.Pipeline._place_after_reducer`). It has no square
-  root and no reciprocal.
+- The accumulator has no post-op of its own; its result re-enters the pipeline,
+  so a constant `add` or `sub`, then one constant `mul` or `div`, may follow it
+  (`stages.Pipeline._place_after_reducer`). It has no square root and no
+  reciprocal.
 - A row reduction the kernel only divides by is stored as its reciprocal
   (`plan/vector.py` `Planner._write`).
 
 **The reduce limit**
 
-- One reduce pass folds at most 1023 vectors (`REDUCE_LIMIT`,
-  `stages.py`; RTL `reduce_count` is 10 bits).
-- The reducer counts vectors of `reducer_lanes` elements; the accumulator
-  counts one vector per reduced element.
-- Trailing dims merge into one reduce pass while the row stays within the
-  limit; otherwise each group of dims is a pass reading the row values the
-  one before wrote.
-- A tiling whose last dim alone, or whose accumulated dims, exceed the limit
-  is skipped.
+- One reduce pass folds at most 1023 vectors (`REDUCE_LIMIT`, `stages.py`; RTL
+  `reduce_count` is 10 bits).
+- The reducer counts vectors of `reducer_lanes` elements; the accumulator counts
+  one vector per reduced element.
+- Trailing dims merge into one reduce pass while the row stays within the limit;
+  otherwise each group of dims is a pass reading the row values the one before
+  wrote.
+- A tile's reduced dim over the limit is cut into digits that fit, a view of the
+  tile: a row of 65536 at 64 lanes is read as 2 rows of 32768, and a second pass
+  folds the 2. A row behind a permuted load, which no tiling cuts, folds so.
+- A tiling whose accumulated dims exceed the limit, or whose grid splits a
+  reduction one of whose dims needs cutting, is skipped.
 
 **Across tiles**
 
 - A minimum, a variance or a product holds its reduced dims whole in a tile
-  (`plan/vector.py` `Planner.hold_reductions_whole`). So does a reduction
-  whose result meets a value tiled along a reduced axis, as in an RMS
-  norm's `x * rsqrt(mean(x**2))`: a split reduction is finished on its last
-  step only, so the earlier steps' tiles would never meet it.
-- A reduction the grid splits carries no running value: the reducer and
-  the accumulator restart for every value. Each step folds its tile's first
-  group of dims and writes the partials to a slot of its own; the last step
-  folds the slots (`plan/vector.py`, `_split_reduction`). The slots' buffer
-  is held across the steps, so no other value shares it.
-- The slots of a reduction to one value per block fold in trailing reduces,
-  more than one launch past 1023 reducer vectors. Slots beside kept
-  elements fold in the accumulator first: a tiling with more than 1023
-  rounds of them is skipped.
+  (`plan/vector.py` `Planner.hold_reductions_whole`). So does a reduction whose
+  result meets a value tiled along a reduced axis, as in an RMS norm's
+  `x * rsqrt(mean(x**2))`: a split reduction is finished on its last step only,
+  so the earlier steps' tiles would never meet it.
+- A reduction the grid splits carries no running value: the reducer and the
+  accumulator restart for every value. Each step folds its tile's first group of
+  dims and writes the partials to a slot of its own; the last step folds the
+  slots (`plan/vector.py`, `_split_reduction`). The slots' buffer is held across
+  the steps, so no other value shares it.
+- The slots of a reduction to one value per block fold in trailing reduces, more
+  than one launch past 1023 reducer vectors. Slots beside kept elements fold in
+  the accumulator first: a tiling with more than 1023 rounds of them is skipped.
 
 ### How passes form
 
 `Planner.schedule` (`plan/vector.py`) splits a kernel's ops into passes.
 
 - A pass stays open while its result is on the pipeline.
-- An op joins the newest open pass that holds its operand and has a stage
-  for it, when the value needs no buffer: the op is its only reader and the
-  kernel does not return it. An op that fits no open pass starts the next
-  one.
-- A pass ends when an op reads its result from a buffer, or at once when
-  the result needs one.
-- A value with several readers takes no buffer when its ops fit the
-  pipeline of every reader's pass: each reader's pass computes it again at
-  its head. If one reader does not fit, the value is stored once and every
-  reader reads the buffer. It is also stored when its pass runs on some
-  steps only, takes its operand from another unit, or holds an op the
-  planner added (a round's accumulate, a cast, a combine), and when a
-  reader is a cat or reads a slice.
+- An op joins the newest open pass that holds its operand and has a stage for
+  it, when the value needs no buffer: the op is its only reader and the kernel
+  does not return it. An op that fits no open pass starts the next one.
+- A pass ends when an op reads its result from a buffer, or at once when the
+  result needs one.
+- A value with several readers takes no buffer when its ops fit the pipeline of
+  every reader's pass: each reader's pass computes it again at its head. If one
+  reader does not fit, the value is stored once and every reader reads the
+  buffer. It is also stored when its pass runs on some steps only, takes its
+  operand from another unit, or holds an op the planner added (a round's
+  accumulate, a cast, a combine), and when a reader is a cat or reads a slice.
 - No pass is a view alone: a relayout goes with the pass that writes its
-  operand.
+  operand, or opens its reader's pass. A view that only regroups a value already
+  in a buffer (a reshape, a squeeze, a permute of dims of one element) is read
+  where the value is kept: each reader, a matrix op included, reads that buffer
+  in the view's shape. It holds the same bytes in the same order, and every unit
+  reads a dense tile from one base address (RTL
+  `src/matrix_unit/InputController.h`, `src/vector_unit/VectorFetch.h`).
 - A merge with no pass list is refused.
-- A value no fetch or store can read where it is kept makes the merge
-  illegal; no pass copies it (`plan/vector.py` `refuse_read_through_copy`).
-- A vector pass never writes the tile it reads: an in-place chain
-  alternates between the buffer and a staging twin
-  (`Planner.stages_in_place`, `plan/vector.py`;
-  `PassPlanner._stage_in_place`, `codegen/tiling/pass_planner.py`).
-- A matrix pass never writes over the matrix op's operands
-  (`Draft.rereads`): each output element reads a whole input row, and the
-  matrix unit fetches its input again for each outer step over output
-  channels while the previous step's output is written, so in place a later
-  step reads outputs. An op riding the pass (a split K's running sum) may
-  write in place: it reads each element before the write that lands on it
-  (`MatrixPlanner.drafts`, `plan/matrix.py`; RTL
-  `src/matrix_unit/InputController.h`).
-- Scalar ops inside a pass are split into passes of their own that the host
-  runs (`plan/vector.py` `Planner._split_scalar_work`).
+- A value no fetch or store can read where it is kept makes the merge illegal;
+  no pass copies it (`plan/vector.py` `refuse_read_through_copy`).
+- A vector pass never writes the tile it reads: an in-place chain alternates
+  between the buffer and a staging twin (`Planner.stages_in_place`,
+  `plan/vector.py`; `PassPlanner._stage_in_place`,
+  `codegen/tiling/pass_planner.py`).
+- A matrix pass never writes over the matrix op's operands (`Draft.rereads`):
+  each output element reads a whole input row, and the matrix unit fetches its
+  input again for each outer step over output channels while the previous step's
+  output is written, so in place a later step reads outputs. An op riding the
+  pass (a split K's running sum) may write in place: it reads each element
+  before the write that lands on it (`MatrixPlanner.drafts`, `plan/matrix.py`;
+  RTL `src/matrix_unit/InputController.h`).
+- Scalar ops inside a pass are split into passes of their own that the host runs
+  (`plan/vector.py` `Planner._split_scalar_work`).
 
 ### Ops the toolchain expands
 
-The toolchain runs some ops as several launches, each paying the launch
-cycles (`cost/pricing.py` `internal_passes`):
+The toolchain runs some ops as several launches, each paying the launch cycles
+(`cost/pricing.py` `internal_passes`):
 
 | Op | Launches |
 |---|---|
@@ -440,45 +445,44 @@ cycles (`cost/pricing.py` `internal_passes`):
 | RMS norm | mean square, output (2) |
 | `quantize_mx` with scales off the last axis | scale, output (2) |
 
-- The softmax and layer norm mappers recompute `sub` (and `exp`) in their
-  later launches instead of storing it.
+- The softmax and layer norm mappers recompute `sub` (and `exp`) in their later
+  launches instead of storing it.
 - A softmax or norm holds its reduced dims whole in a tile.
-- A softmax or log-softmax over a dim other than the last, or one no tile
-  holds a row of, is rewritten before tiling as `amax`, `sum(exp(x - max))`
-  and the normalize, the reductions split across tiles; the log runs on the
-  host (`decompositions.split_unfoldable_softmaxes`).
+- A softmax or log-softmax over a dim other than the last, or one no tile holds
+  a row of, is rewritten before tiling as `amax`, `sum(exp(x - max))` and the
+  normalize, the reductions split across tiles; the log runs on the host
+  (`decompositions.split_unfoldable_softmaxes`).
 
 ### Ops no unit computes
 
 An op no vector pass computes even alone goes elsewhere, in this order:
 
-1. **Rewritten into vector ops** when `DECOMPOSITIONS`
-   (`decompositions.py`) lists it: `rsub`, `addcmul`, `addcdiv`, `lerp`
-   with a scalar weight, a clamp at zero, `maximum`, `amin` (as
-   `-amax(-x)`), `var`, `native_layer_norm`, the inference batch norms and
-   the group norms.
-2. **Read from a constant table** when its producers read only constants
-   and one integer of known range, such as a decode step's position
+1. **Rewritten into vector ops** when `DECOMPOSITIONS` (`decompositions.py`)
+   lists it: `rsub`, `addcmul`, `addcdiv`, `lerp` with a scalar weight, a clamp
+   at zero, `maximum`, `amin` (as `-amax(-x)`), `var`, `native_layer_norm`, the
+   inference batch norms and the group norms.
+2. **Read from a constant table** when its producers read only constants and one
+   integer of known range, such as a decode step's position
    (`fold_constant_generators`).
-3. **Run on the host** otherwise (`OpUnit.cpu_reason` says why). It stays
-   out of every group, lives in DRAM and is emitted as `op: "cpu"`. The host
-   prices an op at 10 cycles per result element, 100 for a transcendental
+3. **Run on the host** otherwise (`OpUnit.cpu_reason` says why). It stays out of
+   every group, lives in DRAM and is emitted as `op: "cpu"`. The host prices an
+   op at 10 cycles per result element, 100 for a transcendental
    (`cost/pricing.py` `cpu_op_cycles`).
 
 **The rewrites**
 
 - Each follows ATen's own arithmetic in the same order, and applies to
   floating-point values only: integer ops are index arithmetic.
-- `maximum` is the one inexact rewrite, `a + relu(b - a)`: it loses `b`
-  beside a much larger `a`, and a `-inf` `a` gives NaN.
+- `maximum` is the one inexact rewrite, `a + relu(b - a)`: it loses `b` beside a
+  much larger `a`, and a `-inf` `a` gives NaN.
 
 **Not rewritten, and why**
 
-- Comparisons: the vector unit computes in BF16, exact on integers only up
-  to 256, so a comparison from subtracts and relus is wrong on positions and
+- Comparisons: the vector unit computes in BF16, exact on integers only up to
+  256, so a comparison from subtracts and relus is wrong on positions and
   indices.
-- `where`, `masked_fill`, logical ops on a mask: only the MXNF4 build's
-  fetch reads a mask (`int1`); the others read no `bool` tensor.
+- `where`, `masked_fill`, logical ops on a mask: only the MXNF4 build's fetch
+  reads a mask (`int1`); the others read no `bool` tensor.
 - A clamp at a nonzero bound: a shifted relu rounds the input.
 - `hardtanh`'s polynomial turns an infinite input into NaN.
 
@@ -493,21 +497,20 @@ An op no vector pass computes even alone goes elsewhere, in this order:
 
 (`AcceleratorConfig` and its `__post_init__`, `hardware_config.py`)
 
-- `vector_lanes`: elements the pipeline computes per cycle. A tile's last
-  dim is whole lane groups; a row statistic is stored one lane group wide.
+- `vector_lanes`: elements the pipeline computes per cycle. A tile's last dim is
+  whole lane groups; a row statistic is stored one lane group wide.
 - `reducer_lanes`: elements of one reducer vector (see "The reduce limit").
 - `accumulator_lanes`: channels a pool fetches per request.
-- `matrix_vector_lanes`: the chunk the MVM fetches each output's reduction
-  in. An MVM GEMV's reduction pads to it (`units.reduction_width`,
-  `codegen/transform/padding.py` `pad_matrix_op_dimensions`) and is tiled
-  in whole chunks (`MatrixPlanner.grid_limits`, `plan/matrix.py`).
+- `matrix_vector_lanes`: the chunk the MVM fetches each output's reduction in.
+  An MVM GEMV's reduction pads to it (`units.reduction_width`,
+  `codegen/transform/padding.py` `pad_matrix_op_dimensions`) and is tiled in
+  whole chunks (`MatrixPlanner.grid_limits`, `plan/matrix.py`).
 
 ## What rides a matrix op
 
-`MatrixPlanner` (`plan/matrix.py`) plans a kernel around one GEMM, GEMV
-or conv. The matrix op's pass is the unit that produces its values; tail ops
-ride it through the vector stages the unit leaves free
-(`MatrixPlanner.producer`).
+`MatrixPlanner` (`plan/matrix.py`) plans a kernel around one GEMM, GEMV or conv.
+The matrix op's pass is the unit that produces its values; tail ops ride it
+through the vector stages the unit leaves free (`MatrixPlanner.producer`).
 
 | Matrix op | Units | Left to the tail |
 |---|---|---|
@@ -518,48 +521,46 @@ ride it through the vector stages the unit leaves free
 | dot product, with bias | vector | stage 3; no tensor operand |
 
 - A tail op that does not fit starts a later vector pass on the output tile.
-- A reduction never rides: it is a vector pass of its own in the same
-  kernel.
-- With nothing riding, the matrix unit writes memory and the vector unit
-  stays free. Any op but a renaming view adds the vector unit to the pass
+- A reduction never rides: it is a vector pass of its own in the same kernel.
+- With nothing riding, the matrix unit writes memory and the vector unit stays
+  free. Any op but a renaming view adds the vector unit to the pass
   (`MatrixPlanner._rides`).
-- A GEMM with outliers never runs on a one-row tile: the mapper runs it as
-  a GEMV, where no SpMM output is added (`MatrixPlanner._unit_pipeline`).
+- A GEMM with outliers never runs on a one-row tile: the mapper runs it as a
+  GEMV, where no SpMM output is added (`MatrixPlanner._unit_pipeline`).
 
 ### Bias and product scale
 
 - The bias is an argument of the matrix op, read on the first K round only.
 - On a dot product, or with a product scale, the bias is added at stage 2
   through fetch 2.
-- A `linear_mx`'s product scale `alpha` is a one-element multiply at stage
-  0, ahead of the bias; the vector unit then joins the matrix pass
+- A `linear_mx`'s product scale `alpha` is a one-element multiply at stage 0,
+  ahead of the bias; the vector unit then joins the matrix pass
   (`MatrixPlanner.producer`).
-- A sparse GEMM's stage 0 adds the sparse correction, so `alpha` is built
-  on dense GEMMs only.
+- A sparse GEMM's stage 0 adds the sparse correction, so `alpha` is built on
+  dense GEMMs only.
 
 ### Operands
 
-- A transpose of an operand folds into its load; a repeat folds into its
-  tile address. Any data move on a GEMM's activation or weight is its load
-  too (Reads), and so is a permute or a pad (of the conv's own padding's
-  fill) on a conv's input, whose halo load does them; another move on a
-  conv's input or a GEMM's bias, scales or CSR arrays is not built
-  (`MatrixPlanner._input_load_moves`). A data move on an input of the
-  prologue or of the ops behind or beside the matrix op is that input's
-  load.
+- A transpose of an operand folds into its load; a repeat folds into its tile
+  address. Any data move on a GEMM's activation or weight is its load too
+  (Loads), and so is a permute or a pad (of the conv's own padding's fill) on a
+  conv's input, whose halo load does them; another move on a conv's input or a
+  GEMM's bias, scales or CSR arrays is not built
+  (`MatrixPlanner._input_load_moves`). A data move on an input of the prologue
+  or of the ops behind or beside the matrix op is that input's load.
 - A head-split permute of the result folds into the producing unit's store.
-- Prologue ops are vector passes ahead of the matrix pass, split by the
-  stage rule.
-- Each chain of ops beside the matrix op is vector passes after the
-  prologue's, on the last step along each grid dim its values do not
-  follow; its results are stored on those steps only.
-- A prologue value the kernel returns is written to its output tile, which
-  the matrix pass reads.
+- Prologue ops are vector passes ahead of the matrix pass, split by the stage
+  rule.
+- Each chain of ops beside the matrix op is vector passes after the prologue's,
+  on the last step along each grid dim its values do not follow; its results are
+  stored on those steps only.
+- A prologue value the kernel returns is written to its output tile, which the
+  matrix pass reads.
 - A kernel input read with two tile shapes gets one buffer per shape.
-- A weight dequantize rides the matrix pass only on an MVM GEMV, on the
-  weight, with its scale grouping a block of output features per reduction
-  position (`MatrixPlanner._dequantize_rides`). Otherwise it is a vector
-  pass that writes the decoded weight tile.
+- A weight dequantize rides the matrix pass only on an MVM GEMV, on the weight,
+  with its scale grouping a block of output features per reduction position
+  (`MatrixPlanner._dequantize_rides`). Otherwise it is a vector pass that writes
+  the decoded weight tile.
 - A riding dequantize whose block is not the vector lanes is logged as a
   warning.
 - A GEMM's reduction pads to whole array rows, MX blocks and its unit's
@@ -570,8 +571,8 @@ ride it through the vector stages the unit leaves free
 
 ### Split K
 
-A tiling that cuts the reduction runs one matrix pass per round, guarded on
-the K grid index (`MatrixPlanner.drafts`):
+A tiling that cuts the reduction runs one matrix pass per round, guarded on the
+K grid index (`MatrixPlanner.drafts`):
 
 | Round | Steps | Writes |
 |---|---|---|
@@ -579,25 +580,24 @@ the K grid index (`MatrixPlanner.drafts`):
 | middle | matrix op, scale, add | the running sum |
 | last | matrix op, scale, add, tail | the result |
 
-- "Scale" is a constant `dequantize`, or a renaming view, directly behind
-  the matrix op. It runs on every round's partial, ahead of the add.
+- "Scale" is a constant `dequantize`, or a renaming view, directly behind the
+  matrix op. It runs on every round's partial, ahead of the add.
 - The running sum keeps the partial's dtype.
-- The add takes a vector stage and a tensor stream. When the matrix pass
-  has none left, or the vector unit does not take the dtype, the partial
-  goes to a scratch tile and the add is a pass of its own: the vector
-  unit's, else the host's.
-- The tail rides the last round only. With no tail, the last round's
-  passes serve every round after the first.
-- An add of an operand to the sum that no stage of the last round is left
-  for (the sum's add holds it: an SpMM correction, a vector GEMV) rides
-  round 1 instead, added to its partial (`plan/matrix.py`,
-  `_adds_on_round_one`).
+- The add takes a vector stage and a tensor stream. When the matrix pass has
+  none left, or the vector unit does not take the dtype, the partial goes to a
+  scratch tile and the add is a pass of its own: the vector unit's, else the
+  host's.
+- The tail rides the last round only. With no tail, the last round's passes
+  serve every round after the first.
+- An add of an operand to the sum that no stage of the last round is left for
+  (the sum's add holds it: an SpMM correction, a vector GEMV) rides round 1
+  instead, added to its partial (`plan/matrix.py`, `_adds_on_round_one`).
 
 ## Outlier GEMMs
 
 - `quantize_mx_outlier` runs once per row block and K slice
-  (`OutlierPlanner.drafts`, `plan/outlier.py`). The ops ahead of it run on
-  a row block's first slice into a scratch tile that every slice step reads.
+  (`OutlierPlanner.drafts`, `plan/outlier.py`). The ops ahead of it run on a row
+  block's first slice into a scratch tile that every slice step reads.
 - Its CSR blocks are packed end to end; its builder stores each block at a
   run-time position (`bufferize/quantize_mx_outlier.py`).
 - The consuming GEMM gathers its row tile's blocks on chip before each step
@@ -615,10 +615,9 @@ the K grid index (`MatrixPlanner.drafts`):
 ## Scratchpad banks and pricing
 
 - A bank serves one beat a cycle to one requester, round robin.
-- A requester issues one request a cycle, however many banks its buffer
-  spans.
-- A phase costs the largest of its slowest unit's cycles, any stream's
-  beats and its busiest bank's beats (`banks.phase_cycles`).
+- A requester issues one request a cycle, however many banks its buffer spans.
+- A phase costs the largest of its slowest unit's cycles, any stream's beats and
+  its busiest bank's beats (`banks.phase_cycles`).
 - A read stream loses 8 cycles each time it moves to another bank
   (`BANK_SWITCH_CYCLES`, `cost/pricing.py`).
 
@@ -641,39 +640,37 @@ One rule for every kernel (`banks.group_buffers`):
 - A group takes its bytes rounded up to whole banks, once per slot of its
   deepest member, as `plan_memory` lays it out.
 - Buffers whose slot bytes overflow the banks do not fit.
-- While the groups need more banks than exist, two merge: of the merges
-  that lower the bank count, the one adding the fewest cycles.
+- While the groups need more banks than exist, two merge: of the merges that
+  lower the bank count, the one adding the fewest cycles.
 - Ties go to fewer banks, then fewer bytes, then buffer order.
-- When that order ends above the banks, it runs again with a group joining
-  a deeper one only into its spare bytes, then once more by bank count
-  alone.
+- When that order ends above the banks, it runs again with a group joining a
+  deeper one only into its spare bytes, then once more by bank count alone.
 
 ### Charges beyond one pass
 
-- A vector pass sharing a bank group with a matrix-class pass of another
-  step loses the beats on their busiest shared bank beyond their overlap
+- A vector pass sharing a bank group with a matrix-class pass of another step
+  loses the beats on their busiest shared bank beyond their overlap
   (`cost/pricing.py` `beside_phases`, `beside_lost`).
-- A finished GEMM block's output burst can delay the next block's operand
-  fetch on a shared bank (`RuntimeCalculator._tail_stall`).
-- The SpMM unit's CSR reads cost the array a cycle each while its input or
-  input scales wait on the same bank
-  (`RuntimeCalculator._csr_collision_floor`).
+- A finished GEMM block's output burst can delay the next block's operand fetch
+  on a shared bank (`RuntimeCalculator._tail_stall`).
+- The SpMM unit's CSR reads cost the array a cycle each while its input or input
+  scales wait on the same bank (`RuntimeCalculator._csr_collision_floor`).
 
 ### Prices
 
 - A DMA costs its latency plus its bytes at the DRAM rate
   (`hardware_config.dram_cycles`).
-- A GEMV takes its reduction in chunks of the MVM width
-  (`cost/pricing.py` `gemv_cycles`).
+- A GEMV takes its reduction in chunks of the MVM width (`cost/pricing.py`
+  `gemv_cycles`).
 - Each pass's price is stamped on its dispatch for the estimator;
   `cost/step_program.py` times a kernel's program by the estimator's rules.
 
 ## Grouping
 
-`fuse_kernels` (`codegen/fusion/kernel_fusion.py`) knows no target. A
-merge passes these checks in order: no cycle, membership (`can_fuse`), one
-iteration space, a pass list (`select_instructions`), a fit, and the merge
-rule. Voyager adds:
+`fuse_kernels` (`codegen/fusion/kernel_fusion.py`) knows no target. A merge
+passes these checks in order: no cycle, membership (`can_fuse`), one iteration
+space, a pass list (`select_instructions`), a fit, and the merge rule. Voyager
+adds:
 
 | Kernel | Rule | Code |
 |---|---|---|
@@ -688,17 +685,16 @@ rule. Voyager adds:
 | data move on an input of an outlier quantize's kernel | not built | `OutlierPlanner.__init__` (`plan/outlier.py`) |
 
 - A flash attention joins no group; it is tiled on its own.
-- A `cat` in a vector or pool kernel moves to its results, each piece a
-  buffer of its own (`codegen/tiling/kernel_graph.py` `split_at_cat`).
+- A `cat` in a vector or pool kernel moves to its results, each piece a buffer
+  of its own (`codegen/tiling/kernel_graph.py` `split_at_cat`).
 - Stacked gate and up weights interleave in blocks of one lane group
   (`VoyagerModel.interleave_block`).
-- Every REJECTED or NOT BUILT line of the grouping log names its check and
-  why; a hardware limit cites its RTL source, a decided rule its README
-  section.
+- Every REJECTED or NOT BUILT line of the grouping log names its check and why;
+  a hardware limit cites its RTL source, a decided rule its README section.
 
 ## Open hardware questions
 
-- Which unit should write an expand spread over a vector's lanes (KIVI's
-  MX scale over a key or value block)? Today the parent writes it on the
-  host (`model._check_lane_spread`).
+- Which unit should write an expand spread over a vector's lanes (KIVI's MX
+  scale over a key or value block)? Today the parent writes it on the host
+  (`model._check_lane_spread`).
 - `toolchain/LayerNorm.h` never adds eps in its variance pass.

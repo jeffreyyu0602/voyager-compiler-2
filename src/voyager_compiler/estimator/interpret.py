@@ -947,7 +947,8 @@ def _run_commit(node: Node, gm: GraphModule, env, ctx: _Ctx, path):
         if post_key is not None:
             ctx.rs.post_counter(post_key, node)
 
-    ctx.rs.register_commit(node, waits, run, lanes, path)
+    sync_commands = len(waits) + (post_key is not None)
+    ctx.rs.register_commit(node, waits, sync_commands, run, lanes, path)
     return result.get("out")
 
 

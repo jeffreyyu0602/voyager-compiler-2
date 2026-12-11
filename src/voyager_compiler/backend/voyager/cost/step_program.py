@@ -61,9 +61,12 @@ from voyager_compiler.ops import is_gemm_op
 from ..units import VECTOR_UNIT
 from .pricing import (
     CPU_CYCLES_PER_ARITHMETIC_ELEMENT,
-    dma_cycles,
+    CPU_SYNC_COMMAND_CYCLES,
+    CPU_VECTOR_PASS_CYCLES,
+    held_passes,
     host_pass_cycles,
     is_padded,
+    record_write_cycles,
     transfer_bytes,
     transfer_cycles,
 )
@@ -91,7 +94,7 @@ CLOCKS = (
     "mvm_start",
     "vector_free",
 )
-# The units with a params queue, in the state's order after the clocks.
+# The units with a params path, in the state's order after the clocks.
 QUEUED_LANES = ("mma", "mvm", "vector")
 # Repeats of a run carried on the state while looking for its steady state
 # (``_steady_advance``); a run that has none by then takes its matrix by
@@ -107,8 +110,8 @@ STRETCHED_STEPS = 1 << 16
 # Runs of a dim's subtrees few enough to multiply as they come, without
 # looking for a period among them.
 SHORT_RUNS = 4
-# The largest step key ``_distinct_rows`` packs a row of the step table
-# into.
+# The largest product of a step table's value ranges ``_distinct_rows``
+# packs a row of it under: the radix it scales a column by is an int64.
 MAX_STEP_KEY = np.iinfo(np.int64).max
 # A sparse GEMM's staging tiles, in the order a block's copies fill them.
 STAGING_TILES = (GATHERED_DATA, GATHERED_INDICES)
@@ -373,7 +376,7 @@ def program_timer(
             continue
         target = stores if isinstance(spec, OutputSpec) else loads
         if is_padded(spec):
-            target[spec.name] = functools.partial(dma_cycles, spec, config)
+            target[spec.name] = functools.partial(dram_cycles, config=config)
         else:
             target[spec.name] = transfer_cycles(spec, config)
     for _, spec, _ in window_loaded_inputs(passes):
@@ -383,9 +386,7 @@ def program_timer(
             loads[name] = dram_cycles(n_bytes, config)
     for name, n_bytes in (store or {}).items():
         stores[name] = dram_cycles(n_bytes, config)
-    return ProgramTimer(
-        program, slots, config.params_queue_depth, loads, stores
-    )
+    return ProgramTimer(program, slots, loads, stores)
 
 
 def _tiled_dims(spec, grid):
@@ -748,7 +749,7 @@ def _distinct_rows(columns, steps):
     for column in columns:
         low = int(column.min())
         extent = int(column.max()) - low + 1
-        if radix * extent - 1 > MAX_STEP_KEY:
+        if radix * extent > MAX_STEP_KEY:
             table = np.stack(columns, axis=1)
             _, first_steps, row_of_step = np.unique(
                 table, axis=0, return_index=True, return_inverse=True
@@ -1087,23 +1088,23 @@ class ProgramTimer:
     Attributes:
         program: ``kernel_program``'s ``(prologue, (distinct, tree),
             epilogue)``.
-        depth: Passes a unit's params queue holds (``params_queue_depth``).
         loads: Cycles of one DMA of each load, by the name its events
             give (``kernel_program``); for a padded load, whose DMAs move
             the bytes each event names, the cycles as a function of them.
         stores: Cycles of one DMA out of each output, by name.
-        names: The state's entries: the clocks, the params queues, then
+        names: The state's entries: the clocks, the params paths, then
             the sync keys ``(kind, accessor, buffer, slot, counter)`` some
             access sets and a later one waits on, one per group of keys
             the same accesses always set together.
-        queue_rows: Each params queue's first row in ``names``.
+        queue_rows: Each params path's first row in ``names``.
         plans: Per event, ``(agent, wait indices, record indices)`` of
             each access, the indices into ``names``.
+        sync_commands: Per dispatch event, the waits and the post the CPU
+            writes for it.
     """
 
-    def __init__(self, program, slots, depth, loads, stores):
+    def __init__(self, program, slots, loads, stores):
         self.program = program
-        self.depth = depth
         self.loads, self.stores = loads, stores
         prologue, (distinct, _), epilogue = program
         # Each distinct step once, the prologue and the epilogue.
@@ -1140,20 +1141,17 @@ class ProgramTimer:
         for k in sorted(waited & set(setters), key=str):
             carried.setdefault(frozenset(setters[k]), []).append(k)
         names = list(CLOCKS)
-        names += [
-            ("queue", lane, i) for lane in QUEUED_LANES for i in range(depth)
-        ]
+        # Each params path's first row in the state, oldest entry first.
+        self.queue_rows = {}
+        for lane in QUEUED_LANES:
+            self.queue_rows[lane] = len(names)
+            names += [("queue", lane, i) for i in range(held_passes(lane))]
         index = {}
         for keys in carried.values():
             for k in keys:
                 index[k] = len(names)
             names.append(keys[0])
         self.names = names
-        # Each params queue's first row in the state, oldest entry first.
-        self.queue_rows = {
-            lane: len(CLOCKS) + offset * depth
-            for offset, lane in enumerate(QUEUED_LANES)
-        }
         self.plans = {
             event: [
                 (
@@ -1164,6 +1162,16 @@ class ProgramTimer:
                 for agent, waits, records in plan
             ]
             for event, plan in keyed.items()
+        }
+        # Each dispatch's sync commands: its post, and a wait per sync key
+        # each of its unit passes waits on that some access sets (the sync
+        # pass saves each key's count apart, so keys set together still
+        # take a wait each).
+        self.sync_commands = {
+            event: 1
+            + sum(len({k for k in waits if k in index}) for _, waits, _ in plan)
+            for event, plan in keyed.items()
+            if event[0] == "dispatch"
         }
 
     def step(self, events, passes, windows=None):
@@ -1181,9 +1189,8 @@ class ProgramTimer:
         size = len(self.names)
         rows = list(_unchanged(size))
         state = dict(zip(CLOCKS, rows))
-        depth = self.depth
         queues = {
-            lane: rows[first : first + depth]
+            lane: rows[first : first + held_passes(lane)]
             for lane, first in self.queue_rows.items()
         }
         empty = np.full(size, NO_PATH)
@@ -1217,8 +1224,8 @@ class ProgramTimer:
                     cycles = self.loads[event[1]](event[4])
                 else:
                     cycles = self.loads[event[1]]
-                # The CPU waits for the copy's producers, then issues it
-                # on the DMA engine, in order.
+                # The CPU waits for the copy's producers, then issues it on
+                # the DMA engine, in order.
                 state["cpu"] = np.maximum(state["cpu"], wait(waits))
                 start = np.maximum(state["cpu"], state["dram"])
                 state["dram"] = start + cycles
@@ -1226,15 +1233,29 @@ class ProgramTimer:
                 record(records, state["dram"])
                 continue
             pass_terms = passes[event[1]]
-            lanes = ([pass_terms.engine] if pass_terms.engine else []) + (
-                ["vector"] if pass_terms.vector or not pass_terms.engine else []
+            # The CPU writes the dispatch's waits and post, then each
+            # matrix-class record and the vector records (``_configure``);
+            # each pass starts once its own record is in.
+            state["cpu"] = (
+                state["cpu"]
+                + self.sync_commands[event] * CPU_SYNC_COMMAND_CYCLES
             )
-            # The dispatch waits for the oldest entry of each full params
-            # queue (``_dispatch``).
-            for lane in lanes:
-                state["cpu"] = np.maximum(state["cpu"], queues[lane][0])
-            issued = state["cpu"]
-            floors = {MATRIX: issued, VECTOR: issued}
+            if pass_terms.engine:
+                _write_record(state, queues, pass_terms.engine)
+            if pass_terms.spmm:
+                _write_record(state, queues, "spmm")
+            floors = {MATRIX: state["cpu"], VECTOR: state["cpu"]}
+            vector_passes = (
+                pass_terms.vector
+                if pass_terms.engine
+                else len(pass_terms.internal_starts)
+            )
+            if vector_passes:
+                _write_record(state, queues, "vector")
+                floors[VECTOR] = state["cpu"]
+                state["cpu"] = state["cpu"] + (vector_passes - 1) * (
+                    2 * CPU_SYNC_COMMAND_CYCLES + CPU_VECTOR_PASS_CYCLES
+                )
             for agent, waits, _ in plan:
                 floors[agent] = np.maximum(floors[agent], wait(waits))
             handshakes, post_time, window = self._compute(
@@ -1243,16 +1264,21 @@ class ProgramTimer:
             if windows is not None:
                 windows.append((event[1], *window))
             for lane, taken in handshakes.items():
-                queues[lane] = (queues[lane] + taken)[-depth:]
+                queues[lane] = (queues[lane] + taken)[-held_passes(lane) :]
             own = handshakes.get("vector", [])
-            if not pass_terms.engine and len(own) > depth:
-                # The CPU writes an op's later internal passes only as its
-                # earlier ones start (``_write_own_passes``).
-                state["cpu"] = np.maximum(state["cpu"], own[-depth - 1])
+            held = held_passes("vector")
+            if not pass_terms.engine and len(own) > held:
+                # The rest of an op's last internal pass's record goes in
+                # only once the pass the path holds before it starts
+                # (``_write_own_passes``).
+                state["cpu"] = np.maximum(
+                    state["cpu"],
+                    own[-held - 1] + record_write_cycles("vector")[1],
+                )
             for _, _, records in plan:
                 record(records, post_time)
         for lane, first in self.queue_rows.items():
-            rows[first : first + depth] = queues[lane]
+            rows[first : first + held_passes(lane)] = queues[lane]
         rows[: len(CLOCKS)] = [state[name] for name in CLOCKS]
         return np.concatenate(rows).reshape(size, size)
 
@@ -1315,7 +1341,7 @@ class ProgramTimer:
         """
         prologue, (distinct, tree), epilogue = self.program
         recording = windows is not None
-        clocks = len(CLOCKS) + len(QUEUED_LANES) * self.depth
+        clocks = len(CLOCKS) + sum(map(held_passes, QUEUED_LANES))
         state = np.full(len(self.names), NO_PATH)
         state[:clocks] = 0.0
 
@@ -1352,6 +1378,18 @@ class ProgramTimer:
         )
         state = ramp(epilogue, state)
         return float(state[self.names.index("end")])
+
+
+def _write_record(state, queues, lane):
+    """Move the CPU's clock in ``state`` past its write of one pass's record
+    to ``lane`` (``ResourceState._write_record``): the free part, then,
+    once the oldest pass ``lane``'s params path holds has left
+    (``queues``), the rest.  The SpMM unit's path is not carried."""
+    free, rest = record_write_cycles(lane)
+    state["cpu"] = state["cpu"] + free
+    if lane in queues:
+        state["cpu"] = np.maximum(state["cpu"], queues[lane][0])
+    state["cpu"] = state["cpu"] + rest
 
 
 @functools.lru_cache(maxsize=None)

@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "FUNCTIONAL_WRITES",
     "OWNER",
+    "RUN_TIME_WEIGHT_QUANTIZE",
     "ShapeProp",
     "buffers_written_by",
     "constant_value",
@@ -274,6 +275,10 @@ def written_buffers(graph) -> set:
 # ``GraphModule.meta`` key: the buffers any program of the graph's set
 # writes in place, which a ``Program`` records on each of its graphs.
 STATE_BUFFERS = "state_buffers"
+# ``Node.meta`` key of a quantize ``convert_pt2e`` leaves on a weight it does
+# not quantize once (``mismatched_weights="dynamic"``): the weight is
+# quantized every run, so the constant fold keeps the quantize.
+RUN_TIME_WEIGHT_QUANTIZE = "run_time_weight_quantize"
 # ``Node.meta`` key of a ``get_attr`` that reads one of the model's own
 # parameters or buffers, and of the ``get_attr``s of the producers derived
 # from it: that tensor's name in the model's state dict, which a

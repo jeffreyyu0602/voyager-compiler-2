@@ -20,6 +20,7 @@ from voyager_compiler.codegen.aten_classifier import (
 )
 from voyager_compiler.codegen.node_info import (
     CAST_OPS,
+    gemm_layout,
     is_nop,
     is_prunable_op,
     is_relayout_op,
@@ -33,9 +34,10 @@ from voyager_compiler.export_utils import (
     create_getattr_from_value,
     get_aten_graph_module,
 )
-from voyager_compiler.ops import is_gemm_op
+from voyager_compiler.ops import is_gemm_op, is_linear, is_matmul
 from voyager_compiler.shape_prop import (
     OWNER,
+    RUN_TIME_WEIGHT_QUANTIZE,
     VALUE_DEPENDENT_SHAPE,
     constant_value,
     fake_like,
@@ -64,8 +66,10 @@ __all__ = [
     "specialize_symbolic_sizes",
     "remove_fp32_casts",
     "remove_prunable_ops",
+    "slice_split_pieces",
     "remove_zero_attention_mask",
     "normalize_attention_operands",
+    "reshape_vector_activations",
     "read_expands_unexpanded",
 ]
 
@@ -85,7 +89,7 @@ def deduplicate_nodes(model: GraphModule):
     """Collapse identical nodes — same op, target, args and kwargs — into one.
     A write in place (``written_operands``) is never collapsed, nor is a
     relayout (``is_relayout_op``): it computes nothing, and a GEMM folds a
-    relayout chain only it reads into its load (``repeat_of``), which a
+    relayout chain only it reads into its load (``load_moves``), which a
     chain shared with another reader would no longer be.
 
     Args:
@@ -131,8 +135,9 @@ def deduplicate_nodes(model: GraphModule):
 
 
 def remove_prunable_ops(model: GraphModule) -> None:
-    """Delete identity ops — a full ``slice``, a unit ``expand``, a same-dtype
-    ``_to_copy`` (see ``is_prunable_op``) — by rewiring each to its input.
+    """Delete identity ops — a full ``slice``, a unit ``expand``, a pad of
+    zero width, a same-dtype ``_to_copy`` (see ``is_prunable_op``) — by
+    rewiring each to its input.
     They survive fusion (they have users, so dead-code elimination skips
     them); dropping them shrinks the graph every later pass and the
     bufferizer must walk.
@@ -148,6 +153,37 @@ def remove_prunable_ops(model: GraphModule) -> None:
         graph.lint()
         model.recompile()
     logger.debug("[transform] removed %d prunable ops", removed)
+
+
+_SPLIT = torch.ops.aten.split_with_sizes.default
+_SLICE = torch.ops.aten.slice.Tensor
+
+
+def slice_split_pieces(model: GraphModule) -> None:
+    """Rewrite each piece of a ``split_with_sizes`` (a ``chunk``, a
+    ``split``), read through its ``getitem``, as the ``slice`` of the
+    split's operand it is: its extent along the split dim, starting at the
+    sum of the extents ahead of it.  A piece is then a data move like any
+    slice, which its reader's load does (``fuse_kernels``) or view lowering
+    folds into a window of the operand."""
+    graph = model.graph
+    for split in graph.find_nodes(op="call_function", target=_SPLIT):
+        source = split.args[0]
+        dim = get_arg_value(split, 2, "dim", 0) % source.value.dim()
+        extents = [piece.shape[dim] for piece in split.value]
+        for piece in list(split.users):
+            index = piece.args[1] % len(extents)
+            start = sum(extents[:index])
+            with graph.inserting_before(piece):
+                window = graph.call_function(
+                    _SLICE, (source, dim, start, start + extents[index])
+                )
+            window.meta = dict(piece.meta)
+            piece.replace_all_uses_with(window)
+            graph.erase_node(piece)
+        graph.erase_node(split)
+    graph.lint()
+    model.recompile()
 
 
 def replace_interpolate():
@@ -630,6 +666,35 @@ def _producer_graph(node: Node, producers: Dict[Node, Graph]) -> Graph:
     return graph
 
 
+# What each result of a weight's quantize holds, in order, by op name: its
+# folded constants are named for it as convert names a linear's stored
+# weight (``_scale``, ``_zero_point``, ``_<codes dtype>``).
+_QUANTIZE_RESULTS = {
+    "quantize_mx": ("scale", "codes"),
+    "quantize_affine": ("scale", "zero_point", "codes"),
+}
+
+
+def _folded_name(node: Node, inputs: List[Node], results: dict) -> str:
+    """The name of the constant ``node`` folds to: its first input's, with
+    ``_folded``.  A result of an op of several results is named after the
+    op's first input; a quantize's results by what each holds
+    (``_QUANTIZE_RESULTS``)."""
+    source = inputs[0] if inputs else None
+    suffix = "_folded"
+    if node.target is operator.getitem and source in results:
+        op, index = source, node.args[1]
+        source = op.all_input_nodes[0] if op.all_input_nodes else None
+        roles = _QUANTIZE_RESULTS.get(op_name(op), ())
+        role = roles[index] if index < len(roles) else None
+        if role == "codes" and isinstance(node.meta.get("dtype"), str):
+            suffix = "_" + node.meta["dtype"]
+        elif role in ("scale", "zero_point"):
+            suffix = "_" + role
+    name = "const" if source is None else str(source.target)
+    return re.sub(r"_folded(_\d+)?$", "", name) + suffix
+
+
 def fold_constant_generators(model: GraphModule):
     """Constant-fold ``call_function`` nodes whose inputs are all constants:
     input-free generators (``arange`` / ``zeros`` / …) and, transitively, any op
@@ -648,7 +713,11 @@ def fold_constant_generators(model: GraphModule):
     ``meta['producer']``, a graph over the model's own buffers, so a real
     run can compute the tensor when it needs it.  A buffer this pass created
     is deleted as soon as its last reader folds; its producer lives on
-    inside its readers'.
+    inside its readers'.  An op of several results (a block quantize of a
+    weight read through a view or a cast) folds one result at a time, where
+    a ``getitem`` picks it (``_folded_name``).  A dequantize is kept, and
+    so is a quantize ``convert_pt2e`` left on a weight it quantizes every
+    run (``RUN_TIME_WEIGHT_QUANTIZE``).
 
     Args:
         model: The graph to fold, in place.
@@ -671,8 +740,29 @@ def fold_constant_generators(model: GraphModule):
         if n.meta.get("producer") is not None
     }
 
+    # An op of several results whose inputs are all constants -> its
+    # results, computed once; each is folded where a ``getitem`` picks it.
+    results: Dict[Node, tuple] = {}
+
     def resolve(n: Node):
+        if n in results:
+            return results[n]
         return fetch_attr(model, n.target)
+
+    def drop_unread(n: Node):
+        """Erase ``n``, a constant this pass made, once nothing reads it,
+        and so in turn each such constant it read."""
+        if n not in producers or n.users:
+            return
+        inputs = n.all_input_nodes
+        if n.op == "get_attr":
+            delattr(model, n.target)
+        graph.erase_node(n)
+        del producers[n]
+        constants.discard(n)
+        results.pop(n, None)
+        for inp in inputs:
+            drop_unread(inp)
 
     for node in list(graph.nodes):
         if node.target is torch.ops.aten.full_like.default:
@@ -694,7 +784,27 @@ def fold_constant_generators(model: GraphModule):
         # Folding a dequantize offsets the benefit of quantizing the params.
         if node.target is torch.ops.quantized_ops.dequantize.default:
             continue
-        if not isinstance(getattr(node, "value", None), torch.Tensor):
+        # A weight convert left to run time stays quantized at run time.
+        if node.meta.get(RUN_TIME_WEIGHT_QUANTIZE):
+            continue
+        value = getattr(node, "value", None)
+        if isinstance(value, (tuple, list)):
+            if node.users and all(
+                user.target is operator.getitem for user in node.users
+            ):
+                producer = _producer_graph(node, producers)
+                try:
+                    results[node] = run_op(
+                        node.target,
+                        map_arg(node.args, resolve),
+                        map_arg(node.kwargs, resolve),
+                    )
+                except VALUE_DEPENDENT_SHAPE:
+                    results[node] = GraphModule(model, producer)()
+                producers[node] = producer
+                constants.add(node)
+            continue
+        if not isinstance(value, torch.Tensor):
             continue
         # A value written in place changes every run: folded, the write
         # would accumulate in the buffer that holds it.
@@ -718,8 +828,7 @@ def fold_constant_generators(model: GraphModule):
             # A stand-in has no values to size the result by (a boolean
             # mask's ``index``): the constant is computed now.
             const = GraphModule(model, producer)()
-        src = next((n.target for n in inputs), "const")
-        prefix = re.sub(r"_folded(_\d+)?$", "", str(src)) + "_folded"
+        prefix = _folded_name(node, inputs, results)
         with graph.inserting_before(node):
             attr = create_getattr_from_value(
                 model, graph, prefix, const, GraphModule(model, producer)
@@ -731,11 +840,7 @@ def fold_constant_generators(model: GraphModule):
         constants.add(attr)
         producers[attr] = producer
         for inp in inputs:
-            if inp in producers and not inp.users:
-                delattr(model, inp.target)
-                graph.erase_node(inp)
-                del producers[inp]
-                constants.discard(inp)
+            drop_unread(inp)
 
     graph.eliminate_dead_code()
     graph.lint()
@@ -1374,6 +1479,73 @@ def normalize_attention_operands(model: GraphModule) -> GraphModule:
     return model
 
 
+def reshape_vector_activations(model: GraphModule) -> GraphModule:
+    """Read each linear's and matmul's 1-D operand as a matrix.
+
+    A 1-D first operand of ``K`` elements is reshaped to one row
+    ``[1, K]``, a matmul's 1-D second operand to one column ``[K, 1]``,
+    each with its microscaling scale (``input_scale``, ``weight_scale``);
+    the result is reshaped back to its own shape. Every matrix op thus
+    reaches the planners with a row dim and a column dim.
+
+    Args:
+        model: The graph, rewritten in place.
+
+    Returns:
+        ``model``.
+
+    Raises:
+        NotImplementedError: A 1-D first operand carries an outlier CSR
+            (``A_data``), whose rows the rewrite does not regroup.
+    """
+    graph = model.graph
+    changed = False
+    reshape = torch.ops.aten.reshape.default
+    # Each operand's position and its scale's keyword.
+    operands = ((0, "input_scale"), (1, "weight_scale"))
+    for node in list(graph.nodes):
+        if not (is_linear(node) or is_matmul(node)):
+            continue
+        shape = list(node.value.shape)
+        reshaped = False
+        for position, scale_key in operands:
+            operand = node.args[position]
+            if operand.value.dim() != 1:
+                continue
+            if position == 0 and node.kwargs.get("A_data") is not None:
+                raise NotImplementedError(
+                    f"{node.name}: a 1-D activation with an outlier CSR"
+                )
+            scale = node.kwargs.get(scale_key)
+            for vector in (operand, scale):
+                if vector is None:
+                    continue
+                length = vector.value.shape[0]
+                matrix = [1, length] if position == 0 else [length, 1]
+                with graph.inserting_before(node):
+                    made = graph.call_function(reshape, (vector, matrix))
+                propagate_shape(made, model)
+                made.meta["dtype"] = vector.meta.get("dtype")
+                if vector is operand:
+                    node.update_arg(position, made)
+                else:
+                    node.update_kwarg(scale_key, made)
+            reshaped = True
+        if not reshaped:
+            continue
+        propagate_shape(node, model)
+        with graph.inserting_after(node):
+            result = graph.call_function(reshape, (node, shape))
+        node.replace_all_uses_with(result, lambda user: user is not result)
+        propagate_shape(result, model)
+        result.meta["dtype"] = node.meta.get("dtype")
+        changed = True
+    if changed:
+        graph.lint()
+        model.recompile()
+    return model
+
+
 # Ops that cast a tensor to another dtype.
 _CASTS = (torch.ops.aten._to_copy.default,)
 # Ops the control CPU runs, which computes them in float32: no unit of the
@@ -1399,18 +1571,198 @@ def _vector_fetch_broadcasts(source, shape, lanes) -> bool:
     return source.shape[-1] in (1, shape[-1])
 
 
-def read_expands_unexpanded(model: GraphModule, lanes: int) -> GraphModule:
-    """Have each elementwise ATen op read an ``expand`` operand as its source,
-    which the op broadcasts itself, so that no unit loads the expanded
-    tensor.
+_EXPAND = torch.ops.aten.expand.default
+_QUANTIZE = torch.ops.quantized_ops.quantize.default
+_DEQUANTIZE = torch.ops.quantized_ops.dequantize.default
+_QUANTIZE_MX = torch.ops.quantized_ops.quantize_mx.default
+# Ops that take a part of their input along one dim: the position of their
+# ``dim`` argument.
+_CUTS = {
+    torch.ops.aten.slice.Tensor: 1,
+    torch.ops.aten.select.int: 1,
+    torch.ops.aten.split.Tensor: 2,
+    torch.ops.aten.split_with_sizes.default: 2,
+}
+# The operands through which a GEMM reads its activation's outliers as a
+# CSR.
+_GEMM_CSR_OPERANDS = ("A_data", "A_indices", "A_indptr")
+# Each quantize op's stochastic rounding seed and codebooks, by position
+# and name: a codebook of more than one dim holds a row per head or per
+# group of channels.
+_QUANTIZE_OPERANDS = {
+    _QUANTIZE: ((7, "seed"), ((5, "qmap"), (6, "output_code"))),
+    _DEQUANTIZE: (None, ((5, "input_qmap"), (6, "output_qmap"))),
+    _QUANTIZE_MX: (
+        (8, "seed"),
+        ((1, "qmap"), (6, "scale_qmap"), (7, "output_code")),
+    ),
+}
 
-    An operand is read so when a vector fetch reads the broadcast
-    (``_vector_fetch_broadcasts``) and the op's result keeps its dtype; an
-    expand that spreads one element over part of a vector stays.  When
-    no other operand gives the result its shape, the op runs on the
+
+def _row_operands(node):
+    """Which operands ``node`` computes its result from row by row: a copy
+    of their rows along a dim gives a copy of the result's.
+
+    Returns:
+        ``(keys, whole)``: the operands' positions or keyword names, the
+        op's main input first, and the dims of the main input each result
+        element reads in full (a GEMM's contraction, a quantize's blocks,
+        the dim a cut takes a part of), along which a copy is not one of
+        the result's.  None for any other op, for a GEMM that stores its
+        activation or result transposed or reads the activation's outliers
+        as a CSR, and for a quantize that rounds stochastically or reads a
+        codebook of more than one dim.  A reshape or a permute is no such
+        op: it computes nothing on the copies, and a GEMM's load reads a
+        repeat through the views behind an expand (GQA's ``unsqueeze ->
+        expand -> reshape``, ``load_moves``).
+    """
+    target = node.target
+    if is_linear(node) or is_matmul(node):
+        layout = gemm_layout(node)
+        if (
+            layout.activation != "xc"
+            or layout.output != "xk"
+            or any(
+                node.kwargs.get(key) is not None for key in _GEMM_CSR_OPERANDS
+            )
+        ):
+            return None
+        return (0, "input_scale"), {-1}
+    if target in _QUANTIZE_OPERANDS:
+        seed, codebooks = _QUANTIZE_OPERANDS[target]
+        if seed is not None and get_arg_value(node, *seed) is not None:
+            return None
+        for key in codebooks:
+            codebook = get_arg_value(node, *key)
+            if isinstance(codebook, Node) and codebook.value.ndim > 1:
+                return None
+        if target is _QUANTIZE_MX:
+            return (0,), set(node.args[2])
+        # Without blocks a scale broadcasts as an elementwise operand.
+        if get_arg_value(node, 4, "block_size") is None:
+            return (0, 1, 2), set()
+        return (0, 1, 2), set(get_arg_value(node, 3, "axes"))
+    if target in _CUTS:
+        return (0,), {get_arg_value(node, _CUTS[target], "dim", 0)}
+    return None
+
+
+def _operand(node, key):
+    """``node``'s operand at position or keyword ``key``; None when it is
+    not given."""
+    if isinstance(key, str):
+        return node.kwargs.get(key)
+    return node.args[key] if key < len(node.args) else None
+
+
+def _set_operand(node, key, value):
+    """Make ``value`` ``node``'s operand at position or keyword ``key``."""
+    if isinstance(key, str):
+        node.update_kwarg(key, value)
+    else:
+        node.update_arg(key, value)
+
+
+def _copied_dims(expand):
+    """The dims along which ``expand`` copies its source, as a set; None for
+    an expand that adds dims to its source."""
+    source, shape = expand.args[0].value.shape, expand.value.shape
+    if len(source) != len(shape):
+        return None
+    return {dim for dim, (s, o) in enumerate(zip(source, shape)) if s != o}
+
+
+def _compute_on_sources(model, node) -> bool:
+    """Run ``node``, an op of ``_row_operands`` reading an ``expand`` as its
+    main input, on the expand's source, and expand its results instead.
+
+    It does so when every other row operand is an expand copying the same
+    dims, which it reads unexpanded too, or holds one element along each of
+    them, and none of them is a dim ``node`` reads whole, so each result
+    is the same along those dims.
+
+    Returns:
+        Whether ``node`` was rewritten.
+    """
+    rows = _row_operands(node)
+    if rows is None:
+        return False
+    keys, whole = rows
+    main = node.args[0]
+    if not isinstance(main, Node) or main.target is not _EXPAND:
+        return False
+    copied = _copied_dims(main)
+    rank = main.value.ndim
+    if not copied or copied & {dim % rank for dim in whole}:
+        return False
+    sources = {}
+    for key in keys:
+        operand = _operand(node, key)
+        if not isinstance(operand, Node):
+            continue
+        if operand.target is _EXPAND and _copied_dims(operand) == copied:
+            sources[key] = operand.args[0]
+            continue
+        shape = operand.value.shape
+        lead = rank - len(shape)
+        if any(dim >= lead and shape[dim - lead] != 1 for dim in copied):
+            return False
+    multiple = isinstance(node.value, (tuple, list))
+    results = list(node.users) if multiple else [node]
+    if multiple and any(r.target is not operator.getitem for r in results):
+        return False
+    original_args, original_kwargs = node.args, node.kwargs
+    originals = {result: result.value for result in [node, *results]}
+    for key, source in sources.items():
+        _set_operand(node, key, source)
+    for changed in dict.fromkeys([node, *results]):
+        propagate_shape(changed, model)
+    # Each result must hold one element where it held copies and keep every
+    # other dim: an operand ``_row_operands`` does not list may vary along a
+    # copied dim (a matmul's other operand along a batch dim), and the
+    # result then holds no copies.
+    for result in results:
+        new, old = result.value.shape, originals[result].shape
+        if (
+            len(new) != len(old)
+            or new == old
+            or any(n not in (o, 1) for n, o in zip(new, old))
+        ):
+            node.args, node.kwargs = original_args, original_kwargs
+            for changed, value in originals.items():
+                set_node_value(changed, value)
+            return False
+    graph = model.graph
+    for result in results:
+        with graph.inserting_after(result):
+            expanded = graph.call_function(
+                _EXPAND, (result, list(originals[result].shape))
+            )
+        propagate_shape(expanded, model)
+        result.replace_all_uses_with(
+            expanded, delete_user_cb=lambda user: user is not expanded
+        )
+    return True
+
+
+def read_expands_unexpanded(model: GraphModule, lanes: int) -> GraphModule:
+    """Have each op that gives the same result on every copy an ``expand``
+    makes compute on the expand's source, and each elementwise ATen op read
+    an ``expand`` operand as its source, which the op broadcasts itself, so
+    that no unit computes on copies or loads the expanded tensor.
+
+    An elementwise operand is read so when a vector fetch reads the
+    broadcast (``_vector_fetch_broadcasts``) and the op's result keeps its
+    dtype; an expand that spreads one element over part of a vector stays.
+    When no other operand gives the result its shape, the op runs on the
     sources and its result is expanded instead, for its readers to read
     unexpanded in turn: ``expand(c) / n`` of one element ``c`` computes
-    ``c / n`` once.
+    ``c / n`` once.  A GEMM, a quantize or dequantize, or a slice, select or
+    split reading an expand along dims it does not read whole runs on the
+    source likewise (``_compute_on_sources``): ``linear(expand(v))`` of one
+    row ``v`` is ``expand(linear(v))``.  The expand so moves down to the
+    first op that mixes in a tensor varying along its copies, or to the
+    graph's output.
 
     Args:
         model: The graph, shape-propagated, rewritten in place.
@@ -1423,13 +1775,16 @@ def read_expands_unexpanded(model: GraphModule, lanes: int) -> GraphModule:
     graph = model.graph
     unexpanded = 0
     for node in list(graph.nodes):
+        if node.op != "call_function":
+            continue
+        if _compute_on_sources(model, node):
+            unexpanded += 1
+            continue
         # An ATen op broadcasts its operands; a quantized op's or a prim's
         # operand shapes carry meaning of their own.
-        if (
-            node.op != "call_function"
-            or getattr(node.target, "namespace", None) != "aten"
-            or not is_elementwise_op(node)
-        ):
+        if getattr(
+            node.target, "namespace", None
+        ) != "aten" or not is_elementwise_op(node):
             continue
         original = node.value
         if not isinstance(original, torch.Tensor):

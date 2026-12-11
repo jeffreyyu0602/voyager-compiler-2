@@ -487,10 +487,10 @@ class RuntimeModel(ABC):
             alone decides every search and every merge.
         moving_loads: The target's DMA load of a kernel input does the data
             moves on it (``is_data_move``: a slice, a permute, a constant
-            pad) as it copies, so a kernel takes every such move on a value
-            it loads and a group reads a moved input as its load (fusion
-            README, Layout ops).  Off, a move stays a host op, but for the
-            ones every target takes (``_Grouping._matrix_views``).
+            pad) as it copies, so a group reads a moved input as its load
+            and its moves behind pointwise ops are lifted to its inputs
+            (fusion README, Layout ops).  Off, the target's planner says
+            which moves a kernel takes, the rest staying host ops.
     """
 
     bytes_break_ties = True
@@ -629,7 +629,7 @@ def within_tolerance(latency, fastest, tolerance):
     return latency <= fastest * (1.0 + tolerance)
 
 
-def pick(results, tolerance):
+def pick(results, tolerance, parts=None):
     """Which of the priced ``results`` wins?
 
     Among the results whose latency is within ``tolerance`` of the fastest
@@ -638,6 +638,12 @@ def pick(results, tolerance):
     equally fast however its operands are diced, so latency alone would buy
     any amount of traffic for the residue the model leaves behind.
 
+    Results priced as sums over parts (a fusion option: its merged kernel
+    and the kernels it leaves apart) are each compared with the fastest
+    over the parts on which the two differ, so a part both price alike
+    does not widen the tolerance.  Such a part adds the same to both sums,
+    so the fastest and the DRAM ranking are read off the sums.
+
     Args:
         results: What competes, each with a ``cost`` (a ``TileResult``, a
             priced merge).
@@ -645,6 +651,9 @@ def pick(results, tolerance):
             still win on traffic, as a fraction; ``None`` for a backend
             that optimizes latency alone, where the fastest wins and the
             first found of equally fast ones.
+        parts: For results priced as sums, a function giving a result's
+            parts, each mapped to its ``Cost``; ``None`` when each result
+            is priced whole (a tiling).
     """
     fastest = min(results, key=lambda result: result.cost.latency)
     if tolerance is None:
@@ -653,9 +662,30 @@ def pick(results, tolerance):
         result
         for result in results
         if within_tolerance(
-            result.cost.latency, fastest.cost.latency, tolerance
+            *_differing_latencies(result, fastest, parts), tolerance
         )
     ]
     return min(
         kept, key=lambda result: (result.cost.dram_bytes, result.cost.latency)
+    )
+
+
+def _differing_latencies(result, fastest, parts):
+    """The latencies of ``result`` and ``fastest`` that ``pick`` compares:
+    over the parts on which the two differ, each one's parts the other does
+    not price alike; their whole latencies when ``parts`` is ``None``."""
+    if parts is None:
+        return result.cost.latency, fastest.cost.latency
+    own, other = parts(result), parts(fastest)
+    return (
+        sum(
+            cost.latency
+            for part, cost in own.items()
+            if other.get(part) != cost
+        ),
+        sum(
+            cost.latency
+            for part, cost in other.items()
+            if own.get(part) != cost
+        ),
     )

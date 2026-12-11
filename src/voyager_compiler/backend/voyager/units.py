@@ -16,6 +16,8 @@ op's dtype, else the CPU runs it.  The vector unit takes its own dtype
 transfer, also the CPU's.
 """
 
+from typing import Optional
+
 import torch
 from torch._prims_common import (
     ELEMENTWISE_TYPE_PROMOTION_KIND,
@@ -24,14 +26,17 @@ from torch._prims_common import (
 from torch.fx import Node
 
 from voyager_compiler.codegen.node_info import (
+    is_data_move,
     is_float_cast,
     is_fully_connected,
     is_kernel_node,
     is_nop,
     is_pooling,
+    is_relayout_op,
     is_scalar_work,
     op_name,
     operand_kwargs,
+    permutation,
     produces_tensor,
 )
 from voyager_compiler.codegen.tiling import (
@@ -41,7 +46,10 @@ from voyager_compiler.codegen.tiling import (
 )
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value
-from voyager_compiler.hardware_config import float_accumulator
+from voyager_compiler.hardware_config import (
+    float_accumulator,
+    integer_accumulation,
+)
 from voyager_compiler.quantization import parse_dtype
 
 from .stages import vector_refusal
@@ -65,6 +73,7 @@ PE_LATENCY = 2
 MATRIX_COUNTER, VECTOR_COUNTER = "mu", "vu"
 
 _SPMM_CSR = torch.ops.quantized_ops.spmm_csr.default
+_PERMUTE = torch.ops.aten.permute.default
 _DEQUANTIZES = (
     torch.ops.quantized_ops.dequantize.default,
     torch.ops.quantized_ops.dequantize_mx.default,
@@ -136,8 +145,8 @@ def unit_of(op: Node, config, rows=None) -> OpUnit:
     Args:
         op: The op; a whole op before tiling, a tile op in a built nest.
         config: The build's ``AcceleratorConfig``: its
-            ``vector_unit_dtype``, ``accumulation_dtype`` and
-            ``matrix_input_dtypes``.
+            ``vector_unit_dtype``, ``accumulation_dtype``,
+            ``matrix_input_dtypes`` and ``vector_input_dtypes``.
         rows: The activation rows of the tile a GEMM runs on, for a planner
             pricing a tiling the graph does not hold yet; ``None`` reads
             them off ``op``'s activation.  Ignored for any other op.
@@ -278,15 +287,23 @@ def _dtype_refusal(op: Node, config):
     between the accumulation dtype and the vector unit's, either way, which
     the vector unit runs: it reads and writes the accumulation dtype too.
     A dequantize on a GEMM's output side runs on the vector unit only from
-    the accumulation dtype to the vector unit's (its stage 0); one on an
-    input side (``_reads_codes``), fused into the op that reads it, has no
-    dtype check.  Any other ``quantized_ops`` op, a
-    quantize included, is placed by its first operand's dtype: the rest are
-    its scales and tables.
+    the accumulation dtype to the vector unit's (its stage 0).  One on an
+    input side (``_reads_codes``) runs with the op that reads it, unless the
+    vector unit cannot decode its codes (``_undecodable_codes``) and no
+    matrix op reads it (``_decoding_matrix_op``), whose fetch would decode
+    them.  Any other ``quantized_ops`` op, a quantize included, is placed by
+    its first operand's dtype: the rest are its scales and tables.
     """
+    if op.target in _DEQUANTIZES and _reads_codes(op, config):
+        if _undecodable_codes(op, config) and _decoding_matrix_op(op) is None:
+            return (
+                f"{op.name} reads {op.args[0].name} in "
+                f"{op.args[0].meta['dtype']}, which the vector unit decodes "
+                f"only in {config.vector_input_dtypes} "
+                "(--vector_input_dtype), and no matrix op reads it"
+            )
+        return None
     if op.target in _DEQUANTIZES:
-        if _reads_codes(op, config):
-            return None
         source = _dtype_name(op.args[0])
         result = _value(op).dtype
         if (
@@ -314,6 +331,127 @@ def _dtype_refusal(op: Node, config):
                 f"{config.vector_unit_dtype} does not take"
             )
     return None
+
+
+def fusion_partner(op: Node, config) -> Optional[Node]:
+    """Which op must ``op`` share a kernel with on ``config``'s build, as
+    the hardware cannot pass the value between them through memory?  Voyager's
+    ``Backend.fusion_partner``; ``None`` when ``op`` has no such partner.
+
+    An op reading a GEMM's result in the build's integer accumulation dtype
+    (``integer_accumulation``), looking through views (``is_nop``), must
+    share the GEMM's kernel: the hardware cannot write that integer to
+    memory.  An input-side dequantize (``_reads_codes``) whose codes the
+    vector unit cannot decode (``_undecodable_codes``) must share the kernel
+    of the matrix op whose fetch decodes them (``_decoding_matrix_op``).  A
+    GEMM's result split into heads (``_stored_head_split``) is one fixed
+    pattern, whose store the output controller permutes: its dequantize
+    shares the GEMM's kernel, and its head permute the kernel of the op
+    ahead of the views.
+
+    Args:
+        op: A node of a graph before tiling.
+        config: The build's ``AcceleratorConfig``: its
+            ``accumulation_dtype`` and ``vector_input_dtypes``.
+    """
+    accumulation = integer_accumulation(config.accumulation_dtype)
+    for operand in op.all_input_nodes:
+        while is_nop(operand) and operand.all_input_nodes:
+            operand = operand.all_input_nodes[0]
+        if (
+            accumulation is not None
+            and is_gemm_op(operand)
+            and operand.meta.get("dtype") == accumulation
+        ):
+            return operand
+    if (
+        op.target in _DEQUANTIZES
+        and _reads_codes(op, config)
+        and _undecodable_codes(op, config)
+    ):
+        return _decoding_matrix_op(op)
+    if op.target in _DEQUANTIZES and op.users:
+        permute = next(iter(op.users))
+        while len(permute.users) == 1 and is_nop(permute):
+            permute = next(iter(permute.users))
+        chain = _stored_head_split(permute, config)
+        if chain is not None and chain[1] is op:
+            return chain[0]
+    chain = _stored_head_split(op, config)
+    if chain is not None:
+        return next(n for n in reversed(chain[:-1]) if not is_nop(n))
+    return None
+
+
+def _stored_head_split(permute: Node, config) -> Optional[list]:
+    """The chain ``GEMM -> dequantize -> views -> permute`` (the dequantize
+    optional) whose ``permute`` the output controller does as the GEMM's
+    result is stored: a head split, its two dims ahead of the last swapped,
+    the head (the last dim) a power of two and a whole number of
+    ``OC_DIMENSION`` beats (``MatrixPlanner.permute_kind``), and each node
+    ahead of the permute read by the next alone.  ``None`` when ``permute``
+    ends no such chain, or only renames dims of one element (a single
+    token's heads), which is no data move.
+
+    Returns:
+        The chain's nodes, the GEMM first.
+    """
+    if not is_data_move(permute) or permute.target is not _PERMUTE:
+        return None
+    value = _value(permute.args[0])
+    if value is None:
+        return None
+    shape = value.shape
+    rank = len(shape)
+    head_split = list(range(rank))
+    if rank < 3:
+        return None
+    head_split[-3], head_split[-2] = rank - 2, rank - 3
+    head = shape[-1]
+    if (
+        permutation(permute, rank) != head_split
+        or head & (head - 1)
+        or head % config.pe_array_size[1]
+    ):
+        return None
+    chain, node = [permute], permute.args[0]
+    while is_nop(node) and len(node.users) == 1:
+        chain.insert(0, node)
+        node = node.args[0]
+    if node.target in _DEQUANTIZES and len(node.users) == 1:
+        chain.insert(0, node)
+        node = node.args[0]
+    if not is_gemm_op(node) or is_conv2d(node) or len(node.users) != 1:
+        return None
+    return [node] + chain
+
+
+def _undecodable_codes(op: Node, config) -> bool:
+    """Does input-side dequantize ``op`` (``_reads_codes``) read codes in a
+    dtype the vector unit of ``config``'s build cannot decode: one its
+    ``vector_input_dtypes`` does not list?  False for a build listing none,
+    whose vector unit is taken to decode every dtype."""
+    listed = config.vector_input_dtypes
+    return listed is not None and op.args[0].meta["dtype"] not in listed
+
+
+def _decoding_matrix_op(op: Node) -> Optional[Node]:
+    """The GEMM whose fetch decodes the codes dequantize ``op`` reads: the
+    first, in program order, that reads ``op``'s value through relayouts
+    (``is_relayout_op``: views, repeats) and data moves (``is_data_move``:
+    transposes), which a matrix op's load folds into its addressing
+    (``weight_transforms``); ``None`` when no GEMM reads it so."""
+    readers, pending = [], list(op.users)
+    while pending:
+        user = pending.pop()
+        if is_relayout_op(user) or is_data_move(user):
+            pending.extend(user.users)
+        elif is_gemm_op(user):
+            readers.append(user)
+    if len(readers) < 2:
+        return readers[0] if readers else None
+    order = {node: i for i, node in enumerate(op.graph.nodes)}
+    return min(readers, key=order.__getitem__)
 
 
 def _computed_dtypes(op: Node) -> list:

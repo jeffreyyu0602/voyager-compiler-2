@@ -198,6 +198,8 @@ _SLICE = torch.ops.aten.slice.Tensor
 _CAT = torch.ops.aten.cat.default
 _PAD = torch.ops.aten.constant_pad_nd.default
 _PERMUTE = torch.ops.aten.permute.default
+_QUANTIZE = torch.ops.quantized_ops.quantize.default
+_QUANTIZE_MX = torch.ops.quantized_ops.quantize_mx.default
 
 # The shape ops that name their output shape outright.
 _VIEW_OPS = (torch.ops.aten.view.default, torch.ops.aten.reshape.default)
@@ -813,7 +815,8 @@ def _restate(
     shapes?  If so, restate it for them.
 
     Each argument still holds its traced elements row-major.  A named dim
-    moves to its counterpart (``_moved_dim``); a norm's normalized shape
+    moves to its counterpart (``_moved_dim``), the same one in every piece
+    of a cat, whose pieces agree on every other dim; a norm's normalized shape
     becomes the shortest suffix with as many elements, kept as traced if the
     norm is affine; a blocked (de)quantize must keep the dims its scale spans,
     and an outlier quantize its last two (the CSR rows); an expand, an
@@ -851,9 +854,22 @@ def _restate(
         return True
     if target in (_SLICE, _CAT):
         # The dim a slice cuts or a cat joins keeps its extent and what
-        # follows it.
-        dim = _moved_dim(get_arg_value(node, 1, "dim", 0), old_in, new_in)
-        if dim is None:
+        # follows it, at one dim of every piece of a cat, and the pieces
+        # agree on every other dim.
+        written = get_arg_value(node, 1, "dim", 0)
+        pieces = len(args[0]) if target is _CAT else 1
+        dims = {
+            _moved_dim(written, tuple(old), tuple(new))
+            for old, new in zip(old_shapes[:pieces], new_shapes[:pieces])
+        }
+        if len(dims) != 1 or None in dims:
+            return False
+        (dim,) = dims
+        others = {
+            tuple(new[: dim % len(new)]) + tuple(new[dim % len(new) + 1 :])
+            for new in new_shapes[:pieces]
+        }
+        if len(others) != 1:
             return False
         args[1:2] = [dim]
     elif target is torch.ops.aten.permute.default:
@@ -1887,19 +1903,56 @@ def _on_input(value: fx.Node) -> bool:
     return value.op in ("placeholder", "get_attr")
 
 
+def _is_per_tensor_quantize(op: fx.Node) -> bool:
+    """Whether ``op`` is a quantize every element of which reads its input's
+    element at its own position and nothing positional else: one scale and
+    at most one zero point of one element, no block, and no seed (a seeded,
+    stochastic rounding draws per position).  Its lookup tables are indexed
+    by value, not by position."""
+    if op.op != "call_function" or op.target is not _QUANTIZE:
+        return False
+    scale = get_arg_value(op, 1, "scale")
+    zero_point = get_arg_value(op, 2, "zero_point")
+    return (
+        all(
+            not isinstance(value, fx.Node) or math.prod(value.shape) == 1
+            for value in (scale, zero_point)
+        )
+        and get_arg_value(op, 3, "axes") is None
+        and get_arg_value(op, 4, "block_size") is None
+        and get_arg_value(op, 7, "seed") is None
+    )
+
+
+def _lift_operands(op: fx.Node):
+    """The operands a move behind ``op`` is taken onto when lifted over it,
+    or ``None`` when no move lifts over ``op``: every operand of a pointwise
+    op a view commutes with (``commutes_with_views``), and the input alone of
+    a per-tensor quantize (``_is_per_tensor_quantize``), whose scale and
+    tables every element reads alike and so stay as they are."""
+    if op.op != "call_function":
+        return None
+    if commutes_with_views(op):
+        return op.all_input_nodes
+    if _is_per_tensor_quantize(op):
+        return [op.args[0]]
+    return None
+
+
 def _lifts_to_inputs(value: fx.Node, rank: int) -> bool:
     """Whether a move of a ``rank``-d value behind ``value`` reaches the
-    group's inputs when lifted over it: ``value`` is a pointwise op a view
-    commutes with (``commutes_with_views``) of that rank, read by one op alone,
-    and so is each operand not on a group input (``_on_input``), down to the
-    inputs."""
+    group's inputs when lifted over it: ``value`` is an op a move lifts over
+    (``_lift_operands``) of that rank, read by one op alone, and so is each
+    operand the move is taken onto that is not on a group input
+    (``_on_input``), down to the inputs."""
     if _on_input(value):
         return True
-    if value.op != "call_function" or not commutes_with_views(value):
+    operands = _lift_operands(value)
+    if operands is None:
         return False
     if len(value.users) != 1 or len(value.shape) != rank:
         return False
-    return all(_lifts_to_inputs(arg, rank) for arg in value.all_input_nodes)
+    return all(_lifts_to_inputs(arg, rank) for arg in operands)
 
 
 def _moved_operand(
@@ -1948,26 +2001,29 @@ def _moved_operand(
 
 
 def _lift_move(child: fx.GraphModule, move: fx.Node) -> None:
-    """Take ``move``, a slice or permute of a pointwise op's result, onto the
-    op's operands (``_moved_operand``), and on through each operand that is a
-    pointwise op, down to the group's inputs: the op then computes the moved
-    value."""
+    """Take ``move``, a slice or permute of the result of an op a move lifts
+    over, onto the op's operands it moves (``_lift_operands``,
+    ``_moved_operand``), and on through each such operand that is an op a
+    move lifts over, down to the group's inputs: the op then computes the
+    moved value."""
     graph = child.graph
     op = move.args[0]
     rank = len(op.shape)
+    lifted_onto = set(_lift_operands(op))
     # Each operand taken through the move once, however often the op reads it,
-    # and the moves made on operands that are pointwise ops of the group.
+    # and the moves made on operands that are ops of the group.
     taken, onward = {}, []
 
     def moved(operand):
+        if operand not in lifted_onto:
+            return operand
         if operand in taken:
             return taken[operand]
         new = _moved_operand(graph, move, operand, rank)
         taken[operand] = new
         if (
             isinstance(operand, fx.Node)
-            and operand.op == "call_function"
-            and commutes_with_views(operand)
+            and _lift_operands(operand) is not None
             and new.target in (_PERMUTE, _SLICE)
         ):
             onward.append(new)
@@ -1981,16 +2037,103 @@ def _lift_move(child: fx.GraphModule, move: fx.Node) -> None:
     move.replace_all_uses_with(lifted)
     graph.erase_node(move)
     graph.erase_node(op)
+    _keep_name(lifted, op)
     for new in onward:
         _lift_move(child, new)
 
 
+def _keep_name(new: fx.Node, old: fx.Node) -> None:
+    """Name ``new``, which stands for ``old`` now erased, as ``old`` was:
+    the op keeps its name through a lift, so the kernel's record and its
+    committed graph name the same ops."""
+    new.name = old.name
+
+
+def _block_quantize_lifts(op: fx.Node) -> bool:
+    """Whether a permute lifts over ``op``, a block quantize
+    (``quantize_mx``): its scales and its codes are each read by one permute
+    alone, the same one, which moves elements, and its input is a group
+    input, which its load then reads permuted, or is read by it alone,
+    behind ops a move lifts over (``_lifts_to_inputs``).  The permute
+    renumbers the block axis, and the quantize's tables are indexed by
+    value, so they stay as they are; a seeded (stochastic) rounding, which
+    draws per position, and a global scale of more than one element, which
+    follows positions, keep it."""
+    if op.op != "call_function" or op.target is not _QUANTIZE_MX:
+        return False
+    if get_arg_value(op, 8, "seed") is not None:
+        return False
+    global_scale = get_arg_value(op, 9, "global_scale")
+    if isinstance(global_scale, fx.Node) and math.prod(global_scale.shape) > 1:
+        return False
+    results = list(op.users)
+    getitems = all(result.target is operator.getitem for result in results)
+    if len(results) != 2 or not getitems:
+        return False
+    readers = [list(result.users) for result in results]
+    if any(len(users) != 1 for users in readers):
+        return False
+    moves = [users[0] for users in readers]
+    if any(move.target is not _PERMUTE for move in moves):
+        return False
+    source = op.args[0]
+    rank = len(source.shape)
+    orders = {tuple(permutation(move, rank)) for move in moves}
+    if len(orders) != 1 or not is_data_move(moves[0]):
+        return False
+    if _on_input(source):
+        return True
+    return len(source.users) == 1 and _lifts_to_inputs(source, rank)
+
+
+def _lift_over_block_quantize(child: fx.GraphModule, op: fx.Node) -> None:
+    """Take the permute behind ``op``, a block quantize whose results are
+    permuted alike (``_block_quantize_lifts``), onto its input, and on through
+    the ops behind it a move lifts over (``_lift_move``): the quantize then
+    blocks the permuted input along its block axis renumbered, and its
+    results are the permuted ones."""
+    graph = child.graph
+    getitems = sorted(op.users, key=lambda result: result.args[1])
+    moves = [next(iter(result.users)) for result in getitems]
+    source = op.args[0]
+    rank = len(source.shape)
+    order = permutation(moves[0], rank)
+    axes = [order.index(axis % rank) for axis in get_arg_value(op, 2, "axes")]
+    with graph.inserting_before(moves[0]):
+        moved = _moved_operand(graph, moves[0], source, rank)
+        args, kwargs = (moved, *op.args[1:]), dict(op.kwargs)
+        if "axes" in kwargs:
+            kwargs["axes"] = axes
+        else:
+            args = (*args[:2], axes, *args[3:])
+        lifted = graph.call_function(op.target, args, kwargs)
+        lifted.meta = dict(op.meta)
+        propagate_shape(lifted)
+        new_getitems = []
+        for old, move in zip(getitems, moves):
+            new = graph.call_function(operator.getitem, (lifted, old.args[1]))
+            new.meta = dict(old.meta)
+            propagate_shape(new)
+            move.replace_all_uses_with(new)
+            new_getitems.append(new)
+    for node in (*moves, *getitems, op):
+        graph.erase_node(node)
+    _keep_name(lifted, op)
+    for old, new in zip(getitems, new_getitems):
+        _keep_name(new, old)
+    if _lift_operands(source) is not None and moved.target is _PERMUTE:
+        _lift_move(child, moved)
+
+
 def _lift_moves(child: fx.GraphModule) -> int:
     """Lift each slice, and each permute that moves elements, behind
-    pointwise ops to the group's inputs, where the inputs' loads do it (fusion
-    README, One loop per kernel, step 4): every tensor operand of the ops it
-    passes takes the move.  A move is lifted only when it reaches the group's
-    inputs (``_lifts_to_inputs``); otherwise it stays where the graph puts it.
+    pointwise ops and per-tensor quantizes to the group's inputs, where the
+    inputs' loads do it (fusion README, One loop per kernel, step 1): every
+    operand of the ops it passes that follows positions takes the move
+    (``_lift_operands``).  A permute of both results of a block quantize
+    lifts over it too (``_block_quantize_lifts``).  A move is lifted only
+    when it reaches the group's inputs (``_lifts_to_inputs``); otherwise it
+    stays where the graph puts it.
 
     Returns:
         How many moves were lifted.
@@ -2007,9 +2150,15 @@ def _lift_moves(child: fx.GraphModule) -> int:
     lifted = 0
     while True:
         move = next(filter(liftable, child.graph.nodes), None)
-        if move is None:
-            break
-        _lift_move(child, move)
+        if move is not None:
+            _lift_move(child, move)
+        else:
+            quantize = next(
+                filter(_block_quantize_lifts, child.graph.nodes), None
+            )
+            if quantize is None:
+                break
+            _lift_over_block_quantize(child, quantize)
         lifted += 1
     if lifted:
         child.graph.lint()

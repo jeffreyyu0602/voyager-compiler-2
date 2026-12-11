@@ -10,7 +10,6 @@ from voyager_compiler.hardware_config import (
     DEFAULT_DRAM_SIZE_GB,
     DEFAULT_FREQUENCY_GHZ,
     DEFAULT_INPUT_BUFFER_SIZE,
-    DEFAULT_PARAMS_QUEUE_DEPTH,
     DEFAULT_PE_ARRAY_SIZE,
     DEFAULT_SCRATCHPAD_OFFSET,
     DEFAULT_WEIGHT_BUFFER_SIZE,
@@ -74,8 +73,8 @@ def model_dtype(args) -> torch.dtype:
 
 def _dtype_name(name):
     """A dtype name, as given (``--accumulation_dtype``,
-    ``--matrix_input_dtype``), once it names a PyTorch or a quantized dtype
-    (``parse_dtype``)."""
+    ``--matrix_input_dtype``, ``--vector_input_dtype``), once it names a
+    PyTorch or a quantized dtype (``parse_dtype``)."""
     try:
         parse_dtype(name)
     except ValueError as error:
@@ -478,13 +477,6 @@ def add_compile_args(parser=None):
         default=DEFAULT_FREQUENCY_GHZ,
         help="Clock frequency in GHz (with --dram_bandwidth -> bytes/cycle).",
     )
-    parser.add_argument(
-        "--params_queue_depth",
-        type=int,
-        default=DEFAULT_PARAMS_QUEUE_DEPTH,
-        help="Passes a unit holds queued but not started; the CPU's dispatch "
-        "of one more blocks until the oldest starts (the latency estimate).",
-    )
 
     # -- data layout + hardware unrolling -----------------------------------
     add_layout_args(parser)
@@ -503,6 +495,15 @@ def add_compile_args(parser=None):
         "--activation and --weight name them (bfloat16, fp8_e4m3, int8, "
         "lut4_to_int6, ...): a GEMM reading an operand in another runs on "
         "the control CPU.",
+    )
+    parser.add_argument(
+        "--vector_input_dtype",
+        nargs="+",
+        type=_dtype_name,
+        help="The quantized dtypes the vector unit reads codes in, named as "
+        "--activation and --residual name them (fp8_e4m3_ieee, fp8_e5m3, "
+        "int1, ...): a vector op reading codes in another is an error.  "
+        "Unset, the vector unit's reads are not checked.",
     )
     parser.add_argument(
         "--vector_unit_width",
