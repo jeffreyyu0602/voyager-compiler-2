@@ -5,18 +5,18 @@ builders; the rest of the pipeline is the same for every target.
 """
 
 from dataclasses import dataclass, field
-from typing import Callable, Mapping, Optional
+from typing import Callable, Mapping, Optional, Tuple
 
-from torch.fx import GraphModule, Node
+from torch.fx import Graph, GraphModule, Node
 
 from voyager_compiler.codegen.bufferize import BuilderRule
-from voyager_compiler.codegen.tiling import OpUnit
+from voyager_compiler.codegen.tiling import FusionGroup, OpUnit
 
 
-def no_fusion_partner(op: Node) -> Optional[Node]:
-    """The fusion partner of a target whose units pass every value through
-    memory: ``None`` for every ``op``."""
-    return None
+def no_fusion_groups(graph: Graph) -> Tuple[FusionGroup, ...]:
+    """The fusion groups of a target whose units pass every value through
+    memory and build no fixed pattern: none for any ``graph``."""
+    return ()
 
 
 def no_reduction_width(op: Node) -> int:
@@ -80,13 +80,14 @@ class Backend:
             ``decompositions`` or tabulates it when it can
             (``fold_constant_generators``), op fusion keeps it out of every
             kernel, and bufferization leaves it whole in DRAM.
-        fusion_partner: Which op an op must share a kernel with, as the
-            target cannot pass the value between them through memory or
-            builds the two as one fixed pattern, or ``None``: a pure
-            function of the op as it stands in its graph before grouping.
-            Op fusion merges each such pair before any merge chosen by cost
-            and before any load takes a move; a partner that is a data
-            move is taken by the other op's kernel.
+        fusion_groups: The groups of nodes the target builds as one
+            kernel (``FusionGroup``), in program order: a pure function of
+            a graph before grouping.  Op fusion builds each group as one
+            kernel, its views and data moves taken by its loads and
+            stores, before any merge chosen by cost and before any load
+            takes a move.  A mandatory group it cannot build is an error;
+            any other is recorded as refused and its ops left to the
+            ordinary merges.
         cpu_holds_scalars: Whether the control CPU keeps a one-element
             result it computes, and only ops read, in a local variable of
             its program, which the IR names as a scalar; False for a
@@ -122,7 +123,7 @@ class Backend:
 
     builders: tuple[BuilderRule, ...]
     unit_of: Callable[[Node], OpUnit]
-    fusion_partner: Callable[[Node], Optional[Node]] = no_fusion_partner
+    fusion_groups: Callable[[Graph], Tuple[FusionGroup, ...]] = no_fusion_groups
     cpu_holds_scalars: bool = False
     decompositions: Mapping[object, Callable] = field(default_factory=dict)
     reduction_width: Callable[[Node], int] = no_reduction_width

@@ -1518,6 +1518,26 @@ def _tensor_readers(call_node: fx.Node, counts: Sequence[int]) -> list:
     return readers
 
 
+def _view_meta(node: fx.Node) -> dict:
+    """The meta a parent-side view of ``node``'s value starts from: a
+    shallow copy of ``node``'s (a deepcopy would touch a FakeTensor
+    ``val``), without the facts that make ``node`` a kernel (its tiling,
+    submodule, normalization and linked results), which a view is not."""
+    # Local import: subgraph and the tiling package import this module.
+    from voyager_compiler.codegen.subgraph import NORMALIZED_META
+    from voyager_compiler.codegen.tiling.runtime_model import (
+        LINKED_RESULTS_META,
+    )
+
+    kernel_meta = {
+        "tile_result",
+        "submodule",
+        NORMALIZED_META,
+        LINKED_RESULTS_META,
+    }
+    return {k: v for k, v in node.meta.items() if k not in kernel_meta}
+
+
 def _restore_outputs(
     parent: fx.GraphModule,
     call_node: fx.Node,
@@ -1567,8 +1587,7 @@ def _restore_outputs(
         op = relayout_op if node.value.is_contiguous() else _RESHAPE
         with parent.graph.inserting_after(node):
             restored = parent.graph.call_function(op, (node, list(external)))
-        # Shallow copy: a deepcopy would touch a FakeTensor ``val``.
-        restored.meta = dict(node.meta)
+        restored.meta = _view_meta(node)
         propagate_shape(restored, parent)
         for user in users:
             user.replace_input_with(node, restored)
@@ -1638,7 +1657,7 @@ class _ParentSlice:
         node = parent.graph.call_function(
             _SLICE, (self.arg, self.dim, self.start, self.end)
         )
-        node.meta = dict(self.arg.meta)
+        node.meta = _view_meta(self.arg)
         propagate_shape(node, parent)
         return node
 
@@ -2099,7 +2118,11 @@ def _lift_over_block_quantize(child: fx.GraphModule, op: fx.Node) -> None:
     rank = len(source.shape)
     order = permutation(moves[0], rank)
     axes = [order.index(axis % rank) for axis in get_arg_value(op, 2, "axes")]
-    with graph.inserting_before(moves[0]):
+    # Ahead of the first move in program order: either result's reader may
+    # come first, and both read the lifted quantize.
+    position = {node: index for index, node in enumerate(graph.nodes)}
+    first = min(moves, key=position.__getitem__)
+    with graph.inserting_before(first):
         moved = _moved_operand(graph, moves[0], source, rank)
         args, kwargs = (moved, *op.args[1:]), dict(op.kwargs)
         if "axes" in kwargs:
@@ -2552,8 +2575,7 @@ def _normalized(
             view = parent.graph.call_function(
                 _RELAYOUT_OPS[method], (args[index], list(views[placeholder]))
             )
-            # Shallow copy: a deepcopy would touch a FakeTensor ``val``.
-            view.meta = dict(args[index].meta)
+            view.meta = _view_meta(args[index])
             propagate_shape(view, parent)
             args[index] = view
     call_node.args = tuple(args)

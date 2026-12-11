@@ -643,9 +643,15 @@ def _moves_from(kernel, first):
 
 def _only_reader(kernel, node):
     """The one node of ``kernel`` that reads ``node``, as its first operand;
-    ``None`` when there is no such single reader."""
+    ``None`` when there is no such single reader, or when ``node`` is a
+    kernel result, which the kernel's output reads as well: a load that
+    moved it on would leave it unwritten."""
     readers = kernel.readers(node)
-    if len(readers) != 1 or readers[0].args[0] is not node:
+    if (
+        node in kernel.results
+        or len(readers) != 1
+        or readers[0].args[0] is not node
+    ):
         return None
     return readers[0]
 
@@ -675,17 +681,13 @@ def _repeat_run(kernel, first):
 
 def _chain_from(kernel, first, takes):
     """``first``, then each node ``takes`` accepts that alone reads the one
-    before it, in order."""
+    before it (``_only_reader``), in order."""
     chain = [first]
     while True:
-        readers = kernel.readers(chain[-1])
-        if (
-            len(readers) != 1
-            or not takes(readers[0])
-            or readers[0].args[0] is not chain[-1]
-        ):
+        reader = _only_reader(kernel, chain[-1])
+        if reader is None or not takes(reader):
             return chain
-        chain.append(readers[0])
+        chain.append(reader)
 
 
 def _composed_load(kernel, placeholder, chain, runs):

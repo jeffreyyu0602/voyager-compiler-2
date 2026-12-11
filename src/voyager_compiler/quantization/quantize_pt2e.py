@@ -723,6 +723,12 @@ _OUT_DTYPE_TWINS = {
     torch.ops.aten.linear.default: torch.ops.quantized_ops.linear.default,
     torch.ops.aten.matmul.default: torch.ops.quantized_ops.matmul.default,
 }
+# The quantizes whose codes a GEMM reads, each giving its codes in the float
+# dtype of its input.
+_CODE_QUANTIZES = (
+    torch.ops.quantized_ops.quantize.default,
+    torch.ops.quantized_ops.quantize_mx.default,
+)
 
 
 def matrix_result_dtype(
@@ -890,7 +896,10 @@ class _ValueWalk:
 
     def settle_operands(self, node: Node) -> None:
         """Cast down, right before ``node``, each operand in a float wider
-        than another's when PyTorch refuses ``node`` on their mix."""
+        than another's when PyTorch refuses ``node`` on their mix.  An
+        operand holding codes (a quantized ``meta["dtype"]``) is narrowed
+        where they are made instead (``narrow_codes``), so ``node`` reads
+        the codes themselves."""
         floats = [
             n
             for n in node.all_input_nodes
@@ -908,6 +917,9 @@ class _ValueWalk:
         for operand in floats:
             if self.value(operand).dtype == narrow:
                 continue
+            if isinstance(operand.meta.get("dtype"), str):
+                self.narrow_codes(operand, narrow)
+                continue
             with graph.inserting_before(node):
                 cast = graph.call_function(
                     torch.ops.aten._to_copy.default,
@@ -917,6 +929,46 @@ class _ValueWalk:
             with self.mode:
                 cast.meta["val"] = self.value(operand).to(narrow)
             node.replace_input_with(operand, cast)
+
+    def narrow_codes(self, codes: Node, narrow: torch.dtype) -> None:
+        """Have the quantize making ``codes`` quantize its input cast down to
+        ``narrow``, the float the model computes that value in, so its codes
+        come in ``narrow``; the ops the walk computed on them are settled
+        (``settle_operands``) and computed again.
+
+        Raises:
+            NotImplementedError: No quantize makes ``codes`` through
+                views (a constant stored quantized).
+        """
+        # Back through the result pick and the views of the codes, which
+        # keep their quantized dtype, to the quantize.
+        quantize = codes
+        while quantize.target not in _CODE_QUANTIZES:
+            source = quantize.args[0] if quantize.args else None
+            if not isinstance(source, Node) or (
+                quantize.target is not operator.getitem
+                and source.meta.get("dtype") != codes.meta["dtype"]
+            ):
+                raise NotImplementedError(
+                    f"{codes.name} holds {codes.meta['dtype']} codes in a "
+                    f"float wider than {narrow}, and no quantize makes them "
+                    "through views: narrowing them is not built"
+                )
+            quantize = source
+        source = quantize.args[0]
+        with self.module.graph.inserting_before(quantize):
+            cast = self.module.graph.call_function(
+                torch.ops.aten._to_copy.default, (source,), {"dtype": narrow}
+            )
+        with self.mode:
+            cast.meta["val"] = self.value(source).to(narrow)
+        quantize.replace_input_with(source, cast)
+        changed = {cast}
+        for op in self.ops():
+            if op in self.computed and changed.intersection(op.all_input_nodes):
+                self.settle_operands(op)
+                self.compute(op)
+                changed.add(op)
 
 
 def _refuses_mixed_floats(target, args, kwargs) -> bool:

@@ -14,6 +14,7 @@ from enum import IntEnum
 from typing import Callable, NamedTuple, Optional, Tuple
 
 import torch
+from torch.fx import Node
 
 # The unit a backend's ``unit_of`` names for an op the control CPU runs.  A
 # pass the CPU runs records no units (``Pass.units`` is empty).
@@ -25,6 +26,23 @@ HOST_UNIT = "cpu"
 # scratch tile another unit reads while stores lag, so its writer fills one
 # while that reader drains the other.
 PING_PONG_SLOTS = 2
+
+
+class FusionGroup(NamedTuple):
+    """Nodes a target builds in one kernel, as a backend's
+    ``fusion_groups`` gives them.
+
+    Attributes:
+        nodes: Every node of the group in program order: its ops and the
+            views and data moves between and behind them.
+        mandatory: Whether the target cannot build the ops apart (a value
+            it cannot pass through memory), so a group fusion cannot build
+            is an error; else the group is one fusion leaves to its ordinary
+            merges when it cannot build it.
+    """
+
+    nodes: Tuple[Node, ...]
+    mandatory: bool
 
 
 class OpUnit(NamedTuple):

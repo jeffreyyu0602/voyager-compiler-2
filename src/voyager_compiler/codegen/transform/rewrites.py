@@ -179,6 +179,7 @@ def slice_split_pieces(model: GraphModule) -> None:
                     _SLICE, (source, dim, start, start + extents[index])
                 )
             window.meta = dict(piece.meta)
+            propagate_shape(window)
             piece.replace_all_uses_with(window)
             graph.erase_node(piece)
         graph.erase_node(split)

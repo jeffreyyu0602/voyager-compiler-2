@@ -1350,7 +1350,8 @@ class Planner(PassPlanner):
         Read by several ops, it is computed again at the head of each
         other reader's pass when its ops and that reader fit one
         pipeline, as the toolchain's own softmax and layer norm do; a
-        reader it does not fit makes it a buffer.
+        reader it does not fit, or whose pass already computes another
+        of its operands again, makes it a buffer.
         """
         kernel = self.kernel
         if self._needs_buffer(value, draft):
@@ -1374,6 +1375,13 @@ class Planner(PassPlanner):
                 continue
             if any(self.fetched_window(a) for a in reader.all_input_nodes):
                 # The reader's pass opens on the slice it reads.
+                return False
+            if any(
+                operand is not value and operand in self._recomputed
+                for operand in reader.all_input_nodes
+            ):
+                # The reader's pass computes another operand again at its
+                # head, and its pipeline carries one value.
                 return False
             pipeline = Pipeline()
             last_axis = blocks_along_last_axis(kernel, reader)

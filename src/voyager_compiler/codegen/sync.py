@@ -43,7 +43,7 @@ import logging
 import math
 import operator
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
@@ -125,6 +125,29 @@ _UNKNOWN, _TENSOR = object(), object()
 
 class SyncError(ValueError):
     """A layer the pass cannot synchronize; the message names the layer."""
+
+
+def _stores(node: Node) -> Tuple[List[Node], List[Node]]:
+    """Which ``insert``s store ``node``'s value, and which other ops read it?
+
+    The value is followed through ``getitem`` and view wrappers
+    (``is_nop``), so an ``insert`` of a reshape of ``node`` stores it too.
+
+    Returns:
+        ``(inserts, readers)``: the ``insert``s whose source is ``node`` or
+        a view of it, and the other ops reading ``node`` or such a view.
+    """
+    inserts, readers, stack = [], [], [node]
+    while stack:
+        value = stack.pop()
+        for user in value.users:
+            if user.target is _INSERT and user.args[0] is value:
+                inserts.append(user)
+            elif user.target is operator.getitem or is_nop(user):
+                stack.append(user)
+            else:
+                readers.append(user)
+    return inserts, readers
 
 
 @dataclass
@@ -665,21 +688,19 @@ class _Layer:
 
     def _inserts(self, node) -> List[Node]:
         """The ``insert``s storing ``node``'s results, through ``getitem``
-        and view wrappers."""
-        inserts, stack = [], [node]
-        while stack:
-            n = stack.pop()
-            for user in n.users:
-                if user.target is _INSERT and user.args[0] is n:
-                    inserts.append(user)
-                elif user.target is operator.getitem or is_nop(user):
-                    stack.append(user)
-                else:
-                    raise SyncError(
-                        f"{self.name}: {user.name} reads {node.name}'s value "
-                        f"without a store; a dispatch's result leaves it "
-                        f"through voyager.insert"
-                    )
+        and view wrappers.
+
+        Raises:
+            SyncError: Another op reads the result: a dispatch's result
+                leaves it only through an ``insert``.
+        """
+        inserts, readers = _stores(node)
+        if readers:
+            raise SyncError(
+                f"{self.name}: {readers[0].name} reads {node.name}'s value "
+                f"without a store; a dispatch's result leaves it through "
+                f"voyager.insert"
+            )
         return sorted(inserts, key=self.order.__getitem__)
 
     def _module_ops(self, sub, operands):
@@ -1376,11 +1397,7 @@ class _Layer:
             reads, written = [], [node.args[0]]
         else:
             reads = node.all_input_nodes
-            written = [node] + [
-                user.args[1]
-                for user in node.users
-                if user.target is _INSERT and user.args[0] is node
-            ]
+            written = [node] + [insert.args[1] for insert in _stores(node)[0]]
         p = _Pass(
             None,
             [a for a in (self._access(n, region) for n in reads) if a],

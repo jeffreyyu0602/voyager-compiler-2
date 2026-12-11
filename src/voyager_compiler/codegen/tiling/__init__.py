@@ -52,6 +52,7 @@ from voyager_compiler.codegen.tiling.matrix_search import (
 )
 from voyager_compiler.codegen.tiling.pass_list import (
     HOST_UNIT,
+    FusionGroup,
     PING_PONG_SLOTS,
     InputSpec,
     Instruction,
@@ -147,6 +148,7 @@ __all__ = [
     "INPUT_DIMS",
     "InputSpec",
     "LoadMove",
+    "FusionGroup",
     "Instruction",
     "LINKED_RESULTS_META",
     "Loop",

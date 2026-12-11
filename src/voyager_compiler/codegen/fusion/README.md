@@ -129,7 +129,10 @@ it is (`slice_split_pieces`, in `transform()`).
   The kernel takes the longest part of the chain from the value's source to its
   op (moves, views and repeats) that the target's planner has a pass list and a
   fitting tiling with, trying the parts that start at a move or a repeat,
-  longest first; the nodes ahead of the part taken stay host ops.
+  longest first; the nodes ahead of the part taken stay host ops. The kernel
+  keeps what it took only when the merge rule keeps it against the kernel
+  without the moves plus their host copies, so a take that slows the kernel
+  beyond the tolerance is given back.
   `relu(x.permute(1, 0, 2).reshape(32, 4096))` is one kernel whose load does the
   permute; `relu(a) + a.t()` is one kernel that loads `a` twice. With
   `pad → GQA repeat → matmul`, where a load cannot do the pad, the matmul still
@@ -244,19 +247,24 @@ it is (`slice_split_pieces`, in `transform()`).
   block, rounded to whole scale blocks; otherwise they stack one after another
   (q, k, v). Linears on two units never stack. The stack is judged by the merge
   rule as a trial, and the graph is rewritten only when it passes.
-- **Required pairs.** Some ops must share a kernel because the hardware cannot
-  pass the value between them through memory, or because the backend builds them
-  as one fixed pattern; the backend names each op's partner
-  (`Backend.fusion_partner`). On Voyager: a GEMM that accumulates in an integer
-  dtype (INT8's int24) and its dequantize; codes the vector unit cannot decode
-  (KIVI's 2-bit cache) and the GEMM whose fetch decodes them; and the single
-  chain `GEMM → dequantize → view → head permute`, whose store the output
+- **Fusion groups.** The backend names the groups of nodes it builds as one
+  kernel (`Backend.fusion_groups`): each group's ops with the views and data
+  moves between and behind them, and whether the group is mandatory. A mandatory
+  group's ops must share a kernel because the hardware cannot pass the value
+  between them through memory; any other group is a pattern the backend builds
+  cheaply as one. On Voyager the mandatory groups are a GEMM that accumulates in
+  an integer dtype (INT8's int24) with its readers, and codes the vector unit
+  cannot decode (KIVI's 2-bit cache) with the GEMM whose fetch decodes them. The
+  head split, `GEMM → epilogue → views → head permute`, whose store the output
   controller permutes (a head a power of two and a whole number of
-  `OC_DIMENSION` beats). These pairs merge before any other merge and before any
-  load takes a move, without pricing; a partner that is a data move is taken by
-  the other op's kernel, with the views between them. A compile where a pair
-  cannot merge, or where a value the hardware cannot pass through memory is read
-  outside their kernel, raises `NotImplementedError`.
+  `OC_DIMENSION` beats), is not mandatory. Each group is built before any other
+  merge and before any load takes a move: its ops' kernels merge, and the merged
+  kernel takes its views and data moves. A mandatory group is built without
+  pricing; one that cannot be built, or whose value is read outside its kernel,
+  raises `NotImplementedError`. Any other group is kept only when the take rule
+  keeps it against its kernels apart with its moves on the host; refused, it is
+  recorded and its ops are left to the ordinary merges, so a head permute is
+  offered to its reader's load or runs on the host.
 - **Moves fusion makes.** A data move a rewrite makes (a stacked linear's view
   of one part) is offered to the kernels that read it, as the moves present at
   the start are.
@@ -541,7 +549,7 @@ There are two modes:
 of choosing its own. The file (`"version": 1`) lists, per program, each kernel's
 members and tiling. A member is named by its module scope, its op and its place
 among the ops of that scope and op before grouping; a tiling is a matrix
-`MappingPoint` or a `GridTiling`. Right after the required pairs merge, each
+`MappingPoint` or a `GridTiling`. Right after the fusion groups are built, each
 recorded kernel's members are merged through the checks every merge passes, and
 its tiling is pinned (priced as `price_tiling` does: the cheapest placement
 `fit` gives). The search then decides only the ops no recorded kernel took, and

@@ -170,10 +170,11 @@ Replication supports per-tensor only, and an MX convolution must be padded.
 - Model dtype default: `cli_args.model_dtype`.
 - GEMM results typed in the accumulation dtype: `quantization/quantize_pt2e.py`
   `type_gemm_results`.
-- The ops that must share a kernel (an integer accumulation and its dequantize;
-  codes the vector unit cannot decode and the GEMM that decodes them):
-  `units.fusion_partner`, merged before any other merge by
-  `codegen/fusion/kernel_fusion.py` `_Grouping.merge_required_pairs`.
+- The ops that must share a kernel (an integer accumulation and its readers;
+  codes the vector unit cannot decode and the GEMM that decodes them) and the
+  head split the output controller stores, which may: `units.fusion_groups`,
+  built before any other merge by `codegen/fusion/kernel_fusion.py`
+  `_Grouping.merge_fusion_groups`.
 - The unit of each op: `units.unit_of`.
 - The vector unit's dtype check, dequantizes and casts included:
   `units._dtype_refusal`.
