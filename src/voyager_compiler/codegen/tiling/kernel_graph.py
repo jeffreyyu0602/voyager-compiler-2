@@ -4,7 +4,8 @@
 into one flat graph with the facts a pass list needs beside it: every value's
 shape and dtypes, the inputs passed whole, the results.  ``split_at_cat``
 rewrites such a kernel with its ``cat`` moved to its results, and
-``load_moves`` names the data moves on its inputs one load can do.  Nothing here
+``load_moves`` names the data moves on its inputs one load can do, and
+``store_moves`` has each result's store do the permutes behind it.  Nothing here
 knows a target: which ops share a pass, on which unit, is the backend's rule.
 """
 
@@ -18,6 +19,8 @@ from torch.fx import Graph, GraphModule, Node
 from voyager_compiler.codegen.iteration_space import loop_anchor
 from voyager_compiler.codegen.node_info import (
     BLOCK_QUANTIZE_OP_NAMES,
+    PERMUTE_OP_NAMES,
+    inverse_permutation,
     is_broadcast_op,
     is_computed_from_no_input,
     is_data_move,
@@ -76,6 +79,8 @@ class KernelGraph:
         input_reads: The placeholders that stand for a second read of a
             kernel input (``read_again``) -> the input's placeholder.  One
             follows the kernel's inputs in ``inputs``.
+        stored_moves: The results whose store does a permute behind them
+            (``store_moves``) -> their ``StoreMove``.
     """
 
     node: Node
@@ -92,6 +97,7 @@ class KernelGraph:
     chosen_loop_shape: tuple = None
     chosen_anchors: tuple = None
     input_reads: dict = field(default_factory=dict)
+    stored_moves: dict = field(default_factory=dict)
 
     @property
     def loop_anchors(self):
@@ -432,9 +438,98 @@ class LoadMove:
     repeat: tuple = None
     late_permute: Node = None
 
+    @property
+    def views(self):
+        """The nodes behind ``landed`` that regroup its tile: the views,
+        then ``late_permute`` and the views behind it; empty when the chain
+        ends with a move."""
+        if self.landed is None:
+            return ()
+        return self.nodes[self.nodes.index(self.landed) + 1 :]
+
 
 _PERMUTE = torch.ops.aten.permute.default
 _REPEAT = torch.ops.aten.repeat.default
+_VIEW = torch.ops.aten.view.default
+
+
+@dataclass(frozen=True)
+class StoreMove:
+    """The permutes behind a value a kernel computes, which the value's DMA
+    store does as it copies (fusion README, Layout ops): the kernel keeps
+    the value's tile as it computes it, and the store writes each element
+    where the permuted value holds it.
+
+    Attributes:
+        shape: The permuted value's shape, the DRAM tensor the kernel
+            returns.
+        permutation: Dim ``i`` of the computed value is dim
+            ``permutation[i]`` of the permuted one.
+    """
+
+    shape: tuple
+    permutation: tuple
+
+
+def store_moves(kernel):
+    """Have the store of each result of ``kernel`` that is a chain of
+    permutes behind a value the kernel computes do those permutes.
+
+    The kernel is rewritten in place: the result becomes the computed value,
+    the permutes leave the graph and ``KernelGraph.stored_moves`` records
+    each result's ``StoreMove``.  A value the kernel also returns as it is
+    is stored twice from its one tile: the moved result becomes a view of
+    it (``shared_output``).  A chain stops at a permute another op of the
+    kernel reads, which a pass computes, and is not taken when the value
+    under it is views of a kernel input or of a slice, which the store would
+    read where they are kept (a store through a window of a tile and a
+    permutation is not built: a pass computes the permute), or the result is
+    a piece of a cat (``split_at_cat``), stored at its run of the cat.
+
+    Returns:
+        ``kernel``.
+    """
+    output = next(n for n in kernel.graph.nodes if n.op == "output")
+    for position, result in enumerate(list(kernel.results)):
+        if result in kernel.result_pieces:
+            continue
+        chain, value = [], result
+        while (
+            op_name(value) in PERMUTE_OP_NAMES
+            and set(value.users) <= {output, *chain[-1:]}
+            and (value is result or value not in kernel.results)
+        ):
+            chain.append(value)
+            value = value.args[0]
+        source = value
+        while is_view(source):
+            source = source.args[0]
+        if not chain or source.op != "call_function" or is_window(source):
+            continue
+        if value in kernel.results:
+            # A second result of the value: a view of it, stored from its
+            # tile.
+            with kernel.graph.inserting_after(value):
+                view = kernel.graph.call_function(
+                    _VIEW, (value, list(kernel.shapes[value]))
+                )
+            _record(kernel, view, value.value, kernel.logical[value])
+            chain[-1].replace_input_with(value, view)
+            value = view
+        # Dim ``j`` of the result holds dim ``order[j]`` of ``value``.
+        order = list(range(len(kernel.shapes[value])))
+        for permute in reversed(chain):
+            order = [order[d] for d in permutation(permute, len(order))]
+        kernel.stored_moves[value] = StoreMove(
+            kernel.shapes[result], tuple(inverse_permutation(order))
+        )
+        kernel.results[position] = value
+        output.args = (tuple(kernel.results),)
+        for node in chain:
+            for facts in (kernel.shapes, kernel.dtypes, kernel.logical):
+                facts.pop(node, None)
+            kernel.graph.erase_node(node)
+    return kernel
 
 
 def load_moves(kernel):

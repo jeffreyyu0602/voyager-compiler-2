@@ -5,8 +5,10 @@ grid axis each dim of each value follows, so a value's tile under any tiling
 is arithmetic (``tile_shape``).
 """
 
+import math
 import operator
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from voyager_compiler.codegen.iteration_space import AddressMap
 from voyager_compiler.codegen.node_info import (
@@ -60,6 +62,86 @@ class Tile:
         """Tiles along ``axis``."""
         grid_dim = self.grid_dims[axis]
         return 1 if grid_dim is None else self.grid[grid_dim]
+
+
+class AxisDigit(NamedTuple):
+    """The entry of a dim that holds one digit of a dim a view split, which
+    follows a loop axis: element ``(index // step) % size`` of the split
+    dim's index, for a dim of ``size`` (``view_axes``).
+
+    Attributes:
+        axis: The loop axis the split dim follows.
+        extent: The split dim's length, which follows ``axis`` as a dim the
+            axis names itself does (``tile_shape``).
+        step: How many elements of the split dim one element of this dim
+            spans.
+    """
+
+    axis: int
+    extent: int
+    step: int
+
+
+def entry_axis(entry):
+    """The loop axis a dim follows, from its entry in a value's axes: the
+    axis itself, an :class:`AxisDigit`'s axis, or ``None`` for a dim held
+    whole."""
+    return entry.axis if isinstance(entry, AxisDigit) else entry
+
+
+def digit_tile(size, digit, extent, tile, what="a value"):
+    """The tile of a dim of ``size`` holding digit ``digit`` of a loop axis
+    of ``extent`` cut in tiles of ``tile``, and how its block moves as the
+    grid steps the axis.
+
+    The axis's tile spans ``span`` elements of the split dim.  A span of
+    whole multiples of this dim's run (``step * size``) holds the dim
+    whole; a span inside one element holds one element, the same for
+    ``step / span`` steps; a span of ``c`` whole elements holds ``c`` of
+    them, ``size / c`` blocks that start again each time the digits outside
+    this one advance.  Any other span is no box of the split dims.
+
+    Args:
+        size: The dim's length.
+        digit: Its :class:`AxisDigit`.
+        extent: The axis's untiled extent.
+        tile: The axis's tile.
+        what: The value, for the error.
+
+    Returns:
+        ``(tile, repeat, wrap)``: the dim's tile; how many grid steps along
+        the axis its block holds still for (``InputSpec.repeat``); and the
+        block count its block index starts again after (``InputSpec.wrap``),
+        ``None`` when the index never reaches it: a dim held whole, or the
+        outermost digit.
+
+    Raises:
+        CannotFuse: The tile cuts an element of the split dim, or holds a
+            run of this dim that is no whole number of its blocks.
+    """
+    scaled = digit.extent * tile
+    if scaled % extent:
+        raise CannotFuse(
+            f"a tile of {tile} along an axis of {extent} cuts a block of "
+            f"{what} ({digit.extent} along it) (decided: fusion README, One "
+            "loop per kernel, Tiles)"
+        )
+    span = scaled // extent
+    run = digit.step * size
+    if span % run == 0:
+        return size, 1, None
+    outermost = run == digit.extent
+    if digit.step % span == 0:
+        return 1, digit.step // span, None if outermost else size
+    held = span // digit.step
+    if span % digit.step == 0 and size % held == 0:
+        return held, 1, None if outermost else size // held
+    raise CannotFuse(
+        f"a tile of {tile} along an axis of {extent} holds no whole blocks "
+        f"of {what}'s dim of {size}, a digit of it (one element per "
+        f"{digit.step} along it) (decided: fusion README, One loop per "
+        "kernel, Tiles)"
+    )
 
 
 # Ops that regroup the dims of their operand and keep its element order.
@@ -356,27 +438,40 @@ def align_axes(shape, reference):
     )
 
 
-def view_axes(in_shape, in_axes, out_shape, whole_axes):
+def view_axes(in_shape, in_axes, out_shape, whole_axes, split=False):
     """The axes of a view, as ``out_shape``, of a value of ``in_shape``
     whose dims follow ``in_axes``.
 
     Read off the view's address map (``AddressMap``): each dim of the view
-    is a run of digits of the value's dims.  A dim whose outermost digit is
-    the outermost part of a dim that follows an axis follows that axis (and
-    holds one element per block of it, or several per step, when its
-    extent differs: ``tile_shape``).  A dim that starts with an inner part
-    of a dim -- the head features ``k % 128`` of a ``k`` split into heads
-    -- is held whole, its axis's tile being whole blocks of it
-    (``PassPlanner.axis_multiples``).  A dim that merges dims of several
-    axes follows the outermost one's, and the axes of the dims merged
-    inside it go to ``whole_axes``: a tiling that cuts one would cut the
-    merged dim into runs that are not contiguous, so the search skips it.
+    is a run of digits of the value's dims.  A dim that is a whole dim of
+    the value, or a run of digits that joins a split dim again, follows its
+    axis.  A dim that is a run of digits of one dim that follows an axis
+    holds that digit of the axis (:class:`AxisDigit`) when ``split`` is
+    set or the dim is already a digit, so its tile may be less than a
+    block of the dim (``digit_tile``).  Otherwise the outermost part of a
+    split dim follows the axis (and holds one element per block of it, or
+    several per step, when its extent differs: ``tile_shape``), and a dim
+    that starts with an inner part -- the head features ``k % 128`` of a
+    ``k`` split into heads -- is held whole, its axis's tile being whole
+    blocks of it (``PassPlanner.axis_multiples``).  A dim that merges dims
+    of several axes follows the outermost one's, and the axes of the dims
+    merged inside it go to ``whole_axes``: a tiling that cuts one would cut
+    the merged dim into runs that are not contiguous, so the search skips
+    it.  A dim starting with an inner part merges its axis too, unless the
+    part ends its dim and the outer part above it is a view dim following
+    the axis, whose blocks hold the part's runs whole (a group norm's
+    channels in ``[b, C, h, w]`` viewed as ``[b, 32, C / 32 * h * w]``).
+    A digit dim merged with others is held whole, and its axis too.
 
     Args:
         in_shape: The value's shape.
-        in_axes: Its dims' axes.
+        in_axes: Its dims' entries: an axis, an :class:`AxisDigit` or
+            ``None``.
         out_shape: The view's shape.
         whole_axes: The axes a tiling must hold whole; extended in place.
+        split: Whether a dim that is part of a split dim takes the digit
+            it holds (set for a view no pass computes: one on a load's
+            path).
     """
     # Each dim of the value gets strides of its own, spaced so no two dims'
     # digits merge into one: every digit of the view then names the dim it
@@ -393,7 +488,7 @@ def view_axes(in_shape, in_axes, out_shape, whole_axes):
     except ValueError:
         # The view cuts a dim at no multiple of another's extent: no dim of
         # it follows one axis, so it is held whole, and so are its axes.
-        whole_axes |= set(in_axes) - {None}
+        whole_axes |= {entry_axis(entry) for entry in in_axes} - {None}
         return (None,) * len(out_shape)
 
     def source_dim(stride):
@@ -404,23 +499,75 @@ def view_axes(in_shape, in_axes, out_shape, whole_axes):
             if size > 1 and spans[d] <= stride < spans[d] * size
         )
 
+    def digit_of(stride):
+        """``(axis, extent, step)`` of the digit at ``stride`` as a digit of
+        the split dim it reads; ``None`` for a digit of a dim held whole."""
+        dim = source_dim(stride)
+        entry = in_axes[dim]
+        step = stride // spans[dim]
+        if isinstance(entry, AxisDigit):
+            return entry.axis, entry.extent, entry.step * step
+        return None if entry is None else (entry, in_shape[dim], step)
+
+    dims = [
+        [(radix, stride) for radix, stride in digits if radix > 1]
+        for digits in view.dims
+    ]
+    # ``(dim, stride)`` of each dim of the value whose outer part, from
+    # ``stride`` up, is a view dim of its own that follows the dim's axis
+    # (no digit is taken): the axis is then cut in whole blocks of the
+    # rest of the dim (``axis_multiples``).
+    split_at = {
+        (source_dim(parts[0][1]), parts[0][1])
+        for parts in dims
+        if len(parts) == 1
+        and not split
+        and not isinstance(in_axes[source_dim(parts[0][1])], AxisDigit)
+    }
     out_axes = []
-    for digits in view.dims:
-        parts = [(radix, stride) for radix, stride in digits if radix > 1]
+    for parts in dims:
         if not parts:
             out_axes.append(None)
             continue
         sources = [source_dim(stride) for _, stride in parts]
-        radix, stride = parts[0]
         first = sources[0]
+        found = [digit_of(stride) for _, stride in parts]
+        # Consecutive digits of one split dim: each outer one spans the
+        # inner one's run.
+        if None not in found and all(
+            outer[:2] == inner[:2] and outer[2] == inner[2] * radix
+            for outer, inner, (radix, _) in zip(found, found[1:], parts[1:])
+        ):
+            axis, extent, step = found[-1]
+            if step == 1 and math.prod(r for r, _ in parts) == extent:
+                out_axes.append(axis)
+                continue
+            if split or isinstance(in_axes[first], AxisDigit):
+                out_axes.append(AxisDigit(axis, extent, step))
+                continue
+        radix, stride = parts[0]
         outermost = radix * stride == spans[first] * in_shape[first]
         axis = in_axes[first] if outermost else None
+        if isinstance(axis, AxisDigit):
+            whole_axes.add(axis.axis)
+            axis = None
         out_axes.append(axis)
-        merged = {in_axes[d] for d in sources[1:]} - {None, axis}
-        if not outermost and in_axes[first] is not None and sources[1:]:
-            # An inner part of a dim, then other dims: the part's run is
-            # contiguous only when its axis is held whole.
-            merged.add(in_axes[first])
+        merged = {entry_axis(in_axes[d]) for d in sources[1:]} - {None, axis}
+        # An inner part of a dim, then other dims: the part's run is
+        # contiguous only when every tile holds whole blocks of it, each
+        # the run of one step of the dim's outer part.  So it is when the
+        # part ends the dim and the outer part above it is a view dim
+        # following the axis (``split_at``); else the axis is held whole.
+        whole_blocks = (
+            stride == spans[first] and (first, radix * stride) in split_at
+        )
+        if (
+            not outermost
+            and in_axes[first] is not None
+            and sources[1:]
+            and not whole_blocks
+        ):
+            merged.add(entry_axis(in_axes[first]))
         whole_axes |= merged
     return tuple(out_axes)
 
@@ -447,7 +594,7 @@ def _is_regroup(kernel, op, name):
     return shape[op.args[1] % len(shape)] == 1
 
 
-def seed_axes_backward(kernel, value, ops, axes, whole_axes):
+def seed_axes_backward(kernel, value, ops, axes, whole_axes, split=()):
     """Give the values ``ops`` compute ``value`` from, and the kernel
     inputs they read, the axes ``value``'s known axes imply.
 
@@ -475,6 +622,9 @@ def seed_axes_backward(kernel, value, ops, axes, whole_axes):
             too.
         axes: ``{value: axes}``; extended in place.
         whole_axes: The axes a tiling must hold whole; extended in place.
+        split: The views whose parts of a split dim take the digit they
+            hold (``view_axes``' ``split``): those on a load's path, whose
+            values no pass computes (``LoadMove.views``).
     """
     allowed = set(ops)
     stack = [value]
@@ -499,6 +649,7 @@ def seed_axes_backward(kernel, value, ops, axes, whole_axes):
                     value_axes,
                     kernel.shapes[source],
                     whole_axes,
+                    op in split,
                 )
             }
         elif name in PERMUTE_OP_NAMES:
@@ -587,7 +738,7 @@ def _same_tile_map(shape, axes, other):
     )
 
 
-def assign_axes(kernel, ops, axes, whole_axes):
+def assign_axes(kernel, ops, axes, whole_axes, split=()):
     """Record in ``axes`` which grid axis each dim of each value ``ops``
     make follows, and each of their inputs that has none yet.  A value that
     already has axes keeps them.
@@ -614,6 +765,7 @@ def assign_axes(kernel, ops, axes, whole_axes):
             extended in place.
         whole_axes: The axes a tiling must hold whole (``view_axes``, and
             an axis an op shrinks to one block); extended in place.
+        split: ``seed_axes_backward``'s ``split``.
 
     Raises:
         CannotFuse: An op that no link reaches from the values the walk
@@ -647,7 +799,7 @@ def assign_axes(kernel, ops, axes, whole_axes):
         for value in kernel.values_of(op):
             if value in axes:
                 seed_axes_backward(
-                    kernel, value, [op, *pending], axes, whole_axes
+                    kernel, value, [op, *pending], axes, whole_axes, split
                 )
         unlabelled = [a for a in _tensor_operands(kernel, op) if a not in axes]
         _assign_op_axes(kernel, op, axes, whole_axes)
@@ -655,7 +807,9 @@ def assign_axes(kernel, ops, axes, whole_axes):
         # walk: they take their axes back from it.
         for operand in unlabelled:
             if operand in axes:
-                seed_axes_backward(kernel, operand, pending, axes, whole_axes)
+                seed_axes_backward(
+                    kernel, operand, pending, axes, whole_axes, split
+                )
     for op in ops:
         for operand in _tensor_operands(kernel, op):
             if operand not in axes:
@@ -850,25 +1004,30 @@ def _hold_single_blocks(kernel, quantize, results, axes, whole_axes):
 def tile_shape(shape, value_axes, extents, tiles, what="a value"):
     """The tile of a value of ``shape`` whose dims follow ``value_axes``.
 
-    A dim as long as its axis takes the axis's tile, a dim of 1 stays 1, and
-    a dim that holds one element per block of the axis (a block scale) or
+    A dim as long as its axis takes the axis's tile, a dim of 1 stays 1, a
+    dim that holds one element per block of the axis (a block scale) or
     several per step of it (a head split into its features) scales with the
-    tile.
+    tile, and a dim holding a digit of the axis takes ``digit_tile``'s.
 
     Args:
         shape: The value's untiled shape.
-        value_axes: Its dims' axes (``assign_axes``).
+        value_axes: Its dims' entries (``assign_axes``).
         extents: Each axis's untiled extent.
         tiles: Each axis's tile.
         what: The value, for the error.
 
     Raises:
-        CannotFuse: A tile that cuts a block of the value.
+        CannotFuse: A tile that cuts a block of the value, or that is no
+            box of the dims a view split (``digit_tile``).
     """
     tile = []
     for size, axis in zip(shape, value_axes):
         if axis is None or size == 1:
             tile.append(size)
+            continue
+        if isinstance(axis, AxisDigit):
+            extent, held = extents[axis.axis], tiles[axis.axis]
+            tile.append(digit_tile(size, axis, extent, held, what)[0])
             continue
         scaled = size * tiles[axis]
         if scaled % extents[axis]:

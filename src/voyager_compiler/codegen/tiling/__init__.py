@@ -21,7 +21,9 @@ import from here.
 
 from voyager_compiler.codegen.tiling.attention_search import (
     INT1_MASK,
+    attention_loads,
     attention_op_tiling,
+    attention_operands,
     attention_scores_dtype,
     attention_operand_shapes,
     plan_gqa_fold,
@@ -29,6 +31,7 @@ from voyager_compiler.codegen.tiling.attention_search import (
 )
 from voyager_compiler.codegen.tiling.kernel_graph import (
     LoadMove,
+    StoreMove,
     followed_axes,
     load_moves,
     matrix_op_followers,
@@ -36,6 +39,7 @@ from voyager_compiler.codegen.tiling.kernel_graph import (
     read_kernel,
     repeated_loads,
     split_at_cat,
+    store_moves,
 )
 from voyager_compiler.codegen.tiling.loop_space import (
     MatrixAxes,
@@ -65,7 +69,9 @@ from voyager_compiler.codegen.tiling.pass_list import (
     kernel_buffers,
     scratch_slot_moves,
     scratch_steps_per_block,
+    shared_output,
     window_of,
+    window_load_positions,
     window_loaded_inputs,
     window_stored_outputs,
 )
@@ -148,6 +154,7 @@ __all__ = [
     "INPUT_DIMS",
     "InputSpec",
     "LoadMove",
+    "StoreMove",
     "FusionGroup",
     "Instruction",
     "LINKED_RESULTS_META",
@@ -184,7 +191,9 @@ __all__ = [
     "attention_crosses",
     "attention_kv_last",
     "attention_mask_dyn",
+    "attention_loads",
     "attention_op_tiling",
+    "attention_operands",
     "attention_scores_dtype",
     "attention_operand_shapes",
     "INT1_MASK",
@@ -212,6 +221,7 @@ __all__ = [
     "price_tiling",
     "search_tiling",
     "split_at_cat",
+    "store_moves",
     "followed_axes",
     "load_moves",
     "matrix_op_followers",
@@ -224,7 +234,9 @@ __all__ = [
     "scratch_slot_moves",
     "scratch_steps_per_block",
     "window_of",
+    "window_load_positions",
     "window_loaded_inputs",
     "window_stored_outputs",
+    "shared_output",
     "within_tolerance",
 ]

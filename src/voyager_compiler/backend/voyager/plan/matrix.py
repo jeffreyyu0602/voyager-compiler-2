@@ -22,6 +22,7 @@ from voyager_compiler.codegen.csr import (
     GATHERED_INDICES,
 )
 from voyager_compiler.codegen.node_info import (
+    PERMUTE_OP_NAMES,
     activation_transforms,
     ancestors,
     is_channels_last,
@@ -107,6 +108,12 @@ _OPERAND_NAMES = {"x": "activation", "w": "weight"}
 # keeps whole.
 _CONV_WHOLE_FROM = (0, 2, 3)
 _GROUPED_WHOLE_FROM = (0, 2)
+# The bits the output controller reckons a head split's offset in one head
+# in, ``row * head + element``: ``x << head_size_lg2`` keeps the 16 bits of
+# its ``ac_int<16>`` row (``OutputController::write_vector_address``,
+# ``src/vector_unit/OutputController.h`` lines 268-279).  A literal of every
+# build.
+HEAD_SPLIT_OFFSET_BITS = 16
 
 
 class MatrixPlanner(Planner):
@@ -122,10 +129,14 @@ class MatrixPlanner(Planner):
         operands: Each buffer the matrix op reads -> its role (``"x"``,
             ``"w"``, ``"bias"``, a scale or CSR keyword, ``"dq"`` for a
             riding dequantize's parameters).
+        writer_splits: The matrix op's writer may store a head split its
+            pass carries (``permute_kind``); without, a vector pass reads
+            every head split permuted.
     """
 
-    def __init__(self, kernel, config):
+    def __init__(self, kernel, config, writer_splits=True):
         super().__init__(kernel, config)
+        self.writer_splits = writer_splits
         ops = kernel.ops
         self.anchor = next(op for op in ops if is_gemm_op(op))
         anchor = self.anchor
@@ -531,12 +542,17 @@ class MatrixPlanner(Planner):
         # from an op behind it.
         assign_axes(kernel, self._split_ops(), self.axes, self.whole_axes)
         # The value a load lands, back from the views behind its moves that
-        # the kernel reads it through.
+        # the kernel reads it through, each part of a split dim the digit
+        # of its axis it holds.
         for value, move in self.load_moves.items():
             if move.landed is not None and value in self.axes:
-                views = move.nodes[move.nodes.index(move.landed) + 1 :]
                 seed_axes_backward(
-                    kernel, value, views, self.axes, self.whole_axes
+                    kernel,
+                    value,
+                    move.views,
+                    self.axes,
+                    self.whole_axes,
+                    move.views,
                 )
         # A value read with two tile maps was made again on the way, and a
         # copy made again since is read by no op.
@@ -1335,37 +1351,61 @@ class MatrixPlanner(Planner):
             return (MVM,) + VECTOR, Pipeline(reads_buffer=False), False
         return (MATRIX,), Pipeline(reads_buffer=False), False
 
-    def permute_kind(self, op, tile):
-        """``"store_permute"`` when the matrix op's writer stores the
-        result ``op`` permuted, else the base rule.  The output controller
-        relays a head split only: the two dims ahead of the last swap, the
-        last stays, and the head (the last dim) is a power of two
-        (``transpose_for_scores`` in ``OutputController::write_vector_address``,
-        ``src/vector_unit/OutputController.h``; the mapper's
-        ``map_matrix_operation``, ``toolchain/MatrixOps.h``).  It addresses
-        each output beat of ``OC_DIMENSION`` (``pe_array_size[1]``) elements
-        as ``head index * rows * head + row * head + offset``, so a beat must
-        lie in one head (the head a multiple of the beat), and the address
-        has no term for a conv's output rows (``y``) or any dim ahead of
-        the swapped pair: the op is a GEMM, whose rows are all ``x``, and the
-        tile holds one element of each dim ahead of the pair."""
-        if op in self.kernel.results and self.moves_elements(op, tile):
-            shape = self.kernel.shapes[op.args[0]]
-            rank = len(shape)
-            head_split = list(range(rank))
-            if rank >= 3:
-                head_split[-3], head_split[-2] = rank - 2, rank - 3
-            head = shape[-1]
+    def permute_kind(self, op, tile, writer=False):
+        """``"store_permute"`` when a pass's writer, the output controller,
+        stores ``op``'s head split (``splits_heads``) on ``tile``, else the
+        base rule.  The matrix op's pass stores it when it joins that pass
+        (``writer``) and the planner lets it (``writer_splits``): the
+        address is the beat's whatever the pipeline did to it, so the split
+        may be a kernel result or a value a later pass reads, with the ops
+        ``stages.Pipeline`` allows behind it riding the pass.  A pass
+        reading a buffer stores it only as a result the store DMA does not
+        do (``store_moves``): the head split of a stacked linear's part, a
+        slice of its tile.  The controller addresses each output beat of
+        ``OC_DIMENSION`` (``pe_array_size[1]``) elements as ``head index *
+        rows * head + row * head + offset``, with no term for any dim ahead
+        of the swapped pair, so the tile holds one element of each such
+        dim, and reckons ``row * head + offset`` in
+        ``HEAD_SPLIT_OFFSET_BITS`` (``OutputController::
+        write_vector_address``, ``src/vector_unit/OutputController.h``)."""
+        stored = self.writer_splits if writer else op in self.kernel.results
+        if stored and self.splits_heads(op) and self.moves_elements(op, tile):
+            sizes = self.tile_of(op.args[0], tile)
             if (
-                rank >= 3
-                and permutation(op, rank) == head_split
-                and head & (head - 1) == 0
-                and head % self.config.pe_array_size[1] == 0
-                and not self.conv
-                and math.prod(self.tile_of(op.args[0], tile)[:-3]) == 1
+                math.prod(sizes[:-3]) == 1
+                and sizes[-3] * sizes[-1] <= 1 << HEAD_SPLIT_OFFSET_BITS
             ):
                 return "store_permute"
-        return super().permute_kind(op, tile)
+        return super().permute_kind(op, tile, writer)
+
+    def splits_heads(self, op):
+        """Is ``op`` a head split a writer may store, on some tile?  The
+        output controller relays a head split only: the two dims ahead of
+        the last swap, the last stays, and the head (the last dim) is a
+        power of two (``transpose_for_scores`` in
+        ``OutputController::write_vector_address``,
+        ``src/vector_unit/OutputController.h``; the mapper's
+        ``map_matrix_operation``, ``toolchain/MatrixOps.h``) and a multiple
+        of the ``OC_DIMENSION`` elements of a beat, which lies in one head.
+        Its address has no term for a conv's output rows (``y``): the op is
+        a GEMM, whose rows are all ``x``.  ``False`` for a split that moves
+        no element on any tile, its rows or its heads one long (a GEMV's),
+        which renames its tile."""
+        if self.conv or op_name(op) not in PERMUTE_OP_NAMES:
+            return False
+        shape = self.kernel.shapes[op.args[0]]
+        rank = len(shape)
+        if rank < 3:
+            return False
+        head_split = list(range(rank))
+        head_split[-3], head_split[-2] = rank - 2, rank - 3
+        head = shape[-1]
+        return (
+            permutation(op, rank) == head_split
+            and min(shape[-3:-1]) > 1
+            and head & (head - 1) == 0
+            and head % self.config.pe_array_size[1] == 0
+        )
 
     def _matrix_call(self, tile, first):
         """The matrix op on one round's tiles, as the steps of its pass.

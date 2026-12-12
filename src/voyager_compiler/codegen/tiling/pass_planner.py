@@ -33,8 +33,11 @@ from voyager_compiler.codegen.node_info import (
 )
 from voyager_compiler.codegen.tiling.kernel_graph import followed_axes
 from voyager_compiler.codegen.tiling.loop_space import (
+    AxisDigit,
     Tile,
     assign_axes,
+    digit_tile,
+    entry_axis,
     tile_shape,
 )
 from voyager_compiler.codegen.tiling.pass_list import (
@@ -430,7 +433,8 @@ class PassPlanner:
     Attributes:
         kernel: The ``KernelGraph``.
         config: The ``AcceleratorConfig``.
-        axes: Which grid axis each dim of each value follows.
+        axes: Which grid axis each dim of each value follows, or the digit
+            of one it holds (``AxisDigit``); ``None`` for a dim held whole.
         whole_axes: The axes a tiling must hold whole: a dim merging dims
             of several axes is contiguous only so (``view_axes``), and a
             value holding one element for the whole axis steps along it
@@ -550,9 +554,11 @@ class PassPlanner:
         a dim holding one element per block of its axis (a block scale) or
         several per step of it (a head split into its features) fixes the
         tile to whole blocks, and a group norm's channels are cut in whole
-        groups (``group_norm_groups``).  The kernel input a padded load
-        reads (``load_moves``) sets none: the load clips each block to it,
-        and the moved value it pads sets them.
+        groups (``group_norm_groups``).  A dim holding a digit of its axis
+        (``AxisDigit``) sets none: each tiling is checked to be a box of the
+        split dims (``digit_tile``).  The kernel input a padded load reads
+        (``load_moves``) sets none: the load clips each block to it, and the
+        moved value it pads sets them.
 
         Args:
             extents: Each axis's untiled extent.
@@ -572,7 +578,7 @@ class PassPlanner:
                 continue
             shape = self.kernel.shapes[value]
             for size, axis in zip(shape, value_axes):
-                if axis is None or size == 1:
+                if axis is None or size == 1 or isinstance(axis, AxisDigit):
                     continue
                 block = extents[axis] // math.gcd(size, extents[axis])
                 multiples[axis] = math.lcm(multiples[axis], block)
@@ -621,10 +627,41 @@ class PassPlanner:
 
     def index_map(self, value, tile):
         """The grid dim each dim of ``value`` is stepped along; ``None``
-        for a dim a step leaves in place."""
+        for a dim a step leaves in place: one that follows no axis, or
+        holds a digit of an axis (``AxisDigit``) that the tile holds
+        whole."""
+        whole = self.digit_blocks(value, tile)[2]
         return tuple(
-            None if axis is None else tile.grid_dims[axis]
-            for axis in self.axes[value]
+            None if axis is None or held else tile.grid_dims[entry_axis(axis)]
+            for axis, held in zip(self.axes[value], whole)
+        )
+
+    def digit_blocks(self, value, tile):
+        """How do the blocks of the dims of ``value`` that hold a digit of a
+        loop axis (``AxisDigit``) move as the grid steps?
+
+        Returns:
+            ``(repeat, wrap, whole)``, one entry per dim of ``value``: the
+            grid steps the dim's block holds still for and the block count
+            its index starts again after (``digit_tile``), as
+            ``InputSpec.repeat`` and ``InputSpec.wrap`` state them (each
+            ``None`` when no dim repeats or wraps), and whether the tile
+            holds a digit dim whole.
+        """
+        repeat, wrap, whole = [], [], []
+        for size, axis in zip(self.kernel.shapes[value], self.axes[value]):
+            held = (size, 1, None)
+            if isinstance(axis, AxisDigit) and size != 1:
+                extent, sizes = tile.extents[axis.axis], tile.sizes[axis.axis]
+                what = getattr(value, "name", "a value")
+                held = digit_tile(size, axis, extent, sizes, what)
+            repeat.append(held[1])
+            wrap.append(held[2])
+            whole.append(isinstance(axis, AxisDigit) and held[0] == size)
+        return (
+            tuple(repeat) if any(count != 1 for count in repeat) else None,
+            tuple(wrap) if any(count is not None for count in wrap) else None,
+            tuple(whole),
         )
 
     def input_spec(self, placeholder, tile):
@@ -632,10 +669,13 @@ class PassPlanner:
         piece of an input it stands for (``KernelGraph.input_pieces``)."""
         kernel = self.kernel
         shape = kernel.shapes[placeholder]
+        repeat, wrap, _ = self.digit_blocks(placeholder, tile)
         spec = InputSpec(
             self.tile_of(placeholder, tile),
             self.index_map(placeholder, tile),
             tuple(size == 1 for size in shape),
+            repeat=repeat,
+            wrap=wrap,
             name=kernel.names[placeholder],
             dtype=kernel.dtypes[placeholder],
             logical_dtype=kernel.logical[placeholder],
@@ -648,12 +688,16 @@ class PassPlanner:
 
     def output_spec(self, value, tile):
         """The ``OutputSpec`` of kernel result ``value``, or of the piece
-        of a result it is (``KernelGraph.result_pieces``)."""
+        of a result it is (``KernelGraph.result_pieces``).  A result whose
+        store does the permutes behind it (``KernelGraph.stored_moves``)
+        keeps the tile of ``value`` and is stored into the permuted
+        value's DRAM tensor through the permutation."""
         kernel = self.kernel
         results = kernel.results
         position = results.index(value)
+        move = kernel.stored_moves.get(value)
         spec = OutputSpec(
-            kernel.shapes[value],
+            kernel.shapes[value] if move is None else move.shape,
             self.tile_of(value, tile),
             self.index_map(value, tile),
             kernel.dtypes[value],
@@ -662,6 +706,7 @@ class PassPlanner:
             ),
             result=position,
             logical_dtype=kernel.logical[value],
+            permutation=None if move is None else move.permutation,
         )
         if value in kernel.result_pieces:
             spec.result, spec.offsets, spec.whole = kernel.result_pieces[value]
@@ -985,12 +1030,16 @@ class PassPlanner:
         for result, source in self.window_stores.items():
             kept = stored_from[result]
             holder = buffers.get(kept)
-            if not isinstance(holder, ScratchSpec):
+            if isinstance(holder, OutputSpec):
+                # A value stored twice: the result renames another result's
+                # whole tile and is stored with it at each of its stores.
+                self._check_shared_store(result, source, holder, tile)
+            elif not isinstance(holder, ScratchSpec):
                 raise CannotFuse(
                     f"{kernel.node.name}: a result renames a window of the "
                     f"tile of {getattr(kept, 'name', kept)}, which is no "
-                    "scratch tile; a store from a kernel input's or a "
-                    "result's tile is not built",
+                    "scratch tile; a store from a kernel input's tile is "
+                    "not built",
                     not_built=True,
                 )
             if is_window(source):
@@ -1027,6 +1076,31 @@ class PassPlanner:
             self._pass(draft, buffers, tile, stores.get(index, ()))
             for index, draft in enumerate(drafts)
         )
+
+    def _check_shared_store(self, result, source, holder, tile):
+        """Check that kernel result ``result``, a rename of ``source``,
+        another result whose tile is ``holder``, can be stored from that
+        tile at each of its stores: ``source`` is the whole value, no
+        window of it, and the two results' tiles move on the same grid
+        dims, so each finishes on the same steps.
+
+        Raises:
+            CannotFuse: Either does not hold; a store of a window of
+                another result's tile, or one on other steps, is not built.
+        """
+        mine = self.output_spec(result, tile)
+        stepped = [
+            {g for g in spec.index_map if g is not None and tile.grid[g] > 1}
+            for spec in (mine, holder)
+        ]
+        if is_window(source) or stepped[0] != stepped[1]:
+            raise CannotFuse(
+                f"{self.kernel.node.name}: {result.name} renames "
+                f"{getattr(source, 'name', source)}, a window of another "
+                "result's tile or one stepped on other grid dims; storing "
+                "it from that tile is not built",
+                not_built=True,
+            )
 
     def _read_views_in_place(self, drafts, tile):
         """Have each draft reading a view of ``view_reads`` read the value
@@ -1331,13 +1405,19 @@ class PassPlanner:
         tile: its dims permuted so the views and the permute name it
         regrouped (``_late_order``).  A dim the moves repeat ``r`` times is
         read by block index, one input element per tile, the grid stepping
-        ``r`` tiles over each (``InputSpec.repeat``).
+        ``r`` tiles over each (``InputSpec.repeat``).  A dim of the landed
+        value holding a digit of its axis (``AxisDigit``, a head of a batch
+        of images x heads) is read by its own block index, the axis's block
+        index held for ``repeat`` steps and started again after ``wrap``
+        blocks (``digit_blocks``).
 
         Raises:
             CannotFuse: A tile of several elements along a repeated dim,
                 which several repeats of one element would fill: a load
                 replicating them is not built, and the search takes another
-                tiling.
+                tiling.  Or a load that cuts a digit dim and also repeats
+                a dim, pads the digit dim, or drops a dim of one element,
+                which is not built.
         """
         kernel = self.kernel
         move = self.load_moves[value]
@@ -1346,6 +1426,30 @@ class PassPlanner:
         sizes = self.tile_of(landed, tile)
         index_map = self.index_map(landed, tile)
         shape = kernel.shapes[landed]
+        digit_repeat, wrap, _ = self.digit_blocks(landed, tile)
+        cut = [
+            count != 1 or blocks is not None
+            for count, blocks in zip(
+                digit_repeat or (1,) * len(shape), wrap or (None,) * len(shape)
+            )
+        ]
+        # A padded dim reads less of the input than its length, or from
+        # before it.
+        padded = move.pad is not None and any(
+            is_cut and (low or bound != size)
+            for is_cut, low, bound, size in zip(
+                cut, move.pad, move.bounds, shape
+            )
+        )
+        if any(cut) and (
+            move.landed_dims is not None or move.repeat is not None or padded
+        ):
+            raise CannotFuse(
+                f"a tile of {landed.name} cuts a dim its views split, on a "
+                "load that also repeats a dim, pads that dim or drops a dim "
+                "of one element; one load doing both is not built",
+                not_built=True,
+            )
         if move.landed_dims is not None:
             # An input dim of one element a view dropped is landed as it is.
             picked = move.landed_dims
@@ -1365,7 +1469,8 @@ class PassPlanner:
         # Each landed tile dim -> the input dim it holds, and its pad, bound
         # and repeat, all in the landed tile's dims.
         order = move.permutation or tuple(range(len(sizes)))
-        pad, bounds, repeat = move.pad, move.bounds, move.repeat
+        pad, bounds = move.pad, move.bounds
+        repeat = move.repeat or digit_repeat
         if move.late_permute is not None:
             late = self._late_order(move, sizes, tile)
             sizes, index_map, shape, order = (
@@ -1377,6 +1482,8 @@ class PassPlanner:
                 bounds = tuple(bounds[d] for d in late)
             if repeat is not None:
                 repeat = tuple(repeat[d] for d in late)
+            if wrap is not None:
+                wrap = tuple(wrap[d] for d in late)
         if list(order) == sorted(order):
             order = None
         spec = InputSpec(
@@ -1389,6 +1496,7 @@ class PassPlanner:
             permutation=order,
             region=move.region,
             repeat=repeat,
+            wrap=wrap,
             name=self.load_move_name(value),
             dtype=kernel.dtypes[move.source],
             logical_dtype=kernel.logical[move.source],

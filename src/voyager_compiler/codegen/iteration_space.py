@@ -199,6 +199,7 @@ _CAT = torch.ops.aten.cat.default
 _PAD = torch.ops.aten.constant_pad_nd.default
 _PERMUTE = torch.ops.aten.permute.default
 _QUANTIZE = torch.ops.quantized_ops.quantize.default
+_DEQUANTIZE = torch.ops.quantized_ops.dequantize.default
 _QUANTIZE_MX = torch.ops.quantized_ops.quantize_mx.default
 
 # The shape ops that name their output shape outright.
@@ -1922,13 +1923,13 @@ def _on_input(value: fx.Node) -> bool:
     return value.op in ("placeholder", "get_attr")
 
 
-def _is_per_tensor_quantize(op: fx.Node) -> bool:
-    """Whether ``op`` is a quantize every element of which reads its input's
-    element at its own position and nothing positional else: one scale and
-    at most one zero point of one element, no block, and no seed (a seeded,
-    stochastic rounding draws per position).  Its lookup tables are indexed
-    by value, not by position."""
-    if op.op != "call_function" or op.target is not _QUANTIZE:
+def _is_per_tensor_qdq(op: fx.Node) -> bool:
+    """Whether ``op`` is a quantize or a dequantize every element of which
+    reads its input's element at its own position and nothing positional
+    else: one scale and at most one zero point of one element, no block,
+    and no seed (a seeded, stochastic rounding draws per position).  Its
+    lookup tables are indexed by value, not by position."""
+    if op.op != "call_function" or op.target not in (_QUANTIZE, _DEQUANTIZE):
         return False
     scale = get_arg_value(op, 1, "scale")
     zero_point = get_arg_value(op, 2, "zero_point")
@@ -1947,13 +1948,13 @@ def _lift_operands(op: fx.Node):
     """The operands a move behind ``op`` is taken onto when lifted over it,
     or ``None`` when no move lifts over ``op``: every operand of a pointwise
     op a view commutes with (``commutes_with_views``), and the input alone of
-    a per-tensor quantize (``_is_per_tensor_quantize``), whose scale and
-    tables every element reads alike and so stay as they are."""
+    a per-tensor quantize or dequantize (``_is_per_tensor_qdq``), whose scale
+    and tables every element reads alike and so stay as they are."""
     if op.op != "call_function":
         return None
     if commutes_with_views(op):
         return op.all_input_nodes
-    if _is_per_tensor_quantize(op):
+    if _is_per_tensor_qdq(op):
         return [op.args[0]]
     return None
 
@@ -1966,12 +1967,44 @@ def _lifts_to_inputs(value: fx.Node, rank: int) -> bool:
     (``_on_input``), down to the inputs."""
     if _on_input(value):
         return True
+    return len(value.users) == 1 and _operands_lift(value, rank)
+
+
+def _operands_lift(value: fx.Node, rank: int) -> bool:
+    """Whether ``value`` is an op a move lifts over (``_lift_operands``)
+    of rank ``rank`` whose operands the move is taken onto each reach the
+    group's inputs when lifted (``_lifts_to_inputs``)."""
     operands = _lift_operands(value)
-    if operands is None:
-        return False
-    if len(value.users) != 1 or len(value.shape) != rank:
+    if operands is None or len(value.shape) != rank:
         return False
     return all(_lifts_to_inputs(arg, rank) for arg in operands)
+
+
+def _read_by_disjoint_slices(value: fx.Node) -> bool:
+    """Whether every op reading ``value`` is a contiguous slice of it
+    along one dim, and no two of them read the same element: each slice
+    then lifts over the op computing ``value`` with a copy of the op of its
+    own (``_lift_move``), which computes no element twice."""
+    rank = len(value.shape)
+    windows = []
+    for user in value.users:
+        if not is_window(user) or not is_data_move(user):
+            return False
+        if user.args[0] is not value or window_step(user) != 1:
+            return False
+        dim = get_arg_value(user, 1, "dim", 0) % rank
+        extent = value.shape[dim]
+        start = window_start(user, extent)
+        end = get_arg_value(user, 3, "end", None)
+        end = extent if end is None else end + extent if end < 0 else end
+        windows.append((dim, start, max(start, min(end, extent))))
+    if len({dim for dim, _, _ in windows}) > 1:
+        return False
+    windows.sort()
+    return all(
+        previous[2] <= following[1]
+        for previous, following in zip(windows, windows[1:])
+    )
 
 
 def _moved_operand(
@@ -2024,7 +2057,8 @@ def _lift_move(child: fx.GraphModule, move: fx.Node) -> None:
     over, onto the op's operands it moves (``_lift_operands``,
     ``_moved_operand``), and on through each such operand that is an op a
     move lifts over, down to the group's inputs: the op then computes the
-    moved value."""
+    moved value.  An op other slices still read (``_read_by_disjoint_slices``)
+    stays for them, and the lifted copy computes this slice's window."""
     graph = child.graph
     op = move.args[0]
     rank = len(op.shape)
@@ -2055,10 +2089,101 @@ def _lift_move(child: fx.GraphModule, move: fx.Node) -> None:
     propagate_shape(lifted)
     move.replace_all_uses_with(lifted)
     graph.erase_node(move)
+    if op.users:
+        # Another slice still reads the op (``_read_by_disjoint_slices``):
+        # this copy computes the window the move read.
+        lifted.name = f"{op.name}_{move.name}"
+    else:
+        graph.erase_node(op)
+        _keep_name(lifted, op)
+    for new in onward:
+        _lift_move(child, new)
+
+
+def _view_lifts_to_inputs(value: fx.Node, shape: Shape) -> bool:
+    """Whether a view of ``value`` as ``shape`` reaches the group's inputs
+    when lifted over it: ``value`` is on a group input (``_on_input``) and
+    its elements' layout lets it be viewed so (a permute or a slice of an
+    input may not be), or an op a move lifts over (``_lift_operands``) read
+    by one op alone, each operand the view is taken onto being a
+    one-element group input, which broadcasts in any shape, or a value of
+    ``value``'s shape, which the view regroups as it does ``value``, that
+    the view reaches the inputs through."""
+    if _on_input(value):
+        try:
+            value.value.view(shape)
+        # A layout no view regroups raises RuntimeError on a real tensor
+        # and ValueError on a fake one.
+        except (RuntimeError, ValueError):
+            return False
+        return True
+    operands = _lift_operands(value)
+    if operands is None or len(value.users) != 1:
+        return False
+    return all(
+        (math.prod(arg.shape) == 1 and _on_input(arg))
+        or (
+            tuple(arg.shape) == tuple(value.shape)
+            and _view_lifts_to_inputs(arg, shape)
+        )
+        for arg in operands
+    )
+
+
+def _lifts_with_its_move(view: fx.Node) -> bool:
+    """Whether ``view`` is a view of the result of an op a move lifts over,
+    read by one data move alone (a slice, a permute that moves elements),
+    that reaches the group's inputs when lifted (``_view_lifts_to_inputs``):
+    the move behind it then lifts too."""
+    if view.op != "call_function" or view.target not in _VIEW_OPS:
+        return False
+    value = view.args[0]
+    if _on_input(value) or len(view.users) != 1:
+        return False
+    move = next(iter(view.users))
+    if move.target not in (_PERMUTE, _SLICE) or not is_data_move(move):
+        return False
+    return _view_lifts_to_inputs(value, tuple(view.shape))
+
+
+def _lift_view(child: fx.GraphModule, view: fx.Node) -> None:
+    """Take ``view`` onto the operands of the op it reads that a move lifts
+    onto (``_lift_operands``), and on through each such operand that is an
+    op a move lifts over, down to the group's inputs
+    (``_view_lifts_to_inputs``): the op then computes the viewed value, and
+    a move behind the view stands behind the op."""
+    graph = child.graph
+    op = view.args[0]
+    shape = list(view.shape)
+    lifted_onto = set(_lift_operands(op))
+    # Each operand viewed once, however often the op reads it, and the
+    # views made on operands that are ops of the group.
+    taken, onward = {}, []
+
+    def viewed(operand):
+        if operand not in lifted_onto or math.prod(operand.shape) == 1:
+            return operand
+        if operand in taken:
+            return taken[operand]
+        new = graph.call_function(_VIEW_OPS[0], (operand, shape))
+        new.meta["dtype"] = operand.meta.get("dtype")
+        propagate_shape(new)
+        taken[operand] = new
+        if _lift_operands(operand) is not None:
+            onward.append(new)
+        return new
+
+    with graph.inserting_before(view):
+        args, kwargs = fx.map_arg((op.args, op.kwargs), viewed)
+        lifted = graph.call_function(op.target, args, kwargs)
+    lifted.meta = dict(op.meta)
+    propagate_shape(lifted)
+    view.replace_all_uses_with(lifted)
+    graph.erase_node(view)
     graph.erase_node(op)
     _keep_name(lifted, op)
     for new in onward:
-        _lift_move(child, new)
+        _lift_view(child, new)
 
 
 def _keep_name(new: fx.Node, old: fx.Node) -> None:
@@ -2154,8 +2279,12 @@ def _lift_moves(child: fx.GraphModule) -> int:
     inputs' loads do it (fusion README, One loop per kernel, step 1): every
     operand of the ops it passes that follows positions takes the move
     (``_lift_operands``).  A permute of both results of a block quantize
-    lifts over it too (``_block_quantize_lifts``).  A move is lifted only
-    when it reaches the group's inputs (``_lifts_to_inputs``); otherwise it
+    lifts over it too (``_block_quantize_lifts``), and a view between such
+    ops and a move is taken to the inputs ahead of the move
+    (``_lifts_with_its_move``).  A move is lifted only when it reaches the
+    group's inputs (``_lifts_to_inputs``), or is one of the slices that read
+    windows of an op that do not overlap (``_read_by_disjoint_slices``), the
+    op has one tensor operand and that operand reaches them; otherwise it
     stays where the graph puts it.
 
     Returns:
@@ -2166,22 +2295,42 @@ def _lift_moves(child: fx.GraphModule) -> int:
         if move.target not in (_PERMUTE, _SLICE) or not is_data_move(move):
             return False
         value = move.args[0]
-        return not _on_input(value) and _lifts_to_inputs(
-            value, len(value.shape)
+        if _on_input(value):
+            return False
+        if _lifts_to_inputs(value, len(value.shape)):
+            return True
+        # Each copy then loads a window of the op's one tensor operand in
+        # place of a window of its result: no load more, and the result
+        # needs no buffer.  An op of several tensor operands would load a
+        # window of each per copy.
+        tensors = [
+            arg
+            for arg in _lift_operands(value) or ()
+            if math.prod(arg.shape) > 1
+        ]
+        return (
+            len(tensors) == 1
+            and _read_by_disjoint_slices(value)
+            and _operands_lift(value, len(value.shape))
         )
 
     lifted = 0
     while True:
-        move = next(filter(liftable, child.graph.nodes), None)
+        nodes = child.graph.nodes
+        move = next(filter(liftable, nodes), None)
         if move is not None:
             _lift_move(child, move)
-        else:
-            quantize = next(
-                filter(_block_quantize_lifts, child.graph.nodes), None
-            )
-            if quantize is None:
-                break
-            _lift_over_block_quantize(child, quantize)
+            lifted += 1
+            continue
+        view = next(filter(_lifts_with_its_move, nodes), None)
+        if view is not None:
+            _lift_view(child, view)
+            lifted += 1
+            continue
+        quantize = next(filter(_block_quantize_lifts, nodes), None)
+        if quantize is None:
+            break
+        _lift_over_block_quantize(child, quantize)
         lifted += 1
     if lifted:
         child.graph.lint()

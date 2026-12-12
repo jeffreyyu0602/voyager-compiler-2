@@ -19,12 +19,15 @@ import torch
 from torch.fx import Node
 
 from voyager_compiler.codegen.node_info import (
+    FLASH_ATTENTION_OPS,
     attention_shapes,
     query_kmajor,
 )
+from voyager_compiler.codegen.tiling.kernel_graph import load_moves, read_kernel
 from voyager_compiler.codegen.tiling.matrix_search import prefetch_tilings
 from voyager_compiler.codegen.tiling.runtime_model import (
     AttentionTiling,
+    CannotFuse,
     GridTiling,
     Loop,
     TileConstraint,
@@ -43,6 +46,24 @@ logger = logging.getLogger(__name__)
 # The dtype of an ``is_causal`` kernel's mask table under ``bool_mask``: int1
 # codes (0 keeps, -1 drops) a per-tensor scale turns into the fill.
 INT1_MASK = "int1"
+# The optional positional operands of a flash attention, by position.
+_OPTIONAL_OPERANDS = {
+    3: "attn_mask",
+    6: "query_residual",
+    7: "key_residual",
+    8: "value_residual",
+    9: "residual_mask",
+}
+# The operands whose block loads do data moves (``attention_loads``): the
+# query, key and value and, under microscaling, their block scales.
+_MOVED_OPERANDS = (
+    "query",
+    "key",
+    "value",
+    "query_scale",
+    "key_scale",
+    "value_scale",
+)
 
 
 @dataclass
@@ -430,18 +451,120 @@ def attention_scores_dtype(node, config):
     return accumulator or node.value.dtype
 
 
+def attention_operands(node):
+    """Each tensor operand of flash-attention ``node``, by the name the op
+    takes it under: ``query``, ``key`` and ``value``, an optional
+    positional one by its position's name (``attn_mask``, the residual's)
+    and a keyword one by its keyword (the block scales and codebooks)."""
+    operands = {
+        "query": node.args[0],
+        "key": node.args[1],
+        "value": node.args[2],
+    }
+    for position, name in _OPTIONAL_OPERANDS.items():
+        operand = get_arg_value(node, position, name, None)
+        if isinstance(operand, Node):
+            operands[name] = operand
+    operands.update(
+        (name, operand)
+        for name, operand in node.kwargs.items()
+        if isinstance(operand, Node)
+    )
+    return operands
+
+
+def attention_loads(node):
+    """How does flash-attention kernel ``node`` load each operand?
+
+    ``node`` is the attention, or the call of a group holding it and the
+    data moves op fusion gave its loads (``fuse_kernels``).  Each chain of
+    moves on an operand is one copy of a kernel input (``load_moves``),
+    which the operand's block loads do as they copy: a permute and a window
+    of the query, the key, the value and, under microscaling, their block
+    scales.
+
+    Returns:
+        ``(attention, loads)``: the attention op, in the group's kernel
+        graph (``read_kernel``) for a group, so its operands are the values
+        it reads; and each operand's name (``attention_operands``) ->
+        ``(position, move)``: the kernel input it is loaded from, by its
+        position among ``kernel_inputs(node)``, and the ``LoadMove`` its
+        loads do, ``None`` for a plain load.
+
+    Raises:
+        CannotFuse: A move no load of the attention does: on another
+            operand, a pad, a repeat, a view behind the moves, or on the
+            query a grouped-query attention folds into its rows.
+    """
+    if node.op != "call_module":
+        inputs = node.all_input_nodes
+        return node, {
+            name: (inputs.index(operand), None)
+            for name, operand in attention_operands(node).items()
+        }
+    kernel = read_kernel(node)
+    attention = next(
+        op for op in kernel.graph.nodes if op.target in FLASH_ATTENTION_OPS
+    )
+    moves = load_moves(kernel)
+    query, key, _ = attention_shapes(attention)
+    loads = {}
+    for name, operand in attention_operands(attention).items():
+        move = moves.get(operand)
+        source = operand if move is None else move.source
+        if source.op != "placeholder":
+            raise CannotFuse(
+                f"{attention.name} reads {operand.name}, which its kernel "
+                "computes; a flash attention's kernel only loads"
+            )
+        if move is not None:
+            unbuilt = _unbuilt_move(name, move, query[:-2] != key[:-2])
+            if unbuilt is not None:
+                raise CannotFuse(
+                    f"{attention.name}'s {name} through "
+                    f"{', '.join(n.name for n in move.nodes)}: {unbuilt}; "
+                    "a flash attention's load doing it is not built",
+                    not_built=True,
+                )
+        source = kernel.input_reads.get(source, source)
+        loads[name] = (kernel.inputs.index(source), move)
+    return attention, loads
+
+
+def _unbuilt_move(name, move, folded):
+    """Why the block loads of flash-attention operand ``name`` do not do
+    ``move`` (a ``LoadMove``), or ``None`` when they do.  ``folded``: the
+    attention folds its query heads into rows (``plan_gqa_fold``), which
+    reshapes the query and its scales."""
+    if name not in _MOVED_OPERANDS:
+        return f"the {name}'s loads do no data move"
+    if folded and name.startswith("query"):
+        return "the query of a grouped-query attention is folded"
+    if move.pad is not None:
+        return "a pad"
+    if move.repeat is not None:
+        return "a repeat"
+    if move.landed is not None:
+        return "a view behind the moves"
+    return None
+
+
 def tile_attention(node, tiler):
-    """What is flash-attention ``node``'s tiling, as op fusion stamps it?
+    """What is flash-attention kernel ``node``'s tiling, as op fusion
+    stamps it?
 
     Folds a grouped-query attention into plain attention
     (``plan_gqa_fold``) and searches the folded kernel
-    (``attention_op_tiling``).  The kernel's scores, softmax state and
-    output sums are in ``attention_scores_dtype``; an ``is_causal``
-    kernel's mask table is int1 codes plus a scale under its
+    (``attention_op_tiling``).  The data moves its loads do
+    (``attention_loads``) change none of its tiles, so the search reads the
+    attention op, its operands as it reads them.  The kernel's scores,
+    softmax state and output sums are in ``attention_scores_dtype``; an
+    ``is_causal`` kernel's mask table is int1 codes plus a scale under its
     ``bool_mask``, else the additive fill at that dtype.
 
     Args:
-        node: The attention node.
+        node: The attention node, or the call of its group with the moves
+            its loads do.
         tiler: The ``Tiler``.
 
     Returns:
@@ -449,10 +572,13 @@ def tile_attention(node, tiler):
         batch dims, then the query and key block counts.
 
     Raises:
+        CannotFuse: A move no load of the attention does
+            (``attention_loads``).
         NotImplementedError: Q, K and V of different ranks, or below 2, or
             a grouped-query layout that does not fold (``plan_gqa_fold``).
         RuntimeError: No tiling fits (``attention_op_tiling``).
     """
+    node, _ = attention_loads(node)
     model = tiler.model
     query, key, _ = attention_shapes(node)
     value = tuple(node.args[2].value.shape)

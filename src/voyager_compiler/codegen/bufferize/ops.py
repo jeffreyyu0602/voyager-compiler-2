@@ -613,7 +613,7 @@ def _insert_fake(src: torch.Tensor, dst: torch.Tensor) -> None:
 # ``src`` starting at element ``offsets`` (one per dim of ``src``, 0 along a
 # dim no loop walks) into on-chip tile ``dst``; ``async_store(src, dst,
 # offsets, counter)`` copies tile ``src`` into the block of ``dst`` at
-# ``offsets``.  The block is the tile's shape, read back through a load's
+# ``offsets``.  The block is the tile's shape, read back through the copy's
 # ``permutation`` (below).  Each adds 1 to ``counter`` once the tile has landed;
 # the copies on one counter land in issue order.  The builders issue every
 # copy with no counter; the sync pass gives each its stream's.
@@ -622,13 +622,14 @@ def _insert_fake(src: torch.Tensor, dst: torch.Tensor) -> None:
 # has synchronized), **return nothing**, and declare it **mutable**
 # (``Tensor(a!)`` / ``Tensor(b!)``) so the graph keeps their order.
 #
-# A load may move its block as it copies it, every list one entry per dim of
-# ``src``:
+# A copy may move its block as it copies it, every list one entry per dim of
+# its DRAM buffer:
 #
-# - ``permutation``: the tile is ``block.permute(permutation)`` (``None``:
-#   the block as it is), so along dim ``i`` the tile is as long as the block
-#   along ``permutation[i]``;
-# - ``padding``: the block starts that many elements before ``offsets`` along
+# - ``permutation`` (a load or a store): the tile is
+#   ``block.permute(permutation)`` (``None``: the block as it is), so along
+#   dim ``i`` the tile is as long as the block along ``permutation[i]``; a
+#   store writes each tile element where the block holds it;
+# - ``padding`` (a load): the block starts that many elements before ``offsets`` along
 #   each dim, and may run past the source's end: the load reads the part
 #   inside the source and fills the rest of its tile with ``value`` (0 when
 #   ``None``).
@@ -651,13 +652,14 @@ voyager_lib.define(
 )
 voyager_lib.define(
     "async_store(Tensor src, Tensor(a!) dst, SymInt[] offsets, "
-    "Tensor(b!)? counter=None, SymInt[]? count=None) -> ()"
+    "Tensor(b!)? counter=None, SymInt[]? count=None, "
+    "int[]? permutation=None) -> ()"
 )
 
 
 def block_extent(tile_shape, permutation=None):
     """How many elements does a copy's block read along each dim of the
-    buffer it indexes?  The tile's shape, read back through the load's
+    buffer it indexes?  The tile's shape, read back through the copy's
     ``permutation`` (``async_load``): the block is as long along
     ``permutation[i]`` as the tile is along dim ``i``."""
     extent = list(tile_shape)
@@ -709,7 +711,7 @@ def copy_block(
     """Which memory does a copy between DRAM ``buffer`` and on-chip
     ``tile`` move, the block at ``offsets`` of ``buffer``?
 
-    The block lands in ``tile`` through the load's ``permutation``
+    The block meets ``tile`` through the copy's ``permutation``
     (``async_load``).  A padded load moves only the part of its block inside
     ``buffer`` (``padded_load_block``) and fills the rest of its tile; a
     ``count`` cuts the block and the tile to their leading region (a copy that
@@ -818,12 +820,16 @@ def async_store(
     offsets: Tuple[int, ...],
     counter: Optional[torch.Tensor] = None,
     count: Optional[Tuple[int, ...]] = None,
+    permutation: Optional[Tuple[int, ...]] = None,
 ) -> None:
     if _race_check is not None:
         _race_check.before_write(dst)
-    block, landing = copy_block(dst, src, offsets, count=count)
+    block, landing = copy_block(dst, src, offsets, permutation, count=count)
     block.copy_(landing)
-    _post_copy(counter, landing, block, "async_store")
+    # A permuting store reads its whole tile, through a permuted view, which
+    # the race check would skip as not contiguous.
+    read = src if permutation is not None else landing
+    _post_copy(counter, read, block, "async_store")
 
 
 @torch.library.register_fake("voyager::async_store")
@@ -833,6 +839,7 @@ def _async_store_fake(
     offsets: Tuple[int, ...],
     counter: Optional[torch.Tensor] = None,
     count: Optional[Tuple[int, ...]] = None,
+    permutation: Optional[Tuple[int, ...]] = None,
 ) -> None:
     return None
 
@@ -847,10 +854,10 @@ COPY_OPS = (
 def copy_args(node) -> dict:
     """What are copy node ``node``'s arguments (``async_load`` /
     ``async_store``), by name?  Each argument it leaves unset takes its
-    default; ``permutation``, ``padding`` and ``value``, which only a load
-    has, read as unset on a store."""
+    default; ``padding`` and ``value``, which only a load has, read as
+    unset on a store."""
     arguments = node.target._schema.arguments
-    named = {"permutation": None, "padding": None, "value": None}
+    named = {"padding": None, "value": None}
     named.update(
         (a.name, a.default_value if a.has_default_value() else None)
         for a in arguments

@@ -275,9 +275,13 @@ def _copy_quantize_above(model: GraphModule, node: Node, src: Node, axes):
     for n in [*remap.values(), new]:
         if n is not src:
             propagate_shape(n, model)
+    # Export's record of the operands the op was traced on
+    # (``eager_input_vals``, fake tensors no deepcopy takes) is not the
+    # copy's, which reads ``src``.
     new.meta = {
         k: copy.deepcopy(v) if k != "val" else v.clone()
         for k, v in node.meta.items()
+        if k != "eager_input_vals"
     }
     return new
 

@@ -43,6 +43,7 @@ https://github.com/jeffreyyu0602/sphinx (its `sims/vcs/run_soc.py`).
 | `cost/gemm.py` | fit and price of a GEMM or conv on the array |
 | `cost/grid.py` | fit and price of every other kernel |
 | `cost/attention.py` | fit and price of a flash attention |
+| `cost/choice.py` | a kernel planned two ways, each tiling priced under both |
 | `cost/pricing.py` | the per-pass prices the models share |
 | `cost/step_program.py` | a kernel's program, timed by the estimator's rules |
 | `bufferize/` | the SpMM unit's two CSR builders |
@@ -171,10 +172,9 @@ Replication supports per-tensor only, and an MX convolution must be padded.
 - GEMM results typed in the accumulation dtype: `quantization/quantize_pt2e.py`
   `type_gemm_results`.
 - The ops that must share a kernel (an integer accumulation and its readers;
-  codes the vector unit cannot decode and the GEMM that decodes them) and the
-  head split the output controller stores, which may: `units.fusion_groups`,
-  built before any other merge by `codegen/fusion/kernel_fusion.py`
-  `_Grouping.merge_fusion_groups`.
+  codes the vector unit cannot decode and the GEMM that decodes them):
+  `units.fusion_groups`, built before any other merge by
+  `codegen/fusion/kernel_fusion.py` `_Grouping.merge_fusion_groups`.
 - The unit of each op: `units.unit_of`.
 - The vector unit's dtype check, dequantizes and casts included:
   `units._dtype_refusal`.
@@ -256,7 +256,7 @@ used. An op with no such stage opens the next pass.
 | 0 to 2 at once | | none | an activation (`gelu`, `silu`, ...; `stages.ACTIVATION_OPS`): a polynomial over stages 0 to 2; only the input scale may come before it<br>a softmax, log-softmax, layer norm or RMS norm (`stages.EXPANDED_OPS`): opens a pass that reads a buffer, run as several launches (see "Ops the toolchain expands") |
 | reducer | sum or max of the last dims | none | `sum`, `mean`, `amax` over the last dims; post-ops in "The reducer and the accumulator" |
 | accumulator | sum or max of the other dims | none | `sum`, `mean`, `amax` over the other dims; post-ops in "The reducer and the accumulator" |
-| no stage | | | casts, views, `clone`, `expand`<br>a slice, `permute` or constant pad of a kernel input: its DMA load (see Loads)<br>`permute`, `transpose` of a computed value: fetch 0 reads `x` permuted, only ahead of the first op; a permute that moves only dims of size one is a view<br>a head-split `permute` of a matrix op's result: the matrix op's store<br>a slice of a kernel input the kernel also reads whole: fetch 0 reads the window, as the pass's first operand |
+| no stage | | | casts, views, `clone`, `expand`<br>a slice, `permute` or constant pad of a kernel input: its DMA load (see Loads)<br>`permute`, `transpose` of a computed value: fetch 0 reads `x` permuted, only ahead of the first op; a permute that moves only dims of size one is a view<br>a `permute` behind a kernel's result: its DMA store (see The store)<br>a slice of a kernel input the kernel also reads whole: fetch 0 reads the window, as the pass's first operand |
 | a pass of its own | every stage; reads `x` from a buffer | up to two | `dequantize` with a tensor scale or zero point<br>`y / x`<br>`reciprocal` not right after a reduction<br>a pool |
 | host | | | `div` with a rounding mode<br>`min` over dims<br>any op not listed above (`cos`, `where`, `le`, ...)<br>an op rewritten first, such as `amin`, never reaches this rule: see "Ops no unit computes" |
 
@@ -340,8 +340,14 @@ request walks.
 
 - A pass writes one output, densely: a window of a buffer only when the window
   is one contiguous run of it.
-- The store permutes only a head split: `[0, 2, 1, 3]` on a 4-D value whose last
-  dim is a power of two. Any other permute is a later pass's permuted read.
+- The DMA store writes a tile through any permutation of its block, so a
+  permute behind a result costs no pass (fusion README, Stores).
+- The output controller writes a head split (`[0, 2, 1, 3]` on a 4-D value,
+  the head a power of two and a multiple of `C`): a matrix op's pass the
+  split behind it, a result or a value a later pass reads (What rides a
+  matrix op), and a pass reading a buffer the split of a result the store does
+  not take (a stacked linear's part, a slice of its tile), as its first op.
+  Another permute is a later pass's permuted read.
 - A microscaling quantize blocks exactly `C` elements, one scale per matrix-unit
   output row (`src/vector_unit/VectorPipeline.h`); another block size raises
   `NotImplementedError`.
@@ -360,8 +366,10 @@ request walks.
   so a constant `add` or `sub`, then one constant `mul` or `div`, may follow it
   (`stages.Pipeline._place_after_reducer`). It has no square root and no
   reciprocal.
-- A row reduction the kernel only divides by is stored as its reciprocal
-  (`plan/vector.py` `Planner._write`).
+- A row reduction the kernel only divides by is stored as its reciprocal,
+  decided as soon as a pass computes it, so a divide placed on another pass
+  while that pass is still open is a multiply stage too (`plan/vector.py`
+  `Planner._keep_reciprocal`).
 
 **The reduce limit**
 
@@ -529,6 +537,31 @@ through the vector stages the unit leaves free (`MatrixPlanner.producer`).
 - A GEMM with outliers never runs on a one-row tile: the mapper runs it as a
   GEMV, where no SpMM output is added (`MatrixPlanner._unit_pipeline`).
 
+### A head split behind the matrix op
+
+The output controller addresses each beat of `C` outputs from its loop
+counters alone, so it can write the matrix pass's value split into heads,
+whatever the stages did to it (`transpose_for_scores`,
+`src/vector_unit/OutputController.h`). A head split behind the matrix op then
+has two homes:
+
+- **The writer**: the split rides the matrix pass and takes no stage
+  (`MatrixPlanner.permute_kind`). The tile holds one element of every dim ahead
+  of the swapped pair, and a head's rows times the head fit the controller's
+  16-bit offset. Behind it ride only ops making one element per element and
+  reading no tensor operand: fetches 1 and 2 read an operand in the stream's
+  order, not the split one, a reduction's output runs other loops, and a
+  microscaling quantize's scales are written unsplit (`stages.Pipeline`). An op
+  that cannot ride reads the split tile in a later pass.
+- **A vector pass**: the matrix pass writes its value unsplit and fetch 0 reads
+  it permuted (Permuted reads).
+
+Neither wins on every tiling: the writer saves a pass but puts the vector unit
+on the matrix pass, which a vector pass of the step before could run beside.
+Both move the same DRAM bytes, so latency decides: the kernel's model is a
+`PassListChoice` (`cost/choice.py`) of two planners, one per home, and the
+search prices each tiling under both and keeps the faster.
+
 ### Bias and product scale
 
 - The bias is an argument of the matrix op, read on the first K round only.
@@ -549,7 +582,7 @@ through the vector stages the unit leaves free (`MatrixPlanner.producer`).
   GEMM's bias, scales or CSR arrays is not built
   (`MatrixPlanner._input_load_moves`). A data move on an input of the prologue
   or of the ops behind or beside the matrix op is that input's load.
-- A head-split permute of the result folds into the producing unit's store.
+- A permute behind the result is its DMA store's.
 - Prologue ops are vector passes ahead of the matrix pass, split by the stage
   rule.
 - Each chain of ops beside the matrix op is vector passes after the prologue's,
@@ -685,7 +718,8 @@ adds:
 | softmax off the last dim + outlier quantize | apart | `OutlierPlanner.__init__` (`plan/outlier.py`) |
 | data move on an input of an outlier quantize's kernel | not built | `OutlierPlanner.__init__` (`plan/outlier.py`) |
 
-- A flash attention joins no group; it is tiled on its own.
+- A flash attention joins no group; its loads take the moves on its operands
+  (fusion README, Layout ops), and it is tiled by the attention search.
 - A `cat` in a vector or pool kernel moves to its results, each piece a buffer
   of its own (`codegen/tiling/kernel_graph.py` `split_at_cat`).
 - Stacked gate and up weights interleave in blocks of one lane group

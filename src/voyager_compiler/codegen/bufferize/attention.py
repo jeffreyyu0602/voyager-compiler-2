@@ -57,6 +57,11 @@ data, K's transposed by the DMA like K.  Both products are ``matmul_mx``.
 one more vector pass quantizes them along the keys with the query's
 parameters into P's codes (``p_buf``) and block scales (``p_scale``).
 
+An operand op fusion read through data moves (``attention_loads``: a head
+split ``q.view(b, s, h, d).transpose(1, 2)``, a window) is loaded from the
+tensor the moves read: each block's offsets go to that tensor's dims, and
+the DMA lands the block through the moves' permutation, composed with Kᵀ's.
+
 ``is_causal`` (no mask tensor): [A] adds a mask tile read from
 ``causal_mask``, a constant table of every tile a live pair can need --
 under ``bool_mask`` int1 codes (0 keeps, -1 drops) that a per-tensor scale
@@ -127,6 +132,7 @@ from voyager_compiler.codegen.bufferize.utils import (
     voyager,
 )
 from voyager_compiler.codegen.node_info import (
+    kernel_inputs,
     last_two_swapped,
     quant_param_arg_nodes,
 )
@@ -136,6 +142,7 @@ from voyager_compiler.codegen.tiling import (
     GridTiling,
     attention_crosses,
     attention_kv_last,
+    attention_loads,
     attention_mask_dyn,
     plan_gqa_fold,
 )
@@ -146,14 +153,6 @@ from voyager_compiler.shape_prop import ShapeProp, get_arg_value
 
 _SRAM = int(MemoryLevel.SRAM)
 _QUANTIZE_MX = torch.ops.quantized_ops.quantize_mx.default
-# The optional positional operands of an attention node, by position.
-_OPTIONAL_OPERANDS = {
-    3: "attn_mask",
-    6: "query_residual",
-    7: "key_residual",
-    8: "value_residual",
-    9: "residual_mask",
-}
 _PRODUCT_OPS = (
     torch.ops.aten.matmul.default,
     torch.ops.quantized_ops.matmul_mx.default,
@@ -335,6 +334,7 @@ class FA3Pipeline(torch.nn.Module):
         force_scale_power_of_two,
         placement,
         row_products,
+        moves,
     ):
         super().__init__()
         # Where the tile search placed the kernel's on-chip buffers, which
@@ -346,11 +346,14 @@ class FA3Pipeline(torch.nn.Module):
         # Each scratchpad buffer's name, in the order ``forward`` allocates
         # them (``_sram``).
         self.sram_names = []
-        # ``forward`` takes the node's operands in ``all_input_nodes`` order;
-        # ``operand_index`` names each position.  ``block_size`` is the MX
+        # ``forward`` takes the kernel's inputs in ``kernel_inputs`` order;
+        # ``operand_index`` names the position each operand is loaded from,
+        # and ``moves`` the data moves its block loads do (``LoadMove``s,
+        # by name; ``attention_loads``).  ``block_size`` is the MX
         # block along the contraction axes, ``None`` for unquantized
         # operands; the rest is what P's ``quantize_mx`` takes.
         self.operand_index = operand_index
+        self.moves = moves
         self.block_size = block_size
         self.probs_quant_max = probs_quant_max
         self.force_scale_power_of_two = force_scale_power_of_two
@@ -497,11 +500,52 @@ class FA3Pipeline(torch.nn.Module):
             offsets[self.nb] = index if rows == 1 else index * rows
         return offsets
 
-    def _load_sweep(self, src, slots, slot, coords, tile, pad=False):
-        """DMA ``src``'s ``tile`` at ``coords``' query block into
-        ``slots[slot]``.  ``pad`` has the DMA zero-fill what ``tile`` extends
-        past the source's edge (a column-padded head)."""
+    def _load(self, name, src, dst, offsets, permutation=None, padding=None):
+        """DMA the block of operand ``name`` that starts at ``offsets``, per
+        dim of the operand as the attention reads it, from ``src``, the
+        kernel input it is loaded from, into ``dst``: landed through
+        ``permutation`` (tile dim ``i`` holds the operand's dim
+        ``permutation[i]``; ``None`` for their own order), and zero-filling
+        what the block extends past the source's edge under ``padding``.
+
+        An operand read through data moves (``moves``) is addressed in its
+        input: each offset goes to the input dim the moves' permutation
+        puts at its dim, and the landing order composes with that
+        permutation.  The offsets then shift by the start of the moves'
+        window; a window that steps, or that a padded block is clipped at,
+        is the source instead, a ``voyager.subview`` of the input."""
+        move = self.moves.get(name)
+        if move is not None:
+            order = move.permutation or range(len(offsets))
+            stored = [0] * len(offsets)
+            for dim, offset in zip(order, offsets):
+                stored[dim] = offset
+            landing = permutation or range(len(offsets))
+            permutation = [order[dim] for dim in landing]
+            if permutation == sorted(permutation):
+                permutation = None
+            offsets = stored
+            if move.region is not None:
+                start, sizes, steps = move.region
+                if padding is None and all(step == 1 for step in steps):
+                    offsets = [
+                        o if s == 0 else o + s for o, s in zip(offsets, start)
+                    ]
+                else:
+                    src = voyager.subview(
+                        src, list(start), list(sizes), list(steps)
+                    )
         voyager.async_load(
+            src, dst, offsets, permutation=permutation, padding=padding
+        )
+
+    def _load_sweep(self, name, src, slots, slot, coords, tile, pad=False):
+        """DMA operand ``name``'s ``tile`` at ``coords``' query block from
+        ``src`` into ``slots[slot]`` (``_load``).  ``pad`` has the DMA
+        zero-fill what ``tile`` extends past the source's edge (a
+        column-padded head)."""
+        self._load(
+            name,
             src,
             get_slot(slots, slot),
             self._block_address(coords, self.gq, self.grid[self.gq], tile[0]),
@@ -510,6 +554,7 @@ class FA3Pipeline(torch.nn.Module):
 
     def _load_step(
         self,
+        name,
         src,
         slots,
         slot,
@@ -519,18 +564,20 @@ class FA3Pipeline(torch.nn.Module):
         pad=False,
         rows=None,
     ):
-        """DMA ``src``'s ``tile`` at ``coords``' key block into
-        ``slots[slot]``.  ``tile`` is the DRAM block in the buffer's own order;
-        ``transposed`` has the DMA land it with its last two dims swapped (the
-        Kᵀ tiles, as ``PipelinedKernel._load_tile`` does).  ``pad`` has the DMA
-        zero-fill what ``tile`` extends past the source's edge (a column-padded
-        head); ``rows`` lands the block in the slot's top ``rows`` rows (a
+        """DMA operand ``name``'s ``tile`` at ``coords``' key block from
+        ``src`` into ``slots[slot]`` (``_load``).  ``tile`` is the block in
+        the operand's own order; ``transposed`` has the DMA land it with its
+        last two dims swapped (the Kᵀ tiles, as
+        ``PipelinedKernel._load_tile`` does).  ``pad`` has the DMA zero-fill
+        what ``tile`` extends past the source's edge (a column-padded head);
+        ``rows`` lands the block in the slot's top ``rows`` rows (a
         row-padded head, whose pad rows are zeroed once)."""
         dst = get_slot(slots, slot)
         if rows is not None:
             dst = self._rows(dst, rows)
         rank = self.nb + len(tile)
-        voyager.async_load(
+        self._load(
+            name,
             src,
             dst,
             self._block_address(coords, self.gkv, self.grid[self.gkv], tile[0]),
@@ -1009,6 +1056,7 @@ class FA3Pipeline(torch.nn.Module):
         scales beside it.  ``b`` holds the buffers (``_alloc``)."""
         d, tq, d_pad = self.d, self.tq, self.d_pad
         self._load_sweep(
+            "query",
             b.q,
             b.q_slots,
             slot,
@@ -1020,6 +1068,7 @@ class FA3Pipeline(torch.nn.Module):
             d_blocks = math.ceil(d / self.block_size)
             d_blocks_pad = math.ceil(d_pad / self.block_size)
             self._load_sweep(
+                "query_scale",
                 b.q_scale,
                 b.q_scale_slots,
                 slot,
@@ -1034,6 +1083,7 @@ class FA3Pipeline(torch.nn.Module):
         slot's top rows.  ``b`` holds the buffers (``_alloc``)."""
         d = self.d
         self._load_step(
+            "key",
             b.k,
             b.k_slots,
             slot,
@@ -1245,6 +1295,7 @@ class FA3Pipeline(torch.nn.Module):
             self._load_key(b, slot, coords)
             if mx:
                 self._load_step(
+                    "key_scale",
                     k_scale,
                     b.k_scale_slots,
                     slot,
@@ -1258,6 +1309,7 @@ class FA3Pipeline(torch.nn.Module):
 
         def load_v(slot, coords):
             self._load_step(
+                "value",
                 v,
                 b.v_slots,
                 slot,
@@ -1268,6 +1320,7 @@ class FA3Pipeline(torch.nn.Module):
             )
             if mx:
                 self._load_step(
+                    "value_scale",
                     v_scale,
                     b.v_scale_slots,
                     slot,
@@ -1581,28 +1634,6 @@ def _tag_attention_loops(gm, num_steps, rows):
                 node.meta["loop_extents"] = [(1, num_steps, 1)]
 
 
-def _operand_index(node):
-    """Position of each named operand -- query, key, value, attn_mask and
-    the MX kwargs -- among ``node.all_input_nodes``, the order
-    ``FA3Pipeline.forward`` receives them."""
-    operands = {
-        "query": node.args[0],
-        "key": node.args[1],
-        "value": node.args[2],
-    }
-    for position, name in _OPTIONAL_OPERANDS.items():
-        operand = get_arg_value(node, position, name, None)
-        if isinstance(operand, torch.fx.Node):
-            operands[name] = operand
-    operands.update(
-        (name, n)
-        for name, n in node.kwargs.items()
-        if isinstance(n, torch.fx.Node)
-    )
-    inputs = list(node.all_input_nodes)
-    return {name: inputs.index(n) for name, n in operands.items()}
-
-
 def _stamp_probs_dtypes(gm, dtypes):
     """Stamp ``dtypes`` -- P's ``(scale, codes)`` logical dtypes, the
     query's -- on every ``quantize_mx`` in ``gm`` and its nested graphs:
@@ -1710,10 +1741,12 @@ def build_attention_fa3(
     **options,
 ) -> torch.fx.GraphModule:
     """FA3-style pipeline builder for an
-    ``aten.scaled_dot_product_attention`` node, or its ``sdpa_mx`` twin
+    ``aten.scaled_dot_product_attention`` kernel, or its ``sdpa_mx`` twin
     whose operands are MX codes with block scales, scheduled by the
     ``FA3Pipeline`` class ``pipeline``, which may lower other ops
-    (``ops``) and take ``options`` beside the shared arguments.
+    (``ops``) and take ``options`` beside the shared arguments.  ``node``
+    is the attention, or the call of its group with the data moves its
+    block loads do (``attention_loads``).
 
     Returns the bufferized ``GraphModule`` (prologue + rolled
     ``while_loop`` + epilogue over ``voyager.*`` primitives, see the
@@ -1731,11 +1764,12 @@ def build_attention_fa3(
     kernel's own table is stored at ``AttentionTiling.mask_dtype``: int1
     codes plus a scale, or the additive fill at the accumulation dtype.
     """
-    q_node, k_node, v_node = node.args[0], node.args[1], node.args[2]
-    mask_node = get_arg_value(node, 3, "attn_mask", None)
-    dropout_p = get_arg_value(node, 4, "dropout_p", 0.0)
-    is_causal = get_arg_value(node, 5, "is_causal", False)
-    scale = node.kwargs.get("scale", None)
+    attention, loads = attention_loads(node)
+    q_node, k_node, v_node = attention.args[:3]
+    mask_node = get_arg_value(attention, 3, "attn_mask", None)
+    dropout_p = get_arg_value(attention, 4, "dropout_p", 0.0)
+    is_causal = get_arg_value(attention, 5, "is_causal", False)
+    scale = attention.kwargs.get("scale", None)
     if dropout_p:
         logger.warning(
             "%s: dropout_p=%s ignored (attention dropout is identity at "
@@ -1746,12 +1780,12 @@ def build_attention_fa3(
     if is_causal and isinstance(mask_node, torch.fx.Node):
         raise ValueError(f"{node.name}: is_causal with an explicit attn_mask")
 
-    block_size = node.kwargs.get("block_size")  # None: unquantized
+    block_size = attention.kwargs.get("block_size")  # None: unquantized
 
     # The operands in logical order; ``out`` as stored.
     q, k = pipeline.logical_operands(q_node.value.clone(), k_node.value.clone())
     v = v_node.value.clone()
-    out = node.value
+    out = attention.value
 
     Sq, d = q.shape[-2], q.shape[-1]
     Skv = k.shape[-2]
@@ -1827,10 +1861,13 @@ def build_attention_fa3(
         out_shape=plan.out_fold_shape,
         out_dtype=out.dtype,
         acc_dtype=acc_dtype,
-        operand_index=_operand_index(node),
+        operand_index={name: index for name, (index, _) in loads.items()},
+        moves={
+            name: move for name, (_, move) in loads.items() if move is not None
+        },
         block_size=block_size,
-        probs_quant_max=node.kwargs.get("probs_quant_max"),
-        force_scale_power_of_two=node.kwargs.get(
+        probs_quant_max=attention.kwargs.get("probs_quant_max"),
+        force_scale_power_of_two=attention.kwargs.get(
             "force_scale_power_of_two", False
         ),
         placement=result.placement,
@@ -1843,9 +1880,9 @@ def build_attention_fa3(
         **options,
     )
 
-    # ``all_input_nodes`` is the order ``forward`` takes its operands
-    # (``_operand_index``).
-    inputs = tuple(n.value.clone() for n in node.all_input_nodes)
+    # ``forward`` takes the kernel's inputs, each operand from its position
+    # (``attention_loads``).
+    inputs = tuple(n.value.clone() for n in kernel_inputs(node))
     pattern.register_pad_rows(inputs)
     # Export restores the module's attributes once it has traced
     # ``forward``, so the names the trace allocates are read off the list
@@ -1873,7 +1910,7 @@ def build_attention_fa3(
         _stamp_probs_dtypes(
             gm,
             (
-                node.kwargs["query_scale"].meta.get("dtype"),
+                attention.kwargs["query_scale"].meta.get("dtype"),
                 q_node.meta.get("dtype"),
             ),
         )

@@ -26,7 +26,6 @@ from torch._prims_common import (
 from torch.fx import Graph, Node
 
 from voyager_compiler.codegen.node_info import (
-    commutes_with_views,
     is_data_move,
     is_float_cast,
     is_fully_connected,
@@ -37,7 +36,6 @@ from voyager_compiler.codegen.node_info import (
     is_scalar_work,
     op_name,
     operand_kwargs,
-    permutation,
     produces_tensor,
 )
 from voyager_compiler.codegen.tiling import (
@@ -75,8 +73,6 @@ PE_LATENCY = 2
 MATRIX_COUNTER, VECTOR_COUNTER = "mu", "vu"
 
 _SPMM_CSR = torch.ops.quantized_ops.spmm_csr.default
-_PERMUTE = torch.ops.aten.permute.default
-_QUANTIZE = torch.ops.quantized_ops.quantize.default
 _DEQUANTIZES = (
     torch.ops.quantized_ops.dequantize.default,
     torch.ops.quantized_ops.dequantize_mx.default,
@@ -337,12 +333,10 @@ def _dtype_refusal(op: Node, config):
 
 
 def fusion_groups(graph: Graph, config) -> Tuple[FusionGroup, ...]:
-    """Which nodes of ``graph`` must or may share one kernel on
-    ``config``'s build?  Voyager's ``Backend.fusion_groups``, in program
-    order; empty when there are none.
-
-    Mandatory groups, as the hardware cannot pass the value between their
-    ops through memory:
+    """Which nodes of ``graph`` must share one kernel on ``config``'s
+    build, as the hardware cannot pass the value between their ops through
+    memory?  Voyager's ``Backend.fusion_groups``, in program order; empty
+    when there are none:
 
     - a GEMM whose result is the build's integer accumulation dtype
       (``integer_accumulation``) with each op reading it through views
@@ -351,17 +345,10 @@ def fusion_groups(graph: Graph, config) -> Tuple[FusionGroup, ...]:
       cannot decode (``_undecodable_codes``) with the matrix op whose fetch
       decodes them and the moves between (``_decoding_path``).
 
-    The head split, ``GEMM -> epilogue -> views -> head permute``
-    (``_stored_head_split``), is a group fusion may leave apart: its store
-    permutes the heads through the output controller's address, so the
-    permute costs no pass, and when the kernel cannot take it the permute
-    is a data move like any other.
-
     Args:
         graph: A graph before grouping.
         config: The build's ``AcceleratorConfig``: its
-            ``accumulation_dtype``, ``vector_input_dtypes`` and
-            ``pe_array_size``.
+            ``accumulation_dtype`` and ``vector_input_dtypes``.
     """
     accumulation = integer_accumulation(config.accumulation_dtype)
     groups = []
@@ -376,7 +363,7 @@ def fusion_groups(graph: Graph, config) -> Tuple[FusionGroup, ...]:
                 and is_gemm_op(operand)
                 and operand.meta.get("dtype") == accumulation
             ):
-                groups.append(FusionGroup((operand, *views, op), True))
+                groups.append(FusionGroup((operand, *views, op)))
         if (
             op.target in _DEQUANTIZES
             and _reads_codes(op, config)
@@ -384,81 +371,8 @@ def fusion_groups(graph: Graph, config) -> Tuple[FusionGroup, ...]:
         ):
             path = _decoding_path(op)
             if path is not None:
-                groups.append(FusionGroup(tuple(path), True))
-        chain = _stored_head_split(op, config)
-        if chain is not None:
-            groups.append(FusionGroup(tuple(chain), False))
+                groups.append(FusionGroup(tuple(path)))
     return tuple(groups)
-
-
-def _stored_head_split(permute: Node, config) -> Optional[list]:
-    """The chain ``GEMM -> epilogue -> views -> permute`` (the epilogue ops,
-    ``_is_head_split_epilogue``, optional, each reading the one ahead as
-    its first operand) whose ``permute`` the output controller does as the
-    GEMM's result is stored: a head split, its two dims ahead of the last
-    swapped, the head (the last dim) a power of two and a whole number of
-    ``OC_DIMENSION`` beats (``MatrixPlanner.permute_kind``), and each node
-    ahead of the permute read by the next alone.  ``None`` when
-    ``permute`` ends no such chain, or only renames dims of one element (a
-    single token's heads), which is no data move.
-
-    The output controller permutes by address alone: its
-    ``transpose_for_scores`` computes the head-split address from its loop
-    counters (``src/vector_unit/OutputController.h:272-279``), while the
-    data it writes is the vector pipeline's output element by element
-    (``VectorUnit.h:215, 400-409, 239``; ``OutputController.h:150-155``).
-    So any op the pipeline computes per element may stand ahead of it.
-
-    Returns:
-        The chain's nodes, the GEMM first.
-    """
-    if not is_data_move(permute) or permute.target is not _PERMUTE:
-        return None
-    value = _value(permute.args[0])
-    if value is None:
-        return None
-    shape = value.shape
-    rank = len(shape)
-    head_split = list(range(rank))
-    if rank < 3:
-        return None
-    head_split[-3], head_split[-2] = rank - 2, rank - 3
-    head = shape[-1]
-    if (
-        permutation(permute, rank) != head_split
-        or head & (head - 1)
-        or head % config.pe_array_size[1]
-    ):
-        return None
-    chain, node = [permute], permute.args[0]
-    while is_nop(node) and len(node.users) == 1:
-        chain.insert(0, node)
-        node = node.args[0]
-    while _is_head_split_epilogue(node) and len(node.users) == 1:
-        chain.insert(0, node)
-        node = node.args[0]
-    if not is_gemm_op(node) or is_conv2d(node) or len(node.users) != 1:
-        return None
-    return [node] + chain
-
-
-def _is_head_split_epilogue(op: Node) -> bool:
-    """Does ``op`` keep each element of the GEMM result it reads where it
-    is, so the output controller may permute the heads after it: a
-    dequantize, a per-tensor quantize (one scale element, no block, no
-    seed), or an ATen pointwise op (``commutes_with_views``)."""
-    if op.op != "call_function":
-        return False
-    if op.target in _DEQUANTIZES or commutes_with_views(op):
-        return True
-    if op.target is not _QUANTIZE:
-        return False
-    scale = get_arg_value(op, 1, "scale")
-    return (
-        get_arg_value(op, 4, "block_size") is None
-        and get_arg_value(op, 7, "seed") is None
-        and (not isinstance(scale, Node) or _value(scale).numel() == 1)
-    )
 
 
 def _undecodable_codes(op: Node, config) -> bool:

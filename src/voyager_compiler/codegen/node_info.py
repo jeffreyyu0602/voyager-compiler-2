@@ -57,6 +57,14 @@ _OPERAND_KWARGS = {
     },
 }
 
+# The flash attentions: aten's, its microscaling twin and the K-major twin
+# a Trainium core reads its query and key through.
+FLASH_ATTENTION_OPS = (
+    torch.ops.aten.scaled_dot_product_attention.default,
+    torch.ops.quantized_ops.sdpa_mx.default,
+    torch.ops.quantized_ops.sdpa_kmajor.default,
+)
+
 # Positional arg holding the axes a quantize blocks along, per op.
 AXES_ARG_INDEX_MAP = {
     torch.ops.quantized_ops.dequantize.default: 3,
@@ -131,9 +139,9 @@ def out_of_place(target):
 
 def get_anchor_node(node):
     """The compute anchor of ``node``: for a fused ``call_module`` (its
-    submodule in ``node.meta['submodule']``, set at fusion), the
-    GEMM/conv/pool/pointwise op inside the submodule (``None`` if it has
-    none); for any other node, ``node`` itself.
+    submodule in ``node.meta['submodule']``, set at fusion), the flash
+    attention or GEMM/conv/pool/pointwise op inside the submodule (``None``
+    if it has none); for any other node, ``node`` itself.
     """
     if node.op != "call_module":
         return node
@@ -142,7 +150,7 @@ def get_anchor_node(node):
         return None
     anchor_node = None
     for n in submod.graph.nodes:
-        if is_gemm_op(n):
+        if is_gemm_op(n) or n.target in FLASH_ATTENTION_OPS:
             return n
         if n.op == "call_function" and (
             anchor_node is None
@@ -476,6 +484,10 @@ def is_prunable_op(node: Node) -> bool:
     # A pad of zero width on every side keeps its input as it is.
     if node.target in (aten.constant_pad_nd.default, aten.pad.default):
         return not any(node.args[1])
+
+    # A cat of one tensor joins nothing: it is that tensor.
+    if node.target == aten.cat.default:
+        return len(node.args[0]) == 1
 
     # A same-dtype cast is a pure pass-through.
     if node.target == torch.ops.aten._to_copy.default:

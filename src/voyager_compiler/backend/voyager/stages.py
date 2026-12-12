@@ -150,6 +150,33 @@ REDUCE_KINDS = (REDUCE, ACCUMULATE)
 _FETCH_PERMUTE_KINDS = ("permute", "tiled_permute")
 # The stage rules that take no stage: a cast and the relayouts.
 _UNSTAGED_KINDS = ("cast", "rename", "store_permute") + _FETCH_PERMUTE_KINDS
+# The stage rules of the ops that may follow a head split the writer stores
+# (``"store_permute"``) on its pass, reading no tensor operand: those that
+# make one element of each element the stream carries.  The output
+# controller computes each beat's address from its loop counters alone, so
+# it splits whatever the pipeline delivers (``write_vector_address``,
+# ``src/vector_unit/OutputController.h`` lines 247-279).  But fetches 1 and
+# 2 read an operand densely in the stream's order, not the split one
+# (``VectorFetch::send_request_1``, ``src/vector_unit/VectorFetch.h`` lines
+# 521-525), a reduction's output runs other loops, and a microscaling
+# quantize's scales are written with no head split
+# (``OutputController::write_scale_address``, lines 410-439).
+_BEHIND_STORE_PERMUTE = frozenset(
+    {
+        "unary",
+        "activation",
+        "add",
+        "sub",
+        "rsub",
+        "neg",
+        "mul",
+        "div",
+        "square",
+        "dequantize",
+        "shifted_dequantize",
+        "quantize",
+    }
+)
 # The stage rule of an op no stage computes: a minimum over dims, or an op
 # no row of the table lists (``cos``, ``where``, ``le``, ...).  The control
 # CPU runs it (``vector_refusal``).
@@ -587,6 +614,9 @@ class Pipeline:
         converted: A cast is placed.
         permuted: The first stream's read permutes, so only stage ops
             follow.
+        store_permuted: A producing unit's writer stores the value split
+            into heads (a ``"store_permute"``), so only ops of
+            ``_BEHIND_STORE_PERMUTE`` reading no tensor operand follow.
         sliced: The first stream is read through a window of its buffer;
             the planner sets it.
         reduced: The value left the pipeline through the reducer or the
@@ -615,6 +645,7 @@ class Pipeline:
         self.placed = 0
         self.converted = False
         self.permuted = False
+        self.store_permuted = False
         self.sliced = False
         self.reduced = False
         self.accumulated = False
@@ -699,9 +730,16 @@ class Pipeline:
             # runs alone.
             return False
         if kind == "store_permute":
-            # A producing unit's own writer stores its tile permuted; a
-            # pass reading a buffer permutes on the read instead.
-            return not (self.reads_buffer and self.placed)
+            # A pass reading a buffer stores a result split as its first op;
+            # a producing unit's writer stores its value split, once.
+            if self.reads_buffer:
+                return not self.placed
+            if self.store_permuted:
+                return False
+            self.store_permuted = True
+            return True
+        if self.store_permuted and (side or kind not in _BEHIND_STORE_PERMUTE):
+            return False
         if self.reduced:
             return self._place_after_reducer(kind, side)
         if kind in _AFTER_REDUCER:

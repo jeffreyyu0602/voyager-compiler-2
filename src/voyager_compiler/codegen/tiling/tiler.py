@@ -84,9 +84,9 @@ def search_tiling(node, tiler, op=None):
 
     Has the backend prepare the kernel and runs the search its space
     selects: the matrix search for a ``MatrixSpace``, the grid enumeration
-    for a ``GridSpace``.  The winner carries its pass list, the same
-    ``make_passes`` call the search priced.  Nothing is stamped on
-    ``node``.
+    for a ``GridSpace``.  The winner carries the pass list its placement
+    lays out, the one the search priced (``OpModel.passes``).  Nothing is
+    stamped on ``node``.
 
     Args:
         node: A kernel: a bare compute op, or a merged group's
@@ -119,7 +119,7 @@ def search_tiling(node, tiler, op=None):
         result = replace(result, cost=op.cost(result.tiling, result.placement))
     return replace(
         result,
-        passes=op.make_passes(result.tiling),
+        passes=op.passes(result.tiling, result.placement),
         grid=tuple(op.grid(result.tiling)),
     )
 
@@ -149,6 +149,6 @@ def price_tiling(node, tiler, tiling):
         tiling,
         placement,
         cost,
-        passes=op.make_passes(tiling),
+        passes=op.passes(tiling, placement),
         grid=tuple(op.grid(tiling)),
     )

@@ -51,6 +51,8 @@ from voyager_compiler.codegen.tiling import (
     kernel_buffers,
     scratch_slot_moves,
     scratch_steps_per_block,
+    shared_output,
+    window_load_positions,
     window_loaded_inputs,
     window_of,
     window_stored_outputs,
@@ -444,8 +446,9 @@ def kernel_program(passes, accesses, grid, slots, lag, order, gather, store):
     * ``("load", name, buffer, slot)``: a DMA into a slot of a loaded
       buffer, of a buffer a sparse GEMM gathers into (``name`` the
       buffer's), or of the buffer a kernel input is loaded into a window
-      of (``Pass.loads``, ``name`` the input's), issued ahead of the pass
-      that carries it;
+      of (``Pass.loads``, ``name`` the input's), issued among the step's
+      tile loads (``window_load_positions``) on each step the pass that
+      carries it runs;
     * ``("store", output, buffer, slot)``: a DMA of an output's tile out
       of a slot of ``buffer`` (the output's, or the scratch tile it is
       stored from), ``slot`` ``None`` for every slot;
@@ -634,7 +637,10 @@ def _step_kinds(
     for spec in outputs:
         dims = _tiled_dims(spec, grid)
         block = _block_ids(dims, index, grid)
-        count = slot_count(spec)
+        # An output stored from another output's tile moves through that
+        # one's slots with it (``shared_output``).
+        shared = shared_output(spec)
+        count = slot_count(spec if shared is None else shared)
         # A tile with guards is complete only on a step its writer runs
         # on (``OutputSpec.guards``).
         written = _guards_hold_at(spec.guards, grid, index, full_grid)
@@ -644,8 +650,8 @@ def _step_kinds(
         # output advances every step, else one per finished tile.
         entry = flat if advances else _before(finishes)
         entries[spec.name] = (entry, advances, finishes)
-        own = spec.stored_from is None
-        if own:
+        own = spec.stored_from is None or shared is not None
+        if spec.stored_from is None:
             columns[("write", spec.name)] = entry % count
         # A lagged store takes the tile the step before finished.
         if lag:
@@ -719,10 +725,13 @@ def _step_kinds(
     if lag and steps >= 1:
         for spec in outputs:
             buffer, source = store_source[spec.name]
-            if spec.stored_from is None:
+            shared = shared_output(spec)
+            if spec.stored_from is None or shared is not None:
                 entry, advances, finishes = entries[spec.name]
                 stored = int(entry[-1]) + (1 if advances else int(finishes[-1]))
-                slot = (stored - 1) % slot_count(spec)
+                slot = (stored - 1) % slot_count(
+                    spec if shared is None else shared
+                )
             else:
                 slot = source
             epilogue.append(("store", spec.name, buffer, slot))
@@ -765,7 +774,9 @@ def _distinct_rows(columns, steps):
 
 def _store_sources(outputs, grid, slots, lag):
     """Each output's stored buffer and slot: its own tile (slot ``None``:
-    the step's), or the scratch tile it is stored from, slot 0 of several
+    the step's), another output's tile it is stored from with it
+    (``shared_output``, slot ``None``: that output's of the step), or the
+    scratch tile it is stored from, slot 0 of several
     (``PipelinedKernel._source_tile``).
 
     Raises:
@@ -777,6 +788,10 @@ def _store_sources(outputs, grid, slots, lag):
     for spec in outputs:
         if spec.stored_from is None:
             found[spec.name] = (spec.name, None)
+            continue
+        if shared_output(spec) is not None:
+            # The other output's slot of the step.
+            found[spec.name] = (shared_output(spec).name, None)
             continue
         holder = spec.stored_from.spec
         count = slots.get(holder.name, 1)
@@ -916,9 +931,10 @@ def _guards_hold_at(guards, grid, index, full_grid):
 def _step_events(
     row, passes, accesses, inputs, outputs, scratch, sources, gather, store
 ):
-    """The events of a step whose facts are ``row``: each input's load, a
-    sparse GEMM's gather, each running pass's dispatch or host waits, each
-    output's store, in program order.
+    """The events of a step whose facts are ``row``: each input's load
+    and each running pass's window loads, a sparse GEMM's gather, each
+    running pass's dispatch or host waits, each output's store, in program
+    order.
 
     Args:
         row: ``{(kind, name): value}``: per input its read slot and load
@@ -937,15 +953,6 @@ def _step_events(
             kernel.
         store: ``program_timer``'s.
     """
-    events = []
-    for spec in inputs:
-        slot = row[("load", spec.name)]
-        if slot < 0:
-            continue
-        event = ("load", spec.name, spec.name, slot)
-        if is_padded(spec):
-            event += (row[("load_bytes", spec.name)],)
-        events.append(event)
     slot_of = {spec.name: row[("read", spec.name)] for spec in inputs}
     for spec in outputs:
         if spec.stored_from is None:
@@ -953,6 +960,27 @@ def _step_events(
     for spec in scratch:
         slot = row[("scratch", spec.name)]
         slot_of[spec.name] = None if slot < 0 else slot
+    # Each running pass's window loads, at their place among the tile
+    # loads.
+    window_events = {}
+    places = window_load_positions(passes, [spec.name for spec in inputs])
+    for index, place in places.items():
+        if row[("runs", index)]:
+            window_events.setdefault(place, []).extend(
+                ("load", spec.name, window.spec.name, slot_of[window.spec.name])
+                for spec, window in passes[index].loads
+            )
+    events = []
+    for place, spec in enumerate(inputs):
+        events += window_events.get(place, [])
+        slot = row[("load", spec.name)]
+        if slot < 0:
+            continue
+        event = ("load", spec.name, spec.name, slot)
+        if is_padded(spec):
+            event += (row[("load_bytes", spec.name)],)
+        events.append(event)
+    events += window_events.get(len(inputs), [])
 
     def buffer_slot(entry):
         spec, _ = window_of(entry)
@@ -970,9 +998,6 @@ def _step_events(
     for position, kernel_pass in enumerate(passes):
         if not row[("runs", position)]:
             continue
-        for spec, window in kernel_pass.loads:
-            holder = window.spec.name
-            events.append(("load", spec.name, holder, slot_of[holder]))
         access = accesses[position]
         if access is None:
             # The CPU runs it: it reads each operand's tile and writes its

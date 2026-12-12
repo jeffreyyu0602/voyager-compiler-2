@@ -26,6 +26,7 @@ import torch.nn.functional as F
 from fusion_record import (
     ALL,
     MATRIX_OPS,
+    TAIL,
     assert_pattern,
     grouping,
     kernel_of,
@@ -265,10 +266,11 @@ def test_layout_op(case, tmp_path):
 def test_head_split_on_a_projection_cut_along_heads_and_k(tmp_path):
     """R5.3 at a Llama projection's size: on a scratchpad that cuts the
     projection's output features into tiles of one head and its K into
-    rounds, the head split stays in its kernel -- the last round writes
-    each tile in head order -- so the GEMM and the split are one kernel.
-    The input's quantize joins as a prologue: merged, the kernel's
-    searched tiling moves less DRAM than the two apart."""
+    rounds, the head split stays in its kernel -- the last round's store
+    writes each tile in head order -- so the GEMM and the split are one
+    kernel.  The input's quantize stays apart: merged, the kernel's
+    fastest tiling moves more DRAM than the two apart, which the unpriced
+    rule refuses."""
     case = Case(
         "R5.3: head split on a projection cut along heads and K",
         lambda: Gemm(CUT_DEPTH, WIDTH, epilogue=lambda q, y: heads(y, 4)),
@@ -284,13 +286,14 @@ def test_head_split_on_a_projection_cut_along_heads_and_k(tmp_path):
     (linear,) = ops_of_kind(run, *MATRIX_OPS)
     kernel = kernel_of(run, linear)
     split = any(p["runs_when"] != "every step" for p in kernel["passes"])
-    # The result tile is [1, heads, rows, head size].
-    head_tiles = HEAD_COUNT // kernel["tile_sizes"]["out"][1]
+    # The result tile is the computed value's, [1, rows, heads, head size],
+    # which the store writes head-split.
+    head_tiles = HEAD_COUNT // kernel["tile_sizes"]["out"][2]
     assert head_tiles > 1 and split, (
         "precondition: the search did not cut the projection along its "
         f"heads and K: grid {kernel['grid']}"
     )
-    assert_pattern(run)
+    assert_pattern(run, merged=TAIL)
 
 
 def test_rotary_never_joins_its_projection(tmp_path):

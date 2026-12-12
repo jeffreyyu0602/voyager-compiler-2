@@ -384,8 +384,9 @@ class OpModel(ABC):
             (``RuntimeModel.select_instructions``): called on a tiling, the
             kernel's pass list under it, and read for the tile it plans
             (``.tile``) and the kernel it plans for; ``fit`` and ``cost``
-            read it, and the search stamps the winner's list as
-            ``TileResult.passes``.  A flash attention has none.
+            read it, and the search stamps the list the winner's placement
+            lays out (``passes``) as ``TileResult.passes``.  A flash
+            attention has none.
         limits: The :class:`GridLimits` of an op whose space is a
             :class:`GridSpace`.
         constraint: The ``TileConstraint`` the search of an op whose space
@@ -415,6 +416,13 @@ class OpModel(ABC):
         """The grid a kernel's loop sweeps under ``tiling``, tiles per grid
         dim: the one its planner's pass list is written against."""
         return self.make_passes.tile(tiling).grid
+
+    def passes(self, tiling, placement):
+        """The pass list ``placement``, one of ``fit``'s answers, lays out
+        under ``tiling``: the planner's (``make_passes``).  A model whose
+        ``fit`` offers placements of several pass lists of one tiling
+        answers the one each lays out."""
+        return self.make_passes(tiling)
 
     def bound(self, tiling):
         """What can no tiling of matrix ``tiling``'s pair do better than?
@@ -491,10 +499,15 @@ class RuntimeModel(ABC):
             and its moves behind pointwise ops are lifted to its inputs
             (fusion README, Layout ops).  Off, the target's planner says
             which moves a kernel takes, the rest staying host ops.
+        moving_stores: The target's DMA store of a kernel result writes it
+            through the permutes behind it as it copies, so a kernel takes
+            the permutes behind a value it computes that no kernel holds
+            (``take_stored_moves``).  Off, they stay host ops.
     """
 
     bytes_break_ties = True
     moving_loads = False
+    moving_stores = False
 
     def __init__(self, config):
         self.config = config

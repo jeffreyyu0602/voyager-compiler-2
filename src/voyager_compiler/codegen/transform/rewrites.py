@@ -20,6 +20,7 @@ from voyager_compiler.codegen.aten_classifier import (
 )
 from voyager_compiler.codegen.node_info import (
     CAST_OPS,
+    FLASH_ATTENTION_OPS,
     gemm_layout,
     is_nop,
     is_prunable_op,
@@ -137,10 +138,11 @@ def deduplicate_nodes(model: GraphModule):
 def remove_prunable_ops(model: GraphModule) -> None:
     """Delete identity ops — a full ``slice``, a unit ``expand``, a pad of
     zero width, a same-dtype ``_to_copy`` (see ``is_prunable_op``) — by
-    rewiring each to its input.
-    They survive fusion (they have users, so dead-code elimination skips
-    them); dropping them shrinks the graph every later pass and the
-    bufferizer must walk.
+    rewiring each to its input, and each attention nothing reads.
+    They survive fusion (identity ops have users, so dead-code elimination
+    skips them; an attention is tagged nondeterministic for its dropout, so
+    it skips that too); dropping them shrinks the graph every later pass
+    and the bufferizer must walk.
     """
     graph = model.graph
     removed = 0
@@ -149,6 +151,17 @@ def remove_prunable_ops(model: GraphModule) -> None:
             n.replace_all_uses_with(n.all_input_nodes[0])
             graph.erase_node(n)
             removed += 1
+    dead = [
+        n
+        for n in graph.nodes
+        if n.target in FLASH_ATTENTION_OPS and not n.users
+    ]
+    for n in dead:
+        graph.erase_node(n)
+    if dead:
+        # The operands only the attention read.
+        graph.eliminate_dead_code()
+        removed += len(dead)
     if removed:
         graph.lint()
         model.recompile()
@@ -578,12 +591,15 @@ def specialize_symbolic_sizes(model: GraphModule):
 def drop_empty_cat_operands(model: GraphModule):
     """Remove from each ``cat`` the operands it joins nothing from.
 
-    ``torch.cat`` skips a 1-D tensor of shape ``(0,)`` beside tensors of
-    another rank (its rule for an empty tensor; a cache that starts as
-    ``torch.tensor([])`` is one).  Each ``cat`` whose result is not 1-D
-    drops such operands, and one left with a single operand is replaced by
-    it.  A 1-D ``cat`` joins a ``(0,)`` operand like any other and is left as
-    it is.
+    An operand that holds no element adds nothing to the result: one of no
+    extent along the joined dim (a slice that ends where it starts, as the
+    tokens before the first of a one-token step), or the 1-D tensor of shape
+    ``(0,)`` ``torch.cat`` skips beside tensors of another rank (a cache
+    that starts as ``torch.tensor([])``).  Each ``cat`` whose result is not
+    1-D drops such operands, and one left with a single operand is replaced
+    by it, so no buffer is filled with a copy of that operand.  A ``cat``
+    whose result's dtype a dropped operand alone gives, one that joins only
+    empty operands, and a 1-D ``cat`` are left as they are.
 
     Args:
         model: The graph module to rewrite in place, shape-propagated.
@@ -595,8 +611,10 @@ def drop_empty_cat_operands(model: GraphModule):
         if len(node.shape) == 1:
             continue
         operands = list(node.args[0])
-        joined = [o for o in operands if tuple(o.shape) != (0,)]
-        if len(joined) == len(operands):
+        joined = [o for o in operands if 0 not in tuple(o.shape)]
+        if not joined or len(joined) == len(operands):
+            continue
+        if any(o.value.dtype != node.value.dtype for o in joined):
             continue
         if len(joined) == 1:
             node.replace_all_uses_with(joined[0])
@@ -1740,6 +1758,9 @@ def _compute_on_sources(model, node) -> bool:
                 _EXPAND, (result, list(originals[result].shape))
             )
         propagate_shape(expanded, model)
+        # The copies are stored as their source is (a quantized result's
+        # codes), which the traced value's dtype does not say.
+        expanded.meta["dtype"] = result.meta.get("dtype")
         result.replace_all_uses_with(
             expanded, delete_user_cb=lambda user: user is not expanded
         )
@@ -1822,6 +1843,7 @@ def read_expands_unexpanded(model: GraphModule, lanes: int) -> GraphModule:
                 torch.ops.aten.expand.default, (node, list(original.shape))
             )
         propagate_shape(result, model)
+        result.meta["dtype"] = node.meta.get("dtype")
         node.replace_all_uses_with(
             result, delete_user_cb=lambda user: user is not result
         )

@@ -29,20 +29,16 @@ PING_PONG_SLOTS = 2
 
 
 class FusionGroup(NamedTuple):
-    """Nodes a target builds in one kernel, as a backend's
-    ``fusion_groups`` gives them.
+    """Nodes a target must build in one kernel, as a backend's
+    ``fusion_groups`` gives them: the target cannot pass a value between
+    their ops through memory, so a group fusion cannot build is an error.
 
     Attributes:
         nodes: Every node of the group in program order: its ops and the
             views and data moves between and behind them.
-        mandatory: Whether the target cannot build the ops apart (a value
-            it cannot pass through memory), so a group fusion cannot build
-            is an error; else the group is one fusion leaves to its ordinary
-            merges when it cannot build it.
     """
 
     nodes: Tuple[Node, ...]
-    mandatory: bool
 
 
 class OpUnit(NamedTuple):
@@ -115,6 +111,12 @@ class InputSpec:
                        dim), which is a broadcast that ``is_broadcast``
                        cannot say: the dim is 8, not 1.  ``None`` => all
                        ones.
+      ``wrap``         per dim, the block count its block index starts
+                       again after: ``(grid_index // repeat[d]) % wrap[d]``.
+                       A dim holding an inner digit of a dim the grid steps
+                       as one (the heads of a batch of images x heads,
+                       ``loop_space.AxisDigit``).  ``None`` entry, or
+                       ``None`` => no wrap.
       ``strides``      step between tiles, the pitch the load's offsets
                        count blocks by (``None`` => == ``tile_sizes``).
       ``pad``          per-dim low padding (start -= pad).
@@ -163,6 +165,7 @@ class InputSpec:
     index_map: Tuple[int, ...]
     is_broadcast: Tuple[bool, ...]
     repeat: Optional[Tuple[int, ...]] = None
+    wrap: Optional[Tuple[Optional[int], ...]] = None
     strides: Optional[Tuple[int, ...]] = None
     pad: Optional[Tuple[int, ...]] = None
     pad_value: Optional[float] = None
@@ -211,14 +214,22 @@ class OutputSpec:
                      piece of a result, stored to its run of result
                      ``result``, whose pieces share one DRAM tensor.
       ``whole``      the DRAM tensor's shape, for a piece.
+      ``permutation`` the permutation the store writes its tile through:
+                     tile dim ``i`` holds dim ``permutation[i]`` of the
+                     result, which ``shape`` gives in its own order (a
+                     permute behind the computed value, ``store_moves``);
+                     ``None`` => the result's own order.
       ``logical_dtype`` the stored (quantized) dtype of the elements, when
                      it differs from ``dtype``; it sizes the tile.
       ``stored_from`` the :class:`Window` of a scratch tile the result is
                      stored from, when it takes no tile of its own: it
                      renames a contiguous run of a value a pass keeps, so
                      the store reads that run and no pass copies it
-                     (``Pass.stores``).  ``None`` => a tile of its own,
-                     which a pass writes.
+                     (``Pass.stores``); or the whole tile of another
+                     result (``shared_output``), which the result is
+                     stored from at each store of that one, each store
+                     with its own destination and permutation.  ``None``
+                     => a tile of its own, which a pass writes.
       ``guards``     the ``Pass.guards`` of the pass that writes the tile,
                      when a tile may finish on a step it does not run on
                      (``store_guards``): the tile is stored only on a step
@@ -238,6 +249,7 @@ class OutputSpec:
     whole: Optional[Tuple[int, ...]] = None
     stored_from: Optional["Window"] = None
     guards: tuple = ()
+    permutation: Optional[Tuple[int, ...]] = None
 
 
 @dataclass(frozen=True)
@@ -495,6 +507,55 @@ def window_stored_outputs(passes):
     (``Pass.stores``), in pass order: DMAs of the sweep that hold no tile,
     so ``kernel_buffers`` leaves them out."""
     return tuple(spec for kernel_pass in passes for spec in kernel_pass.stores)
+
+
+def shared_output(spec):
+    """The ``OutputSpec`` whose tile output ``spec`` is stored from, a
+    value stored more than once (``OutputSpec.stored_from``); ``None`` when
+    ``spec`` has a tile of its own or is stored from a scratch tile."""
+    stored_from = getattr(spec, "stored_from", None)
+    if stored_from is not None and isinstance(stored_from.spec, OutputSpec):
+        return stored_from.spec
+    return None
+
+
+def window_load_positions(passes, tiled):
+    """Before which tile load of a step do each pass's window loads go?
+
+    A step's DMAs run one after another, so they are issued in the order
+    the passes need them: a pass's window loads (``Pass.loads``) go ahead
+    of the first tile load no earlier pass reads the buffer of, and behind
+    every tile load when earlier passes read them all.
+
+    Args:
+        passes: The kernel's ``Pass`` tuple.
+        tiled: The names of the kernel's tiled input buffers, in the order
+            a step loads them.
+
+    Returns:
+        ``{pass index: position}`` of each pass that has window loads:
+        ``position`` indexes ``tiled``, or is its length for loads behind
+        every tile load.
+    """
+    if not any(kernel_pass.loads for kernel_pass in passes):
+        return {}
+    first_reader = {}
+    for index, kernel_pass in enumerate(passes):
+        for entry in kernel_pass.in_specs:
+            if not isinstance(entry, int):
+                first_reader.setdefault(window_of(entry)[0].name, index)
+    return {
+        index: next(
+            (
+                position
+                for position, name in enumerate(tiled)
+                if first_reader.get(name, index) >= index
+            ),
+            len(tiled),
+        )
+        for index, kernel_pass in enumerate(passes)
+        if kernel_pass.loads
+    }
 
 
 def window_loaded_inputs(passes):

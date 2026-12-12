@@ -15,7 +15,7 @@ from voyager_compiler.codegen.tiling import FusionGroup, OpUnit
 
 def no_fusion_groups(graph: Graph) -> Tuple[FusionGroup, ...]:
     """The fusion groups of a target whose units pass every value through
-    memory and build no fixed pattern: none for any ``graph``."""
+    memory: none for any ``graph``."""
     return ()
 
 
@@ -80,14 +80,12 @@ class Backend:
             ``decompositions`` or tabulates it when it can
             (``fold_constant_generators``), op fusion keeps it out of every
             kernel, and bufferization leaves it whole in DRAM.
-        fusion_groups: The groups of nodes the target builds as one
+        fusion_groups: The groups of nodes the target must build as one
             kernel (``FusionGroup``), in program order: a pure function of
             a graph before grouping.  Op fusion builds each group as one
             kernel, its views and data moves taken by its loads and
             stores, before any merge chosen by cost and before any load
-            takes a move.  A mandatory group it cannot build is an error;
-            any other is recorded as refused and its ops left to the
-            ordinary merges.
+            takes a move; a group it cannot build is an error.
         cpu_holds_scalars: Whether the control CPU keeps a one-element
             result it computes, and only ops read, in a local variable of
             its program, which the IR names as a scalar; False for a

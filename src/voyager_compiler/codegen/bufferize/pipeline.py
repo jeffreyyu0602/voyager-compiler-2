@@ -58,6 +58,8 @@ from voyager_compiler.codegen.tiling import (
     read_kernel,
     scratch_slot_moves,
     scratch_steps_per_block,
+    shared_output,
+    window_load_positions,
     window_loaded_inputs,
     window_stored_outputs,
 )
@@ -91,12 +93,16 @@ def block_address(spec, grid, grid_index):
     """Where does ``spec``'s tile at ``grid_index`` start in the buffer it
     is copied from or to?  The element offset along each dim: the block
     index along each dim the grid moves (a dim it repeats over advancing
-    every ``r``-th step) times the step between blocks (``spec.strides``,
-    the tile when ``None``), and 0 along the rest."""
+    every ``r``-th step, one that wraps starting again after ``wrap``
+    blocks) times the step between blocks (``spec.strides``, the tile when
+    ``None``), and 0 along the rest."""
     pitches = spec.strides or spec.tile_sizes
+    wraps = getattr(spec, "wrap", None) or (None,) * len(spec.index_map)
     offsets = [0] * len(spec.index_map)
     for d, g, r in spec_tiled_dims(spec, grid):
         index = grid_index[g] if r == 1 else grid_index[g] // r
+        if wraps[d] is not None:
+            index = index % wraps[d]
         offsets[d] = index if pitches[d] == 1 else index * pitches[d]
     return offsets
 
@@ -211,6 +217,13 @@ class _BufferedRef:
         # a buffer of one slot).
         self.stored_from = getattr(spec, "stored_from", None)
         self.source_slot = source_slot
+        # An output stored from another output's tile (``shared_output``)
+        # has ``slots`` that output's and moves through them with it; its
+        # tile names that tile in its own shape.
+        self.tile_view = None
+        if shared_output(spec) is not None:
+            self.stored_from = None
+            self.tile_view = list(spec.tile_sizes)
         # An output whose tile is complete only on the steps its writer
         # runs on (``OutputSpec.guards``) is stored on those alone.
         self.guards = getattr(spec, "guards", ())
@@ -347,7 +360,7 @@ class _BufferedRef:
         result stored from a window of a scratch tile that window, renamed
         to the result's tile (``slot`` unused)."""
         if self.stored_from is None:
-            return get_slot(self.slots, slot)
+            return self._slot_tile(slot)
         source = self.slots
         if self.source_slot is not None:
             source = get_slot(source, self.source_slot)
@@ -362,12 +375,22 @@ class _BufferedRef:
 
     def _store_tile(self, src, dst, grid_idx):
         """Async-DMA SRAM tile ``src`` -> ``dst``'s block at ``grid_idx``; a
-        piece of a result goes to its run of ``dst``."""
+        piece of a result goes to its run of ``dst``.  A tile holding the
+        result's dims in another order is named by its block in the
+        result's own dims, which the DMA writes through its
+        ``permutation``."""
         spec = self.spec
         offsets = block_address(spec, self.grid, grid_idx)
         if spec.offsets is not None:
             offsets = _shifted(offsets, spec.offsets)
-        voyager.async_store(src, dst, offsets)
+        permutation = spec.permutation
+        if permutation is None:
+            voyager.async_store(src, dst, offsets)
+            return
+        # Tile dim ``i`` holds result dim ``permutation[i]``.
+        inverse = inverse_permutation(permutation)
+        offsets = [offsets[i] for i in inverse]
+        voyager.async_store(src, dst, offsets, permutation=list(permutation))
 
     def prime_prologue(self, src):
         """Prime the first ``D`` logical positions from DRAM ``src``,
@@ -448,7 +471,12 @@ class _BufferedRef:
         """
         if self.stored_from is not None:
             return self._stored_tile(None)
-        return get_slot(self.slots, _slot_of(store_count, self.num_slots))
+        return self._slot_tile(_slot_of(store_count, self.num_slots))
+
+    def _slot_tile(self, slot):
+        """The tile in slot ``slot``, in this output's own shape."""
+        tile = get_slot(self.slots, slot)
+        return tile if self.tile_view is None else tile.view(self.tile_view)
 
     def copy_out(self, ctx, dst, store_count, out_slot):
         """Phase 5 (``lag == 0``) — store the completed output tile
@@ -525,6 +553,12 @@ class PipelinedKernel(torch.nn.Module):
     step ``i`` issues tile ``i``'s compute and then stores tile ``i - 1``, so
     two dispatches overlap; the inputs prefetch one slot less to leave room
     for the dispatch still in flight, and an epilogue stores the last tile.
+
+    ``window_loads`` issues each step's copies of kernel inputs straight
+    into windows of buffers (``Pass.loads``): ``{position: loader}``, each
+    loader taking the kernel's arguments and running ahead of the step's
+    tile load of input ``position`` (in load order), or behind every tile
+    load for a position past the last (``window_load_positions``).
     Every compute op is emitted inline and every copy bare; the sync pass
     dispatches the ops and derives every wait.
 
@@ -543,6 +577,7 @@ class PipelinedKernel(torch.nn.Module):
         out_specs: List[OutputSpec],
         scratch_specs: Sequence[ScratchSpec] = (),
         lag: int = 0,
+        window_loads: Optional[dict] = None,
     ):
         super().__init__()
         if lag not in (0, 1):
@@ -560,6 +595,7 @@ class PipelinedKernel(torch.nn.Module):
         if unslotted:
             raise ValueError(f"buffers with no slot count: {unslotted}")
         self.kernel = kernel
+        self.window_loads = window_loads or {}
         self.grid = grid
         self.in_specs = in_specs
         self.out_specs = out_specs
@@ -655,10 +691,20 @@ class PipelinedKernel(torch.nn.Module):
             for s in _input_pieces(entry)
         ]
         in_counts = [s.num_slots for _, s in tiled]
-        # An output stored from a window of a scratch tile has no slots.
+        # An output stored from a window of a scratch tile has no slots; one
+        # stored from another output's tile has that output's.
+        names = [s.name for s in self.out_specs]
+
+        def holder(s):
+            return names.index(shared_output(s).name)
+
         out_counts = [
             1 if s.stored_from is not None else s.num_slots
             for s in self.out_specs
+        ]
+        out_counts = [
+            out_counts[holder(s)] if shared_output(s) is not None else count
+            for s, count in zip(self.out_specs, out_counts)
         ]
         # One SRAM slot alloc per operand, inputs then outputs.
         in_slots = [
@@ -672,6 +718,10 @@ class PipelinedKernel(torch.nn.Module):
                 else voyager.alloc(s.tile_sizes, s.dtype, _SRAM, num_slots=c)
             )
             for s, c in zip(self.out_specs, out_counts)
+        ]
+        out_slots = [
+            out_slots[holder(s)] if shared_output(s) is not None else slots
+            for s, slots in zip(self.out_specs, out_slots)
         ]
         # Scratch tiles.  One of several slots allocates slotted like any
         # pipelined buffer; a plain one keeps the unslotted alloc.
@@ -714,7 +764,7 @@ class PipelinedKernel(torch.nn.Module):
         out_refs = []
         for s, c, slots in zip(self.out_specs, out_counts, out_slots):
             source_slot = None
-            if s.stored_from is not None:
+            if s.stored_from is not None and shared_output(s) is None:
                 slots, source_slot = self._source_tile(s, named_scratch)
             out_refs.append(
                 _BufferedRef(
@@ -811,11 +861,70 @@ class PipelinedKernel(torch.nn.Module):
         def body_fn(step, load_counts, wait_counts, store_counts):
             ctx = self._step_ctx(step, distinct_counts)
 
+            def step_slots():
+                """This step's ``(input slots, output slots, kernel
+                arguments)``."""
+                # READ-IN: each input's slot for this step.  ``None``-spec
+                # operands pass through in kernel order.
+                in_slots, i, g = [], 0, 0
+                for inp, entry in zip(inputs, self.in_specs):
+                    if entry is None:
+                        in_slots.append(inp)
+                        continue
+                    for _ in _input_pieces(entry):
+                        ref = in_refs[i]
+                        if ref._advances_every_step():
+                            in_slots.append(ref.read_slot(ctx, None))
+                        else:
+                            in_slots.append(ref.read_slot(ctx, wait_counts[g]))
+                            g += 1
+                        i += 1
+
+                # WRITE-OUT: each output's slot for this tile.
+                out_slots = [
+                    out_refs[i].write_slot(store_counts[i])
+                    for i in range(num_outputs)
+                ]
+
+                # A multi-slot scratch moves to its next slot as its spec
+                # says (``ScratchSpec.index_map``): when its block changes,
+                # as an input does, or in a lagged kernel with the output
+                # tile's ordinal, like the out slots; otherwise the kernel
+                # is handed every slot and picks the one each of its ops
+                # uses.
+                scratch_slots = [
+                    self._scratch_slot(spec, buf, count, step, store_counts)
+                    for spec, buf, count in zip(
+                        self.scratch_specs,
+                        scratch_bufs,
+                        self._scratch_counts(),
+                    )
+                ]
+
+                # An output stored from a window of a scratch tile is
+                # written by no pass.  Scratch refs follow the input/output
+                # args (Pallas's *index, *inputs, *outputs, *scratch
+                # convention).
+                written_slots = [
+                    slot
+                    for slot, spec in zip(out_slots, self.out_specs)
+                    if spec.stored_from is None
+                ]
+                arguments = (*in_slots, *written_slots, *scratch_slots)
+                return out_slots, arguments
+
+            # The window loads copy into this step's slots, so a kernel
+            # with any picks its slots ahead of the copy-in.
+            slots = step_slots() if self.window_loads else None
+
             # 1. COPY-IN: prefetch each input, advancing a guarded input's
-            #    producer cursor (in ``tiled`` order).
+            #    producer cursor (in ``tiled`` order), each window load at
+            #    its place among them.
             next_load_counts = []
             g = 0
             for i, (inp, _) in enumerate(tiled):
+                if i in self.window_loads:
+                    self.window_loads[i](ctx.cur, *slots[1])
                 ref = in_refs[i]
                 if not ref._advances_every_step():
                     next_load_counts.append(
@@ -824,54 +933,16 @@ class PipelinedKernel(torch.nn.Module):
                     g += 1
                 else:
                     ref.copy_in(ctx, inp, None)
+            if len(tiled) in self.window_loads:
+                self.window_loads[len(tiled)](ctx.cur, *slots[1])
 
-            # 2. READ-IN: each input's slot for this step.  ``None``-spec
-            #    operands pass through in kernel order.
-            in_slots, i, g = [], 0, 0
-            for inp, entry in zip(inputs, self.in_specs):
-                if entry is None:
-                    in_slots.append(inp)
-                    continue
-                for _ in _input_pieces(entry):
-                    ref = in_refs[i]
-                    if ref._advances_every_step():
-                        in_slots.append(ref.read_slot(ctx, None))
-                    else:
-                        in_slots.append(ref.read_slot(ctx, wait_counts[g]))
-                        g += 1
-                    i += 1
+            # 2. This step's slots (READ-IN, WRITE-OUT, scratch).
+            out_slots, arguments = slots or step_slots()
 
-            # 3. WRITE-OUT: each output's slot for this tile.
-            out_slots = [
-                out_refs[i].write_slot(store_counts[i])
-                for i in range(num_outputs)
-            ]
+            # 3. KERNEL (mutate-style: writes the output slots).
+            self.kernel(ctx.cur, *arguments)
 
-            # A multi-slot scratch moves to its next slot as its spec says
-            # (``ScratchSpec.index_map``): when its block changes, as an
-            # input does, or in a lagged kernel with the output tile's
-            # ordinal, like the out slots; otherwise the kernel is handed
-            # every slot and picks the one each of its ops uses.
-            scratch_slots = [
-                self._scratch_slot(spec, buf, count, step, store_counts)
-                for spec, buf, count in zip(
-                    self.scratch_specs, scratch_bufs, self._scratch_counts()
-                )
-            ]
-
-            # 4. KERNEL (mutate-style: writes the output slots).  Scratch
-            #    refs follow the input/output args (Pallas's *index, *inputs,
-            #    *outputs, *scratch convention).
-            # An output stored from a window of a scratch tile is written
-            # by no pass.
-            written_slots = [
-                slot
-                for slot, spec in zip(out_slots, self.out_specs)
-                if spec.stored_from is None
-            ]
-            self.kernel(ctx.cur, *in_slots, *written_slots, *scratch_slots)
-
-            # 5. STORE: this step's completed tile (``lag == 0``), or the
+            # 4. STORE: this step's completed tile (``lag == 0``), or the
             #    tile that finished on the previous step (``lag == 1``);
             #    advance the store counter.
             next_store_counts = []
@@ -885,7 +956,7 @@ class PipelinedKernel(torch.nn.Module):
                     )
                 next_store_counts.append(count)
 
-            # 6. Consumer advance (guarded inputs), in ``tiled`` order.
+            # 5. Consumer advance (guarded inputs), in ``tiled`` order.
             next_wait_counts, g = [], 0
             for in_ref in in_refs:
                 if in_ref._advances_every_step():
@@ -968,11 +1039,13 @@ def build_pipelined_buffers(
     kwargs: Optional[dict] = None,
     wrapper: Optional[Callable] = None,
     bank_groups: Optional[Sequence[Optional[Tuple[int, int]]]] = None,
+    window_loads: Optional[dict] = None,
 ) -> torch.fx.GraphModule:
     """Build the bufferized FX graph (a single rolled ``while_loop`` over
     ``voyager.*`` primitives) for ``kernel`` over ``grid``, its stores
-    ``lag`` steps behind its compute (``PipelinedKernel``), and stamp its
-    scratchpad allocs with ``bank_groups`` (``stamp_bank_groups``).
+    ``lag`` steps behind its compute and its ``window_loads`` among each
+    step's tile loads (``PipelinedKernel``), and stamp its scratchpad
+    allocs with ``bank_groups`` (``stamp_bank_groups``).
     """
     pattern = PipelinedKernel(
         kernel,
@@ -981,6 +1054,7 @@ def build_pipelined_buffers(
         out_specs,
         scratch_specs=scratch_specs,
         lag=lag,
+        window_loads=window_loads,
     )
     num_steps = pattern.num_steps
     if wrapper is not None:
@@ -1291,11 +1365,14 @@ def _kernel_function(
     input_names,
     extension=None,
 ):
-    """The kernel function ``PipelinedKernel`` calls each grid step: every
-    pass of ``passes`` whose guards hold, in order, each first loading the
-    kernel inputs it carries into their windows of its buffers
-    (``Pass.loads``), then running its graph on the tiles its ``in_specs``
-    name and inserting each result into the tile its ``out_specs`` name.
+    """The two functions ``PipelinedKernel`` calls each grid step.
+
+    The kernel function runs every pass of ``passes`` whose guards hold,
+    in order: its graph on the tiles its ``in_specs`` name, each result
+    inserted into the tile its ``out_specs`` name.  A window loader copies
+    the kernel inputs some of those passes carry into their windows of
+    their buffers (``Pass.loads``); it takes the kernel function's
+    arguments.
 
     Args:
         passes: The kernel's ``Pass`` tuple.
@@ -1308,6 +1385,11 @@ def _kernel_function(
             ``InputSpec`` of ``Pass.loads`` names its input by.
         extension: An op-specific builder's ``KernelExtension``, or
             ``None``.
+
+    Returns:
+        ``(kernel, window_loads)``; ``window_loads`` maps each place among
+        a step's tile loads (``window_load_positions``) to the loader of
+        the passes whose window loads go there.
     """
     own = {spec.name for spec in extension.buffers} if extension else set()
     replays = [
@@ -1346,8 +1428,6 @@ def _kernel_function(
         )
 
     def run(index, kernel_pass, replay, tiles, grid_index):
-        for spec, window in kernel_pass.loads:
-            load(spec, window, tiles, grid_index)
         if index in custom:
             custom[index](grid_index, tiles)
             return
@@ -1370,31 +1450,62 @@ def _kernel_function(
         for value, entry in zip(results, kernel_pass.out_specs):
             voyager.insert(value, _tile_of(entry, tiles, grid_index))
 
-    def kernel(grid_index, *slots):
-        # A kernel input is named by its position, a buffer by its name.
+    def named(slots):
+        """``slots``, the kernel function's arguments: a kernel input by
+        its position, a buffer by its name."""
         tiles = {
             position: slots[index] for position, index in position_of.items()
         }
         for name, slot in zip(names, slots):
             if name is not None:
                 tiles[name] = slot
+        return tiles
+
+    def on_steps_of(kernel_pass, grid_index, action):
+        """Run ``action`` when ``kernel_pass`` runs at ``grid_index``."""
+        holds = _guard_holds(kernel_pass.guards, grid, grid_index)
+        if holds is True:
+            action()
+        elif holds is not False:
+            effect_cond(holds, action)
+
+    def load_windows(carriers, grid_index, *slots):
+        """Issue the window loads of the passes ``carriers`` that run at
+        ``grid_index``."""
+        tiles = named(slots)
+        for kernel_pass in carriers:
+            for spec, window in kernel_pass.loads:
+                on_steps_of(
+                    kernel_pass,
+                    grid_index,
+                    functools.partial(load, spec, window, tiles, grid_index),
+                )
+
+    tiled = [spec.name for entry in in_specs for spec in _input_pieces(entry)]
+    carriers_at = {}
+    for index, position in window_load_positions(passes, tiled).items():
+        carriers_at.setdefault(position, []).append(passes[index])
+    window_loads = {
+        position: functools.partial(load_windows, carriers)
+        for position, carriers in carriers_at.items()
+    }
+
+    def kernel(grid_index, *slots):
+        tiles = named(slots)
         if extension is not None and extension.before is not None:
             extension.before(grid_index, tiles)
         for index, (kernel_pass, replay) in enumerate(zip(passes, replays)):
-            holds = _guard_holds(kernel_pass.guards, grid, grid_index)
-            if holds is False:
-                continue
-            action = functools.partial(
-                run, index, kernel_pass, replay, tiles, grid_index
+            on_steps_of(
+                kernel_pass,
+                grid_index,
+                functools.partial(
+                    run, index, kernel_pass, replay, tiles, grid_index
+                ),
             )
-            if holds is True:
-                action()
-            else:
-                effect_cond(holds, action)
         if extension is not None and extension.after is not None:
             extension.after(grid_index, tiles)
 
-    return kernel
+    return kernel, window_loads
 
 
 def bank_group_of(placement):
@@ -1512,7 +1623,7 @@ def build_kernel(node, ctx, extension=None):
         spec for entry in in_specs for spec in _input_pieces(entry)
     ] + written
 
-    kernel = _kernel_function(
+    kernel, window_loads = _kernel_function(
         passes, grid, in_specs, written, scratch_specs, placeholders, extension
     )
     # The extension's module allocates its buffers ahead of the loop's.
@@ -1549,6 +1660,7 @@ def build_kernel(node, ctx, extension=None):
             lag=lag,
             bank_groups=[group_of.get(spec.name) for spec in declared],
             wrapper=extension.wrapper if extension is not None else None,
+            window_loads=window_loads,
         )
     outline_instructions(gm)
     _stamp_pass_meta(gm, passes, grid)

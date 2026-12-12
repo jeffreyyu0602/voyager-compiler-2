@@ -32,11 +32,12 @@ from voyager_compiler.codegen.tiling import (
     matrix_layer,
     read_kernel,
     split_at_cat,
+    store_moves,
 )
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value
 
-from .cost import VoyagerAttention, VoyagerGemm, VoyagerGrid
+from .cost import PassListChoice, VoyagerAttention, VoyagerGemm, VoyagerGrid
 from .cost.pricing import IMAGE_CHANNELS, internal_passes
 from .plan import MatrixPlanner, OutlierPlanner, PoolPlanner, VectorPlanner
 from .stages import BLOCK_QUANTIZE_OPS, EXPANDED_OPS, lane_spread
@@ -187,6 +188,9 @@ class VoyagerModel(RuntimeModel):
     # step per dim, padded (``voyager.async_load``); it is priced as a plain
     # load of the bytes it moves (decided: owner).
     moving_loads = True
+    # A store writes its tile through any permutation of its block
+    # (``voyager.async_store``), priced as a plain store of its bytes.
+    moving_stores = True
 
     def __init__(self, config):
         super().__init__(config)
@@ -205,11 +209,24 @@ class VoyagerModel(RuntimeModel):
         (``unit_of``), a conv built with no mapping (a depthwise one, or one
         over three input channels, an image network's first layer), a pool
         and any other kernel are a ``VoyagerGrid`` over the vector unit's
-        lanes."""
+        lanes.  A matrix kernel with a head split behind its matrix op that
+        a writer may store (``MatrixPlanner.splits_heads``) is a
+        ``PassListChoice`` of that model over two planners: one whose
+        matrix pass's writer may store the split, one that leaves it to a
+        vector pass (``MatrixPlanner.writer_splits``)."""
         planner = self.select_instructions(node)
-        config = self.config
         if not isinstance(planner, MatrixPlanner):
-            return VoyagerGrid(planner, self.grid_space, config)
+            return VoyagerGrid(planner, self.grid_space, self.config)
+        model = self._matrix_model(node, planner)
+        if not any(planner.splits_heads(op) for op in planner.tail):
+            return model
+        plain = MatrixPlanner(planner.kernel, self.config, writer_splits=False)
+        return PassListChoice((model, self._matrix_model(node, plain)))
+
+    def _matrix_model(self, node, planner):
+        """The model of matrix kernel ``node`` around ``planner``'s lists
+        (``prepare``)."""
+        config = self.config
         lag = kernel_store_lag(config, planner.kernel.ops)
         anchor = planner.anchor
         if unit_of(anchor, config).unit in (MVM, VECTOR_UNIT):
@@ -265,6 +282,8 @@ class VoyagerModel(RuntimeModel):
             raise CannotFuse("a cat beside an outlier quantize", not_built=True)
         if joined:
             kernel = split_at_cat(kernel) or kernel
+        # The store DMA writes a tile through the permutes behind it.
+        store_moves(kernel)
         made = planner(kernel, self.config)
         self._check_counters(made)
         self._check_block_sizes(kernel)

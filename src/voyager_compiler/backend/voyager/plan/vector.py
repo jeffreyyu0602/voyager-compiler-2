@@ -766,20 +766,25 @@ class Planner(PassPlanner):
     # Splitting a chain into launches of the vector pipeline
     # ------------------------------------------------------------------
 
-    def classify(self, op, stream, tile):
-        """``stages.classify`` of ``op``, a relayout judged on the tile
-        (``permute_kind``)."""
+    def classify(self, op, stream, tile, pipeline=None):
+        """``stages.classify`` of ``op``, a relayout judged on the tile and
+        on ``pipeline``, the ``Pipeline`` of the pass it would join, if
+        any: only a pass that reads no buffer has a producing unit whose
+        writer may store it (``permute_kind``)."""
         kind, side = classify(self.kernel, op, stream)
         if kind == "permute":
-            kind = self.permute_kind(op, tile)
+            writer = pipeline is not None and not pipeline.reads_buffer
+            kind = self.permute_kind(op, tile, writer)
         if kind == "div" and op.args[1] in self._inverted:
             # The divisor is kept as its reciprocal.
             kind = "mul"
         return kind, side
 
-    def permute_kind(self, op, tile):
+    def permute_kind(self, op, tile, writer=False):
         """Which stage rule does the ``permute`` / ``transpose`` ``op``
-        take on ``tile``?
+        take on ``tile``?  ``writer`` says the op would join a producing
+        unit's pass, whose writer may store it; unused here, as only a
+        matrix-class unit's writer does (``MatrixPlanner.permute_kind``).
 
         ``"rename"`` when it only moves dims of one element.  When the
         first stream's fetcher reads the tile permuted so
@@ -854,8 +859,11 @@ class Planner(PassPlanner):
             ended.append(open_pass.draft)
 
         def hold(open_pass):
-            # Its result is the newest.
+            # Its result is the newest.  A reduction kept as its reciprocal
+            # is decided now, before an op reading it from a buffer is
+            # placed on another open pass.
             open_passes.append(open_pass)
+            self._keep_reciprocal(open_pass.draft, open_pass.value)
             if self._needs_buffer(open_pass.value, open_pass.draft):
                 end(open_pass)
 
@@ -999,7 +1007,7 @@ class Planner(PassPlanner):
             return False
         if not self._flows_on(value, op, draft, deferred, tile):
             return False
-        kind, side = self.classify(op, value, tile)
+        kind, side = self.classify(op, value, tile, draft.stream)
         if op_name(op) in PERMUTE_OP_NAMES and kind == "alone":
             # No fetcher reads it on any pass: opening one says why.
             return False
@@ -1462,6 +1470,35 @@ class Planner(PassPlanner):
                 continue
             draft.read(source)
 
+    def _keep_reciprocal(self, draft, value):
+        """Keep ``value``, the reduction ``draft`` ends with, as its
+        reciprocal when every op reading it divides by it and the reducer
+        has a reciprocal stage left: each divide is then a multiply stage
+        (``classify``), and the pass writes the reciprocal.  No op joins
+        such a pass after the reduction, as none streams a divisor, so the
+        reciprocal is the pass's last step."""
+        kernel = self.kernel
+        if not isinstance(value, torch.fx.Node) or value in self._inverted:
+            return
+        readers = kernel.readers(value)
+        divides = readers and all(
+            op_name(r) == "div"
+            and r.args[1] is value
+            and r.args[0] is not value
+            for r in readers
+        )
+        if (
+            divides
+            and value not in kernel.results
+            and draft.stream is not None
+            and draft.stream.reduced
+            and draft.stream.take("reciprocal", 0)
+        ):
+            inverse = Token("reciprocal")
+            draft.steps.append(Call(_RECIPROCAL, (value,), {}, inverse))
+            draft.writes.append((inverse, value))
+            self._inverted.add(value)
+
     def _write(self, draft, value, tile):
         """End ``draft`` under ``tile``: it writes ``value``, each result
         of it for a multi-output op, a cat's piece into its window of the
@@ -1480,27 +1517,6 @@ class Planner(PassPlanner):
             # it renames is kept, or refused.
             self._read_renamed_in_place(draft, value, tile)
             self._read_in_place.add(draft)
-            return
-        readers = [] if isinstance(value, Token) else kernel.readers(value)
-        divides = readers and all(
-            op_name(r) == "div"
-            and r.args[1] is value
-            and r.args[0] is not value
-            for r in readers
-        )
-        if (
-            divides
-            and value not in kernel.results
-            and draft.stream is not None
-            and draft.stream.reduced
-            and draft.stream.take("reciprocal", 0)
-        ):
-            # A row reduction that only divides is kept as its reciprocal,
-            # so each divide is a multiply stage.
-            inverse = Token("reciprocal")
-            draft.steps.append(Call(_RECIPROCAL, (value,), {}, inverse))
-            draft.writes.append((inverse, value))
-            self._inverted.add(value)
             return
         for written in self._written(value):
             cat = self._cat_written_by(written)
@@ -1616,11 +1632,14 @@ class Planner(PassPlanner):
         ``soc/emitter/DMALowering.h``, fits a descriptor to the bytes a
         copy moves).
 
+        A value another result is kept in is stored from that result's
+        tile, at each of its stores (``PassPlanner._check_shared_store``).
+
         Raises:
             CannotFuse: The value is a kernel input, or the grid steps the
-                result over several tiles; a store from an input's tile, or
-                one from a scratch tile slotted as the store's, is not
-                built.
+                result over several tiles of a value no result is kept in;
+                a store from an input's tile, or one from a scratch tile
+                slotted as the store's, is not built.
         """
         if self.spec_of_output(value, tile) is None:
             return False
@@ -1649,7 +1668,7 @@ class Planner(PassPlanner):
         ):
             # A strided window, which no one run of the tile holds.
             return False
-        if any(
+        if kept not in self.kernel.results and any(
             axis is not None and tile.count(axis) > 1
             for axis in self.axes[value]
         ):
@@ -2222,7 +2241,12 @@ class VectorPlanner(Planner):
         self.shape = kernel.loop_shape
         for anchor in kernel.loop_anchors:
             self.axes[anchor] = tuple(range(len(self.shape)))
-        assign_axes(kernel, kernel.ops, self.axes, self.whole_axes)
+        # Each part of a dim the views on a load's path split holds the
+        # digit of its axis.
+        load_views = {
+            view for move in self.load_moves.values() for view in move.views
+        }
+        assign_axes(kernel, kernel.ops, self.axes, self.whole_axes, load_views)
         self.hold_reductions_whole(self.computed)
         for op in self.computed:
             if op_name(op) in PERMUTE_OP_NAMES:
@@ -2297,8 +2321,20 @@ class VectorPlanner(Planner):
         kernel = self.kernel
         rank = len(self.shape)
         multiples = self.axis_multiples(self.shape)
-        if self.shape and self.shape[-1] > 1:
-            multiples[-1] = math.lcm(multiples[-1], lanes)
+        # The vector unit reads each value its passes compute on in lanes
+        # along the value's last dim: that dim's axis is cut in whole lane
+        # groups.  A load that permutes lands a tile whose last dim is not
+        # the input's, so the input's last axis is no such axis then.
+        for op in self.computed:
+            for value in (*op.all_input_nodes, op):
+                value_axes = self.axes.get(value)
+                if (
+                    value_axes
+                    and value_axes[-1] is not None
+                    and kernel.shapes[value][-1] > 1
+                ):
+                    axis = value_axes[-1]
+                    multiples[axis] = math.lcm(multiples[axis], lanes)
         held, reduces = None, False
         # A load does each move of ``load_moves`` on any block it reads.
         for op in self.computed:
