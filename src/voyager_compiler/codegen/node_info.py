@@ -1379,28 +1379,6 @@ def swaps_last_two_dims(node: Node) -> bool:
     ] == last_two_swapped(value.ndim)
 
 
-def is_mha_qkv_permute(node):
-    """
-    Check if the node is a permutation used in multi-head attention (MHA)
-    operations. It has characteristics that last dimension is a power of 2 and
-    the permuted dimensions are the middle two dimensions (2 and 3) of a 4D
-    tensor.
-    """
-    # Don't support head dimension not being a power of 2
-    if (
-        not hasattr(node, "shape")
-        or len(node.shape) != 4
-        or not math.log2(node.shape[-1]).is_integer()
-    ):
-        return False
-
-    if node.target == torch.ops.aten.permute.default:
-        dims = node.args[1]
-        return len(dims) == 4 and list(dims) == [0, 2, 1, 3]
-
-    return False
-
-
 def weight_is_ck(node: Node) -> bool:
     """Whether GEMM ``node``'s right operand is physically stored
     ``[contraction, out]`` (``gemm_layout``)."""

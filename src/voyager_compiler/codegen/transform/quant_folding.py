@@ -1,24 +1,28 @@
 """Fold quantize / dequantize nodes into the ops around them.
 
-Three passes.  ``split_kv_cache`` runs on an exported graph before
-quantization: it splits each KV cache ``residual_lengths`` names into the
-completed, block-aligned chunks (which the quantizer then sees as one
-tensor) and a small full-precision residual holding the chunk being filled
--- the decode's attention reads both, a prefill writes both.
-``fuse_quantize_dequantize_with_producer`` runs inside ``transform()`` over
-an already-quantized graph and moves a quantize or dequantize rather than
-compute it: it hoists a quantize into its producer (so a value is stored
-already narrow), replays it above a relayout, folds one (a ``quantize_mx``,
-a group-wise ``quantize_affine`` or a per-tensor ``quantize``) into a KV
-cache write, recording the stored format (``CacheFormat``), and collapses a
-``get_attr -> dequantize -> layout ops -> quantize`` chain into a single
-``dequantize`` with pre-multiplied scales.  ``store_prompt_chunks`` then
-makes a prefill graph fill the decode graph's cache buffers in those
-formats, and ``move_folds_out`` moves a decode graph's folds out, for a
-caller that runs them after each step and replays the step itself.
+This module holds the passes that place quantization in a graph.
 
-Both work purely on the ``quantized_ops`` schema and FX, not on the
-quantizer that produced the graph.
+- ``split_kv_cache`` runs on an exported graph before quantization.  It splits
+  each KV cache ``residual_lengths`` names into the completed, block-aligned
+  chunks (which the quantizer then sees as one tensor) and a small
+  full-precision residual holding the chunk being filled.  The decode's
+  attention reads both, and a prefill writes both.
+- ``fuse_quantize_dequantize_with_producer`` runs inside ``transform()`` over an
+  already-quantized graph and puts each quantize where it costs least.  It moves
+  a quantize up across the data-movement ops feeding it, to sit right after the
+  op that produces its input: the producer and the quantize then form one
+  kernel, and the narrow value is what goes through DRAM and the moves.  It
+  folds one (a ``quantize_mx``, a group-wise ``quantize_affine`` or a per-tensor
+  ``quantize``) into a KV cache write, recording the stored format
+  (``CacheFormat``).  It collapses a ``get_attr -> dequantize -> layout ops ->
+  quantize`` chain into a single ``dequantize`` with pre-multiplied scales.
+- ``store_prompt_chunks`` then makes a prefill graph fill the decode graph's
+  cache buffers in those formats.
+- ``move_folds_out`` moves a decode graph's folds out, for a caller that runs
+  them after each step and replays the step itself.
+
+The passes that run on a quantized graph work purely on the ``quantized_ops``
+schema and FX, not on the quantizer that produced the graph.
 """
 
 import copy
@@ -39,7 +43,6 @@ from voyager_compiler.codegen.node_info import (
     _BROADCAST_OPS,
     contents_readers,
     index_write,
-    is_mha_qkv_permute,
     is_nop,
     is_reshape_op,
     written_back,
@@ -96,7 +99,7 @@ _QUANTIZE_MX = torch.ops.quantized_ops.quantize_mx.default
 _QUANTIZE_AFFINE = torch.ops.quantized_ops.quantize_affine.default
 _QUANTIZE_MX_OUTLIER = torch.ops.quantized_ops.quantize_mx_outlier.default
 
-_HOISTABLE_OPS = (
+_CACHE_READ_OPS = (
     _SLICE,
     torch.ops.aten.select.int,
     _EXPAND,
@@ -104,7 +107,7 @@ _HOISTABLE_OPS = (
 )
 
 # Ops that regroup dims without moving an element: they preserve row-major
-# order, so a quantize can be lifted over one even when it cuts across the axis
+# order, so a quantize can be moved over one even when it cuts across the axis
 # the quantize blocks along -- as long as the blocks come out the same
 # (``_blocks_survive_regroup``).  These are also the only ops whose size
 # argument ``_replay_relayout`` knows how to rebuild for the scale.
@@ -114,9 +117,10 @@ _REPEAT_OPS = (_UNSQUEEZE, _EXPAND, *_REGROUP_OPS)
 
 _SQUEEZES = (torch.ops.aten.squeeze.dim, torch.ops.aten.squeeze.dims)
 
-# What a quantize or a dequantize may cross (``_map_block_axes``): ops that
-# re-address a tensor's elements without changing any, and the slices,
-# selects and repeats a cache or GQA read takes of them.
+# The data-movement ops a quantize may be moved across (``_map_block_axes``),
+# called relayout ops here: ops that re-address a tensor's elements without
+# changing any, and the slices, selects and repeats a cache or GQA read takes of
+# them.
 _RELAYOUT_OPS = (
     *_REPEAT_OPS,
     torch.ops.aten.squeeze.dim,
@@ -130,14 +134,15 @@ _RELAYOUT_OPS = (
     torch.ops.aten.repeat.default,
 )
 
-# MHA head splitting rejoins the per-head results with a cat, so a
-# quantize lifted over it has to be duplicated onto every branch.
+# A cat joins several producers, so a quantize moved over one is copied onto
+# each of its inputs: every producer stores its piece narrow and the cat joins
+# pieces that are already quantized.
 _FORK_OPS = (torch.ops.aten.cat.default,)
 
 # A dynamic quantize returns its qparams beside the value, the value last:
 # ``quantize_mx`` gives ``(scale, value)``, ``quantize_affine`` ``(scale,
 # zero_point, value)``.  The value inherits the relayout ops the quantize was
-# lifted over; each qparam gets a replayed copy of them.  A cache baked through
+# moved over; each qparam gets a replayed copy of them.  A cache baked through
 # one becomes a buffer per output, named ``<cache>_<suffix>``.
 _OUTPUT_NAMES = {
     _QUANTIZE_MX: ("scale", "full"),
@@ -158,7 +163,7 @@ def _is_relayout(node) -> bool:
             is_nop(node)
             or is_reshape_op(node)
             or node.target is torch.ops.aten.transpose.int
-            or node.target in _HOISTABLE_OPS
+            or node.target in _CACHE_READ_OPS
         )
         and len(node.all_input_nodes) == 1
     )
@@ -229,24 +234,15 @@ def _map_block_axes(
     return tuple(restated)
 
 
-def _relayout_path(
-    src,
-    axes: Tuple[int, ...],
-    block_size: Optional[int],
-    keep_head_permute=False,
-):
+def _moves_above(src, axes: Tuple[int, ...], block_size: Optional[int]):
     """Walk up from ``src`` over relayout ops that keep the blocks along
     ``axes`` whole (``_map_block_axes``) and have no other reader.
 
     Returns ``(src, path, src_axes)``: the first node not crossed, the ops
-    crossed (nearest the start first) and the block axes at ``src``.  With
-    ``keep_head_permute`` it also stops at an MHA head permute, where a
-    multi-output quantize fuses with the GEMM that stores through it.
+    crossed (nearest the start first) and the block axes at ``src``.
     """
     path = []
     while len(src.users) == 1:
-        if keep_head_permute and is_mha_qkv_permute(src):
-            break
         above = _map_block_axes(src, axes, block_size)
         if above is None:
             break
@@ -255,7 +251,7 @@ def _relayout_path(
     return src, path, axes
 
 
-def _copy_quantize_above(model: GraphModule, node: Node, src: Node, axes):
+def _copy_quantize_after(model: GraphModule, node: Node, src: Node, axes):
     """A copy of quantize ``node`` reading ``src``, inserted right after it."""
 
     graph = model.graph
@@ -279,10 +275,17 @@ def _copy_quantize_above(model: GraphModule, node: Node, src: Node, axes):
     # (``eager_input_vals``, fake tensors no deepcopy takes) is not the
     # copy's, which reads ``src``.
     new.meta = {
-        k: copy.deepcopy(v) if k != "val" else v.clone()
+        k: copy.deepcopy(v)
         for k, v in node.meta.items()
-        if k != "eager_input_vals"
+        if k not in ("val", "eager_input_vals")
     }
+    # A fake tensor is cloned, not deep-copied; a quantize that returns its
+    # qparams beside the value records one per output.
+    val = node.meta.get("val")
+    if isinstance(val, (tuple, list)):
+        new.meta["val"] = tuple(v.clone() for v in val)
+    elif val is not None:
+        new.meta["val"] = val.clone()
     return new
 
 
@@ -350,23 +353,25 @@ def _annotate(path, source: Node) -> None:
             n.meta["dtype"] = source.meta.get("dtype", None)
 
 
-def _hoist_forked(model: GraphModule, node: Node) -> List[Node]:
-    """Lift a single-output quantize over the relayout ops feeding it.
+def _move_quantize_to_producers(model: GraphModule, node: Node) -> List[Node]:
+    """Move a per-tensor quantize up to the op that produces its input.
 
-    A ``stack`` / ``cat`` on the way up (MHA head splitting rejoining its heads)
-    forks the walk: every branch is quantized on its own, and the concat then
-    joins pieces that are already quantized.
+    It crosses the relayout ops feeding it.  The producer and the quantize then
+    form one kernel, and the narrow value is what goes through DRAM and the
+    relayout ops.  A ``cat`` on the way up forks the walk (``_FORK_OPS``): the
+    quantize is copied onto each input, and the cat joins pieces that are
+    already quantized.
 
     Returns:
         The copies of ``node`` it put in its place, empty if it moved none.
     """
     graph = model.graph
     on_path, copies = [], []
-    todo = [(node.args[0], node)]  # (tensor to lift over, the node reading it)
+    todo = [(node.args[0], node)]  # (tensor to move over, the node reading it)
 
     while todo:
         start, reader = todo.pop()
-        src, path, _ = _relayout_path(start, (), None)
+        src, path, _ = _moves_above(start, (), None)
         on_path.extend(path)
         if path:
             reader = path[-1]
@@ -379,7 +384,7 @@ def _hoist_forked(model: GraphModule, node: Node) -> List[Node]:
         if not path and reader is node:
             continue  # already sitting on its producer
 
-        new = _copy_quantize_above(model, node, src, ())
+        new = _copy_quantize_after(model, node, src, ())
         reader.replace_input_with(src, new)
         copies.append(new)
 
@@ -1233,14 +1238,14 @@ def main_cache_reads(gm):
 def _quantized_cache_read(caches, codes: Node):
     """``(write, quantize, relayouts)`` when ``codes``, an attention operand,
     is the output of a ``quantize_mx`` reading a write of a KV cache, one
-    of ``caches`` (``kv_caches``), through relayouts (``_relayout_path``,
+    of ``caches`` (``kv_caches``), through relayouts (``_moves_above``,
     nearest the quantize first); else None."""
     if codes.target is not operator.getitem:
         return None
     q = codes.args[0]
     if q.target is not _QUANTIZE_MX:
         return None
-    src, path, _ = _relayout_path(q.args[0], tuple(q.args[2]), q.args[3])
+    src, path, _ = _moves_above(q.args[0], tuple(q.args[2]), q.args[3])
     if not _writes_buffer(src) or written_buffer(src).target not in caches:
         return None
     return src, q, path
@@ -1250,7 +1255,7 @@ def _token_blocked(write: Node, q: Node) -> bool:
     """Whether ``q``'s blocks run along the positions ``write`` writes, more
     of them than a step writes, so a token lands mid-block."""
     rank = len(_shape_of(write))
-    _, _, axes = _relayout_path(q.args[0], tuple(q.args[2]), q.args[3])
+    _, _, axes = _moves_above(q.args[0], tuple(q.args[2]), q.args[3])
     _, dim, index, _ = index_write(write)
     tokens = _shape_of(index)[0]
     return any(a % rank == dim for a in axes) and tokens < q.args[3]
@@ -2012,32 +2017,30 @@ def _new_fold_branch(model, cache, write, offsets, folded, length):
     return branch
 
 
-def _hoist_microscaling(
+def _move_mx_quantize_to_producer(
     model: GraphModule, node: Node, folds: dict
 ) -> Optional[Node]:
-    """Lift a ``quantize_mx`` over the relayout ops feeding it, so it quantizes
-    the tensor they re-address rather than the one they hand on.
+    """Move a ``quantize_mx`` up to the op that produces its input.
 
-    Those ops move no element, so quantizing above them is the same arithmetic
-    on less data -- and what they were going to do (broadcast a KV head, lay a
-    tile out for the MXU) the consumer folds into its addressing rather than
-    materializing.  Two things halt the walk: an op the quantization blocks do
-    not survive (``_map_block_axes``), and an MHA head permute, where the
-    quantize wants to stop -- the GEMM below stores straight through that
-    permute, and the quantize fuses onto the end of it
-    (``fuse_reshape_with_output``).
+    It crosses the relayout ops feeding it.  Those ops change no element, so
+    quantizing above them is the same arithmetic.  It pays in three ways: the
+    producer and the quantize form one kernel, so the narrow value is what goes
+    through DRAM and the relayout ops; above a broadcast fewer elements are
+    quantized; and a quantize that lands on a KV cache is baked into the cache
+    write.  The walk halts at an op the quantization blocks do not survive
+    (``_map_block_axes``), and the quantize stays where none of the three
+    applies.
 
-    The op returns its qparams beside the value (``_OUTPUT_NAMES``): the
-    value keeps the relayout ops it was lifted over and each qparam gets a
-    replayed copy of them.  It is never forked: a
-    concat can move the axis it blocks along, and head splitting -- the only
-    thing that forks -- never runs where microscaling is used.
+    The op returns its qparams beside the value (``_OUTPUT_NAMES``): the value
+    keeps the relayout ops it was moved over and each qparam gets a replayed
+    copy of them.  It is never forked over a ``cat``, which can move the axis
+    the blocks run along.
 
-    A cache a plain quantize was folded into (``folds``) still counts as
-    that quantize, a fusable anchor.
+    A cache a plain quantize was folded into (``folds``) still counts as that
+    quantize, a place to move to.
 
     Returns:
-        The quantize lifted above the relayouts, or None if it stays.
+        The quantize moved above the relayouts, or None if it stays.
     """
 
     graph = model.graph
@@ -2049,36 +2052,34 @@ def _hoist_microscaling(
         return None
 
     block_size = node.args[3]
-    src, path, src_axes = _relayout_path(
-        node.args[0], node.args[2], block_size, keep_head_permute=True
-    )
+    src, path, src_axes = _moves_above(node.args[0], node.args[2], block_size)
     if not path:
         return None
 
-    # TODO: we only move quantize_mx when there is a fusable anchor or the
-    # op/param gets repeated in the memory. However this check is not robust.
-    # In the future we should move this into operator fusion.
+    # The move is kept only where it pays: onto a compute op (one kernel),
+    # across a broadcast (fewer elements quantized), or onto a KV cache (baked).
+    # TODO: this check is not robust; kernel fusion, which prices a grouping,
+    # should decide it.
     fold = folds.get(src.target)
     if (
         not is_compute_op(src)
-        and not is_mha_qkv_permute(src)
         and not any(n.target in _BROADCAST_OPS for n in path)
         and not _is_split_cache(graph, src)
         and (fold is None or fold.op is not _QUANTIZE)
     ):
-        logger.debug(f"Skip moving {node} because there is no fusable anchor.")
+        logger.debug(f"Skip moving {node}: the move pays nowhere.")
         return None
 
-    new = _copy_quantize_above(model, node, src, src_axes)
+    new = _copy_quantize_after(model, node, src, src_axes)
 
     def unpack(i: int) -> Node:
-        """Output ``i`` of the hoisted quantize.  ``quantize_mx``'s ``dtype`` is
+        """Output ``i`` of the moved quantize.  ``quantize_mx``'s ``dtype`` is
         the *pair* it returns, so each output takes its own element of it -- the
         one the ``getitem`` it replaces carried."""
         out = graph.call_function(operator.getitem, (new, i))
         return _typed(model, out, outs[i].meta.get("dtype", None))
 
-    # The value keeps the relayout ops it was lifted over: rewire them onto it.
+    # The value keeps the relayout ops it was moved over: rewire them onto it.
     with graph.inserting_before(path[-1]):
         value = unpack(value_index)
     path[-1].replace_input_with(src, value)
@@ -2666,7 +2667,7 @@ def _qparams_in_cache_layout(model, d, q, fold, q_axes, block_size):
     Raises:
         RuntimeError: The relayouts from the cache to ``q`` cut its blocks.
     """
-    src, _, cache_axes = _relayout_path(
+    src, _, cache_axes = _moves_above(
         q.args[0], tuple(sorted(q_axes)), block_size
     )
     if src is not d:
@@ -2846,8 +2847,10 @@ def _fuse_pair(model: GraphModule, q: Node, folds: dict) -> bool:
 
 
 def fuse_quantize_dequantize_with_producer(model: GraphModule):
-    """Take quantization work off the run time by moving each quantize or
-    dequantize next to the op it belongs with.
+    """Put each quantize where it costs least in the graph.
+
+    A quantize ends up baked into a KV cache write, merged with a stored
+    tensor's dequantize, or right after the op that produces its input.
 
     Each one is visited once, in graph order, and the first step that applies
     is taken:
@@ -2861,11 +2864,13 @@ def fuse_quantize_dequantize_with_producer(model: GraphModule):
     2. Pair fusion: a quantize that reads a stored tensor's dequantize,
        through shape-only ops, becomes one dequantize with the combined scale
        (``_fuse_pair``).
-    3. Hoist: the quantize moves up over shape-only ops to sit right after the
-       op that computed its input, so the two fuse into one kernel
-       (``_hoist_microscaling`` for a blocked quantize, ``_hoist_forked`` for
-       a per-tensor one, which also forks over a concat).  If it then sits on
-       a KV cache, step 1 applies.
+    3. Move: the quantize moves up across data-movement ops to sit right after
+       the op that computed its input, so the two form one kernel and the narrow
+       value is what goes through DRAM and the moves
+       (``_move_mx_quantize_to_producer`` for a blocked quantize,
+       ``_move_quantize_to_producers`` for a per-tensor one, which is also
+       copied onto each input of a cat).  If it then sits on a KV cache, step 1
+       applies.
 
     A blocked or per-channel plain quantize and ``quantize_mx_outlier`` stay
     where they are.
@@ -2890,8 +2895,8 @@ def fuse_quantize_dequantize_with_producer(model: GraphModule):
         if node.target is _QUANTIZE_AFFINE:
             if _fold_quantize_into_split_cache(model, node, folds):
                 continue
-            # Folded into a cache written token by token, the quantize
-            # moves onto the token and is hoisted from there.
+            # Folded into a cache written token by token, the quantize moves
+            # onto the token and is moved up from there.
             node = _fold_quantize_into_cache(model, node, formats) or node
         elif node.target in (_QUANTIZE, _QUANTIZE_MX):
             if _fuse_pair(model, node, folds):
@@ -2902,17 +2907,19 @@ def fuse_quantize_dequantize_with_producer(model: GraphModule):
             continue
 
         if node.target in _OUTPUT_NAMES:
-            quantizes = [_hoist_microscaling(model, node, folds) or node]
+            quantizes = [
+                _move_mx_quantize_to_producer(model, node, folds) or node
+            ]
         elif (
             get_arg_value(node, 3, "axes")
             or (get_arg_value(node, 4, "block_size") or 1) > 1
         ):
             # A blocked or per-channel plain quantize would need the same
             # axis bookkeeping as quantize_mx, which it does not have; only
-            # per-tensor is lifted.
+            # per-tensor is moved.
             quantizes = [node]
         else:
-            quantizes = _hoist_forked(model, node) or [node]
+            quantizes = _move_quantize_to_producers(model, node) or [node]
         for quantize in quantizes:
             if quantize.target in (_QUANTIZE_MX, _QUANTIZE):
                 if not _fold_quantize_into_split_cache(model, quantize, folds):
