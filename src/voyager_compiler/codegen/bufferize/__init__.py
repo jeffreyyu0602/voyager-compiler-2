@@ -59,13 +59,10 @@ from voyager_compiler.codegen.bufferize.pipeline import (
 )
 from voyager_compiler.codegen.bufferize.utils import (
     DISPATCH_META,
-    INSTRUCTION_META,
     BuildContext,
     DispatchStamp,
     computes_into_borrowed_storage,
-    instruction_record,
     is_dispatch,
-    outline_instructions,
 )
 
 # Mark the in-place / DMA primitives side-effecting so DCE never drops them.
@@ -113,7 +110,4 @@ __all__ = [
     "pass_op_record",
     "pass_steps",
     "run_steps",
-    "INSTRUCTION_META",
-    "instruction_record",
-    "outline_instructions",
 ]

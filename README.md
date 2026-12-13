@@ -35,8 +35,8 @@ the lowering can be checked numerically against the original model.
   for the compiled program: an Excel workbook plus a
   [Perfetto](https://ui.perfetto.dev) trace. A design-space sweep driver for
   Llama models is included.
-- **AWS Trainium backend.** It runs Voyager's own schedule on a Trainium
-  NeuronCore by translating the IR to NKI kernels (see
+- **AWS Trainium backend.** It runs the shared schedule on a Trainium
+  NeuronCore, writing NKI kernels from the bufferized graph (see
   [its README](src/voyager_compiler/backend/trainium/README.md)).
 
 ## Installation
@@ -393,9 +393,9 @@ python benchmarks/runner.py --only quant --jobs 4
 
 ## AWS Trainium
 
-The Trainium backend reuses Voyager's tiling, bufferization and memory
-planning with a Trainium cost model. It then translates `model.txt` into NKI
-kernels and a host program. `compile_model.py --target trn2` (or `trn3`)
+The Trainium backend reuses the shared fusion, tiling and bufferization with
+a Trainium cost model and Trainium's own builders, then writes NKI kernels
+and a host program from the bufferized graph. `compile_model.py --target trn2` (or `trn3`)
 compiles any model for a Trainium core, with Trainium's layouts unless the
 layout flags say otherwise; `benchmarks/trainium/compile_lm.py` and
 `compile_kernel.py` translate their own flags onto it:
@@ -512,7 +512,7 @@ src/voyager_compiler/
   estimator/         latency and DRAM estimator
   backend/
     voyager/         Voyager hooks, planners, cost models and CSR builders
-    trainium/        Trainium hooks, planners, cost models, builders and NKI translation
+    trainium/        Trainium hooks, planners, cost models, builders and NKI writer
     gpu/             real FP8 / NVFP4 GEMMs for a quantized graph
   hardware_config.py AcceleratorConfig
   driver.py          the front end every model compiles through

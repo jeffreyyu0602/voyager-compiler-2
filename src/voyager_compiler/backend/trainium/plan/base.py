@@ -2,11 +2,11 @@
 
 A pass is one instruction -- an elementwise op, a row op (a norm, a
 softmax), a reduction, a ``quantize_mx``, or a chain of ops one NKI
-instruction computes (``patterns.FORMS``), which the pass records --
+instruction computes (``patterns.FORMS``) --
 writing its result to an SBUF tile the next pass reads; a view or a
 relayout computes nothing and goes with the instruction that reads or
 writes it.  ``TrainiumPlanner`` holds that rule and the scratch regions
-the translator computes each instruction in.  The planners of a kernel of
+the writer computes each instruction in.  The planners of a kernel of
 vector ops and of one a max pool opens are in ``vector.py``, that of a
 kernel around a matmul in ``gemm.py``.
 """
@@ -38,11 +38,10 @@ from voyager_compiler.codegen.tiling import (
 )
 from voyager_compiler.shape_prop import get_arg_value
 
-from ..patterns import FORM_ENGINES, FORMS
+from ..patterns import FORMS
 from ..hardware import (
     LOCAL,
     PARTITIONS,
-    RMS_NORM_KMAJOR,
     ROW_OPS,
     SRAM,
     ACCUMULATORS,
@@ -53,6 +52,7 @@ from ..hardware import (
     row_partition,
     rows_cols,
 )
+from ..ops import RMS_NORM_KMAJOR
 from .chunks import (
     F32,
     chain_ops,
@@ -62,7 +62,7 @@ from .chunks import (
     scratch_regions,
 )
 
-# The op group the translator names an instruction's scratch regions by.
+# The op group the writer names an instruction's scratch regions by.
 OP_GROUP = "op"
 # The key of the PSUM tiles of a pass transposing a tile on TensorE.
 STAGED_TRANSPOSES = "staged_transposes"
@@ -87,7 +87,7 @@ def crosses_partitions(shape, steps):
     """Whether relaying a value of ``shape`` through ``steps`` -- each
     ``("view", shape)`` or ``("permute", order)`` -- puts an element on
     another partition than the one it was on, the value and its relayout
-    each laid out as the translator lays a box: its rows (``rows_cols``)
+    each laid out as the writer lays a box: its rows (``rows_cols``)
     on the partitions (``row_partition``).
 
     Read off the relayout's address map (``AddressMap``), never its
@@ -145,8 +145,8 @@ def _beneath_views(value):
 
 
 def rms_norm_kmajor_tiles(hidden, dtype, cols, free, post):
-    """The tiles the translator computes a K-major RMS norm over ``hidden``
-    rows of ``dtype`` in (``translate.Kernel._rms_norm_kmajor``), on a tile
+    """The tiles the writer computes a K-major RMS norm over ``hidden``
+    rows of ``dtype`` in (``KernelWriter.rms_norm_kmajor``), on a tile
     ``cols`` wide ``free`` columns at a time (a matmul's moving free size),
     its result read by the chain ``post`` (``chain_ops``) if any: a ones
     tile and the PSUM banks its sums land in, the weight's float32 columns,
@@ -169,7 +169,7 @@ def rms_norm_kmajor_tiles(hidden, dtype, cols, free, post):
 
 def as_regions(regions):
     """Scratch ``regions`` (``scratch_regions``) as ``Draft.regions``: each
-    keyed by the name the translator reads it under."""
+    keyed by the name the writer reads it under."""
     return tuple(
         (name, ScratchSpec(shape, dtype, slots, space, name=name))
         for name, shape, dtype, slots, space in regions
@@ -178,6 +178,17 @@ def as_regions(regions):
 
 class TrainiumPlanner(PassPlanner):
     """A Trainium kernel's pass list as a function of its tiling."""
+
+    def moves_elements(self, op, tile):
+        """``PassPlanner.moves_elements``, and a swap of the last two dims of
+        a tile either of which is longer than one: its rows lie on the
+        partitions, so a row it turns into a column (or back) lands on
+        other partitions, which TensorE's transpose does."""
+        if swaps_last_two_dims(op):
+            sizes = self.tile_of(op.args[0], tile)
+            if len(sizes) >= 2 and max(sizes[-2:]) > 1:
+                return True
+        return super().moves_elements(op, tile)
 
     @functools.cached_property
     def kernel_shapes(self):
@@ -191,14 +202,14 @@ class TrainiumPlanner(PassPlanner):
     def restate(self, op, tile):
         """``PassPlanner.restate``, refusing a permute that moves elements of
         its tile and, as written, moves more than two dims: a swap of two
-        is the one relayout the translator re-maps a tile through.
+        is the one relayout the writer re-maps a tile through.
 
         Raises:
             CannotFuse: A permute moving more than two dims of its tile.
         """
         if op_name(op) == "permute" and self.moves_elements(op, tile):
-            # The translator re-maps a permute that, as written, swaps
-            # exactly two dims (``translate._swapped_dims``).
+            # The writer re-maps a permute that, as written, swaps exactly
+            # two dims.
             order = permutation(op, len(op.args[1]))
             if sum(source != d for d, source in enumerate(order)) != 2:
                 raise CannotFuse(
@@ -213,8 +224,8 @@ class TrainiumPlanner(PassPlanner):
         Each value such a chain makes for an op to read, or for the kernel
         to return, is checked against the value the chain starts from
         (``crosses_partitions``), a chain of permutes alone too.  A
-        returned value made from one row may cross: the translator holds it
-        on one partition (``translate.Kernel.one_partition``) and its store
+        returned value made from one row may cross: the writer holds it
+        on one partition and its store
         moves the elements.  A swap of the last two dims is TensorE's.
 
         Args:
@@ -267,11 +278,11 @@ class TrainiumPlanner(PassPlanner):
         (``_match_form``) are then one, which records the instruction and
         runs on its engine.  A relayout swapping the last
         two dims of its tile is a pass of its own, which TensorE runs
-        through PSUM.  Any other op that does not compute -- a view, a
-        relayout, a cast -- joins the pass that made the value it reads
-        when nothing else reads that value, and otherwise waits for the
-        instruction that reads it; one nothing computes on is a pass of
-        its own, a copy.
+        through PSUM, after the passes of the waiting relayouts it reads.
+        Any other op that does not compute -- a view, a relayout, a cast --
+        joins the pass that made the value it reads when nothing else reads
+        that value, and otherwise waits for the instruction that reads it;
+        one nothing computes on is a pass of its own, a copy.
 
         Args:
             ops: The ops, in graph order.
@@ -292,6 +303,15 @@ class TrainiumPlanner(PassPlanner):
                 groups.append(head + [op])
                 continue
             if self._on_tensor_engine([op], tile):
+                # The relayouts it reads are copies of their own before it.
+                wanted = set(op.all_input_nodes)
+                ahead = []
+                for relayout in reversed(waiting):
+                    if relayout in wanted:
+                        ahead.insert(0, relayout)
+                        wanted |= set(relayout.all_input_nodes)
+                waiting = [w for w in waiting if w not in ahead]
+                groups += [[relayout] for relayout in ahead]
                 groups.append([op])
                 continue
             source = op.args[0]
@@ -309,12 +329,11 @@ class TrainiumPlanner(PassPlanner):
         groups += [[relayout] for relayout in waiting]
         groups = self._join_forms(groups)
         drafts = []
-        for group, instruction in groups:
+        for group, form in groups:
             draft = self._instruction(group, tile, guards)
-            if instruction is not None:
+            if form is not None:
                 # One instruction computes in no scratch region.
-                draft.instruction = instruction
-                draft.units = (FORM_ENGINES[instruction.form],)
+                draft.units = (form.engine,)
                 draft.regions = ()
             elif self._on_tensor_engine(group, tile):
                 self._through_tensor_engine(draft, group[0], tile)
@@ -322,11 +341,11 @@ class TrainiumPlanner(PassPlanner):
         return drafts
 
     def _join_forms(self, groups):
-        """``(ops, instruction)`` of each pass of ``groups``, the ops of
-        each in order: the groups whose ops make one instruction form's
-        chain (``_match_form``) joined into one pass recording its
-        ``Instruction``, every other group a pass of its own with
-        ``None``."""
+        """``(ops, form)`` of each pass of ``groups``, the ops of each in
+        order: the groups whose ops make one instruction form's chain
+        (``_match_form``) joined into one pass of that ``Form``, which its
+        builder finds again from its ops alone (``patterns.pass_form``),
+        every other group a pass of its own with ``None``."""
         joined = []
         start = 0
         while start < len(groups):
@@ -335,8 +354,8 @@ class TrainiumPlanner(PassPlanner):
                 joined.append((groups[start], None))
                 start += 1
                 continue
-            form, ops, chain, count = match
-            joined.append((ops, form.instruction(chain)))
+            form, ops, _, count = match
+            joined.append((ops, form))
             start += count
         return joined
 
@@ -420,8 +439,8 @@ class TrainiumPlanner(PassPlanner):
         Raises:
             CannotFuse: The tile holds a batch of matrices (a leading dim
                 longer than one) and a swapped dim is no multiple of the
-                partitions: the translator walks a batch's rows only in
-                whole blocks (``translate.Kernel._rows_ap``).
+                partitions: the writer walks a batch's rows only in
+                whole blocks.
         """
         kernel, config = self.kernel, self.config
         source = op.args[0]
@@ -432,7 +451,7 @@ class TrainiumPlanner(PassPlanner):
             raise CannotFuse(
                 f"{op.name} transposes a batch of {tuple(sizes)} on "
                 f"TensorE, whose rows are no whole blocks of {p}; the "
-                "translator's transpose of such a batch is not built",
+                "writer's transpose of such a batch is not built",
                 not_built=True,
             )
         dtype = kernel.dtypes[source]
@@ -481,7 +500,7 @@ class TrainiumPlanner(PassPlanner):
         return draft
 
     def regions(self, group, tile):
-        """The scratch regions the translator computes the instruction of
+        """The scratch regions the writer computes the instruction of
         ops ``group`` in, as ``Draft.regions``: its chain's over 128-row
         chunks of its result, a row op's over its rows, and a K-major RMS
         norm's (``rms_norm_kmajor_tiles``).

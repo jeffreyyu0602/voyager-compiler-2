@@ -4769,6 +4769,8 @@ class _Grouping:
         """The ``TileResult`` of kernel ``node`` as it stands in the model.
 
         Raises:
+            NotImplementedError: Every tiling of it was refused as not built
+                (``OpModel.not_built``), naming why.
             RuntimeError: No tiling of it fits, naming the limits that
                 turned its tilings down and any op it holds whole that a
                 tiling may not cut (``held_whole_reason``).
@@ -4783,6 +4785,8 @@ class _Grouping:
         held = None if kernel is None else held_whole_reason(kernel)
         if held is not None:
             reason = f"{reason}; {held}"
+        if op.refused and set(op.refused) <= (op.not_built or set()):
+            raise NotImplementedError(f"{node.name}: {reason}")
         raise RuntimeError(f"{node.name}: {reason}")
 
     def _move_early_readers(self, call):

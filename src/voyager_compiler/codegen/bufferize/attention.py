@@ -40,15 +40,11 @@ Per iteration (``N = num_kv_blocks``), in program order:
       the tile's first P@V.
 
 No state is reset or zeroed: each running value is written by its tile's
-first block, so the kernel needs no fill.  A subclass whose steps keep their
-state in place instead (``zeroes_state``) resets it at each tile ([C],
-``_reset``) and zeroes ``o`` after each finalize.
+first block, so the kernel needs no fill.
 
 The probabilities ``p_buf`` are ``s_buf`` itself -- [D] exponentiates the
-scores in place -- unless the softmax runs at a different dtype than the
-operands (a Trainium core's fp32 ``acc_dtype`` over bf16 inputs), when P is
-written to its own buffer at V's dtype so the matrix unit reads it as an
-operand.  Voyager refuses that case (``VoyagerModel.prepare_attention``).
+scores in place.  A softmax at a different dtype than the operands is not
+built (``VoyagerModel.prepare_attention`` refuses it).
 
 Microscaling operands (an ``sdpa_mx`` node): Q, K and V are codes with
 block scales, and each scale streams through slots of its own beside its
@@ -274,39 +270,15 @@ def _causal_mask_table(tq, tkv, sq):
 
 
 class FA3Pipeline(torch.nn.Module):
-    """The FA3 scheduler: prologue → uniform ``while_loop`` → epilogue
-    (see the module docstring for the schedule).  Traced whole by
+    """Voyager's FA3 scheduler: prologue → uniform ``while_loop`` →
+    epilogue (see the module docstring for the schedule).  Traced whole by
     ``torch.export``; every slot index outside the loop is a Python int.
 
-    A target whose kernel computes the steps its own way subclasses it,
-    replacing the ops it lowers (``ops``) and how it reads their query and
-    key (``logical_operands``), its streams' tiles (``q_tile``,
-    ``out_tile``, ``fold_query``, ``out_shape``), its buffers
-    (``_alloc_state``), its loads and store (``_load_q``, ``_load_key``,
-    ``_store_out``), its steps -- [A] ``_matmul_qk``, [B] ``_matmul_pv``,
-    [C] ``_reset``, [D] ``_softmax_step``, [E]'s ``_land_pv`` and
-    ``_finalize``, [F] ``_accumulate_pv`` -- and the fusion of its ops
-    (``fuse_ops``), and hands the class to ``build_attention_fa3``.
-
     Attributes:
-        ops: The attention ops the kernel lowers.
-        runs_mapped_products: The kernel runs QKᵀ and P@V as the products
-            the tile search mapped, so the builder stamps their prices and
-            tilings on them (``_stamp_dispatches``).
         q_tile: The query tile the Q stream holds, ``(rows, head)``.
         out_tile: The output tile, ``(rows, head)``.
         fold_query: ``forward`` views the query as ``q_fold_shape``.
     """
-
-    ops = (
-        torch.ops.aten.scaled_dot_product_attention.default,
-        torch.ops.quantized_ops.sdpa_mx.default,
-    )
-    runs_mapped_products = True
-    # The kernel starts each Q tile from reset state (``_reset``, ``o``
-    # zeroed) and accumulates every block into it, rather than writing it
-    # on the tile's first block.
-    zeroes_state = False
 
     def __init__(
         self,
@@ -335,14 +307,10 @@ class FA3Pipeline(torch.nn.Module):
         block_size,
         probs_quant_max,
         force_scale_power_of_two,
-        placement,
         row_products,
         moves,
     ):
         super().__init__()
-        # Where the tile search placed the kernel's on-chip buffers, which
-        # a subclass allocates by; ``None`` without a search.
-        self.placement = placement
         # The products the vector unit runs, one row of the tile per
         # dispatch (``_row_by_row``), by name (``_PRODUCT``).
         self.row_products = row_products
@@ -464,19 +432,6 @@ class FA3Pipeline(torch.nn.Module):
                 "residual_key_pad_rows",
                 torch.zeros(unit + (self.d_pad, length), dtype=residual.dtype),
             )
-
-    @staticmethod
-    def logical_operands(query, key):
-        """The query and key as ``aten.scaled_dot_product_attention``
-        reads them, ``[*batch, tokens, head_dim]``, from the attention's
-        ``query`` and ``key`` as stored."""
-        return query, key
-
-    @staticmethod
-    def fuse_ops(gm):
-        """Collapse the built kernel ``gm``'s compute into the passes its
-        hardware runs (``_fuse_passes``)."""
-        _fuse_passes(gm)
 
     def _kv_last(self, q_block):
         """The last live KV block of Q tile ``q_block`` (an int, or the
@@ -1077,8 +1032,7 @@ class FA3Pipeline(torch.nn.Module):
         b.opv = self._sram(CONTEXT, [*unit, tq, self.d_pad], acc, 2)
         b.s_buf = self._sram(SCORES, [*unit, tq, tkv], acc, 2)
         # P: under MX its codes and block scales (module docstring); else S
-        # exponentiated in place, unless the softmax runs at a dtype the
-        # matrix unit cannot take as an operand.
+        # exponentiated in place.
         b.p_scale = None
         if self.block_size is not None:
             b.p_buf = self._sram(PROBS, [*unit, tq, tkv], b.q.dtype, 2)
@@ -1089,7 +1043,9 @@ class FA3Pipeline(torch.nn.Module):
                 2,
             )
         elif acc != b.v.dtype:
-            b.p_buf = self._sram(PROBS, [*unit, tq, tkv], b.v.dtype, 2)
+            raise NotImplementedError(
+                f"a softmax at {acc} over {b.v.dtype} operands"
+            )
         else:
             b.p_buf = b.s_buf
         b.row_tmp = self._sram(ROW_TEMP, [*unit, tq, 1], acc)
@@ -1330,14 +1286,6 @@ class FA3Pipeline(torch.nn.Module):
         )
         self._alloc(b)
         res = self._residual_setup(operands, self.acc_dtype, q)
-        if res is not None and self.zeroes_state:
-            # The reset at a new tile's first block overwrites the running
-            # max before the ended tile's finish, whose residual starts
-            # from it.
-            raise NotImplementedError(
-                "a residual under zeroes_state: the residual would start "
-                "from the new tile's reset running max"
-            )
 
         # The K and V DMA streams, each with its scales under MX.  K's DRAM
         # block (and its scales') lands in the Kᵀ tile the product reads
@@ -1455,10 +1403,6 @@ class FA3Pipeline(torch.nn.Module):
         # consumes no V.
         load_v(1 % 2, c0)
 
-        if self.zeroes_state:
-            self._reset(b, 0)
-            o = self._o(b)
-            voyager.insert(torch.zeros_like(o), o)
         self._matmul_qk(b, qk_operands(0, 0), 0, self._crosses(c0))
         self._softmax_step(b, 0, 0, probs, None)
 
@@ -1542,24 +1486,12 @@ class FA3Pipeline(torch.nn.Module):
             tiles = pv_operands(prev_slot, cur_slot)
             self._matmul_pv(b, tiles, prev_slot)
 
-            # [C] Q-tile boundary, first half, under ``zeroes_state``: fresh
-            # state for the new tile.  The tile that just ended keeps its
-            # sum in the other l slot for the finalize, which waits until
-            # after [D].
-            def reset():
-                self._reset(b, sweep_slot)
-                return 1
-
-            if self.zeroes_state:
-                torch.cond(kv == 0, reset, lambda: 0)
-
             # [D] softmax of the current block on the vector unit — runs
             # (synchronously) while the matrix [B] matmul is still in flight.
             self._softmax_step(b, cur_slot, sweep_slot, probs, kv)
 
-            # [E] Q-tile boundary, second half: land the previous tile's last
-            # P@V into o, finalize (o / its l) to ITS rows, zero o for the
-            # new tile under ``zeroes_state``.
+            # [E] Q-tile boundary: land the previous tile's last P@V into o
+            # and finalize (o / its l) to ITS rows.
             prev_sweep_slot = (sweep + 1) % 2
             torch._check(prev_sweep_slot < 2)
 
@@ -1580,9 +1512,6 @@ class FA3Pipeline(torch.nn.Module):
                         not single,
                     )
                     self._store_out(get_slot(b.out_slots, 0), b.out, prev)
-                    if self.zeroes_state:
-                        o = self._o(b)
-                        voyager.insert(torch.zeros_like(o), o)
                     return 1
 
                 return run
@@ -1592,8 +1521,8 @@ class FA3Pipeline(torch.nn.Module):
             # cannot be captured into an outer cond, so a runtime one
             # splits the boundary into two flat conds.
             boundary = kv == 0
-            prev_last = 1 if self.zeroes_state else self._kv_last(prev[self.gq])
-            if self.causal and not self.zeroes_state:
+            prev_last = self._kv_last(prev[self.gq])
+            if self.causal:
                 single = boundary & (prev_last == 0)
                 torch.cond(single, finish(True), lambda: 0)
                 torch.cond(boundary & (prev_last > 0), finish(False), lambda: 0)
@@ -1602,7 +1531,7 @@ class FA3Pipeline(torch.nn.Module):
 
             # [F] deferred rescale fused with the P@V accumulate: o = alpha·(o
             # + pv), after the softmax (kv >= 1 only); at kv == 1 the tile's
-            # first P@V, o = alpha·pv, unless under ``zeroes_state``.
+            # first P@V, o = alpha·pv.
             def rescale():
                 self._accumulate_pv(b, prev_slot)
                 return 1
@@ -1611,11 +1540,8 @@ class FA3Pipeline(torch.nn.Module):
                 self._start_pv(b)
                 return 1
 
-            if self.zeroes_state:
-                torch.cond(kv > 0, rescale, lambda: 0)
-            else:
-                torch.cond(kv == 1, start, lambda: 0)
-                torch.cond(kv > 1, rescale, lambda: 0)
+            torch.cond(kv == 1, start, lambda: 0)
+            torch.cond(kv > 1, rescale, lambda: 0)
             return (step + 1, nxt_sweep, nxt_kv)
 
         steps, sweep, kv = while_loop(cond_fn, body_fn, (1, sweep1, 1 - sweep1))
@@ -1640,13 +1566,11 @@ class FA3Pipeline(torch.nn.Module):
         # slot is picked by arithmetic, as no cond can take the loop's
         # results; a land on a tile of one block computes from a stale
         # ``o`` and is not read.
-        src = 0
-        if not self.zeroes_state:
-            tile_last = self._kv_last(c_last[self.gq])
-            ended = 1 - (kv + self.N - 1) // self.N
-            last_kv = kv - 1 + ended * (tile_last + 1)
-            src = 1 - (last_kv + self.N - 1) // self.N
-            torch._check(src < 2)
+        tile_last = self._kv_last(c_last[self.gq])
+        ended = 1 - (kv + self.N - 1) // self.N
+        last_kv = kv - 1 + ended * (tile_last + 1)
+        src = 1 - (last_kv + self.N - 1) // self.N
+        torch._check(src < 2)
         self._finish(
             b,
             res,
@@ -1724,16 +1648,14 @@ def _largest_tile(node, ops):
     return max(sizes)
 
 
-def _stamp_dispatches(gm, unit_of, result, mapped):
+def _stamp_dispatches(gm, unit_of, result):
     """Stamp each dispatch of the FA3 nest (``dispatch_nodes``) with its
     ``DispatchStamp``: the units its ops run on (``unit_of``) and its price
     from the kernel's search ``result``.  A product -- the bare product op
     or the fused module around it -- takes its product's search result
     (``AttentionTiling.products``): the price of the pass running its
     GEMM, and its tiling, which emit and the estimator report; the trace
-    named each product (``_PRODUCT``).  ``mapped`` is false for a kernel
-    whose products no search mapped (``runs_mapped_products``), which
-    leaves them unpriced.  Any other
+    named each product (``_PRODUCT``).  Any other
     dispatch is a vector pass, priced by its key (``vector_passes``) in
     ``result.cost.passes``.  A backend whose search prices no pass leaves
     every price ``None``.
@@ -1764,10 +1686,6 @@ def _stamp_dispatches(gm, unit_of, result, mapped):
                 units, vector_prices.get(key)
             )
             continue
-        if not mapped:
-            # The kernel runs products no search mapped.
-            node.meta[DISPATCH_META] = DispatchStamp(units, None)
-            continue
         product = products[anchor.meta.pop("custom")[_PRODUCT]]
         price = None
         if product.cost is not None and product.cost.passes:
@@ -1788,15 +1706,11 @@ def _stamp_dispatches(gm, unit_of, result, mapped):
 def build_attention_fa3(
     node: torch.fx.Node,
     ctx: BuildContext,
-    *,
-    pipeline=FA3Pipeline,
-    **options,
 ) -> torch.fx.GraphModule:
     """FA3-style pipeline builder for an
     ``aten.scaled_dot_product_attention`` kernel, or its ``sdpa_mx`` twin
-    whose operands are MX codes with block scales, scheduled by the
-    ``FA3Pipeline`` class ``pipeline``, which may lower other ops
-    (``ops``) and take ``options`` beside the shared arguments.  ``node``
+    whose operands are MX codes with block scales, scheduled by
+    ``FA3Pipeline``.  ``node``
     is the attention, or the call of its group with the data moves its
     block loads do (``attention_loads``).
 
@@ -1809,8 +1723,7 @@ def build_attention_fa3(
     (``tile_attention``): the grid -- the key / value batch, then the
     query and key block counts -- the head its tiles hold
     (``AttentionTiling.head_pad``), the dtype its softmax and output
-    accumulator run at (``acc_dtype``; a separate probabilities buffer at
-    V's dtype when the two differ), and its products' mappings, which the
+    accumulator run at (``acc_dtype``), and its products' mappings, which the
     built kernels that run them carry.  The kernel adds its mask: an
     explicit ``attn_mask`` must be additive, and under ``is_causal`` the
     kernel's own table is stored at ``AttentionTiling.mask_dtype``: int1
@@ -1835,7 +1748,7 @@ def build_attention_fa3(
     block_size = attention.kwargs.get("block_size")  # None: unquantized
 
     # The operands in logical order; ``out`` as stored.
-    q, k = pipeline.logical_operands(q_node.value.clone(), k_node.value.clone())
+    q, k = q_node.value.clone(), k_node.value.clone()
     v = v_node.value.clone()
     out = attention.value
 
@@ -1892,7 +1805,7 @@ def build_attention_fa3(
     else:
         mask_node = None
 
-    pattern = pipeline(
+    pattern = FA3Pipeline(
         grid=grid,
         num_kv_blocks=num_kv_blocks,
         tq=tq,
@@ -1922,14 +1835,12 @@ def build_attention_fa3(
         force_scale_power_of_two=attention.kwargs.get(
             "force_scale_power_of_two", False
         ),
-        placement=result.placement,
         row_products=frozenset(
             name
             for name, product in (tiling.products or {}).items()
             if isinstance(product.tiling, GridTiling)
             and product.tiling.grid[0] > 1
         ),
-        **options,
     )
 
     # ``forward`` takes the kernel's inputs, each operand from its position
@@ -1957,7 +1868,7 @@ def build_attention_fa3(
     # has no elementwise maximum) becomes their chain before the passes
     # are formed.
     decompose_unsupported_ops(gm, ctx.decompositions, lambda op: True)
-    pattern.fuse_ops(gm)
+    _fuse_passes(gm)
     if block_size is not None:
         _stamp_probs_dtypes(
             gm,
@@ -1972,5 +1883,5 @@ def build_attention_fa3(
         for n in gm.graph.nodes:
             if n.op == "get_attr" and str(n.target).endswith("causal_mask"):
                 n.meta["dtype"] = tiling.mask_dtype
-    _stamp_dispatches(gm, ctx.unit_of, result, pattern.runs_mapped_products)
+    _stamp_dispatches(gm, ctx.unit_of, result)
     return gm

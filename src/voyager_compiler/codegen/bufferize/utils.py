@@ -5,9 +5,8 @@ Helpers every bufferization builder shares, the shared ones and a backend's.
 side effect), ``collect_codebook_nodes`` (the codebooks a graph threads
 through its loops), the export of a builder's nest (the lenient verifier
 and the cleanup of the exported graph), outlining a kernel's datapath ops
-(``outline_dps_ops``) and each instruction's ops (``instruction_record``,
-``outline_instructions``) into fused ops, tagging each ``while_loop`` with
-its per-dimension tile-grid extents (consumed by the loop-aware code
+into fused ops (``outline_dps_ops``), tagging each ``while_loop`` with its
+per-dimension tile-grid extents (consumed by the loop-aware code
 generator), and stamping a CSR block copy with the occupancy the estimator
 prices it at (``stamp_csr_fill``).  Tile DMA goes through
 ``voyager.async_load`` / ``async_store`` and in-kernel writes through
@@ -39,7 +38,7 @@ from voyager_compiler.codegen.subgraph import (
     KERNEL_INPUT,
     create_and_insert_subgraph,
 )
-from voyager_compiler.codegen.tiling import HOST_UNIT, Instruction, OpUnit
+from voyager_compiler.codegen.tiling import HOST_UNIT, OpUnit
 from voyager_compiler.codegen.transform.core_aten import lower_to_core_aten
 
 voyager = torch.ops.voyager
@@ -47,15 +46,6 @@ _WHILE_LOOP = torch.ops.higher_order.while_loop
 _COND = torch.ops.higher_order.cond
 _COMMIT = torch.ops.higher_order.commit
 _WITH_SCRATCH = torch.ops.higher_order.with_scratch
-# What a builder's trace records on each node of an instruction it writes
-# (``instruction_record``), under ``node.meta["custom"]``.
-_INSTRUCTION = "instruction"
-# Stamped by ``outline_instructions`` on the ``call_module`` one
-# instruction's ops are outlined into, the ``Instruction``, and on each op's
-# node inside it, the op's key in the instruction: node names may change
-# before the module is emitted, the keys do not.
-INSTRUCTION_META = "instruction"
-INSTRUCTION_OP_META = "instruction_op"
 # Stamped on a CSR block's copy -- sized at the block's budget but
 # moving ``count`` entries at run time -- as the budget's mean occupancy over
 # the example input, so the reporting model prices the bytes actually moved.
@@ -669,99 +659,3 @@ def stamp_csr_fill(gm, fill: float) -> None:
                 and copy_args(n)["count"] is not None
             ):
                 n.meta[CSR_FILL_META] = fill
-
-
-def instruction_record(instruction, op):
-    """What the trace records on the node op ``op`` of ``instruction``
-    traces to (``torch.fx.traceback.annotate``), for
-    ``outline_instructions``: the instruction as plain tuples, which the
-    tracer carries as constants, and the op's key in it."""
-    fields = (
-        instruction.form,
-        instruction.operators,
-        instruction.operands,
-        instruction.results,
-        instruction.ops,
-    )
-    return {_INSTRUCTION: (fields, op)}
-
-
-def _instruction_components(nodes):
-    """The weakly connected components of ``nodes`` (the nodes one
-    instruction's record is on) through the edges between them, each in
-    program order: one per time a builder wrote the instruction, as each
-    time's ops read only one another and tiles."""
-    members = set(nodes)
-    component_of = {}
-    components = []
-    for node in nodes:
-        joined = {component_of[n] for n in node.all_input_nodes if n in members}
-        target = min(joined) if joined else len(components)
-        if not joined:
-            components.append([])
-        for other in sorted(joined - {target}):
-            for moved in components[other]:
-                component_of[moved] = target
-            components[target] += components[other]
-            components[other] = []
-        components[target].append(node)
-        component_of[node] = target
-    return [c for c in components if c]
-
-
-def outline_instructions(gm: GraphModule) -> None:
-    """Outline the ops of each instruction a builder wrote into one
-    ``call_module`` -- in ``gm`` and every subgraph it calls -- stamped
-    with the ``Instruction`` (``INSTRUCTION_META``), each op's node inside
-    with its key in it (``INSTRUCTION_OP_META``).  An instruction's ops are
-    the nodes its record (``instruction_record``) is on, one per op each
-    time it was written; the call returns each of their values read
-    outside it, in program order.  The record is consumed.
-
-    Raises:
-        ValueError: The ops recorded for one write of an instruction are
-            not exactly one node per op of it: an op left no node, or
-            traced to several.
-    """
-    for node in list(gm.graph.nodes):
-        if node.op == "get_attr":
-            sub = getattr(gm, str(node.target), None)
-            if isinstance(sub, GraphModule):
-                outline_instructions(sub)
-
-    written = {}
-    op_of = {}
-    for node in gm.graph.nodes:
-        custom = node.meta.get("custom")
-        if not custom or _INSTRUCTION not in custom:
-            continue
-        fields, op = custom[_INSTRUCTION]
-        # Replaced, not edited: nodes may share one ``custom`` dict.
-        rest = {k: v for k, v in custom.items() if k != _INSTRUCTION}
-        if rest:
-            node.meta["custom"] = rest
-        else:
-            del node.meta["custom"]
-        written.setdefault(fields, []).append(node)
-        op_of[node] = op
-
-    if not written:
-        return
-    for fields, nodes in written.items():
-        instruction = Instruction(*fields)
-        for ops in _instruction_components(nodes):
-            keys = [op_of[n] for n in ops]
-            if sorted(keys) != sorted(instruction.ops):
-                raise ValueError(
-                    f"{instruction.form}: ops {[n.name for n in ops]} "
-                    f"recorded as {keys}, not one node per op of "
-                    f"{instruction.ops}"
-                )
-            for node in ops:
-                node.meta[INSTRUCTION_OP_META] = op_of[node]
-            results = [n for n in ops if any(u not in ops for u in n.users)]
-            fused = create_and_insert_subgraph(list(ops), gm, results=results)
-            fused.meta[INSTRUCTION_META] = instruction
-
-    gm.graph.lint()
-    gm.recompile()

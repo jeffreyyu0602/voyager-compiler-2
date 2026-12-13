@@ -22,6 +22,7 @@ import operator
 from collections import Counter
 
 import torch
+from torch.nn.modules.utils import _pair
 
 from voyager_compiler.codegen.node_info import (
     attention_shapes,
@@ -35,6 +36,7 @@ from voyager_compiler.codegen.tiling import (
     CannotFuse,
     Cost,
     InputSpec,
+    MatrixLayer,
     OpModel,
     OutputSpec,
     ScratchSpec,
@@ -42,16 +44,16 @@ from voyager_compiler.codegen.tiling import (
     guarded_steps,
     kernel_buffers,
 )
-from voyager_compiler.ops import is_gemm_op
+from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value
 
 from ..hardware import (
+    ACTIVATION_LOAD,
     MX_GEMMS,
     MX_PACK,
     PARTITIONS,
     QUANTIZE_MX,
-    RMS_NORM_KMAJOR,
-    SDPA_KMAJOR,
+    WEIGHT_LOAD,
     computes,
     contraction_runs,
     extents,
@@ -65,6 +67,7 @@ from ..hardware import (
     rows_cols,
     spec_bits,
 )
+from ..ops import RMS_NORM_KMAJOR, SDPA_KMAJOR
 from .vector import rms_norm_kmajor_busy
 
 # The buffers the matmul's pass names beside its operands, by the key
@@ -76,10 +79,7 @@ RESULTS = "results"
 ACCUMULATE = torch.ops.aten.add.Tensor
 TRANSPOSES = "transposes"
 TRANSPOSED = "transposed"
-# A transposing load's PSUM tiles, the activation's and the weight's.
-ACTIVATION_LOAD = "activation_load"
-WEIGHT_LOAD = "weight_load"
-# The op groups the translator computes the matmul's pass in, each with its
+# The op groups the writer computes the matmul's pass in, each with its
 # scratch regions: the riding ops' chain on each slice, and a slice's
 # product on the step adding the bias.
 EVICT_GROUP, PRODUCT_GROUP = "evict", "product"
@@ -368,10 +368,12 @@ class TrainiumMatmul(OpModel):
         try:
             passes = self.make_passes(tiling)
         except CannotFuse as refusal:
-            return self.refuse(f"{NO_PASS_LIST}: {refusal.reason}")
+            return self.refuse(
+                f"{NO_PASS_LIST}: {refusal.reason}", refusal.not_built
+            )
         return place(self, passes, self.make_passes.tile(tiling).grid)
 
-    def step_busy(self, tiling, alone=False):
+    def step_busy(self, tiling):
         """Each engine's busy time on one step of ``tiling``
         (``gemm_step_busy``), read off its pass list: the matmul's pass --
         its transposes when the list gives it transposition tiles or a
@@ -387,8 +389,9 @@ class TrainiumMatmul(OpModel):
 
         Args:
             tiling: The tiling.
-            alone: Price the matmul alone, every slice copied out of PSUM.
         """
+        if is_conv2d(self.make_passes.anchor):
+            return self.conv_step_busy(tiling)
         model = self.model
         planner = self.make_passes
         passes = planner(tiling)
@@ -439,13 +442,9 @@ class TrainiumMatmul(OpModel):
             + [op for p in passes[index + 1 :] for op in pass_ops(p)]
             if computes(op)
         ]
-        num_k, store_issue = 1, 0.0
-        if alone:
-            ahead, behind, riding = [], [], []
-        else:
-            num_k = reduction_rounds(passes)
-            stores = sum(buffer_transfers(spec, tile.grid) for spec in outputs)
-            store_issue = model.store_issue_ns(stores, steps)
+        num_k = reduction_rounds(passes)
+        stores = sum(buffer_transfers(spec, tile.grid) for spec in outputs)
+        store_issue = model.store_issue_ns(stores, steps)
         busy = gemm_step_busy(
             model,
             rows,
@@ -465,11 +464,80 @@ class TrainiumMatmul(OpModel):
         )
         # TensorE's transposes and a K-major RMS norm of a tile ahead run
         # on the pass's steps, behind once the reduction ends.
-        for position, other in enumerate([] if alone else passes):
+        for position, other in enumerate(passes):
             share = shares[position] if position < opening else 1 / num_k
             extra = model.transpose_busy(other) + kmajor_norm_busy(model, other)
             for engine, ns in extra.items():
                 busy[engine] += share * ns
+        return busy
+
+    def conv_step_busy(self, tiling):
+        """Each engine's busy time on one step of a dense conv
+        (``TrainiumConvPlanner``), as ``ConvSteps`` and the writer run it:
+        per 128 output channels and output row of the tile, a bias matmul
+        (when the conv has one, after a ones row is set) and one matmul per
+        tap of the window and 128 input channels, each streaming the row's
+        positions; each slice evicted by a copy, or by the ops riding the
+        conv once its reduction ends, and the ops behind it; a padded
+        input tile set to its fill before its load.
+
+        Args:
+            tiling: The tiling.
+        """
+        model, planner = self.model, self.make_passes
+        config = model.config
+        passes = planner(tiling)
+        tile = planner.tile(tiling)
+        sizes = tile.sizes
+        rows, cols = sizes[planner.y_axis], sizes[planner.x_axis]
+        channels, features = sizes[planner.k_axis], sizes[planner.n_axis]
+        (kernel_h, kernel_w), (stride_h, stride_w), padding, dilation = (
+            planner.geometry
+        )
+        index, kernel_pass, anchor = matmul_passes(passes)[-1]
+        entries = operand_entries(kernel_pass, anchor)
+        act_bits = spec_bits(entries["x"])
+        width = max(act_bits, spec_bits(entries["w"]))
+        rate = 1.0 if width <= 16 else config.fp32_matmul_rate
+        overhead = config.tensor_overhead_cycles
+        slices = math.ceil(features / config.partitions) * rows
+        matmuls = kernel_h * kernel_w * math.ceil(channels / config.partitions)
+        busy = Counter()
+        cycles = matmuls * (cols / rate + overhead)
+        if "bias" in entries:
+            cycles += cols + overhead
+            busy["vector"] += slices * model.engine_ns("vector", cols, 16)
+        busy["tensor"] = slices * cycles / config.frequency
+        num_k = reduction_rounds(passes)
+        riding = riding_ops(kernel_pass, anchor)
+        behind = [
+            op
+            for op in riding
+            + [op for p in passes[index + 1 :] for op in pass_ops(p)]
+            if computes(op)
+        ]
+        if not any(computes(op) for op in riding):
+            busy["vector"] += (
+                slices * model.engine_ns("vector", cols, 32) / num_k
+            )
+        tail = [(e, 1.0, 32) for e in pass_engines(op.target for op in behind)]
+        for engine, ns in model.passes_busy(
+            tail, features, rows * cols
+        ).items():
+            busy[engine] += ns / num_k
+        if any(padding):
+            halo_h = (rows - 1) * stride_h + dilation[0] * (kernel_h - 1) + 1
+            halo_w = (cols - 1) * stride_w + dilation[1] * (kernel_w - 1) + 1
+            busy["vector"] += math.ceil(
+                channels / config.partitions
+            ) * model.engine_ns("vector", halo_h * halo_w, act_bits)
+        outputs = [
+            spec
+            for spec in kernel_buffers(passes)
+            if isinstance(spec, OutputSpec)
+        ]
+        stores = sum(buffer_transfers(spec, tile.grid) for spec in outputs)
+        busy["scalar"] += model.store_issue_ns(stores, math.prod(tile.grid))
         return busy
 
     def moves(self, tiling):
@@ -526,13 +594,31 @@ class TrainiumGemm(TrainiumMatmul):
         )
         self.constraint = planner.constraint()
 
+    def layer(self, anchor):
+        """A dense conv's ``MatrixLayer``, its weight stored ``[in, kH, kW,
+        out]`` (``layout.store_conv_weights``); a GEMM's the default."""
+        if not is_conv2d(anchor):
+            return None
+        in_channels, kernel_h, kernel_w, out_channels = anchor.args[1].shape
+        _, _, height, width = anchor.shape
+        stride_h, stride_w = _pair(get_arg_value(anchor, 3, "stride", 1))
+        return MatrixLayer(
+            nifm=in_channels,
+            nofm=out_channels,
+            wofm=width,
+            hofm=height,
+            wfil=kernel_w,
+            hfil=kernel_h,
+            wstd=stride_w,
+            hstd=stride_h,
+        )
+
     def cost(self, mapping, placement, bound=math.inf):
         """The whole GEMM in TensorE cycles -- its sweep, each step's
         compute overlapping the DMAs of the operands that change, its first
-        loads paid only when exposed (``first_load_exposed``) -- its DRAM
-        bytes and, as ``compute``, one step of the matmul alone.
-        ``placement`` and ``bound`` are the contract's: the price is always
-        exact."""
+        loads paid only when exposed (``first_load_exposed``) -- and its
+        DRAM bytes.  ``placement`` and ``bound`` are the contract's: the
+        price is always exact."""
         model = self.model
         frequency = model.config.frequency
         moves = self.moves(mapping)
@@ -545,10 +631,7 @@ class TrainiumGemm(TrainiumMatmul):
             self.first_load_exposed,
             held=True,
         )
-        gemm = max(self.step_busy(mapping, alone=True).values())
-        return Cost(
-            latency * frequency, moved_bytes(moves), compute=gemm * frequency
-        )
+        return Cost(latency * frequency, moved_bytes(moves))
 
 
 class TrainiumGemv(TrainiumMatmul):

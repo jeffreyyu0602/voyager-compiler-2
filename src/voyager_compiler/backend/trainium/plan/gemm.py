@@ -55,41 +55,37 @@ from voyager_compiler.codegen.tiling import (
     l3_order,
     total_extent,
 )
-from voyager_compiler.ops import is_conv2d, is_gemm_op
+from voyager_compiler.ops import is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value
 
 from ..cost.gemm import (
     ACCUMULATE,
-    ACTIVATION_LOAD,
     EVICT_GROUP,
     PRODUCT_GROUP,
     RESULTS,
     TRANSPOSED,
     TRANSPOSES,
-    WEIGHT_LOAD,
 )
-
-# The builder's transposing load, which an operand stored transposed names
-# as its spec's ``load``.
-from ..bufferize.gemm import load_transposed, transposed_load_buffers
 from .base import TrainiumPlanner, as_regions
-from ..patterns import MATMUL_ACCUMULATE_FORM
 from ..hardware import (
     ACCUMULATORS,
+    ACTIVATION_LOAD,
+    LOAD_STAGING,
     LOCAL,
     MX_GEMMS,
     PARTITIONS,
     QUANTIZE_MX,
-    RMS_NORM_KMAJOR,
     ROW_OPS,
     SRAM,
     TRANSPOSE_TILES,
+    WEIGHT_LOAD,
     extents,
     half_bank_blocks,
     op_engines,
     psum_bytes,
     spec_bits,
 )
+from ..ops import RMS_NORM_KMAJOR
 from .chunks import F32, chain_ops, chain_tiles, scratch_regions
 
 _SCALE_KWARGS = ("input_scale", "weight_scale")
@@ -98,11 +94,6 @@ _LOAD_ROLES = {"x": ACTIVATION_LOAD, "w": WEIGHT_LOAD}
 # The SBUF tiles a GEMM step transposes its row-major activation into rotate
 # through this many slots.
 ACTIVATION_SLOTS = 2
-# The staging slots of a transposing load, by its role.
-LOAD_STAGING = {
-    ACTIVATION_LOAD: "activation_staging",
-    WEIGHT_LOAD: "weight_staging",
-}
 
 
 def lands_on_tensor_engine(elements, rows):
@@ -138,8 +129,6 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         ops = kernel.ops
         self.anchor = next(op for op in ops if is_gemm_op(op))
         anchor = self.anchor
-        if is_conv2d(anchor):
-            raise NotImplementedError(f"{anchor}: not lowered on Trainium")
         if gemm_layout(anchor).weight != "ck":
             raise NotImplementedError(
                 f"{anchor}: a weight stored {gemm_layout(anchor)}"
@@ -323,12 +312,14 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         """The ops of ``tail`` that run as the move out of PSUM: the
         elementwise ops and views from its head, each reading a value the
         pass makes, up to the first op that needs a whole row, a reduction,
-        or a last op swapping the result's last two dims, which TensorE
-        transposes.  A ``quantize_mx`` rides when its blocks lie along the
-        free dim, the result's last."""
+        or a swap of the result's last two dims that the next op does not
+        undo, which TensorE transposes in a pass of its own.  A
+        ``quantize_mx`` rides when its blocks lie along the free dim, the
+        result's last."""
         kernel = self.kernel
         made = {self.anchor}
         riding = []
+        undoing = None
         for position, op in enumerate(tail):
             last = position == len(tail) - 1
             if not any(operand in made for operand in op.all_input_nodes):
@@ -337,8 +328,19 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
                 break
             if self.reduced(op):
                 break
-            if last and swaps_last_two_dims(op):
-                break
+            if swaps_last_two_dims(op):
+                # A swap rides only when the next op undoes it: the move
+                # out of PSUM keeps each element on its partition.
+                if undoing is not None and op.args[0] is undoing:
+                    undoing = None
+                elif (
+                    not last
+                    and swaps_last_two_dims(tail[position + 1])
+                    and tail[position + 1].args[0] is op
+                ):
+                    undoing = op
+                else:
+                    break
             if op.target is QUANTIZE_MX:
                 rank = len(kernel.shapes[op.args[0]])
                 blocked = {axis % rank for axis in get_arg_value(op, 2, "axes")}
@@ -479,16 +481,7 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         role = self.role_of.get(placeholder)
         if role is None:
             return self.input_spec(placeholder, tile)
-        spec = self._operand_spec(placeholder, role, tile)
-        staged = self._loads.get(role)
-        if staged is not None:
-            # TensorE transposes the tile out of its staging slots.
-            staging, psum = staged
-            spec.load = load_transposed
-            spec.load_buffers = functools.partial(
-                transposed_load_buffers, staging, psum
-            )
-        return spec
+        return self._operand_spec(placeholder, role, tile)
 
     def _operand_spec(self, placeholder, role, tile):
         """The tile of one operand of the matmul: its batch dims one
@@ -545,9 +538,6 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
 
     def _begin(self):
         super()._begin()
-        # Each operand TensorE transposes on load -> the names of its
-        # staging slots and its PSUM box.
-        self._loads = {}
         # The running sum of a split reduction, and the PSUM box it is
         # kept in.
         self._sum, self._sum_box = Token(RESULTS), None
@@ -625,14 +615,18 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             product = Token("product")
             kept = anchor if finishes else Token("sum")
             draft.steps[:1] = [
-                Call(anchor.target, arguments[:2], kwargs, product, anchor),
+                Call(
+                    anchor.target,
+                    self.unbiased(arguments),
+                    kwargs,
+                    product,
+                    anchor,
+                ),
                 Call(ACCUMULATE, (product, self._sum), {}, kept),
             ]
-            # TensorE adds each product to the sum as it writes it: a
-            # K-major or MX matmul with no bias, as these rounds' are.
-            draft.instruction = MATMUL_ACCUMULATE_FORM.instruction(
-                (product, kept)
-            )
+            # TensorE adds each product to the sum as it writes it (its
+            # ``matmul_accumulate``): a K-major or MX matmul with no bias,
+            # as these rounds' are.
         engines = tuple(
             dict.fromkeys(e for op in riding for e in op_engines(op))
         )
@@ -645,6 +639,12 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         draft.in_place = False
         draft.regions = regions
         return draft
+
+    def unbiased(self, arguments):
+        """The matmul's ``arguments`` (``restate``'s) without its bias, as a
+        round of a split reduction after the first calls it: its
+        operands."""
+        return tuple(arguments[:2])
 
     @functools.cached_property
     def role_of_argument(self):
@@ -744,7 +744,8 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
 
     def _load_regions(self, tile, regions, others):
         """The staging slots and the PSUM box of each operand a load
-        transposes on TensorE, recorded for its spec (``spec_of_input``).
+        transposes on TensorE, which the builder finds by their keys
+        (``hardware.staged_loads``).
 
         Args:
             tile: The tiling.
@@ -808,7 +809,6 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
                 load_role,
                 spec.logical_dtype,
             )
-            self._loads[role] = (staging, box)
             found += [(staging.name, staging), (box.name, box)]
         return tuple(found)
 

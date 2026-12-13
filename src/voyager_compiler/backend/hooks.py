@@ -1,7 +1,7 @@
 """What a target adds to the shared ``compile()``: a ``Backend``.
 
 A config's ``backend()`` returns it.  ``compile()`` bufferizes with its
-builders; the rest of the pipeline is the same for every target.
+builders and hands the result to its ``emit``.
 """
 
 from dataclasses import dataclass, field
@@ -67,6 +67,15 @@ class Backend:
     """A target's hooks into ``compile()``.
 
     Attributes:
+        emit: The target's output of a compiled program, everything
+            ``compile()`` does after bufferization: called with the
+            bufferized graph, the config, the flat inputs, the output
+            directory and ``compile()``'s output options as keywords
+            (``install_constants``, ``planned``, ``stored``,
+            ``dump_tensors``, ``check_sync``); returns what ``compile()``
+            returns.  Voyager's plans memory, synchronizes and writes the
+            ``voyager`` IR (``backend/voyager/emit.py``); Trainium's writes
+            NKI (``backend/trainium/emit.py``).
         builders: The rules that pick each compute node's builder, tried in
             order; a rule ahead of ``SHARED_BUILDERS`` replaces the shared
             builder for the nodes it matches.
@@ -98,10 +107,10 @@ class Backend:
         reduction_width: The width a GEMM's reduction pads to a multiple
             of for the unit that runs it, beside the PE array's rows and
             the MX block; 1 when its unit adds none.
-        sync_units: The units and counters of the sync pass, which wraps
-            every dispatch in a ``commit`` and derives the unit-counter
-            waits; ``None`` for a target whose own toolchain orders the
-            work, for which ``compile()`` runs no sync pass.
+        sync_units: The units and counters of Voyager's sync pass, which
+            wraps every dispatch in a ``commit`` and derives the
+            unit-counter waits; ``None`` for a target whose own toolchain
+            orders the work.
         store_lag: Steps a pipelined GEMM / conv nest's stores trail its
             compute (``PipelinedKernel``'s ``lag``).  At 1 a tile's store
             overlaps the next tile's compute, and a split reduction with a
@@ -111,16 +120,11 @@ class Backend:
             ``transform()`` runs in place once every GEMM's weight is in
             its layout, before the vector ops are padded; ``None`` for
             none.
-        after_compile: What the target makes of a compiled program (the
-            driver's ``compile_stages``), called with the bufferized graph,
-            the ``voyager`` IR ``Model``, the output directory, the flat
-            inputs the program was compiled on and whether to record every
-            step's result: Trainium's translation into NKI; ``None`` for
-            nothing.
     """
 
     builders: tuple[BuilderRule, ...]
     unit_of: Callable[[Node], OpUnit]
+    emit: Callable[..., object]
     fusion_groups: Callable[[Graph], Tuple[FusionGroup, ...]] = no_fusion_groups
     cpu_holds_scalars: bool = False
     decompositions: Mapping[object, Callable] = field(default_factory=dict)
@@ -128,9 +132,3 @@ class Backend:
     sync_units: Optional[SyncUnits] = None
     store_lag: int = 1
     transform: Optional[Callable[[GraphModule], None]] = None
-    after_compile: Optional[Callable[..., None]] = None
-
-    @property
-    def synchronizes(self) -> bool:
-        """Whether ``compile()`` runs the sync pass."""
-        return self.sync_units is not None

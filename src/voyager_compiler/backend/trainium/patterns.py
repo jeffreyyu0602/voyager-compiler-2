@@ -4,14 +4,12 @@ several aten or ``quantized_ops`` ops, and the role each op plays in one.
 A ``Form`` is a chain of ops, each checked by an ``OpMatcher``, and the
 roles of its instruction: the op each operator role applies, the argument
 of an op each operand role reads, and the op whose value each result role
-writes.  Trainium's planner matches a pass's ops against ``FORMS``, in
-graph order (``plan.TrainiumPlanner``), and records the form's
-``Instruction`` on the pass; the GEMM and flash-attention builders state
-the instructions they write themselves (``MATMUL_ACCUMULATE_FORM``,
-``SCALED_IDENTITY_FORM`` and the attention's own uses of ``FORMS``).  The
-emitter writes the instruction on the fused op its ops are outlined into,
-and the translator emits it from its roles alone
-(``translate.PATTERN_HANDLERS``).
+writes.  Trainium's planner joins the ops of a chain one form makes into
+one pass (``plan.TrainiumPlanner``); the pass's builder finds the form
+again from the pass's ops (``pass_form``) and records it on the ops it
+traces (``bufferize.layouts.instruction``).  The GEMM and flash-attention
+builders write ``MATMUL_ACCUMULATE_FORM`` and ``SCALED_IDENTITY_FORM``
+themselves.
 """
 
 from dataclasses import dataclass
@@ -19,7 +17,7 @@ from dataclasses import dataclass
 import torch
 from torch.fx import Node
 
-from voyager_compiler.codegen.tiling import Instruction
+from voyager_compiler.codegen.node_info import is_nop
 from voyager_compiler.shape_prop import get_arg_value
 
 # The names of the forms, each the NKI instruction it is.
@@ -31,7 +29,7 @@ SCALED_IDENTITY = "scaled_identity"
 
 # The ops an engine's ALU operator computes, on their operands in order.
 ALU_OPS = ("add", "sub", "mul", "maximum")
-# The arguments of a GEMM the translator reads, by schema keyword: a
+# The arguments of a GEMM the writer reads, by schema keyword: a
 # ``matmul_accumulate``'s operand roles of its matmul.
 MATMUL_ARGUMENTS = (
     "input",
@@ -108,19 +106,6 @@ class Form:
     operands: tuple
     results: tuple
     matchers: tuple = ()
-
-    def instruction(self, ops):
-        """The ``Instruction`` the chain ``ops`` -- one key per op, in chain
-        order -- is in this form."""
-        if len(ops) != self.size:
-            raise ValueError(f"{self.name}: {len(ops)} ops, not {self.size}")
-        return Instruction(
-            self.name,
-            tuple((role, ops[i]) for role, i in self.operators),
-            tuple((role, ops[i], arg) for role, i, arg in self.operands),
-            tuple((role, ops[i]) for role, i in self.results),
-            tuple(ops),
-        )
 
 
 def _unscaled(node):
@@ -255,3 +240,21 @@ FORM_ENGINES = {
     form.name: form.engine
     for form in FORMS + (MATMUL_ACCUMULATE_FORM, SCALED_IDENTITY_FORM)
 }
+
+
+def pass_form(kernel_pass):
+    """Which of ``FORMS`` are the ops of ``kernel_pass`` one instruction
+    of?  The form whose chain its ops other than views make, in order,
+    each passing its ``OpMatcher``: the form the planner joined them by
+    (``TrainiumPlanner``); ``None`` for a pass of no form's chain."""
+    chain = [
+        node
+        for node in kernel_pass.graph.nodes
+        if node.op == "call_function" and not is_nop(node)
+    ]
+    for form in FORMS:
+        if len(chain) == form.size and all(
+            matcher.matches(op) for matcher, op in zip(form.matchers, chain)
+        ):
+            return form
+    return None

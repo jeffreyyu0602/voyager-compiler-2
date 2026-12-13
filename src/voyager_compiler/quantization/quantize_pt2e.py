@@ -588,6 +588,7 @@ def _replace_observer_with_quantize_dequantize_node_decomposed(
             _own_baked(copied, input_node, activation_post_process, "codes")
             input_node = copied
         node.replace_all_uses_with(input_node)
+        quantized = input_node
 
         # Annotate weight dtype
         input_node.meta["dtype"] = activation_post_process.dtype
@@ -614,6 +615,7 @@ def _replace_observer_with_quantize_dequantize_node_decomposed(
         quantized_node.meta["dtype"] = activation_post_process.dtype
 
         node.replace_all_uses_with(quantized_node)
+        quantized = quantized_node
     if input_node.op == "get_attr":
         # A per-channel scale is a column for the quantize but a row for
         # the GEMM's dequantize.
@@ -633,6 +635,15 @@ def _replace_observer_with_quantize_dequantize_node_decomposed(
     for user_node in orig_fq_users:
         if is_gemm_op(user_node):
             user_node.meta["dtype"] = output_dtype
+            # A GEMM reading the value at both operands (``x @ x``) takes
+            # its scale once per operand.
+            reads = sum(arg is quantized for arg in user_node.args[:2])
+            if reads > 1 and scale.numel() > 1:
+                raise NotImplementedError(
+                    f"{user_node.name} reads {quantized.name} at both "
+                    "operands under a scale per channel"
+                )
+            product = scale**reads
 
             # Insert dequantize node before the node that appear the earlist in
             # the graph
@@ -655,7 +666,7 @@ def _replace_observer_with_quantize_dequantize_node_decomposed(
                 )
                 with graph.inserting_before(maybe_dq_node):
                     qparam_node = create_getattr_from_value(
-                        model, graph, user_node.name + "_scale", scale
+                        model, graph, user_node.name + "_scale", product
                     )
                     arguments = (user_node, qparam_node)
                     if quant_map is not None:
@@ -681,7 +692,7 @@ def _replace_observer_with_quantize_dequantize_node_decomposed(
                 # Update the scale if a dequantize node already exists
                 qparam_node = maybe_dq_node.args[1]
                 buffer = model.get_buffer(qparam_node.target)
-                model.register_buffer(qparam_node.target, scale * buffer)
+                model.register_buffer(qparam_node.target, product * buffer)
         else:
             # Insert a dequantize node after the quantize node
             with graph.inserting_before(quantized_node.next):

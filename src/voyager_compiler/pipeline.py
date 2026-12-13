@@ -2,8 +2,8 @@
 
 ``transform()`` runs the hardware-lowering passes up to the layout decision
 and ``finish_transform()`` the ones after it; ``compile()`` groups and tiles
-the kernels, bufferizes them, plans their memory, synchronizes them and
-emits the ``voyager`` IR.  Each leaves the graph executable, so every step
+the kernels, bufferizes them and hands them to the target's output
+(``Backend.emit``).  Each leaves the graph executable, so every step
 can be checked numerically against the original.  A ``Program``
 (``program.py``) runs them over its stages, as one connected program.
 """
@@ -13,7 +13,6 @@ import logging
 import os
 
 import torch
-from google.protobuf import text_format
 from torch.fx import GraphModule
 from torch.utils._pytree import tree_flatten
 
@@ -47,12 +46,6 @@ from voyager_compiler.codegen import (
     tabulate_unsupported_ops,
 )
 from voyager_compiler.codegen.bufferize import NumericsCheck, bufferize_graph
-from voyager_compiler.codegen.emit import (
-    flush_tensor_files,
-    gen_code_bufferized,
-    print_bufferized_graph,
-    print_layer_table,
-)
 from voyager_compiler.codegen.fusion.kernel_fusion import (
     DEFAULT_BENCHMARK_FUSION,
     groups_text,
@@ -62,8 +55,6 @@ from voyager_compiler.codegen.fusion.kernel_table import (
     kernel_table,
     kernel_table_text,
 )
-from voyager_compiler.codegen.memory_planning import plan_memory
-from voyager_compiler.codegen.sync import check_synchronization, synchronize
 from voyager_compiler.codegen.tiling import build_tiler
 from voyager_compiler.hardware_config import (
     AcceleratorConfig,
@@ -302,21 +293,19 @@ def compile(
     stored=None,
     replay=None,
 ):
-    """Compile ``model`` into the ``voyager`` IR.
+    """Compile ``model`` for ``config``'s target.
 
-    Groups its kernels, bufferizes them, plans their memory, synchronizes
-    their dispatches, checks that synchronization by running the program
-    (``check_synchronization``) and writes the IR.
+    Groups its kernels and bufferizes them, then hands the bufferized graph
+    to the target's output (``Backend.emit``): Voyager's memory plan, sync
+    pass and IR, or Trainium's NKI.
 
     Writes ``<output_file>.svg`` (the compute graph), ``kernels.txt`` and
     ``kernels.json`` (each kernel op fusion and tiling decided, in program
-    order: ``kernel_table``), ``model.txt`` (the IR as text), ``layers.txt``
-    (a table of its layers) and ``bufferized_pre_sync.log`` (the bufferized
-    graph before the sync pass) to ``output_dir``.  The memory plan is
-    left as ``model.meta["memory_plan"]`` (``MemoryPlan``), the KV-cache
-    buffers as ``model.meta["kv_cache_buffers"]`` (``kv_cache_buffers``)
-    and, under ``check_kernels``, the kernel check as
-    ``model.meta["kernel_values"]`` (``KernelValues``).
+    order: ``kernel_table``) to ``output_dir``, beside what the target's
+    output writes.  The KV-cache buffers are left as
+    ``model.meta["kv_cache_buffers"]`` (``kv_cache_buffers``) and, under
+    ``check_kernels``, the kernel check as ``model.meta["kernel_values"]``
+    (``KernelValues``).
 
     Args:
         model: A graph ``transform`` lowered, bufferized in place.
@@ -329,15 +318,15 @@ def compile(
             hardware.
         output_dir: The directory the files are written to.
         output_file: The compute-graph drawing's basename.
-        dump_tensors: Also write every tensor's values under
-            ``output_dir/tensor_files``.
+        dump_tensors: Voyager's output: also write every tensor's values
+            under ``output_dir/tensor_files``.
         runtime_tolerance: How much longer than the fastest modeled tiling
             a tiling may run and still be chosen, as a fraction; ``None``
             takes ``DEFAULT_RUNTIME_TOLERANCE``.  Unused on a backend that
             optimizes latency alone.
-        planned: The programs of ``model``'s set compiled before it, each
-            ``(graph, flat inputs)`` (``plan_memory``); empty for a program
-            compiled alone.
+        planned: Voyager's output: the programs of ``model``'s set compiled
+            before it, each ``(graph, flat inputs)`` (``plan_memory``);
+            empty for a program compiled alone.
         bool_mask: Store an ``is_causal`` flash attention's mask table as
             int1 codes plus a scale, for hardware whose vector unit reads
             int1 (MXNF4); off, as the additive fill at the accumulation
@@ -345,10 +334,10 @@ def compile(
         benchmark_fusion: Search and price every merge grouping tries;
             off, a merge stands when it is legal and fits a tiling
             (``fuse_kernels``).
-        check_sync: Run the race check when no tensor dump runs the
-            program.  It runs every step of the program in the FX
-            interpreter, so a compile too large to run that way, such as a
-            full-size model at a long context, turns it off.
+        check_sync: Voyager's output: run the race check when no tensor
+            dump runs the program.  It runs every step of the program in
+            the FX interpreter, so a compile too large to run that way,
+            such as a full-size model at a long context, turns it off.
         check_kernels: Grade each value fusion made and each kernel's
             results against the values they replace (``NumericsCheck``).
             A result beyond its limit is printed; any other error raises.
@@ -362,7 +351,8 @@ def compile(
             ``kernels.json`` under ``"replay"``.
 
     Returns:
-        The ``voyager`` IR ``Model`` written to ``model.txt``.
+        What the target's output returns (``Backend.emit``): Voyager's
+        ``voyager`` IR ``Model``.
     """
     if config is None:
         config = NO_HARDWARE
@@ -419,42 +409,16 @@ def compile(
     if check is not None:
         check.release()
         model.meta["kernel_values"] = check.values
-    model.meta["memory_plan"] = plan_memory(
-        model, config, flatten_args, planned, stored
-    )
-    # The builders' graph, as planned, goes to a file of its own; the log
-    # shows the graph the sync pass leaves, so the two read side by side.
-    with open(os.path.join(output_dir, "bufferized_pre_sync.log"), "w") as f:
-        f.write(print_bufferized_graph(model, to_string=True))
-    # The sync pass: every dispatch a commit, every cross-unit dependency a
-    # counter wait.  A target whose own toolchain orders the work skips it.
-    if backend.synchronizes:
-        synchronize(model, backend)
-        print("Bufferized graph after synchronize:")
-    else:
-        print("Bufferized graph (no sync pass for this backend):")
-    print_bufferized_graph(model)
-
-    # Without a dump the emitter reads only shapes and dtypes, so it runs on
-    # fake inputs. The deferred constants are installed before it, so the
-    # emitter reads them, and every node computed from them alone, as real
-    # values, and the callers that run or save the graph find them in place.
-    install_constants(model)
-    # A dump runs the whole program under the race check as it records the
-    # values; without one, the check runs the program on its own.
-    if backend.synchronizes and not dump_tensors and check_sync:
-        check_synchronization(model, flatten_args)
-    path = os.path.join(output_dir, "tensor_files")
-    params = gen_code_bufferized(
+    # What follows is the target's own: Voyager's memory plan, sync and IR,
+    # or Trainium's NKI.
+    return backend.emit(
         model,
-        flatten_args if dump_tensors else list(map(fake_like, flatten_args)),
-        path if dump_tensors else None,
+        config,
+        flatten_args,
+        output_dir,
+        install_constants=install_constants,
+        planned=planned,
+        stored=stored,
+        dump_tensors=dump_tensors,
+        check_sync=check_sync,
     )
-
-    with open(os.path.join(output_dir, "model.txt"), "w") as f:
-        f.write(text_format.MessageToString(params))
-    with open(os.path.join(output_dir, "layers.txt"), "w") as f:
-        f.write(print_layer_table(model, params, to_string=True))
-
-    flush_tensor_files()
-    return params

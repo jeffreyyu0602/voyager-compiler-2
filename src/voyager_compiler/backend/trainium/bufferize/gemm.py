@@ -3,13 +3,13 @@ kernel as TensorE runs it and runs every other pass as the shared loop
 does; ``build_vector`` builds a kernel of vector ops or one a max pool
 opens.
 
-The matmul's pass is written out as the instructions run it, so the
-translator only translates.  The output tile, as PSUM holds it, is cut into
-slices of at most 128 rows (the partitions) and 512 columns (a bank of
-float32), and each slice is one GEMM writing PSUM, a ``Local`` box, its
-product summed in float32 (``out_dtype``).  Every buffer the pass uses, in
-SBUF and PSUM, is one its ``Pass.scratch`` names, which the shared loop
-allocates as placed:
+The matmul's pass is written out as the instructions run it, so the NKI
+writer (``emit.py``) decides nothing.  The output tile, as PSUM holds it,
+is cut into slices of at most 128 rows (the partitions) and 512 columns (a
+bank of float32), and each slice is one GEMM writing PSUM, a ``Local``
+box, its product summed in float32 (``out_dtype``).  Every buffer the pass
+uses, in SBUF and PSUM, is one its ``Pass.scratch`` names, which the shared
+loop allocates as placed:
 
 - With the reduction in one step, the slices' GEMMs write the
   ``ACCUMULATORS`` rotating PSUM tiles in turn, and each slice is evicted at
@@ -31,18 +31,18 @@ allocates as placed:
   through PSUM (``TensorTranspose``, ``transpose_through``).
 - An operand stored transposed is loaded as stored into a staging tile and
   transposed on TensorE through PSUM into its slot where the pipeline loads
-  it (``load_transposed``, its spec's ``load``).
+  it (``load_transposed``, the kernel's ``KernelExtension.loads``).
 
-The ops of each instruction a pass records, or a slice's
-``matmul_accumulate``, are outlined into one op carrying it
-(``outline_instructions``), and every other chain of compute ending in a
-store becomes one op.
+Every chain of compute ending in a store becomes one op
+(``outline_dps_ops``): a slice's GEMM and its add to the sum PSUM keeps are
+one, TensorE's ``matmul_accumulate``.
 
 The kernel is traced, and dynamo, which traces a reduction's conditions,
 reads no FX node and runs no numpy: what a slice reads and writes is worked
 out when the steps are built.
 """
 
+import functools
 import itertools
 import math
 import operator
@@ -57,7 +57,6 @@ from voyager_compiler.codegen.bufferize import (
     block_extent,
     build_kernel,
     get_slot,
-    instruction_record,
     pass_op_record,
     pass_steps,
     run_steps,
@@ -70,8 +69,9 @@ from voyager_compiler.codegen.node_info import (
     op_name,
     writes_transposed,
 )
-from voyager_compiler.codegen.tiling import ScratchSpec
-from voyager_compiler.ops import is_gemm_op
+from voyager_compiler.codegen.subgraph import create_and_insert_subgraph
+from voyager_compiler.codegen.tiling import ScratchSpec, kernel_buffers
+from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value
 
 from ..cost.gemm import (
@@ -85,11 +85,13 @@ from ..cost.gemm import (
     riding_ops,
     running_sum,
 )
-from ..hardware import MX_GEMMS, computes, pass_ops
+from ..hardware import MX_GEMMS, computes, pass_ops, staged_loads
 from ..plan.base import STAGED_TRANSPOSES
 from ..plan.chunks import group_regions
+from .layouts import stamp_shared_layouts, stamp_split_layouts
 
 voyager = torch.ops.voyager
+WITH_SCRATCH = torch.ops.higher_order.with_scratch
 
 
 # The GEMM op a GEMM's slices call instead of its own: a row-major
@@ -101,14 +103,6 @@ SLICE_OPS = {
 # The relayouts a slice's riding ops re-map its region through.
 RELAYOUTS = (torch.ops.aten.permute.default,)
 _VIEW = torch.ops.aten.view.default
-
-
-def alloc_placed(shape, dtype, slots, space):
-    """A buffer as a ``TrainiumPlacement`` places it: ``slots`` slots, one
-    without a slot dim (``PipelinedKernel._allocate``)."""
-    if slots > 1:
-        return voyager.alloc(shape, dtype, space, slots)
-    return voyager.alloc(shape, dtype, space)
 
 
 def window(tensor, starts, sizes, squeeze=()):
@@ -230,7 +224,7 @@ def transpose_through(source, dst, local, ordinal):
 
 def transposed_load_buffers(staging, psum, scratch):
     """The buffers ``load_transposed`` copies an operand's tile through
-    (``InputSpec.load_buffers``): the count and the slots of the tile as
+    (``KernelExtension.loads``): the count and the slots of the tile as
     stored, ``staging``, and the PSUM box ``psum``, each the scratch tile
     the kernel's pass list names it by.  The count is the placement's,
     read off the tile allocated: one slot is allocated with no slot dim.
@@ -247,7 +241,7 @@ def transposed_load_buffers(staging, psum, scratch):
 
 def load_transposed(buffers, slot, src, dst, offsets, **copy):
     """Load an operand stored transposed into its slot ``dst``
-    (``InputSpec.load``): its tile as stored into staging slot ``slot``
+    (``KernelExtension.loads``): its tile as stored into staging slot ``slot``
     by DMA, then TensorE transposing it into ``dst`` through the PSUM box
     (``transpose_through``).  NKI orders the transpose behind the DMA by
     their dependence.
@@ -490,19 +484,13 @@ class GemmSteps:
             reduction's last round evicts the slices after all its GEMMs.
         results: The PSUM box the slices' GEMMs write.
         product_record: What the trace records on a slice's GEMM: the
-            pass's matmul, its product stored as PSUM holds it, and, when
-            the pass ``accumulates``, the ``matmul_accumulate`` it is part
-            of (``instruction_record``).
+            pass's matmul, its product stored as PSUM holds it.
         accumulate_record: What it records on a slice's add of its
-            product to the sum: the pass's add, and the
-            ``matmul_accumulate``; ``None`` unless the pass
+            product to the sum, TensorE's ``matmul_accumulate`` with the
+            GEMM: the pass's add; ``None`` unless the pass
             ``accumulates``.
         copy_record: What it records on a slice's copy out of PSUM: the
             pass's matmul, stored in its dtype.
-
-    Raises:
-        ValueError: The pass adds its products to the sum but records no
-            ``matmul_accumulate``.
     """
 
     def __init__(self, kernel_pass, index, config, grid):
@@ -515,19 +503,7 @@ class GemmSteps:
         self.product_record = pass_op_record(index, anchor.name, None)
         self.accumulate_record = None
         if self.accumulates:
-            instruction = kernel_pass.instruction
-            if instruction is None:
-                raise ValueError(
-                    f"pass {index} adds {anchor.name}'s products to the sum "
-                    "but records no matmul_accumulate"
-                )
-            self.product_record.update(
-                instruction_record(instruction, anchor.name)
-            )
-            self.accumulate_record = {
-                **pass_op_record(index, head.name, None),
-                **instruction_record(instruction, head.name),
-            }
+            self.accumulate_record = pass_op_record(index, head.name, None)
         self.copy_record = pass_op_record(
             index, anchor.name, anchor.meta.get("dtype")
         )
@@ -812,18 +788,108 @@ def build_vector(node, ctx):
     opens: the shared loop over its pass list, a transpose on TensorE
     written as ``TensorTranspose`` writes it."""
     result = node.meta["tile_result"]
-    runs = tensor_transposes(result.passes, result.grid)
-    return build_kernel(node, ctx, extension=KernelExtension(runs=runs))
+    passes = result.passes
+    runs = tensor_transposes(passes, result.grid)
+    gm = build_kernel(node, ctx, extension=KernelExtension(runs=runs))
+    parts = result.placement.spread_parts
+    if parts is None:
+        return stamp_shared_layouts(gm)
+    regions = {
+        spec.name for kernel_pass in passes for _, spec in kernel_pass.scratch
+    }
+    size = max(
+        math.prod(spec.tile_sizes)
+        for spec in kernel_buffers(passes)
+        if spec.name not in regions
+    )
+    return stamp_shared_layouts(gm, (parts, size))
 
 
 def build_gemm(node, ctx):
     """Trainium's builder of a kernel around a matmul: the shared loop over
     its pass list, each pass holding the matmul written as ``GemmSteps``
-    writes it and a transpose on TensorE as ``TensorTranspose`` does."""
+    writes it and a transpose on TensorE as ``TensorTranspose`` does, an
+    operand TensorE transposes as it loads loaded by ``load_transposed``
+    (``hardware.staged_loads``)."""
     result = node.meta["tile_result"]
     passes, grid = result.passes, result.grid
     config = ctx.config
+    # Deferred: ``conv`` builds on this module's ``GemmSteps``.
+    from .conv import ConvSteps, conv_layouts
+
     runs = tensor_transposes(passes, grid)
-    for index, kernel_pass, _ in matmul_passes(passes):
-        runs[index] = GemmSteps(kernel_pass, index, config, grid).run
-    return build_kernel(node, ctx, KernelExtension(runs=runs))
+    loads = {}
+    convs = False
+    for index, kernel_pass, anchor in matmul_passes(passes):
+        steps = GemmSteps
+        if is_conv2d(anchor):
+            steps, convs = ConvSteps, True
+        runs[index] = steps(kernel_pass, index, config, grid).run
+        for spec, staging, psum in staged_loads(kernel_pass):
+            buffers = functools.partial(transposed_load_buffers, staging, psum)
+            loads[spec.name] = (load_transposed, buffers)
+    extension = KernelExtension(loads=loads, runs=runs)
+    gm = stamp_shared_layouts(build_kernel(node, ctx, extension))
+    if convs:
+        stamp_split_layouts(gm, conv_layouts(passes))
+    outline_tail_results(gm)
+    return gm
+
+
+def _inline_fused(gm):
+    """Inline each fused op (``call_module``) of ``gm``'s graph, at every
+    depth; returns the graph's compute nodes then, in order."""
+    graph = gm.graph
+    while True:
+        fused = next((n for n in graph.nodes if n.op == "call_module"), None)
+        if fused is None:
+            break
+        sub = getattr(gm, fused.target)
+        placeholders = [n for n in sub.graph.nodes if n.op == "placeholder"]
+        env = dict(zip(placeholders, fused.args))
+        result = None
+        with graph.inserting_before(fused):
+            for n in sub.graph.nodes:
+                if n.op == "placeholder":
+                    continue
+                if n.op == "output":
+                    result = env[n.args[0]]
+                    continue
+                if n.op == "call_module":
+                    setattr(gm, n.target, getattr(sub, n.target))
+                env[n] = graph.node_copy(n, env.__getitem__)
+                if hasattr(n, "value"):
+                    env[n].value = n.value
+        fused.replace_all_uses_with(result)
+        graph.erase_node(fused)
+    return [n for n in graph.nodes if n.op == "call_function"]
+
+
+def outline_tail_results(gm):
+    """Outline each region (``with_scratch``) of ``gm``, and of every graph
+    it holds, that returns a computed value another op of the region also
+    reads -- a slice's tail of several results, one made from another --
+    into one op of the region's results, so each result a compute op makes
+    reaches only its store (the destination-passing rule bufferization
+    checks)."""
+    for module in list(gm.modules()):
+        if not isinstance(module, torch.fx.GraphModule):
+            continue
+        for node in list(module.graph.nodes):
+            if node.target is not WITH_SCRATCH:
+                continue
+            body = getattr(module, node.args[0].target)
+            ops = [
+                n
+                for n in body.graph.nodes
+                if n.op in ("call_function", "call_module")
+            ]
+            output = next(n for n in body.graph.nodes if n.op == "output")
+            returned = [r for r in output.all_input_nodes if r in ops]
+            if not any(user in ops for r in returned for user in r.users):
+                continue
+            ops = _inline_fused(body)
+            returned = [r for r in output.all_input_nodes if r in ops]
+            create_and_insert_subgraph(ops, body, results=returned)
+            body.graph.lint()
+            body.recompile()

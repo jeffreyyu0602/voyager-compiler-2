@@ -6,7 +6,7 @@ partitions and its last dim free.  ``TrainiumModel.select_instructions`` gives a
 kernel its pass list (``plan/``), ``can_fuse`` says whether two kernels may
 share one, and why not, and ``prepare`` hands the kernel to its op class,
 whose fit places the buffers the list names and whose cost prices the ops
-its passes hold the way the builders and the translator run them:
+its passes hold the way the builders and the writer run them:
 ``TrainiumGemm`` and ``TrainiumGemv`` (``cost/gemm.py``),
 ``TrainiumAttention`` (``cost/attention.py``), ``TrainiumVector`` and
 ``TrainiumPool`` (``cost/vector.py``).  The model prices what they share:
@@ -21,7 +21,7 @@ its passes hold the way the builders and the translator run them:
   of its issue and its rows' bytes, packet overhead included, at the core's
   DMA bandwidth -- half of it for a copy within half the partitions --
   plus the rings' time between copies; a store issues from ScalarE's queue;
-  a vector op's tile lies as the translator lays it out
+  a vector op's tile lies as the writer lays it out
   (``TrainiumVector``);
 - an MX (microscaling) tile, stored contraction-major: 4 consecutive
   contraction elements per 32-bit word, a 512-element chunk per 128
@@ -75,14 +75,15 @@ from .hardware import (
     MX_PACK,
     QUADRANT,
     QUADRANT_SCALES,
-    SDPA_KMAJOR,
     extents,
     half_bank_blocks,
     rows_cols,
     sbuf_bytes,
     spec_bits,
 )
+from .ops import SDPA_KMAJOR
 from .plan import (
+    TrainiumConvPlanner,
     TrainiumMatrixPlanner,
     TrainiumPoolPlanner,
     TrainiumVectorPlanner,
@@ -121,7 +122,7 @@ def stream_blocks(blocks, block_bytes):
 
 
 def _dma_count(tile, full, partitions):
-    """``dma_copy`` instructions the translator moves a ``tile`` of a
+    """``dma_copy`` instructions the writer moves a ``tile`` of a
     tensor ``full`` in: one when its rows lie evenly apart across every
     partition and row block, else one per run of evenly spaced rows -- rows
     along the second-to-last dim, continuing into the dim above while the
@@ -189,8 +190,8 @@ class TrainiumModel(RuntimeModel):
         opens and a ``TrainiumVector`` for a kernel of vector ops.
 
         Raises:
-            NotImplementedError: ``node`` holds a convolution or another
-                pool, which do not lower to Trainium.
+            NotImplementedError: ``node`` holds a pool other than a max
+                pool, which does not lower to Trainium.
         """
         planner = self.select_instructions(node)
         if isinstance(planner, TrainiumPoolPlanner):
@@ -203,12 +204,13 @@ class TrainiumModel(RuntimeModel):
 
     def select_instructions(self, node):
         """Kernel ``node``'s planner, by what produces its values: a
-        matmul's (``TrainiumMatrixPlanner``), an NCHW 2-D max pool's
+        dense conv's (``TrainiumConvPlanner``), a matmul's
+        (``TrainiumMatrixPlanner``), an NCHW 2-D max pool's
         (``TrainiumPoolPlanner``), else a vector kernel's
         (``TrainiumVectorPlanner``).
 
         Raises:
-            NotImplementedError: ``node`` holds a convolution, another pool
+            NotImplementedError: ``node`` holds a pool other than a max pool
                 or an outlier CSR (a ``quantize_mx_outlier`` or a GEMM
                 reading one), which do not lower to Trainium.
             CannotFuse: ``node`` holds a ``cat`` or a ``slice``, which stay
@@ -224,9 +226,7 @@ class TrainiumModel(RuntimeModel):
             )
         arguments = (kernel, self.config)
         for op in ops:
-            if is_conv2d(op) or (
-                is_pooling(op) and op.target is not MAX_POOL2D
-            ):
+            if is_pooling(op) and op.target is not MAX_POOL2D:
                 raise NotImplementedError(f"{op}: not lowered on Trainium")
             # Voyager's SpMM builders read and write an outlier CSR;
             # Trainium has none.
@@ -237,6 +237,8 @@ class TrainiumModel(RuntimeModel):
                 raise NotImplementedError(
                     f"{op}: an outlier CSR is not lowered on Trainium"
                 )
+        if any(is_conv2d(op) for op in ops):
+            return TrainiumConvPlanner(*arguments)
         if any(is_gemm_op(op) for op in ops):
             return TrainiumMatrixPlanner(*arguments)
         if ops[0].target is MAX_POOL2D:
@@ -383,7 +385,7 @@ class TrainiumModel(RuntimeModel):
         ``load`` or a store: its ``dma_copy`` instructions (``_dma_count``),
         or the MX layout's transfers.  A load moves a tile as stored,
         before it lands transposed.  A tile lies on ``parts`` partitions,
-        as the translator lays out a vector kernel's
+        as the writer lays out a vector kernel's
         (``TrainiumVectorPlanner.row_parts``): cut evenly across them in
         one ``dma_copy`` when ``spread``, else a load of fewer rows copied
         onto each: one row in one ``dma_copy``, several loaded once per

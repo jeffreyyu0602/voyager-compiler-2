@@ -35,10 +35,8 @@ from voyager_compiler.codegen.bufferize.utils import (
     dispatch_nodes,
     dispatch_units,
     effect_cond,
-    instruction_record,
     nest_operands,
     outline_dps_ops,
-    outline_instructions,
     voyager,
 )
 from voyager_compiler.codegen.node_info import (
@@ -197,7 +195,7 @@ class _BufferedRef:
         num_slots,
         slots,
         lag,
-        load_buffers=None,
+        load=None,
         source_slot=None,
     ):
         self.kind = kind
@@ -210,8 +208,10 @@ class _BufferedRef:
         # and a lagged kernel keeps one more for the dispatch still in flight.
         self.D = max(0, num_slots - 1 - lag)
         self.slots = slots  # SRAM window: [num_slots, *tile_sizes]
-        # What ``spec.load_buffers`` made for ``spec.load``, if anything.
-        self.load_buffers = load_buffers
+        # The copy issuing this input's tile in place of the DMA
+        # (``KernelExtension.loads``), its buffers bound; ``None`` for the
+        # DMA.
+        self.load = load
         # An output stored from a window of a scratch tile
         # (``OutputSpec.stored_from``) has ``slots`` that tile's buffer, and
         # ``source_slot`` the one slot of it the store reads (``None`` for
@@ -306,8 +306,9 @@ class _BufferedRef:
         offsets shift by the window's start, or, for a window that steps,
         index it as a ``voyager.subview`` of ``src``.  A tile holding the
         input's dims in another order is named by its block in the input's
-        own dims, which the DMA lands through its ``permutation``.  A spec
-        with a ``load`` issues the copy itself.  A tile its views regroup
+        own dims, which the DMA lands through its ``permutation``.  An
+        input with a load of its own (``KernelExtension.loads``) issues the
+        copy itself.  A tile its views regroup
         (``InputSpec.landed``) is loaded as the landed tile, into the slot
         viewed in the landed tile's shape.
         """
@@ -333,8 +334,8 @@ class _BufferedRef:
                     src, list(start), list(sizes), list(steps)
                 )
         copy = voyager.async_load
-        if spec.load is not None:
-            copy = functools.partial(spec.load, self.load_buffers, slot)
+        if self.load is not None:
+            copy = functools.partial(self.load, slot)
         permutation = spec.permutation
         copy(
             src,
@@ -586,6 +587,8 @@ class PipelinedKernel(torch.nn.Module):
     loader taking the kernel's arguments and running ahead of the step's
     tile load of input ``position`` (in load order), or behind every tile
     load for a position past the last (``window_load_positions``).
+    ``loads`` issues an input's tile copy in place of the DMA
+    (``KernelExtension.loads``), by the input buffer's name.
     Every compute op is emitted inline and every copy bare; the sync pass
     dispatches the ops and derives every wait.
 
@@ -605,6 +608,7 @@ class PipelinedKernel(torch.nn.Module):
         scratch_specs: Sequence[ScratchSpec] = (),
         lag: int = 0,
         window_loads: Optional[dict] = None,
+        loads: Optional[dict] = None,
     ):
         super().__init__()
         if lag not in (0, 1):
@@ -623,6 +627,7 @@ class PipelinedKernel(torch.nn.Module):
             raise ValueError(f"buffers with no slot count: {unslotted}")
         self.kernel = kernel
         self.window_loads = window_loads or {}
+        self.loads = loads or {}
         self.grid = grid
         self.in_specs = in_specs
         self.out_specs = out_specs
@@ -760,19 +765,18 @@ class PipelinedKernel(torch.nn.Module):
             )
             for s, count in zip(self.scratch_specs, self._scratch_counts())
         )
-        # What a spec's own ``load`` copies through: scratch tiles it picks
+        # What an extension's load copies through: scratch tiles it picks
         # by name.
         named_scratch = {
             s.name: buf for s, buf in zip(self.scratch_specs, scratch_bufs)
         }
-        load_buffers = [
-            (
-                s.load_buffers(named_scratch)
-                if s.load_buffers is not None
-                else None
-            )
-            for _, s in tiled
-        ]
+        loads = []
+        for _, s in tiled:
+            load = self.loads.get(s.name)
+            if load is not None:
+                copy, buffers = load
+                load = functools.partial(copy, buffers(named_scratch))
+            loads.append(load)
         # Per-operand schedulers: each owns its SRAM window (slot).
         in_refs = [
             _BufferedRef(
@@ -782,10 +786,10 @@ class PipelinedKernel(torch.nn.Module):
                 c,
                 slots,
                 self.lag,
-                load_buffers=buffers,
+                load=load,
             )
-            for (inp, s), c, slots, buffers in zip(
-                tiled, in_counts, in_slots, load_buffers
+            for (inp, s), c, slots, load in zip(
+                tiled, in_counts, in_slots, loads
             )
         ]
         out_refs = []
@@ -1067,11 +1071,13 @@ def build_pipelined_buffers(
     wrapper: Optional[Callable] = None,
     bank_groups: Optional[Sequence[Optional[Tuple[int, int]]]] = None,
     window_loads: Optional[dict] = None,
+    loads: Optional[dict] = None,
 ) -> torch.fx.GraphModule:
     """Build the bufferized FX graph (a single rolled ``while_loop`` over
     ``voyager.*`` primitives) for ``kernel`` over ``grid``, its stores
-    ``lag`` steps behind its compute and its ``window_loads`` among each
-    step's tile loads (``PipelinedKernel``), and stamp its scratchpad
+    ``lag`` steps behind its compute, its ``window_loads`` among each
+    step's tile loads and its inputs' own ``loads`` (``PipelinedKernel``),
+    and stamp its scratchpad
     allocs with ``bank_groups`` (``stamp_bank_groups``).
     """
     pattern = PipelinedKernel(
@@ -1082,6 +1088,7 @@ def build_pipelined_buffers(
         scratch_specs=scratch_specs,
         lag=lag,
         window_loads=window_loads,
+        loads=loads,
     )
     num_steps = pattern.num_steps
     if wrapper is not None:
@@ -1144,7 +1151,7 @@ def pass_op_record(index, name, dtype):
     return {_PASS_INDEX: index, _PASS_OP: name, _STORED_DTYPE: dtype}
 
 
-def pass_steps(graph, index, computed=(), instruction=None):
+def pass_steps(graph, index, computed=()):
     """Pass graph ``graph`` as plain steps the kernel function replays under
     tracing, which may read no FX node: one ``(target, args, kwargs,
     annotation)`` per op, each argument ``("value", position)`` for the
@@ -1160,9 +1167,6 @@ def pass_steps(graph, index, computed=(), instruction=None):
             of the pass computes outside ``graph`` (a backend's matmul
             whose product the graph's ops ride), which the pass may write
             through views alone.
-        instruction: The ``Pass.instruction`` the ops of ``graph`` are,
-            recorded on every node its ops trace to
-            (``instruction_record``); ``None`` for none.
 
     Raises:
         RuntimeError: The pass writes a value none of its ops computes, a
@@ -1185,8 +1189,6 @@ def pass_steps(graph, index, computed=(), instruction=None):
         elif node.op == "call_function":
             position[node] = len(position)
             record = pass_op_record(index, node.name, node.meta.get("dtype"))
-            if instruction is not None and node.name in instruction.ops:
-                record.update(instruction_record(instruction, node.name))
             steps.append(
                 (
                     node.target,
@@ -1368,18 +1370,23 @@ class KernelExtension:
             ``tiles``, by name.  ``None`` for none.
         after: ``(grid_index, tiles) -> None``, run behind a step's
             passes.  ``None`` for none.
+        loads: ``{input buffer name: (load, buffers)}``: how the backend
+            copies that input's tile in place of ``voyager.async_load``.
+            ``buffers`` is called once before the loop with the kernel's
+            scratch tiles by name and returns what ``load`` copies
+            through; ``load`` is called with that, the slot, then
+            ``async_load``'s arguments.
         runs: ``{pass index: (grid_index, tiles) -> None}``: how the
             backend writes that pass as its hardware runs it, in place of
             one op per node of the pass's graph.  Each op it traces carries
-            the record of the pass op it stands for (``pass_op_record``),
-            and each op of an instruction the record of it
-            (``instruction_record``).
+            the record of the pass op it stands for (``pass_op_record``).
     """
 
     buffers: tuple = ()
     wrapper: Optional[Callable] = None
     before: Optional[Callable] = None
     after: Optional[Callable] = None
+    loads: dict = field(default_factory=dict)
     runs: dict = field(default_factory=dict)
 
 
@@ -1419,10 +1426,7 @@ def _kernel_function(
         the passes whose window loads go there.
     """
     own = {spec.name for spec in extension.buffers} if extension else set()
-    replays = [
-        pass_steps(p.graph, index, instruction=p.instruction)
-        for index, p in enumerate(passes)
-    ]
+    replays = [pass_steps(p.graph, index) for index, p in enumerate(passes)]
     # The slots arrive one per whole input and per piece of a tiled one.
     names, position_of = [], {}
     for position, entry in enumerate(in_specs):
@@ -1591,10 +1595,7 @@ def build_kernel(node, ctx, extension=None):
     stored to its result, and each scratch tile allocated once, all at the
     slot counts and in the bank groups of the result's placement.  A
     result stored from a window of a scratch tile
-    (``window_stored_outputs``) is stored from that window.  The ops
-    of each instruction a pass is (``Pass.instruction``), or the extension
-    writes, are outlined into one op carrying it
-    (``outline_instructions``).
+    (``window_stored_outputs``) is stored from that window.
 
     Args:
         node: The kernel.
@@ -1688,8 +1689,8 @@ def build_kernel(node, ctx, extension=None):
             bank_groups=[group_of.get(spec.name) for spec in declared],
             wrapper=extension.wrapper if extension is not None else None,
             window_loads=window_loads,
+            loads=extension.loads if extension is not None else None,
         )
-    outline_instructions(gm)
     _stamp_pass_meta(gm, passes, grid)
     _stamp_scratchpad_allocs(gm, declared)
     outline_dps_ops(gm)

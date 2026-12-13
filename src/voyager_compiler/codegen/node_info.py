@@ -2,7 +2,7 @@ import logging
 import math
 import operator
 from dataclasses import dataclass
-from typing import Mapping, Optional, Tuple
+from typing import Mapping, NamedTuple, Optional, Tuple
 
 import torch
 from torch.fx import GraphModule, Node
@@ -12,6 +12,7 @@ from torch.fx import GraphModule, Node
 from voyager_compiler.codegen.aten_classifier import (  # noqa: F401
     is_compute_op,
     is_elementwise_op,
+    register_compute_op,
 )
 from voyager_compiler.ops import is_conv2d, is_gemm_op, is_linear, is_matmul
 from voyager_compiler.ops.layout import (
@@ -57,13 +58,52 @@ _OPERAND_KWARGS = {
     },
 }
 
-# The flash attentions: aten's, its microscaling twin and the K-major twin
-# a Trainium core reads its query and key through.
-FLASH_ATTENTION_OPS = (
-    torch.ops.aten.scaled_dot_product_attention.default,
-    torch.ops.quantized_ops.sdpa_mx.default,
-    torch.ops.quantized_ops.sdpa_kmajor.default,
-)
+
+class AttentionLayout(NamedTuple):
+    """How a flash attention stores its operands.
+
+    Attributes:
+        reads_kmajor: Its query and key are stored ``[..., head_dim,
+            tokens]``.
+        writes_transposed: Its output is stored ``[..., head_dim,
+            tokens]``.
+    """
+
+    reads_kmajor: bool
+    writes_transposed: bool
+
+
+def _row_major(node: Node) -> AttentionLayout:
+    """The layout of an attention storing every operand as aten's."""
+    return AttentionLayout(False, False)
+
+
+# The flash attentions, each with how a node of it stores its operands:
+# aten's, its microscaling twin, and a backend's own
+# (``register_flash_attention``).
+FLASH_ATTENTION_OPS = {
+    torch.ops.aten.scaled_dot_product_attention.default: _row_major,
+    torch.ops.quantized_ops.sdpa_mx.default: _row_major,
+}
+# A backend's own norms (``register_norm``).
+REGISTERED_NORM_OPS = set()
+
+
+def register_flash_attention(op, layout) -> None:
+    """Register ``op``, an op of a backend's own library, as a flash
+    attention the shared passes group and tile as aten's, a node of it
+    storing its operands as ``layout(node)`` (``AttentionLayout``) says."""
+    register_compute_op(op)
+    FLASH_ATTENTION_OPS[op] = layout
+
+
+def register_norm(op) -> None:
+    """Register ``op``, an op of a backend's own library, as a norm: a
+    compute op whose result keeps its input's dims and that anchors a
+    kernel as aten's norms do."""
+    register_compute_op(op)
+    REGISTERED_NORM_OPS.add(op)
+
 
 # Positional arg holding the axes a quantize blocks along, per op.
 AXES_ARG_INDEX_MAP = {
@@ -175,7 +215,8 @@ def bound_operands(node, submod) -> dict:
     if not isinstance(submod, GraphModule):
         return {}
     placeholders = [n for n in submod.graph.nodes if n.op == "placeholder"]
-    return dict(zip(placeholders, node.all_input_nodes))
+    # By position: a call may pass one operand to several placeholders.
+    return dict(zip(placeholders, node.args))
 
 
 def is_computed_from_no_input(node: Node) -> bool:
@@ -321,9 +362,10 @@ def set_gemm_layout(node: Node, **parts: str) -> None:
 def reads_kmajor(node: Node) -> bool:
     """Whether GEMM ``node`` stores its activation K-major, ``[..., K, M]``
     (``gemm_layout``), or attention ``node`` its query and key ``[...,
-    head_dim, tokens]`` (``sdpa_kmajor``)."""
-    if node.target is torch.ops.quantized_ops.sdpa_kmajor.default:
-        return True
+    head_dim, tokens]`` (its ``AttentionLayout``)."""
+    layout = FLASH_ATTENTION_OPS.get(node.target)
+    if layout is not None:
+        return layout(node).reads_kmajor
     gemm = is_linear(node) or is_matmul(node)
     return gemm and gemm_layout(node).activation == "cx"
 
@@ -338,9 +380,10 @@ def query_kmajor(node: Node) -> bool:
 def writes_transposed(node: Node) -> bool:
     """Whether GEMM or attention ``node`` stores its output with its last two
     dims swapped, ``[..., N, M]`` (a GEMM's ``gemm_layout``, an
-    ``sdpa_kmajor``'s ``transpose_output``)."""
-    if node.target is torch.ops.quantized_ops.sdpa_kmajor.default:
-        return node.kwargs.get("transpose_output", False)
+    attention's ``AttentionLayout``)."""
+    layout = FLASH_ATTENTION_OPS.get(node.target)
+    if layout is not None:
+        return layout(node).writes_transposed
     gemm = is_linear(node) or is_matmul(node)
     return gemm and gemm_layout(node).output == "kx"
 
@@ -712,18 +755,24 @@ def is_scalar_work(op: Node, values: Optional[Mapping] = None) -> bool:
             return values.get(node)
         return node.meta.get("val", getattr(node, "value", None))
 
+    result = value_of(op)
+    results = list(result) if isinstance(result, (tuple, list)) else [result]
     operands = [value_of(n) for n in op.all_input_nodes]
-    tensors = [value_of(op)] + [v for v in operands if _holds_tensor(v)]
+    tensors = results + [v for v in operands if _holds_tensor(v)]
     return all(isinstance(v, torch.Tensor) and v.numel() == 1 for v in tensors)
 
 
 def held_by_cpu(node) -> bool:
     """Is ``node`` a scalar compute op's result (``is_scalar_work``) that
     owns no storage (``owns_storage``, as one the program returns does),
-    which the CPU holds in a local variable and the IR names as a scalar?"""
+    which the CPU holds in a local variable and the IR names as a scalar?
+    ``False`` for an op of several results (a ``topk``): each result picked
+    from it (``getitem``) is stored in a buffer of its own."""
+    value = getattr(node, "meta", {}).get("val", getattr(node, "value", None))
     return (
         isinstance(node, Node)
         and is_scalar_work(node)
+        and not isinstance(value, (tuple, list))
         and not owns_storage(node)
     )
 
@@ -951,7 +1000,6 @@ SAME_DIMS_OP_NAMES = frozenset(
         "_log_softmax",
         "layer_norm",
         "rms_norm",
-        "rms_norm_kmajor",
         "quantize",
         "dequantize",
         "_to_copy",
@@ -968,9 +1016,12 @@ BLOCK_QUANTIZE_OP_NAMES = frozenset(
 # ``min`` do so only in their ``default`` and ``dim`` overloads
 # (``is_reduction``); their other overloads are elementwise.
 REDUCTION_OP_NAMES = frozenset(
-    {"sum", "mean", "amax", "amin", "var", "std", "prod"}
+    {"sum", "mean", "amax", "amin", "any", "var", "std", "prod"}
 )
 _SELECTING_REDUCTION_NAMES = frozenset({"max", "min"})
+# Ops keeping the k largest or smallest values along a dim, which stays,
+# at k.
+_TOP_K_NAMES = frozenset({"topk"})
 _ADAPTIVE_AVERAGE_POOL_NAMES = frozenset(
     {"adaptive_avg_pool2d", "_adaptive_avg_pool2d"}
 )
@@ -1150,22 +1201,28 @@ def is_global_pool(node):
 
 def is_reduction(node):
     """Whether ``node`` folds dims of its first operand into fewer values:
-    a sum, mean, amax, amin, var, std or prod, a ``max`` / ``min`` over a
-    dim or over every element, or a global average pool
-    (``is_global_pool``).  The one classifier the pass planners and the
-    normalizer share."""
+    a sum, mean, amax, amin, any, var, std or prod, a ``max`` / ``min`` over
+    a dim or over every element, a ``topk`` (its dim kept, at k) or a global
+    average pool (``is_global_pool``).  The one classifier the pass
+    planners and the normalizer share."""
     if node.op != "call_function":
         return False
     schema = getattr(node.target, "_schema", None)
     if schema is None:
         return False
     name = op_name(node)
-    if name in REDUCTION_OP_NAMES or is_global_pool(node):
+    if name in REDUCTION_OP_NAMES or is_top_k(node) or is_global_pool(node):
         return True
     return name in _SELECTING_REDUCTION_NAMES and schema.overload_name in (
         "",
         "dim",
     )
+
+
+def is_top_k(node):
+    """Whether ``node`` keeps the k largest or smallest values along a dim
+    (``topk``), a reduction whose dim stays, at k."""
+    return node.op == "call_function" and op_name(node) in _TOP_K_NAMES
 
 
 def _schema_argument(node, name, default):
@@ -1193,7 +1250,8 @@ def reduction_dims_as_written(node):
         # The spatial dims: the last two, or the two ahead of the channels
         # for the channels-last twin the data-layout pass makes.
         return (-3, -2) if is_channels_last(node) else (-2, -1)
-    dims = _schema_argument(node, "dim", None)
+    # ``topk`` names one dim, the last when the call leaves it out.
+    dims = _schema_argument(node, "dim", -1 if is_top_k(node) else None)
     if dims is None or isinstance(dims, bool):
         return ()
     if isinstance(dims, int):
@@ -1211,9 +1269,9 @@ def reduced_dims(node, rank):
 
 
 def keeps_dims(node):
-    """Whether a reduction ``node`` keeps its reduced dims at size 1, as a
-    global pool does."""
-    if is_global_pool(node):
+    """Whether a reduction ``node`` keeps its reduced dims, at size 1 (as a
+    global pool does) or, a ``topk``'s, at k."""
+    if is_global_pool(node) or is_top_k(node):
         return True
     return bool(_schema_argument(node, "keepdim", False))
 

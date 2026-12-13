@@ -14,6 +14,7 @@ from voyager_compiler.codegen.node_info import (
     DYNAMIC_QUANTIZE_OPS,
     NORM_OPS,
     QUANTIZE_FAMILY_OPS,
+    REGISTERED_NORM_OPS,
     SOFTMAX_OPS,
     ancestors,
     commutes_with_views,
@@ -27,6 +28,7 @@ from voyager_compiler.codegen.node_info import (
     is_pooling,
     is_reduction,
     is_reshape_op,
+    is_top_k,
     is_view,
     is_window,
     moved_dims,
@@ -189,10 +191,6 @@ _RELAYOUT_OPS = {
 # elements in place and index their other operands (qparams, tables, a norm's
 # weight and bias) by block or normalized dim, not by position.
 _PASS_THROUGH_OPS = NORM_OPS | SOFTMAX_OPS | QUANTIZE_FAMILY_OPS | CAST_OPS
-
-# A K-major RMS norm (Trainium's), which normalizes its second-last dim: an
-# anchor as the other norms are.
-_KMAJOR_RMS_NORM = torch.ops.quantized_ops.rms_norm_kmajor.default
 
 # The ops that keep a part of a value along one dim, join parts, or pad a
 # value: they stay in the child, on a dim no boundary view regroups.
@@ -814,6 +812,17 @@ def _moves_nothing(node: fx.Node) -> bool:
     )
 
 
+def _argument_position(node, name):
+    """The position of ``node``'s argument ``name`` in its op's schema;
+    ``None`` when the schema takes none."""
+    arguments = getattr(node.target, "_schema", None)
+    arguments = [] if arguments is None else arguments.arguments
+    for position, argument in enumerate(arguments):
+        if argument.name == name:
+            return position
+    return None
+
+
 def _moved_dim(
     dim: int,
     old_shape: Shape,
@@ -915,10 +924,22 @@ def _restate(
         moved = [_moved_dim(d, old_in, new_in) for d in dims]
         if None in moved:
             return False
-        if len(args) > 1 and not isinstance(args[1], bool):
-            args[1] = moved if isinstance(args[1], (list, tuple)) else moved[0]
+        # The dim argument, by its schema position: ``topk`` takes ``k``
+        # ahead of it.
+        position = _argument_position(node, "dim")
+        if (
+            position is not None
+            and position < len(args)
+            and not isinstance(args[position], bool)
+        ):
+            many = isinstance(args[position], (list, tuple))
+            args[position] = moved if many else moved[0]
         elif "dim" in kwargs and kwargs["dim"] is not None:
-            kwargs["dim"] = moved
+            # ``topk`` takes one dim.
+            kwargs["dim"] = moved[0] if is_top_k(node) else moved
+        elif is_top_k(node):
+            # Its dim left out, the last: named, as it may have moved.
+            kwargs["dim"] = moved[0]
         node.args, node.kwargs = tuple(args), kwargs
         return True
     if target in (_SLICE, _CAT):
@@ -1204,7 +1225,8 @@ def _stream_shape(
         return iteration_shape
     if len(shapes) > 1:
         raise NormalizationError(
-            f"The stream reads parts of the anchor's output as {shapes}",
+            "The stream reads parts of the anchor's output as "
+            f"{sorted(shapes)}",
             node=end,
         )
     return shapes.pop()
@@ -1420,7 +1442,7 @@ def strong_anchor(ops: Sequence[fx.Node]) -> Optional[fx.Node]:
         return None
     if is_gemm_op(anchor) or anchor.target in NORM_OPS | SOFTMAX_OPS:
         return anchor
-    if anchor.target is _KMAJOR_RMS_NORM:
+    if anchor.target in REGISTERED_NORM_OPS:
         return anchor
     if is_pooling(anchor):
         return anchor

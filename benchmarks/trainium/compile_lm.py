@@ -96,7 +96,7 @@ def compile_model_argv(args):
         argv += ["--activation", spec, "--weight", spec]
         # The core accumulates in float32 PSUM (``TrainiumConfig``), which
         # stores the bias in float32 too.
-        argv.append("--quantize_linears_only")
+        argv.append("--no_matmul_quantization")
     if args.merge_linears:
         argv.append("--merge_linears")
     if not args.benchmark_fusion:

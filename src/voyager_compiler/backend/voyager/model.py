@@ -53,9 +53,8 @@ _OUTLIER_QUANTIZE = "quantize_mx_outlier"
 # The quantized flash attention, which quantizes its probabilities itself.
 _SDPA_MX = torch.ops.quantized_ops.sdpa_mx.default
 # The softmaxes and norms, which are never a matrix op's prologue: the ops
-# the toolchain expands, the K-major RMS norm, which no unit runs today, and
-# the group norm.
-_ROW_OPS = EXPANDED_OPS | {"rms_norm_kmajor", "group_norm"}
+# the toolchain expands and the group norm.
+_ROW_OPS = EXPANDED_OPS | {"group_norm"}
 # The counters the sync pass may hand one kernel: every one but
 # ``INTRA_OP_COUNTER``.
 DMA_COUNTERS = NUM_COUNTERS - 1

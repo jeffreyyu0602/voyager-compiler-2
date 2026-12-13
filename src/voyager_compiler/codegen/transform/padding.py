@@ -26,6 +26,7 @@ from voyager_compiler.export_utils import (
 )
 from voyager_compiler.ops import is_conv2d, is_gemm_op, is_matmul
 from voyager_compiler.shape_prop import (
+    SHARED_STATE_BUFFERS,
     fetch_attr,
     get_arg_value,
     propagate_shape,
@@ -238,7 +239,9 @@ def _fold_pad_into_cache(model, idx, pad, pad_value, fold_cache):
     projection left on it.  So the cache pays nothing.
 
     Not when the pad grows the axis the write indexes: that would move every
-    position the cache holds.
+    position the cache holds; nor when another program of the graph's set
+    holds the cache (``meta[SHARED_STATE_BUFFERS]``): its writes would land in
+    the padded copy alone, which the other program never sees.
     """
     dim = _padded_dim(pad)
     if dim is None:
@@ -249,6 +252,8 @@ def _fold_pad_into_cache(model, idx, pad, pad_value, fold_cache):
     # The write must land on the cache's own contents, which the graph
     # copies back into it.
     if buffer is None or buffer.target != getattr(cache, "target", None):
+        return False
+    if buffer.target in model.meta.get(SHARED_STATE_BUFFERS, ()):
         return False
     if written_dim == dim % len(idx.value.shape):
         return False
@@ -378,10 +383,12 @@ def zero_code(model: GraphModule, code) -> int:
     return int(fetch_attr(model, code.target).abs().argmin())
 
 
-def pad_input_node(model, node, position, pad, pad_scale, fold_cache):
-    """Pad operand ``position`` of matrix op ``node`` -- a GEMM's input (0)
-    or weight (1), an attention's query (0), key (1) or value (2) -- by
-    ``pad``, and its MX scale by ``pad_scale``.
+def pad_input_node(model, node, positions, pad, pad_scale, fold_cache):
+    """Pad the operand of matrix op ``node`` at argument ``positions`` -- a
+    GEMM's input (0) or weight (1), an attention's query (0), key (1) or
+    value (2), one value at each -- by ``pad``, and its MX scale at each by
+    ``pad_scale``.  An argument at any other position reading the same
+    value keeps it unpadded.
 
     An operand ``quantize_mx`` produces is padded before it is quantized,
     with zeros, so its codes and scales come out padded together; other
@@ -391,13 +398,13 @@ def pad_input_node(model, node, position, pad, pad_scale, fold_cache):
     Args:
         model: The graph, rewritten in place.
         node: The matrix op.
-        position: The operand's argument position.
+        positions: The operand's argument positions.
         pad: ``F.pad``'s padding of the operand.
         pad_scale: ``F.pad``'s padding of its scale.
         fold_cache: Take a pad on a KV-cache write into the buffer.
     """
-    scale_kwarg, code_kwarg = operand_kwargs(node, position)
-    input = node.args[position]
+    scale_kwarg, code_kwarg = operand_kwargs(node, positions[0])
+    input = node.args[positions[0]]
     scale = node.kwargs.get(scale_kwarg)
     code = node.kwargs.get(code_kwarg)
 
@@ -427,14 +434,19 @@ def pad_input_node(model, node, position, pad, pad_scale, fold_cache):
         for n in (quantize_mx, *shapes):
             propagate_shape(n)
         _slice_readers(model, shapes, node)
-    else:
-        node.replace_input_with(node_to_pad, new_input)
-
-        if scale is not None and any(x for x in pad_scale):
-            node.replace_input_with(
-                scale,
-                _hoist_pad_above_repeat(model, scale, pad_scale, 0, fold_cache),
+        return
+    padded_scales = {}
+    for position in positions:
+        node.update_arg(position, new_input)
+        scale_kwarg, _ = operand_kwargs(node, position)
+        scale = node.kwargs.get(scale_kwarg)
+        if scale is None or not any(pad_scale):
+            continue
+        if scale not in padded_scales:
+            padded_scales[scale] = _hoist_pad_above_repeat(
+                model, scale, pad_scale, 0, fold_cache
             )
+        node.update_kwarg(scale_kwarg, padded_scales[scale])
 
 
 def _slice_readers(model, shapes, padded_for):
@@ -702,10 +714,11 @@ def _pad_attention_tokens(model, node, multiple, fold_cache):
             rows / per_row
         )
         rank = operand.value.dim()
+        positions = [p for p in range(3) if node.args[p] is operand]
         pad_input_node(
             model,
             node,
-            position,
+            positions,
             _end_padding(rank, {-2: pad}),
             _end_padding(rank, {-2: scale_pad}),
             fold_cache,
@@ -798,7 +811,7 @@ def pad_matrix_op_dimensions(
             pad_input_node(
                 model,
                 node,
-                0,
+                (0,),
                 _end_padding(ndim, {ic_dim: padding_ic}),
                 _end_padding(ndim, {ic_dim: padding_ic_scale}),
                 fold_cache,
@@ -832,7 +845,7 @@ def pad_matrix_op_dimensions(
             pad_input_node(
                 model,
                 node,
-                1,
+                (1,),
                 _end_padding(ndim, {ic_dim: padding_ic, oc_dim: padding_oc}),
                 _end_padding(
                     ndim, {ic_dim: padding_ic_scale, oc_dim: padding_oc}

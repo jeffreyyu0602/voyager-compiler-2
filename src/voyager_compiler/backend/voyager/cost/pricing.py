@@ -150,7 +150,6 @@ _INTERNAL_STREAMS = {
     "_log_softmax": _SOFTMAX,
     "layer_norm": _LAYER_NORM,
     "rms_norm": _RMS_NORM,
-    "rms_norm_kmajor": _RMS_NORM,
 }
 # Where each expanded op takes the parameters its last internal pass
 # fetches, as ``(key, argument position)``; the key is also the argument's
@@ -158,7 +157,6 @@ _INTERNAL_STREAMS = {
 _PARAMETERS = {
     "layer_norm": ((WEIGHT, 2), (BIAS, 3)),
     "rms_norm": ((WEIGHT, 2),),
-    "rms_norm_kmajor": ((WEIGHT, 1),),
 }
 # What an internal pass writes that is not a tile: one value per row, or
 # one MX scale per block.

@@ -2,7 +2,7 @@
 
 ``TrainiumPlacement``, the SBUF and PSUM bytes of the buffers a kernel is
 placed (``fits_psum``, ``sbuf_placed_bytes``), the scratch regions the
-translator computes an op group in (``scratch_regions``), the engines of an
+writer computes an op group in (``scratch_regions``), the engines of an
 op's passes, the facts of the MX layout, and what every Trainium op model
 reads off a kernel's pass list: its MX tiles (``mx_tiles``), the ops each
 pass runs (``pass_ops``) and the placement of its buffers (``place``).
@@ -28,7 +28,6 @@ from voyager_compiler.codegen.node_info import (
 from voyager_compiler.codegen.tiling import (
     HOST_UNIT,
     PING_PONG_SLOTS,
-    InputSpec,
     MemoryLevel,
     OpUnit,
     Placement,
@@ -37,6 +36,8 @@ from voyager_compiler.codegen.tiling import (
     kernel_buffers,
 )
 from voyager_compiler.ops import is_gemm_op
+
+from .ops import RMS_NORM_KMAJOR
 
 # SBUF partitions: TensorE's rows, the same on every core.
 PARTITIONS = 128
@@ -58,13 +59,11 @@ SRAM, LOCAL = int(MemoryLevel.SRAM), int(MemoryLevel.LOCAL)
 PSUM_LIMIT = "PSUM's banks"
 SBUF_LIMIT = "SBUF's usable bytes"
 MX_TILE_LIMIT = (
-    "an MX tile the translator lowers: a GEMM contracting whole "
+    "an MX tile the writer lowers: a GEMM contracting whole "
     "512-element chunks, a quantize_mx writing whole chunks or quadrants"
 )
 
 QUANTIZE_MX = torch.ops.quantized_ops.quantize_mx.default
-SDPA_KMAJOR = torch.ops.quantized_ops.sdpa_kmajor.default
-RMS_NORM_KMAJOR = torch.ops.quantized_ops.rms_norm_kmajor.default
 MX_GEMMS = (
     torch.ops.quantized_ops.linear_mx.default,
     torch.ops.quantized_ops.matmul_mx.default,
@@ -103,6 +102,7 @@ SCALAR_OPS = frozenset(
         torch.ops.aten.tanh.default,
         torch.ops.aten.sqrt.default,
         torch.ops.aten.rsqrt.default,
+        torch.ops.aten.relu.default,
     )
 )
 
@@ -119,6 +119,9 @@ SCALAR_OPS = frozenset(
 SOFTMAX_PASSES = ("vector", "scalar", "vector")
 LAYER_NORM_PASSES = ("vector", "vector", "vector")
 RMS_NORM_PASSES = ("vector", "vector")
+# A quantize makes two VectorE passes: the quotient by the scale's
+# reciprocal, then its clamp to the format, rounded as it is written.
+QUANTIZE_PASSES = ("vector", "vector")
 
 # The ops that reduce each row of their input, so a tile holds whole rows.
 ROW_OPS = NORM_OPS | SOFTMAX_OPS
@@ -133,7 +136,7 @@ def sbuf_bytes(rows, cols, bits, partitions):
 
 
 # The PSUM tiles a GEMM's matmul results rotate through, and those a
-# transposing load's blocks and the translator's single-block transposes
+# transposing load's blocks and the writer's single-block transposes
 # rotate through.
 ACCUMULATORS = 4
 TRANSPOSE_TILES = 4
@@ -204,27 +207,31 @@ def half_bank_blocks(config, bits):
 @dataclass(frozen=True)
 class TrainiumPlacement(Placement):
     """A tiling's placement on a NeuronCore: beside what every backend
-    places, the buffers a flash attention's builder allocates and the
-    regions the translator computes in.
+    places, every buffer a flash attention's builder allocates and the
+    regions the ops of a pass list compute in.
 
     Attributes:
-        buffers: The buffers a flash attention's builder allocates as
-            placed, at every level -- SBUF tiles beside the operands' and
-            the PSUM boxes its matmuls and transposes write: ``(role,
-            shape, dtype, bits, slots, space)`` each, ``dtype`` the one it
-            is allocated at, ``bits`` the width it is stored at (8 for FP8
-            values the graph carries in bfloat16), ``space`` the
-            ``MemoryLevel``, one slot allocated without a slot dim.  Empty
-            for a kernel built from a pass list, whose buffers the list
-            names.
-        scratch: The regions an op computes in beside its operands, SBUF
-            tiles and PSUM boxes: ``(name, shape, dtype, slots, space)``
-            each.  A flash attention's are its builder's; any other
-            kernel's are its pass list's (``Pass.scratch``), as placed.
+        buffers: Every buffer a flash attention's builder allocates, at
+            every level -- its operands' and output's SBUF tiles, the SBUF
+            tiles beside them and the PSUM boxes its matmuls and transposes
+            write: ``(role, shape, dtype, bits, slots, space)`` each,
+            ``dtype`` the one it is allocated at, ``bits`` the width it is
+            stored at (8 for FP8 values the graph carries in bfloat16),
+            ``space`` the ``MemoryLevel``.  Empty for a kernel built from a
+            pass list, whose buffers the list names.
+        scratch: The regions an op of a pass list computes in beside its
+            operands, SBUF tiles and PSUM boxes: ``(name, shape, dtype,
+            slots, space)`` each, its pass list's (``Pass.scratch``), as
+            placed.
+        spread_parts: The partitions a kernel of vector ops cuts its tiles
+            across, row-major (``TrainiumVectorPlanner.row_parts``);
+            ``None`` for a kernel whose tiles keep their rows on the
+            partitions.
     """
 
     buffers: tuple = ()
     scratch: tuple = ()
+    spread_parts: int | None = None
 
 
 def target_engines(target):
@@ -236,6 +243,8 @@ def target_engines(target):
         return LAYER_NORM_PASSES
     if target in RMS_NORM_OPS:
         return RMS_NORM_PASSES
+    if target is torch.ops.quantized_ops.quantize.default:
+        return QUANTIZE_PASSES
     return ("scalar" if target in SCALAR_OPS else "vector",)
 
 
@@ -333,7 +342,7 @@ def spec_bits(spec):
     return get_dtype_width(spec.logical_dtype or spec.dtype)
 
 
-# The relayouts a chain of the translator's only re-maps elements through.
+# The relayouts a chain of the writer's only re-maps elements through.
 CHAIN_RELAYOUTS = (torch.ops.aten.permute.default, torch.ops.aten.view.default)
 
 
@@ -369,6 +378,41 @@ def pass_ops(kernel_pass):
         for node in kernel_pass.graph.nodes
         if node.op == "call_function" and node.target is not operator.getitem
     ]
+
+
+# A transposing load's PSUM box, the activation's and the weight's, and
+# its staging slots, each by the scratch key its pass names it by.
+ACTIVATION_LOAD = "activation_load"
+WEIGHT_LOAD = "weight_load"
+LOAD_STAGING = {
+    ACTIVATION_LOAD: "activation_staging",
+    WEIGHT_LOAD: "weight_staging",
+}
+
+
+def staged_loads(kernel_pass):
+    """Which inputs of ``kernel_pass`` does TensorE transpose as they load?
+    ``(input spec, staging spec, PSUM box spec)`` of each operand of the
+    pass's matmul whose staging slots and PSUM box the planner gave the
+    pass (``TrainiumGemmPlanner``'s load regions): the DMA lands its tile
+    as stored into the staging, then TensorE transposes it through the box
+    into its slot.  Empty for a pass with no matmul or no such load."""
+    regions = dict(kernel_pass.scratch)
+    gemms = [op for op in pass_ops(kernel_pass) if is_gemm_op(op)]
+    if not gemms:
+        return []
+    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
+    found = []
+    for position, role in enumerate((ACTIVATION_LOAD, WEIGHT_LOAD)):
+        staging = regions.get(LOAD_STAGING[role])
+        if staging is None:
+            continue
+        operand = gemms[0].args[position]
+        while operand.op != "placeholder":
+            operand = operand.args[0]
+        spec = kernel_pass.in_specs[placeholders.index(operand)]
+        found.append((getattr(spec, "spec", spec), staging, regions[role]))
+    return found
 
 
 def computes(op):
@@ -461,7 +505,7 @@ def place(op_model, passes, grid, parts=None, spread=False, strips=None):
     for one the sweep moves more than once, one for one it moves once and
     holds.  The staging slots of an operand loaded transposed take that
     operand's count, and any other buffer of the list no DMA moves the
-    tiles its region is made of (its spec's).  The translator must lower
+    tiles its region is made of (its spec's).  The writer must lower
     each MX tile -- a GEMM's operands contract whole chunks
     (``whole_chunks``), a ``quantize_mx``'s results are ``quantizable`` --
     the PSUM boxes must fit PSUM, each slot within a bank (``fits_psum``),
@@ -476,7 +520,7 @@ def place(op_model, passes, grid, parts=None, spread=False, strips=None):
             (``TrainiumVector.row_parts``); ``None`` for rows on the
             partitions.
         spread: The tiles are cut across ``parts``.
-        strips: ``{buffer name: (rows, cols)}`` of a buffer the translator
+        strips: ``{buffer name: (rows, cols)}`` of a buffer the writer
             lays out in other rows than its tile's: a max pool's input,
             each output row's ``kH`` input rows side by side on its
             partition.  ``None`` for none.
@@ -494,11 +538,11 @@ def place(op_model, passes, grid, parts=None, spread=False, strips=None):
     }
     buffers = kernel_buffers(passes)
     # The staging of an operand TensorE transposes on load
-    # (``transposed_load_buffers``) holds a tile per slot of the operand.
+    # (``staged_loads``) holds a tile per slot of the operand.
     staged = {
-        spec.load_buffers.args[0].name: spec
-        for spec in buffers
-        if isinstance(spec, InputSpec) and spec.load_buffers is not None
+        staging.name: spec
+        for kernel_pass in passes
+        for spec, staging, _ in staged_loads(kernel_pass)
     }
 
     def moved_slots(spec):
@@ -536,4 +580,6 @@ def place(op_model, passes, grid, parts=None, spread=False, strips=None):
         return op_model.refuse(PSUM_LIMIT)
     if needed > config.usable_scratchpad_size:
         return op_model.refuse(SBUF_LIMIT)
-    return TrainiumPlacement(slots=slots, scratch=scratch)
+    return TrainiumPlacement(
+        slots=slots, scratch=scratch, spread_parts=parts if spread else None
+    )

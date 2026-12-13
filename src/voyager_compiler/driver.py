@@ -60,11 +60,13 @@ OPTIMIZER = torch.optim.AdamW
 def accelerator_config(args):
     """The config ``--target`` names: Voyager's, built from the compile
     flags, or a Trainium core, its activations between GEMMs row-major
-    under ``--row_major_activations``."""
+    under ``--row_major_activations``, recording only its inputs'
+    references under ``--no_reference``."""
     if args.target in TRAINIUM_TARGETS:
         return replace(
             TRAINIUM_TARGETS[args.target],
             kmajor_activations=not args.row_major_activations,
+            record_references=not args.no_reference,
         )
     return AcceleratorConfig.from_args(args)
 
@@ -245,12 +247,8 @@ def preserved(tensors: Iterable[torch.Tensor]):
 def compile_stages(program: Program, names, dirs, args) -> None:
     """Compile the stages ``names`` of ``program`` in order, each into its
     directory of ``dirs`` (``Program.compile``), each replaying its kernels
-    of ``--replay_decisions`` (``program_decisions``), and run the target's
-    step on each right after it compiles (``Backend.after_compile``:
-    Trainium's translation into NKI, recording every step's result unless
-    ``--no_reference``)."""
+    of ``--replay_decisions`` (``program_decisions``)."""
     decisions = replay_decisions(args)
-    step = program.config.backend().after_compile
     for name in names:
         replay = {}
         if decisions is not None:
@@ -259,18 +257,9 @@ def compile_stages(program: Program, names, dirs, args) -> None:
                 print(f"[replay] program {name}: no recorded kernels")
             else:
                 replay[name] = kernels
-        models = program.compile(
+        program.compile(
             {name: dirs[name]}, replay=replay, **compile_options(args)
         )
-        if step is not None:
-            flat, _ = tree_flatten(program.example_inputs(name))
-            step(
-                program.graphs[name],
-                models[name],
-                dirs[name],
-                flat,
-                not args.no_reference,
-            )
 
 
 def run_programs(program: Program, order: Sequence[str]):

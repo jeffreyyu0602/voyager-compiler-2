@@ -1,7 +1,12 @@
-"""Trainium's activation layout: the activations between matrix-matrix
-GEMMs stored K-major wherever that transposes fewer blocks
-(``normalize_activation_layout``), which Trainium's ``Backend`` runs from
-``transform()`` (``Backend.transform``) when its config asks for it
+"""Trainium's own layouts, which its ``Backend`` runs from ``transform()``
+(``Backend.transform``, ``transform_layouts``): every dense ``conv1d`` a
+``conv2d`` of one row (``conv1d_as_conv2d``), every conv whose windows tile
+its input a GEMM over its regrouped input (``patch_convs_as_gemms``), an
+image's few input channels padded to a partition run
+(``pad_conv_channels``), every dense conv's weight stored contraction-major
+(``store_conv_weights``), and the activations between matrix-matrix GEMMs
+stored K-major wherever that transposes fewer blocks
+(``normalize_activation_layout``) when its config asks for it
 (``TrainiumConfig.kmajor_activations``).
 """
 
@@ -12,6 +17,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 import torch
 from torch.fx import GraphModule, Node
+from torch.nn.modules.utils import _pair
 
 from voyager_compiler.codegen.aten_classifier import is_elementwise_op
 from voyager_compiler.codegen.node_info import (
@@ -20,12 +26,28 @@ from voyager_compiler.codegen.node_info import (
     set_gemm_layout,
     written_buffer,
 )
-from voyager_compiler.codegen.transform.data_layout import constant_view
+from voyager_compiler.codegen.transform.data_layout import (
+    STORED_AS,
+    constant_view,
+)
 from voyager_compiler.export_utils import (
     create_getattr_from_value,
     derived_producer,
 )
-from voyager_compiler.shape_prop import fetch_attr, propagate_shape
+from voyager_compiler.ops import is_conv2d
+from voyager_compiler.shape_prop import (
+    fetch_attr,
+    get_arg_value,
+    propagate_shape,
+)
+
+from .hardware import PARTITIONS
+from .ops import (
+    CONTRACTION_MAJOR_CONV,
+    CONV_WEIGHT_DIMS,
+    RMS_NORM_KMAJOR,
+    SDPA_KMAJOR,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +61,7 @@ SDPA = aten.scaled_dot_product_attention.default
 TWINS = {
     quantized_ops.linear.default: quantized_ops.linear.default,
     aten.matmul.default: quantized_ops.matmul.default,
-    SDPA: quantized_ops.sdpa_kmajor.default,
+    SDPA: SDPA_KMAJOR,
 }
 VIEW_OPS = {
     aten.view.default,
@@ -580,7 +602,7 @@ def _rewrite(
                     weight.value.reshape(-1, 1),
                     derived_producer(weight, torch.reshape, (-1, 1)),
                 )
-        node.target = quantized_ops.rms_norm_kmajor.default
+        node.target = RMS_NORM_KMAJOR
         node.args = (node.args[0], weight, eps)
 
 
@@ -762,7 +784,7 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
     for node in twins:
         transposed = perms.get(node) == _swapped(len(shapes[node]))
         node.target = TWINS[node.target]
-        if node.target is quantized_ops.sdpa_kmajor.default:
+        if node.target is SDPA_KMAJOR:
             node.kwargs = {**node.kwargs, "transpose_output": transposed}
         else:
             set_gemm_layout(
@@ -787,4 +809,274 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
 
     graph.lint()
     model.recompile()
+    return model
+
+
+def _constant_read(node: Node) -> Optional[Tuple[Node, tuple, tuple]]:
+    """Which constant does ``node`` read, and in which form: ``(constant,
+    shape, dims)``, the constant regrouped to ``shape`` and permuted by
+    ``dims``.  ``node`` is the constant's ``get_attr`` itself, read as it
+    is, or the end of a ``constant_view`` of it (``conv1d_as_conv2d``'s).
+    ``None`` when ``node`` is neither."""
+    if node.op == "get_attr":
+        return node, tuple(node.shape), tuple(range(len(node.shape)))
+    if STORED_AS not in node.meta:
+        return None
+    dims = tuple(node.args[1])
+    source = node.args[0]
+    if STORED_AS in source.meta:
+        # The view's regrouping ``reshape``.
+        return source.args[0], tuple(source.args[1]), dims
+    return source, tuple(source.shape), dims
+
+
+def store_conv_weights(model: GraphModule) -> GraphModule:
+    """Read each dense conv's weight contraction-major, ``[in, kH, kW,
+    out]``, which the conv reads as its ``layout`` argument says
+    (``CONTRACTION_MAJOR_CONV``, ``quantized_ops.conv2d``), through a view
+    of the constant (``constant_view``) that asks for it stored so: a tile
+    of it lands with the input channels each tap contracts on the
+    partitions, every tap's output channels beside them.  A depthwise or
+    grouped conv keeps its weight: its taps run per channel.
+
+    Raises:
+        NotImplementedError: A dense conv's weight is no constant of the
+            model, or the conv already takes another layout.
+    """
+    graph = model.graph
+    for conv in list(graph.nodes):
+        if not is_conv2d(conv) or get_arg_value(conv, 6, "groups", 1) != 1:
+            continue
+        weight = conv.args[1]
+        read = _constant_read(weight)
+        if read is None or conv.kwargs.get("layout") not in (None, "nchw"):
+            raise NotImplementedError(
+                f"{conv.name}: a conv weight {weight.name} that is no "
+                "constant of the model, or a conv in another layout"
+            )
+        constant, shape, held = read
+        stored = constant_view(
+            model,
+            constant,
+            shape,
+            tuple(held[axis] for axis in CONV_WEIGHT_DIMS),
+            f"{constant.name}_ihwo",
+        )
+        conv.replace_input_with(weight, stored)
+        conv.target = quantized_ops.conv2d.default
+        conv.kwargs = {**conv.kwargs, "layout": CONTRACTION_MAJOR_CONV}
+        propagate_shape(conv, model)
+    graph.eliminate_dead_code()
+    graph.lint()
+    model.recompile()
+    return model
+
+
+def conv1d_as_conv2d(model: GraphModule) -> GraphModule:
+    """Restate each dense ``conv1d`` as the ``conv2d`` of one row it is, so
+    TensorE runs it as a dense conv: its input and result viewed with a row
+    dim of 1, its weight read ``[out, in, 1, kernel]`` through a view of the
+    constant (``constant_view``).
+
+    Raises:
+        NotImplementedError: A dense ``conv1d``'s weight is no constant of
+            the model, or a grouped ``conv1d``.
+    """
+    graph = model.graph
+    for conv in list(graph.nodes):
+        if conv.target is not aten.conv1d.default:
+            continue
+        if get_arg_value(conv, 6, "groups", 1) != 1:
+            raise NotImplementedError(f"{conv.name}: a grouped conv1d")
+        source, weight = conv.args[:2]
+        if weight.op != "get_attr":
+            raise NotImplementedError(
+                f"{conv.name}: a conv1d weight {weight.name} that is no "
+                "constant of the model"
+            )
+        shape = (*weight.shape[:2], 1, weight.shape[2])
+        row_weight = constant_view(
+            model, weight, shape, tuple(range(len(shape))), weight.name + "_row"
+        )
+        # A row of one: stride and dilation 1, no padding, along it.
+        arguments = [
+            [along, get_arg_value(conv, position, keyword, [default])[0]]
+            for position, keyword, default, along in (
+                (3, "stride", 1, 1),
+                (4, "padding", 0, 0),
+                (5, "dilation", 1, 1),
+            )
+        ]
+        with graph.inserting_before(conv):
+            row = graph.call_function(aten.unsqueeze.default, (source, 2))
+            conv2d = graph.call_function(
+                aten.conv2d.default,
+                (
+                    row,
+                    row_weight,
+                    get_arg_value(conv, 2, "bias", None),
+                    *arguments,
+                ),
+            )
+            result = graph.call_function(aten.squeeze.dim, (conv2d, 2))
+        row.meta["dtype"] = source.meta.get("dtype")
+        for node in (conv2d, result):
+            node.meta["dtype"] = conv.meta.get("dtype")
+        for node in (row, conv2d, result):
+            propagate_shape(node, model)
+        conv.replace_all_uses_with(result)
+        graph.erase_node(conv)
+    graph.eliminate_dead_code()
+    graph.lint()
+    model.recompile()
+    return model
+
+
+def patch_convs_as_gemms(model: GraphModule) -> GraphModule:
+    """Restate each dense conv whose windows tile its input -- stride its
+    kernel, no padding or dilation, its input rows and columns whole
+    windows (a vision transformer's patch embedding) -- as the GEMM it is:
+    its input regrouped ``[batch, positions, in * kH * kW]`` by a view, a
+    permute and a view, which its load moves, then a ``linear`` by its
+    weight read ``[in * kH * kW, out]`` through a view of the constant
+    (``constant_view``), adding its bias, its result's channels moved
+    first and viewed back as the conv's result.
+
+    Raises:
+        NotImplementedError: Such a conv's weight is no constant of the
+            model.
+    """
+    graph = model.graph
+    for conv in list(graph.nodes):
+        if conv.target is not aten.conv2d.default:
+            continue
+        kernel = tuple(conv.args[1].shape[2:])
+        stride = _pair(get_arg_value(conv, 3, "stride", 1))
+        padding = _pair(get_arg_value(conv, 4, "padding", 0))
+        dilation = _pair(get_arg_value(conv, 5, "dilation", 1))
+        batch, channels, height, width = conv.args[0].shape
+        if (
+            get_arg_value(conv, 6, "groups", 1) != 1
+            or kernel == (1, 1)
+            or stride != kernel
+            or any(padding)
+            or dilation != (1, 1)
+            or height % kernel[0]
+            or width % kernel[1]
+        ):
+            continue
+        source, weight = conv.args[:2]
+        if weight.op != "get_attr":
+            raise NotImplementedError(
+                f"{conv.name}: a conv weight {weight.name} that is no "
+                "constant of the model"
+            )
+        kernel_h, kernel_w = kernel
+        rows, cols = height // kernel_h, width // kernel_w
+        depth = channels * kernel_h * kernel_w
+        stored = constant_view(
+            model,
+            weight,
+            (weight.shape[0], depth),
+            (1, 0),
+            f"{weight.name}_patches",
+        )
+        dtype = source.meta.get("dtype")
+        with graph.inserting_before(conv):
+            windows = graph.call_function(
+                aten.reshape.default,
+                (source, [batch, channels, rows, kernel_h, cols, kernel_w]),
+            )
+            patches = graph.call_function(
+                aten.permute.default, (windows, [0, 2, 4, 1, 3, 5])
+            )
+            columns = graph.call_function(
+                aten.reshape.default, (patches, [batch, rows * cols, depth])
+            )
+            product = graph.call_function(
+                quantized_ops.linear.default,
+                (columns, stored, get_arg_value(conv, 2, "bias", None)),
+                {"layout": "xc,ck->xk"},
+            )
+            channels_first = graph.call_function(
+                aten.permute.default, (product, [0, 2, 1])
+            )
+            result = graph.call_function(
+                aten.reshape.default, (channels_first, list(conv.shape))
+            )
+        moved = (windows, patches, columns)
+        made = (product, channels_first, result)
+        for node in moved:
+            node.meta["dtype"] = dtype
+        for node in made:
+            node.meta["dtype"] = conv.meta.get("dtype")
+        for node in moved + made:
+            propagate_shape(node, model)
+        conv.replace_all_uses_with(result)
+        graph.erase_node(conv)
+    graph.eliminate_dead_code()
+    graph.lint()
+    model.recompile()
+    return model
+
+
+def pad_conv_channels(model: GraphModule) -> GraphModule:
+    """Give each dense conv whose input channels are in no whole runs of
+    the partitions (an image's 3) zero channels up to the next run, a
+    ``constant_pad_nd`` of its input, and its weight zero input channels
+    with them: TensorE contracts the channels over whole partition runs.
+
+    Raises:
+        NotImplementedError: Such a conv's weight is no constant of the
+            model.
+    """
+    graph = model.graph
+    for conv in list(graph.nodes):
+        if not is_conv2d(conv) or get_arg_value(conv, 6, "groups", 1) != 1:
+            continue
+        weight = conv.args[1]
+        extra = -weight.shape[1] % PARTITIONS
+        if not extra:
+            continue
+        if weight.op != "get_attr":
+            raise NotImplementedError(
+                f"{conv.name}: channels to pad of a weight {weight.name} "
+                "that is no constant of the model"
+            )
+        values = fetch_attr(model, weight.target)
+        padded_weight = torch.nn.functional.pad(values, (0, 0, 0, 0, 0, extra))
+        source = conv.args[0]
+        with graph.inserting_before(conv):
+            stored = create_getattr_from_value(
+                model, graph, f"{weight.name}_channels", padded_weight
+            )
+            padded = graph.call_function(
+                aten.constant_pad_nd.default,
+                (source, [0, 0, 0, 0, 0, extra], 0.0),
+            )
+        stored.meta["dtype"] = weight.meta.get("dtype")
+        padded.meta["dtype"] = source.meta.get("dtype")
+        for node in (stored, padded):
+            propagate_shape(node, model)
+        conv.args = (padded, stored, *conv.args[2:])
+        propagate_shape(conv, model)
+    graph.eliminate_dead_code()
+    graph.lint()
+    model.recompile()
+    return model
+
+
+def transform_layouts(model: GraphModule, kmajor: bool) -> GraphModule:
+    """Trainium's ``Backend.transform``: every dense ``conv1d`` a ``conv2d``
+    of one row, every conv whose windows tile its input a GEMM, an image's few
+    input channels padded to a partition run, every dense conv's weight
+    contraction-major, then, given
+    ``kmajor`` (``TrainiumConfig.kmajor_activations``), the activations
+    K-major (``normalize_activation_layout``)."""
+    conv1d_as_conv2d(model)
+    patch_convs_as_gemms(model)
+    pad_conv_channels(model)
+    store_conv_weights(model)
+    if kmajor:
+        normalize_activation_layout(model)
     return model

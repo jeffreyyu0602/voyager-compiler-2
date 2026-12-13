@@ -36,6 +36,22 @@ HWIO_TO_OIHW = (3, 2, 0, 1)
 # order) and ``"nhwc"`` (channels last).
 TENSOR_LAYOUTS = ("nchw", "nhwc")
 DEFAULT_TENSOR_LAYOUT = "nchw"
+# Further ``layout`` values of ``quantized_ops.conv2d`` a backend registers
+# (``register_conv_layout``): NCHW feature maps and a dense conv's weight
+# stored otherwise, each the projection from ``[out, in, kH, kW]`` that
+# stores the weight (``weight.permute(dims)``).
+CONV_WEIGHT_LAYOUTS = {}
+
+
+def register_conv_layout(name: str, dims: Tuple[int, ...]) -> None:
+    """Let ``quantized_ops.conv2d`` take ``layout=name``: NCHW feature maps
+    and a dense conv's weight stored as ``[out, in, kH, kW]`` permuted by
+    ``dims``, which the op permutes back to compute."""
+    if name in TENSOR_LAYOUTS:
+        raise ValueError(f"{name}: a feature-map layout already")
+    CONV_WEIGHT_LAYOUTS[name] = tuple(dims)
+
+
 # The layout of a conv2d in einsum-like form, ``"<input>,<weight>-><output>"``:
 # PyTorch's, or channels-last feature maps with HWIO weights, which the
 # pools and the ops connected to the convs then work in too.  A grouped
@@ -176,7 +192,9 @@ NHWC_OP_VARIANTS = {op: _define_nhwc_variant(op) for op in NHWC_LAYOUT_OPS}
 
 # aten's ``conv2d`` on feature maps stored as ``layout`` says, a
 # ``TENSOR_LAYOUTS`` entry: under ``"nhwc"`` the input and result are NHWC
-# and a dense conv's weight is HWIO (a grouped conv's stays OIHW).
+# and a dense conv's weight is HWIO (a grouped conv's stays OIHW); or a
+# registered one (``CONV_WEIGHT_LAYOUTS``), NCHW with the weight stored as
+# it says.
 # ``out_dtype``, when given, is the dtype the convolution is summed in
 # float32 and returned in, as for ``linear`` below.
 _QUANTIZED_OPS_FRAGMENT.define(
@@ -203,12 +221,15 @@ def _conv2d(
     layout=DEFAULT_TENSOR_LAYOUT,
     out_dtype=None,
 ):
-    assert layout in TENSOR_LAYOUTS, layout
+    assert layout in TENSOR_LAYOUTS or layout in CONV_WEIGHT_LAYOUTS, layout
     nhwc = layout == "nhwc"
     if nhwc:
         input = input.permute(NHWC_TO_NCHW)
         if groups == 1:
             weight = weight.permute(HWIO_TO_OIHW)
+    dims = CONV_WEIGHT_LAYOUTS.get(layout)
+    if dims is not None and groups == 1:
+        weight = weight.permute([dims.index(axis) for axis in range(4)])
     if out_dtype is not None:
         input, weight = input.float(), weight.float()
         bias = None if bias is None else bias.float()
@@ -289,64 +310,6 @@ def _matmul(input, other, *, layout=MATMUL_LAYOUT, out_dtype=None):
     return _gemm_in_layout(
         torch.ops.aten.matmul, MATMUL_LAYOUT, input, other, layout, out_dtype
     )
-
-
-# The K-major twins Trainium's ``normalize_activation_layout`` retargets
-# to (``backend/trainium/layout.py``).  The
-# attention twin reads its query and key ``[..., head_dim, tokens]``, its
-# value and mask as aten's, and writes ``[..., tokens, head_dim]``, or
-# ``[..., head_dim, tokens]`` given ``transpose_output``.  The RMS norm twin
-# normalizes ``[..., hidden, tokens]`` over its hidden dim, the second-last,
-# by a ``[hidden, 1]`` weight.
-_QUANTIZED_OPS_FRAGMENT.define(
-    "sdpa_kmajor(Tensor query, Tensor key, Tensor value, "
-    "Tensor? attn_mask=None, float dropout_p=0.0, bool is_causal=False, *, "
-    "float? scale=None, bool enable_gqa=False, bool transpose_output=False) "
-    "-> Tensor"
-)
-_QUANTIZED_OPS_FRAGMENT.define(
-    "rms_norm_kmajor(Tensor input, Tensor? weight=None, float? eps=None) "
-    "-> Tensor"
-)
-
-
-@torch.library.impl(
-    _QUANTIZED_OPS_FRAGMENT, "sdpa_kmajor", "CompositeExplicitAutograd"
-)
-def _sdpa_kmajor(
-    query,
-    key,
-    value,
-    attn_mask=None,
-    dropout_p=0.0,
-    is_causal=False,
-    *,
-    scale=None,
-    enable_gqa=False,
-    transpose_output=False,
-):
-    out = torch.ops.aten.scaled_dot_product_attention(
-        query.mT.contiguous(),
-        key.mT.contiguous(),
-        value,
-        attn_mask,
-        dropout_p,
-        is_causal,
-        scale=scale,
-        enable_gqa=enable_gqa,
-    )
-    return out.mT.contiguous() if transpose_output else out
-
-
-@torch.library.impl(
-    _QUANTIZED_OPS_FRAGMENT, "rms_norm_kmajor", "CompositeExplicitAutograd"
-)
-def _rms_norm_kmajor(input, weight=None, eps=None):
-    hidden = [input.shape[-2]]
-    if weight is not None:
-        weight = weight.reshape(hidden)
-    out = torch.ops.aten.rms_norm(input.mT, hidden, weight, eps)
-    return out.mT.contiguous()
 
 
 def is_conv2d(node) -> bool:
