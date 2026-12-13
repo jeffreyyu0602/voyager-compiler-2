@@ -20,9 +20,11 @@ from voyager_compiler.codegen.aten_classifier import is_elementwise_op
 from voyager_compiler.codegen.node_info import (
     AXES_ARG_INDEX_MAP,
     QUANTIZE_FAMILY_OPS,
+    commutes_with_views,
     is_depthwise_conv,
     is_fully_connected,
     is_nop,
+    is_per_tensor_qdq,
     is_reshape_op,
     quant_param_arg_nodes,
     set_gemm_layout,
@@ -382,10 +384,63 @@ def normalize_conv2d_layout(model: GraphModule):
     return model
 
 
+def _elementwise_operand(node: Node, rank: int) -> Optional[Node]:
+    """Which operand does ``node`` compute each result element from, the
+    operand's element at the same position alone, when it holds the
+    run's tensor of rank ``rank``?  Its one operand of more than one
+    element, when ``node`` is an ATen pointwise op (``commutes_with_views``)
+    whose other operands each hold one element in at most ``rank`` dims, so
+    they broadcast onto any layout of that tensor alike, or a per-tensor
+    quantize or dequantize (``is_per_tensor_qdq``).  None for any other op,
+    and for one whose other operands hold more than one element, which it
+    reads by position."""
+    if not isinstance(getattr(node, "value", None), torch.Tensor):
+        return None
+    if is_per_tensor_qdq(node):
+        return node.args[0]
+    if not commutes_with_views(node):
+        return None
+    operands = [n for n in node.all_input_nodes if n.value.numel() > 1]
+    if len(operands) != 1 or any(
+        n.value.ndim > rank
+        for n in node.all_input_nodes
+        if n is not operands[0]
+    ):
+        return None
+    return operands[0]
+
+
+def _run_from(node: Node, rank: int) -> List[Node]:
+    """The run of ops that starts at ``node``, a ``permute``: each next op
+    is the one reader of the op before it, and is a ``permute``, an op that
+    moves no element (``is_nop``) or one computing each element from its
+    operand's element alone (``_elementwise_operand``).  Only the run's last
+    op may have other readers."""
+    run = [node]
+    while len(run[-1].users) == 1:
+        reader = next(iter(run[-1].users))
+        if not (
+            is_reshape_op(reader)
+            or is_nop(reader)
+            or _elementwise_operand(reader, rank) is run[-1]
+        ):
+            break
+        run.append(reader)
+    return run
+
+
 def eliminate_reshape_with_no_effect(model: GraphModule):
     """Replace each run of reshapes and permutes that leaves every element
-    where it was by one ``reshape``.  A run is replayed on a tensor of
-    element indices.
+    where it was by one ``reshape``, taking the elementwise ops on the run
+    onto its input.
+
+    A run starts at a ``permute`` (``_run_from``) and may pass through ops
+    that compute each element from their operand's element alone
+    (``_elementwise_operand``), which move no element.  Its other ops are
+    replayed on a tensor of element indices, and the longest start of the
+    run after which every index is where it was is replaced: its
+    elementwise ops read the run's input in order, and a ``reshape`` to the
+    shape the run ends at follows the last of them when the shapes differ.
 
     Args:
         model: The graph, its values propagated; rewritten in place.
@@ -393,38 +448,29 @@ def eliminate_reshape_with_no_effect(model: GraphModule):
     Returns:
         ``model``.
     """
+    graph = model.graph
     deleted_nodes = set()
-    for node in list(model.graph.nodes):
+    for node in list(graph.nodes):
         if not is_reshape_op(node) or node in deleted_nodes:
             continue
         # A view of a constant asks for the constant stored in its form.
         if STORED_AS in node.meta:
             continue
 
-        curr_node = node
         input_node = node.all_input_nodes[0]
+        group = _run_from(node, input_node.value.ndim)
+        if len(group) <= 1:
+            continue
 
-        group = []
-        while len(curr_node.users) == 1 and (
-            is_reshape_op(curr_node) or is_nop(curr_node)
-        ):
-            group.append(curr_node)
-            curr_node = next(iter(curr_node.users))
-
-        val = input_node.value
-        orig_x = torch.arange(val.numel(), dtype=torch.int32)
-
-        x = orig_x.reshape(val.shape)
-
+        orig_x = torch.arange(input_node.value.numel(), dtype=torch.int32)
+        x = orig_x.reshape(input_node.value.shape)
         last_valid_idx = -1
-
         for i, gn in enumerate(group):
-            args = torch.fx.graph.map_arg(gn.args, lambda n: x)
-            x = gn.target(*args, **gn.kwargs)
-
+            if is_reshape_op(gn) or is_nop(gn):
+                args = torch.fx.graph.map_arg(gn.args, lambda n: x)
+                x = gn.target(*args, **gn.kwargs)
             if torch.equal(x.reshape(-1), orig_x):
                 last_valid_idx = i
-
         del group[last_valid_idx + 1 :]
 
         if len(group) <= 1:
@@ -432,21 +478,40 @@ def eliminate_reshape_with_no_effect(model: GraphModule):
 
         logger.debug(f"Eliminating reshape group: {[n.name for n in group]}")
 
-        output_shape = group[-1].value.shape
+        last = group[-1]
+        output_shape = last.value.shape
+        readers = list(last.users)
+        result = input_node
+        moves = []
+        for previous, gn in zip([input_node, *group], group):
+            if is_reshape_op(gn) or is_nop(gn):
+                moves.append(gn)
+                continue
+            gn.replace_input_with(previous, result)
+            propagate_shape(gn, model)
+            result = gn
 
-        with model.graph.inserting_before(node):
-            reshape_node = model.graph.call_function(
-                torch.ops.aten.reshape.default,
-                (input_node, output_shape),
+        if result.value.shape != output_shape:
+            # An input read before the run starts may be a placeholder,
+            # which every op follows.
+            anchor = (
+                graph.inserting_before(node)
+                if result is input_node
+                else graph.inserting_after(result)
             )
+            with anchor:
+                reshape_node = graph.call_function(
+                    torch.ops.aten.reshape.default, (result, output_shape)
+                )
+            propagate_shape(reshape_node)
+            reshape_node.meta["dtype"] = last.meta.get("dtype")
+            result = reshape_node
 
-        propagate_shape(reshape_node)
-        reshape_node.meta["dtype"] = group[-1].meta.get("dtype")
+        for reader in readers:
+            reader.replace_input_with(last, result)
 
-        group[-1].replace_all_uses_with(reshape_node)
-
-        for n in reversed(group):
-            model.graph.erase_node(n)
+        for n in reversed(moves):
+            graph.erase_node(n)
             deleted_nodes.add(n)
 
     model.graph.lint()

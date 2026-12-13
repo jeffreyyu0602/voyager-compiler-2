@@ -175,6 +175,8 @@ ROW_TEMP, ALPHA = "row_tmp", "alpha"
 RESIDUAL_QUERY, RESIDUAL_KEY, RESIDUAL_VALUE = "res_q", "res_k", "res_v"
 RESIDUAL_MASK, RESIDUAL_SCORES, RESIDUAL_PROBS = "res_mask", "res_s", "res_p"
 RESIDUAL_CONTEXT, RESIDUAL_MAX = "res_pv", "res_m"
+# The operands whose query heads the GQA fold folds into rows.
+_FOLDED_OPERANDS = ("query", "query_scale")
 
 logger = logging.getLogger(__name__)
 
@@ -513,8 +515,17 @@ class FA3Pipeline(torch.nn.Module):
         puts at its dim, and the landing order composes with that
         permutation.  The offsets then shift by the start of the moves'
         window; a window that steps, or that a padded block is clipped at,
-        is the source instead, a ``voyager.subview`` of the input."""
+        is the source instead, a ``voyager.subview`` of the input.  A
+        folded query's block (``fold_query``) is first addressed in the
+        unfolded query (``_unfolded``), the tile viewed as the whole heads
+        it spans when it holds more than one head's rows."""
         move = self.moves.get(name)
+        if move is not None and self.fold_query and name in _FOLDED_OPERANDS:
+            offsets = self._unfolded(offsets)
+            if self.tq > self.sq_orig:
+                *unit, rows, columns = dst.shape
+                heads = rows // self.sq_orig
+                dst = dst.view([*unit[:-1], heads, self.sq_orig, columns])
         if move is not None:
             order = move.permutation or range(len(offsets))
             stored = [0] * len(offsets)
@@ -538,6 +549,20 @@ class FA3Pipeline(torch.nn.Module):
         voyager.async_load(
             src, dst, offsets, permutation=permutation, padding=padding
         )
+
+    def _unfolded(self, offsets):
+        """Where does the block of the folded query (``q_fold_shape``) at
+        ``offsets`` start in the unfolded one, ``[*batch, heads, sq, d]``?
+        Folded row ``r`` of KV head ``j`` is row ``r % sq`` of query head
+        ``j * g_head + r // sq``; a block holds whole heads' rows or rows
+        of one head (``attention_op_tiling``'s ``head_rows``)."""
+        *batch, row, column = offsets
+        sq = self.sq_orig
+        head = row // sq
+        # A KV head the grid does not step is at offset 0 (``batch_dyn``).
+        if self.nb - 1 in self.batch_dyn:
+            head = batch[-1] * self.g_head + head
+        return [*batch[:-1], head, row % sq, column]
 
     def _load_sweep(self, name, src, slots, slot, coords, tile, pad=False):
         """DMA operand ``name``'s ``tile`` at ``coords``' query block from
@@ -1106,8 +1131,11 @@ class FA3Pipeline(torch.nn.Module):
             for n in ("key_residual", "value_residual", "residual_mask")
         )
         length = k.shape[-2]
+        # The residual query, or the main query read as it (``_load``).
+        query = "query"
         if index["query_residual"] != index["query"]:
-            q = operands[index["query_residual"]]
+            query = "query_residual"
+            q = operands[index[query]]
             if self.g_head > 1:
                 q = q.reshape(self.q_fold_shape)
         if self.mask_fold_shape is not None:
@@ -1125,6 +1153,7 @@ class FA3Pipeline(torch.nn.Module):
         if acc != v.dtype:
             p = self._sram(RESIDUAL_PROBS, [*unit, tq, length], v.dtype)
         return SimpleNamespace(
+            query=query,
             q=q,
             k=k,
             v=v,
@@ -1146,7 +1175,8 @@ class FA3Pipeline(torch.nn.Module):
         and the mask's block, whole along the keys."""
         tq, d, d_pad, length = self.tq, self.d, self.d_pad, res.length
         pad = [0] * (self.nb + 2) if d_pad != d else None
-        voyager.async_load(
+        self._load(
+            res.query,
             res.q,
             get_slot(res.q_slots, slot),
             self._block_address(coords, self.gq, self.grid[self.gq], tq),
@@ -1249,12 +1279,14 @@ class FA3Pipeline(torch.nn.Module):
             )
         # GQA fold: reshape q (and mask) so the shared query heads become extra
         # query rows; the output is reshaped back at the end.
-        if self.fold_query:
+        # A query its loads move is addressed in the tensor they read,
+        # unfolded block by block (``_load``).
+        if self.fold_query and "query" not in self.moves:
             q = q.reshape(self.q_fold_shape)
-            if mx:
-                q_scale = q_scale.reshape(
-                    (*self.q_fold_shape[:-1], q_scale.shape[-1])
-                )
+        if self.fold_query and mx and "query_scale" not in self.moves:
+            q_scale = q_scale.reshape(
+                (*self.q_fold_shape[:-1], q_scale.shape[-1])
+            )
         if mask is not None and self.mask_fold_shape is not None:
             mask = mask.reshape(self.mask_fold_shape)
         grid = self.grid

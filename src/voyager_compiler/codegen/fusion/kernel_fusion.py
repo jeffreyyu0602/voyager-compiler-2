@@ -627,6 +627,65 @@ def _parts_of(linear):
     return [part], None
 
 
+def _split_parts(linear, copied):
+    """The parts of ``linear`` read apart: when its result is read only by
+    slices of its features (the last dim), of one step and equal widths,
+    that cut it into two or more runs one after another, one ``_StackPart``
+    per slice, its weight-side constants cut to the slice's features; else
+    ``None``, also for a stacked linear and one with a weight-side operand
+    computed at run time.  A copy of a slice made for a reader's load
+    (``copied``: copy -> the node it copies) stands for the slice's part.
+    The parts stack as sibling linears do (``_stacking``), so a gated
+    activation's halves (``a, b = linear(x).chunk(2, -1)``) can
+    interleave."""
+    if STACKED_LINEARS_META in linear.meta:
+        return None
+    if _result_feature_dim(linear) != -1:
+        return None
+    whole, _ = _parts_of(linear)
+    if whole is None:
+        return None
+    (whole,) = whole
+    if any(isinstance(operand, Node) for operand in whole.operands.values()):
+        return None
+    rank = linear.value.ndim
+    runs = []
+    for reader in linear.users:
+        if reader in copied:
+            continue
+        if reader.target is not _SLICE or window_step(reader) != 1:
+            return None
+        if get_arg_value(reader, 1, "dim") % rank != rank - 1:
+            return None
+        start = get_arg_value(reader, 2, "start") or 0
+        width = reader.value.shape[-1]
+        runs.append((start, width, reader))
+    runs.sort(key=lambda run: run[0])
+    widths = {width for _, width, _ in runs}
+    starts = [start for start, _, _ in runs]
+    if len(runs) < 2 or len(widths) != 1:
+        return None
+    (width,) = widths
+    if starts != list(range(0, whole.features, width)):
+        return None
+    parts = []
+    for start, _, reader in runs:
+        operands = {}
+        for role, value in whole.operands.items():
+            if value is None:
+                operands[role] = None
+                continue
+            transposed = role in whole.transposed
+            dim = _stored_feature_dim(linear, role, transposed)
+            operands[role] = value.narrow(dim, start, width)
+        parts.append(
+            _StackPart(
+                reader, width, operands, whole.dtypes, {}, whole.transposed
+            )
+        )
+    return parts
+
+
 def _same_operand(first, second):
     """Whether two arguments of sibling linears are the same: one node, or
     constants of equal value, or equal literals."""
@@ -953,6 +1012,8 @@ class _Grouping:
         pending_copies: Each kernel's ``(original, copy)`` of each move
             ``_copied_for`` copied for a take not yet settled
             (``_settle_views``), which a take given back joins again.
+        cats_offered: Whether ``take_host_cats`` has offered each cat no
+            kernel holds to the kernels reading it.
     """
 
     def __init__(self, model, tiler, benchmark, record, stored):
@@ -969,6 +1030,7 @@ class _Grouping:
         self.copied = {}
         self.load_moves_taken = set()
         self.pending_copies = {}
+        self.cats_offered = False
         # Each group search's ``(result, refused)``, by what its trial is
         # built from (``_trial_inputs``).
         self.searches = {}
@@ -1176,19 +1238,46 @@ class _Grouping:
         """Make the data moves and views of ``kernel`` that read one value
         alike -- copies of one move its readers took apart, met again in one
         kernel -- one node, so the kernel loads the value once: the later
-        reads the earlier.  Only a kernel with no views pending a fit check
-        (``without_views``) is joined, as a view given back would then read a
-        node the kernel keeps."""
+        reads the earlier.  A copy no kernel holds (``_copied_for``,
+        ``_own_views``) reads the value its original reads, so moves reading
+        two such copies are alike too; a copy no one reads then goes.  Only
+        a kernel with no views pending a fit check (``without_views``) is
+        joined, as a view given back would then read a node the kernel
+        keeps."""
+
         seen = {}
         for node in list(kernel.nodes):
-            key = _address_key(node, lambda operand: operand)
+            key = _address_key(node, self._host_original)
             if key is None:
                 continue
             first = seen.setdefault(key, node)
             if first is node:
                 continue
             node.replace_all_uses_with(first)
+            unread = list(node.all_input_nodes)
             self._erase(node)
+            while unread:
+                copy = unread.pop()
+                if (
+                    copy in self.copied
+                    and copy not in self.kernel_of
+                    and not copy.users
+                ):
+                    unread += copy.all_input_nodes
+                    self._erase(copy)
+
+    def _host_original(self, node):
+        """The node ``node`` stands for when it is a copy of a move or view
+        (``copied``) that, like its original, no kernel holds: that
+        original, followed through copies of copies, which the commit joins
+        it to (``_join_untaken_copies``); else ``node``."""
+        while (
+            node in self.copied
+            and node not in self.kernel_of
+            and self.copied[node] not in self.kernel_of
+        ):
+            node = self.copied[node]
+        return node
 
     def _erase(self, node):
         """Erase ``node``, which nothing reads, from the model and from
@@ -1791,6 +1880,9 @@ class _Grouping:
         backend_block = self.tiler.model.interleave_block()
         if backend_block is None:
             return None
+        found = [n for k in (first, second) for n in k.nodes if is_gemm_op(n)]
+        if len(found) == 1 and is_linear(found[0]):
+            return self._split_stacking(found[0], nodes, backend_block)
         linears = []
         for kernel in (first, second):
             found = [n for n in kernel.nodes if is_gemm_op(n)]
@@ -1824,6 +1916,33 @@ class _Grouping:
         if block is not None or other_block is not None:
             return None
         return _Stack(tuple(linears), parts + other, None)
+
+    def _split_stacking(self, linear, nodes, backend_block):
+        """The stack that interleaves the parts of ``linear``, the one
+        linear of the group ``nodes``, read apart (``_split_parts``), or
+        ``None``: their readers combine them elementwise, the group reads
+        one of them, and the interleave block (the backend's, a whole
+        number of scale blocks of a block quantize on the combined result)
+        divides their features.  A tile of the stacked linear then holds
+        matching features of every part."""
+        parts = _split_parts(linear, self.copied)
+        if parts is None:
+            return None
+        ends = self._part_ends(parts)
+        by_part = [
+            [end for end, index in ends.items() if index == part]
+            for part in range(len(parts))
+        ]
+        reached = [set().union(*map(_elementwise_reach, e)) for e in by_part]
+        if not set.intersection(*reached):
+            return None
+        interleave = math.lcm(backend_block, *_scale_blocks(list(ends)))
+        if parts[0].features % interleave:
+            return None
+        stack = _Stack((linear,), parts, interleave)
+        if not self._parts_read_inside(stack, nodes):
+            return None
+        return stack
 
     def _stored_apart(self, stack):
         """Why ``stack`` would store a weight a second time, or ``None``:
@@ -2271,8 +2390,15 @@ class _Grouping:
         def read(operand):
             """The copy's node for model node ``operand``: a node already
             copied, else a new input, a constant staying one (the backend
-            passes a constant one-element value whole)."""
+            passes a constant one-element value whole).  A copy no kernel
+            holds of a move or view is the input its original is
+            (``_host_original``), as ``_join_alike`` makes it once the
+            group is adopted."""
             if operand in remap:
+                return remap[operand]
+            original = self._host_original(operand)
+            if original in remap:
+                remap[operand] = remap[original]
                 return remap[operand]
             if is_computed_from_no_input(operand):
                 setattr(root, operand.name, operand.value)
@@ -2281,7 +2407,7 @@ class _Grouping:
                 new = graph.placeholder(operand.name)
             new.meta = dict(operand.meta)
             set_node_value(new, operand.value)
-            remap[operand] = new
+            remap[operand] = remap[original] = new
             return new
 
         def constant(name, value):
@@ -2678,11 +2804,14 @@ class _Grouping:
         ``None`` with the refusal recorded.  The first kernel takes the
         others one at a time, each through its connectors.  A stack of
         linears is rewritten into the model only when its merge is adopted,
-        so a candidate of several kernels whose merge stacks linears before
-        its last kernel joins is not built."""
+        so a candidate of several kernels whose merge stacks two linears
+        before its last kernel joins is not built; a linear's own parts are
+        stacked again at each join."""
         merged = kernels[0]
         for other, between in zip(kernels[1:], connectors):
-            if merged.stack is not None:
+            # A linear's own parts (``_split_stacking``) are stacked again
+            # for the larger group, so the next kernel may join.
+            if merged.stack is not None and len(merged.stack.linears) > 1:
                 self._record_failure(
                     merged.names,
                     other.names,
@@ -2715,7 +2844,11 @@ class _Grouping:
         pass, neither judged nor adopted; ``None`` with the refusal
         recorded."""
         nodes = sorted(
-            (set(first.nodes) | set(second.nodes) | set(connectors))
+            (
+                set(first.nodes)
+                | set(second.nodes)
+                | self._inner_connectors(first, second, connectors, given_back)
+            )
             - set(given_back),
             key=self.order.__getitem__,
         )
@@ -2746,6 +2879,35 @@ class _Grouping:
         if stack is not None:
             merged.copies = self._stack_copies(stack, nodes)
         return merged
+
+    def _inner_connectors(self, first, second, connectors, given_back):
+        """Which of ``connectors`` does the merge of ``first`` and
+        ``second`` hold?  One a side computes into (a producer's result on
+        its way to its reader), and one that feeds a member other than a
+        move the sides' loads hold or give back; a view the two read only
+        through such moves (their shared input) stays outside, read by
+        those loads."""
+        moved = (
+            set(self._held_takes(first))
+            | set(self._held_takes(second))
+            | set(given_back)
+        )
+        inside = set(first.nodes) | set(second.nodes)
+        members = inside - moved
+        kept, grown = set(), True
+        while grown:
+            grown = False
+            for connector in connectors:
+                if connector in kept or connector in moved:
+                    continue
+                fed = any(
+                    i in inside or i in kept for i in connector.all_input_nodes
+                )
+                feeds = any(u in members or u in kept for u in connector.users)
+                if fed or feeds:
+                    kept.add(connector)
+                    grown = True
+        return kept
 
     def _getitems(self, nodes):
         """The ``getitem``s of the multi-output ops among ``nodes``."""
@@ -3815,40 +3977,72 @@ class _Grouping:
     def take_host_cats(self):
         """Have a kernel reading each ``cat`` no kernel holds take it, so
         the kernel loads the cat's pieces into its buffer by DMA and no
-        host op joins them (``Planner._load_outside_pieces``).
+        host op joins them (``Planner._load_outside_pieces``); else the
+        kernel computing all its pieces, which then stores each piece to
+        its run of the cat (``split_at_cat``).
 
         The readers are tried in program order, the first whose kernel
         with the cat passes the structural checks and has a tiling taking
-        it; each refusal is recorded.  A cat no reader's kernel takes, that
-        no kernel reads, or whose dtype no unit takes
+        it, then the pieces' kernel (``_pieces_kernel``); each refusal is
+        recorded.  A cat none of them takes, or whose dtype no unit takes
         (``OpUnit.unsupported_dtype``), stays a host op.
 
         Returns:
             Whether a kernel took a cat.
         """
+        self.cats_offered = True
         taken = False
-        unit_of = self.tiler.config.backend().unit_of
         cats = [
             node
             for node in self.model.graph.nodes
             if node.op == "call_function"
             and node.target is _CAT
             and node not in self.kernel_of
-            and not unit_of(node).unsupported_dtype
         ]
         for cat in cats:
-            readers = sorted(
-                self._through_connectors(cat),
-                key=lambda found: self.order[found[0]],
-            )
-            for reader_node, path in readers:
-                reader = self.kernel_of[reader_node]
-                if reader in self.pinned or reader.attention is not None:
-                    continue
-                if self._take_cat(cat, reader, path):
-                    taken = True
-                    break
+            takers = [
+                (self.kernel_of[node], path)
+                for node, path in self._cat_takers(cat)
+            ]
+            producer = self._pieces_kernel(cat)
+            if producer is not None:
+                takers.append((producer, []))
+            if any(self._take_cat(cat, *taker) for taker in takers):
+                taken = True
         return taken
+
+    def _pieces_kernel(self, cat):
+        """The kernel that computes every piece of ``cat``, neither pinned
+        nor a flash attention, when no unit's dtype rule refuses the cat;
+        ``None`` otherwise."""
+        if self.tiler.config.backend().unit_of(cat).unsupported_dtype:
+            return None
+        makers = {self.kernel_of.get(piece) for piece in cat.args[0]}
+        if len(makers) != 1:
+            return None
+        (kernel,) = makers
+        if kernel is None or kernel in self.pinned:
+            return None
+        return kernel if kernel.attention is None else None
+
+    def _cat_takers(self, cat):
+        """``(kernel node, connectors)`` of each reader ``take_host_cats``
+        offers ``cat``, a cat no kernel holds, in program order: a kernel
+        reading it through connectors, neither pinned nor a flash
+        attention; none when no unit takes its dtype
+        (``OpUnit.unsupported_dtype``)."""
+        if self.tiler.config.backend().unit_of(cat).unsupported_dtype:
+            return []
+        readers = sorted(
+            self._through_connectors(cat),
+            key=lambda found: self.order[found[0]],
+        )
+        return [
+            (node, path)
+            for node, path in readers
+            if self.kernel_of[node] not in self.pinned
+            and self.kernel_of[node].attention is None
+        ]
 
     def take_stored_moves(self):
         """Have each kernel take the data moves behind a value it computes
@@ -3857,13 +4051,17 @@ class _Grouping:
         Layout ops, Stores), on a target whose store moves data
         (``moving_stores``): of each chain of views and permutes from the
         value (``_stored_moves``), the longest part that ends at a permute
-        no kernel reads (``_kernel_reads``: its readers are writes into a
-        buffer, the program's output or host ops) and that the kernel
-        keeps, alike chains (one move read twice, as a cache write and an
-        output) taken together.  A chain only kernels read is their loads'
-        (``take_views``), never a store's.  Run after the loads take their
+        and that the kernel keeps, alike chains (one move read twice, as a
+        cache write and an output) taken together.  The chains are what
+        the consumers left on the host: a kernel reading a move takes it in
+        its load first (``take_views``), so a chain here is read only by
+        writes into a buffer, the program's output, host ops or kernels
+        whose loads refused it.  A part a cat reads that ``take_host_cats``
+        has yet to offer to a kernel is left to that cat's reader
+        (``_read_by_unoffered_cat``).  Run after the loads take their
         moves, so the merges price each kernel with its store, and again
-        after the merges for the kernels they made.
+        after the merges and the cat round, for the kernels they made and
+        the chains they left.
 
         A view of the part that a node outside it also reads is copied for
         the kernel (``_own_views``), so that reader keeps it.  Another
@@ -3896,7 +4094,7 @@ class _Grouping:
                 tried.update(_chain_key(chain) for chain in chains)
                 ends = [i for i, n in enumerate(chains[0]) if is_data_move(n)]
                 for end in reversed(ends):
-                    if any(self._kernel_reads(c[end]) for c in chains):
+                    if any(self._read_by_unoffered_cat(c[end]) for c in chains):
                         continue
                     part = list(
                         dict.fromkeys(
@@ -3957,15 +4155,21 @@ class _Grouping:
             alike.setdefault(_chain_key(chain), []).append(chain)
         return list(alike.values())
 
-    def _kernel_reads(self, value):
-        """Whether a kernel reads ``value``, through the views and data moves
-        of it no kernel holds."""
+    def _read_by_unoffered_cat(self, value):
+        """Whether a cat no kernel holds reads ``value``, through the views
+        and data moves of it no kernel holds, before ``take_host_cats`` has
+        offered it to a kernel that may take it (``_cat_takers``)."""
+        if self.cats_offered:
+            return False
         pending = list(value.users)
         while pending:
             reader = pending.pop()
             if reader in self.kernel_of:
-                return True
-            if is_view(reader) or is_data_move(reader):
+                continue
+            if reader.op == "call_function" and reader.target is _CAT:
+                if self._cat_takers(reader):
+                    return True
+            elif is_view(reader) or is_data_move(reader):
                 pending += list(reader.users)
         return False
 
@@ -4216,8 +4420,9 @@ class _Grouping:
 
     def _take_cat(self, cat, reader, path):
         """Try to have ``reader``, a kernel reading ``cat`` through the
-        connectors ``path``, take the cat and them; returns whether it
-        did, the refusal recorded otherwise."""
+        connectors ``path`` or computing its pieces (``path`` empty), take
+        the cat and them; returns whether it did, the refusal recorded
+        otherwise."""
         side = (cat.name,)
         nodes = set(reader.nodes) | {cat} | set(path)
         nodes = sorted(
@@ -4681,7 +4886,8 @@ def fuse_kernels(
         if grouping.take_host_cats():
             # A kernel that took a cat may now merge with another.
             grouping.merge_while_possible()
-        # A merged kernel may compute a value a cache write reads.
+        # A merged kernel may compute a value a cache write reads, and a
+        # cat left on the host leaves the chains it reads to their stores.
         grouping.take_stored_moves()
         grouping.commit()
         _tile_flash_attentions(module, tiler, record)

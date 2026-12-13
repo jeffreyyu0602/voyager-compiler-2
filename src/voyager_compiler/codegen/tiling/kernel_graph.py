@@ -471,9 +471,66 @@ class StoreMove:
     permutation: tuple
 
 
+def _sink_permutes(kernel):
+    """Move each permute of a value the kernel computes behind the
+    elementwise ops that lead from it to a result, so that it ends the
+    result's chain of moves (``store_moves``): an elementwise op computes
+    each element alike in any dim order.  An op on the way has one operand
+    of more than one element, and every value on the way has one reader;
+    an op with another such operand would need that operand permuted too,
+    and keeps the permute ahead of it, where a pass computes it.
+    """
+    output = next(n for n in kernel.graph.nodes if n.op == "output")
+
+    def tensor_operands(op):
+        return [
+            arg
+            for arg in op.all_input_nodes
+            if math.prod(kernel.shapes[arg]) > 1
+        ]
+
+    for position, result in enumerate(list(kernel.results)):
+        if result in kernel.result_pieces:
+            continue
+        ops, value = [], result
+        while (
+            value.op == "call_function"
+            and is_elementwise_node(value)
+            and len(tensor_operands(value)) == 1
+            and set(value.users) <= {output, *ops[-1:]}
+            and kernel.results.count(value) == (value is result)
+        ):
+            ops.append(value)
+            value = tensor_operands(value)[0]
+        if (
+            not ops
+            or op_name(value) not in PERMUTE_OP_NAMES
+            or len(value.users) != 1
+            or value in kernel.results
+        ):
+            continue
+        order = permutation(value, len(kernel.shapes[value]))
+        undo = inverse_permutation(order)
+        ops[-1].replace_input_with(value, value.args[0])
+        for op in ops:
+            _record(kernel, op, op.value.permute(undo), kernel.logical[op])
+        with kernel.graph.inserting_after(result):
+            moved = kernel.graph.call_function(_PERMUTE, (result, order))
+        _record(
+            kernel, moved, result.value.permute(order), kernel.logical[result]
+        )
+        kernel.results[position] = moved
+        output.args = (tuple(kernel.results),)
+        for facts in (kernel.shapes, kernel.dtypes, kernel.logical):
+            facts.pop(value, None)
+        kernel.graph.erase_node(value)
+
+
 def store_moves(kernel):
     """Have the store of each result of ``kernel`` that is a chain of
-    permutes behind a value the kernel computes do those permutes.
+    permutes behind a value the kernel computes do those permutes, once the
+    permutes ahead of elementwise ops are moved behind them
+    (``_sink_permutes``).
 
     The kernel is rewritten in place: the result becomes the computed value,
     the permutes leave the graph and ``KernelGraph.stored_moves`` records
@@ -489,6 +546,7 @@ def store_moves(kernel):
     Returns:
         ``kernel``.
     """
+    _sink_permutes(kernel)
     output = next(n for n in kernel.graph.nodes if n.op == "output")
     for position, result in enumerate(list(kernel.results)):
         if result in kernel.result_pieces:
@@ -1023,6 +1081,11 @@ def matrix_op_sides(kernel, anchor, ops, ahead, axes, reduction_axis):
 _SLICE = torch.ops.aten.slice.Tensor
 
 
+class _PieceCutsBlock(Exception):
+    """A piece of the cat is no whole number of the blocks a value it
+    narrows holds (``_CatSplit._narrowed``)."""
+
+
 class _CatSplit:
     """A kernel being rewritten with its ``cat`` moved to its results
     (``split_at_cat``).
@@ -1064,20 +1127,16 @@ class _CatSplit:
         holding one element per block of the cat's dim is cut in blocks.
 
         Raises:
-            CannotFuse: The piece is no whole number of blocks, a merge
-                the fusion design leaves unfused.
+            _PieceCutsBlock: The piece is no whole number of blocks: a tile
+                holds whole blocks (fusion README, Special rules,
+                ``quantize_mx``), so the value is not computed piece by
+                piece.
         """
         own = self.kernel.shapes[value][self.dim]
         block = self.extent // own
         start, size = self.starts[piece], self.sizes[piece]
         if self.extent % own or start % block or size % block:
-            raise CannotFuse(
-                f"a piece of {size} elements at {start} of a cat is not a "
-                f"whole number of the blocks of {block} "
-                f"{getattr(value, 'name', value)} holds (decided: fusion "
-                "README, Special rules, quantize_mx)",
-                not_built=True,
-            )
+            raise _PieceCutsBlock
         return start // block, size // block
 
     def _cut(self, value):
@@ -1220,24 +1279,23 @@ class _CatSplit:
 def split_at_cat(kernel):
     """Kernel ``kernel`` with its ``cat`` moved to its results; ``None``
     when it holds none, or its cats cannot move there: several cats, an op
-    behind the cat whose piece is not the op on its operands' pieces, or a
-    result whose piece is a kernel input, which no op of the kernel would
-    compute.  A backend then joins such a cat on chip.
+    behind the cat whose piece is not the op on its operands' pieces, a
+    piece that is no whole number of the blocks a value it narrows holds
+    (a tile holds whole blocks), or a result whose piece is a kernel input,
+    which no op of the kernel would compute.  A backend then joins such a
+    cat on chip, where each tile of the cat holds whole blocks.
 
     Every op behind the cat is elementwise along the cat's dim, so each
     result is computed piece by piece: the ops on the pieces of their
     operands, one piece of the cat at a time.  The new kernel returns each
     result's pieces (``KernelGraph.result_pieces``), which the builder
-    stores to their runs of the result; it reads a kernel input a slice
+    stores to their runs of the result (a piece the cat joins twice from
+    its one tile to each run); it reads a kernel input a slice
     already reads through windows, and a piece of any other as an input of
     its own (``KernelGraph.input_pieces``), loaded from its run of the
     input.
 
     A result ahead of the cat is computed whole and stored whole.
-
-    Raises:
-        CannotFuse: A piece that is no whole number of the blocks a value
-            behind the cat holds: a merge the fusion design leaves unfused.
     """
     cats = [op for op in kernel.ops if op_name(op) == "cat"]
     if len(cats) != 1:
@@ -1283,12 +1341,25 @@ def split_at_cat(kernel):
         for position, result in enumerate(kernel.results):
             if not behind_the_cat(result):
                 continue
-            piece = split.piece(result, index)
+            try:
+                piece = split.piece(result, index)
+                start, _ = split._narrowed(result, index)
+            except _PieceCutsBlock:
+                return None
             if piece.op == "placeholder":
                 return None
+            if piece in new.result_pieces:
+                # A piece the cat joins twice: each run is stored from its
+                # one tile, through a view of it.
+                with new.graph.inserting_after(piece):
+                    view = new.graph.call_function(
+                        _VIEW, (piece, list(new.shapes[piece]))
+                    )
+                _record(new, view, piece.value, new.logical[piece])
+                piece = view
             rank = len(kernel.shapes[result])
             offsets = [0] * rank
-            offsets[split.dim] = split._narrowed(result, index)[0]
+            offsets[split.dim] = start
             new.results.append(piece)
             new.result_pieces[piece] = (
                 position,

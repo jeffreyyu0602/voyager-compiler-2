@@ -470,15 +470,18 @@ def is_prunable_op(node: Node) -> bool:
             return end >= node.args[0].shape[dim]
         return (start is None and end is None) or end == INT64_MAX
 
-    # An expand to sizes of 1 or -1 alone, at its input's rank: one of more
-    # dims (``expand(x, [1, -1, -1])`` of a 2-D ``x``) adds a dim.
+    # An expand at its input's rank to its input's own sizes, each written
+    # out or as -1: one of more dims (``expand(x, [1, -1, -1])`` of a 2-D
+    # ``x``) adds a dim.
     if node.target == torch.ops.aten.expand.default:
         inp = node.args[0]
         val = getattr(inp, "value", inp.meta.get("val"))
         return (
             isinstance(val, torch.Tensor)
             and len(node.args[1]) == val.dim()
-            and all(x == 1 or x == -1 for x in node.args[1])
+            and all(
+                x == -1 or x == size for x, size in zip(node.args[1], val.shape)
+            )
         )
 
     # A pad of zero width on every side keeps its input as it is.
@@ -1022,6 +1025,30 @@ def commutes_with_views(node):
     return (
         is_elementwise_node(node)
         and getattr(node.target, "namespace", None) == "aten"
+    )
+
+
+def is_per_tensor_qdq(node: Node) -> bool:
+    """Is ``node`` a quantize or a dequantize every element of which reads
+    its input's element at its own position and nothing positional else:
+    one scale and at most one zero point of one element, no block, and no
+    seed (a seeded, stochastic rounding draws per position)?  Its lookup
+    tables are indexed by value, not by position."""
+    if node.op != "call_function" or node.target not in (
+        torch.ops.quantized_ops.quantize.default,
+        torch.ops.quantized_ops.dequantize.default,
+    ):
+        return False
+    scale = get_arg_value(node, 1, "scale")
+    zero_point = get_arg_value(node, 2, "zero_point")
+    return (
+        all(
+            not isinstance(value, Node) or math.prod(value.shape) == 1
+            for value in (scale, zero_point)
+        )
+        and get_arg_value(node, 3, "axes") is None
+        and get_arg_value(node, 4, "block_size") is None
+        and get_arg_value(node, 7, "seed") is None
     )
 
 

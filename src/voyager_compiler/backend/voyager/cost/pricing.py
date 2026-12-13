@@ -327,8 +327,9 @@ def _expanded_op(kernel_pass):
         if name in _INTERNAL_STREAMS:
             return node, _INTERNAL_STREAMS[name]
         if name == "quantize_mx":
-            # The codes, the op's last result, have its operand's rank.
-            rank = len(window_of(kernel_pass.out_specs[-1])[0].tile_sizes)
+            # The toolchain names the block axis on the quantize's operand
+            # (``needs_mx_scale_pass``, ``toolchain/Common.h``).
+            rank = _value_rank(kernel_pass, node.args[0])
             axes = get_arg_value(node, 2, "axes")
             if any(axis % rank != rank - 1 for axis in axes):
                 return node, _MX_SCALE_PASS
@@ -374,6 +375,24 @@ def _value_tile(kernel_pass, value):
     if op_name(value) in VIEW_OP_NAMES:
         return tuple(value.args[1])
     return None
+
+
+def _value_rank(kernel_pass, value):
+    """The rank of graph value ``value`` of ``kernel_pass``: its tile's
+    (``_value_tile``), none for a kernel input passed whole, and for an op
+    the pass computes its widest operand's, which its result keeps."""
+    if value.op == "placeholder":
+        placeholders = [
+            n for n in kernel_pass.graph.nodes if n.op == "placeholder"
+        ]
+        if isinstance(kernel_pass.in_specs[placeholders.index(value)], int):
+            return 0
+    sizes = _value_tile(kernel_pass, value)
+    if sizes is not None:
+        return len(sizes)
+    return max(
+        _value_rank(kernel_pass, operand) for operand in value.all_input_nodes
+    )
 
 
 def reads_tiled(kernel_pass, config):

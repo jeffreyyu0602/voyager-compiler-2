@@ -744,11 +744,15 @@ def _fold_copy(model: GraphModule, node: Node) -> None:
     """Make ``copy_(dst, src)``'s producer store into ``dst``.
 
     Folds when ``src`` is a nest's output of ``dst``'s shape and dtype, in
-    the memory ``dst`` lives in, ``dst`` names one run of bytes, which the
-    nest stores as it would its own output, and nothing reads the buffer
-    ``dst`` views, under any name, after that nest starts storing.  The
-    nest may read ``dst`` itself, as an update does: it reads each tile
-    before storing over it.
+    the memory ``dst`` lives in, ``dst`` is its buffer, a contiguous view of
+    it or a window of it (a store writes each element where the window names
+    it, at any stride), and nothing reads or writes the buffer ``dst``
+    views, under any name, between that nest's first store and the copy,
+    other than through a window disjoint from ``dst``
+    (``_disjoint_windows``).  The nest may read ``dst`` itself, as an
+    update does: it reads each tile before storing over it.  ``dst`` and
+    the views it is named through are moved ahead of the nest's first
+    store when they stand after it.
     """
     dst, src = node.args
     storage = _storage_of(src)
@@ -762,19 +766,40 @@ def _fold_copy(model: GraphModule, node: Node) -> None:
         or not isinstance(dst_value, torch.Tensor)
         or value.shape != dst_value.shape
         or value.dtype != dst_value.dtype
-        or not dst_value.is_contiguous()
+        or not (dst_value.is_contiguous() or dst.target is _SUBVIEW)
     ):
         return
     graph = model.graph
     order = {n: i for i, n in enumerate(graph.nodes)}
     first_store = min(storage.users, key=order.__getitem__)
     if any(
-        order[user] > order[first_store]
+        order[first_store] < order[user] < order[node]
+        and (viewed_buffer(user) is not name or store_destination(user))
+        and not _disjoint_windows(name, dst, root)
         for name in names_before_write(root, node)
         for user in name.users
-        if user is not node
     ):
         return
+    # The names ``dst`` is reached through from its buffer, which the nest
+    # must see before its first store.
+    chain = [dst]
+    while chain[0] is not root:
+        chain.insert(0, viewed_buffer(chain[0]))
+    late = [name for name in chain if order[name] > order[first_store]]
+    # A store on the way writes where it stands, and an operand computed
+    # after the first store cannot move ahead of it.
+    if any(store_destination(name) is not None for name in late) or any(
+        order[operand] > order[first_store]
+        for name in late
+        for operand in name.all_input_nodes
+        if operand not in chain
+    ):
+        return
+    scope = first_store.meta.get("scope")
+    for name in late:
+        first_store.prepend(name)
+        if scope is not None:
+            name.meta["scope"] = scope
     _copy_host_views(model, root, first_store)
     _redirect(graph, storage, dst, before=first_store)
     node.replace_all_uses_with(dst)
@@ -784,6 +809,36 @@ def _fold_copy(model: GraphModule, node: Node) -> None:
         source = src.args[0]
         graph.erase_node(src)
         src = source
+
+
+def _static_window(name: Node, root: Node):
+    """``(offsets, sizes)`` of the window of ``root`` that ``name`` names: a
+    unit-step ``subview`` of ``root`` with static bounds, seen through nops;
+    ``None`` for any other name."""
+    while is_nop(name):
+        name = name.args[0]
+    if name.target is not _SUBVIEW or name.args[0] is not root:
+        return None
+    offsets, sizes, strides = name.args[1:4]
+    if any(not isinstance(o, int) for o in offsets) or any(
+        s != 1 for s in strides
+    ):
+        return None
+    return offsets, sizes
+
+
+def _disjoint_windows(first: Node, second: Node, root: Node) -> bool:
+    """Whether the names ``first`` and ``second`` of buffer ``root`` name
+    windows that share no element (``_static_window``): along some dim
+    their runs do not meet."""
+    windows = [_static_window(first, root), _static_window(second, root)]
+    if None in windows:
+        return False
+    (offsets_a, sizes_a), (offsets_b, sizes_b) = windows
+    return any(
+        a + size_a <= b or b + size_b <= a
+        for a, size_a, b, size_b in zip(offsets_a, sizes_a, offsets_b, sizes_b)
+    )
 
 
 def _run_start(model: GraphModule, index: Node, length: int):

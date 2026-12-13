@@ -589,7 +589,7 @@ search prices each tiling under both and keeps the faster.
   on the last step along each grid dim its values do not follow; its results are
   stored on those steps only.
 - A prologue value the kernel returns is written to its output tile, which the
-  matrix pass reads.
+  matrix pass reads, and stored on the last visit of each tile only.
 - A kernel input read with two tile shapes gets one buffer per shape.
 - A weight dequantize rides the matrix pass only on an MVM GEMV, on the weight,
   with its scale grouping a block of output features per reduction position
@@ -674,6 +674,13 @@ One rule for every kernel (`banks.group_buffers`):
 - A group takes its bytes rounded up to whole banks, once per slot of its
   deepest member, as `plan_memory` lays it out.
 - Buffers whose slot bytes overflow the banks do not fit.
+- A kernel input or output takes two slots, so its copy overlaps the compute
+  on the other, or one when its sweep moves a single tile. When the buffers do
+  not fit so, the fewest inputs and outputs take one slot instead, each such
+  placement priced (`grid.one_slot_placements`): the next tile's load waits for
+  the passes reading the current one, and the next tile's writer for the
+  current one's store. An output of a kernel whose stores trail its compute
+  keeps two slots, since its store follows the next step's writer.
 - While the groups need more banks than exist, two merge: of the merges that
   lower the bank count, the one adding the fewest cycles.
 - Ties go to fewer banks, then fewer bytes, then buffer order.

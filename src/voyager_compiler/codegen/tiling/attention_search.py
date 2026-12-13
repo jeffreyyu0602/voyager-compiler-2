@@ -310,15 +310,15 @@ def _divisors_descending(n):
     return [d for d in range(n, 0, -1) if n % d == 0]
 
 
-def attention_op_tiling(node, op, tiler, *, sq_eff, kv_batch, mask_broadcast):
+def attention_op_tiling(node, op, tiler, *, sq_eff, kv_batch, head_rows):
     """The best tiling of a flash-attention node, as its ``TileResult``.
 
     Enumerates the query / key tile lengths that divide the (GQA-folded)
     query rows and the key rows in multiples of ``op.space.unit`` -- a query
     tile within one head when it is causal or its query K-major over its
     tokens (``query_kmajor``), whose heads' tokens are not contiguous, and
-    within one head or spanning whole heads when the group shares its mask
-    (``mask_broadcast``), whose rows it reads per head --
+    within one head or spanning whole heads when it reads its rows head by
+    head (``head_rows``) --
     keeps those ``op`` fits on chip, maps each one's products
     (``_attention_products``, the head padded by ``pad_head``) through
     ``get_tiling`` -- so identical shapes share one search, run
@@ -334,8 +334,10 @@ def attention_op_tiling(node, op, tiler, *, sq_eff, kv_batch, mask_broadcast):
         tiler: The ``Tiler``.
         sq_eff: Query rows after the GQA fold (``plan_gqa_fold``).
         kv_batch: The key / value batch dims, which lead the loop grid.
-        mask_broadcast: The fold's heads share the mask's rows
-            (``GqaFoldPlan.mask_broadcast``).
+        head_rows: A folded query tile reads its rows head by head: the
+            fold's heads share the mask's rows
+            (``GqaFoldPlan.mask_broadcast``), or the query's loads do data
+            moves, which address each head's rows in the tensor they read.
 
     Returns:
         The winning ``TileResult``; its tiling holds no dtypes yet
@@ -364,7 +366,7 @@ def attention_op_tiling(node, op, tiler, *, sq_eff, kv_batch, mask_broadcast):
             continue
         if per_head and sq % tq:
             continue
-        if mask_broadcast and sq % tq and tq % sq:
+        if head_rows and sq % tq and tq % sq:
             continue
         for tkv in _divisors_descending(skv):
             if tkv % unit and tkv != skv:
@@ -493,8 +495,7 @@ def attention_loads(node):
 
     Raises:
         CannotFuse: A move no load of the attention does: on another
-            operand, a pad, a repeat, a view behind the moves, or on the
-            query a grouped-query attention folds into its rows.
+            operand, a pad, a repeat or a view behind the moves.
     """
     if node.op != "call_module":
         inputs = node.all_input_nodes
@@ -507,7 +508,6 @@ def attention_loads(node):
         op for op in kernel.graph.nodes if op.target in FLASH_ATTENTION_OPS
     )
     moves = load_moves(kernel)
-    query, key, _ = attention_shapes(attention)
     loads = {}
     for name, operand in attention_operands(attention).items():
         move = moves.get(operand)
@@ -518,7 +518,7 @@ def attention_loads(node):
                 "computes; a flash attention's kernel only loads"
             )
         if move is not None:
-            unbuilt = _unbuilt_move(name, move, query[:-2] != key[:-2])
+            unbuilt = _unbuilt_move(name, move)
             if unbuilt is not None:
                 raise CannotFuse(
                     f"{attention.name}'s {name} through "
@@ -531,15 +531,11 @@ def attention_loads(node):
     return attention, loads
 
 
-def _unbuilt_move(name, move, folded):
+def _unbuilt_move(name, move):
     """Why the block loads of flash-attention operand ``name`` do not do
-    ``move`` (a ``LoadMove``), or ``None`` when they do.  ``folded``: the
-    attention folds its query heads into rows (``plan_gqa_fold``), which
-    reshapes the query and its scales."""
+    ``move`` (a ``LoadMove``), or ``None`` when they do."""
     if name not in _MOVED_OPERANDS:
         return f"the {name}'s loads do no data move"
-    if folded and name.startswith("query"):
-        return "the query of a grouped-query attention is folded"
     if move.pad is not None:
         return "a pad"
     if move.repeat is not None:
@@ -578,7 +574,8 @@ def tile_attention(node, tiler):
             a grouped-query layout that does not fold (``plan_gqa_fold``).
         RuntimeError: No tiling fits (``attention_op_tiling``).
     """
-    node, _ = attention_loads(node)
+    node, loads = attention_loads(node)
+    query_moved = loads["query"][1] is not None
     model = tiler.model
     query, key, _ = attention_shapes(node)
     value = tuple(node.args[2].value.shape)
@@ -606,7 +603,7 @@ def tile_attention(node, tiler):
         tiler,
         sq_eff=plan.sq_eff,
         kv_batch=plan.kbatch,
-        mask_broadcast=plan.mask_broadcast,
+        head_rows=plan.mask_broadcast or (plan.g_head > 1 and query_moved),
     )
     tiling = replace(result.tiling, acc_dtype=acc_dtype, mask_dtype=mask_dtype)
     return replace(result, tiling=tiling, grid=tuple(tiling.grid))

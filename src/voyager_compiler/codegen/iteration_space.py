@@ -23,9 +23,11 @@ from voyager_compiler.codegen.node_info import (
     is_elementwise_op,
     is_global_pool,
     is_nop,
+    is_per_tensor_qdq,
     is_pooling,
     is_reduction,
     is_reshape_op,
+    is_view,
     is_window,
     moved_dims,
     permutation,
@@ -198,8 +200,6 @@ _SLICE = torch.ops.aten.slice.Tensor
 _CAT = torch.ops.aten.cat.default
 _PAD = torch.ops.aten.constant_pad_nd.default
 _PERMUTE = torch.ops.aten.permute.default
-_QUANTIZE = torch.ops.quantized_ops.quantize.default
-_DEQUANTIZE = torch.ops.quantized_ops.dequantize.default
 _QUANTIZE_MX = torch.ops.quantized_ops.quantize_mx.default
 
 # The shape ops that name their output shape outright.
@@ -309,6 +309,66 @@ def _boundary_shape(value: AddressMap, shape: Shape, node: fx.Node) -> Shape:
     return boundary
 
 
+def _common_refinement(shape: Shape, maps: Sequence[AddressMap]) -> Shape:
+    """The coarsest refinement of ``shape`` in which each of ``maps``,
+    regrouped to it, reads every dim as one digit.
+
+    Regrouped to ``shape``, a map may read a dim as several digits: a group
+    norm's mean ``[N, G]``, read at ``[N, C, H, W]``, reads C as G steps of one
+    each repeated C / G times.  Each place two digits of a dim meet cuts it,
+    after as many elements as the digits inside hold.  The dim splits at every
+    cut of every map, so ``[N, C, H, W]`` becomes ``[N, G, C / G, H, W]``,
+    where the mean and a per-channel weight are plain broadcasts.  A dim whose
+    cuts do not nest (neither count divides the other) stays whole, and a map
+    that does not regroup to ``shape`` cuts nothing: ``_boundary_shape``
+    refuses those maps.
+    """
+    cuts = [set() for _ in shape]
+    for value in maps:
+        try:
+            value = value.reshape(shape)
+        except ValueError:
+            continue
+        for dim_cuts, digits in zip(cuts, value.dims):
+            inner = 1
+            for radix, _ in reversed(digits[1:]):
+                inner *= radix
+                dim_cuts.add(inner)
+    refined = []
+    for extent, dim_cuts in zip(shape, cuts):
+        bounds = [1, *sorted(dim_cuts), extent]
+        if any(outer % inner for inner, outer in zip(bounds, bounds[1:])):
+            refined.append(extent)
+            continue
+        refined += reversed(
+            [outer // inner for inner, outer in zip(bounds, bounds[1:])]
+        )
+    return tuple(refined)
+
+
+def _input_maps(
+    placeholders: Sequence[fx.Node],
+    ends: Sequence[fx.Node],
+    orders: Dict[fx.Node, Tuple[int, ...]],
+) -> list:
+    """The address map of each input at each end of an anchorless group that
+    reads it, the end's dims in loop order (``orders``), as ``_boundaries``
+    checks them.  An input with no map at an end (an op on its way has none)
+    gives none there; ``_boundaries`` refuses it if it checks it."""
+    maps = []
+    for placeholder in placeholders:
+        for end in ends:
+            try:
+                seen = _propagate(placeholder, end, None)
+            except NormalizationError:
+                continue
+            if seen is not None:
+                maps.append(
+                    seen.permute(orders[end]) if end in orders else seen
+                )
+    return maps
+
+
 def _flat_digits(value: AddressMap) -> list:
     """Each digit of ``value`` longer than one, as ``(radix, weight,
     stride)``: ``weight`` is the digit's weight in the row-major flat index
@@ -410,8 +470,10 @@ def _reading(
 
     In loop order (``None``) when ``value`` reads it row-major regrouped to
     the stream's ``shape`` (``_boundary_shape``).  Otherwise in its own
-    order: ``value``'s dims put in address order (``_dim_order``) must read
-    it row-major, and the boundary shape is stated in that order.
+    order: ``value``'s dims, split as the coarsest shape that refines both
+    its shape and ``shape`` (``_split_sizes``) where the split cuts none of
+    its digits, put in address order (``_dim_order``), must read it
+    row-major, and the boundary shape is stated in that order and split.
 
     Raises:
         NormalizationError: Blaming ``node``, if neither reads it.
@@ -419,6 +481,12 @@ def _reading(
     try:
         return _boundary_shape(value, shape, node), None
     except NormalizationError:
+        parts = _split_sizes(value.shape, shape)
+        try:
+            if parts is not None:
+                value = value.reshape([s for part in parts for s in part])
+        except ValueError:
+            pass  # A digit the split cuts: the dims stay whole.
         order = _dim_order(value)
         if order is None or order == tuple(range(len(order))):
             raise
@@ -1174,7 +1242,6 @@ def _input_shapes(
     placeholders: Sequence[fx.Node],
     anchor: Optional[fx.Node],
     ends: Sequence[fx.Node],
-    reduced: Sequence[fx.Node],
     iteration_shape: Shape,
     orders: Dict[fx.Node, Tuple[int, ...]],
 ) -> Dict[str, Tuple[Shape, Shape]]:
@@ -1187,20 +1254,21 @@ def _input_shapes(
     pass whole.  So does an input only values downstream of a reduction
     read: as in Inductor, where a pointwise op after a reduction loads
     each input at its own index, it keeps its traced shape, which
-    ``assign_axes`` lays along the reduced stream's loop.
+    ``assign_axes`` lays along the reduced stream's loop.  An input a
+    stream reads too takes the stream's boundary shape, and a value
+    downstream of a reduction reads it through a reshape to its traced
+    shape (``_rewrite_child``).
 
     Args:
         anchor: The strong anchor, or ``None`` in an anchorless group.
         ends: The values each stream of the iteration shape ends at.
-        reduced: The results downstream of a reduction.
         orders: Each end whose dims run in another order than the loop's
             -> that order (``_end_orders``).
 
     Raises:
         NormalizationError: If an anchor input is read by the tail at
-            another shape or order, an input has no boundary shape or two
-            different readings, or a value downstream of a reduction reads
-            an input a stream of the iteration shape reads too.
+            another shape or order, or an input has no boundary shape or
+            two different readings.
     """
     anchor_inputs = ancestors(anchor)
     quant_tables = set()
@@ -1217,16 +1285,6 @@ def _input_shapes(
         boundaries = _boundaries(
             placeholder, anchor, ends, iteration_shape, orders
         )
-        read_after_reduction = any(
-            _propagate(placeholder, value, anchor) is not None
-            for value in reduced
-        )
-        if boundaries and read_after_reduction:
-            raise NormalizationError(
-                "A value downstream of a reduction reads an input a stream "
-                "of the iteration shape reads too",
-                node=placeholder,
-            )
         if not boundaries:
             continue
         if placeholder in anchor_inputs:
@@ -1912,49 +1970,26 @@ def _join_moved_cats(
 
 
 def _on_input(value: fx.Node) -> bool:
-    """Whether ``value`` is a group input, or a slice, permute or view of
-    one, as a move lifted onto an input reads it."""
-    while value.op == "call_function" and value.target in (
-        _SLICE,
-        _PERMUTE,
-        torch.ops.aten.view.default,
-    ):
+    """Whether ``value`` is a group input, or data moves (``is_data_move``:
+    slices, permutes, pads) and views (``is_view``) of one: the input's load
+    does the moves and the views move to the group's boundary, so a move
+    lifted onto ``value`` is read by that load."""
+    while is_data_move(value) or is_view(value):
         value = value.args[0]
     return value.op in ("placeholder", "get_attr")
-
-
-def _is_per_tensor_qdq(op: fx.Node) -> bool:
-    """Whether ``op`` is a quantize or a dequantize every element of which
-    reads its input's element at its own position and nothing positional
-    else: one scale and at most one zero point of one element, no block,
-    and no seed (a seeded, stochastic rounding draws per position).  Its
-    lookup tables are indexed by value, not by position."""
-    if op.op != "call_function" or op.target not in (_QUANTIZE, _DEQUANTIZE):
-        return False
-    scale = get_arg_value(op, 1, "scale")
-    zero_point = get_arg_value(op, 2, "zero_point")
-    return (
-        all(
-            not isinstance(value, fx.Node) or math.prod(value.shape) == 1
-            for value in (scale, zero_point)
-        )
-        and get_arg_value(op, 3, "axes") is None
-        and get_arg_value(op, 4, "block_size") is None
-        and get_arg_value(op, 7, "seed") is None
-    )
 
 
 def _lift_operands(op: fx.Node):
     """The operands a move behind ``op`` is taken onto when lifted over it,
     or ``None`` when no move lifts over ``op``: every operand of a pointwise
     op a view commutes with (``commutes_with_views``), and the input alone of
-    a per-tensor quantize or dequantize (``_is_per_tensor_qdq``), whose scale
+    a per-tensor quantize or dequantize (``is_per_tensor_qdq``), whose scale
     and tables every element reads alike and so stay as they are."""
     if op.op != "call_function":
         return None
     if commutes_with_views(op):
         return op.all_input_nodes
-    if _is_per_tensor_qdq(op):
+    if is_per_tensor_qdq(op):
         return [op.args[0]]
     return None
 
@@ -2106,9 +2141,9 @@ def _view_lifts_to_inputs(value: fx.Node, shape: Shape) -> bool:
     its elements' layout lets it be viewed so (a permute or a slice of an
     input may not be), or an op a move lifts over (``_lift_operands``) read
     by one op alone, each operand the view is taken onto being a
-    one-element group input, which broadcasts in any shape, or a value of
-    ``value``'s shape, which the view regroups as it does ``value``, that
-    the view reaches the inputs through."""
+    one-element group input, which broadcasts in any shape, or a value that
+    takes the view (``_viewed_operand_shape``) and that the view reaches the
+    inputs through."""
     if _on_input(value):
         try:
             value.value.view(shape)
@@ -2120,14 +2155,141 @@ def _view_lifts_to_inputs(value: fx.Node, shape: Shape) -> bool:
     operands = _lift_operands(value)
     if operands is None or len(value.users) != 1:
         return False
-    return all(
-        (math.prod(arg.shape) == 1 and _on_input(arg))
-        or (
-            tuple(arg.shape) == tuple(value.shape)
-            and _view_lifts_to_inputs(arg, shape)
-        )
-        for arg in operands
-    )
+    for arg in operands:
+        if math.prod(arg.shape) == 1 and _on_input(arg):
+            continue
+        viewed = _viewed_operand_shape(arg, value, shape)
+        if viewed is None or not _view_lifts_to_inputs(arg, viewed):
+            return False
+    return True
+
+
+def _split_sizes(source: Shape, target: Shape) -> Optional[list]:
+    """The sizes each dim of ``source`` splits into in the coarsest shape
+    that refines both ``source`` and ``target``, two shapes of the same
+    elements in row-major order: ``[1, 32, 10240]`` and ``[1, 320, 32, 32]``
+    give ``[(1,), (32,), (10, 32, 32)]``.  ``None`` when no shape refines
+    both: a dim of one ends inside a dim of the other at no multiple of its
+    size."""
+    bounds = set()
+    for shape in (source, target):
+        inner = 1
+        for size in reversed(shape):
+            inner *= size
+            bounds.add(inner)
+    ordered = sorted(bounds)
+    if any(outer % inner for inner, outer in zip(ordered, ordered[1:])):
+        return None
+    parts = []
+    inner = 1
+    for size in reversed(source):
+        outer = inner * size
+        cuts = [inner, *(b for b in ordered if inner < b < outer), outer]
+        parts.append(tuple(reversed([o // i for i, o in zip(cuts, cuts[1:])])))
+        inner = outer
+    return parts[::-1]
+
+
+def _viewed_operand_shape(
+    arg: fx.Node, value: fx.Node, shape: Shape
+) -> Optional[Shape]:
+    """The shape operand ``arg`` of the op computing ``value`` takes when a
+    view of ``value`` as ``shape`` is lifted over the op: ``shape`` for an
+    operand of ``value``'s shape.  An operand ``value`` broadcasts takes it
+    only when ``shape`` splits ``value``'s dims and merges none: each dim it
+    holds whole splits as ``value``'s does, and each it broadcasts along
+    into dims of one, so a group norm's statistics ``[1, 32, 1]`` of
+    ``[1, 32, 10240]`` viewed as ``[1, 32, 10, 32, 32]`` take
+    ``[1, 32, 1, 1, 1]``.  ``None`` when it takes no such view."""
+    operand, full = tuple(arg.shape), tuple(value.shape)
+    if operand == full:
+        return tuple(shape)
+    parts = _split_sizes(full, shape)
+    if parts is None or [s for part in parts for s in part] != list(shape):
+        return None
+    aligned = (1,) * (len(full) - len(operand)) + operand
+    viewed = []
+    for size, whole, part in zip(aligned, full, parts):
+        if size not in (1, whole):
+            return None
+        viewed += part if size == whole else [1] * len(part)
+    return tuple(viewed)
+
+
+def _refined_view_ahead(permute: fx.Node) -> Optional[Shape]:
+    """The shape a view ahead of ``permute`` splits its input into so the
+    permute lifts (``_split_view``), or ``None``.
+
+    ``permute``, a permute that moves elements, must read a view alone that
+    reads alone an op a move lifts over (``_lift_operands``).  A view that
+    merges dims hides the dims the permute reorders from an operand the op
+    broadcasts: a group norm's apply ``(x - mean) * rstd`` on ``[N, G, R]``
+    viewed as ``[N, C, H, W]`` and permuted to channels-last, with ``rstd
+    [N, G, 1]``.  The view's input split to the coarsest shape that refines
+    the view's input and output (``_split_sizes``), ``[N, G, C / G, H, W]``,
+    shows every dim to every operand.  ``None`` when the view merges no dim,
+    when no shape refines both, or when the split does not reach the group's
+    inputs (``_view_lifts_to_inputs``).
+    """
+    if not is_data_move(permute) or permute.target is not _PERMUTE:
+        return None
+    view = permute.args[0]
+    if view.target not in _VIEW_OPS or len(view.users) != 1:
+        return None
+    op = view.args[0]
+    if _on_input(op) or _lift_operands(op) is None:
+        return None
+    parts = _split_sizes(tuple(op.shape), tuple(view.shape))
+    if parts is None:
+        return None
+    refined = tuple(size for part in parts for size in part)
+    if refined == tuple(view.shape) or not _view_lifts_to_inputs(op, refined):
+        return None
+    return refined
+
+
+def _split_view(
+    child: fx.GraphModule, permute: fx.Node, refined: Shape
+) -> None:
+    """Rewrite the view ``permute`` reads as a split of its input into
+    ``refined``, a permute of the runs of ``refined`` each of the view's
+    dims spans, then a view to ``permute``'s result (``_refined_view_ahead``):
+    the split then lifts with the permute behind it
+    (``_lifts_with_its_move``), and the view merging the runs stays behind
+    the lifted op."""
+    graph = child.graph
+    view = permute.args[0]
+    target = tuple(view.shape)
+    # The dims of ``refined`` each dim of the view spans; a dim of one joins
+    # the run it follows.
+    runs, position = [], 0
+    for size in target:
+        run, held = [], 1
+        while position < len(refined) and (
+            held * refined[position] <= size
+            and (held < size or refined[position] == 1)
+        ):
+            held *= refined[position]
+            run.append(position)
+            position += 1
+        runs.append(run)
+    runs[-1] += range(position, len(refined))
+    order = permutation(permute, len(target))
+
+    def add(target_op, args):
+        node = graph.call_function(target_op, args)
+        node.meta["dtype"] = view.meta.get("dtype")
+        propagate_shape(node)
+        return node
+
+    with graph.inserting_before(permute):
+        split = add(_VIEW_OPS[0], (view.args[0], list(refined)))
+        moved = add(_PERMUTE, (split, [d for dim in order for d in runs[dim]]))
+        merged = add(_VIEW_OPS[0], (moved, list(permute.shape)))
+    permute.replace_all_uses_with(merged)
+    graph.erase_node(permute)
+    graph.erase_node(view)
+    _keep_name(moved, permute)
 
 
 def _lifts_with_its_move(view: fx.Node) -> bool:
@@ -2165,7 +2327,8 @@ def _lift_view(child: fx.GraphModule, view: fx.Node) -> None:
             return operand
         if operand in taken:
             return taken[operand]
-        new = graph.call_function(_VIEW_OPS[0], (operand, shape))
+        operand_shape = _viewed_operand_shape(operand, op, shape)
+        new = graph.call_function(_VIEW_OPS[0], (operand, list(operand_shape)))
         new.meta["dtype"] = operand.meta.get("dtype")
         propagate_shape(new)
         taken[operand] = new
@@ -2281,7 +2444,9 @@ def _lift_moves(child: fx.GraphModule) -> int:
     (``_lift_operands``).  A permute of both results of a block quantize
     lifts over it too (``_block_quantize_lifts``), and a view between such
     ops and a move is taken to the inputs ahead of the move
-    (``_lifts_with_its_move``).  A move is lifted only when it reaches the
+    (``_lifts_with_its_move``), first split to the coarsest shape that
+    refines its input and output when it merges dims an operand broadcasts
+    along (``_split_view``).  A move is lifted only when it reaches the
     group's inputs (``_lifts_to_inputs``), or is one of the slices that read
     windows of an op that do not overlap (``_read_by_disjoint_slices``), the
     op has one tensor operand and that operand reaches them; otherwise it
@@ -2326,6 +2491,17 @@ def _lift_moves(child: fx.GraphModule) -> int:
         if view is not None:
             _lift_view(child, view)
             lifted += 1
+            continue
+        split = next(
+            (
+                (node, refined)
+                for node in nodes
+                if (refined := _refined_view_ahead(node)) is not None
+            ),
+            None,
+        )
+        if split is not None:
+            _split_view(child, *split)
             continue
         quantize = next(filter(_block_quantize_lifts, nodes), None)
         if quantize is None:
@@ -2510,7 +2686,8 @@ def normalize_group(
 
     Each fused group runs one loop nest, so every value must be the iteration
     shape, a broadcast of it, a reduction of it, or its blocks.  The iteration
-    shape is the strong anchor's (``_strong_anchor``), else the widest stream's.
+    shape is the strong anchor's (``_strong_anchor``), else the widest stream's
+    split where an input reads a dim of it in pieces (``_common_refinement``).
     A stream ends at each result's core, beneath a trailing relayout or the
     quantize it is picked from, and at the input of each reduction and of each
     per-block pick (``_streams``).  An end may run its dims in another order
@@ -2606,7 +2783,7 @@ def _normalized(
         if node.target in DYNAMIC_QUANTIZE_OPS
     }
 
-    ends, reduced, relayout = _group_streams(child.graph, results, anchor)
+    ends, _, relayout = _group_streams(child.graph, results, anchor)
     if not ends:
         raise NormalizationError(
             "The group has no stream of one iteration shape",
@@ -2615,6 +2792,13 @@ def _normalized(
     iteration_shape = tuple(_anchor_value(anchor, ends).shape)
     placeholders = [n for n in child.graph.nodes if n.op == "placeholder"]
     orders = _end_orders(anchor, ends, placeholders, iteration_shape)
+    if anchor is None:
+        refined = _common_refinement(
+            iteration_shape, _input_maps(placeholders, ends, orders)
+        )
+        if refined != iteration_shape:
+            iteration_shape = refined
+            orders = _end_orders(anchor, ends, placeholders, iteration_shape)
     if anchor is not None:
         streams = [_propagate(anchor, end, anchor) for end in ends]
         if all(stream is None for stream in streams):
@@ -2643,7 +2827,7 @@ def _normalized(
     placeholders = [n for n in child.graph.nodes if n.op == "placeholder"]
     call_args = [arg_of[placeholder] for placeholder in placeholders]
     input_shapes = _input_shapes(
-        placeholders, anchor, ends, reduced, iteration_shape, orders
+        placeholders, anchor, ends, iteration_shape, orders
     )
 
     # The value each placeholder takes once the parent's views run.

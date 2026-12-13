@@ -201,6 +201,12 @@ class OutputSpec:
                      the output tensor, or its piece (``offsets``).
       ``tile_sizes`` per-dim output tile (the grid step for its dims).
       ``index_map``  grid dim each output dim maps to.
+      ``repeat``     grid steps each dim's block holds still for, as an
+                     input's (``InputSpec.repeat``); ``None`` => all ones.
+      ``wrap``       per dim, the block count its block index starts again
+                     after, as an input's (``InputSpec.wrap``): a dim
+                     holding an inner digit of a dim the grid steps as one
+                     (``loop_space.AxisDigit``).  ``None`` => no wrap.
       ``dtype``      output dtype.
       ``num_slots``  the buffer's slot count: unset in a pass list (the
                      kernel's ``Placement.slots`` holds it); the builder sets
@@ -250,6 +256,8 @@ class OutputSpec:
     stored_from: Optional["Window"] = None
     guards: tuple = ()
     permutation: Optional[Tuple[int, ...]] = None
+    repeat: Optional[Tuple[int, ...]] = None
+    wrap: Optional[Tuple[Optional[int], ...]] = None
 
 
 @dataclass(frozen=True)

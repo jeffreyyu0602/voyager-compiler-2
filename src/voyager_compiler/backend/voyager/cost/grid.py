@@ -6,6 +6,7 @@ price is the latency of the program its pass list makes
 (``Cost.passes``), which the reporting estimator times.
 """
 
+import itertools
 import math
 
 from voyager_compiler.codegen.csr import (
@@ -31,6 +32,7 @@ from voyager_compiler.codegen.tiling import (
     buffer_transfers,
     guarded_steps,
     kernel_buffers,
+    shared_output,
     window_loaded_inputs,
     window_of,
     window_stored_outputs,
@@ -80,6 +82,7 @@ __all__ = [
     "SCRATCHPAD_LIMIT",
     "VoyagerGrid",
     "buffer_slots",
+    "one_slot_placements",
     "record_writes",
 ]
 
@@ -94,6 +97,61 @@ def buffer_slots(spec, grid):
     if buffer_transfers(spec, grid) <= 1:
         return 1
     return PING_PONG_SLOTS
+
+
+def one_slot_placements(buffers, slots, lag, place):
+    """The placements of a kernel whose buffers do not fit at ``slots``
+    with the fewest of its ping-ponged inputs and outputs at one slot: every
+    set of that many that ``place`` fits, in buffer order.
+
+    In one slot, an input's next tile is loaded once the passes reading its
+    current tile are done, and an output's next tile is written once its
+    current tile is stored; the sync pass makes that wait and the price
+    charges it.  An output of a kernel whose stores trail its compute
+    (``lag`` above 0) keeps its slots: the builder stores its tile after
+    the next step's passes have written the slot.  An output stored from
+    another output's tile takes that output's slots, so it is not offered.
+
+    Args:
+        buffers: The kernel's buffers (``kernel_buffers``).
+        slots: Each buffer's slot count, by name.
+        lag: Steps the kernel's stores trail its compute.
+        place: Returns the ``Placement`` of the buffers at the slot counts
+            it is given, or ``None`` when they do not fit.
+
+    Returns:
+        The placements; empty when none fits even with every such buffer
+        at one slot.
+    """
+    names = [
+        spec.name
+        for spec in buffers
+        if slots[spec.name] > 1
+        and (
+            isinstance(spec, InputSpec)
+            or (
+                isinstance(spec, OutputSpec)
+                and not lag
+                and shared_output(spec) is None
+            )
+        )
+    ]
+    # One slot each for all of them is the most room the rule gives.
+    if not names or place({**slots, **dict.fromkeys(names, 1)}) is None:
+        return []
+    for count in range(1, len(names) + 1):
+        chosen_slots = (
+            {**slots, **dict.fromkeys(chosen, 1)}
+            for chosen in itertools.combinations(names, count)
+        )
+        placements = [
+            placement
+            for choice in chosen_slots
+            if (placement := place(choice)) is not None
+        ]
+        if placements:
+            return placements
+    return []
 
 
 class VoyagerGrid(OpModel):
@@ -139,8 +197,11 @@ class VoyagerGrid(OpModel):
         runs.  A group takes whole banks: its bytes rounded up to the bank
         size, once per slot of its deepest member, since a ping-ponged
         buffer keeps each slot in its own banks (the layout ``plan_memory``
-        gives it).  The placement's ``tier`` is the number of merges that
-        added cycles, which an unranked grid search keeps lowest.
+        gives it).  When the buffers do not fit so, the fewest inputs and
+        outputs take one slot instead (``one_slot_placements``), the
+        fastest such placement kept.  The placement's ``tier`` is the
+        number of merges that added cycles, which an unranked grid search
+        keeps lowest.
 
         Returns:
             A ``Placement`` naming each group's buffers and every buffer's
@@ -169,6 +230,10 @@ class VoyagerGrid(OpModel):
                 return self.refuse(SCRATCHPAD_LIMIT)
             return Placement(slots=slots)
         placement = self._place(tiling, buffers, passes, sizes, slots)
+        if placement is None:
+            placement = self._with_one_slot(
+                tiling, buffers, passes, sizes, slots
+            )
         if placement is None:
             return self.refuse(SCRATCHPAD_LIMIT)
         return self._with_second_slots(
@@ -210,6 +275,30 @@ class VoyagerGrid(OpModel):
             return None
         groups, tier = grouped
         return Placement(groups, slots, tier)
+
+    def _with_one_slot(self, tiling, buffers, passes, sizes, slots):
+        """The fastest of ``one_slot_placements`` of ``tiling``'s buffers,
+        the earliest on a tie; ``None`` when none fits.
+
+        Args:
+            tiling: The tiling placed.
+            buffers: Its pass list's buffers (``kernel_buffers``).
+            passes: Its pass list.
+            sizes: Each buffer's bytes per slot, by name.
+            slots: Each buffer's slot count, by name, which do not fit.
+        """
+        placements = one_slot_placements(
+            buffers,
+            slots,
+            self.lag,
+            lambda choice: self._place(tiling, buffers, passes, sizes, choice),
+        )
+        if not placements:
+            return None
+        return min(
+            placements,
+            key=lambda placement: self.cost(tiling, placement).latency,
+        )
 
     def _with_second_slots(self, tiling, buffers, passes, placement, sizes):
         """``placement``, or the placement with a second slot for each

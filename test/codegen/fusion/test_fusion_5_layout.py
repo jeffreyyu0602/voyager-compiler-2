@@ -75,6 +75,9 @@ MATRIX_THEN_VECTOR = {("matrix", "every"): 1, ("vector", "every"): 1}
 FEATURES = 128
 # The heads a GEMM's result of WIDTH features is split into: 64 each.
 HEAD_COUNT = 4
+# Heads of a projection whose output SMALL_SCRATCHPAD_BYTES cannot hold in
+# one tile, even with one scratchpad slot per buffer.
+CUT_HEAD_COUNT = 8
 # A row reduced in groups of 4: [rows, 256] to [rows, 64].
 REDUCED_GROUP = 4
 # A [1, 128, 1, 64] input: permute (0, 2, 3, 1) moves its 128 channels last,
@@ -234,11 +237,7 @@ LAYOUTS = [
         "NF4",
         expect={
             "merged": None,
-            "refused": (
-                "legal passes",
-                "whole number of the blocks",
-                "not_built",
-            ),
+            "refused": ("fit", "a pass writes one dense run", "rejected"),
         },
     ),
     # The slice is a window of the tile of ``x`` the relu reads whole, so
@@ -268,12 +267,17 @@ def test_head_split_on_a_projection_cut_along_heads_and_k(tmp_path):
     projection's output features into tiles of one head and its K into
     rounds, the head split stays in its kernel -- the last round's store
     writes each tile in head order -- so the GEMM and the split are one
-    kernel.  The input's quantize stays apart: merged, the kernel's
-    fastest tiling moves more DRAM than the two apart, which the unpriced
-    rule refuses."""
+    kernel.  The projection has enough heads that a tile of all of them
+    does not fit even at one scratchpad slot per buffer.  The input's
+    quantize stays apart: merged, the kernel's fastest tiling moves more
+    DRAM than the two apart, which the unpriced rule refuses."""
     case = Case(
         "R5.3: head split on a projection cut along heads and K",
-        lambda: Gemm(CUT_DEPTH, WIDTH, epilogue=lambda q, y: heads(y, 4)),
+        lambda: Gemm(
+            CUT_DEPTH,
+            CUT_HEAD_COUNT * HEAD_SIZE,
+            epilogue=lambda q, y: heads(y, CUT_HEAD_COUNT),
+        ),
         lambda: (bf16(1, ROWS, CUT_DEPTH),),
         "NF4",
         {
@@ -288,7 +292,7 @@ def test_head_split_on_a_projection_cut_along_heads_and_k(tmp_path):
     split = any(p["runs_when"] != "every step" for p in kernel["passes"])
     # The result tile is the computed value's, [1, rows, heads, head size],
     # which the store writes head-split.
-    head_tiles = HEAD_COUNT // kernel["tile_sizes"]["out"][2]
+    head_tiles = CUT_HEAD_COUNT // kernel["tile_sizes"]["out"][2]
     assert head_tiles > 1 and split, (
         "precondition: the search did not cut the projection along its "
         f"heads and K: grid {kernel['grid']}"
@@ -619,9 +623,8 @@ def transposed_product(q, a, w):
 
 def test_a_transpose_behind_a_matmul_is_read_by_fetch_0(tmp_path):
     """R5.2b: ``relu(matmul(x, w).t())``: the transpose of the product
-    stays in the matmul's kernel and fetch 0 reads it, swapping the last
-    two dims of the stored tile: the matmul and the relu are one kernel, a
-    matrix pass then a vector pass."""
+    moves behind the relu into the store: the matmul and the relu are one
+    kernel, one matrix pass with the relu on its output."""
     case = Case(
         "R5.2b: relu(matmul(x, w).t())",
         lambda: Pointwise(transposed_product),
@@ -630,7 +633,7 @@ def test_a_transpose_behind_a_matmul_is_read_by_fetch_0(tmp_path):
     assert_pattern(
         case.run(tmp_path),
         merged=ALL,
-        passes=("matmul", MATRIX_THEN_VECTOR),
+        passes=("matmul", {("matrix+vector", "every"): 1}),
     )
 
 

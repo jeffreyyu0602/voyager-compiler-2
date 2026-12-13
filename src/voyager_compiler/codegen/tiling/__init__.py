@@ -48,6 +48,7 @@ from voyager_compiler.codegen.tiling.loop_space import (
     held_whole_reason,
     matrix_axes,
     seed_axes_backward,
+    store_views,
 )
 from voyager_compiler.codegen.tiling.matrix_search import (
     MatrixLayer,
@@ -131,6 +132,7 @@ from voyager_compiler.codegen.tiling.traversal import (
     l3_loads,
     l3_order,
     l3_steps,
+    revisit_guards,
     step_classes,
     sweep_cycles,
     tile_counts,
@@ -188,6 +190,7 @@ __all__ = [
     "matrix_axes",
     "pool_window",
     "seed_axes_backward",
+    "store_views",
     "attention_crosses",
     "attention_kv_last",
     "attention_mask_dyn",
@@ -226,6 +229,7 @@ __all__ = [
     "load_moves",
     "matrix_op_followers",
     "matrix_op_sides",
+    "revisit_guards",
     "step_classes",
     "sweep_cycles",
     "tile_counts",

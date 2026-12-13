@@ -56,6 +56,7 @@ from voyager_compiler.codegen.tiling import (
     kernel_buffers,
     kernel_store_lag,
     read_kernel,
+    revisit_guards,
     scratch_slot_moves,
     scratch_steps_per_block,
     shared_output,
@@ -227,6 +228,12 @@ class _BufferedRef:
         # An output whose tile is complete only on the steps its writer
         # runs on (``OutputSpec.guards``) is stored on those alone.
         self.guards = getattr(spec, "guards", ())
+        # An output whose tiles an outer loop revisits is stored on its
+        # last visit alone (``revisit_guards``); its slots still turn on
+        # every finished tile.
+        self.revisits = ()
+        if kind == self._OUT:
+            self.revisits = revisit_guards(spec, grid)
 
     def _block(self, coord, r):
         """The block index a grid coord addresses: every ``r``-th step advances
@@ -354,6 +361,17 @@ class _BufferedRef:
         if holds is False:
             return False
         return condition & holds
+
+    def _on_last_visit(self, condition, grid_index):
+        """``condition`` and, for an output whose tiles an outer loop
+        revisits, ``grid_index`` being on the last visit
+        (``revisit_guards``), the only one stored."""
+        holds = _guard_holds(self.revisits, self.grid, grid_index)
+        if holds is True:
+            return condition
+        if holds is False:
+            return False
+        return holds if condition is True else condition & holds
 
     def _stored_tile(self, slot):
         """The tile a store reads: the output slot ``slot``, or for a
@@ -483,16 +501,25 @@ class _BufferedRef:
         ``out_slot`` to DRAM ``dst`` and return the advanced store counter.
         Unconditional when the output advances every step; otherwise
         store-in-cond so a reduction writes once per output tile (when its
-        block completes or on the last step).
+        block completes or on the last step).  A tile an outer loop
+        revisits is stored on its last visit only.
         """
         if self._advances_every_step():
-            self._store_tile(out_slot, dst, ctx.cur)
+            should_store = self._on_last_visit(True, ctx.cur)
+            if should_store is True:
+                self._store_tile(out_slot, dst, ctx.cur)
+            else:
+                effect_cond(
+                    should_store,
+                    lambda: self._store_tile(out_slot, dst, ctx.cur),
+                )
             return store_count + 1
-        should_store = self._finishes(ctx)
+        finished = self._finishes(ctx)
         effect_cond(
-            should_store, lambda: self._store_tile(out_slot, dst, ctx.cur)
+            self._on_last_visit(finished, ctx.cur),
+            lambda: self._store_tile(out_slot, dst, ctx.cur),
         )
-        return torch.sym_ite(should_store, store_count + 1, store_count)
+        return torch.sym_ite(finished, store_count + 1, store_count)
 
     def store_lagged(self, ctx, dst, store_count):
         """Phase 5 (``lag == 1``) — store the tile that finished on the
@@ -518,7 +545,7 @@ class _BufferedRef:
                 self._finishes(ctx), store_count + 1, store_count
             )
         effect_cond(
-            should_store,
+            self._on_last_visit(should_store, ctx.prev),
             lambda: self._store_tile(self._stored_tile(slot), dst, ctx.prev),
         )
         return next_count

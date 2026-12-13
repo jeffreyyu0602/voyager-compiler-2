@@ -471,7 +471,7 @@ def view_axes(in_shape, in_axes, out_shape, whole_axes, split=False):
         whole_axes: The axes a tiling must hold whole; extended in place.
         split: Whether a dim that is part of a split dim takes the digit
             it holds (set for a view no pass computes: one on a load's
-            path).
+            path or on a store's, ``store_views``).
     """
     # Each dim of the value gets strides of its own, spaced so no two dims'
     # digits merge into one: every digit of the view then names the dim it
@@ -570,6 +570,28 @@ def view_axes(in_shape, in_axes, out_shape, whole_axes, split=False):
             merged.add(entry_axis(in_axes[first]))
         whole_axes |= merged
     return tuple(out_axes)
+
+
+def store_views(kernel):
+    """Which views of ``kernel`` does a result's store copy as they are?
+    Each regroup (a view, a squeeze, an unsqueeze, a ``select`` of a dim of
+    one) in a chain ending at a kernel result, each read by the next alone
+    or as a result: no op reads its tile, which is the tile of the value it
+    regroups, renamed, so it may hold part of a dim it splits
+    (``view_axes``' ``split``)."""
+    output = next(n for n in kernel.graph.nodes if n.op == "output")
+    found = set()
+    for result in kernel.results:
+        chain, value = [], result
+        while (
+            value.op == "call_function"
+            and _is_regroup(kernel, value, op_name(value))
+            and set(value.users) <= {output, *chain[-1:]}
+        ):
+            chain.append(value)
+            value = value.args[0]
+        found.update(chain)
+    return found
 
 
 def _expand_source_axes(source_shape, value_axes):
@@ -765,7 +787,9 @@ def assign_axes(kernel, ops, axes, whole_axes, split=()):
             extended in place.
         whole_axes: The axes a tiling must hold whole (``view_axes``, and
             an axis an op shrinks to one block); extended in place.
-        split: ``seed_axes_backward``'s ``split``.
+        split: The views whose parts of a split dim take the digit they
+            hold (``view_axes``' ``split``), walked either way: those on a
+            load's path, and those on a store's (``store_views``).
 
     Raises:
         CannotFuse: An op that no link reaches from the values the walk
@@ -802,7 +826,7 @@ def assign_axes(kernel, ops, axes, whole_axes, split=()):
                     kernel, value, [op, *pending], axes, whole_axes, split
                 )
         unlabelled = [a for a in _tensor_operands(kernel, op) if a not in axes]
-        _assign_op_axes(kernel, op, axes, whole_axes)
+        _assign_op_axes(kernel, op, axes, whole_axes, op in split)
         # The op named the dims of an operand computed by ops still to
         # walk: they take their axes back from it.
         for operand in unlabelled:
@@ -879,10 +903,11 @@ def _link_result_pieces(kernel, axes):
     return linked
 
 
-def _assign_op_axes(kernel, op, axes, whole_axes):
+def _assign_op_axes(kernel, op, axes, whole_axes, split=False):
     """Record in ``axes`` the axes of the values ``op`` makes, and of each
     of its operands that has none yet, from the operands or results that
-    have them (``assign_axes``)."""
+    have them (``assign_axes``); a view with ``split`` set gives each part
+    of a split dim the digit it holds (``view_axes``)."""
     name = op_name(op)
     operands = _tensor_operands(kernel, op)
     has_rule = (
@@ -924,6 +949,7 @@ def _assign_op_axes(kernel, op, axes, whole_axes):
             axes[source],
             kernel.shapes[op],
             whole_axes,
+            split,
         )
         return
     if name in PERMUTE_OP_NAMES:
@@ -952,8 +978,13 @@ def _assign_op_axes(kernel, op, axes, whole_axes):
     # axes, each dim taking the axis of whichever operand is not 1 there,
     # unless another dim already follows that axis: one axis stepping two
     # dims would cut diagonal blocks, so the dim is held whole and the
-    # operand that steps it is read again.
-    widest = max(known, key=lambda a: len(kernel.shapes[a]))
+    # operand that steps it is read again.  Among operands as wide, one
+    # the kernel computes sets the axes: an operand read again is then a
+    # kernel input loaded again, rather than a value computed again.
+    widest = max(
+        known,
+        key=lambda a: (len(kernel.shapes[a]), not _views_of_input(kernel, a)),
+    )
     reference = list(axes[widest])
     for other in known:
         shape = kernel.shapes[other]
@@ -976,6 +1007,16 @@ def _assign_op_axes(kernel, op, axes, whole_axes):
         axes[value] = align_axes(kernel.shapes[value], reference)
     if name in BLOCK_QUANTIZE_OP_NAMES:
         _hold_single_blocks(kernel, op, results, axes, whole_axes)
+
+
+def _views_of_input(kernel, value):
+    """Whether ``value`` is a kernel input or regroups one through views
+    (``_is_regroup``)."""
+    while value.op == "call_function" and _is_regroup(
+        kernel, value, op_name(value)
+    ):
+        value = value.args[0]
+    return value.op == "placeholder"
 
 
 def _hold_single_blocks(kernel, quantize, results, axes, whole_axes):

@@ -1786,8 +1786,7 @@ class Planner(PassPlanner):
         reduction's later rounds), so every step that reads the cat loads
         its block.  A DMA writes any window, strided or not, so the window
         is the piece's run of the joined dim in every row of the cat's
-        tile.  A carrier then writes no buffer it reads in place: the load
-        lands ahead of its reads.
+        tile.
 
         Raises:
             CannotFuse: No pass reads or writes the cat's buffer, so no
@@ -1828,7 +1827,6 @@ class Planner(PassPlanner):
             for carrier in carriers:
                 for piece, window in windows:
                     carrier.loads.append((piece, cat, window))
-                carrier.in_place = False
 
     # ------------------------------------------------------------------
     # Reductions

@@ -56,6 +56,7 @@ from voyager_compiler.codegen.tiling import (
     reduction_rounds,
     repeated_loads,
     seed_axes_backward,
+    store_views,
     total_extent,
 )
 from voyager_compiler.ops import is_conv2d, is_gemm_op
@@ -98,6 +99,8 @@ _AS_STRIDED = torch.ops.aten.as_strided.default
 _CSR_KWARGS = ("A_indptr", "A_data", "A_indices")
 # ``alpha`` is the product's one-element scale: the operands' global scales.
 _SCALE_KWARGS = ("input_scale", "weight_scale", "alpha")
+# The roles of a matrix op's block scales.
+_BLOCK_SCALE_ROLES = ("input_scale", "weight_scale")
 # How a refusal names a matrix op's operand, by role.
 _OPERAND_NAMES = {"x": "activation", "w": "weight"}
 # The ``GridLimits.whole_from`` choices of a conv on the grid, over ``(out
@@ -443,21 +446,32 @@ class MatrixPlanner(Planner):
                 # The swap an operand's own load folds in.
                 continue
             role = self.operands.get(value)
+            whole_block = move.region is None and move.landed is None
             conv_input = (
                 self.conv
                 and role in ("x", "input_scale")
-                and move.region is None
-                and move.landed is None
+                and whole_block
                 and (move.pad is None or move.pad_value == self._fill(role))
             )
             gemm_operand = not self.conv and role in ("x", "w")
-            if role is not None and not (gemm_operand or conv_input):
+            gemm_scale = (
+                not self.conv
+                and role in _BLOCK_SCALE_ROLES
+                and whole_block
+                and move.pad is None
+            )
+            if role is not None and not (
+                gemm_operand or conv_input or gemm_scale
+            ):
                 name = _OPERAND_NAMES.get(role, f"{role} operand")
-                built = (
-                    "a permute, a repeat or a pad of the conv's own fill"
-                    if self.conv and role in ("x", "input_scale")
-                    else "the swap of its last two dims"
-                )
+                if self.conv and role in ("x", "input_scale"):
+                    built = (
+                        "a permute, a repeat or a pad of the conv's own fill"
+                    )
+                elif not self.conv and role in _BLOCK_SCALE_ROLES:
+                    built = "a permute or a repeat"
+                else:
+                    built = "the swap of its last two dims"
                 raise CannotFuse(
                     f"{value.name} moves kernel input {move.source.name} "
                     f"into the matrix op's {name}; a load of that operand's "
@@ -539,8 +553,15 @@ class MatrixPlanner(Planner):
         assign_axes(kernel, self.prologue, self.axes, self.whole_axes)
         # The ops behind and beside the matrix op in one walk, in graph
         # order: a kernel input a chain beside it reads may take its axes
-        # from an op behind it.
-        assign_axes(kernel, self._split_ops(), self.axes, self.whole_axes)
+        # from an op behind it.  Each part of a dim the views on a store's
+        # path split holds the digit of its axis.
+        assign_axes(
+            kernel,
+            self._split_ops(),
+            self.axes,
+            self.whole_axes,
+            store_views(kernel),
+        )
         # The value a load lands, back from the views behind its moves that
         # the kernel reads it through, each part of a split dim the digit
         # of its axis it holds.
@@ -1047,10 +1068,19 @@ class MatrixPlanner(Planner):
             (1,) * lead + trailing,
             tuple(tile.grid_dims[axis] for axis in batch_dims + dims),
             broadcast + (False,) * len(trailing),
-            name=kernel.names[placeholder],
             dtype=kernel.dtypes[placeholder],
             logical_dtype=kernel.logical[placeholder],
         )
+        move = self.load_moves.get(placeholder)
+        if move is not None:
+            # Block scales their load moves (``_input_load_moves``): the
+            # tile is cut from the input under the moves.
+            spec.name = self.load_move_name(placeholder)
+            spec.source = kernel.names[self._loaded_from(move)]
+            spec.permutation = move.permutation
+            spec.repeat = move.repeat
+            return spec
+        spec.name = kernel.names[placeholder]
         if self.transposed.get(role, False):
             spec.permutation = tuple(last_two_swapped(len(spec.tile_sizes)))
         spec.repeat = self.repeat.get(role)
@@ -1113,6 +1143,10 @@ class MatrixPlanner(Planner):
                 # A conv's input or its scales its load moves is its halo
                 # tile, moved.
                 fixed[value] = self._conv_operand_spec(value, role, tile)
+            elif not self.conv and role in _BLOCK_SCALE_ROLES:
+                # A GEMM's block scales its load moves are the scale tile
+                # the GEMM reads, moved.
+                fixed[value] = self._gemm_operand_spec(value, role, tile)
             else:
                 fixed[value] = self.load_move_spec(value, tile)
         if self.gathered_data is None:

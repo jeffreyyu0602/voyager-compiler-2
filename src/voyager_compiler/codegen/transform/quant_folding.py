@@ -117,6 +117,9 @@ _REPEAT_OPS = (_UNSQUEEZE, _EXPAND, *_REGROUP_OPS)
 
 _SQUEEZES = (torch.ops.aten.squeeze.dim, torch.ops.aten.squeeze.dims)
 
+# The relayout ops that keep a part of their input.
+_CUTS = (_SLICE, torch.ops.aten.select.int)
+
 # The data-movement ops a quantize may be moved across (``_map_block_axes``),
 # called relayout ops here: ops that re-address a tensor's elements without
 # changing any, and the slices, selects and repeats a cache or GQA read takes of
@@ -234,9 +237,30 @@ def _map_block_axes(
     return tuple(restated)
 
 
+def _covers_its_part(node: Node) -> bool:
+    """Whether a quantize moved above relayout ``node`` still quantizes only
+    the elements it did below it.
+
+    Not when ``node`` is a cut (``_CUTS``) of a value another op reads: above
+    it the quantize would cover the parts the other readers take too.  A KV
+    cache is the exception (a write into a buffer, ``_writes_buffer``, or a
+    split cache, ``_is_split_cache``): a quantize reaching it is baked into
+    the cache write and quantizes only the tokens written.
+    """
+    source = node.args[0]
+    return (
+        node.target not in _CUTS
+        or len(source.users) == 1
+        or _writes_buffer(source)
+        or _is_split_cache(node.graph, source)
+    )
+
+
 def _moves_above(src, axes: Tuple[int, ...], block_size: Optional[int]):
-    """Walk up from ``src`` over relayout ops that keep the blocks along
-    ``axes`` whole (``_map_block_axes``) and have no other reader.
+    """Walk up from ``src`` over the relayout ops a quantize may be moved
+    across: ops that keep the blocks along ``axes`` whole
+    (``_map_block_axes``), have no other reader and leave the quantize
+    covering its own part of their input (``_covers_its_part``).
 
     Returns ``(src, path, src_axes)``: the first node not crossed, the ops
     crossed (nearest the start first) and the block axes at ``src``.
@@ -244,7 +268,7 @@ def _moves_above(src, axes: Tuple[int, ...], block_size: Optional[int]):
     path = []
     while len(src.users) == 1:
         above = _map_block_axes(src, axes, block_size)
-        if above is None:
+        if above is None or not _covers_its_part(src):
             break
         path.append(src)
         src, axes = src.args[0], above
@@ -2024,12 +2048,12 @@ def _move_mx_quantize_to_producer(
 
     It crosses the relayout ops feeding it.  Those ops change no element, so
     quantizing above them is the same arithmetic.  It pays in three ways: the
-    producer and the quantize form one kernel, so the narrow value is what goes
-    through DRAM and the relayout ops; above a broadcast fewer elements are
-    quantized; and a quantize that lands on a KV cache is baked into the cache
-    write.  The walk halts at an op the quantization blocks do not survive
-    (``_map_block_axes``), and the quantize stays where none of the three
-    applies.
+    producer and the quantize form one kernel when the producer holds whole
+    blocks, so the narrow value is what goes through DRAM and the relayout
+    ops; above a broadcast fewer elements are quantized; and a quantize that
+    lands on a KV cache is baked into the cache write.  The walk halts at an
+    op it may not cross (``_moves_above``), and the quantize stays where none
+    of the three applies.
 
     The op returns its qparams beside the value (``_OUTPUT_NAMES``): the value
     keeps the relayout ops it was moved over and each qparam gets a replayed
@@ -2058,11 +2082,17 @@ def _move_mx_quantize_to_producer(
 
     # The move is kept only where it pays: onto a compute op (one kernel),
     # across a broadcast (fewer elements quantized), or onto a KV cache (baked).
+    # A block axis holding a partial block is padded between the compute op
+    # and the quantize, which no kernel holds, so the two stay apart.
     # TODO: this check is not robust; kernel fusion, which prices a grouping,
     # should decide it.
+    shape = _shape_of(src)
+    joins_producer = is_compute_op(src) and all(
+        shape[axis] % block_size == 0 for axis in src_axes
+    )
     fold = folds.get(src.target)
     if (
-        not is_compute_op(src)
+        not joins_producer
         and not any(n.target in _BROADCAST_OPS for n in path)
         and not _is_split_cache(graph, src)
         and (fold is None or fold.op is not _QUANTIZE)

@@ -2,7 +2,7 @@ import logging
 import math
 import operator
 import re
-from typing import Dict, List, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -136,13 +136,13 @@ def deduplicate_nodes(model: GraphModule):
 
 
 def remove_prunable_ops(model: GraphModule) -> None:
-    """Delete identity ops — a full ``slice``, a unit ``expand``, a pad of
-    zero width, a same-dtype ``_to_copy`` (see ``is_prunable_op``) — by
-    rewiring each to its input, and each attention nothing reads.
-    They survive fusion (identity ops have users, so dead-code elimination
-    skips them; an attention is tagged nondeterministic for its dropout, so
-    it skips that too); dropping them shrinks the graph every later pass
-    and the bufferizer must walk.
+    """Delete identity ops — a full ``slice``, an ``expand`` to its input's
+    shape, a pad of zero width, a same-dtype ``_to_copy`` (see
+    ``is_prunable_op``) — by rewiring each to its input, and each attention
+    nothing reads.  They survive fusion (identity ops have users, so
+    dead-code elimination skips them; an attention is tagged
+    nondeterministic for its dropout, so it skips that too); dropping them
+    shrinks the graph every later pass and the bufferizer must walk.
     """
     graph = model.graph
     removed = 0
@@ -622,6 +622,56 @@ def drop_empty_cat_operands(model: GraphModule):
         else:
             node.update_arg(0, joined)
     graph.eliminate_dead_code()
+    graph.lint()
+    model.recompile()
+
+
+def _cat_dim(node: Node) -> int:
+    """The dim ``node``, a ``cat``, joins along, counted from the front."""
+    return get_arg_value(node, 1, "dim", 0) % len(node.shape)
+
+
+def flatten_nested_cats(model: GraphModule) -> None:
+    """Join the pieces of each ``cat`` that is a piece of another ``cat``
+    along the same dim straight into the outer one.
+
+    ``cat([a, cat([b, c])])`` becomes ``cat([a, b, c])``, so whatever takes
+    the outer cat's pieces (a kernel's load, a pass writing into the cat's
+    buffer) meets the leaf pieces.  An inner cat other ops read stays for
+    them.  An inner cat whose pieces' dtype differs from the outer cat's is
+    kept as a piece: joining its pieces would change the dtype they are
+    promoted to.
+
+    Args:
+        model: The graph, shape-propagated; rewritten in place.
+    """
+    graph = model.graph
+    inner_cats = set()
+    for node in graph.find_nodes(
+        op="call_function", target=torch.ops.aten.cat.default
+    ):
+        dim = _cat_dim(node)
+        pieces = []
+        for piece in node.args[0]:
+            if (
+                piece.target is torch.ops.aten.cat.default
+                and len(piece.shape) == len(node.shape)
+                and _cat_dim(piece) == dim
+                and all(
+                    p.value.dtype == node.value.dtype for p in piece.args[0]
+                )
+            ):
+                pieces.extend(piece.args[0])
+                inner_cats.add(piece)
+            else:
+                pieces.append(piece)
+        if len(pieces) != len(node.args[0]):
+            node.update_arg(0, pieces)
+    if not inner_cats:
+        return
+    for cat in inner_cats:
+        if not cat.users:
+            graph.erase_node(cat)
     graph.lint()
     model.recompile()
 
@@ -1498,14 +1548,37 @@ def normalize_attention_operands(model: GraphModule) -> GraphModule:
     return model
 
 
-def reshape_vector_activations(model: GraphModule) -> GraphModule:
-    """Read each linear's and matmul's 1-D operand as a matrix.
+def _matrix_shape(node: Node, position: int, shape) -> Optional[List[int]]:
+    """The shape GEMM ``node`` reads a tensor of ``shape`` at operand
+    ``position`` (0, the activation, or 1) in as a matrix, or ``None`` when
+    it reads it as it is; the operand's microscaling scale, which has its
+    leading dims, is read alike.  A 1-D tensor of ``K`` elements is one row
+    ``[1, K]`` as the activation and one column ``[K, 1]`` as a matmul's
+    second operand.  An activation of a GEMM whose second operand is 2-D,
+    which no batch dim pairs with, holds rows along all its leading dims:
+    when more than one of them holds more than one element, it is read
+    ``[rows, K]``."""
+    shape = list(shape)
+    if len(shape) == 1:
+        return [1, shape[0]] if position == 0 else [shape[0], 1]
+    leading = shape[:-1]
+    if (
+        position == 0
+        and node.args[1].value.dim() == 2
+        and sum(size > 1 for size in leading) > 1
+    ):
+        return [math.prod(leading), shape[-1]]
+    return None
 
-    A 1-D first operand of ``K`` elements is reshaped to one row
-    ``[1, K]``, a matmul's 1-D second operand to one column ``[K, 1]``,
-    each with its microscaling scale (``input_scale``, ``weight_scale``);
-    the result is reshaped back to its own shape. Every matrix op thus
-    reaches the planners with a row dim and a column dim.
+
+def reshape_vector_activations(model: GraphModule) -> GraphModule:
+    """Read each linear's and matmul's operands as matrices.
+
+    An operand ``_matrix_shape`` restates (a 1-D operand, an activation
+    whose rows span several dims) is reshaped to its matrix shape, with its
+    microscaling scale (``input_scale``, ``weight_scale``) along, and the
+    result is reshaped back to its own shape.  Every matrix op thus reaches
+    the planners with one row dim and one column dim beside its batch.
 
     Args:
         model: The graph, rewritten in place.
@@ -1529,23 +1602,27 @@ def reshape_vector_activations(model: GraphModule) -> GraphModule:
         reshaped = False
         for position, scale_key in operands:
             operand = node.args[position]
-            if operand.value.dim() != 1:
+            if _matrix_shape(node, position, operand.value.shape) is None:
                 continue
-            if position == 0 and node.kwargs.get("A_data") is not None:
+            if (
+                operand.value.dim() == 1
+                and position == 0
+                and node.kwargs.get("A_data") is not None
+            ):
                 raise NotImplementedError(
                     f"{node.name}: a 1-D activation with an outlier CSR"
                 )
             scale = node.kwargs.get(scale_key)
-            for vector in (operand, scale):
-                if vector is None:
+            for tensor in (operand, scale):
+                # A scale of one element per tensor is read as it is.
+                if tensor is None or tensor.value.dim() == 0:
                     continue
-                length = vector.value.shape[0]
-                matrix = [1, length] if position == 0 else [length, 1]
+                size = _matrix_shape(node, position, tensor.value.shape)
                 with graph.inserting_before(node):
-                    made = graph.call_function(reshape, (vector, matrix))
+                    made = graph.call_function(reshape, (tensor, size))
                 propagate_shape(made, model)
-                made.meta["dtype"] = vector.meta.get("dtype")
-                if vector is operand:
+                made.meta["dtype"] = tensor.meta.get("dtype")
+                if tensor is operand:
                     node.update_arg(position, made)
                 else:
                     node.update_kwarg(scale_key, made)

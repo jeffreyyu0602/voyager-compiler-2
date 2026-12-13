@@ -106,10 +106,7 @@ REDUCTIONS = [
         "R3.1a: a later value reading the main input",
         lambda: Pointwise(lambda q, a, v: F.relu(a + v[:, None]).sum(-1) + v),
         lambda: (bf16(ROWS, WIDTH), bf16(ROWS)),
-        expect={
-            "merged": None,
-            "refused": ("iteration space", "", "not_built"),
-        },
+        expect={"merged": ALL},
     ),
     Case(
         "R3.1c: a value read by a pointwise op and by a reduction",

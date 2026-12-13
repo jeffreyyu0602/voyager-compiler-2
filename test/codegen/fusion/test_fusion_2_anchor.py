@@ -840,7 +840,9 @@ def test_a_full_amax_beside_the_gemm_folds_across_its_steps(tmp_path):
     """R2.11: the amax of all of ``y = x*2`` beside ``l(y)`` (delayed
     scaling's statistic): on a scratchpad that cuts M and N, the amax
     runs on the last N step of each of its tiles and folds its partials
-    across them; one kernel, the amax written once."""
+    across them; the GEMM's kernel holds it, the amax written once.  The
+    ``mul`` stays apart: merged, the kernel moves more DRAM than the two
+    apart, which the unpriced rule refuses."""
 
     def body(q, linears, x):
         y = x * 2
@@ -852,9 +854,15 @@ def test_a_full_amax_beside_the_gemm_folds_across_its_steps(tmp_path):
         rows=FULL_AMAX_ROWS,
         config=accelerator(SCHEMES["BF"], scratchpad_size=FULL_AMAX_SCRATCHPAD),
     ).run(tmp_path)
-    _, m_tiles, n_tiles = gemm_kernel_cut(run, FULL_AMAX_ROWS)
+    (linear,) = ops_of_kind(run, *MATRIX_OPS)
+    kernel = kernel_of(run, linear)
+    tile_rows, tile_features = kernel["tile_sizes"]["out0"]
+    m_tiles = FULL_AMAX_ROWS // tile_rows
+    n_tiles = BESIDE_SIDE // tile_features
     assert m_tiles > 1 and n_tiles > 1, "precondition: M and N not cut"
-    assert_pattern(run, merged=ALL)
+    (absolute,) = ops_of_kind(run, "abs")
+    (amax,) = ops_of_kind(run, "amax")
+    assert_pattern(run, merged=(linear, absolute, amax))
 
 
 def test_a_chain_on_no_reduction_axis_runs_with_the_epilogue(tmp_path):

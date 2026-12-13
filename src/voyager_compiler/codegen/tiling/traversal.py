@@ -20,6 +20,7 @@ import math
 import operator
 
 from voyager_compiler.codegen.tiling.loop_space import gemm_batch_and_rows
+from voyager_compiler.codegen.tiling.pass_list import OutputSpec
 from voyager_compiler.codegen.tiling.runtime_model import (
     GridTiling,
     Loop,
@@ -247,12 +248,36 @@ def store_guards(spec, guards, grid):
     return tuple(guards)
 
 
+def revisit_guards(spec, grid):
+    """On which of the steps output ``spec``'s tile finishes on is it
+    stored, beyond its ``guards``?
+
+    A grid dim the tile does not step along, outer to one it does, comes
+    back to each tile after the others (a quantized input of a matrix op,
+    which every tile of output features reads): each visit writes the tile
+    whole, and only the last one's is stored.
+
+    Returns:
+        ``Pass.guards``-style ``(dim, last index, operator.eq)`` for each
+        such dim of more than one step; ``()`` when there is none.
+    """
+    stepped = [g for g in spec.index_map if g is not None and grid[g] > 1]
+    return tuple(
+        (d, grid[d] - 1, operator.eq)
+        for d in range(max(stepped, default=0))
+        if grid[d] > 1 and d not in spec.index_map
+    )
+
+
 def buffer_transfers(spec, grid):
     """DMAs buffer ``spec`` makes over the whole ``grid``: one per run of
     steps that address the same tile of it.  An output stored only on the
-    last step along the dims its ``guards`` name (``store_guards``) is
-    stored once per run of the grid with those dims held there."""
+    last step along the dims its ``guards`` name (``store_guards``), or
+    the dims that revisit its tiles (``revisit_guards``), is stored once
+    per run of the grid with those dims held there."""
     guarded = _guard_dims(getattr(spec, "guards", ()))
+    if isinstance(spec, OutputSpec):
+        guarded |= _guard_dims(revisit_guards(spec, grid))
     grid = tuple(1 if d in guarded else size for d, size in enumerate(grid))
     repeat = getattr(spec, "repeat", None) or (1,) * len(spec.index_map)
     broadcast = getattr(spec, "is_broadcast", None) or (False,) * len(

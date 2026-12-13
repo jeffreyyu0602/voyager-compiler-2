@@ -225,8 +225,9 @@ class Draft:
         windows: The reads and writes made through a window of the
             buffer: ``{kept value: (offsets, sizes)}``.
         loads: ``(input, kept, (offsets, sizes))`` of each kernel input
-            loaded, before the pass runs, straight into a window of the
-            buffer of ``kept`` (``Pass.loads``).
+            loaded straight into a window of the buffer of ``kept``
+            (``Pass.loads``), on each step the pass runs on, ahead of every
+            pass of the step.
         stream: The backend's own state of the pass as the ops so far
             left it.
         in_place: The pass may write over a buffer it reads whole.
@@ -696,6 +697,7 @@ class PassPlanner:
         results = kernel.results
         position = results.index(value)
         move = kernel.stored_moves.get(value)
+        repeat, wrap, _ = self.digit_blocks(value, tile)
         spec = OutputSpec(
             kernel.shapes[value] if move is None else move.shape,
             self.tile_of(value, tile),
@@ -707,6 +709,8 @@ class PassPlanner:
             result=position,
             logical_dtype=kernel.logical[value],
             permutation=None if move is None else move.permutation,
+            repeat=repeat,
+            wrap=wrap,
         )
         if value in kernel.result_pieces:
             spec.result, spec.offsets, spec.whole = kernel.result_pieces[value]
@@ -749,8 +753,9 @@ class PassPlanner:
         outlier quantize's CSR), also holds its tile to the end of the step.
         A kernel input a pass loads into a window of a value's buffer
         (``Draft.loads``) takes no tile of its own; the load writes that
-        buffer ahead of the pass.  A view of ``view_reads`` takes no buffer
-        either: each pass reading it reads the value it regroups
+        buffer ahead of every pass of the step, so the value holds the
+        buffer from the step's start.  A view of ``view_reads`` takes no
+        buffer either: each pass reading it reads the value it regroups
         (``_read_views_in_place``).
 
         Raises:
@@ -890,11 +895,19 @@ class PassPlanner:
                 return 0, end
             return start, stop
 
+        def held_from(value):
+            """The pass from whose start ``value`` holds its buffer: its
+            first writer, or -1, ahead of every pass, for a value a load
+            writes, since a step issues its window loads before any of its
+            passes runs."""
+            writer = written.get(value, -1)
+            return -1 if (writer, value) in loaded_ahead else writer
+
         # Each buffer's occupancy: ``(first write, last read)`` per value.
         held = {}
 
         def occupy(spec, value):
-            start = written.get(value, -1)
+            start = held_from(value)
             stop = last_read.get(value, end)
             if value in kernel.results or value in holders:
                 stop = end
@@ -940,7 +953,7 @@ class PassPlanner:
                     continue
                 shape, dtype, logical = self._kept_tile(kept, tile)
                 bits = get_dtype_width(logical or dtype)
-                start, stop = index, last_read.get(kept, end)
+                start, stop = held_from(kept), last_read.get(kept, end)
 
                 def fits(spec):
                     return (

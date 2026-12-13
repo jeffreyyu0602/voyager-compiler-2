@@ -4,6 +4,7 @@ import operator
 
 import torch
 import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx import GraphModule, Node, map_arg
 
 from voyager_compiler.codegen.aten_classifier import is_elementwise_op
@@ -14,6 +15,7 @@ from voyager_compiler.codegen.node_info import (
     index_write,
     is_computed_from_no_input,
     is_depthwise_conv,
+    is_elementwise_node,
     operand_kwargs,
     written_back,
     written_buffer,
@@ -913,6 +915,60 @@ def _pad_quantize_mx(model, node, vector_lanes, fold_cache):
                 u.replace_input_with(g, sliced)
 
 
+# The ops that hand an infinite element of their first operand on
+# unchanged whatever finite value they add to it or take from it.
+_ADDS_TO_FIRST = (torch.ops.aten.add.Tensor, torch.ops.aten.sub.Tensor)
+
+
+def _operand_keeping_fill(model, op, fill):
+    """Which operand of ``op`` may a pad of ``op``'s last dim with ``fill``
+    be taken onto instead, so ``op`` computes the padded elements itself?
+
+    ``op`` must be an elementwise op read by one op alone, with one operand
+    of its own shape, the one returned, and every other operand broadcast
+    along the last dim (one element in it), so none of them needs a pad;
+    and it must compute ``fill`` from a ``fill`` element of that operand.
+    That is evaluated when every other operand is a constant ``model``
+    holds; with any other, only an infinite ``fill`` the op adds a value to
+    or takes one from (``_ADDS_TO_FIRST``) is known to stay ``fill``, for
+    every finite value.
+
+    Returns:
+        The operand, or ``None`` when the pad cannot be taken above ``op``.
+    """
+    if (
+        not isinstance(op, Node)
+        or op.op != "call_function"
+        or not is_elementwise_node(op)
+        or len(op.users) != 1
+    ):
+        return None
+    wide = [n for n in op.all_input_nodes if n.shape and n.shape[-1] != 1]
+    if len(wide) != 1 or tuple(wide[0].shape) != tuple(op.shape):
+        return None
+    data = wide[0]
+    constants = {}
+    for operand in op.all_input_nodes:
+        if operand is data:
+            continue
+        if operand.op != "get_attr" or operand.target in state_buffers(model):
+            break
+        value = fetch_attr(model, operand.target)
+        # A stand-in for a constant computed later holds no values yet.
+        if isinstance(value, FakeTensor):
+            break
+        constants[operand] = value
+    else:
+        shape = (*data.shape[:-1], 1)
+        constants[data] = torch.full(shape, fill, dtype=data.value.dtype)
+        args, kwargs = map_arg((op.args, op.kwargs), constants.__getitem__)
+        values = op.target(*args, **kwargs).unique()
+        keeps = values.numel() == 1 and values.item() == fill
+        return data if keeps else None
+    adds = op.target in _ADDS_TO_FIRST and op.args[0] is data
+    return data if adds and math.isinf(fill) else None
+
+
 def pad_softmax_lanes(model, node, vector_lanes):
     """Pad the last dim of softmax or log-softmax ``node``'s input to whole
     ``vector_lanes`` with ``-inf`` and slice its result back: the hardware
@@ -920,28 +976,42 @@ def pad_softmax_lanes(model, node, vector_lanes):
     row's maximum or its sum of exponentials.  A row already whole lane
     groups is left as it is.
 
+    The pad goes above the elementwise ops feeding the softmax that compute
+    ``-inf`` from a ``-inf`` element (``_operand_keeping_fill``), as
+    ``x - max`` does: they compute on the padded row with the softmax, and
+    the pad is done where the row is read.
+
     Args:
         model: The graph module, rewritten in place.
         node: The softmax or log-softmax, over its last dim.
         vector_lanes: Lanes the vector unit computes at once.
     """
-    input = node.args[0]
-    orig = input.shape[-1]
+    fill = float("-inf")
+    orig = node.args[0].shape[-1]
     pad_k = (-orig) % vector_lanes
     if pad_k == 0:
         return
 
     logger.info(f"Padding softmax {node} with {pad_k}")
 
+    # ``reader`` reads the padded tensor; ``crossed`` holds the ops from it
+    # down to the softmax, which compute on the padded row.
+    reader, input = node, node.args[0]
+    crossed = []
+    while (data := _operand_keeping_fill(model, input, fill)) is not None:
+        crossed.insert(0, input)
+        reader, input = input, data
+
     with model.graph.inserting_after(input):
         new_input = model.graph.call_function(
             torch.ops.aten.constant_pad_nd.default,
-            (input, [0, pad_k], float("-inf")),
+            (input, [0, pad_k], fill),
         )
     propagate_shape(new_input)
     new_input.meta["dtype"] = input.meta.get("dtype")
-    node.replace_input_with(input, new_input)
-    propagate_shape(node)
+    reader.replace_input_with(input, new_input)
+    for op in [*crossed, node]:
+        propagate_shape(op)
 
     with model.graph.inserting_after(node):
         slice_node = model.graph.call_function(

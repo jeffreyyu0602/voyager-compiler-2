@@ -101,6 +101,7 @@ from .grid import (
     NO_PASS_LIST,
     SCRATCHPAD_LIMIT,
     buffer_slots,
+    one_slot_placements,
 )
 
 # Output rows the direct path buffers between the array and the scratchpad
@@ -2566,26 +2567,38 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
         which lets the next tile's writer start while this tile's reader
         still holds the first.
         """
-        slots = {
-            spec.name: (
-                1 if isinstance(spec, ScratchSpec) else buffer_slots(spec, grid)
-            )
-            for spec in buffers
-        }
-        # The gather staging ping-pongs exactly when the row pointers do.
-        roles = self.make_passes.roles
-        for name in _GATHER_BUFFERS[:2]:
-            if name in slots:
-                pointers = next(
-                    n for n, role in roles.items() if role == "A_indptr"
+        slots = self._with_gather_staging(
+            {
+                spec.name: (
+                    1
+                    if isinstance(spec, ScratchSpec)
+                    else buffer_slots(spec, grid)
                 )
-                slots[name] = slots[pointers]
+                for spec in buffers
+            }
+        )
         offered = ()
         if self.lag:
             offered = second_slot_candidates(passes, grid, self.lag)
         if not offered:
             return (slots,)
         return slots, {**slots, **dict.fromkeys(offered, PING_PONG_SLOTS)}
+
+    def _with_gather_staging(self, slots):
+        """``slots`` with the gather staging taking the row pointers' slot
+        count: it ping-pongs exactly when they do."""
+        if not any(name in slots for name in _GATHER_BUFFERS[:2]):
+            return slots
+        pointers = next(
+            n
+            for n, role in self.make_passes.roles.items()
+            if role == "A_indptr"
+        )
+        staging = dict.fromkeys(
+            (name for name in _GATHER_BUFFERS[:2] if name in slots),
+            slots[pointers],
+        )
+        return {**slots, **staging}
 
     def _grid_loops(self, tile):
         """The mapping's output loop each grid dim of ``tile`` steps:
@@ -2631,7 +2644,9 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
         has one slot; one a pass on another unit reads may take a second,
         which lets the next tile's writer start while this tile's reader
         still holds the first, and both placements are then offered, the
-        one-slot first, for the search to keep the cheaper.
+        one-slot first, for the search to keep the cheaper.  When none of
+        them fits, the fewest inputs and outputs take one slot instead
+        (``grid.one_slot_placements``), every such placement offered.
 
         A bank cannot be split between groups, so each group rounds up to
         whole banks, once per slot of its deepest member.  Without banks the
@@ -2644,10 +2659,10 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
 
         Returns:
             A ``Placement`` naming each bank group's buffers in layout
-            order and every buffer's slot count, or a tuple of two when a
-            scratch tile may take a second slot.  ``None`` when the tiling
-            has no pass list, does not fit, or its block scales overflow
-            the SpMM unit's buffer.
+            order and every buffer's slot count, or a tuple of several when
+            a scratch tile may take a second slot or several buffers one.
+            ``None`` when the tiling has no pass list, does not fit, or its
+            block scales overflow the SpMM unit's buffer.
         """
         blockings = mapping.loop_blockings
         # TEMPORARY WORKAROUND: veto a tile whose block scales overflow the
@@ -2673,6 +2688,15 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
             placement = self._place(mapping, facts, sizes, choice)
             if placement is not None:
                 placements.append(placement)
+        if not placements:
+            placements = one_slot_placements(
+                facts.buffers,
+                facts.slot_choices[0],
+                self.lag,
+                lambda choice: self._place(
+                    mapping, facts, sizes, self._with_gather_staging(choice)
+                ),
+            )
         if not placements:
             return self.refuse(SCRATCHPAD_LIMIT)
         return placements[0] if len(placements) == 1 else tuple(placements)

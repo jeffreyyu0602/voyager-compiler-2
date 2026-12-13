@@ -21,6 +21,8 @@ from voyager_compiler.codegen import (
     decompose_unsupported_ops,
     deduplicate_nodes,
     drop_empty_cat_operands,
+    eliminate_reshape_with_no_effect,
+    flatten_nested_cats,
     fold_constant_generators,
     functionalize_buffer_writes,
     fuse_kernels,
@@ -199,6 +201,10 @@ def transform(
     split_token_blocked_caches(model, lanes)
     fold_constant_generators(model)
     remove_prunable_ops(model)
+    # A permute the model undoes, around an op that moves no element or
+    # computes each element alone, is a copy no unit needs.
+    eliminate_reshape_with_no_effect(model)
+    flatten_nested_cats(model)
     normalize_attention_operands(model)
     reshape_vector_activations(model)
     read_expands_unexpanded(model, lanes)

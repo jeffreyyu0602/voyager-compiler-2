@@ -49,6 +49,7 @@ from voyager_compiler.codegen.tiling import (
     OutputSpec,
     ScratchSpec,
     kernel_buffers,
+    revisit_guards,
     scratch_slot_moves,
     scratch_steps_per_block,
     shared_output,
@@ -653,13 +654,18 @@ def _step_kinds(
         own = spec.stored_from is None or shared is not None
         if spec.stored_from is None:
             columns[("write", spec.name)] = entry % count
+        # A tile an outer loop revisits is stored on its last visit only.
+        last_visit = _guards_hold_at(
+            revisit_guards(spec, full_grid), grid, index, full_grid
+        )
         # A lagged store takes the tile the step before finished.
         if lag:
             stored = (flat >= 1) & (
                 advances | (_changes(block) & _after(written))
             )
+            stored &= _after(last_visit)
         else:
-            stored = advances | finishes
+            stored = (advances | finishes) & last_visit
         slot = (
             (entry - lag) % count
             if own
