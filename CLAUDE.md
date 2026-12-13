@@ -1,0 +1,326 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with
+code in this repository.
+
+## What this is
+
+The Voyager Compiler lowers **PyTorch models onto Voyager-generated DNN
+accelerators**, and onto Trainium as a second backend. It ingests a model,
+extracts a static graph with PyTorch 2 Export (PT2E), applies custom
+quantization, then lowers through fusion, tiling and bufferization to each
+backend's output: a **Protocol Buffer** IR (`voyager_ir.proto`) for Voyager, NKI
+kernels for Trainium. The FX `GraphModule` stays *executable* throughout, so
+every stage can be numerically verified against the original.
+
+## Environment
+
+- Python ≥ 3.10, pinned deps in `pyproject.toml` (`torch==2.13.0`,
+  `torchao==0.17.0`, `transformers==5.22.2` — versions are load-bearing).
+  Install editable: `pip install -e .`
+- `setup_shell.sh` activates the conda env `myenv`; it `unset DISPLAY` so
+  matplotlib/graphviz run headless.
+- LLM paths download gated HF checkpoints (e.g. `meta-llama/Llama-3.1-8B`) and
+  datasets (`wikitext`) — needs network + HF auth.
+
+## Common commands
+
+**Run the compiler end-to-end:**
+```
+python scripts/compile_model.py <model> <quant+compile flags> --model_output_dir <dir>
+```
+`<model>` names a family in `scripts/models/` (registry in its `__init__.py`): a
+`torchvision.models` name, `bert`, `vit`, `clm` for a causal LM
+(`--stage prefill|decode|training`), or a model built from `test/models/configs`
+with `--random_weights`. `driver.py` calibrates, converts, runs `transform()`
+then `compile()` on each program and writes the backend's output; `--debug`
+compares the compiled programs' outputs with the converted graphs'.
+`--target trn2|trn3` compiles for a Trainium core. Known-good flags per scheme
+are in `test/models/voyager.py` (`SCHEME_ARGS` / `COMMANDS`).
+
+**Compilation CI** (`--check numerics`, the default, passes an entry when it
+compiles, its numerics check holds and its programs form one connected program;
+`--check baseline` replays recorded fusion and tiling decisions and compares
+`model.txt` and predicted cost):
+```
+python test/models/voyager.py <output_dir> --jobs 8 --threads 4
+python test/models/voyager.py <output_dir> --only llama --only resnet18/INT8
+python test/models/voyager.py <output_dir> --check baseline --decisions <dir>
+python test/models/voyager.py --list            # print the argv of each command
+```
+`test/models/trainium.py` is the Trainium CI (see `backend/trainium/README.md`).
+
+**Unit tests** (pytest, CPU only; each compiles end to end through `compile()`):
+```
+python -m pytest test/codegen
+python -m pytest test/codegen/fusion/test_fusion_2_anchor.py -k <name> -s
+```
+
+**Benchmark sweep** (37 prefill + 37 decode Llama design points; the measure for
+any change to the compiler's models or lowering):
+```
+python benchmarks/runner.py          # -> results/<time>-<commit>[-dirty]/
+python benchmarks/claude/gen_diff.py --out <diff>.md \
+    --old <prev>/results.xlsx --new <new>/results.xlsx \
+    --old-tag <parent> --new-tag <commit>
+```
+Each run writes `provenance.txt` before the first compile; check it before
+comparing two runs.
+
+**Formatting:** `python -m black --line-length 80 --target-version py312 <file>`
+
+## Architecture
+
+**The spine is `pipeline.py`:** `transform()` then `compile()`, both in place on
+an FX `GraphModule`. Read it first.
+
+1. **Quantize** (before `transform`): the PT2E flow, `prepare_pt2e` →
+   calibration → `convert_pt2e`, configured by a `Quantizer` built from
+   `QuantizationSpec`s.
+2. **`transform()`**: the graph-level passes in strict order (decompose, fold
+   quantize/dequantize, pad, layout, the backend's own rewrite). No fusion and
+   no tiling.
+3. **`compile()`**: `fuse_kernels` groups kernels and searches each one's
+   tiling, `bufferize_graph` builds each kernel as a loop nest, then the
+   backend's `Backend.emit` writes the output. Voyager's `emit` runs memory
+   planning, sync and `model.txt`; Trainium's writes NKI.
+
+**Packages.** Each exposes its API from its `__init__.py`; import from the
+package, not the module inside it.
+- `quantization/`: PT2E flow, fake-quant ops, quantizers, `Program`.
+- `ops/`: the `quantized_ops` torch.library. Importing it registers the ops; the
+  root `__init__.py` does that first.
+- `codegen/`: the shared lowering, by stage: `transform/`, `fusion/`, `tiling/`
+  (the backend-neutral tile search), `bufferize/` (the loop-nest builders), and
+  Voyager's `memory_planning.py`, `sync.py`, `emit.py`.
+- `backend/`: one folder per target. `hooks.py` holds `Backend`, a target's
+  hooks into `compile()`; `tiling/runtime_model.py` is the cost interface a
+  backend implements. `voyager/` and `trainium/` each hold their config,
+  planners, cost models and builders; `gpu/` lowers to GPU GEMMs.
+- `estimator/`: Voyager's latency and DRAM-traffic report.
+
+Each package's README explains its algorithms.
+
+**Invariants:**
+- `tiling/` never imports `bufferize/`; shared queries live in `node_info.py`,
+  layout projections in `ops/layout.py`.
+- The `voyager` IR has three rules (read before touching `codegen/emit.py`):
+  storage is declared once and every use is a reference, so a slot `select` or
+  `subview` is not emitted; compute is destination-passing, so `voyager.insert`
+  is not emitted and its `dst` becomes the producer's destination; control logic
+  is emitted as `op: "cpu"`, and only a `while_loop`'s trip test is dropped.
+  Regenerate the bindings after editing the schema: `codegen/compile_protos.sh`.
+- Quantization specs are comma-separated strings parsed by `qspec.py`, e.g.
+  `int8,qs=microscaling,bs=16,ax=-1,scale=fp8_e5m3`: the dtype first, then
+  `key=value` (`qs` qscheme, `bs` block size, `ax` axis).
+
+**Voyager hardware facts.** The RTL and its simulation waveforms are the only
+source of truth for what Voyager can do. Whenever a hardware fact is uncertain,
+read the RTL and run a waveform to settle it, rather than guessing or asking
+first; then have the user review it. A pattern the compiler may fuse is one that
+runs, with correct numbers, on the unmodified hardware's simulation (SystemC for
+function, RTL for cycles). Whether to model a hardware effect in the runtime
+model or the estimator is the user's call.
+
+## Coding style
+
+- Use descriptive names for functions and modules. Prefer retry_count over rc;
+  name a function after what it does and a module after what it holds. Write
+  Google-style docstrings.
+- Keep functions focused. Each function should have one clear responsibility.
+- Use consistent formatting. Let a formatter handle indentation, spacing, and
+  line breaks (black at 80 columns, per the global CLAUDE.md).
+- Avoid unnecessary abstraction. Extract shared logic when it represents a
+  meaningful, stable concept.
+- Remove dead code. Delete unused variables, imports, and commented-out
+  implementations. An option no caller sets today is a feature, not dead code: a
+  refactor keeps it, with its old default.
+
+## READMEs
+
+- **A README explains the idea and the algorithm, not the implementation.** It
+  may name a module's top-level public functions where the text needs them; no
+  private helpers, file lines or code detail: the reader follows what is decided
+  and why without reading code.
+- **Concise and easy to read.** Short bullets and small examples; a new feature
+  adds as few words as it needs.
+- **It describes the code as it is now.** When the code changes, rewrite the
+  affected text and drop what is no longer true, rather than appending to it.
+
+## Design Principles
+
+- **Choosing between designs**, in this order:
+  1. Correctness: wrong values are never an option; a case that is not built
+     raises NotImplementedError naming it.
+  2. Performance: latency and DRAM traffic, measured on the chip when there is
+     one (Trainium), by RTL simulation for Voyager (no chip), and by the runtime
+     model only as the last resort (a choice made on the model is measured again
+     later).
+  3. Simplicity and generality. General means not special-cased: a fix serves an
+     op or a mechanism, not one model, so no branches keyed to a model, a shape
+     or a name. A rule that covers only the forms seen so far states its limit
+     and raises for the rest.
+  4. The smaller output change.
+- **Simplicity first.** The minimum code that solves the problem, nothing
+  speculative.
+  - No features beyond what was asked.
+  - No abstractions for single-use code.
+  - No "flexibility" or "configurability" that wasn't requested.
+  - No error handling for impossible scenarios.
+  - If you write 200 lines and it could be 50, rewrite it.
+
+  Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes,
+  simplify.
+- **No build-arounds.** When a new mechanism supersedes an existing one, replace
+  the old one rather than adding the new one on top of it. The key test:
+  designed from scratch, knowing every need it now serves, would both the old
+  and the new mechanism exist?
+- **One owner per fact.** Each fact is decided once by the code that owns it. A
+  small, simple helper may be duplicated; only a large chunk of complicated
+  logic duplicated in different places is a design flaw.
+- **Any Voyager instance.** The compiler targets every Voyager accelerator
+  build. A hardware rule is stated in the build's parameters, read from the
+  config; a number is written as a literal only when the RTL shows it is the
+  same for every build.
+- **Lift a compiler limit, never refuse around it.** When a merge, a take or a
+  plan fails because the compiler does not build something the hardware can do,
+  the fix builds it. A refusal is right only for what the hardware cannot do.
+- **Backend rules stay in the backend.** A target's hardware fact (which ops
+  must share a kernel, what a unit's store or fetch can do, which dtypes it
+  decodes) lives in that target's backend. Shared code, such as fusion, only
+  runs generic mechanisms every backend runs the same way; each backend feeds
+  its own rules into them through hooks. The test: can a change made for one
+  backend change another backend's behavior?
+- **Split when sharing gets expensive.** When serving one backend would take
+  large edits inside the shared path, give that piece to each backend instead of
+  sharing it. Accuracy and performance come before code size or repetition.
+
+## Plans
+
+1. **Explains the core algorithm.** Step by step, how the feature decides and
+   computes what it does: what it looks at, what it computes, what it compares.
+   The user follows the logic without reading code.
+2. **Is concrete and plain.** No "Terms" section: say each thing where it is
+   used, in plain words that need no definition; when a term cannot be avoided,
+   explain it in the sentence that first uses it. A concept that is hard to
+   explain or grasp is shown on a small example with real shapes.
+3. **Leave out implementation detail and show modules' public function.** For
+   each module the feature touches, name its public functions that are new,
+   changed or make a key decision: what each takes, returns and who calls it.
+   Leave out implementation detail (private helpers, how a function is coded):
+   that is the implementer's.
+4. **Fits its structure to the feature.** Examples of the level of detail wanted
+   are not a checklist to copy.
+5. **Is as short and simple as it can be, after it is clear.** A shorter,
+   simpler plan is easier to read: cut what the reader does not need (history,
+   repetition, hedges, detail beyond the algorithm). Clarity comes first: never
+   cut a definition, a step or an example the reader needs to follow the logic.
+
+## Workflow
+
+```mermaid
+flowchart TD
+    G[User and Claude discuss the goal] --> P[Plan agent proposes a plan]
+    P --> U{User approves the plan?}
+    U -- revise --> P
+    U -- yes --> I[Implementer implements the design]
+    U -- yes --> T[Test designer drafts the tests]
+    I --> R[Implementer runs the designed tests and fixes the bugs]
+    T --> R
+    R --> CI[Full CI, all tests and the benchmark, against the targets]
+    CI --> E{Regressions or failures?}
+    E -- yes --> F[One agent fixes them all]
+    F --> CI
+    E -- no --> S[RTL agent compiles the new tests to SoC C code]
+    S --> X[It runs them on RTL at the accelerator level and the SoC level]
+    X --> C{Right values, and the cost model's cycles accurate?}
+    C -- no --> F
+    C -- yes --> D[Done]
+```
+
+- The implementer and the test designer work in parallel, both from the approved
+  plan; the test designer does not see the implementation.
+
+## How the agent makes decisions
+
+- **Every agent fact-checks its brief and its hardware facts.** A brief is a
+  starting point, not the truth: an agent checks each claim in it against the
+  source code before relying on it, and reports any claim that is wrong. A
+  hardware fact is checked against the RTL, citing the file and line or a
+  simulation.
+- **The agent decides when one option is clearly the best,** for example better
+  on latency and DRAM traffic and also simpler or more general: it picks that
+  option.
+- **Unsure: several agents vote.** When there are several ways to fix a bug or
+  make a choice and the best is unclear, several independent agents each pick
+  one. Each reads the source code and works the question out by itself, rather
+  than relying on the brief. The majority pick is taken, logged, never blocks
+  work, and goes to the user for review.
+- **A vote brief is neutral.** It states the problem, the evidence and the
+  user's rules, and names the options without anyone's judgment of them. Each
+  voter works out every option's effect from the code.
+- **Every decision taken without the user is logged** in plain words: the
+  problem, the options, the pick, why, and what it changes.
+- **Bugs are always fixed.** A bug found inside a task the user ordered is fixed
+  without asking, as part of that task. The user is asked only when there is no
+  clear winner between the ways to fix it, or the ways trade off against each
+  other (e.g. latency against DRAM).
+- **A fix's cost is weighed against its gain.** Every fix reports its size
+  (lines of code) and its effect on compile time next to its gain in latency or
+  DRAM. When the cost is large for a small gain, the agent flags it to the user
+  when the fix is done.
+- **Implementation choices are the agent's.** When every reasonable approach
+  leads to the same expected output, the choice is how to get there: the
+  implementer decides it without asking.
+- **Explore, then ask with the impact.** A question for the user names the
+  reasonable options and, for each, what it does, which outputs it changes
+  (`model.txt`, DRAM traffic, latency) and roughly how, on the affected entries.
+  Keep the time spent in check: do not implement every option to measure it.
+
+## Test design
+
+- **The implementer does not write a feature's tracked tests.** Tests written to
+  debug stay out of the repo. They never go into tracked files, and are deleted
+  when the task is done. The tests an implementer writes to check its own work
+  are such tests.
+- **A separate agent designs the tracked tests.** An independent test designer
+  drafts them from the design alone, without seeing the implementation's code,
+  tests or report. Each test names the rule of the design it covers and the
+  nearest existing test, and a test of new behaviour must fail on the code from
+  before the change.
+- **Tracked tests use standard quantization schemes,** such as INT8, MXINT8,
+  FP8, MXFP4 or MXFP6, and a test may run under several of them.
+- **Check coverage before proposing a test.** If a case seems untested, first
+  look for the pattern test or model test that already runs it. Add a test only
+  when none does.
+- **Never change a designed test's model to make it pass.** When a decided
+  change alters what a designed test compiles to, update only its expectation
+  and report it. A designed test that fails for any other reason is a bug in the
+  change.
+- **A failing tracked test is a bug in the source until proven otherwise.** A
+  request to change one gives a verdict (the test is wrong, the test is outdated
+  by a decided change, or the source is wrong) with evidence: what the test
+  checks, and where in the source each value it compares comes from (file:line).
+  Without that, the agent fixes the source.
+
+## Review
+
+- **A finding comes with a test or code example that shows it.** A reviewer
+  reports a problem only with something that reproduces it: a small test, or the
+  code and the input that give the wrong result. A finding without one is listed
+  as unconfirmed and is not brought to the user as a problem.
+- **An implementation is reviewed for** correctness, performance, design
+  principles and coding style, in that order.
+- **Tests are reviewed for** coverage, conformity to the feature's test design
+  and duplication, in that order.
+
+## Debugging
+
+Reproduce a problem with the smallest test possible. A small test runs in
+seconds and isolates the problem from everything else in a model. Work on that
+small test until the problem is fully solved; no long run after an individual
+fix.
+
+Work in rounds: one agent fixes every known bug on small reproducible tests;
+then the full CI, all tests and the benchmark run once, judged against the
+expected-improvement targets; repeat with what still fails.

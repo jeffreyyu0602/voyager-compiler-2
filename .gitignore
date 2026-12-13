@@ -10,3 +10,4 @@ data
 logs
 .vscode
 tools/artifacts/shards/
+CLAUDE.local.md
