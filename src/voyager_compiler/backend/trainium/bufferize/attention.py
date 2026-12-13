@@ -1,534 +1,580 @@
-"""Trainium's flash-attention builder, ``TrainiumFlashAttention``: the
-shared FA3 schedule (``codegen/bufferize/attention.py``) with each step
-written out as the NeuronCore runs it, so the translator only translates.
+"""Trainium's flash attention: its own schedule of a K-major attention
+(``sdpa_kmajor``), written on the shared nest primitives
+(``voyager.alloc`` / ``async_load`` / ``insert`` / ``while_loop`` /
+``cond``) and read by the NKI writer (``emit.py``).
 
-A K-major flash attention (``sdpa_kmajor``) keeps the shared walk and DMA
-streams; ``TrainiumFlashAttention`` replaces its buffers and steps.  Its
-query and key are stored ``[*batch, head_dim, tokens]``, so their tiles ``Qᵀ``
-and ``Kᵀ`` are plain DMAs of the blocks QKᵀ reads.  Under the GQA fold the query
-is viewed ``[*kv_batch, g_head·head_dim, tokens]``, a Q tile one head's
-``head_dim`` rows by ``tq`` of its tokens, so ``tq`` divides the query length.
-A query of one token -- a decode step's -- holds a row-major query's bytes, so
-it folds like one, a Q tile spanning the head group's rows.  Given
-``transpose_output`` the output is stored ``[*batch, head_dim, tokens]``, cut
-like the query.  A Q tile is cut into blocks of 128 rows (the partitions) and
-its scores into PSUM banks of 512 float32 columns, each a slot of a ``Local``
-box, the boxes the tile search placed (``TrainiumAttention``,
-``cost/attention.py``):
+The query and key are stored ``[*batch, head_dim, tokens]`` and the value
+``[*batch, tokens, head_dim]``.  The tile search's grid (``tile_attention``)
+gives the query tiles -- each key / value head's, the head group folded
+into the query rows -- and the key tiles each walks.  One loop runs the
+query tiles, ``AttentionWalk.inner`` an iteration (under ``is_causal`` a
+query head's, so every tile's causal widths are known as the kernel is
+built), each iteration the same units (``AttentionUnit``): a 128-row block
+of a query tile against one key tile.  A unit runs:
 
-- [A] per block and bank: QKᵀ into the bank, then on a step that adds a
-  mask the mask added onto it there by a matmul through an identity
-  (``matmul_accumulate``), the identity scaled by ``1 / scale`` and made on
-  chip by the first such step (``scaled_identity``).
-- [D] per block: the scores copied out of PSUM into the SBUF scores scaled,
-  with each row's max (``tensor_scalar_reduce``) -- a bank at a time into a
-  column each, then their max, when the scores span several banks -- the
-  bias ``-max(m, row max)`` (``tensor_scalar``) and the exponentials in
-  place with each row's sum (``activation_reduce``).  Then, over every
-  block's columns at once, alpha, ``m`` and ``l``.  A per-row value is held
-  in float32 columns ``[128, blocks]``, column ``b`` block ``b``'s, the type
-  and layout the engines take a per-row scalar in.
-- [B] per block: P transposed on TensorE into PSUM a group of 128-key blocks
-  at a time, each group copied out into Pᵀ in SBUF, then P·V into the
-  block's PSUM slot.
-- [E] per block: P·V landed into ``o``, then ``o / l`` into the output tile,
-  transposed on TensorE through PSUM when the output is stored transposed.
-- [F] per block: ``o = alpha·(o + pv)``, P·V read from PSUM.
+- QKᵀ into PSUM, a bank of 512 keys per matmul, over the keys the block
+  attends (``AttentionUnit.width``: under ``is_causal`` up to the 128-key
+  block holding its last row's key);
+- the scores out of PSUM into SBUF with each row's max, a bank at a time:
+  under ``is_causal`` dropping the keys past each row (``range_select``
+  against each row's position, ``bounds``, made once by ``iota``); with an
+  explicit mask, one row added to every query's scores (``[*batch of 1, 1,
+  keys]``), scaled and the mask added, so the exponentials take no scale,
+  then the row max;
+- the softmax: the running max, the bias ``-scale·max`` and the
+  exponentials ``exp(scale·s + bias)`` with their row sum.  The block's
+  first key tile starts the state from its own; a later one rescales it by
+  ``alpha = exp(scale·m + bias)``;
+- then, as the next unit's QKᵀ runs, P transposed on TensorE into PSUM,
+  the 128-key blocks of half a bank side by side and copied out in one
+  copy, and P·V into PSUM; the output ``o = pv`` at the first key tile, ``o
+  = o·alpha + pv`` past it, and ``o / l`` into the output tile at the last
+  (``pv / l`` for a block of one key tile).
 
-A one-token query (a decode step's) lands as stored and is transposed on
-TensorE into Qᵀ through PSUM at its load.  The kernel's ops are plain aten
-and ``quantized_ops`` ops; where the builder writes several as one
-instruction (a form of ``patterns``), it records the instruction on them
-(``instruction_record``), and they are outlined into one op carrying it.
+A query tile's output is stored after its last unit; an output stored
+transposed (``transpose_output``, ``[*batch, head_dim, tokens]``) is first
+transposed on TensorE through PSUM, a 128-row block at a time.  A query of
+one token per head (a decode step's, ``query_kmajor`` false) is loaded as
+rows, one per head of the group, and transposed on TensorE into its tile;
+its output is stored the same way, a row per head.  Each query tile's
+``Qᵀ`` is loaded as the tile before starts, each key / value head's ``Kᵀ``
+and ``V`` whole as the iteration before starts.  Every buffer is the one
+the tiling placed (``TrainiumAttention.buffers``), laid out ``ROWS``
+(``layouts.py``) but the mask's row, ``REPLICATED``.  Each instruction's
+ops carry its record (``layouts.instruction``): the form the writer emits
+them as.
 """
 
-import functools
 import math
 
 import torch
+from torch._higher_order_ops.while_loop import while_loop
 from torch.fx import traceback as fx_traceback
 
-from voyager_compiler.codegen.bufferize.attention import (
-    MASK_FILL,
-    FA3Pipeline,
-    build_attention_fa3,
-)
-from voyager_compiler.codegen.bufferize.ops import with_scratch
+from voyager_compiler.codegen.bufferize.ops import oracle_disabled
 from voyager_compiler.codegen.bufferize.pipeline import get_slot
 from voyager_compiler.codegen.bufferize.utils import (
     BuildContext,
-    instruction_record,
+    _finalize_exported_gm,
+    _lenient_verifier,
+    nest_operands,
     outline_dps_ops,
-    outline_instructions,
 )
-from voyager_compiler.codegen.node_info import (
-    query_kmajor,
-    writes_transposed,
-)
+from voyager_compiler.export_utils import export_model
+from voyager_compiler.shape_prop import ShapeProp, get_arg_value
 
-from ..cost.attention import FINALIZE_GROUP, RESCALE_GROUP
-from ..hardware import (
-    PARTITIONS,
-    SDPA_KMAJOR,
-)
-from ..patterns import (
-    ACTIVATION_REDUCE_FORM,
-    MATMUL_ACCUMULATE_FORM,
-    SCALED_IDENTITY_FORM,
-    TENSOR_SCALAR_FORM,
-    TENSOR_SCALAR_REDUCE_CAST_FORM,
-    TENSOR_SCALAR_REDUCE_FORM,
-)
-from ..plan.chunks import group_regions
-from .gemm import alloc_placed, window
+from ..cost.attention import ALU_ENGINE, BIAS_ENGINE, attention_walk, spans
+from ..hardware import PARTITIONS
+from ..ops import EXP_SUM, SELECT_MAX
+from .layouts import REPLICATED, ROWS, instruction, layout, stamp_layouts
 
 voyager = torch.ops.voyager
+# The score a dropped key takes, its exponential 0: float32's lowest, the
+# only fill ``range_select`` takes.
+FILL = torch.finfo(torch.float32).min
+# The GEMM into PSUM of two contraction-major operands, ``[K, M]`` and
+# ``[K, N]``, summed in float32.
+KMAJOR_MATMUL = torch.ops.quantized_ops.matmul.default
+# The engines the ALU passes and the bias run on, as NKI names them.
+ALU = f"{ALU_ENGINE}_engine"
+BIAS = f"{BIAS_ENGINE}_engine"
 
 
-# The instructions the kernel writes as one op each, their ops keyed by
-# what they compute: [A]'s identity of ``1 / scale`` and the mask added
-# through it, [D]'s scores scaled out of PSUM with their row max (cast to
-# the scores' type, or not), the bias ``-max(m, row max)``, and the
-# exponentials with their row sums.
-SCALED_IDENTITY = SCALED_IDENTITY_FORM.instruction(("eye", "scaled"))
-MASK_ADD = MATMUL_ACCUMULATE_FORM.instruction(("mask_product", "masked"))
-SCALED_SCORES_CAST = TENSOR_SCALAR_REDUCE_CAST_FORM.instruction(
-    ("scaled", "cast", "row_max")
-)
-SCALED_SCORES = TENSOR_SCALAR_REDUCE_FORM.instruction(("scaled", "row_max"))
-BIAS = TENSOR_SCALAR_FORM.instruction(("largest", "negated"))
-EXPONENTIALS = ACTIVATION_REDUCE_FORM.instruction(("shifted", "exp", "sums"))
-
-
-# A GEMM into PSUM whose activation is stored contraction-major, ``[K, M]``:
-# its product summed and returned in float32.
-KMAJOR_MATMUL = functools.partial(
-    torch.ops.quantized_ops.matmul.default,
-    layout="cx,ck->xk",
-    out_dtype=torch.float32,
-)
-
-
-def _op_of(instruction, op):
-    """Trace the ops inside as op ``op`` of ``instruction``
-    (``instruction_record``)."""
-    return fx_traceback.annotate(instruction_record(instruction, op))
-
-
-def _block(tile, starts, sizes):
-    """The ``sizes`` window at ``starts`` of ``tile``'s last two dims, its
-    leading dims (of one element each) dropped."""
-    lead = tile.dim() - 2
-    return window(
-        tile, [0] * lead + list(starts), [1] * lead + list(sizes), range(lead)
+def _matmul(stationary, moving):
+    return KMAJOR_MATMUL(
+        stationary, moving, layout="cx,ck->xk", out_dtype=torch.float32
     )
 
 
-class TrainiumFlashAttention(FA3Pipeline):
-    """The FA3 schedule as a NeuronCore runs it (module docstring).
+def _window(tile, starts, sizes):
+    """The ``sizes`` window of ``tile``'s last dims at ``starts``, its
+    leading dims (of one element each) dropped."""
+    lead = tile.dim() - len(sizes)
+    return voyager.subview(
+        tile,
+        [0] * lead + list(starts),
+        [1] * lead + list(sizes),
+        [1] * tile.dim(),
+        squeeze_dim=list(range(lead)),
+    )
 
-    Attributes:
-        query_kmajor: The query is stored ``[head_dim, tokens]`` over more
-            than one token; a one-token query is read as the row-major one
-            it equals.
-        transpose_output: The output is stored ``[head_dim, tokens]``.
-        rows: Query rows of a block, at most the partitions.
-        blocks: Blocks of a Q tile.
-        banks: ``(column, columns)`` of each PSUM bank the scores of a block
-            span.
-        groups: ``(start, stop)`` of each group of keys P's transposes put
-            side by side in a PSUM tile.
-        shapes: The shape of each buffer the tile search placed, by role
-            (``TrainiumAttention.buffers``).
+
+def _parity(iteration, count, index):
+    """The parity of the ``index``-th of the ``count`` things each
+    iteration of the loop runs, counted over the whole loop: a slot of a
+    buffer of two."""
+    if count % 2 == 0:
+        return index % 2
+    return (iteration * count + index) % 2
+
+
+def _noop():
+    return 0
+
+
+class TrainiumFlashAttention(torch.nn.Module):
+    """The schedule (module docstring), traced whole by ``torch.export``.
+
+    Args:
+        walk: The ``AttentionWalk`` of the tiling.
+        buffers: The tiling's buffers (``TrainiumAttention.buffers``).
+        q_blocks: Query tiles per key / value head, its head group's heads
+            folded into the rows.
+        head_dim: The head, at most 128.
+        sq: Query tokens of a head.
+        g_head: Query heads per key / value head.
+        scale: The scores' scale.
+        out_shape: The output's, ``[1, heads, sq, head_dim]``, or
+            ``[1, heads, head_dim, sq]`` stored transposed.
+        out_dtype: The output's dtype.
+        transposed: The output is stored transposed.
+        causal: Each query sees the keys up to its own; else every key.
+        masked: An explicit mask's row is added to the scores.
     """
 
-    ops = (SDPA_KMAJOR,)
-    runs_mapped_products = False
-    # The NeuronCore updates ``m``, ``l`` and ``o`` in place, so each Q tile
-    # starts from reset state (``_reset``).
-    zeroes_state = True
-
-    def __init__(self, *, query_kmajor, transpose_output, **kwargs):
-        super().__init__(**kwargs)
-        if self.mask_scaled:
-            raise NotImplementedError("an int1 causal table on Trainium")
-        if (query_kmajor or transpose_output) and self.sq_orig % self.tq:
-            raise ValueError(
-                f"a {self.tq}-row query tile straddles a head of "
-                f"{self.sq_orig} rows under a K-major query or output"
+    def __init__(
+        self,
+        *,
+        walk,
+        buffers,
+        q_blocks,
+        head_dim,
+        sq,
+        g_head,
+        scale,
+        out_shape,
+        out_dtype,
+        transposed,
+        causal,
+        masked,
+    ):
+        super().__init__()
+        tq, tkv = walk.tq, walk.tkv
+        rows_ok = tq % PARTITIONS == 0 or tq < PARTITIONS
+        if not rows_ok or tkv % PARTITIONS or (sq % tq and sq != 1):
+            raise NotImplementedError(
+                f"a {tq} x {tkv} attention tile over {sq} tokens"
             )
-        self.query_kmajor = query_kmajor
-        self.transpose_output = transpose_output
-        # The K-major query and output fold the head group's rows, a
-        # one-token query its row-major bytes (module docstring).
-        folded = (*self.grid[:-2], self.g_head * self.d, self.sq_orig)
-        self.fold_query = self.g_head > 1 or not query_kmajor
-        if query_kmajor:
-            self.q_fold_shape = folded
-        self.q_tile = (self.d, self.tq)
-        if transpose_output:
-            self.out_shape = folded
-            self.out_tile = (self.d, self.tq)
-        self.rows = min(self.tq, PARTITIONS)
-        self.blocks = math.ceil(self.tq / PARTITIONS)
-        self.shapes = {
-            role: shape for role, shape, *_ in self.placement.buffers
-        }
-        width = self.shapes["scores"][-1]
-        self.banks = [
-            (j, min(width, self.tkv - j)) for j in range(0, self.tkv, width)
-        ]
-        # The identity a mask is added through holds 1 / scale at the
-        # accumulation dtype, the mask's (``_matmul_qk``).
-        self.inverse_scale = torch.tensor(
-            1 / self.scale, dtype=self.acc_dtype
-        ).item()
-        depth = self.shapes["transposes"][0]
-        self.groups = [
-            (lo, min(self.tkv, lo + depth)) for lo in range(0, self.tkv, depth)
-        ]
-
-    @staticmethod
-    def logical_operands(query, key):
-        """The query and key as ``aten.scaled_dot_product_attention``
-        reads them, from their K-major storage."""
-        return query.mT, key.mT
-
-    @staticmethod
-    def fuse_ops(gm):
-        """Outline the ops of each instruction the kernel wrote into one op
-        carrying it (``outline_instructions``), and every other chain
-        ending in a store into one op."""
-        outline_instructions(gm)
-        outline_dps_ops(gm)
-
-    def _column(self, buf, block):
-        """Block ``block``'s column of the per-row values ``buf``."""
-        return _block(buf, (0, block), (self.rows, 1))
-
-    def _rows_of(self, tile, block, cols):
-        """Block ``block``'s rows of ``tile``, its first ``cols`` columns."""
-        return _block(tile, (block * PARTITIONS, 0), (self.rows, cols))
-
-    def _alloc_state(self, b):
-        """Allocate into ``b`` the buffers the tile search placed, each as
-        the attribute its role names (``TrainiumAttention.buffers``) -- P is
-        the scores themselves unless it has a buffer of its own -- and the
-        regions the translator computes [E] and [F] in, by name."""
-        for role, shape, dtype, _, slots, space in self.placement.buffers:
-            setattr(b, role, alloc_placed(shape, dtype, slots, space))
-        if "p_buf" not in self.shapes:
-            b.p_buf = b.s_buf
-        b.identity_made = False
-        b.scratch = {
-            name: alloc_placed(*placed)
-            for name, *placed in self.placement.scratch
-        }
-
-    def _query_address(self, coords, kmajor, tile):
-        """Where does the query tile at ``coords``, whose last two dims are
-        ``tile``, start in the folded query, or in the output, which is cut
-        like it?  The element offset along each dim.  Stored ``[*kv_batch,
-        g_head·d, sq]`` when ``kmajor``, the tile's head in its group is
-        the block row and the tile within the head the block column
-        (module docstring)."""
-        if not kmajor:
-            return self._block_address(
-                coords, self.gq, self.grid[self.gq], tile[0]
+        if sq == 1 and (transposed or causal):
+            raise NotImplementedError(
+                "a one-token query's causal or transposed attention"
             )
-        offsets = self._block_address(coords, self.gq, 1, tile[0])
-        q, per_head = coords[self.gq], self.sq_orig // self.tq
-        rows, cols = tile
-        if self.g_head > 1:
-            head = q // per_head
-            offsets[self.nb] = head if rows == 1 else head * rows
-        if per_head > 1:
-            column = q % per_head if self.g_head > 1 else q
-            offsets[self.nb + 1] = column if cols == 1 else column * cols
-        return offsets
+        if head_dim > PARTITIONS:
+            raise NotImplementedError(f"a head of {head_dim}")
+        self.walk, self.placed = walk, buffers
+        self.q_blocks, self.d = q_blocks, head_dim
+        self.g_head, self.scale = g_head, scale
+        self.out_shape, self.out_dtype = tuple(out_shape), out_dtype
+        self.transposed, self.causal = transposed, causal
+        self.masked = masked
+        self.one_token = sq == 1
+        self.per_head = max(1, sq // tq)
+        by_role = {
+            role: (shape, slots) for role, shape, *_, slots, _ in buffers
+        }
+        # The keys of a bank of scores, the banks of one unit's, and the
+        # keys of P transposed into one PSUM tile, as the tiling placed
+        # them.
+        (_, self.bank), score_slots = by_role["s_psum"]
+        self.banks = score_slots // 2
+        (self.group, _), _ = by_role["pt_psum"]
+        # A masked score is scaled as it leaves PSUM.
+        self.exp_scale = 1.0 if masked else scale
 
-    def _load_query(self, src, slots, slot, coords, tile):
-        """DMA the query ``src``'s ``tile`` at ``coords`` into
-        ``slots[slot]``, as stored (``FA3Pipeline._load_sweep``)."""
-        voyager.async_load(
-            src,
-            get_slot(slots, slot),
-            self._query_address(coords, self.query_kmajor, tile),
+    def _alloc(self):
+        """Every buffer the tiling placed, by role: the mask's row, which
+        every query row reads, held whole on every partition."""
+        allocs = {}
+        for role, shape, dtype, _, slots, space in self.placed:
+            buffer_layout = REPLICATED if role == "mask" else ROWS
+            with layout(buffer_layout):
+                allocs[role] = voyager.alloc(list(shape), dtype, space, slots)
+        return allocs
+
+    def _tile_coords(self, tile):
+        """``(head, first query token)`` of query tile ``tile``, and the
+        key / value head it reads."""
+        head_kv, block = tile // self.q_blocks, tile % self.q_blocks
+        if self.one_token:
+            # The tile's rows are heads of the group.
+            return head_kv * self.g_head + block * self.walk.tq, 0, head_kv
+        head = head_kv * self.g_head + block // self.per_head
+        return head, (block % self.per_head) * self.walk.tq, head_kv
+
+    def _block(self, tile, block):
+        """Row block ``block`` of ``tile``, a slot of a ``[tq, cols]``
+        buffer."""
+        rows = self.walk.rows
+        return _window(tile, (block * PARTITIONS, 0), (rows, tile.shape[-1]))
+
+    def _load_query(self, b, q, tile):
+        """Query tile ``tile``'s ``Qᵀ`` into its slot: a one-token query's
+        rows (``q`` read ``[1, heads, 1, head_dim]``) transposed on TensorE
+        through PSUM."""
+        slot = tile % 2
+        head, q_start, _ = self._tile_coords(tile)
+        if not self.one_token:
+            voyager.async_load(q, get_slot(b["q"], slot), [0, head, 0, q_start])
+            return 0
+        rows = get_slot(b["q_rows"], 0)
+        voyager.async_load(q, rows, [0, head, 0, 0])
+        through = get_slot(b["q_t_psum"], slot)
+        for r in range(self.walk.row_blocks):
+            block = self._head_rows(rows, r)
+            columns = _window(
+                through, (0, r * PARTITIONS), (self.d, self.walk.rows)
+            )
+            voyager.insert(torch.transpose(block, 0, 1), columns)
+        query = _window(get_slot(b["q"], slot), (0, 0), (self.d, self.walk.tq))
+        with instruction("copy", engine=ALU):
+            value = through.clone()
+        voyager.insert(value, query)
+        return 0
+
+    def _head_rows(self, tile, block):
+        """Row block ``block`` of a ``[1, tq, 1, d]`` slot: ``[rows, d]``,
+        a row per head."""
+        return voyager.subview(
+            tile,
+            [0, block * PARTITIONS, 0, 0],
+            [1, self.walk.rows, 1, self.d],
+            [1, 1, 1, 1],
+            squeeze_dim=[0, 2],
         )
 
-    def _load_key(self, b, slot, coords):
-        """DMA the key block at ``coords`` into Kᵀ slot ``slot`` as stored,
-        ``[*batch, d, seq]``: its sequence dim follows the head's.  ``b``
-        holds the buffers (``_alloc_state``)."""
-        offsets = self._block_address(coords, self.gkv, 1, self.tkv)
-        if self.grid[self.gkv] > 1:
-            index, tkv = coords[self.gkv], self.tkv
-            offsets[self.nb + 1] = index if tkv == 1 else index * tkv
-        voyager.async_load(b.k, get_slot(b.k_slots, slot), offsets)
+    def _load_heads(self, b, k, v, head_kv):
+        """Key / value head ``head_kv``'s ``Kᵀ`` and ``V`` into its slots."""
+        slot = head_kv % 2
+        voyager.async_load(k, get_slot(b["k"], slot), [0, head_kv, 0, 0])
+        voyager.async_load(v, get_slot(b["v"], slot), [0, head_kv, 0, 0])
+        return 0
 
-    def _store_out(self, tile, out, coords):
-        """DMA the finished output ``tile`` of the sweep at ``coords`` into
-        ``out``, cut like the query when stored transposed
-        (``_query_address``)."""
-        offsets = self._query_address(
-            coords, self.transpose_output, tuple(tile.shape[-2:])
+    def _scores(self, b, it, u, unit):
+        """Unit ``u`` of iteration ``it``: QKᵀ of its block into PSUM, a
+        bank of keys per matmul."""
+        walk = self.walk
+        tile = it * walk.inner + unit.pos
+        _, _, head_kv = self._tile_coords(tile)
+        parity = _parity(it, len(walk.units), u)
+        query = _window(
+            get_slot(b["q"], tile % 2),
+            (0, unit.block * PARTITIONS),
+            (self.d, walk.rows),
         )
-        voyager.async_store(tile, out, offsets)
+        keys = get_slot(b["k"], head_kv % 2)
+        for i, (lo, count) in enumerate(spans(unit.width, self.bank)):
+            key = _window(keys, (0, unit.key_start + lo), (self.d, count))
+            bank = get_slot(b["s_psum"], parity * self.banks + i)
+            dst = _window(bank, (0, 0), (walk.rows, count))
+            voyager.insert(_matmul(query, key), dst)
 
-    def _load_q(self, b, slot, coords):
-        """DMA the query tile of the sweep at ``coords`` into slot
-        ``slot``: a K-major query's block as stored, a one-token query's
-        into ``q_rows`` as stored, then transposed on TensorE into PSUM and
-        copied out into Qᵀ."""
-        tq, d = self.tq, self.d
-        if self.query_kmajor:
-            self._load_query(b.q, b.q_slots, slot, coords, (d, tq))
+    def _evict(self, b, it, u, unit, row_max):
+        """The scores of unit ``u`` of iteration ``it`` out of PSUM into
+        ``s`` with each row's max into ``row_max`` (module docstring)."""
+        walk = self.walk
+        parity = _parity(it, len(walk.units), u)
+        scores = get_slot(b["s"], parity)
+        banks = spans(unit.width, self.bank)
+        q_row = unit.pos * walk.tq + unit.block * PARTITIONS
+        for i, (lo, count) in enumerate(banks):
+            bank = get_slot(b["s_psum"], parity * self.banks + i)
+            src = _window(bank, (0, 0), (walk.rows, count))
+            dst = _window(scores, (0, lo), (walk.rows, count))
+            start = unit.key_start + lo
+            if self.masked:
+                mask = _window(get_slot(b["mask"], 0), (0, start), (1, count))
+                with instruction(
+                    "scalar_tensor_tensor",
+                    op0="multiply",
+                    operand0=self.scale,
+                    op1="add",
+                ):
+                    value = src * self.scale + mask
+                voyager.insert(value, dst)
+                continue
+            top = row_max
+            if len(banks) > 1:
+                top = _window(
+                    get_slot(b["bank_max"], 0), (0, i), (walk.rows, 1)
+                )
+            if self.causal:
+                bound = _window(
+                    get_slot(b["bounds"], 0),
+                    (0, q_row // PARTITIONS),
+                    (walk.rows, 1),
+                )
+                with instruction("range_select", start=start, fill=FILL):
+                    value, peak = SELECT_MAX(src, bound, start, FILL)
+            else:
+                with instruction("tensor_scalar_reduce"):
+                    value, peak = SELECT_MAX(src)
+            voyager.insert(value, dst)
+            voyager.insert(peak, top)
+        if self.masked:
+            whole = _window(scores, (0, 0), (walk.rows, unit.width))
+            with instruction("tensor_reduce", op="maximum"):
+                voyager.insert(torch.amax(whole, -1, keepdim=True), row_max)
+        elif len(banks) > 1:
+            maxima = _window(
+                get_slot(b["bank_max"], 0), (0, 0), (walk.rows, len(banks))
+            )
+            with instruction("tensor_reduce", op="maximum"):
+                voyager.insert(torch.amax(maxima, -1, keepdim=True), row_max)
+
+    def _softmax(self, b, it, u, unit):
+        """Unit ``u`` of iteration ``it``: the scores evicted, the running
+        max and the bias, the exponentials into ``p`` with their row sum,
+        past the block's first key tile alpha and the running sum."""
+        walk = self.walk
+        scale = self.exp_scale
+        tile = it * walk.inner + unit.pos
+        parity = _parity(it, len(walk.units), u)
+        kv_slot, before = unit.kv % 2, (unit.kv - 1) % 2
+        m = self._block(get_slot(b["m"], kv_slot), unit.block)
+        self._evict(b, it, u, unit, m)
+        if not unit.first:
+            m_before = self._block(get_slot(b["m"], before), unit.block)
+            with instruction("tensor_tensor", op="maximum"):
+                voyager.insert(torch.maximum(m, m_before), m)
+        bias = self._block(get_slot(b["bias"], kv_slot), unit.block)
+        with instruction(
+            "tensor_scalar", op0="multiply", operand0=-scale, engine=BIAS
+        ):
+            voyager.insert(m * -scale, bias)
+        if not unit.first:
+            alpha = self._block(get_slot(b["alpha"], kv_slot), unit.block)
+            with instruction("activation", func="exp", scale=scale):
+                voyager.insert(torch.exp(m_before * scale + bias), alpha)
+        l = self._block(get_slot(b["l"], tile % 2), unit.block)
+        sums = l
+        if not unit.first:
+            sums = self._block(get_slot(b["row_sum"], kv_slot), unit.block)
+        scores = _window(
+            get_slot(b["s"], parity), (0, 0), (walk.rows, unit.width)
+        )
+        probs = _window(
+            get_slot(b["p"], parity), (0, 0), (walk.rows, unit.width)
+        )
+        with instruction("activation_reduce", func="exp", scale=scale):
+            value, total = EXP_SUM(scores, bias, scale, probs.dtype)
+        voyager.insert(value, probs)
+        voyager.insert(total, sums)
+        if not unit.first:
+            with instruction("scalar_tensor_tensor", op0="multiply", op1="add"):
+                voyager.insert(l * alpha + sums, l)
+
+    def _context(self, b, out, it, u, unit):
+        """Unit ``u`` of iteration ``it``'s back half: Pᵀ through PSUM, P·V
+        into PSUM and the output; after its query tile's last unit, the
+        tile stored."""
+        walk = self.walk
+        tile = it * walk.inner + unit.pos
+        head, q_start, head_kv = self._tile_coords(tile)
+        parity = _parity(it, len(walk.units), u)
+        probs = get_slot(b["p"], parity)
+        probs_t = get_slot(b["pt"], parity)
+        for g, (lo, count) in enumerate(spans(unit.width, self.group)):
+            through = _window(
+                get_slot(b["pt_psum"], (parity + g) % 2),
+                (0, 0),
+                (count, walk.rows),
+            )
+            keys = _window(probs, (0, lo), (walk.rows, count))
+            voyager.insert(torch.transpose(keys, 0, 1), through)
+            with instruction("tensor_copy", engine=ALU):
+                value = through.clone()
+            voyager.insert(value, _window(probs_t, (lo, 0), (count, walk.rows)))
+        values = _window(
+            get_slot(b["v"], head_kv % 2),
+            (unit.key_start, 0),
+            (unit.width, self.d),
+        )
+        stationary = _window(probs_t, (0, 0), (unit.width, walk.rows))
+        pv = get_slot(b["pv"], parity)
+        voyager.insert(_matmul(stationary, values), pv)
+        sums = pv
+        if not (unit.first and unit.last):
+            o = self._block(get_slot(b["o"], 0), unit.block)
+            if unit.first:
+                with instruction("copy", engine=ALU):
+                    voyager.insert(pv.clone(), o)
+            else:
+                alpha = self._block(
+                    get_slot(b["alpha"], unit.kv % 2), unit.block
+                )
+                with instruction(
+                    "scalar_tensor_tensor", op0="multiply", op1="add"
+                ):
+                    voyager.insert(o * alpha + pv, o)
+            sums = o
+        if unit.last:
+            l = self._block(get_slot(b["l"], tile % 2), unit.block)
+            # No engine's ALU divides: the sums times the row sums'
+            # reciprocals, made on VectorE in place.
+            with instruction("reciprocal"):
+                voyager.insert(torch.reciprocal(l), l)
+            with instruction("tensor_scalar", op0="multiply", engine=ALU):
+                value = (sums * l).to(self.out_dtype)
+            voyager.insert(value, self._out_rows(b, tile, unit.block))
+        if not unit.tile_last:
             return
-        self._load_query(b.q, b.q_rows, slot, coords, (tq, d))
-        stored = _block(get_slot(b.q_rows, slot), (0, 0), (tq, d))
-        transposed = get_slot(b.query_t, slot)
-        voyager.insert(torch.transpose(stored, 0, 1), transposed)
-        q_t = _block(get_slot(b.q_slots, slot), (0, 0), (d, tq))
-        voyager.insert(transposed.clone(), q_t)
+        if self.transposed:
+            self._store_transposed(b, out, tile, head, q_start)
+        else:
+            voyager.async_store(
+                get_slot(b["out"], tile % 2), out, [0, head, q_start, 0]
+            )
 
-    def _matmul_qk(self, b, operands, slot, masked=True):
-        """[A]: per block and bank, QKᵀ into the scores' bank of step
-        parity ``slot``, then, when the step adds a mask, the mask added
-        onto it there by a matmul through an identity of ``1 / scale``
-        (``inverse_scale``) -- the scores are scaled when evicted,
-        so the mask is added about once, within its rounding, and the fill
-        dropping a key overflows float32 to -inf there.  The first step
-        adding a mask makes the identity.
+    def _out_rows(self, b, tile, block):
+        """Row block ``block`` of query tile ``tile``'s output rows."""
+        if self.transposed:
+            return self._block(get_slot(b["out"], 0), block)
+        slot = get_slot(b["out"], tile % 2)
+        if self.one_token:
+            return self._head_rows(slot, block)
+        return self._block(_window(slot, (0, 0), (self.walk.tq, self.d)), block)
 
-        Args:
-            b: The buffers (``_alloc_state``).
-            operands: The Qᵀ and Kᵀ tiles, then the mask tile if any.
-            slot: The step's parity.
-            masked: The step adds the mask (``FA3Pipeline._crosses``).
-        """
-        adds_mask = masked and self.has_mask
-        make_identity = adds_mask and not b.identity_made
-        if make_identity:
-            b.identity_made = True
-        identity = [b.identity] if adds_mask else []
-        rows, d = self.rows, self.d
+    def _store_transposed(self, b, out, tile, head, q_start):
+        """Store query tile ``tile``'s output transposed, ``[head_dim,
+        tq]``: each 128-row block transposed on TensorE into its columns of
+        a PSUM tile, copied out whole and stored."""
+        walk = self.walk
+        through = get_slot(b["out_t_psum"], 0)
+        rows = get_slot(b["out"], 0)
+        for r in range(walk.row_blocks):
+            columns = _window(through, (0, r * PARTITIONS), (self.d, walk.rows))
+            voyager.insert(torch.transpose(self._block(rows, r), 0, 1), columns)
+        out_t = get_slot(b["out_t"], tile % 2)
+        whole = _window(out_t, (0, 0), (self.d, walk.tq))
+        with instruction("copy", engine=ALU):
+            value = through.clone()
+        voyager.insert(value, whole)
+        voyager.async_store(out_t, out, [0, head, 0, q_start])
 
-        def body(q, k, *args):
-            *tiles, scores, slot = args
-            mask, ident = tiles if adds_mask else (None, None)
-            for block in range(self.blocks):
-                q_block = _block(q, (0, block * PARTITIONS), (d, rows))
-                for i, (j, w) in enumerate(self.banks):
-                    bank = self._bank(scores, slot, block, i)
-                    bank = _block(bank, (0, 0), (rows, w))
-                    k_cols = _block(k, (0, j), (d, w))
-                    voyager.insert(KMAJOR_MATMUL(q_block, k_cols), bank)
-                    if not adds_mask:
-                        continue
-                    if make_identity and block == i == 0:
-                        with _op_of(SCALED_IDENTITY, "eye"):
-                            eye = torch.eye(PARTITIONS, dtype=ident.dtype)
-                        with _op_of(SCALED_IDENTITY, "scaled"):
-                            scaled = eye * self.inverse_scale
-                        voyager.insert(scaled, ident)
-                    stationary = _block(ident, (0, 0), (rows, rows))
-                    moving = _block(mask, (block * PARTITIONS, j), (rows, w))
-                    with _op_of(MASK_ADD, "mask_product"):
-                        added = KMAJOR_MATMUL(stationary, moving)
-                    with _op_of(MASK_ADD, "masked"):
-                        masked = added + bank
-                    voyager.insert(masked, bank)
+    def _make_bounds(self, b):
+        """Each row's position in its head, ``128 c + p`` at column ``c``
+        of partition ``p`` (``iota``)."""
+        bounds = get_slot(b["bounds"], 0)
+        cols = bounds.shape[-1]
+        with instruction("iota"):
+            positions = torch.arange(cols * PARTITIONS, dtype=torch.float32)
+            value = positions.reshape(cols, PARTITIONS).t()
+        voyager.insert(value, bounds)
 
-        body(*operands, *identity, b.scores, slot)
+    def forward(self, q, k, v, mask=None):
+        walk = self.walk
+        units, last = walk.units, len(walk.units) - 1
+        if self.one_token:
+            # The heads' one-token queries, a row each: the same bytes.
+            q = q.reshape(1, q.shape[1], 1, self.d)
+        b = self._alloc()
+        out = voyager.alloc(list(self.out_shape), self.out_dtype)
+        if self.masked:
+            voyager.async_load(mask, get_slot(b["mask"], 0), [0, 0, 0, 0])
+        if self.causal:
+            self._make_bounds(b)
+        self._load_heads(b, k, v, 0)
+        self._load_query(b, q, 0)
 
-    def _reset(self, b, sweep_slot):
-        """[C]: the running max and sum a new Q tile starts from, ``m`` and
-        ``l``'s slot of sweep parity ``sweep_slot``: the NeuronCore updates
-        ``m`` in place (``_softmax_step``).  ``b`` holds the buffers
-        (``_alloc_state``)."""
-        l = get_slot(b.l, sweep_slot)
-        voyager.insert(torch.full_like(b.m, MASK_FILL), b.m)
-        voyager.insert(torch.zeros_like(l), l)
+        def cond_fn(it):
+            return it < walk.iterations
 
-    def _softmax_step(self, b, slot, sweep_slot, probs, kv):
-        """[D] on the scores of step parity ``slot`` (module docstring),
-        into the running sum of sweep parity ``sweep_slot``.  ``b`` holds
-        the buffers (``_alloc_state``); ``probs`` is the contract's, ``None``: P
-        is not quantized, and ``kv`` the contract's too: ``m`` is updated in
-        place, reset by ``_reset``."""
-        scores, probs_tile = get_slot(b.s_buf, slot), get_slot(b.p_buf, slot)
-        bias = get_slot(b.bias, slot)
-        for block in range(self.blocks):
-            row_max = self._column(b.row_tmp, block)
-            if len(self.banks) > 1:
-                bank_max = get_slot(b.bank_max, slot)
-            for i, (j, w) in enumerate(self.banks):
-                bank = _block(
-                    self._bank(b.scores, slot, block, i), (0, 0), (self.rows, w)
-                )
-                scaled, largest = self._scaled_scores(bank, scores.dtype)
-                voyager.insert(
-                    scaled,
-                    _block(scores, (block * PARTITIONS, j), (self.rows, w)),
-                )
-                if len(self.banks) > 1:
-                    voyager.insert(
-                        largest, _block(bank_max, (0, i), (self.rows, 1))
-                    )
+        def body_fn(it):
+            def back_before():
+                # The back half of the iteration before's last unit.
+                self._context(b, out, it - 1, last, units[last])
+                return 0
+
+            for u, unit in enumerate(units):
+                tile = it * walk.inner + unit.pos
+                self._scores(b, it, u, unit)
+                if u > 0:
+                    self._context(b, out, it, u - 1, units[u - 1])
                 else:
-                    voyager.insert(largest, row_max)
-            if len(self.banks) > 1:
-                voyager.insert(
-                    torch.amax(bank_max, dim=-1, keepdim=True), row_max
-                )
-            column = self._column(bias, block)
-            running_max = self._column(b.m, block)
-            with _op_of(BIAS, "largest"):
-                largest = torch.maximum(running_max, row_max)
-            with _op_of(BIAS, "negated"):
-                negated = largest * -1.0
-            voyager.insert(negated, column)
-            block_scores = self._rows_of(scores, block, self.tkv)
-            with _op_of(EXPONENTIALS, "shifted"):
-                shifted = block_scores + column
-            with _op_of(EXPONENTIALS, "exp"):
-                exps = torch.exp(shifted)
-            with _op_of(EXPONENTIALS, "sums"):
-                sums = torch.sum(exps, dim=-1, keepdim=True)
-            voyager.insert(exps, self._rows_of(probs_tile, block, self.tkv))
-            voyager.insert(sums, row_max)
-        # Over every block's columns at once: alpha = exp(m - max(m, row
-        # max)), m = max(m, row max) and l = alpha·l + row sum.
-        delta, decayed = get_slot(b.delta, slot), get_slot(b.decayed, slot)
-        total = get_slot(b.l, sweep_slot)
-        voyager.insert(b.m + bias, delta)
-        voyager.insert(torch.exp(delta), b.alpha)
-        voyager.insert(bias * -1.0, b.m)
-        voyager.insert(b.alpha * total, decayed)
-        voyager.insert(decayed + b.row_tmp, total)
-
-    def _scaled_scores(self, bank, dtype):
-        """The scores in PSUM ``bank`` scaled by ``scale``, in ``dtype``,
-        and each row's max of them: one ``tensor_scalar_reduce``, which
-        casts as it stores when ``dtype`` is not the bank's."""
-        cast = dtype != bank.dtype
-        instruction = SCALED_SCORES_CAST if cast else SCALED_SCORES
-        with _op_of(instruction, "scaled"):
-            scaled = bank * self.scale
-        if cast:
-            with _op_of(instruction, "cast"):
-                scaled = scaled.to(dtype)
-        with _op_of(instruction, "row_max"):
-            largest = torch.amax(scaled, dim=-1, keepdim=True)
-        return scaled, largest
-
-    def _matmul_pv(self, b, operands, slot):
-        """[B]: per block, P transposed on TensorE into PSUM a group of keys at
-        a time, each group copied out into Pᵀ, then P·V into the block's PSUM
-        slot of step parity ``slot``.  ``b`` holds the buffers
-        (``_alloc_state``) and ``operands`` are the P and V tiles."""
-        rows, d, tkv = self.rows, self.d, self.tkv
-        groups = len(self.groups)
-
-        def body(p, v, probs_t, transposes, context, slot):
-            values = _block(v, (0, 0), (tkv, d))
-            for block in range(self.blocks):
-                # Consecutive blocks, of this step and the next, rotate
-                # through Pᵀ's slots and the transposes' tiles.
-                order = slot * self.blocks + block
-                kmajor = get_slot(probs_t, order % 2)
-                probs = self._rows_of(p, block, tkv)
-                for g, (lo, hi) in enumerate(self.groups):
-                    tile = get_slot(transposes, (order * groups + g) % 2)
-                    tile = _block(tile, (0, 0), (hi - lo, rows))
-                    keys = _block(probs, (0, lo), (rows, hi - lo))
-                    voyager.insert(torch.transpose(keys, 0, 1), tile)
-                    voyager.insert(
-                        tile.clone(), _block(kmajor, (lo, 0), (hi - lo, rows))
+                    torch.cond(it > 0, back_before, _noop)
+                    self._prefetch_heads(b, k, v, it)
+                if unit.tile_first:
+                    nxt = tile + 1
+                    torch.cond(
+                        nxt < walk.tiles,
+                        lambda nxt=nxt: self._load_query(b, q, nxt),
+                        _noop,
                     )
-                result = self._context(context, slot, block)
-                voyager.insert(KMAJOR_MATMUL(kmajor, values), result)
+                self._softmax(b, it, u, unit)
+            return (it + 1,)
 
-        body(*operands, b.probs_t, b.transposes, b.context, slot)
+        while_loop(cond_fn, body_fn, (0,))
+        self._context(b, out, walk.iterations - 1, last, units[last])
+        return out
 
-    def _bank(self, scores, slot, block, i):
-        """Block ``block``'s bank ``i`` of the PSUM ``scores``, of step
-        parity ``slot``."""
-        index = (slot * self.blocks + block) * len(self.banks) + i
-        return get_slot(scores, index)
-
-    def _context(self, context, slot, block):
-        """Block ``block``'s P·V in the PSUM ``context``, of step parity
-        ``slot``."""
-        return get_slot(context, slot * self.blocks + block)
-
-    def _opv(self, b, slot):
-        """The running output ``o``: P·V stays in PSUM (``_context``), so
-        ``slot`` is the contract's, always 0 here (``zeroes_state``)."""
-        return b.o
-
-    def _land_pv(self, b, slot):
-        """[E]'s first part: add each block of a Q tile's last P·V into
-        ``o`` from PSUM.  ``b`` holds the buffers (``_alloc_state``);
-        ``slot`` is the parity of the step whose P it multiplied."""
-        for block in range(self.blocks):
-            o = self._rows_of(b.o, block, self.d)
-            voyager.insert(o + self._context(b.context, slot, block), o)
-
-    def _accumulate_pv(self, b, slot):
-        """[F]: per block, ``o = alpha·(o + pv)``, P·V read from PSUM,
-        beside its ``rescale`` scratch.  ``b`` holds the buffers
-        (``_alloc_state``); ``slot`` is the parity of the step whose P it
-        multiplied."""
-        scratch = group_regions(b.scratch, RESCALE_GROUP)
-        for block in range(self.blocks):
-            o = self._rows_of(b.o, block, self.d)
-            alpha = self._column(b.alpha, block)
-            context = self._context(b.context, slot, block)
-            rescaled = with_scratch(
-                lambda o, alpha, pv: alpha * (o + pv),
-                [o, alpha, context],
-                scratch,
-            )
-            voyager.insert(rescaled, o)
-
-    def _finalize(self, b, l, o):
-        """Per block, ``o / l`` into the output tile, stored at its dtype,
-        beside its ``finalize`` scratch; under ``transpose_output`` into
-        ``out_rows`` first, then transposed on TensorE into PSUM and copied out
-        into the output slot.  ``b`` holds the buffers (``_alloc_state``) and
-        ``l`` is the tile's running sum; ``o`` is the contract's, always
-        ``b.o`` here (``zeroes_state``)."""
-        out = get_slot(b.out_slots, 0)
-        rows = b.out_rows if self.transpose_output else out
-        scratch = group_regions(b.scratch, FINALIZE_GROUP)
-        for block in range(self.blocks):
-            o = self._rows_of(b.o, block, self.d)
-            finished = with_scratch(
-                lambda o, l: o / l, [o, self._column(l, block)], scratch
-            )
-            voyager.insert(finished, self._rows_of(rows, block, self.d))
-        if not self.transpose_output:
-            return
-        tq, d = self.tq, self.d
-        transposed = b.output_t
-        voyager.insert(
-            torch.transpose(_block(rows, (0, 0), (tq, d)), 0, 1), transposed
+    def _prefetch_heads(self, b, k, v, it):
+        """The next key / value head's ``Kᵀ`` and ``V`` when iteration
+        ``it + 1`` starts one."""
+        nxt = (it + 1) * self.walk.inner
+        starts = (nxt < self.walk.tiles) & (nxt % self.q_blocks == 0)
+        torch.cond(
+            starts,
+            lambda: self._load_heads(b, k, v, nxt // self.q_blocks),
+            _noop,
         )
-        voyager.insert(transposed.clone(), _block(out, (0, 0), (d, tq)))
 
 
 def build_attention(
     node: torch.fx.Node, ctx: BuildContext
 ) -> torch.fx.GraphModule:
-    """Trainium's builder of a K-major flash attention: the shared FA3
-    builder run with ``TrainiumFlashAttention``, whose trace keeps the
-    instruction each op records while node meta is preserved."""
-    with fx_traceback.preserve_node_meta():
-        return build_attention_fa3(
-            node,
-            ctx,
-            pipeline=TrainiumFlashAttention,
-            query_kmajor=query_kmajor(node),
-            transpose_output=writes_transposed(node),
-        )
+    """Trainium's builder of a K-major flash attention (``sdpa_kmajor``),
+    causal or with an explicit mask of one row: the schedule of
+    ``TrainiumFlashAttention`` at the tile search's tiling, in the buffers
+    it placed.
+
+    Raises:
+        NotImplementedError: A mask of several rows or batch elements, a
+            causal attention with a mask, or a tile the schedule does not
+            build.
+    """
+    q_node, k_node, v_node = node.args[:3]
+    mask_node = get_arg_value(node, 3, "attn_mask", None)
+    causal = bool(get_arg_value(node, 5, "is_causal", False))
+    operands = [q_node, k_node, v_node]
+    if mask_node is not None:
+        mask = mask_node.value
+        if causal or math.prod(mask.shape[:-1]) != 1:
+            raise NotImplementedError(
+                f"{node.name}: a mask of {tuple(mask.shape)}"
+                + (" beside a causal one" if causal else "")
+            )
+        operands.append(mask_node)
+    q, k, v = (n.value for n in (q_node, k_node, v_node))
+    if q.shape[0] != 1 or q.dim() != 4:
+        raise NotImplementedError(f"{node.name}: a batch of {q.shape}")
+    head_dim, sq = q.shape[-2:]
+    scale = node.kwargs.get("scale") or 1.0 / math.sqrt(head_dim)
+    result = node.meta["tile_result"]
+    *_, q_blocks, _ = result.grid
+    tile_sizes = result.tiling.tile_sizes
+    pattern = TrainiumFlashAttention(
+        walk=attention_walk(result.grid, tile_sizes, sq, causal),
+        buffers=result.placement.buffers,
+        q_blocks=q_blocks,
+        head_dim=head_dim,
+        sq=sq,
+        g_head=q.shape[1] // k.shape[1],
+        scale=float(scale),
+        out_shape=node.value.shape,
+        out_dtype=node.value.dtype,
+        transposed=bool(node.kwargs.get("transpose_output")),
+        causal=causal,
+        masked=mask_node is not None,
+    )
+    inputs = tuple(n.value.clone() for n in operands)
+    with _lenient_verifier(), fx_traceback.preserve_node_meta():
+        gm = export_model(pattern, inputs)
+    gm = _finalize_exported_gm(gm)
+    for loop in gm.graph.nodes:
+        if loop.target is torch.ops.higher_order.while_loop:
+            loop.meta["loop_extents"] = [(0, pattern.walk.iterations, 1)]
+    with oracle_disabled():
+        ShapeProp(gm, recurse=True).propagate(*nest_operands(gm, inputs))
+    # Each instruction of several ops becomes one op storing its result.
+    outline_dps_ops(gm)
+    return stamp_layouts(gm, ROWS)

@@ -152,17 +152,13 @@ class PassGraph:
         units=(),
         guards=(),
         scratch=(),
-        instruction=None,
         stores=(),
         loads=(),
     ):
         """The finished :class:`Pass`, returning the pass nodes ``results``
-        into ``out_specs``; ``instruction``'s ops, keyed by the values they
-        make, are named by their nodes in the pass's graph."""
+        into ``out_specs``."""
         results = tuple(self.env.get(r, r) for r in results)
         self.graph.output(results if len(results) > 1 else results[0])
-        if instruction is not None:
-            instruction = instruction.renamed(lambda op: self.env[op].name)
         return Pass(
             graph=self.graph,
             in_specs=tuple(self.in_specs),
@@ -170,7 +166,6 @@ class PassGraph:
             units=tuple(units),
             guards=tuple(guards),
             scratch=tuple(scratch),
-            instruction=instruction,
             stores=tuple(stores),
             loads=tuple(loads),
         )
@@ -234,9 +229,6 @@ class Draft:
         rereads: The values the pass reads again after it starts writing
             (a matrix op's operands): it never writes over their buffers,
             even in place.
-        instruction: The one instruction of its target the pass's ops
-            are, its ops keyed by the values they make
-            (``Pass.instruction``); ``None`` for none.
     """
 
     steps: list = field(default_factory=list)
@@ -250,7 +242,6 @@ class Draft:
     stream: object = None
     in_place: bool = True
     rereads: tuple = ()
-    instruction: object = None
 
     def read(self, value):
         """Add ``value`` to the buffers the pass reads."""
@@ -361,14 +352,13 @@ def _stepped(spec, grid):
 def _plain(spec):
     """Is input ``spec`` a plain load: its tiles cut from the whole input,
     one block per step at the block's own index, with no stride, pad,
-    permutation, window, landed view or load of its own?"""
+    permutation, window or landed view?"""
     return (
         isinstance(spec, InputSpec)
         and all(r == 1 for r in spec.repeat or ())
         and spec.strides is None
         and spec.pad is None
         and spec.permutation is None
-        and spec.load is None
         and spec.region is None
         and spec.landed is None
     )
@@ -1685,7 +1675,6 @@ class PassPlanner:
             units=draft.units,
             guards=draft.guards,
             scratch=tuple(draft.regions),
-            instruction=draft.instruction,
             stores=stores,
             loads=tuple(
                 (

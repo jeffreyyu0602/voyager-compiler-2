@@ -441,6 +441,8 @@ def main(argv=None):
         bias=config.accumulation_dtype,
         error=args.error,
     )
+    if args.no_matmul_quantization:
+        quantizer.set_object_type(torch.ops.aten.matmul.default, None)
     compiled = compile_model(family(args, config), quantizer)
 
     if args.report:

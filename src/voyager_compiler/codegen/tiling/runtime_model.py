@@ -393,6 +393,9 @@ class OpModel(ABC):
             is a :class:`MatrixSpace` runs under, ``None`` for none.
         refused: ``{limit: tilings}``: how many tilings ``fit`` turned down
             for each hardware limit (``refuse``); ``None`` before the first.
+        not_built: The limits of ``refused`` that name a kernel the
+            hardware allows but the compiler does not build yet
+            (``CannotFuse.not_built``); ``None`` before the first.
     """
 
     space: object
@@ -401,15 +404,21 @@ class OpModel(ABC):
     limits: object = None
     constraint: object = None
     refused: Counter | None = None
+    not_built: set | None = None
 
-    def refuse(self, limit):
+    def refuse(self, limit, not_built=False):
         """``fit``'s answer to a tiling that breaks the hardware limit
-        ``limit``, a phrase naming it: ``None``, the refusal counted in
-        ``refused``, so a search no tiling of which fits says which limits
-        turned the tilings down (``no_tiling_reason``)."""
+        ``limit``, a phrase naming it, or that the compiler does not build
+        yet (``not_built``): ``None``, the refusal counted in ``refused``,
+        so a search no tiling of which fits says which limits turned the
+        tilings down (``no_tiling_reason``)."""
         if self.refused is None:
             self.refused = Counter()
         self.refused[limit] += 1
+        if not_built:
+            if self.not_built is None:
+                self.not_built = set()
+            self.not_built.add(limit)
         return None
 
     def grid(self, tiling):
@@ -423,6 +432,13 @@ class OpModel(ABC):
         ``fit`` offers placements of several pass lists of one tiling
         answers the one each lays out."""
         return self.make_passes(tiling)
+
+    def layer(self, anchor):
+        """Which matrix problem (``MatrixLayer``) does the matrix search map
+        for GEMM / conv ``anchor``, when the model's own reading of it
+        differs from its shapes'?  ``None``, this default: the one
+        ``matrix_search.matrix_layer`` reads off the anchor."""
+        return None
 
     def bound(self, tiling):
         """What can no tiling of matrix ``tiling``'s pair do better than?
@@ -474,7 +490,9 @@ class OpModel(ABC):
         try:
             return self.cost(tiling, placement, bound)
         except CannotFuse as refusal:
-            return self.refuse(f"{NOT_PRICED}: {refusal.reason}")
+            return self.refuse(
+                f"{NOT_PRICED}: {refusal.reason}", refusal.not_built
+            )
 
 
 class RuntimeModel(ABC):

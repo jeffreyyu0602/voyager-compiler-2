@@ -1,4 +1,4 @@
-"""Trace a translation's program, kernels and host ops, into one NEFF.
+"""Trace a written program, its kernels and host ops, into one NEFF.
 
 Runs in the ``trn`` env, by path, on a CPU-only machine:
 

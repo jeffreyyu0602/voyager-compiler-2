@@ -252,8 +252,7 @@ class CausalLM(Family):
     ``--stage`` selects, or the training graphs.
 
     Every stage quantizes as the quantizer says, the rotary embedding's
-    matmul excepted, and under ``--quantize_linears_only`` every other
-    matmul too; the prefill and decode add ``--qconfig``'s table, one for
+    matmul excepted; the prefill and decode add ``--qconfig``'s table, one for
     both or one each.  Under
     ``--residual_length``, a decode cache the attention reads quantized is
     split into completed chunks and a full-precision residual
@@ -335,14 +334,6 @@ class CausalLM(Family):
                 "Train in mixed precision (--stage training): the "
                 "parameters and the optimizer's state stay float32 and the "
                 "forward runs under torch.autocast in --model_dtype."
-            ),
-        )
-        parser.add_argument(
-            "--quantize_linears_only",
-            action="store_true",
-            help=(
-                "Quantize only the linear layers: the attention's matmuls "
-                "keep the model's dtype."
             ),
         )
 
@@ -432,8 +423,6 @@ class CausalLM(Family):
         quantizer.set_module_name_object_type_order(
             ROTARY_SCOPE, torch.ops.aten.matmul.default, 0, None
         )
-        if args.quantize_linears_only:
-            quantizer.set_object_type(torch.ops.aten.matmul.default, None)
         quantizers = {
             name: copy.deepcopy(quantizer) for name in (*STAGES, TRAINING)
         }

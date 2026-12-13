@@ -464,11 +464,6 @@ class Planner(PassPlanner):
             return (kernel_pass,)
         if all(on_cpu.values()):
             return (replace(kernel_pass, units=HOST),)
-        if kernel_pass.instruction is not None:
-            raise NotImplementedError(
-                f"{self.kernel.node.name}: a pass matched to one instruction "
-                "holds scalar compute ops; splitting it is not built"
-            )
 
         run_of, runs = {}, []
         for op in ops:
@@ -2369,10 +2364,6 @@ class VectorPlanner(Planner):
             elif name == "group_norm":
                 # Its channels are cut in whole groups (``axis_multiples``).
                 _, dims = group_norm_groups(op, kernel.shapes[source])
-            elif name == "rms_norm_kmajor":
-                # No unit runs it, but its pass computes it on a tile that
-                # holds the dim it normalizes whole.
-                dims = [-2]
             elif is_reduction(op) and name not in REDUCER_OPS:
                 # No unit carries a running minimum, variance or product
                 # across tiles: the op's pass reads its dims whole.

@@ -30,13 +30,13 @@ from voyager_compiler.codegen.node_info import (
     bound_operands,
     csr_quantize_node,
     get_anchor_node,
+    held_by_cpu,
     is_aliasing_op,
     is_channels_last,
     is_compute_node,
     is_compute_op,
     is_kernel_node,
     is_nop,
-    is_scalar_work,
     passed_whole,
     produces_tensor,
     store_destination,
@@ -63,7 +63,6 @@ from voyager_compiler.codegen.bufferize.utils import (
     collect_codebook_nodes,
 )
 from voyager_compiler.codegen.tiling import (
-    Pass,
     kernel_buffers,
     kernel_store_lag,
     read_kernel,
@@ -121,7 +120,7 @@ def annotate_tensor_spaces(gm: GraphModule, backend) -> None:
         space of what it views, threading through the loop / cond boundary.
         Codebooks / qmaps are *params* (passed to the accelerator, not memory) —
         unmarked.  A tensor the accelerator does not compute is DRAM,
-        unless a scalar compute op (``is_scalar_work``) computes it, only
+        unless the CPU would hold it as a scalar (``held_by_cpu``), only
         ops read it and the target's CPU holds scalars
         (``Backend.cpu_holds_scalars``): that is a local variable of the
         CPU's program, with no buffer and no space.  Everything
@@ -331,7 +330,7 @@ def _annotate_and_validate(
             # of the CPU's program instead, and names no memory.
             local = (
                 backend.cpu_holds_scalars
-                and is_scalar_work(node)
+                and held_by_cpu(node)
                 and not _reaches_output(node)
             )
             if not local:
@@ -745,8 +744,8 @@ def _contract_key(result, lag):
     Every field of the result enters -- the tiling, placement, cost, access
     counts, pass list and grid -- with each buffer known by its order in the
     pass list rather than its name (alike kernels of two layers name their
-    inputs differently), each pass's graph and instruction by the position
-    of their nodes, and each guard's operator by its name.
+    inputs differently), each pass's graph by the position of its nodes,
+    and each guard's operator by its name.
 
     Args:
         result: The kernel's ``TileResult``.
@@ -777,8 +776,6 @@ def _contract_key(result, lag):
             )
         if isinstance(x, fx.Graph):
             return _graph_key(x, canonical)
-        if isinstance(x, Pass):
-            return pass_key(x)
         if isinstance(x, functools.partial):
             parts = (x.func, x.args, x.keywords)
             return ("partial",) + tuple(canonical(p) for p in parts)
@@ -796,23 +793,6 @@ def _contract_key(result, lag):
                 canonical(getattr(x, f.name)) for f in fields
             )
         raise TypeError(f"no canonical form for {type(x).__name__}")
-
-    def pass_key(kernel_pass):
-        # The instruction names the pass's ops by their nodes' names; a key
-        # that names no node is kept as it is.
-        position = {
-            node.name: index
-            for index, node in enumerate(kernel_pass.graph.nodes)
-        }
-        instruction = kernel_pass.instruction
-        if instruction is not None:
-            instruction = instruction.renamed(lambda k: position.get(k, k))
-        fields = {
-            f.name: getattr(kernel_pass, f.name)
-            for f in dataclasses.fields(kernel_pass)
-        }
-        fields["instruction"] = instruction
-        return ("Pass",) + tuple(canonical(v) for v in fields.values())
 
     return canonical(result), lag
 

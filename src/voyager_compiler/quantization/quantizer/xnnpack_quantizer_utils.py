@@ -307,6 +307,17 @@ def _annotate_conv(
     return annotated_partitions
 
 
+def _quantized_by_axis(specs) -> bool:
+    """Whether any of quantization ``specs`` quantizes along an axis: per
+    channel, per block or per group, not per tensor."""
+    return any(
+        spec is not None
+        and getattr(spec, "qscheme", None) is not None
+        and spec.qscheme != QScheme.PER_TENSOR_SYMMETRIC
+        for spec in specs
+    )
+
+
 @register_annotator("matmul")
 def _annotate_matmul(
     gm: torch.fx.GraphModule,
@@ -342,6 +353,13 @@ def _annotate_matmul(
         input_act1 = node.args[1]
         if isinstance(input_act1, Node):
             input_qspec_map[input_act1] = specs[1]
+        if input_act0 is input_act1 and _quantized_by_axis(specs):
+            # One value takes one spec here, but the two operands are
+            # quantized along different axes.
+            raise NotImplementedError(
+                f"{node.name}: a matmul reading {input_act0.name} at both "
+                "operands, quantized per channel or per block"
+            )
 
         node.meta["quantization_annotation"] = QuantizationAnnotation(
             input_qspec_map=input_qspec_map,

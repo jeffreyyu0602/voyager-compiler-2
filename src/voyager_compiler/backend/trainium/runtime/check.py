@@ -1,4 +1,4 @@
-"""Check a translation's NKI kernels in the NKI CPU simulator.
+"""Check a compiled program's NKI kernels in the NKI CPU simulator.
 
 Runs in the Neuron SDK's Python environment (with NKI and torch 2.9),
 which cannot import ``voyager_compiler``; activate that environment and run
@@ -9,48 +9,40 @@ it by path:
     python check.py <dir> --program    # run program.py end to end
     python check.py <dir> --neff --target trn2   # compile each distinct one
 
-``<dir>`` holds ``translate``'s output beside ``tensors.pt``, the value of
-every HBM box -- the inputs, the parameters and each kernel's results, as
-Voyager's own bufferized graph computed them.  A kernel call runs on the
-values of its inputs and is compared with the values of its outputs, of an
-output it writes part of (its step's ``partial``) only there; the program
-runs on the inputs and parameters alone.  The error is the largest absolute
-difference over the largest reference magnitude; an MX output's is taken
-block by block (``mx_error``).
+``<dir>`` holds the compiled program (``emit``'s ``kernels.py``,
+``program.py`` and ``manifest.json``) beside ``tensors.pt``, the value of
+every HBM tensor -- the inputs, the parameters and each kernel's results,
+as the bufferized graph computed them.  A kernel call runs on the values of
+its inputs and is graded against the values of its outputs, an output it
+writes part of (its step's ``partial``) as the reference with those parts
+written; the program runs on the inputs and parameters alone and is graded
+on its outputs.  Every result is graded by the compiler's numerics check
+metric (``codegen/bufferize/kernel_check.grade``, restated in ``score``):
+an integer or boolean one must equal its reference, any other's worst
+``TILE_SIDE`` square tile may reach ``LIMIT``.
 """
 
 import argparse
 import importlib.util
 import json
+import math
 import os
 import subprocess
 import sys
+import traceback
 
 import ml_dtypes
 import nki
 import numpy as np
 import torch
 
-# A bfloat16 result rounded once more is off by about 2**-8 of its largest
-# magnitude.  A GEMM whose reduction spans several steps sums its partial
-# results in bfloat16 in Voyager's schedule and in float32 PSUM on the core,
-# and the two differ by up to about 1.5%; more is a lowering error.
-MAX_ERROR = 2e-2
-# An FP8 result may round one step the other way, and a step is at most
-# 2**-m of the largest magnitude, m the format's mantissa bits.  An MX output
-# -- codes and their block scales -- is held to the same, as values, block by
-# block against the block's largest reference magnitude: where Voyager's
-# bfloat16 log2 rounds a block's maximum up, its scale is twice the device's
-# and its codes half, the same values.
-MAX_FP8_ERROR = {"fp8_e4m3": 2**-3, "fp8_e4m3_ieee": 2**-3, "fp8_e5m2": 2**-2}
-# The cosine similarity a whole program's output keeps with the reference;
-# lower for a program with MX arrays, by element format, whose elements
-# round one step the other way wherever their BF16 input differs by a
-# rounding, flips that add up over its quantizations.  The shortfall from 1
-# grows with the square of the format's step: four times for E5M2's.
-MIN_COSINE = 0.999
-MIN_MX_COSINE = {"fp8_e4m3": 0.998, "fp8_e5m2": 0.992}
-# The ``translate`` layout of an MX array (``Mx``): a codes word packs 4
+# The worst tile score a result may reach (``kernel_check.ROUNDED_LIMIT``)
+# and the tile's side (``kernel_check.TILE_SIDE``).
+LIMIT = 0.2
+TILE_SIDE = 16
+# The manifest dtypes whose results must equal their references.
+EXACT_DTYPES = ("bool", "int32", "int64")
+# The layout of an MX array in HBM: a codes word packs 4
 # consecutive contraction elements, 128 of them hold a chunk of 512, and a
 # chunk's 16 block scales are 16 rows of bytes.
 MX_PACK = 4
@@ -122,16 +114,49 @@ def load_module(directory, name):
     return module
 
 
-def error(got, want):
-    """Largest absolute difference over the largest finite reference
-    magnitude; equal values, infinities included, differ by nothing."""
-    got = to_torch(got).float() if not isinstance(got, torch.Tensor) else got
-    got, want = got.float().reshape(want.shape), want.float()
-    diff = (got - want).abs()
-    diff[got == want] = 0
-    finite = want[want.isfinite()].abs()
-    scale = max(finite.max().item() if finite.numel() else 0.0, 1e-30)
-    return diff.max().item() / scale
+def _tile_sums(values):
+    """The sum of ``values``, ``[rows, columns]``, over each ``TILE_SIDE``
+    square tile; edge tiles are smaller."""
+    rows, columns = values.shape
+    padded = torch.nn.functional.pad(
+        values, (0, -columns % TILE_SIDE, 0, -rows % TILE_SIDE)
+    )
+    bands, spans = padded.shape[0] // TILE_SIDE, padded.shape[1] // TILE_SIDE
+    return padded.reshape(bands, TILE_SIDE, spans, TILE_SIDE).sum((1, 3))
+
+
+def score(got, want, dtype):
+    """The grade of ``got`` against its reference ``want``, a result of
+    manifest dtype ``dtype``: 0 or ``inf`` for one that must be exact
+    (``EXACT_DTYPES``) as it equals ``want`` or not; else, both viewed as
+    ``[rows, last dim]`` in float64, ``inf`` for a NaN or an infinity they
+    do not share, and otherwise the largest over ``TILE_SIDE`` square tiles
+    of the tile's error RMS over the larger of the tile's reference RMS and
+    the whole reference's."""
+    got = to_torch(got) if not isinstance(got, torch.Tensor) else got
+    want = want.double()
+    got = got.double().reshape(want.shape)
+    if dtype in EXACT_DTYPES:
+        return 0.0 if torch.equal(got, want) else math.inf
+    if want.numel() == 0:
+        return 0.0
+    as_rows = (-1, want.shape[-1]) if want.dim() else (1, 1)
+    want, got = want.reshape(as_rows), got.reshape(as_rows)
+    if (want.isnan() | got.isnan()).any():
+        return math.inf
+    if ((want.isinf() | got.isinf()) & (want != got)).any():
+        return math.inf
+    finite = want.isfinite()
+    want = torch.where(finite, want, 0.0)
+    error = torch.where(finite, got, 0.0) - want
+    counts = _tile_sums(torch.ones_like(want))
+    error_rms = (_tile_sums(error.square()) / counts).sqrt()
+    want_rms = (_tile_sums(want.square()) / counts).sqrt()
+    whole_rms = want.square().mean().sqrt()
+    scores = torch.where(
+        error_rms == 0, 0.0, error_rms / torch.maximum(want_rms, whole_rms)
+    )
+    return scores.max().item()
 
 
 def mx_values(codes, scales, entry):
@@ -149,23 +174,43 @@ def mx_values(codes, scales, entry):
     return elements * np.exp2(exponent - 127.0)[:, None, :]
 
 
-def mx_error(got_codes, got_scales, want_codes, want_scales, entry):
-    """The largest error of an MX output's values over its block's largest
-    reference magnitude, taken block by block (an all-zero block counts
-    any nonzero value against the smallest normal float)."""
+def mx_score(got_codes, got_scales, want_codes, want_scales, entry):
+    """``score`` of an MX output as the values its codes and block scales
+    hold (``mx_values``)."""
     got = mx_values(got_codes, got_scales, entry)
     want = mx_values(want_codes, want_scales, entry)
-    diff = np.abs(got - want).max(axis=1)
-    top = np.maximum(np.abs(want).max(axis=1), np.finfo(np.float32).tiny)
-    return float((diff / top).max())
+    rows = (-1, want.shape[-1])
+    return score(
+        torch.from_numpy(got.reshape(rows)),
+        torch.from_numpy(want.reshape(rows)),
+        "float32",
+    )
+
+
+def as_kernel_argument(tensor):
+    """``tensor`` as a kernel takes it: a kernel takes no 0-d tensor, so a
+    scalar goes as one element (as ``trace.py`` hands it)."""
+    return tensor.reshape(1) if tensor.dim() == 0 else tensor
 
 
 def simulate(kernels, name, args):
     """Run kernel ``name`` on torch tensors ``args`` in the simulator."""
-    results = nki.simulate(getattr(kernels, name))(*map(to_numpy, args))
+    args = [to_numpy(as_kernel_argument(a)) for a in args]
+    results = nki.simulate(getattr(kernels, name))(*args)
     if not isinstance(results, (list, tuple)):
         results = [results]
     return [to_torch(r) for r in results]
+
+
+def _kernel_line(error):
+    """The line of ``kernels.py`` the traceback of ``error`` was in, or
+    ``"?"``."""
+    lines = [
+        f"{frame.lineno}: {frame.line}"
+        for frame in traceback.extract_tb(error.__traceback__)
+        if frame.filename.endswith("kernels.py")
+    ]
+    return lines[-1] if lines else "?"
 
 
 def check_calls(directory, kernels, manifest, tensors, only, distinct):
@@ -181,21 +226,37 @@ def check_calls(directory, kernels, manifest, tensors, only, distinct):
         seen.add(call["kernel"])
         dtypes = manifest["dtypes"]
         args = [to_kernel(tensors[b], dtypes.get(b)) for b in call["inputs"]]
-        got = dict(
-            zip(call["outputs"], simulate(kernels, call["kernel"], args))
-        )
+        try:
+            results = simulate(kernels, call["kernel"], args)
+        except Exception as error:  # noqa: BLE001 - reported per call
+            # A kernel the simulator rejects fails; the others still run.
+            failed += 1
+            print(
+                f"FAIL [{i}] {call['ops'][0]} ({call['kernel']}): the "
+                f"simulator stopped: {type(error).__name__}: {error} at "
+                f"{_kernel_line(error)}",
+                flush=True,
+            )
+            continue
+        got = dict(zip(call["outputs"], results))
         pairs = manifest.get("mx", {})
         codes_of = {e["scales"]: codes for codes, e in pairs.items()}
-        errors, bars = [], []
+        errors = []
         for b in call["outputs"]:
             # An MX array is checked with the other half of its pair.
             codes = codes_of.get(b, b)
             if codes not in pairs:
-                want = tensors[b].float().flatten()
-                runs = call["partial"].get(b, [[0, want.numel()]])
-                at = torch.cat([torch.arange(a, z) for a, z in runs])
-                errors.append(error(got[b].float().flatten()[at], want[at]))
-                bars.append(MAX_FP8_ERROR.get(dtypes.get(b), MAX_ERROR))
+                want = tensors[b]
+                # A part written is graded in the reference with only that
+                # part replaced by the kernel's.
+                written = got[b].reshape(want.shape)
+                runs = call["partial"].get(b)
+                if runs is not None:
+                    at = torch.cat([torch.arange(a, z) for a, z in runs])
+                    merged = want.flatten().clone()
+                    merged[at] = written.flatten()[at].to(merged.dtype)
+                    written = merged.reshape(want.shape)
+                errors.append(score(written, want, dtypes.get(b)))
                 continue
             scales = pairs[codes]["scales"]
             if {codes, scales} & set(call["partial"]):
@@ -203,7 +264,7 @@ def check_calls(directory, kernels, manifest, tensors, only, distinct):
             if codes not in got or scales not in got:
                 raise NotImplementedError(f"{b}: half an MX pair written")
             errors.append(
-                mx_error(
+                mx_score(
                     got[codes],
                     got[scales],
                     tensors[codes],
@@ -211,8 +272,7 @@ def check_calls(directory, kernels, manifest, tensors, only, distinct):
                     pairs[codes],
                 )
             )
-            bars.append(MAX_FP8_ERROR[pairs[codes]["format"]])
-        ok = all(e <= bar for e, bar in zip(errors, bars))
+        ok = all(e <= LIMIT for e in errors)
         failed += not ok
         print(
             f"{'PASS' if ok else 'FAIL'} [{i}] {call['ops'][0]} "
@@ -227,39 +287,29 @@ def check_calls(directory, kernels, manifest, tensors, only, distinct):
 
 def check_program(directory, kernels, manifest, tensors):
     """Run the program on its inputs and parameters, every kernel
-    simulated; returns how many outputs are off.
-
-    Rounding differences add up across a model's kernels, so an output
-    passes on its direction -- a cosine similarity of at least
-    ``MIN_COSINE`` with the reference, the lowest ``MIN_MX_COSINE`` of its
-    MX formats in a program with MX arrays -- and its largest error is
-    reported beside it.
-    """
+    simulated; returns how many outputs fail ``score``."""
     program = load_module(directory, "program")
-    inputs = {b: tensors[b] for b in manifest["inputs"]}
-    params = {b: tensors[b] for b in manifest["params"]}
+    # Copies: the program writes the state buffers it takes in place, which
+    # would change the references it is checked against.
+    inputs = {b: tensors[b].clone() for b in manifest["inputs"]}
+    params = {b: tensors[b].clone() for b in manifest["params"]}
     got = program.run(
         inputs, params, lambda name, *args: simulate(kernels, name, args)
     )
-    bar = min(
-        [MIN_MX_COSINE[e["format"]] for e in manifest.get("mx", {}).values()],
-        default=MIN_COSINE,
-    )
+    # A tensor a kernel stores into is referenced, as the kernel leaves
+    # it, under the result's name; an output the program takes in is the
+    # last such result.
+    latest = {}
+    for step in manifest["steps"]:
+        for result, name in step.get("written", {}).items():
+            latest[name] = result
     failed = 0
     for value, name in zip(got, manifest["outputs"]):
-        want = tensors[name].float().flatten()
-        value = value.float().flatten()
-        # Summed in float32, the products of a large output lose the
-        # cosine's precision.
-        cosine = torch.nn.functional.cosine_similarity(
-            value.double(), want.double(), dim=0
-        )
-        ok = cosine.item() >= bar
+        want = tensors[latest.get(name, name)]
+        result = score(value, want, manifest["dtypes"].get(name))
+        ok = result <= LIMIT
         failed += not ok
-        print(
-            f"{'PASS' if ok else 'FAIL'} output {name}: cosine "
-            f"{cosine.item():.6f}, error {error(value, want):.2e}"
-        )
+        print(f"{'PASS' if ok else 'FAIL'} output {name}: score {result:.2e}")
     return failed
 
 
@@ -303,7 +353,11 @@ def compile_one(directory, manifest, name):
     call = next(s for s in manifest["steps"] if s["kernel"] == name)
     dtypes = manifest["dtypes"]
     args = [
-        to_numpy(to_kernel(torch.zeros_like(tensors[b]), dtypes.get(b)))
+        to_numpy(
+            as_kernel_argument(
+                to_kernel(torch.zeros_like(tensors[b]), dtypes.get(b))
+            )
+        )
         for b in call["inputs"]
     ]
     getattr(kernels, name)(*args)

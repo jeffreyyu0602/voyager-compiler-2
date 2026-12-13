@@ -11,7 +11,7 @@ through ``kernel_buffers`` and never size a tile themselves.
 import math
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Callable, NamedTuple, Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 import torch
 from torch.fx import Node
@@ -132,13 +132,6 @@ class InputSpec:
       ``num_slots``    the buffer's slot count: unset in a pass list (the
                        kernel's ``Placement.slots`` holds it); the builder
                        sets it on the copy it hands the scheduler.
-      ``load``         issues the tile's copy in place of
-                       ``voyager.async_load``: called with what
-                       ``load_buffers`` returned, the slot, then
-                       ``async_load``'s arguments; ``None`` => the DMA.
-      ``load_buffers`` ``scratch -> buffers`` of ``load``, called once
-                       before the loop with the kernel's scratch tiles by
-                       name: what ``load`` copies through.
       ``name``         the buffer's name, unique in its kernel.
       ``dtype``        the element type the tile is held in on chip.
       ``logical_dtype`` the stored (quantized) dtype of the elements, when
@@ -172,8 +165,6 @@ class InputSpec:
     bounds: Optional[Tuple[int, ...]] = None
     permutation: Optional[Tuple[int, ...]] = None
     num_slots: Optional[int] = None
-    load: Optional[Callable] = None
-    load_buffers: Optional[Callable] = None
     name: str = ""
     dtype: Optional[torch.dtype] = None
     logical_dtype: Optional[str] = None
@@ -368,55 +359,6 @@ class Window:
 
 
 @dataclass(frozen=True)
-class Instruction:
-    """Which one instruction of its target's ISA is a run of ops, and what
-    does each of its roles name?  A backend's planner records it on a pass
-    whose ops it matched to one of its instruction forms, or a builder on
-    the ops it writes as one; ``model.txt`` carries it on the fused op the
-    ops are outlined into, and the target's translator emits the
-    instruction from it alone.
-
-    Each role names one of the instruction's ops by a key: in a ``Draft``
-    the kernel value the op makes, in a ``Pass`` the name of the op's node
-    in the pass's graph (``renamed``), and in a builder's trace a name of
-    the builder's choosing; the outlined ``call_module`` keeps the trace's
-    keys, each on its op's node.
-
-    Attributes:
-        form: The instruction's name in the target's ISA, e.g.
-            ``"tensor_scalar"``.
-        operators: ``(role, op)`` of each operator role: the op whose
-            target the role applies, e.g. ``("op0", <maximum>)``.
-        operands: ``(role, op, argument)`` of each operand role: the op's
-            argument, by its schema keyword, that the role reads, e.g.
-            ``("data", <maximum>, "input")``.
-        results: ``(role, op)`` of each result role: the op whose value the
-            role writes, e.g. ``("dst", <mul>)``.
-        ops: The keys of every op of the instruction, in program order.
-    """
-
-    form: str
-    operators: tuple
-    operands: tuple
-    results: tuple
-    ops: tuple
-
-    def renamed(self, key_of):
-        """This instruction with each op's key ``k`` replaced by
-        ``key_of(k)``."""
-        return Instruction(
-            self.form,
-            tuple((role, key_of(op)) for role, op in self.operators),
-            tuple(
-                (role, key_of(op), argument)
-                for role, op, argument in self.operands
-            ),
-            tuple((role, key_of(op)) for role, op in self.results),
-            tuple(key_of(op) for op in self.ops),
-        )
-
-
-@dataclass(frozen=True)
 class Pass:
     """One run of ops a unit performs start to end, writing its outputs.
 
@@ -438,9 +380,6 @@ class Pass:
             neither reads nor writes; ``key`` is the keyword
             ``with_scratch`` hands the op, or the buffer's name when no op
             takes it.
-        instruction: The one instruction of its target the pass's ops are,
-            its ops named by their nodes in ``graph``; ``None`` when the
-            backend matched none.
         stores: The ``OutputSpec`` of each kernel result stored straight
             from a window of a buffer this pass is the last to write
             (``OutputSpec.stored_from``): no pass writes such a result, and
@@ -459,7 +398,6 @@ class Pass:
     units: tuple = ()
     guards: tuple = ()
     scratch: tuple = ()
-    instruction: Optional[Instruction] = None
     stores: tuple = ()
     loads: tuple = ()
 

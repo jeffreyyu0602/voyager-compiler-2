@@ -181,7 +181,7 @@ def _prepare_search(node, op, tiler):
         tiler: The ``Tiler``.
     """
     anchor = get_anchor_node(node)
-    layer = matrix_layer(anchor)
+    layer = op.layer(anchor) or matrix_layer(anchor)
     logger.info(
         f"[tiling] {anchor.name}: "
         f"IC={layer.nifm} OC={layer.nofm} "
@@ -357,16 +357,15 @@ def _pairs(search):
 
     A pair none of whose blockings takes a loop order, or that has no pass
     list (``OpModel.bound``), is left out; so is every pair when the PE
-    array's width does not divide a loop it unrolls, or when a kernel
-    window meets a space with no L1 tile to hold it.
+    array's width does not divide a loop it unrolls.  On a space with no L1
+    tile (``MatrixSpace.l1_capacity`` ``None``) a conv's window is whole at
+    L1, as on any other, its taps the builder's.
     """
     op, layer, constraint = search.op, search.layer, search.constraint
     space = op.space
     unrolled = dict(zip((Loop.IC, Loop.OC), space.array))
     extents = dict(zip(range(len(Loop)), layer.sizes))
     if any(extents[loop] % width for loop, width in unrolled.items()):
-        return []
-    if space.l1_capacity is None and layer.wfil * layer.hfil != 1:
         return []
     above_array = tuple(
         extents[loop] // unrolled.get(loop, 1) for loop in _CUT_LOOPS

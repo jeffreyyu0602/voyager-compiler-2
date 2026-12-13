@@ -20,6 +20,7 @@ emitter's tensor dump and a numeric check see real values.
 
 import logging
 import operator
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from typing import Any, Dict, List, Optional
 
@@ -41,6 +42,7 @@ __all__ = [
     "FUNCTIONAL_WRITES",
     "OWNER",
     "RUN_TIME_WEIGHT_QUANTIZE",
+    "SHARED_STATE_BUFFERS",
     "ShapeProp",
     "buffers_written_by",
     "constant_value",
@@ -275,6 +277,9 @@ def written_buffers(graph) -> set:
 # ``GraphModule.meta`` key: the buffers any program of the graph's set
 # writes in place, which a ``Program`` records on each of its graphs.
 STATE_BUFFERS = "state_buffers"
+# ``GraphModule.meta`` key: those of the graph's state buffers another
+# program of its set holds too.
+SHARED_STATE_BUFFERS = "shared_state_buffers"
 # ``Node.meta`` key of a quantize ``convert_pt2e`` leaves on a weight it does
 # not quantize once (``mismatched_weights="dynamic"``): the weight is
 # quantized every run, so the constant fold keeps the quantize.
@@ -293,19 +298,32 @@ def share_state(models) -> None:
     """Record on each graph module of ``models``, the programs of one set,
     the buffers any of them writes in place (``meta[STATE_BUFFERS]``): a
     state one program writes and another only reads, such as the cache a
-    prefill fills for a decode step, changes between calls in both.
-    Matched by tensor, as graphs exported from one model hold the same
-    buffers, under names that may differ."""
+    prefill fills for a decode step, changes between calls in both.  Of
+    those, also the ones another program holds too
+    (``meta[SHARED_STATE_BUFFERS]``).  Matched by tensor, as graphs exported
+    from one model hold the same buffers, under names that may differ."""
     written = {
         id(fetch_attr(model, target))
         for model in models
         for target in written_buffers(model.graph)
     }
+    holders = Counter(
+        tensor
+        for model in models
+        for tensor in {
+            id(fetch_attr(model, node.target))
+            for node in model.graph.find_nodes(op="get_attr")
+        }
+    )
     for model in models:
-        model.meta[STATE_BUFFERS] = {
-            node.target
+        state = {
+            node.target: id(fetch_attr(model, node.target))
             for node in model.graph.find_nodes(op="get_attr")
             if id(fetch_attr(model, node.target)) in written
+        }
+        model.meta[STATE_BUFFERS] = set(state)
+        model.meta[SHARED_STATE_BUFFERS] = {
+            target for target, tensor in state.items() if holders[tensor] > 1
         }
 
 

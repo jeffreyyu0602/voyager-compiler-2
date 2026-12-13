@@ -88,7 +88,6 @@ _NARROWER_FLOATS = {torch.float32: (torch.bfloat16, torch.float16)}
 _FLASH_ATTENTIONS = (
     torch.ops.aten.scaled_dot_product_attention.default,
     torch.ops.quantized_ops.sdpa_mx.default,
-    torch.ops.quantized_ops.sdpa_kmajor.default,
 )
 _OWN_PLANNER_OPS = (
     *_FLASH_ATTENTIONS,

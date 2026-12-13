@@ -56,8 +56,6 @@ from torch.fx.operator_schemas import normalize_function
 from voyager_compiler.codegen.bufferize.ops import oracle_disabled, race_check
 from voyager_compiler.codegen.bufferize.utils import (
     DISPATCH_META,
-    INSTRUCTION_META,
-    INSTRUCTION_OP_META,
     collect_codebook_nodes,
     computes_into_borrowed_storage,
 )
@@ -1114,10 +1112,7 @@ class _Emitter:
     def _fused(self, node, named, env) -> Operation:
         """A fused group (a GEMM / conv plus its tail) is one instruction: the
         ops it chains, and the destination(s) the chain writes.  Its
-        intermediate values have no storage — they never leave the datapath.
-        A group a builder wrote as one instruction of its target
-        (``meta[INSTRUCTION_META]``) carries the instruction's form as
-        ``pattern`` and the instruction by role as ``instruction``."""
+        intermediate values have no storage — they never leave the datapath."""
         sub = named[str(node.target)]
         sub_env = self.envs[sub]
         self._dump(node)
@@ -1136,70 +1131,9 @@ class _Emitter:
         for inner in chain:
             op.fused.op_list.append(self._call(inner, sub_env, internal))
         self._set_outputs(op, node, env)
-        if (instruction := node.meta.get(INSTRUCTION_META)) is not None:
-            op.fused.pattern = instruction.form
-            self._write_instruction(op, instruction, sub, chain)
         if (tiling := _build_tiling(node)) is not None:
             op.tiling.CopyFrom(tiling)
         return op
-
-    def _write_instruction(self, op, instruction, sub, chain) -> None:
-        """Write ``instruction``, the one fused op ``op`` of submodule
-        ``sub`` is, into ``op.fused.instruction``: each operator role as
-        its op's target, each operand role as the op's argument -- absent
-        when the op leaves it unset -- and each result role as the
-        destination of the op's value among ``op.outputs``.  ``chain`` is
-        the nodes of ``sub`` ``op.fused.op_list`` emits, in order, each
-        op's node carrying its key in the instruction
-        (``INSTRUCTION_OP_META``).
-
-        Raises:
-            ValueError: A role names an op the fused op does not emit, or a
-                result no output of it writes.
-        """
-        message = op.fused.instruction
-        prims = {
-            inner.meta.get(INSTRUCTION_OP_META): prim
-            for inner, prim in zip(chain, op.fused.op_list)
-        }
-        returned = next(n for n in sub.graph.nodes if n.op == "output")
-        # Named as ``_set_outputs`` names them: a tuple's results by index.
-        values = returned.args[0]
-        single = not isinstance(values, (tuple, list))
-        output_of = {
-            value.meta.get(INSTRUCTION_OP_META): (
-                op.name if single else f"{op.name}_{index}"
-            )
-            for index, value in enumerate([values] if single else values)
-        }
-        destinations = {
-            out.name: out.destination
-            for out in op.outputs
-            if out.WhichOneof("result_type") == "destination"
-        }
-
-        def prim_of(role, key):
-            if key not in prims:
-                raise ValueError(
-                    f"{op.name}: {instruction.form}'s {role} names op {key}, "
-                    "which the fused op does not emit"
-                )
-            return prims[key]
-
-        for role, key in instruction.operators:
-            message.operators[role] = prim_of(role, key).target
-        for role, key, argument in instruction.operands:
-            kwargs = prim_of(role, key).kwargs
-            if argument in kwargs:
-                message.operands[role].CopyFrom(kwargs[argument])
-        for role, key in instruction.results:
-            output = output_of.get(key)
-            if output not in destinations:
-                raise ValueError(
-                    f"{op.name}: {instruction.form}'s {role} is op {key}, "
-                    "whose value no output of the fused op writes"
-                )
-            message.results[role].CopyFrom(destinations[output])
 
     def _loop(self, node, named, env) -> Operation:
         """A ``while_loop`` over a flattened tile grid is a counted ``for``: the

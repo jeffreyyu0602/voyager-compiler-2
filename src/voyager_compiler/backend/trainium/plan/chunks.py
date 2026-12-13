@@ -1,11 +1,11 @@
-"""How the translator cuts a Trainium kernel's ops into chunks, and the
+"""How the writer cuts a Trainium kernel's ops into chunks, and the
 scratch tiles each chunk computes in.
 
-A planner groups a pass's ops as the translator runs them -- a chain of
+A planner groups a pass's ops as the writer runs them -- a chain of
 elementwise ops (``chain_ops``), a row op and the chains around it
 (``group_ops``) -- and declares the tiles each group computes in
 (``chain_tiles``, ``group_tiles``) as the pass's scratch regions
-(``scratch_regions``), which the translator and the builders read back by
+(``scratch_regions``), which the writer and the builders read back by
 name.
 """
 
@@ -28,8 +28,8 @@ from ..hardware import (
     widest_bits,
 )
 
-# The ops the translator's chains run with tiles of their own
-# (``translate.Kernel._apply``).
+# The ops the writer's chains run with tiles of their own
+# (``KernelWriter._apply``).
 DIV = torch.ops.aten.div.Tensor
 WHERE = (
     torch.ops.aten.where.self,
@@ -40,7 +40,7 @@ WHERE = (
 QUANTIZE = torch.ops.quantized_ops.quantize.default
 SINES = (torch.ops.aten.sin.default, torch.ops.aten.cos.default)
 # Columns of one vector instruction's chunk and elements per partition one
-# ``bn_stats`` takes, as the translator cuts its ops.
+# ``bn_stats`` takes, as the writer cuts its ops.
 CHUNK_FREE = 2048
 STATS_FREE = 512
 F32, BF16 = torch.float32, torch.bfloat16
@@ -51,13 +51,13 @@ SCALAR_COLUMNS = ("sc", 1, F32, 2, SRAM)
 
 def spread_partitions(cols):
     """The partitions a flat row of ``cols`` elements is cut across: the
-    most, up to 128, that cut it evenly (``translate.Layout.spread``)."""
+    most, up to 128, that cut it evenly (``Tile.spread`` in the writer)."""
     return max(p for p in range(1, PARTITIONS + 1) if cols % p == 0)
 
 
 def scratch_name(kind, cols):
     """The name of an op's scratch tile of ``kind``, ``[128, cols]``, after
-    its op group's prefix (``scratch_regions``); the translator reads the
+    its op group's prefix (``scratch_regions``); the writer reads the
     tile by it."""
     return f"{kind}_{cols}"
 
@@ -93,7 +93,7 @@ def group_regions(regions, group):
 
 def chain_ops(ops):
     """``(target, operand kinds)`` of each op of ``ops`` -- the FX nodes of
-    one chain the translator runs, in order -- that computes: an operand
+    one chain the writer runs, in order -- that computes: an operand
     another op of ``ops`` computes is a ``"value"``, one of a single
     element a ``"scalar"`` the kernel reads from DRAM, one value per row of
     a wider result a ``"column"`` (``"column32"`` stored in float32), any
@@ -119,8 +119,8 @@ def chain_ops(ops):
 
 
 def chain_tiles(chain, width):
-    """The tiles the translator computes ``chain`` (``chain_ops``) in, on
-    128-row chunks ``width`` wide (``translate.Kernel._chain``), as
+    """The tiles the writer computes ``chain`` (``chain_ops``) in, on
+    128-row chunks ``width`` wide (``KernelWriter._chain``), as
     ``(kind, columns, dtype, slots, space)``: a float32 pair for each result
     before the chain's last, bfloat16 for the one a ``quantize_mx`` reads,
     which also stages its transposes in SBUF and PSUM; columns for a
@@ -143,8 +143,9 @@ def chain_tiles(chain, width):
             tiles.add((kind, width, dtype, 2, SRAM))
         if {"scalar", "column"} & set(kinds):
             tiles.add(SCALAR_COLUMNS)
-        if target in (DIV, QUANTIZE):
-            # The reciprocal of the divisor or scale.
+        if target in (DIV, QUANTIZE) and len(kinds) > 1:
+            # The reciprocal of the divisor or scale; a constant's is taken
+            # as the kernel is written.
             if kinds[1] in ("tile", "value"):
                 tiles.add(("t", width, F32, 2, SRAM))
             else:
@@ -164,8 +165,8 @@ def chain_tiles(chain, width):
 
 
 def row_op_tiles(target, cols, post):
-    """The tiles the translator computes a row op of ``target`` in, over
-    rows ``cols`` wide (``translate.Kernel._rowwise``), its result read by
+    """The tiles the writer computes a row op of ``target`` in, over
+    rows ``cols`` wide (``KernelWriter._row_op``), its result read by
     the chain ``post`` (``chain_ops``) if any: a norm's statistics or a
     softmax's columns and float32 exponentials, and the float32 result the
     chain after it reads, with that chain's."""
@@ -188,7 +189,7 @@ def row_op_tiles(target, cols, post):
 
 
 def group_tiles(group, cols):
-    """The tiles the translator computes ``group`` (``group_ops``) in, over
+    """The tiles the writer computes ``group`` (``group_ops``) in, over
     rows ``cols`` wide: its chain's before its row op, if any, run 2048
     columns at a time (``chain_tiles``), and its row op's
     (``row_op_tiles``)."""

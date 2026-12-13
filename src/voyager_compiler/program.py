@@ -899,8 +899,7 @@ class Program(nn.Module):
     ) -> Dict[str, object]:
         """Compile the lowered stages ``output_dirs`` names, in stage order
         (``pipeline.compile``), each into its directory, as one connected
-        program with the ones compiled before.  The target's own step on a
-        compiled program (``Backend.after_compile``) is the caller's.
+        program with the ones compiled before.
 
         Each stage compiles the graph lowered for its inputs (``run``).  Its
         DRAM is planned with the stages compiled before it (``plan_memory``'s
@@ -923,7 +922,8 @@ class Program(nn.Module):
                 beside the program's ``config``.
 
         Returns:
-            Each stage's ``voyager`` IR ``Model``, by name.
+            What each stage's compile returns (``pipeline.compile``), by
+            name.
 
         Raises:
             RuntimeError: The program is not transformed.

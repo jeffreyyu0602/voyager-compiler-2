@@ -317,8 +317,6 @@ _QUANTIZED_COMPUTE_OPS = (
     "quantize_affine",
     "quantize_mx",
     "quantize_mx_outlier",
-    "rms_norm_kmajor",
-    "sdpa_kmajor",
     "sdpa_mx",
     "spmm_csr",
 )
@@ -341,6 +339,17 @@ def _quantized(names) -> set:
         if packet is not None:
             ops.add(packet.default)
     return ops
+
+
+# A backend's own compute ops (``register_compute_op``): only its rewrites
+# create them, so no set above names them.
+_REGISTERED_COMPUTE_OPS = set()
+
+
+def register_compute_op(op: OpOverload) -> None:
+    """Class ``op``, an op of a backend's own library, as compute and not
+    elementwise."""
+    _REGISTERED_COMPUTE_OPS.add(op)
 
 
 @functools.cache
@@ -377,7 +386,8 @@ def is_voyager_op(target) -> bool:
 
 def is_compute_op(node: Node) -> bool:
     """Whether ``node`` performs arithmetic -- a kernel, not data movement."""
-    return node.target in _compute_ops()
+    target = node.target
+    return target in _compute_ops() or target in _REGISTERED_COMPUTE_OPS
 
 
 def is_elementwise_op(node: Node) -> bool:

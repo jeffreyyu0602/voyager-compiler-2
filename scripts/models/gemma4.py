@@ -13,6 +13,14 @@ SHARED_KV_LAYERS = 2
 class Gemma4(CausalLM):
     CONFIG = "gemma-4-e4b"
 
+    def __init__(self, args, config):
+        super().__init__(args, config)
+        # transformers' text model computes each layer type's rotary
+        # embedding in the order of a set, which the hash seed decides;
+        # sorted, the exported graph is the same under every seed.
+        text_model = self.model.model.language_model
+        text_model.unique_layer_types = sorted(text_model.unique_layer_types)
+
     @staticmethod
     def reduce_config(text_config):
         text_config.num_hidden_layers = len(LAYER_TYPES)

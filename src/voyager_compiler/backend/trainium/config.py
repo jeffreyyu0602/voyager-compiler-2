@@ -39,30 +39,33 @@ and lanes of 1, since a tile's rows go on the partitions and its last dim is
 free.
 """
 
+import functools
 from dataclasses import dataclass, replace
-from functools import partial
 
 from voyager_compiler.backend.hooks import Backend
 from voyager_compiler.codegen.bufferize import SHARED_BUILDERS, BuilderRule
 from voyager_compiler.hardware_config import AcceleratorConfig
-from voyager_compiler.ops import is_linear, is_matmul
+from voyager_compiler.ops import is_conv2d, is_linear, is_matmul
 
 from .bufferize import build_attention, build_gemm, build_vector
-from .hardware import HOISTED_SBUF, PARTITIONS, SDPA_KMAJOR, unit_of
-from .layout import normalize_activation_layout
+from .emit import emit
+from .hardware import HOISTED_SBUF, PARTITIONS, unit_of
+from .layout import transform_layouts
 from .model import TrainiumModel
-from .step import write_step
+from .ops import SDPA_KMAJOR
 
 # Bytes of each SBUF partition a step's neuronx-cc compile pins for itself:
 # its dynamic DMA scratch (``--dynamic-dma-scratch-size-per-partition``,
 # 16 KiB) and 8 more.  A kernel's buffers beside them would be spilled.
 STEP_PINNED_SBUF = 16392
 
-# A dense GEMM -- ``linear``, ``matmul`` and their MX forms -- and a K-major
-# flash attention lower by Trainium's own builders.
+# A dense GEMM -- ``linear``, ``matmul`` and their MX forms -- a dense conv
+# and a K-major flash attention lower by Trainium's own builders.
 GEMM_RULE = BuilderRule(
     "trainium_gemm",
-    lambda node, anchor: is_linear(anchor) or is_matmul(anchor),
+    lambda node, anchor: (
+        is_linear(anchor) or is_matmul(anchor) or is_conv2d(anchor)
+    ),
     build_gemm,
 )
 ATTENTION_RULE = BuilderRule(
@@ -91,7 +94,7 @@ class TrainiumConfig(AcceleratorConfig):
         target: The ``neuronx-cc --target`` this core is compiled for.
         psum_banks: PSUM banks per partition, every one the kernel's: NKI
             reserves one only to lower a ``dma_transpose``, which the
-            translator never emits.
+            writer never emits.
         psum_bank_bytes: Bytes per partition of one PSUM bank, the most one
             matmul writes.
         vector_ghz: VectorE clock.
@@ -125,6 +128,8 @@ class TrainiumConfig(AcceleratorConfig):
             GEMMs K-major, ``[features, tokens]``, wherever that transposes
             fewer blocks (``normalize_activation_layout``, run by the
             backend's ``transform``); else they stay row-major.
+        record_references: Record every kernel's results as references
+            (``emit``); else only the inputs and parameters.
     """
 
     target: str = "trn2"
@@ -149,6 +154,7 @@ class TrainiumConfig(AcceleratorConfig):
     dma_store_issue_ns: float = 550.0
     kernel_overhead_ns: float = 0.0
     kmajor_activations: bool = True
+    record_references: bool = True
 
     @property
     def partitions(self) -> int:
@@ -181,17 +187,18 @@ class TrainiumConfig(AcceleratorConfig):
         host program whose every value is an HBM tensor (no scalar held by
         the CPU), no reduction width beyond the PE rows, no sync pass (NKI
         orders the work by its dependences), its activation layout under
-        ``kmajor_activations`` (``layout.normalize_activation_layout``), and
-        the step after compiling: the NKI translation and its references
-        (``step.write_step``)."""
+        ``kmajor_activations`` and its conv weights contraction-major
+        (``layout.transform_layouts``), and
+        its output: NKI written from the bufferized graph, with its
+        references (``emit.py``)."""
         return Backend(
             (GEMM_RULE, ATTENTION_RULE, *VECTOR_RULES, *SHARED_BUILDERS),
             unit_of,
+            emit,
             store_lag=0,
-            transform=(
-                normalize_activation_layout if self.kmajor_activations else None
+            transform=functools.partial(
+                transform_layouts, kmajor=self.kmajor_activations
             ),
-            after_compile=partial(write_step, config=self),
         )
 
 

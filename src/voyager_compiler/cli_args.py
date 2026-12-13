@@ -219,6 +219,13 @@ def add_quantization_args(parser=None):
         "unset.",
     )
     parser.add_argument(
+        "--no_matmul_quantization",
+        action="store_true",
+        help="Leave every matmul (an attention's products) in the model's "
+        "dtype; linear layers and convs are quantized as --activation and "
+        "--weight say.",
+    )
+    parser.add_argument(
         "--merge_linears",
         action="store_true",
         help="Merge the bias-free linears that read one input, such as q, k "

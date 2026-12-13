@@ -212,7 +212,9 @@ class VoyagerGrid(OpModel):
         try:
             passes = self.make_passes(tiling)
         except CannotFuse as refusal:
-            return self.refuse(f"{NO_PASS_LIST}: {refusal.reason}")
+            return self.refuse(
+                f"{NO_PASS_LIST}: {refusal.reason}", refusal.not_built
+            )
         buffers = kernel_buffers(passes)
         grid = self.make_passes.tile(tiling).grid
         slots = {

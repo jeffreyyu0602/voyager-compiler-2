@@ -2624,7 +2624,9 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
         try:
             facts = self.facts(mapping)
         except CannotFuse as refusal:
-            return self.refuse(f"{NO_PASS_LIST}: {refusal.reason}")
+            return self.refuse(
+                f"{NO_PASS_LIST}: {refusal.reason}", refusal.not_built
+            )
         dram_bytes, dma_cycles, feeds = self._floor(mapping, facts)
         return Cost(max(dma_cycles, feeds), dram_bytes)
 
@@ -2681,7 +2683,9 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
         try:
             facts = self.facts(mapping)
         except CannotFuse as refusal:
-            return self.refuse(f"{NO_PASS_LIST}: {refusal.reason}")
+            return self.refuse(
+                f"{NO_PASS_LIST}: {refusal.reason}", refusal.not_built
+            )
         sizes = dict(facts.sizes)
         placements = []
         for choice in facts.slot_choices:

@@ -7,7 +7,7 @@ lists (``plan/vector.py``).
   for a transcendental and on VectorE otherwise; a K-major RMS norm squares
   its blocks on ScalarE, sums them across the partitions on TensorE and
   scales them on VectorE, 512 columns at a time (``rms_norm_kmajor_busy``).
-- A vector kernel lays its tile out as the translator does
+- A vector kernel lays its tile out as the writer does
   (``TrainiumVectorPlanner.row_parts``): a flat one -- elementwise ops whose
   operands are each the result's size or one element, or an RMS norm alone
   on one row -- cuts the tile in row-major order across the partitions and
@@ -44,7 +44,6 @@ from voyager_compiler.shape_prop import get_arg_value
 from ..hardware import (
     PARTITIONS,
     QUANTIZE_MX,
-    RMS_NORM_KMAJOR,
     ROW_OPS,
     ROW_PASS_BITS,
     computes,
@@ -57,6 +56,8 @@ from ..hardware import (
     spec_bits,
     target_engines,
 )
+from ..ops import RMS_NORM_KMAJOR
+from ..patterns import pass_form
 from ..plan.base import SQUARE_BLOCKS
 
 # The limits only a vector or pool kernel's ``fit`` turns a tiling down for
@@ -116,9 +117,9 @@ def rms_norm_spread_busy(model, free):
 def on_reading_partitions(tile, out_tile):
     """Whether each row of an operand's ``tile`` lies on the partition of
     every row of the output tile ``out_tile`` of the vector op reading it, as
-    the translator lays it out: a tile of fewer rows than the partitions
+    the writer lays it out: a tile of fewer rows than the partitions
     the output takes copied onto each, row ``p % rows`` onto partition
-    ``p`` (``translate.Layout.replicated``), any other with row ``j`` on
+    ``p`` (the writer's ``REPLICATED`` layout), any other with row ``j`` on
     partition ``j % 128``.  Only a tile broadcast along the output's rows
     can miss."""
     rows, out_rows = rows_cols(tile)[0], rows_cols(out_tile)[0]
@@ -210,7 +211,9 @@ class TrainiumVector(OpModel):
         try:
             passes = planner(tiling)
         except CannotFuse as refusal:
-            return self.refuse(f"{NO_PASS_LIST}: {refusal.reason}")
+            return self.refuse(
+                f"{NO_PASS_LIST}: {refusal.reason}", refusal.not_built
+            )
         tile = planner.tile(tiling)
         if not all(
             on_reading_partitions(tuple(read), tuple(reader))
@@ -229,7 +232,7 @@ class TrainiumVector(OpModel):
         over the share of the tile's columns its pass's tiles cover, at its
         pass's widest element; a ``quantize_mx`` is priced by
         ``quantize_mx_busy``, a K-major RMS norm by ``rms_norm_kmajor_busy``,
-        and a pass whose ops are one instruction (``Pass.instruction``) as
+        and a pass whose ops are one instruction (``patterns.pass_form``) as
         one pass of its engine; a transpose on TensorE is priced by
         ``TrainiumModel.transpose_busy``."""
         model = self.model
@@ -250,7 +253,7 @@ class TrainiumVector(OpModel):
             ]
             share = max(math.prod(spec.tile_sizes) for spec in entries) / full
             bits = max(spec_bits(spec) for spec in entries)
-            if kernel_pass.instruction is not None:
+            if pass_form(kernel_pass) is not None:
                 # The ops are one instruction, a pass of its engine.
                 (engine,) = kernel_pass.units
                 priced.append((engine, share, bits))
@@ -360,7 +363,9 @@ class TrainiumPool(OpModel):
         try:
             passes = self.make_passes(tiling)
         except CannotFuse as refusal:
-            return self.refuse(f"{NO_PASS_LIST}: {refusal.reason}")
+            return self.refuse(
+                f"{NO_PASS_LIST}: {refusal.reason}", refusal.not_built
+            )
         rows, _, in_cols, (kh, _), _ = self._strips(passes)
         if rows > self.model.config.partitions:
             return self.refuse(POOL_ROWS_LIMIT)

@@ -15,6 +15,7 @@ from voyager_compiler.codegen.node_info import (
     BLOCK_QUANTIZE_OP_NAMES,
     CHANNEL_DIM,
     PERMUTE_OP_NAMES,
+    REGISTERED_NORM_OPS,
     SAME_DIMS_OP_NAMES,
     VIEW_OP_NAMES,
     ancestors,
@@ -312,14 +313,15 @@ def _assign_windowed_whole_axes(kernel, op, axes, whole_axes):
 def _aligns_by_broadcast(op):
     """Does ``op``'s result take its operands' dims right-aligned by
     broadcasting, each dim the axis of an operand not 1 there?  So does an
-    elementwise op, an op that keeps its first operand's dims, a block
-    quantize, one of ``_BROADCAST_OP_NAMES``, and a pool, whose operand
-    follows it dim for dim, its tile scaled by the window stride
-    (``tile_shape``)."""
+    elementwise op, an op that keeps its first operand's dims (a backend's
+    own norm too), a block quantize, one of ``_BROADCAST_OP_NAMES``, and a
+    pool, whose operand follows it dim for dim, its tile scaled by the
+    window stride (``tile_shape``)."""
     name = op_name(op)
     return (
         is_elementwise_node(op)
         or name in SAME_DIMS_OP_NAMES
+        or op.target in REGISTERED_NORM_OPS
         or name in BLOCK_QUANTIZE_OP_NAMES
         or name in _BROADCAST_OP_NAMES
         or is_pooling(op)
@@ -711,6 +713,7 @@ def seed_axes_backward(kernel, value, ops, axes, whole_axes, split=()):
         elif (
             is_elementwise_node(op)
             or name in SAME_DIMS_OP_NAMES - {"slice"}
+            or op.target in REGISTERED_NORM_OPS
             or name in BLOCK_QUANTIZE_OP_NAMES
         ):
             found = {

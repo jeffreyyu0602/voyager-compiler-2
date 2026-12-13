@@ -30,11 +30,11 @@ from voyager_compiler.codegen.tiling import (
 from ..hardware import (
     LOCAL,
     PARTITIONS,
-    RMS_NORM_KMAJOR,
     ROW_OPS,
     SRAM,
     rows_cols,
 )
+from ..ops import RMS_NORM_KMAJOR
 from .base import OP_GROUP, TrainiumPlanner, as_regions
 from .chunks import (
     F32,
@@ -44,10 +44,9 @@ from .chunks import (
     spread_partitions,
 )
 
-# The op group the translator names a pool pass's scratch regions by.
+# The op group the writer names a pool pass's scratch regions by.
 POOL_GROUP = "pool"
-# Ops the translator runs alone, never cut across the partitions
-# (``translate.Kernel._compute``).
+# Ops the writer runs alone, never cut across the partitions.
 NOT_FLAT = ("amax", "sum", "eye", "quantize_mx", "rms_norm_kmajor")
 # The short names (``op_name``) of the ops that reduce each row of their
 # input.
@@ -55,10 +54,10 @@ ROW_OP_NAMES = frozenset(op._schema.name.split("::")[-1] for op in ROW_OPS)
 
 
 def may_cut_across_partitions(names):
-    """May a kernel's tiles be cut across the partitions (``Layout.spread``
-    in the translator)?  The planner (``TrainiumVectorPlanner.flat``) and
-    the translator (``translate.Kernel._spread_ops``) both ask this, then
-    which ops are cut so (``spread_ops``).
+    """May a kernel's tiles be cut across the partitions (``Tile.spread``
+    in the writer)?  The planner (``TrainiumVectorPlanner.flat``) asks
+    this, then which ops are cut so (``spread_ops``); the writer lays the
+    tiles out as the placement it decides says.
 
     Args:
         names: The short names (``op_name``) of the kernel's ops, in order,
@@ -78,8 +77,7 @@ def may_cut_across_partitions(names):
 
 @dataclass(frozen=True)
 class SpreadUse:
-    """What ``spread_ops`` reads of one compute op of a kernel; the
-    translator's ``OpUse`` carries the same fields.
+    """What ``spread_ops`` reads of one compute op of a kernel.
 
     Attributes:
         flat: The op can run on its result cut across the partitions.
@@ -97,12 +95,11 @@ def spread_ops(uses, held):
     (``may_cut_across_partitions``) run on rows so cut: the flat ones
     (``flat``) whose rows no other op touches and none of ``held`` is --
     an op that cannot run so holds its rows against the flat ops sharing
-    them, until none is left out.  The one rule the planner
-    (``TrainiumVectorPlanner.row_parts``) and the translator
-    (``translate.Kernel._spread_ops``) lay a kernel out by.
+    them, until none is left out.  The rule the planner
+    (``TrainiumVectorPlanner.row_parts``) lays a kernel out by.
 
     Args:
-        uses: Each compute op's ``SpreadUse`` (or ``OpUse``).
+        uses: Each compute op's ``SpreadUse``.
         held: The buffers whose rows stay on the partitions whatever the
             ops: those held on one partition and those TensorE reads.
 
@@ -122,8 +119,8 @@ def spread_ops(uses, held):
 
 
 def rms_norm_spread_tiles(free):
-    """The tiles the translator computes an RMS norm of a row cut ``free``
-    elements to a partition in (``translate.Kernel._rms_norm_spread``): a
+    """The tiles the writer computes an RMS norm of a row cut ``free``
+    elements to a partition in (``KernelWriter.rms_norm_spread``): a
     float32 ones tile and the PSUM column the partitions' total lands in,
     the squares, each partition's sum and the rstd."""
     return {
@@ -143,7 +140,7 @@ class TrainiumVectorPlanner(TrainiumPlanner):
         shape: The extents the grid tiles.
         row_op: The target of the kernel's row op (a norm, a softmax), or
             ``None``.
-        flat: The translator may cut a tile of the kernel across the
+        flat: The writer may cut a tile of the kernel across the
             partitions (``row_parts``): its ops are elementwise, or it is
             an RMS norm alone (on one row).
         stored_inputs: The kernel's stored inputs (a lookup table is not
@@ -184,8 +181,8 @@ class TrainiumVectorPlanner(TrainiumPlanner):
     def _refuse_permutes_cut_across_partitions(self, ops):
         """Refuse a permute among ``ops`` that moves elements of its value
         off TensorE (no swap of the last two dims) in a ``flat`` kernel:
-        the translator cuts such a kernel's tiles row-major across the
-        partitions (``Layout.spread``), where any reorder moves elements
+        the writer cuts such a kernel's tiles row-major across the
+        partitions (``Tile.spread``), where any reorder moves elements
         across them, which no Trainium pass does.
 
         Raises:
@@ -198,7 +195,7 @@ class TrainiumVectorPlanner(TrainiumPlanner):
             if moved_dims(permutation(op, len(sizes)), sizes):
                 raise CannotFuse(
                     f"{op.name} reorders the elements of a kernel of "
-                    "elementwise ops, whose tiles the translator cuts across "
+                    "elementwise ops, whose tiles the writer cuts across "
                     "the partitions; laying such a kernel out in rows is not "
                     "built",
                     not_built=True,
@@ -222,7 +219,7 @@ class TrainiumVectorPlanner(TrainiumPlanner):
         blocks, and every dim from the outermost one a row op, a reduction
         or a relayout needs whole kept whole.  A K-major RMS norm holds only
         the rows it normalizes whole, by their multiple, and leaves its
-        columns free: the translator normalizes its tile 512 columns at a
+        columns free: the writer normalizes its tile 512 columns at a
         time (``rms_norm_kmajor_tiles``).  A kernel of elementwise ops keeps
         its rows whole when a tiling that does so fits."""
         rank = len(self.shape)
@@ -256,7 +253,7 @@ class TrainiumVectorPlanner(TrainiumPlanner):
 
     def row_parts(self, out_tile):
         """``(parts, spread)`` for an output tile ``out_tile``: the
-        partitions the translator lays the kernel's tiles on, and whether it
+        partitions the writer lays the kernel's tiles on, and whether it
         cuts them across them.  A flat kernel -- an RMS norm only on one
         row -- cuts its tiles evenly across the most partitions it can
         (``spread_partitions``), an operand of one element copied onto each;
@@ -340,7 +337,7 @@ class TrainiumPoolPlanner(PoolPassPlanner, TrainiumPlanner):
         source = pool.args[0]
         draft = Draft(steps=[pool], reads=[source], units=("vector",))
         draft.writes.append((pool, pool))
-        # The two tiles the translator takes each strip's vertical max in.
+        # The two tiles the writer takes each strip's vertical max in.
         in_cols = self.spec_of_input(source, tile).tile_sizes[-1]
         vertical = {("pv", in_cols, self.kernel.dtypes[source], 2, SRAM)}
         draft.regions = as_regions(scratch_regions(POOL_GROUP, vertical))

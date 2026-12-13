@@ -7,7 +7,7 @@ was not merged with the next kernel.  ``kernel_table`` reads them from the
 grouped graph after tiling and before bufferization, while each kernel
 still carries its ``TileResult``; ``kernel_table_text`` formats them as two
 plain-text tables.  The fusion tests read ``kernels.json`` to check what
-fusion decided, and Trainium's translator reads each kernel's predicted
+fusion decided, and Trainium's emit reads each kernel's predicted
 time from it.
 """
 
@@ -303,11 +303,6 @@ def _kernel_row(node, in_branch, members, apart, frequency):
             "ops": _pass_ops(kernel_pass),
             "reads": _buffer_names(kernel_pass.in_specs),
             "writes": _buffer_names(kernel_pass.out_specs),
-            "instruction": (
-                None
-                if kernel_pass.instruction is None
-                else kernel_pass.instruction.form
-            ),
         }
         for kernel_pass in result.passes
     ]
@@ -353,11 +348,9 @@ def kernel_table(model, record, frequency):
     ``dtype`` and stored ``logical_dtype`` by name; ``bank_groups``, the
     names of the buffers sharing each bank group (``None`` when the model
     imposes none), and ``slots``, each buffer's slot count; ``passes``,
-    each with its ``units``, ``runs_when``
-    (``runs_when``), ``count`` (the grid steps it runs on), ``ops``, the
-    buffers it ``reads`` and ``writes`` by name, and the form of the one
-    target instruction its ops are (``instruction``, ``None`` for none);
-    ``pred_ms`` and ``dram_mb``, its search price;
+    each with its ``units``, ``runs_when`` (``runs_when``), ``count`` (the
+    grid steps it runs on), ``ops``, the buffers it ``reads`` and
+    ``writes`` by name; ``pred_ms`` and ``dram_mb``, its search price;
     ``apart_ms``, what op fusion compared the merged kernel against, the
     faster of its original kernels and the two sides of its last merge
     (``None`` for a bare op); and ``merged_with_next``, ``no: <check>:

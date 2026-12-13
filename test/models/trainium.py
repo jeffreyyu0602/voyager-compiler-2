@@ -1,645 +1,614 @@
 #!/usr/bin/env python
-"""Regression CI for the Trainium backend.
+"""Model checks for the Trainium backend: each inference network of the
+Voyager CI (``voyager.py``) the backend builds (``NETWORKS``) compiled for
+a Trn2 core, in BF16 and in FP8, and checked.
 
-Compiles a fixed set of one-layer design points with
-``benchmarks/trainium/compile_lm.py``, checks each one's kernels in the NKI CPU
-simulator (``check.py --distinct``) and drops every point's outputs into a
-date+time folder under a user-supplied output location.  Each point's Trainium
-``model.txt``, ``layers.txt`` and ``kernels.txt`` (its distinct kernels, named
-by a digest of their NKI source, with their call counts) are compared with the
-previous run's. The Voyager CI beside it, ``voyager.py``, instead checks each
-build's numerics and replays recorded decisions; this script takes only its
-``--only`` matching and its output listing from it.
+Each entry is ``<network>/<scheme>/trn2``.  ``<network>/BF16/trn2`` is the
+network's BF16 Voyager entry with ``--target trn2`` in place of Voyager's
+hardware and layout flags and without ``--conv2d_im2col`` (Trainium lowers
+every conv natively); a network with no BF16 Voyager entry gets one with
+the flags of its Voyager entries other than their quantization's.
+Training entries and float32 twins have none.  ``<network>/FP8/trn2`` is
+the BF16 entry with its linear layers and convs in ``fp8_e4m3_ieee``, one
+scale per tensor, calibrated on two batches, every matmul (an attention's)
+left in BF16 (``--no_matmul_quantization``); a front end's unquantized
+layers (a classifier head) stay so.  Each build is an NKI program
+(``kernels.py`` and ``manifest.json`` per program).  The checks
+``--check`` names:
 
-Usage (from the repo root, in the Voyager env)::
+- ``numerics`` (the default): the build compiles, its ``--debug`` check
+  holds, the NKI CPU simulator (``runtime/check.py``, in the Neuron SDK env
+  ``--trn_env`` sets up) grades each distinct kernel against the grouped
+  graph's values and compiles it to a NEFF, then runs the whole program,
+  and its programs hold one copy of each tensor they share (the connected
+  rules 1 and 2 on their manifests, ``check_manifests``).
+- ``baseline``: the entry is compiled again with the fusion and tiling
+  decisions recorded for it in ``--decisions`` replayed, and the two builds
+  are compared: whether ``kernels.json``'s kernels or ``kernels.py``
+  changed, and the kernels the replay could not follow.
 
-    python test/models/trainium.py <output_dir> \\
-        --neuron_env <script> [--jobs 3] [--cores 32-63] [--only SUBSTR] \\
-        [--neff] [--trace] [--device --run_point <script>]
+A run writes ``<output_dir>/<time>/`` as ``voyager.py`` does, which it
+takes its commands, build statuses, numeric findings and report from; every
+compile runs with ``PYTHONHASHSEED`` pinned, as there.
+
+Usage (from the repo root, with the conda env active)::
+
+    python test/models/trainium.py <output_dir> --trn_env SCRIPT
+        [--check numerics baseline] [--decisions DIR] [--jobs N]
+        [--threads T] [--only LABEL]
     python test/models/trainium.py --list
-
-Every step but the build runs in the Neuron SDK environment, which
-``--neuron_env`` names: a shell script the CI sources to activate the SDK's
-Python environment (neuronx-cc and NKI).  ``--neff`` also compiles each
-distinct kernel to a NEFF for its target, ``--trace`` traces the whole step
-into one NEFF (``trace.py``) and reports its SB spills, and ``--device``
-runs the traced step on a Trn2 host through ``--run_point``, a script of
-your own that uploads the point's traced step, runs it there and fetches
-the device's ``run.json`` (its contract is in ``--help``).  The host must
-already be up: the CI never starts it.  The device runs one point at a time
-and is a Trn2, so ``--device`` takes only ``trn2`` points.  The device's
-``run.json`` is copied into the point's folder and its latency reported.
-Every step runs under ``taskset`` on its job's share of ``--cores``, at
-``nice`` 10, with no GPU.  A point passes when every step does; its
-``tensors.pt`` (2.5 GB for Llama-3.1-8B) is then deleted, and kept when a
-step fails.  Exits non-zero on any FAILED or MISMATCH.
 """
 
 import argparse
-import difflib
 import json
 import os
-import queue
 import re
 import shlex
+import signal
 import subprocess
 import sys
-import threading
-import time
-import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
 import voyager as voyager_ci
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-COMPILE_LM = REPO_ROOT / "benchmarks" / "trainium" / "compile_lm.py"
-RUNTIME = REPO_ROOT / "src" / "voyager_compiler" / "backend" / "trainium"
-CHECK = RUNTIME / "runtime" / "check.py"
-TRACE = RUNTIME / "runtime" / "trace.py"
-# The Trn2 host has one NeuronCore: one point runs on it at a time.
-DEVICE = threading.Lock()
-
-# Timestamp folder format; lexicographic sort == chronological sort.
-TS_FORMAT = "%Y-%m-%d_%H-%M-%S"
-TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
-# Number of unified-diff lines shown in the report for a mismatch.
-DIFF_EXCERPT_LINES = 60
-# The verdicts that fail a run.
-GATED = ("FAILED", "MISMATCH")
-
-TITLE = "trainium CI"
-# The files each point's outputs are compared by.
-OUTPUTS = ("model.txt", "layers.txt", "kernels.txt")
-# Every point compiles a 1024-token step.
-CONTEXT = 1024
-
-LLAMA = "meta-llama/Llama-3.1-8B-Instruct"
-QWEN = "Qwen/Qwen3-4B"
-GEMMA = "google/gemma-3-1b-it"
-
-
-@dataclass(frozen=True)
-class Point:
-    """One design point: a model's step compiled for one NeuronCore.
-
-    Attributes:
-        network: The model's short name, the label's first segment.
-        model: Its Hugging Face checkpoint.
-        dtype: The ``compile_lm.py`` ``--dtype``.
-        phase: ``prefill`` or ``decode``.
-        target: The core, ``trn2`` or ``trn3``.
-        variant: What sets the point apart, appended to the phase in its
-            label.
-        extra: Any other ``compile_lm.py`` flags.
-        layers: How many decoder layers it compiles.
-    """
-
-    network: str
-    model: str
-    dtype: str
-    phase: str
-    target: str = "trn2"
-    variant: str = ""
-    extra: str = ""
-    layers: int = 1
-
-    @property
-    def label(self):
-        """The point's label, ``<network>/<dtype>/<phase>[_<variant>]``."""
-        step = f"{self.phase}_{self.variant}" if self.variant else self.phase
-        return f"{self.network}/{self.dtype}/{step}"
-
-
-_MERGED = "--merge-linears"
-# MX attention (``sdpa_mx``) does not lower to Trainium: an MX point
-# decomposes its attention, whose matmuls stay BF16.
-_EAGER = "--attention eager"
-
-POINTS = [
-    Point("llama31", LLAMA, "bf16", "prefill"),
-    Point("llama31", LLAMA, "bf16", "decode"),
-    Point("llama31", LLAMA, "fp8", "prefill", variant="merged", extra=_MERGED),
-    Point("llama31", LLAMA, "fp8", "decode", variant="merged", extra=_MERGED),
-    Point("llama31", LLAMA, "fp8", "prefill"),
-    Point("llama31", LLAMA, "mxfp8", "prefill", "trn3", "eager", _EAGER),
-    Point("llama31", LLAMA, "mxfp8", "decode", "trn3", "eager", _EAGER),
-    Point("llama31", LLAMA, "mxfp8_e5m2", "prefill", "trn3", "eager", _EAGER),
-    Point("llama31", LLAMA, "bf16", "prefill", variant="eager", extra=_EAGER),
-    Point("llama31", LLAMA, "bf16", "decode", variant="2layers", layers=2),
-    Point("qwen3", QWEN, "bf16", "prefill"),
-    Point("qwen3", QWEN, "fp8", "decode"),
-    Point("gemma3", GEMMA, "bf16", "prefill"),
-    Point("gemma3", GEMMA, "bf16", "decode"),
+# The core every entry compiles for.
+TARGET = "trn2"
+BF16 = "BF16"
+FP8 = "FP8"
+# FP8 as Trn2 computes it: the linears' and convs' activations and weights
+# in fp8_e4m3 (IEEE, largest value 240) with one scale per tensor, which
+# takes two calibration batches (``voyager._CALIBRATE``).
+_FP8_SPEC = "fp8_e4m3_ieee,qs=per_tensor_symmetric"
+_SCHEME_ARGS = {
+    BF16: "--matrix_input_dtype bfloat16",
+    FP8: (
+        f"--activation {_FP8_SPEC} --weight {_FP8_SPEC} "
+        "--matrix_input_dtype fp8_e4m3_ieee --no_matmul_quantization "
+        + voyager_ci._CALIBRATE
+    ),
+}
+# Voyager's flags that a Trainium core's own hardware and layouts replace,
+# each followed by its value.
+_VOYAGER_VALUE_FLAGS = ("--conv2d_layout", "--gemm_layout")
+# A Voyager entry's flag with no value that Trainium drops: it lowers
+# every conv natively.
+_VOYAGER_SWITCHES = (voyager_ci._IM2COL,)
+# The networks no Voyager entry compiles in BF16, each with the flags of
+# its Voyager entries other than their quantization's and
+# ``--conv2d_im2col``.
+_BF16_ONLY = [
+    voyager_ci.Command("resnet18", BF16, ""),
+    voyager_ci.Command("resnet50", BF16, ""),
+    voyager_ci.Command("mobilenet_v2", BF16, ""),
+    voyager_ci.Command(
+        "mobilebert", BF16, "", "mobilebert_encoder", voyager_ci._SINGLE
+    ),
+    voyager_ci.Command("bert", BF16, ""),
+    voyager_ci.Command("vit", BF16, "", extra=voyager_ci._FP16),
 ]
-assert len({p.label for p in POINTS}) == len(POINTS), "duplicate labels"
+# A float32 twin's network suffix (``voyager._with_float32_twins``).
+_FLOAT32_TWIN = "_float32"
 
 
-def _find_previous_run(out_dir, current):
-    """Newest timestamp dir under ``out_dir`` that isn't ``current``."""
-    runs = sorted(
-        p.name
-        for p in out_dir.iterdir()
-        if p.is_dir() and TS_RE.match(p.name) and p.name != current
+def _network(command):
+    """The entry's network: its label's first segment."""
+    return command.network or command.model
+
+
+def _is_inference(command):
+    """Whether ``command`` is a BF16 inference entry of the Voyager CI: not
+    a training step and not a float32 twin."""
+    return (
+        command.scheme == BF16
+        and "--stage training" not in command.extra
+        and not _network(command).endswith(_FLOAT32_TWIN)
     )
-    return out_dir / runs[-1] if runs else None
 
 
-def compare(label, failed, run_dir, prev_run, names):
-    """Classifies one label's output files against the previous run's.
-
-    Args:
-        label: The command's label, its folder under each run.
-        failed: The command wrote no outputs to compare.
-        run_dir: This run's folder.
-        prev_run: The previous run's folder, or ``None``.
-        names: The names of the files compared (``outputs``).
-
-    Returns:
-        ``(verdict, diff_excerpt)``.  ``diff_excerpt`` is non-empty only for
-        a MISMATCH.
-    """
-    if failed:
-        return "FAILED", ""
-    previous = (
-        set()
-        if prev_run is None
-        else set(voyager_ci.outputs(prev_run / label, names))
-    )
-    if not previous:
-        return "NEW", ""
-
-    programs = set(voyager_ci.outputs(run_dir / label, names))
-    diff = [
-        f"only in {run.name}/{label}: {program}"
-        for run, only in (
-            (prev_run, previous - programs),
-            (run_dir, programs - previous),
-        )
-        for program in sorted(only)
-    ]
-    for program in sorted(programs & previous):
-        diff += difflib.unified_diff(
-            (prev_run / label / program).read_text().splitlines(),
-            (run_dir / label / program).read_text().splitlines(),
-            fromfile=f"{prev_run.name}/{label}/{program}",
-            tofile=f"{run_dir.name}/{label}/{program}",
-            lineterm="",
-        )
-    if not diff:
-        return "MATCH", ""
-    return "MISMATCH", "\n".join(diff[:DIFF_EXCERPT_LINES])
+def _trainium_extra(command):
+    """``command``'s extra flags without the ones Trainium replaces."""
+    kept = []
+    skip = False
+    for flag in shlex.split(command.extra):
+        if skip:
+            skip = False
+        elif flag in _VOYAGER_VALUE_FLAGS:
+            skip = True
+        elif flag not in _VOYAGER_SWITCHES:
+            kept.append(flag)
+    return shlex.join(kept)
 
 
-def open_run(output_dir, title, names):
-    """Makes this run's timestamped folder and prints what it compares.
+# The networks the Trainium backend builds today.
+NETWORKS = (
+    "llama",
+    "llama_sdpa",
+    "bert",
+    "modernbert-large",
+    "mobilebert_encoder",
+    "vit",
+    "whisper-large-v3",
+)
+_BF16_COMMANDS = [
+    replace(command, unrolling="", extra=_trainium_extra(command))
+    for command in voyager_ci.COMMANDS + _BF16_ONLY
+    if _is_inference(command) and _network(command) in NETWORKS
+]
+COMMANDS = [
+    replace(command, scheme=scheme)
+    for command in _BF16_COMMANDS
+    for scheme in (BF16, FP8)
+]
 
-    Args:
-        output_dir: The folder holding every run (created if missing).
-        title: The CI's name, printed first.
-        names: The names of the files compared (``outputs``).
-
-    Returns:
-        ``(run_dir, prev_run)``: this run's folder and the newest earlier
-        run's, or ``None`` when there is none.
-    """
-    out_dir = Path(output_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    timestamp = datetime.now().strftime(TS_FORMAT)
-    run_dir = out_dir / timestamp
-    run_dir.mkdir()
-
-    prev_run = _find_previous_run(out_dir, timestamp)
-
-    print(f"{title} -> {run_dir}")
-    if prev_run is not None:
-        compared = ", ".join(names)
-        print(f"comparing {compared} against previous run: {prev_run.name}")
-    else:
-        print("no previous run found; this run is the baseline")
-    return run_dir, prev_run
-
-
-def run_all(items, run, jobs):
-    """Runs ``run`` on each of ``items``, ``jobs`` at a time.
-
-    Prints each item's verdict as it lands.
-
-    Args:
-        items: What is run, e.g. the commands.
-        run: Runs one item and returns its ``(label, status, verdict,
-            excerpt)``.
-        jobs: How many run at once.
-
-    Returns:
-        Each item's ``run`` result, in the order of ``items``.
-    """
-    print(f"running {len(items)} commands, {jobs} at a time\n")
-    results = [None] * len(items)
-    with ThreadPoolExecutor(jobs) as pool:
-        futures = {pool.submit(run, c): i for i, c in enumerate(items)}
-        for done, future in enumerate(as_completed(futures), 1):
-            label, status, verdict, excerpt = future.result()
-            results[futures[future]] = (label, status, verdict, excerpt)
-            suffix = "" if status == "ok" else f" ({status})"
-            print(f"[{done}/{len(items)}] {label} ... {verdict}{suffix}")
-            sys.stdout.flush()
-    return results
+# The NKI CPU simulator check, which runs in the Neuron SDK env and cannot
+# import the compiler; its modes, and the findings each grades: every
+# distinct kernel against the grouped graph's values, then the whole
+# program on its inputs and parameters.
+CHECK = REPO_ROOT / "src/voyager_compiler/backend/trainium/runtime/check.py"
+SIMULATOR_MODES = {"--distinct": "kernels", "--program": "outputs"}
+# Runs the check in the env a script sets up for a target: ``$1`` the env
+# script, then the check, its folder, its mode and the target.
+_SIMULATOR_SCRIPT = (
+    'source "$1" && NEURON_PLATFORM_TARGET_OVERRIDE="$5" '
+    'exec python "$2" "$3" "$4"'
+)
+# Compiles each distinct kernel to a NEFF in the env a script sets up:
+# ``$1`` the env script, then the check, its folder and the target.
+_NEFF_SCRIPT = (
+    'source "$1" && NEURON_PLATFORM_TARGET_OVERRIDE="$4" '
+    'exec python "$2" "$3" --neff --target "$4"'
+)
+# What the check prints per kernel it compiled to a NEFF, or could not.
+NEFF_LINE = re.compile(r"^(ok|MISSING) \S+$", re.M)
+# What the check prints per graded kernel call or program output.
+SIMULATOR_LINE = re.compile(r"^(PASS|FAIL) (\[\d+\]|output) ", re.M)
+# The file each program of a build writes.
+PROGRAM_FILE = "manifest.json"
 
 
-def build_report(results, run_dir, prev_run, title):
-    """Renders the summary written to ``report.txt`` and stdout.
-
-    A label in the previous run that is absent from ``results`` is reported
-    MISSING; it is found as the first three path segments of a ``model.txt``
-    there, so every label must be three segments and write one.
-
-    Args:
-        results: Each command's ``(label, status, verdict, excerpt)``.
-        run_dir: This run's folder.
-        prev_run: The previous run's folder, or ``None``.
-        title: The CI's name, heading the report.
-
-    Returns:
-        The report's text, ending in ``RESULT: PASS`` or ``RESULT: FAIL``.
-    """
-    counts = {}
-    for _, _, verdict, _ in results:
-        counts[verdict] = counts.get(verdict, 0) + 1
-
-    lines = []
-    lines.append("=" * 70)
-    lines.append(f"{title} report  ({run_dir.name})")
-    if prev_run is not None:
-        lines.append(f"compared against: {prev_run.name}")
-    else:
-        lines.append("compared against: (none - baseline run)")
-    lines.append("=" * 70)
-
-    order = ["MATCH", "NEW", "MISMATCH", "FAILED", "MISSING"]
-    summary = "  ".join(f"{v}={counts[v]}" for v in order if v in counts)
-    lines.append(f"totals: {summary}")
-    lines.append("")
-
-    # Detail any non-clean verdicts.
-    for label, status, verdict, excerpt in results:
-        if verdict in ("MATCH", "NEW"):
-            continue
-        detail = f"  - {verdict}: {label}"
-        if status != "ok":
-            detail += f" [{status}; see {label}/run.log]"
-        lines.append(detail)
-        if excerpt:
-            for dl in excerpt.splitlines():
-                lines.append(f"      {dl}")
-
-    # Numeric warnings: reported, never gated.
-    warned = [r for r in results if r[1] in ("numeric_drift", "unverified")]
-    if warned:
-        lines.append("")
-        lines.append("numeric warnings (not gated):")
-        for label, status, _, _ in warned:
-            lines.append(f"  - {status}: {label} [see {label}/run.log]")
-
-    # Labels present in the previous run but absent now.
-    if prev_run is not None:
-        current_labels = {r[0] for r in results}
-        # A label is the first three path segments; training nests its
-        # programs' model.txt one level further down.
-        previous = {
-            "/".join(p.relative_to(prev_run).parts[:3])
-            for p in prev_run.rglob("model.txt")
-        }
-        for label in sorted(previous - current_labels):
-            lines.append(f"  - MISSING: {label} (in {prev_run.name})")
-
-    bad = any(r[2] in GATED for r in results)
-    lines.append("")
-    lines.append("RESULT: FAIL" if bad else "RESULT: PASS")
-    return "\n".join(lines)
+def _label(command):
+    """``<network>/<scheme>/trn2``, unique per entry."""
+    return f"{_network(command)}/{command.scheme}/{TARGET}"
 
 
-def steps(point, dest, args, run_name):
-    """Lists the steps that build and check ``point``, in order.
-
-    The build always runs, then the simulator check; ``--neff``, ``--trace``
-    and ``--device`` add their steps, and ``--device`` implies ``--trace``,
-    since the device runs the traced step.  Every step but the build runs in
-    the Neuron env ``--neuron_env`` activates.
-
-    Args:
-        point: The design point.
-        dest: The folder its outputs go to.
-        args: The parsed command line.
-        run_name: The name of its run on the Trn2 host.
-
-    Returns:
-        Each step's ``(name, argv)``.
-    """
-    build = [
-        sys.executable,
-        str(COMPILE_LM),
-        f"--model={point.model}",
-        f"--phase={point.phase}",
-        f"--context={CONTEXT}",
-        f"--layers={point.layers}",
-        f"--target={point.target}",
-        f"--dtype={point.dtype}",
-        *shlex.split(point.extra),
-        f"--out={dest}",
-    ]
-    out = shlex.quote(str(dest))
-    trn = [
-        ("check", f"python {CHECK} {out} --distinct"),
-        ("neff", f"python {CHECK} {out} --neff --target {point.target}"),
-        (
-            "trace",
-            f"python {TRACE} {out} --phase {point.phase} "
-            f"--target {point.target} --weights-from {point.model}",
-        ),
-    ]
-    wanted = {"check"}
-    wanted |= {n for n in ("neff", "trace") if getattr(args, n)}
-    if args.device:
-        # The --run_point script leaves each run's run.json under runs/ in
-        # its own folder.
-        run_point_script = Path(args.run_point)
-        run_json = run_point_script.parent / "runs" / run_name / "run.json"
-        device = (
-            f"bash {shlex.quote(str(run_point_script))} {out} {run_name} "
-            f"&& cp {shlex.quote(str(run_json))} {out}/"
-        )
-        trn.append(("device", device))
-        wanted |= {"trace", "device"}
-    neuron_env = shlex.quote(args.neuron_env)
-    return [("build", build)] + [
-        (name, ["bash", "-c", f"source {neuron_env} >/dev/null && {command}"])
-        for name, command in trn
-        if name in wanted
-    ]
-
-
-def write_kernels(dest):
-    """Writes ``dest/kernels.txt`` from the translation's ``manifest.json``.
-
-    Each line names a distinct kernel, in the order it is first called, with
-    its call count and its first op.
-
-    Args:
-        dest: The point's output folder.
-    """
-    with open(dest / "manifest.json") as f:
-        calls = [s for s in json.load(f)["steps"] if s["kernel"] is not None]
-    counts, first = {}, {}
-    for call in calls:
-        counts[call["kernel"]] = counts.get(call["kernel"], 0) + 1
-        first.setdefault(call["kernel"], call["ops"][0])
-    lines = [f"{k} x{n} {first[k]}" for k, n in counts.items()]
-    (dest / "kernels.txt").write_text("\n".join(lines) + "\n")
-
-
-def run_point(point, run_dir, prev_run, args, env, cores):
-    """Runs each step of ``point`` until one fails and compares its outputs.
-
-    The steps run on a share of the cores taken from ``cores`` and given
-    back after; the device step waits for the device.  Each step's output
-    goes to ``run.log`` and its wall time to ``steps.json``.  The status is
-    ``ok``, ``<step>_failed``, ``no_output`` (a build that exits cleanly
-    without a Trainium ``model.txt``) or ``crashed`` (an exception in the CI
-    itself, whose traceback becomes the excerpt).  A point whose steps did
-    not all pass is FAILED unless its outputs MISMATCH.
-
-    Args:
-        point: The design point.
-        run_dir: This run's folder.
-        prev_run: The previous run's folder, or ``None``.
-        args: The parsed command line.
-        env: The steps' environment.
-        cores: A queue of ``taskset`` core ranges, one per job.
-
-    Returns:
-        ``(label, status, verdict, excerpt)``, as ``run_all``
-        takes it.
-    """
-    label = point.label
+def _build(command, run_dir):
+    """``(label, dest, argv)`` of ``command`` for this run: its scheme's
+    flags (``_SCHEME_ARGS``) and its own."""
+    label = _label(command)
     dest = run_dir / label
-    dest.mkdir(parents=True)
-    run_name = f"ci_{run_dir.name}_{label.replace('/', '_')}"
-    status, seconds = "ok", {}
-    share = cores.get()
-    try:
-        with open(dest / "run.log", "w") as log:
-            for name, argv in steps(point, dest, args, run_name):
-                argv = ["taskset", "-c", share, "nice", "-n", "10", *argv]
-                log.write("$ " + shlex.join(argv) + "\n\n")
-                log.flush()
-                with DEVICE if name == "device" else nullcontext():
-                    start = time.monotonic()
-                    proc = subprocess.run(
-                        argv, cwd=dest, env=env, stdout=log, stderr=log
-                    )
-                    seconds[name] = round(time.monotonic() - start, 1)
-                log.write(f"\n[{name}: exit {proc.returncode}]\n\n")
-                log.flush()
-                if proc.returncode != 0:
-                    status = f"{name}_failed"
-                    break
-                if name == "build":
-                    if not (dest / "model.txt").exists():
-                        status = "no_output"
-                        break
-                    write_kernels(dest)
-        built = status not in ("build_failed", "no_output")
-        verdict, excerpt = compare(label, not built, run_dir, prev_run, OUTPUTS)
-    except Exception:
-        status, verdict, excerpt = "crashed", "FAILED", traceback.format_exc()
-        with open(dest / "run.log", "a") as log:
-            log.write(excerpt)
-    finally:
-        cores.put(share)
-    (dest / "steps.json").write_text(json.dumps(seconds) + "\n")
-    if status == "ok":
-        (dest / "tensors.pt").unlink(missing_ok=True)
-    elif verdict in ("MATCH", "NEW"):
-        verdict = "FAILED"
-    return label, status, verdict, excerpt
+    argv = [sys.executable, str(voyager_ci.COMPILE_MODEL), command.model]
+    argv += ["--debug", "--target", TARGET]
+    argv += shlex.split(_SCHEME_ARGS[command.scheme])
+    argv += shlex.split(command.extra)
+    return label, dest, argv + ["--model_output_dir", str(dest)]
 
 
-def summary(results, run_dir, prev_run):
-    """Tabulates each point's step times, simulator results and latencies.
-
-    A row gives the point's wall time by step, how many of its simulated
-    kernels passed, its predicted step time (the previous run's beside it)
-    and, when traced, its SB spills and, when run on the device, its median
-    device latency.
-
-    Args:
-        results: Each point's ``(label, status, verdict, excerpt)``.
-        run_dir: This run's folder.
-        prev_run: The previous run's folder, or ``None``.
+def compile_command(command, run_dir, args, extra=()):
+    """Compiles ``command`` into ``<run_dir>/<label>``: ``_build``'s argv
+    with random weights from its committed config for a CI model unless
+    ``--real_weights``, and ``extra``.
 
     Returns:
-        The table's text.
+        The ``voyager.Build``.
     """
+    _, dest, argv = _build(command, run_dir)
+    if not args.real_weights and "--random_weights" not in argv:
+        argv.append("--random_weights")
+        if command.model in voyager_ci.CI_CONFIGS:
+            config = voyager_ci.CONFIGS / voyager_ci.CI_CONFIGS[command.model]
+            argv += ["--model_name_or_path", str(config)]
+    argv += extra
+    env = dict(os.environ, PYTHONHASHSEED=voyager_ci.HASH_SEED)
+    if args.threads is not None:
+        for var in (
+            "OMP_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "OPENBLAS_NUM_THREADS",
+        ):
+            env[var] = str(args.threads)
+    dest.mkdir(parents=True, exist_ok=True)
+    with open(dest / "run.log", "w") as log:
+        log.write(f"$ {shlex.join(argv)}\n\n")
+        log.flush()
+        code = voyager_ci.COMPILES.run(
+            argv, cwd=dest, env=env, stdout=log, stderr=subprocess.STDOUT
+        )
+    log = (dest / "run.log").read_text()
+    verdict = voyager_ci.VERDICT_LINE.search(log)
+    verdict = verdict.group(1) if verdict else None
+    if code != 0:
+        status = "error"
+    elif not voyager_ci.outputs(dest, (PROGRAM_FILE,)):
+        status = "no_output"
+    elif verdict == "match":
+        status = "ok"
+    elif verdict == "warnings":
+        status = "warnings"
+    else:
+        status = "numeric_drift"
+    return voyager_ci.Build(status, dest, log, None)
 
-    def predicted(run, label):
-        """Reads a point's predicted step time from a run.
 
-        Args:
-            run: The run's folder, or ``None``.
-            label: The point's label.
+@dataclass
+class Manifest:
+    """One Trainium program's tensors as its ``manifest.json`` names them:
+    the ones it keeps between runs (its parameters and state) by name, each
+    ``(shape, dtype)``, and the ones it writes."""
 
-        Returns:
-            The time in ms, or ``None`` when ``run`` is ``None`` or the
-            point wrote no ``predicted.json``.
-        """
-        path = run / label / "predicted.json" if run else None
-        if path is None or not path.exists():
-            return None
-        return json.loads(path.read_text())["total_s"] * 1e3
+    name: str
+    held: dict
+    written: set
 
-    lines = ["", "per point (wall s by step; predicted ms, previous run's)"]
-    for label, _, verdict, _ in results:
-        dest = run_dir / label
-        seconds = json.loads((dest / "steps.json").read_text())
-        timing = " ".join(f"{k} {v:.0f}" for k, v in seconds.items())
-        log = (dest / "run.log").read_text()
-        passed = len(re.findall(r"^PASS \[", log, re.M))
-        failed = len(re.findall(r"^FAIL \[", log, re.M))
-        row = f"  {label:<32} {verdict:<8} {sum(seconds.values()):>5.0f} s"
-        row += f" ({timing})  sim {passed}/{passed + failed}"
-        now, before = predicted(run_dir, label), predicted(prev_run, label)
-        if now is not None:
-            row += f"  {now:.3f} ms"
-            row += "" if before is None else f" ({before:.3f})"
-        spills = dest / "log-neuron-cc.txt"
-        if spills.exists():
-            found = re.findall(r"SB spills = (\d+)", spills.read_text())
-            row += f"  SB spills {','.join(sorted(set(found), key=int))}"
-        device = dest / "run.json"
-        if device.exists():
-            p50 = json.loads(device.read_text())["p50_s"] * 1e3
-            row += f"  device p50 {p50:.3f} ms"
-        lines.append(row)
-    return "\n".join(lines)
+    @classmethod
+    def read(cls, name, path):
+        manifest = json.loads(Path(path).read_text())
+        shapes, dtypes = manifest["shapes"], manifest["dtypes"]
+        held = {
+            tensor: (tuple(shapes[tensor]), dtypes[tensor])
+            for tensor in manifest["params"]
+        }
+        return cls(name, held, set(manifest["state"]))
+
+
+def check_manifests(programs):
+    """The violations of the connected rules 1 and 2 (``connected.py``)
+    among Trainium ``programs`` (``{name: Manifest}``): a parameter or state
+    tensor several programs hold with different shapes or dtypes, and a
+    module whose weights several programs each hold a copy of alone."""
+    # Deferred: connected loads torch and the compiler package, which only
+    # the numeric check needs.
+    import connected
+
+    holders = {}
+    for program in programs.values():
+        for name, kept in program.held.items():
+            holders.setdefault(name, {})[program.name] = kept
+    violations = []
+    private_modules = {}
+    for name in sorted(holders):
+        held = holders[name]
+        if len(set(held.values())) > 1:
+            violations.append(f"{name} differs between programs: {held}")
+        weight = connected.WEIGHT.fullmatch(name)
+        if weight and len(held) == 1:
+            owners = private_modules.setdefault(weight["module"], set())
+            owners.add(next(iter(held)))
+    for module, owners in sorted(private_modules.items()):
+        if len(owners) > 1:
+            violations.append(
+                f"{module}'s weights are copied into {sorted(owners)}"
+            )
+    return violations
+
+
+def connected_violations(dest):
+    """What breaks the connected rules among the programs a build wrote,
+    by their manifests: one line per violation, none for one program."""
+    programs = {}
+    for path in voyager_ci.outputs(dest, (PROGRAM_FILE,)):
+        name = "(top)" if path.parent == Path(".") else str(path.parent)
+        programs[name] = Manifest.read(name, dest / path)
+    if len(programs) < 2:
+        return []
+    return check_manifests(programs)
+
+
+def simulator_findings(build, target, args):
+    """What the NKI CPU simulator found on a build, over each of its
+    programs (each folder holding a ``manifest.json``).
+
+    Returns:
+        ``kernels`` (``[passing, total]`` of each program's distinct kernels
+        against the grouped graph's values), ``outputs`` (of its outputs,
+        the whole program simulated), ``neff`` (``[compiled, total]`` of
+        its distinct kernels compiled to a NEFF), ``errors`` (``[folder,
+        mode, last lines of its log]`` of each check that stopped without
+        grading everything) and ``verified``: every check graded
+        everything and passed.
+    """
+    found = {"kernels": [0, 0], "outputs": [0, 0], "neff": [0, 0]}
+    found["errors"] = []
+    manifests = sorted(build.dest.rglob(PROGRAM_FILE))
+    # The env script's caches default to the home folder's tmp.
+    env = dict(os.environ, TMPDIR=str(build.dest / "tmp"))
+    (build.dest / "tmp").mkdir(exist_ok=True)
+    for folder in (manifest.parent for manifest in manifests):
+        for mode, key in SIMULATOR_MODES.items():
+            log_path = folder / f"simulator_{mode.removeprefix('--')}.log"
+            argv = ["bash", "-c", _SIMULATOR_SCRIPT, "bash", args.trn_env]
+            argv += [str(CHECK), str(folder), mode, target]
+            with open(log_path, "w") as log:
+                code = voyager_ci.COMPILES.run(
+                    argv, env=env, stdout=log, stderr=subprocess.STDOUT
+                )
+            log = log_path.read_text()
+            grades = [g for g, _ in SIMULATOR_LINE.findall(log)]
+            found[key][0] += grades.count("PASS")
+            found[key][1] += len(grades)
+            if code != 0 and "FAIL" not in grades:
+                tail = log.splitlines()[-voyager_ci.ERROR_LINES :]
+                found["errors"].append([str(folder), mode, tail])
+        log_path = folder / "simulator_neff.log"
+        argv = ["bash", "-c", _NEFF_SCRIPT, "bash", args.trn_env]
+        argv += [str(CHECK), str(folder), target]
+        with open(log_path, "w") as log:
+            voyager_ci.COMPILES.run(
+                argv, env=env, stdout=log, stderr=subprocess.STDOUT
+            )
+        compiled = NEFF_LINE.findall(log_path.read_text())
+        found["neff"][0] += compiled.count("ok")
+        found["neff"][1] += len(compiled)
+    graded = bool(manifests) and not found["errors"]
+    passed = all(
+        p == t for p, t in (found["kernels"], found["outputs"], found["neff"])
+    )
+    found["verified"] = graded and passed
+    return found
+
+
+def numeric_findings(command, build, args):
+    """``voyager.numeric_findings`` of entry ``command``'s build, its
+    connected check made on its manifests, and the simulator's findings
+    on the Trn2 core (``simulator_findings``): FAILED when the simulator
+    fails."""
+    found = voyager_ci.numeric_findings(build, command.expected_failure)
+    if build.broken:
+        return found
+    found["connected"] = connected_violations(build.dest)
+    found["simulator"] = simulator_findings(build, TARGET, args)
+    if found["connected"] or not found["simulator"]["verified"]:
+        found["verdict"] = "FAILED"
+    return found
+
+
+def _changed(own, replayed, folder, name):
+    """Whether file ``name`` of program ``folder`` differs between two
+    builds: ``kernels.json``'s kernels, or ``kernels.py``'s text."""
+    texts = [(dest / folder / name).read_text() for dest in (own, replayed)]
+    if name == "kernels.json":
+        texts = [json.loads(text)["kernels"] for text in texts]
+    return texts[0] != texts[1]
+
+
+def replay_comparison(own, replayed):
+    """How the build with replayed decisions differs from the entry's own:
+    whether it compiled (else its ``error``), whether ``kernels.json``'s
+    kernels or ``kernels.py`` changed in any program, and the kernels
+    ``replayed`` and ``not_replayed`` (``[kernel, reason]``)."""
+    found = {"compiled": not replayed.broken}
+    if replayed.broken:
+        found["error"] = replayed.log.splitlines()[-voyager_ci.ERROR_LINES :]
+        return found
+    olds = voyager_ci.outputs(own.dest, (PROGRAM_FILE,))
+    news = voyager_ci.outputs(replayed.dest, (PROGRAM_FILE,))
+    for name in ("kernels.json", "kernels.py"):
+        found[f"{name.replace('.', '_')}_changed"] = olds != news or any(
+            _changed(own.dest, replayed.dest, manifest.parent, name)
+            for manifest in olds
+        )
+    kernels = list(voyager_ci.REPLAY_LINE.finditer(replayed.log))
+    found["replayed"] = sum(1 for k in kernels if k["reason"] is None)
+    found["not_replayed"] = [
+        [k["kernel"], k["reason"]] for k in kernels if k["reason"] is not None
+    ]
+    return found
+
+
+def check_entry(command, run_dir, args):
+    """Compiles one entry and makes the checks ``--check`` names on it.
+
+    Returns:
+        Its ``results.json`` entry: argv, folder and status; under
+        ``numerics`` its findings (``numeric_findings``); under
+        ``baseline`` the replay's comparison (``replay_comparison``), or
+        ``no recorded decisions``.
+    """
+    label = _label(command)
+    own = compile_command(command, run_dir, args)
+    entry = {
+        "argv": shlex.split(own.log.splitlines()[0].removeprefix("$ ")),
+        "dir": str(own.dest),
+        "status": own.status,
+    }
+    if "numerics" in args.check:
+        entry["numerics"] = numeric_findings(command, own, args)
+    if "baseline" in args.check:
+        folder = Path(args.decisions or "") / label
+        decisions = folder / voyager_ci.DECISIONS_FILE
+        if args.decisions is None or not decisions.exists():
+            entry["baseline"] = "no recorded decisions"
+        elif own.broken:
+            entry["baseline"] = "does not compile"
+        else:
+            replayed = compile_command(
+                command,
+                run_dir / "replayed",
+                args,
+                ["--replay_decisions", str(decisions)],
+            )
+            entry["baseline"] = replay_comparison(own, replayed)
+            entry["baseline"]["decisions"] = str(decisions)
+    return entry
+
+
+def report_lines(results):
+    """The report: one line per entry with its build, numeric verdict,
+    kernels and outputs passing in the simulator, NEFFs and connected
+    violations, its findings and its replay comparison."""
+    lines = []
+    for label, entry in results.items():
+        found = entry.get("numerics", {"verdict": entry["status"]})
+        line = f"{found['verdict']:<7} {label}: {entry['status']}"
+        simulated = found.get("simulator")
+        if simulated:
+            kernels, neffs, outputs = (
+                simulated[key] for key in ("kernels", "neff", "outputs")
+            )
+            line += (
+                f" kernels {kernels[0]}/{kernels[1]}, NEFFs {neffs[0]}/"
+                f"{neffs[1]}, outputs {outputs[0]}/{outputs[1]}, "
+                f"{len(found['connected'])} connected violations"
+            )
+            for _, mode, tail in simulated["errors"]:
+                last = tail[-1] if tail else ""
+                line += f"; simulator {mode} stopped: {last}"
+        elif "compiled" in found and not found["compiled"]:
+            error = found["error"][-1] if found["error"] else ""
+            line += f" does not compile: {error}"
+        lines.append(line)
+        lines += [f"    finding: {f}" for f in found.get("findings", [])]
+        replay = entry.get("baseline")
+        if isinstance(replay, dict) and replay["compiled"]:
+            table = "changed" if replay["kernels_json_changed"] else "same"
+            source = "changed" if replay["kernels_py_changed"] else "same"
+            lines.append(
+                f"    replayed decisions: kernels.json {table}, kernels.py "
+                f"{source}; {replay['replayed']} kernels replayed, "
+                f"{len(replay['not_replayed'])} not"
+            )
+        elif replay is not None:
+            lines.append(f"    replayed decisions: {replay}")
+    return lines
+
+
+def run(args, out, commands):
+    """Checks every command, ``--jobs`` at a time, and writes
+    ``report.txt`` and ``results.json``; returns the exit code."""
+    run_dir = out / datetime.now().strftime(voyager_ci.TS_FORMAT)
+    run_dir.mkdir()
+    print(f"trainium checks ({', '.join(args.check)}) -> {run_dir}")
+    results = {}
+    pool = ThreadPoolExecutor(args.jobs)
+    try:
+        futures = {
+            pool.submit(check_entry, command, run_dir, args): _label(command)
+            for command in commands
+        }
+        for done, future in enumerate(as_completed(futures), 1):
+            label = futures[future]
+            results[label] = future.result()
+            print(f"[{done}/{len(futures)}] {label}", flush=True)
+    except BaseException:
+        # Stopped or crashed: end the running compiles, which the pool
+        # would otherwise wait out.
+        voyager_ci.COMPILES.stop()
+        raise
+    finally:
+        pool.shutdown(cancel_futures=True)
+    results = {_label(c): results[_label(c)] for c in commands}
+    (run_dir / "results.json").write_text(json.dumps(results, indent=1))
+    count = sum(voyager_ci.failed(entry) for entry in results.values())
+    warned = sum(
+        entry.get("numerics", {}).get("verdict") == "WARN"
+        for entry in results.values()
+    )
+    lines = report_lines(results)
+    with_warnings = f"{warned} passed with warnings"
+    lines.append(
+        f"RESULT: FAIL ({count} FAILED, {with_warnings})"
+        if count
+        else f"RESULT: PASS ({with_warnings})"
+    )
+    report = "\n".join(lines) + "\n"
+    (run_dir / "report.txt").write_text(report)
+    print("\n" + report)
+    return 1 if count else 0
 
 
 def main():
-    """Runs the selected points, or lists their steps under ``--list``.
-
-    Returns:
-        The exit status: 1 when a point is FAILED or MISMATCH, else 0.
-    """
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawTextHelpFormatter
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("output_dir", nargs="?")
+    parser.add_argument(
+        "output_dir",
+        nargs="?",
+        help="Folder for runs (created if missing); one run uses it at a "
+        "time.",
+    )
+    parser.add_argument(
+        "--check",
+        nargs="+",
+        choices=voyager_ci.CHECKS,
+        default=["numerics"],
+        help="The checks to make: numerics, baseline, or both (default: "
+        "numerics).",
+    )
+    parser.add_argument(
+        "--decisions",
+        help="Folder of recorded decisions, <label>/decisions.json per "
+        "entry, which --check baseline replays.",
+    )
+    parser.add_argument(
+        "--real_weights",
+        action="store_true",
+        help="Load each CI model's real checkpoint instead of random "
+        "weights from its committed config.",
+    )
+    parser.add_argument(
+        "--trn_env",
+        metavar="SCRIPT",
+        help="Script setting up the Neuron SDK env the NKI CPU simulator "
+        "runs in (neuronx-cc and NKI); required unless --list.",
+    )
     parser.add_argument(
         "--only",
         action="append",
         metavar="SUBSTR",
-        help="run only the points whose label it selects (repeatable; "
-        "matched as test/models/voyager.py matches)",
-    )
-    parser.add_argument("--list", action="store_true")
-    parser.add_argument("--jobs", type=int, default=3)
-    parser.add_argument(
-        "--cores",
-        default="32-63",
-        help="the CPU range FIRST-LAST (or one CPU) the jobs share, split "
-        "evenly between them",
+        help="Run only entries whose <network>/<scheme>/trn2 label SUBSTR "
+        "selects (voyager.matches; repeatable).",
     )
     parser.add_argument(
-        "--threads", type=int, default=4, help="OMP / MKL threads per step"
-    )
-    parser.add_argument("--neff", action="store_true")
-    parser.add_argument("--trace", action="store_true")
-    parser.add_argument("--device", action="store_true")
-    parser.add_argument(
-        "--neuron_env",
-        metavar="SCRIPT",
-        help="a shell script that activates the Neuron SDK environment "
-        "(neuronx-cc, NKI); every step but the build sources it. Required "
-        "unless --list",
+        "--list",
+        action="store_true",
+        help="Print each entry's argv, one per line, and exit.",
     )
     parser.add_argument(
-        "--run_point",
-        metavar="SCRIPT",
-        help="--device's script, run as 'bash SCRIPT <point_dir> "
-        "<run_name>': it uploads the point's traced step to the Trn2 host, "
-        "runs it and leaves the device's run.json at "
-        "runs/<run_name>/run.json in SCRIPT's folder. Required with --device",
+        "--jobs", type=int, default=1, help="Entries to check at once."
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        help="CPU threads each command may use (OMP / MKL / OpenBLAS); "
+        "unset leaves each command its default.",
     )
     args = parser.parse_args()
 
-    points = [
-        p
-        for p in POINTS
-        if not args.only
-        or any(voyager_ci.matches(p.label, s) for s in args.only)
-    ]
+    commands = COMMANDS
+    if args.only:
+        commands = [
+            c
+            for c in COMMANDS
+            if any(voyager_ci.matches(_label(c), p) for p in args.only)
+        ]
     if args.list:
-        # Show the inputs not given as placeholders.
-        args.neuron_env = args.neuron_env or "<neuron_env>"
-        args.run_point = args.run_point or "<run_point>"
-        for point in points:
-            print(point.label)
-            dest = Path("<run_dir>") / point.label
-            for name, argv in steps(point, dest, args, "<name>"):
-                print(f"    {name}: {shlex.join(argv)}")
+        for command in commands:
+            _, _, argv = _build(command, Path(voyager_ci.RUN_DIR))
+            print(shlex.join(argv))
         return 0
     if not args.output_dir:
         parser.error("output_dir is required (unless --list)")
-    if not args.neuron_env:
-        parser.error("--neuron_env is required (unless --list)")
-    if args.device and not args.run_point:
-        parser.error("--device needs --run_point")
-    if not points:
-        parser.error(f"--only {args.only} matched no points")
-    trn3 = [p.label for p in points if p.target != "trn2"]
-    if args.device and trn3:
-        parser.error(
-            f"--device runs on a Trn2; these points target trn3: {trn3} "
-            "(select the trn2 points with --only)"
-        )
+    if not commands:
+        parser.error(f"--only {args.only} matched no entries")
+    if args.trn_env is None:
+        parser.error("--trn_env is required (unless --list)")
+    args.trn_env = os.path.expanduser(args.trn_env)
 
-    cpus = re.fullmatch(r"(\d+)(?:-(\d+))?", args.cores)
-    if cpus is None:
-        parser.error("--cores must be FIRST-LAST or one CPU")
-    first, last = int(cpus[1]), int(cpus[2] or cpus[1])
-    if last < first:
-        parser.error("--cores must be FIRST-LAST with FIRST <= LAST")
-    count = last - first + 1
-    if not 1 <= args.jobs <= count:
-        parser.error(f"--jobs must be 1 to {count}, the cores in --cores")
-    cores = queue.Queue()
-    for j in range(args.jobs):
-        lo = first + j * count // args.jobs
-        hi = first + (j + 1) * count // args.jobs - 1
-        cores.put(f"{lo}-{hi}")
-
-    run_dir, prev_run = open_run(args.output_dir, TITLE, OUTPUTS)
-    env = dict(
-        os.environ,
-        OMP_NUM_THREADS=str(args.threads),
-        MKL_NUM_THREADS=str(args.threads),
-        CUDA_VISIBLE_DEVICES="",
-        PYTHONPATH=str(REPO_ROOT / "src"),
-    )
-    results = run_all(
-        points,
-        lambda p: run_point(p, run_dir, prev_run, args, env, cores),
-        args.jobs,
-    )
-    report = build_report(results, run_dir, prev_run, TITLE)
-    report += "\n" + summary(results, run_dir, prev_run)
-    (run_dir / "report.txt").write_text(report + "\n")
-    print("\n" + report)
-    return 1 if any(r[2] in GATED for r in results) else 0
+    # Exit through the cleanup below when the run is stopped. A signal
+    # already ignored, as nohup ignores SIGHUP, stays ignored.
+    for sig in voyager_ci.STOP_SIGNALS:
+        if signal.getsignal(sig) is not signal.SIG_IGN:
+            signal.signal(sig, voyager_ci.stop_on_signal)
+    out = Path(args.output_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    # The compiles write no bytecode into this tree.
+    os.environ.setdefault("PYTHONPYCACHEPREFIX", str(out / "pycache"))
+    with voyager_ci.locked(out):
+        return run(args, out, commands)
 
 
 if __name__ == "__main__":
