@@ -209,19 +209,47 @@ class VoyagerModel(RuntimeModel):
         (``unit_of``), a conv built with no mapping (a depthwise one, or one
         over three input channels, an image network's first layer), a pool
         and any other kernel are a ``VoyagerGrid`` over the vector unit's
-        lanes.  A matrix kernel with a head split behind its matrix op that
-        a writer may store (``MatrixPlanner.splits_heads``) is a
-        ``PassListChoice`` of that model over two planners: one whose
-        matrix pass's writer may store the split, one that leaves it to a
-        vector pass (``MatrixPlanner.writer_splits``)."""
+        lanes.  Such a grid kernel whose cat moved to its results is a
+        ``PassListChoice`` of that model and the one of the kernel joining the
+        cat on chip instead (``_joined_planner``).  A matrix kernel with a
+        head split behind its matrix op that a writer may store
+        (``MatrixPlanner.splits_heads``) is a ``PassListChoice`` of that model
+        over two planners: one whose matrix pass's writer may store the
+        split, one that leaves it to a vector pass
+        (``MatrixPlanner.writer_splits``)."""
         planner = self.select_instructions(node)
         if not isinstance(planner, MatrixPlanner):
-            return VoyagerGrid(planner, self.grid_space, self.config)
+            model = VoyagerGrid(planner, self.grid_space, self.config)
+            joined = self._joined_planner(node, planner)
+            if joined is None:
+                return model
+            return PassListChoice(
+                (model, VoyagerGrid(joined, self.grid_space, self.config))
+            )
         model = self._matrix_model(node, planner)
         if not any(planner.splits_heads(op) for op in planner.tail):
             return model
         plain = MatrixPlanner(planner.kernel, self.config, writer_splits=False)
         return PassListChoice((model, self._matrix_model(node, plain)))
+
+    def _joined_planner(self, node, planner):
+        """The planner of kernel ``node`` joining its cat on chip, its
+        pieces loaded into or written to their windows of one buffer, when
+        ``planner`` plans it with the cat moved to its results
+        (``split_at_cat``); ``None`` when it does not, or when the joined
+        kernel has no pass list.  Neither form is faster on every kernel: the
+        split runs the ops behind the cat once per piece, the join holds the
+        whole joined dim in each tile."""
+        if not planner.kernel.result_pieces:
+            return None
+        kernel = read_kernel(node)
+        store_moves(kernel)
+        try:
+            joined = type(planner)(kernel, self.config)
+            self._check_counters(joined)
+        except CannotFuse:
+            return None
+        return joined
 
     def _matrix_model(self, node, planner):
         """The model of matrix kernel ``node`` around ``planner``'s lists
@@ -250,9 +278,10 @@ class VoyagerModel(RuntimeModel):
         unit's own (``VectorPlanner``).  The vector unit writes densely, so
         a vector or pool kernel holding a ``cat`` is planned with the cat
         moved to its results, each piece a buffer of its own
-        (``split_at_cat``); one whose cats cannot move there joins each cat
-        in a buffer its pieces are written into, or for a piece that is a
-        kernel input loaded into (``Planner._piece_window``).
+        (``split_at_cat``; ``prepare`` offers the joined form beside it);
+        one whose cats cannot move there joins each cat in a buffer its
+        pieces are written into, or for a piece that is a kernel input
+        loaded into (``Planner._piece_window``).
         A pool that opens no kernel is a vector pass of its own on a tile
         another pass wrote, on the tilings whose tile holds every tap its
         windows read (``Planner._check_pool_taps``).
@@ -397,8 +426,9 @@ class VoyagerModel(RuntimeModel):
                 )
         return True, ""
 
-    def prepare_attention(self, node, acc_dtype, bool_mask):
-        """A ``VoyagerAttention`` for the flash-attention ``node``.
+    def prepare_attention(self, node, acc_dtype, bool_mask, read_extents):
+        """A ``VoyagerAttention`` for the flash-attention ``node``, its
+        padded operands' loads reading ``read_extents``.
 
         Raises:
             NotImplementedError: A step of the attention no unit runs
@@ -418,5 +448,10 @@ class VoyagerModel(RuntimeModel):
                 f"probabilities by a {value} value"
             )
         return VoyagerAttention(
-            node, self.attention_space, self.config, acc_dtype, bool_mask
+            node,
+            self.attention_space,
+            self.config,
+            acc_dtype,
+            bool_mask,
+            read_extents,
         )

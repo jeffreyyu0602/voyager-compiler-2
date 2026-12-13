@@ -276,8 +276,11 @@ class TrainiumModel(RuntimeModel):
             )
         return True, ""
 
-    def prepare_attention(self, node, acc_dtype, bool_mask):
+    def prepare_attention(self, node, acc_dtype, bool_mask, read_extents):
         """A ``TrainiumAttention`` for the flash-attention ``node``.
+
+        ``read_extents`` is the interface's: a Trainium load moves no data,
+        so no load pads.
 
         Raises:
             NotImplementedError: ``node`` is not K-major (``sdpa_kmajor``):

@@ -472,6 +472,7 @@ def attention_tile_latency(
     acc_dtype,
     head_pad,
     layouts,
+    read_extents,
 ):
     """Latency and DRAM traffic of a flash-attention node under a tiling.
 
@@ -505,7 +506,10 @@ def attention_tile_latency(
     codes under ``bool_mask`` and else at the scores' width.  The mask add
     rides in the scores product's pass, so a pair below the diagonal,
     which skips it, costs the same.  A split cache's residual's operands
-    move once per boundary.
+    move once per boundary.  An operand whose loads pad it reads only the
+    part of each block inside its input: per transfer, the input's share
+    of the operand, as each of its blocks loads equally often (under
+    ``is_causal`` the later key blocks load less, which this leaves out).
 
     Args:
         node: The attention node being tiled.
@@ -524,6 +528,8 @@ def attention_tile_latency(
         head_pad: The head as the kernel's tiles hold it.
         layouts: The bank layouts its steps meet (``step_layouts``),
             ``(None,)`` when nothing shares a bank.
+        read_extents: Each operand whose loads pad it, by role -> the
+            extent of the input they read, per dim of the operand.
 
     Returns:
         ``(cycles, DRAM bytes, bank charges)``; the bytes break a latency
@@ -605,6 +611,9 @@ def attention_tile_latency(
             pieces = tq // rows
             shape = (*shape[:-2], rows, shape[-1])
         n_bytes = operand_bytes(shape, operand)
+        if role in read_extents:
+            share = math.prod(read_extents[role]) / operand.value.numel()
+            n_bytes = math.ceil(n_bytes * share)
         dmas.append((pieces * dram_cycles(n_bytes, config), transfers))
         traffic += transfers * pieces * n_bytes
     if causal:
@@ -659,15 +668,18 @@ class VoyagerAttention(OpModel):
         acc_dtype: The dtype the kernel keeps its softmax state in.
         bool_mask: The causal table's tiles are int1 codes rather than the
             additive fill at ``acc_dtype``.
+        read_extents: Each operand whose loads pad it, by name -> the
+            extent of the input they read (``attention_tile_latency``).
     """
 
-    def __init__(self, node, space, config, acc_dtype, bool_mask):
+    def __init__(self, node, space, config, acc_dtype, bool_mask, read_extents):
         self.node = node
         self.space = space
         self.key = None
         self.config = config
         self.acc_dtype = acc_dtype
         self.bool_mask = bool_mask
+        self.read_extents = read_extents
 
     def buffers(self, tiling):
         """``(name, bytes of one slot, slots)`` of each FA3 scratchpad
@@ -916,6 +928,7 @@ class VoyagerAttention(OpModel):
             self.acc_dtype,
             pad_head(tiles["query"][-1], self.space),
             layouts,
+            self.read_extents,
         )
         prices = vector_passes(self.node, tiles, self.config)
         passes = tuple(

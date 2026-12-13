@@ -20,8 +20,11 @@ of one (a slice read as heads, then cut again), is restated over the
 buffer the first window windows, presented at the dims the view regroups
 it into, when the region is one window of that buffer; a fold whose
 region is not stays an op, and a builder's window that is not raises.
-Emit then writes each window of a graph as it is given, and composes only
-a region operand's window it binds (``emit._compose_window``).
+A view of a window a region reads as an operand (a loop's, a branch's, a
+fused kernel's) is restated so too, as a window of that buffer presented at
+the view's dims.  Emit then writes each window of a graph as it is given,
+and composes only a region operand's window it binds
+(``emit._compose_window``).
 
 ``aten.cat`` (write side): when every dim before the join dim has extent
 1, each source occupies one contiguous window of the result.  Allocate the
@@ -437,7 +440,8 @@ def _restate(graph, node: Node) -> bool:
 def _restate_windows(gm: GraphModule) -> None:
     """Restate each window of ``gm`` over another window, or a view of
     one, over that window's buffer (``_restate``), so emit reads every
-    window of the graph as one window of its buffer.
+    window of the graph as one window of its buffer; and each view of a
+    window a region reads (``_restate_region_operand``).
 
     Raises:
         NotImplementedError: A window's region is no one window of the
@@ -445,14 +449,43 @@ def _restate_windows(gm: GraphModule) -> None:
     """
     graph = gm.graph
     for node in list(graph.nodes):
-        if node.target is not _SUBVIEW:
-            continue
-        if not _restate(graph, node):
-            raise NotImplementedError(
-                f"'{node.name}' windows {node.args[0].name}, a view of the "
-                f"window '{_window_under(node.args[0]).name}', in a "
-                "region no one window of its buffer names"
-            )
+        if node.target is _SUBVIEW:
+            if not _restate(graph, node):
+                raise NotImplementedError(
+                    f"'{node.name}' windows {node.args[0].name}, a view of "
+                    f"the window '{_window_under(node.args[0]).name}', in a "
+                    "region no one window of its buffer names"
+                )
+        elif _window_under(node) is not None:
+            _restate_region_operand(graph, node)
+
+
+def _restate_region_operand(graph, view: Node) -> None:
+    """Have each region reading ``view``, a view of a window, as an operand
+    -- a loop, a ``cond``, a fused kernel -- read it as one window of the
+    window's buffer presented at the view's dims (``_restate``), so a
+    window the region cuts of it composes with the window emit carries
+    into the region (``emit._compose_window``).  A view whose region is
+    no one window of the buffer is left as it is."""
+    regions = [
+        user
+        for user in view.users
+        if user.op == "call_module" or user.target in (_WHILE_LOOP, _COND)
+    ]
+    if not regions:
+        return
+    shape = list(view.value.shape)
+    with graph.inserting_after(view):
+        window = graph.call_function(
+            _SUBVIEW, (view, [0] * len(shape), shape, [1] * len(shape))
+        )
+    set_node_value(window, view.value)
+    window.meta["dtype"] = view.meta.get("dtype")
+    for region in regions:
+        region.replace_input_with(view, window)
+    if not _restate(graph, window):
+        window.replace_all_uses_with(view)
+        graph.erase_node(window)
 
 
 def _storage_of(node):

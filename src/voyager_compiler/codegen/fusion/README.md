@@ -181,14 +181,16 @@ it is (`slice_split_pieces`, in `transform()`).
 - **Other operands** (a bias, an alpha, a CSR array) load only a swap of their
   last two dims and a repeat of a dim.
 - **A flash attention's query, key and value and their block scales load a
-  permute and a window** on a target whose loads move data: the head split
-  `q.view(b, s, h, d).transpose(1, 2)` is read in place, head `h`'s block of
-  image `b` loaded at `[b, 0, h, 0]` and landed through the permute. A
-  grouped-query attention folds the query heads sharing a KV head into rows;
-  a folded query block is addressed in the unfolded query, rows of one head
-  or whole heads, so query head `j * g + r // s`, row `r % s` for folded row
-  `r` of KV head `j`. Its mask, a split cache's residual, a pad, a repeat and
-  a view behind the moves are not built: those moves stay host ops.
+  permute, a window and a pad** on a target whose loads move data: the head
+  split `q.view(b, s, h, d).transpose(1, 2)` is read in place, head `h`'s
+  block of image `b` loaded at `[b, 0, h, 0]` and landed through the permute.
+  The token pad (240 tokens padded to 256) is the load's: a block past the
+  240th token reads the tokens it holds and fills the rest. A grouped-query
+  attention folds the query heads sharing a KV head into rows; a folded query
+  block is addressed in the unfolded query, rows of one head or whole heads,
+  so query head `j * g + r // s`, row `r % s` for folded row `r` of KV head
+  `j`. Its mask, a split cache's residual, a repeat and a view behind the
+  moves are not built: those moves stay host ops.
 - **On Voyager** a load (`voyager.async_load`) lands its block with its dims
   permuted, from a window of its source (a step per dim), padded. It is priced
   as a plain load of the bytes it moves (decided: owner).
@@ -613,9 +615,18 @@ A merged group is compared with the kernels its candidate merges, the kernels a
 refusal leaves. The DRAM copies a stack causes are charged to the group.
 
 A merge refused while a side's load holds moves it took is tried and priced
-again with those moves given back to the host, their host copies charged to the
-group; the better of the options then stands. The merged kernel's loads are
-offered the moves again, part by part.
+again with part of those moves given back to the host, as a load takes them:
+each chain is cut at its next take start (a move, or a repeat with the views
+ahead of it), the merged kernel's load keeping the rest, longest first, then
+the whole chain given back; the first try that stands is kept. The moves given
+back are charged to the group as host copies, except a copy of a move another
+reader leaves on the host, which joins it at the commit. The merged kernel's
+loads are offered the moves given back again, part by part. Example: an
+l2norm (`mul`, `sum`, `add`) of `x[:, :2048].view(1, T, 16, 128)` repeated to
+32 heads and transposed, where `mul` took the whole chain: its load lands the
+slice, and passes compute the repeat and the transpose, which holds every dim
+whole, so `mul + sum` fits no tiling. Given back up to the transpose, the load
+reads the repeat by address and lands the transpose, and the merge fits.
 
 One rule decides, the tile search's `pick`, with the one `--runtime_tolerance`:
 the merge stands when `pick` chooses the group over those kernels apart.
@@ -647,9 +658,14 @@ There are two modes:
   kernels on which the two differ, so the tolerance is a share of what they
   change. Example: kernels A, B, C of 100 cycles each, A+B merged costs 150 and
   B+C 160; A+B wins (250 against 260, a band of 2.5) whatever other kernels the
-  decision prices. The choice stands only when every candidate sharing a kernel
-  with it was an option, so no merge wins unpriced against a merge it rules out;
-  otherwise those candidates join the options and `pick` chooses again.
+  decision prices. Every option prices the same ops: a connector one option's
+  kernel holds (a rotary's cat, between its `neg` and the `mul` reading it) is
+  charged to each option leaving it outside its kernels at what the cat round
+  will make of it: the cost it adds to the first kernel offered it that takes
+  it, else its host copy. The choice stands only when every candidate sharing
+  a kernel with it was an option, so no merge wins unpriced against a merge it
+  rules out; otherwise those candidates join the options and `pick` chooses
+  again.
   Copying a pointwise producer into its readers (Special rules) is one more
   option when the producer or one of those readers is among the kernels being
   decided: the readers with their copies are priced in place of the producer

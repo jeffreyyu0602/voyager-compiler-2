@@ -412,6 +412,12 @@ def _is_connector(node):
     )
 
 
+def _is_load_chain_node(node):
+    """Whether a load may do ``node`` on the value it loads: a data move
+    (``is_data_move``), a view (``is_view``) or a broadcast."""
+    return is_data_move(node) or is_view(node) or node.target in _BROADCASTS
+
+
 def _chain_key(chain):
     """What makes ``chain``, views and moves from a value, alike another:
     the value it reads and each node's ``_address_key``, its operands in
@@ -946,7 +952,14 @@ def _emit_stack(graph, stack, read, constant, emitted_parts):
     meta = {"dtype": template.meta["dtype"]} if "dtype" in template.meta else {}
     before = set(graph.nodes)
     linear = _call(graph, template.target, args, kwargs, meta, base)
-    for key in ("nn_module_stack", "source_fn_stack", "stack_trace"):
+    # The outlier rate is the input's CSR's, which the stacked linear
+    # reads as the template does.
+    for key in (
+        "nn_module_stack",
+        "source_fn_stack",
+        "stack_trace",
+        "outlier_rate",
+    ):
         if key in template.meta:
             linear.meta[key] = template.meta[key]
 
@@ -1127,11 +1140,7 @@ class _Grouping:
             while (
                 node not in self.kernel_of
                 and node.op == "call_function"
-                and (
-                    is_data_move(node)
-                    or is_view(node)
-                    or node.target in _BROADCASTS
-                )
+                and _is_load_chain_node(node)
             ):
                 chain.append(node)
                 node = node.args[0]
@@ -1366,11 +1375,7 @@ class _Grouping:
             if len(users) != 1 or self.kernel_of.get(users[0]) is not kernel:
                 return chain
             user = users[0]
-            if not (
-                is_data_move(user)
-                or is_view(user)
-                or user.target in _BROADCASTS
-            ):
+            if not _is_load_chain_node(user):
                 return chain
             chain.append(user)
 
@@ -2490,6 +2495,13 @@ class _Grouping:
         for node in merged.given_back:
             self.kernel_of.pop(node, None)
             self.load_moves_taken.discard(node)
+        # A chain given back only up to a node keeps the rest in the load,
+        # which now starts there (``_without_takes``).
+        self.load_moves_taken.update(
+            node
+            for node in merged.nodes
+            if _is_load_chain_node(node) and node.args[0] in merged.given_back
+        )
         if merged.stack is not None:
             self._stack_in_model(merged)
         for node in merged.nodes:
@@ -2527,9 +2539,12 @@ class _Grouping:
         when the producer or one of those readers is in the region.  Each
         merge that passes its checks, and each copy that passes its own
         (``_judged_copy``), is priced with the other kernels the options
-        take left apart, and the tile search's rule chooses among them, each
-        option compared with the fastest over the kernels on which the two
-        differ, so a kernel neither changes does not widen the tolerance.  The
+        take left apart and with each host op another option's merged kernel
+        holds (a connector no kernel holds yet) that it leaves to the host, a
+        DRAM copy (``_host_copy_cost``), so every option prices the same ops.
+        The tile search's rule chooses among them, each option compared with
+        the fastest over the parts on which the two differ, so a kernel
+        neither changes does not widen the tolerance.  The
         choice stands only when every kernel it takes is in the region, so
         every candidate that shares a kernel with it, each merge it can rule
         out through that kernel, was priced against it; otherwise its
@@ -2580,16 +2595,35 @@ class _Grouping:
             involved = dict.fromkeys(k for taken in options for k in taken)
             for producer, _, readers in offered:
                 involved.update(dict.fromkeys((producer, *readers)))
-            priced = [
-                (taken, self._priced_merge(merges[taken], taken, involved))
+            # A connector one option's merged kernel holds is a host op in
+            # the others.
+            held_ops = {
+                taken: [
+                    n for n in merges[taken].nodes if n not in self.kernel_of
+                ]
                 for taken in options
                 if merges[taken] is not None
+            }
+            host_ops = dict.fromkeys(
+                n for ops in held_ops.values() for n in ops
+            )
+            priced = [
+                (
+                    taken,
+                    self._priced_merge(
+                        merges[taken],
+                        taken,
+                        involved,
+                        [n for n in host_ops if n not in held_ops[taken]],
+                    ),
+                )
+                for taken in held_ops
             ]
             priced += [
                 (
                     (candidate[0], *candidate[2]),
                     self._priced_copy(
-                        candidate, judged[candidate[0]], involved
+                        candidate, judged[candidate[0]], involved, host_ops
                     ),
                 )
                 for candidate in offered
@@ -2669,16 +2703,19 @@ class _Grouping:
             self.judged_copies[key] = kept
         return self.judged_copies[key]
 
-    def _priced_copy(self, candidate, kept, involved):
+    def _priced_copy(self, candidate, kept, involved, host_ops):
         """The copy ``candidate`` (``(producer, value, readers)``), judged
         as ``kept`` (``_judged_copy``), priced with the other kernels of
-        ``involved`` left apart, each a part of its price, and the copies'
-        host ops charged to the first reader; an infinite price when one of
-        the kernels left apart fits no tiling."""
+        ``involved`` left apart and the ``host_ops`` it leaves to the host
+        (priced with the kernels as they stand, which the model holds while
+        options are priced), each a part of its price, and the copies' host
+        ops charged to the first reader; an infinite price when one of the
+        kernels left apart fits no tiling."""
         producer, _, readers = candidate
         merged, costs, host = kept
         parts = dict(zip(merged, costs))
         parts[merged[0]] = _summed_cost([costs[0], host])
+        parts.update(self._left_ops_parts(host_ops, {}))
         for kernel in involved:
             if kernel is producer or kernel in readers:
                 continue
@@ -2694,8 +2731,9 @@ class _Grouping:
         kernels, merged through ``connectors_of``) that passes the
         structural checks and the merge rule, ``None`` for one refused.  An
         option a check refused before is not built again; one refused now is
-        built and judged again with the moves its kernels' loads took given
-        back (``_without_takes``)."""
+        built and judged again with parts of the moves its kernels' loads
+        took given back, the longest kept first, until one stays
+        (``_without_takes``)."""
         before = {taken for taken in options if taken in self.refused}
         built = {
             taken: (
@@ -2706,12 +2744,23 @@ class _Grouping:
             for taken in options
         }
         built = self._judged(built)
-        again = {
+        pending = {
             taken: self._without_takes(taken, connectors_of[taken])
             for taken, merged in built.items()
             if merged is None and taken not in before
         }
-        built.update(self._judged(again))
+        while pending:
+            again = {}
+            for taken, candidates in list(pending.items()):
+                candidate = next(candidates, None)
+                if candidate is None:
+                    del pending[taken]
+                else:
+                    again[taken] = candidate
+            for taken, merged in self._judged(again).items():
+                if merged is not None:
+                    built[taken] = merged
+                    del pending[taken]
         return built
 
     def _judged(self, built):
@@ -2736,11 +2785,12 @@ class _Grouping:
             judged[taken] = merged
         return judged
 
-    def _priced_merge(self, merged, taken, involved):
+    def _priced_merge(self, merged, taken, involved, host_ops):
         """``merged``, which takes the kernels ``taken``, priced with the
-        other kernels of ``involved`` left apart, each a part of its price;
-        an infinite price when one of them fits no tiling, since it cannot
-        be left apart."""
+        other kernels of ``involved`` left apart and the ``host_ops`` it
+        leaves to the host, each a part of its price; an infinite price
+        when one of the kernels fits no tiling, since it cannot be left
+        apart."""
         kernels = [merged] + [k for k in involved if k not in taken]
         results = {kernel: self.search(kernel) for kernel in kernels}
         if any(result is None for result in results.values()):
@@ -2748,13 +2798,67 @@ class _Grouping:
             return _PricedMerge(merged, infinite, {merged: infinite})
         parts = {kernel: result.cost for kernel, result in results.items()}
         parts[merged] = self._with_given_back(parts[merged], merged)
+        parts.update(
+            self._left_ops_parts(host_ops, dict.fromkeys(taken, merged))
+        )
         return _PricedMerge(merged, _summed_cost(parts.values()), parts)
+
+    def _left_ops_parts(self, host_ops, standing_for):
+        """What each of ``host_ops``, connectors an option leaves outside
+        its kernels, adds to the option's price, as a part of it: a cat what
+        the cat round makes of it (``take_host_cats``), the change in the
+        cost of the first kernel it offers the cat to that takes it, each
+        kernel ``standing_for`` maps being that one in the option; any other
+        op, or a cat no kernel takes, its host copy (``_host_copy_cost``).
+        An op that costs nothing is no part."""
+        parts = {}
+        for node in host_ops:
+            cost = None
+            if node.target is _CAT:
+                offers = (
+                    (standing_for.get(kernel, kernel), path)
+                    for kernel, path in self._cat_offers(node)
+                )
+                cost = next(
+                    (
+                        cost
+                        for cost in (
+                            self._cat_take_cost(node, *offer)
+                            for offer in offers
+                        )
+                        if cost is not None
+                    ),
+                    None,
+                )
+            if cost is None:
+                cost = _host_copy_cost([node], self.tiler.config)
+            if cost.latency or cost.dram_bytes:
+                parts[node] = cost
+        return parts
+
+    def _cat_take_cost(self, cat, kernel, path):
+        """How much more ``kernel`` costs with ``cat`` and the connectors
+        ``path`` taken (``_cat_taken``): its whole cost with them when it has
+        no tiling without them; ``None`` when it does not take them."""
+        taken, failure = self._cat_taken(cat, kernel, path)
+        if failure is not None:
+            return None
+        after = taken.result.cost
+        before = self.search(kernel)
+        if before is None:
+            # Only with the cat does the kernel have a tiling.
+            return after
+        return Cost(
+            after.latency - before.cost.latency,
+            after.dram_bytes - before.cost.dram_bytes,
+        )
 
     def _merged(self, kernels, connectors):
         """``kernels`` merged through ``connectors`` (``candidates``) when
         the checks of ``merge`` pass, not yet adopted; ``None`` with the
         refusal recorded.  A merge refused with the moves its kernels' loads
-        took is tried again with them given back (``_without_takes``)."""
+        took is tried again with parts of them given back, the longest kept
+        first (``_without_takes``), until one stays."""
         merged = self._built_candidate(kernels, connectors)
         if merged is not None:
             verdict = self._verdict(merged)
@@ -2762,15 +2866,13 @@ class _Grouping:
                 return merged
             self._refuse(merged.left, merged.right, *verdict)
             self.refused.add(kernels)
-        merged = self._without_takes(kernels, connectors)
-        if merged is None:
-            return None
-        verdict = self._verdict(merged)
-        if verdict is not None:
+        for merged in self._without_takes(kernels, connectors):
+            verdict = self._verdict(merged)
+            if verdict is None:
+                return merged
             self._refuse(merged.left, merged.right, *verdict)
             self.refused.add(kernels)
-            return None
-        return merged
+        return None
 
     def _verdict(self, merged):
         """Why ``merged`` does not stay, as ``(check, detail)``: the merge
@@ -2784,18 +2886,40 @@ class _Grouping:
         return verdict
 
     def _without_takes(self, kernels, connectors):
-        """``kernels`` merged through ``connectors`` with the moves their
-        loads took (``_held_takes``) left to the host, which the merged
-        kernel's loads are offered again once it is adopted
-        (``_take_views``); ``None`` when none of them holds any or the
-        structural checks refuse it, recorded."""
-        held = [node for kernel in kernels for node in self._held_takes(kernel)]
-        if not held:
-            return None
-        merged = self._built_candidate(kernels, connectors, held)
-        if merged is not None:
-            merged.given_back = tuple(held)
-        return merged
+        """``kernels`` merged through ``connectors`` with the head of each
+        chain their loads took (``_held_chain``) left to the host, the rest
+        of the chain staying the merged kernel's load, as that load would
+        take it again once the merge is adopted (``_take_moves``): each
+        chain in turn gives back up to its next take start
+        (``_take_starts``), then all of it, the chains before it given
+        back as far as they last were.  What the merged kernel's loads
+        leave is offered to them again once it is adopted
+        (``_take_views``).
+
+        Yields:
+            Each candidate the structural checks pass, its ``given_back``
+            set, longest kept parts first; a refusal is recorded.
+        """
+        chains = [
+            self._held_chain(kernel, first)
+            for kernel in kernels
+            for first in kernel.nodes
+            if first in self.load_moves_taken
+        ]
+        heads = [0] * len(chains)
+        for index, chain in enumerate(chains):
+            starts = [start for start in _take_starts(chain) if start]
+            for start in starts + [len(chain)]:
+                heads[index] = start
+                given_back = tuple(
+                    node
+                    for given, head in zip(chains, heads)
+                    for node in given[:head]
+                )
+                merged = self._built_candidate(kernels, connectors, given_back)
+                if merged is not None:
+                    merged.given_back = given_back
+                    yield merged
 
     def _built_candidate(self, kernels, connectors, given_back=()):
         """The candidate ``kernels`` merged through ``connectors``
@@ -3150,10 +3274,15 @@ class _Grouping:
 
     def _with_given_back(self, cost, kernel):
         """``cost`` with the host copies of the moves merged ``kernel``
-        gives back (``_Kernel.given_back``) added (``_host_copy_cost``)."""
-        return _summed_cost(
-            [cost, _host_copy_cost(kernel.given_back, self.tiler.config)]
-        )
+        gives back (``_Kernel.given_back``) added (``_host_copy_cost``).  A
+        copy of a move no kernel holds (``copied``) adds none: it joins
+        that move at the commit (``_join_untaken_copies``)."""
+        added = [
+            node
+            for node in kernel.given_back
+            if node not in self.copied or self.copied[node] in self.kernel_of
+        ]
+        return _summed_cost([cost, _host_copy_cost(added, self.tiler.config)])
 
     def _cost_apart(self, kernels):
         """What do ``kernels`` cost run one after another, each with the
@@ -4000,16 +4129,23 @@ class _Grouping:
             and node not in self.kernel_of
         ]
         for cat in cats:
-            takers = [
-                (self.kernel_of[node], path)
-                for node, path in self._cat_takers(cat)
-            ]
-            producer = self._pieces_kernel(cat)
-            if producer is not None:
-                takers.append((producer, []))
-            if any(self._take_cat(cat, *taker) for taker in takers):
+            if any(
+                self._take_cat(cat, *taker) for taker in self._cat_offers(cat)
+            ):
                 taken = True
         return taken
+
+    def _cat_offers(self, cat):
+        """``(kernel, connectors)`` of each kernel ``take_host_cats``
+        offers ``cat``, in its order: the readers (``_cat_takers``), then
+        the pieces' kernel (``_pieces_kernel``)."""
+        offers = [
+            (self.kernel_of[node], path) for node, path in self._cat_takers(cat)
+        ]
+        producer = self._pieces_kernel(cat)
+        if producer is not None:
+            offers.append((producer, []))
+        return offers
 
     def _pieces_kernel(self, cat):
         """The kernel that computes every piece of ``cat``, neither pinned
@@ -4227,7 +4363,7 @@ class _Grouping:
             readers' chains that was erased and made again on a refusal
             (``_recreate``) -> its new node.
         """
-        moved, erased, state = [], [], {}
+        moved, erased, state, restarted = [], [], {}, []
         for reader, chain in sharers:
             state.setdefault(
                 reader,
@@ -4239,9 +4375,19 @@ class _Grouping:
                     reader.refused,
                 ),
             )
+            took = any(node in self.load_moves_taken for node in chain)
             for user in list(chain[-1].users):
                 user.replace_input_with(chain[-1], end)
                 moved.append((user, chain[-1]))
+                # The moves the reader's load still does start at ``user``,
+                # so a merge can give them back (``_held_takes``).
+                if (
+                    took
+                    and self.kernel_of.get(user) is reader
+                    and _is_load_chain_node(user)
+                ):
+                    self.load_moves_taken.add(user)
+                    restarted.append(user)
             # The chain's nodes no one reads now go, so that the producer's
             # value has no reader left but the stored chain.
             for node in reversed(chain):
@@ -4253,6 +4399,7 @@ class _Grouping:
         remap = {}
 
         def put_back():
+            self.load_moves_taken.difference_update(restarted)
             for record in reversed(erased):
                 remap[record["node"]] = self._recreate(record, remap)
             for user, original in moved:
@@ -4423,33 +4570,41 @@ class _Grouping:
         connectors ``path`` or computing its pieces (``path`` empty), take
         the cat and them; returns whether it did, the refusal recorded
         otherwise."""
-        side = (cat.name,)
+        kernel, failure = self._cat_taken(cat, reader, path)
+        if failure is not None:
+            self._record_failure((cat.name,), reader.names, failure)
+            return False
+        self._adopt(kernel)
+        return True
+
+    def _cat_taken(self, cat, reader, path):
+        """``reader`` with ``cat`` and the connectors ``path`` taken
+        (``_take_cat``), neither adopted nor recorded.
+
+        Returns:
+            ``(kernel, None)``, or ``(None, failure)`` with the
+            ``(check, detail, not_built)`` of the check or the take rule
+            (``_take_refusal``) that refuses the take.
+        """
         nodes = set(reader.nodes) | {cat} | set(path)
         nodes = sorted(
             nodes | set(self._getitems(nodes)), key=self.order.__getitem__
         )
         cycle = self._closes_cycle(nodes)
         if cycle is not None:
-            self.record.rejected.append((side, reader.names, "cycle", cycle))
-            return False
+            return None, ("cycle", cycle, False)
         # The cat is the reader's prologue, ruled as a kernel of its own.
         membership = self._membership(_Kernel([cat], trial=cat), reader, nodes)
         if membership is not None:
-            self.record.rejected.append(
-                (side, reader.names, "membership", membership)
-            )
-            return False
+            return None, ("membership", membership, False)
         trial, failure = self._legal_trial(nodes)
         if failure is not None:
-            self._record_failure(side, reader.names, failure)
-            return False
+            return None, failure
         kernel = _Kernel(nodes, trial=trial)
         refusal = self._take_refusal(kernel, [reader], [cat, *path])
         if refusal is not None:
-            self.record.rejected.append((side, reader.names, *refusal))
-            return False
-        self._adopt(kernel)
-        return True
+            return None, (*refusal, False)
+        return kernel, None
 
     def _prepared(self, kernels):
         """``(node, op model)`` of each kernel that has a pass list, for

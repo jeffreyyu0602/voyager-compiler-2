@@ -560,7 +560,7 @@ class MatrixPlanner(Planner):
             self._split_ops(),
             self.axes,
             self.whole_axes,
-            store_views(kernel),
+            stored_views=store_views(kernel),
         )
         # The value a load lands, back from the views behind its moves that
         # the kernel reads it through, each part of a split dim the digit

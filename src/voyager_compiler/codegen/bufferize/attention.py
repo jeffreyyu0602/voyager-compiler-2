@@ -58,9 +58,10 @@ one more vector pass quantizes them along the keys with the query's
 parameters into P's codes (``p_buf``) and block scales (``p_scale``).
 
 An operand op fusion read through data moves (``attention_loads``: a head
-split ``q.view(b, s, h, d).transpose(1, 2)``, a window) is loaded from the
-tensor the moves read: each block's offsets go to that tensor's dims, and
-the DMA lands the block through the moves' permutation, composed with Kᵀ's.
+split ``q.view(b, s, h, d).transpose(1, 2)``, a window, a pad) is loaded
+from the tensor the moves read: each block's offsets go to that tensor's
+dims, the DMA lands the block through the moves' permutation, composed with
+Kᵀ's, and fills what the block holds of the pad.
 
 ``is_causal`` (no mask tensor): [A] adds a mask tile read from
 ``causal_mask``, a constant table of every tile a live pair can need --
@@ -513,9 +514,13 @@ class FA3Pipeline(torch.nn.Module):
         An operand read through data moves (``moves``) is addressed in its
         input: each offset goes to the input dim the moves' permutation
         puts at its dim, and the landing order composes with that
-        permutation.  The offsets then shift by the start of the moves'
-        window; a window that steps, or that a padded block is clipped at,
-        is the source instead, a ``voyager.subview`` of the input.  A
+        permutation.  A pad among the moves is the DMA's too: the block
+        starts that far before the input's first element and is clipped at
+        its edge, the rest of the tile taking the pad's fill, which a
+        column-padded head's columns then take as well.  The offsets then
+        shift by the start of the moves' window; a window that steps, or
+        that a padded block is clipped at, is the source instead, a
+        ``voyager.subview`` of the input.  A
         folded query's block (``fold_query``) is first addressed in the
         unfolded query (``_unfolded``), the tile viewed as the whole heads
         it spans when it holds more than one head's rows."""
@@ -526,11 +531,21 @@ class FA3Pipeline(torch.nn.Module):
                 *unit, rows, columns = dst.shape
                 heads = rows // self.sq_orig
                 dst = dst.view([*unit[:-1], heads, self.sq_orig, columns])
+        value = None
         if move is not None:
             order = move.permutation or range(len(offsets))
             stored = [0] * len(offsets)
             for dim, offset in zip(order, offsets):
                 stored[dim] = offset
+            if move.pad is not None or padding is not None:
+                # One entry per dim of the input, which an unfolded query
+                # has one more of than the folded block.
+                low = move.pad or [0] * len(offsets)
+                padding = [0] * len(offsets)
+                for dim, before in zip(order, low):
+                    padding[dim] = before
+            if move.pad is not None:
+                value = move.pad_value
             landing = permutation or range(len(offsets))
             permutation = [order[dim] for dim in landing]
             if permutation == sorted(permutation):
@@ -547,7 +562,12 @@ class FA3Pipeline(torch.nn.Module):
                         src, list(start), list(sizes), list(steps)
                     )
         voyager.async_load(
-            src, dst, offsets, permutation=permutation, padding=padding
+            src,
+            dst,
+            offsets,
+            permutation=permutation,
+            padding=padding,
+            value=value,
         )
 
     def _unfolded(self, offsets):

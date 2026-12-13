@@ -2244,7 +2244,13 @@ class VectorPlanner(Planner):
         load_views = {
             view for move in self.load_moves.values() for view in move.views
         }
-        assign_axes(kernel, kernel.ops, self.axes, self.whole_axes, load_views)
+        assign_axes(
+            kernel,
+            kernel.ops,
+            self.axes,
+            self.whole_axes,
+            load_views=load_views,
+        )
         self.hold_reductions_whole(self.computed)
         for op in self.computed:
             if op_name(op) in PERMUTE_OP_NAMES:

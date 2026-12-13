@@ -760,7 +760,7 @@ def _same_tile_map(shape, axes, other):
     )
 
 
-def assign_axes(kernel, ops, axes, whole_axes, split=()):
+def assign_axes(kernel, ops, axes, whole_axes, load_views=(), stored_views=()):
     """Record in ``axes`` which grid axis each dim of each value ``ops``
     make follows, and each of their inputs that has none yet.  A value that
     already has axes keeps them.
@@ -787,9 +787,13 @@ def assign_axes(kernel, ops, axes, whole_axes, split=()):
             extended in place.
         whole_axes: The axes a tiling must hold whole (``view_axes``, and
             an axis an op shrinks to one block); extended in place.
-        split: The views whose parts of a split dim take the digit they
-            hold (``view_axes``' ``split``), walked either way: those on a
-            load's path, and those on a store's (``store_views``).
+        load_views: The views on a load's path, whose parts of a split dim
+            take the digit they hold (``view_axes``' ``split``) when the
+            walk goes back to the input they read.
+        stored_views: The views on a store's path (``store_views``), whose
+            parts of a split dim take the digit they hold when the walk goes
+            on to the result they make.  Either way the digits land on
+            values no pass computes.
 
     Raises:
         CannotFuse: An op that no link reaches from the values the walk
@@ -823,16 +827,16 @@ def assign_axes(kernel, ops, axes, whole_axes, split=()):
         for value in kernel.values_of(op):
             if value in axes:
                 seed_axes_backward(
-                    kernel, value, [op, *pending], axes, whole_axes, split
+                    kernel, value, [op, *pending], axes, whole_axes, load_views
                 )
         unlabelled = [a for a in _tensor_operands(kernel, op) if a not in axes]
-        _assign_op_axes(kernel, op, axes, whole_axes, op in split)
+        _assign_op_axes(kernel, op, axes, whole_axes, op in stored_views)
         # The op named the dims of an operand computed by ops still to
         # walk: they take their axes back from it.
         for operand in unlabelled:
             if operand in axes:
                 seed_axes_backward(
-                    kernel, operand, pending, axes, whole_axes, split
+                    kernel, operand, pending, axes, whole_axes, load_views
                 )
     for op in ops:
         for operand in _tensor_operands(kernel, op):

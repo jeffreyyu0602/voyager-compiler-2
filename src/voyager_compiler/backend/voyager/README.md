@@ -727,8 +727,11 @@ adds:
 
 - A flash attention joins no group; its loads take the moves on its operands
   (fusion README, Layout ops), and it is tiled by the attention search.
-- A `cat` in a vector or pool kernel moves to its results, each piece a buffer
-  of its own (`codegen/tiling/kernel_graph.py` `split_at_cat`).
+- A `cat` in a vector or pool kernel is planned two ways, the faster kept per
+  tiling (`PassListChoice`): moved to its results, each piece a buffer of its
+  own and the ops behind it run once per piece
+  (`codegen/tiling/kernel_graph.py` `split_at_cat`), or joined on chip, its
+  pieces loaded into or written to their windows of one buffer.
 - Stacked gate and up weights interleave in blocks of one lane group
   (`VoyagerModel.interleave_block`).
 - Every REJECTED or NOT BUILT line of the grouping log names its check and why;

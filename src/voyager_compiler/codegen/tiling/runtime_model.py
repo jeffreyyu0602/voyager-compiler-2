@@ -589,7 +589,7 @@ class RuntimeModel(ABC):
                 kernel's kind at all.
         """
 
-    def prepare_attention(self, node, acc_dtype, bool_mask):
+    def prepare_attention(self, node, acc_dtype, bool_mask, read_extents):
         """The :class:`OpModel` of a flash-attention ``node``.
 
         Args:
@@ -597,6 +597,9 @@ class RuntimeModel(ABC):
             acc_dtype: The dtype the kernel keeps its softmax state in.
             bool_mask: The causal mask is int1 codes plus a scale, rather
                 than an additive fill.
+            read_extents: Each operand whose loads pad it, by its name
+                (``attention_operands``) -> the extent of the input they
+                read, per dim of the operand (``LoadMove.bounds``).
 
         Raises:
             NotImplementedError: The backend does not run fused attention.

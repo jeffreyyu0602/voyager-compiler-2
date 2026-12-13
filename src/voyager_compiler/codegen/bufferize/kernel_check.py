@@ -417,11 +417,23 @@ class KernelValues:
     block_tables: Dict[str, torch.Tensor] = field(default_factory=dict)
 
 
+def _as_stored(value):
+    """``value``, a node's value in a run of the graph, as memory holds it:
+    each tensor contiguous in its shape.  A kernel stores its result so,
+    and a group's boundary views it so, though the ops that make it in FX
+    (a permute a store does, a conv in a channels-last layout) may leave it
+    strided."""
+    return tree_map(
+        lambda v: v.contiguous() if isinstance(v, torch.Tensor) else v, value
+    )
+
+
 class _Recorder(Interpreter):
-    """Runs a graph keeping every node's value in ``values``; a ``cond``
-    also runs both its branches, each on copies of the operands' values as
-    they were before it ran, keeping their nodes' values too, so a kernel
-    in a branch the run did not take is checked as well."""
+    """Runs a graph keeping every node's value in ``values``, as memory
+    holds it (``_as_stored``); a ``cond`` also runs both its branches, each
+    on copies of the operands' values as they were before it ran, keeping
+    their nodes' values too, so a kernel in a branch the run did not take
+    is checked as well."""
 
     def __init__(self, module: GraphModule, values: Dict[Node, object]):
         super().__init__(module, garbage_collect_values=False)
@@ -439,7 +451,7 @@ class _Recorder(Interpreter):
                 branches.append(
                     (fetch_attr(self.module, handle.target), inputs)
                 )
-        result = super().run_node(node)
+        result = _as_stored(super().run_node(node))
         self.values[node] = result
         for branch, inputs in branches:
             _Recorder(branch, self.values).run(*inputs)
@@ -582,7 +594,8 @@ class _UnfusedInputs(Interpreter):
     its recorded value, and a node fusion made to stand for one
     (``stands_for``) is computed from those values, kept as ``stand_ins``
     and then replaced by the value it stands for.  So every fused kernel
-    runs on the values its original ops read.
+    runs on the values its original ops read.  Each value is handed on as
+    memory holds it (``_as_stored``).
 
     Args:
         module: The grouped graph, or a ``cond`` branch of it.
@@ -603,6 +616,10 @@ class _UnfusedInputs(Interpreter):
         self.stand_ins = stand_ins
 
     def run_node(self, node):
+        return _as_stored(self._value_of(node))
+
+    def _value_of(self, node):
+        """The value ``node`` takes in the run, as FX computes it."""
         if node in self.unfused.values:
             return self.unfused.values[node]
         if node.op == "call_module":

@@ -8,6 +8,13 @@ a later vector pass reads the value permuted
 writer's split saves a pass, but puts the vector unit on the matrix pass,
 which a vector pass of the step before could otherwise run beside.  Both
 lists move the same DRAM bytes, so latency alone decides.
+
+A vector or pool kernel holding a cat has two ways to join it
+(``VoyagerModel.prepare``): the ops behind the cat run once per piece
+(``split_at_cat``), or the pieces land in their windows of one buffer that
+the ops read whole.  The split runs more passes, the join needs a tile
+holding the whole joined dim.  Its grid search takes one placement per
+tiling, the faster one's.
 """
 
 import math

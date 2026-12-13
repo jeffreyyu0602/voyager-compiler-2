@@ -481,9 +481,9 @@ def attention_loads(node):
     ``node`` is the attention, or the call of a group holding it and the
     data moves op fusion gave its loads (``fuse_kernels``).  Each chain of
     moves on an operand is one copy of a kernel input (``load_moves``),
-    which the operand's block loads do as they copy: a permute and a window
-    of the query, the key, the value and, under microscaling, their block
-    scales.
+    which the operand's block loads do as they copy: a permute, a window
+    and a pad of the query, the key, the value and, under microscaling,
+    their block scales.
 
     Returns:
         ``(attention, loads)``: the attention op, in the group's kernel
@@ -495,7 +495,7 @@ def attention_loads(node):
 
     Raises:
         CannotFuse: A move no load of the attention does: on another
-            operand, a pad, a repeat or a view behind the moves.
+            operand, a repeat or a view behind the moves.
     """
     if node.op != "call_module":
         inputs = node.all_input_nodes
@@ -536,8 +536,6 @@ def _unbuilt_move(name, move):
     ``move`` (a ``LoadMove``), or ``None`` when they do."""
     if name not in _MOVED_OPERANDS:
         return f"the {name}'s loads do no data move"
-    if move.pad is not None:
-        return "a pad"
     if move.repeat is not None:
         return "a repeat"
     if move.landed is not None:
@@ -596,7 +594,12 @@ def tile_attention(node, tiler):
     mask_dtype = None
     if get_arg_value(node, 5, "is_causal", False):
         mask_dtype = INT1_MASK if model.bool_mask else acc_dtype
-    op = model.prepare_attention(node, acc_dtype, model.bool_mask)
+    read_extents = {
+        name: move.bounds
+        for name, (_, move) in loads.items()
+        if move is not None and move.pad is not None
+    }
+    op = model.prepare_attention(node, acc_dtype, model.bool_mask, read_extents)
     result = attention_op_tiling(
         node,
         op,

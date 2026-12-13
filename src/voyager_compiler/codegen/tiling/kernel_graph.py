@@ -1238,7 +1238,12 @@ class _CatSplit:
                 )
                 _record(new_kernel, new, traced, value.meta.get("dtype"))
             else:
+                # The piece's buffer gives way to a name an input or an
+                # earlier piece holds: no two buffers share one.
+                taken = {*kernel.names.values(), *new_kernel.names.values()}
                 name = f"{kernel.names[value]}_{index}"
+                while name in taken:
+                    name += "_"
                 new = new_kernel.graph.placeholder(name)
                 new_kernel.names[new] = name
                 _record(new_kernel, new, traced, value.meta.get("dtype"))
