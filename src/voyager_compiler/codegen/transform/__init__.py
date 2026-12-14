@@ -44,6 +44,7 @@ from voyager_compiler.codegen.transform.rewrites import (
     replace_interpolate,
 )
 from voyager_compiler.codegen.transform.decompose import (
+    ExactOnIntegers,
     decompose_unsupported_ops,
 )
 from voyager_compiler.codegen.transform.scalarize import (
@@ -51,6 +52,7 @@ from voyager_compiler.codegen.transform.scalarize import (
 )
 
 __all__ = [
+    "ExactOnIntegers",
     "decompose_unsupported_ops",
     "deduplicate_nodes",
     "decide_stored_layouts",

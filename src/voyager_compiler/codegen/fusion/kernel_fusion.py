@@ -368,6 +368,9 @@ class _Kernel:
         given_back: The data moves its sides' loads took that it leaves to
             the host (``_Grouping._without_takes``), which adopting it gives
             back and its price charges.
+        moves: The data-movement ops it holds that the target runs as
+            kernels (``Backend.is_kernel_move``); empty on a target that
+            runs none.
     """
 
     nodes: List[Node]
@@ -382,11 +385,14 @@ class _Kernel:
     without_views: object = None
     apart: Optional[float] = None
     given_back: tuple = ()
+    moves: tuple = ()
 
     @property
     def members(self):
-        """The compute ops it holds."""
-        return [n for n in self.nodes if is_kernel_node(n) and not is_nop(n)]
+        """The compute ops it holds; a kernel of data-movement ops the
+        target runs as kernels (``moves``) holds none, and is those ops."""
+        ops = [n for n in self.nodes if is_kernel_node(n) and not is_nop(n)]
+        return ops or [n for n in self.nodes if n in self.moves]
 
     @property
     def originals(self):
@@ -1140,9 +1146,11 @@ class _Grouping:
         # The tiling each kernel a decisions file gave is pinned to: it
         # takes no merge and no search.
         self.pinned = {}
-        unit_of = tiler.config.backend().unit_of
+        backend = tiler.config.backend()
+        unit_of = backend.unit_of
         for node in model.graph.nodes:
-            if not is_kernel_node(node) or "tile_result" in node.meta:
+            kernel = is_kernel_node(node) or backend.is_kernel_move(node)
+            if not kernel or "tile_result" in node.meta:
                 continue
             if node.target is operator.getitem or _is_connector(node):
                 continue
@@ -1159,7 +1167,8 @@ class _Grouping:
                 and not tiler.model.moving_loads
             ):
                 continue
-            self.kernel_of[node] = _Kernel([node], trial=node)
+            moves = () if is_kernel_node(node) else (node,)
+            self.kernel_of[node] = _Kernel([node], trial=node, moves=moves)
 
     @property
     def kernels(self):
@@ -1526,7 +1535,7 @@ class _Grouping:
             trial, failure = self._legal_trial(nodes)
         if failure is not None:
             return False
-        dropped = _Kernel(nodes, trial=trial)
+        dropped = _Kernel(nodes, trial=trial, moves=kernel.moves)
         if self.search(dropped) is None:
             return False
         kernel.nodes, kernel.trial = nodes, trial
@@ -1591,6 +1600,7 @@ class _Grouping:
                 result=result,
                 searched=searched,
                 refused=refused,
+                moves=kernel.moves,
             )
         prefetch_tilings(
             self._prepared(taking + list(before.values())), self.tiler
@@ -3154,7 +3164,14 @@ class _Grouping:
             self.refused.add((first, second))
             self._record_failure(first.names, second.names, failure)
             return None
-        merged = _Kernel(nodes, first, second, trial, stack=stack)
+        merged = _Kernel(
+            nodes,
+            first,
+            second,
+            trial,
+            stack=stack,
+            moves=first.moves + second.moves,
+        )
         if stack is not None:
             merged.copies = self._stack_copies(stack, nodes)
         return merged

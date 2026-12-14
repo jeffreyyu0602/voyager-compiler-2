@@ -46,7 +46,7 @@ import functools
 import itertools
 import math
 import operator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -54,7 +54,6 @@ from torch.fx import traceback as fx_traceback
 
 from voyager_compiler.codegen.bufferize import (
     KernelExtension,
-    block_extent,
     build_kernel,
     get_slot,
     pass_op_record,
@@ -70,7 +69,11 @@ from voyager_compiler.codegen.node_info import (
     writes_transposed,
 )
 from voyager_compiler.codegen.subgraph import create_and_insert_subgraph
-from voyager_compiler.codegen.tiling import ScratchSpec, kernel_buffers
+from voyager_compiler.codegen.tiling import (
+    InputSpec,
+    ScratchSpec,
+    kernel_buffers,
+)
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value
 
@@ -85,10 +88,24 @@ from ..cost.gemm import (
     riding_ops,
     running_sum,
 )
-from ..hardware import MX_GEMMS, computes, pass_ops, staged_loads
+from ..hardware import (
+    MX_GEMMS,
+    channel_layouts,
+    computes,
+    pass_ops,
+    replicated_elements,
+    row_step,
+    staged_loads,
+    sums_blocks,
+)
 from ..plan.base import STAGED_TRANSPOSES
 from ..plan.chunks import group_regions
-from .layouts import stamp_shared_layouts, stamp_split_layouts
+from .layouts import (
+    stamp_broadcast_rows,
+    stamp_replicated,
+    stamp_shared_layouts,
+    stamp_split_layouts,
+)
 
 voyager = torch.ops.voyager
 WITH_SCRATCH = torch.ops.higher_order.with_scratch
@@ -150,6 +167,16 @@ def _aligned(tile, region):
     )
 
 
+def riding_views(riding):
+    """The shapes the views among ``riding`` -- the ops riding a matmul's
+    eviction -- give the values they view."""
+    return [
+        tuple(op.args[1])
+        for op in riding
+        if op.op == "call_function" and op_name(op) in ("view", "reshape")
+    ]
+
+
 def _reshaped(region, shape, new_shape):
     """``region`` -- ``(start, size)`` per dim of ``shape`` -- as a region of
     ``new_shape``, the same elements in row-major order.
@@ -194,21 +221,30 @@ def _permuted(node, values):
     return tuple(values[d] for d in order)
 
 
-def transpose_through(source, dst, local, ordinal):
+def transpose_through(source, dst, local, ordinal, copies=None):
     """Transpose the last two dims of tile ``source`` into ``dst`` on TensorE
     through the PSUM box ``local``, ``[tiles, partitions, width]``: per
     element of their leading dims and 128 of its columns, its rows ``width``
     at a time (128-row blocks side by side) into the next of ``local``'s
     tiles, then copied out of it into ``dst``.  Call ``ordinal`` of a
     sequence starts on the tile after the previous call's, so consecutive
-    calls rotate through the tiles."""
+    calls rotate through the tiles.
+
+    ``copies`` maps each element of ``source``'s leading dims to those of
+    ``dst``'s that hold its transpose (a key head repeated for several query
+    heads, ``leading_copies``): each matrix is transposed once and copied
+    out into each; ``None`` for one each, the same leading dims."""
     count, parts, width = local.shape
     *lead, rows, cols = source.shape
-    unit = [1] * len(lead)
-    squeeze = list(range(len(lead)))
+    *out_lead, _, _ = dst.shape
+    if copies is None:
+        copies = {
+            coords: [coords]
+            for coords in itertools.product(*(range(n) for n in lead))
+        }
     runs = [
         (coords, j, i)
-        for coords in itertools.product(*(range(n) for n in lead))
+        for coords in copies
         for j in range(0, cols, parts)
         for i in range(0, rows, width)
     ]
@@ -216,10 +252,49 @@ def transpose_through(source, dst, local, ordinal):
         c, r = min(parts, cols - j), min(width, rows - i)
         tile = get_slot(local, (ordinal * len(runs) + n) % count)
         tile = window(tile, (0, 0), (c, r))
-        block = window(source, [*coords, i, j], [*unit, r, c], squeeze)
+        block = window(
+            source, [*coords, i, j], [1] * len(lead) + [r, c], range(len(lead))
+        )
         voyager.insert(torch.transpose(block, 0, 1), tile)
-        out = window(dst, [*coords, j, i], [*unit, c, r], squeeze)
-        voyager.insert(tile.clone(), out)
+        for held in copies[coords]:
+            out = window(
+                dst,
+                [*held, j, i],
+                [1] * len(out_lead) + [c, r],
+                range(len(out_lead)),
+            )
+            voyager.insert(tile.clone(), out)
+
+
+def leading_copies(views, shape):
+    """Which elements of the leading dims of a value made from a tile of
+    ``shape`` through ``views`` -- ops that keep its last two dims, a GQA
+    repeat of heads -- hold each of the tile's matrices: ``{tile coords:
+    [value coords, ...]}``, read off the views applied to the tile's element
+    numbers.
+
+    Raises:
+        NotImplementedError: A matrix of the value is no matrix of the
+            tile.
+    """
+    numbers = torch.arange(math.prod(shape)).reshape(shape)
+    value = numbers
+    for view in views:
+        value = view.target(value, *view.args[1:], **view.kwargs)
+    *lead, rows, cols = shape
+    *out_lead, _, _ = value.shape
+    matrix = torch.arange(rows)[:, None] * cols + torch.arange(cols)
+    copies = {}
+    for coords in itertools.product(*(range(n) for n in out_lead)):
+        block = value[coords]
+        start = int(block[0, 0])
+        if start % (rows * cols) or not torch.equal(block, start + matrix):
+            raise NotImplementedError(
+                f"{views[-1].name}: a view of {shape} that moves a matrix"
+            )
+        held = np.unravel_index(start // (rows * cols), lead) if lead else ()
+        copies.setdefault(tuple(int(c) for c in held), []).append(coords)
+    return copies
 
 
 def transposed_load_buffers(staging, psum, scratch):
@@ -241,28 +316,34 @@ def transposed_load_buffers(staging, psum, scratch):
 
 def load_transposed(buffers, slot, src, dst, offsets, **copy):
     """Load an operand stored transposed into its slot ``dst``
-    (``KernelExtension.loads``): its tile as stored into staging slot ``slot``
-    by DMA, then TensorE transposing it into ``dst`` through the PSUM box
-    (``transpose_through``).  NKI orders the transpose behind the DMA by
-    their dependence.
+    (``KernelExtension.loads``): its tile with the last two dims swapped
+    back into staging slot ``slot`` by DMA -- the tile as stored, or
+    through the reorder of the input's rows its load does (MLA's ``Kᵀ``,
+    ``plan.gemm.row_reorder_load``) -- then TensorE transposing it into
+    ``dst`` through the PSUM box (``transpose_through``).  NKI orders the
+    transpose behind the DMA by their dependence.
 
     Args:
         buffers: ``transposed_load_buffers``'.
         slot: The operand's slot.
         src: The operand in DRAM.
         dst: The slot's tile.
-        offsets: Where the tile as stored starts in ``src``.
+        offsets: Where the tile starts in ``src``, per dim of ``src``.
         **copy: The rest of ``voyager.async_load``'s arguments; its
-            ``permutation``, the swap of the last two dims, is the
-            contract's.
+            ``permutation`` (dim ``i`` of ``dst`` holds dim
+            ``permutation[i]`` of ``src``) keeps ``src``'s last dim in the
+            staging tile's last dim.
     """
-    order = copy.pop("permutation")
-    sizes = block_extent(dst.shape, order)
+    order = tuple(copy.pop("permutation"))
+    staged_order = order[:-2] + (order[-1], order[-2])
+    sizes = list(dst.shape[:-2]) + [dst.shape[-1], dst.shape[-2]]
     slots, staging, psum = buffers
     if slots > 1:
         stage = get_slot(staging.view(slots, *sizes), slot)
     else:
         stage = staging.view(sizes)
+    if staged_order != tuple(sorted(staged_order)):
+        copy["permutation"] = list(staged_order)
     voyager.async_load(src, stage, offsets, **copy)
     transpose_through(stage, dst, psum, slot)
 
@@ -276,7 +357,11 @@ class SliceTail:
         steps: The ops on the slice as ``pass_steps`` spells them: the
             slice's product, then the operands, in; its views at the
             slice's sizes, every other op as it is.
-        returned: The positions of the values among the steps' results.
+        returned: The positions of the values among the steps' results,
+            the product's left out.
+        copied: The positions among the pass's values of the product
+            itself, which the steps do not return (a subgraph may not
+            return its input): ``_evict`` copies it out of PSUM.
         operands: ``(in_specs entry, region)`` of each operand the ops
             read, in the order ``steps`` take them: the region of its tile
             the slice reads, ``None`` for one passed whole.
@@ -285,6 +370,7 @@ class SliceTail:
 
     steps: list
     returned: tuple
+    copied: tuple
     operands: tuple
     results: tuple
 
@@ -389,12 +475,14 @@ class SliceTail:
                         )
                     operands[operand] = read
             remap[node] = graph.node_copy(node, tile_of)
-        graph.output(tuple(remap[n] for n in returned))
+        copied = tuple(p for p, n in enumerate(returned) if n is head)
+        graph.output(tuple(remap[n] for n in returned if n is not head))
         # The ops may only view the product, which the matmul computes.
         steps, positions = pass_steps(graph, index, computed=(product.name,))
         return cls(
             steps,
             positions,
+            copied,
             tuple(
                 (
                     entries[operand],
@@ -435,6 +523,25 @@ def keeps_sum(kernel_pass):
         isinstance(entry, ScratchSpec) and entry == box
         for entry in kernel_pass.out_specs
     )
+
+
+def slice_width(free, riding, cols):
+    """The columns of a matmul's slices of a result ``cols`` wide: the
+    most, up to ``free`` (a PSUM bank of float32), that hold whole blocks
+    of the last dim each view of ``riding`` (the ops riding the move out of
+    PSUM) splits the result's last dim into, so each slice is a box of
+    every value they make; ``free`` when none splits it, or when a block is
+    wider than ``free``."""
+    block = 1
+    for op in riding:
+        if op_name(op) not in ("view", "reshape", "_unsafe_view"):
+            continue
+        inner = list(op.args[1])[-1]
+        if 0 < inner < cols and cols % inner == 0:
+            block = math.lcm(block, inner)
+    if block > free:
+        return free
+    return free // block * block
 
 
 class GemmSteps:
@@ -537,8 +644,10 @@ class GemmSteps:
         matrix = (cols, rows) if self.out_transposed else (rows, cols)
         self.acc_shape = batch + matrix
 
-        p, free = config.partitions, config.moving_free_max
+        riding = riding_ops(kernel_pass, anchor)
         *batch, rows, cols = self.acc_shape
+        p = row_step(rows, cols, riding_views(riding))
+        free = slice_width(config.moving_free_max, riding, cols)
         self.row_chunks = [
             (tuple(int(c) for c in np.unravel_index(e, batch)), i, r)
             for e in range(math.prod(batch))
@@ -547,7 +656,6 @@ class GemmSteps:
         self.columns = [(j, min(free, cols - j)) for j in range(0, cols, free)]
         self.keeps = keeps_sum(kernel_pass)
         self.split = self.accumulates or self.keeps
-        riding = riding_ops(kernel_pass, anchor)
         self.copies = not any(computes(op) for op in riding)
         self.deferred = self.split and all(is_nop(op) for op in riding)
         self.tails = {}
@@ -716,9 +824,17 @@ class GemmSteps:
                 )
                 for entry, region in tail.operands
             ]
-            evicted = self._beside_scratch(
-                EVICT_GROUP, tail.run, [value, *windows], boxes
+            evicted = list(
+                self._beside_scratch(
+                    EVICT_GROUP, tail.run, [value, *windows], boxes
+                )
             )
+            # The product the pass also writes as it is: a copy out of
+            # PSUM, as a pass with no op riding it.
+            for position in tail.copied:
+                with fx_traceback.annotate(self.copy_record):
+                    copy = psum.clone().view(value.shape)
+                evicted.insert(position, copy)
             results = zip(evicted, tail.results)
         for (result, region), out in zip(results, outs):
             voyager.insert(result, _region_window(out, region))
@@ -751,10 +867,16 @@ class TensorTranspose:
     """
 
     def __init__(self, kernel_pass, index, grid):
-        (transpose,) = pass_ops(kernel_pass)
+        *views, transpose = pass_ops(kernel_pass)
         (source,) = kernel_pass.in_specs
         (destination,) = kernel_pass.out_specs
         self.source, self.destination = source.name, destination.name
+        # The views the transpose reads its input through (a repeat of key
+        # heads): each matrix of the input transposed once, copied out to
+        # every head holding it.
+        self.copies = None
+        if views:
+            self.copies = leading_copies(views, tuple(source.tile_sizes))
         self.box = dict(kernel_pass.scratch)[STAGED_TRANSPOSES].name
         self.record = pass_op_record(
             index, transpose.name, transpose.meta.get("dtype")
@@ -769,6 +891,7 @@ class TensorTranspose:
                 tiles[self.destination],
                 tiles[self.box],
                 _step_number(grid_index, self.grid),
+                self.copies,
             )
 
 
@@ -784,16 +907,25 @@ def tensor_transposes(passes, grid):
 
 
 def build_vector(node, ctx):
-    """Trainium's builder of a kernel of vector ops or one a max pool
-    opens: the shared loop over its pass list, a transpose on TensorE
-    written as ``TensorTranspose`` writes it."""
+    """Trainium's builder of a kernel of vector ops or one a pool opens:
+    the shared loop over its pass list, a transpose on TensorE written as
+    ``TensorTranspose`` writes it; a depthwise conv's and a pool's feature
+    maps, and a depthwise conv's bias, laid with their channels on the
+    partitions (``channel_layouts``), a tile a sum over its second-last dim
+    reads with that dim on the free axis (``block_sum_layouts``), a tile of
+    fewer rows read beside more copied onto every partition
+    (``stamp_broadcast_rows``)."""
     result = node.meta["tile_result"]
     passes = result.passes
     runs = tensor_transposes(passes, result.grid)
     gm = build_kernel(node, ctx, extension=KernelExtension(runs=runs))
     parts = result.placement.spread_parts
     if parts is None:
-        return stamp_shared_layouts(gm)
+        stamp_shared_layouts(gm)
+        stamp_split_layouts(
+            gm, channel_layouts(passes) | block_sum_layouts(passes)
+        )
+        return stamp_broadcast_rows(gm)
     regions = {
         spec.name for kernel_pass in passes for _, spec in kernel_pass.scratch
     }
@@ -805,17 +937,49 @@ def build_vector(node, ctx):
     return stamp_shared_layouts(gm, (parts, size))
 
 
-def build_gemm(node, ctx):
+def block_sum_layouts(passes):
+    """``{slot shape: lead}`` of each loaded tile of ``passes`` a sum over
+    its second-last dim reads (``hardware.sums_blocks``): ``Split`` with
+    that dim and the last on the free axis, so VectorE adds its blocks of
+    columns.  A tile the kernel computes stays in rows: such a sum of it
+    reduces groups of its rows (``KernelWriter.group_reduce``)."""
+    layouts = {}
+    for kernel_pass in passes:
+        for op in pass_ops(kernel_pass):
+            source = kernel_pass.in_specs[0] if kernel_pass.in_specs else None
+            if not isinstance(getattr(source, "spec", source), InputSpec):
+                continue
+            sizes = getattr(source, "tile_sizes", None)
+            if sizes is not None and sums_blocks(op, len(sizes)):
+                layouts[tuple(sizes)] = len(sizes) - 2
+    return layouts
+
+
+def build_gemm(node, ctx, extension=None):
     """Trainium's builder of a kernel around a matmul: the shared loop over
     its pass list, each pass holding the matmul written as ``GemmSteps``
     writes it and a transpose on TensorE as ``TensorTranspose`` does, an
     operand TensorE transposes as it loads loaded by ``load_transposed``
-    (``hardware.staged_loads``)."""
+    (``hardware.staged_loads``), a one-element tile a pass reads beside
+    a result of several rows on every partition
+    (``hardware.replicated_elements``).
+
+    Args:
+        node: The kernel.
+        ctx: The build settings.
+        extension: What a builder around the GEMM adds to the loop (a
+            ``block_gemm``'s, ``bufferize/index.py``): its buffers,
+            wrapper and own loads and stores; ``None`` for none.
+
+    Raises:
+        NotImplementedError: ``extension`` loads an operand TensorE
+            transposes as it loads.
+    """
     result = node.meta["tile_result"]
     passes, grid = result.passes, result.grid
     config = ctx.config
     # Deferred: ``conv`` builds on this module's ``GemmSteps``.
-    from .conv import ConvSteps, conv_layouts
+    from .conv import ConvSteps
 
     runs = tensor_transposes(passes, grid)
     loads = {}
@@ -828,10 +992,21 @@ def build_gemm(node, ctx):
         for spec, staging, psum in staged_loads(kernel_pass):
             buffers = functools.partial(transposed_load_buffers, staging, psum)
             loads[spec.name] = (load_transposed, buffers)
-    extension = KernelExtension(loads=loads, runs=runs)
+    if extension is not None:
+        both = set(loads) & set(extension.loads)
+        if both:
+            raise NotImplementedError(
+                f"{node.name}: {sorted(both)} loaded by its builder and "
+                "transposed by TensorE as it loads"
+            )
+        loads.update(extension.loads)
+        extension = replace(extension, loads=loads, runs=runs)
+    else:
+        extension = KernelExtension(loads=loads, runs=runs)
     gm = stamp_shared_layouts(build_kernel(node, ctx, extension))
     if convs:
-        stamp_split_layouts(gm, conv_layouts(passes))
+        stamp_split_layouts(gm, channel_layouts(passes))
+    stamp_replicated(gm, replicated_elements(passes))
     outline_tail_results(gm)
     return gm
 
@@ -867,8 +1042,9 @@ def _inline_fused(gm):
 
 def outline_tail_results(gm):
     """Outline each region (``with_scratch``) of ``gm``, and of every graph
-    it holds, that returns a computed value another op of the region also
-    reads -- a slice's tail of several results, one made from another --
+    it holds, in which an op reads a value another op of the region
+    computes -- a slice's tail of several results, one made from another,
+    or a value two results are made from (a dequantize two adds read) --
     into one op of the region's results, so each result a compute op makes
     reaches only its store (the destination-passing rule bufferization
     checks)."""
@@ -885,8 +1061,7 @@ def outline_tail_results(gm):
                 if n.op in ("call_function", "call_module")
             ]
             output = next(n for n in body.graph.nodes if n.op == "output")
-            returned = [r for r in output.all_input_nodes if r in ops]
-            if not any(user in ops for r in returned for user in r.users):
+            if not any(user in ops for op in ops for user in op.users):
                 continue
             ops = _inline_fused(body)
             returned = [r for r in output.all_input_nodes if r in ops]

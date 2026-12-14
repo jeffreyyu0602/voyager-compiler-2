@@ -59,12 +59,14 @@ from voyager_compiler.codegen.transform.scalarize import (
     scalarize_single_elements,
 )
 from voyager_compiler.codegen.transform.decompose import (
+    ExactOnIntegers,
     decompose_unsupported_ops,
 )
 from voyager_compiler.codegen.fusion.kernel_fusion import fuse_kernels
 
 __all__ = [
     "CacheFormat",
+    "ExactOnIntegers",
     "decompose_unsupported_ops",
     "deduplicate_nodes",
     "drop_empty_cat_operands",

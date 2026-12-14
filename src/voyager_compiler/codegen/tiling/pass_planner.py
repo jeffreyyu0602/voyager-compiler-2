@@ -18,11 +18,12 @@ from torch.nn.modules.utils import _pair
 
 from voyager_compiler.codegen.node_info import (
     CHANNEL_DIM,
-    CONV1D_GROUPS_ARG,
+    CONV_GROUPS_ARG,
     PERMUTE_OP_NAMES,
     get_dtype_width,
     group_norm_groups,
-    is_depthwise_conv1d,
+    conv_channel_dim,
+    is_windowed_depthwise_conv,
     is_pooling,
     is_view,
     is_window,
@@ -2123,12 +2124,12 @@ class PassPlanner:
             else:
                 kwargs["num_groups"] = channels // group
             return tuple(args), kwargs
-        if is_depthwise_conv1d(op, self.kernel.shapes):
+        if is_windowed_depthwise_conv(op, self.kernel.shapes):
             # One group per channel of the tile.
-            channels = self.tile_of(op.args[0], tile)[-2]
+            channels = self.tile_of(op.args[0], tile)[conv_channel_dim(op)]
             args, kwargs = list(op.args), dict(op.kwargs)
-            if len(args) > CONV1D_GROUPS_ARG:
-                args[CONV1D_GROUPS_ARG] = channels
+            if len(args) > CONV_GROUPS_ARG:
+                args[CONV_GROUPS_ARG] = channels
             else:
                 kwargs["groups"] = channels
             return tuple(args), kwargs

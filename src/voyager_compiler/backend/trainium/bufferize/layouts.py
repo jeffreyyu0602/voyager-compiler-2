@@ -7,9 +7,11 @@ A buffer is laid out ``ROWS`` -- its leading dims flattened into rows, row
 shared kernels' builders state ``REPLICATED`` for a one-row tile read
 beside tiles of many rows (an RMS norm's weight), which every partition
 must hold, since an engine reads an operand on the partitions it computes
-on, ``Spread`` for the tiles of a kernel its fit cut across the
-partitions (``TrainiumPlacement.spread_parts``), and ``Split`` for a conv's
-tiles, their channels on the partitions.
+on, and for a loaded tile of fewer rows a vector op broadcasts along its
+result's rows (row ``p % rows`` on partition ``p``); ``Spread`` for the
+tiles of a kernel its fit cut across the partitions
+(``TrainiumPlacement.spread_parts``), and ``Split`` for a conv's tiles,
+their channels on the partitions.
 """
 
 import math
@@ -19,6 +21,8 @@ import torch
 from torch.fx import traceback as fx_traceback
 
 from voyager_compiler.codegen.tiling import MemoryLevel
+
+from ..hardware import PARTITIONS
 
 # Stamped on each on-chip ``voyager.alloc``: its layout.
 LAYOUT_META = "trn_layout"
@@ -34,6 +38,15 @@ class Spread:
     """A tile's elements, in row-major order, cut evenly across ``parts``
     partitions: partition ``p`` holds the ``p``-th run of ``size // parts``
     of them."""
+
+    parts: int
+
+
+@dataclass(frozen=True)
+class Replicated:
+    """``REPLICATED`` for a tile of several rows: its rows copied onto the
+    first ``parts`` partitions, row ``p % rows`` onto partition ``p`` --
+    the partitions of the tiles of more rows reading it."""
 
     parts: int
 
@@ -136,6 +149,46 @@ def stamp_shared_layouts(gm, spread=None):
     return gm
 
 
+def stamp_broadcast_rows(gm):
+    """State ``Replicated`` on each on-chip buffer of built vector kernel
+    ``gm`` laid ``ROWS`` whose tile of several rows broadcasts to other
+    such tiles of more rows: an elementwise op reads it beside them, on
+    their partitions, so each of those partitions must hold the row it
+    reads (``cost.vector.on_reading_partitions``); and ``REPLICATED`` on
+    one of one element beside tiles of several rows."""
+    allocs = [a for a in _on_chip_allocs(gm) if a.meta[LAYOUT_META] == ROWS]
+    shapes = [tuple(a.args[0]) for a in allocs]
+    most_rows = max((math.prod(shape[:-1]) for shape in shapes), default=1)
+    for alloc, shape in zip(allocs, shapes):
+        rows = math.prod(shape[:-1])
+        if math.prod(shape) == 1 and most_rows > 1:
+            # One element beside rows: held on every partition, as a
+            # one-row tile is (``stamp_shared_layouts``).
+            alloc.meta[LAYOUT_META] = REPLICATED
+            continue
+        if not 1 < rows <= PARTITIONS:
+            continue
+        readers = [
+            math.prod(other[:-1])
+            for other in shapes
+            if math.prod(other[:-1]) > rows and _broadcasts(shape, other)
+        ]
+        parts = min(max(readers, default=0), PARTITIONS)
+        if parts > rows:
+            # Copies onto no more partitions than its rows take are its
+            # rows as they lie (``ROWS``).
+            alloc.meta[LAYOUT_META] = Replicated(parts)
+    return gm
+
+
+def _broadcasts(shape, other):
+    """Whether a tensor of ``shape`` broadcasts to ``other``."""
+    try:
+        return torch.broadcast_shapes(shape, other) == torch.Size(other)
+    except RuntimeError:
+        return False
+
+
 def stamp_split_layouts(gm, leads):
     """State ``Split(lead)`` on each on-chip buffer of built kernel ``gm``
     whose slot shape ``leads`` names: ``{shape: lead}``."""
@@ -143,4 +196,14 @@ def stamp_split_layouts(gm, leads):
         lead = leads.get(tuple(alloc.args[0]))
         if lead is not None:
             alloc.meta[LAYOUT_META] = Split(lead)
+    return gm
+
+
+def stamp_replicated(gm, shapes):
+    """State ``REPLICATED`` on each on-chip buffer of built kernel ``gm``
+    laid ``ROWS`` whose slot shape ``shapes`` names."""
+    for alloc in _on_chip_allocs(gm):
+        laid_in_rows = alloc.meta[LAYOUT_META] == ROWS
+        if laid_in_rows and tuple(alloc.args[0]) in shapes:
+            alloc.meta[LAYOUT_META] = REPLICATED
     return gm

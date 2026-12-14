@@ -22,12 +22,15 @@ import functools
 import math
 import operator
 
+import torch
+
 from voyager_compiler.codegen.node_info import (
     activation_transforms,
     ancestors,
     gemm_layout,
     get_dtype_width,
     last_two_swapped,
+    op_name,
     reads_kmajor,
     swaps_last_two_dims,
     weight_transforms,
@@ -79,11 +82,16 @@ from ..hardware import (
     SRAM,
     TRANSPOSE_TILES,
     WEIGHT_LOAD,
+    computes,
     extents,
     half_bank_blocks,
     op_engines,
     psum_bytes,
+    row_groups,
+    row_step,
+    rows_cols,
     spec_bits,
+    sums_rows,
 )
 from ..ops import RMS_NORM_KMAJOR
 from .chunks import F32, chain_ops, chain_tiles, scratch_regions
@@ -103,6 +111,48 @@ def lands_on_tensor_engine(elements, rows):
     several elements must fill whole 128-row runs; else the DMA transposes
     it, element by element."""
     return elements == 1 or rows % PARTITIONS == 0
+
+
+def _splits_last_dim(op):
+    """Whether view ``op`` cuts its input's last dim into several dims
+    (``[.., 768]`` as ``[.., 8, 96]``), which the writer cannot read a
+    tile through."""
+    if op_name(op) not in ("view", "reshape"):
+        return False
+    before = op.args[0].value.shape
+    after = op.value.shape
+    return len(before) > 0 and len(after) > 0 and after[-1] < before[-1]
+
+
+def _repeats(operand, source):
+    """Whether the views between ``source`` and the matmul ``operand`` read
+    from it repeat it along a dim (an ``expand``, a GQA head read for
+    several query heads)."""
+    node = operand
+    while node is not source:
+        if node.target is torch.ops.aten.expand.default:
+            return True
+        node = node.args[0]
+    return False
+
+
+def row_reorder_load(move, kernel) -> bool:
+    """Whether load ``move`` (``LoadMove``) only reorders and windows the
+    rows of its input, keeping its last dim in place, and lands the moved
+    value as it is: one access pattern of whole runs of the input lands
+    it (a matmul weight read so, ``TrainiumMatrixPlanner``).  The moved
+    value may also swap its last two dims (a ``Kᵀ``): the DMA lands the
+    tile before the swap in whole runs, and TensorE transposes it
+    (``bufferize.gemm.load_transposed``)."""
+    rank = len(kernel.shapes[move.source])
+    order = move.permutation or tuple(range(rank))
+    return (
+        rank - 1 in order[-2:]
+        and move.pad is None
+        and move.repeat is None
+        and move.late_permute is None
+        and move.landed is None
+    )
 
 
 class TrainiumMatrixPlanner(TrainiumPlanner):
@@ -146,6 +196,17 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             and op is not anchor
             and op not in self.absorbed
         ]
+        # The matmul's activation is loaded laid out for TensorE, its
+        # reduction dim on the partitions, which no op behind or beside the
+        # matmul reads in rows: such ops read a load of their own.
+        activation = self.sources["x"]
+        readers = [op for op in rest if activation in op.all_input_nodes]
+        if (
+            readers
+            and activation.op == "placeholder"
+            and activation not in kernel.whole
+        ):
+            kernel.read_again(activation, readers)
         self._refuse_what_is_not_built(rest)
         # A view a load folds in is the DMA's access pattern, free.
         self.refuse_views_across_partitions(self.prologue + rest)
@@ -170,6 +231,11 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         )
         self.riding = self._riding(tail)
         self.later = tail[len(self.riding) :]
+        if any(_splits_last_dim(op) for op in self.later):
+            raise CannotFuse(
+                "a view cutting the last dim of a tile the kernel computes",
+                not_built=True,
+            )
 
     # ------------------------------------------------------------------
     # Reading the kernel
@@ -190,6 +256,8 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         self._absorb(anchor.args[0], activation)
         self.sources["x"] = activation
         self.transposed["x"] = transposed
+        if not transposed:
+            self._read_moved_activation(activation)
 
         weight, transposed, repeat, dequantize = weight_transforms(
             anchor.args[1], repeated
@@ -202,6 +270,18 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
                     not_built=True,
                 )
             weight = anchor.args[1]
+        # A weight computed from a kernel input by moves its load can do
+        # (a kernel input itself is loaded, transposed or not, as it is).
+        moved = (
+            weight.op != "placeholder"
+            and not repeat
+            and dequantize is None
+            and self._read_moved_weight(anchor.args[1])
+        )
+        if moved:
+            # The load lands the matmul's operand, its last two dims swapped
+            # too (``row_reorder_load``).
+            weight, transposed = anchor.args[1], False
         self._absorb(anchor.args[1], weight)
         self.sources["w"] = weight
         self.transposed["w"] = transposed
@@ -225,6 +305,48 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
                 "one buffer read as two operands of a matmul", not_built=True
             )
 
+    def _read_moved_activation(self, activation):
+        """Have the activation's load do the permute and the views between
+        a kernel input and a K-major matmul's ``activation``
+        (``load_moves``) when the permute keeps the input's last dim and
+        the chain does nothing else: each element stays in its row's
+        column, so the load lands the tile the matmul reads through one
+        access pattern -- ``[2, 640, 256]`` read as ``[640, 512]``, a batch
+        of K-major token blocks side by side.  Any other chain stays the
+        prologue's."""
+        move = load_moves(self.kernel).get(activation)
+        if move is None or self.mx or not reads_kmajor(self.anchor):
+            return
+        rank = len(self.kernel.shapes[move.source])
+        if (
+            move.permutation is None
+            or move.permutation[-1] != rank - 1
+            or move.region is not None
+            or move.pad is not None
+            or move.repeat is not None
+            or move.late_permute is not None
+        ):
+            return
+        self.load_moves = {activation: move}
+        self.absorbed |= set(move.nodes)
+
+    def _read_moved_weight(self, weight):
+        """Have the weight's load do the moves between a kernel input and
+        ``weight``, the matmul's operand (``load_moves``), when they keep
+        the input's last dim in place -- a window and a reorder of the
+        rows, as a head-major view of a token-major GEMM result is (MLA's
+        V) -- then at most swap the last two dims (MLA's ``Kᵀ``), and do
+        nothing else (``row_reorder_load``): each row of the tile the DMA
+        lands is a run of the input, so one access pattern lands it, and
+        TensorE does the swap.  Any other chain stays the prologue's.
+        Returns whether the load does them."""
+        move = load_moves(self.kernel).get(weight)
+        if move is None or self.mx or not row_reorder_load(move, self.kernel):
+            return False
+        self.load_moves = {**self.load_moves, weight: move}
+        self.absorbed |= set(move.nodes)
+        return True
+
     def _upstream(self):
         """The values the matmul's operands are computed from, the kernel
         inputs among them, and the operands themselves."""
@@ -246,7 +368,8 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         later, and the merges the hardware allows and the builder does not
         make: a prologue value the kernel also returns, a prologue input
         also read by an op of ``rest`` (the ops behind and beside the
-        matmul), and a prologue value a load would have to transpose."""
+        matmul), and a prologue value a load would have to transpose or
+        repeat."""
         kernel = self.kernel
         if self.prologue and self.mx:
             raise CannotFuse(
@@ -270,10 +393,28 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             raise CannotFuse(
                 "a prologue input also read after the matmul", not_built=True
             )
+        for move in load_moves(kernel).values():
+            if move.pad is not None and move.repeat is not None:
+                # A load padding a tile it also repeats over grid steps
+                # (a GQA head padded to the array): the planner gives the
+                # pad back to the host, as a load of a repeat does not pad.
+                raise CannotFuse(
+                    "a load that pads a tile it repeats", not_built=True
+                )
+        operands = {"x": self.anchor.args[0], "w": self.anchor.args[1]}
         for role, source in self.sources.items():
             if source.op != "placeholder" and self.transposed.get(role):
                 raise CannotFuse(
                     "a computed operand a load would transpose",
+                    not_built=True,
+                )
+            if source.op != "placeholder" and _repeats(
+                operands.get(role, source), source
+            ):
+                # A load repeats a tile over grid steps by its access
+                # pattern; a computed tile has no load to repeat it.
+                raise CannotFuse(
+                    "a computed operand read repeated (a GQA head)",
                     not_built=True,
                 )
 
@@ -313,7 +454,8 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         elementwise ops and views from its head, each reading a value the
         pass makes, up to the first op that needs a whole row, a reduction,
         or a swap of the result's last two dims that the next op does not
-        undo, which TensorE transposes in a pass of its own.  A
+        undo, which TensorE transposes in a pass of its own, or a view
+        cutting the result's last dim (``_splits_last_dim``).  A
         ``quantize_mx`` rides when its blocks lie along the free dim, the
         result's last."""
         kernel = self.kernel
@@ -327,6 +469,9 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             if op.target in ROW_OPS or op.target is RMS_NORM_KMAJOR:
                 break
             if self.reduced(op):
+                break
+            if _splits_last_dim(op):
+                # The writer holds a tile's last dim on the free axis.
                 break
             if swaps_last_two_dims(op):
                 # A swap rides only when the next op undoes it: the move
@@ -549,6 +694,7 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         return fixed
 
     def drafts(self, tile):
+        self._refuse_row_broadcast_prologue(tile)
         k_dim = tile.grid_dims[self.k_axis]
         rounds = tile.grid[k_dim]
         last = (guard(k_dim, rounds - 1, operator.eq),) if rounds > 1 else ()
@@ -576,6 +722,34 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
                 self._round_draft(tile, between, regions, False, False)
             )
         return prologue + matmuls + [finish] + later
+
+    def _refuse_row_broadcast_prologue(self, tile):
+        """Refuse a ``tile`` under which a prologue op reads a kernel input
+        of several rows broadcast along more rows of its result (lfm3's
+        per-head gate ``[heads, 1, T]`` times the ``[heads, D, T]``
+        attention output): the GEMM kernel's tiles lie on their own rows,
+        and VectorE reads an operand on the partitions it computes on.  A
+        kernel of vector ops reads such an operand at another tiling.
+
+        Raises:
+            CannotFuse: ``tile`` makes such a read.
+        """
+        kernel = self.kernel
+        for op in self.prologue:
+            if not computes(op):
+                continue
+            result = kernel.values_of(op)[-1]
+            out_rows = rows_cols(self.tile_of(result, tile))[0]
+            for operand in op.all_input_nodes:
+                if operand.op != "placeholder" or operand in kernel.whole:
+                    continue
+                rows = rows_cols(self.tile_of(operand, tile))[0]
+                if 1 < rows < out_rows:
+                    raise CannotFuse(
+                        f"{op.name} reads {operand.name} broadcast along the "
+                        "rows of a GEMM's prologue; not built",
+                        not_built=True,
+                    )
 
     def _round_draft(self, tile, guards, regions, starts, finishes):
         """The pass of the reduction's rounds that ``guards`` name: the
@@ -658,9 +832,34 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         return arguments
 
     def regions(self, group, tile):
+        """``TrainiumPlanner.regions``; the matmul's pass names its own
+        (``_matmul_regions``).
+
+        Raises:
+            CannotFuse: A pass after the matmul's sums every row of a tile,
+                or reduces groups of rows of a value the kernel computes
+                (``row_groups``), which only a vector kernel builds (on
+                TensorE).
+        """
         if self.anchor in group:
-            # The matmul's pass names its own (``_matmul_regions``).
             return ()
+        shapes = self.kernel.shapes
+        for op in group:
+            if op not in shapes:
+                continue
+            if sums_rows(op, shapes[op.args[0]]):
+                raise CannotFuse(
+                    f"{op.name}: a sum of every row in a GEMM's kernel",
+                    not_built=True,
+                )
+            if op.args[0].op != "placeholder" and row_groups(
+                op, shapes[op.args[0]]
+            ):
+                raise CannotFuse(
+                    f"{op.name}: a reduction of groups of rows in a GEMM's "
+                    "kernel",
+                    not_built=True,
+                )
         return super().regions(group, tile)
 
     def _matmul_regions(self, tile, split, others):
@@ -685,7 +884,9 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         matmul adds the bias by.
 
         Raises:
-            CannotFuse: A transposing load's share of PSUM holds no block.
+            CannotFuse: A transposing load's share of PSUM holds no block,
+                or a riding view's slices (``row_step``) of a result of
+                more rows than the partitions cross a run of them.
         """
         kernel, config, anchor = self.kernel, self.config, self.anchor
         p, free = config.partitions, config.moving_free_max
@@ -709,8 +910,22 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             )
         )
 
+        views = [
+            tuple(self.tile_of(op, tile))
+            for op in self.riding
+            if op_name(op) in ("view", "reshape")
+        ]
+        step = row_step(psum_rows, psum_cols, views)
+        if psum_rows > p and p % step:
+            # A slice from row ``step`` on would lie across two runs of the
+            # partitions in the SBUF tiles it is written to.
+            raise CannotFuse(
+                f"{anchor.name}: slices of {step} rows of a riding view "
+                f"over {psum_rows} rows, crossing runs of {p} partitions",
+                not_built=True,
+            )
         if split:
-            banks = math.ceil(psum_rows / p) * math.ceil(psum_cols / free)
+            banks = math.ceil(psum_rows / step) * math.ceil(psum_cols / free)
             results = ScratchSpec((p, free), F32, banks, LOCAL, RESULTS)
         else:
             width = min(psum_cols, free) if transposes else free
@@ -757,10 +972,14 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         loads = []
         for role, load_role in _LOAD_ROLES.items():
             source = self.sources[role]
-            if source.op != "placeholder":
+            if source in self.load_moves:
+                spec = self.load_move_spec(source, tile)
+            elif source.op == "placeholder":
+                spec = self._operand_spec(source, role, tile)
+            else:
                 continue
-            spec = self._operand_spec(source, role, tile)
-            if spec.permutation is not None:
+            order = spec.permutation
+            if order is not None and order[-1] != len(order) - 1:
                 loads.append((load_role, role, spec))
         if not loads:
             return ()

@@ -43,6 +43,7 @@ __all__ = [
     "OWNER",
     "RUN_TIME_WEIGHT_QUANTIZE",
     "SHARED_STATE_BUFFERS",
+    "STATE_LAYOUTS",
     "ShapeProp",
     "buffers_written_by",
     "constant_value",
@@ -280,6 +281,14 @@ STATE_BUFFERS = "state_buffers"
 # ``GraphModule.meta`` key: those of the graph's state buffers another
 # program of its set holds too.
 SHARED_STATE_BUFFERS = "shared_state_buffers"
+# ``GraphModule.meta`` key: the order (a permutation of its logical dims)
+# each state buffer the graph holds is stored in, by target; the logical
+# order when absent.  A ``Program`` gives each graph the layouts the stages
+# before it stored, a backend's ``transform`` keeps them and adds the ones
+# it stores otherwise, and the program stores each buffer once, in its
+# first layout, and drops the key: its ``StoredState`` records are the one
+# owner of a layout (``Program._hold_relaid``).
+STATE_LAYOUTS = "state_layouts"
 # ``Node.meta`` key of a quantize ``convert_pt2e`` leaves on a weight it does
 # not quantize once (``mismatched_weights="dynamic"``): the weight is
 # quantized every run, so the constant fold keeps the quantize.

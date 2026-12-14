@@ -1292,18 +1292,26 @@ def group_norm_groups(node, shape):
     return channels // num_groups, spatial
 
 
-# Where ``aten.conv1d`` takes its group count.
-CONV1D_GROUPS_ARG = 6
+# Where a conv takes its group count.
+CONV_GROUPS_ARG = 6
 
 
-def is_depthwise_conv1d(node, shapes):
-    """Is ``node`` a depthwise ``conv1d``: one group per channel, as many
-    output channels as input ones?  Its channels are then independent, so
-    a tile may cut them.  ``shapes`` gives each operand's shape."""
-    if op_name(node) != "conv1d":
+def conv_channel_dim(node):
+    """Which dim of conv ``node``'s input and result its channels are: the
+    one ahead of its positions, -2 for a ``conv1d``, -3 for a
+    ``conv2d``."""
+    return -2 if op_name(node) == "conv1d" else -3
+
+
+def is_windowed_depthwise_conv(node, shapes):
+    """Is ``node`` a depthwise ``conv1d`` or channels-first ``conv2d``: one
+    group per channel, as many output channels as input ones?  Its channels
+    are then independent, so a tile may cut them.  ``shapes`` gives each
+    operand's shape."""
+    if op_name(node) not in ("conv1d", "conv2d") or is_channels_last(node):
         return False
-    channels = shapes[node.args[0]][-2]
-    groups = get_arg_value(node, CONV1D_GROUPS_ARG, "groups", 1)
+    channels = shapes[node.args[0]][conv_channel_dim(node)]
+    groups = get_arg_value(node, CONV_GROUPS_ARG, "groups", 1)
     return groups == channels == shapes[node.args[1]][0]
 
 

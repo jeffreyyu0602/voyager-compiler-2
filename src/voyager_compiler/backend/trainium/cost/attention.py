@@ -9,6 +9,9 @@ import math
 from collections import Counter
 from dataclasses import dataclass
 
+import torch
+from torch._subclasses.fake_tensor import FakeTensor
+
 from voyager_compiler.codegen.node_info import (
     attention_shapes,
     node_dtype_bits,
@@ -16,7 +19,11 @@ from voyager_compiler.codegen.node_info import (
     writes_transposed,
 )
 from voyager_compiler.codegen.tiling import Cost, OpModel
-from voyager_compiler.shape_prop import get_arg_value
+from voyager_compiler.shape_prop import (
+    constant_value,
+    get_arg_value,
+    state_buffers,
+)
 
 from ..hardware import (
     LOCAL,
@@ -38,6 +45,81 @@ BIAS_ENGINE = "gpsimd"
 # The engine of every pass but the exponentials, the bias and the TensorE
 # products: VectorE, which reads PSUM.
 ALU_ENGINE = "vector"
+
+
+def mask_rows(node):
+    """Does attention ``node``'s explicit mask hold a row per query token
+    (``[1, 1 or heads, tokens, keys]``), which each query tile loads with its
+    query, rather than one row every query reads (``[*batch of 1, 1,
+    keys]``)?  False without a mask.
+
+    Raises:
+        NotImplementedError: A mask of another shape, or a mask beside a
+            causal one.
+    """
+    mask = get_arg_value(node, 3, "attn_mask", None)
+    if mask is None:
+        return False
+    shape = tuple(mask.value.shape)
+    if get_arg_value(node, 5, "is_causal", False):
+        raise NotImplementedError(
+            f"{node.name}: a mask of {shape} beside a causal one"
+        )
+    if math.prod(shape[:-1]) == 1:
+        return False
+    q_shape, _, _ = attention_shapes(node)
+    heads, sq = q_shape[-3], q_shape[-2]
+    if len(shape) != 4 or shape[0] != 1 or shape[1] not in (1, heads):
+        raise NotImplementedError(f"{node.name}: a mask of {shape}")
+    if shape[2] != sq or not query_kmajor(node):
+        raise NotImplementedError(f"{node.name}: a mask of {shape}")
+    return True
+
+
+def mask_on_tensor(node):
+    """Does attention ``node`` add its mask of a row per query
+    (``mask_rows``) on TensorE: an identity matmul of the mask's rows, scaled
+    by the scores' reciprocal scale, accumulated into the scores in PSUM, so
+    the scores leave PSUM in one pass with their row max?  Only for a
+    bfloat16 mask and a scale whose reciprocal bfloat16 holds exactly, so
+    the sum is the mask exactly, and only for a constant mask whose scaled
+    values are finite in float32 (``_finite_constant``): the matmul also
+    multiplies each mask value by the identity's zeros, and 0 x inf is NaN.
+    Any other mask is added as the scores leave PSUM, then their row max
+    taken in a second pass."""
+    if not mask_rows(node):
+        return False
+    mask = get_arg_value(node, 3, "attn_mask", None)
+    if mask.value.dtype != torch.bfloat16:
+        return False
+    reciprocal = mask_scale(node)
+    return reciprocal is not None and _finite_constant(mask, reciprocal)
+
+
+def _finite_constant(mask, reciprocal):
+    """Is ``mask`` a constant -- a ``get_attr`` that no program writes --
+    whose values times ``reciprocal`` are all finite in float32?  A mask
+    computed at run time is never known finite."""
+    if mask.op != "get_attr":
+        return False
+    module = mask.graph.owning_module
+    if mask.target in state_buffers(module):
+        return False
+    value = constant_value(module, mask)
+    if isinstance(value, FakeTensor):
+        return False
+    return bool(torch.isfinite(value.float() * reciprocal).all())
+
+
+def mask_scale(node):
+    """The reciprocal of attention ``node``'s scale, by which its identity
+    matmul scales the mask, when bfloat16 holds it exactly; else None."""
+    q_shape, _, _ = attention_shapes(node)
+    head_dim = q_shape[-1]
+    scale = node.kwargs.get("scale") or 1.0 / math.sqrt(head_dim)
+    reciprocal = 1.0 / scale
+    held = torch.tensor(reciprocal, dtype=torch.bfloat16).item()
+    return reciprocal if held == reciprocal else None
 
 
 @dataclass(frozen=True)
@@ -170,13 +252,14 @@ class TrainiumAttention(OpModel):
     the buffers of its kernel (``TrainiumFlashAttention``) and its runtime.
 
     A unit (``AttentionUnit``) runs, on its 128-row block: QKᵀ into PSUM,
-    one matmul per bank of 512 keys; the scores evicted into SBUF a bank at
-    a time on VectorE with their row max -- under ``is_causal`` dropping
-    the keys past each row (``range_select``), with an explicit mask the
-    mask added and the scores scaled, the row max then a pass of its own
-    -- and over several banks the banks' max; past the block's first key
-    tile the running max; the bias on GpSimd; the exponentials with their
-    row sum on ScalarE, past the first tile alpha too, and the running sum
+    one matmul per bank of 512 keys and 128 rows of the head, accumulating;
+    the scores evicted into SBUF a bank at a time on VectorE with their
+    row max -- under ``is_causal`` dropping the keys past each row
+    (``range_select``), with an explicit mask the mask added and the
+    scores scaled, the row max then a pass of its own -- and over several
+    banks the banks' max; past the block's first key tile the running
+    max; the bias on GpSimd; the exponentials with their row sum on
+    ScalarE, past the first tile alpha too, and the running sum
     on VectorE.  Then P transposed on TensorE a 128-key block at a time
     into PSUM tiles of half a bank, each copied into Pᵀ on VectorE, P·V
     into PSUM, and on VectorE the output: ``o = pv`` at the first tile,
@@ -200,6 +283,9 @@ class TrainiumAttention(OpModel):
         skv: Keys of the sequence.
         bits: ``(query, key, value, output)`` element widths.
         mask_bits: The width of an explicit mask, 0 without one.
+        mask_rows: The mask holds a row per query token (``mask_rows``).
+        mask_on_tensor: The mask is added on TensorE (``mask_on_tensor``).
+        vector_mask: The mask is added as the scores leave PSUM.
         causal: Each query sees the keys up to its own.
         query_kmajor: The query is stored ``[head_dim, tokens]`` over more
             than one token (``query_kmajor``).
@@ -226,6 +312,9 @@ class TrainiumAttention(OpModel):
         self.causal = bool(get_arg_value(node, 5, "is_causal", False))
         mask = get_arg_value(node, 3, "attn_mask", None)
         self.mask_bits = node_dtype_bits(mask, 0)
+        self.mask_rows = mask_rows(node)
+        self.mask_on_tensor = mask_on_tensor(node)
+        self.vector_mask = bool(self.mask_bits) and not self.mask_on_tensor
         self.query_kmajor = query_kmajor(node)
         self.transposed_output = writes_transposed(node)
         self.dtypes = (
@@ -250,7 +339,9 @@ class TrainiumAttention(OpModel):
         In SBUF: ``q``, the query tile per query-tile parity (``[1, 1,
         head_dim, tq]``), and a one-token query's rows as stored
         (``q_rows``); ``k`` and ``v``, a key / value head's keys and values
-        whole, per head parity; an explicit mask's row (``mask``); under
+        whole, per head parity; an explicit mask's row (``mask``), or for a
+        mask of a row per query its query tile's rows per query-tile
+        parity, and added on TensorE the scaled identity ``ident``; under
         ``is_causal`` each query row's position in its head (``bounds``, a
         column per 128 rows); per unit parity the scores ``s``, P ``p`` at
         V's type and Pᵀ ``pt``; over several banks of unmasked scores their
@@ -288,13 +379,19 @@ class TrainiumAttention(OpModel):
             ("pt_psum", (group, rows), v_dtype, v_bits, 2, LOCAL),
             ("pv", (rows, d), F32, 32, 2, LOCAL),
         ]
-        if self.mask_bits:
+        if self.mask_rows:
+            shape = (1, 1, tq, skv)
+            buffers.append(("mask", shape, mask_dtype, self.mask_bits, 2, SRAM))
+            if self.mask_on_tensor:
+                shape = (rows, rows)
+                buffers.append(("ident", shape, mask_dtype, 16, 1, SRAM))
+        elif self.mask_bits:
             shape = (1, 1, 1, skv)
             buffers.append(("mask", shape, mask_dtype, self.mask_bits, 1, SRAM))
         if self.causal:
             shape = (PARTITIONS, math.ceil(self.sq / PARTITIONS))
             buffers.append(("bounds", shape, F32, 32, 1, SRAM))
-        if len(banks) > 1 and not self.mask_bits:
+        if len(banks) > 1 and not self.vector_mask:
             shape = (rows, len(banks))
             buffers.append(("bank_max", shape, F32, 32, 1, SRAM))
         if walk.kv_blocks > 1:
@@ -359,9 +456,16 @@ class TrainiumAttention(OpModel):
 
         banks = spans(width, config.moving_free_max)
         blocks = math.ceil(width / PARTITIONS)
-        scores = tensor_ns([keys for _, keys in banks])
+        # QKᵀ contracts over the head a 128-row run at a time, and a
+        # transpose moves 128 of the head's columns.
+        head_runs = math.ceil(d / PARTITIONS)
+        bank_ns = tensor_ns([keys for _, keys in banks])
+        scores = head_runs * bank_ns
+        if self.mask_on_tensor:
+            # The identity matmul adding the mask's rows to each bank.
+            scores += bank_ns
         evict = sum(ns(ALU_ENGINE, keys) for _, keys in banks)
-        if self.mask_bits:
+        if self.vector_mask:
             evict += ns(ALU_ENGINE, width)
         elif len(banks) > 1:
             evict += ns(ALU_ENGINE, len(banks))
@@ -389,14 +493,14 @@ class TrainiumAttention(OpModel):
             busy[ALU_ENGINE] += ns(ALU_ENGINE, 1)
         if unit.tile_first and not self.query_kmajor:
             # The one-token query's rows transposed, copied out of PSUM.
-            busy["tensor"] += tensor_ns([rows] * walk.row_blocks)
+            busy["tensor"] += tensor_ns([rows] * walk.row_blocks * head_runs)
             busy[ALU_ENGINE] += ns(ALU_ENGINE, walk.tq, q_bits)
         back = products + copies + output
         if unit.tile_last:
             # The output store's issue, on ScalarE's queue.
             busy["scalar"] += config.dma_store_issue_ns
             if self.transposed_output:
-                transposes = tensor_ns([rows] * walk.row_blocks)
+                transposes = tensor_ns([rows] * walk.row_blocks * head_runs)
                 copy = ns(ALU_ENGINE, walk.tq, out_bits)
                 busy["tensor"] += transposes
                 busy[ALU_ENGINE] += copy
@@ -410,7 +514,8 @@ class TrainiumAttention(OpModel):
         back half run beside no other unit.  The query and output tiles'
         DMAs, once per query tile, the key and value heads', once per head,
         and the mask's, once, overlap the compute around them
-        (``sweep_ns``).  ``placement`` and ``bound`` are the contract's:
+        (``sweep_ns``); a mask of a row per query loads with each query
+        tile.  ``placement`` and ``bound`` are the contract's:
         the price is always exact."""
         model = self.model
         config = model.config
@@ -432,7 +537,10 @@ class TrainiumAttention(OpModel):
             ((skv, d), v_bits),
         ]
         counts = [walk.tiles, walk.tiles, kv_heads, kv_heads]
-        if self.mask_bits:
+        if self.mask_rows:
+            moves.append(((tq, skv), self.mask_bits))
+            counts.append(walk.tiles)
+        elif self.mask_bits:
             moves.append(((PARTITIONS, skv), self.mask_bits))
             counts.append(1)
         dmas = [

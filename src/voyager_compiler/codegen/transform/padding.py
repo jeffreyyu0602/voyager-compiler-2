@@ -747,6 +747,7 @@ def pad_matrix_op_dimensions(
     model: GraphModule,
     pe_array_size,
     reduction_width,
+    pads,
     fold_cache: bool = FOLD_PAD_INTO_CACHE,
 ) -> GraphModule:
     """Pad each GEMM's operands so its channels fill the unit it runs on,
@@ -765,6 +766,8 @@ def pad_matrix_op_dimensions(
         pe_array_size: The PE array's ``(input, output)`` channel counts.
         reduction_width: The target's ``Backend.reduction_width``: the
             width a GEMM's reduction pads to a multiple of for its unit.
+        pads: The target's ``Backend.pads_matrix_op``: whether a matrix
+            op's channels pad at all.
         fold_cache: Take a pad on a KV-cache write into the buffer.
 
     Returns:
@@ -776,7 +779,7 @@ def pad_matrix_op_dimensions(
                 model, node, math.lcm(*pe_array_size), fold_cache
             )
             continue
-        if not is_gemm_op(node):
+        if not is_gemm_op(node) or not pads(node):
             continue
 
         is_dw = is_depthwise_conv(node)

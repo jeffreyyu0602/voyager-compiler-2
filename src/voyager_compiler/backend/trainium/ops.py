@@ -15,12 +15,39 @@ two results (``bufferize/attention.py``): ``select_max`` copies scores out
 with their row max -- given a ``bound`` per row, the keys whose index
 (``start`` plus the column) is past it take ``fill`` -- and ``exp_sum``
 takes ``exp(scale·scores + bias)`` at ``dtype`` with its float32 row sum.
+
+``block_gemm(input, weight, block_expert, block_rows, block_count)`` is a
+grouped GEMM run as blocks of rows, each block one expert's (the rewrite of
+``aten._grouped_mm``, ``decompositions.py``): it multiplies rows of
+``input`` ``[S, K]`` by expert weights ``weight`` ``[E, K, N]``; block
+``b`` of the first ``block_count`` takes expert ``block_expert[b]`` and the
+rows ``block_rows[b]`` name, a position of ``S`` or more naming no row.
+Row ``s`` of the ``[S, N]`` result is ``input[s] @ weight[e]`` for the
+block that names it, zero when none does.  It is registered as a compute op
+(``register_compute_op``).
+
+Three DMAs of the gather, scatter and ``block_gemm`` kernels move rows by
+positions an on-chip tile holds (``bufferize/index.py``), each writing its
+destination in place, as ``voyager.async_load`` / ``async_store`` do:
+
+- ``gather_load(src, dst, offsets, positions)``: row ``i`` of ``dst`` (its
+  leading dims flattened, the dims of a row of ``src`` after them) is the
+  block at ``offsets`` of row ``positions[i]`` of ``src``;
+- ``scatter_store(src, dst, offsets, positions)``: the block at
+  ``offsets`` of row ``positions[i]`` of ``dst`` is row ``i`` of ``src``;
+- ``offset_load(src, dst, offsets, position)``: ``dst`` is the block at
+  ``offsets`` of ``src[position]``, ``position`` a one-element tile.
+
+A position outside the rows of the HBM tensor moves nothing, as the DMA's
+``oob_mode.skip`` does.
 """
 
 import torch
+from torch.fx.node import has_side_effect
 
 from voyager_compiler.codegen.node_info import (
     AttentionLayout,
+    register_compute_op,
     register_flash_attention,
     register_norm,
 )
@@ -45,6 +72,24 @@ _LIBRARY.define(
 _LIBRARY.define(
     "exp_sum(Tensor scores, Tensor bias, float scale, ScalarType dtype) "
     "-> (Tensor, Tensor)"
+)
+
+_LIBRARY.define(
+    "block_gemm(Tensor input, Tensor weight, Tensor block_expert, "
+    "Tensor block_rows, Tensor block_count) -> Tensor"
+)
+
+_LIBRARY.define(
+    "gather_load(Tensor src, Tensor(a!) dst, SymInt[] offsets, "
+    "Tensor positions) -> ()"
+)
+_LIBRARY.define(
+    "scatter_store(Tensor src, Tensor(a!) dst, SymInt[] offsets, "
+    "Tensor positions) -> ()"
+)
+_LIBRARY.define(
+    "offset_load(Tensor src, Tensor(a!) dst, SymInt[] offsets, "
+    "Tensor position) -> ()"
 )
 
 
@@ -100,10 +145,89 @@ def _exp_sum(scores, bias, scale, dtype):
     return exps.to(dtype).clone(), torch.sum(exps, -1, keepdim=True)
 
 
+@torch.library.impl(_LIBRARY, "block_gemm", "CompositeExplicitAutograd")
+def _block_gemm(input, weight, block_expert, block_rows, block_count):
+    rows = input.shape[0]
+    out = input.new_zeros(rows, weight.shape[-1])
+    experts = block_expert.reshape(-1)
+    for b in range(int(block_count.reshape(-1)[0])):
+        positions = block_rows[b].long()
+        positions = positions[positions < rows]
+        out[positions] = input[positions] @ weight[int(experts[b])]
+    return out
+
+
+@torch.library.register_fake("trainium::block_gemm")
+def _block_gemm_fake(input, weight, block_expert, block_rows, block_count):
+    return input.new_empty(input.shape[0], weight.shape[-1])
+
+
+def _row_blocks(rows, block_shape, offsets, positions):
+    """``(chosen, inside)``: the windows ``block_shape`` at ``offsets`` of
+    the rows of ``rows`` that ``positions`` name, one per position (a
+    position outside the rows naming row 0), and which positions lie
+    inside the rows."""
+    flat = positions.reshape(-1).long()
+    inside = (flat >= 0) & (flat < rows.shape[0])
+    picked = rows[torch.where(inside, flat, 0)]
+    window = tuple(slice(o, o + n) for o, n in zip(offsets, block_shape))
+    return picked[(slice(None),) + window], inside
+
+
+@torch.library.impl(_LIBRARY, "gather_load", "CompositeExplicitAutograd")
+def _gather_load(src, dst, offsets, positions):
+    block_shape = dst.shape[dst.dim() - (src.dim() - 1) :]
+    chosen, inside = _row_blocks(src, block_shape, offsets, positions)
+    landing = dst.view(-1, *block_shape)
+    landing[inside] = chosen[inside].to(dst.dtype)
+
+
+@torch.library.register_fake("trainium::gather_load")
+def _gather_load_fake(src, dst, offsets, positions):
+    return None
+
+
+@torch.library.impl(_LIBRARY, "scatter_store", "CompositeExplicitAutograd")
+def _scatter_store(src, dst, offsets, positions):
+    block_shape = src.shape[src.dim() - (dst.dim() - 1) :]
+    rows = src.reshape(-1, *block_shape)
+    flat = positions.reshape(-1).long()
+    window = tuple(slice(o, o + n) for o, n in zip(offsets, block_shape))
+    for i, row in enumerate(flat.tolist()):
+        if 0 <= row < dst.shape[0]:
+            dst[(row,) + window] = rows[i].to(dst.dtype)
+
+
+@torch.library.register_fake("trainium::scatter_store")
+def _scatter_store_fake(src, dst, offsets, positions):
+    return None
+
+
+@torch.library.impl(_LIBRARY, "offset_load", "CompositeExplicitAutograd")
+def _offset_load(src, dst, offsets, position):
+    row = int(position.reshape(-1)[0])
+    if not 0 <= row < src.shape[0]:
+        return
+    window = tuple(slice(o, o + n) for o, n in zip(offsets, dst.shape))
+    dst.copy_(src[row][window])
+
+
+@torch.library.register_fake("trainium::offset_load")
+def _offset_load_fake(src, dst, offsets, position):
+    return None
+
+
 SDPA_KMAJOR = torch.ops.trainium.sdpa_kmajor.default
 RMS_NORM_KMAJOR = torch.ops.trainium.rms_norm_kmajor.default
 SELECT_MAX = torch.ops.trainium.select_max.default
 EXP_SUM = torch.ops.trainium.exp_sum.default
+BLOCK_GEMM = torch.ops.trainium.block_gemm.default
+GATHER_LOAD = torch.ops.trainium.gather_load.default
+SCATTER_STORE = torch.ops.trainium.scatter_store.default
+OFFSET_LOAD = torch.ops.trainium.offset_load.default
+# DCE never drops a DMA: each writes its destination in place.
+for _dma in (GATHER_LOAD, SCATTER_STORE, OFFSET_LOAD):
+    has_side_effect(_dma)
 
 
 def _sdpa_kmajor_layout(node):
@@ -114,6 +238,7 @@ def _sdpa_kmajor_layout(node):
 
 register_flash_attention(SDPA_KMAJOR, _sdpa_kmajor_layout)
 register_norm(RMS_NORM_KMAJOR)
+register_compute_op(BLOCK_GEMM)
 
 # A dense conv's weight stored contraction-major, ``[in, kH, kW, out]``: the
 # ``layout`` of ``quantized_ops.conv2d`` Trainium's convs take

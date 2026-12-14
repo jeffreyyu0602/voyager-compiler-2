@@ -1594,17 +1594,31 @@ def _streams(
     return ends, reduced_results, tuple(relayout)
 
 
+def _returned_whole(node: fx.Node) -> bool:
+    """Is ``node`` an op of several results a group returns whole, each
+    result a tensor of its own: a dynamic quantize, or another op of
+    several (a ``topk``)?"""
+    shape = getattr(node, "shape", None)
+    return node.target in DYNAMIC_QUANTIZE_OPS or (
+        isinstance(shape, tuple)
+        and bool(shape)
+        and all(isinstance(s, torch.Size) for s in shape)
+    )
+
+
 def _returned_tensors(
     results: Sequence[fx.Node],
 ) -> list[Tuple[Shape, Optional[fx.Node]]]:
     """Which tensors does a group returning ``results`` return, in order?
     Each one's shape and the dynamic quantize it is a result of (``None``
-    for any other); a dynamic quantize returned whole returns each of its
-    results."""
+    for any other); an op of several results returned whole
+    (``_returned_whole``) returns each of its results."""
     tensors = []
     for result in results:
         if result.target in DYNAMIC_QUANTIZE_OPS:
             tensors += [(tuple(shape), result) for shape in result.shape]
+        elif _returned_whole(result):
+            tensors += [(tuple(shape), None) for shape in result.shape]
         elif (
             result.target is operator.getitem
             and result.args[0].target in DYNAMIC_QUANTIZE_OPS
@@ -3119,10 +3133,9 @@ def _normalized(
     own_reads = {}
     if config.moves_at_inputs:
         own_reads = _read_moved_inputs(child, arg_of)
-    # A dynamic quantize returned whole returns each of its results.
+    # An op of several results returned whole returns each of them.
     counts = [
-        len(node.shape) if node.target in DYNAMIC_QUANTIZE_OPS else 1
-        for node in results
+        len(node.shape) if _returned_whole(node) else 1 for node in results
     ]
     external_shapes = [shape for shape, _ in _returned_tensors(results)]
     traced_data = {

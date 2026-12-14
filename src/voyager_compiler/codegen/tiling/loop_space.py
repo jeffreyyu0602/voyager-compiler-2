@@ -21,7 +21,8 @@ from voyager_compiler.codegen.node_info import (
     ancestors,
     group_norm_groups,
     is_channels_last,
-    is_depthwise_conv1d,
+    conv_channel_dim,
+    is_windowed_depthwise_conv,
     is_elementwise_node,
     is_pooling,
     is_reduction,
@@ -171,38 +172,51 @@ _UNPLANNED_POOL_DIMS = {
 }
 # Ops no planner cuts along the dims they slide a window over: those pools,
 # and a conv the matrix planners do not take (``conv1d``, a generic
-# ``convolution``).  Their leading dims follow the loop axes
+# ``convolution``, a depthwise ``conv2d`` a vector planner takes,
+# ``_windowed_whole``).  Their leading dims follow the loop axes
 # (``_free_leading_dims``); every other dim is held whole.
 _WINDOWED_WHOLE_OP_NAMES = frozenset(
     {"conv1d", "convolution", *_UNPLANNED_POOL_DIMS}
 )
 
 
+def _windowed_whole(kernel, op):
+    """Whether ``op`` of ``kernel`` holds the dims it slides a window over
+    whole: one of ``_WINDOWED_WHOLE_OP_NAMES``, or a depthwise ``conv2d``
+    (``is_windowed_depthwise_conv``)."""
+    return op_name(op) in _WINDOWED_WHOLE_OP_NAMES or (
+        op_name(op) == "conv2d"
+        and is_windowed_depthwise_conv(op, kernel.shapes)
+    )
+
+
 def _free_leading_dims(kernel, op):
-    """How many leading dims of ``_WINDOWED_WHOLE_OP_NAMES`` op ``op`` may a
-    tile cut?  A pool's every dim ahead of the pooled ones; a conv's batch
-    when its input has one (the weight's rank), and its channels too when
-    it is depthwise (``is_depthwise_conv1d``)."""
+    """How many leading dims of op ``op``, held whole along its window
+    (``_windowed_whole``), may a tile cut?  A pool's every dim ahead of the
+    pooled ones; a conv's batch when its input has one (the weight's rank),
+    and its channels too when it is depthwise
+    (``is_windowed_depthwise_conv``)."""
     name = op_name(op)
     if name in _UNPLANNED_POOL_DIMS:
         return len(kernel.shapes[op]) - _UNPLANNED_POOL_DIMS[name]
     input_rank = len(kernel.shapes[op.args[0]])
     batched = input_rank == len(kernel.shapes[op.args[1]])
-    return int(batched) + int(is_depthwise_conv1d(op, kernel.shapes))
+    return int(batched) + int(is_windowed_depthwise_conv(op, kernel.shapes))
 
 
 def held_whole_reason(kernel):
     """Which op of ``kernel`` holds dims whole that no tiling may cut, and
-    which?  A sentence naming the first ``_WINDOWED_WHOLE_OP_NAMES`` op and
-    the dims its tiles may cut, or ``None`` when the kernel has none."""
+    which?  A sentence naming the first op held whole along its window
+    (``_windowed_whole``) and the dims its tiles may cut, or ``None`` when
+    the kernel has none."""
     for op in kernel.ops:
         name = op_name(op)
-        if name not in _WINDOWED_WHOLE_OP_NAMES:
+        if not _windowed_whole(kernel, op):
             continue
         if name in _UNPLANNED_POOL_DIMS:
             return f"{op.name} ({name}) is held whole along the dims it pools"
         cut = "its batch"
-        if is_depthwise_conv1d(op, kernel.shapes):
+        if is_windowed_depthwise_conv(op, kernel.shapes):
             cut = "its batch and channels (depthwise)"
         return (
             f"{op.name} ({name}) is held whole apart from {cut}; cutting "
@@ -272,10 +286,10 @@ def _read_with(kernel, op, operand, wanted, axes, whole_axes):
 
 
 def _assign_windowed_whole_axes(kernel, op, axes, whole_axes):
-    """Which axes do the values of ``_WINDOWED_WHOLE_OP_NAMES`` op ``op``
-    follow (``assign_axes``)?  The leading dims its tiles may cut
-    (``_free_leading_dims``) follow the axes of its input's or its
-    result's, whichever has them, and every other dim of its input and
+    """Which axes do the values of op ``op``, held whole along its window
+    (``_windowed_whole``), follow (``assign_axes``)?  The leading dims its
+    tiles may cut (``_free_leading_dims``) follow the axes of its input's or
+    its result's, whichever has them, and every other dim of its input and
     result is held whole.  Its weight and bias are read whole, but for a
     depthwise conv's, which follow the channel axis.
 
@@ -302,8 +316,8 @@ def _assign_windowed_whole_axes(kernel, op, axes, whole_axes):
         if axis is not None
     )
     channel_axis = None
-    if is_depthwise_conv1d(op, kernel.shapes):
-        channel_axis = result_axes[-2]
+    if is_windowed_depthwise_conv(op, kernel.shapes):
+        channel_axis = result_axes[conv_channel_dim(op)]
     for operand in _tensor_operands(kernel, op):
         if operand is source:
             continue
@@ -865,7 +879,7 @@ def _reached(kernel, op, axes):
     if results and all(value in axes for value in results):
         return True
     name = op_name(op)
-    if name in _CHANNEL_NORM_OP_NAMES or name in _WINDOWED_WHOLE_OP_NAMES:
+    if name in _CHANNEL_NORM_OP_NAMES or _windowed_whole(kernel, op):
         return op.args[0] in axes or op in axes
     return any(operand in axes for operand in _tensor_operands(kernel, op))
 
@@ -927,7 +941,7 @@ def _assign_op_axes(kernel, op, axes, whole_axes, split=False):
         _is_regroup(kernel, op, name)
         or name in PERMUTE_OP_NAMES
         or name in _CHANNEL_NORM_OP_NAMES
-        or name in _WINDOWED_WHOLE_OP_NAMES
+        or _windowed_whole(kernel, op)
         or is_reduction(op)
         or _aligns_by_broadcast(op)
     )
@@ -942,7 +956,7 @@ def _assign_op_axes(kernel, op, axes, whole_axes, split=False):
     if name in _CHANNEL_NORM_OP_NAMES:
         _assign_channel_norm_axes(kernel, op, axes, whole_axes)
         return
-    if name in _WINDOWED_WHOLE_OP_NAMES:
+    if _windowed_whole(kernel, op):
         _assign_windowed_whole_axes(kernel, op, axes, whole_axes)
         return
     if results and all(value in axes for value in results):

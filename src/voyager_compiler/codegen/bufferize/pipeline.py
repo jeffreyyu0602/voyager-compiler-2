@@ -247,6 +247,7 @@ class _BufferedRef:
         lag,
         load=None,
         source_slot=None,
+        store=None,
     ):
         self.kind = kind
         self.spec = spec
@@ -262,6 +263,10 @@ class _BufferedRef:
         # (``KernelExtension.loads``), its buffers bound; ``None`` for the
         # DMA.
         self.load = load
+        # The copy issuing this output's tile store in place of the DMA
+        # (``KernelExtension.stores``), its buffers bound; ``None`` for the
+        # DMA.
+        self.store = store
         # An output stored from a window of a scratch tile
         # (``OutputSpec.stored_from``) has ``slots`` that tile's buffer.
         # When the tile turns through its ``num_slots`` slots with the
@@ -444,7 +449,8 @@ class _BufferedRef:
         piece of a result goes to its run of ``dst``.  A tile holding the
         result's dims in another order is named by its block in the
         result's own dims, which the DMA writes through its
-        ``permutation``."""
+        ``permutation``.  An output with a store of its own
+        (``KernelExtension.stores``) issues the copy itself."""
         spec = self.spec
         offsets = block_address(spec, self.grid, grid_idx)
         permutation = spec.permutation
@@ -455,6 +461,9 @@ class _BufferedRef:
         # A piece's offsets count the result's own dims.
         if spec.offsets is not None:
             offsets = _shifted(offsets, spec.offsets)
+        if self.store is not None:
+            self.store(src, dst, offsets, permutation=permutation)
+            return
         if permutation is None:
             voyager.async_store(src, dst, offsets)
             return
@@ -638,7 +647,9 @@ class PipelinedKernel(torch.nn.Module):
     tile load of input ``position`` (in load order), or behind every tile
     load for a position past the last (``window_load_positions``).
     ``loads`` issues an input's tile copy in place of the DMA
-    (``KernelExtension.loads``), by the input buffer's name.
+    (``KernelExtension.loads``), by the input buffer's name, and ``stores``
+    an output's tile store (``KernelExtension.stores``), by the output
+    buffer's name.
     Every compute op is emitted inline and every copy bare; the sync pass
     dispatches the ops and derives every wait.
 
@@ -659,6 +670,7 @@ class PipelinedKernel(torch.nn.Module):
         lag: int = 0,
         window_loads: Optional[dict] = None,
         loads: Optional[dict] = None,
+        stores: Optional[dict] = None,
     ):
         super().__init__()
         if lag not in (0, 1):
@@ -678,6 +690,7 @@ class PipelinedKernel(torch.nn.Module):
         self.kernel = kernel
         self.window_loads = window_loads or {}
         self.loads = loads or {}
+        self.stores = stores or {}
         self.grid = grid
         self.in_specs = in_specs
         self.out_specs = out_specs
@@ -870,6 +883,10 @@ class PipelinedKernel(torch.nn.Module):
             source_slot = None
             if s.stored_from is not None and shared_output(s) is None:
                 slots, source_slot = self._source_tile(s, named_scratch)
+            store = self.stores.get(s.name)
+            if store is not None:
+                copy, buffers = store
+                store = functools.partial(copy, buffers(named_scratch))
             out_refs.append(
                 _BufferedRef(
                     _BufferedRef._OUT,
@@ -879,6 +896,7 @@ class PipelinedKernel(torch.nn.Module):
                     slots,
                     self.lag,
                     source_slot=source_slot,
+                    store=store,
                 )
             )
         return (
@@ -937,6 +955,14 @@ class PipelinedKernel(torch.nn.Module):
         return buffer, 0
 
     def forward(self, *inputs):
+        return self.sweep(self._allocate(inputs), inputs)
+
+    def sweep(self, allocated, inputs):
+        """The kernel's sweep over its grid on the buffers ``allocated``
+        (``_allocate``'s) for ``inputs``: the prologue's loads, the rolled
+        ``while_loop`` over the steps and the epilogue's stores; returns
+        the results.  A wrapper running the sweep inside a loop of its own
+        allocates once and sweeps on every trip."""
         (
             results,
             out_bufs,
@@ -946,7 +972,7 @@ class PipelinedKernel(torch.nn.Module):
             in_refs,
             out_refs,
             scratch_bufs,
-        ) = self._allocate(inputs)
+        ) = allocated
         num_outputs = len(out_refs)
         slotted_out_counts = [
             count
@@ -1153,12 +1179,13 @@ def build_pipelined_buffers(
     bank_groups: Optional[Sequence[Optional[Tuple[int, int]]]] = None,
     window_loads: Optional[dict] = None,
     loads: Optional[dict] = None,
+    stores: Optional[dict] = None,
 ) -> torch.fx.GraphModule:
     """Build the bufferized FX graph (a single rolled ``while_loop`` over
     ``voyager.*`` primitives) for ``kernel`` over ``grid``, its stores
     ``lag`` steps behind its compute, its ``window_loads`` among each
-    step's tile loads and its inputs' own ``loads`` (``PipelinedKernel``),
-    and stamp its scratchpad
+    step's tile loads, its inputs' own ``loads`` and its outputs' own
+    ``stores`` (``PipelinedKernel``), and stamp its scratchpad
     allocs with ``bank_groups`` (``stamp_bank_groups``).
     """
     pattern = PipelinedKernel(
@@ -1170,6 +1197,7 @@ def build_pipelined_buffers(
         lag=lag,
         window_loads=window_loads,
         loads=loads,
+        stores=stores,
     )
     num_steps = pattern.num_steps
     if wrapper is not None:
@@ -1361,6 +1389,11 @@ def _stamp_pass_meta(gm, passes, grid):
         for node in kernel_pass.graph.nodes:
             if node.op != "call_function" or node.target is operator.getitem:
                 continue
+            # A view or a broadcast stores nothing: a builder may read its
+            # input through it without tracing it (a transpose of a
+            # repeated head).
+            if is_nop(node) or node.target is torch.ops.aten.expand.default:
+                continue
             if (index, node.name) not in found:
                 raise ValueError(
                     f"pass {index}: {node.name} ({node.target}) left no "
@@ -1457,6 +1490,11 @@ class KernelExtension:
             scratch tiles by name and returns what ``load`` copies
             through; ``load`` is called with that, the slot, then
             ``async_load``'s arguments.
+        stores: ``{output buffer name: (store, buffers)}``: how the backend
+            copies that output's tile out in place of
+            ``voyager.async_store``, ``buffers`` as for ``loads``; ``store``
+            is called with that, then ``async_store``'s source, destination,
+            offsets and ``permutation``.
         runs: ``{pass index: (grid_index, tiles) -> None}``: how the
             backend writes that pass as its hardware runs it, in place of
             one op per node of the pass's graph.  Each op it traces carries
@@ -1468,6 +1506,7 @@ class KernelExtension:
     before: Optional[Callable] = None
     after: Optional[Callable] = None
     loads: dict = field(default_factory=dict)
+    stores: dict = field(default_factory=dict)
     runs: dict = field(default_factory=dict)
 
 
@@ -1774,6 +1813,7 @@ def build_kernel(node, ctx, extension=None):
             wrapper=extension.wrapper if extension is not None else None,
             window_loads=window_loads,
             loads=extension.loads if extension is not None else None,
+            stores=extension.stores if extension is not None else None,
         )
     _stamp_pass_meta(gm, passes, grid)
     _stamp_scratchpad_allocs(gm, declared)

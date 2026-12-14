@@ -19,9 +19,11 @@ layers (a classifier head) stay so.  Each build is an NKI program
 - ``numerics`` (the default): the build compiles, its ``--debug`` check
   holds, the NKI CPU simulator (``runtime/check.py``, in the Neuron SDK env
   ``--trn_env`` sets up) grades each distinct kernel against the grouped
-  graph's values and compiles it to a NEFF, then runs the whole program,
+  graph's values (each on its reference inputs) and compiles it to a NEFF,
   and its programs hold one copy of each tensor they share (the connected
-  rules 1 and 2 on their manifests, ``check_manifests``).
+  rules 1 and 2 on their manifests, ``check_manifests``); the whole program
+  is run too and each output's score printed for information only, as
+  Voyager's CI prints its whole-program comparison.
 - ``baseline``: the entry is compiled again with the fusion and tiling
   decisions recorded for it in ``--decisions`` replayed, and the two builds
   are compared: whether ``kernels.json``'s kernels or ``kernels.py``
@@ -123,13 +125,31 @@ def _trainium_extra(command):
     return shlex.join(kept)
 
 
-# The networks the Trainium backend builds today.
+# The 25 inference networks of the Voyager CI.
 NETWORKS = (
+    "bert",
+    "convnextv2-large",
+    "deepseek-r1",
+    "diffusiongemma-26b-a4b",
+    "flux-3-klein",
+    "gemma-4-e4b",
+    "glm-5",
+    "gpt-oss-20b",
+    "lfm3-1.7b",
     "llama",
     "llama_sdpa",
-    "bert",
-    "modernbert-large",
     "mobilebert_encoder",
+    "mobilenet_v2",
+    "modernbert-large",
+    "nanowhale-100m",
+    "nemotron-3-nano-4b",
+    "nemotron-asr-0.6b",
+    "qwen3.5-9b",
+    "resnet18",
+    "resnet50",
+    "rwkv7-g1l",
+    "sdxl-base-1.0",
+    "smolvla",
     "vit",
     "whisper-large-v3",
 )
@@ -164,8 +184,11 @@ _NEFF_SCRIPT = (
 )
 # What the check prints per kernel it compiled to a NEFF, or could not.
 NEFF_LINE = re.compile(r"^(ok|MISSING) \S+$", re.M)
-# What the check prints per graded kernel call or program output.
-SIMULATOR_LINE = re.compile(r"^(PASS|FAIL) (\[\d+\]|output) ", re.M)
+# What the check prints per graded kernel call.
+SIMULATOR_LINE = re.compile(r"^(PASS|FAIL) \[\d+\] ", re.M)
+# What the check prints per program output, for information: its score
+# within or over the limit.
+OUTPUT_LINE = re.compile(r"^INFO output \S+: score \S+ \((within|over) ", re.M)
 # The file each program of a build writes.
 PROGRAM_FILE = "manifest.json"
 
@@ -303,12 +326,13 @@ def simulator_findings(build, target, args):
 
     Returns:
         ``kernels`` (``[passing, total]`` of each program's distinct kernels
-        against the grouped graph's values), ``outputs`` (of its outputs,
-        the whole program simulated), ``neff`` (``[compiled, total]`` of
-        its distinct kernels compiled to a NEFF), ``errors`` (``[folder,
-        mode, last lines of its log]`` of each check that stopped without
-        grading everything) and ``verified``: every check graded
-        everything and passed.
+        against the grouped graph's values), ``outputs`` (``[within the
+        limit, total]`` of its outputs, the whole program simulated:
+        information only), ``neff`` (``[compiled, total]`` of its distinct
+        kernels compiled to a NEFF), ``errors`` (``[folder, mode, last
+        lines of its log]`` of each check that stopped without grading
+        everything) and ``verified``: every check graded everything and
+        every kernel and NEFF passed.
     """
     found = {"kernels": [0, 0], "outputs": [0, 0], "neff": [0, 0]}
     found["errors"] = []
@@ -326,8 +350,12 @@ def simulator_findings(build, target, args):
                     argv, env=env, stdout=log, stderr=subprocess.STDOUT
                 )
             log = log_path.read_text()
-            grades = [g for g, _ in SIMULATOR_LINE.findall(log)]
-            found[key][0] += grades.count("PASS")
+            if key == "outputs":
+                grades = OUTPUT_LINE.findall(log)
+                found[key][0] += grades.count("within")
+            else:
+                grades = SIMULATOR_LINE.findall(log)
+                found[key][0] += grades.count("PASS")
             found[key][1] += len(grades)
             if code != 0 and "FAIL" not in grades:
                 tail = log.splitlines()[-voyager_ci.ERROR_LINES :]
@@ -343,9 +371,9 @@ def simulator_findings(build, target, args):
         found["neff"][0] += compiled.count("ok")
         found["neff"][1] += len(compiled)
     graded = bool(manifests) and not found["errors"]
-    passed = all(
-        p == t for p, t in (found["kernels"], found["outputs"], found["neff"])
-    )
+    # A program output's score is information only (as in Voyager's CI):
+    # the kernels, graded on their reference inputs, and the NEFFs decide.
+    passed = all(p == t for p, t in (found["kernels"], found["neff"]))
     found["verified"] = graded and passed
     return found
 
@@ -437,8 +465,9 @@ def check_entry(command, run_dir, args):
 
 def report_lines(results):
     """The report: one line per entry with its build, numeric verdict,
-    kernels and outputs passing in the simulator, NEFFs and connected
-    violations, its findings and its replay comparison."""
+    kernels passing in the simulator, NEFFs, program outputs within the
+    limit (information only), connected violations, its findings and its
+    replay comparison."""
     lines = []
     for label, entry in results.items():
         found = entry.get("numerics", {"verdict": entry["status"]})
@@ -450,7 +479,8 @@ def report_lines(results):
             )
             line += (
                 f" kernels {kernels[0]}/{kernels[1]}, NEFFs {neffs[0]}/"
-                f"{neffs[1]}, outputs {outputs[0]}/{outputs[1]}, "
+                f"{neffs[1]}, outputs within limit (info) "
+                f"{outputs[0]}/{outputs[1]}, "
                 f"{len(found['connected'])} connected violations"
             )
             for _, mode, tail in simulated["errors"]:

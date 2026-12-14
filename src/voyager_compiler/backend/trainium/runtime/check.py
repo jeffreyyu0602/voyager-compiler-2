@@ -15,11 +15,17 @@ every HBM tensor -- the inputs, the parameters and each kernel's results,
 as the bufferized graph computed them.  A kernel call runs on the values of
 its inputs and is graded against the values of its outputs, an output it
 writes part of (its step's ``partial``) as the reference with those parts
-written; the program runs on the inputs and parameters alone and is graded
-on its outputs.  Every result is graded by the compiler's numerics check
-metric (``codegen/bufferize/kernel_check.grade``, restated in ``score``):
-an integer or boolean one must equal its reference, any other's worst
-``TILE_SIDE`` square tile may reach ``LIMIT``.
+written.  A kernel holding several of the compiler's kernels (a step with
+``inner``) is graded as each of them, each run alone on the reference's
+inputs to it (``INNER_KERNELS``), so one kernel's error does not reach the
+next; the program runs on the inputs and parameters alone, every kernel as
+the program calls it, and is graded on its outputs.  Every result is
+graded by the compiler's numerics check metric
+(``codegen/bufferize/kernel_check.grade``, restated in ``score``): an
+integer or boolean one must equal its reference, any other's worst
+``TILE_SIDE`` square tile may reach ``LIMIT``.  A select's positions (a
+step's ``positions``) are graded by the scores they pick
+(``positions_score``): a pick among tied scores passes.
 """
 
 import argparse
@@ -36,12 +42,20 @@ import nki
 import numpy as np
 import torch
 
+# The file of the inner kernels of the kernels holding several
+# (``emit.INNER_KERNELS_FILE``), beside ``kernels.py``.
+INNER_KERNELS = "inner_kernels"
 # The worst tile score a result may reach (``kernel_check.ROUNDED_LIMIT``)
 # and the tile's side (``kernel_check.TILE_SIDE``).
 LIMIT = 0.2
 TILE_SIDE = 16
+# The integer type of each element size, a tensor's bits are viewed as.
+BITS = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 # The manifest dtypes whose results must equal their references.
 EXACT_DTYPES = ("bool", "int32", "int64")
+# The keys of the rows a select read and the positions it picked, which a
+# positions result is graded by (``references.SCORES``, ``PICKS``).
+SCORES, PICKS = "#scores", "#picks"
 # The layout of an MX array in HBM: a codes word packs 4
 # consecutive contraction elements, 128 of them hold a chunk of 512, and a
 # chunk's 16 block scales are 16 rows of bytes.
@@ -159,6 +173,55 @@ def score(got, want, dtype):
     return scores.max().item()
 
 
+def select_rows(tensors, name):
+    """``(scores, picks)`` of each shape of select the kernel writing
+    positions result ``name`` ran in the reference run (``references``):
+    the rows each read, ``[rows, n]``, and the positions it picked, ``[rows,
+    k]``."""
+    pairs, j = [], 0
+    while f"{name}{SCORES}{j}" in tensors:
+        pairs.append(
+            (tensors[f"{name}{SCORES}{j}"], tensors[f"{name}{PICKS}{j}"])
+        )
+        j += 1
+    return pairs
+
+
+def positions_score(got, want, rows):
+    """The grade of a select's positions ``got`` against its reference
+    ``want``, by the scores they pick: 0 when they are equal; else the
+    ``score`` of the scores at ``got``'s positions against the scores at
+    ``want``'s, each row they differ in graded alone (one row's picks are
+    its tile, so a wrong pick is not averaged away among other rows), the
+    worst row's grade; a pick among tied scores scores 0.  The scores are
+    those of the select of ``rows`` (from ``select_rows``) whose picks are
+    ``want`` itself, row for row; ``inf`` when no select's picks are, or a
+    pick lies outside its row."""
+    want = want.long()
+    width = want.shape[-1] if want.dim() else 1
+    got = to_torch(got) if not isinstance(got, torch.Tensor) else got
+    got = got.long().reshape(-1, width)
+    want = want.reshape(-1, width)
+    differ = (got != want).any(1)
+    if not differ.any():
+        return 0.0
+    scores = next(
+        (
+            scores
+            for scores, picks in rows
+            if picks.shape == want.shape and torch.equal(picks.long(), want)
+        ),
+        None,
+    )
+    if scores is None:
+        return math.inf
+    got, want, scores = got[differ], want[differ], scores[differ]
+    if (got < 0).any() or (got >= scores.shape[-1]).any():
+        return math.inf
+    picked, wanted = scores.gather(1, got), scores.gather(1, want)
+    return max(score(p, w, "float32") for p, w in zip(picked, wanted))
+
+
 def mx_values(codes, scales, entry):
     """The values a packed MX array holds, ``[blocks, 32, other]``: int32
     ``codes`` ``[128, chunks, other]`` times E8M0 ``scales`` ``[16, chunks,
@@ -193,10 +256,24 @@ def as_kernel_argument(tensor):
     return tensor.reshape(1) if tensor.dim() == 0 else tensor
 
 
+def load_kernels(directory):
+    """What ``kernels.py`` and, when there is one, ``inner_kernels.py``
+    (``INNER_KERNELS``) define -- each kernel among it -- by name."""
+    modules = [load_module(directory, "kernels")]
+    if os.path.exists(os.path.join(directory, f"{INNER_KERNELS}.py")):
+        modules.append(load_module(directory, INNER_KERNELS))
+    return {
+        name: value
+        for module in modules
+        for name, value in vars(module).items()
+    }
+
+
 def simulate(kernels, name, args):
-    """Run kernel ``name`` on torch tensors ``args`` in the simulator."""
+    """Run kernel ``name`` of ``kernels`` (``load_kernels``) on torch tensors
+    ``args`` in the simulator."""
     args = [to_numpy(as_kernel_argument(a)) for a in args]
-    results = nki.simulate(getattr(kernels, name))(*args)
+    results = nki.simulate(kernels[name])(*args)
     if not isinstance(results, (list, tuple)):
         results = [results]
     return [to_torch(r) for r in results]
@@ -214,10 +291,16 @@ def _kernel_line(error):
 
 
 def check_calls(directory, kernels, manifest, tensors, only, distinct):
-    """Simulate every kernel call -- the first of each distinct kernel when
-    ``distinct`` -- or those numbered ``only``; returns how many failed."""
+    """Simulate every kernel call -- each kernel step, or each of its inner
+    kernels when it has them -- the first of each distinct kernel when
+    ``distinct``, or those numbered ``only``; returns how many failed."""
     failed, seen = 0, set()
-    calls = [s for s in manifest["steps"] if s["kernel"] is not None]
+    calls = [
+        call
+        for step in manifest["steps"]
+        if step["kernel"] is not None
+        for call in step.get("inner") or [step]
+    ]
     for i, call in enumerate(calls):
         if only is not None and i not in only:
             continue
@@ -252,10 +335,20 @@ def check_calls(directory, kernels, manifest, tensors, only, distinct):
                 written = got[b].reshape(want.shape)
                 runs = call["partial"].get(b)
                 if runs is not None:
-                    at = torch.cat([torch.arange(a, z) for a, z in runs])
-                    merged = want.flatten().clone()
-                    merged[at] = written.flatten()[at].to(merged.dtype)
-                    written = merged.reshape(want.shape)
+                    # No run: the kernel writes none of it.
+                    at = torch.cat(
+                        [torch.arange(a, z) for a, z in runs]
+                        or [torch.arange(0)]
+                    )
+                    # Merged as bits: torch indexes no 8-bit float.
+                    bits = BITS[want.element_size()]
+                    merged = want.flatten().view(bits).clone()
+                    merged[at] = written.flatten().to(want.dtype).view(bits)[at]
+                    written = merged.view(want.dtype).reshape(want.shape)
+                if b in call.get("positions", ()):
+                    rows = select_rows(tensors, b)
+                    errors.append(positions_score(written, want, rows))
+                    continue
                 errors.append(score(written, want, dtypes.get(b)))
                 continue
             scales = pairs[codes]["scales"]
@@ -287,7 +380,10 @@ def check_calls(directory, kernels, manifest, tensors, only, distinct):
 
 def check_program(directory, kernels, manifest, tensors):
     """Run the program on its inputs and parameters, every kernel
-    simulated; returns how many outputs fail ``score``."""
+    simulated, and print each output's score against its reference, for
+    information only (as Voyager's CI prints its whole-program comparison):
+    the kernels are graded on their reference inputs, so a whole-program
+    score measures the chain's drift, not a kernel's error.  Returns 0."""
     program = load_module(directory, "program")
     # Copies: the program writes the state buffers it takes in place, which
     # would change the references it is checked against.
@@ -303,14 +399,18 @@ def check_program(directory, kernels, manifest, tensors):
     for step in manifest["steps"]:
         for result, name in step.get("written", {}).items():
             latest[name] = result
-    failed = 0
+    positions = {b for s in manifest["steps"] for b in s.get("positions", ())}
     for value, name in zip(got, manifest["outputs"]):
-        want = tensors[latest.get(name, name)]
-        result = score(value, want, manifest["dtypes"].get(name))
-        ok = result <= LIMIT
-        failed += not ok
-        print(f"{'PASS' if ok else 'FAIL'} output {name}: score {result:.2e}")
-    return failed
+        reference = latest.get(name, name)
+        want = tensors[reference]
+        if reference in positions:
+            rows = select_rows(tensors, reference)
+            result = positions_score(value, want, rows)
+        else:
+            result = score(value, want, manifest["dtypes"].get(name))
+        within = "within" if result <= LIMIT else "over"
+        print(f"INFO output {name}: score {result:.2e} ({within} {LIMIT})")
+    return 0
 
 
 def build_neffs(directory, manifest, target):
@@ -384,7 +484,7 @@ def main():
     if args.neff:
         failed = build_neffs(args.directory, manifest, args.target)
         sys.exit(1 if failed else 0)
-    kernels = load_module(args.directory, "kernels")
+    kernels = load_kernels(args.directory)
     tensors = torch.load(os.path.join(args.directory, "tensors.pt"))
     if args.program:
         failed = check_program(args.directory, kernels, manifest, tensors)

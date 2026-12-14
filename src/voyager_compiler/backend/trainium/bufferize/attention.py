@@ -12,15 +12,21 @@ query head's, so every tile's causal widths are known as the kernel is
 built), each iteration the same units (``AttentionUnit``): a 128-row block
 of a query tile against one key tile.  A unit runs:
 
-- QKᵀ into PSUM, a bank of 512 keys per matmul, over the keys the block
-  attends (``AttentionUnit.width``: under ``is_causal`` up to the 128-key
-  block holding its last row's key);
+- QKᵀ into PSUM, a bank of 512 keys per matmul (one per 128 rows of a
+  longer head, accumulating), over the keys the block attends
+  (``AttentionUnit.width``: under ``is_causal`` up to the 128-key block
+  holding its last row's key);
 - the scores out of PSUM into SBUF with each row's max, a bank at a time:
   under ``is_causal`` dropping the keys past each row (``range_select``
   against each row's position, ``bounds``, made once by ``iota``); with an
-  explicit mask, one row added to every query's scores (``[*batch of 1, 1,
-  keys]``), scaled and the mask added, so the exponentials take no scale,
-  then the row max;
+  explicit mask, scaled and the mask added, so the exponentials take no
+  scale, then the row max: one row added to every query's scores
+  (``[*batch of 1, 1, keys]``), or a row per query (``[1, 1 or heads,
+  tokens, keys]``), its query tile's rows loaded with the tile.  A
+  constant bfloat16 mask of a row per query, finite, whose scale's
+  reciprocal bfloat16 holds (``mask_on_tensor``) is instead added in PSUM,
+  by an identity matmul of the block's mask rows scaled by that reciprocal
+  after each bank's QKᵀ, and the scores leave PSUM as unmasked ones;
 - the softmax: the running max, the bias ``-scale·max`` and the
   exponentials ``exp(scale·s + bias)`` with their row sum.  The block's
   first key tile starts the state from its own; a later one rescales it by
@@ -40,7 +46,7 @@ its output is stored the same way, a row per head.  Each query tile's
 ``Qᵀ`` is loaded as the tile before starts, each key / value head's ``Kᵀ``
 and ``V`` whole as the iteration before starts.  Every buffer is the one
 the tiling placed (``TrainiumAttention.buffers``), laid out ``ROWS``
-(``layouts.py``) but the mask's row, ``REPLICATED``.  Each instruction's
+(``layouts.py``) but a mask's one row, ``REPLICATED``.  Each instruction's
 ops carry its record (``layouts.instruction``): the form the writer emits
 them as.
 """
@@ -63,7 +69,15 @@ from voyager_compiler.codegen.bufferize.utils import (
 from voyager_compiler.export_utils import export_model
 from voyager_compiler.shape_prop import ShapeProp, get_arg_value
 
-from ..cost.attention import ALU_ENGINE, BIAS_ENGINE, attention_walk, spans
+from ..cost.attention import (
+    ALU_ENGINE,
+    BIAS_ENGINE,
+    attention_walk,
+    mask_on_tensor,
+    mask_rows,
+    mask_scale,
+    spans,
+)
 from ..hardware import PARTITIONS
 from ..ops import EXP_SUM, SELECT_MAX
 from .layouts import REPLICATED, ROWS, instruction, layout, stamp_layouts
@@ -120,16 +134,25 @@ class TrainiumFlashAttention(torch.nn.Module):
         buffers: The tiling's buffers (``TrainiumAttention.buffers``).
         q_blocks: Query tiles per key / value head, its head group's heads
             folded into the rows.
-        head_dim: The head, at most 128.
+        head_dim: The head: QKᵀ contracts over it a 128-row run at a time,
+            and it is P·V's moving free dim, at most a PSUM bank of float32
+            (``build_attention``).
         sq: Query tokens of a head.
         g_head: Query heads per key / value head.
         scale: The scores' scale.
-        out_shape: The output's, ``[1, heads, sq, head_dim]``, or
-            ``[1, heads, head_dim, sq]`` stored transposed.
+        out_shape: The output's, ``[batch, heads, sq, head_dim]``, or
+            ``[batch, heads, head_dim, sq]`` stored transposed; a batch's
+            heads are walked one after another, as one element's.
         out_dtype: The output's dtype.
         transposed: The output is stored transposed.
         causal: Each query sees the keys up to its own; else every key.
-        masked: An explicit mask's row is added to the scores.
+        masked: An explicit mask is added to the scores.
+        mask_rows: The mask holds a row per query token, ``[1, mask_heads,
+            tokens, keys]``; else one row every query reads.
+        mask_heads: The mask's heads: 1, or every query head's own.
+        mask_scale: The reciprocal scale the identity matmul adding the
+            mask in PSUM scales it by (``mask_on_tensor``); ``None`` adds
+            it as the scores leave PSUM.
     """
 
     def __init__(
@@ -147,6 +170,9 @@ class TrainiumFlashAttention(torch.nn.Module):
         transposed,
         causal,
         masked,
+        mask_rows,
+        mask_heads,
+        mask_scale,
     ):
         super().__init__()
         tq, tkv = walk.tq, walk.tkv
@@ -159,14 +185,15 @@ class TrainiumFlashAttention(torch.nn.Module):
             raise NotImplementedError(
                 "a one-token query's causal or transposed attention"
             )
-        if head_dim > PARTITIONS:
-            raise NotImplementedError(f"a head of {head_dim}")
         self.walk, self.placed = walk, buffers
         self.q_blocks, self.d = q_blocks, head_dim
         self.g_head, self.scale = g_head, scale
         self.out_shape, self.out_dtype = tuple(out_shape), out_dtype
         self.transposed, self.causal = transposed, causal
-        self.masked = masked
+        self.masked, self.mask_rows = masked, mask_rows
+        self.mask_heads, self.mask_scale = mask_heads, mask_scale
+        # The mask is added as the scores leave PSUM, not on TensorE.
+        self.vector_mask = masked and mask_scale is None
         self.one_token = sq == 1
         self.per_head = max(1, sq // tq)
         by_role = {
@@ -178,15 +205,16 @@ class TrainiumFlashAttention(torch.nn.Module):
         (_, self.bank), score_slots = by_role["s_psum"]
         self.banks = score_slots // 2
         (self.group, _), _ = by_role["pt_psum"]
-        # A masked score is scaled as it leaves PSUM.
-        self.exp_scale = 1.0 if masked else scale
+        # A score masked as it leaves PSUM is scaled there.
+        self.exp_scale = 1.0 if self.vector_mask else scale
 
     def _alloc(self):
-        """Every buffer the tiling placed, by role: the mask's row, which
+        """Every buffer the tiling placed, by role: a mask's one row, which
         every query row reads, held whole on every partition."""
         allocs = {}
         for role, shape, dtype, _, slots, space in self.placed:
-            buffer_layout = REPLICATED if role == "mask" else ROWS
+            replicated = role == "mask" and not self.mask_rows
+            buffer_layout = REPLICATED if replicated else ROWS
             with layout(buffer_layout):
                 allocs[role] = voyager.alloc(list(shape), dtype, space, slots)
         return allocs
@@ -207,12 +235,17 @@ class TrainiumFlashAttention(torch.nn.Module):
         rows = self.walk.rows
         return _window(tile, (block * PARTITIONS, 0), (rows, tile.shape[-1]))
 
-    def _load_query(self, b, q, tile):
-        """Query tile ``tile``'s ``Qᵀ`` into its slot: a one-token query's
-        rows (``q`` read ``[1, heads, 1, head_dim]``) transposed on TensorE
-        through PSUM."""
+    def _load_query(self, b, q, mask, tile):
+        """Query tile ``tile``'s ``Qᵀ`` into its slot, with its rows of a
+        mask of a row per query: a one-token query's rows (``q`` read ``[1,
+        heads, 1, head_dim]``) transposed on TensorE through PSUM."""
         slot = tile % 2
         head, q_start, _ = self._tile_coords(tile)
+        if self.mask_rows:
+            mask_head = head if self.mask_heads > 1 else 0
+            voyager.async_load(
+                mask, get_slot(b["mask"], slot), [0, mask_head, q_start, 0]
+            )
         if not self.one_token:
             voyager.async_load(q, get_slot(b["q"], slot), [0, head, 0, q_start])
             return 0
@@ -267,6 +300,12 @@ class TrainiumFlashAttention(torch.nn.Module):
             bank = get_slot(b["s_psum"], parity * self.banks + i)
             dst = _window(bank, (0, 0), (walk.rows, count))
             voyager.insert(_matmul(query, key), dst)
+            if self.mask_scale is not None:
+                ident = get_slot(b["ident"], 0)
+                mask = self._mask_window(
+                    b, it, unit, unit.key_start + lo, count
+                )
+                voyager.insert(dst + _matmul(ident, mask), dst)
 
     def _evict(self, b, it, u, unit, row_max):
         """The scores of unit ``u`` of iteration ``it`` out of PSUM into
@@ -281,8 +320,8 @@ class TrainiumFlashAttention(torch.nn.Module):
             src = _window(bank, (0, 0), (walk.rows, count))
             dst = _window(scores, (0, lo), (walk.rows, count))
             start = unit.key_start + lo
-            if self.masked:
-                mask = _window(get_slot(b["mask"], 0), (0, start), (1, count))
+            if self.vector_mask:
+                mask = self._mask_window(b, it, unit, start, count)
                 with instruction(
                     "scalar_tensor_tensor",
                     op0="multiply",
@@ -310,7 +349,7 @@ class TrainiumFlashAttention(torch.nn.Module):
                     value, peak = SELECT_MAX(src)
             voyager.insert(value, dst)
             voyager.insert(peak, top)
-        if self.masked:
+        if self.vector_mask:
             whole = _window(scores, (0, 0), (walk.rows, unit.width))
             with instruction("tensor_reduce", op="maximum"):
                 voyager.insert(torch.amax(whole, -1, keepdim=True), row_max)
@@ -320,6 +359,19 @@ class TrainiumFlashAttention(torch.nn.Module):
             )
             with instruction("tensor_reduce", op="maximum"):
                 voyager.insert(torch.amax(maxima, -1, keepdim=True), row_max)
+
+    def _mask_window(self, b, it, unit, start, count):
+        """The mask's ``count`` keys from ``start`` that unit ``unit`` of
+        iteration ``it`` adds: its block's rows of its query tile's, or the
+        one row."""
+        if not self.mask_rows:
+            return _window(get_slot(b["mask"], 0), (0, start), (1, count))
+        tile = it * self.walk.inner + unit.pos
+        slot = get_slot(b["mask"], tile % 2)
+        rows = _window(slot, (0, 0), (self.walk.tq, slot.shape[-1]))
+        return _window(
+            rows, (unit.block * PARTITIONS, start), (self.walk.rows, count)
+        )
 
     def _softmax(self, b, it, u, unit):
         """Unit ``u`` of iteration ``it``: the scores evicted, the running
@@ -451,6 +503,15 @@ class TrainiumFlashAttention(torch.nn.Module):
         voyager.insert(value, whole)
         voyager.async_store(out_t, out, [0, head, 0, q_start])
 
+    def _make_identity(self, b):
+        """The identity the mask's rows are matmulled by, scaled by
+        ``mask_scale``."""
+        ident = get_slot(b["ident"], 0)
+        with instruction("identity", scale=self.mask_scale):
+            value = torch.eye(ident.shape[0], dtype=ident.dtype)
+            value = value * self.mask_scale
+        voyager.insert(value, ident)
+
     def _make_bounds(self, b):
         """Each row's position in its head, ``128 c + p`` at column ``c``
         of partition ``p`` (``iota``)."""
@@ -464,17 +525,23 @@ class TrainiumFlashAttention(torch.nn.Module):
     def forward(self, q, k, v, mask=None):
         walk = self.walk
         units, last = walk.units, len(walk.units) - 1
+        # A batch's heads one after another, as the heads of one element:
+        # the same bytes.
+        q, k, v = (t.reshape(1, -1, *t.shape[2:]) for t in (q, k, v))
         if self.one_token:
             # The heads' one-token queries, a row each: the same bytes.
             q = q.reshape(1, q.shape[1], 1, self.d)
         b = self._alloc()
-        out = voyager.alloc(list(self.out_shape), self.out_dtype)
-        if self.masked:
+        batch, *shape = self.out_shape
+        out = voyager.alloc([1, batch * shape[0], *shape[1:]], self.out_dtype)
+        if self.masked and not self.mask_rows:
             voyager.async_load(mask, get_slot(b["mask"], 0), [0, 0, 0, 0])
         if self.causal:
             self._make_bounds(b)
+        if self.mask_scale is not None:
+            self._make_identity(b)
         self._load_heads(b, k, v, 0)
-        self._load_query(b, q, 0)
+        self._load_query(b, q, mask, 0)
 
         def cond_fn(it):
             return it < walk.iterations
@@ -497,7 +564,7 @@ class TrainiumFlashAttention(torch.nn.Module):
                     nxt = tile + 1
                     torch.cond(
                         nxt < walk.tiles,
-                        lambda nxt=nxt: self._load_query(b, q, nxt),
+                        lambda nxt=nxt: self._load_query(b, q, mask, nxt),
                         _noop,
                     )
                 self._softmax(b, it, u, unit)
@@ -505,7 +572,7 @@ class TrainiumFlashAttention(torch.nn.Module):
 
         while_loop(cond_fn, body_fn, (0,))
         self._context(b, out, walk.iterations - 1, last, units[last])
-        return out
+        return out.reshape(self.out_shape)
 
     def _prefetch_heads(self, b, k, v, it):
         """The next key / value head's ``Kᵀ`` and ``V`` when iteration
@@ -523,31 +590,28 @@ def build_attention(
     node: torch.fx.Node, ctx: BuildContext
 ) -> torch.fx.GraphModule:
     """Trainium's builder of a K-major flash attention (``sdpa_kmajor``),
-    causal or with an explicit mask of one row: the schedule of
+    causal or with an explicit mask (``mask_rows``): the schedule of
     ``TrainiumFlashAttention`` at the tile search's tiling, in the buffers
     it placed.
 
     Raises:
-        NotImplementedError: A mask of several rows or batch elements, a
-            causal attention with a mask, or a tile the schedule does not
-            build.
+        NotImplementedError: A mask ``mask_rows`` does not take, a head
+            wider than one P·V matmul's moving free dim (a PSUM bank of
+            float32), or a tile the schedule does not build.
     """
     q_node, k_node, v_node = node.args[:3]
     mask_node = get_arg_value(node, 3, "attn_mask", None)
     causal = bool(get_arg_value(node, 5, "is_causal", False))
     operands = [q_node, k_node, v_node]
+    per_query = mask_rows(node)
     if mask_node is not None:
-        mask = mask_node.value
-        if causal or math.prod(mask.shape[:-1]) != 1:
-            raise NotImplementedError(
-                f"{node.name}: a mask of {tuple(mask.shape)}"
-                + (" beside a causal one" if causal else "")
-            )
         operands.append(mask_node)
     q, k, v = (n.value for n in (q_node, k_node, v_node))
-    if q.shape[0] != 1 or q.dim() != 4:
-        raise NotImplementedError(f"{node.name}: a batch of {q.shape}")
+    if q.dim() != 4:
+        raise NotImplementedError(f"{node.name}: a query of {q.shape}")
     head_dim, sq = q.shape[-2:]
+    if head_dim > ctx.config.moving_free_max:
+        raise NotImplementedError(f"{node.name}: a head of {head_dim}")
     scale = node.kwargs.get("scale") or 1.0 / math.sqrt(head_dim)
     result = node.meta["tile_result"]
     *_, q_blocks, _ = result.grid
@@ -565,6 +629,9 @@ def build_attention(
         transposed=bool(node.kwargs.get("transpose_output")),
         causal=causal,
         masked=mask_node is not None,
+        mask_rows=per_query,
+        mask_heads=mask_node.value.shape[1] if per_query else 1,
+        mask_scale=mask_scale(node) if mask_on_tensor(node) else None,
     )
     inputs = tuple(n.value.clone() for n in operands)
     with _lenient_verifier(), fx_traceback.preserve_node_meta():

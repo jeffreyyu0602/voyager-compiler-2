@@ -394,14 +394,20 @@ class Generator:
         the same ops and can replay as a CUDA graph; the decode's cache
         folds move out of it (``move_folds_out``) and run after each step.
         A prefill with dynamic shapes runs the graph the program lowers for
-        each prompt length (``Program.run``).  The buffers the decode stores
-        its split caches in join the state a sequence start empties, with
-        the encoding of an empty cache (``empty_cache_fills``)."""
+        each prompt length (``Program.run``).  A state tensor the lowered
+        stages hold relaid (``Program.relaid_state``) is emptied in that
+        copy, and the buffers the decode stores its split caches in join
+        the state a sequence start empties, with the encoding of an empty
+        cache (``empty_cache_fills``)."""
         self.program.convert()
         self.program.transform(
             stage_options={"decode": {"host_scalars": False}}
         )
         decode = self.program.graphs["decode"]
+        relaid = self.program.relaid_state()
+        self._empty = [
+            (relaid.get(tensor, tensor), fill) for tensor, fill in self._empty
+        ]
         self._empty += [
             (fetch_attr(decode, target), fill)
             for target, fill in empty_cache_fills(decode).items()

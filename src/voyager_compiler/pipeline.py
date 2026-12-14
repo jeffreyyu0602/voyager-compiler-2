@@ -234,6 +234,7 @@ def transform(
             model,
             config.pe_array_size,
             backend.reduction_width,
+            backend.pads_matrix_op,
         )
 
     assert conv2d_layout in CONV2D_LAYOUTS, conv2d_layout
