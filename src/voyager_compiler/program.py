@@ -40,6 +40,7 @@ from torchao.quantization.pt2e import FakeQuantizeBase
 from voyager_compiler.codegen import (
     decide_stored_layouts,
     extract_input_preprocessor,
+    reorder_stepped_reads,
 )
 from voyager_compiler.codegen.shared_weights import (
     StoredWeights,
@@ -774,9 +775,15 @@ class Program(nn.Module):
         cache formats the stages before it stored the buffers it writes in
         (``cache_formats``), so the first stage to transform a shared state
         sets its format, and an op reading a constant in another form asks
-        for it through a view.  One decision over all the stages then
-        stores each constant once, in a form decided from every op reading
-        it (``decide_stored_layouts``).  Each stage then runs the passes
+        for it through a view.  Over all the stages at once, a value read
+        by slices stepping along its last dim is then computed in the order
+        that makes them contiguous, its producers' weights and the state
+        buffers it reaches reordered with it (``reorder_stepped_reads``),
+        when the target's units cannot read such a slice
+        (``Backend.reads_stepped_last_dim``).
+        One decision over all the stages then stores each constant once, in
+        a form decided from every op reading it
+        (``decide_stored_layouts``).  Each stage then runs the passes
         after it (``finish_transform``), the host preprocessing of a stage
         that asks for it moves out of its graph
         (``Stage.host_preprocessing``), and the tensors the stages still
@@ -817,6 +824,9 @@ class Program(nn.Module):
             self._transform_graph(
                 name, self.graphs[name], *self._examples[name]
             )
+        self.stored.state_orders = self._reorder_stepped_reads(
+            [self.graphs[name] for name in names], None
+        )
         decide_stored_layouts(
             [self.graphs[name] for name in names], self.stored
         )
@@ -830,6 +840,19 @@ class Program(nn.Module):
             args, kwargs = self._examples[name]
             self._lowered[name] = {_shapes(args, kwargs): self.graphs[name]}
         self.transformed = True
+
+    def _reorder_stepped_reads(self, graphs, decided) -> dict:
+        """Run ``reorder_stepped_reads`` on ``graphs`` with ``decided`` for
+        a target whose units read no slice stepping along the last dim
+        (``Backend.reads_stepped_last_dim``), and return the state orders
+        it decides; an empty dict, with ``graphs`` unchanged, for any other
+        target or a config that models no hardware."""
+        config = self.config
+        if config is None or config.pe_array_size is None:
+            return {}
+        if config.backend().reads_stepped_last_dim:
+            return {}
+        return reorder_stepped_reads(graphs, decided)
 
     def _transform_graph(self, name: str, graph: GraphModule, args, kwargs):
         """Run ``pipeline.transform`` on stage ``name``'s ``graph`` at
@@ -862,14 +885,17 @@ class Program(nn.Module):
         """Stage ``name``'s graph lowered for inputs of the shapes of
         ``args`` and ``kwargs``: one lowered before, or a copy of its
         converted graph lowered now as ``transform`` lowered the stages, at
-        those inputs, which stores each constant in the form the program
-        decided (``decide_stored_layouts``), adopts the tensors and names
-        the program holds and changes no graph lowered before
-        (``StoredWeights.adopt``).
+        those inputs, which holds the state buffers in the order the
+        program decided (``reorder_stepped_reads``), stores each constant
+        in the form it decided (``decide_stored_layouts``), adopts the
+        tensors and names the program holds and changes no graph lowered
+        before (``StoredWeights.adopt``).
 
         Raises:
             ValueError: The stage's export does not take those shapes.
-            NotImplementedError: The host preprocesses the stage's input.
+            NotImplementedError: The host preprocesses the stage's input,
+                or the graph reads a reordered state buffer in the model's
+                order.
         """
         shapes = _shapes(args, kwargs)
         lowered = self._lowered[name]
@@ -883,6 +909,7 @@ class Program(nn.Module):
         _check_exported_range(name, self.stages[name], args, kwargs)
         graph = _copy_graph(self._exported[name])
         self._transform_graph(name, graph, args, kwargs)
+        self._reorder_stepped_reads([graph], self.stored.state_orders)
         decide_stored_layouts([graph], self.stored)
         finish_transform(graph, self.config)
         self.stored.adopt(graph, name)

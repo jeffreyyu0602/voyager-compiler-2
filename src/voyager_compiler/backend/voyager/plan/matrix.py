@@ -47,6 +47,7 @@ from voyager_compiler.codegen.tiling import (
     ScratchSpec,
     TileConstraint,
     assign_axes,
+    entry_axis,
     gemm_batch,
     l3_order,
     load_moves,
@@ -135,6 +136,9 @@ class MatrixPlanner(Planner):
         writer_splits: The matrix op's writer may store a head split its
             pass carries (``permute_kind``); without, a vector pass reads
             every head split permuted.
+        batch_group: The batch axis a GEMM's grid may split into groups
+            and the elements of a group (``_grouped_batch``), ``None`` for
+            none.
     """
 
     def __init__(self, kernel, config, writer_splits=True):
@@ -168,10 +172,49 @@ class MatrixPlanner(Planner):
         for value in self.load_moves:
             if value in self.operands:
                 self.roles[self.load_move_name(value)] = self.operands[value]
+        self.batch_group = self._grouped_batch()
 
     # ------------------------------------------------------------------
     # Reading the kernel
     # ------------------------------------------------------------------
+
+    def _grouped_batch(self):
+        """Which batch dim of a GEMM may its grid split into groups, and
+        how many elements is a group (``MappingPoint.split_batch``)?
+
+        A dim an operand repeats over by a group (a GQA key, its load
+        reading one head per group of query heads) while a kernel input
+        that follows the rows is broadcast over it (a mask added to every
+        head's scores): walking a group's elements inside the row tiles
+        reads that input's row tile once per group, and the repeated
+        operand's tile still once per group.  A GEMM gathering an outlier
+        CSR is not split: its builder indexes the batch at the grid's head.
+
+        Returns:
+            ``(axis, group size)``, or ``None`` when no dim is such.
+        """
+        if self.conv or self.anchor.kwargs.get("A_data") is not None:
+            return None
+        kernel, nb = self.kernel, self.batch_rank
+        # The batch axes an input read by rows is broadcast over.
+        broadcast = set()
+        for value in kernel.inputs:
+            if value in self.operands or value not in self.axes:
+                continue
+            followed = {
+                entry_axis(entry)
+                for entry, size in zip(self.axes[value], kernel.shapes[value])
+                if size != 1
+            }
+            if self.m_axis in followed:
+                broadcast |= set(range(nb)) - followed
+        for repeat in filter(None, self.repeat.values()):
+            lead = len(repeat) - 2
+            for position, count in enumerate(repeat[:lead]):
+                axis = nb - lead + position
+                if count > 1 and axis in broadcast:
+                    return axis, count
+        return None
 
     def _refuse_computed_conv_window(self):
         """Refuse a conv whose input the kernel computes (a prologue, not a
@@ -455,10 +498,7 @@ class MatrixPlanner(Planner):
             )
             gemm_operand = not self.conv and role in ("x", "w")
             gemm_scale = (
-                not self.conv
-                and role in _BLOCK_SCALE_ROLES
-                and whole_block
-                and move.pad is None
+                not self.conv and role in _BLOCK_SCALE_ROLES and whole_block
             )
             if role is not None and not (
                 gemm_operand or conv_input or gemm_scale
@@ -469,7 +509,7 @@ class MatrixPlanner(Planner):
                         "a permute, a repeat or a pad of the conv's own fill"
                     )
                 elif not self.conv and role in _BLOCK_SCALE_ROLES:
-                    built = "a permute or a repeat"
+                    built = "a permute, a repeat or a pad"
                 else:
                     built = "the swap of its last two dims"
                 raise CannotFuse(
@@ -715,6 +755,7 @@ class MatrixPlanner(Planner):
             tuple(total_extent(tiling, loop, 2) for loop in loops),
             tuple(tiling.loop_blockings[loop][3] for loop in loops),
             self._l3_order(tiling),
+            tiling.split_batch,
         )
 
     def _l3_order(self, mapping):
@@ -890,9 +931,14 @@ class MatrixPlanner(Planner):
     def _gemm_tile(self, tiling):
         """A GEMM's tile: each batch dim one element at a time, then the
         rows, the output features and the reduction, as a grid over
-        ``(rows, reduction, features)`` or a matrix mapping cuts them."""
+        ``(rows, reduction, features)`` or a matrix mapping cuts them.  A
+        mapping splitting the batch (``MappingPoint.split_batch``) walks
+        the elements of a group of the grouped batch dim
+        (``batch_group``) between the output tiles and the reduction, the
+        dim's grid index their groups' and theirs flattened."""
         batch, rows, features, reduction = self._gemm_extents()
         nb = self.batch_rank
+        split = False
         if isinstance(tiling, GridTiling):
             tile_m, tile_k, tile_n = tiling.tile_sizes
             order = GEMM_L3_ORDER
@@ -901,17 +947,29 @@ class MatrixPlanner(Planner):
             tile_n = total_extent(tiling, Loop.OC, 2)
             tile_k = total_extent(tiling, Loop.IC, 2)
             order = self._l3_order(tiling)
+            split = tiling.split_batch
         counts = {"M": rows // tile_m, "N": features // tile_n}
+        batch_grid, batch_dims, group = tuple(batch), tuple(range(nb)), ()
+        if split:
+            axis, size = self.batch_group
+            batch_grid = (
+                batch[:axis] + (batch[axis] // size,) + batch[axis + 1 :]
+            )
+            batch_dims = (
+                batch_dims[:axis] + ((axis, nb + 2),) + batch_dims[axis + 1 :]
+            )
+            group = (size,)
         grid = (
-            tuple(batch)
+            batch_grid
             + tuple(counts[d] for d in order)
+            + group
             + (reduction // tile_k,)
         )
         grid_m, grid_n = (nb + order.index(d) for d in GEMM_L3_ORDER)
         return Tile(
             batch + (rows, features, reduction),
             (1,) * nb + (tile_m, tile_n, tile_k),
-            tuple(range(nb)) + (grid_m, grid_n, nb + 2),
+            batch_dims + (grid_m, grid_n, nb + 2 + len(group)),
             grid,
         )
 
@@ -1079,6 +1137,12 @@ class MatrixPlanner(Planner):
             spec.source = kernel.names[self._loaded_from(move)]
             spec.permutation = move.permutation
             spec.repeat = move.repeat
+            if move.pad is not None:
+                # A padded block is clipped to the input's extent and
+                # filled around it, as a padded operand's load is.
+                spec.pad = move.pad
+                spec.pad_value = move.pad_value
+                spec.bounds = move.bounds
             return spec
         spec.name = kernel.names[placeholder]
         if self.transposed.get(role, False):
@@ -1696,6 +1760,7 @@ class MatrixPlanner(Planner):
             or kernel.readers(running) != [op]
             or running in kernel.results
             or kernel.dtypes[op] != kernel.dtypes[running]
+            or self.reads_broadcast(op, running, tile)
         ):
             return False
         kind, side = self.classify(op, running, tile)

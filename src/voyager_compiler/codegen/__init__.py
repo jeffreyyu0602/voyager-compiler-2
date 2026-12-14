@@ -18,6 +18,9 @@ from voyager_compiler.codegen.transform.data_layout import (
     normalize_conv2d_layout,
     normalize_gemm_weight_layout,
 )
+from voyager_compiler.codegen.transform.dim_order import (
+    reorder_stepped_reads,
+)
 from voyager_compiler.codegen.transform.padding import (
     pad_matrix_op_dimensions,
     pad_vector_op_dimensions,
@@ -66,6 +69,7 @@ __all__ = [
     "deduplicate_nodes",
     "drop_empty_cat_operands",
     "decide_stored_layouts",
+    "reorder_stepped_reads",
     "eliminate_reshape_with_no_effect",
     "empty_cache_fills",
     "extract_input_preprocessor",

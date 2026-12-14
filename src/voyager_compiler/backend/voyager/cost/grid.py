@@ -6,8 +6,10 @@ price is the latency of the program its pass list makes
 (``Cost.passes``), which the reporting estimator times.
 """
 
+import functools
 import itertools
 import math
+import operator
 
 from voyager_compiler.codegen.csr import (
     BLOCK_TABLE,
@@ -29,10 +31,13 @@ from voyager_compiler.codegen.tiling import (
     OutputSpec,
     PassTiming,
     Placement,
+    ScratchSpec,
     buffer_transfers,
     guarded_steps,
     kernel_buffers,
+    scratch_slot_moves,
     shared_output,
+    window_load_guards,
     window_loaded_inputs,
     window_of,
     window_stored_outputs,
@@ -46,11 +51,12 @@ from .pricing import (
     array_pass_extent,
     array_pass_streams,
     beside_lost,
-    beside_phases,
+    dispatch_shares,
     gemv_operands,
     internal_pass_starts,
     matrix_pass_cycles,
     mean_pass_cycles,
+    meets_beside,
     mvm_riding_cycles,
     output_vector_beats,
     parked_drain,
@@ -68,6 +74,7 @@ from .pricing import (
     tile_parks,
     swept_transfers,
     transfer_bytes,
+    window_load_bytes,
 )
 from .step_program import (
     STORED_TILES,
@@ -99,7 +106,80 @@ def buffer_slots(spec, grid):
     return PING_PONG_SLOTS
 
 
-def one_slot_placements(buffers, slots, lag, place):
+def stored_source_slots(passes, grid, lag):
+    """The slots of each scratch tile a result is stored from a window of,
+    in a kernel whose stores trail its compute (``lag`` above 0), when the
+    sweep moves the tile between slots (``scratch_slot_moves``): those of
+    the result's own tile (``buffer_slots``), which it stands in for.  The
+    store reads a tile a step after its pass wrote it, so the next tile
+    goes to the other slot (``PipelinedKernel._source_slots``).
+
+    Args:
+        passes: The kernel's ``Pass`` tuple.
+        grid: The kernel's grid.
+        lag: Steps the kernel's stores trail its compute.
+
+    Returns:
+        ``{tile name: slots}``; empty at lag 0, where a tile is stored
+        before the next is written.
+    """
+    if not lag:
+        return {}
+    slots = {}
+    for spec in window_stored_outputs(passes):
+        holder = spec.stored_from.spec
+        if isinstance(holder, ScratchSpec) and scratch_slot_moves(
+            holder, grid, lag
+        ):
+            slots[holder.name] = buffer_slots(spec, grid)
+    return slots
+
+
+def _written_ahead_of_its_store(spec, passes, grid, lag):
+    """Would the next block of output ``spec``, in a kernel whose stores
+    trail its compute by ``lag`` steps, be written before the store of the
+    block before it is issued?  Not when every pass writing it runs only on
+    the last of the steps one block spans, which outnumber ``lag``: each
+    guard picks the last index of grid dims the output does not follow,
+    inner to every dim it steps along, and every other stepped grid dim is
+    one it follows.  The store, issued on the next block's first step, then
+    comes ahead of that block's write, which the sync pass makes wait."""
+    # An entry may follow several grid dims (a split batch dim).
+    stepped = {
+        g
+        for entry in spec.index_map
+        if entry is not None
+        for g in (entry if isinstance(entry, tuple) else (entry,))
+        if grid[g] > 1
+    }
+    others = {g for g, extent in enumerate(grid) if extent > 1} - stepped
+    writers = [
+        kernel_pass
+        for kernel_pass in passes
+        if any(window_of(e)[0].name == spec.name for e in kernel_pass.out_specs)
+    ]
+    if not writers:
+        return True
+    for kernel_pass in writers:
+        guarded = set()
+        for dim, value, cond_fn in kernel_pass.guards:
+            dims = dim if isinstance(dim, tuple) else (dim,)
+            if (
+                cond_fn is not operator.eq
+                or value != math.prod(grid[d] for d in dims) - 1
+            ):
+                return True
+            guarded.update(dims)
+        if (
+            others != {d for d in guarded if grid[d] > 1}
+            or any(d < g for d in guarded for g in stepped)
+            or math.prod(grid[d] for d in guarded) <= lag
+        ):
+            return True
+    return False
+
+
+def one_slot_placements(buffers, slots, lag, place, passes, grid):
     """The placements of a kernel whose buffers do not fit at ``slots``
     with the fewest of its ping-ponged inputs and outputs at one slot: every
     set of that many that ``place`` fits, in buffer order.
@@ -108,9 +188,10 @@ def one_slot_placements(buffers, slots, lag, place):
     current tile are done, and an output's next tile is written once its
     current tile is stored; the sync pass makes that wait and the price
     charges it.  An output of a kernel whose stores trail its compute
-    (``lag`` above 0) keeps its slots: the builder stores its tile after
-    the next step's passes have written the slot.  An output stored from
-    another output's tile takes that output's slots, so it is not offered.
+    (``lag`` above 0) keeps its slots when the builder would store its tile
+    after the next step's passes have written the slot
+    (``_written_ahead_of_its_store``).  An output stored from another
+    output's tile takes that output's slots, so it is not offered.
 
     Args:
         buffers: The kernel's buffers (``kernel_buffers``).
@@ -118,6 +199,8 @@ def one_slot_placements(buffers, slots, lag, place):
         lag: Steps the kernel's stores trail its compute.
         place: Returns the ``Placement`` of the buffers at the slot counts
             it is given, or ``None`` when they do not fit.
+        passes: The kernel's pass list.
+        grid: The kernel's grid.
 
     Returns:
         The placements; empty when none fits even with every such buffer
@@ -131,8 +214,10 @@ def one_slot_placements(buffers, slots, lag, place):
             isinstance(spec, InputSpec)
             or (
                 isinstance(spec, OutputSpec)
-                and not lag
                 and shared_output(spec) is None
+                and not (
+                    lag and _written_ahead_of_its_store(spec, passes, grid, lag)
+                )
             )
         )
     ]
@@ -171,8 +256,6 @@ class VoyagerGrid(OpModel):
             priced so far, by ``(tiling, slots)``.
         streams_of: Each tiling's ``streams``, read once: its fit and its
             prices under every placement read them.
-        beside_of: ``pricing.beside_phases`` of each tiling under each
-            placement.
     """
 
     def __init__(self, planner, space, config, lag=0):
@@ -184,7 +267,6 @@ class VoyagerGrid(OpModel):
         self.limits = planner.grid_limits(space.lanes)
         self.timers = {}
         self.streams_of = {}
-        self.beside_of = {}
 
     def fit(self, tiling):
         """How ``tiling``'s buffers are laid out in scratchpad banks, or
@@ -225,6 +307,7 @@ class VoyagerGrid(OpModel):
             )
             for spec in buffers
         }
+        slots.update(stored_source_slots(passes, grid, self.lag))
         sizes = {spec.name: tile_bytes(spec, config) for spec in buffers}
         if not config.scratchpad_bank_bytes:
             needed = sum(sizes[name] * slots[name] for name in sizes)
@@ -294,6 +377,8 @@ class VoyagerGrid(OpModel):
             slots,
             self.lag,
             lambda choice: self._place(tiling, buffers, passes, sizes, choice),
+            passes,
+            self.make_passes.tile(tiling).grid,
         )
         if not placements:
             return None
@@ -395,26 +480,28 @@ class VoyagerGrid(OpModel):
                 beside = lost.get(index, 0)
                 if streams is None:
                     terms.append(None)
-                elif MATRIX in kernel_pass.units:
+                    continue
+                if MATRIX in kernel_pass.units:
                     span = math.ceil(mean_pass_cycles(streams, layouts))
                     found, timing = self._array_terms(
                         kernel_pass, span + beside, tiling
                     )
-                    terms.append(found)
                 else:
-                    terms.append(
-                        self._pass_terms(kernel_pass, streams, layouts, beside)
+                    found = self._pass_terms(
+                        kernel_pass, streams, layouts, beside
                     )
+                terms.append(found)
             return tuple(terms), timing
 
         terms, timing = pass_terms({})
         lost = self._beside_charge(tiling, passes, placement, terms, key)
         if lost:
-            # Each pass is charged its own loss, in whole cycles.
+            # Each pass is charged its own loss, in whole cycles; no riding
+            # half is charged (``_beside_charge``).
             terms, timing = pass_terms(
                 {
                     index: math.ceil(cycles / read)
-                    for index, (cycles, read) in lost.items()
+                    for (index, _), (cycles, read) in lost.items()
                 }
             )
         traffic = 0
@@ -423,11 +510,11 @@ class VoyagerGrid(OpModel):
                 transfers = buffer_transfers(spec, grid)
                 moved, _ = swept_transfers(spec, transfers, grid, self.config)
                 traffic += moved
-        # An input loaded into a window is loaded on every step its pass
-        # runs.
+        # An input loaded into a window is loaded on every step its load
+        # runs (``window_load_guards``).
         for index, spec, _ in window_loaded_inputs(passes):
-            steps = guarded_steps(passes[index].guards, grid)
-            traffic += steps * transfer_bytes(spec)
+            steps = guarded_steps(window_load_guards(passes[index], spec), grid)
+            traffic += steps * window_load_bytes(spec)
         if csr is not None:
             stored = sum(csr[name] for name in STORED_TILES)
             traffic += math.prod(grid) * stored + csr[BLOCK_TABLE]
@@ -463,9 +550,11 @@ class VoyagerGrid(OpModel):
         vector pass and a matrix-class pass beside it share while the
         program runs them side by side (``pricing.beside_lost``)?  Read
         off the program timed at ``terms`` (``ProgramTimer.latency``),
-        only when a vector pass meets a matrix-class pass in the banks
-        (``pricing.beside_phases``); a matrix-class pass streams its one
-        phase over a run.
+        only when a vector pass can meet a matrix-class pass in the banks
+        (``pricing.meets_beside``); a matrix-class pass streams its one
+        phase over a run, each laid out in the slots its dispatch names
+        (``pricing.dispatch_shares``).  A riding half's own streams are not
+        read apart from its pass's, so no riding half is charged.
 
         Args:
             tiling: The tiling priced.
@@ -475,55 +564,77 @@ class VoyagerGrid(OpModel):
             key: Its program timer's key in ``timers``.
 
         Returns:
-            ``pricing.beside_lost``'s ``{pass index: (cycles lost, cycles
-            read)}``, the matrix-class pass's included; empty when nothing
-            is lost.
+            ``pricing.beside_lost``'s ``{(pass index, riding): (cycles
+            lost, windows read)}``, the matrix-class pass's included; empty
+            when nothing is lost.
         """
         config = self.config
         if not placement.groups or not config.scratchpad_bank_bytes:
             return {}
         table = self.streams(tiling)
-        matrix = [
+        matrix = {
             index
             for index, p in enumerate(passes)
             if {MATRIX, MVM} & set(p.units) and table[index] is not None
-        ]
-        if not matrix:
-            return {}
-        shared = (tiling, placement.groups, key[1])
-        if shared not in self.beside_of:
-            vector = {
-                index: streams
-                for index, (p, streams) in enumerate(zip(passes, table))
-                if index not in matrix
+        }
+        vector = {
+            index: streams
+            for index, streams in enumerate(table)
+            if index not in matrix and streams is not None
+        }
+
+        def buffers(indices):
+            return {
+                stream.buffer
+                for index in indices
+                for phase in table[index].phases
+                for stream in phase.streams
             }
-            self.beside_of[shared] = beside_phases(
-                passes,
-                vector,
-                {
-                    index: terms[index].internal_starts
-                    for index, streams in vector.items()
-                    if streams is not None
-                },
-                placement,
-                tuple(
-                    (spec.name, tile_bytes(spec, config))
-                    for spec in kernel_buffers(passes)
-                ),
-                config.scratchpad_bank_bytes,
-            )
-        layouts, phases = self.beside_of[shared]
-        if not phases:
+
+        if not matrix or not meets_beside(
+            placement.groups, buffers(vector), buffers(matrix)
+        ):
             return {}
+        sizes = tuple(
+            (spec.name, tile_bytes(spec, config))
+            for spec in kernel_buffers(passes)
+        )
+        slot_counts = tuple(placement.slots.items())
+
+        def shares(slots):
+            return dispatch_shares(
+                placement.groups,
+                sizes,
+                slot_counts,
+                config.scratchpad_bank_bytes,
+                slots,
+            )
+
+        @functools.cache
+        def matrix_loads(key, _riding):
+            index, _, slots = key
+            if index not in matrix:
+                return None
+            (phase,) = table[index].phases
+            return bank_loads(phase.streams, shares(slots))
+
+        @functools.cache
+        def vector_loads(key):
+            index, riding, slots = key
+            if riding or index not in vector:
+                return None
+            groups = [phase.streams for phase in vector[index].phases]
+            starts = terms[index].internal_starts
+            if len(starts) != len(groups):
+                groups = [[s for group in groups for s in group]]
+                starts = (0.0,)
+            return [
+                bank_loads(group, shares(slots)) for group in groups
+            ], starts
+
         windows = []
         self.timers[key].latency(terms, windows)
-        beats = {}
-        for index in matrix:
-            (phase,) = table[index].phases
-            beats[index] = [
-                bank_loads(phase.streams, shares) for shares in layouts
-            ]
-        return beside_lost(windows, phases, beats)
+        return beside_lost(windows, vector_loads, matrix_loads)
 
     def _pass_terms(self, kernel_pass, streams, layouts, beside):
         """What does ``kernel_pass``, a pass off the systolic array, cost:

@@ -15,11 +15,11 @@ A member is found by its module scope (the innermost path of
 ``meta["nn_module_stack"]``, ``None`` for an op no module made), its op
 (``<namespace>::<name>``, the overload dropped) and its place among the
 ops of that scope and op in program order.  A tiling is ``{"kind":
-"matrix", "loop_orders", "loop_blockings", "loop_partitionings"}`` (a
-``MappingPoint``), ``{"kind": "grid", "tile_sizes", "grid"}`` (a
-``GridTiling``) or ``{"kind": "attention", "tile_sizes", "grid"}``.  A
-program is taken by its name, or, when the file and the compile each hold
-one program, by that.
+"matrix", "loop_orders", "loop_blockings", "loop_partitionings"}`` and an
+optional ``"split_batch"`` (a ``MappingPoint``), ``{"kind": "grid",
+"tile_sizes", "grid"}`` (a ``GridTiling``) or ``{"kind": "attention",
+"tile_sizes", "grid"}``.  A program is taken by its name, or, when the
+file and the compile each hold one program, by that.
 """
 
 from collections import defaultdict
@@ -212,6 +212,7 @@ def recorded_tiling(record: RecordedKernel):
                 [list(level) for level in tiling["loop_orders"]],
                 [list(level) for level in tiling["loop_blockings"]],
                 [list(level) for level in tiling["loop_partitionings"]],
+                tiling.get("split_batch", False),
             ),
             None,
         )

@@ -50,7 +50,9 @@ class Tile:
         extents: Each axis's untiled extent.
         sizes: Each axis's tile.
         grid_dims: Where each axis sits in the grid index, ``None`` for an
-            axis the grid does not step.
+            axis the grid does not step, or a tuple of grid dims, outermost
+            first, for an axis whose tile index is their flattened index
+            (``InputSpec.index_map``).
         grid: The grid: tiles per grid dim.
     """
 
@@ -62,7 +64,11 @@ class Tile:
     def count(self, axis):
         """Tiles along ``axis``."""
         grid_dim = self.grid_dims[axis]
-        return 1 if grid_dim is None else self.grid[grid_dim]
+        if grid_dim is None:
+            return 1
+        if isinstance(grid_dim, tuple):
+            return math.prod(self.grid[d] for d in grid_dim)
+        return self.grid[grid_dim]
 
 
 class AxisDigit(NamedTuple):

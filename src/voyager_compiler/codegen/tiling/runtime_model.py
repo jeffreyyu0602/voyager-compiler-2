@@ -240,11 +240,17 @@ class MappingPoint:
         loop_blockings: The steps the loop takes in time at the level.
         loop_partitionings: The copies of the loop the level unrolls in
             space.
+        split_batch: Whether a batched GEMM's grid splits its grouped
+            batch dim, one an operand repeats over (a GQA key's heads),
+            into the groups and the elements of a group, walking the
+            groups outside the row tiles and the elements inside them;
+            otherwise every batch dim is outside the mapping's loops.
     """
 
     loop_orders: list
     loop_blockings: list
     loop_partitionings: list
+    split_batch: bool = False
 
 
 @dataclass(frozen=True)
@@ -396,6 +402,8 @@ class OpModel(ABC):
         not_built: The limits of ``refused`` that name a kernel the
             hardware allows but the compiler does not build yet
             (``CannotFuse.not_built``); ``None`` before the first.
+        batch_splits: The ``MappingPoint.split_batch`` values the matrix
+            search lists for the op.
     """
 
     space: object
@@ -405,6 +413,7 @@ class OpModel(ABC):
     constraint: object = None
     refused: Counter | None = None
     not_built: set | None = None
+    batch_splits: tuple = (False,)
 
     def refuse(self, limit, not_built=False):
         """``fit``'s answer to a tiling that breaks the hardware limit
@@ -521,11 +530,17 @@ class RuntimeModel(ABC):
             through the permutes behind it as it copies, so a kernel takes
             the permutes behind a value it computes that no kernel holds
             (``take_stored_moves``).  Off, they stay host ops.
+        broadcast_epilogues: The target's planners build a kernel whose ops
+            behind its anchor (a matrix op, a norm, a softmax) read the
+            anchor's whole result broadcast along new dims, so such a group
+            iterates over their shape (fusion README, The iteration
+            shape).  Off, the group is refused.
     """
 
     bytes_break_ties = True
     moving_loads = False
     moving_stores = False
+    broadcast_epilogues = False
 
     def __init__(self, config):
         self.config = config

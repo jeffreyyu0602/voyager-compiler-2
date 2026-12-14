@@ -633,6 +633,10 @@ class StoredWeights:
             ``cond`` branch) -> the names of its buffers that are tensors
             of the set, each the name of one tensor in the whole set.  Any
             other buffer of the module is its program's own.
+        state_orders: Each state buffer whose dim the programs hold in
+            another order, by tensor id -> that ``DimOrder``
+            (``reorder_stepped_reads``), which a program lowered later
+            takes too; None until the set's programs are lowered.
     """
 
     keys: _Keys = field(default_factory=_Keys)
@@ -642,6 +646,7 @@ class StoredWeights:
     held: set = field(default_factory=set)
     windows: Dict[str, Window] = field(default_factory=dict)
     members: Dict[GraphModule, set] = field(default_factory=dict)
+    state_orders: Optional[dict] = None
 
     def is_member(self, module: GraphModule, node: Node) -> bool:
         """Whether buffer ``node`` of ``module`` is a tensor of the set."""

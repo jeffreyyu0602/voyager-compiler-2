@@ -7,6 +7,7 @@ from typing import Dict, Optional, Sequence, Tuple
 
 import torch
 from torch import fx
+from torch._subclasses.fake_tensor import unset_fake_temporarily
 
 from voyager_compiler.codegen.node_info import (
     CALIBRATED_QDQ_OPS,
@@ -202,6 +203,12 @@ _QUANTIZE_MX = torch.ops.quantized_ops.quantize_mx.default
 
 # The shape ops that name their output shape outright.
 _VIEW_OPS = (torch.ops.aten.view.default, torch.ops.aten.reshape.default)
+# The shape ops that regroup dims, each a view of its output shape.
+_REGROUPING_OPS = _VIEW_OPS + (
+    torch.ops.aten.unsqueeze.default,
+    torch.ops.aten.squeeze.dim,
+    torch.ops.aten.squeeze.dims,
+)
 
 _RESHAPE = torch.ops.aten.reshape.default
 
@@ -213,6 +220,8 @@ class NormalizationError(RuntimeError):
         node: The node the refusal blames, or ``None``.
         lifted: How many moves ``normalize_group`` lifted to the group's
             inputs before it refused (``_lift_moves``).
+        copyable: Whether a move it did not lift would lift through copies
+            (``_lifts_through_copies``).
     """
 
     def __init__(self, message: str, *, node: Optional[fx.Node] = None) -> None:
@@ -224,6 +233,7 @@ class NormalizationError(RuntimeError):
         super().__init__(message)
         self.node = node
         self.lifted = 0
+        self.copyable = False
 
 
 def _keeps_input_shape(item: fx.Node) -> bool:
@@ -486,8 +496,20 @@ def _reading(
         except ValueError:
             pass  # A digit the split cuts: the dims stay whole.
         order = _dim_order(value)
-        if order is None or order == tuple(range(len(order))):
+        if order is None:
             raise
+        if order == tuple(range(len(order))):
+            # Row-major in the split, broadcast along a dim the split makes
+            # (a table per head position, read beside heads ``h * d``): the
+            # input as traced, when its dims of more than one element are
+            # the boundary's.
+            boundary = _boundary_shape(value, value.shape, node)
+            traced = tuple(node.shape)
+            if value.shape == tuple(shape) or [
+                size for size in boundary if size != 1
+            ] != [size for size in traced if size != 1]:
+                raise
+            return traced, order
     own = value.permute(order)
     return _boundary_shape(own, own.shape, node), order
 
@@ -505,13 +527,21 @@ def _loop_maps(
     without one, the identity for the widest end.  An end with no such
     map takes one through an input it reads bijectively, as an end whose
     map is known does: that end's input map inverted, then its loop map.
-    An end that runs at another shape than ``iteration_shape``
-    (``_stream_shape``) or reads a part of the anchor's output has none.
+    An end reading a part of the anchor's output (``_reads_a_part``) has
+    the anchor's map at it, over that part; any other end that runs at
+    another shape than ``iteration_shape`` (``_stream_shape``) has none.
     """
+    maps = {}
+    if anchor is not None:
+        for end in ends:
+            stream = _propagate(anchor, end, anchor)
+            if stream is not None and _reads_a_part(stream, iteration_shape):
+                maps[end] = stream
     runs = [
         end
         for end in ends
-        if _stream_shape(end, anchor, iteration_shape) == iteration_shape
+        if end not in maps
+        and _stream_shape(end, anchor, iteration_shape) == iteration_shape
     ]
     # A table, read by value, or a scalar links no positions.
     tables = set()
@@ -520,9 +550,8 @@ def _loop_maps(
     placeholders = [
         p for p in placeholders if p not in tables and math.prod(p.shape) > 1
     ]
-    maps = {}
     if anchor is None:
-        widest = _anchor_value(None, ends)
+        widest = _anchor_value(None, ends, broadcast=False)
         maps[widest] = AddressMap.arange(widest.shape)
     else:
         for end in runs:
@@ -591,9 +620,10 @@ def _end_orders(
 ) -> Dict[fx.Node, Tuple[int, ...]]:
     """Each stream end whose dims run in another order than the loop's ->
     that order: its loop map (``_loop_maps``), its dims put in it
-    (``_dim_order``), reads the iteration shape in order.  An end the loop
-    reads in order, or in no order, is left out; a group with no permute
-    that moves elements has none."""
+    (``_dim_order``), reads the iteration shape in order, or, at an end
+    reading a part of the anchor's output, that part in address order.  An
+    end the loop reads in order, or in no order, is left out; a group with
+    no permute that moves elements has none."""
     graph = ends[0].graph
     if not any(
         is_reshape_op(node)
@@ -609,6 +639,16 @@ def _end_orders(
     ).items():
         order = _dim_order(loop_map)
         if order is None or order == tuple(range(len(order))):
+            continue
+        if anchor is not None and _reads_a_part(loop_map, iteration_shape):
+            strides = [
+                stride
+                for digits in loop_map.permute(order).dims
+                for radix, stride in digits
+                if radix > 1
+            ]
+            if all(a > b for a, b in zip(strides, strides[1:])):
+                orders[end] = order
             continue
         try:
             boundary = _boundary_shape(
@@ -1165,32 +1205,39 @@ def _check_mx_restore(
 
     The op must quantize along one axis, and the restore, a row-major view
     from ``internal`` to ``external`` shapes, must keep every block of the
-    data output (the last) whole along that axis, counted from the end.
+    data output (the last) whole along some dim (``_moved_dim``): dims of
+    one element the internal shape holds after the axis drop out.
 
     Raises:
         NormalizationError: If the restore breaks the blocks.
     """
     axes, block_size = value.args[2:4]
     data_internal, data_external = tuple(internal[-1]), tuple(external[-1])
-    dim = axes[0] if len(axes) == 1 else None
-    if dim is not None and dim >= 0:
-        dim -= len(data_internal)
     if (
-        dim is None
-        or len(data_external) < -dim
-        or not reshape_preserves_full_blocks(
-            data_internal,
-            dim + len(data_internal),
-            data_external,
-            dim + len(data_external),
-            block_size,
-        )
+        len(axes) != 1
+        or _moved_dim(axes[0], data_internal, data_external, block_size) is None
     ):
         raise NormalizationError(
             "MX output restore would regroup non-unit dimensions and change "
             "quantization block semantics",
             node=value,
         )
+
+
+def _stream_reads(end: fx.Node) -> set:
+    """``end`` and the nodes it reads, short of what a ``cat`` reads: a cat
+    starts a new stream (``_propagate``), so the slices of the anchor's
+    output its pieces read are parts of those pieces, not of the stream
+    behind the cat (a rotary's halves, joined again as ``cat(-x2, x1)``)."""
+    seen, stack = set(), [end]
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if node.target is not _CAT:
+            stack.extend(node.all_input_nodes)
+    return seen
 
 
 def _stream_shape(
@@ -1214,7 +1261,7 @@ def _stream_shape(
         return tuple(end.shape)
     shapes = {
         tuple(node.shape)
-        for node in ancestors(end) | {end}
+        for node in _stream_reads(end)
         if (
             is_window(node)
             and window_step(node) == 1
@@ -1688,14 +1735,39 @@ def _group_streams(
 
 
 def _anchor_value(
-    anchor: Optional[fx.Node], ends: Sequence[fx.Node]
+    anchor: Optional[fx.Node], ends: Sequence[fx.Node], broadcast: bool
 ) -> fx.Node:
     """The value whose dims are the loop axes of a group with strong anchor
     ``anchor`` whose streams end at ``ends``: the anchor's result, else the
-    widest end by element count, then rank (the first such end)."""
-    if anchor is not None:
+    widest end by element count, then rank (the first such end).
+
+    With ``broadcast``, an end that reads the anchor's result broadcast
+    along new dims, every element row-major at each of their positions, has
+    the loop axes in its place: ``post[..., 4, 1] * out[..., 1, 320]``
+    behind a linear writing ``[1, 1024, 320]`` runs over ``[1, 1024, 4,
+    320]``, each element of ``out`` computed once.  The first such end of
+    the widest shape is taken; ``_normalized`` refuses ends that read it at
+    another shape.
+    """
+    if anchor is None:
+        return max(ends, key=lambda end: (math.prod(end.shape), len(end.shape)))
+    if not broadcast:
         return anchor
-    return max(ends, key=lambda end: (math.prod(end.shape), len(end.shape)))
+    elements = math.prod(anchor.shape)
+    widest = anchor
+    for end in ends:
+        if math.prod(end.shape) <= math.prod(widest.shape):
+            continue
+        try:
+            stream = _propagate(anchor, end, anchor)
+            if stream is None:
+                continue
+            boundary = _boundary_shape(stream, tuple(end.shape), anchor)
+        except NormalizationError:
+            continue
+        if math.prod(boundary) == elements:
+            widest = end
+    return widest
 
 
 def loop_anchor(graph: fx.Graph, results: Sequence[fx.Node]) -> fx.Node:
@@ -1713,7 +1785,9 @@ def loop_anchor(graph: fx.Graph, results: Sequence[fx.Node]) -> fx.Node:
     ends, _, _ = _group_streams(graph, results, anchor)
     if anchor is None and not ends:
         raise NormalizationError("The kernel has no stream to iterate over")
-    return _anchor_value(anchor, ends)
+    # A kernel whose ends read its anchor broadcast exists only on a target
+    # that builds one (``NormalizationConfig.broadcast_anchor``).
+    return _anchor_value(anchor, ends, broadcast=True)
 
 
 class _ParentSlice:
@@ -2016,25 +2090,27 @@ def _lift_operands(op: fx.Node):
     return None
 
 
-def _lifts_to_inputs(value: fx.Node, rank: int) -> bool:
+def _lifts_to_inputs(value: fx.Node, rank: int, copies: bool = False) -> bool:
     """Whether a move of a ``rank``-d value behind ``value`` reaches the
     group's inputs when lifted over it: ``value`` is an op a move lifts over
-    (``_lift_operands``) of that rank, read by one op alone, and so is each
-    operand the move is taken onto that is not on a group input
+    (``_lift_operands``) of that rank, read by one op alone unless
+    ``copies`` lets the move take a copy of it (``_lift_move``), and so is
+    each operand the move is taken onto that is not on a group input
     (``_on_input``), down to the inputs."""
     if _on_input(value):
         return True
-    return len(value.users) == 1 and _operands_lift(value, rank)
+    alone = copies or len(value.users) == 1
+    return alone and _operands_lift(value, rank, copies)
 
 
-def _operands_lift(value: fx.Node, rank: int) -> bool:
+def _operands_lift(value: fx.Node, rank: int, copies: bool = False) -> bool:
     """Whether ``value`` is an op a move lifts over (``_lift_operands``)
     of rank ``rank`` whose operands the move is taken onto each reach the
-    group's inputs when lifted (``_lifts_to_inputs``)."""
+    group's inputs when lifted (``_lifts_to_inputs`` under ``copies``)."""
     operands = _lift_operands(value)
     if operands is None or len(value.shape) != rank:
         return False
-    return all(_lifts_to_inputs(arg, rank) for arg in operands)
+    return all(_lifts_to_inputs(arg, rank, copies) for arg in operands)
 
 
 def _read_by_disjoint_slices(value: fx.Node) -> bool:
@@ -2099,6 +2175,9 @@ def _moved_operand(
         if permuted != list(aligned):
             return add(torch.ops.aten.view.default, (node, permuted))
         return node
+    if move.target is _PAD:
+        # ``_pad_lifts``: one operand of the op's shape takes the pad.
+        return add(_PAD, (node, *move.args[1:]))
     dim = get_arg_value(move, 1, "dim", 0) % rank
     if aligned[dim] == 1:
         return node
@@ -2114,8 +2193,10 @@ def _lift_move(child: fx.GraphModule, move: fx.Node) -> None:
     over, onto the op's operands it moves (``_lift_operands``,
     ``_moved_operand``), and on through each such operand that is an op a
     move lifts over, down to the group's inputs: the op then computes the
-    moved value.  An op other slices still read (``_read_by_disjoint_slices``)
-    stays for them, and the lifted copy computes this slice's window."""
+    moved value.  An op other ops still read (other slices,
+    ``_read_by_disjoint_slices``, or any reader under ``_lift_moves``'s
+    ``copies``) stays for them, and the lifted copy computes the moved
+    value."""
     graph = child.graph
     op = move.args[0]
     rank = len(op.shape)
@@ -2134,7 +2215,7 @@ def _lift_move(child: fx.GraphModule, move: fx.Node) -> None:
         if (
             isinstance(operand, fx.Node)
             and _lift_operands(operand) is not None
-            and new.target in (_PERMUTE, _SLICE)
+            and new.target in (_PERMUTE, _SLICE, _PAD)
         ):
             onward.append(new)
         return new
@@ -2147,8 +2228,8 @@ def _lift_move(child: fx.GraphModule, move: fx.Node) -> None:
     move.replace_all_uses_with(lifted)
     graph.erase_node(move)
     if op.users:
-        # Another slice still reads the op (``_read_by_disjoint_slices``):
-        # this copy computes the window the move read.
+        # Another op still reads the op: this copy computes the value the
+        # move read.
         lifted.name = f"{op.name}_{move.name}"
     else:
         graph.erase_node(op)
@@ -2157,12 +2238,15 @@ def _lift_move(child: fx.GraphModule, move: fx.Node) -> None:
         _lift_move(child, new)
 
 
-def _view_lifts_to_inputs(value: fx.Node, shape: Shape) -> bool:
+def _view_lifts_to_inputs(
+    value: fx.Node, shape: Shape, copies: bool = False
+) -> bool:
     """Whether a view of ``value`` as ``shape`` reaches the group's inputs
     when lifted over it: ``value`` is on a group input (``_on_input``) and
     its elements' layout lets it be viewed so (a permute or a slice of an
     input may not be), or an op a move lifts over (``_lift_operands``) read
-    by one op alone, each operand the view is taken onto being a
+    by one op alone unless ``copies`` lets the view take a copy of it
+    (``_lift_view``), each operand the view is taken onto being a
     one-element group input, which broadcasts in any shape, or a value that
     takes the view (``_viewed_operand_shape``) and that the view reaches the
     inputs through."""
@@ -2175,13 +2259,13 @@ def _view_lifts_to_inputs(value: fx.Node, shape: Shape) -> bool:
             return False
         return True
     operands = _lift_operands(value)
-    if operands is None or len(value.users) != 1:
+    if operands is None or not (copies or len(value.users) == 1):
         return False
     for arg in operands:
         if math.prod(arg.shape) == 1 and _on_input(arg):
             continue
         viewed = _viewed_operand_shape(arg, value, shape)
-        if viewed is None or not _view_lifts_to_inputs(arg, viewed):
+        if viewed is None or not _view_lifts_to_inputs(arg, viewed, copies):
             return False
     return True
 
@@ -2314,20 +2398,23 @@ def _split_view(
     _keep_name(moved, permute)
 
 
-def _lifts_with_its_move(view: fx.Node) -> bool:
+def _lifts_with_its_move(view: fx.Node, copies: bool = False) -> bool:
     """Whether ``view`` is a view of the result of an op a move lifts over,
     read by one data move alone (a slice, a permute that moves elements),
-    that reaches the group's inputs when lifted (``_view_lifts_to_inputs``):
-    the move behind it then lifts too."""
-    if view.op != "call_function" or view.target not in _VIEW_OPS:
+    or by one among other readers under ``copies``, that reaches the group's
+    inputs when lifted (``_view_lifts_to_inputs`` under ``copies``): the
+    move behind it then lifts too."""
+    if view.op != "call_function" or view.target not in _REGROUPING_OPS:
         return False
     value = view.args[0]
-    if _on_input(value) or len(view.users) != 1:
+    if _on_input(value) or not (copies or len(view.users) == 1):
         return False
-    move = next(iter(view.users))
-    if move.target not in (_PERMUTE, _SLICE) or not is_data_move(move):
+    if not any(
+        move.target in (_PERMUTE, _SLICE) and is_data_move(move)
+        for move in view.users
+    ):
         return False
-    return _view_lifts_to_inputs(value, tuple(view.shape))
+    return _view_lifts_to_inputs(value, tuple(view.shape), copies)
 
 
 def _lift_view(child: fx.GraphModule, view: fx.Node) -> None:
@@ -2335,7 +2422,8 @@ def _lift_view(child: fx.GraphModule, view: fx.Node) -> None:
     onto (``_lift_operands``), and on through each such operand that is an
     op a move lifts over, down to the group's inputs
     (``_view_lifts_to_inputs``): the op then computes the viewed value, and
-    a move behind the view stands behind the op."""
+    a move behind the view stands behind the op.  An op other ops still
+    read stays for them, and the lifted copy computes the viewed value."""
     graph = child.graph
     op = view.args[0]
     shape = list(view.shape)
@@ -2365,8 +2453,11 @@ def _lift_view(child: fx.GraphModule, view: fx.Node) -> None:
     propagate_shape(lifted)
     view.replace_all_uses_with(lifted)
     graph.erase_node(view)
-    graph.erase_node(op)
-    _keep_name(lifted, op)
+    if op.users:
+        lifted.name = f"{op.name}_{view.name}"
+    else:
+        graph.erase_node(op)
+        _keep_name(lifted, op)
     for new in onward:
         _lift_view(child, new)
 
@@ -2458,7 +2549,214 @@ def _lift_over_block_quantize(child: fx.GraphModule, op: fx.Node) -> None:
         _lift_move(child, moved)
 
 
-def _lift_moves(child: fx.GraphModule) -> int:
+def _move_lifts(move: fx.Node, copies: bool) -> bool:
+    """Whether ``_lift_moves`` lifts ``move`` (under ``copies``): a slice or
+    a permute that moves elements, not on a group input, that reaches the
+    group's inputs (``_lifts_to_inputs``), or one of the slices that read
+    windows of an op that do not overlap (``_read_by_disjoint_slices``)
+    when the op has one tensor operand and that operand reaches them."""
+    if move.target not in (_PERMUTE, _SLICE) or not is_data_move(move):
+        return False
+    value = move.args[0]
+    if _on_input(value):
+        return False
+    if _lifts_to_inputs(value, len(value.shape), copies):
+        return True
+    # Each copy then loads a window of the op's one tensor operand in place
+    # of a window of its result: no load more, and the result needs no
+    # buffer.  An op of several tensor operands would load a window of each
+    # per copy.
+    tensors = [
+        arg for arg in _lift_operands(value) or () if math.prod(arg.shape) > 1
+    ]
+    return (
+        len(tensors) == 1
+        and _read_by_disjoint_slices(value)
+        and _operands_lift(value, len(value.shape))
+    )
+
+
+def _keeps_fill(op: fx.Node, fill) -> bool:
+    """Whether pointwise ``op``, whose one node operand is not one element
+    and whose other operands are Python constants, maps that operand's
+    element ``fill`` to ``fill``: a pad of its result is then the op of its
+    operand padded alike (``silu(0) = 0``).  It is decided from the op and
+    its constants alone, on one real element, never from a value the
+    program computes, so an op with another node operand does not keep it.
+    """
+    nodes = op.all_input_nodes
+    if len(nodes) != 1 or tuple(nodes[0].shape) != tuple(op.shape):
+        return False
+    operand = nodes[0]
+    # Graph values may be fake tensors; the probe element is a real one.
+    with unset_fake_temporarily():
+        element = torch.full((), fill, dtype=operand.value.dtype)
+        args, kwargs = fx.map_arg((op.args, op.kwargs), lambda arg: element)
+        result = op.target(*args, **kwargs)
+        return bool(torch.all(result == fill))
+
+
+def _pad_lifts(pad: fx.Node) -> bool:
+    """Whether constant pad ``pad`` lifts to the group's inputs, where their
+    loads fill it (``_lift_move``): it reads a pointwise op of its shape
+    that keeps the fill (``_keeps_fill``) and that it reads alone, and so
+    on down to the inputs."""
+    if pad.target is not _PAD:
+        return False
+    fill = get_arg_value(pad, 2, "value", 0) or 0
+    value = pad.args[0]
+    if _on_input(value):
+        return False
+    while not _on_input(value):
+        if (
+            len(value.users) != 1
+            or _lift_operands(value) is None
+            or not _keeps_fill(value, fill)
+        ):
+            return False
+        (value,) = value.all_input_nodes
+    return True
+
+
+def _shape_op(node: fx.Node) -> bool:
+    """Whether ``node`` only places its operand's elements: a view that
+    regroups dims (``_REGROUPING_OPS``), a contiguous ``clone`` or an
+    ``expand``."""
+    return node.op == "call_function" and (
+        node.target in _REGROUPING_OPS
+        or node.target is torch.ops.aten.expand.default
+        or (node.target is torch.ops.aten.clone.default and is_nop(node))
+    )
+
+
+def _reaches_input(node: fx.Node) -> bool:
+    """Whether ``node`` is a group input, or shape ops (``_shape_op``) and
+    data moves of one."""
+    while _shape_op(node) or is_data_move(node):
+        node = node.args[0]
+    return node.op in ("placeholder", "get_attr")
+
+
+def _pad_ahead_of_view(pad: fx.Node) -> Optional[list]:
+    """The pad of the operand of the shape op (``_shape_op``) ``pad``
+    reads that pads it alike, each padded dim of the op's result held by a
+    dim of its operand of the same length with the same elements after it
+    (``_moved_dim``; an expand broadcasts none of them), when the op is
+    read by ``pad`` alone and reads a pointwise op that keeps the fill
+    (``_keeps_fill``), which the pad then lifts over, or reaches the
+    group's inputs through shape ops and moves (``_reaches_input``), whose
+    loads then pad; else ``None``.  The pad then reads the op's operand,
+    the op its result (``_lift_pad_over_view``)."""
+    if pad.target is not _PAD:
+        return None
+    view = pad.args[0]
+    if not _shape_op(view) or len(view.users) != 1:
+        return None
+    operand = view.args[0]
+    fill = get_arg_value(pad, 2, "value", 0) or 0
+    keeps = (
+        len(operand.users) == 1
+        and _lift_operands(operand) is not None
+        and _keeps_fill(operand, fill)
+    )
+    if not keeps and not (_reaches_input(operand) and not _on_input(pad)):
+        return None
+    out_shape, in_shape = tuple(view.shape), tuple(operand.shape)
+    pads = list(get_arg_value(pad, 1, "pad"))
+    moved = [0] * (2 * len(in_shape))
+    for index in range(0, len(pads), 2):
+        if not pads[index] and not pads[index + 1]:
+            continue
+        dim = len(out_shape) - 1 - index // 2
+        if view.target is torch.ops.aten.expand.default:
+            source = dim - (len(out_shape) - len(in_shape))
+            if source < 0 or in_shape[source] != out_shape[dim]:
+                return None
+        else:
+            source = _moved_dim(dim, out_shape, in_shape)
+        if source is None:
+            return None
+        at = 2 * (len(in_shape) - 1 - source)
+        moved[at : at + 2] = pads[index : index + 2]
+    return moved
+
+
+def _lift_pad_over_view(child: fx.GraphModule, pad: fx.Node, pads) -> None:
+    """Rewrite ``op -> pad``, ``op`` a shape op, as ``pad -> op``
+    (``_pad_ahead_of_view`` gave ``pads``, the pad of the op's operand):
+    a view takes the padded shape, an expand keeps its sizes but the padded
+    dims', and a clone stays as it is."""
+    graph = child.graph
+    view = pad.args[0]
+    fill = get_arg_value(pad, 2, "value", 0) or 0
+    with graph.inserting_before(pad):
+        ahead = graph.call_function(_PAD, (view.args[0], pads, fill))
+        ahead.meta = dict(pad.meta)
+        propagate_shape(ahead)
+        if view.target is torch.ops.aten.expand.default:
+            sizes = list(get_arg_value(view, 1, "size"))
+            lead = len(sizes) - len(ahead.shape)
+            for dim, size in enumerate(ahead.shape):
+                # A dim the expand keeps takes the padded length.
+                if sizes[lead + dim] != -1 and view.args[0].shape[dim] != 1:
+                    sizes[lead + dim] = size
+            args = (ahead, sizes)
+        elif view.target is torch.ops.aten.clone.default:
+            args = (ahead,)
+        else:
+            args = (ahead, list(pad.shape))
+        target = _RESHAPE if view.target in _REGROUPING_OPS else view.target
+        regroup = graph.call_function(target, args, dict(view.kwargs))
+        regroup.meta = dict(view.meta)
+        propagate_shape(regroup)
+    pad.replace_all_uses_with(regroup)
+    graph.erase_node(pad)
+    graph.erase_node(view)
+    _keep_name(ahead, pad)
+
+
+def _lifts_through_copies(child: fx.GraphModule) -> bool:
+    """Whether a move, or a view ahead of one, stays in ``child`` that
+    ``_lift_moves`` lifts once it may take copies of the ops other ops read
+    too (``copies``)."""
+    return any(
+        _move_lifts(node, True) or _lifts_with_its_move(node, True)
+        for node in child.graph.nodes
+    )
+
+
+def _own_input_chains(child: fx.GraphModule) -> None:
+    """Give each data move on a group input (``_on_input``) that reads a
+    move or view of the input another op reads too a copy of its own of
+    the chain from the input: each such move is then a load of its own
+    (``_read_moved_inputs``), not a permute the group computes on a value
+    one load lands for both."""
+    graph = child.graph
+    for node in list(graph.nodes):
+        if node.op == "placeholder" or not _on_input(node):
+            continue
+        movers = [
+            user
+            for user in node.users
+            if user.target in (_PERMUTE, _SLICE) and is_data_move(user)
+        ]
+        if not movers or len(movers) == len(node.users):
+            continue
+        chain = [node]
+        while chain[0].args[0].op not in ("placeholder", "get_attr"):
+            chain.insert(0, chain[0].args[0])
+        for mover in movers:
+            copies = {}
+            with graph.inserting_before(mover):
+                for link in chain:
+                    copies[link] = graph.node_copy(
+                        link, lambda arg: copies.get(arg, arg)
+                    )
+                    set_node_value(copies[link], link.value)
+            mover.replace_input_with(node, copies[node])
+
+
+def _lift_moves(child: fx.GraphModule, copies: bool = False) -> int:
     """Lift each slice, and each permute that moves elements, behind
     pointwise ops and per-tensor quantizes to the group's inputs, where the
     inputs' loads do it (fusion README, One loop per kernel, step 1): every
@@ -2468,48 +2766,50 @@ def _lift_moves(child: fx.GraphModule) -> int:
     ops and a move is taken to the inputs ahead of the move
     (``_lifts_with_its_move``), first split to the coarsest shape that
     refines its input and output when it merges dims an operand broadcasts
-    along (``_split_view``).  A move is lifted only when it reaches the
-    group's inputs (``_lifts_to_inputs``), or is one of the slices that read
-    windows of an op that do not overlap (``_read_by_disjoint_slices``), the
-    op has one tensor operand and that operand reaches them; otherwise it
-    stays where the graph puts it.
+    along (``_split_view``).  A constant pad lifts over pointwise ops that
+    keep its fill (``_pad_lifts``), a view ahead of it first put behind it
+    (``_pad_ahead_of_view``).  A move is lifted only when it reaches the
+    group's inputs (``_move_lifts``); otherwise it stays where the graph
+    puts it.
+
+    Args:
+        child: The group.
+        copies: Lift a move or view over an op that other ops read too: the
+            move takes a copy of the op of its own, so each reading order
+            is a load of the inputs and the op is computed once per order.
 
     Returns:
         How many moves were lifted.
     """
 
-    def liftable(move):
-        if move.target not in (_PERMUTE, _SLICE) or not is_data_move(move):
-            return False
-        value = move.args[0]
-        if _on_input(value):
-            return False
-        if _lifts_to_inputs(value, len(value.shape)):
-            return True
-        # Each copy then loads a window of the op's one tensor operand in
-        # place of a window of its result: no load more, and the result
-        # needs no buffer.  An op of several tensor operands would load a
-        # window of each per copy.
-        tensors = [
-            arg
-            for arg in _lift_operands(value) or ()
-            if math.prod(arg.shape) > 1
-        ]
-        return (
-            len(tensors) == 1
-            and _read_by_disjoint_slices(value)
-            and _operands_lift(value, len(value.shape))
-        )
-
     lifted = 0
     while True:
         nodes = child.graph.nodes
-        move = next(filter(liftable, nodes), None)
+        move = next((node for node in nodes if _move_lifts(node, copies)), None)
         if move is not None:
             _lift_move(child, move)
             lifted += 1
             continue
-        view = next(filter(_lifts_with_its_move, nodes), None)
+        pad = next(filter(_pad_lifts, nodes), None)
+        if pad is not None:
+            _lift_move(child, pad)
+            lifted += 1
+            continue
+        ahead = next(
+            (
+                (node, pads)
+                for node in nodes
+                if (pads := _pad_ahead_of_view(node)) is not None
+            ),
+            None,
+        )
+        if ahead is not None:
+            _lift_pad_over_view(child, *ahead)
+            continue
+        view = next(
+            (node for node in nodes if _lifts_with_its_move(node, copies)),
+            None,
+        )
         if view is not None:
             _lift_view(child, view)
             lifted += 1
@@ -2530,6 +2830,8 @@ def _lift_moves(child: fx.GraphModule) -> int:
             break
         _lift_over_block_quantize(child, quantize)
         lifted += 1
+    if copies:
+        _own_input_chains(child)
     if lifted:
         child.graph.lint()
         child.recompile()
@@ -2593,6 +2895,9 @@ def _read_moved_inputs(
             if len(placeholder.users) > 1:
                 with graph.inserting_before(first):
                     own = graph.placeholder(f"{placeholder.name}_moved")
+                # The second chain of one input is named apart: a
+                # placeholder's target is its argument's name.
+                own.target = own.name
                 own.meta = dict(placeholder.meta)
                 set_node_value(own, placeholder.value)
                 arg_of[own] = arg_of[placeholder]
@@ -2667,12 +2972,20 @@ class NormalizationConfig:
             group, read through the input's address map.
         lift_moves: Lift each slice and permute behind pointwise ops to the
             group's inputs (``_lift_moves``), where their loads do it.
+        lift_copies: Under ``lift_moves``, lift a move over an op other ops
+            read too, through a copy of the op of its own (``_lift_moves``'s
+            ``copies``).
+        broadcast_anchor: The ends may read the strong anchor's whole result
+            broadcast along new dims, the group then iterating over their
+            shape (``_anchor_value``).
     """
 
     require_contiguous_inputs: bool = True
     parent_shape_method: str = "view"
     moves_at_inputs: bool = False
     lift_moves: bool = False
+    lift_copies: bool = False
+    broadcast_anchor: bool = False
 
     def __post_init__(self) -> None:
         if self.parent_shape_method not in {"view", "reshape"}:
@@ -2690,6 +3003,8 @@ class NormalizationResult:
         config: The configuration it ran under.
         lifted: How many moves it lifted to the group's inputs
             (``_lift_moves``).
+        copyable: Whether a move it did not lift would lift through copies
+            of the ops other ops read too (``_lifts_through_copies``).
     """
 
     iteration_shape: Shape
@@ -2697,6 +3012,7 @@ class NormalizationResult:
     output_shapes: Tuple[Tuple[Shape, Shape], ...]
     config: NormalizationConfig
     lifted: int
+    copyable: bool
 
 
 def normalize_group(
@@ -2708,13 +3024,15 @@ def normalize_group(
 
     Each fused group runs one loop nest, so every value must be the iteration
     shape, a broadcast of it, a reduction of it, or its blocks.  The iteration
-    shape is the strong anchor's (``_strong_anchor``), else the widest stream's
-    split where an input reads a dim of it in pieces (``_common_refinement``).
-    A stream ends at each result's core, beneath a trailing relayout or the
-    quantize it is picked from, and at the input of each reduction and of each
-    per-block pick (``_streams``).  An end may run its dims in another order
-    than the loop (``_end_orders``); with its dims in loop order, every stream
-    from the anchor must read its output in order, once per position, and every
+    shape is the strong anchor's (``_strong_anchor``), or that of the ends that
+    read its whole result broadcast along new dims (``_anchor_value``), else
+    the widest stream's split where an input reads a dim of it in pieces
+    (``_common_refinement``).  A stream ends at each result's core, beneath a
+    trailing relayout or the quantize it is picked from, and at the input of
+    each reduction and of each per-block pick (``_streams``).  An end may run
+    its dims in another order than the loop (``_end_orders``); with its dims in
+    loop order, every stream from the anchor must read its output in order,
+    once per position or all of it broadcast to the iteration shape, and every
     input a boundary shape row-major, broadcast to the iteration shape, or in
     its own dim order (``_reading``; exemptions in ``_input_shapes``); a slice
     of the anchor's output reads a part of it, the stream behind it running at
@@ -2745,11 +3063,17 @@ def normalize_group(
     """
     config = config or NormalizationConfig()
     child = parent.get_submodule(str(call_node.target))
-    lifted = _lift_moves(child) if config.lift_moves else 0
+    lifted = _lift_moves(child, config.lift_copies) if config.lift_moves else 0
+    copyable = (
+        config.lift_moves
+        and not config.lift_copies
+        and _lifts_through_copies(child)
+    )
     try:
-        return _normalized(parent, call_node, child, config, lifted)
+        return _normalized(parent, call_node, child, config, lifted, copyable)
     except NormalizationError as refusal:
         refusal.lifted = lifted
+        refusal.copyable = copyable
         raise
 
 
@@ -2759,9 +3083,11 @@ def _normalized(
     child: fx.GraphModule,
     config: NormalizationConfig,
     lifted: int,
+    copyable: bool,
 ) -> NormalizationResult:
     """``normalize_group`` of ``call_node``, whose group ``child`` had
-    ``lifted`` moves lifted to its inputs."""
+    ``lifted`` moves lifted to its inputs, and moves that lift through
+    copies left when ``copyable``."""
     method = config.parent_shape_method
     placeholders = [n for n in child.graph.nodes if n.op == "placeholder"]
     output_node = next(n for n in child.graph.nodes if n.op == "output")
@@ -2811,7 +3137,9 @@ def _normalized(
             "The group has no stream of one iteration shape",
             node=output_node,
         )
-    iteration_shape = tuple(_anchor_value(anchor, ends).shape)
+    iteration_shape = tuple(
+        _anchor_value(anchor, ends, config.broadcast_anchor).shape
+    )
     placeholders = [n for n in child.graph.nodes if n.op == "placeholder"]
     orders = _end_orders(anchor, ends, placeholders, iteration_shape)
     if anchor is None:
@@ -2828,13 +3156,18 @@ def _normalized(
                 "The fused output does not depend on the strong anchor",
                 node=anchor,
             )
+        # A tail that broadcasts the anchor's result (``_anchor_value``)
+        # reads all of it at each stream end.
+        broadcast = iteration_shape != tuple(anchor.shape)
         for end, stream in zip(ends, streams):
-            if stream is None or _reads_a_part(stream, iteration_shape):
+            if stream is None or (
+                not broadcast and _reads_a_part(stream, iteration_shape)
+            ):
                 continue
             if end in orders:
                 stream = stream.permute(orders[end])
             boundary = _boundary_shape(stream, iteration_shape, anchor)
-            if boundary != iteration_shape:
+            if math.prod(boundary) != math.prod(anchor.shape):
                 raise NormalizationError(
                     "The tail changes the order or multiplicity of the "
                     "anchor-produced stream",
@@ -2947,4 +3280,5 @@ def _normalized(
         output_shapes=output_shapes,
         config=config,
         lifted=lifted,
+        copyable=copyable,
     )

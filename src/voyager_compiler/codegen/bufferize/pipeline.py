@@ -51,6 +51,7 @@ from voyager_compiler.codegen.tiling import (
     OutputSpec,
     ScratchSpec,
     Window,
+    entry_steps,
     kernel_buffers,
     kernel_store_lag,
     read_kernel,
@@ -58,6 +59,7 @@ from voyager_compiler.codegen.tiling import (
     scratch_slot_moves,
     scratch_steps_per_block,
     shared_output,
+    window_load_guards,
     window_load_positions,
     window_loaded_inputs,
     window_stored_outputs,
@@ -72,38 +74,86 @@ _WITH_SCRATCH = torch.ops.higher_order.with_scratch
 
 def spec_tiled_dims(spec, grid):
     """``(d, g, r)`` for each operand dim of ``spec`` that is dynamically
-    indexed: it maps to a tiled grid dim ``g`` (``grid > 1``) and is not
-    broadcast.  Whole / broadcast / ``None``-mapped dims stay at block 0 and
-    are left out.  ``r`` is how many consecutive grid steps read the *same*
+    indexed, once per tiled grid dim ``g`` (``grid > 1``) that moves its
+    block (``entry_steps``), outermost first, unless it is broadcast.
+    Whole / broadcast / ``None``-mapped dims stay at block 0 and are left
+    out.  ``r`` is how many consecutive steps of ``g`` read the *same*
     block — 1 unless the operand repeats over ``g`` (a GQA head, say).
     """
     bcast = getattr(spec, "is_broadcast", None)
     rep = getattr(spec, "repeat", None)
-    for d, g in enumerate(spec.index_map):
-        if (
-            g is not None
-            and grid[g] > 1
-            and not (bcast is not None and bcast[d])
-        ):
-            yield d, g, (rep[d] if rep is not None else 1)
+    for d, entry in enumerate(spec.index_map):
+        if bcast is not None and bcast[d]:
+            continue
+        held = rep[d] if rep is not None else 1
+        for g, r in entry_steps(entry, held, grid):
+            if grid[g] > 1:
+                yield d, g, r
 
 
 def block_address(spec, grid, grid_index):
     """Where does ``spec``'s tile at ``grid_index`` start in the buffer it
     is copied from or to?  The element offset along each dim: the block
     index along each dim the grid moves (a dim it repeats over advancing
-    every ``r``-th step, one that wraps starting again after ``wrap``
-    blocks) times the step between blocks (``spec.strides``, the tile when
-    ``None``), and 0 along the rest."""
+    every ``r``-th step, one following several grid dims their blocks
+    flattened, one that wraps starting again after ``wrap`` blocks) times
+    the step between blocks (``spec.strides``, the tile when ``None``),
+    and 0 along the rest."""
     pitches = spec.strides or spec.tile_sizes
     wraps = getattr(spec, "wrap", None) or (None,) * len(spec.index_map)
-    offsets = [0] * len(spec.index_map)
+    indices = [None] * len(spec.index_map)
     for d, g, r in spec_tiled_dims(spec, grid):
-        index = grid_index[g] if r == 1 else grid_index[g] // r
+        block = grid_index[g] if r == 1 else grid_index[g] // r
+        if indices[d] is not None:
+            block = indices[d] * (grid[g] // r) + block
+        indices[d] = block
+    offsets = [0] * len(spec.index_map)
+    for d, index in enumerate(indices):
+        if index is None:
+            continue
         if wraps[d] is not None:
             index = index % wraps[d]
         offsets[d] = index if pitches[d] == 1 else index * pitches[d]
     return offsets
+
+
+def _load_block(copy, src, dst, spec, grid, grid_index):
+    """Copy the block of input ``spec`` at ``grid_index`` from ``src``, the
+    input in DRAM, into ``dst`` with ``copy`` (``voyager.async_load`` or a
+    builder's own load), carrying the input halo (``strides`` / ``pad`` /
+    ``pad_value``).  A piece of an input is loaded from its window of it
+    (``region``): the offsets shift by the window's start, or, for a window
+    that steps, index it as a ``voyager.subview`` of ``src``.  A tile
+    holding the input's dims in another order is named by its block in the
+    input's own dims, which the DMA lands through its ``permutation``.  A
+    tile its views regroup (``InputSpec.landed``) is loaded as the landed
+    tile, into ``dst`` viewed in the landed tile's shape."""
+    if spec.landed is not None:
+        spec = spec.landed
+        dst = dst.view(list(spec.tile_sizes))
+    offsets = block_address(spec, grid, grid_index)
+    pad = spec.pad
+    if spec.permutation is not None:
+        # Tile dim ``i`` holds input dim ``permutation[i]``.
+        inverse = inverse_permutation(spec.permutation)
+        offsets = [offsets[i] for i in inverse]
+        if pad is not None:
+            pad = [pad[i] for i in inverse]
+    if spec.region is not None:
+        start, sizes, steps = spec.region
+        if all(step == 1 for step in steps):
+            offsets = _shifted(offsets, start)
+        else:
+            src = voyager.subview(src, list(start), list(sizes), list(steps))
+    permutation = spec.permutation
+    copy(
+        src,
+        dst,
+        offsets,
+        permutation=None if permutation is None else list(permutation),
+        padding=None if pad is None else list(pad),
+        value=spec.pad_value,
+    )
 
 
 def _shifted(offsets, shift):
@@ -213,16 +263,25 @@ class _BufferedRef:
         # DMA.
         self.load = load
         # An output stored from a window of a scratch tile
-        # (``OutputSpec.stored_from``) has ``slots`` that tile's buffer, and
-        # ``source_slot`` the one slot of it the store reads (``None`` for
-        # a buffer of one slot).
+        # (``OutputSpec.stored_from``) has ``slots`` that tile's buffer.
+        # When the tile turns through its ``num_slots`` slots with the
+        # output's tiles (``PipelinedKernel._source_tile``), the store reads
+        # the slot of the tile it stores, as from an output's own slots;
+        # otherwise ``source_slot`` is the one slot it reads (``None`` for a
+        # buffer of one slot).
         self.stored_from = getattr(spec, "stored_from", None)
         self.source_slot = source_slot
         # An output stored from another output's tile (``shared_output``)
         # has ``slots`` that output's and moves through them with it; its
         # tile names that tile in its own shape.
         self.tile_view = None
-        if shared_output(spec) is not None:
+        shared = shared_output(spec)
+        if shared is not None and (
+            tuple(self.stored_from.sizes) == tuple(shared.tile_sizes)
+            or math.prod(self.stored_from.sizes) == math.prod(shared.tile_sizes)
+            and not any(self.stored_from.offsets)
+        ):
+            # The whole tile, renamed; a window of it is read as one.
             self.stored_from = None
             self.tile_view = list(spec.tile_sizes)
         # An output whose tile is complete only on the steps its writer
@@ -300,50 +359,20 @@ class _BufferedRef:
         return tuple(out)
 
     def _load_tile(self, src, slot, grid_idx):
-        """Async-DMA ``src``'s tile at ``grid_idx`` into SRAM slot ``slot``,
-        carrying the input halo (``strides`` / ``pad`` / ``pad_value``).  A
-        piece of an input is loaded from its window of it (``region``): the
-        offsets shift by the window's start, or, for a window that steps,
-        index it as a ``voyager.subview`` of ``src``.  A tile holding the
-        input's dims in another order is named by its block in the input's
-        own dims, which the DMA lands through its ``permutation``.  An
-        input with a load of its own (``KernelExtension.loads``) issues the
-        copy itself.  A tile its views regroup
-        (``InputSpec.landed``) is loaded as the landed tile, into the slot
-        viewed in the landed tile's shape.
-        """
-        dst = get_slot(self.slots, slot)
-        spec = self.spec
-        if spec.landed is not None:
-            spec = spec.landed
-            dst = dst.view(list(spec.tile_sizes))
-        offsets = block_address(spec, self.grid, grid_idx)
-        pad = spec.pad
-        if spec.permutation is not None:
-            # Tile dim ``i`` holds input dim ``permutation[i]``.
-            inverse = inverse_permutation(spec.permutation)
-            offsets = [offsets[i] for i in inverse]
-            if pad is not None:
-                pad = [pad[i] for i in inverse]
-        if spec.region is not None:
-            start, sizes, steps = spec.region
-            if all(step == 1 for step in steps):
-                offsets = _shifted(offsets, start)
-            else:
-                src = voyager.subview(
-                    src, list(start), list(sizes), list(steps)
-                )
+        """Async-DMA ``src``'s tile at ``grid_idx`` into SRAM slot ``slot``
+        through the moves its load does (``_load_block``).  An input with a
+        load of its own (``KernelExtension.loads``) issues the copy
+        itself."""
         copy = voyager.async_load
         if self.load is not None:
             copy = functools.partial(self.load, slot)
-        permutation = spec.permutation
-        copy(
+        _load_block(
+            copy,
             src,
-            dst,
-            offsets,
-            permutation=None if permutation is None else list(permutation),
-            padding=None if pad is None else list(pad),
-            value=spec.pad_value,
+            get_slot(self.slots, slot),
+            self.spec,
+            self.grid,
+            grid_idx,
         )
 
     def _finishes(self, ctx):
@@ -352,6 +381,18 @@ class _BufferedRef:
         step, and its writer ran on this step (``guards``)."""
         finished = self._indices_differ(ctx.cur, ctx.next) | ctx.last
         return self._and_guards(finished, ctx.cur)
+
+    def _counts_tile(self, ctx):
+        """Whether the store counter advances after step ``ctx.cur``: the
+        tile finishes (``_finishes``); for an output stored from a scratch
+        tile whose slots its store turns through (``stored_from``), the
+        tile ends, its ``guards`` aside.  Every output stored from that
+        tile then counts its blocks alike, and each store reads the slot
+        its block was computed in (``PipelinedKernel._scratch_slot``), also
+        when the outputs store on different steps."""
+        if self.stored_from is None or self.num_slots == 1:
+            return self._finishes(ctx)
+        return self._indices_differ(ctx.cur, ctx.next) | ctx.last
 
     def _and_guards(self, condition, grid_index):
         """``condition`` and, for an output with ``guards``, their holding
@@ -376,12 +417,18 @@ class _BufferedRef:
 
     def _stored_tile(self, slot):
         """The tile a store reads: the output slot ``slot``, or for a
-        result stored from a window of a scratch tile that window, renamed
-        to the result's tile (``slot`` unused)."""
+        result stored from a window of a scratch tile or of another
+        output's tile that window, renamed to the result's tile: of slot
+        ``slot`` of the other output's slots, or of the scratch's when it
+        turns through several with the output's tiles, else of the
+        scratch's one slot (``source_slot``)."""
         if self.stored_from is None:
             return self._slot_tile(slot)
         source = self.slots
-        if self.source_slot is not None:
+        # An output's slots keep their slot dim even when there is one.
+        if self.num_slots > 1 or shared_output(self.spec) is not None:
+            source = get_slot(source, slot)
+        elif self.source_slot is not None:
             source = get_slot(source, self.source_slot)
         window = self.stored_from
         run = voyager.subview(
@@ -400,15 +447,17 @@ class _BufferedRef:
         ``permutation``."""
         spec = self.spec
         offsets = block_address(spec, self.grid, grid_idx)
+        permutation = spec.permutation
+        if permutation is not None:
+            # Tile dim ``i`` holds result dim ``permutation[i]``.
+            inverse = inverse_permutation(permutation)
+            offsets = [offsets[i] for i in inverse]
+        # A piece's offsets count the result's own dims.
         if spec.offsets is not None:
             offsets = _shifted(offsets, spec.offsets)
-        permutation = spec.permutation
         if permutation is None:
             voyager.async_store(src, dst, offsets)
             return
-        # Tile dim ``i`` holds result dim ``permutation[i]``.
-        inverse = inverse_permutation(permutation)
-        offsets = [offsets[i] for i in inverse]
         voyager.async_store(src, dst, offsets, permutation=list(permutation))
 
     def prime_prologue(self, src):
@@ -486,11 +535,12 @@ class _BufferedRef:
     def write_slot(self, store_count):
         """Phase 3 — the slot this tile is written into: the output tile's
         ordinal ``store_count`` modulo the slots; for an output stored from
-        a window of a scratch tile, that window.
+        a window of a scratch tile, that window of the slot.
         """
+        slot = _slot_of(store_count, self.num_slots)
         if self.stored_from is not None:
-            return self._stored_tile(None)
-        return self._slot_tile(_slot_of(store_count, self.num_slots))
+            return self._stored_tile(slot)
+        return self._slot_tile(slot)
 
     def _slot_tile(self, slot):
         """The tile in slot ``slot``, in this output's own shape."""
@@ -515,12 +565,13 @@ class _BufferedRef:
                     lambda: self._store_tile(out_slot, dst, ctx.cur),
                 )
             return store_count + 1
-        finished = self._finishes(ctx)
         effect_cond(
-            self._on_last_visit(finished, ctx.cur),
+            self._on_last_visit(self._finishes(ctx), ctx.cur),
             lambda: self._store_tile(out_slot, dst, ctx.cur),
         )
-        return torch.sym_ite(finished, store_count + 1, store_count)
+        return torch.sym_ite(
+            self._counts_tile(ctx), store_count + 1, store_count
+        )
 
     def store_lagged(self, ctx, dst, store_count):
         """Phase 5 (``lag == 1``) — store the tile that finished on the
@@ -531,9 +582,7 @@ class _BufferedRef:
         captured into an outer cond's operands, so ``step >= 1`` folds into
         the store predicate.
         """
-        slot = None
-        if self.stored_from is None:
-            slot = _slot_of(store_count - 1, self.num_slots)
+        slot = _slot_of(store_count - 1, self.num_slots)
         if self._advances_every_step():
             should_store = ctx.step >= 1
             next_count = store_count + 1
@@ -543,7 +592,7 @@ class _BufferedRef:
                 ctx.prev,
             )
             next_count = torch.sym_ite(
-                self._finishes(ctx), store_count + 1, store_count
+                self._counts_tile(ctx), store_count + 1, store_count
             )
         effect_cond(
             self._on_last_visit(should_store, ctx.prev),
@@ -584,7 +633,8 @@ class PipelinedKernel(torch.nn.Module):
 
     ``window_loads`` issues each step's copies of kernel inputs straight
     into windows of buffers (``Pass.loads``): ``{position: loader}``, each
-    loader taking the kernel's arguments and running ahead of the step's
+    loader taking the kernel's operands in DRAM, then its arguments, and
+    running ahead of the step's
     tile load of input ``position`` (in load order), or behind every tile
     load for a position past the last (``window_load_positions``).
     ``loads`` issues an input's tile copy in place of the DMA
@@ -637,23 +687,42 @@ class PipelinedKernel(torch.nn.Module):
         self.lag = lag
         self.ndim = len(self.grid)
         self.num_steps = math.prod(self.grid)
+        # The position of the first output stored from a window of each
+        # scratch tile, by the tile's name.
+        self.stored_from_scratch = {}
+        for position, spec in enumerate(out_specs):
+            if spec.stored_from is not None and shared_output(spec) is None:
+                name = spec.stored_from.spec.name
+                self.stored_from_scratch.setdefault(name, position)
 
     def _scratch_counts(self):
         """Each scratch tile's slot count."""
         return [spec.num_slots for spec in self.scratch_specs]
 
+    def _slot_count_of(self, name):
+        """The slot count of scratch tile ``name``; 1 for a name no scratch
+        tile of the loop's has."""
+        return next(
+            (s.num_slots for s in self.scratch_specs if s.name == name), 1
+        )
+
     def _scratch_slot(self, spec, buf, count, step, store_counts):
         """The slot of scratch ``buf`` (``count`` slots) this step's passes
         use.  A tile whose slot moves (``scratch_slot_moves``) takes that
-        of the block its ``index_map`` names at ``step``, the block ordinal
-        advancing when the block changes, as an input's or an output's slot
-        does, or with no ``index_map`` the output tile's.  Otherwise a tile
-        with an ``index_map`` stays in its first slot, and one without is
-        handed whole: every slot."""
+        of the result stored from a window of it, whose store reads the
+        slots in turn (``_source_tile``); else that of the block its
+        ``index_map`` names at ``step``, the block ordinal advancing when
+        the block changes, as an input's or an output's slot does, or with
+        no ``index_map`` the output tile's.  Otherwise a tile with an
+        ``index_map`` stays in its first slot, and one without is handed
+        whole: every slot."""
         if count == 1:
             return buf
         if not scratch_slot_moves(spec, self.grid, self.lag):
             return buf if spec.index_map is None else get_slot(buf, 0)
+        position = self.stored_from_scratch.get(spec.name)
+        if position is not None:
+            return get_slot(buf, store_counts[position] % count)
         if spec.index_map is None:
             return get_slot(buf, store_counts[0] % count)
         period = scratch_steps_per_block(spec, self.grid)
@@ -731,7 +800,11 @@ class PipelinedKernel(torch.nn.Module):
             return names.index(shared_output(s).name)
 
         out_counts = [
-            1 if s.stored_from is not None else s.num_slots
+            (
+                self._source_slots(s)
+                if s.stored_from is not None and shared_output(s) is None
+                else s.num_slots
+            )
             for s in self.out_specs
         ]
         out_counts = [
@@ -819,16 +892,31 @@ class PipelinedKernel(torch.nn.Module):
             scratch_bufs,
         )
 
+    def _source_slots(self, spec):
+        """How many slots of the scratch tile output ``spec`` is stored from
+        a window of (``OutputSpec.stored_from``) does its store turn
+        through?  All of them when the sweep moves the tile between them
+        (``scratch_slot_moves``): the tile then takes the slot of the tile
+        of the first result stored from it (``_scratch_slot``), so each
+        store reads the slot its tile was computed in, as from an output's
+        own slots.  Else 1.  The results stored from one tile are windows
+        of it, so they finish their tiles on the same steps."""
+        holder = spec.stored_from.spec
+        count = self._slot_count_of(holder.name)
+        if count == 1 or not scratch_slot_moves(holder, self.grid, self.lag):
+            return 1
+        return count
+
     def _source_tile(self, spec, named_scratch):
         """``(buffer, slot)`` of the scratch tile output ``spec`` is stored
         from a window of (``OutputSpec.stored_from``): the slot is ``None``
-        for a buffer of one slot, else the one the sweep keeps the tile in.
+        for a buffer of one slot or one the store turns through
+        (``_source_slots``), else the one the sweep keeps the tile in.
 
         Raises:
             NotImplementedError: The tile is no scratch tile of the loop's,
-                or it has several slots and either the sweep moves it
-                between them or the kernel picks among them, which a store
-                from it does not follow.
+                or it has several slots the kernel picks among, which a
+                store from it does not follow.
         """
         holder = spec.stored_from.spec
         if holder.name not in named_scratch:
@@ -837,18 +925,9 @@ class PipelinedKernel(torch.nn.Module):
                 "scratch tile the loop allocates"
             )
         buffer = named_scratch[holder.name]
-        counts = dict(
-            zip((s.name for s in self.scratch_specs), self._scratch_counts())
-        )
-        count = counts[holder.name]
-        if count == 1:
+        count = self._slot_count_of(holder.name)
+        if count == 1 or self._source_slots(spec) > 1:
             return buffer, None
-        if scratch_slot_moves(holder, self.grid, self.lag):
-            raise NotImplementedError(
-                f"{spec.name} is stored from {holder.name}, whose {count} "
-                "slots the sweep moves between: a store from a moving slot "
-                "is not built"
-            )
         if holder.index_map is None:
             raise NotImplementedError(
                 f"{spec.name} is stored from {holder.name}, whose {count} "
@@ -955,7 +1034,7 @@ class PipelinedKernel(torch.nn.Module):
             g = 0
             for i, (inp, _) in enumerate(tiled):
                 if i in self.window_loads:
-                    self.window_loads[i](ctx.cur, *slots[1])
+                    self.window_loads[i](ctx.cur, inputs, *slots[1])
                 ref = in_refs[i]
                 if not ref._advances_every_step():
                     next_load_counts.append(
@@ -965,7 +1044,7 @@ class PipelinedKernel(torch.nn.Module):
                 else:
                     ref.copy_in(ctx, inp, None)
             if len(tiled) in self.window_loads:
-                self.window_loads[len(tiled)](ctx.cur, *slots[1])
+                self.window_loads[len(tiled)](ctx.cur, inputs, *slots[1])
 
             # 2. This step's slots (READ-IN, WRITE-OUT, scratch).
             out_slots, arguments = slots or step_slots()
@@ -1019,14 +1098,16 @@ class PipelinedKernel(torch.nn.Module):
         steps, final_store_counts = final[0], final[3]
 
         # Epilogue.  A lagged kernel still has to store the last step's
-        # tile (the last step always completes one).
+        # tile (the last step always completes one), unless the output's
+        # guards (``OutputSpec.guards``) leave that step out.
         if self.lag and self.num_steps >= 1 and num_outputs:
             coord = voyager.delinearize_index(steps - 1, self.grid)
+            last = out_refs[0]._unravel(self.num_steps - 1)
             for i in range(num_outputs):
                 ref = out_refs[i]
-                slot = None
-                if ref.stored_from is None:
-                    slot = _slot_of(final_store_counts[i] - 1, ref.num_slots)
+                if _guard_holds(ref.guards, self.grid, last) is False:
+                    continue
+                slot = _slot_of(final_store_counts[i] - 1, ref.num_slots)
                 ref._store_tile(ref._stored_tile(slot), out_bufs[i], coord)
 
         return results[0] if len(results) == 1 else tuple(results)
@@ -1405,8 +1486,9 @@ def _kernel_function(
     in order: its graph on the tiles its ``in_specs`` name, each result
     inserted into the tile its ``out_specs`` name.  A window loader copies
     the kernel inputs some of those passes carry into their windows of
-    their buffers (``Pass.loads``); it takes the kernel function's
-    arguments.
+    their buffers (``Pass.loads``), from the input in DRAM whether or not
+    a pass also reads it as a tile; it takes the kernel's operands, then
+    the kernel function's arguments.
 
     Args:
         passes: The kernel's ``Pass`` tuple.
@@ -1440,22 +1522,21 @@ def _kernel_function(
     # Each input loaded into a window -> its position, where the kernel
     # is handed the input in DRAM.
     loaded_at = {}
-    for _, spec, window in window_loaded_inputs(passes):
-        position = input_names.index(spec.source or spec.name)
-        if in_specs[position] is not None:
-            raise NotImplementedError(
-                f"{spec.name} is loaded into a window of "
-                f"{window.spec.name} and as a tile of its own"
-            )
-        loaded_at[spec.name] = position
+    for _, spec, _ in window_loaded_inputs(passes):
+        loaded_at[spec.name] = input_names.index(spec.source or spec.name)
 
-    def load(spec, window, tiles, grid_index):
+    def load(spec, window, inputs, tiles, grid_index):
         """Copy the tile of the kernel input ``spec`` names at
-        ``grid_index`` into ``window``, from the input in DRAM."""
-        voyager.async_load(
-            tiles[loaded_at[spec.name]],
+        ``grid_index`` into ``window``, from the input in DRAM (``inputs``,
+        the kernel's operands), through the moves its load does
+        (``_load_block``)."""
+        _load_block(
+            voyager.async_load,
+            inputs[loaded_at[spec.name]],
             _tile_of(window, tiles, grid_index),
-            block_address(spec, grid, grid_index),
+            spec,
+            grid,
+            grid_index,
         )
 
     def run(index, kernel_pass, replay, tiles, grid_index):
@@ -1492,24 +1573,27 @@ def _kernel_function(
                 tiles[name] = slot
         return tiles
 
-    def on_steps_of(kernel_pass, grid_index, action):
-        """Run ``action`` when ``kernel_pass`` runs at ``grid_index``."""
-        holds = _guard_holds(kernel_pass.guards, grid, grid_index)
+    def on_steps_of(guards, grid_index, action):
+        """Run ``action`` when ``guards`` hold at ``grid_index``."""
+        holds = _guard_holds(guards, grid, grid_index)
         if holds is True:
             action()
         elif holds is not False:
             effect_cond(holds, action)
 
-    def load_windows(carriers, grid_index, *slots):
-        """Issue the window loads of the passes ``carriers`` that run at
-        ``grid_index``."""
+    def load_windows(carriers, grid_index, inputs, *slots):
+        """Issue the window loads of the passes ``carriers`` on the steps
+        they run on (``window_load_guards``) at ``grid_index``, from
+        ``inputs``, the kernel's operands in DRAM."""
         tiles = named(slots)
         for kernel_pass in carriers:
             for spec, window in kernel_pass.loads:
                 on_steps_of(
-                    kernel_pass,
+                    window_load_guards(kernel_pass, spec),
                     grid_index,
-                    functools.partial(load, spec, window, tiles, grid_index),
+                    functools.partial(
+                        load, spec, window, inputs, tiles, grid_index
+                    ),
                 )
 
     tiled = [spec.name for entry in in_specs for spec in _input_pieces(entry)]
@@ -1527,7 +1611,7 @@ def _kernel_function(
             extension.before(grid_index, tiles)
         for index, (kernel_pass, replay) in enumerate(zip(passes, replays)):
             on_steps_of(
-                kernel_pass,
+                kernel_pass.guards,
                 grid_index,
                 functools.partial(
                     run, index, kernel_pass, replay, tiles, grid_index

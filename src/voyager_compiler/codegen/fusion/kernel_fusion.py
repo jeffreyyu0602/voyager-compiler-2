@@ -64,6 +64,7 @@ from voyager_compiler.codegen.node_info import (
     written_buffer,
     op_name,
     reads_before_write,
+    repeated_dims,
     result_dtypes,
     swaps_last_two_dims,
     weight_is_ck,
@@ -126,6 +127,10 @@ _CONNECTOR_TARGETS = (
     torch.ops.aten.cat.default,
     torch.ops.aten.expand.default,
 )
+# How ``_legal_trial`` lifts a group's moves to its inputs: as far as they
+# lift alone, and through a copy of each op other ops read too.
+_LIFT_MOVES = "moves"
+_LIFT_COPIES = "copies"
 # What the record names as the second side of a producer refused a copy
 # into each of its readers.
 _COPY_SIDE = ("a copy into each reader",)
@@ -137,6 +142,17 @@ _BROADCASTS = (torch.ops.aten.expand.default, torch.ops.aten.repeat.default)
 _CAT = torch.ops.aten.cat.default
 _PERMUTE = torch.ops.aten.permute.default
 _EXPAND = torch.ops.aten.expand.default
+# Views that keep every element in row-major order: a value read through
+# them is its own elements, reshaped.
+_ORDER_KEEPING_VIEWS = (
+    _VIEW,
+    _RESHAPE,
+    torch.ops.aten._unsafe_view.default,
+    torch.ops.aten.unsqueeze.default,
+    torch.ops.aten.squeeze.dim,
+    torch.ops.aten.squeeze.dims,
+    torch.ops.aten.flatten.using_ints,
+)
 # Connectors a pointwise op does not commute with, so a copy of a pointwise
 # producer is not placed behind them, nor are views pushed through them
 # inside the producer: a cat joins other tensors, an as_strided addresses
@@ -257,6 +273,38 @@ class _PricedCopy:
     def label(self):
         """What a refusal that lost to it calls it."""
         return f"{' + '.join(self.candidate[0].names)} copied into its readers"
+
+
+def _broadcast_through_views(shape, broadcast_shape, views):
+    """The shape an operand of ``shape``, broadcast to ``broadcast_shape``
+    and taken through the view nodes ``views``, can be read in with its
+    broadcast dims kept of one element: the last view's shape with each dim
+    the broadcast spans set to 1, when a reshape of the operand gives it
+    (its elements in the same order); ``None`` otherwise, as when a view
+    merges a broadcast dim with another."""
+    probe = torch.empty(tuple(shape), device="meta").expand(
+        tuple(broadcast_shape)
+    )
+    for step in views:
+        if not isinstance(step, Node):
+            return None
+        try:
+            probe = step.target(probe, *step.args[1:], **step.kwargs)
+        except RuntimeError:
+            return None
+    compact = tuple(
+        1 if stride == 0 else size
+        for size, stride in zip(probe.shape, probe.stride())
+    )
+    if math.prod(compact) != math.prod(shape):
+        return None
+    expected = torch.empty(compact, device="meta").stride()
+    if any(
+        size > 1 and stride != want
+        for size, stride, want in zip(compact, probe.stride(), expected)
+    ):
+        return None
+    return compact
 
 
 @dataclass(eq=False)
@@ -384,9 +432,11 @@ def _take_starts(chain):
     """Where may a kernel's take of ``chain`` start, a chain of data moves,
     views and repeats its first node first (``_Grouping._loaded_moves``)?
     At each data move, and at each repeat with the views right ahead of
-    it, which a load reads the repeat through (``load_moves``); a view
-    elsewhere ahead of a part costs nothing on the host, as it regroups
-    its source in DRAM.
+    it through which the repeat still repeats one dim of their operand,
+    which a load reads the repeat through (``load_moves``); a view
+    elsewhere ahead of a part (one splitting the dim the repeat then
+    repeats, say) costs nothing on the host, as it regroups its source in
+    DRAM.
 
     Returns:
         The indices, the first (the longest part) first.
@@ -396,7 +446,13 @@ def _take_starts(chain):
         if is_data_move(node):
             starts.add(index)
         elif node.target in _BROADCASTS:
+            end = index + 1
+            while end < len(chain) and is_view(chain[end]):
+                end += 1
             while index and is_view(chain[index - 1]):
+                ahead = chain[index - 1]
+                if repeated_dims(ahead.args[0], chain[index - 1 : end]) is None:
+                    break
                 index -= 1
             starts.add(index)
     return sorted(starts)
@@ -410,6 +466,32 @@ def _is_connector(node):
     return (
         node.target in _CONNECTOR_TARGETS or is_nop(node) or is_reshape_op(node)
     )
+
+
+def _unread_view(node):
+    """Whether ``node`` is a view or move that nothing reads, through
+    other such nodes: what a reader taking a copy left of its path."""
+    return _is_load_chain_node(node) and all(
+        _unread_view(user) for user in node.users
+    )
+
+
+def _copy_key(producer, readers):
+    """What ``refused`` holds for copying ``producer`` into ``readers``
+    refused: a copy is another candidate once its readers changed."""
+    return producer, "copy", frozenset(readers)
+
+
+def _keeps_element_order(end, value):
+    """Whether ``end`` is ``value`` read through views that each keep its
+    elements in row-major order (``_ORDER_KEEPING_VIEWS``, ``is_nop``), so
+    it is ``value`` reshaped; ``end`` may be ``value`` itself."""
+    node = end
+    while node is not value:
+        if not (node.target in _ORDER_KEEPING_VIEWS or is_nop(node)):
+            return False
+        node = node.args[0]
+    return True
 
 
 def _is_load_chain_node(node):
@@ -1009,8 +1091,8 @@ class _Grouping:
             unit computes is in no kernel: the CPU runs it
             (``FusionRecord.on_cpu``).
         refused: The pairs a check refused, never tried again: two kernels,
-            or ``(producer, "copy")`` for a producer not copied into its
-            readers.
+            or ``_copy_key`` for a producer not copied into the readers it
+            then had.
         consumers_of: Each kernel producing an outlier CSR -> the kernels
             consuming it, the one it is cut to first.
         untaken: ``(first, value, readers, members)`` of each part of a
@@ -1051,6 +1133,10 @@ class _Grouping:
         # (``_judged_copy``), by the nodes of the producer and of each
         # reader and the paths it reads through.
         self.judged_copies = {}
+        # Each kept copy of a pointwise producer whose readers read the
+        # producer's value through views that keep its element order, by
+        # its result -> that value (``_keep_copies``, ``_rejoin_copies``).
+        self.copy_origins = {}
         # The tiling each kernel a decisions file gave is pinned to: it
         # takes no merge and no search.
         self.pinned = {}
@@ -1552,32 +1638,56 @@ class _Grouping:
 
         On a target whose load moves data (``moving_loads``) the group is first
         normalized with its moves behind pointwise ops lifted to its inputs;
-        when that lift is refused, the group as the graph puts it is tried
-        (fusion README, One loop per kernel, step 1).
+        when that form is refused, the group as the graph puts it is tried if
+        the lift moved anything, then, with merges priced, if a move stayed
+        because other ops read an op it passes, the lift through copies of
+        such ops (``_LIFT_COPIES``; fusion README, One loop per kernel, step
+        1).
 
         Returns:
             ``(trial, None)``, or ``(None, (check, detail, not_built))`` for the
             check that refused the last form tried: no iteration space (a case
             to build) or no pass list.
         """
-        lifts = (True, False) if self.tiler.model.moving_loads else (False,)
-        for lift in lifts:
-            try:
-                trial = self._trial(nodes, stack, lift)
-            except NormalizationError as refusal:
-                failure = ("iteration space", str(refusal), True)
-                if refusal.lifted:
-                    continue
-                return None, failure
-            refusal = self._no_pass_list(trial)
-            if refusal is None:
-                return trial, None
-            failure = ("legal passes", refusal.reason, refusal.not_built)
-            # A group left as it is (a flash attention's) lifted nothing.
-            normalized = trial.meta.get(NORMALIZED_META)
-            if normalized is None or not normalized.lifted:
+        if not self.tiler.model.moving_loads:
+            trial, failure, _ = self._legal_form(nodes, stack, None)
+            return trial, failure
+        trial, failure, normalized = self._legal_form(nodes, stack, _LIFT_MOVES)
+        # A group left as it is (a flash attention's) has one form.
+        if failure is None or normalized is None:
+            return trial, failure
+        forms = [None] if normalized.lifted else []
+        # Copies trade compute and loads for a store: only a priced merge
+        # judges them.
+        if normalized.copyable and self.benchmark:
+            forms.append(_LIFT_COPIES)
+        for lift in forms:
+            trial, failure, _ = self._legal_form(nodes, stack, lift)
+            if failure is None:
                 break
-        return None, failure
+        return trial, failure
+
+    def _legal_form(self, nodes, stack, lift):
+        """The trial of the group ``nodes`` normalized under ``lift``
+        (``_normalization``), checked as ``_legal_trial`` does.
+
+        Returns:
+            ``(trial, None, normalized)``, or ``(None, failure,
+            normalized)`` with the ``(check, detail, not_built)`` that
+            refused it; ``normalized`` is the ``NormalizationResult``, or
+            the ``NormalizationError``, saying what the lift moved, and
+            ``None`` for a group left as it is.
+        """
+        try:
+            trial = self._trial(nodes, stack, lift)
+        except NormalizationError as refusal:
+            return None, ("iteration space", str(refusal), True), refusal
+        normalized = trial.meta.get(NORMALIZED_META)
+        refusal = self._no_pass_list(trial)
+        if refusal is None:
+            return trial, None, normalized
+        failure = ("legal passes", refusal.reason, refusal.not_built)
+        return None, failure, normalized
 
     def _record_failure(self, first, second, failure):
         """Record ``failure``, ``(check, detail, not_built)`` as
@@ -1595,10 +1705,17 @@ class _Grouping:
         """How a group of the target's kernels is normalized: its inputs'
         loads do data moves on a target whose loads move data
         (``moving_loads``), and its moves behind pointwise ops are lifted to its
-        inputs when ``lift`` too."""
-        moving = self.tiler.model.moving_loads
+        inputs when ``lift`` is ``_LIFT_MOVES`` too, through copies of the
+        ops other ops read too when it is ``_LIFT_COPIES``; its tail may read
+        the anchor's result broadcast on a target that builds it
+        (``broadcast_epilogues``)."""
+        model = self.tiler.model
+        moving = model.moving_loads
         return NormalizationConfig(
-            moves_at_inputs=moving, lift_moves=moving and lift
+            moves_at_inputs=moving,
+            lift_moves=moving and lift is not None,
+            lift_copies=moving and lift == _LIFT_COPIES,
+            broadcast_anchor=model.broadcast_epilogues,
         )
 
     # ------------------------------------------------------------------
@@ -1716,9 +1833,12 @@ class _Grouping:
                 # pick stays with the op, so a pair the op is not in takes
                 # the picked tensor as an input.
                 maker = node.args[0]
-            elif _is_connector(node) or any(
-                user.target is operator.getitem for user in node.users
-            ):
+            elif any(user.target is operator.getitem for user in node.users):
+                continue
+            elif _is_connector(node) and node not in self.kernel_of:
+                # The readers of a connector no kernel holds are paired
+                # through the value it reads.  One a kernel holds is that
+                # kernel's result, which its readers share as any other.
                 continue
             # The kernel making the value is paired with each reader above.
             producer = self.kernel_of.get(maker)
@@ -2320,15 +2440,20 @@ class _Grouping:
             self._erase(node)
 
     def _results(self, nodes):
-        """The nodes of ``nodes`` whose values are read outside them,
-        except a view of a value from outside them
+        """The nodes of ``nodes`` whose values are read outside them, by
+        anything but views nothing reads (``_unread_view``: a copy's
+        readers leave its path behind until the copy is kept), and except
+        a view of a value from outside them
         (``_view_of_group_input``): its readers outside read the view of
         that value in DRAM (``_read_input_views_outside``)."""
         inside = set(nodes)
         return [
             node
             for node in nodes
-            if any(user not in inside for user in node.users)
+            if any(
+                user not in inside and not _unread_view(user)
+                for user in node.users
+            )
             and not _view_of_group_input(node, inside)
         ]
 
@@ -2368,7 +2493,7 @@ class _Grouping:
             for user in outside:
                 user.replace_input_with(node, remap[node])
 
-    def _trial(self, nodes, stack=None, lift=False):
+    def _trial(self, nodes, stack=None, lift=None):
         """A detached copy of ``nodes`` grouped into one ``call_module``
         normalized to one iteration space (``_normalization``), naming the nodes
         it stands for (``meta["trial_of"]``).  Two data moves or views of one
@@ -2381,8 +2506,9 @@ class _Grouping:
             stack: The ``_Stack`` the copy stacks the group's two linears
                 by, written where the first of them stands; ``None`` to
                 copy the nodes as they are.
-            lift: Lift the group's moves behind pointwise ops to its inputs, on
-                a target whose loads move data.
+            lift: How the group's moves behind pointwise ops are lifted to
+                its inputs on a target whose loads move data
+                (``_normalization``); ``None`` lifts none.
 
         Raises:
             NormalizationError: The group shares no iteration space; the
@@ -2568,7 +2694,7 @@ class _Grouping:
         copy_of = {
             candidate[0]: candidate
             for candidate in copies
-            if (candidate[0], "copy") not in self.refused
+            if _copy_key(candidate[0], candidate[2]) not in self.refused
         }
         region, merges, judged = set(kernels), {}, {}
         while True:
@@ -2596,10 +2722,14 @@ class _Grouping:
             for producer, _, readers in offered:
                 involved.update(dict.fromkeys((producer, *readers)))
             # A connector one option's merged kernel holds is a host op in
-            # the others.
+            # the others.  A getitem is not: it picks a result of the op it
+            # reads, in whichever kernel holds that op.
             held_ops = {
                 taken: [
-                    n for n in merges[taken].nodes if n not in self.kernel_of
+                    n
+                    for n in merges[taken].nodes
+                    if n not in self.kernel_of
+                    and n.target is not operator.getitem
                 ]
                 for taken in options
                 if merges[taken] is not None
@@ -2699,7 +2829,7 @@ class _Grouping:
                 kept = (built.merged, costs, built.host)
             self._drop_copies(built)
             if failure is not None:
-                self._refuse_copy(producer, *failure)
+                self._refuse_copy(producer, readers, *failure)
             self.judged_copies[key] = kept
         return self.judged_copies[key]
 
@@ -2808,33 +2938,58 @@ class _Grouping:
         its kernels, adds to the option's price, as a part of it: a cat what
         the cat round makes of it (``take_host_cats``), the change in the
         cost of the first kernel it offers the cat to that takes it, each
-        kernel ``standing_for`` maps being that one in the option; any other
-        op, or a cat no kernel takes, its host copy (``_host_copy_cost``).
-        An op that costs nothing is no part."""
-        parts = {}
-        for node in host_ops:
-            cost = None
-            if node.target is _CAT:
-                offers = (
-                    (standing_for.get(kernel, kernel), path)
-                    for kernel, path in self._cat_offers(node)
-                )
-                cost = next(
-                    (
-                        cost
-                        for cost in (
-                            self._cat_take_cost(node, *offer)
-                            for offer in offers
-                        )
-                        if cost is not None
-                    ),
-                    None,
-                )
+        kernel ``standing_for`` maps being that one in the option, with the
+        moves on its pieces that read nothing else (``_pieces_moves``),
+        which that kernel's loads then take (``_take_views``); any other
+        op, or a cat no kernel takes with them, its host copy
+        (``_host_copy_cost``).  An op that costs nothing is no part."""
+        parts, taken = {}, set()
+        cats = [node for node in host_ops if node.target is _CAT]
+        for cat in cats:
+            moves = self._pieces_moves(cat, host_ops)
+            offers = (
+                (standing_for.get(kernel, kernel), [*path, *moves])
+                for kernel, path in self._cat_offers(cat)
+            )
+            cost = next(
+                (
+                    cost
+                    for cost in (
+                        self._cat_take_cost(cat, *offer) for offer in offers
+                    )
+                    if cost is not None
+                ),
+                None,
+            )
             if cost is None:
-                cost = _host_copy_cost([node], self.tiler.config)
+                continue
+            taken.update([cat, *moves])
+            if cost.latency or cost.dram_bytes:
+                parts[cat] = cost
+        for node in host_ops:
+            if node in taken:
+                continue
+            cost = _host_copy_cost([node], self.tiler.config)
             if cost.latency or cost.dram_bytes:
                 parts[node] = cost
         return parts
+
+    def _pieces_moves(self, cat, host_ops):
+        """The data moves and views of ``host_ops`` under the pieces of
+        ``cat`` that only the cat reads, through each other: a kernel taking
+        the cat loads its pieces through them."""
+        moves, stack = [], list(cat.args[0])
+        while stack:
+            node = stack.pop()
+            if (
+                node in host_ops
+                and node.op == "call_function"
+                and _is_load_chain_node(node)
+                and all(user is cat or user in moves for user in node.users)
+            ):
+                moves.append(node)
+                stack.append(node.args[0])
+        return moves
 
     def _cat_take_cost(self, cat, kernel, path):
         """How much more ``kernel`` costs with ``cat`` and the connectors
@@ -3249,9 +3404,11 @@ class _Grouping:
         It needs a tiling that fits, and the merge rule (``_merge_rule``)
         against the kernels it takes (``_merged_from``), which a refusal
         leaves as they are, with its original kernels capping its latency.
-        The DRAM copies a stack causes (``_Kernel.copies``) are charged to
-        it.  A version one of whose kernels fits no tiling is not compared
-        with; with neither left, the group stays.
+        The DRAM copies a stack causes (``_Kernel.copies``) and what it
+        changes in the stores of the sides' moves
+        (``_stacked_store_charge``) are charged to it.  A version one of
+        whose kernels fits no tiling is not compared with; with neither
+        left, the group stays.
         """
         prefetch_tilings(self._prepared(self._compared(kernel)), self.tiler)
         unfit = self._fit_refusal(kernel)
@@ -3270,7 +3427,79 @@ class _Grouping:
             latency += 2 * dram_cycles(size, self.tiler.config)
             dram_bytes += 2 * size
         cost = self._with_given_back(Cost(latency, dram_bytes), kernel)
+        if kernel.stack is not None:
+            cost = _summed_cost([cost, self._stacked_store_charge(kernel)])
         return self._merge_rule(cost, sides, originals)
+
+    def _stacked_store_charge(self, merged):
+        """What ``merged``, a merge that stacks linears, adds through the
+        stores: each chain of moves behind a side's value that no kernel
+        holds yet (``_stored_moves``), which ``take_stored_moves`` offers
+        the side's store later, is priced with the side and with
+        ``merged`` (``_stored_part_cost``), and the difference charged.  A
+        stacked linear stores its parts as one tensor, which may not hold
+        the moves a part's own store would.  Only the longest part of each
+        chain that ends at a move, and that no cat ``take_host_cats`` has yet
+        to offer reads (``_read_by_unoffered_cat``), is priced; a target
+        whose store moves no data charges nothing."""
+        charge = Cost(0, 0)
+        if not self.tiler.model.moving_stores:
+            return charge
+        members = set(merged.nodes)
+        for side in self._merged_from(merged):
+            for chains in self._stored_moves(side):
+                if any(node in members for chain in chains for node in chain):
+                    continue
+                # As ``take_stored_moves``, a part a cat not yet offered
+                # reads is left to the cat round, which may load it.
+                ends = [
+                    i
+                    for i, node in enumerate(chains[0])
+                    if is_data_move(node)
+                    and not any(
+                        self._read_by_unoffered_cat(c[i]) for c in chains
+                    )
+                ]
+                if not ends:
+                    continue
+                last = max(ends)
+                part = list(
+                    dict.fromkeys(n for c in chains for n in c[: last + 1])
+                )
+                part, copies = self._own_views(part)
+                stacked = self._stored_part_cost(merged, part)
+                apart = self._stored_part_cost(side, part)
+                for original, copy in reversed(copies):
+                    self._join_copy(copy, original)
+                charge = Cost(
+                    charge.latency + stacked.latency - apart.latency,
+                    charge.dram_bytes + stacked.dram_bytes - apart.dram_bytes,
+                )
+        return charge
+
+    def _stored_part_cost(self, kernel, part):
+        """What storing ``kernel``'s value through ``part``, views and
+        moves behind it, adds to ``kernel``'s cost: the change in its cost
+        with ``part`` taken into its store, when it has a pass list and a
+        tiling with it and the take rule keeps it (``_take_refusal``);
+        else the host copies of ``part`` (``_host_copy_cost``)."""
+        host = _host_copy_cost(part, self.tiler.config)
+        before = self.search(kernel)
+        if before is None:
+            return host
+        nodes = sorted(
+            set(kernel.nodes) | set(part), key=self.order.__getitem__
+        )
+        trial, failure = self._legal_trial(nodes, kernel.stack)
+        if failure is not None:
+            return host
+        taken = _Kernel(nodes, trial=trial)
+        if self._take_refusal(taken, [kernel], part) is not None:
+            return host
+        return Cost(
+            taken.result.cost.latency - before.cost.latency,
+            taken.result.cost.dram_bytes - before.cost.dram_bytes,
+        )
 
     def _with_given_back(self, cost, kernel):
         """``cost`` with the host copies of the moves merged ``kernel``
@@ -3355,8 +3584,7 @@ class _Grouping:
         for kernel in self.kernels:
             members = kernel.members
             if (
-                (kernel, "copy") in self.refused
-                or not members
+                not members
                 or len(members) > MAX_COPIED_OPS
                 or not all(is_elementwise_node(n) for n in members)
             ):
@@ -3368,11 +3596,13 @@ class _Grouping:
             readers = self._copy_reads(kernel, value)
             if readers is None or not 2 <= len(readers) <= MAX_COPY_READERS:
                 continue
+            if _copy_key(kernel, readers) in self.refused:
+                continue
             if kernel in self.pinned or any(r in self.pinned for r in readers):
                 continue
             refusal = self._behind_view_refusal(kernel, value, readers)
             if refusal is not None:
-                self.refused.add((kernel, "copy"))
+                self.refused.add(_copy_key(kernel, readers))
                 self.record.not_built.append(
                     (kernel.names, _COPY_SIDE, "copy behind a view", refusal)
                 )
@@ -3474,16 +3704,17 @@ class _Grouping:
             )
         if failure is not None:
             self._drop_copies(built)
-            self._refuse_copy(producer, *failure)
+            self._refuse_copy(producer, readers, *failure)
             return False
         self._keep_copies(built)
         return True
 
-    def _refuse_copy(self, producer, check, detail, not_built=False):
-        """Record that ``check`` refused copying ``producer`` into its
-        readers, which is not tried again: under NOT BUILT when the
-        hardware allows the copy, else as rejected."""
-        self.refused.add((producer, "copy"))
+    def _refuse_copy(self, producer, readers, check, detail, not_built=False):
+        """Record that ``check`` refused copying ``producer`` into
+        ``readers``, which is not tried again while it has those readers:
+        under NOT BUILT when the hardware allows the copy, else as
+        rejected."""
+        self.refused.add(_copy_key(producer, readers))
         entry = (producer.names, _COPY_SIDE, check, detail)
         if not_built:
             self.record.not_built.append(entry)
@@ -3574,6 +3805,10 @@ class _Grouping:
         with its copies, erase the views and the producer nothing reads any
         more, and offer the merged readers the data moves on their
         inputs."""
+        for _, copy, end, _, created in built.copies:
+            if _keeps_element_order(end, built.value):
+                result = copy.nodes[-1] if created else built.value
+                self.copy_origins[result] = built.value
         for kernel in built.merged:
             for node in kernel.nodes:
                 self.kernel_of[node] = kernel
@@ -3590,17 +3825,18 @@ class _Grouping:
     def _unloaded_host_ops(self, kernel, created):
         """The host ops of ``created`` that ``kernel``, a reader merged with
         its copy, does not take into its loads: the nodes ``_duplicate``
-        made outside every kernel, its data moves included unless the
-        kernel has a pass list with them (``_legal_trial``), which its loads
-        then take (``_take_views``)."""
+        made outside every kernel, its data moves, views and broadcasts
+        (``_is_load_chain_node``) included unless the kernel has a pass list
+        with them (``_legal_trial``), which its loads then take
+        (``_take_views``)."""
         outside = [node for node in created if node not in self.kernel_of]
-        if any(is_data_move(node) for node in outside):
+        if any(_is_load_chain_node(node) for node in outside):
             nodes = sorted(
                 set(kernel.nodes) | set(outside), key=self.order.__getitem__
             )
             _, failure = self._legal_trial(nodes)
             if failure is None:
-                outside = [n for n in outside if not is_data_move(n)]
+                outside = [n for n in outside if not _is_load_chain_node(n)]
         return outside
 
     def _priced_copy_refusal(self, producer, readers, merged, host):
@@ -3697,8 +3933,25 @@ class _Grouping:
             if not views or (tensor.numel() == 1 and tensor.ndim <= rank):
                 return behind(node, ())
             if tuple(tensor.shape) != tuple(reader.value.shape):
+                compact = _broadcast_through_views(
+                    tensor.shape, reader.value.shape, views
+                )
+                if compact is not None and node not in inside:
+                    return reshaped(node, compact)
                 views = (tuple(reader.value.shape),) + views
             return behind(node, views)
+
+        def reshaped(node, shape):
+            """``node``, an operand the copy broadcasts, reshaped to
+            ``shape``: its broadcast dims kept of one element."""
+            key = (node, ("reshape", shape))
+            if key not in memo:
+                memo[key] = insert(
+                    lambda: graph.call_function(_RESHAPE, (node, list(shape)))
+                )
+                memo[key].meta["dtype"] = node.meta.get("dtype")
+                propagate_shape(memo[key])
+            return memo[key]
 
         def behind(node, views):
             """``node`` taken through ``views``, copied if the producer
@@ -4053,7 +4306,7 @@ class _Grouping:
         when no merge passes is it copied into its readers
         (``_copy_into_readers``); a refused copy leaves it free to merge
         into one reader."""
-        while self._merge_once():
+        while self._merge_once() or self._rejoin_copies():
             pass
 
     def _merge_once(self):
@@ -4093,8 +4346,8 @@ class _Grouping:
             return any(
                 self._merge_priced_best((producer,), candidates, copies)
                 is not None
-                for producer, _, _ in copies
-                if (producer, "copy") not in self.refused
+                for producer, _, readers in copies
+                if _copy_key(producer, readers) not in self.refused
             )
         if not copies:
             return False
@@ -4103,6 +4356,130 @@ class _Grouping:
         self._copy_into_readers(*copies[0])
         return True
 
+    def _rejoin_copies(self):
+        """Merge two kernels that each hold a copy of one pointwise
+        producer (``copy_origins``) into one kernel that computes it once.
+
+        Two copies read the producer's value through views that keep its
+        element order, so each is the other reshaped: the readers of one
+        read the other reshaped instead, that copy goes, and the two kernels
+        merge by the checks and the merge rule of any merge
+        (``_rejoined``).  Tried when no other merge passes; a refused pair
+        is tried again once one of its kernels changed.
+
+        Returns:
+            Whether a pair merged.
+        """
+        tried = True
+        while tried:
+            tried = False
+            for kept, dropped in self._copy_pairs():
+                adopted = self._rejoined(kept, dropped)
+                if adopted:
+                    return True
+                if adopted is not None:
+                    # A refused pair puts back the copy it erased as new
+                    # nodes, so the pairs are listed again.
+                    tried = True
+                    break
+        return False
+
+    def _copy_pairs(self):
+        """Each ordered pair of copy results of one value
+        (``copy_origins``) that kernels still hold."""
+        by_origin = {}
+        for result, origin in list(self.copy_origins.items()):
+            if self.kernel_of.get(result) is None:
+                del self.copy_origins[result]
+                continue
+            by_origin.setdefault(origin, []).append(result)
+        return [
+            (kept, dropped)
+            for results in by_origin.values()
+            for kept in results
+            for dropped in results
+            if kept is not dropped
+        ]
+
+    def _rejoined(self, kept, dropped):
+        """Have the readers of copy result ``dropped`` read ``kept``, another
+        copy of the same value, reshaped; erase the copy nothing
+        reads then, and merge the kernel holding ``kept`` with the one
+        holding the readers (``_merged``).  Refused, the model is put back
+        as it was.  Returns whether the merge was adopted, or ``None`` when
+        the pair is not one to try."""
+        first, second = self.kernel_of[kept], self.kernel_of[dropped]
+        if (
+            first is second
+            or (first, second, "rejoin") in self.refused
+            or first in self.pinned
+            or second in self.pinned
+            or kept.value.numel() != dropped.value.numel()
+            or kept.value.dtype != dropped.value.dtype
+            or any(self.kernel_of.get(u) is not second for u in dropped.users)
+        ):
+            return None
+        graph = self.model.graph
+        position = {node: index for index, node in enumerate(graph.nodes)}
+        if any(position[user] < position[kept] for user in dropped.users):
+            return None
+        before = list(second.nodes)
+        with graph.inserting_after(kept):
+            view = graph.call_function(
+                _RESHAPE, (kept, list(dropped.value.shape))
+            )
+        view.meta["dtype"] = dropped.meta.get("dtype")
+        propagate_shape(view)
+        self.order[view] = (self.order[kept] + self.order[view.next]) / 2
+        dropped.replace_all_uses_with(view)
+        erased = self._erase_dead_copy(dropped, second)
+        connectors = self._connectors_of_pair(first, second)
+        merged = self._merged((first, second), (connectors,))
+        if merged is not None:
+            self._adopt(merged)
+            return True
+        remap = {}
+        for record in reversed(erased):
+            remap[record["node"]] = self._recreate(record, remap)
+        view.replace_all_uses_with(remap[dropped])
+        self._erase(view)
+        second.nodes = [remap.get(node, node) for node in before]
+        for node in second.nodes:
+            self.kernel_of[node] = second
+        self.copy_origins[remap[dropped]] = self.copy_origins.pop(dropped)
+        self.refused.add((first, second, "rejoin"))
+        return False
+
+    def _connectors_of_pair(self, first, second):
+        """Every connector through which one of ``first`` and ``second``
+        reads the other (``_reading_kernels``), in program order."""
+        found = {}
+        for one, other in ((first, second), (second, first)):
+            for node in one.nodes:
+                path = self._reading_kernels(node).get(other)
+                if path:
+                    found.update(dict.fromkeys(path))
+        return tuple(sorted(found, key=self.order.__getitem__))
+
+    def _erase_dead_copy(self, result, kernel):
+        """Erase copy ``result``, which nothing reads, and what fed only
+        it: its nodes in ``kernel`` and the views and moves no kernel holds
+        that ``_duplicate`` made for its operands.  Returns the records
+        (``_erased_record``) in the order erased."""
+        erased, stack = [], [result]
+        while stack:
+            node = stack.pop()
+            if node.users or node not in self.order:
+                continue
+            owner = self.kernel_of.get(node)
+            outside_move = owner is None and _is_load_chain_node(node)
+            if owner is not kernel and not outside_move:
+                continue
+            erased.append(self._erased_record(node))
+            stack += node.all_input_nodes
+            self._erase(node)
+        return erased
+
     def take_host_cats(self):
         """Have a kernel reading each ``cat`` no kernel holds take it, so
         the kernel loads the cat's pieces into its buffer by DMA and no
@@ -4110,7 +4487,9 @@ class _Grouping:
         kernel computing all its pieces, which then stores each piece to
         its run of the cat (``split_at_cat``).
 
-        The readers are tried in program order, the first whose kernel
+        A cat several kernels read is first offered to all of them, each
+        loading the pieces into a copy of its own (``_take_cat_copies``).
+        Else the readers are tried in program order, the first whose kernel
         with the cat passes the structural checks and has a tiling taking
         it, then the pieces' kernel (``_pieces_kernel``); each refusal is
         recorded.  A cat none of them takes, or whose dtype no unit takes
@@ -4129,7 +4508,7 @@ class _Grouping:
             and node not in self.kernel_of
         ]
         for cat in cats:
-            if any(
+            if self._take_cat_copies(cat) or any(
                 self._take_cat(cat, *taker) for taker in self._cat_offers(cat)
             ):
                 taken = True
@@ -4185,19 +4564,19 @@ class _Grouping:
         that no kernel holds, so its store writes each tile where the moved
         value holds it and no host op copies the value (fusion README,
         Layout ops, Stores), on a target whose store moves data
-        (``moving_stores``): of each chain of views and permutes from the
-        value (``_stored_moves``), the longest part that ends at a permute
-        and that the kernel keeps, alike chains (one move read twice, as a
-        cache write and an output) taken together.  The chains are what
-        the consumers left on the host: a kernel reading a move takes it in
-        its load first (``take_views``), so a chain here is read only by
-        writes into a buffer, the program's output, host ops or kernels
-        whose loads refused it.  A part a cat reads that ``take_host_cats``
-        has yet to offer to a kernel is left to that cat's reader
-        (``_read_by_unoffered_cat``).  Run after the loads take their
-        moves, so the merges price each kernel with its store, and again
-        after the merges and the cat round, for the kernels they made and
-        the chains they left.
+        (``moving_stores``): of each chain of views, slices and permutes
+        from the value (``_stored_moves``), the longest part that ends at a
+        slice or a permute and that the kernel keeps, alike chains (one
+        move read twice, as a cache write and an output) taken together.
+        The chains are what the consumers left on the host: a kernel
+        reading a move takes it in its load first (``take_views``), so a
+        chain here is read only by writes into a buffer, the program's
+        output, host ops or kernels whose loads refused it.  A part a cat
+        reads that ``take_host_cats`` has yet to offer to a kernel is left
+        to that cat's reader (``_read_by_unoffered_cat``).  Run after the
+        loads take their moves, so the merges price each kernel with its
+        store, and again after the merges and the cat round, for the
+        kernels they made and the chains they left.
 
         A view of the part that a node outside it also reads is copied for
         the kernel (``_own_views``), so that reader keeps it.  Another
@@ -4256,11 +4635,11 @@ class _Grouping:
 
     def _stored_moves(self, kernel):
         """The chains no kernel holds behind the values ``kernel``
-        computes: views and permutes from a reader of such a value, each
-        read by the next, holding a permute that moves elements
-        (``is_data_move``).  A chain goes on past a node only to one of its
-        readers: the only one, or any of a view's, which ``_own_views``
-        copies for the chain.
+        computes: views, slices and permutes from a reader of such a value,
+        each read by the next, holding a slice or a permute that moves
+        elements (``is_data_move``).  A chain goes on past a node only to
+        one of its readers: the only one, or any of a view's, which
+        ``_own_views`` copies for the chain.
 
         Returns:
             The chains, each a list, its first node first, in lists of
@@ -4270,7 +4649,7 @@ class _Grouping:
 
         def holds(node):
             return node not in self.kernel_of and (
-                op_name(node) == "permute" or is_view(node)
+                op_name(node) == "permute" or is_view(node) or is_window(node)
             )
 
         chains = []
@@ -4279,7 +4658,11 @@ class _Grouping:
             chain = pending.pop()
             if not holds(chain[-1]):
                 chain.pop()
-            elif len(chain[-1].users) == 1 or is_view(chain[-1]):
+            elif (
+                len(chain[-1].users) == 1
+                or is_view(chain[-1])
+                or is_window(chain[-1])
+            ):
                 onward = [chain + [user] for user in chain[-1].users]
                 if any(holds(path[-1]) for path in onward):
                     pending += onward
@@ -4488,13 +4871,16 @@ class _Grouping:
     def _recreate(self, record, remap):
         """Make the node ``record`` (``_erased_record``) describes again,
         its operands read through ``remap`` (the nodes made again so far),
-        right behind its first operand, and restore the grouping's records
-        of it.  Returns the new node."""
+        right behind the latest of its operands, and restore the grouping's
+        records of it.  Returns the new node."""
         args, kwargs = torch.fx.map_arg(
             (record["args"], record["kwargs"]), lambda a: remap.get(a, a)
         )
-        # A view or a move: its first operand is the value it reads.
-        with self.model.graph.inserting_after(args[0]):
+        operands = []
+        torch.fx.map_arg((args, kwargs), operands.append)
+        position = {n: i for i, n in enumerate(self.model.graph.nodes)}
+        latest = max(operands, key=position.__getitem__)
+        with self.model.graph.inserting_after(latest):
             node = self.model.graph.call_function(
                 record["target"], args, kwargs
             )
@@ -4536,20 +4922,27 @@ class _Grouping:
         )
 
     def _own_views(self, part):
-        """``part``, a chain of views and permutes a kernel takes behind its
-        value, with each view a node outside it also reads copied for it:
-        the copy stands right behind its original, and the nodes of the
-        part read the copy.
+        """``part``, a chain of views, slices and permutes a kernel takes
+        behind its value, with each view or slice that the part and a node
+        outside it both read copied for it: the copy stands right behind
+        its original, and the nodes of the part read the copy.
 
         Returns:
             ``(part, copies)``: the kernel's part, and ``(original, copy)``
-            per view copied.
+            per view or slice copied.
         """
         inside = set(part)
         graph = self.model.graph
         remap, copies = {}, []
         for node in part:
-            if not is_view(node) or set(node.users) <= inside:
+            # The part's end is read outside alone: its readers read what
+            # the kernel stores.
+            users = set(node.users)
+            if (
+                not (is_view(node) or is_window(node))
+                or users <= inside
+                or not users & inside
+            ):
                 continue
             with graph.inserting_after(node):
                 copy = graph.node_copy(node, lambda arg: remap.get(arg, arg))
@@ -4577,6 +4970,100 @@ class _Grouping:
         self._adopt(kernel)
         return True
 
+    def _take_cat_copies(self, cat):
+        """Try to have each kernel reading ``cat`` take a copy of it of its
+        own, so every reader loads the pieces into its own buffer and no
+        host op joins them; returns whether they did, the refusal recorded
+        otherwise.  A cat is no op, so a copy costs no compute: each reader
+        loads the pieces in place of the joined value.
+
+        Offered when two or more kernels read the cat and each node
+        reading it belongs to the connectors of one kernel alone.  Each
+        reader with its copy must pass ``_cat_taken``, and all of them
+        together are ruled as one merge against the readers apart and the
+        host copies of the cat and their connectors (``_take_refusal``'s
+        rule over the sum).  A refusal takes the copies out again, and the
+        readers are then offered the cat one by one.
+        """
+        sites, paths = {}, {}
+        for node, path in self._cat_takers(cat):
+            kernel = self.kernel_of[node]
+            site = path[0] if path else node
+            if sites.setdefault(site, kernel) is not kernel:
+                return False
+            paths.setdefault(kernel, []).extend(path)
+        if len(paths) < 2 or set(sites) != set(cat.users):
+            return False
+        graph = self.model.graph
+        readers = list(paths)
+        cats, made = {readers[0]: cat}, []
+        for reader in readers[1:]:
+            with graph.inserting_after(cat):
+                copy = graph.node_copy(cat)
+            copy.meta = dict(cat.meta)
+            set_node_value(copy, cat.value)
+            self.order[copy] = (self.order[cat] + self.order[copy.next]) / 2
+            self.record.stands_for[copy] = cat
+            made.append(copy)
+            cats[reader] = copy
+            for site, owner in sites.items():
+                if owner is reader:
+                    site.replace_input_with(cat, copy)
+        taken, failure = [], None
+        for reader in readers:
+            path = list(dict.fromkeys(paths[reader]))
+            kernel, failure = self._cat_taken(cats[reader], reader, path)
+            if failure is not None:
+                break
+            taken.append(kernel)
+        if failure is None:
+            failure = self._copies_refusal(cat, readers, taken, paths)
+        if failure is not None:
+            for site in sites:
+                for copy in made:
+                    site.replace_input_with(copy, cat)
+            for copy in reversed(made):
+                self.record.stands_for.pop(copy, None)
+                self._erase(copy)
+            self._record_failure((cat.name,), _COPY_SIDE, failure)
+            return False
+        for kernel in taken:
+            self._adopt(kernel)
+        return True
+
+    def _copies_refusal(self, cat, readers, taken, paths):
+        """Why the kernels ``taken``, each of ``readers`` with its copy of
+        ``cat`` and its connectors ``paths`` taken, do not stay, as
+        ``(check, detail, not_built)``; ``None`` when they do.  They are
+        ruled as one take (``_take_refusal``): against the readers apart,
+        charged the host copies of the cat and of the connectors they did
+        not hold."""
+        if any(self.search(reader) is None for reader in readers):
+            return None
+        host = [cat] + [
+            node
+            for reader in readers
+            for node in dict.fromkeys(paths[reader])
+            if node not in reader.nodes
+        ]
+        merged = _summed_cost([kernel.result.cost for kernel in taken])
+        apart = _summed_cost(
+            [reader.result.cost for reader in readers]
+            + [_host_copy_cost(host, self.tiler.config)]
+        )
+        if self.benchmark:
+            refusal = self._merge_rule(merged, apart, None)
+            return None if refusal is None else (*refusal, False)
+        if merged.dram_bytes <= apart.dram_bytes:
+            return None
+        return (
+            "DRAM",
+            f"taken, they move {merged.dram_bytes:.0f} DRAM bytes, more than "
+            f"the {apart.dram_bytes:.0f} the readers and the host ops move "
+            "apart (decided: owner, unpriced merges by DRAM)",
+            False,
+        )
+
     def _cat_taken(self, cat, reader, path):
         """``reader`` with ``cat`` and the connectors ``path`` taken
         (``_take_cat``), neither adopted nor recorded.
@@ -4601,7 +5088,11 @@ class _Grouping:
         if failure is not None:
             return None, failure
         kernel = _Kernel(nodes, trial=trial)
-        refusal = self._take_refusal(kernel, [reader], [cat, *path])
+        # Apart, the connectors the reader already holds are its load's
+        # moves, no host copies.
+        held = set(reader.nodes)
+        taken = [node for node in [cat, *path] if node not in held]
+        refusal = self._take_refusal(kernel, [reader], taken)
         if refusal is not None:
             return None, (*refusal, False)
         return kernel, None
@@ -4655,17 +5146,28 @@ class _Grouping:
             members = [n.name for n in kernel.members]
             node = kernel.trial
             if len(kernel.nodes) > 1:
-                self._read_input_views_outside(kernel.nodes)
+                # A multi-output op's picks join its group, as a merge
+                # takes them: the group returns each picked tensor, so a
+                # result normalization reshapes is restored by a new view,
+                # never by a pick of the graph taking another shape.
+                nodes = sorted(
+                    set(kernel.nodes) | set(self._getitems(kernel.nodes)),
+                    key=self.order.__getitem__,
+                )
+                self._read_input_views_outside(nodes)
                 before = set(model.graph.nodes)
-                results = self._results(kernel.nodes)
-                readers = _readers_outside(results, kernel.nodes)
+                results = self._results(nodes)
+                readers = _readers_outside(results, nodes)
                 node = create_and_insert_subgraph(
-                    list(kernel.nodes),
+                    nodes,
                     model,
                     normalization=_normalization_of(kernel.trial),
                     results=results,
                 )
                 _record_stand_ins(readers, set(results), self.record.stands_for)
+                # The call stands where the group's last node stood, so a
+                # node placed beside it later is numbered off its place.
+                self.order[node] = self.order[nodes[-1]]
                 made = set(model.graph.nodes) - before - {node}
                 queue += self._offer_moved_out(made, kernel, committed)
                 if LINKED_RESULTS_META in kernel.trial.meta:

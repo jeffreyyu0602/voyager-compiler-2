@@ -20,7 +20,7 @@ import math
 import operator
 
 from voyager_compiler.codegen.tiling.loop_space import gemm_batch_and_rows
-from voyager_compiler.codegen.tiling.pass_list import OutputSpec
+from voyager_compiler.codegen.tiling.pass_list import OutputSpec, entry_steps
 from voyager_compiler.codegen.tiling.runtime_model import (
     GridTiling,
     Loop,
@@ -195,6 +195,18 @@ def block_transfers(spans, grid):
     return math.prod(grid[:inner]) * max(1, grid[inner] // spans[inner])
 
 
+def _stepped_dims(spec, grid):
+    """The grid dims of more than one step the blocks of ``spec`` follow,
+    over all its dims (``entry_steps``)."""
+    repeat = getattr(spec, "repeat", None) or (1,) * len(spec.index_map)
+    return [
+        g
+        for entry, held in zip(spec.index_map, repeat)
+        for g, _ in entry_steps(entry, held, grid)
+        if grid[g] > 1
+    ]
+
+
 def _guard_dims(guards):
     """The grid dims ``Pass.guards`` name."""
     return {
@@ -228,7 +240,7 @@ def store_guards(spec, guards, grid):
             tile that finishes on a step its pass does not run on, whose
             store is not built.
     """
-    stepped = [g for g in spec.index_map if g is not None and grid[g] > 1]
+    stepped = _stepped_dims(spec, grid)
     guarded = [d for d in _guard_dims(guards) if grid[d] > 1]
     if all(d > g for d in guarded for g in stepped):
         return ()
@@ -261,11 +273,11 @@ def revisit_guards(spec, grid):
         ``Pass.guards``-style ``(dim, last index, operator.eq)`` for each
         such dim of more than one step; ``()`` when there is none.
     """
-    stepped = [g for g in spec.index_map if g is not None and grid[g] > 1]
+    stepped = _stepped_dims(spec, grid)
     return tuple(
         (d, grid[d] - 1, operator.eq)
         for d in range(max(stepped, default=0))
-        if grid[d] > 1 and d not in spec.index_map
+        if grid[d] > 1 and d not in stepped
     )
 
 
@@ -285,8 +297,9 @@ def buffer_transfers(spec, grid):
     )
     spans = {
         grid_dim: held
-        for grid_dim, held, skipped in zip(spec.index_map, repeat, broadcast)
-        if grid_dim is not None and not skipped
+        for entry, repeat_of, skipped in zip(spec.index_map, repeat, broadcast)
+        if not skipped
+        for grid_dim, held in entry_steps(entry, repeat_of, grid)
     }
     return block_transfers(spans, grid)
 

@@ -23,6 +23,7 @@ from voyager_compiler.codegen.node_info import (
     FLASH_ATTENTION_OPS,
     gemm_layout,
     is_nop,
+    is_per_tensor_qdq,
     is_prunable_op,
     is_relayout_op,
     op_name,
@@ -178,12 +179,32 @@ def slice_split_pieces(model: GraphModule) -> None:
     split's operand it is: its extent along the split dim, starting at the
     sum of the extents ahead of it.  A piece is then a data move like any
     slice, which its reader's load does (``fuse_kernels``) or view lowering
-    folds into a window of the operand."""
+    folds into a window of the operand.
+
+    A linear's result cut into equal pieces along its features (the last
+    dim) through a per-tensor dequantize (``is_per_tensor_qdq``) the split
+    alone reads has each piece cut from the linear's result and then
+    dequantized, which a per-tensor dequantize allows, as it computes each
+    element from its input's element alone: the linear is then read by
+    slices alone, as it must be to stack its pieces (``fuse_kernels``).
+    Any other dequantize stays whole, so the GEMM it reads may apply it to
+    each partial sum along K."""
     graph = model.graph
     for split in graph.find_nodes(op="call_function", target=_SPLIT):
         source = split.args[0]
         dim = get_arg_value(split, 2, "dim", 0) % source.value.dim()
         extents = [piece.shape[dim] for piece in split.value]
+        dequantize = None
+        if (
+            source.target is _DEQUANTIZE
+            and is_per_tensor_qdq(source)
+            and len(source.users) == 1
+            and isinstance(source.args[0], Node)
+            and is_linear(source.args[0])
+            and dim == source.value.dim() - 1
+            and len(set(extents)) == 1
+        ):
+            dequantize, source = source, source.args[0]
         for piece in list(split.users):
             index = piece.args[1] % len(extents)
             start = sum(extents[:index])
@@ -191,11 +212,25 @@ def slice_split_pieces(model: GraphModule) -> None:
                 window = graph.call_function(
                     _SLICE, (source, dim, start, start + extents[index])
                 )
-            window.meta = dict(piece.meta)
-            propagate_shape(window)
-            piece.replace_all_uses_with(window)
+                if dequantize is None:
+                    window.meta = dict(piece.meta)
+                    cut = window
+                else:
+                    if "dtype" in source.meta:
+                        window.meta["dtype"] = source.meta["dtype"]
+                    propagate_shape(window)
+                    cut = graph.call_function(
+                        _DEQUANTIZE,
+                        (window, *dequantize.args[1:]),
+                        dict(dequantize.kwargs),
+                    )
+                    cut.meta = dict(piece.meta)
+            propagate_shape(cut)
+            piece.replace_all_uses_with(cut)
             graph.erase_node(piece)
         graph.erase_node(split)
+        if dequantize is not None:
+            graph.erase_node(dequantize)
     graph.lint()
     model.recompile()
 

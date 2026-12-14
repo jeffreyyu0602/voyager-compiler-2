@@ -14,6 +14,7 @@ default) to price every merge.
 """
 
 import json
+import math
 import operator
 import re
 from dataclasses import dataclass, field
@@ -582,10 +583,33 @@ def _load_of(spec, source, grid):
         None if grid_dim is None or broadcast else grid_dim
         for grid_dim, broadcast in zip(spec.index_map, spec.is_broadcast)
     )
-    blocks = [
-        1 if span is None else -(-grid[span] // held)
-        for span, held in zip(spans, repeat)
+    # A dim following several grid dims steps through their flattened
+    # index.
+    steps = [
+        (
+            1
+            if span is None
+            else (
+                math.prod(grid[g] for g in span)
+                if isinstance(span, tuple)
+                else grid[span]
+            )
+        )
+        for span in spans
     ]
+    # A load guarded to some steps of a grid dim (``InputSpec.guards``)
+    # walks only those.
+    for position, span in enumerate(spans):
+        if isinstance(span, int) and any(d == span for d, _, _ in spec.guards):
+            steps[position] = sum(
+                all(
+                    test(g, value)
+                    for d, value, test in spec.guards
+                    if d == span
+                )
+                for g in range(grid[span])
+            )
+    blocks = [-(-count // held) for count, held in zip(steps, repeat)]
     shape = tuple(tensor.shape)
     stated = None
     if spec.bounds is not None:
@@ -643,10 +667,11 @@ def created_ops(graph_module, graph):
     return found
 
 
-def loaded_pads(graph_module):
-    """The graph's constant pads each kernel of grouped ``graph_module``
-    holds, which its loads do, by kernel name: named by the graph op each
-    copies (``meta[ORIGIN_META]``, ``mark_origins``)."""
+def held_ops(graph_module, kind):
+    """The graph's ops of short name ``kind`` each kernel of grouped
+    ``graph_module`` holds, by kernel name: named by the graph op each
+    copies (``meta[ORIGIN_META]``, ``mark_origins``).  A kernel's loads do
+    the constant pads it holds, its stores the slices behind its values."""
     found = {}
     for node in _kernel_nodes(graph_module):
         submodule = node.meta.get("submodule")
@@ -655,7 +680,7 @@ def loaded_pads(graph_module):
             member.meta[ORIGIN_META]
             for member in members
             if member.op == "call_function"
-            and short_name(member.target) == "constant_pad_nd"
+            and short_name(member.target) == kind
             and ORIGIN_META in member.meta
         }
     return found
@@ -765,7 +790,9 @@ class PatternRun:
             outside every kernel (a stacked linear's part), by the op's
             name (``replaced_in``).
         pads: The graph's constant pads each kernel's loads do, by kernel
-            name (``loaded_pads``).
+            name (``held_ops``).
+        slices: The graph's slices each kernel holds, by kernel name
+            (``held_ops``).
         kernels: ``kernels.json``'s kernels, in program order.
         traffic: Each kernel's ``(bytes read, bytes written)`` in DRAM, as
             the estimator counts the built program's DMAs.
@@ -786,6 +813,7 @@ class PatternRun:
     copied_from: dict
     replaced_in: dict
     pads: dict
+    slices: dict
     kernels: list
     traffic: dict
     schedule: object
@@ -899,7 +927,8 @@ def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
         captured["created"] = created_ops(model, captured["graph"])
         captured["copied_from"] = copied_from(model, captured["graph"])
         captured["replaced_in"] = replaced_in(model, captured["record"])
-        captured["pads"] = loaded_pads(model)
+        captured["pads"] = held_ops(model, "constant_pad_nd")
+        captured["slices"] = held_ops(model, "slice")
         return captured["record"]
 
     with torch.no_grad():
@@ -951,6 +980,7 @@ def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
         copied_from=captured["copied_from"],
         replaced_in=captured["replaced_in"],
         pads=captured["pads"],
+        slices=captured["slices"],
         kernels=kernels["kernels"],
         traffic={
             row.kernel: (row.read_bytes, row.write_bytes)

@@ -547,8 +547,9 @@ def expected_traffic(run, kernel):
     does read through (``PatternRun.pads``), read once per element order its
     views read it in (the views of one order together at most all of it), only
     the part a slice lifted onto it keeps (``_lifted_slices``), each result
-    written once.  A lookup table its op reads (``NodeView.tables``) is held by
-    the unit, not loaded."""
+    written once, through the slices its store does (``_written_bytes``).  A
+    lookup table its op reads (``NodeView.tables``) is held by the unit, not
+    loaded."""
     members = set(kernel["ops"])
     pads = run.pads.get(kernel["name"], set())
     lifted = _lifted_slices(run, members)
@@ -575,13 +576,24 @@ def expected_traffic(run, kernel):
         )
         for (source, _), views in elements.items()
     )
+    slices = run.slices.get(kernel["name"], set())
     written = sum(
-        _bytes(run.graph.nodes[value])
+        _written_bytes(run, value, slices)
         for member in kernel["ops"]
         for value in _results_of(run, member)
         if _leaves(run, value, members)
     )
     return read, written
+
+
+def _written_bytes(run, value, slices):
+    """The bytes a kernel writes of result ``value``: of the slices of it
+    the kernel holds (``slices``), which its store does, when they are all
+    its readers; else of the whole value."""
+    readers = run.graph.readers(value)
+    if value in run.graph.results or not readers or set(readers) - slices:
+        return _bytes(run.graph.nodes[value])
+    return sum(_bytes(run.graph.nodes[reader]) for reader in readers)
 
 
 def _tile_bytes(load, block):

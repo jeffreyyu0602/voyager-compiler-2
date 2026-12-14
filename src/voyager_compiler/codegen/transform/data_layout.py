@@ -1339,7 +1339,7 @@ def _view_nodes(reader: _Reader) -> List[Node]:
 def _erase_unread(readers: List[_Reader]) -> None:
     """Erase the views and constants of ``readers`` no op reads any more,
     and drop a constant no ``get_attr`` of its graph reads from the graph
-    module (``_drop_constant``)."""
+    module (``drop_constant``)."""
     erased = set()
     for reader in readers:
         nodes = [] if reader.view is None else _view_nodes(reader)
@@ -1348,10 +1348,10 @@ def _erase_unread(readers: List[_Reader]) -> None:
                 reader.graph.graph.erase_node(node)
                 erased.add(node)
         if reader.constant in erased:
-            _drop_constant(reader.graph, reader.constant.target)
+            drop_constant(reader.graph, reader.constant.target)
 
 
-def _drop_constant(graph: GraphModule, target: str) -> None:
+def drop_constant(graph: GraphModule, target: str) -> None:
     """Delete ``graph``'s attribute ``target`` once no ``get_attr`` reads
     it, with each module on its path it leaves empty, so the graph holds
     the tensor no more and the module's name is free again for the nodes

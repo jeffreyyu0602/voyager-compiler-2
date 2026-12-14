@@ -15,13 +15,25 @@ A vector or pool kernel holding a cat has two ways to join it
 the ops read whole.  The split runs more passes, the join needs a tile
 holding the whole joined dim.  Its grid search takes one placement per
 tiling, the faster one's.
+
+A kernel whose vector passes write over the value they read has two ways to
+run them (``Planner.staged``): each such pass writes a second tile, which
+keeps the pass at its lane rate, or the tile it reads, at half that rate
+but without the second tile, so a larger tiling may fit.
 """
 
 import math
 from collections import Counter
 from dataclasses import dataclass
 
-from voyager_compiler.codegen.tiling import GridSpace, OpModel, Placement
+from voyager_compiler.codegen.tiling import (
+    CannotFuse,
+    GridSpace,
+    OpModel,
+    Placement,
+    ScratchSpec,
+    kernel_buffers,
+)
 
 
 @dataclass(frozen=True)
@@ -45,25 +57,33 @@ class PassListChoice(OpModel):
 
     Attributes:
         models: The op models; the first's planner is ``make_passes``, and
-            they share its space, key, grid limits and constraint.
+            they share its space, key, grid limits, constraint and batch
+            splits.
+        quiet: How many of the last models are lists writing in place
+            what the first stages: asked only on a tiling whose first list
+            stages a pass, they leave their refusals out of ``refused`` and
+            their bounds out of ``bound``.
     """
 
-    def __init__(self, models):
+    def __init__(self, models, quiet=0):
         first = models[0]
         self.models = tuple(models)
+        self.quiet = quiet
         self.space = first.space
         self.key = first.key
         self.make_passes = first.make_passes
         self.limits = first.limits
         self.constraint = first.constraint
+        self.batch_splits = first.batch_splits
         self._refused = Counter()
+        self._not_built = set()
 
     @property
     def refused(self):
-        """The models' refusals and the choice's own, summed; ``None``
-        before the first."""
+        """The models' refusals and the choice's own, summed, but the
+        ``quiet`` models'; ``None`` before the first."""
         total = Counter(self._refused)
-        for model in self.models:
+        for model in self._heard():
             total.update(model.refused or {})
         return total or None
 
@@ -74,19 +94,38 @@ class PassListChoice(OpModel):
         for model in self.models:
             model.refused = None
 
-    def refuse(self, limit):
+    @property
+    def not_built(self):
+        """The limits of ``refused`` that name a kernel the compiler does
+        not build yet, the models' and the choice's own; ``None`` before
+        the first."""
+        found = set(self._not_built)
+        for model in self._heard():
+            found |= model.not_built or set()
+        return found or None
+
+    def _heard(self):
+        """The models whose refusals ``refused`` counts."""
+        return self.models[: len(self.models) - self.quiet]
+
+    def refuse(self, limit, not_built=False):
         self._refused[limit] += 1
+        if not_built:
+            self._not_built.add(limit)
         return None
 
     def bound(self, tiling):
-        """The lower of the models' bounds; ``None`` when no model has a
-        pass list for ``tiling``.
+        """The lower of the models' bounds, but the ``quiet`` ones', which
+        load, store and run their passes no faster; ``None`` when no model
+        has a pass list for ``tiling``.
 
         Raises:
             RuntimeError: Two pass lists move different DRAM bytes, which
                 they cannot: they load and store the same tiles.
         """
-        bounds = [b for m in self.models if (b := m.bound(tiling)) is not None]
+        bounds = [
+            b for m in self._heard() if (b := m.bound(tiling)) is not None
+        ]
         if not bounds:
             return None
         if len({b.dram_bytes for b in bounds}) > 1:
@@ -98,9 +137,15 @@ class PassListChoice(OpModel):
 
     def fit(self, tiling):
         """Each model's placements of ``tiling``, as ``ChosenPlacement``s;
-        in a grid space only the fastest.  ``None`` when none fits."""
+        in a grid space only the fastest.  ``None`` when none fits.  The
+        ``quiet`` models are asked only when the first model's list stages
+        a pass (``ScratchSpec.staging_of``): on any other tiling the list
+        writing in place is that list."""
+        models = self.models
+        if self.quiet and not self._stages(tiling):
+            models = self._heard()
         chosen = []
-        for index, model in enumerate(self.models):
+        for index, model in enumerate(models):
             fitted = model.fit(tiling)
             if fitted is None:
                 continue
@@ -116,6 +161,18 @@ class PassListChoice(OpModel):
         if isinstance(self.space, GridSpace):
             return self._fastest(tiling, chosen)
         return chosen[0] if len(chosen) == 1 else tuple(chosen)
+
+    def _stages(self, tiling):
+        """Whether the first model's list of ``tiling`` holds a stage
+        buffer; ``False`` when it has none."""
+        try:
+            passes = self.make_passes(tiling)
+        except CannotFuse:
+            return False
+        return any(
+            isinstance(spec, ScratchSpec) and spec.staging_of is not None
+            for spec in kernel_buffers(passes)
+        )
 
     def _fastest(self, tiling, placements):
         """Of ``placements``, the one priced fastest under ``tiling``, the
