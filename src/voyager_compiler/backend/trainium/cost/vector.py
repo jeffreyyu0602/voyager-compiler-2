@@ -37,8 +37,8 @@ from voyager_compiler.codegen.tiling import (
     InputSpec,
     OpModel,
     OutputSpec,
-    buffer_transfers,
     kernel_buffers,
+    slotted_transfers,
 )
 from voyager_compiler.codegen.node_info import is_pooling, op_name
 from voyager_compiler.shape_prop import get_arg_value
@@ -429,16 +429,20 @@ def _reads(planner, tile, values):
     return reads
 
 
-def _moves(passes, grid):
+def _moves(passes, grid, slots):
     """``(spec, transfers)`` of each buffer the sweep of ``grid`` moves
-    for a kernel with pass list ``passes``, the results first."""
+    for a kernel with pass list ``passes``, its buffers at ``slots`` slots
+    each by name (``slotted_transfers``), the results first."""
     moved = [
         spec
         for spec in kernel_buffers(passes)
         if isinstance(spec, (InputSpec, OutputSpec))
     ]
     moved.sort(key=lambda spec: isinstance(spec, InputSpec))
-    return [(spec, buffer_transfers(spec, grid)) for spec in moved]
+    return [
+        (spec, slotted_transfers(spec, grid, slots[spec.name]))
+        for spec in moved
+    ]
 
 
 def _output_tile(passes):
@@ -518,7 +522,8 @@ class TrainiumVector(OpModel):
             tuple(spec.tile_sizes) not in layouts
             and cuts_rows_mid_row(tuple(spec.tile_sizes))
             and not planner.rows_one_stride_apart(spec)
-            for spec, _ in _moves(passes, grid)
+            for spec in kernel_buffers(passes)
+            if isinstance(spec, (InputSpec, OutputSpec))
         ):
             return self.refuse(ROW_RUNS_LIMIT)
         return place(self, passes, grid, parts, spread)
@@ -595,7 +600,7 @@ class TrainiumVector(OpModel):
         planner = self.make_passes
         passes = planner(tiling)
         grid = planner.tile(tiling).grid
-        moves = _moves(passes, grid)
+        moves = _moves(passes, grid, placement.slots)
         layouts = channel_layouts(passes)
         rows, cols = max(
             (layout_rows_cols(spec.tile_sizes, layouts) for spec, _ in moves),
@@ -695,7 +700,7 @@ class TrainiumPool(OpModel):
             for engine in target_engines(op.target)
         ]
         busy.update(model.passes_busy(behind, rows, cols))
-        moves = _moves(passes, grid)
+        moves = _moves(passes, grid, placement.slots)
         stores = sum(
             count for spec, count in moves if isinstance(spec, OutputSpec)
         )

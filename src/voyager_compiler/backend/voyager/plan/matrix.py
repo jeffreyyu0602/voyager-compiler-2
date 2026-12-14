@@ -48,7 +48,6 @@ from voyager_compiler.codegen.tiling import (
     TileConstraint,
     assign_axes,
     entry_axis,
-    gemm_batch,
     l3_order,
     load_moves,
     matrix_axes,
@@ -1028,14 +1027,6 @@ class MatrixPlanner(Planner):
             (0, grid_n, grid_y, grid_x, 4),
             grid,
         )
-
-    def looped_batch(self):
-        """The batch elements the builder loops the matrix op's mapping
-        over, one per grid step: a GEMM's batch dims (``gemm_batch``), a
-        conv's images (its mapping holds one image, ``MatrixLayer``)."""
-        if self.conv:
-            return self._conv_geometry()[0][0]
-        return gemm_batch(self.anchor)
 
     # ------------------------------------------------------------------
     # The operands' tiles

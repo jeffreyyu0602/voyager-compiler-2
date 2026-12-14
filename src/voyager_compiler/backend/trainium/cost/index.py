@@ -16,7 +16,7 @@ from voyager_compiler.codegen.tiling import (
     CannotFuse,
     Cost,
     OpModel,
-    buffer_transfers,
+    slotted_transfers,
 )
 
 from ..hardware import moved_bytes, place, spec_bits
@@ -88,8 +88,8 @@ class TrainiumGather(OpModel):
         steps = math.prod(grid)
         latency = steps * step + model.config.dram_access_latency
         moves = [
-            (positions, buffer_transfers(positions, grid)),
-            (out, buffer_transfers(out, grid)),
+            (spec, slotted_transfers(spec, grid, placement.slots[spec.name]))
+            for spec in (positions, out)
         ]
         gathered = steps * count * math.ceil(cols * bits / 8)
         frequency = model.config.frequency

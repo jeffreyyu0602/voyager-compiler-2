@@ -49,6 +49,7 @@ from voyager_compiler.codegen.tiling import (
     OutputSpec,
     ScratchSpec,
     entry_steps,
+    held_blocks,
     kernel_buffers,
     revisit_guards,
     scratch_slot_moves,
@@ -585,7 +586,9 @@ def _step_kinds(
     ``distinct`` of each step's events (an int64 array, row-major).
     ``full_grid`` is the kernel's grid, which ``grid`` spans
     (``_grid_stretches``); a guard on a dim's last index tests ``grid``'s
-    last index.  The other arguments are ``kernel_program``'s."""
+    last index, and a held input's blocks (``held_blocks``) are over
+    ``full_grid``, whose loads and slots each copy of a stretch leaves in
+    place.  The other arguments are ``kernel_program``'s."""
     steps = math.prod(grid)
     inputs = _tiled_inputs(passes, order)
     outputs = _outputs(passes)
@@ -621,15 +624,30 @@ def _step_kinds(
         moved = (
             _moved_bytes(spec, index, full_grid) if is_padded(spec) else None
         )
+        # A held input (``held_blocks``) loads a block on its first step in
+        # its sweep, into the slot its grid index names.
+        held = held_blocks(spec, full_grid, count)
+        if held is not None:
+            first, slot = held.loads_at(index.T), held.slot(index.T)
         copies = 0
         for position in range(min(ahead, steps) or single):
-            if position == 0 or block[position] != block[position - 1]:
-                event = ("load", spec.name, spec.name, copies % count)
+            if held is not None:
+                loads, at = first[position], int(slot[position])
+            else:
+                loads = position == 0 or block[position] != block[position - 1]
+                at = copies % count
+            if loads:
+                event = ("load", spec.name, spec.name, at)
                 if moved is not None:
                     event += (int(moved[position]),)
                 prologue.append(event)
                 copies += 1
-        if _advances_every_step(dims, grid):
+        if held is not None:
+            fetched = np.minimum(flat + ahead, steps - 1)
+            read = slot
+            load = (flat + ahead < steps) & first[fetched]
+            load_slot = slot[fetched]
+        elif _advances_every_step(dims, grid):
             read = flat % count
             load = flat + ahead < steps
             load_slot = (flat + ahead) % count

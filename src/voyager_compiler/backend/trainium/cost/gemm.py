@@ -46,6 +46,7 @@ from voyager_compiler.codegen.tiling import (
     guarded_steps,
     kernel_buffers,
     matrix_layer,
+    slotted_transfers,
 )
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value
@@ -553,9 +554,10 @@ class TrainiumMatmul(OpModel):
         busy["scalar"] += model.store_issue_ns(stores, math.prod(tile.grid))
         return busy
 
-    def moves(self, tiling):
+    def moves(self, tiling, slots):
         """``(spec, transfers)`` of each buffer the sweep of ``tiling``
-        moves, the results first."""
+        moves, its buffers at ``slots`` slots each by name
+        (``slotted_transfers``), the results first."""
         planner = self.make_passes
         grid = planner.tile(tiling).grid
         moved = [
@@ -564,7 +566,10 @@ class TrainiumMatmul(OpModel):
             if isinstance(spec, (InputSpec, OutputSpec))
         ]
         moved.sort(key=lambda spec: isinstance(spec, InputSpec))
-        return [(spec, buffer_transfers(spec, grid)) for spec in moved]
+        return [
+            (spec, slotted_transfers(spec, grid, slots[spec.name]))
+            for spec in moved
+        ]
 
     def dmas(self, tiling, moves):
         """``(ns, transfers)`` per buffer of ``moves`` as
@@ -669,7 +674,7 @@ class TrainiumGemm(TrainiumMatmul):
         price is always exact."""
         model = self.model
         frequency = model.config.frequency
-        moves = self.moves(mapping)
+        moves = self.moves(mapping, placement.slots)
         steps = math.prod(self.make_passes.tile(mapping).grid)
         compute = max(self.step_busy(mapping).values())
         latency = model.sweep_ns(
@@ -716,7 +721,7 @@ class TrainiumGemv(TrainiumMatmul):
         tile = planner.tile(tiling)
         rows, _, cols = planner.matmul_tile(tile)
         mx = mx_tiles(passes)
-        moves = self.moves(tiling)
+        moves = self.moves(tiling, placement.slots)
         busy = self.step_busy(tiling)
         dmas = self.dmas(tiling, moves)
         # The results' stores are one entry, then one per load.

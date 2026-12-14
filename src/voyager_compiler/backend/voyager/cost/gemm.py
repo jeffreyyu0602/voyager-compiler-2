@@ -33,8 +33,6 @@ from voyager_compiler.codegen.tiling import (
     Placement,
     ScratchSpec,
     WEIGHT_DIMS,
-    batch_loads,
-    buffer_transfers,
     entry_steps,
     guarded_steps,
     kernel_buffers,
@@ -42,6 +40,7 @@ from voyager_compiler.codegen.tiling import (
     l3_loads,
     l3_steps,
     matrix_layer,
+    slotted_transfers,
     tile_extent,
     window_load_guards,
     window_loaded_inputs,
@@ -338,8 +337,6 @@ class ListFacts:
         passes: The list.
         buffers: Its buffers (``kernel_buffers``).
         grid: The kernel's grid.
-        batch_grid: The grid with one tile along every dim but the batch
-            loop's, which the builder wraps the mapping in.
         rounds: Rounds the reduction is split in.
         finishing: The matrix op's pass that finishes an output tile: the
             only one, or the last round's.
@@ -387,7 +384,6 @@ class ListFacts:
     passes: tuple
     buffers: tuple
     grid: tuple
-    batch_grid: tuple
     rounds: int
     finishing: object
     role_of: dict
@@ -470,7 +466,6 @@ class RuntimeCalculator:
         sram_bandwidth: Bits a scratchpad bank's port moves per cycle.
         outlier_rate: The consumed outlier CSR's measured outlier rate, 0
             without one.
-        batch: Batch elements the builder loops outside the mapping.
         input_scale_width: Bits of an input block scale, 0 without one.
         weight_scale_width: Bits of a weight block scale, 0 without one.
         scale_block_size: Values one block scale covers, 1 without one.
@@ -485,7 +480,6 @@ class RuntimeCalculator:
     weight_dtype_width: int
     sram_bandwidth: int
     outlier_rate: float
-    batch: int
     input_scale_width: int
     weight_scale_width: int
     scale_block_size: int
@@ -1741,7 +1735,9 @@ class RuntimeCalculator:
         facts = self.facts(mapping)
         # Before the step's terms, whose bank-switch walk is the dearest
         # part of a price.
-        dram_bytes, dma_cycles, feeds = self._floor(mapping, facts)
+        dram_bytes, dma_cycles, feeds = self._floor(
+            mapping, facts, placement.slots
+        )
         floor = max(dma_cycles, feeds)
         if floor <= bound:
             floor = max(floor, self._block_floor(mapping, facts))
@@ -1756,11 +1752,12 @@ class RuntimeCalculator:
         )
         return Cost(latency, dram_bytes, timing, tuple(enumerate(passes)))
 
-    def _floor(self, mapping, facts):
-        """What does ``mapping``'s sweep cost before any step is priced?
+    def _floor(self, mapping, facts, slots):
+        """What does ``mapping``'s sweep cost before any step is priced,
+        its buffers at ``slots`` slots each, by name?
 
-        Reads the scratchpad tile and the DRAM loop order alone, so every
-        tiling sharing them has the same answer.
+        Reads the scratchpad tile, the DRAM loop order and the slots alone,
+        so every tiling sharing them has the same answer.
 
         Returns:
             ``(DRAM bytes, DMA cycles, row feeds)``: the bytes the sweep
@@ -1774,9 +1771,14 @@ class RuntimeCalculator:
         for spec in facts.buffers + window_stored_outputs(facts.passes):
             if isinstance(spec, ScratchSpec):
                 continue
-            transfers = self._transfers(mapping, spec, facts)
+            # Counted once per tiling and slot count.
+            key = (id(facts), spec.name, slots.get(spec.name, 1))
+            if key not in self.transfers_of:
+                self.transfers_of[key] = slotted_transfers(
+                    spec, facts.grid, key[2]
+                )
             moved, cycles = swept_transfers(
-                spec, transfers, facts.grid, self.config
+                spec, self.transfers_of[key], facts.grid, self.config
             )
             dram_bytes += moved
             dma_cycles += cycles
@@ -2249,24 +2251,6 @@ class RuntimeCalculator:
             },
         )
 
-    def _transfers(self, mapping, spec, facts):
-        """DMAs buffer ``spec`` makes over the sweep.  The matrix op's own
-        operands follow the mapping's loop order, the batch loop the
-        builder wraps it in included (``batch_loads``): one the mapping
-        holds whole is loaded once per run of batch elements that read
-        the same tile of it, as its spec says (``buffer_transfers`` over
-        the batch loop alone), so once in all when it broadcasts over the
-        batch.  Any other buffer, and every buffer of a mapping splitting
-        the batch around its rows (``MappingPoint.split_batch``), follows
-        the grid (``buffer_transfers``).
-        """
-        # A result stored from a window of a scratch tile has no role.
-        dims = _LOCKSTEP_DIMS.get(facts.role_of.get(spec.name))
-        if dims is None or mapping.split_batch:
-            return buffer_transfers(spec, facts.grid)
-        held_loads = buffer_transfers(spec, facts.batch_grid)
-        return batch_loads(mapping, dims, self.batch, held_loads)
-
 
 _ROLES = {role.value: role for role in Role}
 # The buffers a sparse GEMM's builder gathers the outlier CSR through: the
@@ -2336,6 +2320,8 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
         facts_of: Each tiling's ``ListFacts``, read once.
         programs_of: Each tiling's ``_KernelProgram`` under each set of
             slots.
+        transfers_of: Each tiling's DMAs of each buffer at each slot count
+            (``slotted_transfers``), counted once.
         streams_of: ``(mapping, streams(mapping))`` of the mapping priced
             last.
         vector_passes_of: The ``_step`` terms of each tiling's passes on no
@@ -2358,6 +2344,7 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
     facts_of: dict = field(default_factory=dict)
     vector_passes_of: dict = field(default_factory=dict)
     programs_of: dict = field(default_factory=dict)
+    transfers_of: dict = field(default_factory=dict)
     streams_of: tuple = (None, None)
     block_nests_of: tuple = (None, None)
 
@@ -2391,7 +2378,6 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
             weight_dtype_width=node_dtype_bits(anchor.args[1]),
             sram_bandwidth=sram_bandwidth,
             outlier_rate=outlier_rate,
-            batch=planner.looped_batch(),
             input_scale_width=node_dtype_bits(
                 anchor.kwargs.get("input_scale"), 0
             ),
@@ -2551,10 +2537,6 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
             passes=passes,
             buffers=buffers,
             grid=tile.grid,
-            batch_grid=tuple(
-                extent if grid_loops.get(grid_dim) == Loop.ON else 1
-                for grid_dim, extent in enumerate(tile.grid)
-            ),
             rounds=rounds,
             finishing=finishing,
             role_of=role_of,
@@ -2696,8 +2678,11 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
     def bound(self, mapping):
         """``OpModel.bound``: the larger of the DMA engine's busy cycles
         and the array's row feeds (``_floor``), with the sweep's DRAM
-        bytes; ``None`` when the pair has no pass list, the refusal
-        counted.  A mapping splitting the batch around its rows
+        bytes, at the slots the fit gives the inputs unless the buffers
+        do not fit (``ListFacts.slot_choices``), the most it gives: an
+        input held in fewer (``one_slot_placements``) may load more;
+        ``None`` when the pair has no pass list, the refusal counted.  A
+        mapping splitting the batch around its rows
         (``MappingPoint.split_batch``) is listed only when the rows are its
         one loop of more than one step at DRAM: the step terms price the
         mapping's own steps, which the split then walks inside a group
@@ -2714,7 +2699,9 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
             return self.refuse(
                 f"{NO_PASS_LIST}: {refusal.reason}", refusal.not_built
             )
-        dram_bytes, dma_cycles, feeds = self._floor(mapping, facts)
+        dram_bytes, dma_cycles, feeds = self._floor(
+            mapping, facts, facts.slot_choices[0]
+        )
         return Cost(max(dma_cycles, feeds), dram_bytes)
 
     def fit(self, mapping):
