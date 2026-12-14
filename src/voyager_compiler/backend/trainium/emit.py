@@ -15,7 +15,10 @@ one instruction form the builders write, and anything else raises
 Writes ``kernels.py``, ``program.py``, ``manifest.json``,
 ``predicted.json`` and ``tensors.pt`` (the references ``runtime/check.py``
 checks the kernels against: every HBM tensor as the bufferized graph
-computes it).
+computes it).  With references, a kernel holding several of the compiler's
+kernels also has each of them written alone, in ``inner_kernels.py`` and
+its step's ``inner``, for the check to grade each on the reference's
+inputs to it.
 """
 
 import hashlib
@@ -26,6 +29,9 @@ import os
 import torch
 from torch.fx import Node
 
+from .bufferize.layouts import instruction_of
+from .cost.host import HostMoves
+from .hardware import SELECTS
 from .host_program import program_source
 from .references import record
 from .writer import SCALAR_OPS, KernelWriter, fp8_format, is_on_chip
@@ -39,6 +45,10 @@ KERNELS_HEADER = (
     "import nki.language as nl\n"
 )
 MS_PER_S = 1e3
+# The file of the inner kernels of a kernel holding several of the
+# compiler's kernels (``_inner_steps``), which only ``runtime/check.py``
+# runs.
+INNER_KERNELS_FILE = "inner_kernels.py"
 # What the program does to a kernel argument NKI holds in another type
 # (``writer.NL_DTYPES``).
 KERNEL_CASTS = {
@@ -52,17 +62,30 @@ TORCH_FP8 = {4: "torch.float8_e4m3fn", 5: "torch.float8_e5m2"}
 SUBVIEW = torch.ops.voyager.subview.default
 ALLOC = torch.ops.voyager.alloc.default
 INSERT = torch.ops.voyager.insert.default
+# Host ops that only name an HBM tensor's elements anew, copying none: a
+# window, a reshape.
+HOST_VIEWS = (
+    SUBVIEW,
+    torch.ops.aten.reshape.default,
+    torch.ops.aten.view.default,
+)
 
 
 def _in_kernel(node) -> bool:
     """Whether top-level ``node`` belongs to a kernel: any node but the
     graph's inputs and output and an op on HBM tensors alone -- a window of
-    an HBM tensor or a store into one from another included."""
+    an HBM tensor or a store into one from another included, and a result
+    of such an op.  An op a builder traced as an instruction
+    (``instruction_of``, an ``iota``'s positions from no input) is the
+    kernel's."""
     if node.op in ("placeholder", "get_attr", "output"):
         return False
-    if node.op == "call_module":
+    if node.op == "call_module" or instruction_of(node) is not None:
         return True
     target = node.target
+    if target is operator.getitem and node.args[0].op != "placeholder":
+        # A result of an op of several, where that op runs.
+        return _in_kernel(node.args[0])
     if target in (SUBVIEW, INSERT):
         return any(is_on_chip(a) for a in node.all_input_nodes)
     if getattr(target, "namespace", None) == "voyager":
@@ -79,7 +102,10 @@ def _in_kernel(node) -> bool:
 
 def _steps(gm):
     """The graph's top-level nodes cut into steps, ``("kernel", nodes)`` or
-    ``("host", node)`` each, in order."""
+    ``("host", node)`` each, in order.  A view of an HBM tensor -- a window
+    or a reshape -- that no node of the kernel being gathered makes goes
+    ahead of the kernel rather than cutting it in two, and a window of one
+    it makes is part of the kernel."""
     steps, run = [], []
     for node in gm.graph.nodes:
         if _in_kernel(node):
@@ -87,13 +113,63 @@ def _steps(gm):
             continue
         if node.op != "call_function":
             continue
+        is_view = node.target in HOST_VIEWS
+        made_here = set(node.all_input_nodes) & set(run)
+        if (
+            node.target is SUBVIEW
+            and made_here
+            and not _squeezed(node)
+            and not all(_is_hbm_alloc(n) for n in run)
+            and all(_in_kernel(user) for user in node.users)
+        ):
+            # A window of an HBM tensor the kernel allocates, which only
+            # the kernel reads; one dropping dims stays the program's view.
+            # (A run of HBM allocations alone is the program's to allocate,
+            # and their windows its views.)
+            run.append(node)
+            continue
+        if is_view and not made_here:
+            steps.append(("host", node))
+            continue
         if run:
             steps.append(("kernel", run))
             run = []
         steps.append(("host", node))
     if run:
         steps.append(("kernel", run))
-    return steps
+    return [step for kind, item in steps for step in _split_allocs(kind, item)]
+
+
+def _split_allocs(kind, item):
+    """A step, its HBM allocations no node of its own reads put in a step
+    ahead of it: the program allocates them, for later kernels to write
+    (a kernel returns only what it writes)."""
+    if kind != "kernel":
+        return [(kind, item)]
+    members = set(item)
+    apart = [
+        n
+        for n in item
+        if _is_hbm_alloc(n) and not any(u in members for u in n.users)
+    ]
+    if not apart or len(apart) == len(item):
+        return [(kind, item)]
+    rest = [n for n in item if n not in apart]
+    return [("kernel", apart), ("kernel", rest)]
+
+
+def _squeezed(window):
+    """The dims ``voyager.subview`` ``window`` drops."""
+    rest = window.args[4:]
+    return list(rest[0] if rest else window.kwargs.get("squeeze_dim") or ())
+
+
+def _view_root(node):
+    """The tensor ``node`` names elements of through host views
+    (``HOST_VIEWS``), or ``node`` itself."""
+    while node.op == "call_function" and node.target in HOST_VIEWS:
+        node = node.args[0]
+    return node
 
 
 def _is_hbm_alloc(node) -> bool:
@@ -143,12 +219,194 @@ def _host_statement(node):
         src, dst = node.args[:2]
         line = f"t[{node.name!r}] = {arg(dst)}.copy_({arg(src)})"
         return reads, [node.name], line
+    if node.target is operator.getitem:
+        src, index = node.args
+        return reads, [node.name], f"t[{node.name!r}] = {arg(src)}[{index}]"
     op = node.target
     name = f"torch.ops.{op.namespace}.{op._opname}.{op._overloadname}"
     args = [arg(a) for a in node.args]
     args += [f"{key}={arg(value)}" for key, value in node.kwargs.items()]
     line = f"t[{node.name!r}] = {name}({', '.join(args)})"
     return reads, [node.name], line
+
+
+def _select_positions(model, nodes, names, writer):
+    """Which results of the kernel of ``model``'s top-level ``nodes`` hold
+    a select's positions (``hardware.SELECTS``), by their step names
+    ``names`` (one per ``writer.writes``): each integer result of a kernel
+    that runs a select, which ``runtime/check.py`` grades by the scores the
+    positions pick.  Empty for a kernel that runs none."""
+    # A subgraph's own graph may name no owning module: each node is
+    # walked with the module its submodules are attributes of.
+    pending = [(model, node) for node in nodes]
+    seen, selects = set(), False
+    while pending and not selects:
+        module, node = pending.pop()
+        selects = node.target in SELECTS
+        subs = [node.target] if node.op == "call_module" else []
+        subs += [a.target for a in node.all_input_nodes if a.op == "get_attr"]
+        for target in subs:
+            # A get_attr may name a constant tensor rather than a subgraph.
+            sub = module
+            for part in target.split("."):
+                sub = getattr(sub, part, None)
+            if isinstance(sub, torch.fx.GraphModule) and id(sub) not in seen:
+                seen.add(id(sub))
+                pending.extend((sub, n) for n in sub.graph.nodes)
+    if not selects:
+        return []
+    return [
+        name
+        for name, node in zip(names, writer.writes)
+        if not node.value.dtype.is_floating_point
+        and node.value.dtype is not torch.bool
+    ]
+
+
+def _kernel_step(model, nodes, config, latest, prefix, label):
+    """The kernel of ``model``'s top-level ``nodes`` written: ``(writer,
+    step, source)``, its ``KernelWriter``, its manifest step and its source,
+    a function named ``<prefix>_<digest of the source>``.
+
+    Args:
+        model: The bufferized graph.
+        nodes: The kernel's top-level nodes, in order.
+        config: The ``TrainiumConfig`` it is written for.
+        latest: Each tensor a kernel before stored into -> the name of the
+            result it was left as, which the kernel reads it as.
+        prefix: The function name's prefix.
+        label: The step's label: a tensor the kernel stores into and also
+            reads comes back as ``<tensor>@<label>``.
+    """
+    writer = KernelWriter(model, nodes, config.psum_bank_bytes)
+    body = writer.source("kernel")
+    name = f"{prefix}_" + hashlib.sha1(body.encode()).hexdigest()[:12]
+    reads = [latest.get(n.name, n.name) for n in writer.reads]
+    written = {n.name: f"{n.name}@{label}" for n in writer.written_arguments}
+    writes = [written.get(n.name, n.name) for n in writer.writes]
+    step = {"kernel": name, "inputs": reads, "outputs": writes}
+    step["partial"] = {}
+    step["ops"] = [nodes[0].name, nodes[-1].name]
+    step["positions"] = _select_positions(model, nodes, writes, writer)
+    step["written"] = {result: b for b, result in written.items()}
+    return writer, step, body.replace("def kernel(", f"def {name}(", 1)
+
+
+def _is_hbm_storage(node) -> bool:
+    """Whether ``node`` is an HBM allocation or a view of an HBM tensor."""
+    return (
+        node.target is ALLOC or node.target in HOST_VIEWS
+    ) and not is_on_chip(node)
+
+
+def _inner_kernels(nodes):
+    """A kernel step's top-level ``nodes`` cut into the compiler's kernels
+    they hold.  A kernel's nodes share on-chip buffers and scalar values
+    with each other alone and hand another kernel only HBM tensors, so two
+    nodes are in one kernel when one reads the other's value, unless that
+    value is an HBM allocation or a view of an HBM tensor
+    (``_is_hbm_storage``): such a node goes with its first reader among
+    ``nodes``, through views, and is left out when none reads it.  Kernels
+    whose other nodes interleave are one, so each kernel's nodes run after
+    every earlier kernel's.
+
+    Returns:
+        Each kernel's nodes in order, the kernels in the order they run.
+    """
+    index = {node: i for i, node in enumerate(nodes)}
+    parent = {node: node for node in nodes}
+
+    def root(node):
+        while parent[node] is not node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    def first_reader(storage):
+        readers = [
+            first_reader(user) if _is_hbm_storage(user) else user
+            for user in storage.users
+            if user in index
+        ]
+        return min(filter(None, readers), key=index.get, default=None)
+
+    for node in nodes:
+        if _is_hbm_storage(node):
+            reader = first_reader(node)
+            if reader is not None:
+                parent[root(node)] = root(reader)
+            continue
+        for arg in node.all_input_nodes:
+            if arg in index and not _is_hbm_storage(arg):
+                parent[root(node)] = root(arg)
+    groups = {}
+    for node in nodes:
+        groups.setdefault(root(node), []).append(node)
+
+    def span(group):
+        working = [index[n] for n in group if not _is_hbm_storage(n)]
+        return min(working), max(working)
+
+    # A window no node here reads (a later kernel's) computes nothing.
+    working = [
+        group
+        for group in groups.values()
+        if not all(_is_hbm_storage(n) for n in group)
+    ]
+    kernels = []
+    for group in sorted(working, key=lambda g: span(g)[0]):
+        if kernels and span(group)[0] < span(kernels[-1])[1]:
+            kernels[-1] = sorted(kernels[-1] + group, key=index.get)
+        else:
+            kernels.append(group)
+    return kernels
+
+
+def _inner_steps(model, nodes, config, latest, label):
+    """The compiler's kernels a kernel step of several holds
+    (``_inner_kernels``), each written as a kernel of its own, which
+    ``runtime/check.py`` grades on the reference's inputs to it; empty for
+    a step of one.  Not run by the program: the step's kernel runs them
+    all.
+
+    Args:
+        model: The bufferized graph.
+        nodes: The step's top-level nodes, in order.
+        config: The ``TrainiumConfig`` it is written for.
+        latest: As ``_kernel_step``'s, before the step.
+        label: The step's label; inner kernel ``j``'s is ``<label>.<j>``.
+
+    Returns:
+        ``(step, source)`` of each inner kernel, in the order they run.  A
+        step's first op is its first node that is not an HBM allocation or
+        view, the earliest any of its inputs is read; each result is named
+        ``<tensor>@<label>.<j>`` and listed in its ``written``, so the
+        references hold it as the inner kernel leaves it.
+    """
+    parts = _inner_kernels(nodes)
+    if len(parts) < 2:
+        return []
+    latest, inner = dict(latest), []
+    for j, part in enumerate(parts):
+        _, step, source = _kernel_step(
+            model, part, config, latest, "inner", f"{label}.{j}"
+        )
+        start = next((n for n in part if not _is_hbm_storage(n)), part[0])
+        step["ops"][0] = start.name
+        # Every result under a name of the inner kernel, as it leaves it:
+        # the step's names hold the values the step's kernel leaves.
+        own = {
+            b: f"{b}@{label}.{j}"
+            for b in step["outputs"]
+            if b not in step["written"]
+        }
+        step["outputs"] = [own.get(b, b) for b in step["outputs"]]
+        step["positions"] = [own.get(b, b) for b in step["positions"]]
+        step["written"].update((result, b) for b, result in own.items())
+        for result, b in step["written"].items():
+            latest[b] = result
+        inner.append((step, source))
+    return inner
 
 
 def _kernel_cast(node):
@@ -175,10 +433,11 @@ def _kernels_source(sources):
     return "\n\n".join([KERNELS_HEADER, *sources.values()])
 
 
-def write_predicted(out_dir):
+def write_predicted(out_dir, host_moves):
     """Write ``predicted.json`` in ``out_dir``: the latency in seconds the
     tile search predicted for each kernel every run takes, in program
-    order, from the ``kernels.json`` ``compile`` wrote there, and their
+    order, from the ``kernels.json`` ``compile`` wrote there, each data
+    move of the host program (``host_moves``, ``cost.host``), and their
     sum.  A kernel in a ``cond`` branch runs only when its branch is taken,
     so it is left out.
 
@@ -197,9 +456,20 @@ def write_predicted(out_dir):
     if unpriced:
         raise ValueError(f"kernels with no predicted time: {unpriced}")
     predicted = [kernel["pred_ms"] / MS_PER_S for kernel in kernels]
-    total = sum(predicted)
+    host_s = sum(move["s"] for move in host_moves)
+    total = sum(predicted) + host_s
     with open(os.path.join(out_dir, "predicted.json"), "w") as f:
-        json.dump({"total_s": total, "kernels_s": predicted}, f, indent=1)
+        json.dump(
+            {
+                "total_s": total,
+                "kernels_s": predicted,
+                "host_s": host_s,
+                "host_bytes": sum(move["bytes"] for move in host_moves),
+                "host_moves": host_moves,
+            },
+            f,
+            indent=1,
+        )
     return total * MS_PER_S
 
 
@@ -224,6 +494,9 @@ def emit(model, config, flat_args, output_dir, *, install_constants, **_):
     """
     install_constants(model)
     sources, steps, lines = {}, [], []
+    moves = HostMoves(config.runtime_model())
+    # The inner kernels of the kernels holding several (``_inner_steps``).
+    inner_sources = {}
     # Each result a kernel returns of a tensor it stores into -> the
     # tensor, and each such tensor -> its latest result.
     aliases, latest = {}, {}
@@ -231,6 +504,7 @@ def emit(model, config, flat_args, output_dir, *, install_constants, **_):
         if kind == "kernel" and all(_is_hbm_alloc(n) for n in item):
             # Buffers alone: the program allocates them.
             for node in item:
+                moves.fresh(node.name, node)
                 shape, dtype = tuple(node.args[0]), node.args[1]
                 steps.append(
                     {
@@ -246,28 +520,46 @@ def emit(model, config, flat_args, output_dir, *, install_constants, **_):
                 )
             continue
         if kind == "host":
+            moves.host(item)
             reads, writes, line = _host_statement(item)
             step = {"kernel": None, "inputs": reads, "outputs": writes}
             step["ops"] = [item.name, item.name]
+            if item.target is INSERT:
+                # A copy into a window of a tensor: later reads take the
+                # tensor as it leaves this step, under a name of the step.
+                root = _view_root(item.args[1])
+                result = f"{root.name}@{len(steps)}"
+                line += f"; t[{result!r}] = t[{root.name!r}]"
+                step["outputs"] = writes + [result]
+                step["written"] = {result: root.name}
+                aliases[result] = root.name
+                latest[root.name] = result
+                moves.alias(result, root.name)
         else:
-            writer = KernelWriter(model, item, config.psum_bank_bytes)
-            body = writer.source("kernel")
-            name = "kernel_" + hashlib.sha1(body.encode()).hexdigest()[:12]
-            sources[name] = body.replace("def kernel(", f"def {name}(", 1)
-            # A tensor a kernel before stored into is read as that kernel
-            # left it, under the name of its result.
-            reads = [latest.get(n.name, n.name) for n in writer.reads]
-            # A tensor the kernel stores into and also reads comes back
-            # under a name of this step, copied into the tensor.
-            written = {
-                n.name: f"{n.name}@{len(steps)}"
-                for n in writer.written_arguments
-            }
-            writes = [written.get(n.name, n.name) for n in writer.writes]
-            step = {"kernel": name, "inputs": reads, "outputs": writes}
-            step["partial"] = {}
-            step["ops"] = [item[0].name, item[-1].name]
-            step["written"] = {result: b for b, result in written.items()}
+            writer, step, body = _kernel_step(
+                model, item, config, latest, "kernel", f"{len(steps)}"
+            )
+            sources[step["kernel"]] = body
+            moves.kernel(step["inputs"], writer.reads)
+            for b, n in zip(step["outputs"], writer.writes):
+                moves.fresh(b, n)
+            # Only the references' check reads the inner kernels.
+            inner = (
+                _inner_steps(model, item, config, latest, f"{len(steps)}")
+                if config.record_references
+                else []
+            )
+            for sub, source in inner:
+                inner_sources[sub["kernel"]] = source
+                aliases.update(sub["written"])
+            if inner:
+                step["inner"] = [sub for sub, _ in inner]
+            name, reads, writes = (
+                step["kernel"],
+                step["inputs"],
+                step["outputs"],
+            )
+            written = {b: result for result, b in step["written"].items()}
             args = ", ".join(
                 f"t[{b!r}]{_kernel_cast(n)}"
                 for b, n in zip(reads, writer.reads)
@@ -291,6 +583,10 @@ def emit(model, config, flat_args, output_dir, *, install_constants, **_):
         lines.append(line)
     with open(os.path.join(output_dir, "kernels.py"), "w") as f:
         f.write(_kernels_source(sources))
+    if inner_sources:
+        path = os.path.join(output_dir, INNER_KERNELS_FILE)
+        with open(path, "w") as f:
+            f.write(_kernels_source(inner_sources))
     (output,) = [n for n in model.graph.nodes if n.op == "output"]
     outputs = [n.name for n in output.args[0]]
     statements = [(s["inputs"], s["outputs"], x) for s, x in zip(steps, lines)]
@@ -325,9 +621,16 @@ def emit(model, config, flat_args, output_dir, *, install_constants, **_):
     }
     with open(os.path.join(output_dir, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1)
-    total_ms = write_predicted(output_dir)
+    total_ms = write_predicted(output_dir, moves.moves)
     path = os.path.join(output_dir, "tensors.pt")
-    record(model, flat_args, manifest, path, config.record_references)
+    if record(model, flat_args, manifest, path, config.record_references):
+        # The steps' ``partial``, found running the graph.
+        with open(os.path.join(output_dir, "manifest.json"), "w") as f:
+            json.dump(manifest, f, indent=1)
     kernels = [s for s in steps if s["kernel"] is not None]
-    print(f"{len(kernels)} kernel calls, predicted {total_ms:.3f} ms")
+    host_ms = sum(move["s"] for move in moves.moves) * MS_PER_S
+    print(
+        f"{len(kernels)} kernel calls, {len(moves.moves)} host data moves "
+        f"({host_ms:.3f} ms), predicted {total_ms:.3f} ms"
+    )
     return manifest

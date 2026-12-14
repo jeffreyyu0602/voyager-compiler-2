@@ -1,0 +1,1111 @@
+"""Trainium's decomposition table: ops no engine computes as they stand,
+rewritten into ops one does (``Backend.decompositions``).
+
+No engine scans along a tile, so a floating-point ``cumsum`` is TensorE's
+matmul by a triangular matrix of ones: ``y[..., i] = sum_{j <= i} x[...,
+j]``, the scanned dim moved last, a scan longer than ``MAX_MATMUL_SCAN``
+in blocks of that length whose totals are scanned again and added.
+TensorE accumulates the products in float32 PSUM and rounds the sum once,
+where a scan rounds every partial sum.  A cumsum casting integer values
+to an integer dtype (transformers' expert offsets), or counting boolean
+flags (a padding mask's positions), scans in float32, exact below
+``2**24``.  Every other ``cumsum`` raises
+``NotImplementedError`` naming its case (an integer one in
+``rewritten.rewrite_reason``): the host program runs none.
+
+An ``index`` by constant index tensors over its source's leading dims
+(a mask function's ``mask[batch, kv]``) reads its source's rows at
+constant flat positions: a view of them when the positions are one run,
+else one gather by those positions (row DMAs, or the one-hot matmul of
+narrow rows below).
+
+No engine bins values either, so a ``histc`` of integers cast to floating
+point, one bin per integer of ``[min, max]``, is a one-hot ``eq`` of each
+value against the bins' integers, summed over the values: exact, as every
+bin counts 0/1 terms in float32.
+
+No DMA adds rows it scatters at repeated positions, so an accumulating
+``index_put`` -- an embedding's gradient, its rows summed at repeated ids
+-- is a one-hot matmul: ``self + eq(p[:, None], 0..N-1)^T @ rows``,
+TensorE summing the rows of each position in float32 PSUM.
+A ``_grouped_mm`` (transformers' grouped experts) runs as a
+``block_gemm``: its offsets become a schedule of blocks of rows, each one
+expert's, computed exactly in float32 on the engines, and the kernel runs
+as many blocks as the schedule says, so an expert with no rows has no
+block and its weights are not read.
+
+No engine casts a float to a boolean as torch does: an engine's conversion
+truncates, so 0.3 would be false.  Such a cast is ``x != 0``, true for any
+nonzero value, NaN included.
+
+A ``max`` over a dim dropping it is the ``max`` keeping it, which VectorE
+selects, and a view of each result without the dim; a ``min`` along a dim
+whose positions nothing reads is an ``amin``.
+
+An ``addmm`` (lowering an LSTM to core ATen writes its gates so, after the
+export rewrote the GEMMs) is rewritten as the export rewrites one, the
+GEMM ``export_utils._product`` picks: a ``linear`` with its bias, or the
+GEMM and an ``add``, which TensorE computes.
+
+The writer squares a tile; a ``pow`` to a whole power from 3 is a chain
+of squares and multiplies, squaring left to right over the power's bits;
+to 1 its input, to 0 ones, and to 1/2 or -1/2 ScalarE's ``sqrt`` or
+``rsqrt``.
+
+The core-ATen lowering of ``cumprod`` writes a running product as an
+``L x L`` masked product (L times the elements, its operand read broadcast
+along the rows); a running product of ``exp(w)`` is ``exp(cumsum(w))``,
+the cumsum TensorE's matmul by a triangle of ones in float32 PSUM.
+
+A group norm of rows (``[N, C]``, rwkv7's per-head norm) is a layer norm
+of each row's groups (``[N, G, C / G]``), then the per-channel affine: the
+same moments, so the same values.
+
+No engine substitutes either, so a unit-triangular solve ``A X = B`` is
+``A^-1 B`` on TensorE, the inverse a product of matmuls: with ``A = I + N``,
+``N`` strictly triangular, ``A^-1 = (I - N)(I + N^2)(I + N^4)...``, exact
+once the powers reach the size, as ``N^n = 0``.
+"""
+
+import math
+import operator
+from dataclasses import dataclass
+
+import torch
+
+from voyager_compiler.codegen import ExactOnIntegers
+from voyager_compiler.export_utils import _product, create_getattr_from_value
+from voyager_compiler.shape_prop import (
+    constant_value,
+    get_arg_value,
+    set_node_value,
+)
+
+from .hardware import PARTITIONS
+from .ops import BLOCK_GEMM
+from .rewritten import (
+    IDENTITY_POWER,
+    ROOT_POWERS,
+    SQUARE_POWER,
+    ZERO_POWER,
+    constant_index_positions,
+    float_to_bool,
+    is_constant_index,
+    is_narrow_gather,
+    is_row_group_norm,
+    narrow_rows,
+    positions_read,
+    positions_run,
+    running_product_of_exp,
+    whole_power,
+)
+
+aten = torch.ops.aten
+
+# The longest scan a matmul by a triangular matrix replaces: the matrix
+# grows with the square of the length (2048 -> 8 MiB in BF16).  A longer
+# scan is cut into blocks of this length.
+MAX_MATMUL_SCAN = 2048
+# Ops whose result holds integers when their operands do: views, casts,
+# copies, sums and products.
+INTEGER_PRESERVING = frozenset(
+    {
+        aten.reshape.default,
+        aten.view.default,
+        aten.permute.default,
+        aten.slice.Tensor,
+        aten.unsqueeze.default,
+        aten.squeeze.dim,
+        aten.expand.default,
+        aten.clone.default,
+        aten._to_copy.default,
+        aten.constant_pad_nd.default,
+        aten.matmul.default,
+        aten.mm.default,
+        aten.add.Tensor,
+        aten.sub.Tensor,
+        aten.mul.Tensor,
+        aten.sum.dim_IntList,
+        aten.cumsum.default,
+    }
+)
+# The ops of ``INTEGER_PRESERVING`` whose number operands are values, not
+# dims or sizes.
+ARITHMETIC = frozenset(
+    {
+        aten.add.Tensor,
+        aten.sub.Tensor,
+        aten.mul.Tensor,
+        aten.constant_pad_nd.default,
+    }
+)
+# The ops making a tensor of zeros, and those making one of a value.
+ZEROS = (aten.zeros.default, aten.new_zeros.default, aten.zeros_like.default)
+FULLS = (aten.full.default, aten.new_full.default, aten.full_like.default)
+# The ops between a ``topk``'s positions and the keys a ``sort`` takes:
+# views and casts, which keep the positions' bound.
+KEY_VIEWS = frozenset(
+    {
+        aten.reshape.default,
+        aten.view.default,
+        aten.flatten.using_ints,
+        aten.clone.default,
+        aten.to.dtype,
+        aten._to_copy.default,
+    }
+)
+# The ops writing values at indices (``inv[perm] = arange``).
+INDEX_PUTS = (aten.index_put.default, aten.index_put_.default)
+# ``_grouped_mm``'s arguments after its two matrices, in order.
+GROUPED_MM_OPTIONS = ("offs", "bias", "out_dtype")
+# The most rows a ``_grouped_mm`` block holds: a partition's worth, the
+# rows of one GEMM.
+BLOCK_ROWS = PARTITIONS
+# ``histc``'s arguments after its input, in order, with their defaults.
+HISTC_DEFAULTS = {"bins": 100, "min": 0, "max": 0}
+# The casts a ``histc``'s integer input reaches it through.
+CASTS = (aten._to_copy.default,)
+
+
+def _cumsum(node, emit):
+    """How does TensorE compute ``cumsum(x, dim, dtype)``?  As a scan of
+    ``x`` along ``dim`` moved last (``_scan_last``).  A cumsum casting to an
+    integer dtype -- explicitly, or summing integers or booleans, whose
+    cumsum is ``int64`` -- scans ``x`` in float32 and casts the sums: exact
+    when ``x`` holds integers (``_holds_integers``) and every partial sum
+    is below ``2**24`` in magnitude, which ``hardware.unit_of`` checks of an
+    integer ``x`` (``counts_flags``).
+
+    Raises:
+        NotImplementedError: the cumsum casts its result to another
+            floating-point dtype, or to an integer dtype from values the
+            graph does not show to be integers.
+    """
+    source, dim = node.args[:2]
+    value = source.value
+    dtype = node.value.dtype
+    casts = dtype != value.dtype
+    if casts and (dtype.is_floating_point or not _holds_integers(source)):
+        raise NotImplementedError(
+            f"{node.name}: a cumsum casting {value.dtype} to {dtype}: "
+            "Trainium casts a scan only of integers, to an integer dtype"
+        )
+    if casts and value.dtype != torch.float32:
+        source = emit(aten._to_copy.default, source, dtype=torch.float32)
+    rank = value.dim()
+    dim %= rank
+    last = rank - 1
+    order = list(range(rank))
+    order[dim], order[last] = last, dim
+    if rank == 1:
+        # A matmul takes a row as a matrix of one row.
+        row = emit(aten.reshape.default, source, [1, value.numel()])
+        scanned = emit(aten.reshape.default, _scan_last(node, row, emit), [-1])
+    elif dim == last:
+        scanned = _scan_last(node, source, emit)
+    else:
+        moved = emit(aten.permute.default, source, order)
+        scanned = _scan_last(node, moved, emit)
+        scanned = emit(aten.permute.default, scanned, order)
+    if casts:
+        return emit(aten._to_copy.default, scanned, dtype=dtype)
+    return scanned
+
+
+def _scan_last(node, source, emit):
+    """How does TensorE scan ``source`` along its last dim, of length L,
+    for ``node``?  Up to ``MAX_MATMUL_SCAN`` as ``source @ U``, ``U`` the
+    upper-triangular ones (``U[j, i] = 1`` for ``j <= i``) in its dtype.
+    Longer, in blocks of ``MAX_MATMUL_SCAN`` (the last padded with zeros):
+    each block scanned by ``U``, then each block's total (its scan's last
+    element) scanned across the blocks by the strictly upper-triangular
+    ones and added to the block's elements.  A non-finite element turns
+    the sums before it to NaN (``0 * inf``), where a scan leaves them
+    finite.
+
+    Raises:
+        NotImplementedError: L needs more than ``MAX_MATMUL_SCAN`` blocks.
+    """
+    value = source.value
+    length = value.shape[-1]
+    if length <= MAX_MATMUL_SCAN:
+        upper = _triangle(node, "prefix_ones", length, value.dtype, 0)
+        return emit(aten.matmul.default, source, upper)
+    blocks = math.ceil(length / MAX_MATMUL_SCAN)
+    if blocks > MAX_MATMUL_SCAN:
+        raise NotImplementedError(
+            f"{node.name}: a cumsum over {length} elements: Trainium scans "
+            f"at most {MAX_MATMUL_SCAN} blocks of {MAX_MATMUL_SCAN}"
+        )
+    padded = blocks * MAX_MATMUL_SCAN
+    lead = list(value.shape[:-1])
+    rows = math.prod(lead)
+    if padded != length:
+        source = emit(
+            aten.constant_pad_nd.default, source, [0, padded - length], 0.0
+        )
+    # Every block is a row of one matrix, so the triangle is read once.
+    split = emit(aten.reshape.default, source, [rows * blocks, MAX_MATMUL_SCAN])
+    upper = _triangle(node, "prefix_ones", MAX_MATMUL_SCAN, value.dtype, 0)
+    within = emit(aten.matmul.default, split, upper)
+    end = MAX_MATMUL_SCAN
+    totals = emit(aten.slice.Tensor, within, 1, end - 1, end)
+    totals = emit(aten.reshape.default, totals, [rows, blocks])
+    strict = _triangle(node, "block_ones", blocks, value.dtype, 1)
+    offsets = emit(aten.matmul.default, totals, strict)
+    offsets = emit(aten.reshape.default, offsets, [rows * blocks, 1])
+    scanned = emit(aten.add.Tensor, within, offsets)
+    scanned = emit(aten.reshape.default, scanned, lead + [padded])
+    if padded == length:
+        return scanned
+    return emit(aten.slice.Tensor, scanned, len(lead), 0, length)
+
+
+def _triangle(node, suffix, size, dtype, diagonal):
+    """A constant of ``node``'s graph named after it with ``suffix``: the
+    ``size`` x ``size`` ones on and above the ``diagonal``-th diagonal
+    (``torch.triu``), in ``dtype``."""
+    ones = torch.ones(size, size, dtype=dtype).triu(diagonal)
+    return _constant(node, suffix, ones)
+
+
+def _constant(node, suffix, value):
+    """``value`` as a constant of ``node``'s graph, named after ``node``
+    with ``suffix``, ahead of it."""
+    graph = node.graph
+    with graph.inserting_before(node):
+        constant = create_getattr_from_value(
+            graph.owning_module, graph, f"{node.name}_{suffix}", value
+        )
+    set_node_value(constant, value)
+    return constant
+
+
+def _holds_integers(node):
+    """Does the graph show that ``node`` holds only integers?  True for a
+    value of a non-floating-point dtype, a ``histc``'s counts, a constant
+    whose values are integers, and the result of an op of
+    ``INTEGER_PRESERVING`` whose tensor operands all hold integers and
+    whose number operands are integers; false otherwise."""
+    value = node.value
+    if isinstance(value, torch.Tensor) and not value.is_floating_point():
+        return True
+    if node.op == "get_attr":
+        constant = constant_value(node.graph.owning_module, node)
+        return bool(torch.equal(constant, constant.round()))
+    if node.op != "call_function":
+        return False
+    if node.target is aten.histc.default:
+        return True
+    if node.target not in INTEGER_PRESERVING:
+        return False
+    arguments = [*node.args, *node.kwargs.values()]
+    operands = [a for a in arguments if isinstance(a, torch.fx.Node)]
+    numbers = [
+        a
+        for a in arguments
+        if isinstance(a, float) and node.target in ARITHMETIC
+    ]
+    return all(float(n).is_integer() for n in numbers) and all(
+        _holds_integers(operand) for operand in operands
+    )
+
+
+def _max(node, emit):
+    """``max`` along a dim: the ``amax`` over it when nothing reads its
+    positions (``_reduced_values``), else the ``max`` keeping the dim
+    (``_max_keeping_dim``)."""
+    if not positions_read(node):
+        return _reduced_values(node, emit, aten.amax.default)
+    return _max_keeping_dim(node, emit)
+
+
+def _reduced_values(node, emit, reduction):
+    """``max`` or ``min`` along a dim whose positions nothing reads as the
+    ``reduction`` (``amax``, ``amin``) over the dim, which VectorE reduces
+    exactly for any dtype; the values alone."""
+    source, dim = node.args[0], node.args[1]
+    keepdim = get_arg_value(node, 2, "keepdim", False)
+    return emit(reduction, source, [dim], keepdim), None
+
+
+def _max_keeping_dim(node, emit):
+    """``max`` over a dim that drops it, as the ``max`` keeping it (the
+    select ``max8`` makes, ``hardware.SELECTS``) and a view of each result
+    without the dim; ``None`` for one keeping it already.
+
+    Args:
+        node: The ``max.dim``.
+        emit: The decomposition's op maker.
+    """
+    source, dim = node.args[0], node.args[1]
+    if get_arg_value(node, 2, "keepdim", False):
+        return None
+    kept = emit(aten.max.dim, source, dim, True)
+    return tuple(
+        emit(aten.reshape.default, emit(operator.getitem, kept, i), shape)
+        for i, shape in enumerate(list(v.shape) for v in node.value)
+    )
+
+
+def _sorted_topk(node, emit):
+    """``topk`` with ``sorted=False`` as the sorted one: an unsorted
+    topk's order is unspecified, and the select (``max8``) makes the
+    sorted order, largest first, so the graph states the order the
+    hardware writes."""
+    source, k = node.args[:2]
+    dim = get_arg_value(node, 2, "dim", -1)
+    largest = get_arg_value(node, 3, "largest", True)
+    kept = emit(aten.topk.default, source, k, dim, largest, True)
+    return tuple(emit(operator.getitem, kept, i) for i in range(2))
+
+
+def _vector_matmul(node, emit):
+    """A batched matmul contracting a few elements
+    (``rewritten.small_batched_matmul``) as the sum of products:
+    ``a [.., M, K]`` broadcast to ``[.., M, K, N]`` times ``b [.., K, N]``,
+    summed over ``K``."""
+    a, b = node.args[:2]
+    product = emit(
+        aten.mul.Tensor,
+        emit(aten.unsqueeze.default, a, -1),
+        emit(aten.unsqueeze.default, b, -3),
+    )
+    return emit(aten.sum.dim_IntList, product, [-2])
+
+
+def _min_values(node, emit):
+    """``min`` along a dim whose positions nothing reads
+    (``rewritten.positions_read``) as the ``amin`` over the dim."""
+    return _reduced_values(node, emit, aten.amin.default)
+
+
+def _histc(node, emit):
+    """How do one-hot sums compute ``histc(x, bins, min, max)`` of integer
+    values, ``x`` an integer tensor cast to floating point, one bin per
+    integer of ``[min, max]``?  As ``ones @ eq(x[:, None], levels)`` in
+    ``x``'s dtype, ``levels`` the integers ``min..max`` and ``ones`` a row
+    of ones, both constants of the graph.  Each value lands in the bin of
+    its integer (``histc``'s bin of width ``(max - min) / bins`` holds
+    exactly one integer), and a value outside ``[min, max]`` in none.
+
+    Raises:
+        NotImplementedError: ``x`` is not cast from an integer tensor, or
+            ``bins`` is not ``max - min + 1``.
+    """
+    source = node.args[0]
+    options = {**HISTC_DEFAULTS, **dict(zip(HISTC_DEFAULTS, node.args[1:]))}
+    bins, low, high = options["bins"], options["min"], options["max"]
+    cast = source.op == "call_function" and source.target in CASTS
+    if not cast or source.args[0].value.is_floating_point():
+        raise NotImplementedError(
+            f"{node.name}: a histc of values not cast from an integer "
+            "tensor: Trainium bins only integers, one per bin"
+        )
+    if bins != high - low + 1 or low != int(low):
+        raise NotImplementedError(
+            f"{node.name}: a histc of {bins} bins over [{low}, {high}]: "
+            "Trainium bins only integers, one per bin"
+        )
+    value = source.value
+    levels = torch.arange(int(low), int(high) + 1, dtype=value.dtype)
+    flat = emit(aten.reshape.default, source, [-1, 1])
+    hits = emit(aten.eq.Tensor, flat, _constant(node, "levels", levels))
+    one_hot = emit(aten._to_copy.default, hits, dtype=value.dtype)
+    # A sum across rows is a matmul by a row of ones on TensorE: no other
+    # engine reduces across the partitions.
+    ones = torch.ones(1, value.numel(), dtype=value.dtype)
+    counts = emit(aten.matmul.default, _constant(node, "ones", ones), one_hot)
+    return emit(aten.reshape.default, counts, [bins])
+
+
+def _zeros(node):
+    """Whether ``node`` makes a tensor of zeros: ``zeros``, ``new_zeros``,
+    ``zeros_like``, or a ``full`` / ``new_full`` / ``full_like`` of 0, or
+    is a folded constant one of those made (its ``producer`` graph's one
+    call), judged by the call, never by the constant's contents."""
+    producer = node.meta.get("producer") if node.op == "get_attr" else None
+    if isinstance(producer, torch.fx.GraphModule):
+        (output,) = producer.graph.find_nodes(op="output")
+        node = output.args[0]
+        if not isinstance(node, torch.fx.Node):
+            return False
+    if node.op != "call_function":
+        return False
+    if node.target in ZEROS:
+        return True
+    if node.target in FULLS:
+        value = node.args[1] if len(node.args) > 1 else None
+        return value == 0
+    return False
+
+
+def _accumulate_rows(node, emit):
+    """How does TensorE compute an accumulating ``index_put(self, [p],
+    rows, accumulate=True)`` along the first dim of ``self``, ``N`` rows
+    long?  As ``self + one_hot^T @ rows``, ``one_hot = eq(p[:, None],
+    levels)`` in ``rows``'s dtype, ``levels`` the constant ``0..N-1``: each
+    row lands at its position, the rows of a repeated position summed in
+    float32 PSUM, rounded once.  A negative position counts from the end
+    (``p + N`` where ``p < 0``), as torch does; one outside ``[-N, N)``
+    lands nowhere.  ``self`` made of zeros (an embedding's gradient) is
+    not added.  ``None`` for a replacing ``index_put``, which the index
+    kernels scatter.
+
+    Raises:
+        NotImplementedError: An accumulating ``index_put`` along another
+            dim than the first, by several index tensors or by a boolean
+            mask, or of rows broadcast to the written block.
+    """
+    destination, indices, rows = node.args[:3]
+    accumulate = node.args[3] if len(node.args) > 3 else False
+    if not accumulate:
+        return None
+    if len(indices) != 1 or indices[0] is None:
+        raise NotImplementedError(
+            f"{node.name}: an accumulating index_put along another dim than "
+            "the first or by several index tensors is not lowered on "
+            "Trainium"
+        )
+    (positions,) = indices
+    count, *row = destination.value.shape
+    if positions.value.dtype == torch.bool or list(rows.value.shape) != [
+        *positions.value.shape,
+        *row,
+    ]:
+        raise NotImplementedError(
+            f"{node.name}: an accumulating index_put by a boolean mask or of "
+            "rows broadcast to the written block is not lowered on Trainium"
+        )
+    levels = torch.arange(count, dtype=positions.value.dtype)
+    flat = emit(aten.reshape.default, positions, [-1, 1])
+    negative = emit(aten.lt.Scalar, flat, 0)
+    shift = emit(aten.mul.Scalar, negative, count)
+    wrapped = emit(aten.add.Tensor, flat, shift)
+    hits = emit(aten.eq.Tensor, wrapped, _constant(node, "levels", levels))
+    one_hot = emit(aten._to_copy.default, hits, dtype=rows.value.dtype)
+    width = math.prod(row)
+    summed = emit(
+        aten.matmul.default,
+        emit(aten.permute.default, one_hot, [1, 0]),
+        emit(aten.reshape.default, rows, [-1, width]),
+    )
+    summed = emit(aten.reshape.default, summed, [count, *row])
+    if summed.value.dtype != destination.value.dtype:
+        summed = emit(
+            aten._to_copy.default, summed, dtype=destination.value.dtype
+        )
+    if _zeros(destination):
+        # An embedding's gradient starts from zeros: no table to add to.
+        return summed
+    return emit(aten.add.Tensor, destination, summed)
+
+
+def _sort(node, emit):
+    """How does a counting sort compute ``sort(keys)``, ascending, of 1-D
+    integer keys below a bound R the graph shows (``_key_bound``)?  In
+    float32 on VectorE and TensorE, every value an integer below ``2**24``,
+    so exactly, and stable (equal keys keep their order).  With S keys, an
+    expert per partition and a key per column:
+
+    - ``O[e, s] = (keys[s] == e)``, ``counts[e] = sum_s O[e, s]``,
+      ``ends = Ls @ counts + counts`` (``Ls`` the strictly lower ones);
+    - ``pos[s] = sum_e O[e, s] * (ends[e] - counts[e] + scan(O)[e, s] -
+      1)``, key s's place in the sorted order, a matmul by a row of ones;
+    - ``values[j] = sum_e (ends[e] <= j)``, the sorted keys from the counts
+      alone;
+    - ``perm[j] = sum_s (pos[s] == j) * s``, a matmul whose one-hot operand
+      is built tile by tile as it is read.
+
+    The one neighbour the rule looks at: an ``index_put`` writing
+    ``arange(S)`` at ``perm`` (the inverse permutation) is ``pos``, which
+    its readers read instead.
+
+    Raises:
+        NotImplementedError: the keys are not 1-D, are sorted descending,
+            or have no bound the graph shows.
+    """
+    keys = node.args[0]
+    dim = node.kwargs.get("dim", node.args[1] if len(node.args) > 1 else -1)
+    descending = node.kwargs.get(
+        "descending", node.args[2] if len(node.args) > 2 else False
+    )
+    value = keys.value
+    bound = _key_bound(keys)
+    if value.dim() != 1 or descending or bound is None:
+        raise NotImplementedError(
+            f"{node.name}: a sort of {tuple(value.shape)} keys along dim "
+            f"{dim}, descending {descending}, bound {bound}: Trainium "
+            "sorts only 1-D integer keys ascending below a bound the graph "
+            "shows (the positions of a topk)"
+        )
+    length = value.numel()
+    f32 = torch.float32
+    levels = torch.arange(bound, dtype=f32).reshape(bound, 1)
+    slots = torch.arange(length, dtype=f32)
+    row = emit(
+        aten.reshape.default,
+        emit(aten._to_copy.default, keys, dtype=f32),
+        [1, -1],
+    )
+    hits = emit(aten.eq.Tensor, _constant(node, "levels", levels), row)
+    one_hot = emit(aten._to_copy.default, hits, dtype=f32)
+    counts = emit(aten.sum.dim_IntList, one_hot, [1], True)
+    strictly_lower = torch.ones(bound, bound, dtype=f32).tril(-1)
+    below = emit(
+        aten.matmul.default,
+        _constant(node, "below_ones", strictly_lower),
+        counts,
+    )
+    ends = emit(aten.add.Tensor, below, counts)
+    # scan(O)[e, s] - 1 counts the equal keys ahead of s where O is one.
+    ahead = emit(aten.sub.Tensor, _scan_last(node, one_hot, emit), 1.0)
+    places = emit(aten.add.Tensor, ahead, below)
+    chosen = emit(aten.mul.Tensor, one_hot, places)
+    ones = torch.ones(1, bound, dtype=f32)
+    pos = emit(aten.matmul.default, _constant(node, "ones", ones), chosen)
+    passed = emit(aten.le.Tensor, ends, _constant(node, "slots_row", slots))
+    sorted_keys = emit(
+        aten.matmul.default,
+        _constant(node, "experts_ones", ones),
+        emit(aten._to_copy.default, passed, dtype=f32),
+    )
+    slot_column = _constant(node, "slots", slots.reshape(length, 1))
+    placed = emit(aten.eq.Tensor, slot_column, pos)
+    perm = emit(
+        aten.matmul.default,
+        emit(aten._to_copy.default, placed, dtype=f32),
+        slot_column,
+    )
+    positions = emit(
+        aten._to_copy.default,
+        emit(aten.reshape.default, pos, [-1]),
+        dtype=value.dtype,
+    )
+    _read_inverse_as(node, positions)
+    return (
+        emit(
+            aten._to_copy.default,
+            emit(aten.reshape.default, sorted_keys, [-1]),
+            dtype=value.dtype,
+        ),
+        emit(
+            aten._to_copy.default,
+            emit(aten.reshape.default, perm, [-1]),
+            dtype=value.dtype,
+        ),
+    )
+
+
+def _key_bound(keys):
+    """What bound R does the graph show ``keys`` are below?  The size of the
+    dim a ``topk`` selects along, when ``keys`` are its positions through
+    views and casts (``KEY_VIEWS``); ``None`` otherwise."""
+    node = keys
+    while node.op == "call_function" and node.target in KEY_VIEWS:
+        node = node.args[0]
+    is_positions = (
+        node.op == "call_function"
+        and node.target is operator.getitem
+        and node.args[1] == 1
+        and node.args[0].target is aten.topk.default
+    )
+    if not is_positions:
+        return None
+    top_k = node.args[0]
+    dim = top_k.kwargs.get("dim", top_k.args[2] if len(top_k.args) > 2 else -1)
+    return top_k.args[0].value.shape[dim]
+
+
+def _read_inverse_as(sort, positions):
+    """Point the readers of each ``index_put(x, [perm], arange(S))`` of
+    ``sort``'s ``perm`` -- the inverse permutation, which writes every
+    element of ``x`` -- at ``positions``, and drop it."""
+    perms = [
+        user
+        for user in sort.users
+        if user.target is operator.getitem and user.args[1] == 1
+    ]
+    length = positions.value.numel()
+    for perm in perms:
+        for user in list(perm.users):
+            if not _writes_inverse(user, perm, length):
+                continue
+            user.replace_all_uses_with(positions)
+            user.graph.erase_node(user)
+
+
+def _writes_inverse(node, perm, length):
+    """Is ``node`` an ``index_put`` writing ``arange(length)`` at ``perm``,
+    whole and without accumulating?"""
+    if node.target not in INDEX_PUTS:
+        return False
+    destination, indices, values = node.args[:3]
+    accumulate = node.args[3] if len(node.args) > 3 else False
+    if accumulate or list(indices) != [perm] or values.op != "get_attr":
+        return False
+    written = constant_value(node.graph.owning_module, values)
+    return destination.value.shape == (length,) and torch.equal(
+        written, torch.arange(length, dtype=written.dtype)
+    )
+
+
+def _index(node, emit):
+    """An ``index`` by constants (``hardware.is_constant_index``), or one
+    gathering narrow rows (``hardware.is_narrow_gather``); ``None`` for
+    another, which a gather kernel moves."""
+    if is_constant_index(node):
+        return _constant_index(node, emit)
+    if is_narrow_gather(node):
+        return _narrow_gather(node, emit)
+    return None
+
+
+def _constant_index(node, emit):
+    """How does ``source[i0, i1, ...]``, every index a constant tensor over
+    the source's leading dims, read the source?  As its rows ``[M,
+    *rest]`` over the indexed dims, at the flat positions
+    (``hardware.constant_index_positions``): a view of them when the
+    positions are one run (``hardware.positions_run``) -- a slice, a
+    reshape to the moving dims and an expand along the repeated ones --
+    else a gather by one constant index tensor: a one-hot matmul for
+    narrow rows (``hardware.narrow_rows``, exact as ``_narrow_gather``
+    says), row DMAs for others.  The view and the row DMAs move the values
+    exactly."""
+    source, indices = node.args[:2]
+    positions = constant_index_positions(node)
+    shape = source.value.shape
+    rest = list(shape[len(indices) :])
+    rows = emit(aten.reshape.default, source, [-1, *rest])
+    run = positions_run(positions)
+    if run is None:
+        index = _constant(node, "positions", positions)
+        if narrow_rows(rows.value):
+            return _one_hot_rows(node, rows, index, emit)
+        return emit(aten.index.Tensor, rows, [index])
+    start, steps = run
+    sizes = list(positions.shape)
+    moved = [n if step else 1 for n, step in zip(sizes, steps)]
+    rows = emit(aten.slice.Tensor, rows, 0, start, start + math.prod(moved))
+    view = emit(aten.reshape.default, rows, [*moved, *rest])
+    if moved == sizes:
+        return view
+    return emit(aten.expand.default, view, [*sizes, *rest])
+
+
+def _narrow_gather(node, emit):
+    """How does a one-hot matmul compute ``source[index]``, the rows of
+    ``source`` along dim 0 that integer ``index`` picks (narrow ones,
+    ``hardware.is_narrow_gather``)?  As ``_one_hot_rows``."""
+    source, (index,) = node.args[:2]
+    return _one_hot_rows(node, source, index, emit)
+
+
+def _one_hot_rows(node, source, index, emit):
+    """``source[index]`` as a one-hot matmul, for ``node``: ``one_hot[m,
+    n] = (wrap(index[m]) == n)``, ``wrap(i) = i + N * (i < 0)`` over N
+    rows, in float32 compares; then ``one_hot @ rows`` in the source's
+    dtype, each result a product by one summed with zeros: exact for any
+    index below ``2**24`` and a 16-bit source; a float32 source's rows round
+    as TensorE's float32 matmul does."""
+    value = source.value
+    count = value.shape[0]
+    f32 = torch.float32
+    column = emit(aten.reshape.default, index, [-1, 1])
+    column = emit(aten._to_copy.default, column, dtype=f32)
+    negative = emit(
+        aten._to_copy.default, emit(aten.lt.Scalar, column, 0.0), dtype=f32
+    )
+    wrapped = emit(
+        aten.add.Tensor, column, emit(aten.mul.Tensor, negative, float(count))
+    )
+    levels = torch.arange(count, dtype=f32)
+    hits = emit(aten.eq.Tensor, wrapped, _constant(node, "levels", levels))
+    one_hot = emit(aten._to_copy.default, hits, dtype=value.dtype)
+    rows = emit(aten.reshape.default, source, [count, -1])
+    picked = emit(aten.matmul.default, one_hot, rows)
+    shape = list(index.value.shape) + list(value.shape[1:])
+    return emit(aten.reshape.default, picked, shape)
+
+
+def _grouped_mm(node, emit):
+    """How do blocks of rows compute ``_grouped_mm(x, w, offs)``?  Expert
+    ``e``'s rows ``offs[e - 1]:offs[e]`` of ``x`` ``[S, K]`` times ``w[e]``
+    ``[K, N]`` is a ``block_gemm`` over the blocks ``_block_schedule``
+    makes of the offsets.
+
+    The contraction and the output features are not padded: the block's
+    product unrolls each by its largest divisor up to the array's side
+    (``cost.gemm.TrainiumBlockGemm``), so the experts' weights, the bulk of
+    the kernel's DRAM traffic, move no padding.
+
+    Every row is routed -- ``offs[-1] == S``, as transformers' grouped path
+    guarantees: its offsets count every routed id, each an expert's -- so
+    the blocks name every row once; a row no block names would be left as
+    the device finds it (zero in ``block_gemm``'s reference).
+
+    Raises:
+        NotImplementedError: no ``offs``, a bias, an output dtype other
+            than the input's, or operands other than a 2-D input by 3-D
+            weights (a 2-D ``x`` by 2-D ``w``, offsets along the
+            contraction, is a training graph's weight gradient).
+    """
+    x, weight = node.args[:2]
+    named = dict(zip(GROUPED_MM_OPTIONS, node.args[2:]))
+    named.update(node.kwargs)
+    offs = named.get("offs")
+    out_dtype = named.get("out_dtype")
+    if (
+        offs is None
+        or named.get("bias") is not None
+        or out_dtype not in (None, x.value.dtype)
+        or x.value.dim() != 2
+        or weight.value.dim() != 3
+    ):
+        raise NotImplementedError(
+            f"{node.name}: a _grouped_mm of {list(x.value.shape)} by "
+            f"{list(weight.value.shape)}, offs {offs is not None}, bias "
+            f"{named.get('bias') is not None}, out_dtype {out_dtype}: "
+            "Trainium lowers only a 2-D input by 3-D weights at offsets, "
+            "with no bias, in the input's dtype"
+        )
+    int32 = torch.int32
+
+    def as_int32(value):
+        return emit(
+            aten._to_copy.default,
+            emit(aten.reshape.default, value, [-1]),
+            dtype=int32,
+        )
+
+    schedule = _block_schedule(node, offs, x.value.shape[0], emit)
+    return emit(
+        BLOCK_GEMM,
+        x,
+        weight,
+        as_int32(schedule.expert),
+        emit(aten._to_copy.default, schedule.rows, dtype=int32),
+        as_int32(schedule.count),
+    )
+
+
+@dataclass(frozen=True)
+class BlockSchedule:
+    """The blocks of rows a ``_grouped_mm`` runs, each one expert's, as
+    float32 nodes holding integers (``_block_schedule``).
+
+    Attributes:
+        expert: ``[B, 1]``: each block's expert, ``E`` past the last
+            block.
+        rows: ``[B, Bm]``: each block's rows, ``S`` naming no row.
+        count: ``[1, 1]``: the blocks that run.
+    """
+
+    expert: object
+    rows: object
+    count: object
+
+
+def _block_schedule(node, offs, rows, emit):
+    """Which blocks of rows does a ``_grouped_mm`` of ``rows`` rows at
+    offsets ``offs`` (``[E]``) run?  Blocks of ``Bm = min(BLOCK_ROWS,
+    rows)`` rows, each one expert's: expert ``e`` owns ``n_e = ceil(count_e
+    / Bm)`` blocks, so an expert with no rows owns none.  At most ``B =
+    ceil(S / Bm) + E`` blocks exist.  The schedule is computed in float32
+    on the engines, every value an integer below ``2**24``, so exactly,
+    with an expert per partition (``[E, 1]``) and a block per partition
+    (``[B, 1]``), every sum across the partitions a matmul:
+
+    - ``ends = offs``, ``starts[e] = ends[e - 1]`` (a matmul by the
+      subdiagonal ones), ``counts = ends - starts``;
+    - ``n_e = sum_j (counts_e > j * Bm)`` over ``j < ceil(S / Bm)``, and
+      ``block_ends = L @ n`` (``L`` the lower ones, diagonal included);
+    - ``expert[b] = sum_e (block_ends_e <= b)``, the expert owning block
+      ``b`` (``E`` past the last block), and ``one_hot[b, e] = (expert[b]
+      == e)``;
+    - block ``b``'s rows ``first[b] + i`` for ``i < Bm``, ``first = one_hot
+      @ (starts - (block_ends - n) * Bm) + b * Bm``, each at or past
+      ``one_hot @ ends`` set to ``S`` (no row);
+    - ``count = sum_e n_e``, the blocks that run.
+
+    Returns:
+        The ``BlockSchedule``.
+    """
+    experts = offs.value.shape[0]
+    block = min(BLOCK_ROWS, rows)
+    thresholds = math.ceil(rows / block)
+    blocks = thresholds + experts
+    f32 = torch.float32
+
+    def constant(suffix, value):
+        return _constant(node, suffix, value.to(f32))
+
+    ends = emit(
+        aten.reshape.default,
+        emit(aten._to_copy.default, offs, dtype=f32),
+        [-1, 1],
+    )
+    subdiagonal = torch.ones(experts, experts).tril(-1).triu(-1)
+    starts = emit(aten.matmul.default, constant("previous", subdiagonal), ends)
+    counts = emit(aten.sub.Tensor, ends, starts)
+    levels = torch.arange(thresholds).reshape(1, -1) * block
+    above = emit(aten.gt.Tensor, counts, constant("thresholds", levels))
+    owned = emit(
+        aten.sum.dim_IntList,
+        emit(aten._to_copy.default, above, dtype=f32),
+        [1],
+        True,
+    )
+    lower = torch.ones(experts, experts).tril()
+    block_ends = emit(aten.matmul.default, constant("lower", lower), owned)
+    slots = torch.arange(blocks)
+    done = emit(
+        aten.le.Tensor, block_ends, constant("slots", slots.reshape(1, -1))
+    )
+    done = emit(
+        aten.permute.default,
+        emit(aten._to_copy.default, done, dtype=f32),
+        [1, 0],
+    )
+    ones = torch.ones(experts, 1)
+    expert = emit(aten.matmul.default, done, constant("ones", ones))
+    hits = emit(
+        aten.eq.Tensor,
+        expert,
+        constant("experts", torch.arange(experts).reshape(1, -1)),
+    )
+    one_hot = emit(aten._to_copy.default, hits, dtype=f32)
+    first_blocks = emit(aten.sub.Tensor, block_ends, owned)
+    base = emit(
+        aten.sub.Tensor, starts, emit(aten.mul.Tensor, first_blocks, block)
+    )
+    block_starts = constant("block_starts", slots.reshape(-1, 1) * block)
+    first = emit(
+        aten.add.Tensor,
+        emit(aten.matmul.default, one_hot, base),
+        block_starts,
+    )
+    end = emit(aten.matmul.default, one_hot, ends)
+    lanes = constant("lanes", torch.arange(block).reshape(1, -1))
+    indices = emit(aten.add.Tensor, first, lanes)
+    kept = emit(
+        aten._to_copy.default, emit(aten.lt.Tensor, indices, end), dtype=f32
+    )
+    past = emit(
+        aten._to_copy.default, emit(aten.ge.Tensor, indices, end), dtype=f32
+    )
+    indices = emit(
+        aten.add.Tensor,
+        emit(aten.mul.Tensor, indices, kept),
+        emit(aten.mul.Tensor, past, float(rows)),
+    )
+    count = emit(
+        aten.matmul.default, constant("count_ones", ones.reshape(1, -1)), owned
+    )
+    return BlockSchedule(expert, indices, count)
+
+
+def _nonzero(node, emit):
+    """How does VectorE cast floats to booleans, as torch does: ``x != 0``.
+    ``None`` for any other cast, which an engine's conversion computes."""
+    if not float_to_bool(node):
+        return None
+    return emit(aten.ne.Scalar, node.args[0], 0)
+
+
+def _addmm(node, emit):
+    """How does TensorE compute ``addmm``, ``beta * addend + alpha * (a @
+    b)``?  As the export rewrites one: the GEMM ``_product`` picks -- a
+    ``linear`` when ``b`` is a constant transposed, else a ``matmul`` --
+    taking the addend as its bias when it is a vector of the model and
+    both factors are 1, else the GEMM, a ``mul`` by each factor other than
+    1 and an ``add`` (a zero ``beta`` drops the addend).  Returns the op
+    giving the result."""
+    addend, a, b = node.args
+    beta = node.kwargs.get("beta", 1)
+    alpha = node.kwargs.get("alpha", 1)
+    op, args = _product(node, a, b)
+    if (
+        op is aten.linear.default
+        and addend.op == "get_attr"
+        and addend.value.dim() == 1
+        and beta == alpha == 1
+    ):
+        return emit(op, *args, addend)
+    result = emit(op, *args)
+    if alpha != 1:
+        result = emit(aten.mul.Tensor, result, alpha)
+    if beta == 0:
+        return result
+    if beta != 1:
+        addend = emit(aten.mul.Tensor, addend, beta)
+    return emit(aten.add.Tensor, result, addend)
+
+
+def _pow(node, emit):
+    """How do the engines compute ``pow(x, p)`` of a number ``p``?  ``x^1``
+    is ``x`` itself, no op; ``x^0`` ones of ``x``'s shape and dtype (torch's
+    ``0 ** 0`` is 1); a root power (``ROOT_POWERS``) ScalarE's ``sqrt(x)``
+    or ``rsqrt(x)``; a whole power from 3 squares and multiplies, squaring
+    left to right over its bits (``x^5 = (x^2)^2 * x``), each square a
+    ``pow(., 2)`` the writer squares, each product rounded to the result's
+    dtype (torch's ``pow`` rounds once).  ``None`` for a square, which the
+    writer computes.
+
+    Raises:
+        NotImplementedError: Any other exponent.
+    """
+    source, exponent = node.args
+    if exponent == SQUARE_POWER:
+        return None
+    if exponent == IDENTITY_POWER:
+        return source
+    if exponent == ZERO_POWER:
+        return emit(aten.full_like.default, source, 1.0)
+    if exponent in ROOT_POWERS:
+        return emit(ROOT_POWERS[exponent], source)
+    power = whole_power(exponent)
+    if power is None:
+        raise NotImplementedError(
+            f"{node.name}: pow to the exponent {exponent}: no Trainium "
+            "engine raises to it (the engines multiply to whole powers, "
+            "ScalarE takes square roots)"
+        )
+    result = source
+    for bit in bin(power)[3:]:
+        result = emit(aten.pow.Tensor_Scalar, result, SQUARE_POWER)
+        if bit == "1":
+            result = emit(aten.mul.Tensor, result, source)
+    return result
+
+
+def _running_product_of_exp(node, emit):
+    """How do the engines compute the running product of ``exp(w)`` that
+    ``node`` holds in the lowered form ``running_product_of_exp`` matches?
+    As ``exp(cumsum(w))``: ``w`` through the views ``exp(w)`` reaches the
+    product through, its inserted dim dropped, scanned along its last dim
+    (``_scan_last``), exponentiated, and viewed as ``node``'s result: one
+    rounding of the sum and one of the exponential, where the product
+    rounds once per factor.  ``None`` for any other ``prod``."""
+    found = running_product_of_exp(node)
+    if found is None:
+        return None
+    exp, views = found
+    value = exp.args[0]
+    for view in views:
+        value = emit(view.target, value, *view.args[1:])
+    value = emit(aten.squeeze.dim, value, -2)
+    if value.value.shape[-1] > 1:
+        value = _scan_last(node, value, emit)
+    result = emit(aten.exp.default, value)
+    shape = list(node.value.shape)
+    if list(result.value.shape) != shape:
+        result = emit(aten.reshape.default, result, shape)
+    return result
+
+
+def _group_norm_rows(node, emit):
+    """How does a row op compute ``group_norm(x, G, weight, bias, eps)`` of
+    ``x`` ``[N, C]``?  As ``layer_norm`` over the last dim of ``x`` viewed
+    ``[N, G, C / G]``, viewed back, times ``weight`` plus ``bias`` (each
+    if given), which broadcast along the rows.  ``None`` for an input with
+    spatial dims (``is_row_group_norm``), which this rule leaves."""
+    if not is_row_group_norm(node):
+        return None
+    x, groups = node.args[:2]
+    weight, bias, eps = (list(node.args[2:5]) + [None, None, 1e-5])[:3]
+    rows, channels = x.value.shape
+    grouped = emit(aten.view.default, x, [rows, groups, channels // groups])
+    normed = emit(
+        aten.layer_norm.default, grouped, [channels // groups], None, None, eps
+    )
+    result = emit(aten.view.default, normed, [rows, channels])
+    if weight is not None:
+        result = emit(aten.mul.Tensor, result, weight)
+    if bias is not None:
+        result = emit(aten.add.Tensor, result, bias)
+    return result
+
+
+def _solve_unit_triangular(node, emit):
+    """How does TensorE solve ``A X = B`` for ``X``, ``A`` unit triangular
+    (``linalg_solve_triangular(A, B, upper=, unitriangular=True)``)?  As
+    ``A^-1 @ B``, the inverse of ``A = I + N`` -- ``N`` the strictly
+    triangular part of ``A`` its solve reads, the diagonal taken as ones --
+    the product ``(I + P)(I + P^2)(I + P^4)...`` of ``P = -N`` up to the
+    power reaching the size n, which is ``sum_k P^k`` exactly, as ``P^n =
+    0``: ``log2 n`` squarings and as many products, each matmul accumulating
+    in float32.  The chain runs in float32 whatever ``A``'s dtype (rounding
+    every product to 16 bits loses about 1e-2 at n = 64), its result cast
+    back to ``X``'s.
+
+    Raises:
+        NotImplementedError: The diagonal is not ones, or ``A`` multiplies
+            ``X`` from the right (``left=False``: ``X A = B``).
+    """
+    matrix, right = node.args[:2]
+    options = dict(zip(("upper", "left", "unitriangular"), node.args[2:]))
+    options |= node.kwargs
+    if not options.get("unitriangular", False):
+        raise NotImplementedError(
+            f"{node.name}: a triangular solve of a non-unit diagonal: "
+            "Trainium inverts only unit-triangular matrices"
+        )
+    if not options.get("left", True):
+        raise NotImplementedError(f"{node.name}: a triangular solve X A = B")
+    dtype = node.value.dtype
+    if matrix.value.dtype != torch.float32:
+        matrix = emit(aten._to_copy.default, matrix, dtype=torch.float32)
+    if right.value.dtype != torch.float32:
+        right = emit(aten._to_copy.default, right, dtype=torch.float32)
+    size = matrix.value.shape[-1]
+    strict = torch.ones(size, size, dtype=torch.float32)
+    strict = strict.triu(1) if options["upper"] else strict.tril(-1)
+    graph = node.graph
+    with graph.inserting_before(node):
+        negated = create_getattr_from_value(
+            graph.owning_module, graph, f"{node.name}_strict", -strict
+        )
+        identity = create_getattr_from_value(
+            graph.owning_module,
+            graph,
+            f"{node.name}_identity",
+            torch.eye(size, dtype=torch.float32),
+        )
+    set_node_value(negated, -strict)
+    set_node_value(identity, torch.eye(size, dtype=torch.float32))
+    power = emit(aten.mul.Tensor, matrix, negated)
+    inverse = emit(aten.add.Tensor, power, identity)
+    for _ in range(math.ceil(math.log2(size)) - 1):
+        power = emit(aten.matmul.default, power, power)
+        inverse = emit(
+            aten.add.Tensor, inverse, emit(aten.matmul.default, inverse, power)
+        )
+    solved = emit(aten.matmul.default, inverse, right)
+    if dtype == torch.float32:
+        return solved
+    return emit(aten._to_copy.default, solved, dtype=dtype)
+
+
+DECOMPOSITIONS = {
+    aten.cumsum.default: ExactOnIntegers(_cumsum),
+    aten.histc.default: _histc,
+    aten.sort.default: ExactOnIntegers(_sort),
+    aten.sort.stable: ExactOnIntegers(_sort),
+    aten.index.Tensor: ExactOnIntegers(_index),
+    aten._grouped_mm.default: _grouped_mm,
+    aten._to_copy.default: _nonzero,
+    aten.index_put.default: _accumulate_rows,
+    torch.ops.prims.convert_element_type.default: _nonzero,
+    aten.max.dim: _max,
+    aten.min.dim: ExactOnIntegers(_min_values),
+    aten.addmm.default: _addmm,
+    aten.topk.default: _sorted_topk,
+    aten.matmul.default: _vector_matmul,
+    aten.bmm.default: _vector_matmul,
+    torch.ops.quantized_ops.matmul.default: _vector_matmul,
+    aten.pow.Tensor_Scalar: _pow,
+    aten.linalg_solve_triangular.default: _solve_unit_triangular,
+    aten.prod.dim_int: _running_product_of_exp,
+    aten.group_norm.default: _group_norm_rows,
+}

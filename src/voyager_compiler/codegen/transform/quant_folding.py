@@ -62,6 +62,7 @@ from voyager_compiler.export_utils import (
 )
 from voyager_compiler.ops import is_gemm_op, repeat_per_block
 from voyager_compiler.shape_prop import (
+    STATE_LAYOUTS,
     constant_value,
     fake_like,
     fetch_attr,
@@ -2470,7 +2471,11 @@ class _PromptStore:
     def store(self, source: Node, buffer: Node, axis: int, start=0) -> Node:
         """Write ``source`` into the contents of the decode graph's
         ``buffer`` from entry ``start`` along ``axis``, which the end of the
-        prefill copies back into the buffer.
+        prefill copies back into the buffer.  A buffer the decode graph's
+        backend stores in another order (``meta[STATE_LAYOUTS]``, which the
+        program gives the prefill) is held as a view of it in its logical
+        order, the order the prefill writes it in until its backend lays it
+        out alike.
 
         Raises:
             ValueError: The prefill holds another tensor under the
@@ -2479,6 +2484,10 @@ class _PromptStore:
         name = buffer.target
         if name not in self.buffers:
             tensor = fetch_attr(buffer.graph.owning_module, name)
+            layout = (self.model.meta.get(STATE_LAYOUTS) or {}).get(name)
+            dims = range(tensor.dim())
+            if layout is not None and tuple(layout) != tuple(dims):
+                tensor = tensor.permute([tuple(layout).index(d) for d in dims])
             if not hasattr(self.model, name):
                 self.model.register_buffer(name, tensor)
             elif getattr(self.model, name) is not tensor:

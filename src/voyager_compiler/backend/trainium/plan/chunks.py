@@ -15,16 +15,20 @@ import torch
 
 from voyager_compiler.codegen.node_info import SOFTMAX_OPS
 
+from ..patterns import TENSOR_SCALAR_FORM
+
 from ..hardware import (
     LOCAL,
     MX_PACK,
     PARTITIONS,
     QUANTIZE_MX,
     ROW_OPS,
+    SELECT_WIDTH,
     SRAM,
     TRANSPOSE_TILES,
     computes,
     extents,
+    top_k_rounds,
     widest_bits,
 )
 
@@ -49,10 +53,59 @@ F32, BF16 = torch.float32, torch.bfloat16
 SCALAR_COLUMNS = ("sc", 1, F32, 2, SRAM)
 
 
-def spread_partitions(cols):
-    """The partitions a flat row of ``cols`` elements is cut across: the
-    most, up to 128, that cut it evenly (``Tile.spread`` in the writer)."""
-    return max(p for p in range(1, PARTITIONS + 1) if cols % p == 0)
+def position_pieces(positions, free=CHUNK_FREE):
+    """``(start, count)`` along the first of ``positions`` -- the position
+    dims of a feature map whose channels lie on the partitions, its
+    positions flattened beside them -- of each chunk one instruction
+    covers: whole runs of the dims after the first, as many as hold
+    ``free`` elements, at least one."""
+    inner = math.prod(positions[1:])
+    per = max(1, free // inner)
+    first = positions[0]
+    return [(lo, min(per, first - lo)) for lo in range(0, first, per)]
+
+
+def position_widths(positions, free=CHUNK_FREE):
+    """The columns of each chunk of ``position_pieces``, each width once."""
+    inner = math.prod(positions[1:])
+    pieces = position_pieces(positions, free)
+    return sorted({count * inner for _, count in pieces})
+
+
+def window_blocks(shape, tile):
+    """``(block, inner)`` of a ``tile`` window of a row-major tensor of
+    ``shape``: the elements of each of its runs contiguous in memory (its
+    trailing dims from its last cut one) and the size of the window's
+    innermost dim longer than 1 ahead of them (``None`` when none is)."""
+    cut = max((d for d in range(len(shape)) if tile[d] != shape[d]), default=0)
+    outer = [tile[d] for d in range(cut) if tile[d] > 1]
+    return math.prod(tile[cut:]), (outer[-1] if outer else None)
+
+
+def spread_partitions(cols, block=None, inner=None, runs=()):
+    """The partitions a flat tile of ``cols`` elements is cut across
+    (``Tile.spread`` in the writer): the most, up to 128, that cut it
+    evenly into runs one DMA access pattern each moves from HBM -- part of
+    one contiguous block of ``block`` elements, or whole blocks consecutive
+    along the window's innermost other dim of ``inner`` elements
+    (``window_blocks``); ``block`` ``None``: the tile is one block -- and
+    part of, or whole ones of, each of ``runs``, the lengths a contiguous
+    HBM run of the kernel's other tiles may have.  1 when no count does
+    (the writer then raises naming the window)."""
+    block = block or cols
+
+    def moved_whole(parts):
+        free = cols // parts
+        if not all(r % free == 0 or free % r == 0 for r in runs):
+            return False
+        if block % free == 0:
+            return True
+        return free % block == 0 and inner and inner % (free // block) == 0
+
+    fits = [
+        p for p in range(1, PARTITIONS + 1) if cols % p == 0 and moved_whole(p)
+    ]
+    return max(fits, default=1)
 
 
 def scratch_name(kind, cols):
@@ -96,26 +149,43 @@ def chain_ops(ops):
     one chain the writer runs, in order -- that computes: an operand
     another op of ``ops`` computes is a ``"value"``, one of a single
     element a ``"scalar"`` the kernel reads from DRAM, one value per row of
-    a wider result a ``"column"`` (``"column32"`` stored in float32), any
-    other a ``"tile"``.  A view, a relayout or a cast computes nothing."""
+    a wider result, or the column a ``tensor_scalar`` reads per row (an
+    ALU op's second operand, ``TENSOR_SCALAR_FORM``), a ``"column"``
+    (``"column32"`` stored in float32), any other a ``"tile"``.  A view, a
+    relayout or a cast computes nothing."""
     chain = []
     for op in ops:
         if not computes(op):
             continue
         kinds = []
-        for arg in op.args:
+        per_row = TENSOR_SCALAR_FORM.matchers[0].matches(op)
+        for position, arg in enumerate(op.args):
             if not isinstance(arg, torch.fx.Node):
                 continue
+            # The writer reads through the views between (``_fold``).
+            while arg in ops and not computes(arg) and arg.all_input_nodes:
+                arg = arg.all_input_nodes[0]
             if arg in ops:
                 kinds.append("value")
             elif arg.value.numel() == 1:
                 kinds.append("scalar")
-            elif arg.shape[-1] == 1 and op.shape[-1] > 1:
+            elif arg.shape[-1] == 1 and (
+                op.shape[-1] > 1 or (per_row and position == 1)
+            ):
                 kinds.append("column32" if widest_bits(arg) == 32 else "column")
             else:
                 kinds.append("tile")
         chain.append((op.target, tuple(kinds)))
     return tuple(chain)
+
+
+def scalar_column_tiles(kinds):
+    """The float32 column an op with operands of ``kinds`` (``chain_ops``)
+    is written with: an engine reads a per-row operand -- a scalar, or a
+    column of another type -- in float32, copied there first."""
+    if {"scalar", "column"} & set(kinds):
+        return {SCALAR_COLUMNS}
+    return set()
 
 
 def chain_tiles(chain, width):
@@ -141,8 +211,7 @@ def chain_tiles(chain, width):
             quantized = targets[i + 1] is QUANTIZE_MX
             kind, dtype = ("q", BF16) if quantized else ("t", F32)
             tiles.add((kind, width, dtype, 2, SRAM))
-        if {"scalar", "column"} & set(kinds):
-            tiles.add(SCALAR_COLUMNS)
+        tiles |= scalar_column_tiles(kinds)
         if target in (DIV, QUANTIZE) and len(kinds) > 1:
             # The reciprocal of the divisor or scale; a constant's is taken
             # as the kernel is written.
@@ -186,6 +255,19 @@ def row_op_tiles(target, cols, post):
     if post:
         tiles |= {("rw", cols, F32, 2, SRAM)} | chain_tiles(post, cols)
     return tiles
+
+
+def select_tiles(k, cols):
+    """The tiles the writer selects the ``k`` largest of rows ``cols`` wide
+    in (``KernelWriter.top_k``): the values ``max8`` finds and their
+    positions, ``SELECT_WIDTH`` a round, and the row with the values found
+    replaced, which the next round reads, in two slots."""
+    selected = SELECT_WIDTH * top_k_rounds(k)
+    return {
+        ("v8", selected, F32, 1, SRAM),
+        ("i8", selected, torch.uint32, 1, SRAM),
+        ("w", max(cols, SELECT_WIDTH), F32, 2, SRAM),
+    }
 
 
 def group_tiles(group, cols):

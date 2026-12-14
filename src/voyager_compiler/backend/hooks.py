@@ -25,6 +25,19 @@ def no_reduction_width(op: Node) -> int:
     return 1
 
 
+def pads_every_matrix_op(op: Node) -> bool:
+    """Whether ``transform()`` pads matrix op ``op``'s channels to the PE
+    array: yes for every one, on a target whose array takes whole rows and
+    columns only."""
+    return True
+
+
+def no_kernel_moves(op: Node) -> bool:
+    """Whether a target runs data-movement op ``op`` as a kernel of its
+    own: no, on a target whose host program moves every one."""
+    return False
+
+
 @dataclass(frozen=True)
 class SyncUnits:
     """The units and counters the sync pass synchronizes a target with.
@@ -107,6 +120,13 @@ class Backend:
         reduction_width: The width a GEMM's reduction pads to a multiple
             of for the unit that runs it, beside the PE array's rows and
             the MX block; 1 when its unit adds none.
+        pads_matrix_op: Whether ``transform()`` pads a matrix op's channels
+            to the PE array (``pad_matrix_op_dimensions``); every one by
+            default.
+        is_kernel_move: Whether the target runs a data-movement op as a
+            kernel of its own, beside the compute ops (``is_kernel_node``):
+            op fusion tiles it and the target's builders build it; no op
+            by default, the host program moving each.
         sync_units: The units and counters of Voyager's sync pass, which
             wraps every dispatch in a ``commit`` and derives the
             unit-counter waits; ``None`` for a target whose own toolchain
@@ -125,6 +145,11 @@ class Backend:
             they do not, ``Program.transform`` computes each value so read
             in the order that makes its slices contiguous
             (``reorder_stepped_reads``).
+        transposing_weight_loads: Whether a GEMM reads a constant weight
+            stored with its last two dims swapped through its load, which
+            transposes it (``decide_stored_layouts``); False for a target
+            whose transposing load costs every call, where each GEMM reads
+            a copy of the weight stored in its own form.
     """
 
     builders: tuple[BuilderRule, ...]
@@ -134,7 +159,10 @@ class Backend:
     cpu_holds_scalars: bool = False
     decompositions: Mapping[object, Callable] = field(default_factory=dict)
     reduction_width: Callable[[Node], int] = no_reduction_width
+    pads_matrix_op: Callable[[Node], bool] = pads_every_matrix_op
+    is_kernel_move: Callable[[Node], bool] = no_kernel_moves
     sync_units: Optional[SyncUnits] = None
     store_lag: int = 1
     transform: Optional[Callable[[GraphModule], None]] = None
     reads_stepped_last_dim: bool = True
+    transposing_weight_loads: bool = True

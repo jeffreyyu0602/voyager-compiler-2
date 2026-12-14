@@ -344,13 +344,20 @@ def lost_writes(before, program: Program) -> Dict[str, list]:
     its ``written_state``) but no longer write as transformed, by stage
     name, empty lists dropped?  A KV cache the program stores in another
     format (``meta["cache_formats"]``) is written through its stored
-    buffers and is not lost."""
+    buffers and is not lost; a state tensor the stages hold relaid
+    (``Program.relaid_state``) is written through that copy."""
     restored = {
         cache
         for name in program.stages
         for cache in (program.graphs[name].meta.get("cache_formats") or {})
     }
-    after = written_state(program)
+    relaid = {
+        id(held): id(source) for source, held in program.relaid_state().items()
+    }
+    after = {
+        name: {relaid.get(tensor, tensor) for tensor in written}
+        for name, written in written_state(program).items()
+    }
     lost = {}
     for name, written in before.items():
         missing = sorted(

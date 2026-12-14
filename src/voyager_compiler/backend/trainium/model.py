@@ -58,13 +58,18 @@ from voyager_compiler.codegen.tiling import (
     Loop,
     MatrixSpace,
     RuntimeModel,
+    load_moves,
     read_kernel,
     step_classes,
 )
 from voyager_compiler.ops import is_conv2d, is_gemm_op
+from voyager_compiler.shape_prop import get_arg_value
 
 from .cost import (
     TrainiumAttention,
+    TrainiumBlockGemm,
+    TrainiumBlockGemv,
+    TrainiumGather,
     TrainiumGemm,
     TrainiumGemv,
     TrainiumPool,
@@ -77,23 +82,46 @@ from .hardware import (
     QUADRANT_SCALES,
     extents,
     half_bank_blocks,
+    hbm_rows,
+    is_depthwise,
+    layout_rows_cols,
     rows_cols,
     sbuf_bytes,
+    BLOCK_SUMS,
     spec_bits,
+    sums_blocks,
 )
-from .ops import SDPA_KMAJOR
+from .ops import BLOCK_GEMM, SDPA_KMAJOR
 from .plan import (
+    TrainiumBlockGemmPlanner,
     TrainiumConvPlanner,
+    TrainiumGatherPlanner,
     TrainiumMatrixPlanner,
     TrainiumPoolPlanner,
     TrainiumVectorPlanner,
 )
 from .plan.base import STAGED_TRANSPOSES
+from .plan.gemm import row_reorder_load
+from .plan.index import GATHERS
 
 MAX_POOL2D = torch.ops.aten.max_pool2d.default
+# The names of a 2-D adaptive average pool's ops.
+ADAPTIVE_AVG_POOLS = ("adaptive_avg_pool2d", "_adaptive_avg_pool2d")
 QUANTIZE_MX_OUTLIER = torch.ops.quantized_ops.quantize_mx_outlier.default
 # The ops that write into a buffer the model keeps: a cache store.
 _COPY_OPS = frozenset({"index_put", "copy"})
+
+
+def _lowered_pool(pool, shapes):
+    """Whether Trainium lowers pool ``pool`` (``TrainiumPoolPlanner``): an
+    NCHW 2-D max pool, rounding its output size down, or an average pool
+    of each whole feature map (``adaptive_avg_pool2d`` to 1 x 1).
+    ``shapes`` gives each value's shape."""
+    if pool.target is MAX_POOL2D:
+        return not get_arg_value(pool, 5, "ceil_mode", False)
+    if op_name(pool) in ADAPTIVE_AVG_POOLS:
+        return tuple(shapes[pool][-2:]) == (1, 1)
+    return False
 
 
 def _kernel_ops(node):
@@ -122,23 +150,26 @@ def stream_blocks(blocks, block_bytes):
 
 
 def _dma_count(tile, full, partitions):
-    """``dma_copy`` instructions the writer moves a ``tile`` of a
-    tensor ``full`` in: one when its rows lie evenly apart across every
-    partition and row block, else one per run of evenly spaced rows -- rows
-    along the second-to-last dim, continuing into the dim above while the
-    dims below it are whole -- or per partition block."""
-    rows = math.prod(tile[:-1])
-    run = tile[-2] if len(tile) > 1 else 1
+    """``dma_copy`` instructions the writer moves a ``tile`` of a tensor
+    ``full`` in (``KernelWriter._move``): one per element of the outer
+    runs of rows when its rows are several runs one stride walks no
+    further (``hbm_rows``); a run of rows is one copy, two when it is more
+    than ``partitions`` rows ending inside a block of them."""
     full = (1,) * (len(tile) - len(full)) + tuple(full)[-len(tile) :]
-    for d in range(len(tile) - 2, 0, -1):
-        if tile[d] != full[d]:
-            break
-        run *= tile[d - 1]
-    if run >= rows or run % partitions == 0:
+    runs = hbm_rows(full, tile)
+    if not runs:
         return 1
-    if run < partitions:
-        return math.ceil(rows / run)
-    return math.ceil(rows / partitions)
+    *outer, (rows, _) = runs
+    inner = 1 if rows <= partitions or rows % partitions == 0 else 2
+    return math.prod(count for count, _ in outer) * inner
+
+
+def _gemm_weight_only(value) -> bool:
+    """Whether every op reading ``value`` is a GEMM reading it as its
+    weight."""
+    return bool(value.users) and all(
+        is_gemm_op(user) and user.args[1] is value for user in value.users
+    )
 
 
 class TrainiumModel(RuntimeModel):
@@ -178,22 +209,32 @@ class TrainiumModel(RuntimeModel):
             pinned_orders=((Loop.OC, 0, 0), (Loop.IC, 0, 1), (Loop.IC, 3, 0)),
         )
         self.grid_space = GridSpace(lanes=1, ranked=True)
+        # The attention kernel holds the head as it is and never reads the
+        # padded head (``AttentionTiling.head_pad``): only the products the
+        # shared search maps take it, and a product maps only when the
+        # partitions divide its head.
         self.attention_space = AttentionSpace(
-            unit=config.partitions, head_multiple=1
+            unit=config.partitions, head_multiple=config.partitions
         )
 
     def prepare(self, node):
         """Kernel ``node``'s model, around its pass list
         (``select_instructions``): a ``TrainiumGemm`` for a kernel around a
         matmul, a ``TrainiumGemv`` for one around a matrix-vector matmul,
-        which the grid search tiles, a ``TrainiumPool`` for one a max pool
+        which the grid search tiles, a ``TrainiumPool`` for one a pool
         opens and a ``TrainiumVector`` for a kernel of vector ops.
 
         Raises:
-            NotImplementedError: ``node`` holds a pool other than a max
-                pool, which does not lower to Trainium.
+            NotImplementedError: ``node`` holds a pool that does not lower
+                to Trainium (``select_instructions``).
         """
         planner = self.select_instructions(node)
+        if isinstance(planner, TrainiumGatherPlanner):
+            return TrainiumGather(node, planner, self)
+        if isinstance(planner, TrainiumBlockGemmPlanner):
+            if is_fully_connected(planner.anchor):
+                return TrainiumBlockGemv(node, planner, self)
+            return TrainiumBlockGemm(node, planner, self)
         if isinstance(planner, TrainiumPoolPlanner):
             return TrainiumPool(node, planner, self)
         if not isinstance(planner, TrainiumMatrixPlanner):
@@ -205,28 +246,48 @@ class TrainiumModel(RuntimeModel):
     def select_instructions(self, node):
         """Kernel ``node``'s planner, by what produces its values: a
         dense conv's (``TrainiumConvPlanner``), a matmul's
-        (``TrainiumMatrixPlanner``), an NCHW 2-D max pool's
-        (``TrainiumPoolPlanner``), else a vector kernel's
-        (``TrainiumVectorPlanner``).
+        (``TrainiumMatrixPlanner``), a pool's (``TrainiumPoolPlanner``),
+        else a vector kernel's (``TrainiumVectorPlanner``), a depthwise
+        conv's among them.
 
         Raises:
-            NotImplementedError: ``node`` holds a pool other than a max pool
-                or an outlier CSR (a ``quantize_mx_outlier`` or a GEMM
-                reading one), which do not lower to Trainium.
-            CannotFuse: ``node`` holds a ``cat`` or a ``slice``, which stay
-                the host's on Trainium, or a view moving elements across
-                the partitions (``refuse_views_across_partitions``): a
-                merge the compiler does not build.
+            NotImplementedError: ``node`` holds a pool other than an NCHW
+                max pool or a global average pool, or an outlier CSR (a
+                ``quantize_mx_outlier`` or a GEMM reading one), which do
+                not lower to Trainium.
+            CannotFuse: ``node`` holds a ``cat``, or a ``slice`` no load
+                takes with a permute (``load_moves``), which stay the
+                host's on Trainium, or a view moving elements across the
+                partitions (``refuse_views_across_partitions``): a merge
+                the compiler does not build.
         """
         kernel = read_kernel(node)
         ops = kernel.ops
-        if any(op_name(op) in ("cat", "slice") for op in ops):
+        arguments = (kernel, self.config)
+        if any(op.target in GATHERS for op in ops):
+            return TrainiumGatherPlanner(*arguments)
+        if any(op.target is BLOCK_GEMM for op in ops):
+            return TrainiumBlockGemmPlanner(*arguments)
+        # A window a load takes together with a reorder of the rows, read
+        # as a matmul's weight (a head-major view of a token-major result,
+        # ``TrainiumMatrixPlanner``), is the load's; any other cat or slice
+        # is the host's.
+        moved = {
+            node
+            for move in load_moves(kernel).values()
+            if move.permutation is not None
+            and row_reorder_load(move, kernel)
+            and _gemm_weight_only(move.nodes[-1])
+            for node in move.nodes
+        }
+        if any(
+            op_name(op) in ("cat", "slice") and op not in moved for op in ops
+        ):
             raise CannotFuse(
                 "a cat or a slice in a Trainium kernel", not_built=True
             )
-        arguments = (kernel, self.config)
         for op in ops:
-            if is_pooling(op) and op.target is not MAX_POOL2D:
+            if is_pooling(op) and not _lowered_pool(op, kernel.shapes):
                 raise NotImplementedError(f"{op}: not lowered on Trainium")
             # Voyager's SpMM builders read and write an outlier CSR;
             # Trainium has none.
@@ -237,11 +298,12 @@ class TrainiumModel(RuntimeModel):
                 raise NotImplementedError(
                     f"{op}: an outlier CSR is not lowered on Trainium"
                 )
-        if any(is_conv2d(op) for op in ops):
+        dense = [op for op in ops if is_gemm_op(op) and not is_depthwise(op)]
+        if any(is_conv2d(op) for op in dense):
             return TrainiumConvPlanner(*arguments)
-        if any(is_gemm_op(op) for op in ops):
+        if dense:
             return TrainiumMatrixPlanner(*arguments)
-        if ops[0].target is MAX_POOL2D:
+        if is_pooling(ops[0]):
             return TrainiumPoolPlanner(*arguments)
         return TrainiumVectorPlanner(*arguments)
 
@@ -270,6 +332,19 @@ class TrainiumModel(RuntimeModel):
             return False, (
                 "a max pool joins no group: its tile holds one output row "
                 "to a partition (Trainium README, a 2-D max pool)"
+            )
+        if any(op.target in GATHERS or op.target is BLOCK_GEMM for op in ops):
+            return False, (
+                "a gather or a block_gemm joins no group: it moves rows by "
+                "positions read at run time (Trainium README, Index ops)"
+            )
+        if any(
+            op.target in BLOCK_SUMS and sums_blocks(op, len(op.args[0].shape))
+            for op in ops
+        ):
+            return False, (
+                "a sum over a second-last dim joins no group: it reads its "
+                "operand loaded with that dim on the free axis"
             )
         if any(op_name(op) in _COPY_OPS for op in ops):
             return False, (
@@ -388,8 +463,9 @@ class TrainiumModel(RuntimeModel):
         as the writer lays out a vector kernel's
         (``TrainiumVectorPlanner.row_parts``): cut evenly across them in
         one ``dma_copy`` when ``spread``, else a load of fewer rows copied
-        onto each: one row in one ``dma_copy``, several loaded once per
-        copy.
+        onto each: one row in one ``dma_copy``, several in one per copy,
+        row ``p % rows`` onto partition ``p`` (the writer's ``Replicated``
+        layout).
 
         Args:
             spec: The buffer's spec.
@@ -416,8 +492,19 @@ class TrainiumModel(RuntimeModel):
         elif rows == 1 and load:
             rows = parts
         elif rows < parts and load:
-            copies = parts // rows
+            copies = math.ceil(parts / rows)
         return copies * self.dma_ns(rows, cols, spec_bits(spec), count, load)
+
+    def channel_dma_ns(self, spec, layouts, load):
+        """One transfer of the tile of buffer ``spec`` that lies with its
+        channels on the partitions (``layouts``, ``channel_layouts``): one
+        ``dma_copy`` of its whole runs of 128 rows and one of the rows after
+        them, as the writer moves it; a padded load moves its whole
+        halo."""
+        rows, cols = layout_rows_cols(spec.tile_sizes, layouts)
+        p = self.config.partitions
+        count = 2 if rows > p and rows % p else 1
+        return self.dma_ns(rows, cols, spec_bits(spec), count, load)
 
     def quantize_mx_busy(self, rows, cols):
         """Each engine's busy time quantizing a ``rows x cols`` tile, rows on
@@ -443,14 +530,20 @@ class TrainiumModel(RuntimeModel):
         none: per element of the tile's leading dims and 128 of its
         columns, a transpose per 128 of its rows, at
         ``fp32_transpose_rate`` for 32-bit elements, then a VectorE copy
-        out of PSUM per half a bank of them (``half_bank_blocks``)."""
+        out of PSUM per half a bank of them (``half_bank_blocks``) into
+        each element of the result's leading dims holding it."""
         if STAGED_TRANSPOSES not in dict(kernel_pass.scratch):
             return Counter()
         config = self.config
         (source,) = kernel_pass.in_specs
+        (destination,) = kernel_pass.out_specs
         bits = spec_bits(source)
         *lead, rows, cols = source.tile_sizes
         runs = math.prod(lead) * math.ceil(cols / config.partitions)
+        # A matrix the pass reads through views repeating it (a key head
+        # for several query heads) is transposed once and copied out to
+        # each (``bufferize.gemm.leading_copies``).
+        held = math.prod(destination.tile_sizes[:-2]) / max(1, math.prod(lead))
         rate = config.fp32_transpose_rate if bits > 16 else 1
         tensor = sum(
             r / rate + config.tensor_overhead_cycles
@@ -463,7 +556,7 @@ class TrainiumModel(RuntimeModel):
         return Counter(
             {
                 "tensor": runs * tensor / config.frequency,
-                "vector": runs * copies,
+                "vector": runs * held * copies,
             }
         )
 

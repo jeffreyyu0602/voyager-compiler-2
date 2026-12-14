@@ -47,24 +47,46 @@ from voyager_compiler.codegen.bufferize import SHARED_BUILDERS, BuilderRule
 from voyager_compiler.hardware_config import AcceleratorConfig
 from voyager_compiler.ops import is_conv2d, is_linear, is_matmul
 
-from .bufferize import build_attention, build_gemm, build_vector
+from .bufferize import (
+    build_attention,
+    build_block_gemm,
+    build_gather,
+    build_gemm,
+    build_vector,
+)
+from .decompositions import DECOMPOSITIONS
 from .emit import emit
-from .hardware import HOISTED_SBUF, PARTITIONS, unit_of
+from .hardware import HOISTED_SBUF, PARTITIONS, is_depthwise, unit_of
 from .layout import transform_layouts
 from .model import TrainiumModel
-from .ops import SDPA_KMAJOR
+from .ops import BLOCK_GEMM, SDPA_KMAJOR
+from .plan.index import GATHERS
 
 # Bytes of each SBUF partition a step's neuronx-cc compile pins for itself:
 # its dynamic DMA scratch (``--dynamic-dma-scratch-size-per-partition``,
 # 16 KiB) and 8 more.  A kernel's buffers beside them would be spilled.
 STEP_PINNED_SBUF = 16392
 
+# A gather and a ``block_gemm`` lower by Trainium's index builders.
+GATHER_RULE = BuilderRule(
+    "trainium_gather",
+    lambda node, anchor: anchor.target in GATHERS,
+    build_gather,
+)
+BLOCK_GEMM_RULE = BuilderRule(
+    "trainium_block_gemm",
+    lambda node, anchor: anchor.target is BLOCK_GEMM,
+    build_block_gemm,
+)
 # A dense GEMM -- ``linear``, ``matmul`` and their MX forms -- a dense conv
-# and a K-major flash attention lower by Trainium's own builders.
+# and a K-major flash attention lower by Trainium's own builders; a
+# depthwise conv is a kernel of vector ops (``VECTOR_RULES``).
 GEMM_RULE = BuilderRule(
     "trainium_gemm",
     lambda node, anchor: (
-        is_linear(anchor) or is_matmul(anchor) or is_conv2d(anchor)
+        is_linear(anchor)
+        or is_matmul(anchor)
+        or (is_conv2d(anchor) and not is_depthwise(anchor))
     ),
     build_gemm,
 )
@@ -80,6 +102,22 @@ VECTOR_RULES = tuple(
     for rule in SHARED_BUILDERS
     if rule.name in ("pool", "pointwise")
 )
+
+
+def pads_matrix_op(op):
+    """Whether ``transform()`` pads matrix op ``op``'s channels to the 128 x
+    128 array (``Backend.pads_matrix_op``): a GEMM's, not a conv's, whose
+    taps contract any number of channels on TensorE and whose depthwise
+    taps run per channel on VectorE."""
+    return not is_conv2d(op)
+
+
+def is_kernel_move(op):
+    """Whether Trainium runs data-movement op ``op`` as a kernel of its own
+    (``Backend.is_kernel_move``): a gather (``embedding``, an ``index`` no
+    rewrite took, ``plan/index.py``), whose rows an indirect DMA moves by
+    positions read at run time."""
+    return op.op == "call_function" and op.target in GATHERS
 
 
 @dataclass(frozen=True)
@@ -171,6 +209,11 @@ class TrainiumConfig(AcceleratorConfig):
         """PSUM bytes per partition."""
         return self.psum_banks * self.psum_bank_bytes
 
+    @property
+    def partition_bytes(self) -> int:
+        """Usable SBUF bytes of one partition."""
+        return self.usable_scratchpad_size // self.partitions
+
     def matrix_output_dtype(self) -> None:
         """None: a GEMM's result keeps the model's dtype, TensorE's float32
         accumulation staying in PSUM until the result is written."""
@@ -181,24 +224,40 @@ class TrainiumConfig(AcceleratorConfig):
         return TrainiumModel(self)
 
     def backend(self):
-        """Trainium's hooks into ``compile()``: its GEMM, attention and
-        vector builders (``bufferize/gemm.py``, ``bufferize/attention.py``)
-        ahead of the shared builders, its engines (``hardware.unit_of``), a
-        host program whose every value is an HBM tensor (no scalar held by
-        the CPU), no reduction width beyond the PE rows, no sync pass (NKI
-        orders the work by its dependences), its activation layout under
-        ``kmajor_activations`` and its conv weights contraction-major
-        (``layout.transform_layouts``), and
-        its output: NKI written from the bufferized graph, with its
-        references (``emit.py``)."""
+        """Trainium's hooks into ``compile()``: its gather, ``block_gemm``,
+        GEMM, attention and vector builders (``bufferize/``) ahead of the
+        shared builders, its engines (``hardware.unit_of``), its rewrites of
+        the ops no engine computes (``decompositions.py``), its gathers run
+        as kernels (``is_kernel_move``), a host program whose every value is
+        an HBM tensor (no scalar held by the CPU), no reduction width beyond
+        the PE rows, convs left unpadded (``pads_matrix_op``), no sync pass
+        (NKI orders the work by its dependences), its activation layout
+        under ``kmajor_activations`` and its conv weights contraction-major
+        (``layout.transform_layouts``), each GEMM's weight stored in its own
+        form (a transposing load runs on TensorE every call), and its
+        output: NKI written from the bufferized graph, with its references
+        (``emit.py``)."""
         return Backend(
-            (GEMM_RULE, ATTENTION_RULE, *VECTOR_RULES, *SHARED_BUILDERS),
+            (
+                GATHER_RULE,
+                BLOCK_GEMM_RULE,
+                GEMM_RULE,
+                ATTENTION_RULE,
+                *VECTOR_RULES,
+                *SHARED_BUILDERS,
+            ),
             unit_of,
             emit,
+            decompositions=DECOMPOSITIONS,
+            pads_matrix_op=pads_matrix_op,
+            is_kernel_move=is_kernel_move,
             store_lag=0,
             transform=functools.partial(
-                transform_layouts, kmajor=self.kmajor_activations
+                transform_layouts,
+                kmajor=self.kmajor_activations,
+                partition_bytes=self.partition_bytes,
             ),
+            transposing_weight_loads=False,
         )
 
 

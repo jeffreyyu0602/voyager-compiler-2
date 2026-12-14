@@ -71,6 +71,8 @@ from voyager_compiler.quantization.training import (
 )
 from voyager_compiler.shape_prop import (
     OWNER,
+    STATE_BUFFERS,
+    STATE_LAYOUTS,
     fetch_attr,
     share_state,
     written_buffers,
@@ -253,12 +255,53 @@ def _copy_graph(graph: GraphModule) -> GraphModule:
     return copied
 
 
-def _formats_written(graph: GraphModule, formats: Mapping) -> Optional[dict]:
-    """The cache formats, of ``formats``, of the buffers ``graph`` writes;
-    None for none."""
+@dataclass
+class StoredState:
+    """How the program stores one state buffer, as the first stage to store
+    it stores it.
+
+    Attributes:
+        formats: The cache formats of a KV cache stored quantized
+            (``meta["cache_formats"]``); None for one stored as it is.
+        layout: The order its dims are stored in, a permutation of its
+            logical dims (``meta[STATE_LAYOUTS]``); None for the logical
+            order, the only one a backend's ``transform`` keeps unless it
+            stores the buffer otherwise.
+        source: The model's own tensor, which the stages held before
+            ``transform``; None for a buffer a transform added.
+        held: The one tensor every lowered stage holds the buffer in: the
+            model's own, or the copy the first stage to store it in
+            ``layout`` made.
+    """
+
+    formats: Optional[list] = None
+    layout: Optional[Tuple[int, ...]] = None
+    source: Optional[torch.Tensor] = None
+    held: Optional[torch.Tensor] = None
+
+
+def _formats_written(graph: GraphModule, stored: Mapping) -> Optional[dict]:
+    """The cache formats, of the ``StoredState`` records ``stored``, of the
+    buffers ``graph`` writes; None for none."""
     written = written_buffers(graph.graph)
-    own = {name: fmt for name, fmt in formats.items() if name in written}
+    own = {
+        name: record.formats
+        for name, record in stored.items()
+        if name in written and record.formats is not None
+    }
     return own or None
+
+
+def _held_now(graph: GraphModule, target: str) -> Optional[torch.Tensor]:
+    """The tensor ``graph`` holds under ``target`` after ``transform``;
+    None when the transform removed the attribute or holds no tensor
+    there: such a graph no longer reads the state."""
+    try:
+        value = fetch_attr(graph, target)
+    except RuntimeError:
+        # ``fetch_attr``'s error for a target no attribute names.
+        return None
+    return value if isinstance(value, torch.Tensor) else None
 
 
 def _shapes(args, kwargs) -> Tuple[Tuple[int, ...], ...]:
@@ -432,7 +475,8 @@ class Program(nn.Module):
         self._examples = {}
         # The input preprocessor of each stage the host preprocesses for.
         self._preprocessors = {}
-        # Each KV cache's format, as the first stage to store it stores it.
+        # Each state buffer's ``StoredState`` by target: its cache formats
+        # and layout as the first stage to store it stores them.
         self._formats = {}
         # The lowered graphs whose deferred constants are installed.
         self._installed = set()
@@ -828,7 +872,9 @@ class Program(nn.Module):
             [self.graphs[name] for name in names], None
         )
         decide_stored_layouts(
-            [self.graphs[name] for name in names], self.stored
+            [self.graphs[name] for name in names],
+            self.stored,
+            self._transposing_loads(),
         )
         for name in names:
             finish_transform(self.graphs[name], self.config)
@@ -854,10 +900,33 @@ class Program(nn.Module):
             return {}
         return reorder_stepped_reads(graphs, decided)
 
+    def _transposing_loads(self) -> bool:
+        """Whether the target's GEMM loads may transpose a stored weight
+        (``Backend.transposing_weight_loads``); True with no hardware."""
+        if self.config is None or self.config.pe_array_size is None:
+            return True
+        return self.config.backend().transposing_weight_loads
+
     def _transform_graph(self, name: str, graph: GraphModule, args, kwargs):
         """Run ``pipeline.transform`` on stage ``name``'s ``graph`` at
         ``args`` and ``kwargs``, with ``transform``'s settings, and keep the
-        cache formats it stores first."""
+        cache formats and state layouts it stores first.  The graph takes
+        the layout the stages before it stored each of its state buffers in
+        (``meta[STATE_LAYOUTS]``, which a backend's ``transform`` keeps and
+        adds the ones it chooses to), the buffers an earlier stage's
+        transform added among them (a split cache's stored formats, which a
+        prefill adopts: ``store_prompt_chunks``), then holds each buffer
+        stored in another layout in the one tensor the program keeps it in
+        (``_hold_relaid``)."""
+        held = {
+            target: fetch_attr(graph, target)
+            for target in sorted(graph.meta.get(STATE_BUFFERS, ()))
+        }
+        graph.meta[STATE_LAYOUTS] = {
+            target: record.layout
+            for target, record in self._formats.items()
+            if record.layout is not None
+        }
         transform(
             graph,
             args,
@@ -869,7 +938,66 @@ class Program(nn.Module):
             **self._stage_options.get(name, {}),
         )
         for cache, fmt in (graph.meta.get("cache_formats") or {}).items():
-            self._formats.setdefault(cache, fmt)
+            record = self._formats.setdefault(cache, StoredState())
+            if record.formats is None:
+                record.formats = fmt
+        self._hold_relaid(graph, held)
+
+    def _hold_relaid(self, graph: GraphModule, held) -> None:
+        """Point transformed ``graph`` at the one tensor the program keeps
+        state buffer in when it is stored in another order than its logical
+        one (``meta[STATE_LAYOUTS]``): the copy the first stage to store it
+        so made.  ``held`` maps each buffer ``graph`` held before
+        ``transform`` to the model's tensor; a buffer the transform added
+        has none.  A buffer in its logical order, or one the transform no
+        longer holds (``_held_now``), is left as it is.  Removes
+        ``meta[STATE_LAYOUTS]`` from ``graph``.
+
+        Raises:
+            NotImplementedError: ``graph`` holds a state buffer in another
+                layout, shape or dtype than an earlier stage stored it in.
+        """
+        # The key only carries the layouts into and out of the transform:
+        # from here on the records (``_formats``) are their one owner.
+        for target, layout in graph.meta.pop(STATE_LAYOUTS, {}).items():
+            now = _held_now(graph, target)
+            if now is None:
+                continue
+            layout = tuple(layout)
+            record = self._formats.setdefault(target, StoredState())
+            if record.layout is None:
+                record.layout = layout
+            first = record.held if record.held is not None else now
+            if (layout, now.shape, now.dtype) != (
+                record.layout,
+                first.shape,
+                first.dtype,
+            ):
+                raise NotImplementedError(
+                    f"{target}: stored {layout} {tuple(now.shape)} "
+                    f"{now.dtype} by one stage and {record.layout} "
+                    f"{tuple(first.shape)} {first.dtype} by another"
+                )
+            if layout == tuple(range(len(layout))):
+                continue
+            if record.held is None:
+                record.source, record.held = held.get(target), now
+                continue
+            owner, _, attribute = target.rpartition(".")
+            parent = graph.get_submodule(owner) if owner else graph
+            setattr(parent, attribute, record.held)
+
+    def relaid_state(self) -> Dict[torch.Tensor, torch.Tensor]:
+        """Which state tensors of the model do the lowered stages hold in
+        another tensor -- a copy a backend stored in another layout
+        (``meta[STATE_LAYOUTS]``) -- and in which: ``{model tensor: the
+        stages' tensor}``, empty before ``transform``.  A buffer a
+        transform added has no tensor of the model's."""
+        return {
+            record.source: record.held
+            for record in self._formats.values()
+            if record.source is not None and record.held is not None
+        }
 
     def _move_preprocessing_out(self, name: str) -> None:
         """Move the ops stage ``name``'s first input goes through before its
@@ -910,7 +1038,7 @@ class Program(nn.Module):
         graph = _copy_graph(self._exported[name])
         self._transform_graph(name, graph, args, kwargs)
         self._reorder_stepped_reads([graph], self.stored.state_orders)
-        decide_stored_layouts([graph], self.stored)
+        decide_stored_layouts([graph], self.stored, self._transposing_loads())
         finish_transform(graph, self.config)
         self.stored.adopt(graph, name)
         lowered[shapes] = graph

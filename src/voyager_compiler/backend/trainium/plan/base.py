@@ -23,6 +23,7 @@ from voyager_compiler.codegen.node_info import (
     VIEW_OP_NAMES,
     get_dtype_width,
     group_norm_groups,
+    is_global_pool,
     is_nop,
     is_reduction,
     op_name,
@@ -43,6 +44,7 @@ from ..hardware import (
     LOCAL,
     PARTITIONS,
     ROW_OPS,
+    SELECTS,
     SRAM,
     ACCUMULATORS,
     computes,
@@ -51,6 +53,9 @@ from ..hardware import (
     op_engines,
     row_partition,
     rows_cols,
+    row_groups,
+    select_k,
+    sums_rows,
 )
 from ..ops import RMS_NORM_KMAJOR
 from .chunks import (
@@ -59,7 +64,9 @@ from .chunks import (
     chain_tiles,
     group_ops,
     group_tiles,
+    scalar_column_tiles,
     scratch_regions,
+    select_tiles,
 )
 
 # The op group the writer names an instruction's scratch regions by.
@@ -71,6 +78,41 @@ STAGED_TRANSPOSES = "staged_transposes"
 SQUARE_BLOCKS = 8
 
 
+# The views a transpose on TensorE reads its input through when they leave
+# the last two dims as they are (``_leading_views``): a GQA attention's
+# repeat of a key or value head.
+LEADING_VIEW_NAMES = ("unsqueeze", "expand", "reshape", "view")
+
+
+def _leading_views(swap, ahead):
+    """The ops of ``ahead`` that make the chain of views ``swap`` reads its
+    input through, each keeping the last two dims of its input (a GQA
+    repeat of heads), in order; the chain stops at the first other op."""
+    chain = []
+    node = swap.args[0]
+    while node in ahead and op_name(node) in LEADING_VIEW_NAMES:
+        source = node.args[0]
+        before = tuple(source.value.shape)
+        after = tuple(node.value.shape)
+        if len(before) < 2 or before[-2:] != after[-2:]:
+            break
+        chain.insert(0, node)
+        node = source
+    return chain
+
+
+def _padded_dims(op):
+    """The dims of its input ``op`` pads, when it is a ``constant_pad_nd``;
+    none for another op."""
+    if op_name(op) != "constant_pad_nd":
+        return []
+    rank = len(op.args[0].value.shape)
+    pad = list(op.args[1])
+    return [
+        rank - 1 - i // 2 for i in range(0, len(pad), 2) if pad[i] or pad[i + 1]
+    ]
+
+
 def _relays(op):
     """Whether ``op`` moves its input's elements to new positions and
     computes nothing, inside a pass: a view or a permute, and not a swap of
@@ -80,6 +122,24 @@ def _relays(op):
         and op_name(op) in VIEW_OP_NAMES | PERMUTE_OP_NAMES
         and not swaps_last_two_dims(op)
     )
+
+
+def _reduces_across_rows(op, shape):
+    """Whether reduction ``op`` of a tile in rows of ``shape`` reduces
+    elements of several rows, which lie on other partitions, in a way no
+    Trainium pass builds: over a dim longer than 1 other than the last, and
+    neither every row into one (``sums_rows``) nor groups of rows
+    (``row_groups``), both TensorE's.  A global pool's feature map lies
+    with its channels on the partitions instead."""
+    if not is_reduction(op) or is_global_pool(op):
+        return False
+    rank = len(shape)
+    across = [
+        d for d in reduced_dims(op, rank) if d != rank - 1 and shape[d] > 1
+    ]
+    if not across or sums_rows(op, shape):
+        return False
+    return row_groups(op, shape) is None
 
 
 @functools.lru_cache(maxsize=None)
@@ -179,6 +239,36 @@ def as_regions(regions):
 class TrainiumPlanner(PassPlanner):
     """A Trainium kernel's pass list as a function of its tiling."""
 
+    def _passes(self, drafts, tile):
+        """``PassPlanner._passes``, refusing a list with a pass that writes
+        a value no op of it computes: a chain of data moves on a kernel
+        input its loads do not fold in (``load_moves``), which the shared
+        loop cannot run as a pass.  Fusion then leaves the moves on the
+        host.
+
+        Raises:
+            CannotFuse: A pass writes a value only views of an input make.
+        """
+        passes = super()._passes(drafts, tile)
+        for kernel_pass in passes:
+            output = next(
+                n for n in kernel_pass.graph.nodes if n.op == "output"
+            )
+            returned = output.args[0]
+            if not isinstance(returned, (list, tuple)):
+                returned = [returned]
+            for item in returned:
+                source = item
+                while source.op == "call_function" and is_nop(source):
+                    source = source.args[0]
+                if source.op == "placeholder":
+                    raise CannotFuse(
+                        f"{item.name}: data moves on a kernel input its load "
+                        "does not fold in",
+                        not_built=True,
+                    )
+        return passes
+
     def moves_elements(self, op, tile):
         """``PassPlanner.moves_elements``, and a swap of the last two dims of
         a tile either of which is longer than one: its rows lie on the
@@ -226,7 +316,12 @@ class TrainiumPlanner(PassPlanner):
         (``crosses_partitions``), a chain of permutes alone too.  A
         returned value made from one row may cross: the writer holds it
         on one partition and its store
-        moves the elements.  A swap of the last two dims is TensorE's.
+        moves the elements.  A swap of the last two dims is TensorE's.  A
+        reduction of a value the kernel computes, which lies in rows, is
+        refused when it reduces a dim other than the last in a way no pass
+        builds (``_reduces_across_rows``): the kernel graph folds a view
+        between two reductions into the second (a sum of row sums regrouped
+        into columns), which then reduces values of several partitions.
 
         Args:
             ops: The kernel's ops that run on chip, in graph order: not the
@@ -234,7 +329,8 @@ class TrainiumPlanner(PassPlanner):
 
         Raises:
             CannotFuse: A chain holding a view moves elements across the
-                partitions.
+                partitions, or a reduction of a computed value reduces
+                across them.
         """
         kernel = self.kernel
         inside = set(ops)
@@ -269,6 +365,16 @@ class TrainiumPlanner(PassPlanner):
                 "no Trainium pass copies them across yet",
                 not_built=True,
             )
+        for op in ops:
+            source = op.args[0] if op.args else None
+            if source in inside and _reduces_across_rows(
+                op, tuple(kernel.shapes[source])
+            ):
+                raise CannotFuse(
+                    f"{op.name} reduces a value its kernel computes across "
+                    "the partitions, which no Trainium pass does yet",
+                    not_built=True,
+                )
 
     def instruction_drafts(self, ops, tile, guards=()):
         """One pass per instruction of ``ops``, in order.
@@ -303,7 +409,9 @@ class TrainiumPlanner(PassPlanner):
                 groups.append(head + [op])
                 continue
             if self._on_tensor_engine([op], tile):
-                # The relayouts it reads are copies of their own before it.
+                # The views of leading dims it reads straight before it
+                # join its pass, which reads its input through them; any
+                # other relayout it reads is a copy of its own before it.
                 wanted = set(op.all_input_nodes)
                 ahead = []
                 for relayout in reversed(waiting):
@@ -311,8 +419,9 @@ class TrainiumPlanner(PassPlanner):
                         ahead.insert(0, relayout)
                         wanted |= set(relayout.all_input_nodes)
                 waiting = [w for w in waiting if w not in ahead]
-                groups += [[relayout] for relayout in ahead]
-                groups.append([op])
+                views = _leading_views(op, ahead)
+                groups += [[r] for r in ahead if r not in views]
+                groups.append(views + [op])
                 continue
             source = op.args[0]
             made = set()
@@ -332,11 +441,15 @@ class TrainiumPlanner(PassPlanner):
         for group, form in groups:
             draft = self._instruction(group, tile, guards)
             if form is not None:
-                # One instruction computes in no scratch region.
+                # One instruction: no scratch region but the float32 column
+                # a per-row operand of another type is copied into.
                 draft.units = (form.engine,)
-                draft.regions = ()
+                tiles = set()
+                for _, kinds in chain_ops(group):
+                    tiles |= scalar_column_tiles(kinds)
+                draft.regions = as_regions(scratch_regions(OP_GROUP, tiles))
             elif self._on_tensor_engine(group, tile):
-                self._through_tensor_engine(draft, group[0], tile)
+                self._through_tensor_engine(draft, group[-1], tile)
             drafts.append(draft)
         return drafts
 
@@ -424,11 +537,13 @@ class TrainiumPlanner(PassPlanner):
 
     def _on_tensor_engine(self, group, tile):
         """Whether the ops ``group`` of one pass are a transpose TensorE
-        runs: one relayout swapping the last two dims of its tile."""
+        runs: one relayout swapping the last two dims of its tile, read
+        through views of its leading dims (``_leading_views``)."""
+        *views, swap = group
         return (
-            len(group) == 1
-            and swaps_last_two_dims(group[0])
-            and self.moves_elements(group[0], tile)
+            swaps_last_two_dims(swap)
+            and self.moves_elements(swap, tile)
+            and _leading_views(swap, views) == views
         )
 
     def _through_tensor_engine(self, draft, op, tile):
@@ -502,8 +617,9 @@ class TrainiumPlanner(PassPlanner):
     def regions(self, group, tile):
         """The scratch regions the writer computes the instruction of
         ops ``group`` in, as ``Draft.regions``: its chain's over 128-row
-        chunks of its result, a row op's over its rows, and a K-major RMS
-        norm's (``rms_norm_kmajor_tiles``).
+        chunks of its result, a row op's over its rows, a K-major RMS
+        norm's (``rms_norm_kmajor_tiles``) and a select's
+        (``select_tiles``).
 
         Raises:
             CannotFuse: ``tile`` cuts the rows a row op reduces.
@@ -517,7 +633,11 @@ class TrainiumPlanner(PassPlanner):
         # column.
         cols = result_tile[-1] if result_tile else 1
         norm = next((op for op in group if op.target is RMS_NORM_KMAJOR), None)
-        if norm is None:
+        select = next((op for op in group if op.target in SELECTS), None)
+        if select is not None:
+            source = self.tile_of(select.args[0], tile)
+            tiles = select_tiles(select_k(select), source[-1])
+        elif norm is None:
             tiles = group_tiles(group_ops(group), cols)
         else:
             source = norm.args[0]
@@ -533,14 +653,15 @@ class TrainiumPlanner(PassPlanner):
     def keep_rows_whole(self, group, tile):
         """Refuse a ``tile`` that cuts the dim an op of ``group`` reduces:
         a softmax's, a norm's normalized dims, a K-major RMS norm's rows, a
-        reduction's.
+        reduction's; or a dim a pad pads (``_padded_dims``), whose tiles
+        the writer pads at the dim's end only.
 
         Raises:
             CannotFuse: ``tile`` cuts one.
         """
         for op in group:
             source = op.args[0] if op.args else None
-            for dim in self.reduced(op):
+            for dim in self.reduced(op) + _padded_dims(op):
                 axis = self.axes[source][dim]
                 if axis is not None and tile.count(axis) > 1:
                     raise CannotFuse(

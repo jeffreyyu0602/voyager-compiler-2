@@ -3,12 +3,12 @@ shared loop calls in place of the pass's graph, as ``GemmSteps`` is for a
 GEMM's.
 
 The output tile ``[1, out, rows, columns]``, as PSUM holds it, is cut into
-slices of at most 128 output channels (the partitions) and one output row
-of positions (at most a bank of float32): each slice is one conv op on the
-input rows its row reads and the weight's columns of its channels, which
-the NKI writer writes as one matmul per tap of the window
-(``KernelWriter.conv``), the taps summed in PSUM.  The ops riding the pass
-run on each slice as it is evicted, as a GEMM's do.
+slices of at most 128 output channels (the partitions) and as many whole
+output rows as a bank of float32 holds (``hardware.output_slices``): each
+slice is one conv op on the input rows its rows read and the weight's
+columns of its channels, which the NKI writer writes as one matmul per tap
+of the window (``KernelWriter.conv``), the taps summed in PSUM.  The ops
+riding the pass run on each slice as it is evicted, as a GEMM's do.
 """
 
 import torch
@@ -28,7 +28,7 @@ from ..cost.gemm import (
     riding_ops,
     running_sum,
 )
-from ..hardware import computes, pass_ops
+from ..hardware import computes, output_slices, pass_ops
 from .gemm import (
     GemmSteps,
     SliceTail,
@@ -45,7 +45,7 @@ voyager = torch.ops.voyager
 class ConvSteps(GemmSteps):
     """A pass holding a dense conv as TensorE runs it, its weight stored
     ``[in, kH, kW, out]``: ``GemmSteps``'s steps, a slice being 128 output
-    channels of one output row.
+    channels of whole output rows (``output_slices``).
 
     Attributes:
         geometry: The conv's ``(kernel, stride, dilation)`` pairs.
@@ -54,7 +54,7 @@ class ConvSteps(GemmSteps):
         halo_cols: The input tile's columns.
         out_cols: The output tile's columns.
         (the others as ``GemmSteps``'s; ``columns`` holds ``(row *
-        out_cols, out_cols)`` per output row)
+        out_cols, rows * out_cols)`` per slice of whole output rows)
     """
 
     def __init__(self, kernel_pass, index, config, grid):
@@ -100,7 +100,10 @@ class ConvSteps(GemmSteps):
         self.row_chunks = [
             ((0,), i, min(p, features - i)) for i in range(0, features, p)
         ]
-        self.columns = [(row * cols, cols) for row in range(rows)]
+        self.columns = [
+            (row * cols, count * cols)
+            for row, count in output_slices(rows, cols, config.moving_free_max)
+        ]
         self.keeps = keeps_sum(kernel_pass)
         self.split = self.accumulates or self.keeps
         riding = riding_ops(kernel_pass, anchor)
@@ -115,25 +118,27 @@ class ConvSteps(GemmSteps):
                         index,
                         head or anchor,
                         self.acc_shape,
-                        self._region(i, r, j),
+                        self._region(i, r, j, w),
                     )
 
-    def _region(self, i, r, j):
+    def _region(self, i, r, j, w):
         """The region of the output tile of output channels ``i .. i + r``
-        and the output row starting at position ``j``."""
-        return ((0, 1), (i, r), (j // self.out_cols, 1), (0, self.out_cols))
+        and the ``w`` positions from position ``j`` on, whole output
+        rows."""
+        cols = self.out_cols
+        return ((0, 1), (i, r), (j // cols, w // cols), (0, cols))
 
     def _product(self, tiles, boxes, activation, weight, chunk, j, w):
         """The conv of one slice: output channels ``i .. i + r`` of the
-        output row at position ``j``, from the input rows it reads and the
-        weight's columns of those channels; with the bias the pass's conv
-        reads, beside its ``product`` scratch in ``boxes``.  The traced op
-        records the pass's conv, its product stored as PSUM holds it,
-        ``[r, w]``."""
+        ``w`` positions from position ``j`` on, whole output rows, from the
+        input rows they read and the weight's columns of those channels;
+        with the bias the pass's conv reads, beside its ``product`` scratch
+        in ``boxes``.  The traced op records the pass's conv, its product
+        stored as PSUM holds it, ``[r, w]``."""
         _, i, r = chunk
         (kernel_h, kernel_w), stride, dilation = self.geometry
-        row = j // self.out_cols
-        halo_rows = dilation[0] * (kernel_h - 1) + 1
+        row, rows = j // self.out_cols, w // self.out_cols
+        halo_rows = (rows - 1) * stride[0] + dilation[0] * (kernel_h - 1) + 1
         act = window(
             activation,
             (0, 0, row * stride[0], 0),
@@ -162,15 +167,15 @@ class ConvSteps(GemmSteps):
     def _evict(self, tiles, outs, boxes, psum, c, t):
         """Evict slice ``t`` of channel chunk ``c`` from ``psum``: through
         the ops riding the pass (``tails``), or copied, into the tiles the
-        pass writes, as the output row ``[1, r, 1, columns]`` it is."""
+        pass writes, as the output rows ``[1, r, rows, columns]`` it is."""
         _, i, r = self.row_chunks[c]
         j, w = self.columns[t]
         value = psum
         if self.copies:
             with fx_traceback.annotate(self.copy_record):
                 value = psum.clone()
-        value = value.view([1, r, 1, w])
-        results = [(value, self._region(i, r, j))]
+        value = value.view([1, r, w // self.out_cols, self.out_cols])
+        results = [(value, self._region(i, r, j, w))]
         if self.tails:
             tail = self.tails[c, t]
             windows = [
@@ -187,35 +192,3 @@ class ConvSteps(GemmSteps):
             results = zip(evicted, tail.results)
         for (result, region), out in zip(results, outs):
             voyager.insert(result, _region_window(out, region))
-
-
-def conv_layouts(passes):
-    """The shapes of a conv kernel's tiles that hold its channels on the
-    partitions (``layouts.Split``): ``{shape: lead}``, its weight's
-    ``[in, kH, kW, out]`` 1, every other 4-D tile, a feature map's
-    ``[batch, channels, rows, columns]``, 2.
-
-    Raises:
-        NotImplementedError: A feature map's tile has the weight's shape.
-    """
-    weights, maps = set(), set()
-    for kernel_pass in passes:
-        anchor = next(
-            (op for op in pass_ops(kernel_pass) if is_conv2d(op)), None
-        )
-        entries = {}
-        if anchor is not None:
-            entries = operand_entries(kernel_pass, anchor)
-        if "w" in entries:
-            weights.add(tuple(entries["w"].tile_sizes))
-        for spec in (*kernel_pass.in_specs, *kernel_pass.out_specs):
-            shape = tuple(getattr(spec, "tile_sizes", ()) or ())
-            if len(shape) == 4 and spec is not entries.get("w"):
-                maps.add(shape)
-    if weights & maps:
-        raise NotImplementedError(
-            f"a conv's weight tile of a feature map's shape {weights & maps}"
-        )
-    layouts = dict.fromkeys(maps, 2)
-    layouts.update(dict.fromkeys(weights, 1))
-    return layouts

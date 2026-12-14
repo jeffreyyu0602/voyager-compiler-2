@@ -22,8 +22,12 @@ from voyager_compiler.codegen.node_info import (
     get_dtype_width,
     is_compute_op,
     is_nop,
+    is_pooling,
+    is_reduction,
     is_scalar_work,
     node_dtype_bits,
+    op_name,
+    reduced_dims,
 )
 from voyager_compiler.codegen.tiling import (
     HOST_UNIT,
@@ -34,10 +38,13 @@ from voyager_compiler.codegen.tiling import (
     ScratchSpec,
     buffer_transfers,
     kernel_buffers,
+    window_of,
 )
-from voyager_compiler.ops import is_gemm_op
+from voyager_compiler.ops import is_conv2d, is_gemm_op
+from voyager_compiler.shape_prop import get_arg_value
 
-from .ops import RMS_NORM_KMAJOR
+from .ops import BLOCK_GEMM, CONTRACTION_MAJOR_CONV, RMS_NORM_KMAJOR
+from .rewritten import rewrite_reason
 
 # SBUF partitions: TensorE's rows, the same on every core.
 PARTITIONS = 128
@@ -103,6 +110,7 @@ SCALAR_OPS = frozenset(
         torch.ops.aten.sqrt.default,
         torch.ops.aten.rsqrt.default,
         torch.ops.aten.relu.default,
+        torch.ops.aten.softplus.default,
     )
 )
 
@@ -123,9 +131,39 @@ RMS_NORM_PASSES = ("vector", "vector")
 # reciprocal, then its clamp to the format, rounded as it is written.
 QUANTIZE_PASSES = ("vector", "vector")
 
+# The ops selecting each row's largest values and their positions with
+# ``max8``: a ``topk`` and a ``max`` over a dim keeping it, a ``topk`` of
+# one.
+TOP_K = torch.ops.aten.topk.default
+MAX_DIM = torch.ops.aten.max.dim
+SELECTS = (TOP_K, MAX_DIM)
+# The largest values of a row VectorE's ``max8`` finds at once: a select
+# keeps this many per round (``top_k_rounds``).
+SELECT_WIDTH = 8
+# The passes a select makes over its rows each round, both on VectorE:
+# ``max8`` finds each row's largest values, ``nc_match_replace8`` their
+# positions.
+TOP_K_PASSES = ("vector", "vector")
+
 # The ops that reduce each row of their input, so a tile holds whole rows.
 ROW_OPS = NORM_OPS | SOFTMAX_OPS
 ROW_PASS_BITS = 32
+
+
+def hbm_rows(shape, sizes):
+    """``(rows, stride)`` of each run of rows of the ``sizes`` window of an
+    HBM tensor of ``shape``, its leading dims: row dims one stride walks,
+    the outer one's a whole multiple of the inner one's, are one run."""
+    strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
+    row_dims = []
+    for d in range(len(shape) - 1):
+        if sizes[d] <= 1:
+            continue
+        if row_dims and row_dims[-1][1] == strides[d] * sizes[d]:
+            row_dims[-1] = (row_dims[-1][0] * sizes[d], strides[d])
+        else:
+            row_dims.append((sizes[d], strides[d]))
+    return row_dims
 
 
 def sbuf_bytes(rows, cols, bits, partitions):
@@ -245,20 +283,62 @@ def target_engines(target):
         return RMS_NORM_PASSES
     if target is torch.ops.quantized_ops.quantize.default:
         return QUANTIZE_PASSES
+    if target in SELECTS:
+        return TOP_K_PASSES
     return ("scalar" if target in SCALAR_OPS else "vector",)
+
+
+# The reductions whose blocks of a tile VectorE adds (``sums_blocks``).
+BLOCK_SUMS = (torch.ops.aten.sum.dim_IntList, torch.ops.aten.mean.dim)
+
+
+def sums_blocks(op, rank):
+    """Whether ``op`` sums or averages its operand, of ``rank`` dims, over
+    its second-last dim alone, kept or dropped: the writer lays such a
+    loaded operand out with that dim and the last on the free axis
+    (``Split``) and adds the blocks of columns (``KernelWriter.block_sum``);
+    the rows it reduces lie on other partitions as a tile's rows lie
+    (``ROWS``), where no engine but TensorE adds them."""
+    if op.target not in BLOCK_SUMS or rank < 3:
+        return False
+    dims = [d % rank for d in get_arg_value(op, 1, "dim", None) or ()]
+    return dims == [rank - 2]
+
+
+def select_k(op):
+    """How many of each row's largest values select ``op`` (``SELECTS``)
+    keeps: a ``topk``'s ``k``, a ``max``'s one."""
+    return op.args[1] if op.target is TOP_K else 1
+
+
+def top_k_rounds(k):
+    """How many rounds of ``max8`` and ``nc_match_replace8`` a select of the
+    ``k`` largest makes, each finding ``SELECT_WIDTH`` more."""
+    return math.ceil(k / SELECT_WIDTH)
 
 
 def unit_of(op):
     """Which engine runs ``op``, Trainium's ``Backend.unit_of``: the host
-    program for scalar work (``is_scalar_work``), TensorE for a GEMM, else
-    the engine of the op's first pass over its tile (``target_engines``);
-    an engine computes every other op.  The planner records each pass's
-    engines in ``Pass.units`` itself: one instruction form runs on its own
-    engine, and a transpose may go through TensorE."""
+    program for scalar work (``is_scalar_work``), no engine (``HOST_UNIT``
+    with a ``cpu_reason``) for an op ``transform()`` rewrites into ops
+    engines compute (``rewritten.rewrite_reason``), TensorE for a GEMM, a
+    ``block_gemm`` or a depthwise conv, else the engine of the op's first
+    pass over its tile (``target_engines``); an engine computes every other
+    op.  The planner records each pass's engines in ``Pass.units`` itself:
+    one instruction form runs on its own engine, and a transpose may go
+    through TensorE.
+
+    Raises:
+        NotImplementedError: ``op`` is one no engine computes and no
+            rewrite takes (``rewrite_reason``).
+    """
     if is_scalar_work(op):
         reason = f"{op.name} is scalar work: the host computes one element"
         return OpUnit(HOST_UNIT, reason, scalar_work=True)
-    if is_gemm_op(op):
+    reason = rewrite_reason(op)
+    if reason is not None:
+        return OpUnit(HOST_UNIT, reason)
+    if is_gemm_op(op) or is_depthwise(op) or op.target is BLOCK_GEMM:
         return OpUnit("tensor")
     return OpUnit(target_engines(op.target)[0])
 
@@ -322,6 +402,224 @@ def rows_cols(shape):
     if not shape:
         return 1, 1
     return math.prod(shape[:-1]), shape[-1]
+
+
+def row_step(rows, cols, views):
+    """Rows of a matmul's result ``[rows, cols]`` one slice evicts: 128, or
+    when an op riding it views its rows split, ``[..., group, cols]``
+    (``views``: the shapes the riding views give the result), the most
+    whole groups 128 holds, so each slice's rows are a box of the view;
+    a group longer than 128, its largest divisor that is not."""
+    step = PARTITIONS
+    for shape in views:
+        if len(shape) < 2 or shape[-1] != cols or math.prod(shape[:-1]) != rows:
+            continue
+        group = shape[-2]
+        if group <= step:
+            step = step // group * group
+        else:
+            step = max(d for d in range(1, step + 1) if group % d == 0)
+    return step
+
+
+# The convs Trainium's ``transform`` leaves only depthwise ones as
+# (``is_depthwise``).
+DEPTHWISE_CONVS = (torch.ops.aten.conv1d.default, torch.ops.aten.conv2d.default)
+
+
+def output_slices(rows, cols, free):
+    """``(row, rows)`` of each slice of an output tile of ``rows`` rows of
+    ``cols`` positions: as many whole rows as a PSUM bank of ``free``
+    columns holds, so a slice's input windows are one access pattern of
+    rows and columns."""
+    per = max(1, free // cols)
+    return [(row, min(per, rows - row)) for row in range(0, rows, per)]
+
+
+def is_depthwise(op):
+    """Whether ``op`` is a depthwise ``conv1d`` or ``conv2d``: TensorE runs
+    it in a kernel of vector ops, its channels on the partitions, one
+    matmul by a diagonal of weights per tap of its window
+    (``KernelWriter.depthwise``).  Trainium's ``transform`` leaves no
+    grouped conv but depthwise ones (``layout.refuse_grouped_convs``) and
+    has every dense one read its weight contraction-major
+    (``CONTRACTION_MAJOR_CONV``, ``layout.store_conv_weights``), so any
+    other conv -- an aten one, or a ``quantized_ops.conv2d`` of a quantized
+    graph -- is depthwise, whatever group count a tile of its channels
+    restates it with (one for a tile of one channel)."""
+    if op.op != "call_function":
+        return False
+    if op.target in DEPTHWISE_CONVS:
+        return True
+    return is_conv2d(op) and op.kwargs.get("layout") != CONTRACTION_MAJOR_CONV
+
+
+# The reductions TensorE sums over a tile's rows (``sums_rows``).
+ROW_SUMS = ("sum", "mean")
+
+
+def sums_rows(op, shape):
+    """Whether reduction ``op`` of an input of ``shape`` sums, or averages,
+    every row of the input's tile into one (``rows_cols``): it reduces every
+    leading dim longer than 1 and not the last.  TensorE sums such rows by a
+    matmul of a ones column (``KernelWriter.row_sum``); VectorE sums along
+    a row only.  A sum over the second-last dim alone is a block sum's
+    (``sums_blocks``), whose operand lies with that dim on the free axis."""
+    if op.op != "call_function" or op_name(op) not in ROW_SUMS:
+        return False
+    if not is_reduction(op) or len(shape) < 2:
+        return False
+    if sums_blocks(op, len(shape)):
+        return False
+    dims = set(reduced_dims(op, len(shape)))
+    lead = {d for d in range(len(shape) - 1) if shape[d] > 1}
+    return bool(lead) and lead <= dims and len(shape) - 1 not in dims
+
+
+# The reductions the writer takes over groups of a tile's rows
+# (``row_groups``).
+ROW_GROUP_REDUCTIONS = ("sum", "mean", "amax", "amin")
+
+
+def row_groups(op, shape):
+    """How many consecutive rows of a tile of ``shape`` in rows
+    (``rows_cols``) reduction ``op`` reduces into each row of its result,
+    or ``None``: it reduces a block of dims ending at the second-last (the
+    dims of 1 inside it aside) and not the last, and its groups of rows
+    divide the 128 partitions, so each 128-row run holds whole groups.  The
+    writer reduces such groups of a tile its kernel computes by moving each
+    run's rows onto the free axis on TensorE (``KernelWriter.group_reduce``)."""
+    if op.op != "call_function" or op_name(op) not in ROW_GROUP_REDUCTIONS:
+        return None
+    rank = len(shape)
+    if not is_reduction(op) or rank < 2:
+        return None
+    dims = [d for d in reduced_dims(op, rank) if shape[d] > 1]
+    if not dims or rank - 1 in dims:
+        return None
+    block = [d for d in range(dims[0], rank - 1) if shape[d] > 1]
+    if dims != block:
+        return None
+    group = math.prod(shape[d] for d in block)
+    return group if PARTITIONS % group == 0 else None
+
+
+def is_group_norm(op):
+    """Whether ``op`` is a group norm: of feature maps ``[batch, channels,
+    rows, columns]``, the only ones its planner builds."""
+    return op_name(op) == "group_norm"
+
+
+def holds_channels_on_partitions(op):
+    """Whether ``op`` computes on feature maps that lie with their channels
+    on the partitions and their positions flattened on the free dim
+    (``channel_layouts``): a depthwise ``conv2d``, a max pool or an average
+    pool, which slide a 2-D window over them, or a group norm of them,
+    which reduces each channel's positions."""
+    if is_pooling(op) or is_group_norm(op):
+        return True
+    return is_depthwise(op) and op_name(op) == "conv2d"
+
+
+def channel_layouts(passes):
+    """``{tile shape: lead}`` of the tiles of a kernel with pass list
+    ``passes`` that do not lie in rows (``rows_cols``) but with their first
+    ``lead`` dims on the partitions and the others flattened beside them
+    (``layouts.Split``):
+
+    - in a kernel of a conv2d (dense or depthwise) or a pool every 4-D
+      tile, a feature map ``[batch, channels, rows, columns]`` or a
+      depthwise conv's weight ``[channels, 1, kH, kW]``, with lead 2;
+    - a dense conv's weight, stored ``[in, kH, kW, out]``, with lead 1;
+    - the bias of a depthwise conv and the weight and bias of a group
+      norm, one value per channel, with lead 1, a column the op reads on
+      every partition.
+
+    Raises:
+        NotImplementedError: A dense conv's weight tile has a feature
+            map's shape, or a per-channel operand is no kernel input tile
+            of one dim.
+    """
+    ops = [op for kernel_pass in passes for op in pass_ops(kernel_pass)]
+    layouts = {}
+    if any(holds_channels_on_partitions(op) or is_conv2d(op) for op in ops):
+        for spec in kernel_buffers(passes):
+            shape = tuple(getattr(spec, "tile_sizes", ()) or ())
+            if len(shape) == 4:
+                layouts[shape] = 2
+    weights = {}
+    for kernel_pass in passes:
+        placeholders = [
+            n for n in kernel_pass.graph.nodes if n.op == "placeholder"
+        ]
+        read = dict(zip(placeholders, kernel_pass.in_specs))
+        for op in pass_ops(kernel_pass):
+            if is_conv2d(op) and not is_depthwise(op):
+                spec = read.get(op.args[1])
+                shape = tuple(getattr(spec, "tile_sizes", ()) or ())
+                weights[shape] = spec
+                continue
+            if is_depthwise(op):
+                columns = [get_arg_value(op, 2, "bias", None)]
+            elif is_group_norm(op):
+                columns = [
+                    get_arg_value(op, 2, "weight", None),
+                    get_arg_value(op, 3, "bias", None),
+                ]
+            else:
+                continue
+            for column in columns:
+                if column is None:
+                    continue
+                spec = read.get(column)
+                shape = tuple(getattr(spec, "tile_sizes", ()) or ())
+                if len(shape) != 1:
+                    raise NotImplementedError(
+                        f"{op.name}: a per-channel operand {shape} that is "
+                        "no kernel input of one dim"
+                    )
+                layouts[shape] = 1
+    for shape, spec in weights.items():
+        maps = [
+            other
+            for other in kernel_buffers(passes)
+            if other is not spec
+            and tuple(getattr(other, "tile_sizes", ()) or ()) == shape
+        ]
+        if maps:
+            raise NotImplementedError(
+                f"a conv's weight tile of a feature map's shape {shape}"
+            )
+        layouts[shape] = 1
+    return layouts
+
+
+def replicated_elements(passes):
+    """Slot shapes of the one-element tiles of a GEMM kernel with pass list
+    ``passes`` that a pass reads beside a result of several rows: an engine
+    reads an operand on the partitions it computes on, so such a tile is
+    loaded onto every partition (``layouts.REPLICATED``)."""
+    shapes = set()
+    for kernel_pass in passes:
+        results = [window_of(entry)[0] for entry in kernel_pass.out_specs]
+        if all(rows_cols(spec.tile_sizes)[0] == 1 for spec in results):
+            continue
+        for entry in kernel_pass.in_specs:
+            spec, _ = window_of(entry)
+            if isinstance(spec, int) or math.prod(spec.tile_sizes) != 1:
+                continue
+            shapes.add(tuple(spec.tile_sizes))
+    return shapes
+
+
+def layout_rows_cols(shape, layouts):
+    """A tile shape as ``(rows, cols)`` as it lies on chip: its first
+    ``lead`` dims on the partitions when ``layouts`` (``channel_layouts``)
+    names it, else in rows (``rows_cols``)."""
+    lead = layouts.get(tuple(shape))
+    if lead is None:
+        return rows_cols(shape)
+    return math.prod(shape[:lead]), math.prod(shape[lead:])
 
 
 def row_partition(row, span=PARTITIONS):
@@ -426,13 +724,16 @@ def computes(op):
 def op_engines(op):
     """The engines of the instructions ``op`` runs, in order: none for an
     op that does not compute, TensorE's transposes and VectorE for a
-    ``quantize_mx``, all three for a K-major RMS norm."""
+    ``quantize_mx``, all three for a K-major RMS norm, TensorE's taps and
+    VectorE's diagonals and evictions for a depthwise conv."""
     if not computes(op):
         return ()
     if op.target is QUANTIZE_MX:
         return ("tensor", "vector")
     if op.target is RMS_NORM_KMAJOR:
         return ("scalar", "tensor", "vector")
+    if is_depthwise(op):
+        return ("tensor", "vector")
     return target_engines(op.target)
 
 
@@ -496,7 +797,7 @@ def moved_bytes(moves):
     )
 
 
-def place(op_model, passes, grid, parts=None, spread=False, strips=None):
+def place(op_model, passes, grid, parts=None, spread=False):
     """The ``TrainiumPlacement`` of a kernel's buffers, as its pass list
     ``passes`` names them, or ``None`` when they do not fit the core, the
     limit they break recorded on ``op_model`` (``OpModel.refuse``).
@@ -520,10 +821,9 @@ def place(op_model, passes, grid, parts=None, spread=False, strips=None):
             (``TrainiumVector.row_parts``); ``None`` for rows on the
             partitions.
         spread: The tiles are cut across ``parts``.
-        strips: ``{buffer name: (rows, cols)}`` of a buffer the writer
-            lays out in other rows than its tile's: a max pool's input,
-            each output row's ``kH`` input rows side by side on its
-            partition.  ``None`` for none.
+
+    A tile ``channel_layouts`` names lies with its channels on the
+    partitions.
     """
     model = op_model.model
     config = model.config
@@ -537,6 +837,7 @@ def place(op_model, passes, grid, parts=None, spread=False, strips=None):
         spec.name for kernel_pass in passes for _, spec in kernel_pass.scratch
     }
     buffers = kernel_buffers(passes)
+    layouts = channel_layouts(passes)
     # The staging of an operand TensorE transposes on load
     # (``staged_loads``) holds a tile per slot of the operand.
     staged = {
@@ -570,8 +871,8 @@ def place(op_model, passes, grid, parts=None, spread=False, strips=None):
             count = moved_slots(spec)
         slots[spec.name] = count
         cut = spread and math.prod(shape) > 1
-        if strips and spec.name in strips:
-            rows, cols = strips[spec.name]
+        if shape in layouts:
+            rows, cols = layout_rows_cols(shape, layouts)
             needed += count * sbuf_bytes(rows, cols, spec_bits(spec), p)
         else:
             needed += count * model.buffer_sbuf(spec, mx, parts or 1, cut)

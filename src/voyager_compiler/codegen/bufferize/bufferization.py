@@ -1093,7 +1093,9 @@ def bufferize_graph(
             graph.erase_node(node)
             continue
 
-        if not is_kernel_node(node):
+        # A data move the target runs as a kernel of its own
+        # (``Backend.is_kernel_move``) is built like a compute kernel.
+        if not (is_kernel_node(node) or backend.is_kernel_move(node)):
             continue
         # An op no unit computes stays whole: the CPU runs it.  A kernel the
         # fusion placed on a unit (its ``tile_result``) is built as placed:

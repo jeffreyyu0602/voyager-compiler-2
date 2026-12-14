@@ -20,6 +20,7 @@ the weight is stationary and the activation moves.  An MX GEMM step runs one
 import math
 import operator
 from collections import Counter
+from dataclasses import replace
 
 import torch
 from torch.nn.modules.utils import _pair
@@ -36,6 +37,7 @@ from voyager_compiler.codegen.tiling import (
     CannotFuse,
     Cost,
     InputSpec,
+    Loop,
     MatrixLayer,
     OpModel,
     OutputSpec,
@@ -43,6 +45,7 @@ from voyager_compiler.codegen.tiling import (
     buffer_transfers,
     guarded_steps,
     kernel_buffers,
+    matrix_layer,
 )
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value
@@ -54,16 +57,19 @@ from ..hardware import (
     PARTITIONS,
     QUANTIZE_MX,
     WEIGHT_LOAD,
+    channel_layouts,
     computes,
     contraction_runs,
     extents,
     half_bank_blocks,
     moved_bytes,
     mx_tiles,
+    output_slices,
     pair_distance,
     pass_engines,
     pass_ops,
     place,
+    replicated_elements,
     rows_cols,
     spec_bits,
 )
@@ -474,7 +480,8 @@ class TrainiumMatmul(OpModel):
     def conv_step_busy(self, tiling):
         """Each engine's busy time on one step of a dense conv
         (``TrainiumConvPlanner``), as ``ConvSteps`` and the writer run it:
-        per 128 output channels and output row of the tile, a bias matmul
+        per 128 output channels and slice of whole output rows of the tile
+        (``output_slices``), a bias matmul
         (when the conv has one, after a ones row is set) and one matmul per
         tap of the window and 128 input channels, each streaming the row's
         positions; each slice evicted by a copy, or by the ops riding the
@@ -500,14 +507,20 @@ class TrainiumMatmul(OpModel):
         width = max(act_bits, spec_bits(entries["w"]))
         rate = 1.0 if width <= 16 else config.fp32_matmul_rate
         overhead = config.tensor_overhead_cycles
-        slices = math.ceil(features / config.partitions) * rows
+        chunks = math.ceil(features / config.partitions)
+        widths = [
+            count * cols
+            for _, count in output_slices(rows, cols, config.moving_free_max)
+        ]
         matmuls = kernel_h * kernel_w * math.ceil(channels / config.partitions)
         busy = Counter()
-        cycles = matmuls * (cols / rate + overhead)
+        cycles = sum(matmuls * (width / rate + overhead) for width in widths)
         if "bias" in entries:
-            cycles += cols + overhead
-            busy["vector"] += slices * model.engine_ns("vector", cols, 16)
-        busy["tensor"] = slices * cycles / config.frequency
+            cycles += sum(width + overhead for width in widths)
+            busy["vector"] += chunks * sum(
+                model.engine_ns("vector", width, 16) for width in widths
+            )
+        busy["tensor"] = chunks * cycles / config.frequency
         num_k = reduction_rounds(passes)
         riding = riding_ops(kernel_pass, anchor)
         behind = [
@@ -517,14 +530,14 @@ class TrainiumMatmul(OpModel):
             if computes(op)
         ]
         if not any(computes(op) for op in riding):
-            busy["vector"] += (
-                slices * model.engine_ns("vector", cols, 32) / num_k
+            busy["vector"] += chunks * sum(
+                model.engine_ns("vector", width, 32) / num_k for width in widths
             )
+        # The ops behind evict each slice as it lands.
         tail = [(e, 1.0, 32) for e in pass_engines(op.target for op in behind)]
-        for engine, ns in model.passes_busy(
-            tail, features, rows * cols
-        ).items():
-            busy[engine] += ns / num_k
+        for width in widths:
+            for engine, ns in model.passes_busy(tail, features, width).items():
+                busy[engine] += ns / num_k
         if any(padding):
             halo_h = (rows - 1) * stride_h + dilation[0] * (kernel_h - 1) + 1
             halo_w = (cols - 1) * stride_w + dilation[1] * (kernel_w - 1) + 1
@@ -556,17 +569,38 @@ class TrainiumMatmul(OpModel):
     def dmas(self, tiling, moves):
         """``(ns, transfers)`` per buffer of ``moves`` as
         ``TrainiumModel.sweep_ns`` takes them: the results' stores as one,
-        first, then each load."""
+        first, then each load, a one-element tile read beside rows loaded
+        onto every partition (``replicated_elements``)."""
         model = self.model
-        mx = mx_tiles(self.make_passes(tiling))
+        passes = self.make_passes(tiling)
+        mx = mx_tiles(passes)
+        layouts = channel_layouts(passes)
+        replicated = replicated_elements(passes)
         shapes = self.make_passes.kernel_shapes
+
+        def dma_ns(spec, load):
+            if tuple(spec.tile_sizes) in layouts:
+                return model.channel_dma_ns(spec, layouts, load)
+            if not load:
+                return model.buffer_dma_ns(spec, spec.shape, mx, load)
+            # A load that moves its input (named after the input and the
+            # moved value) lands the tile of the moved value
+            # (``InputSpec.landed``), read from the input as stored.
+            full = shapes.get(spec.name) or shapes[spec.source]
+            parts = 1
+            if tuple(spec.tile_sizes) in replicated:
+                parts = PARTITIONS
+            return model.buffer_dma_ns(
+                spec.landed or spec, full, mx, load, parts
+            )
+
         stores = [
-            (model.buffer_dma_ns(spec, spec.shape, mx, False), count)
+            (dma_ns(spec, False), count)
             for spec, count in moves
             if isinstance(spec, OutputSpec)
         ]
         loads = [
-            (model.buffer_dma_ns(spec, shapes[spec.name], mx, True), count)
+            (dma_ns(spec, True), count)
             for spec, count in moves
             if isinstance(spec, InputSpec)
         ]
@@ -578,7 +612,11 @@ class TrainiumGemm(TrainiumMatmul):
     matrix search tries and the runtime of each mapping it finds.
 
     Attributes:
-        space: ``TrainiumModel.matrix_space``.
+        space: ``TrainiumModel.matrix_space``, its array unrolling the
+            contraction and the output features by the greatest common
+            divisor of each extent and the array's side: the builder cuts
+            each step into the array's instructions itself, so channels
+            narrower than 128, or not a whole number of 128, map unpadded.
         key: What the search is cached under: the kernel's ops and values
             (``KernelGraph.signature``), whether its first loads are exposed
             and what a running sum accumulates in.
@@ -587,7 +625,17 @@ class TrainiumGemm(TrainiumMatmul):
 
     def __init__(self, node, planner, model):
         super().__init__(node, planner, model)
-        self.space = model.matrix_space
+        anchor = get_anchor_node(node)
+        extents = (self.layer(anchor) or matrix_layer(anchor)).sizes
+        self.space = replace(
+            model.matrix_space,
+            array=tuple(
+                math.gcd(extents[loop], side)
+                for loop, side in zip(
+                    (Loop.IC, Loop.OC), model.matrix_space.array
+                )
+            ),
+        )
         self.key = (
             planner.kernel.signature(),
             self.first_load_exposed,
@@ -729,3 +777,98 @@ class TrainiumGemv(TrainiumMatmul):
             held=True,
         )
         return Cost(latency * config.frequency, moved_bytes(moves))
+
+
+def expected_blocks(rows, experts, block):
+    """How many blocks of ``block`` rows a ``block_gemm`` of ``rows`` rows
+    over ``experts`` experts runs when the routing spreads its rows evenly:
+    ``min(rows, experts)`` experts, each ``ceil(rows / min(rows, experts))``
+    rows in blocks of ``block``."""
+    active = min(rows, experts)
+    return active * math.ceil(math.ceil(rows / active) / block)
+
+
+class BlockLoop:
+    """What a ``block_gemm`` kernel adds to its block's product's price
+    (``TrainiumBlockGemm``, ``TrainiumBlockGemv``): the product's sweep run
+    once per block the routing is expected to run (``expected_blocks``),
+    each block's first loads exposed, as no block prefetches the next, and
+    the reads of the block loop's tiles: the block count once, and each
+    block's row positions and expert, which its loads wait on.
+
+    Attributes:
+        trips: The blocks the kernel is expected to run.
+    """
+
+    def _block_loop(self, planner):
+        op = planner.op
+        x, weight, _, rows = op.args[:4]
+        self.trips = expected_blocks(
+            x.value.shape[0], weight.value.shape[0], rows.value.shape[-1]
+        )
+        self.first_load_exposed = True
+
+    def blocks_cost(self, block):
+        """The kernel's ``Cost``, its block's product priced ``block``."""
+        model = self.model
+        table = model.dma_ns(1, 1, 32)
+        rows = model.dma_ns(self.make_passes.block, 1, 32)
+        reads = table + self.trips * (rows + table)
+        cycles = reads * model.config.frequency
+        return Cost(
+            self.trips * block.latency + cycles, self.trips * block.dram_bytes
+        )
+
+
+def largest_divisor(extent, most):
+    """The largest divisor of ``extent`` no greater than ``most``."""
+    return max(d for d in range(1, min(extent, most) + 1) if extent % d == 0)
+
+
+class TrainiumBlockGemm(BlockLoop, TrainiumGemm):
+    """A ``block_gemm`` whose block's product the matrix search maps.  The
+    experts' weights are not padded (``decompositions._grouped_mm``), so
+    the search's array unrolls the contraction and the output features by
+    the largest divisor of each up to the array's side: a tile holds whole
+    multiples of it, and the matmuls contract and make up to 128 of each,
+    a tile's last run of the partitions shorter when 128 does not divide
+    it."""
+
+    def __init__(self, node, planner, model):
+        super().__init__(node, planner, model)
+        self._block_loop(planner)
+        self.key = (*self.key, self.trips)
+        _, depth, features = planner.op.args[1].value.shape
+        self.space = replace(
+            self.space,
+            array=tuple(
+                largest_divisor(extent, side)
+                for extent, side in zip(
+                    (depth, features), model.matrix_space.array
+                )
+            ),
+        )
+
+    def layer(self, anchor):
+        """The block's product's ``MatrixLayer``: the search maps it, not
+        the ``block_gemm`` ``anchor``."""
+        return matrix_layer(self.make_passes.anchor)
+
+    def cost(self, mapping, placement, bound=math.inf):
+        """``TrainiumGemm.cost`` of a block, run ``trips`` times
+        (``BlockLoop.blocks_cost``)."""
+        return self.blocks_cost(super().cost(mapping, placement, bound))
+
+
+class TrainiumBlockGemv(BlockLoop, TrainiumGemv):
+    """A ``block_gemm`` whose block's product is a matrix-vector GEMM, which
+    the grid search tiles."""
+
+    def __init__(self, node, planner, model):
+        super().__init__(node, planner, model)
+        self._block_loop(planner)
+
+    def cost(self, tiling, placement, bound=math.inf):
+        """``TrainiumGemv.cost`` of a block, run ``trips`` times
+        (``BlockLoop.blocks_cost``)."""
+        return self.blocks_cost(super().cost(tiling, placement, bound))

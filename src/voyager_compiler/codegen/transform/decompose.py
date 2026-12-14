@@ -7,11 +7,15 @@ its chain; an op the table rewrites only in some instances keeps the
 others.  ``transform()`` rewrites the model's ops, and a builder that
 writes ops of its own, the flash attention's, rewrites its kernel's.  A
 table rewrites floating-point arithmetic only: an integer op is index
-arithmetic, which a chain of float ops would round.  What is left is
-tabulated (``fold_constant_generators``) or run on the control CPU.
+arithmetic, which a chain of float ops would round.  A rule whose chain
+computes integers exactly (``ExactOnIntegers``) rewrites integer ops too.
+What is left is tabulated (``fold_constant_generators``) or run on the
+control CPU.
 """
 
 import operator
+from dataclasses import dataclass
+from typing import Callable
 
 import torch
 from torch.fx import GraphModule, Node
@@ -25,16 +29,33 @@ _OWN_META = ("val", "dtype")
 _CONTROL_FLOW = (torch.ops.higher_order.cond, torch.ops.higher_order.while_loop)
 
 
+@dataclass(frozen=True)
+class ExactOnIntegers:
+    """A table rule whose chain computes integer operands exactly (one-hot
+    compares, float32 sums of integers below ``2**24``), so it rewrites an
+    op of integer operands too.
+
+    Attributes:
+        rule: ``rule(node, emit)``, as any table entry.
+    """
+
+    rule: Callable
+
+    def __call__(self, node, emit):
+        return self.rule(node, emit)
+
+
 def decompose_unsupported_ops(model: GraphModule, decompositions, unsupported):
     """Replace each floating-point op of ``model`` no unit computes by the
-    chain the target's table gives it, when the table gives one; the ops of
+    chain the target's table gives it, when the table gives one, and an op
+    of integer operands when its rule is ``ExactOnIntegers``; the ops of
     each ``cond`` branch and ``while_loop`` body too.
 
     Args:
         model: The graph module, rewritten in place.
         decompositions: The target's ``Backend.decompositions``: op ->
             ``entry(node, emit)``, which builds the chain with ``emit(target,
-            *args)`` and returns its result -- for an op of several
+            *args, **kwargs)`` and returns its result -- for an op of several
             results, a tuple of one node per result, ``None`` for a result
             no op reads; for an identity, the operand itself, which keeps
             its own meta -- or returns ``None``, building nothing, for an
@@ -58,19 +79,25 @@ def decompose_unsupported_ops(model: GraphModule, decompositions, unsupported):
             continue
         if node.op != "call_function" or node.target not in decompositions:
             continue
-        if not _reads_floating_point(node) or not unsupported(node):
+        rule = decompositions[node.target]
+        # A rule rewrites an op of integer operands only when its chain
+        # computes them exactly.
+        rewritable = _reads_floating_point(node) or isinstance(
+            rule, ExactOnIntegers
+        )
+        if not rewritable or not unsupported(node):
             continue
 
-        def emit(target, *args, op=node):
+        def emit(target, *args, op=node, **kwargs):
             with graph.inserting_before(op):
-                made = graph.call_function(target, args)
+                made = graph.call_function(target, args, kwargs)
             made.meta.update(
                 {k: v for k, v in op.meta.items() if k not in _OWN_META}
             )
             propagate_shape(made, model)
             return made
 
-        result = decompositions[node.target](node, emit)
+        result = rule(node, emit)
         if result is None:
             continue
         if isinstance(result, tuple):

@@ -29,12 +29,14 @@ computes nothing: the instruction reading it reads its source, converting
 the type as it reads.
 """
 
+import itertools
 import math
 import operator
 
 import torch
 from torch.fx import Node
 
+from voyager_compiler.codegen.node_info import is_nop, op_name
 from voyager_compiler.codegen.tiling import MemoryLevel
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.quantization.dtypes import MinifloatDtype
@@ -43,14 +45,29 @@ from voyager_compiler.shape_prop import get_arg_value
 from .bufferize.layouts import (
     LAYOUT_META,
     REPLICATED,
+    Replicated,
     Split,
     Spread,
     instruction_of,
 )
-from .hardware import computes, contraction_runs, pair_distance
-from .ops import RMS_NORM_KMAJOR
+from .hardware import (
+    SELECT_WIDTH,
+    SELECTS,
+    computes,
+    contraction_runs,
+    hbm_rows,
+    is_depthwise,
+    is_group_norm,
+    pair_distance,
+    row_groups,
+    sums_blocks,
+    sums_rows,
+)
+from .ops import GATHER_LOAD, OFFSET_LOAD, RMS_NORM_KMAJOR, SCATTER_STORE
+from .patterns import TENSOR_SCALAR_FORM, TENSOR_SCALAR_REDUCE_FORM
 from .plan.base import SQUARE_BLOCKS
-from .plan.chunks import CHUNK_FREE
+from .plan.vector import staged_kind
+from .plan.chunks import CHUNK_FREE, position_pieces
 
 voyager = torch.ops.voyager
 aten = torch.ops.aten
@@ -62,6 +79,9 @@ WITH_SCRATCH = torch.ops.higher_order.with_scratch
 # SBUF and PSUM partitions: the rows one instruction covers and TensorE's
 # contraction chunk.
 PARTITIONS = 128
+# The bytes an instruction's PSUM access starts on a multiple of
+# (neuronx-cc's verifier).
+PSUM_ALIGN = 4
 # The columns one ``bn_stats`` reads, and the statistics it writes per
 # chunk.
 STATS_FREE = 512
@@ -75,6 +95,7 @@ NL_DTYPES = {
     torch.int32: "nl.int32",
     torch.int64: "nl.int32",
     torch.bool: "nl.uint8",
+    torch.uint32: "nl.uint32",
 }
 # NKI's 8-bit floats, by exponent bits and whether the format keeps its top
 # exponent for inf and NaN: Trn2 computes in the IEEE formats, Trn3 also in
@@ -101,6 +122,16 @@ SCALAR_OPS = {
     operator.or_: "or",
 }
 TRANSPOSES = (aten.permute.default, aten.transpose.int)
+# What ``nc_match_replace8`` writes over each value a one-round select
+# finds, so no later value matches it: not ``-inf``, which the row may hold.
+TOP_K_FILL = -3.0e38
+# The least key a select of several rounds selects among: its row is
+# clamped to it first, so a ``-inf`` ranks with it, below every finite
+# value, and ``-inf``, written over each value found, ranks below every key
+# in the next rounds.  A value found at it is ``-inf``.
+TOP_K_FLOOR = -float(torch.finfo(torch.float32).max)
+# The most elements of a row ``max8`` reads.
+SELECT_ROW_MAX = 16384
 VIEWS = (voyager.subview.default, aten.reshape.default, aten.view.default)
 # The views an elementwise chain reads a value through, unchanged.
 CHAIN_VIEWS = (
@@ -118,6 +149,7 @@ CHAIN_COPIES = (aten.clone.default, aten._to_copy.default)
 # parameters.
 INSTRUCTION_FORMS = (
     "iota",
+    "identity",
     "reciprocal",
     "tensor_copy",
     "tensor_reduce",
@@ -143,12 +175,29 @@ ALU_OPS = {
     "eq": "equal",
     "ne": "not_equal",
     "bitwise_and": "logical_and",
+    "bitwise_or": "logical_or",
 }
+# The ops clamping a value to bounds, by name: each bound's default.
+CLAMPS = {"hardtanh": (-1.0, 1.0), "clamp": (None, None)}
 # The unary ops ScalarE computes, each by the activation function of its
 # name.
 ACTIVATIONS = frozenset(
-    ("exp", "silu", "sigmoid", "tanh", "rsqrt", "gelu", "sqrt", "relu")
+    (
+        "exp",
+        "silu",
+        "sigmoid",
+        "tanh",
+        "rsqrt",
+        "gelu",
+        "sqrt",
+        "relu",
+        "softplus",
+    )
 )
+# ScalarE's softplus is ``log(1 + exp(x))`` everywhere; torch's returns
+# ``x`` past its threshold, which differs from it by ``log(1 + exp(-x))``,
+# below a float32 ulp of ``x`` from a threshold of 20 on.
+SOFTPLUS_MIN_THRESHOLD = 20
 # The row ops a store writes beside their scratch regions.
 ROW_OPS = (
     aten.rms_norm.default,
@@ -157,11 +206,35 @@ ROW_OPS = (
     RMS_NORM_KMAJOR,
 )
 # The ALU operator of a reduction over a tile's last dim, by its name.
-REDUCTIONS = {"amax": "maximum", "sum": "add"}
+# A boolean is a byte of 0 or 1, so ``any`` is its maximum and ``all`` its
+# minimum.
+REDUCTIONS = {
+    "amax": "maximum",
+    "amin": "minimum",
+    "sum": "add",
+    "mean": "add",
+    "prod": "multiply",
+    "any": "maximum",
+    "all": "minimum",
+}
+# The negations of a boolean, each its compare with 0.
+NOTS = frozenset(("bitwise_not", "logical_not"))
 # A sine and a cosine as ScalarE's sine of an angle brought into [-pi, pi]:
 # the shift taking each to a sine.
 SINE_SHIFTS = {"sin": 0.0, "cos": 0.5 * math.pi}
 TURN = 2 * math.pi
+MAX_POOL2D = aten.max_pool2d.default
+ADAPTIVE_AVG_POOLS = (
+    aten.adaptive_avg_pool2d.default,
+    aten._adaptive_avg_pool2d.default,
+)
+# The largest finite value of each NKI 8-bit float, which a fill of an
+# infinity takes: NKI writes no infinity.
+FP8_LARGEST = {
+    "nl.float8_e4m3": 240.0,
+    "nl.float8_e4m3fn": 448.0,
+    "nl.float8_e5m2": 57344.0,
+}
 # The scratch region kinds a chain computes in (``plan.chunks``).
 VALUES, TURNS, COLUMNS = "t", "k", "sc"
 F32 = torch.float32
@@ -234,6 +307,38 @@ def _sum(terms):
     return total
 
 
+def _along_row(column, cols):
+    """The access pattern ``column`` -- of one element on each partition,
+    as ``KernelWriter.ap`` writes it -- read ``cols`` times along the
+    partition's free dim, by a step of 0."""
+    head, sep, tail = column.partition("], [1, 1]]")
+    if not sep:
+        raise NotImplementedError(f"{column}: no column access pattern")
+    return f"{head}], [0, {cols}]]{tail}"
+
+
+def _tile_order(view, order, strides):
+    """``(sizes, strides)`` per dim of ``view``'s tile of a load landing
+    ``view`` through permutation ``order`` (view dim ``i`` holds HBM dim
+    ``order[i]``) from an HBM tensor of ``strides``; a dim the view adds
+    is dropped, one the tile has and the view squeezed is one element.
+
+    Raises:
+        NotImplementedError: ``view`` has another rank than ``order``.
+    """
+    if len(view.dims) != len(order):
+        raise NotImplementedError(
+            f"{view.tile.var}: a window {view.shape} landed through {order}"
+        )
+    sizes = [1] * len(view.tile.shape)
+    steps = [0] * len(view.tile.shape)
+    for position, dim in enumerate(view.dims):
+        if dim is not None:
+            sizes[dim] = view.sizes[dim]
+            steps[dim] = strides[order[position]]
+    return sizes, steps
+
+
 def _same(a, b):
     """The condition that ``a`` and ``b`` (ints or expressions) are equal:
     a bool when both are ints."""
@@ -259,22 +364,6 @@ def _keeps_value(before, after):
     return width >= widths.get(before, torch.iinfo(before).bits) and (
         after.is_signed or not before.is_signed
     )
-
-
-def _hbm_rows(shape, sizes):
-    """``(rows, stride)`` of each run of rows of the ``sizes`` window of an
-    HBM tensor of ``shape``, its leading dims: row dims one stride walks,
-    the outer one's a whole multiple of the inner one's, are one run."""
-    strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
-    row_dims = []
-    for d in range(len(shape) - 1):
-        if sizes[d] <= 1:
-            continue
-        if row_dims and row_dims[-1][1] == strides[d] * sizes[d]:
-            row_dims[-1] = (row_dims[-1][0] * sizes[d], strides[d])
-        else:
-            row_dims.append((sizes[d], strides[d]))
-    return row_dims
 
 
 class Permuted:
@@ -319,9 +408,56 @@ def _clamped(value, low, high):
     return f"({floor} if {floor} < {high} else {high})"
 
 
+def _normalizes_last_dim(node, args):
+    """Whether row op ``node`` of ``args`` normalizes its input's last dim
+    alone: a softmax over it, a norm of a one-dim normalized shape."""
+    if node.target is aten.softmax.int:
+        rank = len(args[0].shape)
+        return args[1] % rank == rank - 1
+    return len(args[1]) == 1
+
+
+def _reduces_last_dim(node):
+    """Whether ``node`` is a reduction of ``REDUCTIONS`` of each row of its
+    input along its last dim alone."""
+    if node.op != "call_function" or op_name(node) not in REDUCTIONS:
+        return False
+    rank = len(node.args[0].value.shape)
+    dims = get_arg_value(node, 1, "dim", None)
+    if dims is None:
+        return rank == 1
+    dims = [dims] if isinstance(dims, int) else list(dims)
+    return [d % rank for d in dims] == [rank - 1]
+
+
+def _per_dim(value, spatial):
+    """``value``, an int or a list, as one int per dim of ``spatial``."""
+    if isinstance(value, int):
+        return (value,) * spatial
+    value = tuple(value)
+    return value * (spatial // len(value))
+
+
 def _pair_of(value):
     """``value``, an int or a pair, as a pair."""
     return tuple(value) if isinstance(value, (list, tuple)) else (value, value)
+
+
+def _literal(value):
+    """A number as the kernel's source writes it, an instruction's scalar
+    operand, which the engines take in float32: an infinity as float32's
+    largest finite value of its sign (neuronx-cc refuses an infinite
+    scalar operand, NCC_IBIR211), any other by its ``repr``."""
+    if isinstance(value, float) and math.isinf(value):
+        return repr(math.copysign(torch.finfo(torch.float32).max, value))
+    return repr(value)
+
+
+def _widened(access, cols):
+    """A column's access pattern (its last entry ``[1, 1]``) read ``cols``
+    columns wide, stepping 0 along them."""
+    head, tail = access.rsplit("[1, 1]]", 1)
+    return f"{head}[0, {cols}]]{tail}"
 
 
 def _pieces(n, size):
@@ -329,29 +465,99 @@ def _pieces(n, size):
     return [(lo, min(size, n - lo)) for lo in range(0, n, size)]
 
 
+def _flat_boxes(dims, start, stop):
+    """Boxes -- ``(start, size)`` per dim of ``dims`` -- covering the
+    elements ``start .. stop`` of ``dims`` in row-major order, in order."""
+    if start >= stop:
+        return []
+    if not dims:
+        return [()]
+    inner = math.prod(dims[1:])
+    first, low = divmod(start, inner)
+    last, high = divmod(stop, inner)
+    if first == last:
+        return [((first, 1),) + b for b in _flat_boxes(dims[1:], low, high)]
+    boxes = []
+    if low:
+        boxes += [((first, 1),) + b for b in _flat_boxes(dims[1:], low, inner)]
+        first += 1
+    if last > first:
+        boxes.append(((first, last - first),) + tuple((0, n) for n in dims[1:]))
+    if high:
+        boxes += [((last, 1),) + b for b in _flat_boxes(dims[1:], 0, high)]
+    return boxes
+
+
 def row_runs(shape):
     """Boxes -- ``(start, size)`` per dim -- cutting a value of ``shape``
-    into runs of at most 128 rows (its leading dims flattened), each cut on
-    the outermost leading dims, its last dim whole."""
+    into runs of at most 128 rows (its leading dims flattened), each within
+    one run of 128 rows of the flattened ones (the partitions an
+    instruction covers), its last dim whole: a run of 128 rows that is no
+    box of the leading dims is cut into the fewest boxes that are."""
     shape = tuple(shape) or (1,)
-    lead = len(shape) - 1
+    lead = shape[:-1]
+    rows = math.prod(lead)
+    runs = []
+    for start in range(0, rows, PARTITIONS):
+        stop = min(start + PARTITIONS, rows)
+        for box in _accessible_boxes(shape, start, stop):
+            runs.append(box + ((0, shape[-1]),))
+    return runs
 
-    def split(box):
-        rows = math.prod(size for _, size in box[:lead])
-        if rows <= PARTITIONS:
-            return [box]
-        d = next(d for d in range(lead) if box[d][1] > 1)
-        inner = math.prod(box[e][1] for e in range(d + 1, lead))
-        step = max(1, PARTITIONS // inner)
-        runs = []
-        start, size = box[d]
-        for lo, extent in _pieces(size, step):
-            cut = list(box)
-            cut[d] = (start + lo, extent)
-            runs += split(tuple(cut))
-        return runs
 
-    return split(tuple((0, n) for n in shape))
+def _accessible_boxes(shape, start, stop):
+    """Boxes of the leading dims of ``shape`` covering its flattened rows
+    ``start .. stop`` (within one run of 128), each on partitions an engine
+    may access (``_engine_may_access``): a box that is not is cut into the
+    longest accessible pieces from its first partition on, each boxed
+    again.
+
+    Raises:
+        NotImplementedError: A piece starts on a partition no engine may
+            start from.
+    """
+    lead = shape[:-1]
+    boxes, first = [], start
+    for box in _flat_boxes(lead, start, stop):
+        count = math.prod(size for _, size in box)
+        partition = first % PARTITIONS
+        if _engine_may_access(partition, count):
+            boxes.append(box)
+        elif partition % 32 or count <= _accessible_count(partition):
+            raise NotImplementedError(
+                f"{shape}: a run of {count} rows from partition "
+                f"{partition}, where no engine may start"
+            )
+        else:
+            middle = first + _accessible_count(partition)
+            boxes += _accessible_boxes(shape, first, middle)
+            boxes += _accessible_boxes(shape, middle, first + count)
+        first += count
+    return boxes
+
+
+def _accessible_count(first):
+    """The most partitions an engine may access from partition ``first``
+    (``_engine_may_access``)."""
+    if first == 0:
+        return PARTITIONS
+    return 64 if first == 64 else 32
+
+
+def _squeezed(dims):
+    """``dims`` without its dims of one."""
+    return [n for n in dims if n != 1]
+
+
+def _engine_may_access(first, count):
+    """Whether an engine may access ``count`` partitions from ``first``:
+    up to 32 from 0, 32, 64 or 96, up to 64 from 0 or 64, more from 0
+    (neuronx-cc's verifier)."""
+    if first == 0:
+        return True
+    if first == 64:
+        return count <= 64
+    return first % 32 == 0 and count <= 32
 
 
 class Tile:
@@ -360,10 +566,13 @@ class Tile:
 
     Under ``ROWS`` the leading dims are flattened into rows and the last dim
     is the columns; row ``r`` lies on partition ``r % 128``, in the
-    ``r // 128``-th run of ``cols`` elements of its free dim.  Under
+    ``r // 128``-th run of ``cols`` elements of its free dim (in PSUM, a
+    run padded to a 4-byte boundary).  Under
     ``Split`` the first ``lead`` dims are the rows and the others,
     flattened, the columns.  Under
-    ``REPLICATED`` the slot is one row, held whole on every partition.
+    ``REPLICATED`` the slot's rows are copied onto partitions, row ``p %
+    rows`` onto partition ``p``: one row onto every partition, several onto
+    the ``Replicated`` layout's partitions (``filled``).
     Under ``Spread`` its elements, row-major, are cut evenly across the
     layout's partitions.  A slot is one array, or in PSUM one per
     ``bank_cols`` elements of its free dim: no array outgrows a PSUM bank.
@@ -375,14 +584,19 @@ class Tile:
             tile; ``None`` for an SBUF one.
 
     Attributes:
-        narrow: A ``REPLICATED`` tile an instruction wrote on its one row's
-            partition alone, partition 0, so no other holds the row.
+        filled: The partitions a ``REPLICATED`` tile's copies fill.
+        narrow: A ``REPLICATED`` tile an instruction wrote on its own rows'
+            partitions alone (row ``r`` on partition ``r``), so no other
+            partition holds a copy.
         spacing: Elements apart in its arrays: 2 for an 8-bit float in
             PSUM, where TensorE writes one in two bytes; else 1.
         dtype_name: The NKI type its arrays hold.
     """
 
     def __init__(self, var, shape, slots, layout, dtype, bank_cols=None):
+        self.filled = PARTITIONS
+        if isinstance(layout, Replicated):
+            layout, self.filled = REPLICATED, layout.parts
         self.var, self.slots, self.layout = var, slots, layout
         self.dtype = dtype
         self.shape = tuple(shape) or (1,)
@@ -396,11 +610,19 @@ class Tile:
             self.parts = layout.parts
             self.free = math.prod(self.shape) // layout.parts
         elif layout == REPLICATED:
-            if self.rows != 1:
-                raise NotImplementedError(f"{shape}: replicated, many rows")
+            if self.rows > PARTITIONS:
+                raise NotImplementedError(
+                    f"{shape}: replicated, {self.rows} rows"
+                )
             self.parts, self.free = PARTITIONS, self.cols
         else:
             self.parts = min(self.rows, PARTITIONS)
+            if bank_cols is not None and self.rows > PARTITIONS:
+                # In PSUM each run of 128 rows starts on a 4-byte boundary,
+                # where an instruction's PSUM access must start (an 8-bit
+                # float takes two bytes there, ``spacing``).
+                align = max(1, PSUM_ALIGN // max(dtype.itemsize, 1))
+                self.cols = math.ceil(self.cols / align) * align
             self.free = math.ceil(self.rows / PARTITIONS) * self.cols
         self.bank_cols = bank_cols or self.free
         self.banks = math.ceil(self.free / self.bank_cols)
@@ -435,12 +657,42 @@ class Tile:
 
 class Hbm:
     """An HBM tensor of logical ``shape``, row-major, named ``var``: a
-    kernel ``argument`` it reads, or a result it allocates."""
+    kernel ``argument`` it reads, or a result it allocates.
+
+    Attributes:
+        indirect: What every access pattern of it adds: the offsets of an
+            indirect DMA (``indirect``), empty for none.
+        skip: Its DMAs move nothing for a position outside its rows
+            (``oob_mode.skip``).
+    """
 
     def __init__(self, var, shape, argument, node=None):
         self.var, self.argument = var, argument
         self.shape = tuple(shape) or (1,)
         self.node = node
+        self.indirect = ""
+        self.skip = False
+
+
+class Register:
+    """A value the kernel holds in a register, named ``var``: a device
+    loop's step, which an access pattern takes only as an indirect DMA's
+    offset (``scalar_offset``)."""
+
+    def __init__(self, var):
+        self.var = var
+
+
+def indirect(hbm, rows, offsets, skip=False):
+    """``hbm`` seen as ``rows`` rows of its elements, each access pattern
+    moved by ``offsets``: an indirect DMA's ``scalar_offset`` or
+    ``vector_offset`` source, its rows the first dim (``indirect_dim``)."""
+    width = math.prod(hbm.shape) // rows
+    seen = Hbm(f"{hbm.var}.reshape(({rows}, {width}))", (rows, width), False)
+    seen.node = hbm.node
+    seen.indirect = f", {offsets}, indirect_dim=0"
+    seen.skip = skip
+    return seen
 
 
 class HbmWindow:
@@ -568,16 +820,18 @@ def subview(src, offsets, sizes, squeeze=()):
 
 
 def reshape(src, shape):
-    """On-chip view ``src`` viewed as ``shape``: the same window, its unit
-    dims added or dropped, or, a whole slot, its rows regrouped (the same
-    rows and columns) or, cut across the partitions, any shape of its
-    elements."""
+    """On-chip view ``src`` viewed as ``shape``: ``src`` itself at its own
+    shape; the same window, its unit dims added or dropped, or, a whole
+    slot, its rows regrouped (the same rows and columns) or, cut across the
+    partitions, any shape of its elements."""
     shape = tuple(shape)
     if src.slotted:
         tile = src.tile
         if tile.shape == shape[1:] and tile.slots == shape[0]:
             return src
         raise NotImplementedError(f"a slotted buffer viewed as {shape}")
+    if shape == src.shape:
+        return src
     kept = [d for d in src.dims if d is not None and src.sizes[d] != 1]
     if [s for s in shape if s != 1] != [src.sizes[d] for d in kept]:
         return _regrouped(src, shape)
@@ -612,24 +866,82 @@ def _regrouped(src, shape):
         return View(alias, src.slot, (0,) * rank, alias.shape, range(rank))
     row, span_rows, col, span_cols = src.span()
     if (rows, cols) != (span_rows, span_cols):
-        raise NotImplementedError(f"{src.shape} viewed as {shape}")
+        return _columns_regrouped(src, shape)
     if src.whole() and len(shape) >= 1:
         alias = tile.alias(shape)
         rank = len(alias.shape)
         return View(alias, src.slot, (0,) * rank, alias.shape, range(rank))
-    if [n for n in shape if n != 1] != [n for n in (rows, cols) if n != 1]:
+    if [n for n in shape if n != 1] == [n for n in (rows, cols) if n != 1]:
+        # The run as a window of the slot seen as its rows and columns.
+        flat = tile.alias((tile.rows, tile.cols))
+        window = View(flat, src.slot, (row, col), (rows, cols), (0, 1))
+        return reshape(window, shape)
+    # The run's rows split into the leading dims of ``shape``: a window of
+    # the slot seen as its whole groups of the inner leading dims' rows
+    # (rows past the last whole group are left out), from a group's first
+    # row.
+    lead = [n for n in shape[:-1] if n != 1]
+    inner = math.prod(lead[1:])
+    if (
+        not lead
+        or not isinstance(row, int)
+        or row % inner
+        or row + rows > tile.rows // inner * inner
+    ):
         raise NotImplementedError(f"{src.shape} of a slot viewed as {shape}")
-    # The run as a window of the slot seen as its rows and columns.
-    flat = tile.alias((tile.rows, tile.cols))
-    window = View(flat, src.slot, (row, col), (rows, cols), (0, 1))
+    alias = tile.alias((tile.rows // inner, *lead[1:], tile.cols))
+    starts = (row // inner,) + (0,) * (len(lead) - 1) + (col,)
+    window = View(alias, src.slot, starts, (*lead, cols), range(len(lead) + 1))
     return reshape(window, shape)
 
 
-class OpRef:
-    """The value op ``node`` of an elementwise chain computes."""
+def _columns_regrouped(src, shape):
+    """``src``, a window of one run of rows from its slot's first column, its
+    columns regrouped: viewed as ``shape``, whose last two dims split the
+    window's columns into rows of the last dim's length and whose one dim
+    longer than 1 ahead of them holds the window's rows (a dense conv's
+    slice in PSUM, ``[out channels, rows * columns]``, as ``[1, out
+    channels, rows, columns]``).  The view is of the slot seen as its rows
+    by runs of the last dim's columns.
 
-    def __init__(self, node):
+    Raises:
+        NotImplementedError: ``shape`` is no such regrouping of ``src``, or
+            the window starts past its slot's first column.
+    """
+    tile = src.tile
+    row, rows, col, cols = src.span()
+    lead = [i for i, n in enumerate(shape[:-2]) if n != 1]
+    if (
+        len(shape) < 2
+        or shape[-2] * shape[-1] != cols
+        or math.prod(shape[:-2]) != rows
+        or len(lead) > 1
+        or col != 0
+        or tile.spread
+        or tile.layout == REPLICATED
+    ):
+        raise NotImplementedError(f"{src.shape} viewed as {shape}")
+    width = shape[-1]
+    alias = Tile.__new__(Tile)
+    alias.__dict__.update(tile.__dict__)
+    alias.shape = (tile.rows, math.ceil(tile.cols / width), width)
+    alias.lead = 1
+    dims = [None] * (len(shape) - 2) + [1, 2]
+    for i in lead:
+        dims[i] = 0
+    return View(alias, src.slot, (row, 0, 0), (rows, shape[-2], width), dims)
+
+
+class OpRef:
+    """The value op ``node`` of an elementwise chain computes; result
+    ``index`` of an op of several results (``None`` for its one)."""
+
+    def __init__(self, node, index=None):
         self.node = node
+        self.index = index
+
+    def __getitem__(self, index):
+        return OpRef(self.node, index)
 
 
 class Regions:
@@ -748,6 +1060,8 @@ class KernelWriter:
 
     def __init__(self, gm, nodes, psum_bank_bytes):
         self.psum_bank_bytes = psum_bank_bytes
+        # The variables of the kernel's PSUM tiles.
+        self.psum = set()
         self.reads, self.writes, self.results = [], [], []
         # The kernel's argument names, one per read, the ``Hbm`` of each
         # read, and the reads it stores into, which it returns copied
@@ -762,6 +1076,10 @@ class KernelWriter:
         # The destinations of the stored results of each op of several,
         # by result index (``_store_result``).
         self.result_stores = {}
+        # The destination of the value a ``tensor_scalar_reduce`` writes
+        # beside its reduction, by the store of the reduction
+        # (``_scalar_reduce_store``).
+        self.scalar_reduce_values = {}
         env = {}
         for node in nodes:
             for arg in node.all_input_nodes:
@@ -851,19 +1169,44 @@ class KernelWriter:
     # Access patterns
     # ------------------------------------------------------------------
 
-    def ap(self, view, parts=None, first=0):
+    def ap(self, view, parts=None, first=0, columns=None, widen=None):
         """The access pattern of on-chip ``view``: ``[[free, rows], [1,
         cols]]`` within one run of 128 rows, ``[[free, 128], [cols, runs],
-        [1, cols]]`` over several; a replicated tile's one row read on
-        ``parts`` partitions (its own one by default) from ``first`` on; a
-        tile cut across the partitions all of it."""
+        [1, cols]]`` over several; a replicated tile read on ``parts``
+        partitions from ``first`` on, partition ``p`` holding its row ``p %
+        rows`` (its own rows' partitions by default); a tile cut across the
+        partitions all of it.  Given ``columns``, a window within one run
+        walks its columns as rows of that many (an operand walked so, a
+        conv's output rows).  A view of one column read ``widen`` columns
+        wide steps 0 along them."""
         tile = view.tile
         if tile.spread:
+            if widen is not None:
+                raise NotImplementedError(
+                    f"{tile.var}: a column of a tile cut across the "
+                    "partitions read widened"
+                )
             return self.spread_ap(view, 0, tile.free)
         row, rows, col, cols = view.span()
+        inner = [1, cols] if widen is None else [0, widen]
         if tile.layout == REPLICATED:
             array = tile.array(view.slot)
-            pattern = [[tile.free, parts or rows], [1, cols]]
+            if parts is None:
+                parts, first = rows, row
+            elif tile.rows > 1:
+                self._assert(
+                    _same(_binary(first, "%", tile.rows), row),
+                    f"{tile.var}: rows read on partitions holding others",
+                )
+                self._assert(
+                    (
+                        _binary(first, "+", parts) <= tile.filled
+                        if isinstance(first, int)
+                        else f"{first} + {parts} <= {tile.filled}"
+                    ),
+                    f"{tile.var}: rows read past the partitions holding them",
+                )
+            pattern = [[tile.free, parts], inner]
             offset = _sum([_binary(first, "*", tile.free), col])
             return f"{array}.ap(pattern={pattern}, offset={offset})"
         run = _binary(row, "//", PARTITIONS)
@@ -889,14 +1232,24 @@ class KernelWriter:
         free = tile.bank_free(bank) * step
         base = _binary(base, "*", step)
         array = tile.array(view.slot, bank)
+        inner = [step, cols] if widen is None else [0, widen]
         if rows <= PARTITIONS:
             offset = _sum([_binary(first, "*", free), base])
-            pattern = [[free, rows], [step, cols]]
+            pattern = [[free, rows], inner]
+            if columns is not None and widen is None and cols > columns:
+                if cols % columns:
+                    raise NotImplementedError(
+                        f"{tile.var}: {cols} columns as rows of {columns}"
+                    )
+                pattern[1:] = [
+                    [step * columns, cols // columns],
+                    [step, columns],
+                ]
             return f"{array}.ap(pattern={pattern}, offset={offset})"
         pattern = [
             [free, PARTITIONS],
             [tile.cols * step, rows // PARTITIONS],
-            [step, cols],
+            inner,
         ]
         return f"{array}.ap(pattern={pattern}, offset={base})"
 
@@ -959,7 +1312,7 @@ class KernelWriter:
         strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
         offset = _sum([_binary(o, "*", s) for o, s in zip(offsets, strides)])
         lead = [d for d in range(len(shape) - 1) if sizes[d] > 1]
-        row_dims = _hbm_rows(shape, sizes)
+        row_dims = hbm_rows(shape, sizes)
         cols = sizes[-1]
         if parts is not None:
             pattern = [[0, parts], [1, cols]]
@@ -977,16 +1330,19 @@ class KernelWriter:
                     [stride * PARTITIONS, rows // PARTITIONS],
                     [1, cols],
                 ]
-        return f"{hbm.var}.ap(pattern={pattern}, offset={offset})"
+        return f"{hbm.var}.ap(pattern={pattern}, offset={offset}{hbm.indirect})"
 
     def _split_partial_run(self, hbm, view, offsets, load):
         """Move a window of more than 128 rows of a tile in rows, not whole
-        runs of 128, as its whole runs and the rows after them, each one
-        ``_move``; returns whether it did.  The cut is on the window's
-        outermost row dim, whose inner rows divide 128.
+        runs of 128, as its whole runs and the rows after them; returns
+        whether it did.  The cut is on the window's outermost row dim, whose
+        inner rows divide 128, each part one ``_move``; or, for rows one
+        HBM stride apart from the slot's first row, anywhere
+        (``_rows_in_two``).
 
         Raises:
-            NotImplementedError: Its whole runs end inside that dim's rows.
+            NotImplementedError: Its whole runs end inside that dim's rows,
+                which are not one HBM stride apart.
         """
         tile = view.tile
         if tile.spread or tile.layout == REPLICATED:
@@ -1002,9 +1358,8 @@ class KernelWriter:
         dim = view.dims[position]
         inner = rows // view.sizes[dim]
         if PARTITIONS % inner:
-            raise NotImplementedError(
-                f"{tile.var}: {rows} rows cut into whole runs mid-row"
-            )
+            self._rows_in_two(hbm, view, offsets, load)
+            return True
         whole = rows // PARTITIONS * PARTITIONS // inner
         hbm_dim = position + len(hbm.shape) - len(view.shape)
         for start, count in ((0, whole), (whole, view.sizes[dim] - whole)):
@@ -1013,13 +1368,60 @@ class KernelWriter:
             self._move(hbm, view.moved(dim, start, count), moved, load)
         return True
 
+    def _rows_in_two(self, hbm, view, offsets, load):
+        """Move ``view``, more than 128 rows of a tile in rows from the slot's
+        first row, its rows one HBM stride apart, in two ``dma_copy``: its
+        whole runs of 128 rows, then the rows after them.
+
+        Raises:
+            NotImplementedError: The rows are not one HBM stride apart, or
+                the window starts past the slot's first row.
+        """
+        tile = view.tile
+        row, rows, col, cols = view.span()
+        sizes = self._window(hbm, view)
+        runs = hbm_rows(hbm.shape, sizes)
+        if row != 0 or len(runs) != 1:
+            raise NotImplementedError(
+                f"{tile.var}: {rows} rows cut into whole runs mid-row"
+            )
+        ((_, stride),) = runs
+        shape = hbm.shape
+        strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
+        base = _sum([_binary(o, "*", s) for o, s in zip(offsets, strides)])
+        whole = rows // PARTITIONS * PARTITIONS
+        parts = (
+            (
+                [[tile.free, PARTITIONS], [tile.cols, whole // PARTITIONS]],
+                [
+                    [stride, PARTITIONS],
+                    [stride * PARTITIONS, whole // PARTITIONS],
+                ],
+                col,
+                base,
+            ),
+            (
+                [[tile.free, rows - whole]],
+                [[stride, rows - whole]],
+                _sum([whole // PARTITIONS * tile.cols, col]),
+                _sum([base, whole * stride]),
+            ),
+        )
+        array = tile.array(view.slot)
+        for chip, far, chip_offset, far_offset in parts:
+            chip, far = chip + [[1, cols]], far + [[1, cols]]
+            on_chip = f"{array}.ap(pattern={chip}, offset={chip_offset})"
+            in_hbm = f"{hbm.var}.ap(pattern={far}, offset={far_offset})"
+            pair = (on_chip, in_hbm) if load else (in_hbm, on_chip)
+            self._emit(f"nisa.dma_copy(dst={pair[0]}, src={pair[1]})")
+
     def _padded_load(self, hbm, view, offsets, pad, value):
         """A padded ``async_load`` into whole slot ``view``: the slot set to
         ``value``, then the part of the block -- ``pad`` elements before
         ``offsets`` on, as long as the slot -- that lies inside ``hbm``
-        copied to where it lands in the slot, by one ``dma_copy`` taken only
-        when that part is not empty.  Its extents are worked out at run
-        time.
+        copied to where it lands in the slot, taken only when that part is
+        not empty: one ``dma_copy`` of its whole runs of 128 rows and one of
+        the rows after them.  Its extents are worked out at run time.
 
         Raises:
             NotImplementedError: ``view`` is part of its slot, cut across
@@ -1059,25 +1461,14 @@ class KernelWriter:
             for a, b in zip(row_dims, row_dims[1:])
         ):
             raise NotImplementedError(f"{tile.var}: rows not one HBM stride")
-        if rows > PARTITIONS and rows % PARTITIONS:
-            raise NotImplementedError(f"{rows} rows: not whole runs")
-        if rows <= PARTITIONS:
-            chip, far = [[tile.free, rows]], [[row_stride, rows]]
-        else:
-            runs = rows // PARTITIONS
-            chip = [[tile.free, PARTITIONS], [tile.cols, runs]]
-            far = [[row_stride, PARTITIONS], [row_stride * PARTITIONS, runs]]
-        chip_offset, far_offset = 0, row_offset
+        cols, chip_offset, far_offset = [], 0, row_offset
         for i, d in enumerate(range(lead, len(shape))):
             col_stride = math.prod(tile.shape[d + 1 :])
-            chip.append([col_stride, moved[i]])
-            far.append([strides[d], moved[i]])
+            cols.append(([col_stride, moved[i]], [strides[d], moved[i]]))
             chip_offset = _sum(
                 [chip_offset, _binary(landed[i], "*", col_stride)]
             )
             far_offset = _sum([far_offset, _binary(lows[i], "*", strides[d])])
-        chip = "[" + ", ".join(f"[{a}, {b}]" for a, b in chip) + "]"
-        far = "[" + ", ".join(f"[{a}, {b}]" for a, b in far) + "]"
         condition = " and ".join(
             f"{m} > 0" for m in moved if not isinstance(m, int)
         )
@@ -1086,34 +1477,60 @@ class KernelWriter:
         if condition:
             self._emit(f"if {condition}:")
             self.depth += 1
-        self._emit(
-            f"nisa.dma_copy(dst={tile.array(view.slot)}.ap(pattern={chip}, "
-            f"offset={chip_offset}), src={hbm.var}.ap(pattern={far}, "
-            f"offset={far_offset}))"
-        )
+        # The whole runs of 128 rows in one copy, the rows after them in
+        # another.
+        whole = rows // PARTITIONS * PARTITIONS if rows > PARTITIONS else 0
+        segments = [(0, whole), (whole, rows - whole)]
+        for start, count in segments:
+            if not count:
+                continue
+            if count <= PARTITIONS:
+                chip, far = [[tile.free, count]], [[row_stride, count]]
+            else:
+                runs = count // PARTITIONS
+                chip = [[tile.free, PARTITIONS], [tile.cols, runs]]
+                far = [
+                    [row_stride, PARTITIONS],
+                    [row_stride * PARTITIONS, runs],
+                ]
+            chip += [c for c, _ in cols]
+            far += [f for _, f in cols]
+            on_chip = _sum([start // PARTITIONS * tile.cols, chip_offset])
+            in_hbm = _sum([start * row_stride, far_offset])
+            chip = "[" + ", ".join(f"[{a}, {b}]" for a, b in chip) + "]"
+            far = "[" + ", ".join(f"[{a}, {b}]" for a, b in far) + "]"
+            self._emit(
+                f"nisa.dma_copy(dst={tile.array(view.slot)}.ap(pattern="
+                f"{chip}, offset={on_chip}), src={hbm.var}.ap(pattern={far}, "
+                f"offset={in_hbm}))"
+            )
         if condition:
             self.depth -= 1
 
-    def _split_dma(self, hbm, offsets, sizes, view):
-        """``(on-chip, HBM)`` access patterns of a DMA moving whole slot
+    def _split_dmas(self, hbm, offsets, sizes, view, order=None):
+        """``(on-chip, HBM)`` access patterns of the DMAs moving whole slot
         ``view`` of a ``Split`` tile -- its first ``lead`` dims the rows,
         the others the columns -- and the ``sizes`` window of ``hbm`` at
-        ``offsets``: the rows one HBM stride apart, cut into runs of 128,
-        the columns each HBM dim of them (contiguous ones merged), walked
-        alike on both sides.
+        ``offsets``: the rows one HBM stride apart, their whole runs of 128
+        in one DMA and the rows after them in another, the columns each HBM
+        dim of them (contiguous ones merged), walked alike on both sides.
+        Given ``order``, a load's permutation, tile dim ``d`` holds HBM dim
+        ``order[d]``: ``sizes`` are the tile's, ``offsets`` the HBM's.
 
         Raises:
-            NotImplementedError: ``view`` is part of its slot, its rows are
-                not one HBM stride apart or not whole runs of 128.
+            NotImplementedError: ``view`` is part of its slot, or its rows
+                are not one HBM stride apart.
         """
         tile = view.tile
+        shape, lead = hbm.shape, tile.lead
+        strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
+        offset = _sum([_binary(o, "*", s) for o, s in zip(offsets, strides)])
+        if order is not None:
+            sizes, strides = _tile_order(view, order, strides)
         if not view.whole() or len(sizes) != len(tile.shape):
             raise NotImplementedError(
                 f"{tile.var}: a window {view.shape} of a split tile moved"
             )
-        shape, lead = hbm.shape, tile.lead
-        strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
-        offset = _sum([_binary(o, "*", s) for o, s in zip(offsets, strides)])
         row_dims = [(sizes[d], strides[d]) for d in range(lead) if sizes[d] > 1]
         while len(row_dims) > 1 and row_dims[-2][1] == (
             row_dims[-1][1] * row_dims[-1][0]
@@ -1124,7 +1541,7 @@ class KernelWriter:
             raise NotImplementedError(f"{sizes} of {shape}: several row dims")
         rows, row_stride = row_dims[0] if row_dims else (1, 0)
         col_dims = []
-        for d in range(lead, len(shape)):
+        for d in range(lead, len(sizes)):
             if sizes[d] == 1:
                 continue
             if col_dims and col_dims[-1][1] == strides[d] * sizes[d]:
@@ -1138,23 +1555,38 @@ class KernelWriter:
             chip_cols.insert(0, [inner, count])
             inner *= count
         hbm_cols = [[stride, count] for count, stride in col_dims]
-        if rows <= PARTITIONS:
-            chip = [[tile.free, rows]] + chip_cols
-            far = [[row_stride, rows]] + hbm_cols
-        elif rows % PARTITIONS:
-            raise NotImplementedError(f"{rows} rows: not whole runs")
-        else:
-            runs = rows // PARTITIONS
-            chip = [[tile.free, PARTITIONS], [tile.cols, runs]] + chip_cols
-            far = [
-                [row_stride, PARTITIONS],
-                [row_stride * PARTITIONS, runs],
-            ] + hbm_cols
+        whole = rows // PARTITIONS * PARTITIONS if rows > PARTITIONS else 0
         array = tile.array(view.slot)
-        return (
-            f"{array}.ap(pattern={chip}, offset=0)",
-            f"{hbm.var}.ap(pattern={far}, offset={offset})",
-        )
+        dmas = []
+        for start, count in ((0, whole), (whole, rows - whole)):
+            if not count:
+                continue
+            if count <= PARTITIONS:
+                chip = [[tile.free, count]] + chip_cols
+                far = [[row_stride, count]] + hbm_cols
+            else:
+                runs = count // PARTITIONS
+                chip = [[tile.free, PARTITIONS], [tile.cols, runs]]
+                chip += chip_cols
+                far = [
+                    [row_stride, PARTITIONS],
+                    [row_stride * PARTITIONS, runs],
+                ] + hbm_cols
+            on_chip = start // PARTITIONS * tile.cols
+            in_hbm = _sum([offset, start * row_stride])
+            dmas.append(
+                (
+                    f"{array}.ap(pattern={chip}, offset={on_chip})",
+                    f"{hbm.var}.ap(pattern={far}, offset={in_hbm}"
+                    f"{hbm.indirect})",
+                )
+            )
+        if hbm.indirect and len(dmas) > 1:
+            raise NotImplementedError(
+                f"{tile.var}: an indirect DMA of {rows} rows, not whole runs "
+                "of 128"
+            )
+        return dmas
 
     def _spread_dmas(self, hbm, offsets, sizes, view):
         """``(on-chip, HBM)`` access patterns of the DMAs moving whole slot
@@ -1162,13 +1594,13 @@ class KernelWriter:
         window of ``hbm`` at ``offsets``.  The window is a run of
         contiguous blocks in HBM -- its trailing dims from its first cut
         one -- and each partition's run is part of a block or whole blocks
-        along the window's innermost other dim: one DMA per element of the
-        window's other dims, on the partitions it holds.
+        along the window's other dims (``_spread_blocks``): one DMA per
+        element of the window's other dims, on the partitions it holds.
 
         Raises:
             NotImplementedError: ``view`` is part of its slot, or a
                 partition's run is not part of one block nor whole blocks
-                of the innermost other dim.
+                of the other dims.
         """
         tile = view.tile
         if not view.whole():
@@ -1186,20 +1618,10 @@ class KernelWriter:
             parts = block // tile.free
             chip = [[tile.free, parts], [1, tile.free]]
             far = chip
-        elif tile.free % block == 0 and outer:
-            # A partition holds ``per`` blocks, consecutive along the
-            # innermost other dim, which the DMA walks with its stride.
-            inner = outer.pop()
-            per = tile.free // block
-            if sizes[inner] % per:
-                raise NotImplementedError(
-                    f"{sizes} of {shape}: runs of {tile.free} across "
-                    f"{sizes[inner]} blocks of {block}"
-                )
-            parts = sizes[inner] // per
-            stride = strides[inner]
-            chip = [[tile.free, parts], [block, per], [1, block]]
-            far = [[stride * per, parts], [stride, per], [1, block]]
+        elif tile.free % block == 0:
+            parts, chip, far = self._spread_blocks(
+                tile, sizes, strides, outer, block
+            )
         else:
             raise NotImplementedError(
                 f"{sizes} of {shape}: runs of {tile.free} across blocks of "
@@ -1224,6 +1646,57 @@ class KernelWriter:
         return dmas
 
     @staticmethod
+    def _spread_blocks(tile, sizes, strides, outer, block):
+        """``(parts, on-chip pattern, HBM pattern)`` of one DMA of a tile
+        cut across the partitions whose partitions each hold ``per`` whole
+        blocks of ``block`` contiguous elements: the blocks walk the
+        window's innermost other dims (``outer``, whose elements the DMA
+        holds are popped from it), whole dims then part of the next, and
+        the partitions step along that dim, or along the dim before when
+        the blocks take whole dims.
+
+        Raises:
+            NotImplementedError: A partition's blocks end inside a dim
+                they do not divide.
+        """
+        per = tile.free // block
+        walked = []
+        while per > 1:
+            if not outer:
+                raise NotImplementedError(
+                    f"{sizes}: runs of {tile.free} past the window"
+                )
+            d = outer.pop()
+            if per % sizes[d] == 0:
+                walked.insert(0, (d, sizes[d]))
+                per //= sizes[d]
+                continue
+            if sizes[d] % per:
+                raise NotImplementedError(
+                    f"{sizes}: runs of {tile.free} across {sizes[d]} "
+                    f"blocks of {block * math.prod(n for _, n in walked)}"
+                )
+            walked.insert(0, (d, per))
+            outer.append(d)
+            break
+        if outer and (not walked or walked[0][0] != outer[-1]):
+            d = outer.pop()
+            parts, step = sizes[d], strides[d]
+        elif outer:
+            d = outer.pop()
+            parts, step = sizes[d] // walked[0][1], strides[d] * walked[0][1]
+        else:
+            parts, step = 1, 0
+        chip, far, inner = [], [], block
+        for d, count in reversed(walked):
+            chip.insert(0, [inner, count])
+            far.insert(0, [strides[d], count])
+            inner *= count
+        chip = [[tile.free, parts], *chip, [1, block]]
+        far = [[step, parts], *far, [1, block]]
+        return parts, chip, far
+
+    @staticmethod
     def _window(hbm, view):
         """The sizes, per dim of ``hbm``, of the window on-chip ``view``
         moves: its shape, padded with leading unit dims.
@@ -1242,7 +1715,7 @@ class KernelWriter:
         """A constant as is, a tile by its access pattern, read on the
         partitions ``dst`` is written on (``_read_ap``)."""
         if isinstance(value, (int, float)):
-            return repr(value)
+            return _literal(value)
         return self._read_ap(value, dst)
 
     def _read_ap(self, view, dst):
@@ -1252,11 +1725,28 @@ class KernelWriter:
             return self.ap(view)
         _, rows, _, _ = dst.span()
         first = self.first_partition(dst) or 0
-        if view.tile.narrow and (rows > 1 or first != 0):
-            raise NotImplementedError(
-                f"{view.tile.var}: a row partition 0 holds, read elsewhere"
-            )
+        if view.tile.narrow:
+            self._narrow_read(view, rows, first)
         return self.ap(view, rows, first)
+
+    def _narrow_read(self, view, parts, first):
+        """Check that an instruction reads ``view`` of a ``narrow``
+        replicated tile, which holds row ``r`` on partition ``r`` alone,
+        on ``parts`` partitions from ``first`` on that hold its rows.
+
+        Raises:
+            NotImplementedError: They are other partitions.
+        """
+        row, rows, _, _ = view.span()
+        if parts != rows:
+            raise NotImplementedError(
+                f"{view.tile.var}: {rows} rows their own partitions hold, "
+                f"read on {parts}"
+            )
+        self._assert(
+            _same(first, row),
+            f"{view.tile.var}: rows their own partitions hold, read on others",
+        )
 
     # ------------------------------------------------------------------
     # The graph's nodes
@@ -1278,10 +1768,23 @@ class KernelWriter:
             squeeze = rest[0] if rest else node.kwargs.get("squeeze_dim")
             if any(s != 1 for s in strides):
                 raise NotImplementedError(f"{node.name}: a strided window")
-            if not isinstance(env[src], View):
-                raise NotImplementedError(f"{node.name}: a window of HBM")
             offsets = [self._arg(o, env) for o in offsets]
-            env[node] = subview(env[src], offsets, sizes, list(squeeze or ()))
+            source = env[src]
+            if isinstance(source, View):
+                env[node] = subview(source, offsets, sizes, list(squeeze or ()))
+            elif squeeze:
+                raise NotImplementedError(
+                    f"{node.name}: a window of HBM dropping dims {squeeze}"
+                )
+            elif isinstance(source, HbmWindow):
+                starts = [
+                    _binary(a, "+", b) for a, b in zip(source.starts, offsets)
+                ]
+                env[node] = HbmWindow(source.tensor, starts)
+            else:
+                # A window of an HBM tensor the kernel allocates: DMAs
+                # through it move that tensor's elements there.
+                env[node] = HbmWindow(source, offsets)
         elif target in VIEWS and isinstance(env.get(node.args[0]), View):
             env[node] = reshape(env[node.args[0]], node.args[1])
         elif target in (
@@ -1291,6 +1794,8 @@ class KernelWriter:
             self._dma(node, env)
         elif target is voyager.insert.default:
             self._write_insert(gm, node, env)
+        elif target in (GATHER_LOAD, SCATTER_STORE, OFFSET_LOAD):
+            self._row_dma(node, env)
         elif target is voyager.delinearize_index.default:
             env[node] = self._delinearize(self._arg(node.args[0], env), node)
         elif target is operator.getitem:
@@ -1299,7 +1804,10 @@ class KernelWriter:
             env[node] = node if parent is node.args[0] else parent[node.args[1]]
         elif target in SCALAR_OPS:
             a, b = (self._arg(x, env) for x in node.args)
-            if isinstance(a, int) and isinstance(b, int):
+            if isinstance(a, Register) or isinstance(b, Register):
+                # A device loop's next step: the loop counts it itself.
+                env[node] = None
+            elif isinstance(a, int) and isinstance(b, int):
                 env[node] = int(target(a, b))
             else:
                 env[node] = self._bind(f"({a} {SCALAR_OPS[target]} {b})")
@@ -1353,6 +1861,8 @@ class KernelWriter:
             width = max(dtype.itemsize, spacing)
             bank_cols = self.psum_bank_bytes // width
         tile = Tile(self._name("t"), shape, slots, layout, dtype, bank_cols)
+        if bank_cols is not None:
+            self.psum.add(tile.var)
         if spacing != 1 and (tile.spread or layout == REPLICATED):
             raise NotImplementedError(
                 f"{node.name}: an 8-bit float PSUM tile not in rows"
@@ -1378,16 +1888,25 @@ class KernelWriter:
         replicated tile's one row read onto every partition, a tile cut
         across the partitions moved as it is cut."""
         load = node.target is voyager.async_load.default
-        if load and get_arg_value(node, 4, "permutation", None):
-            raise NotImplementedError(f"{node.name}: a permuted DMA")
+        order = get_arg_value(node, 4, "permutation", None) if load else None
         if not load and get_arg_value(node, 5, "permutation", None):
-            raise NotImplementedError(f"{node.name}: a permuted DMA")
+            raise NotImplementedError(f"{node.name}: a permuted store")
         src, dst, offsets = node.args[:3]
         offsets = [self._arg(o, env) for o in offsets]
         hbm, view = (env[src], env[dst]) if load else (env[dst], env[src])
         if isinstance(hbm, HbmWindow):
             offsets = [_binary(a, "+", b) for a, b in zip(hbm.starts, offsets)]
             hbm = hbm.tensor
+        hbm, offsets = self._register_offset(hbm, offsets, node)
+        if order:
+            if get_arg_value(node, 5, "padding", None):
+                raise NotImplementedError(f"{node.name}: a permuted pad")
+            sizes = self._window(hbm, view)
+            for on_chip, far in self._split_dmas(
+                hbm, offsets, sizes, view, order
+            ):
+                self._emit(f"nisa.dma_copy(dst={on_chip}, src={far})")
+            return
         padding = get_arg_value(node, 5, "padding", None) if load else None
         if padding:
             value = get_arg_value(node, 6, "value", None)
@@ -1398,15 +1917,107 @@ class KernelWriter:
             self._write_into_argument(hbm)
         self._move(hbm, view, offsets, load)
 
+    def _register_offset(self, hbm, offsets, node):
+        """``(hbm, offsets)`` of a DMA, an offset held in a register (a
+        device loop's step, ``Register``) taken as the ``scalar_offset`` of
+        ``hbm`` seen as rows of its first dim.
+
+        Raises:
+            NotImplementedError: A register offsets another dim than the
+                first.
+        """
+        held = [d for d, o in enumerate(offsets) if isinstance(o, Register)]
+        if not held:
+            return hbm, offsets
+        if held != [0] or hbm.indirect:
+            raise NotImplementedError(
+                f"{node.name}: a DMA moved by a register along dim {held}"
+            )
+        seen = Hbm(hbm.var, hbm.shape, hbm.argument, hbm.node)
+        seen.indirect = f", scalar_offset={offsets[0].var}, indirect_dim=0"
+        return seen, [0, *offsets[1:]]
+
+    def _row_dma(self, node, env):
+        """A DMA of rows by positions an on-chip tile holds
+        (``ops.GATHER_LOAD``, ``SCATTER_STORE``, ``OFFSET_LOAD``): the HBM
+        tensor seen as rows of its first dim, each access pattern moved by
+        the positions -- one per partition of the tile (``vector_offset``),
+        or the one element of a one-element tile (``scalar_offset``); a
+        position outside the rows moves nothing.
+
+        Raises:
+            NotImplementedError: The positions tile is not one position to
+                a partition, or holds more than 128.
+        """
+        src, dst, offsets, positions = node.args[:4]
+        offsets = [self._arg(o, env) for o in offsets]
+        load = node.target is not SCATTER_STORE
+        hbm, view = (env[src], env[dst]) if load else (env[dst], env[src])
+        if isinstance(hbm, HbmWindow):
+            # A window from the tensor's first row: its start moves the
+            # columns of each row the positions name.
+            first, *starts = hbm.starts
+            if first != 0:
+                raise NotImplementedError(
+                    f"{node.name}: rows of a window from row {first} moved"
+                )
+            offsets = [_binary(a, "+", b) for a, b in zip(starts, offsets)]
+            hbm = hbm.tensor
+        if not load and hbm.argument:
+            self._write_into_argument(hbm)
+        where = env[positions]
+        tile = where.tile
+        count = math.prod(where.shape)
+        if tile.cols != 1 or count > PARTITIONS:
+            raise NotImplementedError(
+                f"{node.name}: {count} positions not one to a partition"
+            )
+        row, _, _, _ = where.span()
+        first = _binary(row, "%", PARTITIONS)
+        if not isinstance(first, int):
+            raise NotImplementedError(f"{node.name}: positions at run time")
+        positions_ap = f"{tile.array(where.slot)}[{first}:{first + count}, 0:1]"
+        rows, *row_shape = hbm.shape
+        if node.target is OFFSET_LOAD:
+            seen = indirect(hbm, rows, f"scalar_offset={positions_ap}")
+            seen.shape = tuple(row_shape)
+            self._move(seen, view, offsets, True)
+            return
+        seen = indirect(hbm, rows, f"vector_offset={positions_ap}", skip=True)
+        block = list(view.shape[len(view.shape) - len(row_shape) :])
+        width = math.prod(row_shape)
+        if math.prod(view.shape) != count * math.prod(block):
+            raise NotImplementedError(
+                f"{node.name}: a tile {view.shape} of {count} rows"
+            )
+        # Each partition's row of the tile is its position's window of a
+        # row: the HBM tensor's rows, the window's columns.
+        strides = [math.prod(row_shape[d + 1 :]) for d in range(len(block))]
+        start = _sum([_binary(o, "*", s) for o, s in zip(offsets, strides)])
+        cols = math.prod(block)
+        if cols != width and len(block) > 1 and block[1:] != row_shape[1:]:
+            raise NotImplementedError(
+                f"{node.name}: a window {block} of rows {row_shape}"
+            )
+        seen.shape = (rows, width)
+        rows_view = reshape(view, [count, cols])
+        self._move(seen, rows_view, [0, start], load)
+
     def _move(self, hbm, view, offsets, load):
         """One ``dma_copy`` between on-chip ``view`` and its window of
         ``hbm`` at ``offsets``; a window whose rows are not one HBM stride
-        apart, one per element of its outermost row dim (``_hbm_rows``)."""
+        apart, one per element of its outermost row dim (``hbm_rows``)."""
         sizes = self._window(hbm, view)
         tile = view.tile
+        if tile.lead != len(tile.shape) - 1:
+            skip = ", oob_mode=nisa.oob_mode.skip" if hbm.skip else ""
+            for on_chip, hbm_ap in self._split_dmas(hbm, offsets, sizes, view):
+                pair = (on_chip, hbm_ap) if load else (hbm_ap, on_chip)
+                self._emit(f"nisa.dma_copy(dst={pair[0]}, src={pair[1]}{skip})")
+            return
         if self._split_partial_run(hbm, view, offsets, load):
             return
-        if not tile.spread and len(_hbm_rows(hbm.shape, sizes)) > 1:
+        if not tile.spread and len(hbm_rows(hbm.shape, sizes)) > 1:
             lead = len(sizes) - len(view.shape)
             outer = next(d for d in range(len(sizes) - 1) if sizes[d] > 1)
             for k in range(sizes[outer]):
@@ -1417,15 +2028,13 @@ class KernelWriter:
                 moved[outer] = _binary(offsets[outer], "+", k)
                 self._move(hbm, subview(view, starts, extents), moved, load)
             return
-        if view.tile.lead != len(view.tile.shape) - 1:
-            on_chip, hbm_ap = self._split_dma(hbm, offsets, sizes, view)
-            pair = (on_chip, hbm_ap) if load else (hbm_ap, on_chip)
-            self._emit(f"nisa.dma_copy(dst={pair[0]}, src={pair[1]})")
-            return
         if view.tile.spread:
             for on_chip, hbm_ap in self._spread_dmas(hbm, offsets, sizes, view):
                 pair = (on_chip, hbm_ap) if load else (hbm_ap, on_chip)
                 self._emit(f"nisa.dma_copy(dst={pair[0]}, src={pair[1]})")
+            return
+        if load and view.tile.layout == REPLICATED and view.tile.rows > 1:
+            self._load_copies(hbm, view, offsets, sizes)
             return
         on_chip = self.ap(view)
         if load and view.tile.layout == REPLICATED:
@@ -1435,10 +2044,46 @@ class KernelWriter:
             view.tile.narrow = view.tile.narrow and not view.whole()
         else:
             hbm_ap = self.hbm_ap(hbm, offsets, sizes)
+        skip = ", oob_mode=nisa.oob_mode.skip" if hbm.skip else ""
         if load:
-            self._emit(f"nisa.dma_copy(dst={on_chip}, src={hbm_ap})")
+            self._emit(f"nisa.dma_copy(dst={on_chip}, src={hbm_ap}{skip})")
         else:
-            self._emit(f"nisa.dma_copy(dst={hbm_ap}, src={on_chip})")
+            self._emit(f"nisa.dma_copy(dst={hbm_ap}, src={on_chip}{skip})")
+
+    def _load_copies(self, hbm, view, offsets, sizes):
+        """Load ``view``, the whole of a replicated tile of several rows,
+        from its ``sizes`` window of ``hbm`` at ``offsets`` onto the
+        partitions its copies fill, its row ``p % rows`` onto partition
+        ``p``: one ``dma_copy`` per copy (neuronx-cc aligns a DMA's
+        partitions with one HBM dim, so no step-0 dim repeats the rows).
+
+        Raises:
+            NotImplementedError: ``view`` is part of its tile, or its rows
+                are not one HBM stride apart.
+        """
+        tile = view.tile
+        row_dims = hbm_rows(hbm.shape, sizes)
+        if not view.whole() or len(row_dims) != 1:
+            raise NotImplementedError(
+                f"{tile.var}: a load of part of a replicated tile, or of rows "
+                "not one HBM stride apart"
+            )
+        ((rows, stride),) = row_dims
+        shape = hbm.shape
+        strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
+        offset = _sum([_binary(o, "*", s) for o, s in zip(offsets, strides)])
+        cols, free = sizes[-1], tile.free
+        array = tile.array(view.slot)
+        for start in range(0, tile.filled, rows):
+            count = min(rows, tile.filled - start)
+            on_chip = [[free, count], [1, cols]]
+            far = [[stride, count], [1, cols]]
+            self._emit(
+                f"nisa.dma_copy(dst={array}.ap(pattern={on_chip}, "
+                f"offset={start * free}), src={hbm.var}.ap(pattern={far}, "
+                f"offset={offset}))"
+            )
+        tile.narrow = False
 
     def _body(self, gm, graph_module, values):
         """Write ``graph_module``'s nodes, its placeholders bound to
@@ -1459,9 +2104,53 @@ class KernelWriter:
             results = [results]
         return [self._arg(r, inner) for r in results]
 
+    def _device_loop(self, gm, node, env):
+        """A ``while_loop`` to a count read at run time (its extent's end
+        ``None``, ``bufferize.index.build_block_gemm``): the count, the one
+        element of the
+        on-chip tile its condition reads, loaded into a register, then a
+        device loop to it whose step is its one carried value, held in a
+        register (``Register``).
+
+        Raises:
+            NotImplementedError: The loop carries other values, or its
+                condition reads no one-element tile.
+        """
+        cond, body, carried, extra = node.args
+        if len(carried) != 1:
+            raise NotImplementedError(f"{node.name}: a device loop's state")
+        condition = getattr(gm, cond.target)
+        placeholders = [
+            n for n in condition.graph.nodes if n.op == "placeholder"
+        ]
+        counts = [
+            env[a]
+            for p, a in zip(placeholders[1:], extra)
+            if p.users and isinstance(env.get(a), View)
+        ]
+        if len(counts) != 1 or math.prod(counts[0].shape) != 1:
+            raise NotImplementedError(
+                f"{node.name}: a device loop whose count is no one tile"
+            )
+        (count,) = counts
+        trips, step = self._name("trips"), self._name("block")
+        self._emit(f"{trips} = nisa.register_alloc()")
+        array = count.tile.array(count.slot)
+        self._emit(f"nisa.register_load({trips}, {array}[0:1, 0:1])")
+        self._emit(f"for {step} in nl.dynamic_range({trips}):")
+        self.depth += 1
+        values = [Register(step)] + [env[a] for a in extra]
+        self._body(gm, getattr(gm, body.target), values)
+        self.depth -= 1
+        env[node] = [None]
+
     def _loop(self, gm, node, env):
         """A ``while_loop``: its carried values, then a loop over its
-        extent running the body, its results the next carried values."""
+        extent running the body, its results the next carried values; one
+        to a count read at run time a device loop (``_device_loop``)."""
+        if node.meta["loop_extents"][0][1] is None:
+            self._device_loop(gm, node, env)
+            return
         _, body, carried, extra = node.args
         (start, end, step), *rest = node.meta["loop_extents"]
         if rest:
@@ -1524,6 +2213,13 @@ class KernelWriter:
             # compute it again on operands that may have changed since.
             raise NotImplementedError(f"{src.name}: a value stored twice")
         self.stored.add(src)
+        if not views and self._scalar_reduce_store(gm, node, src) is not None:
+            # Written by the next store's instruction, with its reduction.
+            self.scalar_reduce_values[node.next] = dst
+            return
+        if node in self.scalar_reduce_values:
+            self._scalar_reduce(gm, src, node, dst, env)
+            return
         record = instruction_of(src)
         if src.op == "call_module":
             sub = getattr(gm, src.target)
@@ -1533,6 +2229,10 @@ class KernelWriter:
             self._instruction(dst, src, record, env)
         elif src.target in TRANSPOSES:
             self._transpose_op(dst, src, env)
+        elif src.target is MAX_POOL2D:
+            self.max_pool(dst, src, env[src.args[0]])
+        elif _reduces_last_dim(src) and isinstance(env.get(src.args[0]), View):
+            self.row_reduce(dst, src, env[src.args[0]])
         elif is_conv2d(src):
             self.conv(dst, src, [env[a] for a in src.args[:2]])
         elif is_gemm_op(src):
@@ -1587,6 +2287,11 @@ class KernelWriter:
             raise NotImplementedError(f"{op.name}: results stored apart")
         inputs = [env[a] if isinstance(a, Node) else a for a in operands]
         ops, results = self._flatten(graph_module, inputs, many=True)
+        if len(ops) == 1 and ops[0][0].target in SELECTS:
+            ((node, args),) = ops
+            dsts = [stored.get(i) for i in range(2)]
+            self.top_k(node, dsts, args, regions)
+            return
         outputs = {}
         for index, view in stored.items():
             result = results[index]
@@ -1651,16 +2356,42 @@ class KernelWriter:
         self.transpose(dst, source)
 
     def _padded_chain(self, ops, dst, regions, engine, given, outputs):
-        """A chain whose last op is a ``constant_pad_nd``: ``dst`` set to
-        the fill, then the chain before it written into the window of
-        ``dst`` past the padding before each dim (``_chain``).
+        """A chain with a ``constant_pad_nd``: ``dst`` set to the fill, the
+        ops before the pad written into the window of ``dst`` past the
+        padding before each dim, then the ops after it over the whole of
+        ``dst``, in place, reading the padded value there (``_chain``).
 
         Raises:
-            NotImplementedError: A negative pad (a crop).
+            NotImplementedError: A negative pad (a crop), a second pad, or
+                an op after the pad reading a value made before it.
         """
-        node, args = ops[-1]
+        at = [i for i, (node, _) in enumerate(ops) if node.target is PAD]
+        if len(at) > 1:
+            raise NotImplementedError(
+                f"{ops[at[1]][0].name}: a second pad in one chain"
+            )
+        (position,) = at
+        node, args = ops[position]
         window = self._pad_window(node, dst)
-        self._chain(ops[:-1], args[0], window, regions, engine, given, outputs)
+        before, after = ops[:position], ops[position + 1 :]
+        self._chain(before, args[0], window, regions, engine, given, outputs)
+        if not after:
+            return
+        made_after = {op for op, _ in after}
+        rest = []
+        for op, op_args in after:
+            read = []
+            for arg in op_args:
+                if isinstance(arg, OpRef) and arg.node is node:
+                    arg = dst
+                elif isinstance(arg, OpRef) and arg.node not in made_after:
+                    raise NotImplementedError(
+                        f"{op.name}: reads {arg.node.name}, made before the "
+                        f"pad {node.name}"
+                    )
+                read.append(arg)
+            rest.append((op, read))
+        self._chain(rest, OpRef(after[-1][0]), dst, regions, engine, given)
 
     def _pad_window(self, node, dst):
         """``dst``, the result of ``constant_pad_nd`` ``node``, set to its
@@ -1801,6 +2532,56 @@ class KernelWriter:
         body = getattr(gm, body.target)
         regions = Regions.of(op, env)
         ops, result = self._flatten(body, [env[a] for a in operands])
+        totals = [
+            node
+            for node, _ in ops
+            if sums_rows(node, tuple(node.args[0].value.shape))
+        ]
+        if (
+            len(ops) == 1
+            and _reduces_last_dim(ops[0][0])
+            and isinstance(ops[0][1][0], View)
+        ):
+            self.row_reduce(dst, ops[0][0], ops[0][1][0])
+            return
+        if totals:
+            if len(ops) != 1:
+                raise NotImplementedError(
+                    f"{op.name}: {totals[0].name} with ops fused around it"
+                )
+            ((node, args),) = ops
+            self.row_sum(node, dst, args[0], regions)
+            return
+        if len(ops) == 1 and isinstance(ops[0][1][0], View):
+            ((node, (x, *_)),) = ops
+            group = row_groups(node, x.shape)
+            if group is not None:
+                self.group_reduce(node, dst, x, group, regions)
+                return
+        if any(is_group_norm(node) for node, _ in ops):
+            if len(ops) != 1:
+                raise NotImplementedError(
+                    f"{op.name}: a group norm with ops fused around it"
+                )
+            ((node, args),) = ops
+            self.group_norm(node, dst, args, regions)
+            return
+        windowed = [
+            node
+            for node, _ in ops
+            if is_depthwise(node) or node.target in ADAPTIVE_AVG_POOLS
+        ]
+        if windowed:
+            if len(ops) != 1:
+                raise NotImplementedError(
+                    f"{op.name}: {windowed[0].name} with ops fused around it"
+                )
+            ((node, args),) = ops
+            if is_depthwise(node):
+                self.depthwise(node, dst, args, regions)
+            else:
+                self.mean_pool(dst, node, args[0], regions)
+            return
         if any(is_gemm_op(node) for node, _ in ops):
             if len(ops) != 1:
                 raise NotImplementedError(
@@ -1811,6 +2592,15 @@ class KernelWriter:
                 self.conv(dst, node, args[:3], regions)
             else:
                 self._gemm(dst, node, args[:2], False, args[2:3], regions)
+            return
+        if len(ops) == 1 and ops[0][0].target in SELECTS:
+            # One result of the select stored: its values or positions.
+            ((node, args),) = ops
+            if not isinstance(result, OpRef) or result.node is not node:
+                raise NotImplementedError(f"{op.name}: a select's {result}")
+            dsts = [None, None]
+            dsts[result.index or 0] = dst
+            self.top_k(node, dsts, args, regions)
             return
         at = [i for i, (node, _) in enumerate(ops) if node.target in ROW_OPS]
         if not at:
@@ -1845,6 +2635,305 @@ class KernelWriter:
             return
         self._row_op(node, dst, args, regions)
 
+    @staticmethod
+    def _scalar_reduce_store(gm, insert, src):
+        """The store right after ``insert`` (of op ``src``) when it stores a
+        fused op whose chain is the planner's ``TENSOR_SCALAR_REDUCE_FORM``
+        on ``src`` again: ``src`` (an ALU op of a tile by a constant), then
+        each row of its value reduced.  The shared loop stores such a
+        pass's two results so, the reduction's op computing ``src`` once
+        more; both are one VectorE ``tensor_scalar_reduce``.  ``None``
+        otherwise."""
+        store = insert.next
+        if store.target is not voyager.insert.default:
+            return None
+        module = store.args[0]
+        if module.op != "call_module":
+            return None
+        sub = getattr(gm, module.target)
+        ops = [
+            n
+            for n in sub.graph.nodes
+            if n.op == "call_function" and not is_nop(n)
+        ]
+        matchers = TENSOR_SCALAR_REDUCE_FORM.matchers
+        if len(ops) != len(matchers) or not all(
+            matcher.matches(op) for matcher, op in zip(matchers, ops)
+        ):
+            return None
+        first, reduction = ops
+        placeholders = [n for n in sub.graph.nodes if n.op == "placeholder"]
+        bound = dict(zip(placeholders, module.args))
+        operands = tuple(bound.get(a, a) for a in first.args)
+        if (
+            first.target is not src.target
+            or operands != tuple(src.args)
+            or reduction.args[0] is not first
+        ):
+            return None
+        return store
+
+    def _scalar_reduce(self, gm, module, store, top, env):
+        """Fused op ``module`` (``_scalar_reduce_store``) as one VectorE
+        ``tensor_scalar_reduce`` a run of 128 rows: its ALU op's value into
+        the destination the store before ``store`` took, each row's
+        reduction of it into ``top``.
+
+        Raises:
+            NotImplementedError: The ALU op reads no tile of the value's
+                shape, or the tiles split into other runs of rows.
+        """
+        value = self.scalar_reduce_values[store]
+        (first, (data, constant)), (reduction, _) = self._collect(
+            gm, module, env
+        )[0]
+        if not isinstance(data, View) or data.shape != value.shape:
+            raise NotImplementedError(
+                f"{first.name}: a {data} scaled into {value.shape}"
+            )
+        runs = [value.runs(), top.runs(), data.runs()]
+        if len({len(r) for r in runs}) != 1:
+            raise NotImplementedError(
+                f"{first.name}: its tiles in runs of other rows"
+            )
+        for out, total, src in zip(*runs):
+            self._emit(
+                f"nisa.tensor_scalar_reduce(dst={self.ap(out)}, "
+                f"data={self.ap(src)}, "
+                f"op0=nl.{ALU_OPS[first.target._opname]}, "
+                f"operand0={constant!r}, "
+                f"reduce_op=nl.{REDUCTIONS[op_name(reduction)]}, "
+                f"reduce_res={self.ap(total)})"
+            )
+
+    @staticmethod
+    def _one_tensor_scalar(ops):
+        """Whether chain ``ops`` is the planner's ``TENSOR_SCALAR_FORM``,
+        one instruction: an ALU op of a tile by a column, then one of its
+        value by a constant (``patterns.pass_form``)."""
+        if len(ops) != 2:
+            return False
+        (first, _), (second, args) = ops
+        matchers = TENSOR_SCALAR_FORM.matchers
+        return (
+            matchers[0].matches(first)
+            and matchers[1].matches(second)
+            and isinstance(args[0], OpRef)
+            and args[0].node is first
+        )
+
+    def _tensor_scalar_chain(self, ops, dst, regions):
+        """Chain ``ops`` (``_one_tensor_scalar``) into ``dst`` as one VectorE
+        ``tensor_scalar`` a chunk: ``(tile op0 column) op1 constant``."""
+        (first, first_args), (second, second_args) = [
+            (node, self._operands(node, args)) for node, args in ops
+        ]
+        leaves = [a for a in first_args if isinstance(a, (View, Hbm))]
+        for chunk in self._chunks(dst, leaves):
+            out = self._result_ap(chunk, dst)
+            data_arg, column_arg = first_args
+            kind, data, held = self._piece(chunk, data_arg, regions, {})
+            column_kind, operand0, taken = self._piece(
+                chunk, column_arg, regions, {}, per_row=True
+            )
+            if kind != "tile":
+                raise NotImplementedError(f"{first.name}: of a {kind}")
+            if column_kind != "column":
+                # VectorE reads a per-row operand as a float32 column.
+                raise NotImplementedError(
+                    f"{first.name}: a column with no float32 column planned"
+                )
+            _, operand1, _ = self._piece(chunk, second_args[1], regions, {})
+            self._emit(
+                f"nisa.tensor_scalar(dst={out}, data={data}, "
+                f"op0=nl.{ALU_OPS[first.target._opname]}, "
+                f"operand0={operand0}, "
+                f"op1=nl.{ALU_OPS[second.target._opname]}, "
+                f"operand1={operand1})"
+            )
+            self._release(regions, held + taken)
+
+    def _row_reduction(self, node, args, dst):
+        """A reduction (``REDUCTIONS``) of a tile into ``dst``: over its
+        second-last dim a ``block_sum``, over its last dim a ``row_reduce``.
+
+        Raises:
+            NotImplementedError: It reduces other dims or reads no tile.
+        """
+        x = args[0]
+        if not isinstance(x, View) or x.tile.spread:
+            raise NotImplementedError(f"{node.name}: a reduction of a {x}")
+        if sums_blocks(node, len(x.shape)):
+            self.block_sum(node, x, dst)
+            return
+        if not _reduces_last_dim(node):
+            raise NotImplementedError(
+                f"{node.name}: a reduction of {x.shape} other than over its "
+                "last dim"
+            )
+        self.row_reduce(dst, node, x)
+
+    def block_sum(self, node, x, dst):
+        """A sum or mean of tile ``x`` over its second-last dim
+        (``hardware.sums_blocks``) into ``dst``: ``x`` laid out with that
+        dim and the last on the free axis (``Split``, the builder's), its
+        blocks of columns added on VectorE into ``dst``, a run of 128 rows
+        at a time, each sum rounded as ``dst`` holds it; a mean's scaled on
+        the way out.
+
+        Raises:
+            NotImplementedError: ``x`` is not laid out so.
+        """
+        tile = x.tile
+        rank = len(x.shape)
+        if not isinstance(tile.layout, Split) or tile.lead != rank - 2:
+            raise NotImplementedError(
+                f"{node.name}: a sum over dim {rank - 2} of a tile in rows"
+            )
+        *lead, blocks, cols = x.shape
+        out = reshape(dst, (*lead, 1, cols))
+        mean = node.target is aten.mean.dim
+        for box in row_runs((*lead, cols)):
+            starts = [start for start, _ in box[:-1]]
+            sizes = [size for _, size in box[:-1]]
+
+            def block(view, j):
+                return self.ap(
+                    subview(view, [*starts, j, 0], [*sizes, 1, cols])
+                )
+
+            total = block(out, 0)
+            first, *rest = (block(x, j) for j in range(blocks))
+            if not rest:
+                self._emit(f"nisa.tensor_copy(dst={total}, src={first})")
+            for n, other in enumerate(rest):
+                self._emit(
+                    f"nisa.tensor_tensor(dst={total}, data1="
+                    f"{first if n == 0 else total}, data2={other}, op=nl.add)"
+                )
+            if mean:
+                self._emit(
+                    f"nisa.tensor_scalar(dst={total}, data={total}, "
+                    f"op0=nl.multiply, operand0={1 / blocks!r})"
+                )
+
+    def top_k(self, node, dsts, args, regions):
+        """A select (``topk``, or ``max`` over a dim keeping it) of each
+        row's ``k`` largest along the last dim into ``dsts`` -- its values
+        and their positions, each ``None`` when not stored.  Per run of 128
+        rows, in rounds (``top_k_rounds``): ``max8`` takes the row's eight
+        largest into the ``v8`` region and ``nc_match_replace8`` writes the
+        position of each into ``i8``, lowest first among ties, and the row
+        with them replaced into a slot of ``w``, which the next round reads.
+        One round reads the row as it is, padded with ``-inf`` to
+        ``SELECT_WIDTH`` when narrower, and replaces with ``TOP_K_FILL``;
+        several read it clamped to ``TOP_K_FLOOR`` and replace with
+        ``-inf``, a value found at the floor written ``-inf``.
+
+        Raises:
+            NotImplementedError: It selects along another dim than the
+                last, the smallest, or from rows of more than
+                ``SELECT_ROW_MAX``.
+        """
+        x = args[0]
+        rank = len(x.shape)
+        dim = get_arg_value(
+            node, 2 if node.target is aten.topk.default else 1, "dim", -1
+        )
+        largest = get_arg_value(node, 3, "largest", True)
+        if node.target is not aten.topk.default:
+            largest = True
+        cols = x.shape[-1]
+        if dim % rank != rank - 1 or not largest:
+            raise NotImplementedError(
+                f"{node.name}: a select of the smallest or not along the "
+                "last dim"
+            )
+        if cols > SELECT_ROW_MAX:
+            raise NotImplementedError(f"{node.name}: rows of {cols}")
+        k = node.args[1] if node.target is aten.topk.default else 1
+        rounds = math.ceil(k / SELECT_WIDTH)
+        selected = SELECT_WIDTH * rounds
+        width = max(cols, SELECT_WIDTH)
+        clamped = rounds > 1
+        fill = "-float('inf')" if clamped else repr(TOP_K_FILL)
+        values, positions = dsts
+        for box, first in self._row_runs(x):
+            rows = math.prod(size for _, size in box[:-1])
+            chunk = Chunk(x.shape, box, 0, cols, rows, first or 0)
+            data = self.ap(self._box(x, x.shape, box))
+            found = regions.take("i8", selected)
+            top = regions.take("v8", selected)
+            held = [found, top]
+            if clamped or cols < width:
+                row = regions.take("w", width)
+                held.append(row)
+                if clamped:
+                    self._emit(
+                        f"nisa.tensor_scalar(dst="
+                        f"{self._region_ap(row, chunk)}, data={data}, "
+                        f"op0=nl.maximum, operand0={TOP_K_FLOOR!r})"
+                    )
+                else:
+                    self._emit(
+                        f"nisa.memset(dst={self._region_ap(row, chunk, width)}"
+                        ", value=-float('inf'), engine=nisa.vector_engine)"
+                    )
+                    self._emit(
+                        f"nisa.tensor_copy(dst={self._region_ap(row, chunk)}, "
+                        f"src={data})"
+                    )
+                data = self._region_ap(row, chunk, width)
+            for turn in range(rounds):
+                lo = turn * SELECT_WIDTH
+                replaced = regions.take("w", width)
+                vals = self._region_ap(top, chunk, SELECT_WIDTH, lo)
+                self._emit(f"nisa.max8(dst={vals}, src={data})")
+                self._emit(
+                    f"nisa.nc_match_replace8(dst="
+                    f"{self._region_ap(replaced, chunk, width)}, data={data}, "
+                    f"vals={vals}, imm={fill}, dst_idx="
+                    f"{self._region_ap(found, chunk, SELECT_WIDTH, lo)})"
+                )
+                if len(held) > 2:
+                    regions.release(held.pop())
+                held.append(replaced)
+                data = self._region_ap(replaced, chunk, width)
+            out_chunk = Chunk(
+                (*x.shape[:-1], k),
+                tuple(box[:-1]) + ((0, k),),
+                0,
+                k,
+                rows,
+                first or 0,
+            )
+            if positions is not None:
+                at = self._result_ap(out_chunk, positions)
+                self._emit(
+                    f"nisa.tensor_copy(dst={at}, "
+                    f"src={self._region_ap(found, chunk, k)})"
+                )
+            if values is not None:
+                out = self._result_ap(out_chunk, values)
+                self._emit(
+                    f"nisa.tensor_copy(dst={out}, "
+                    f"src={self._region_ap(top, chunk, k)})"
+                )
+                if clamped:
+                    # A value at the floor is -inf: its own value plus its
+                    # flag times the floor, which overflows.
+                    self._emit(
+                        f"nisa.tensor_scalar(dst={out}, data={out}, "
+                        f"op0=nl.equal, operand0={TOP_K_FLOOR!r})"
+                    )
+                    self._emit(
+                        f"nisa.scalar_tensor_tensor(dst={out}, data={out}, "
+                        f"op0=nl.multiply, operand0={TOP_K_FLOOR!r}, "
+                        f"op1=nl.add, operand1="
+                        f"{self._region_ap(top, chunk, k)})"
+                    )
+            self._release(regions, held)
+
     def _row_op_then_chain(self, op, dst, row, post, result, regions):
         """Row op ``row`` -- ``(node, args)`` -- and the chain ``post``
         reading its value, ``result`` the chain's, into ``dst``: per run of
@@ -1877,7 +2966,26 @@ class KernelWriter:
 
     def _row_op(self, node, dst, args, regions):
         """Row op ``node`` of ``args`` into ``dst``: a softmax, a layer norm
-        or an RMS norm (in rows, cut across the partitions or K-major)."""
+        or an RMS norm (in rows, cut across the partitions or K-major).  An
+        input of several leading dims and its result are seen as their rows
+        and columns (``_flat``) when both can be, so the op runs on runs of
+        128 rows from a run's first partition; ``dst`` may hold the same
+        rows in other leading dims (a GEMM's input tile the op writes)."""
+        x = args[0]
+        if (
+            node.target is not RMS_NORM_KMAJOR
+            and isinstance(x, View)
+            and len(x.shape) > 2
+            and x.shape[-1] == dst.shape[-1]
+            and math.prod(x.shape) == math.prod(dst.shape)
+            and _normalizes_last_dim(node, args)
+        ):
+            flat_x, flat_dst = self._flat(x), self._flat(dst)
+            if flat_x is not None and flat_dst is not None:
+                args = [flat_x, *args[1:]]
+                if node.target is aten.softmax.int:
+                    args[1] = -1
+                dst = flat_dst
         if node.target is aten.softmax.int:
             self.softmax(node, dst, args, regions)
         elif node.target is aten.layer_norm.default:
@@ -1989,14 +3097,17 @@ class KernelWriter:
     @staticmethod
     def _fold(node, args):
         """The value an op that computes nothing passes on -- a view of an
-        on-chip tile reshaped, a copy or cast its source -- or ``None`` for
-        an op that computes.
+        on-chip tile reshaped, a copy or cast its source, a 0-d constant
+        its number -- or ``None`` for an op that computes.
 
         Raises:
             NotImplementedError: A relayout (but a permute undone by the
                 next, ``_permuted``), a cast of a float to an integer type,
                 or a view of a computed value that moves its elements.
         """
+        if node.target is aten.scalar_tensor.default:
+            # A 0-d constant: the number every instruction takes as is.
+            return node.args[0]
         if computes(node) and node.target not in CHAIN_COPIES:
             return None
         if node.target is PAD:
@@ -2006,6 +3117,10 @@ class KernelWriter:
         source = args[0]
         if node.target in CHAIN_COPIES:
             before, after = node.args[0].value.dtype, node.value.dtype
+            if before.is_floating_point and not after.is_floating_point:
+                # An instruction's write truncates a float to an integer,
+                # as the cast does (``_apply``).
+                return None
             if not _keeps_value(before, after):
                 # The next instruction reads the source as it is.
                 raise NotImplementedError(
@@ -2016,7 +3131,22 @@ class KernelWriter:
             return _permuted(node, source)
         if node.target not in CHAIN_VIEWS:
             raise NotImplementedError(f"{node.name}: {node.target} in a chain")
+        if node.target is aten.expand.default:
+            # The instruction reading it broadcasts its dims of 1 (``_box``).
+            return source
         shape = tuple(node.value.shape)
+        if (
+            isinstance(source, View)
+            and source.shape
+            and shape
+            and math.prod(source.shape[:-1]) == 1
+            and source.shape[-1] == shape[-1]
+            and math.prod(shape) != math.prod(source.shape)
+        ):
+            # One row broadcast along new rows (an expand, and the views
+            # after it): it stays one row, which the instruction reading it
+            # broadcasts along its chunk's rows (``_box``).
+            return reshape(source, (1,) * (len(shape) - 1) + (shape[-1],))
         if isinstance(source, View):
             return reshape(source, shape)
         if isinstance(source, OpRef):
@@ -2054,7 +3184,7 @@ class KernelWriter:
         Raises:
             NotImplementedError: ``result`` is not the last op's value.
         """
-        if ops and ops[-1][0].target is PAD:
+        if any(node.target is PAD for node, _ in ops):
             self._padded_chain(ops, dst, regions, engine, given, outputs)
             return
         if ops and not (
@@ -2063,11 +3193,32 @@ class KernelWriter:
             raise NotImplementedError(
                 f"{ops[-1][0].name}: a chain returning another op's value"
             )
+        if (
+            len(ops) > 1
+            and ops[-1][0].target in CHAIN_COPIES
+            and isinstance(ops[-1][1][0], OpRef)
+            and ops[-1][1][0].node is ops[-2][0]
+        ):
+            # A cast to an integer behind the chain's last op: that op's
+            # write into ``dst`` truncates as the cast does.
+            ops = ops[:-1]
+            result = OpRef(ops[-1][0])
+        if self._one_tensor_scalar(ops):
+            self._tensor_scalar_chain(ops, dst, regions)
+            return
         for node, _ in ops[:-1]:
             if node.target is QUANTIZE:
                 raise NotImplementedError(
                     f"{node.name}: a quantized value its chain reads on"
                 )
+            if node.target in CHAIN_COPIES:
+                # Its truncation would be lost in a float32 region.
+                raise NotImplementedError(
+                    f"{node.name}: a cast to an integer its chain reads on"
+                )
+        if len(ops) == 1 and ops[0][0].target._opname in REDUCTIONS:
+            self._row_reduction(*ops[0], dst)
+            return
         ops = [(node, self._operands(node, args)) for node, args in ops]
         leaves = []
         for _, args in ops:
@@ -2086,6 +3237,7 @@ class KernelWriter:
             for arg in args:
                 if isinstance(arg, Hbm):
                     last_scalar_read[id(arg)] = i
+        dst, outputs = self._flattened(dst, leaves, outputs)
         for chunk in self._chunks(dst, leaves):
             out = self._result_ap(chunk, dst)
             if not ops:
@@ -2105,11 +3257,15 @@ class KernelWriter:
                     if isinstance(arg, OpRef) and arg.node in (given or {}):
                         live[arg.node] = WholeRows(given[arg.node])
                 pieces, held = [], []
-                for arg in args:
+                for position, arg in enumerate(args):
                     if isinstance(arg, Hbm):
                         pieces.append(self._column(columns[id(arg)], chunk))
                         continue
-                    kind, access, taken = self._piece(chunk, arg, regions, live)
+                    # A select's predicate keeps its integer type.
+                    predicate = position == 0 and op_name(node) == "where"
+                    kind, access, taken = self._piece(
+                        chunk, arg, regions, live, predicate
+                    )
                     pieces.append((kind, access))
                     held += taken
                 if i == len(ops) - 1:
@@ -2167,32 +3323,102 @@ class KernelWriter:
         for each in taken:
             regions.release(each)
 
+    def _flattened(self, dst, leaves, outputs):
+        """``(dst, outputs)`` seen as their rows and columns (``_flat``) when
+        one of them has several leading dims, they all hold ``dst``'s rows
+        and columns, and every tile the chain reads holds them too or is
+        one row broadcast: its chunks are then runs of 128 of the flattened
+        rows, from a run's first partition.  As given otherwise."""
+        outputs = outputs or {}
+
+        def rows_cols(view):
+            return math.prod(view.shape[:-1]), view.shape[-1]
+
+        views = [dst, *outputs.values()]
+        if all(len(view.shape) <= 2 for view in views) or any(
+            rows_cols(view) != rows_cols(dst) for view in views
+        ):
+            return dst, outputs
+        for leaf in leaves:
+            if (
+                isinstance(leaf, View)
+                and rows_cols(leaf) != rows_cols(dst)
+                and math.prod(leaf.shape[:-1]) != 1
+            ):
+                return dst, outputs
+        flat = self._flat(dst)
+        flat_outputs = {
+            node: self._flat(view) for node, view in outputs.items()
+        }
+        if flat is None or None in flat_outputs.values():
+            return dst, outputs
+        return flat, flat_outputs
+
+    @staticmethod
+    def _flat(view):
+        """``view`` seen as ``[rows, cols]``, its leading dims flattened,
+        when its rows are one run of its tile in rows; else ``None``."""
+        tile = view.tile
+        if tile.spread or tile.layout == REPLICATED:
+            return None
+        rows = math.prod(view.shape[:-1])
+        try:
+            return reshape(view, (rows, view.shape[-1]))
+        except NotImplementedError:
+            return None
+
     def _chunks(self, dst, leaves):
         """The chunks of ``dst`` (``Chunk``) one instruction each computes:
         a tile cut across the partitions ``CHUNK_FREE`` of each
         partition's elements at a time, any other's runs of at most 128
-        rows (``row_runs``) ``CHUNK_FREE`` columns at a time.  A replicated
+        rows (``row_runs``) ``CHUNK_FREE`` columns at a time -- of the rows
+        flattened, when the leading dims would cut a run where no engine may
+        start and no operand broadcasts along them.  A replicated
         ``dst`` is computed on every partition when every tile ``leaves``
-        holds is a replicated one every partition holds, else on its one
-        row's (and marked ``narrow``)."""
+        holds is a replicated one every partition holds, of one row or of
+        ``dst``'s rows, on the partitions ``dst``'s copies fill, else on its
+        own rows' partitions (and marked ``narrow``)."""
         tile = dst.tile
         if tile.spread:
             return [
                 Chunk(dst.shape, None, lo, w, tile.parts, 0)
                 for lo, w in _pieces(tile.free, CHUNK_FREE)
             ]
+        if isinstance(tile.layout, Split) and len(dst.shape) > tile.lead:
+            return self._position_chunks(dst)
         parts = None
         if tile.layout == REPLICATED:
             full = all(
-                leaf.tile.layout == REPLICATED and not leaf.tile.narrow
+                leaf.tile.layout == REPLICATED
+                and not leaf.tile.narrow
+                and leaf.tile.rows in (1, tile.rows)
+                and leaf.tile.filled >= tile.filled
                 for leaf in leaves
                 if isinstance(leaf, View)
             )
-            parts = PARTITIONS if full else 1
+            parts = tile.filled if full else tile.rows
             tile.narrow = not full
         shape = dst.shape or (1,)
+        try:
+            boxes = row_runs(shape)
+        except NotImplementedError:
+            if parts is not None or not all(
+                isinstance(leaf, View)
+                and (
+                    _squeezed(leaf.shape[:-1]) == _squeezed(dst.shape[:-1])
+                    or math.prod(leaf.shape[:-1]) == 1
+                )
+                for leaf in leaves
+            ):
+                raise
+            # No operand broadcasts along the leading dims but one row
+            # (read on every partition): the chunks are runs of the rows
+            # they flatten into, each from a run's first partition, however
+            # the leading dims cut them.
+            shape = (math.prod(shape[:-1]), shape[-1])
+            boxes = row_runs(shape)
         chunks = []
-        for box in row_runs(shape):
+        for box in boxes:
             (start, size), rows = box[-1], math.prod(s for _, s in box[:-1])
             for lo, w in _pieces(size, CHUNK_FREE):
                 cut = box[:-1] + ((start + lo, w),)
@@ -2200,6 +3426,27 @@ class KernelWriter:
                 first = self.first_partition(view)
                 chunks.append(
                     Chunk(shape, cut, 0, w, parts or rows, first or 0)
+                )
+        return chunks
+
+    def _position_chunks(self, dst):
+        """The chunks of ``dst``, a tile laid ``Split`` -- its first dims
+        the rows, its positions flattened beside them -- one instruction
+        each computes: runs of at most 128 rows, by whole runs of its
+        positions' trailing dims (``position_pieces``)."""
+        shape = dst.shape
+        lead = dst.tile.lead
+        positions = shape[lead:]
+        inner = math.prod(positions[1:])
+        rest = tuple((0, n) for n in positions[1:])
+        chunks = []
+        for box in row_runs(shape[:lead] + (1,)):
+            rows = math.prod(size for _, size in box[:-1])
+            for lo, count in position_pieces(positions):
+                cut = box[:-1] + ((lo, count),) + rest
+                first = self.first_partition(self._box(dst, shape, cut))
+                chunks.append(
+                    Chunk(shape, cut, 0, count * inner, rows, first or 0)
                 )
         return chunks
 
@@ -2213,6 +3460,10 @@ class KernelWriter:
             NotImplementedError: ``view`` does not broadcast to ``shape``.
         """
         own = view.shape or (1,)
+        if len(own) > len(shape) and all(n == 1 for n in own[: -len(shape)]):
+            # Leading dims of one a smaller result lacks.
+            view = reshape(view, own[len(own) - len(shape) :])
+            own = view.shape
         if (
             own != tuple(shape)
             and math.prod(own) == math.prod(shape)
@@ -2221,6 +3472,15 @@ class KernelWriter:
             # A tile whose leading dims the chain regroups (a view of a
             # computed value, ``_fold``) is read as the result's shape.
             view = reshape(view, shape)
+            own = view.shape
+        elif (
+            own != tuple(shape)
+            and own[-1] == 1
+            and math.prod(own[:-1]) == math.prod(shape[:-1])
+        ):
+            # A column of the result's rows, their leading dims regrouped
+            # (a chain chunked over its rows flattened, ``_chunks``).
+            view = reshape(view, tuple(shape[:-1]) + (1,))
             own = view.shape
         lead = len(shape) - len(own)
         if lead < 0:
@@ -2285,13 +3545,18 @@ class KernelWriter:
         ``taken``."""
         return "column", self._region_ap(taken, chunk, 1)
 
-    def _piece(self, chunk, value, regions, live):
+    def _piece(
+        self, chunk, value, regions, live, predicate=False, per_row=False
+    ):
         """``(kind, access, taken)`` of what ``chunk`` reads of ``value``: a
         ``"tile"`` as wide as the chunk, a ``"column"`` of one float32
         value per row or a ``"scalar"`` constant, and the region slots
         taken to read it, released once the instruction is written.  A
         column of another type is copied into an ``sc`` column first: a
-        per-row scalar operand is float32 to the engines.
+        per-row scalar operand is float32 to the engines; a ``predicate``
+        column (a select's) keeps its type.  A ``per_row`` operand of one
+        column (a ``tensor_scalar``'s) is read as a column beside a chunk
+        of one column too.
 
         Raises:
             NotImplementedError: ``value`` is laid out otherwise than the
@@ -2306,10 +3571,13 @@ class KernelWriter:
                 access = self._region_ap(taken.taken, chunk, col=col)
                 return "tile", access, []
             return "tile", self._region_ap(taken, chunk), []
+        if value is None:
+            # An absent bound (a clamp's).
+            return "none", None, []
         if isinstance(value, bool):
-            return "scalar", repr(float(value)), []
+            return "scalar", _literal(float(value)), []
         if isinstance(value, (int, float)):
-            return "scalar", repr(value), []
+            return "scalar", _literal(value), []
         if not isinstance(value, View):
             # A ``Permuted`` value no permute undid among them.
             raise NotImplementedError(f"{value}: an elementwise operand")
@@ -2331,19 +3599,11 @@ class KernelWriter:
                 )
             view = self._box(value, chunk.shape, chunk.box)
             cols = view.shape[-1] if view.shape else 1
-            kind = "column" if cols == 1 and chunk.cols > 1 else "tile"
+            one_per_row = chunk.cols > 1 or per_row
+            kind = "column" if cols == 1 and one_per_row else "tile"
         if tile.layout == REPLICATED:
             if tile.narrow:
-                # Only partition 0 holds the row (``Tile.narrow``).
-                if chunk.parts > 1:
-                    raise NotImplementedError(
-                        f"{tile.var}: a row one partition holds, read on "
-                        f"{chunk.parts}"
-                    )
-                self._assert(
-                    _same(chunk.first, 0),
-                    f"{tile.var}: a row partition 0 holds, read on another",
-                )
+                self._narrow_read(view, chunk.parts, chunk.first)
             access = self.ap(view, chunk.parts, chunk.first)
         else:
             _, rows, _, _ = view.span()
@@ -2356,8 +3616,18 @@ class KernelWriter:
                 f"{tile.var}: an operand on other partitions",
             )
             access = self.ap(view)
-        if kind != "column" or tile.dtype == F32:
+        if kind != "column" or tile.dtype == F32 or predicate:
             return kind, access, []
+        if (COLUMNS, 1) not in regions.tiles:
+            # No float32 column planned: the column read as a tile of the
+            # chunk's width, stepping 0 along its columns.
+            if tile.layout == REPLICATED:
+                access = self.ap(
+                    view, chunk.parts, chunk.first, widen=chunk.cols
+                )
+            else:
+                access = self.ap(view, widen=chunk.cols)
+            return "tile", access, []
         taken = regions.take(COLUMNS, 1)
         column = self._region_ap(taken, chunk, 1)
         self._emit(f"nisa.tensor_copy(dst={column}, src={access})")
@@ -2376,17 +3646,31 @@ class KernelWriter:
             NotImplementedError: An op no instruction here computes.
         """
         name = node.target._opname
+        kinds = [kind for kind, _ in pieces]
+        if "tile" not in kinds and "column" in kinds and chunk.cols > 1:
+            # No tile to run along: the column read the chunk's width.
+            at = kinds.index("column")
+            pieces = list(pieces)
+            pieces[at] = ("tile", _widened(pieces[at][1], chunk.cols))
         if name in ALU_OPS:
             if node.kwargs.get("alpha", 1) != 1:
                 raise NotImplementedError(f"{node.name}: a scaled operand")
-            if name == "bitwise_and" and node.value.dtype != torch.bool:
-                raise NotImplementedError(f"{node.name}: a bitwise and")
+            if name.startswith("bitwise") and node.value.dtype != torch.bool:
+                raise NotImplementedError(f"{node.name}: a {name} of integers")
             self._alu(node, out, pieces[0], pieces[1], ALU_OPS[name])
         elif name == "neg":
             self._alu(node, out, pieces[0], ("scalar", "-1.0"), "multiply")
+        elif name in NOTS:
+            if node.args[0].value.dtype != torch.bool:
+                raise NotImplementedError(f"{node.name}: a {name} of numbers")
+            self._alu(node, out, pieces[0], ("scalar", "0.0"), "equal")
+        elif name in CLAMPS:
+            self._clamp(node, out, pieces[0])
+        elif name == "pow":
+            self._power(node, out, pieces[0], node.args[1])
+        elif name == "div" and node.kwargs.get("rounding_mode") is not None:
+            self._floor_divide(node, out, pieces)
         elif name == "div":
-            if node.kwargs.get("rounding_mode") is not None:
-                raise NotImplementedError(f"{node.name}: a rounded divide")
             self._divide(node, out, pieces, chunk, regions)
         elif name == "reciprocal":
             (kind, data), *_ = pieces
@@ -2397,6 +3681,14 @@ class KernelWriter:
             (kind, data), *_ = pieces
             if kind != "tile":
                 raise NotImplementedError(f"{node.name}: of a {kind}")
+            if name == "softplus" and (
+                get_arg_value(node, 1, "beta", 1) != 1
+                or get_arg_value(node, 2, "threshold", SOFTPLUS_MIN_THRESHOLD)
+                < SOFTPLUS_MIN_THRESHOLD
+            ):
+                raise NotImplementedError(
+                    f"{node.name}: a softplus of another beta or threshold"
+                )
             self._emit(f"nisa.activation(dst={out}, op=nl.{name}, data={data})")
         elif name in SINE_SHIFTS:
             self._sine(out, pieces[0], SINE_SHIFTS[name], chunk, regions)
@@ -2406,6 +3698,8 @@ class KernelWriter:
             self._quantize(node, out, pieces, chunk, regions)
         elif node.target is DEQUANTIZE:
             self._alu(node, out, pieces[0], pieces[1], "multiply")
+        elif node.target in CHAIN_COPIES:
+            self._truncate(node, out, pieces[0])
         else:
             raise NotImplementedError(f"{node.name}: {node.target}")
 
@@ -2431,6 +3725,110 @@ class KernelWriter:
             )
         else:
             raise NotImplementedError(f"{node.name}: no tile operand")
+
+    def _power(self, node, out, piece, exponent):
+        """``out`` = ``piece``, a tile, to the power ``exponent``: its square
+        as one ``tensor_tensor`` multiply, or ScalarE's ``square`` of a PSUM
+        tile (no VectorE instruction reads both operands from PSUM); its
+        square root on ScalarE.
+
+        Raises:
+            NotImplementedError: Another exponent, or no tile.
+        """
+        kind, data = piece
+        if kind != "tile" or exponent not in (2, 0.5):
+            raise NotImplementedError(
+                f"{node.name}: a {kind} to the power {exponent}"
+            )
+        if exponent == 2 and data.split(".")[0].split("[")[0] in self.psum:
+            self._emit(f"nisa.activation(dst={out}, op=nl.square, data={data})")
+            return
+        if exponent == 2:
+            self._emit(
+                f"nisa.tensor_tensor(dst={out}, data1={data}, data2={data}, "
+                "op=nl.multiply)"
+            )
+            return
+        self._emit(f"nisa.activation(dst={out}, op=nl.sqrt, data={data})")
+
+    def _clamp(self, node, out, piece):
+        """``out`` = ``piece``, a tile, clamped to the op's bounds
+        (``CLAMPS``): one ``tensor_scalar`` taking the max with the lower
+        bound, then the min with the upper, a bound not given (or an
+        infinity no value passes) left out; a copy with neither.
+
+        Raises:
+            NotImplementedError: ``piece`` is not a tile.
+        """
+        kind, data = piece
+        if kind != "tile":
+            raise NotImplementedError(f"{node.name}: a clamp of a {kind}")
+        low_default, high_default = CLAMPS[node.target._opname]
+        low = get_arg_value(node, 1, "min", low_default)
+        high = get_arg_value(node, 2, "max", high_default)
+        # A bound of an infinity that leaves every value (a max with -inf,
+        # a min with inf) is no operator.
+        bounds = [
+            (op, float(bound))
+            for op, bound in (("maximum", low), ("minimum", high))
+            if bound is not None
+            and float(bound) != (-math.inf if op == "maximum" else math.inf)
+        ]
+        if not bounds:
+            self._emit(f"nisa.tensor_copy(dst={out}, src={data})")
+            return
+        operators = ", ".join(
+            f"op{i}=nl.{op}, operand{i}={_literal(bound)}"
+            for i, (op, bound) in enumerate(bounds)
+        )
+        self._emit(f"nisa.tensor_scalar(dst={out}, data={data}, {operators})")
+
+    def _truncate(self, node, out, piece):
+        """A cast of a float tile to an integer into ``out``: a VectorE copy,
+        whose write truncates toward zero as the cast does.
+
+        Raises:
+            NotImplementedError: It reads no tile.
+        """
+        kind, data = piece
+        if kind != "tile":
+            raise NotImplementedError(f"{node.name}: a cast of a {kind}")
+        self._emit(
+            f"nisa.tensor_copy(dst={out}, src={data}, "
+            "engine=nisa.vector_engine)"
+        )
+
+    def _floor_divide(self, node, out, pieces):
+        """``div(x, 2**n, rounding_mode="floor")`` of an integer tile into
+        ``out``, as its arithmetic right shift by ``n``, which floors a
+        negative quotient too.
+
+        Raises:
+            NotImplementedError: The rounding mode is not ``floor``, ``x``
+                is not an integer tile, or the divisor is not a constant
+                positive power of two.
+        """
+        mode = node.kwargs.get("rounding_mode")
+        (kind, data), (divisor_kind, divisor) = pieces
+        value = node.args[1]
+        exponent = int(value).bit_length() - 1 if isinstance(value, int) else 0
+        if (
+            mode != "floor"
+            or kind != "tile"
+            or node.value.is_floating_point()
+            or not isinstance(value, int)
+            or value < 1
+            or value != 1 << exponent
+        ):
+            raise NotImplementedError(
+                f"{node.name}: a division rounding {mode} of a "
+                f"{node.value.dtype} {kind} by {value}: only an integer tile "
+                "floored by a power of two (a shift) is exact"
+            )
+        self._emit(
+            f"nisa.tensor_scalar(dst={out}, data={data}, op0=nl.right_shift, "
+            f"operand0={exponent})"
+        )
 
     def _divide(self, node, out, pieces, chunk, regions):
         """``out = a / b`` as ``a`` times ``b``'s reciprocal (no engine's
@@ -2510,28 +3908,43 @@ class KernelWriter:
 
     def _where(self, node, out, pieces, chunk, regions):
         """``where(c, x, y)`` as VectorE's select (``select_reduce``) of a
-        boolean tile condition, in place in ``out``, whose type the select
+        boolean condition -- a tile, or a column read along the rows -- in
+        place in ``out``, whose type the select
         keeps: ``out`` first takes the side that is a tile (copied, in its
         type) or, both constants or columns, ``x`` as ``c * 0 + x`` (exact
         whatever ``x`` is); the select then puts the other side where the
         condition (or, for ``y`` taken first, its negation) does not hold.
-        ``regions`` is the chain's contract: the select computes in none.
+        Two tile sides are two copies (``_two_tile_where``).  ``regions`` is
+        the chain's contract: the select computes in none.
 
         Raises:
-            NotImplementedError: A condition that is no boolean tile, two
-                tile sides, or ``out`` the condition's own tile.
+            NotImplementedError: A condition that is no boolean tile, or
+                ``out`` the condition's own tile.
         """
         condition, x, y = pieces
-        if condition[0] != "tile" or node.args[0].value.dtype != torch.bool:
+        if node.args[0].value.dtype != torch.bool or condition[0] not in (
+            "tile",
+            "column",
+        ):
             raise NotImplementedError(
                 f"{node.name}: a {condition[0]} condition"
             )
-        if x[0] == "tile" and y[0] == "tile":
-            raise NotImplementedError(f"{node.name}: a select of two tiles")
+        if condition[0] == "column":
+            # One condition per row, read along the row by a step of 0.
+            condition = ("tile", _along_row(condition[1], chunk.cols))
         if out == condition[1]:
             raise NotImplementedError(f"{node.name}: into its condition")
+        if x[0] == "tile" and y[0] == "tile":
+            self._two_tile_where(out, condition, x, y)
+            return
         reverse = y[0] == "tile"
         selected, other = (y, x) if reverse else (x, y)
+        if not node.value.dtype.is_floating_point or chunk.cols == 1:
+            # neuronx-cc refuses a select of one column with a constant
+            # side (NCC_IBIR211), and VectorE's select takes no 32-bit
+            # integer operand.
+            self._copy_where(node, out, condition, selected, other, reverse)
+            return
         if selected[0] == "tile":
             self._emit(f"nisa.tensor_copy(dst={out}, src={selected[1]})")
         else:
@@ -2544,6 +3957,73 @@ class KernelWriter:
             f"nisa.select_reduce(dst={out}, predicate={condition[1]}, "
             f"on_true={out}, on_false={other[1]}, reverse_pred={reverse})"
         )
+
+    def _two_tile_where(self, out, condition, x, y):
+        """``where(c, x, y)`` of two tile sides into ``out``: ``out`` takes
+        ``y`` (copied, in its type), then ``x`` where the condition holds
+        (``tensor_copy_predicated``).  Into ``x``'s own tile, ``out`` takes
+        ``y`` where the condition does not hold instead: neuronx-cc refuses
+        a reversed predicate on a tensor copy, so the condition is negated
+        in place around the copy and restored after it."""
+        predicate = condition[1]
+        if out != x[1]:
+            if out != y[1]:
+                self._emit(f"nisa.tensor_copy(dst={out}, src={y[1]})")
+            self._emit(
+                f"nisa.tensor_copy_predicated(dst={out}, src={x[1]}, "
+                f"predicate={predicate})"
+            )
+            return
+        negate = (
+            f"nisa.tensor_scalar(dst={predicate}, data={predicate}, "
+            "op0=nl.equal, operand0=0)"
+        )
+        self._emit(negate)
+        self._emit(
+            f"nisa.tensor_copy_predicated(dst={out}, src={y[1]}, "
+            f"predicate={predicate})"
+        )
+        self._emit(negate)
+
+    def _copy_where(self, node, out, condition, selected, other, reverse):
+        """A ``where`` of a tile side ``selected`` and a constant ``other``
+        without a select (an integer one, or one of one column), exact
+        whatever the values: ``out`` is set to the constant, then takes the
+        tile where the condition (``reverse``: its negation) holds
+        (``tensor_copy_predicated``, in ``out``'s type).  neuronx-cc
+        refuses a reversed predicate on a tensor copy, so a ``reverse``
+        condition is negated in place around the copy and restored after
+        it, since other ops may read it.
+
+        Raises:
+            NotImplementedError: Two constant sides, a column side, or
+                ``out`` the tile side's own.
+        """
+        if selected[0] != "tile" or other[0] != "scalar":
+            raise NotImplementedError(
+                f"{node.name}: a where of a {selected[0]} and a {other[0]} "
+                "without a select"
+            )
+        if out == selected[1]:
+            raise NotImplementedError(f"{node.name}: into its tile side")
+        value = other[1]
+        if not node.value.dtype.is_floating_point:
+            value = int(float(value))
+        self._emit(
+            f"nisa.memset(dst={out}, value={value}, engine=nisa.vector_engine)"
+        )
+        negate = (
+            f"nisa.tensor_scalar(dst={condition[1]}, data={condition[1]}, "
+            "op0=nl.equal, operand0=0)"
+        )
+        if reverse:
+            self._emit(negate)
+        self._emit(
+            f"nisa.tensor_copy_predicated(dst={out}, src={selected[1]}, "
+            f"predicate={condition[1]})"
+        )
+        if reverse:
+            self._emit(negate)
 
     # ------------------------------------------------------------------
     # Row ops beside their scratch regions
@@ -2574,8 +4054,6 @@ class KernelWriter:
         if dim % len(x.shape) != len(x.shape) - 1:
             raise NotImplementedError(f"{node.name}: not over the last dim")
         cols = x.shape[-1]
-        if cols > CHUNK_FREE:
-            raise NotImplementedError(f"{node.name}: rows of {cols}")
         self._rows_written(dst)
         for box, first in self._row_runs(x):
             rows = math.prod(s for _, s in box[:-1])
@@ -2795,11 +4273,12 @@ class KernelWriter:
         the blocks and their partitions by ones-matmuls accumulating in
         PSUM -- which puts the sum on every partition -- the mean square's
         rsqrt, then per block one pass scaling by it and by the ``[H, 1]``
-        weight's float32 column."""
+        weight's float32 column.  A tile of several ``[H, T]`` matrices (a
+        norm per attention head) normalizes each in turn."""
         x, weight, eps = args
         tile = x.tile
         *lead, hidden, tokens = x.shape
-        if math.prod(lead) != 1 or not x.whole() or not dst.whole():
+        if not x.whole() or not dst.whole():
             raise NotImplementedError(f"{node.name}: part of a K-major tile")
         if dst.shape != x.shape:
             raise NotImplementedError(f"{node.name}: into {dst.shape}")
@@ -2825,7 +4304,12 @@ class KernelWriter:
         )
         self._emit(f"nisa.tensor_copy(dst={columns}, src={weights})")
         column_tile, column = column_slot
-        for lo, width in _pieces(tokens, free):
+        matrices = [
+            (m * blocks * tokens, lo, width)
+            for m in range(math.prod(lead))
+            for lo, width in _pieces(tokens, free)
+        ]
+        for base, lo, width in matrices:
             acc = regions.take("acc", free)
             total = self._region_ap(acc, chunk, width)
             for g in range(0, blocks, SQUARE_BLOCKS):
@@ -2836,7 +4320,7 @@ class KernelWriter:
                 data = (
                     f"{tile.array(x.slot)}.ap(pattern=[[{tile.free}, "
                     f"{PARTITIONS}], [{tokens}, {n}], [1, {width}]], "
-                    f"offset={g * tokens + lo})"
+                    f"offset={base + g * tokens + lo})"
                 )
                 squares = (
                     f"{square_tile.array(square)}.ap(pattern=[["
@@ -2869,13 +4353,14 @@ class KernelWriter:
             regions.release(acc)
             out = dst.tile
             for b in range(blocks):
+                at = base + b * tokens + lo
                 block = (
                     f"pattern=[[{tile.free}, {PARTITIONS}], [1, {width}]], "
-                    f"offset={b * tokens + lo})"
+                    f"offset={at})"
                 )
                 result = (
                     f"{out.array(dst.slot)}.ap(pattern=[[{out.free}, "
-                    f"{PARTITIONS}], [1, {width}]], offset={b * tokens + lo})"
+                    f"{PARTITIONS}], [1, {width}]], offset={at})"
                 )
                 weight_b = (
                     f"{column_tile.array(column)}.ap(pattern=[["
@@ -2985,20 +4470,20 @@ class KernelWriter:
         return f"{array}.ap(pattern={pattern}, offset={base})"
 
     def conv(self, dst, node, operands, regions=None, accumulate=False):
-        """Dense conv ``node`` of one output row into PSUM ``dst``, ``[out
-        channels, positions]``, on TensorE: a ``bias`` (``operands``'
-        third, if any) added first (``_bias``), then per tap of the window
-        and per 128 input channels one matmul of the tap's weight columns
-        (stationary) by the input positions it reads, ``stride`` apart
-        (moving), each adding to the ones before, and the first to ``dst``
-        when ``accumulate`` (a split reduction's later rounds).  The input
-        tile holds its channels on the partitions (``layouts.Split``), its
-        positions on the free dim; the weight, ``[in, kH, kW, out]``, its
+        """Dense conv ``node`` of whole output rows into PSUM ``dst``, ``[out
+        channels, positions]``, on TensorE: a ``bias`` (``operands``' third,
+        if any) added first (``_bias``), then per tap of the window and per
+        128 input channels one matmul of the tap's weight columns
+        (stationary) by the input positions it reads, ``stride`` apart along
+        both dims (moving), each adding to the ones before, and the first to
+        ``dst`` when ``accumulate`` (a split reduction's later rounds).  The
+        input tile holds its channels on the partitions (``layouts.Split``),
+        its positions on the free dim; the weight, ``[in, kH, kW, out]``, its
         input channels.
 
         Raises:
-            NotImplementedError: A conv reading padding, of several output
-                rows, or of other channels than ``dst`` holds.
+            NotImplementedError: A conv reading padding, or of other
+                positions or channels than ``dst`` holds.
         """
         act, weight = operands[:2]
         bias = operands[2] if len(operands) > 2 else None
@@ -3013,7 +4498,7 @@ class KernelWriter:
         cols = (halo_w - dilation[1] * (kernel_w - 1) - 1) // stride[1] + 1
         _, out_rows, _, out_cols = dst.span()
         features = weight.shape[3]
-        if rows != 1 or (out_rows, out_cols) != (features, cols):
+        if (out_rows, out_cols) != (features, rows * cols):
             raise NotImplementedError(
                 f"{node.name}: {rows} output rows of {cols} into {dst.shape}"
             )
@@ -3025,7 +4510,7 @@ class KernelWriter:
         if bias is not None:
             self._bias(dst, bias, regions, True, accumulate)
             added = True
-        out = self.ap(dst)
+        out = self.ap(dst, columns=cols)
         for a in range(kernel_h):
             for b in range(kernel_w):
                 for lo, count in _pieces(channels, PARTITIONS):
@@ -3033,10 +4518,9 @@ class KernelWriter:
                         act,
                         lo,
                         count,
-                        a * dilation[0],
-                        b * dilation[1],
-                        stride[1],
-                        cols,
+                        (a * dilation[0], b * dilation[1]),
+                        stride,
+                        (rows, cols),
                     )
                     stationary = self._conv_weight(weight, lo, count, a, b)
                     self._emit(
@@ -3064,10 +4548,11 @@ class KernelWriter:
         )
         return _binary(row, "//", PARTITIONS)
 
-    def _conv_moving(self, act, lo, count, row, col, step, cols):
+    def _conv_moving(self, act, lo, count, start, stride, positions):
         """The access pattern of input channels ``lo .. lo + count`` of
-        ``act``'s window, input row ``row`` and columns ``col + step * x``
-        of output column ``x`` of ``cols``."""
+        ``act``'s window at input position ``start`` (row, column), walking
+        the ``positions`` (rows, columns) of the output, ``stride`` apart
+        along each dim."""
         tile = act.tile
         if tile.lead != 2:
             raise NotImplementedError(
@@ -3078,11 +4563,15 @@ class KernelWriter:
         offset = _sum(
             [
                 _binary(run, "*", tile.cols),
-                _binary(_binary(act.starts[2], "+", row), "*", width),
-                _binary(act.starts[3], "+", col),
+                _binary(_binary(act.starts[2], "+", start[0]), "*", width),
+                _binary(act.starts[3], "+", start[1]),
             ]
         )
-        pattern = [[tile.free, count], [step, cols]]
+        rows, cols = positions
+        pattern = [[tile.free, count]]
+        if rows > 1:
+            pattern.append([stride[0] * width, rows])
+        pattern.append([stride[1], cols])
         return f"{tile.array(act.slot)}.ap(pattern={pattern}, offset={offset})"
 
     def _conv_weight(self, weight, lo, count, a, b):
@@ -3107,8 +4596,587 @@ class KernelWriter:
             f"{tile.array(weight.slot)}.ap(pattern={pattern}, offset={offset})"
         )
 
+    # ------------------------------------------------------------------
+    # Windows over feature maps whose channels lie on the partitions
+    # ------------------------------------------------------------------
+
+    def _channel_runs(self, maps, spatial, per_channel=()):
+        """``(rows, first)`` of each run of at most 128 channels of one image
+        of ``maps`` -- tiles whose last ``spatial`` dims are positions,
+        flattened beside their rows, the channels the last of those --
+        and the partition it starts on: ``rows`` the window of each map on
+        that run, then of each of ``per_channel`` (a tile whose first dim
+        is the channels: a depthwise conv's weight or bias), every window
+        asserted on the same partitions as the first's.
+
+        Raises:
+            NotImplementedError: A map whose rows are not its dims ahead of
+                its positions.
+        """
+        lead = len(maps[0].shape) - spatial
+        for view in maps:
+            if view.tile.lead != len(view.tile.shape) - spatial:
+                raise NotImplementedError(
+                    f"{view.tile.var}: a map whose rows are not its dims "
+                    "ahead of its positions"
+                )
+        channels = maps[0].shape[lead - 1]
+        images = maps[0].shape[: lead - 1]
+        for image in itertools.product(*(range(n) for n in images)):
+            for lo, count in _pieces(channels, PARTITIONS):
+                rows = []
+                for view in maps:
+                    for d, i in enumerate(image):
+                        view = view.moved(view.dims[d], i, 1)
+                    rows.append(view.moved(view.dims[lead - 1], lo, count))
+                rows += [
+                    view.moved(view.dims[0], lo, count) for view in per_channel
+                ]
+                first = self.first_partition(rows[0])
+                for view in rows[1:]:
+                    self._assert(
+                        _same(self.first_partition(view), first),
+                        f"{view.tile.var}: channels on other partitions",
+                    )
+                yield rows, first
+
+    def _positions_ap(self, view, starts, dims):
+        """The access pattern of ``view``'s rows (one run of at most 128)
+        and, of its last ``len(starts)`` dims, its positions flattened
+        beside them, the elements from position ``starts`` on walked by
+        ``dims``: ``(step, count)`` per free dim, a step in elements of the
+        flattened positions."""
+        tile = view.tile
+        row, rows, col, _ = view.span()
+        positions = tile.shape[len(tile.shape) - len(starts) :]
+        offset = col
+        for d, start in enumerate(starts):
+            step = math.prod(positions[d + 1 :])
+            offset = _binary(offset, "+", _binary(start, "*", step))
+        run = _binary(row, "//", PARTITIONS)
+        last = _binary(_binary(row, "+", rows - 1), "//", PARTITIONS)
+        self._assert(
+            _same(run, last), f"rows {rows} of {tile.var} cross a run of 128"
+        )
+        offset = _sum(
+            [
+                _binary(_binary(row, "%", PARTITIONS), "*", tile.free),
+                _binary(run, "*", tile.cols),
+                offset,
+            ]
+        )
+        pattern = [[tile.free, rows]] + [[step, n] for step, n in dims]
+        return f"{tile.array(view.slot)}.ap(pattern={pattern}, offset={offset})"
+
+    def _broadcast_columns(self, view, count):
+        """The access pattern of ``view``'s rows (one run of at most 128),
+        each of its ``count`` columns read 128 times in turn: ``[rows,
+        count, 128]``, a step of 0 along the last."""
+        tile = view.tile
+        row, rows, col, cols = view.span()
+        if cols != count:
+            raise NotImplementedError(
+                f"{tile.var}: {cols} columns broadcast as {count}"
+            )
+        run = _binary(row, "//", PARTITIONS)
+        offset = _sum(
+            [
+                _binary(_binary(row, "%", PARTITIONS), "*", tile.free),
+                _binary(run, "*", tile.cols),
+                col,
+            ]
+        )
+        pattern = [[tile.free, rows], [1, count], [0, PARTITIONS]]
+        return f"{tile.array(view.slot)}.ap(pattern={pattern}, offset={offset})"
+
+    @staticmethod
+    def _slot_ap(taken, first, rows, dims, col=0):
+        """The access pattern of ``rows`` partitions from ``first`` of region
+        slot ``taken`` (``Regions.take``), its elements from column ``col``
+        walked by ``dims``: ``(step, count)`` per free dim."""
+        tile, slot = taken
+        pattern = [[tile.free, rows]] + [[step, n] for step, n in dims]
+        offset = _sum([_binary(first, "*", tile.free), col])
+        return f"{tile.array(slot)}.ap(pattern={pattern}, offset={offset})"
+
+    @staticmethod
+    def _window_dims(out_positions, in_positions, stride, count):
+        """``(out dims, in dims)``: the free dims walking ``count`` of the
+        first of ``out_positions`` and every other whole, flattened, and the
+        input positions ``in_positions`` each output position reads, its
+        window moving ``stride`` apart along each dim."""
+        out_dims, in_dims = [], []
+        for d, size in enumerate(out_positions):
+            extent = count if d == 0 else size
+            out_dims.append((math.prod(out_positions[d + 1 :]), extent))
+            in_step = stride[d] * math.prod(in_positions[d + 1 :])
+            in_dims.append((in_step, extent))
+        return out_dims, in_dims
+
+    @staticmethod
+    def _taps(kernel, dilation):
+        """The offset of each tap of a window of ``kernel`` taps per dim,
+        ``dilation`` apart, row-major: one int per dim."""
+        return [
+            tuple(i * d for i, d in zip(index, dilation))
+            for index in itertools.product(*(range(k) for k in kernel))
+        ]
+
+    def depthwise(self, node, dst, args, regions):
+        """Depthwise conv ``node`` of ``args`` into ``dst`` on TensorE, its
+        channels on the partitions and its positions flattened beside them.
+
+        Per run of at most 128 channels, on the partitions the run lies on:
+        an identity (``eye``, from an ``iota`` of each element's column less
+        its partition, ``ei``), and per tap the identity times the tap's
+        weight on each row, the diagonal matrix ``dg`` of the tap's weights
+        in the input's type, every tap in one instruction.
+        Then per slice of output positions (whole rows of the last dim, at
+        most a PSUM bank, ``position_pieces``) one matmul per tap into PSUM
+        (``ps``), the tap's diagonal stationary and the input window it
+        reads moving -- positions ``tap * dilation + output * stride`` of the
+        input tile, loaded padded -- each adding to the ones before; the
+        slice is then written to ``dst`` with the bias added (``bf``, a
+        float32 column) or copied.  The diagonal's columns run from
+        partition 0 to the run's last, so the products land on the run's own
+        partitions of PSUM.
+
+        Raises:
+            NotImplementedError: The conv reads padding of its own.
+        """
+        x, weight = args[:2]
+        bias = args[2] if len(args) > 2 and isinstance(args[2], View) else None
+        spatial = 1 if node.target is aten.conv1d.default else 2
+        stride, padding, dilation = (
+            _per_dim(args[i] if len(args) > i else default, spatial)
+            for i, default in ((3, 1), (4, 0), (5, 1))
+        )
+        if any(padding):
+            raise NotImplementedError(f"{node.name}: a conv reading padding")
+        taps = self._taps(weight.shape[-spatial:], dilation)
+        out_positions = dst.shape[-spatial:]
+        in_positions = x.shape[-spatial:]
+        free = regions.tile("ps", self.psum_bank_bytes // 4).free
+        per_channel = [weight] + ([bias] if bias is not None else [])
+        for rows, first in self._channel_runs([dst, x], spatial, per_channel):
+            out, image, taps_w = rows[:3]
+            count = out.span()[1]
+            # Every partition up to the run's last: the products' rows.
+            reach = _binary(first, "+", count)
+            held = [
+                regions.take(kind, cols)
+                for kind, cols in (
+                    ("ei", PARTITIONS),
+                    ("eye", PARTITIONS),
+                    ("dg", len(taps) * PARTITIONS),
+                )
+            ]
+            iota, eye, diagonal = held
+            columns = [(1, PARTITIONS)]
+            every = self._slot_ap(iota, 0, PARTITIONS, columns)
+            self._emit(
+                f"nisa.iota(dst={every}, pattern=[[1, {PARTITIONS}]], "
+                "offset=0, channel_multiplier=-1)"
+            )
+            ones = self._slot_ap(eye, first, count, columns)
+            offsets = self._slot_ap(iota, first, count, columns)
+            self._emit(
+                f"nisa.tensor_scalar(dst={ones}, data={offsets}, "
+                "op0=nl.equal, operand0=0)"
+            )
+            # Every tap's diagonal in one instruction: the identity read
+            # once per tap, times each tap's weight read along the row.
+            diagonals = self._slot_ap(
+                diagonal,
+                first,
+                count,
+                [(PARTITIONS, len(taps)), (1, PARTITIONS)],
+            )
+            repeated = self._slot_ap(
+                eye, first, count, [(0, len(taps)), (1, PARTITIONS)]
+            )
+            spread = self._broadcast_columns(taps_w, len(taps))
+            self._emit(
+                f"nisa.tensor_tensor(dst={diagonals}, data1={repeated}, "
+                f"data2={spread}, op=nl.multiply)"
+            )
+            if bias is not None:
+                held.append(regions.take("bf", 1))
+                column = self._slot_ap(held[-1], first, count, [(1, 1)])
+                self._emit(
+                    f"nisa.tensor_copy(dst={column}, src={self.ap(rows[3])})"
+                )
+            for lo, pieces in position_pieces(out_positions, free):
+                out_dims, in_dims = self._window_dims(
+                    out_positions, in_positions, stride, pieces
+                )
+                taken = regions.take("ps", free)
+                product = self._slot_ap(taken, 0, reach, out_dims)
+                for t, offsets in enumerate(taps):
+                    starts = (lo * stride[0] + offsets[0], *offsets[1:])
+                    moving = self._positions_ap(image, starts, in_dims)
+                    stationary = self._slot_ap(
+                        diagonal,
+                        first,
+                        count,
+                        [(1, reach)],
+                        t * PARTITIONS,
+                    )
+                    self._emit(
+                        f"nisa.nc_matmul(dst={product}, stationary="
+                        f"{stationary}, moving={moving}, accumulate={t > 0})"
+                    )
+                summed = self._slot_ap(taken, first, count, out_dims)
+                target = self._positions_ap(
+                    out, (lo,) + (0,) * (spatial - 1), out_dims
+                )
+                if bias is None:
+                    self._emit(f"nisa.tensor_copy(dst={target}, src={summed})")
+                else:
+                    self._emit(
+                        f"nisa.tensor_scalar(dst={target}, data={summed}, "
+                        f"op0=nl.add, operand0={column})"
+                    )
+                regions.release(taken)
+            self._release(regions, held)
+
+    def group_norm(self, node, dst, args, regions):
+        """Group norm ``node`` of ``args`` into ``dst``, one image's feature
+        map of at most 128 channels in whole groups, its channels on the
+        partitions from the first and its positions flattened beside them.
+
+        Each channel's mean and variance (a ``bn_stats`` of each 512
+        positions into ``st``, a ``bn_aggr`` into ``mv``), the variance
+        then replaced by the mean square.  The group membership ``M``,
+        ``[groups, channels]`` (``gm``: an ``iota`` of each column less the
+        group's channels times the partition, ``gi``, then ``0 <= . <
+        group``), makes on TensorE ``Mᵀ M``, the block-diagonal matrix
+        joining each group's channels (PSUM ``gp``), copied scaled by one
+        over a group's channels (``gb``); its product with the moments lands
+        each group's mean and mean square on its channels, copied back into
+        ``mv``.  Then the rstd, the scale ``rstd * weight`` and the negated
+        shift ``mean * scale - bias`` (columns of ``ss``), and per 2048
+        positions one VectorE ``tensor_scalar``, ``x * scale - shift``.
+
+        Raises:
+            NotImplementedError: The map's channels do not start on the
+                first partition.
+        """
+        x, groups, weight, bias, eps = (list(args) + [None] * 5)[:5]
+        eps = 1e-5 if eps is None else eps
+        per_channel = [v for v in (weight, bias) if isinstance(v, View)]
+        positions = math.prod(x.shape[2:])
+        channels = x.shape[1]
+        group = channels // groups
+        ((rows, first),) = list(self._channel_runs([dst, x], 2, per_channel))
+        if first != 0:
+            raise NotImplementedError(
+                f"{node.name}: a map whose channels start on partition "
+                f"{first}"
+            )
+        out, image = rows[:2]
+        columns = dict(zip((id(v) for v in per_channel), rows[2:]))
+        pieces = math.ceil(positions / STATS_FREE)
+        held = [
+            regions.take(kind, cols)
+            for kind, cols in (
+                ("st", STATS_PER_CHUNK * pieces),
+                ("mv", 2),
+                ("gi", PARTITIONS),
+                ("gm", PARTITIONS),
+                ("gb", PARTITIONS),
+                ("gp", PARTITIONS),
+                ("ss", 3),
+            )
+        ]
+        stats, moments, offsets, member, joined, psum, scalars = held
+
+        def column(taken, col, count=1, rows=channels):
+            return self._slot_ap(taken, 0, rows, [(1, count)], col)
+
+        for q, (lo, width) in enumerate(_pieces(positions, STATS_FREE)):
+            piece = self._positions_ap(image, (0, lo), [(1, width)])
+            stat = column(stats, STATS_PER_CHUNK * q, STATS_PER_CHUNK)
+            self._emit(f"nisa.bn_stats(dst={stat}, data={piece})")
+        every = column(stats, 0, STATS_PER_CHUNK * pieces)
+        mean, square = column(moments, 0), column(moments, 1)
+        self._emit(f"nisa.bn_aggr(dst={column(moments, 0, 2)}, data={every})")
+        self._emit(
+            f"nisa.scalar_tensor_tensor(dst={square}, data={mean}, "
+            f"op0=nl.multiply, operand0={mean}, op1=nl.add, "
+            f"operand1={square})"
+        )
+        # Group g holds channel j when 0 <= j - group * g < group.
+        index = column(offsets, 0, channels, groups)
+        membership = column(member, 0, channels, groups)
+        self._emit(
+            f"nisa.iota(dst={index}, pattern=[[1, {channels}]], offset=0, "
+            f"channel_multiplier={-group})"
+        )
+        self._emit(
+            f"nisa.tensor_scalar(dst={membership}, data={index}, "
+            "op0=nl.greater_equal, operand0=0.0)"
+        )
+        self._emit(
+            f"nisa.scalar_tensor_tensor(dst={membership}, data={index}, "
+            f"op0=nl.less, operand0={float(group)!r}, op1=nl.multiply, "
+            f"operand1={membership})"
+        )
+        square_psum = column(psum, 0, channels)
+        self._emit(
+            f"nisa.nc_matmul(dst={square_psum}, stationary={membership}, "
+            f"moving={membership}, accumulate=False)"
+        )
+        matrix = column(joined, 0, channels)
+        self._emit(
+            f"nisa.tensor_scalar(dst={matrix}, data={square_psum}, "
+            f"op0=nl.multiply, operand0={1.0 / group!r})"
+        )
+        sums = column(psum, 0, 2)
+        self._emit(
+            f"nisa.nc_matmul(dst={sums}, stationary={matrix}, "
+            f"moving={column(moments, 0, 2)}, accumulate=False)"
+        )
+        self._emit(f"nisa.tensor_copy(dst={column(moments, 0, 2)}, src={sums})")
+        rstd, scale, shift = (column(scalars, c) for c in range(3))
+        # The group's variance negated, its mean squared less its mean
+        # square; then the variance plus eps and its rsqrt.
+        self._emit(
+            f"nisa.scalar_tensor_tensor(dst={rstd}, data={mean}, "
+            f"op0=nl.multiply, operand0={mean}, op1=nl.subtract, "
+            f"operand1={square})"
+        )
+        self._emit(
+            f"nisa.tensor_scalar(dst={rstd}, data={rstd}, op0=nl.multiply, "
+            f"operand0=-1.0, op1=nl.add, operand1={float(eps)!r})"
+        )
+        self._emit(f"nisa.activation(dst={rstd}, op=nl.rsqrt, data={rstd})")
+        if isinstance(weight, View):
+            self._emit(
+                f"nisa.tensor_tensor(dst={scale}, data1={rstd}, "
+                f"data2={self.ap(columns[id(weight)])}, op=nl.multiply)"
+            )
+        else:
+            self._emit(f"nisa.tensor_copy(dst={scale}, src={rstd})")
+        if isinstance(bias, View):
+            self._emit(
+                f"nisa.scalar_tensor_tensor(dst={shift}, data={mean}, "
+                f"op0=nl.multiply, operand0={scale}, op1=nl.subtract, "
+                f"operand1={self.ap(columns[id(bias)])})"
+            )
+        else:
+            self._emit(
+                f"nisa.tensor_scalar(dst={shift}, data={mean}, "
+                f"op0=nl.multiply, operand0={scale})"
+            )
+        for lo, width in _pieces(positions, CHUNK_FREE):
+            source = self._positions_ap(image, (0, lo), [(1, width)])
+            target = self._positions_ap(out, (0, lo), [(1, width)])
+            self._emit(
+                f"nisa.tensor_scalar(dst={target}, data={source}, "
+                f"op0=nl.multiply, operand0={scale}, op1=nl.subtract, "
+                f"operand1={shift})"
+            )
+        self._release(regions, held)
+
+    def max_pool(self, dst, node, x):
+        """Max pool ``node`` of ``x`` into ``dst`` on VectorE, the channels
+        on the partitions and the positions flattened beside them: per run
+        of 128 channels and chunk of output positions, the max of the first
+        two taps' windows of the input tile (loaded padded), then of each
+        later tap's and the max so far, in place in ``dst``.
+
+        Raises:
+            NotImplementedError: A pool reading padding of its own.
+        """
+        args = list(node.args) + [None] * (5 - len(node.args))
+        kernel = _per_dim(args[1], 2)
+        stride = _per_dim(args[2] or args[1], 2)
+        padding = _per_dim(args[3] or 0, 2)
+        dilation = _per_dim(args[4] or 1, 2)
+        if any(padding):
+            raise NotImplementedError(f"{node.name}: a pool reading padding")
+        taps = self._taps(kernel, dilation)
+        out_positions, in_positions = dst.shape[-2:], x.shape[-2:]
+        for (out, image), _ in self._channel_runs([dst, x], 2):
+            for lo, pieces in position_pieces(out_positions):
+                out_dims, in_dims = self._window_dims(
+                    out_positions, in_positions, stride, pieces
+                )
+                target = self._positions_ap(out, (lo, 0), out_dims)
+                windows = [
+                    self._positions_ap(image, (lo * stride[0] + a, b), in_dims)
+                    for a, b in taps
+                ]
+                if len(windows) == 1:
+                    self._emit(
+                        f"nisa.tensor_copy(dst={target}, src={windows[0]})"
+                    )
+                    continue
+                previous = windows[0]
+                for window in windows[1:]:
+                    self._emit(
+                        f"nisa.tensor_tensor(dst={target}, data1={previous}, "
+                        f"data2={window}, op=nl.maximum)"
+                    )
+                    previous = target
+
+    def row_reduce(self, dst, node, x):
+        """Reduction ``node`` of each row of ``x`` along its last dim into
+        ``dst``'s column: per run of 128 rows one VectorE ``tensor_reduce``,
+        a mean's sum then scaled by one over the row's length in place."""
+        rows, cols = math.prod(x.shape[:-1]), x.shape[-1]
+        name = op_name(node)
+        flat = reshape(x, (rows, cols))
+        out = reshape(dst, (rows, 1))
+        for lo, count in _pieces(rows, PARTITIONS):
+            target = self.ap(out.rows(lo, count))
+            self._emit(
+                f"nisa.tensor_reduce(dst={target}, op=nl.{REDUCTIONS[name]}, "
+                f"data={self.ap(flat.rows(lo, count))}, axis=1, "
+                "keepdims=True)"
+            )
+            if name == "mean":
+                self._emit(
+                    f"nisa.tensor_scalar(dst={target}, data={target}, "
+                    f"op0=nl.multiply, operand0={1.0 / cols!r})"
+                )
+
+    def row_sum(self, node, dst, x, regions):
+        """Sum (or mean) ``node`` of every row of ``x``'s tile into ``dst``'s
+        one row, on TensorE: per PSUM bank of columns, one matmul per run of
+        128 rows of a ones column (``one``, stationary) by the run
+        (moving), adding into PSUM (``ps``), then the row copied (or scaled
+        by one over the rows) into ``dst`` on partition 0.
+
+        Raises:
+            NotImplementedError: ``x`` is part of its slot, or ``dst`` holds
+                more than one row.
+        """
+        rows, cols = math.prod(x.shape[:-1]), x.shape[-1]
+        flat = reshape(x, (rows, cols))
+        out = reshape(dst, (1, cols))
+        if out.span()[1] != 1:
+            raise NotImplementedError(
+                f"{node.name}: rows summed into {dst.shape}"
+            )
+        one = regions.take("one", 1)
+        ones = self._slot_ap(one, 0, PARTITIONS, [(1, 1)])
+        self._emit(
+            f"nisa.memset(dst={ones}, value=1.0, engine=nisa.vector_engine)"
+        )
+        free = regions.tile("ps", self.psum_bank_bytes // 4).free
+        scale = 1.0 / rows if op_name(node) == "mean" else None
+        replicated = dst.tile.layout == REPLICATED
+        for j, width in _pieces(cols, free):
+            taken = regions.take("ps", free)
+            total = self._slot_ap(taken, 0, 1, [(1, width)])
+            for i, (lo, count) in enumerate(_pieces(rows, PARTITIONS)):
+                run = flat.rows(lo, count).columns(j, width)
+                column = self._slot_ap(one, 0, count, [(1, 1)])
+                self._emit(
+                    f"nisa.nc_matmul(dst={total}, stationary={column}, "
+                    f"moving={self.ap(run)}, accumulate={i > 0})"
+                )
+            window = out.columns(j, width)
+            target = self.ap(window, 1, 0) if replicated else self.ap(window)
+            if scale is None:
+                self._emit(f"nisa.tensor_copy(dst={target}, src={total})")
+            else:
+                self._emit(
+                    f"nisa.tensor_scalar(dst={target}, data={total}, "
+                    f"op0=nl.multiply, operand0={scale!r})"
+                )
+            regions.release(taken)
+        regions.release(one)
+        if replicated:
+            dst.tile.narrow = True
+
+    def group_reduce(self, node, dst, x, group, regions):
+        """Reduction ``node`` of each ``group`` consecutive rows of ``x``'s
+        tile, in rows, into a row of ``dst`` (``hardware.row_groups``): per
+        128 columns and 128 rows of ``dst``, each 128-row run of ``x``
+        transposed on TensorE into PSUM (``tp``), its rows then lying along
+        the free axis, where one VectorE ``tensor_reduce`` reduces its
+        groups into float32 columns (``ga``); those are transposed back
+        (``tb``) and copied into ``dst``, a mean's scaled by one over the
+        group.  The PSUM region of a run is named by ``x``'s element width
+        (``plan.vector.staged_kind``)."""
+        rows, cols = math.prod(x.shape[:-1]), x.shape[-1]
+        flat = reshape(x, (rows, cols))
+        out = reshape(dst, (rows // group, cols))
+        name = op_name(node)
+        totals = regions.take("ga", PARTITIONS)
+        back = regions.take("tb", PARTITIONS)
+        for c, width in _pieces(cols, PARTITIONS):
+            for o, count in _pieces(rows // group, PARTITIONS):
+                for start, length in _pieces(count * group, PARTITIONS):
+                    run = flat.rows(o * group + start, length)
+                    staged = regions.take(staged_kind(x.tile.dtype), PARTITIONS)
+                    moved = self._slot_ap(staged, 0, width, [(1, length)])
+                    self._emit(
+                        f"nisa.nc_transpose(dst={moved}, "
+                        f"data={self.ap(run.columns(c, width))})"
+                    )
+                    each = length // group
+                    groups = self._slot_ap(
+                        staged, 0, width, [(group, each), (1, group)]
+                    )
+                    reduced = self._slot_ap(
+                        totals, 0, width, [(1, each)], start // group
+                    )
+                    self._emit(
+                        f"nisa.tensor_reduce(dst={reduced}, "
+                        f"op=nl.{REDUCTIONS[name]}, data={groups}, axis=2, "
+                        "keepdims=False)"
+                    )
+                    regions.release(staged)
+                held = self._slot_ap(totals, 0, width, [(1, count)])
+                result = self._slot_ap(back, 0, count, [(1, width)])
+                self._emit(f"nisa.nc_transpose(dst={result}, data={held})")
+                target = self.ap(out.rows(o, count).columns(c, width))
+                if name == "mean":
+                    self._emit(
+                        f"nisa.tensor_scalar(dst={target}, data={result}, "
+                        f"op0=nl.multiply, operand0={1.0 / group!r})"
+                    )
+                else:
+                    self._emit(f"nisa.tensor_copy(dst={target}, src={result})")
+        regions.release(totals)
+        regions.release(back)
+
+    def mean_pool(self, dst, node, x, regions):
+        """Global average pool ``node`` of ``x`` into ``dst``: per run of
+        128 channels, each channel's positions summed by one VectorE
+        ``tensor_reduce`` into a float32 column (``sc``), then scaled by
+        one over the positions as ``dst`` is written."""
+        positions = math.prod(x.shape[-2:])
+        for (out, image), first in self._channel_runs([dst, x], 2):
+            count = out.span()[1]
+            taken = regions.take(COLUMNS, 1)
+            column = self._slot_ap(taken, first, count, [(1, 1)])
+            data = self._positions_ap(image, (0, 0), [(1, positions)])
+            self._emit(
+                f"nisa.tensor_reduce(dst={column}, op=nl.add, data={data}, "
+                "axis=1, keepdims=True)"
+            )
+            target = self._positions_ap(out, (0, 0), [(1, 1)])
+            self._emit(
+                f"nisa.tensor_scalar(dst={target}, data={column}, "
+                f"op0=nl.multiply, operand0={1.0 / positions!r})"
+            )
+            regions.release(taken)
+
     def memset(self, dst, *, value, engine):
-        """Every element of ``dst`` set to ``value`` on ``engine``."""
+        """Every element of ``dst`` set to ``value`` on ``engine``; an
+        infinity as the largest finite value of ``dst``'s type, of its
+        sign (a max pool's padding, which no window's max takes then)."""
+        if math.isinf(value):
+            tile = dst.tile
+            largest = FP8_LARGEST.get(tile.dtype_name)
+            if largest is None:
+                largest = torch.finfo(tile.dtype).max
+            value = math.copysign(largest, value)
         for d in dst.runs():
             self._emit(
                 f"nisa.memset(dst={self.ap(d)}, value={value!r}, "
@@ -3124,6 +5192,24 @@ class KernelWriter:
         self._emit(
             f"nisa.iota(dst={self.ap(dst)}, pattern=[[{PARTITIONS}, {cols}]], "
             "offset=0, channel_multiplier=1)"
+        )
+
+    def identity(self, dst, *, scale):
+        """``dst``, a square tile, set to the identity times ``scale``: set
+        to ``scale``, then every element off the diagonal to 0
+        (``affine_select`` keeping column ``c`` of partition ``p`` where
+        ``p - c == 0``), on GpSimd."""
+        _, rows, _, cols = dst.span()
+        if rows != cols or rows > PARTITIONS:
+            raise NotImplementedError(
+                f"{dst.tile.var}: an identity of {rows} x {cols}"
+            )
+        ap = self.ap(dst)
+        self.memset(dst, value=float(scale), engine="gpsimd_engine")
+        self._emit(
+            f"nisa.affine_select(dst={ap}, pattern=[[-1, {cols}]], "
+            f"channel_multiplier=1, on_true_tile={ap}, on_false_value=0.0, "
+            "cmp_op=nl.equal, offset=0)"
         )
 
     def tensor_copy(self, dst, src, *, engine):

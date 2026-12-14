@@ -116,12 +116,14 @@ def _unscaled(node):
 
 def _by_column(node):
     """Whether ``node`` takes a tile by a column of one value per row of it:
-    ``tile <op> column``."""
+    ``tile <op> column``; false when either shape is not known."""
     tile, column = node.args[:2]
     return (
         _unscaled(node)
         and isinstance(tile, Node)
         and isinstance(column, Node)
+        and hasattr(tile, "shape")
+        and hasattr(column, "shape")
         and tuple(column.shape) == (*tile.shape[:-1], 1)
     )
 
@@ -133,7 +135,9 @@ def _by_constant(node):
 
 def _row_reduction(node):
     """Whether ``node`` reduces each row of its operand: its last dim,
-    kept."""
+    kept; false when its operand's shape is not known."""
+    if not hasattr(node.args[0], "shape"):
+        return False
     last = len(node.args[0].shape) - 1
     dims = list(get_arg_value(node, 1, "dim", []))
     return dims in ([-1], [last]) and get_arg_value(node, 2, "keepdim", False)
@@ -242,11 +246,56 @@ FORM_ENGINES = {
 }
 
 
+def _stamp_tile_shapes(kernel_pass):
+    """Give each node of ``kernel_pass``'s graph that has none the shape of
+    its value on the pass's tiles (``.shape``), as the planner's matchers
+    read it on the kernel's nodes: a placeholder its spec's tile, a
+    ``Window``'s sizes, a whole input none; an op its value's on meta
+    tensors of those shapes.  A node whose shape cannot be had keeps
+    none."""
+    values = {}
+    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
+    for node, entry in zip(placeholders, kernel_pass.in_specs):
+        spec = getattr(entry, "spec", entry)
+        sizes = getattr(entry, "sizes", None) or getattr(
+            spec, "tile_sizes", None
+        )
+        if sizes is None or getattr(spec, "dtype", None) is None:
+            continue
+        values[node] = torch.empty(
+            tuple(sizes), dtype=spec.dtype, device="meta"
+        )
+    for node in kernel_pass.graph.nodes:
+        if node.op != "call_function" or node in values:
+            continue
+        operands = node.all_input_nodes
+        if not all(n in values for n in operands):
+            continue
+
+        def value(arg):
+            return values[arg] if isinstance(arg, Node) else arg
+
+        try:
+            values[node] = node.target(
+                *torch.fx.node.map_aggregate(node.args, value),
+                **torch.fx.node.map_aggregate(node.kwargs, value),
+            )
+        except (NotImplementedError, RuntimeError):
+            # An op the meta device does not run keeps no shape.
+            continue
+    for node, value in values.items():
+        if not hasattr(node, "shape") and isinstance(value, torch.Tensor):
+            node.shape = value.shape
+
+
 def pass_form(kernel_pass):
     """Which of ``FORMS`` are the ops of ``kernel_pass`` one instruction
     of?  The form whose chain its ops other than views make, in order,
     each passing its ``OpMatcher``: the form the planner joined them by
-    (``TrainiumPlanner``); ``None`` for a pass of no form's chain."""
+    (``TrainiumPlanner``), its matchers reading each node's shape on the
+    pass's tiles (``_stamp_tile_shapes``); ``None`` for a pass of no
+    form's chain."""
+    _stamp_tile_shapes(kernel_pass)
     chain = [
         node
         for node in kernel_pass.graph.nodes

@@ -1208,7 +1208,9 @@ def _relative_dims(stored, wanted, rank: int) -> Optional[Tuple[int, ...]]:
 
 
 def decide_stored_layouts(
-    graphs: Sequence[GraphModule], stored: StoredWeights
+    graphs: Sequence[GraphModule],
+    stored: StoredWeights,
+    transposing_loads: bool,
 ) -> None:
     """Decide how each constant of ``graphs`` is stored, from the forms all
     the ops reading it ask for (``constant_view``), and store it so, once,
@@ -1218,19 +1220,22 @@ def decide_stored_layouts(
     (``StoredWeights.constant_key``).  It is stored in the form every op
     reading it reads; where matrix-vector GEMMs read one form and
     matrix-matrix GEMMs another, in the matrix-vector GEMMs' form; else as
-    it is.  An op reading the form stored reads it as it is; a GEMM
-    reading another form as its weight or the weight's scale reads the
-    stored tensor through a transpose of its last two dims, which its load
-    does; any other op reads a copy of its own form, made once.  A
-    constant the program decided before (``StoredWeights.layouts``) keeps
-    its form, so a graph lowered later stores nothing anew.  State buffers
-    keep their form.
+    it is.  An op reading the form stored reads it as it is; under
+    ``transposing_loads``, a GEMM reading another form as its weight or the
+    weight's scale reads the stored tensor through a transpose of its last
+    two dims, which its load does; any other op reads a copy of its own
+    form, made once.  A constant the program decided before
+    (``StoredWeights.layouts``) keeps its form, so a graph lowered later
+    stores nothing anew.  State buffers keep their form.
 
     Args:
         graphs: The graphs of one program, each lowered up to the layout
             decision; rewritten in place.
         stored: The program's record, whose ``layouts`` takes each
             constant's form.
+        transposing_loads: The target's GEMM loads may transpose a weight
+            (``Backend.transposing_weight_loads``); False gives each GEMM
+            reading a form not stored a copy of its own form.
     """
     groups: Dict[object, list] = {}
     for graph in graphs:
@@ -1251,18 +1256,24 @@ def decide_stored_layouts(
             form = _stored_form(readers)
             if not isinstance(key, Node):
                 stored.layouts[key] = form
-        _store(readers, form, stored)
+        _store(readers, form, stored, transposing_loads)
         _erase_unread(readers)
     for graph in graphs:
         graph.graph.lint()
         graph.recompile()
 
 
-def _store(readers: List[_Reader], form, stored: StoredWeights) -> None:
+def _store(
+    readers: List[_Reader],
+    form,
+    stored: StoredWeights,
+    transposing_loads: bool,
+) -> None:
     """Point each of ``readers``, the readers of one constant, at it
-    stored in ``form`` (``decide_stored_layouts``).  A form the program
-    holds already (``StoredWeights.held_tensor``) is that tensor; any other
-    is made once."""
+    stored in ``form`` (``decide_stored_layouts``, which says what
+    ``transposing_loads`` means).  A form the program holds already
+    (``StoredWeights.held_tensor``) is that tensor; any other is made
+    once."""
     copies = {}
     held = {}
 
@@ -1304,7 +1315,11 @@ def _store(readers: List[_Reader], form, stored: StoredWeights) -> None:
         dims = _relative_dims(form, reader.form, rank)
         if reader.form == form:
             source = holder(reader, form)
-        elif reader.kind is None or dims != tuple(last_two_swapped(rank)):
+        elif (
+            reader.kind is None
+            or not transposing_loads
+            or dims != tuple(last_two_swapped(rank))
+        ):
             source = holder(reader, reader.form)
         elif form is None:
             # The constant stays as it is: the GEMM reads it through the

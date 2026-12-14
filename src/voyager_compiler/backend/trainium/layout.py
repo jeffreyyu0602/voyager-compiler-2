@@ -1,13 +1,14 @@
 """Trainium's own layouts, which its ``Backend`` runs from ``transform()``
 (``Backend.transform``, ``transform_layouts``): every dense ``conv1d`` a
 ``conv2d`` of one row (``conv1d_as_conv2d``), every conv whose windows tile
-its input a GEMM over its regrouped input (``patch_convs_as_gemms``), an
-image's few input channels padded to a partition run
-(``pad_conv_channels``), every dense conv's weight stored contraction-major
-(``store_conv_weights``), and the activations between matrix-matrix GEMMs
-stored K-major wherever that transposes fewer blocks
+its input a GEMM over its regrouped input (``patch_convs_as_gemms``), every
+dense conv's weight stored contraction-major (``store_conv_weights``), every
+mean of a feature map over its positions a global average pool
+(``spatial_means_as_pools``), and the activations between matrix-matrix
+GEMMs stored K-major wherever that transposes fewer blocks
 (``normalize_activation_layout``) when its config asks for it
-(``TrainiumConfig.kmajor_activations``).
+(``TrainiumConfig.kmajor_activations``).  A grouped conv other
+than a depthwise one is refused (``refuse_grouped_convs``).
 """
 
 import itertools
@@ -16,14 +17,22 @@ import math
 from typing import Dict, List, Optional, Set, Tuple
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx import GraphModule, Node
 from torch.nn.modules.utils import _pair
 
 from voyager_compiler.codegen.aten_classifier import is_elementwise_op
 from voyager_compiler.codegen.node_info import (
+    REDUCTION_OP_NAMES,
+    SOFTMAX_OPS,
     index_write,
+    keeps_dims,
+    last_two_swapped,
+    op_name,
     quant_param_arg_nodes,
+    reduced_dims,
     set_gemm_layout,
+    swaps_last_two_dims,
     written_buffer,
 )
 from voyager_compiler.codegen.transform.data_layout import (
@@ -34,11 +43,15 @@ from voyager_compiler.export_utils import (
     create_getattr_from_value,
     derived_producer,
 )
-from voyager_compiler.ops import is_conv2d
+from voyager_compiler.ops import is_conv2d, is_linear, is_matmul
 from voyager_compiler.shape_prop import (
+    STATE_LAYOUTS,
+    constant_value,
     fetch_attr,
     get_arg_value,
     propagate_shape,
+    set_node_value,
+    state_buffers,
 )
 
 from .hardware import PARTITIONS
@@ -55,6 +68,39 @@ aten = torch.ops.aten
 quantized_ops = torch.ops.quantized_ops
 
 SDPA = aten.scaled_dot_product_attention.default
+# A select, its sides tensors or numbers.
+WHERES = (
+    aten.where.self,
+    aten.where.ScalarSelf,
+    aten.where.ScalarOther,
+    aten.where.Scalar,
+)
+PAD = aten.constant_pad_nd.default
+QUANTIZE = quantized_ops.quantize.default
+FLOAT32 = torch.float32
+LEAST_FLOAT32 = torch.finfo(FLOAT32).min
+# The slots a kernel holds each of a row op's rows in: one loading or
+# storing while the other computes.
+ROW_SLOTS = 2
+# The reductions a row too long for a partition is reduced in chunks of
+# (``split_long_rows``): each combines its chunks' results by itself.
+CHUNKED_REDUCTIONS = frozenset(
+    {
+        aten.sum.dim_IntList,
+        aten.mean.dim,
+        aten.amax.default,
+        aten.amin.default,
+    }
+)
+# Those of them that add their elements, which a low-precision row adds in
+# float32.
+SUMMING_REDUCTIONS = frozenset({aten.sum.dim_IntList, aten.mean.dim})
+# The softmaxes taking ``half_to_float``.
+HALF_TO_FLOAT = frozenset({aten._softmax.default, aten._log_softmax.default})
+# The arguments of a quantize after its input and scale that make it more
+# than one scale per tensor: a zero point, axes, a block size, an output
+# table and a seed.
+QUANTIZE_EXTRAS = (2, 3, 4, 6, 7)
 # The ops that read their activation K-major: the GEMMs taking a CK weight,
 # each restated as the GEMM taking a ``layout`` argument, and attention, as
 # its K-major twin.
@@ -181,6 +227,33 @@ def _view_perm(
     return None
 
 
+def _reordered_view(
+    node: Node, src: Perm, shapes: Dict[Node, tuple]
+) -> Optional[Tuple[Perm, Perm]]:
+    """``(input perm, output perm)`` of a view whose input, stored in
+    ``src``, no reshape holds the view's elements of (``_view_perm``), when
+    a row reorder of the input -- a relayout keeping its innermost axis,
+    which transposes no block -- makes one hold them: of those, the one
+    storing the view's output K-major, then the one moving the fewest
+    axes.  A batch of K-major ``[tokens, hidden]`` matrices stored
+    ``[batch, hidden, tokens]`` is read as one ``[hidden, batch *
+    tokens]`` so.  ``None`` when no row reorder does."""
+    in_shape = shapes[node.args[0]]
+    kmajor = _swapped(len(shapes[node]))
+    found = []
+    for reorder in itertools.permutations(range(len(src))):
+        if reorder == src or transposed_blocks(in_shape, src, reorder):
+            continue
+        out = _view_perm(node, reorder, shapes)
+        if out is not None:
+            moved = sum(a != b for a, b in zip(reorder, src))
+            found.append((out != kmajor, moved, reorder, out))
+    if not found:
+        return None
+    _, _, reorder, out = min(found)
+    return reorder, out
+
+
 def _on_partitions(dim: int, perm: Perm) -> bool:
     """Whether logical ``dim`` lands on the partition axis, the physical
     second-last one."""
@@ -257,6 +330,37 @@ def _cache_writes(graph) -> Set[Node]:
     return writes
 
 
+def _writes_back(user: Node, node: Node) -> bool:
+    """Is ``user`` the copy of cache write ``node`` back into the buffer it
+    writes (``copy_(buffer, node)``, a functionalized in-place write)?"""
+    write = index_write(node)
+    return (
+        write is not None
+        and user.target is aten.copy_.default
+        and user.args[0] is write[0]
+        and user.args[1] is node
+    )
+
+
+def _kept_kmajor(island: "_Island", kept: Set[Perm]) -> bool:
+    """Whether ``island``, writing buffers an earlier program of its set
+    stored in ``kept`` (``STATE_LAYOUTS``), is stored K-major, as they are.
+
+    Raises:
+        NotImplementedError: The buffers are stored in other layouts than
+            one row-major or K-major orientation.
+    """
+    if len(kept) == 1:
+        (perm,) = kept
+        if perm == _identity(len(perm)):
+            return False
+        if perm == _swapped(len(perm)):
+            return True
+    raise NotImplementedError(
+        f"island {island.nodes[0].name} writes buffers stored {sorted(kept)}"
+    )
+
+
 class _Island:
     """A set of nodes stored in one orientation, planned before rewriting.
 
@@ -290,10 +394,14 @@ def _kmajor_operands(twin: Node) -> tuple:
 def _demands(node: Node, perm: Perm, twins: Set[Node]) -> List[Relayout]:
     """The relayouts ``node``'s readers need of it, stored in ``perm``, when
     each reads it in its own layout: an op getting a K-major twin (one of
-    ``twins``) its ``_kmajor_operands`` K-major, anything else row-major."""
+    ``twins``) its ``_kmajor_operands`` K-major, the copy of a cache write
+    back into its buffer none (the buffer is stored as the write is),
+    anything else row-major."""
     rank = len(perm)
     relayouts = []
     for user in node.users:
+        if _writes_back(user, node):
+            continue
         if user in twins and any(a is node for a in _kmajor_operands(user)):
             dst = _swapped(rank)
         else:
@@ -349,6 +457,10 @@ def _plan_kmajor(
             out = src
         elif node.target in VIEW_OPS:
             out = _view_perm(node, src, shapes)
+            reordered = None if out else _reordered_view(node, src, shapes)
+            if reordered is not None:
+                reorder, out = reordered
+                need(node, data, src, reorder)
         elif node.target in MOVE_OPS:
             moved = _move_dims(node, rank)
             out = tuple(moved.index(a) for a in src)
@@ -545,17 +657,21 @@ def _insert_relayout(
 ) -> Node:
     """``arg``, stored in ``src``, stored in ``dst`` instead: ranked up
     first if it broadcasts, a reshape when only unit axes move, else a
-    permute.  A constant is read through a view asking for it stored so
-    (``constant_view``)."""
+    permute.  A constant the permute moves is read through a view asking
+    for it stored so (``constant_view``); one only reshaped is read as it
+    is stored, so every program reading it holds the one tensor."""
     graph = model.graph
     lead = len(dst) - len(shape)
     full = (1,) * lead + shape
     phys = tuple(full[a] for a in src)
     dims = tuple(src.index(a) for a in dst)
-    if arg.op == "get_attr":
+    only_units_move = [a for a in src if full[a] > 1] == [
+        a for a in dst if full[a] > 1
+    ]
+    if arg.op == "get_attr" and not only_units_move:
         return constant_view(model, arg, phys, dims, arg.name + "_kmajor")
     with graph.inserting_after(arg):
-        if [a for a in src if full[a] > 1] == [a for a in dst if full[a] > 1]:
+        if only_units_move:
             out = tuple(full[a] for a in dst)
             return graph.call_function(aten.reshape.default, (arg, out))
         view = arg
@@ -661,7 +777,10 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
     orientation: the buffer is relaid once, in place under its own name, and
     each step relays only what it writes, so a decode step's key cache is
     stored ``[..., head_dim, positions]`` for ``Q Kᵀ`` to read as it is.
-    Where a layout still changes, an ``aten.permute`` does it.  The graph
+    A buffer an earlier program of the set stored keeps that orientation
+    (``meta[STATE_LAYOUTS]``), and the pass records there the orientation of
+    each buffer it writes, for the programs after it.  Where a layout still
+    changes, an ``aten.permute`` does it.  The graph
     computes the physical tensors, so it stays executable.
 
     Two ops reduce or move data across the partitions of a K-major tensor, and
@@ -679,6 +798,10 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
 
     Returns:
         ``model``.
+
+    Raises:
+        NotImplementedError: A state buffer an earlier program stored in
+            another order is read here other than through cache writes.
     """
     graph = model.graph
     shapes = {n: tuple(n.value.shape) for n in graph.nodes if _is_tensor(n)}
@@ -698,6 +821,21 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
     # plan relays the write's source.
     decided: Dict[Node, Perm] = {}
     sources = {write: index_write(write)[3] for write in writes}
+    # A buffer a program of the set lowered before stored keeps its layout;
+    # the program's records name buffers this graph may not hold.
+    attrs = {n.target for n in graph.nodes if n.op == "get_attr"}
+    stored = {
+        target: perm
+        for target, perm in (model.meta.get(STATE_LAYOUTS) or {}).items()
+        if target in attrs
+    }
+    cache_written = {index_write(write)[0].target for write in writes}
+    for target, perm in stored.items():
+        if target not in cache_written and perm != _identity(len(perm)):
+            raise NotImplementedError(
+                f"{target}: a state buffer an earlier program stored "
+                f"{perm}, read here other than through cache writes"
+            )
     for island in sorted(islands, key=lambda i: writes.isdisjoint(i.nodes)):
         row = _plan_row(island, twins)
         kmajor = _plan_kmajor(island, members, shapes, twins)
@@ -717,6 +855,13 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
         ]
         costs[0] += _moved_blocks(island, shapes)
         island.kmajor = costs[1] < costs[0]
+        kept = {
+            stored[target]
+            for write in writes.intersection(island.nodes)
+            if (target := index_write(write)[0].target) in stored
+        }
+        if kept:
+            island.kmajor = _kept_kmajor(island, kept)
         island.perms, island.relayouts = kmajor if island.kmajor else row
         if island.kmajor:
             decided |= island.perms
@@ -730,6 +875,16 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
         for island in islands
         if island.kmajor
         for n, p in island.perms.items()
+    }
+    # For the programs of the set lowered after this one.
+    model.meta[STATE_LAYOUTS] = {
+        **stored,
+        **{
+            index_write(write)[0].target: perms.get(
+                write, _identity(len(shapes[write]))
+            )
+            for write in writes
+        },
     }
     # A rotate-half across the partitions of a K-major island: the cat,
     # the tensor it rotates and the partitions' extent, read before the
@@ -872,22 +1027,53 @@ def store_conv_weights(model: GraphModule) -> GraphModule:
     return model
 
 
+def refuse_grouped_convs(model: GraphModule) -> GraphModule:
+    """Check that each grouped ``conv1d`` or ``conv2d`` is depthwise: one
+    group per channel, as many output channels as input ones.  VectorE runs
+    a depthwise conv (``hardware.is_depthwise``); any other grouped conv is
+    not built.
+
+    Raises:
+        NotImplementedError: A grouped conv that is not depthwise.
+    """
+    for conv in model.graph.nodes:
+        if conv.op != "call_function" or conv.target not in (
+            aten.conv1d.default,
+            aten.conv2d.default,
+            quantized_ops.conv2d.default,
+        ):
+            continue
+        groups = get_arg_value(conv, 6, "groups", 1)
+        if groups == 1:
+            continue
+        # The channels are the input's dim ahead of its positions.
+        channel_dim = -2 if conv.target is aten.conv1d.default else -3
+        channels = conv.args[0].shape[channel_dim]
+        if not groups == channels == conv.args[1].shape[0]:
+            raise NotImplementedError(
+                f"{conv.name}: a conv of {groups} groups of "
+                f"{conv.args[1].shape[1]} channels, not depthwise"
+            )
+    return model
+
+
 def conv1d_as_conv2d(model: GraphModule) -> GraphModule:
     """Restate each dense ``conv1d`` as the ``conv2d`` of one row it is, so
     TensorE runs it as a dense conv: its input and result viewed with a row
     dim of 1, its weight read ``[out, in, 1, kernel]`` through a view of the
-    constant (``constant_view``).
+    constant (``constant_view``).  A depthwise ``conv1d`` stays one: VectorE
+    runs its taps (``hardware.is_depthwise``).
 
     Raises:
         NotImplementedError: A dense ``conv1d``'s weight is no constant of
-            the model, or a grouped ``conv1d``.
+            the model.
     """
     graph = model.graph
     for conv in list(graph.nodes):
         if conv.target is not aten.conv1d.default:
             continue
         if get_arg_value(conv, 6, "groups", 1) != 1:
-            raise NotImplementedError(f"{conv.name}: a grouped conv1d")
+            continue
         source, weight = conv.args[:2]
         if weight.op != "get_attr":
             raise NotImplementedError(
@@ -1020,63 +1206,922 @@ def patch_convs_as_gemms(model: GraphModule) -> GraphModule:
     return model
 
 
-def pad_conv_channels(model: GraphModule) -> GraphModule:
-    """Give each dense conv whose input channels are in no whole runs of
-    the partitions (an image's 3) zero channels up to the next run, a
-    ``constant_pad_nd`` of its input, and its weight zero input channels
-    with them: TensorE contracts the channels over whole partition runs.
+def fold_kernel_rows(model: GraphModule) -> GraphModule:
+    """Restate each dense conv whose kernel rows fit the partitions with its
+    input channels (an image's stem: 3 channels, 7 rows) as the conv of one
+    kernel row it is over its input folded along the kernel rows: TensorE
+    then contracts each kernel column over every row and channel at once,
+    a matmul per kernel column rather than per tap.
 
-    Raises:
-        NotImplementedError: Such a conv's weight is no constant of the
-            model.
+    The input is padded and, per kernel row ``a``, its rows ``a * dilation
+    + oh * stride`` of every output row ``oh`` taken; stacked behind each
+    channel, ``[batch, channels * kH, out rows, padded columns]``, they are
+    the input of a conv of kernel ``(1, kW)``, stride ``(1, sW)`` and no
+    padding by the weight read ``[out, in * kH, 1, kW]`` through a view of
+    the constant (``constant_view``).  The fold is host work: the padded
+    input through HBM once more, ``kH`` times its rows.
+
+    A conv whose weight is no constant of the model keeps its kernel rows.
     """
     graph = model.graph
     for conv in list(graph.nodes):
-        if not is_conv2d(conv) or get_arg_value(conv, 6, "groups", 1) != 1:
+        if conv.target is not aten.conv2d.default:
             continue
-        weight = conv.args[1]
-        extra = -weight.shape[1] % PARTITIONS
-        if not extra:
+        source, weight = conv.args[:2]
+        out_channels, channels, kernel_h, kernel_w = weight.shape
+        if (
+            get_arg_value(conv, 6, "groups", 1) != 1
+            or kernel_h == 1
+            or channels * kernel_h > PARTITIONS
+            or weight.op != "get_attr"
+        ):
             continue
-        if weight.op != "get_attr":
-            raise NotImplementedError(
-                f"{conv.name}: channels to pad of a weight {weight.name} "
-                "that is no constant of the model"
-            )
-        values = fetch_attr(model, weight.target)
-        padded_weight = torch.nn.functional.pad(values, (0, 0, 0, 0, 0, extra))
-        source = conv.args[0]
+        stride_h, stride_w = _pair(get_arg_value(conv, 3, "stride", 1))
+        pad_h, pad_w = _pair(get_arg_value(conv, 4, "padding", 0))
+        dilation_h, dilation_w = _pair(get_arg_value(conv, 5, "dilation", 1))
+        out_rows = conv.shape[2]
+        span = (out_rows - 1) * stride_h + 1
+        folded_weight = constant_view(
+            model,
+            weight,
+            (out_channels, channels * kernel_h, 1, kernel_w),
+            (0, 1, 2, 3),
+            weight.name + "_rows",
+        )
+        dtype = source.meta.get("dtype")
+        made = []
         with graph.inserting_before(conv):
-            stored = create_getattr_from_value(
-                model, graph, f"{weight.name}_channels", padded_weight
-            )
             padded = graph.call_function(
                 aten.constant_pad_nd.default,
-                (source, [0, 0, 0, 0, 0, extra], 0.0),
+                (source, [pad_w, pad_w, pad_h, pad_h], 0.0),
             )
-        stored.meta["dtype"] = weight.meta.get("dtype")
-        padded.meta["dtype"] = source.meta.get("dtype")
-        for node in (stored, padded):
+            made.append(padded)
+            rows = []
+            for a in range(kernel_h):
+                start = a * dilation_h
+                row = graph.call_function(
+                    aten.slice.Tensor,
+                    (padded, 2, start, start + span, stride_h),
+                )
+                lifted = graph.call_function(aten.unsqueeze.default, (row, 2))
+                made += [row, lifted]
+                rows.append(lifted)
+            stacked = graph.call_function(aten.cat.default, (rows, 2))
+            batch, _, _, width = source.shape
+            folded = graph.call_function(
+                aten.reshape.default,
+                (
+                    stacked,
+                    [batch, channels * kernel_h, out_rows, width + 2 * pad_w],
+                ),
+            )
+            made += [stacked, folded]
+            restated = graph.call_function(
+                aten.conv2d.default,
+                (
+                    folded,
+                    folded_weight,
+                    get_arg_value(conv, 2, "bias", None),
+                    [1, stride_w],
+                    [0, 0],
+                    [1, dilation_w],
+                ),
+            )
+        for node in made:
+            node.meta["dtype"] = dtype
+        restated.meta["dtype"] = conv.meta.get("dtype")
+        for node in made + [restated]:
             propagate_shape(node, model)
-        conv.args = (padded, stored, *conv.args[2:])
-        propagate_shape(conv, model)
+        conv.replace_all_uses_with(restated)
+        graph.erase_node(conv)
     graph.eliminate_dead_code()
     graph.lint()
     model.recompile()
     return model
 
 
-def transform_layouts(model: GraphModule, kmajor: bool) -> GraphModule:
-    """Trainium's ``Backend.transform``: every dense ``conv1d`` a ``conv2d``
-    of one row, every conv whose windows tile its input a GEMM, an image's few
-    input channels padded to a partition run, every dense conv's weight
-    contraction-major, then, given
-    ``kmajor`` (``TrainiumConfig.kmajor_activations``), the activations
-    K-major (``normalize_activation_layout``)."""
+def spatial_means_as_pools(model: GraphModule) -> GraphModule:
+    """Restate each mean of a feature map ``[batch, channels, rows,
+    columns]`` over its rows and columns as the global average pool it is
+    (``adaptive_avg_pool2d`` to one position, viewed as the mean's shape),
+    which a kernel computes with the map's channels on the partitions
+    (``hardware.holds_channels_on_partitions``)."""
+    graph = model.graph
+    for mean in list(graph.nodes):
+        if mean.target is not aten.mean.dim:
+            continue
+        source = mean.args[0]
+        rank = len(source.shape)
+        dims = get_arg_value(mean, 1, "dim", None)
+        if (
+            rank != 4
+            or dims is None
+            or sorted(d % rank for d in dims) != [2, 3]
+            or mean.kwargs.get("dtype") is not None
+        ):
+            continue
+        with graph.inserting_before(mean):
+            pool = graph.call_function(
+                aten.adaptive_avg_pool2d.default, (source, [1, 1])
+            )
+            result = graph.call_function(
+                aten.reshape.default, (pool, list(mean.shape))
+            )
+        for node in (pool, result):
+            node.meta["dtype"] = mean.meta.get("dtype")
+            propagate_shape(node, model)
+        mean.replace_all_uses_with(result)
+        graph.erase_node(mean)
+    graph.lint()
+    model.recompile()
+    return model
+
+
+def fold_constant_selects(model: GraphModule) -> GraphModule:
+    """Replace each ``where`` whose condition is a constant of the model
+    holding one value throughout (rwkv7's decode cumprod of one element,
+    ``where(ones(1, 1), x, 1)``) by the side it picks, expanded to the
+    result's shape if it broadcasts and cast to its dtype: exact, and no
+    instruction.  VectorE selects by a tile condition only, so a
+    one-element one would not be built otherwise."""
+    graph = model.graph
+    for node in list(graph.nodes):
+        if node.target not in WHERES:
+            continue
+        condition = node.args[0]
+        if not isinstance(condition, Node) or condition.op != "get_attr":
+            continue
+        value = constant_value(model, condition)
+        if isinstance(value, FakeTensor) or value.numel() == 0:
+            continue
+        held = bool(value.flatten()[0])
+        if not bool((value.bool() == held).all()):
+            continue
+        side = node.args[1] if held else node.args[2]
+        shape = list(node.value.shape)
+        dtype = node.value.dtype
+        with graph.inserting_before(node):
+            if not isinstance(side, Node):
+                side = graph.call_function(
+                    aten.full.default, (shape, side), {"dtype": dtype}
+                )
+                propagate_shape(side, model)
+            if list(side.value.shape) != shape:
+                side = graph.call_function(aten.expand.default, (side, shape))
+                propagate_shape(side, model)
+            if side.value.dtype != dtype:
+                side = graph.call_function(
+                    aten._to_copy.default, (side,), {"dtype": dtype}
+                )
+                propagate_shape(side, model)
+        node.replace_all_uses_with(side)
+        graph.erase_node(node)
+    graph.eliminate_dead_code()
+    graph.lint()
+    model.recompile()
+    return model
+
+
+def _quantized_fill(
+    model: GraphModule, quantize: Node, fill
+) -> Optional[float]:
+    """The value per-tensor quantize ``quantize`` makes of the number
+    ``fill``, computed by the op itself; None for a quantize of more than
+    one constant scale per tensor."""
+    args = list(quantize.args) + [None] * (8 - len(quantize.args))
+    if any(args[i] is not None for i in QUANTIZE_EXTRAS):
+        return None
+    scale, table = args[1], args[5]
+    constants = []
+    for arg in (scale, table):
+        if arg is None:
+            constants.append(None)
+            continue
+        if not isinstance(arg, Node) or arg.op != "get_attr":
+            return None
+        value = constant_value(model, arg)
+        if isinstance(value, FakeTensor):
+            return None
+        constants.append(value)
+    if constants[0].numel() != 1:
+        return None
+    source = quantize.args[0].value
+    number = torch.full((1,), fill, dtype=source.dtype, device=source.device)
+    made = QUANTIZE(number, constants[0], qmap=constants[1])
+    return made.item()
+
+
+def pads_after_quantizes(model: GraphModule) -> GraphModule:
+    """Move a constant pad below each per-tensor quantize reading it:
+    ``quantize(pad(x, v))`` becomes ``pad(quantize(x), quantize(v))``,
+    exact, since a quantize treats each element alone.  The pad then ends
+    its kernel's chain, which the writer builds as a fill and a window
+    (nemotron-asr's FP8 subsampling: a width pad, then the depthwise
+    conv's input quantize); a pad read elsewhere too is kept for those
+    readers."""
+    graph = model.graph
+    for node in list(graph.nodes):
+        if node.target is not QUANTIZE:
+            continue
+        pad = node.args[0]
+        if not isinstance(pad, Node) or pad.target is not PAD:
+            continue
+        fill = get_arg_value(pad, 2, "value", 0.0)
+        made = _quantized_fill(model, node, fill)
+        if made is None:
+            continue
+        node.replace_input_with(pad, pad.args[0])
+        propagate_shape(node, model)
+        with graph.inserting_after(node):
+            moved = graph.call_function(PAD, (node, pad.args[1], made))
+        node.replace_all_uses_with(moved, lambda user: user is not moved)
+        moved.meta["dtype"] = node.meta.get("dtype")
+        propagate_shape(moved, model)
+        if not pad.users:
+            graph.erase_node(pad)
+    graph.lint()
+    model.recompile()
+    return model
+
+
+def longest_row(node: Node, partition_bytes: int) -> int:
+    """How many elements may one row of row op ``node`` -- a softmax or a
+    reduction over the last dim, which holds its row whole on its
+    partition -- take, of a partition's ``partition_bytes``?  As many as the
+    writer's tiles for it fit (``plan/chunks.row_op_tiles``): a reduction's
+    input in its slots (its result is one column); a softmax's input, its
+    result and its float32 exponentials, each in its slots.
+    ``transform()`` asks it before any tile search, since cutting a row
+    changes the graph the search sees."""
+    row_bytes = node.args[0].value.dtype.itemsize
+    if node.target in SOFTMAX_OPS:
+        row_bytes += node.value.dtype.itemsize + FLOAT32.itemsize
+    return partition_bytes // (ROW_SLOTS * row_bytes)
+
+
+def _row_chunk(node: Node, cols: int, longest: int) -> int:
+    """How many elements does each chunk of a row of ``cols`` elements take
+    when row op ``node`` holds at most ``longest`` of them at once?  The
+    largest divisor of ``cols`` up to ``longest``.
+
+    Raises:
+        NotImplementedError: The chunks are more than ``longest``, so a
+            row of the chunks' results is too long as well.
+    """
+    chunk = next(d for d in range(longest, 0, -1) if cols % d == 0)
+    if cols // chunk > longest:
+        raise NotImplementedError(
+            f"{node.name}: a row of {cols} elements, which no chunk of at "
+            f"most {longest} elements cuts into at most {longest} chunks"
+        )
+    return chunk
+
+
+def _chunk_emitter(model: GraphModule, node: Node):
+    """``emit(target, *args, **kwargs)``: a node inserted before ``node``,
+    with ``node``'s meta but its own value."""
+
+    def emit(target, *args, **kwargs):
+        with model.graph.inserting_before(node):
+            made = model.graph.call_function(target, args, kwargs)
+        made.meta.update(
+            {k: v for k, v in node.meta.items() if k not in ("val", "dtype")}
+        )
+        propagate_shape(made, model)
+        return made
+
+    return emit
+
+
+def _reduce_in_chunks(node: Node, chunk: int, emit) -> Node:
+    """Reduction ``node`` over the last dim of its input, each ``chunk``
+    elements of a row reduced first, then the chunks' results: a mean of
+    equal chunks is the mean of their means.  A sum or mean given a
+    ``dtype`` converts its row to it first; one of a lower-precision float
+    row runs in float32 and rounds its result once to its dtype, as
+    torch's does."""
+    source = node.args[0]
+    *lead, cols = source.shape
+    count = cols // chunk
+    rows = emit(aten.reshape.default, source, [*lead, count, chunk])
+    wanted = node.kwargs.get("dtype")
+    if wanted is not None:
+        # A sum or mean given a dtype converts its input to it first.
+        rows = emit(aten._to_copy.default, rows, dtype=wanted)
+    stored = rows.value.dtype
+    if (
+        node.target in SUMMING_REDUCTIONS
+        and stored.is_floating_point
+        and stored != FLOAT32
+    ):
+        rows = emit(aten._to_copy.default, rows, dtype=FLOAT32)
+    partial = emit(node.target, rows, [-1], True)
+    partial = emit(aten.reshape.default, partial, [*lead, count])
+    result = emit(node.target, partial, [-1], keeps_dims(node))
+    if result.value.dtype != node.value.dtype:
+        result = emit(aten._to_copy.default, result, dtype=node.value.dtype)
+    return result
+
+
+def _softmax_in_chunks(node: Node, chunk: int, emit) -> Node:
+    """Softmax or log-softmax ``node`` over the last dim of its input, each
+    ``chunk`` elements of a row at once, in float32: one pass over the row
+    takes each chunk's max ``m_c`` and sum of ``exp(x - m_c)`` ``l_c``
+    (ScalarE's ``activation`` summing as it writes); the row's max is ``M =
+    max m_c`` and its sum ``L = sum_c l_c exp(m_c - M)``; a second pass
+    writes ``exp(x - M) / L``, or ``x - (M + log L)``.  A low-precision row
+    is read as it is stored, each op taking it with a float32 operand
+    widening it, as a cast to float32 would.
+
+    Raises:
+        NotImplementedError: A softmax of a half-precision input into
+            float32 (``half_to_float``).
+    """
+    source = node.args[0]
+    # ``softmax.int`` takes a dtype there, the others ``half_to_float``.
+    half_to_float = node.target in HALF_TO_FLOAT and node.args[2]
+    if half_to_float:
+        raise NotImplementedError(
+            f"{node.name}: a softmax of a half-precision row into float32"
+        )
+    *lead, cols = source.shape
+    count = cols // chunk
+    dtype = node.value.dtype
+    rows = emit(aten.reshape.default, source, [*lead, count, chunk])
+    # A max is exact in any dtype.
+    tops = emit(aten.amax.default, rows, [-1], True)
+    if source.value.dtype != FLOAT32:
+        tops = emit(aten._to_copy.default, tops, dtype=FLOAT32)
+    # A chunk of -inf alone (a masked span) takes the least float32 as its
+    # max, so its exponentials and its weight in the row's sum are 0, not
+    # NaN.
+    tops = emit(aten.clamp.default, tops, LEAST_FLOAT32)
+    shifted = emit(aten.add.Tensor, rows, emit(aten.mul.Tensor, tops, -1.0))
+    exps = emit(aten.exp.default, shifted)
+    sums = emit(aten.sum.dim_IntList, exps, [-1], True)
+    sums = emit(aten.reshape.default, sums, [*lead, count])
+    tops = emit(aten.reshape.default, tops, [*lead, count])
+    top = emit(aten.amax.default, tops, [-1], True)
+    scales = emit(aten.exp.default, emit(aten.sub.Tensor, tops, top))
+    total = emit(
+        aten.sum.dim_IntList, emit(aten.mul.Tensor, sums, scales), [-1], True
+    )
+    if node.target is aten._log_softmax.default:
+        shift = emit(aten.add.Tensor, top, emit(aten.log.default, total))
+        result = emit(aten.sub.Tensor, source, shift)
+    else:
+        exps = emit(aten.exp.default, emit(aten.sub.Tensor, source, top))
+        result = emit(aten.div.Tensor, exps, total)
+    if dtype != FLOAT32:
+        result = emit(aten._to_copy.default, result, dtype=dtype)
+    return result
+
+
+def split_long_rows(model: GraphModule, partition_bytes: int) -> GraphModule:
+    """Restate each reduction over the last dim (a sum, mean, max or min,
+    ``CHUNKED_REDUCTIONS``) and each softmax or log-softmax whose rows are
+    longer than a partition of ``partition_bytes`` holds (``longest_row``)
+    -- a language model's loss over its vocabulary -- over its rows cut
+    into equal chunks of at most that many (``_row_chunk``): a reduction
+    reduces each chunk, then the chunks' results (``_reduce_in_chunks``);
+    a softmax reads its row twice and writes it once
+    (``_softmax_in_chunks``).  A row op holds its row whole on its
+    partition, which a longer row outgrows."""
+    graph = model.graph
+    for node in list(graph.nodes):
+        if node.op != "call_function" or not _is_tensor(node.args[0]):
+            continue
+        if node.target in SOFTMAX_OPS:
+            rewrite = _softmax_in_chunks
+        elif node.target in CHUNKED_REDUCTIONS:
+            rewrite = _reduce_in_chunks
+        else:
+            continue
+        shape = tuple(node.args[0].shape)
+        rank = len(shape)
+        longest = longest_row(node, partition_bytes)
+        if not shape or shape[-1] <= longest:
+            continue
+        if node.target in SOFTMAX_OPS:
+            last = node.args[1] % rank == rank - 1
+        else:
+            last = reduced_dims(node, rank) == [rank - 1]
+        if not last:
+            continue
+        chunk = _row_chunk(node, shape[-1], longest)
+        result = rewrite(node, chunk, _chunk_emitter(model, node))
+        result.meta["dtype"] = node.meta.get("dtype")
+        node.replace_all_uses_with(result)
+        graph.erase_node(node)
+    graph.lint()
+    model.recompile()
+    return model
+
+
+def keep_reduced_dims(model: GraphModule) -> GraphModule:
+    """Restate each reduction that drops the dims it reduces (a sum, mean,
+    max, min, product or ``any`` with ``keepdim`` false) as the one keeping
+    them, at size 1, viewed as the result without them: VectorE writes one
+    value per row of its operand, so the kept dims lay the result out as it
+    is computed, and the view moves no element in HBM.  A reduction of
+    every element, which names no dim, is left as it is."""
+    graph = model.graph
+    for node in list(graph.nodes):
+        if node.op != "call_function" or node.target is SDPA:
+            continue
+        schema = getattr(node.target, "_schema", None)
+        if schema is None or op_name(node) not in REDUCTION_OP_NAMES:
+            continue
+        names = [a.name for a in schema.arguments]
+        if "keepdim" not in names or "dim" not in names or keeps_dims(node):
+            continue
+        dims = get_arg_value(node, names.index("dim"), "dim", None)
+        if dims is None or dims == []:
+            continue
+        args, kwargs = list(node.args), dict(node.kwargs)
+        position = names.index("keepdim")
+        if position < len(args):
+            args[position] = True
+        else:
+            kwargs["keepdim"] = True
+        shape = list(node.value.shape)
+        with graph.inserting_before(node):
+            kept = graph.call_function(node.target, tuple(args), kwargs)
+            kept.meta.update(node.meta)
+            propagate_shape(kept, model)
+            view = graph.call_function(aten.view.default, (kept, shape))
+            view.meta.update(node.meta)
+            propagate_shape(view, model)
+        node.replace_all_uses_with(view)
+        graph.erase_node(node)
+    graph.lint()
+    model.recompile()
+    return model
+
+
+def float64_as_float32(model: GraphModule) -> None:
+    """Store every float64 constant of ``model`` as float32: no Trainium
+    engine holds float64, so the values the graph computes from one (a
+    timestep embedding's frequencies times a time) run in float32, each
+    constant rounded once to float32.  Every read of one constant takes its
+    one copy, and the ops after it take their new dtypes.
+
+    Raises:
+        NotImplementedError: A float64 buffer holds state
+            (``state_buffers``), which a compile-time copy would cut off
+            from its writes.
+    """
+    graph = model.graph
+    state = state_buffers(model)
+    copies = {}
+    for node in list(graph.nodes):
+        value = getattr(node, "value", None)
+        if node.op != "get_attr" or not isinstance(value, torch.Tensor):
+            continue
+        if value.dtype != torch.float64:
+            continue
+        if node.target in state:
+            raise NotImplementedError(
+                f"{node.target}: float64 state, which no Trainium engine "
+                "holds"
+            )
+        if node.target not in copies:
+            narrow = constant_value(model, node).to(torch.float32)
+            with graph.inserting_before(node):
+                new = create_getattr_from_value(
+                    model, graph, f"{node.name}_float32", narrow
+                )
+            set_node_value(new, narrow)
+            new.meta["dtype"] = node.meta.get("dtype")
+            copies[node.target] = new
+        node.replace_all_uses_with(copies[node.target])
+        graph.erase_node(node)
+    if not copies:
+        return
+    for node in graph.nodes:
+        if node.op == "call_function":
+            propagate_shape(node, model)
+    graph.lint()
+    model.recompile()
+
+
+def _group_swap(dims: Perm) -> Optional[Tuple[int, int, int]]:
+    """``(lead, cut, rank)`` when permute ``dims`` keeps its first ``lead``
+    dims and swaps the two groups of source dims ``lead:cut`` and
+    ``cut:rank``, each kept in order, its innermost dim moving: the swap of
+    the last two dims of the source regrouped to ``[..., A, B]``.  None for
+    any other permute and for one that is that swap already."""
+    rank = len(dims)
+    lead = 0
+    while lead < rank and dims[lead] == lead:
+        lead += 1
+    rest = dims[lead:]
+    if len(rest) < 2:
+        return None
+    cut = rest[0]
+    expected = list(range(cut, rank)) + list(range(lead, cut))
+    if list(rest) != expected or cut == lead:
+        return None
+    if rank - lead == 2:
+        return None
+    return lead, cut, rank
+
+
+def permutes_as_swaps(model: GraphModule) -> GraphModule:
+    """Restate each permute that swaps two groups of dims and moves the
+    innermost one (a feature map's ``(0, 2, 3, 1)`` to channels-last, or
+    back) as a regrouping view, a swap of the last two dims and a view
+    to its shape: the swap is the relayout TensorE runs in a kernel
+    (``plan.base``), where the permute as written moves more than two dims
+    of a tile and stays a host statement."""
+    graph = model.graph
+    for node in list(graph.nodes):
+        if node.target is not aten.permute.default or STORED_AS in node.meta:
+            # A constant's view asking for its stored form is the layout
+            # decision's (``decide_stored_layouts``), not a relayout.
+            continue
+        dims = tuple(d % len(node.args[1]) for d in node.args[1])
+        swap = _group_swap(dims)
+        if swap is None:
+            continue
+        lead, cut, rank = swap
+        source = node.args[0]
+        shape = list(source.value.shape)
+        grouped = shape[:lead] + [
+            math.prod(shape[lead:cut]),
+            math.prod(shape[cut:rank]),
+        ]
+        with graph.inserting_before(node):
+            regrouped = graph.call_function(
+                aten.reshape.default, (source, grouped)
+            )
+            propagate_shape(regrouped, model)
+            swapped = graph.call_function(
+                aten.permute.default, (regrouped, _swapped(len(grouped)))
+            )
+            propagate_shape(swapped, model)
+            view = graph.call_function(
+                aten.reshape.default, (swapped, list(node.value.shape))
+            )
+            propagate_shape(view, model)
+        for new in (regrouped, swapped, view):
+            new.meta["dtype"] = node.meta.get("dtype")
+        node.replace_all_uses_with(view)
+        graph.erase_node(node)
+    graph.lint()
+    model.recompile()
+    return model
+
+
+def drop_contiguous_clones(model: GraphModule) -> GraphModule:
+    """Read each ``clone`` of a computed value regrouped only by views
+    (``VIEW_OPS``) as that value: on chip every computed value is a fresh
+    contiguous buffer, and the graph is functional, so neither is written
+    after and the clone only copied the data (a lowered ``einsum``'s
+    ``contiguous()``).  A clone reading through a permute, an expand or a
+    slice stays (it lays the data out anew), and so does one of a model
+    input, a constant, a state buffer or an in-place write: a write to the
+    buffer after it would change what the clone holds."""
+    graph = model.graph
+    for clone in list(graph.nodes):
+        if clone.target is not aten.clone.default:
+            continue
+        if clone.kwargs.get("memory_format") not in (
+            None,
+            torch.contiguous_format,
+        ):
+            continue
+        source = clone.args[0]
+        root = source
+        while root.op == "call_function" and root.target in VIEW_OPS:
+            root = root.args[0]
+        if (
+            root.op != "call_function"
+            or root.target in SHAPE_OPS | DIM_OPS
+            or getattr(root.target, "_schema", None) is None
+            or root.target._schema.is_mutable
+        ):
+            continue
+        clone.replace_all_uses_with(source)
+        graph.erase_node(clone)
+    graph.lint()
+    model.recompile()
+    return model
+
+
+# The softmax ops ``fold_softmax_cats`` restates.
+SOFTMAXES = (aten.softmax.int, aten._softmax.default)
+
+
+def _last_dim(node: Node, dim) -> bool:
+    """Whether ``dim`` of ``node``'s value is its last."""
+    rank = node.value.dim()
+    return isinstance(dim, int) and dim % rank == rank - 1
+
+
+def _softmax_of_cat(cat: Node):
+    """``(softmax, slices)`` when ``cat`` joins two pieces along the last
+    dim, the second one column wide, a softmax over that dim reads it (or
+    ``cat - amax(cat)``), and the softmax is read only through slices
+    keeping the first piece's columns; else None (``fold_softmax_cats``)."""
+    pieces, dim = cat.args[0], cat.args[1] if len(cat.args) > 1 else 0
+    if len(pieces) != 2 or not _last_dim(cat, dim):
+        return None
+    if pieces[1].value.shape[-1] != 1:
+        return None
+    users = list(cat.users)
+    softmax = users[0] if len(users) == 1 else None
+    if len(users) == 2:
+        amax = next((u for u in users if u.target is aten.amax.default), None)
+        sub = next((u for u in users if u.target is aten.sub.Tensor), None)
+        if (
+            amax is None
+            or sub is None
+            or sub.args != (cat, amax)
+            or list(amax.args[1]) not in ([-1], [cat.value.dim() - 1])
+            or not (len(amax.args) > 2 and amax.args[2])
+            or len(sub.users) != 1
+        ):
+            return None
+        softmax = next(iter(sub.users))
+    if softmax is None or softmax.target not in SOFTMAXES:
+        return None
+    # ``_softmax``'s third argument asks for a float32 result of a half
+    # input; ``softmax.int``'s is a dtype, which must keep the input's.
+    extra = softmax.args[2] if len(softmax.args) > 2 else None
+    if extra not in (None, False, softmax.args[0].value.dtype):
+        return None
+    if not _last_dim(softmax, softmax.args[1]):
+        return None
+    width, total = pieces[0].value.shape[-1], cat.value.shape[-1]
+    slices = list(softmax.users)
+    for read in slices:
+        if read.target is not aten.slice.Tensor:
+            return None
+        start, end = (list(read.args[2:4]) + [0, total])[:2]
+        end = end + total if end < 0 else min(end, total)
+        if (
+            not _last_dim(softmax, read.args[1])
+            or (start, end) != (0, width)
+            or (len(read.args) > 4 and read.args[4] != 1)
+        ):
+            return None
+    return softmax, slices
+
+
+def fold_softmax_cats(model: GraphModule) -> GraphModule:
+    """Restate a softmax over ``cat([x, y])`` along its last dim, ``y`` one
+    column, read back only on ``x``'s columns (gpt-oss's attention sinks:
+    one more logit per row, dropped after the softmax), without the cat:
+    with ``m`` the larger of ``y`` and the row's maximum of ``x``, the
+    result is ``exp(x - m)`` over the row's sum of ``exp(x - m)`` plus
+    ``exp(y - m)``.  A cat is no Trainium kernel's op, so the cat stayed a
+    host statement copying every score; the restated ops are row ops and
+    elementwise ops one kernel runs."""
+    graph = model.graph
+
+    def call(target, *args):
+        node = graph.call_function(target, args)
+        propagate_shape(node, model)
+        return node
+
+    for cat in list(graph.nodes):
+        if cat.target is not aten.cat.default:
+            continue
+        found = _softmax_of_cat(cat)
+        if found is None:
+            continue
+        softmax, slices = found
+        x, y = cat.args[0]
+        with graph.inserting_before(softmax):
+            # With a = max(x) and d = y - a along the rows, the larger
+            # maximum is a + relu(d): x - m = (x - a) - relu(d) and
+            # y - m = d - relu(d), each operand read once.
+            peak = call(aten.amax.default, x, [-1], True)
+            gap = call(aten.sub.Tensor, y, peak)
+            lift = call(aten.relu.default, gap)
+            numerator = call(
+                aten.exp.default,
+                call(aten.sub.Tensor, call(aten.sub.Tensor, x, peak), lift),
+            )
+            extra = call(aten.exp.default, call(aten.sub.Tensor, gap, lift))
+            total = call(
+                aten.add.Tensor,
+                call(aten.sum.dim_IntList, numerator, [-1], True),
+                extra,
+            )
+            result = call(aten.div.Tensor, numerator, total)
+        for read in slices:
+            read.replace_all_uses_with(result)
+    graph.eliminate_dead_code()
+    graph.lint()
+    model.recompile()
+    return model
+
+
+def _cat_pieces(node: Node) -> Optional[List[Node]]:
+    """The pieces ``node`` joins along its last dim, in order: a ``cat``'s,
+    or the values a chain of ``slice_scatter``s writes over the whole last
+    dim of a base it then fully overwrites (HF's ``new_empty`` filled part
+    by part); None for any other node."""
+    width = node.value.shape[-1]
+    if node.target is aten.cat.default:
+        dim = node.args[1] if len(node.args) > 1 else 0
+        return list(node.args[0]) if _last_dim(node, dim) else None
+    spans = []
+    while node.target is aten.slice_scatter.default:
+        base, piece, dim, start, end = (list(node.args) + [0, 0, None])[:5]
+        step = node.args[5] if len(node.args) > 5 else 1
+        if not _last_dim(base, dim) or step != 1:
+            return None
+        end = width if end is None or end > width else end
+        if end - start != piece.value.shape[-1]:
+            return None
+        spans.append((start, end, piece))
+        node = base
+    spans.sort(key=lambda span: span[0])
+    if not spans or spans[0][0] != 0 or spans[-1][1] != width:
+        return None
+    if any(a[1] != b[0] for a, b in zip(spans, spans[1:])):
+        return None
+    return [piece for _, _, piece in spans]
+
+
+def _unpadded_contraction(activation: Node, weight: Node):
+    """A matmul's operands without the zero padding of their contraction
+    that ``pad_matrix_op_dimensions`` added (the activation's last dim and
+    the weight's second-last, padded alike at their ends); the operands as
+    they are when not padded so."""
+    pad = aten.constant_pad_nd.default
+    if activation.target is not pad or weight.target is not pad:
+        return activation, weight
+    a_pad, w_pad = list(activation.args[1]), list(weight.args[1])
+    fills = [n.args[2] if len(n.args) > 2 else 0 for n in (activation, weight)]
+    if (
+        len(a_pad) != 2
+        or a_pad[0] != 0
+        or w_pad != [0, 0, 0, a_pad[1]]
+        or any(fill != 0 for fill in fills)
+    ):
+        return activation, weight
+    return activation.args[0], weight.args[0]
+
+
+def _piece_product(call, window, piece, rank):
+    """``window @ pieceᵀ`` (``split_matmuls_over_cats``); a 4-d piece
+    expanded from one head, read by a window of one row per head, as one
+    matmul of the heads' rows by the piece: ``[b, h, 1, k] @ [b, 1, k, n]``
+    computed as ``[b, 1, h, k] @ [b, 1, k, n]``."""
+    shared = (
+        rank == 4
+        and piece.target is aten.expand.default
+        and piece.args[0].value.shape[1] == 1
+        and window.value.shape[2] == 1
+    )
+    if not shared:
+        turned = call(aten.permute.default, piece, last_two_swapped(rank))
+        return call(aten.matmul.default, window, turned)
+    batch, heads, _, depth = window.value.shape
+    rows = call(aten.reshape.default, window, [batch, 1, heads, depth])
+    source = piece.args[0]
+    turned = call(aten.permute.default, source, last_two_swapped(rank))
+    product = call(aten.matmul.default, rows, turned)
+    return call(
+        aten.reshape.default,
+        product,
+        [batch, heads, 1, product.value.shape[-1]],
+    )
+
+
+def split_matmuls_over_cats(model: GraphModule) -> GraphModule:
+    """Restate a matmul of one row per head (a decode step's query) whose
+    weight is the transpose of pieces joined along the contraction
+    (``_cat_pieces``: MLA's key, its no-rotary part and its shared rotary
+    part) as the sum of one matmul per piece, each reading the
+    activation's window of the piece's contraction (the contraction's
+    padding to the PE array dropped: each piece is padded by its own
+    load).  A piece shared by every head (an ``expand`` of one head) is one
+    matmul of the heads' rows by it.  The joined key is no Trainium
+    kernel's op (a cat, a ``slice_scatter``), so it was built on the host,
+    copying every key; with many rows per head the extra matmul and the
+    add of the scores cost more than that copy, so the matmul stays."""
+    graph = model.graph
+
+    def call(target, *args):
+        node = graph.call_function(target, args)
+        propagate_shape(node, model)
+        return node
+
+    for matmul in list(graph.nodes):
+        if matmul.target is not aten.matmul.default:
+            continue
+        activation, weight = _unpadded_contraction(*matmul.args[:2])
+        if not swaps_last_two_dims(weight):
+            continue
+        if activation.value.shape[-2] != 1:
+            # Each piece is a matmul of its own and an add of the scores:
+            # cheaper than the host's copy only for one row per head.
+            continue
+        pieces = _cat_pieces(weight.args[0])
+        if pieces is None or len(pieces) < 2:
+            continue
+        rank = len(weight.args[0].value.shape)
+        with graph.inserting_before(matmul):
+            total, start = None, 0
+            for piece in pieces:
+                width = piece.value.shape[-1]
+                window = call(
+                    aten.slice.Tensor, activation, -1, start, start + width
+                )
+                product = _piece_product(call, window, piece, rank)
+                total = (
+                    product
+                    if total is None
+                    else call(aten.add.Tensor, total, product)
+                )
+                start += width
+        matmul.replace_all_uses_with(total)
+    graph.eliminate_dead_code()
+    graph.lint()
+    model.recompile()
+    return model
+
+
+def casts_as_products(model: GraphModule) -> GraphModule:
+    """Restate each cast of an integer or boolean tensor to a float type
+    that only GEMMs read as the tensor times one (float32, as torch
+    promotes it), cast on to the target type when that is narrower: a
+    product is an engine's op, which a kernel runs and fusion joins to its
+    producer or reader, while a cast from an integer type is no compute op
+    and stayed a host statement (the one-hot masks the counting sort and
+    the routers multiply).  Exact for integers below ``2**24``, as every
+    value an engine holds is."""
+    graph = model.graph
+    for cast in list(graph.nodes):
+        if cast.target is not aten._to_copy.default:
+            continue
+        source = cast.args[0]
+        value, result = getattr(source, "value", None), cast.value
+        if not isinstance(value, torch.Tensor) or value.numel() <= 1:
+            continue
+        if value.dtype.is_floating_point or not result.dtype.is_floating_point:
+            continue
+        if set(cast.kwargs) - {"dtype"}:
+            continue
+        if not all(is_linear(u) or is_matmul(u) for u in cast.users):
+            # A product feeding a chain of vector ops (a reduction of the
+            # mask) is not one the writer builds yet.
+            continue
+        with graph.inserting_before(cast):
+            product = graph.call_function(aten.mul.Tensor, (source, 1.0))
+            propagate_shape(product, model)
+            if result.dtype != torch.float32:
+                product = graph.call_function(
+                    aten._to_copy.default, (product,), {"dtype": result.dtype}
+                )
+                propagate_shape(product, model)
+        cast.replace_all_uses_with(product)
+        graph.erase_node(cast)
+    graph.lint()
+    model.recompile()
+    return model
+
+
+def transform_layouts(
+    model: GraphModule, kmajor: bool, partition_bytes: int
+) -> GraphModule:
+    """Trainium's ``Backend.transform``: its float64 constants stored as
+    float32, a clone of a contiguous computed value read as that value, a select
+    by a constant condition folded to its side, a pad moved below the quantize
+    reading it, a softmax over a cat read back on its first piece restated
+    without the cat, a decode step's matmul by a transposed joined key a sum
+    over its pieces, a cast of an integer tensor read only by GEMMs a product by
+    one, its reductions and softmaxes over rows longer than a partition of
+    ``partition_bytes`` holds over chunks of them (``split_long_rows``), every
+    reduction keeping its reduced dims, no grouped conv but depthwise ones,
+    every dense ``conv1d`` a ``conv2d`` of one row, every conv whose windows
+    tile its input a GEMM, every mean of a map over its positions a global
+    average pool, a stem's kernel rows folded onto its channels, every dense
+    conv's weight contraction-major, then, given ``kmajor``
+    (``TrainiumConfig.kmajor_activations``), the activations K-major
+    (``normalize_activation_layout``), and each permute swapping two groups of
+    dims a swap of the last two (``permutes_as_swaps``)."""
+    float64_as_float32(model)
+    drop_contiguous_clones(model)
+    fold_constant_selects(model)
+    pads_after_quantizes(model)
+    fold_softmax_cats(model)
+    split_matmuls_over_cats(model)
+    casts_as_products(model)
+    split_long_rows(model, partition_bytes)
+    keep_reduced_dims(model)
+    refuse_grouped_convs(model)
     conv1d_as_conv2d(model)
     patch_convs_as_gemms(model)
-    pad_conv_channels(model)
+    spatial_means_as_pools(model)
+    fold_kernel_rows(model)
     store_conv_weights(model)
     if kmajor:
         normalize_activation_layout(model)
+    permutes_as_swaps(model)
     return model

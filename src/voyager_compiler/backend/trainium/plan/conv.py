@@ -39,7 +39,7 @@ from voyager_compiler.ops import is_conv2d
 from voyager_compiler.shape_prop import get_arg_value
 
 from ..cost.gemm import EVICT_GROUP, PRODUCT_GROUP, RESULTS
-from ..hardware import ACCUMULATORS, LOCAL, SRAM
+from ..hardware import ACCUMULATORS, LOCAL, SRAM, output_slices
 from ..ops import CONTRACTION_MAJOR_CONV
 from .base import TrainiumPlanner, as_regions
 from .chunks import F32, chain_ops, chain_tiles, scratch_regions
@@ -56,15 +56,6 @@ def conv_window(conv):
         _pair(get_arg_value(conv, 4, "padding", 0)),
         _pair(get_arg_value(conv, 5, "dilation", 1)),
     )
-
-
-def output_slices(rows, cols, free):
-    """``(row, rows)`` of each slice of an output tile of ``rows`` rows of
-    ``cols`` positions: as many whole rows as a PSUM bank of ``free``
-    columns holds, so a slice's input windows are one access pattern of
-    rows and columns."""
-    per = max(1, free // cols)
-    return [(row, min(per, rows - row)) for row in range(0, rows, per)]
 
 
 class TrainiumConvPlanner(TrainiumMatrixPlanner):
