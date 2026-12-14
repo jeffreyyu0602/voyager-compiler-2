@@ -20,6 +20,7 @@ from voyager_compiler.codegen.iteration_space import loop_anchor
 from voyager_compiler.codegen.node_info import (
     BLOCK_QUANTIZE_OP_NAMES,
     PERMUTE_OP_NAMES,
+    commutes_with_views,
     inverse_permutation,
     is_broadcast_op,
     is_computed_from_no_input,
@@ -449,6 +450,7 @@ class LoadMove:
 
 
 _PERMUTE = torch.ops.aten.permute.default
+_RESHAPE = torch.ops.aten.reshape.default
 _REPEAT = torch.ops.aten.repeat.default
 _VIEW = torch.ops.aten.view.default
 
@@ -471,59 +473,139 @@ class StoreMove:
     permutation: tuple
 
 
-def _sink_permutes(kernel):
-    """Move each permute of a value the kernel computes behind the
-    elementwise ops that lead from it to a result, so that it ends the
-    result's chain of moves (``store_moves``): an elementwise op computes
-    each element alike in any dim order.  An op on the way has one operand
-    of more than one element, and every value on the way has one reader;
-    an op with another such operand would need that operand permuted too,
-    and keeps the permute ahead of it, where a pass computes it.
-    """
-    output = next(n for n in kernel.graph.nodes if n.op == "output")
-
-    def tensor_operands(op):
-        return [
+def _permuted_cone(kernel, permutes):
+    """The ops ``_sink_permutes`` moves ``permutes``, permutes of one order,
+    behind, in graph order: every op reading one of them or of these ops,
+    each a slice of one or an elementwise op whose other operands of more
+    than one element are kernel inputs of its rank, which their loads
+    permute back (``commutes_with_views``).  ``None`` when another op reads
+    one, or a permute is a kernel result."""
+    if set(permutes) & set(kernel.results):
+        return None
+    rank = len(kernel.shapes[permutes[0]])
+    members, cone = set(permutes), []
+    for node in kernel.graph.nodes:
+        if node.op != "call_function" or not (
+            set(node.all_input_nodes) & members
+        ):
+            continue
+        others = [
             arg
-            for arg in op.all_input_nodes
-            if math.prod(kernel.shapes[arg]) > 1
+            for arg in node.all_input_nodes
+            if arg not in members and math.prod(kernel.shapes[arg]) > 1
         ]
+        inputs_beside = all(
+            arg.op == "placeholder"
+            and arg not in kernel.whole
+            and len(kernel.shapes[arg]) == rank
+            for arg in others
+        )
+        elementwise = is_elementwise_node(node) and (
+            not others or (commutes_with_views(node) and inputs_beside)
+        )
+        if node.target is not _SLICE and not elementwise:
+            return None
+        members.add(node)
+        cone.append(node)
+    return cone
 
-    for position, result in enumerate(list(kernel.results)):
-        if result in kernel.result_pieces:
+
+def _permuted_input(kernel, placeholder, order, ahead_of):
+    """``placeholder`` permuted by ``order``, made ahead of op ``ahead_of``
+    (the cone's first op), or right behind the placeholder when it comes
+    later, so that it stands where the input stood for the cone: a view
+    when the permute moves dims of one element only (``is_view``), which
+    its readers read where the input is kept."""
+    value = placeholder.value.permute(order)
+    moved = [d for d in order if placeholder.value.shape[d] > 1]
+    target, shape = _PERMUTE, list(order)
+    if moved == sorted(moved):
+        target, shape = _VIEW, list(value.shape)
+    position = {node: index for index, node in enumerate(kernel.graph.nodes)}
+    place = kernel.graph.inserting_before(ahead_of)
+    if position[placeholder] > position[ahead_of]:
+        place = kernel.graph.inserting_after(placeholder)
+    with place:
+        made = kernel.graph.call_function(target, (placeholder, shape))
+    _record(kernel, made, value, kernel.logical[placeholder])
+    return made
+
+
+def _sink_permutes(kernel):
+    """Move the permutes of values the kernel computes behind the ops that
+    lead from them to results (``_permuted_cone``), so that they end each
+    result's chain of moves (``store_moves``): an elementwise op computes
+    each element alike in any dim order, a slice of a permuted value is the
+    permuted slice along the dim it holds, and an input another operand
+    reads is permuted back on its load.  The permutes of one order move
+    together, their cones joined (the pieces of a cat each permuted,
+    ``split_at_cat``), else each alone.  The ops then run in the order of
+    the permutes' operands, and a result's store writes its tile through
+    the permute, a piece of a cat at its run of the cat.
+    """
+    by_order = {}
+    for node in kernel.graph.nodes:
+        # A placeholder may carry a permute's name: a host permute's value.
+        if node.op == "call_function" and op_name(node) in PERMUTE_OP_NAMES:
+            order = permutation(node, len(kernel.shapes[node]))
+            by_order.setdefault(tuple(order), []).append(node)
+    for order, permutes in by_order.items():
+        cone = _permuted_cone(kernel, permutes)
+        if cone is not None:
+            _sink(kernel, permutes, cone, list(order))
             continue
-        ops, value = [], result
-        while (
-            value.op == "call_function"
-            and is_elementwise_node(value)
-            and len(tensor_operands(value)) == 1
-            and set(value.users) <= {output, *ops[-1:]}
-            and kernel.results.count(value) == (value is result)
-        ):
-            ops.append(value)
-            value = tensor_operands(value)[0]
-        if (
-            not ops
-            or op_name(value) not in PERMUTE_OP_NAMES
-            or len(value.users) != 1
-            or value in kernel.results
-        ):
+        for permute in permutes:
+            cone = _permuted_cone(kernel, [permute])
+            if cone is not None:
+                _sink(kernel, [permute], cone, list(order))
+
+
+def _sink(kernel, permutes, cone, order):
+    """Move ``permutes``, of dim order ``order``, behind the ops of
+    ``cone`` (``_sink_permutes``) when the cone reaches a result."""
+    if not set(cone) & set(kernel.results):
+        return
+    graph = kernel.graph
+    undo = inverse_permutation(order)
+    members = {*permutes, *cone}
+    # Each input an op reads beside the cone -> the input permuted back.
+    permuted_back = {}
+    for op in cone:
+        if op.target is _SLICE:
+            dim = get_arg_value(op, 1, "dim", 0) % len(order)
+            if len(op.args) > 1:
+                op.update_arg(1, order[dim])
+            else:
+                op.update_kwarg("dim", order[dim])
+        else:
+            for arg in op.all_input_nodes:
+                if arg in members or math.prod(kernel.shapes[arg]) == 1:
+                    continue
+                if arg not in permuted_back:
+                    permuted_back[arg] = _permuted_input(
+                        kernel, arg, undo, cone[0]
+                    )
+                op.replace_input_with(arg, permuted_back[arg])
+        for permute in permutes:
+            op.replace_input_with(permute, permute.args[0])
+        _record(kernel, op, op.value.permute(undo), kernel.logical[op])
+    for position, result in enumerate(kernel.results):
+        if result not in members:
             continue
-        order = permutation(value, len(kernel.shapes[value]))
-        undo = inverse_permutation(order)
-        ops[-1].replace_input_with(value, value.args[0])
-        for op in ops:
-            _record(kernel, op, op.value.permute(undo), kernel.logical[op])
-        with kernel.graph.inserting_after(result):
-            moved = kernel.graph.call_function(_PERMUTE, (result, order))
+        with graph.inserting_after(result):
+            moved = graph.call_function(_PERMUTE, (result, order))
         _record(
             kernel, moved, result.value.permute(order), kernel.logical[result]
         )
         kernel.results[position] = moved
-        output.args = (tuple(kernel.results),)
+        if result in kernel.result_pieces:
+            kernel.result_pieces[moved] = kernel.result_pieces.pop(result)
+    output = next(n for n in graph.nodes if n.op == "output")
+    output.args = (tuple(kernel.results),)
+    for permute in permutes:
         for facts in (kernel.shapes, kernel.dtypes, kernel.logical):
-            facts.pop(value, None)
-        kernel.graph.erase_node(value)
+            facts.pop(permute, None)
+        graph.erase_node(permute)
 
 
 def store_moves(kernel):
@@ -538,10 +620,12 @@ def store_moves(kernel):
     is stored twice from its one tile: the moved result becomes a view of
     it (``shared_output``).  A chain stops at a permute another op of the
     kernel reads, which a pass computes, and is not taken when the value
-    under it is views of a kernel input or of a slice, which the store would
-    read where they are kept (a store through a window of a tile and a
-    permutation is not built: a pass computes the permute), or the result is
-    a piece of a cat (``split_at_cat``), stored at its run of the cat.
+    under it is views of a kernel input, of a stepped slice or of a slice of
+    a slice.  Under a slice of a computed value, the store reads the slice
+    where the value's tile keeps it, through the permutes; the backend's
+    planner decides whether its store can.  A piece of a result
+    (``split_at_cat``) is stored through the permutes to its run of the
+    result, the computed value taking the piece's place.
 
     Returns:
         ``kernel``.
@@ -549,11 +633,10 @@ def store_moves(kernel):
     _sink_permutes(kernel)
     output = next(n for n in kernel.graph.nodes if n.op == "output")
     for position, result in enumerate(list(kernel.results)):
-        if result in kernel.result_pieces:
-            continue
         chain, value = [], result
         while (
-            op_name(value) in PERMUTE_OP_NAMES
+            value.op == "call_function"
+            and op_name(value) in PERMUTE_OP_NAMES
             and set(value.users) <= {output, *chain[-1:]}
             and (value is result or value not in kernel.results)
         ):
@@ -562,6 +645,11 @@ def store_moves(kernel):
         source = value
         while is_view(source):
             source = source.args[0]
+        if is_window(source) and window_step(source) == 1:
+            joined = _joined_windows(kernel, source)
+            if value is source:
+                value = joined
+            source = joined.args[0]
         if not chain or source.op != "call_function" or is_window(source):
             continue
         if value in kernel.results:
@@ -582,12 +670,191 @@ def store_moves(kernel):
             kernel.shapes[result], tuple(inverse_permutation(order))
         )
         kernel.results[position] = value
+        if result in kernel.result_pieces:
+            kernel.result_pieces[value] = kernel.result_pieces.pop(result)
         output.args = (tuple(kernel.results),)
         for node in chain:
             for facts in (kernel.shapes, kernel.dtypes, kernel.logical):
                 facts.pop(node, None)
             kernel.graph.erase_node(node)
     return kernel
+
+
+def _joined_windows(kernel, window):
+    """``window``, a unit-step slice, or the one slice of the value under
+    it that stands for it when it slices a unit-step slice along the same
+    dim: the two windows join into one, which ``window``'s readers read
+    instead.
+
+    Returns:
+        The slice the readers read.
+    """
+    inner = window.args[0]
+    rank = len(kernel.shapes[window])
+    dim = get_arg_value(window, 1, "dim", 0) % rank
+    if (
+        not is_window(inner)
+        or window_step(inner) != 1
+        or get_arg_value(inner, 1, "dim", 0) % rank != dim
+    ):
+        return window
+    start = window_start(inner, kernel.shapes[inner.args[0]][dim])
+    start += window_start(window, kernel.shapes[inner][dim])
+    end = start + kernel.shapes[window][dim]
+    with kernel.graph.inserting_before(window):
+        joined = kernel.graph.call_function(
+            _SLICE, (inner.args[0], dim, start, end)
+        )
+    _record(kernel, joined, window.value, kernel.logical.get(window))
+    _stand_in(kernel, window, joined)
+    erased = [window]
+    if len(inner.users) == 1:
+        # Only ``window`` read the inner window: no pass computes it now.
+        erased.append(inner)
+    for node in erased:
+        for facts in (kernel.shapes, kernel.dtypes, kernel.logical):
+            facts.pop(node, None)
+        kernel.graph.erase_node(node)
+    return joined
+
+
+_PAD = torch.ops.aten.constant_pad_nd.default
+_SHAPED_VIEWS = (
+    torch.ops.aten.view.default,
+    torch.ops.aten.reshape.default,
+    torch.ops.aten._unsafe_view.default,
+)
+
+
+def _hoist_pads(kernel):
+    """Move each pad behind views and permutes of a kernel input's chain of
+    moves ahead of them, when every dim it pads is one they carry whole
+    (``_carried_dim``): the pad commutes with them there, so the input's
+    load pads its block and the views regroup the padded tile (fusion
+    README, Layout ops).  A GEMM operand padded to the PE array behind a
+    head merge, ``pad(x.permute(...).reshape(h, n, d * e).mT)`` padding
+    ``n``, is so loaded.  The views and permutes are each read by the next
+    alone, none is a kernel result, and the pad stays behind a view that
+    regroups a broadcast's copies."""
+    pads = [n for n in kernel.graph.nodes if n.target is _PAD]
+    for pad in pads:
+        if pad in kernel.results:
+            continue
+        ahead, node = [], pad.args[0]
+        # A view regrouping a broadcast's copies ends a repeat run, which
+        # the load reads by block index (``_repeat_run``): the pad stays
+        # behind it.
+        while (
+            node.op == "call_function"
+            and (is_view(node) or node.target is _PERMUTE)
+            and not (is_view(node) and is_broadcast_op(node.args[0]))
+            and node not in kernel.results
+            and len(kernel.readers(node)) == 1
+        ):
+            ahead.append(node)
+            node = node.args[0]
+        if not ahead or not _loaded_from_input(kernel, node):
+            continue
+        widths = get_arg_value(pad, 1, "pad")
+        rank = len(kernel.shapes[pad])
+        # Each padded dim of the pad's operand -> its (before, after) and
+        # the dim it is in each value of ``ahead``, then in ``node``.
+        padded = {}
+        for index in range(len(widths) // 2):
+            sides = widths[2 * index], widths[2 * index + 1]
+            if not any(sides):
+                continue
+            dims = [rank - 1 - index]
+            for step in ahead:
+                dims.append(_carried_dim(kernel, step, dims[-1]))
+                if dims[-1] is None:
+                    break
+            if dims[-1] is None or min(sides) < 0:
+                break
+            padded[tuple(dims)] = sides
+        else:
+            _pad_ahead(kernel, pad, ahead, node, padded)
+
+
+def _loaded_from_input(kernel, node):
+    """Whether ``node`` is a kernel input not passed whole, or a chain of
+    data moves, views, permutes and broadcasts from one."""
+    while node.op == "call_function" and (
+        is_data_move(node)
+        or is_view(node)
+        or node.target is _PERMUTE
+        or is_broadcast_op(node)
+    ):
+        node = node.args[0]
+    return node.op == "placeholder" and node not in kernel.whole
+
+
+def _carried_dim(kernel, step, dim):
+    """The dim of ``step``'s operand that dim ``dim`` of ``step``, a view
+    or a permute, holds whole and alone; ``None`` when a view merges or
+    splits it."""
+    if step.target is _PERMUTE:
+        return permutation(step, len(kernel.shapes[step]))[dim]
+    source, shape = kernel.shapes[step.args[0]], kernel.shapes[step]
+    ahead = math.prod(shape[:dim])
+    for found, size in enumerate(source):
+        if size == shape[dim] and math.prod(source[:found]) == ahead:
+            return found
+    return None
+
+
+def _pad_ahead(kernel, pad, ahead, node, padded):
+    """Rewrite ``pad(ahead(node))`` as ``ahead(pad(node))``: the pad of
+    ``node`` along the dims ``padded`` names (``_hoist_pads``), then the
+    views and permutes of ``ahead`` made again on the padded value, each
+    view's shape grown along the padded dims."""
+    fill = get_arg_value(pad, 2, "value", 0.0)
+    source_rank = len(kernel.shapes[node])
+    widths = [0] * (2 * source_rank)
+    for dims, (before, after) in padded.items():
+        index = source_rank - 1 - dims[-1]
+        widths[2 * index], widths[2 * index + 1] = before, after
+    graph = kernel.graph
+    with graph.inserting_before(ahead[-1]):
+        made = graph.call_function(_PAD, (node, widths, fill))
+    value = torch.ops.aten.constant_pad_nd(node.value, widths, fill)
+    _record(kernel, made, value, kernel.logical[node])
+    for position in range(len(ahead) - 1, -1, -1):
+        step = ahead[position]
+        shape = list(kernel.shapes[step])
+        for dims, (before, after) in padded.items():
+            shape[dims[position]] += before + after
+        if step.target in _SHAPED_VIEWS:
+            args = (made, shape)
+            value = value.reshape(shape)
+        else:
+            args = (made,) + tuple(step.args[1:])
+            value = step.target(value, *step.args[1:])
+        with graph.inserting_before(ahead[0]):
+            made = graph.call_function(step.target, args, dict(step.kwargs))
+        _record(kernel, made, value, kernel.logical[step])
+    _stand_in(kernel, pad, made)
+    for old in [pad] + ahead:
+        for facts in (kernel.shapes, kernel.dtypes, kernel.logical):
+            facts.pop(old, None)
+        graph.erase_node(old)
+
+
+def _stand_in(kernel, old, new):
+    """Have ``new``, a value equal to ``old``, stand for it in ``kernel``:
+    its readers read ``new``, a result or piece of a result ``old`` is
+    (``KernelGraph.result_pieces``) is ``new``, and a loop anchor already
+    chosen (``KernelGraph.loop_anchors``) is ``new``."""
+    old.replace_all_uses_with(new)
+    kernel.results = [
+        new if result is old else result for result in kernel.results
+    ]
+    if old in kernel.result_pieces:
+        kernel.result_pieces[new] = kernel.result_pieces.pop(old)
+    if kernel.chosen_anchors is not None:
+        kernel.chosen_anchors = tuple(
+            new if anchor is old else anchor for anchor in kernel.chosen_anchors
+        )
 
 
 def load_moves(kernel):
@@ -615,6 +882,7 @@ def load_moves(kernel):
         CannotFuse: A chain no one copy does (``_composed_load``), which is
             not built.
     """
+    _hoist_pads(kernel)
     read_whole = {
         kernel.input_reads.get(placeholder, placeholder)
         for placeholder in kernel.inputs
@@ -846,8 +1114,9 @@ def _chain_from(kernel, first, takes):
 def _composed_load(kernel, placeholder, chain, runs):
     """The one load of kernel input ``placeholder`` that does the moves
     ``chain`` (``LoadMove``): the permutes compose into one permutation, the
-    slices into one window of the input with a step per dim, the pads into one
-    fill around it, and the repeat runs (``runs``, as ``_moves_from`` gives
+    slices and the crops of a pad (its negative sides) into one window of the
+    input with a step per dim, the pads into one fill around it, and the
+    repeat runs (``runs``, as ``_moves_from`` gives
     them) into a repeat per dim, read by block index.  A view between two
     moves that only adds or drops dims of one element (``_is_unit_view``)
     is carried through: the load lands the input's dims, a dropped one where
@@ -855,11 +1124,10 @@ def _composed_load(kernel, placeholder, chain, runs):
     off that tile (``landed_dims``).
 
     Raises:
-        CannotFuse: A pad that crops (a negative pad), pads of two fill
-            values, a pad of a dim a slice cut, a pad with a step, a slice,
-            pad or repeat of a dim a view added, a slice or pad of a
-            repeated dim, or a repeat of a padded dim; one copy of none of
-            these is built.
+        CannotFuse: Pads of two fill values, a pad of a dim a slice cut, a
+            pad with a step, a slice, pad or repeat of a dim a view added, a
+            slice, pad or crop of a repeated dim, a crop of a padded dim, or
+            a repeat of a padded dim; one copy of none of these is built.
     """
     shape = kernel.shapes[placeholder]
     rank = len(shape)
@@ -930,23 +1198,40 @@ def _composed_load(kernel, placeholder, chain, runs):
         else:
             pads = get_arg_value(move, 1, "pad")
             value = float(get_arg_value(move, 2, "value", 0.0) or 0.0)
-            if fill is not None and value != fill:
-                refuse(move, f"a fill of {value} over one of {fill}")
-            fill = value
+            if any(side > 0 for side in pads):
+                if fill is not None and value != fill:
+                    refuse(move, f"a fill of {value} over one of {fill}")
+                fill = value
             for index in range(len(pads) // 2):
                 before, after = pads[2 * index], pads[2 * index + 1]
                 if not before and not after:
                     continue
                 dim = input_dim(move, len(current) - 1 - index)
-                if before < 0 or after < 0:
-                    refuse(move, "a pad that crops")
-                if counts[dim] != shape[dim]:
-                    refuse(move, "a pad of a dim a slice cut")
+                # A negative side crops: a window of the dim.
+                cut_before, cut_after = max(-before, 0), max(-after, 0)
+                if cut_before or cut_after:
+                    if dim in padded:
+                        refuse(move, "a crop of a padded dim")
+                    if repeats[dim] != 1:
+                        refuse(move, "a crop of a repeated dim")
+                    starts[dim] += cut_before * steps[dim]
+                    counts[dim] -= cut_before + cut_after
+                before, after = max(before, 0), max(after, 0)
+                if not before and not after:
+                    continue
                 if repeats[dim] != 1:
-                    refuse(move, "a pad of a repeated dim")
+                    if shape[dim] != 1 or counts[dim] != 1:
+                        refuse(move, "a pad of a repeated dim")
+                    # The one element repeated, then padded: the load
+                    # reads it ``repeats`` times with a step of 0 (a DMA
+                    # level of source stride 0) and fills the rest.
+                    counts[dim], steps[dim] = repeats[dim], 0
+                    repeats[dim] = 1
+                elif counts[dim] != shape[dim]:
+                    refuse(move, "a pad of a dim a slice cut")
                 low[dim] += before
                 padded.add(dim)
-    if fill is not None and any(step != 1 for step in steps):
+    if fill is not None and any(step not in (0, 1) for step in steps):
         refuse(chain[-1], "a pad and a step in one load")
     order = [d for d in current if d is not None] + hidden
     landed_dims = None
@@ -1158,6 +1443,16 @@ class _CatSplit:
             or op_name(value) in BLOCK_QUANTIZE_OP_NAMES
         )
 
+    def _keeps_dim(self, value):
+        """Whether ``value`` is a permute that leaves the cat's dim in
+        place, so its piece is the permute of its operand's piece."""
+        if value.op != "call_function":
+            return False
+        if op_name(value) not in (*PERMUTE_OP_NAMES, "transpose"):
+            return False
+        rank = len(self.kernel.shapes[value])
+        return permutation(value, rank)[self.dim] == rank + self.dim
+
     def _copy(self, node, lookup, value):
         """``node`` copied into the new graph, its operands ``lookup``'s,
         recorded with the traced ``value``."""
@@ -1214,7 +1509,7 @@ class _CatSplit:
             )
         elif value in kernel.whole or not self._cut(value):
             new = self.whole(value)
-        elif self._elementwise(value):
+        elif self._elementwise(value) or self._keeps_dim(value):
             for operand in self._ordered(value):
                 self.piece(operand, index)
             traced = value.value
@@ -1290,15 +1585,15 @@ def split_at_cat(kernel):
     which no op of the kernel would compute.  A backend then joins such a
     cat on chip, where each tile of the cat holds whole blocks.
 
-    Every op behind the cat is elementwise along the cat's dim, so each
-    result is computed piece by piece: the ops on the pieces of their
-    operands, one piece of the cat at a time.  The new kernel returns each
-    result's pieces (``KernelGraph.result_pieces``), which the builder
-    stores to their runs of the result (a piece the cat joins twice from
-    its one tile to each run); it reads a kernel input a slice
-    already reads through windows, and a piece of any other as an input of
-    its own (``KernelGraph.input_pieces``), loaded from its run of the
-    input.
+    Every op behind the cat is elementwise along the cat's dim, or a
+    permute that keeps that dim in place, so each result is computed piece
+    by piece: the ops on the pieces of their operands, one piece of the cat
+    at a time.  The new kernel returns each result's pieces
+    (``KernelGraph.result_pieces``), which the builder stores to their runs
+    of the result (a piece the cat joins twice from its one tile to each
+    run); it reads a kernel input a slice already reads through windows,
+    and a piece of any other as an input of its own
+    (``KernelGraph.input_pieces``), loaded from its run of the input.
 
     A result ahead of the cat is computed whole and stored whole.
     """
@@ -1312,7 +1607,9 @@ def split_at_cat(kernel):
         if op.target is operator.getitem:
             continue
         if not (
-            is_elementwise_node(op) or op_name(op) in BLOCK_QUANTIZE_OP_NAMES
+            is_elementwise_node(op)
+            or op_name(op) in BLOCK_QUANTIZE_OP_NAMES
+            or split._keeps_dim(op)
         ):
             return None
     produced = split.behind | {split.cat}
@@ -1380,3 +1677,399 @@ def split_at_cat(kernel):
     new.graph.output(tuple(new.results))
     new.chosen_anchors = split.anchors_of(anchor)
     return new
+
+
+# Moves behind a cat done on its pieces
+
+
+class _NotThroughCat(Exception):
+    """A move behind a cat that is not the same move on each piece."""
+
+
+def load_moves_through_cats(kernel):
+    """Have the loads of each cat's pieces do the moves behind the cat.
+
+    A cat whose pieces are all loaded (kernel inputs, or moves on one,
+    ``_is_loaded``), read by a chain of moves and repeats alone
+    (``_moves_from``), is rewritten in place as the cat of the moved
+    pieces: each piece takes every move (a permute, a slice of another
+    dim, a repeat run, a view; a view of dims of one element ahead of a
+    permute is first put behind it, ``_moves_behind_cat``), and a pad of
+    the joined dim is done on the first piece for its fill before and on
+    the last for its fill after.
+    Each piece is then a load that moves its input (``load_moves``),
+    landed in its window of the cat's buffer, and no pass computes a move
+    behind the cat.  A chain that slices the joined dim, merges or splits
+    it in a view, or repeats it stays as it is.  A cat several ops read,
+    each as its first operand, is a cat of its own for each of them, as a
+    cat is no op: each reader's loads land the pieces moved its way, each
+    piece with moves of its own (``_copied_piece``), as one load lands in
+    one buffer.
+
+    Returns:
+        ``kernel``.
+    """
+    for cat in [op for op in kernel.ops if op_name(op) == "cat"]:
+        readers = kernel.readers(cat)
+        if (
+            cat in kernel.results
+            or not readers
+            or any(reader.args[0] is not cat for reader in readers)
+            or not all(_is_loaded(kernel, p) for p in cat.args[0])
+        ):
+            continue
+        for reader in readers[1:]:
+            pieces = [_copied_piece(kernel, p) for p in cat.args[0]]
+            with kernel.graph.inserting_after(cat):
+                copy = kernel.graph.call_function(
+                    cat.target, (pieces, *cat.args[1:]), dict(cat.kwargs)
+                )
+            _record(kernel, copy, cat.value, kernel.logical.get(cat))
+            reader.replace_input_with(cat, copy)
+        for reader in readers:
+            joined = reader.args[0]
+            chain = _moves_behind_cat(kernel, reader)
+            if not chain or chain[-1] in kernel.results:
+                continue
+            try:
+                _move_onto_pieces(kernel, joined, chain)
+            except _NotThroughCat:
+                continue
+    return kernel
+
+
+def _moves_behind_cat(kernel, reader):
+    """The moves from ``reader``, a cat's reader, on (``_moves_from``).  A
+    view that only adds or drops dims of one element (``_is_unit_view``)
+    read by a permute alone is first put behind the permute
+    (``_permute_ahead_of_view``), so the pieces take the permute and the
+    view regroups the joined value."""
+    after = _only_reader(kernel, reader)
+    if (
+        _is_unit_view(kernel, reader)
+        and after is not None
+        and after.target is _PERMUTE
+    ):
+        reader = _permute_ahead_of_view(kernel, reader, after)
+    chain, _ = _moves_from(kernel, reader)
+    return chain
+
+
+def _permute_ahead_of_view(kernel, view, permute):
+    """Rewrite ``view -> permute``, ``view`` only adding or dropping dims of
+    one element, as a permute of the view's operand that puts its other dims
+    in the permute's order, then a view to the permute's shape: the same
+    elements in the same order.
+
+    Returns:
+        The new permute.
+    """
+    graph = kernel.graph
+    source = view.args[0]
+    shape = kernel.shapes[source]
+    kept = [d for d, size in enumerate(shape) if size != 1]
+    viewed = [d for d, size in enumerate(kernel.shapes[view]) if size != 1]
+    # Each kept dim of the view's result -> the source dim it holds.
+    source_dim = dict(zip(viewed, kept))
+    order = permutation(permute, len(kernel.shapes[view]))
+    units = [d for d, size in enumerate(shape) if size == 1]
+    moved = units + [source_dim[d] for d in order if d in source_dim]
+    with graph.inserting_before(permute):
+        ahead = graph.call_function(_PERMUTE, (source, moved))
+        _record(
+            kernel,
+            ahead,
+            source.value.permute(moved),
+            kernel.logical.get(permute),
+        )
+        regroup = graph.call_function(
+            _VIEW, (ahead, list(kernel.shapes[permute]))
+        )
+        _record(
+            kernel,
+            regroup,
+            ahead.value.reshape(kernel.shapes[permute]),
+            kernel.logical.get(permute),
+        )
+    _stand_in(kernel, permute, regroup)
+    for node in (permute, view):
+        for facts in (kernel.shapes, kernel.dtypes, kernel.logical):
+            facts.pop(node, None)
+        graph.erase_node(node)
+    return ahead
+
+
+_QUANTIZE_MX = torch.ops.quantized_ops.quantize_mx.default
+
+
+def quantize_after_loaded_transposes(kernel):
+    """Have each MX quantize in ``kernel`` that blocks a loaded input along
+    its second-to-last dim, and whose scales and codes each reach the
+    kernel only through a swap of their last two dims, quantize the input
+    swapped along its last dim instead: the same blocks, so the same scales
+    and codes, already in the swapped layout.  The swap is then a move of
+    the input's load (``load_moves``), and no pass permutes the scales.
+    Views that regroup only the leading dims may stand before each swap
+    (``_swapped_reader``); the new results are viewed as the swaps' were.
+    A quantize that rounds stochastically (a ``seed``) is left as it is, as
+    its random bits are laid out by element.
+
+    Returns:
+        ``kernel``.
+    """
+    graph = kernel.graph
+    for quantize in [op for op in kernel.ops if op.target is _QUANTIZE_MX]:
+        source = quantize.args[0]
+        rank = len(kernel.shapes[source])
+        axes = get_arg_value(quantize, 2, "axes")
+        if (
+            rank < 2
+            or [axis % rank for axis in axes] != [rank - 2]
+            or get_arg_value(quantize, 8, "seed") is not None
+            or not _is_loaded(kernel, source)
+        ):
+            continue
+        items = {
+            user.args[1]: user
+            for user in quantize.users
+            if user.target is operator.getitem
+        }
+        if len(quantize.users) != 2 or set(items) != {0, 1}:
+            continue
+        chains = [_swapped_reader(kernel, items[index]) for index in (0, 1)]
+        if None in chains:
+            continue
+        swap = list(range(rank - 2)) + [rank - 1, rank - 2]
+        args = list(quantize.args)
+        kwargs = dict(quantize.kwargs)
+        if len(args) > 2:
+            args[2] = [rank - 1]
+        else:
+            kwargs["axes"] = [rank - 1]
+        with graph.inserting_before(quantize):
+            swapped = graph.call_function(_PERMUTE, (source, swap))
+            _record(
+                kernel,
+                swapped,
+                source.value.permute(swap),
+                source.meta.get("dtype"),
+            )
+            args[0] = swapped
+            requantized = graph.call_function(
+                quantize.target, tuple(args), kwargs
+            )
+        _record(
+            kernel,
+            requantized,
+            quantize.target(
+                *[getattr(a, "value", a) for a in args],
+                **{k: getattr(v, "value", v) for k, v in kwargs.items()},
+            ),
+            quantize.meta.get("dtype"),
+        )
+        results = {
+            user.args[1]: user
+            for user in requantized.users
+            if user.target is operator.getitem
+        }
+        for index, chain in enumerate(chains):
+            swap_node, result = chain[-1], results[index]
+            shape = list(kernel.shapes[swap_node])
+            if list(kernel.shapes[result]) != shape:
+                with graph.inserting_after(result):
+                    viewed = graph.call_function(_RESHAPE, (result, shape))
+                _record(
+                    kernel,
+                    viewed,
+                    result.value.reshape(shape),
+                    result.meta.get("dtype"),
+                )
+                result = viewed
+            _stand_in(kernel, swap_node, result)
+        for node in [
+            *(node for chain in chains for node in reversed(chain)),
+            items[0],
+            items[1],
+            quantize,
+        ]:
+            for facts in (kernel.shapes, kernel.dtypes, kernel.logical):
+                facts.pop(node, None)
+            graph.erase_node(node)
+    return kernel
+
+
+def _swapped_reader(kernel, value):
+    """The nodes from ``value`` to the swap of its last two dims that alone
+    reads it, through views each read alone that keep the last two dims,
+    the swap last; ``None`` when ``value`` is not read so or the swap is a
+    kernel result."""
+    chain, node = [], value
+    while len(node.users) == 1:
+        user = next(iter(node.users))
+        if user.op != "call_function" or user in kernel.results:
+            return None
+        shape = kernel.shapes[user]
+        rank = len(shape)
+        if op_name(user) in (*PERMUTE_OP_NAMES, "transpose"):
+            swap = list(range(rank - 2)) + [rank - 1, rank - 2]
+            if rank < 2 or list(permutation(user, rank)) != swap:
+                return None
+            return chain + [user]
+        if not is_view(user) or tuple(shape[-2:]) != tuple(
+            kernel.shapes[node][-2:]
+        ):
+            return None
+        chain.append(user)
+        node = user
+    return None
+
+
+def _copied_piece(kernel, piece):
+    """A copy of ``piece``, a loaded value (``_is_loaded``): its kernel
+    input itself, else each move and view on that input copied, each copy
+    read by the next alone."""
+    if piece.op == "placeholder":
+        return piece
+    source = _copied_piece(kernel, piece.args[0])
+    with kernel.graph.inserting_after(piece):
+        copy = kernel.graph.call_function(
+            piece.target, (source, *piece.args[1:]), dict(piece.kwargs)
+        )
+    _record(kernel, copy, piece.value, piece.meta.get("dtype"))
+    return copy
+
+
+def _is_loaded(kernel, piece):
+    """Whether ``piece`` is a kernel input not passed whole, or moves and
+    views on one, each read by the next alone: a value one load lands."""
+    while piece.op != "placeholder":
+        if (
+            not (
+                is_data_move(piece)
+                or piece.target is _PERMUTE
+                or is_view(piece)
+                or is_broadcast_op(piece)
+            )
+            or len(kernel.readers(piece)) != 1
+        ):
+            return False
+        piece = piece.args[0]
+    return piece not in kernel.whole
+
+
+def _followed_dim(source_shape, shape, dim):
+    """The dim of a view's result of ``shape`` that holds dim ``dim`` of
+    its operand of ``source_shape`` whole: the same length and the same
+    elements behind it.
+
+    Raises:
+        _NotThroughCat: The view merges or splits that dim.
+    """
+    behind = math.prod(source_shape[dim + 1 :])
+    found = [
+        d
+        for d, size in enumerate(shape)
+        if size == source_shape[dim] and math.prod(shape[d + 1 :]) == behind
+    ]
+    if len(found) != 1:
+        raise _NotThroughCat
+    return found[0]
+
+
+def _move_onto_pieces(kernel, cat, chain):
+    """Rewrite ``kernel``'s ``cat``, read by the moves ``chain``, as the
+    cat of its pieces each moved by ``chain`` (``load_moves_through_cats``).
+
+    Raises:
+        _NotThroughCat: A move of ``chain`` is not built on the pieces;
+            the graph is left as it was.
+    """
+    graph = kernel.graph
+    rank = len(kernel.shapes[cat])
+    dim = get_arg_value(cat, 1, "dim", 0) % rank
+    pieces = list(cat.args[0])
+    sizes = [kernel.shapes[p][dim] for p in pieces]
+    # ``(target, args per piece, kwargs)`` of each move, made only once
+    # every move is known to be built on the pieces.
+    planned = []
+    for move in chain:
+        shape = kernel.shapes[move]
+        source_shape = kernel.shapes[move.args[0]]
+        args = [list(move.args[1:]) for _ in pieces]
+        if move.target is _PERMUTE:
+            dim = list(permutation(move, len(source_shape))).index(dim)
+        elif is_window(move):
+            sliced = get_arg_value(move, 1, "dim", 0) % len(source_shape)
+            if sliced == dim:
+                raise _NotThroughCat
+        elif move.target is torch.ops.aten.constant_pad_nd.default:
+            pads = list(get_arg_value(move, 1, "pad"))
+            at = 2 * (len(source_shape) - 1 - dim)
+            for index, piece_args in enumerate(args):
+                own = list(pads)
+                if at < len(pads):
+                    own[at] = pads[at] if index == 0 else 0
+                    own[at + 1] = pads[at + 1] if index == len(args) - 1 else 0
+                piece_args[0] = own
+            if at < len(pads):
+                sizes[0] += pads[at]
+                sizes[-1] += pads[at + 1]
+        elif is_broadcast_op(move):
+            at = dim + len(shape) - len(source_shape)
+            if shape[at] != source_shape[dim]:
+                raise _NotThroughCat
+            for size, piece_args in zip(sizes, args):
+                if move.target is _REPEAT:
+                    continue
+                own = list(shape)
+                own[at] = size
+                piece_args[0] = own
+            dim = at
+        elif is_view(move):
+            dim = _followed_dim(source_shape, shape, dim)
+            if move.target in _SHAPED_VIEWS:
+                for size, piece_args in zip(sizes, args):
+                    own = list(shape)
+                    own[dim] = size
+                    piece_args[0] = own
+        else:
+            raise _NotThroughCat
+        planned.append((move.target, args, dict(move.kwargs), move))
+    last = chain[-1]
+    moved = list(pieces)
+    with graph.inserting_before(last):
+        for target, args, kwargs, move in planned:
+            logical = move.meta.get("dtype")
+            for index, piece in enumerate(moved):
+                if (
+                    target is torch.ops.aten.constant_pad_nd.default
+                    and not any(args[index][0])
+                ):
+                    # A piece the pad leaves as it is.
+                    continue
+                node = graph.call_function(
+                    target, (piece, *args[index]), kwargs
+                )
+                value = target(piece.value, *args[index], **kwargs)
+                _record(kernel, node, value, logical)
+                moved[index] = node
+        joined = graph.call_function(cat.target, (moved, dim))
+        _record(
+            kernel,
+            joined,
+            torch.cat([piece.value for piece in moved], dim),
+            cat.meta.get("dtype"),
+        )
+    _stand_in(kernel, last, joined)
+    for node in reversed([cat, *chain]):
+        for facts in (kernel.shapes, kernel.dtypes, kernel.logical):
+            facts.pop(node, None)
+        graph.erase_node(node)
+
+
+# The views whose result's shape is an argument.
+_SHAPED_VIEWS = (
+    torch.ops.aten.view.default,
+    torch.ops.aten.reshape.default,
+    torch.ops.aten._unsafe_view.default,
+)

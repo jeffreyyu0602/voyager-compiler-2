@@ -35,6 +35,7 @@ from voyager_compiler.codegen.tiling import (
     WEIGHT_DIMS,
     batch_loads,
     buffer_transfers,
+    entry_steps,
     guarded_steps,
     kernel_buffers,
     kernel_store_lag,
@@ -42,6 +43,7 @@ from voyager_compiler.codegen.tiling import (
     l3_steps,
     matrix_layer,
     tile_extent,
+    window_load_guards,
     window_loaded_inputs,
     window_of,
     window_stored_outputs,
@@ -66,11 +68,12 @@ from .pricing import (
     MATRIX_UNITS,
     accumulator_block,
     beside_lost,
-    beside_phases,
+    dispatch_shares,
     internal_pass_starts,
     mapping_step_feeds,
     matrix_operand_entries,
     mean_pass_cycles,
+    meets_beside,
     output_vector_beats,
     parked_drain,
     pass_riding_cycles,
@@ -88,6 +91,7 @@ from .pricing import (
     systolic_skew,
     transfer_bytes,
     transfer_cycles,
+    window_load_bytes,
 )
 from .step_program import (
     STAGING_TILES,
@@ -102,6 +106,7 @@ from .grid import (
     SCRATCHPAD_LIMIT,
     buffer_slots,
     one_slot_placements,
+    stored_source_slots,
 )
 
 # Output rows the direct path buffers between the array and the scratchpad
@@ -252,7 +257,7 @@ class _KernelProgram:
             the timer read (``ProgramTimer.latency``), ``None`` when the
             windows were not asked for.
         beside_of: Its ``_beside_charge`` under each placement, tuple of
-            pass terms and array beats charged so far.
+            pass terms and step streams charged so far.
         too_slow: ``(pass terms, latency)`` of each timing that ran past
             the bound it was asked under, which bound the terms no faster
             (``PassTerms.no_faster_than``).
@@ -1775,12 +1780,15 @@ class RuntimeCalculator:
             )
             dram_bytes += moved
             dma_cycles += cycles
-        # An input loaded into a window is loaded on every step its pass
-        # runs.
+        # An input loaded into a window is loaded on every step its loads
+        # run (``window_load_guards``).
         for index, spec, _ in window_loaded_inputs(facts.passes):
-            transfers = guarded_steps(facts.passes[index].guards, facts.grid)
-            dram_bytes += transfers * transfer_bytes(spec)
-            dma_cycles += transfers * transfer_cycles(spec, self.config)
+            transfers = guarded_steps(
+                window_load_guards(facts.passes[index], spec), facts.grid
+            )
+            moved = window_load_bytes(spec)
+            dram_bytes += transfers * moved
+            dma_cycles += transfers * dram_cycles(moved, self.config)
         if facts.gather is not None:
             for _, n_bytes, copies in facts.gather.copies(facts.grid):
                 dram_bytes += copies * n_bytes
@@ -1922,9 +1930,9 @@ class RuntimeCalculator:
         and the sync pass make of the pass list
         (``step_program.kernel_program``), each pass at its terms in the
         estimator's whole cycles (``_pass_terms``,
-        ``step_program.ProgramTimer``), the cycles a vector pass and the
-        array lose to the banks they share while the program runs them side
-        by side added to both (``_beside_charge``).
+        ``step_program.ProgramTimer``), the cycles a vector pass or a
+        riding half and the array lose to the banks they share while the
+        program runs them side by side added to both (``_beside_charge``).
 
         Args:
             mapping: The mapping.
@@ -1948,32 +1956,40 @@ class RuntimeCalculator:
         passes = self._pass_terms(
             mapping, facts, program, timing, vector_passes
         )
-        beside = self._beside_phases(placement, facts, vector_passes)
+        beside = self._beside_key(placement, facts)
         latency, windows = self._timed(
             program, passes, beside is not None, bound
         )
         if latency > bound:
             return latency, timing, ()
-        lost = self._beside_charge(facts, program, passes, beside, windows)
+        lost = self._beside_charge(
+            facts, program, passes, placement, beside, windows
+        )
         if not lost:
             return latency, timing, passes
         # Every matrix pass runs the step's terms: the array loses its mean
-        # over their windows; a vector pass its own, in whole cycles.
-        array = [
-            lost[index]
-            for index, kernel_pass in enumerate(facts.passes)
-            if set(kernel_pass.units) & MATRIX_UNITS and index in lost
-        ]
-        if array:
-            array_lost = sum(cycles for cycles, _ in array) / sum(
-                read for _, read in array
-            )
-            timing = replace(timing, steady=timing.steady + array_lost)
+        # over their windows, and every riding half the mean over theirs; a
+        # vector pass its own, in whole cycles.
+        for riding, term in ((False, "steady"), (True, "riding")):
+            charged = [
+                lost[(index, riding)]
+                for index, kernel_pass in enumerate(facts.passes)
+                if set(kernel_pass.units) & MATRIX_UNITS
+                and (index, riding) in lost
+            ]
+            if charged:
+                mean = sum(cycles for cycles, _ in charged) / sum(
+                    read for _, read in charged
+                )
+                timing = replace(timing, **{term: getattr(timing, term) + mean})
         vector_passes = {
             index: (
                 (
-                    cycles + math.ceil(lost[index][0] / lost[index][1])
-                    if index in lost
+                    cycles
+                    + math.ceil(
+                        lost[(index, False)][0] / lost[(index, False)][1]
+                    )
+                    if (index, False) in lost
                     else cycles
                 ),
                 starts,
@@ -2083,81 +2099,131 @@ class RuntimeCalculator:
             )
         return tuple(passes)
 
-    def _beside_phases(self, placement, facts, vector_passes):
-        """Where do the vector unit's passes meet the array in the banks
-        under ``placement`` (``pricing.beside_phases``)?
-
-        Args:
-            placement: The ``Placement``.
-            facts: The tiling's ``ListFacts``.
-            vector_passes: Each pass on no matrix unit's ``_step`` terms.
-
-        Returns:
-            ``(key, layouts, phases)``, ``key`` naming the tiling and the
-            placement; ``None`` when no vector pass meets the array there.
-        """
+    def _beside_key(self, placement, facts):
+        """Can a vector pass or a riding half meet the array in the banks
+        under ``placement`` (``pricing.meets_beside``), the mapping's step
+        streaming its last priced streams (``streams_of``)?  The key naming
+        the tiling and the placement when it can, else ``None``."""
         if not placement.groups or not self.bank_size:
             return None
-        key = (id(facts), placement.groups, tuple(placement.slots.items()))
-        if key not in self.beside_of:
-            self.beside_of[key] = beside_phases(
-                facts.passes,
-                facts.vector_streams,
-                {index: terms[1] for index, terms in vector_passes.items()},
-                placement,
-                facts.sizes,
-                self.bank_size,
-            )
-        layouts, phases = self.beside_of[key]
-        if not phases:
+        step = self.streams_of[1]
+        vector = {
+            stream.buffer
+            for streams in facts.vector_streams.values()
+            if streams is not None
+            for phase in streams.phases
+            for stream in phase.streams
+        }
+        matrix = {stream.buffer for stream in step.block.streams}
+        riding = set()
+        if step.riding is not None:
+            riding = {stream.buffer for stream in step.riding.streams}
+        # The array's streams on a riding half's own buffers carry the
+        # half's traffic: it does not meet them (``pricing.beside_lost``).
+        groups = placement.groups
+        if not any(
+            meets_beside(groups, side, others)
+            for side, others in ((vector, matrix), (riding, matrix - riding))
+        ):
             return None
-        return key, layouts, phases
+        return id(facts), groups, tuple(placement.slots.items())
 
-    def _beside_charge(self, facts, program, passes, beside, windows):
-        """How many cycles do the array and the vector unit's passes lose
-        to the scratchpad banks they share while the program runs them side
-        by side (``pricing.beside_lost``)?  The overlaps are read off the
-        compute windows of the program timed at ``passes``; the array
-        streams its L2 blocks' beats over a step.
+    def _beside_charge(
+        self, facts, program, passes, placement, beside, windows
+    ):
+        """How many cycles do the array, its riding halves and the vector
+        unit's passes lose to the scratchpad banks they share while the
+        program runs them side by side (``pricing.beside_lost``)?  The
+        overlaps are read off the compute windows of the program timed at
+        ``passes``; the array streams its L2 blocks' beats over a step, a
+        riding half the riding ops' phase (``StepStreams.riding``) over its
+        own and meets the array's beats on other buffers, each laid out in
+        the slots its dispatch names (``pricing.dispatch_shares``).
 
         Args:
             facts: The tiling's ``ListFacts``.
             program: The tiling's ``_KernelProgram``.
             passes: Each pass's ``PassTerms``.
-            beside: ``_beside_phases``' answer, or ``None``.
+            placement: The ``Placement``.
+            beside: ``_beside_key``'s answer, or ``None``.
             windows: The compute windows of the program timed at
                 ``passes`` (``ProgramTimer.latency``).
 
         Returns:
-            ``pricing.beside_lost``'s ``{pass index: (cycles lost, cycles
-            read)}`` over the passes' windows; empty when nothing is lost.
+            ``pricing.beside_lost``'s ``{(pass index, riding): (cycles
+            lost, windows read)}``; empty when nothing is lost.
         """
         if beside is None:
             return {}
-        key, layouts, phases = beside
         step = self.streams_of[1]
-        block = tuple(
-            tuple(
-                sorted(
-                    (bank, beats * step.counts.l2_blocks)
-                    for bank, beats in bank_loads(
-                        step.block.streams, shares
-                    ).items()
-                )
-            )
-            for shares in layouts
-        )
         # Mappings of one tiling often charge the same terms and stream
         # the same beats: each is charged once.
-        charged = (key, passes, block)
-        if charged not in program.beside_of:
-            per_layout = [dict(beats) for beats in block]
-            matrix = {
-                index: per_layout
-                for index, kernel_pass in enumerate(facts.passes)
-                if set(kernel_pass.units) & MATRIX_UNITS
-            }
-            program.beside_of[charged] = beside_lost(windows, phases, matrix)
+        charged = (
+            beside,
+            passes,
+            step.block,
+            step.counts.l2_blocks,
+            step.riding,
+        )
+        if charged in program.beside_of:
+            return program.beside_of[charged]
+        slot_counts = tuple(placement.slots.items())
+        block = [
+            Stream(stream.buffer, stream.beats * step.counts.l2_blocks)
+            for stream in step.block.streams
+        ]
+        riding_buffers = set()
+        if step.riding is not None:
+            riding_buffers = {stream.buffer for stream in step.riding.streams}
+        matrix = {
+            index
+            for index, kernel_pass in enumerate(facts.passes)
+            if set(kernel_pass.units) & MATRIX_UNITS
+        }
+
+        def shares(slots):
+            return dispatch_shares(
+                placement.groups,
+                facts.sizes,
+                slot_counts,
+                self.bank_size,
+                slots,
+            )
+
+        @functools.cache
+        def matrix_loads(key, riding):
+            index, _, slots = key
+            if index not in matrix:
+                return None
+            met = [
+                stream
+                for stream in block
+                if not riding or stream.buffer not in riding_buffers
+            ]
+            return bank_loads(met, shares(slots))
+
+        @functools.cache
+        def vector_loads(key):
+            index, riding, slots = key
+            if riding:
+                if step.riding is None:
+                    return None
+                return [bank_loads(step.riding.streams, shares(slots))], (0.0,)
+            streams = facts.vector_streams.get(index)
+            if streams is None:
+                return None
+            groups = [phase.streams for phase in streams.phases]
+            starts = passes[index].internal_starts
+            if len(starts) != len(groups):
+                groups = [[s for group in groups for s in group]]
+                starts = (0.0,)
+            return [
+                bank_loads(group, shares(slots)) for group in groups
+            ], starts
+
+        program.beside_of[charged] = beside_lost(
+            windows, vector_loads, matrix_loads
+        )
         return program.beside_of[charged]
 
     def _program(self, facts, slots):
@@ -2190,11 +2256,13 @@ class RuntimeCalculator:
         holds whole is loaded once per run of batch elements that read
         the same tile of it, as its spec says (``buffer_transfers`` over
         the batch loop alone), so once in all when it broadcasts over the
-        batch.  Any other buffer follows the grid (``buffer_transfers``).
+        batch.  Any other buffer, and every buffer of a mapping splitting
+        the batch around its rows (``MappingPoint.split_batch``), follows
+        the grid (``buffer_transfers``).
         """
         # A result stored from a window of a scratch tile has no role.
         dims = _LOCKSTEP_DIMS.get(facts.role_of.get(spec.name))
-        if dims is None:
+        if dims is None or mapping.split_batch:
             return buffer_transfers(spec, facts.grid)
         held_loads = buffer_transfers(spec, facts.batch_grid)
         return batch_loads(mapping, dims, self.batch, held_loads)
@@ -2263,6 +2331,8 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
             (``kernel_store_lag``); above 0, a scratch tile another unit
             reads may take a second slot, which rotates with the output
             tile.
+        batch_splits: ``OpModel.batch_splits``: both for a GEMM with a
+            grouped batch dim (``MatrixPlanner.batch_group``).
         facts_of: Each tiling's ``ListFacts``, read once.
         programs_of: Each tiling's ``_KernelProgram`` under each set of
             slots.
@@ -2271,8 +2341,6 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
         vector_passes_of: The ``_step`` terms of each tiling's passes on no
             matrix unit under each placement, priced once: they depend on
             the pass list and the layout, not the loop order.
-        beside_of: ``pricing.beside_phases`` of each tiling under each
-            placement.
         block_nests_of: ``(mapping, nests)`` of the mapping priced last:
             each lockstep stream's request nest over an L2 block, by role
             and the block's indices along the stream's loops, and how its
@@ -2283,13 +2351,13 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
     key: tuple
     consumes_csr: bool
     lag: int
-    # The two below have defaults on ``OpModel``, so they come last.
+    # The three below have defaults on ``OpModel``, so they come last.
     make_passes: object = None
     constraint: object = None
+    batch_splits: tuple = (False,)
     facts_of: dict = field(default_factory=dict)
     vector_passes_of: dict = field(default_factory=dict)
     programs_of: dict = field(default_factory=dict)
-    beside_of: dict = field(default_factory=dict)
     streams_of: tuple = (None, None)
     block_nests_of: tuple = (None, None)
 
@@ -2343,6 +2411,9 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
             config=config,
             consumes_csr=anchor.kwargs.get("A_data") is not None,
             lag=lag,
+            batch_splits=(
+                (False,) if planner.batch_group is None else (False, True)
+            ),
         )
 
     def facts(self, mapping):
@@ -2436,10 +2507,10 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
                 continue
             dims = tuple(
                 grid_loops[grid_dim]
-                for grid_dim, broadcast in zip(
-                    spec.index_map, spec.is_broadcast
-                )
-                if grid_dim in grid_loops and not broadcast
+                for entry, broadcast in zip(spec.index_map, spec.is_broadcast)
+                if not broadcast
+                for grid_dim, _ in entry_steps(entry, 1, tile.grid)
+                if grid_dim in grid_loops
             )
             bits = get_dtype_width(spec.logical_dtype or spec.dtype)
             riding.append((spec.name, dims, bits))
@@ -2563,9 +2634,10 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
         A kernel input or output ping-pongs unless a single tile serves
         the whole sweep, its two slots in separate banks, so a load
         overlaps the compute reading the other slot.  A scratch tile
-        has one slot; one a pass on another unit reads may take a second,
-        which lets the next tile's writer start while this tile's reader
-        still holds the first.
+        has one slot, but one a result is stored from a window of takes
+        the result's (``stored_source_slots``); one a pass on another
+        unit reads may take a second, which lets the next tile's writer
+        start while this tile's reader still holds the first.
         """
         slots = self._with_gather_staging(
             {
@@ -2577,6 +2649,7 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
                 for spec in buffers
             }
         )
+        slots.update(stored_source_slots(passes, grid, self.lag))
         offered = ()
         if self.lag:
             offered = second_slot_candidates(passes, grid, self.lag)
@@ -2614,13 +2687,27 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
         else:
             axes = {planner.m_axis: Loop.OX, planner.n_axis: Loop.OC}
             axes.update({axis: Loop.ON for axis in range(planner.batch_rank)})
-        return {tile.grid_dims[axis]: loop for axis, loop in axes.items()}
+        return {
+            grid_dim: loop
+            for axis, loop in axes.items()
+            for grid_dim, _ in entry_steps(tile.grid_dims[axis], 1, tile.grid)
+        }
 
     def bound(self, mapping):
         """``OpModel.bound``: the larger of the DMA engine's busy cycles
         and the array's row feeds (``_floor``), with the sweep's DRAM
         bytes; ``None`` when the pair has no pass list, the refusal
-        counted."""
+        counted.  A mapping splitting the batch around its rows
+        (``MappingPoint.split_batch``) is listed only when the rows are its
+        one loop of more than one step at DRAM: the step terms price the
+        mapping's own steps, which the split then walks inside a group
+        unchanged."""
+        if mapping.split_batch:
+            dram_steps = {
+                loop: mapping.loop_blockings[loop][3] for loop in Loop
+            }
+            if dram_steps.pop(Loop.OX) == 1 or max(dram_steps.values()) > 1:
+                return None
         try:
             facts = self.facts(mapping)
         except CannotFuse as refusal:
@@ -2700,6 +2787,8 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
                 lambda choice: self._place(
                     mapping, facts, sizes, self._with_gather_staging(choice)
                 ),
+                facts.passes,
+                facts.grid,
             )
         if not placements:
             return self.refuse(SCRATCHPAD_LIMIT)

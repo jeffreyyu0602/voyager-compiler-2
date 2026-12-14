@@ -9,6 +9,7 @@ through ``kernel_buffers`` and never size a tile themselves.
 """
 
 import math
+import operator
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import NamedTuple, Optional, Tuple
@@ -101,7 +102,9 @@ class InputSpec:
       ``tile_sizes``   per-dim tile sizes for this operand.
       ``index_map``    grid dim each operand dim maps to, or ``None`` for an
                        axis loaded whole / mapped to no grid dim (e.g. a
-                       conv weight's kH/kW, never tiled).
+                       conv weight's kH/kW, never tiled), or a tuple of grid
+                       dims, outermost first, for a dim whose block index is
+                       their row-major flattened index (``entry_steps``).
       ``is_broadcast`` dim is size 1 in operand, >1 in output.
       ``repeat``       grid steps this operand's dim holds still for: its
                        block index is ``grid_index // repeat[d]``, so
@@ -152,6 +155,12 @@ class InputSpec:
                        ``permutation`` and ``region`` describe the load, which
                        then leaves this spec's own unset.  ``None`` => the load
                        lands this spec's tile.
+      ``guards``       the steps a window load of the tile runs on
+                       (``Pass.loads``), as ``Pass.guards`` states them, on
+                       top of its pass's (``window_load_guards``): a cat's
+                       piece whose tile the grid steps along the joined dim
+                       is loaded on the steps whose tile lies in it.  Empty
+                       => every step its pass's loads run on.
     """
 
     tile_sizes: Tuple[int, ...]
@@ -171,6 +180,7 @@ class InputSpec:
     source: Optional[str] = None
     region: Optional[Tuple[Tuple[int, ...], ...]] = None
     landed: Optional["InputSpec"] = None
+    guards: tuple = ()
 
     @property
     def shape(self):
@@ -191,7 +201,7 @@ class OutputSpec:
       ``shape``      the shape of what the buffer's tiles cover in DRAM:
                      the output tensor, or its piece (``offsets``).
       ``tile_sizes`` per-dim output tile (the grid step for its dims).
-      ``index_map``  grid dim each output dim maps to.
+      ``index_map``  grid dim each output dim maps to, as an input's.
       ``repeat``     grid steps each dim's block holds still for, as an
                      input's (``InputSpec.repeat``); ``None`` => all ones.
       ``wrap``       per dim, the block count its block index starts again
@@ -279,6 +289,10 @@ class ScratchSpec:
     buffer the grid does not step: one slot, or in a kernel whose stores
     trail its compute the slot of the output tile.
 
+    ``repeat`` is, per dim, the grid steps its block holds still for, as
+    an input's (``InputSpec.repeat``): a cat's buffer its pieces' window
+    loads fill once per block (``window_block``).  ``None`` => all ones.
+
     ``staging_of`` names the buffer the tile alternates with along a chain
     of passes that each write the value they read (ping-pong staging,
     ``PassPlanner._stage_in_place``), so a placement may keep the two in
@@ -292,6 +306,7 @@ class ScratchSpec:
     name: str = ""
     logical_dtype: Optional[str] = None
     index_map: Optional[tuple] = None
+    repeat: Optional[tuple] = None
     staging_of: Optional[str] = None
 
     @property
@@ -300,22 +315,63 @@ class ScratchSpec:
         return tuple(self.shape)
 
 
+def entry_steps(entry, repeat, grid):
+    """Which grid dims move the block of a dim whose ``index_map`` entry
+    is ``entry`` and that holds still for ``repeat`` steps
+    (``InputSpec.repeat``), and how often?
+
+    A dim following several grid dims takes their row-major flattened
+    index, divided by ``repeat``: an inner grid dim the repeat spans whole
+    leaves the block in place, and the innermost one it does not span
+    moves it every ``repeat`` steps left over.
+
+    Returns:
+        ``((grid dim, repeat), ...)``, outermost first: the block index is
+        their ``index // repeat`` flattened row-major, grid dim ``g``
+        giving ``grid[g] // repeat`` blocks; empty for ``None``.
+
+    Raises:
+        NotImplementedError: The repeat neither spans an inner grid dim
+            whole nor divides it, which no block index of this form says.
+    """
+    if entry is None:
+        return ()
+    if not isinstance(entry, tuple):
+        return ((entry, repeat),)
+    steps = []
+    for dim in reversed(entry):
+        if repeat % grid[dim] == 0:
+            repeat //= grid[dim]
+            continue
+        if grid[dim] % repeat:
+            raise NotImplementedError(
+                f"a block held still for {repeat} steps of the flattened "
+                f"grid dims {entry} ({[grid[d] for d in entry]}) is not built"
+            )
+        steps.append((dim, repeat))
+        repeat = 1
+    return tuple(reversed(steps))
+
+
 def scratch_steps_per_block(spec, grid):
     """How many consecutive grid steps share one block of scratch ``spec``?
 
     Its block changes when the innermost grid dim of its ``index_map``
-    that ``grid`` steps changes, which happens every product of the extents
-    inside that dim.  ``None`` when no stepped grid dim moves it.
+    that ``grid`` steps changes block, which happens every product of the
+    extents inside that dim times the steps the dim's block holds still
+    for (``ScratchSpec.repeat``).  ``None`` when no stepped grid dim moves
+    it.
     """
-    followed = set()
-    for entry in spec.index_map or ():
-        if entry is None:
-            continue
-        followed |= set(entry) if isinstance(entry, tuple) else {entry}
-    stepped = [g for g in followed if grid[g] > 1]
-    if not stepped:
+    repeat_of = {}
+    repeats = spec.repeat or (1,) * len(spec.index_map or ())
+    for entry, repeat in zip(spec.index_map or (), repeats):
+        for dim, held in entry_steps(entry, repeat, grid):
+            if grid[dim] > 1:
+                repeat_of[dim] = held
+    if not repeat_of:
         return None
-    return math.prod(grid[max(stepped) + 1 :])
+    innermost = max(repeat_of)
+    return repeat_of[innermost] * math.prod(grid[innermost + 1 :])
 
 
 def scratch_slot_moves(spec, grid, lag):
@@ -390,6 +446,10 @@ class Pass:
             write: a cat's piece from outside the kernel, loaded into its
             window of the cat's buffer.  ``spec`` is the ``InputSpec`` of
             the input's tile, which holds no buffer of its own.
+        load_guards: The guards of the steps ``loads`` run on, when they
+            are fewer than the pass's: the first step of each block of the
+            pieces (``block_start_guards``).  ``None``: every step the
+            pass runs on (``window_load_guards``).
     """
 
     graph: torch.fx.Graph
@@ -400,6 +460,7 @@ class Pass:
     scratch: tuple = ()
     stores: tuple = ()
     loads: tuple = ()
+    load_guards: Optional[tuple] = None
 
 
 def window_of(entry):
@@ -514,3 +575,76 @@ def window_loaded_inputs(passes):
         for index, kernel_pass in enumerate(passes)
         for spec, window in kernel_pass.loads
     )
+
+
+def window_load_guards(kernel_pass, spec=None):
+    """The guards of the steps the window loads of ``kernel_pass`` run on
+    (``Pass.loads``): its ``load_guards``, else its own guards; with the
+    ``InputSpec`` of one of them, that load's own (``InputSpec.guards``)
+    too."""
+    guards = kernel_pass.guards
+    if kernel_pass.load_guards is not None:
+        guards = kernel_pass.load_guards
+    if spec is None:
+        return guards
+    return tuple(guards) + tuple(spec.guards)
+
+
+def window_block(specs, grid):
+    """Which steps start a new block of the window loads ``specs``, the
+    pieces of one cat loaded into its buffer?
+
+    A piece's block moves along each grid dim its ``index_map`` names,
+    once every ``repeat`` steps of it (a grouped-query repeat), and not
+    along a broadcast dim.  The pieces' block, the cat's, changes when the
+    innermost such dim of any piece moves its block.
+
+    Returns:
+        ``(dim, repeat)``: that innermost stepped grid dim and the steps
+        of it every piece's block holds still for there (the gcd of their
+        repeats); ``(None, 1)`` when no step moves any piece; ``None``
+        when a block does not come round at a fixed period: a dim wraps
+        (``InputSpec.wrap``) or a repeat does not divide its grid dim.
+    """
+    repeat_of = {}
+    for spec in specs:
+        spec = spec.landed or spec
+        rank = len(spec.index_map)
+        repeats = spec.repeat or (1,) * rank
+        wraps = spec.wrap or (None,) * rank
+        broadcast = spec.is_broadcast or (False,) * rank
+        for entry, held, wrap, flat in zip(
+            spec.index_map, repeats, wraps, broadcast
+        ):
+            for dim, repeat in () if flat else entry_steps(entry, held, grid):
+                if grid[dim] <= 1:
+                    continue
+                if wrap is not None or grid[dim] % repeat:
+                    return None
+                repeat_of[dim] = math.gcd(repeat_of.get(dim, 0), repeat)
+    if not repeat_of:
+        return None, 1
+    innermost = max(repeat_of)
+    return innermost, repeat_of[innermost]
+
+
+def _starts_run(index, repeat):
+    """``Pass.guards`` condition: ``index`` is the first of a run of
+    ``repeat`` grid indices."""
+    return operator.eq(index % repeat, 0)
+
+
+def block_start_guards(block, grid):
+    """The guards of the first step of each block ``window_block`` gives:
+    every stepped grid dim inside its dim at index 0, and its dim at the
+    start of a run of its repeat; every stepped dim at 0 (the first step
+    only) for a block no step moves."""
+    dim, repeat = block
+    guards = tuple(
+        (inner, 0, operator.eq)
+        for inner in range(len(grid))
+        if grid[inner] > 1 and (dim is None or inner > dim)
+    )
+    if dim is not None and repeat > 1:
+        guards += ((dim, repeat, _starts_run),)
+    return guards

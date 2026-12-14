@@ -64,9 +64,11 @@ A kernel is one of the shapes below.
 ### Pointwise chains and siblings
 
 Pointwise ops merge along a chain (`relu(0.5x + y) * z`), and so do siblings
-that read one tensor (`relu(x)`, `x * 0.5`): they share its load. Siblings that
-read disjoint slices of a tensor share no load and are no pair. Quantize,
-`quantize_mx` and dequantize are ordinary pointwise ops. Operands may broadcast.
+that read one tensor (`relu(x)`, `x * 0.5`): they share its load. A view one
+kernel holds is that kernel's result, so the kernels reading it are siblings
+too. Siblings that read disjoint slices of a tensor share no load and are no
+pair. Quantize, `quantize_mx` and dequantize are ordinary pointwise ops.
+Operands may broadcast.
 
 ### An anchor with a prologue and an epilogue
 
@@ -129,7 +131,9 @@ A view that only regroups elements is not an op of a kernel: the normalizer
 moves it to the kernel's boundary, where it is a view in the parent graph. A
 data move is a slice (a step per dim included), a permute that moves elements or
 a constant pad (`is_data_move`). A piece of a `chunk` or a `split` is the slice
-it is (`slice_split_pieces`, in `transform()`).
+it is (`slice_split_pieces`, in `transform()`). A per-tensor dequantize that
+only a split into equal pieces reads is taken onto each piece, so the pieces
+may stack; any other dequantize stays whole.
 
 **Loads**
 
@@ -150,16 +154,27 @@ it is (`slice_split_pieces`, in `transform()`).
   repeats one dim (GQA's `unsqueeze → expand → reshape`, a `repeat` of a dim of
   one element) is part of the load: query head `h` reads KV head `h // group`,
   so the moves ahead of the repeat (a head permute, a pad) are loaded once per
-  KV head. The tile along a repeated dim is one element; a slice or pad of a
-  repeated dim is not built. An `expand` alone stays a broadcast the kernel's
-  ops read; a view regrouping its copies (GQA's `reshape`) leaves no broadcast,
-  so the run is a load's repeat even with no move around it. Each target's GEMM
-  planner reads its operands' repeats from these loads (`repeated_loads`).
+  KV head. The tile along a repeated dim is one element; a slice of a
+  repeated dim is not built. A pad of a repeated dim of one element (the
+  hyper-connection's `x[:, :, None].expand(-1, -1, 4, -1)` padded to the PE
+  array) is a load that reads that element with a step of 0, its repeats
+  inside the tile, then fills the rest. An `expand` alone stays a broadcast
+  the kernel's ops read; a view regrouping its copies (GQA's `reshape`) leaves
+  no broadcast, so the run is a load's repeat even with no move around it. Each
+  target's GEMM planner reads its operands' repeats from these loads
+  (`repeated_loads`).
 - **A view after a move only regroups the loaded tile.** The load lands a tile
   of the last move's value and the kernel reads it in the view's shape: same
   elements, same order. A tile holds whole every dim a view merges, so it is one
   block of the moved value (a GEMM reading the head merge
   `o.transpose(1, 2).reshape(b, s, h * d)`). A padded load lands one too.
+- **A pad behind those views moves ahead of them** when every dim it pads is
+  one the views and permutes carry whole (not merged with or split from
+  another): the load pads its block and the views regroup the padded tile. A
+  GEMM operand padded to the PE array behind a head merge,
+  `pad(x.permute(...).reshape(h, n, d * e).mT)` padding `n`, is so loaded. A
+  pad of a dim the views merge stays a host op.
+- **A crop is a window.** A pad's negative side cuts the dim, as a slice does.
 - **A permute behind those views is landed with the tile** when the views
   regroup the tile without splitting one of its dims into dims the permute moves
   apart: `pad(b).reshape(1, 4, 4, 64, 128).transpose(-1, -2)` read by a GEMM
@@ -175,9 +190,10 @@ it is (`slice_split_pieces`, in `transform()`).
   with the conv's own padding fill (the halo load pads it). A conv steps one
   image per grid step, as its mapping holds one image, so a batch repeat
   (classifier-free guidance's `repeat(2, 1, 1, 1)`) is read by address.
-- **A GEMM's block scales load a permute and a repeat** (the head permute an MX
-  quantize ahead of it leaves on its scales), landed in the scale tile the GEMM
-  reads; a window or a pad on them is not built.
+- **A GEMM's block scales load a permute, a repeat and a pad** (the head
+  permute an MX quantize ahead of it leaves on its scales, the token pad of a
+  key's scales), landed in the scale tile the GEMM reads; a window on them is
+  not built.
 - **Other operands** (a bias, an alpha, a CSR array) load only a swap of their
   last two dims and a repeat of a dim.
 - **A flash attention's query, key and value and their block scales load a
@@ -205,16 +221,18 @@ it is (`slice_split_pieces`, in `transform()`).
   takes it in its load (Loads). What the consumers leave on the host is
   offered to the kernel that computes the value: a chain read by a write into
   a cache or other state, the program's output, a host op, or a kernel whose
-  load refused it. Its store does the permutes. A chain a cat reads waits for
-  the cat round, which may give the cat to a kernel's load; the offer runs
-  after the loads' takes and again after the merges and the cat round. The
-  kernel keeps the tile it computes, and the store writes each tile where the
-  permuted value holds it, so the tile search is as without the permute. The
-  kernel takes the longest part of the chain of views and permutes that ends
-  at a permute, and keeps it by the take rule, as a load's moves. Alike
-  chains on one value (a cache write and an output of the same permute) are
-  taken together; a view the chain shares with another reader is copied for
-  it.
+  load refused it. Its store does the slice and the permutes. A chain a cat
+  reads waits for the cat round, which may give the cat to a kernel's load;
+  the offer runs after the loads' takes and again after the merges and the
+  cat round. The kernel keeps the tile it computes, and the store writes each
+  tile where the permuted value holds it, so the tile search is as without
+  the permute; a slice of the value is a window of that tile the store reads
+  (`o_a(x)[..., :80].transpose(0, 1)` stores 80 of the tile's 128 columns,
+  transposed). The kernel takes the longest part of the chain of slices,
+  views and permutes that ends at a slice or a permute, and keeps it by the
+  take rule, as a load's moves. Alike chains on one value (a cache write and
+  an output of the same permute) are taken together; a view the chain shares
+  with another reader is copied for it.
 - **A moved value is stored once.** When other kernels' loads do the same
   moves on the same value (their own copies of the chain, a cache write and
   `P @ V` both reading V's head split), they read the stored moved value as it
@@ -227,12 +245,12 @@ it is (`slice_split_pieces`, in `transform()`).
   specification, with its own destination and permutation, and all store the
   one tile the passes write, at the same steps.
 - Not taken: a permute another op of the kernel reads (a pass computes it);
-  views of a slice or of a kernel input; a cat's piece. Slices, pads and
-  repeats behind a result stay host ops. A flash attention's store takes no
-  move.
-- **On Voyager** a store (`voyager.async_store`) writes its tile through a
-  permutation of its block, priced as a plain store of the bytes it moves.
-  On Trainium the store moves nothing.
+  views of a stepped slice, of a slice of a slice or of a kernel input; a
+  cat's piece. Pads and repeats behind a result stay host ops. A flash
+  attention's store takes no move.
+- **On Voyager** a store (`voyager.async_store`) writes its tile, or a window
+  of it, through a permutation of its block, priced as a plain store of the
+  bytes it moves. On Trainium the store moves nothing.
 
 **Moves read by several kernels**
 
@@ -285,6 +303,17 @@ it is (`slice_split_pieces`, in `transform()`).
   the pass reading the cat and later passes read. A piece computed in the
   kernel is written straight into its window when that window is one dense
   run; otherwise it is stored and loaded.
+- **Moves behind a cat are its pieces' loads'.** When every piece is an outside
+  piece and moves and repeats alone read the cat (a GEMM operand's transpose
+  and array pad, a GQA repeat), each piece takes the moves and its load lands
+  it moved: `pad(cat([k_nope, k_rope], -1), (0, 32)).t()` loads `k_nope`
+  transposed into its window and `k_rope` transposed and padded into the
+  rest. A pad of the joined dim goes to the first piece (its fill before) and
+  the last (its fill after). A piece moved by its load is landed in its window
+  too. A move that slices the joined dim, or a view merging or splitting it,
+  stays behind the cat, and the pass reading through it loads each piece into
+  its place. A piece loads only on a step where its block changes, and the cat
+  keeps its buffer across the other steps.
 - A cat no reader takes is offered to the kernel that computes all its pieces:
   it stores each piece to its run of the cat, so no host op joins them.
 - A cat stays out of the kernel when a tile cuts the joined dim, a piece is a
@@ -305,6 +334,12 @@ it is (`slice_split_pieces`, in `transform()`).
   the producer merging into one reader. With merges unpriced the producer
   instead merges into none of its readers while its copy is undecided, and the
   copy is tried only when no merge is left. A reduction is never copied.
+- **Copies that meet again.** Two kernels that each hold a copy of one
+  producer, both read through views that keep its element order (a view, a
+  reshape, an unsqueeze), are one more merge, tried when no other merge
+  passes: one copy's readers read the other copy reshaped, that copy goes,
+  and the merge passes the checks and the merge rule of any merge. So a copy
+  taken early never keeps two kernels from computing the value once.
 - **A copy behind views.** An ATen pointwise op commutes with a permute, a view
   or reshape, a slice and an expand (`commutes_with_views`, which the
   normalizer's lift of moves reads too), so a reader's copy is placed behind
@@ -394,17 +429,22 @@ that loop and which part of every tensor each step of it holds:
 
 The iteration shape is the shape of the group's one loop nest. With an anchor it
 is the anchor's result shape: `[240, 3072]` for a linear of 240 rows and 3072
-output features. Without an anchor it is the shape of the widest value the group
-ends in (`loop_anchor`): a result, or the input of a reduction, so
-`relu(x).sum(-1)` over `x [8, 16]` iterates over `[8, 16]`. That shape is then
-split wherever an input reads one of its dims in pieces: a group norm's
-per-group mean `[N, 32]`, read at `[N, 1280, H, W]`, steps once every 40
-channels, so the group iterates over `[N, 32, 40, H, W]`, where the mean and a
-per-channel weight are both plain broadcasts (step 5). The split is the coarsest
-that serves every input; when two inputs cut one dim in pieces that do not nest
-(neither piece size divides the other), the dim stays whole and step 5 refuses
-the group. An anchor's result shape is never split: a matrix op, a norm or a
-softmax plans its loops over its own result's dims.
+output features. When the group ends in a value that reads the anchor's whole
+result broadcast along new dims, it is that value's shape, on a target that
+builds such a kernel (`broadcast_epilogues`, Voyager): `post[..., 4, 1] *
+out[..., 1, 320]` behind a linear writing `[1, 1024, 320]` iterates over
+`[1, 1024, 4, 320]`, each element of `out` computed once. Without an anchor it
+is the shape of the widest value the group ends in (`loop_anchor`): a result,
+or the input of a reduction, so `relu(x).sum(-1)` over `x [8, 16]` iterates
+over `[8, 16]`. That shape is then split wherever an input reads one of its
+dims in pieces: a group norm's per-group mean `[N, 32]`, read at
+`[N, 1280, H, W]`, steps once every 40 channels, so the group iterates over
+`[N, 32, 40, H, W]`, where the mean and a per-channel weight are both plain
+broadcasts (step 5). The split is the coarsest that serves every input; when
+two inputs cut one dim in pieces that do not nest (neither piece size divides
+the other), the dim stays whole and step 5 refuses the group. An anchor's
+result shape is never split: a matrix op, a norm or a softmax plans its loops
+over its own result's dims.
 
 The normalizer then prepares the group, checks it and rewrites it:
 
@@ -469,12 +509,14 @@ The normalizer then prepares the group, checks it and rewrites it:
    end reads an input at one boundary shape and in one order: `s*y, s.t()*y`
    returned together is refused. One input must not reach an op through two
    different maps. Everything behind the anchor reads the anchor's result once
-   per position, in loop order. A value the matrix op's result does not reach is
-   checked at its own shape instead (`[M, K]` for a chain on a linear's
-   activation, not the result's `[M, N]`); which of these the kernel builds is
-   the planner's call (Ops beside a matrix op). `relu(x.flatten(1)) * 2` passes:
-   the flatten only regroups. A view behind a permute of a computed value that
-   merges dims the permute reordered has no address map in order, so
+   per position, in loop order, or all of it broadcast to the iteration shape
+   along the dims it adds; a group that also returns the result itself is
+   refused. A value the matrix op's result does not reach is checked at its
+   own shape instead (`[M, K]` for a chain on a linear's activation, not the
+   result's `[M, N]`); which of these the kernel builds is the planner's call
+   (Ops beside a matrix op). `relu(x.flatten(1)) * 2` passes: the flatten only
+   regroups. A view behind a permute of a computed value that merges dims the
+   permute reordered has no address map in order, so
    `r = relu(a); r, r.t().flatten() + b` is refused.
 6. **Rewrite the group so its ops run at the iteration shape.** Views that only
    regroup move out into the parent graph. Reductions, slices, pads and cats
@@ -490,8 +532,8 @@ and leaves the graph as it was.
 ### Loop axes of every tensor
 
 The loop axes are the dims of the value that sets the iteration shape: the
-anchor's result, or with no anchor the widest value the kernel ends in. A matrix
-kernel adds the reduction axis K.
+anchor's result (or the value that reads it broadcast), or with no anchor the
+widest value the kernel ends in. A matrix kernel adds the reduction axis K.
 
 `assign_axes` produces, for a kernel:
 
@@ -612,7 +654,9 @@ that would compute the matrix op twice: such a kernel is refused.
 ## Merge rule
 
 A merged group is compared with the kernels its candidate merges, the kernels a
-refusal leaves. The DRAM copies a stack causes are charged to the group.
+refusal leaves. The DRAM copies a stack causes are charged to the group, and
+so is what it changes in the stores: a move behind a part that a store would
+take is priced with the parts apart and stacked, and the difference charged.
 
 A merge refused while a side's load holds moves it took is tried and priced
 again with part of those moves given back to the host, as a load takes them:
@@ -662,17 +706,16 @@ There are two modes:
   kernel holds (a rotary's cat, between its `neg` and the `mul` reading it) is
   charged to each option leaving it outside its kernels at what the cat round
   will make of it: the cost it adds to the first kernel offered it that takes
-  it, else its host copy. The choice stands only when every candidate sharing
-  a kernel with it was an option, so no merge wins unpriced against a merge it
+  it, else its host copy. The choice stands only when every candidate sharing a
+  kernel with it was an option, so no merge wins unpriced against a merge it
   rules out; otherwise those candidates join the options and `pick` chooses
-  again.
-  Copying a pointwise producer into its readers (Special rules) is one more
-  option when the producer or one of those readers is among the kernels being
-  decided: the readers with their copies are priced in place of the producer
-  and the readers. So `amax + sub` loses to `sub` copied into its two readers
-  when the copy is cheaper, and a copy loses to a merge that is cheaper. The
-  record lists each option not chosen as a "cost" refusal, with its cycles and
-  DRAM bytes beside the chosen one's.
+  again. Copying a pointwise producer into its readers (Special rules) is one
+  more option when the producer or one of those readers is among the kernels
+  being decided: the readers with their copies are priced in place of the
+  producer and the readers. So `amax + sub` loses to `sub` copied into its two
+  readers when the copy is cheaper, and a copy loses to a merge that is cheaper.
+  The record lists each option not chosen as a "cost" refusal, with its cycles
+  and DRAM bytes beside the chosen one's.
 - **`--no-benchmark_fusion`.** Nothing is priced, for tests. A merge, a stack or
   a copy into readers stands when its checks pass, the merged kernel has a
   tiling, and that tiling moves no more DRAM bytes than the kernels apart.

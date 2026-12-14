@@ -341,7 +341,14 @@ request walks.
 - A pass writes one output, densely: a window of a buffer only when the window
   is one contiguous run of it.
 - The DMA store writes a tile through any permutation of its block, so a
-  permute behind a result costs no pass (fusion README, Stores).
+  permute behind a result costs no pass (fusion README, Stores). It also
+  reads a window of the tile (a slice behind the result): one descriptor
+  repeats a contiguous run along at most 3 strided dims, each with its own
+  source and destination stride (`soc/src/main/scala/VoyagerDMA.scala`).
+- The tile a window is stored from stands in for the result's own tile. In a
+  matrix kernel the store trails the compute by a step, so that tile takes
+  two slots as an output does: the next step writes one while the store
+  reads the other.
 - The output controller writes a head split (`[0, 2, 1, 3]` on a 4-D value,
   the head a power of two and a multiple of `C`): a matrix op's pass the
   split behind it, a result or a value a later pass reads (What rides a
@@ -410,6 +417,10 @@ request walks.
 - An op joins the newest open pass that holds its operand and has a stage for
   it, when the value needs no buffer: the op is its only reader and the kernel
   does not return it. An op that fits no open pass starts the next one.
+- An op that reads the pipeline's value broadcast, each element at several
+  positions (`post[..., 4, 1] * out[..., 1, n]`), joins no pass: each pipeline
+  step pops one input vector for one output vector. The value is written and
+  the op's pass reads it through a fetch that repeats its vectors.
 - A pass ends when an op reads its result from a buffer, or at once when the
   result needs one.
 - A value with several readers takes no buffer when its ops fit the pipeline of
@@ -531,6 +542,9 @@ through the vector stages the unit leaves free (`MatrixPlanner.producer`).
 
 - A tail op that does not fit starts a later vector pass on the output tile.
 - A reduction never rides: it is a vector pass of its own in the same kernel.
+- Nor does an op that reads the result broadcast along a dim the matrix op
+  does not have (How passes form): the matrix pass writes its tile and a
+  vector pass reads it repeated along that dim, which no grid axis cuts.
 - With nothing riding, the matrix unit writes memory and the vector unit stays
   free. Any op but a renaming view adds the vector unit to the pass
   (`MatrixPlanner._rides`).
@@ -689,9 +703,13 @@ One rule for every kernel (`banks.group_buffers`):
 
 ### Charges beyond one pass
 
-- A vector pass sharing a bank group with a matrix-class pass of another step
-  loses the beats on their busiest shared bank beyond their overlap
-  (`cost/pricing.py` `beside_phases`, `beside_lost`).
+- A vector pass or a riding half running beside a matrix-class pass loses the
+  beats on their busiest shared bank beyond their overlap, and so does the
+  matrix-class pass (`cost/pricing.py` `beside_lost`). Each lays its buffers in
+  the slots its own dispatch names (`dispatch_shares`), so a riding half meets
+  the next step's input only when that input's slot shares its banks. A pass's
+  own price carries its riding ops' traffic, so a riding half does not meet its
+  own pass, and meets another only on buffers it does not stream itself.
 - A finished GEMM block's output burst can delay the next block's operand fetch
   on a shared bank (`RuntimeCalculator._tail_stall`).
 - The SpMM unit's CSR reads cost the array a cycle each while its input or input

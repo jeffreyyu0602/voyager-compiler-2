@@ -38,6 +38,7 @@ from voyager_compiler.codegen.node_info import (
 from voyager_compiler.codegen.tiling import (
     Loop,
     ScratchSpec,
+    entry_steps,
     kernel_buffers,
     scratch_slot_moves,
     window_of,
@@ -55,7 +56,6 @@ from voyager_compiler.shape_prop import get_arg_value
 from ..banks import (
     Phase,
     Stream,
-    bank_loads,
     phase_cycles,
     planned_bank_shares,
     slot_layouts,
@@ -472,8 +472,20 @@ def vector_pass_phases(kernel_pass, config):
 
     def phase(writes_tile, reads, written):
         # ``reads`` and ``written``: (buffer, beats) of each fetch and store.
-        streams = tuple(Stream(buffer, beats) for buffer, beats in reads)
-        streams += tuple(Stream(buffer, beats) for buffer, beats in written)
+        # A store into a tile the pass also fetches meets the fetch on one
+        # bank port at once (``Planner.stages_in_place``): the two take
+        # turns, one stream of both's beats, so the pass runs at half rate.
+        fetched = [[buffer, beats] for buffer, beats in reads]
+        first_fetch = {}
+        for stream in fetched:
+            first_fetch.setdefault(stream[0], stream)
+        stored = []
+        for buffer, beats in written:
+            if buffer in first_fetch:
+                first_fetch[buffer][1] += beats
+            else:
+                stored.append([buffer, beats])
+        streams = tuple(Stream(b, n) for b, n in fetched + stored)
         own = groups * max(read_cycles, write_cycles if writes_tile else 0.0)
         return Phase(streams, own)
 
@@ -1119,149 +1131,147 @@ def pass_streams(kernel_pass, config):
     return PassStreams(phases, len(phases))
 
 
-def beside_phases(passes, streams_of, starts_of, placement, sizes, bank_bytes):
-    """Where do a kernel's vector passes and its matrix-class pass beside
-    them meet in the banks?
-
-    A pass on the vector unit alone meets the matrix-class pass when a bank
-    group holds one of its own buffers -- one no matrix-class pass touches
-    -- beside a buffer a matrix-class pass streams; a tile the two hand
-    each other is in another slot when they overlap.  It runs beside the
-    matrix-class pass of a neighbouring grid step, which works in the
-    other slot of each ping-ponged buffer: in each slot a vector pass may
-    run in, the matrix-class pass runs in the next
-    (``banks.planned_bank_shares``).
+@functools.lru_cache(maxsize=65536)
+def dispatch_shares(groups, sizes, slot_counts, bank_bytes, slots):
+    """Where does each buffer lie in the banks for one dispatch, which
+    names the slot of each buffer it accesses?  Each buffer in the slot the
+    dispatch names it in (``banks.planned_bank_shares`` of that slot); one
+    it names in several slots, in every slot (``None``) or not at all,
+    spread evenly over those slots or over all of its own.  Cached: a
+    program's dispatches name few distinct sets of slots, and the returned
+    layout is shared and must not be changed.
 
     Args:
-        passes: The kernel's ``Pass`` tuple.
-        streams_of: Each pass on no matrix-class unit's ``PassStreams``
-            (``pass_streams``), by index; ``None`` for one the CPU runs.
-        starts_of: Each such pass's internal passes' starts as fractions of
-            the pass (``internal_pass_starts``), by index.
-        placement: The ``Placement``.
+        groups: ``Placement.groups``.
         sizes: ``(name, bytes)`` of one slot of each buffer.
+        slot_counts: ``(name, slot count)`` of each buffer.
         bank_bytes: Bytes of a scratchpad bank.
+        slots: ``(buffer, slot)`` of each buffer slot the dispatch
+            accesses, as ``ProgramTimer.step`` records it.
 
     Returns:
-        ``(matrix layouts, {pass index: (loads, starts)})``: the
-        matrix-class pass's layout beside each slot a vector pass runs in,
-        and each pass that meets it, its internal passes'
-        ``banks.bank_loads`` per slot and their starts; a pass the vector
-        unit runs as one launch is one phase of all its streams.
-        ``(None, {})`` when no pass meets it.
+        ``{buffer: ((bank, share), ...)}``, for ``banks.bank_loads``.
     """
-    streamed = {
-        spec.name
-        for kernel_pass in passes
-        if set(kernel_pass.units) & MATRIX_UNITS
-        for spec in kernel_buffers((kernel_pass,))
-    }
-    beside_matrix = [
-        set(group) for group in placement.groups if set(group) & streamed
-    ]
-    meeting = {}
-    for index, streams in streams_of.items():
-        if streams is None:
-            continue
-        own = {
-            stream.buffer
-            for phase in streams.phases
-            for stream in phase.streams
-        } - streamed
-        if any(own & group for group in beside_matrix):
-            meeting[index] = streams
-    if not meeting:
-        return None, {}
-    slots = tuple(placement.slots.items())
-    depth = max(count for _, count in slots)
-    layouts = [
-        planned_bank_shares(placement.groups, sizes, slots, bank_bytes, slot)
-        for slot in range(depth)
-    ]
-    phases = {}
-    for index, streams in meeting.items():
-        starts = starts_of[index]
-        groups = [phase.streams for phase in streams.phases]
-        if len(starts) != len(groups):
-            groups = [[s for group in groups for s in group]]
-            starts = (0.0,)
-        phases[index] = (
-            [
-                [bank_loads(group, shares) for shares in layouts]
-                for group in groups
-            ],
-            starts,
-        )
-    return layouts[1:] + layouts[:1], phases
+    named = {}
+    for buffer, slot in slots:
+        named.setdefault(buffer, set()).add(slot)
+    shares = {}
+    for buffer, count in slot_counts:
+        taken = named.get(buffer, {None})
+        regions = range(count) if None in taken else sorted(taken)
+        pairs = []
+        for slot in regions:
+            layout = planned_bank_shares(
+                groups, sizes, slot_counts, bank_bytes, slot
+            )
+            pairs += [
+                (bank, share / len(regions))
+                for bank, share in layout.get(buffer, ())
+            ]
+        shares[buffer] = tuple(pairs)
+    return shares
 
 
-def beside_lost(windows, phases, matrix_beats):
-    """How many cycles do a kernel's vector passes and its matrix-class
-    passes lose to the banks they share while its program runs them side
-    by side?
-
-    Every overlap of an internal pass of a vector pass with a matrix-class
-    pass is read off the program's compute windows.  Over an overlap the
-    bank serves both units' beats there at their own pace, one beat a cycle
-    (``banks.phase_cycles``): the beats beyond the overlap's length on its
-    busiest bank both share, averaged over the slot layouts, delay both
-    passes.
+def meets_beside(groups, vector_buffers, matrix_buffers):
+    """Can a vector pass or a riding half meet a matrix-class pass in the
+    banks?  Only when a bank group holds a buffer the first streams and one
+    the second streams, since groups never share a bank.
 
     Args:
-        windows: ``(pass index, start, end)`` of each compute window the
-            program's timer read (``ProgramTimer.latency``).
-        phases: ``beside_phases``' vector passes.
-        matrix_beats: Each matrix-class pass's beats on each bank over one
-            of its windows, per slot layout (``beside_phases``' matrix
-            layouts), by pass index.
+        groups: ``Placement.groups``.
+        vector_buffers: The buffers the vector passes and riding halves
+            stream.
+        matrix_buffers: The buffers the matrix-class passes stream.
+    """
+    return any(
+        vector_buffers.intersection(group)
+        and matrix_buffers.intersection(group)
+        for group in groups
+    )
+
+
+def beside_lost(windows, vector_loads, matrix_loads):
+    """How many cycles do a kernel's vector passes, riding halves and
+    matrix-class passes lose to the banks they share while its program
+    runs them side by side?
+
+    Every overlap of an internal pass of a vector pass, or of a riding
+    half, with a matrix-class pass is read off the program's compute
+    windows.  Each of the two lays its buffers in the banks in the slots
+    its dispatch names (``dispatch_shares``).  Over an overlap the bank
+    serves both units' beats there at their own pace, one beat a cycle
+    (``banks.phase_cycles``): the beats beyond the overlap's length on its
+    busiest bank both share delay both.  A matrix-class pass's streams
+    carry the traffic of the ops riding it (the running sum, the finished
+    tile) on its own layout, so a riding half does not meet its own pass,
+    and meets another only on buffers it does not stream itself.
+
+    Args:
+        windows: ``(key, start, end)`` of each compute window the
+            program's timer read (``ProgramTimer.latency``), ``key`` the
+            dispatch's ``(pass index, riding, slots)``; a riding half's
+            window follows its own matrix-class pass's.
+        vector_loads: Called with the key of a window: the ``{bank:
+            beats}`` of each internal pass of a vector pass, or of a riding
+            half, over that window and the fractions of it each starts at;
+            ``None`` for any other window or one that meets no matrix-class
+            pass.
+        matrix_loads: Called with the key of a window and whether a riding
+            half meets it: a matrix-class pass's ``{bank: beats}`` over that
+            window, those a riding half meets; ``None`` for any other
+            window.
 
     Returns:
-        ``{pass index: (cycles lost, windows read)}`` of each pass that
-        lost any, matrix-class or vector; empty when none did.
+        ``{(pass index, riding): (cycles lost, windows read)}`` of each
+        pass or riding half that lost any; empty when none did.
     """
     matrix = [
-        (index, start, end)
-        for index, start, end in windows
-        if index in matrix_beats and end > start
+        (position, key, start, end)
+        for position, (key, start, end) in enumerate(windows)
+        if not key[1] and end > start and matrix_loads(key, False) is not None
     ]
-    matrix_starts = np.array([start for _, start, _ in matrix])
-    matrix_ends = np.array([end for _, _, end in matrix])
+    if not matrix:
+        return {}
+    matrix_starts = np.array([start for _, _, start, _ in matrix])
+    matrix_ends = np.array([end for _, _, _, end in matrix])
     read = {}
-    for index, _, _ in windows:
-        read[index] = read.get(index, 0) + 1
+    for key, _, _ in windows:
+        read[key[:2]] = read.get(key[:2], 0) + 1
     lost_of = {}
-    for index, start, end in windows:
-        if index not in phases:
+    for position, (key, start, end) in enumerate(windows):
+        found = vector_loads(key)
+        if found is None:
             continue
-        loads, starts = phases[index]
+        loads, starts = found
         bounds = [start + f * (end - start) for f in starts] + [end]
-        for k, slot_loads in enumerate(loads):
+        for k, vector_beats in enumerate(loads):
             low, high = bounds[k], bounds[k + 1]
+            if high <= low:
+                continue
             # A program has hundreds of windows and a pass overlaps a few:
             # they are picked at once, in window order.
             overlaps = np.minimum(high, matrix_ends) - np.maximum(
                 low, matrix_starts
             )
-            for position in np.flatnonzero(overlaps > 0).tolist():
-                other, matrix_start, matrix_end = matrix[position]
-                overlap = min(high, matrix_end) - max(low, matrix_start)
-                lost = 0.0
-                for vector_beats, beats in zip(slot_loads, matrix_beats[other]):
-                    rate = max(
-                        (
-                            vector_beats[bank] / (high - low)
-                            + beats[bank] / (matrix_end - matrix_start)
-                            for bank in vector_beats.keys() & beats
-                        ),
-                        default=0.0,
-                    )
-                    lost += max(0.0, rate - 1.0) * overlap
-                lost /= len(matrix_beats[other])
-                for charged in (index, other):
+            for found_at in np.flatnonzero(overlaps > 0).tolist():
+                at, other, matrix_start, matrix_end = matrix[found_at]
+                if key[1] and at == position - 1:
+                    continue
+                beats = matrix_loads(other, key[1])
+                rate = max(
+                    (
+                        vector_beats[bank] / (high - low)
+                        + beats[bank] / (matrix_end - matrix_start)
+                        for bank in vector_beats.keys() & beats
+                    ),
+                    default=0.0,
+                )
+                lost = max(0.0, rate - 1.0) * float(overlaps[found_at])
+                if not lost:
+                    continue
+                for charged in (key[:2], other[:2]):
                     lost_of[charged] = lost_of.get(charged, 0.0) + lost
-    return {
-        index: (lost, read[index]) for index, lost in lost_of.items() if lost
-    }
+    return {part: (lost, read[part]) for part, lost in lost_of.items()}
 
 
 def pass_cycles(streams, shares):
@@ -2066,8 +2076,8 @@ def second_slot_candidates(passes, grid, lag):
     A tile qualifies when three things hold.  A pass on other units than
     its writer's reads it, so the writer can fill one slot while the
     reader drains the other.  The built sweep moves it between slots
-    (``scratch_slot_moves``).  No result is stored from it, because a
-    store from a moving slot is not built.
+    (``scratch_slot_moves``).  No result is stored from it: such a tile
+    takes the result's slots (``grid.stored_source_slots``).
 
     Args:
         passes: The kernel's ``Pass`` tuple.
@@ -2099,10 +2109,17 @@ def second_slot_candidates(passes, grid, lag):
     )
 
 
+def landed_spec(spec):
+    """The spec of the tile ``spec``'s load lands: its ``landed`` spec,
+    when views regroup that tile (``InputSpec.landed``), which holds the
+    load's pad; else ``spec``."""
+    return getattr(spec, "landed", None) or spec
+
+
 def is_padded(spec):
     """Is ``spec`` a padded load, whose DMAs move only the part of their
     block inside the source?"""
-    return getattr(spec, "pad", None) is not None
+    return getattr(landed_spec(spec), "pad", None) is not None
 
 
 def transfer_bytes(spec, block=None):
@@ -2119,6 +2136,7 @@ def transfer_bytes(spec, block=None):
     Raises:
         ValueError: ``spec`` is a padded load and ``block`` is ``None``.
     """
+    spec = landed_spec(spec)
     sizes = spec.tile_sizes
     if is_padded(spec):
         if block is None:
@@ -2129,6 +2147,16 @@ def transfer_bytes(spec, block=None):
     return math.ceil(math.prod(sizes) * _bits(spec) / 8)
 
 
+def window_load_bytes(spec):
+    """How many bytes does one window load of ``spec`` move
+    (``Pass.loads``)?  A padded one holds each padded dim whole
+    (``PassPlanner._window_load_move_spec``), so every load moves its
+    first block's bytes."""
+    if is_padded(spec):
+        return transfer_bytes(spec, (0,) * len(spec.tile_sizes))
+    return transfer_bytes(spec)
+
+
 def transfer_cycles(spec, config, block=None):
     """How many cycles does the DRAM take to move one tile of ``spec``
     (``dram_cycles`` of its ``transfer_bytes``)?  ``block`` is
@@ -2136,22 +2164,63 @@ def transfer_cycles(spec, config, block=None):
     return dram_cycles(transfer_bytes(spec, block), config)
 
 
+def padded_block_index(spec, steps, grid):
+    """Per grid step, the block index along each dim of the tile padded
+    load ``spec`` lands (``landed_spec``), one row per step: a dim the grid
+    does not move (unmapped or broadcast) at 0, a dim held still for
+    ``repeat`` steps moving once per run of them, a dim following several
+    grid dims at their blocks flattened (``entry_steps``), and a dim
+    holding a digit of its grid dim (a tile its views split,
+    ``InputSpec.wrap``) wrapping after its block count.  The one rule the
+    sweep's DMA bytes (``swept_transfers``) and the step program's
+    per-step loads read.
+
+    Args:
+        spec: The padded load's spec.
+        steps: The grid index of each step, one row per step and one
+            column per grid dim.
+        grid: The kernel's grid.
+    """
+    spec = landed_spec(spec)
+    rank = len(spec.index_map)
+    repeat = spec.repeat or (1,) * rank
+    wrap = spec.wrap or (None,) * rank
+    broadcast = spec.is_broadcast or (False,) * rank
+    columns = []
+    for entry, held, limit, skipped in zip(
+        spec.index_map, repeat, wrap, broadcast
+    ):
+        column = np.zeros(len(steps), dtype=np.int64)
+        for grid_dim, every in (
+            () if skipped else entry_steps(entry, held, grid)
+        ):
+            column = column * (grid[grid_dim] // every)
+            column = column + steps[:, grid_dim] // every
+        columns.append(column if limit is None else column % limit)
+    return np.stack(columns, axis=1)
+
+
 def padded_blocks(spec, grid):
-    """Each block index ``grid`` loads of padded load ``spec``: one index
-    along each of its dims, a dim the grid does not move (unmapped or
-    broadcast) at 0, and a dim held still for ``repeat`` steps moving once
-    per run of them."""
-    repeat = spec.repeat or (1,) * len(spec.index_map)
-    broadcast = spec.is_broadcast or (False,) * len(spec.index_map)
-    ranges = [
-        (
-            range(1)
-            if grid_dim is None or skipped
-            else range(math.ceil(grid[grid_dim] / held))
-        )
-        for grid_dim, held, skipped in zip(spec.index_map, repeat, broadcast)
-    ]
-    return list(itertools.product(*ranges))
+    """Each block index ``grid`` loads of padded load ``spec``, once: the
+    ``padded_block_index`` of every step along the grid dims it reads."""
+    landed = landed_spec(spec)
+    read = sorted(
+        {
+            d
+            for entry, held in zip(
+                landed.index_map,
+                landed.repeat or (1,) * len(landed.index_map),
+            )
+            for d, _ in entry_steps(entry, held, grid)
+        }
+    )
+    steps = np.zeros((1, len(grid)), dtype=np.int64)
+    if read:
+        along = np.indices([grid[d] for d in read]).reshape(len(read), -1)
+        steps = np.zeros((along.shape[1], len(grid)), dtype=np.int64)
+        steps[:, read] = along.T
+    blocks = np.unique(padded_block_index(spec, steps, grid), axis=0)
+    return [tuple(map(int, block)) for block in blocks]
 
 
 def swept_transfers(spec, transfers, grid, config):

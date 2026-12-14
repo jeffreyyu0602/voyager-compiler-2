@@ -18,6 +18,7 @@ import torch
 from voyager_compiler.codegen.node_info import (
     PERMUTE_OP_NAMES,
     group_norm_groups,
+    is_elementwise_node,
     is_nop,
     is_pooling,
     is_reduction,
@@ -139,11 +140,17 @@ _REGROUP_LIMIT = (
     "src/matrix_unit/InputController.h, InputController::fetcher; "
     "src/vector_unit/VectorFetch.h, VectorFetch::send_request_0/1/2)"
 )
-# What a store reads in place: one contiguous run of a tile.
+# The strided levels around the contiguous run of one DMA descriptor, each
+# with its own source and destination stride (soc/emitter/DMAModel.h,
+# ``DMADescriptor.levels``; soc/src/main/scala/VoyagerDMA.scala,
+# ``DMADescriptor.count``).
+DMA_LEVELS = 3
+# What a store reads in place: one DMA descriptor's moves.
 _STORE_LIMIT = (
-    "a store reads one contiguous run of a tile (soc/emitter/"
-    "DMALowering.h, lower_to_dma fits one descriptor to the bytes a copy "
-    "moves)"
+    "a store reads a window of a tile whose rows repeat a contiguous run "
+    f"along at most {DMA_LEVELS} strided dims (soc/emitter/DMALowering.h, "
+    "lower_to_dma fits one descriptor to the bytes a copy moves; "
+    "soc/emitter/DMAModel.h, DMADescriptor.levels)"
 )
 
 
@@ -329,7 +336,14 @@ class Planner(PassPlanner):
     """A Voyager kernel's pass list as a function of its tiling: how a
     chain of ops splits into launches of the vector pipeline, and how a
     reduction folds.
+
+    Attributes:
+        staged: A vector pass writing over the value it reads writes another
+            tile instead (``stages_in_place``); off, it writes the tile it
+            reads.
     """
+
+    staged = True
 
     def _passes(self, drafts, tile):
         """The shared ``_passes``, each cat's pieces from outside the
@@ -349,7 +363,7 @@ class Planner(PassPlanner):
             for part in self._split_scalar_work(kernel_pass, tile, made)
         )
 
-    def _pass(self, draft, buffers, tile, stores):
+    def _pass(self, draft, buffers, tile, stores, load_guards):
         """What ``Pass`` does ``draft`` make, each permute that moves
         elements on a vector pass spelled on its tile with the dims of one
         element dropped (``_squeezed_steps``)?
@@ -362,7 +376,7 @@ class Planner(PassPlanner):
         stores them (``MatrixPlanner.permute_kind``).
         """
         if tuple(draft.units) != VECTOR:
-            return super()._pass(draft, buffers, tile, stores)
+            return super()._pass(draft, buffers, tile, stores, load_guards)
         steps = []
         for step in draft.steps:
             if (
@@ -374,7 +388,7 @@ class Planner(PassPlanner):
             else:
                 steps.append(step)
         squeezed = replace(draft, steps=steps)
-        return super()._pass(squeezed, buffers, tile, stores)
+        return super()._pass(squeezed, buffers, tile, stores, load_guards)
 
     def _squeezed_steps(self, permute, tile):
         """Which steps spell ``permute`` on ``tile`` with the dims of one
@@ -682,6 +696,9 @@ class Planner(PassPlanner):
         # inputs, which a load puts into their windows of the cat's buffer
         # (``_load_outside_pieces``).
         self._outside_pieces = {}
+        # Each such piece the grid steps along the joined dim -> ``(dim,
+        # start, guards)`` (``_outside_piece_window``).
+        self._moving_pieces = {}
         # Each value a finished pass writes to its own buffer -> that pass.
         self._writer_of = {}
         # The passes that only renamed a value its readers and the store
@@ -697,8 +714,12 @@ class Planner(PassPlanner):
         bank serves one request beat a cycle on one port (``banks.py``),
         so a pass reading and writing one bank runs at half its lane rate.
         An in-place chain alternates between two tiles in different banks
-        instead (ping-pong staging, ``PassPlanner._stage_in_place``)."""
-        return draft.units == VECTOR and draft.stream is not None
+        instead (ping-pong staging, ``PassPlanner._stage_in_place``), unless
+        the planner is not ``staged``: the pass then writes the tile it
+        reads, which the bank model prices at half rate."""
+        return (
+            self.staged and draft.units == VECTOR and draft.stream is not None
+        )
 
     def regions(self, op, tile):
         """The regions an expanded ``op`` keeps between its internal
@@ -925,6 +946,31 @@ class Planner(PassPlanner):
         for window in returned_windows:
             self._store_returned_window(window, ended, tile)
         return [d for d in ended if d not in self._read_in_place]
+
+    def reads_broadcast(self, op, value, tile):
+        """Does elementwise ``op`` read ``value`` broadcast onto its larger
+        tile, each element at several positions?  Such an op does not take
+        ``value`` on a pipeline: every step of it pops one vector of its
+        input stream, from a producing unit or the first fetch, for one
+        output vector (``VectorPipeline::run``,
+        ``src/vector_unit/VectorPipeline.h``; ``write_vector_output``,
+        ``src/vector_unit/OutputController.h``).  It reads ``value`` from a
+        buffer instead, through a fetch whose address steps by 0 along the
+        broadcast dims (``vector_fetch_0_mode`` 2,
+        ``src/vector_unit/VectorFetch.h``).  A value that only views or
+        expands a one-element kernel input is no stream: that element is an
+        operand the instruction carries (``KernelGraph.whole``)."""
+        if not is_elementwise_node(op):
+            return False
+        source = value
+        while is_view(source) or op_name(source) == "expand":
+            source = source.args[0]
+        kernel = self.kernel
+        if source in kernel.whole and math.prod(kernel.shapes[source]) == 1:
+            return False
+        return math.prod(self.tile_of(value, tile)) < math.prod(
+            self.tile_of(op, tile)
+        )
 
     def _needs_buffer(self, value, draft):
         """Must ``draft`` write ``value``, the value on its pipeline,
@@ -1349,15 +1395,18 @@ class Planner(PassPlanner):
         ``op`` and take no buffer.
 
         It may not when its pass must write it whichever op reads it
-        (``_needs_buffer``).  Else it may when ``op`` is its only reader.
-        Read by several ops, it is computed again at the head of each
-        other reader's pass when its ops and that reader fit one
+        (``_needs_buffer``), nor when ``op`` or another reader reads it
+        broadcast (``reads_broadcast``).  Else it may when ``op`` is its
+        only reader.  Read by several ops, it is computed again at the head
+        of each other reader's pass when its ops and that reader fit one
         pipeline, as the toolchain's own softmax and layer norm do; a
         reader it does not fit, or whose pass already computes another
         of its operands again, makes it a buffer.
         """
         kernel = self.kernel
         if self._needs_buffer(value, draft):
+            return False
+        if self.reads_broadcast(op, value, tile):
             return False
         readers = kernel.readers(value)
         if len(readers) == 1:
@@ -1376,6 +1425,8 @@ class Planner(PassPlanner):
         for reader in readers:
             if reader is op:
                 continue
+            if self.reads_broadcast(reader, value, tile):
+                return False
             if any(self.fetched_window(a) for a in reader.all_input_nodes):
                 # The reader's pass opens on the slice it reads.
                 return False
@@ -1622,19 +1673,19 @@ class Planner(PassPlanner):
         When so, record the store (``window_stores``).
 
         It cannot when a builder stores the result from a tile of its own
-        (``spec_of_output`` is ``None``), or the window is strided: the
-        store reads one contiguous run of the kept tile (``lower_to_dma``,
-        ``soc/emitter/DMALowering.h``, fits a descriptor to the bytes a
-        copy moves).
+        (``spec_of_output`` is ``None``), or no one DMA descriptor reads the
+        window (``lower_to_dma``, ``soc/emitter/DMALowering.h``, fits a
+        descriptor to the bytes a copy moves): it is a stepped slice, it
+        cuts the kept tile along more than one dim, or the run it cuts
+        repeats along more dims than the descriptor's strided levels
+        (``DMA_LEVELS``).
 
         A value another result is kept in is stored from that result's
         tile, at each of its stores (``PassPlanner._check_shared_store``).
 
         Raises:
-            CannotFuse: The value is a kernel input, or the grid steps the
-                result over several tiles of a value no result is kept in;
-                a store from an input's tile, or one from a scratch tile
-                slotted as the store's, is not built.
+            CannotFuse: The value is a kernel input; a store from an
+                input's tile is not built.
         """
         if self.spec_of_output(value, tile) is None:
             return False
@@ -1647,32 +1698,25 @@ class Planner(PassPlanner):
                 not_built=True,
             )
         if is_window(source) and window_step(source) != 1:
-            # A strided window, which no one run of the tile holds.
+            # A stepped slice, whose elements no run of the tile holds.
             return False
         kept_tile = tuple(self.tile_of(kept, tile))
         sizes = kept_tile
-        if is_window(source):
+        if is_window(source) and (
+            self.moving_window(source, kept, tile) is None
+        ):
             sizes = tuple(self.slice_window(source, kept, tile)[1])
         cut = next(
             (dim for dim, size in enumerate(sizes) if size != kept_tile[dim]),
             None,
         )
         if cut is not None and (
-            math.prod(sizes[:cut]) != 1
+            sum(size > 1 for size in sizes[:cut]) > DMA_LEVELS
             or sizes[cut + 1 :] != kept_tile[cut + 1 :]
         ):
-            # A strided window, which no one run of the tile holds.
+            # Cut along several dims, or repeating its run along more
+            # dims than a descriptor's levels.
             return False
-        if kept not in self.kernel.results and any(
-            axis is not None and tile.count(axis) > 1
-            for axis in self.axes[value]
-        ):
-            raise CannotFuse(
-                f"the grid stores {value.name} over several tiles; a result "
-                "stored from a window of a scratch tile is stored once, "
-                "since slotting the scratch tile as the store is not built",
-                not_built=True,
-            )
         self.window_stores[value] = source
         return True
 
@@ -1734,11 +1778,100 @@ class Planner(PassPlanner):
         offsets[dim] = sum(kernel.shapes[p][dim] for p in pieces[:position])
         return tuple(offsets), self.tile_of(piece, tile)
 
+    def _outside_piece_window(self, cat, piece, position, tile):
+        """The window of ``cat``'s buffer that ``piece``, the one at
+        ``position`` and a kernel input or moved by its load, is loaded
+        into (``_load_outside_pieces``): its run of the joined dim
+        (``_piece_window``) when the tile holds that dim whole.  A tile
+        that cuts it where the pieces meet holds a run of one piece on
+        each step, which the piece is loaded into whole, from its own
+        offset, on the steps whose run lies in it (``_moving_pieces``,
+        ``_loaded_spec``).
+
+        Raises:
+            CannotFuse: The tile cuts the joined dim inside a piece, so a
+                tile would hold runs of two pieces, which is not built.
+        """
+        kernel = self.kernel
+        held = self.tile_of(cat, tile)
+        dim = get_arg_value(cat, 1, "dim", 0) % len(held)
+        full = kernel.shapes[cat][dim]
+        if held[dim] == full:
+            return self._piece_window(cat, piece, tile, position)
+        size = held[dim]
+        start = sum(kernel.shapes[p][dim] for p in cat.args[0][:position])
+        end = start + kernel.shapes[piece][dim]
+        axis = self.axes[cat][dim]
+        grid_dim = None if axis is None else tile.grid_dims[axis]
+        if (
+            start % size
+            or end % size
+            or not isinstance(grid_dim, int)
+            or self.axes[piece][dim] != axis
+        ):
+            raise CannotFuse(
+                f"a tile of {size} cuts the {full} elements a cat joins "
+                f"inside its piece {piece.name}; a tile holding runs of two "
+                "pieces is not built",
+                not_built=True,
+            )
+        first, last = start // size, end // size
+        guards = []
+        if first > 0:
+            guards.append((grid_dim, first - 1, operator.gt))
+        if last < tile.grid[grid_dim]:
+            guards.append((grid_dim, last, operator.lt))
+        self._moving_pieces[piece] = (dim, start, tuple(guards))
+        return (0,) * len(held), held
+
+    def _loaded_spec(self, placeholder, tile):
+        """``PassPlanner._loaded_spec``; a cat's piece the grid steps along
+        the joined dim (``_outside_piece_window``) is cut from its input
+        ``start`` elements early along that dim, so the step whose run of
+        the cat starts there loads its first block, and is loaded only on
+        the steps whose run lies in it (``InputSpec.guards``).
+
+        Raises:
+            CannotFuse: The piece's load lands its tile through views
+                (``InputSpec.landed``), whose dims the shift would have to
+                follow, which is not built.
+        """
+        spec = super()._loaded_spec(placeholder, tile)
+        moving = self._moving_pieces.get(placeholder)
+        if moving is None:
+            return spec
+        dim, start, guards = moving
+        if spec.landed is not None:
+            raise CannotFuse(
+                f"{placeholder.name}, a cat's piece the grid steps along the "
+                "joined dim, is landed through views; shifting such a load "
+                "is not built",
+                not_built=True,
+            )
+        source = dim if spec.permutation is None else spec.permutation[dim]
+        rank = len(spec.tile_sizes)
+        if spec.region is None:
+            offsets, sizes = [0] * rank, list(self.kernel.shapes[placeholder])
+            if spec.permutation is not None:
+                sizes = [0] * rank
+                for tile_dim, input_dim in enumerate(spec.permutation):
+                    sizes[input_dim] = self.kernel.shapes[placeholder][tile_dim]
+            steps = (1,) * rank
+        else:
+            offsets, sizes, steps = map(list, spec.region)
+        offsets[source] -= start
+        return replace(
+            spec,
+            region=(tuple(offsets), tuple(sizes), tuple(steps)),
+            guards=guards,
+        )
+
     def _check_pieces_written(self, cat):
         """Check that each piece of ``cat`` lands in the cat's buffer, so
         the ops behind read the cat where it is kept: a pass wrote a piece
         the kernel computes there, and a load puts a piece that is a
-        kernel input there (``_load_outside_pieces``), strided or not.
+        kernel input, or one moved by its load (``load_moves``), there
+        (``_load_outside_pieces``), strided or not.
 
         Raises:
             CannotFuse: A piece neither lands there -- a value with a
@@ -1760,7 +1893,7 @@ class Planner(PassPlanner):
             if 0 in kernel.shapes[piece]:
                 # An empty piece holds nothing to land in the buffer.
                 continue
-            if piece.op == "placeholder":
+            if piece.op == "placeholder" or piece in self.load_moves:
                 pieces = self._outside_pieces.setdefault(cat, [])
                 pieces.append((piece, position))
                 continue
@@ -1773,15 +1906,29 @@ class Planner(PassPlanner):
                 "VectorFetch::send_request_0/1/2)",
             )
 
+    @staticmethod
+    def _read_buffer(value):
+        """The value whose buffer a pass reads when it reads ``value``:
+        beneath the windows, views and permutes a read folds in."""
+        while value.op == "call_function" and (
+            is_window(value)
+            or is_view(value)
+            or op_name(value) in PERMUTE_OP_NAMES
+        ):
+            value = value.args[0]
+        return value
+
     def _load_outside_pieces(self, drafts, tile):
         """Have the passes that read or write each cat's buffer load the
         cat's pieces that are kernel inputs into their windows of it
         (``Draft.loads``), before they run: the first such pass, and each
         later one that runs on a step no earlier carrier runs on (a split
         reduction's later rounds), so every step that reads the cat loads
-        its block.  A DMA writes any window, strided or not, so the window
-        is the piece's run of the joined dim in every row of the cat's
-        tile.
+        its block.  A pass reads the cat's buffer also through the views
+        and permutes its read folds in (``_read_buffer``): a matrix op
+        reads its operand so.  A DMA writes any window, strided or not, so
+        the window is the piece's run of the joined dim in every row of the
+        cat's tile.
 
         Raises:
             CannotFuse: No pass reads or writes the cat's buffer, so no
@@ -1794,12 +1941,8 @@ class Planner(PassPlanner):
                 # A pass also reads values of its own making (``Token``s),
                 # which are no window of the cat.
                 touches = any(kept is cat for _, kept in draft.writes) or any(
-                    value is cat
-                    or (
-                        not isinstance(value, Token)
-                        and is_window(value)
-                        and value.args[0] is cat
-                    )
+                    not isinstance(value, Token)
+                    and self._read_buffer(value) is cat
                     for value in draft.reads
                 )
                 covered = any(
@@ -1816,7 +1959,7 @@ class Planner(PassPlanner):
                     not_built=True,
                 )
             windows = [
-                (piece, self._piece_window(cat, piece, tile, position))
+                (piece, self._outside_piece_window(cat, piece, position, tile))
                 for piece, position in pieces
             ]
             for carrier in carriers:
@@ -2088,9 +2231,19 @@ class Planner(PassPlanner):
         )
         # The partial's dims ahead of the deferred ones are the result's.
         kept = len(partial) - len(deferred)
+        op_axes = self.axes[op]
+        if any(
+            axis is not None and isinstance(tile.grid_dims[axis], tuple)
+            for axis in (*split, *op_axes[:kept])
+        ):
+            raise CannotFuse(
+                f"{op.name}: a reduction the grid splits, in a kernel whose "
+                "grid splits a batch dim around it (a GEMM's split batch); "
+                "its partials' slots are not built",
+                not_built=True,
+            )
         reduced = sorted({tile.grid_dims[axis] for axis in split})
         rounds = reduction_rounds(reduced, tile)
-        op_axes = self.axes[op]
         # The result's dims that step inside the reduction.
         inner = [
             d
@@ -2127,6 +2280,63 @@ class Planner(PassPlanner):
             op, tile, partials, window, len(slots), kept, scale, last
         )
 
+    @staticmethod
+    def _slot_digits(name, slots):
+        """The accumulate passes that fold a split reduction's round slots,
+        ``slots`` the buffer's slot dims outermost first.  The accumulator
+        folds one vector per slot and at most ``REDUCE_LIMIT`` in a pass
+        (``reduce_count``, ``src/Params.h``), so a slot dim over it is cut
+        into digits, its largest factor that fits outermost and the rest
+        cut again while it does not, and each pass folds the leading
+        digits while their slots fit: 1024 slots are 512 x 2, folded to 2
+        and then to 1.
+
+        Args:
+            name: The reduction's op name, for the refusal.
+            slots: The slot dims' sizes.
+
+        Returns:
+            The slot dims as digits, outermost first, and how many leading
+            digits each pass folds, the first pass first.
+
+        Raises:
+            CannotFuse: A slot dim with no factor but 1 that fits, which no
+                view cuts into digits a pass folds; that is not built.
+        """
+        digits = []
+        for size in slots:
+            while size > REDUCE_LIMIT:
+                factor = max(
+                    (
+                        f
+                        for d in range(1, math.isqrt(size) + 1)
+                        if size % d == 0
+                        for f in (d, size // d)
+                        if f <= REDUCE_LIMIT
+                    ),
+                    default=1,
+                )
+                if factor == 1:
+                    raise CannotFuse(
+                        f"{name} accumulates {size} rounds, over the "
+                        f"{REDUCE_LIMIT} one pass folds (RTL src/Params.h, "
+                        "reduce_count), and no factor of them fits one "
+                        "pass; folding them otherwise is not built",
+                        not_built=True,
+                    )
+                digits.append(factor)
+                size //= factor
+            digits.append(size)
+        counts, folded, count = [], 1, 0
+        for digit in digits:
+            if count and folded * digit > REDUCE_LIMIT:
+                counts.append(count)
+                folded, count = 1, 0
+            folded *= digit
+            count += 1
+        counts.append(count)
+        return digits, counts
+
     def _combine_slots(
         self, op, tile, partials, window, slot_dims, kept, scale, guards
     ):
@@ -2137,7 +2347,8 @@ class Planner(PassPlanner):
         to one value per block), every dim of the window is folded by
         trailing reduces, grouped as one tile's are (``_reduce_groups``):
         one launch while the slots fit ``REDUCE_LIMIT`` reducer vectors.
-        Otherwise the accumulator folds the slot dims first, then reduces
+        Otherwise the accumulator folds the slot dims first, over as many
+        passes as ``reduce_count`` takes (``_slot_digits``), then reduces
         fold the partial's deferred dims, its dims from ``kept`` on.
 
         Args:
@@ -2151,25 +2362,17 @@ class Planner(PassPlanner):
             guards: The last round's guards.
 
         Raises:
-            CannotFuse: The accumulator would fold more slots than one pass
-                folds (``reduce_count``, ``src/Params.h``); folding them
-                over several passes is not built.
+            CannotFuse: A slot dim cannot be cut into digits the
+                accumulator folds (``_slot_digits``).
         """
         name = op_name(op)
         reducer = op.target if name == "amax" else _SUM
         sizes = list(window[1])
-        rounds = math.prod(sizes[:slot_dims])
         if math.prod(sizes[slot_dims : slot_dims + kept]) == 1:
             folds = [(REDUCE, count) for count in self._reduce_groups(sizes)]
         else:
-            if rounds > REDUCE_LIMIT:
-                raise CannotFuse(
-                    f"{name} accumulates {rounds} rounds, over the "
-                    f"{REDUCE_LIMIT} one pass folds (RTL src/Params.h, "
-                    "reduce_count); folding them over several passes is not "
-                    "built"
-                )
-            folds = [(ACCUMULATE, slot_dims)]
+            digits, counts = self._slot_digits(name, sizes[:slot_dims])
+            folds = [(ACCUMULATE, count) for count in counts]
             deferred = sizes[slot_dims + kept :]
             if deferred:
                 groups = self._reduce_groups(deferred)
@@ -2181,6 +2384,14 @@ class Planner(PassPlanner):
             draft.read(value)
             if value is partials:
                 draft.windows[partials] = window
+                if kind == ACCUMULATE and digits != sizes[:slot_dims]:
+                    # The slots are whole in the buffer, so cutting their
+                    # dims into digits is a view of it.
+                    sizes = digits + sizes[slot_dims:]
+                    value = Token("slot_digits")
+                    draft.steps.append(
+                        Call(_VIEW, (partials, sizes), {}, value)
+                    )
             group = (
                 list(range(count))
                 if kind == ACCUMULATE

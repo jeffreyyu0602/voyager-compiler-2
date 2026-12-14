@@ -24,6 +24,7 @@ from voyager_compiler.codegen.node_info import (
     group_norm_groups,
     is_depthwise_conv1d,
     is_pooling,
+    is_view,
     is_window,
     moved_dims,
     op_name,
@@ -46,6 +47,9 @@ from voyager_compiler.codegen.tiling.pass_list import (
     Pass,
     ScratchSpec,
     Window,
+    block_start_guards,
+    entry_steps,
+    window_block,
     window_loaded_inputs,
     window_of,
     window_stored_outputs,
@@ -154,6 +158,7 @@ class PassGraph:
         scratch=(),
         stores=(),
         loads=(),
+        load_guards=None,
     ):
         """The finished :class:`Pass`, returning the pass nodes ``results``
         into ``out_specs``."""
@@ -168,6 +173,7 @@ class PassGraph:
             scratch=tuple(scratch),
             stores=tuple(stores),
             loads=tuple(loads),
+            load_guards=load_guards,
         )
 
 
@@ -338,7 +344,10 @@ def _stepped(spec, grid):
     """``spec`` with each dim that ``grid`` steps once, which every step
     reads whole either way, read as a dim no grid dim walks: two specs
     equal so read the same tile at every step."""
-    walked = [d is not None and grid[d] > 1 for d in spec.index_map]
+    walked = [
+        any(grid[g] > 1 for g, _ in entry_steps(entry, 1, grid))
+        for entry in spec.index_map
+    ]
     repeat = spec.repeat or (1,) * len(walked)
     return replace(
         spec,
@@ -549,7 +558,8 @@ class PassPlanner:
         (``AxisDigit``) sets none: each tiling is checked to be a box of the
         split dims (``digit_tile``).  The kernel input a padded load reads
         (``load_moves``) sets none: the load clips each block to it, and the
-        moved value it pads sets them.
+        moved value it pads sets them; nor does a cat's piece, a run of the
+        joined dim the cat's planner places.
 
         Args:
             extents: Each axis's untiled extent.
@@ -564,8 +574,9 @@ class PassPlanner:
             for move in self.load_moves.values()
             if move.pad is not None
         }
+        pieces = self._runs()
         for value, value_axes in self.axes.items():
-            if value in windowed or value in padded:
+            if value in windowed or value in padded or value in pieces:
                 continue
             shape = self.kernel.shapes[value]
             for size, axis in zip(shape, value_axes):
@@ -596,25 +607,96 @@ class PassPlanner:
         on those steps only (``OutputSpec.guards``)."""
         followed = followed_axes(self.kernel, chain, self.axes)
         repeating = [
-            tile.grid_dims[axis]
+            grid_dim
             for axis in range(len(tile.extents))
             if axis not in followed
-            and tile.grid_dims[axis] is not None
-            and tile.grid[tile.grid_dims[axis]] > 1
+            for grid_dim, _ in entry_steps(tile.grid_dims[axis], 1, tile.grid)
+            if tile.grid[grid_dim] > 1
         ]
         if not repeating:
             return ()
         return reduction_rounds(repeating, tile).last
 
     def tile_of(self, value, tile):
-        """The tile of kernel ``value`` under ``tile``."""
-        return tile_shape(
-            self.kernel.shapes[value],
-            self.axes[value],
+        """The tile of kernel ``value`` under ``tile``.  A cat's piece
+        (``_runs``) holds a run of the joined dim: the whole run when the
+        tile holds the joined dim whole, else one tile of it; a digit of
+        the run takes its tile within that (``_run_digit_tile``)."""
+        axis = self._runs().get(value)
+        what = getattr(value, "name", "a value")
+        if axis is None:
+            return tile_shape(
+                self.kernel.shapes[value],
+                self.axes[value],
+                tile.extents,
+                tile.sizes,
+                what,
+            )
+        entries = self.axes[value]
+        runs = [entry_axis(entry) == axis for entry in entries]
+        held = tile_shape(
+            [
+                1 if run else size
+                for run, size in zip(runs, self.kernel.shapes[value])
+            ],
+            entries,
             tile.extents,
             tile.sizes,
-            getattr(value, "name", "a value"),
+            what,
         )
+        whole = tile.sizes[axis] == tile.extents[axis]
+        sizes = []
+        for run, size, part, entry in zip(
+            runs, self.kernel.shapes[value], held, entries
+        ):
+            if not run:
+                sizes.append(part)
+            elif isinstance(entry, AxisDigit):
+                sizes.append(self._run_digit_tile(size, entry, tile, what)[0])
+            else:
+                sizes.append(size if whole else min(size, tile.sizes[axis]))
+        return tuple(sizes)
+
+    def _run_digit_tile(self, size, digit, tile, what):
+        """``digit_tile`` of a dim of ``size`` holding digit ``digit`` of a
+        run of its loop axis (``_runs``): the run, ``digit.extent`` long,
+        cut in the axis's tiles, or held whole when no longer than one."""
+        held = min(digit.extent, tile.sizes[digit.axis])
+        return digit_tile(size, digit, digit.extent, held, what)
+
+    def _runs(self):
+        """Each cat's piece, and the input its load moves into it
+        (``load_moves``), and each kernel result that is a unit-step slice
+        or a view of one (a store of a window, ``moving_window``), with the
+        views between -> the loop axis of the dim the cat joins or the slice
+        cuts: a dim that holds a run of that axis, or a digit of such a run
+        (``AxisDigit``), not one element per block of it."""
+        runs = {}
+        for result in self.kernel.results:
+            chain = [result]
+            while is_view(chain[-1]):
+                chain.append(chain[-1].args[0])
+            window = chain[-1]
+            if not is_window(window) or window_step(window) != 1:
+                continue
+            rank = len(self.kernel.shapes[window])
+            dim = get_arg_value(window, 1, "dim", 0) % rank
+            axes = self.axes.get(window.args[0])
+            if axes is not None and axes[dim] is not None:
+                runs.update((value, axes[dim]) for value in chain)
+        for op in self.kernel.ops:
+            if op_name(op) != "cat" or op not in self.axes:
+                continue
+            rank = len(self.kernel.shapes[op])
+            axis = self.axes[op][get_arg_value(op, 1, "dim", 0) % rank]
+            if axis is None:
+                continue
+            for piece in op.args[0]:
+                while isinstance(piece, Node) and piece not in runs:
+                    runs[piece] = axis
+                    move = self.load_moves.get(piece)
+                    piece = None if move is None else move.source
+        return runs
 
     def index_map(self, value, tile):
         """The grid dim each dim of ``value`` is stepped along; ``None``
@@ -640,15 +722,26 @@ class PassPlanner:
             holds a digit dim whole.
         """
         repeat, wrap, whole = [], [], []
+        run_axis = self._runs().get(value)
+        what = getattr(value, "name", "a value")
         for size, axis in zip(self.kernel.shapes[value], self.axes[value]):
             held = (size, 1, None)
-            if isinstance(axis, AxisDigit) and size != 1:
+            # The outermost digit of a run steps with the grid as the run
+            # does, held whole or not.
+            run_outermost = False
+            if isinstance(axis, AxisDigit) and axis.axis == run_axis:
+                held = self._run_digit_tile(size, axis, tile, what)
+                run_outermost = axis.step * size == axis.extent
+            elif isinstance(axis, AxisDigit) and size != 1:
                 extent, sizes = tile.extents[axis.axis], tile.sizes[axis.axis]
-                what = getattr(value, "name", "a value")
                 held = digit_tile(size, axis, extent, sizes, what)
             repeat.append(held[1])
             wrap.append(held[2])
-            whole.append(isinstance(axis, AxisDigit) and held[0] == size)
+            whole.append(
+                isinstance(axis, AxisDigit)
+                and held[0] == size
+                and not run_outermost
+            )
         return (
             tuple(repeat) if any(count != 1 for count in repeat) else None,
             tuple(wrap) if any(count is not None for count in wrap) else None,
@@ -744,19 +837,20 @@ class PassPlanner:
         A kernel input a pass loads into a window of a value's buffer
         (``Draft.loads``) takes no tile of its own; the load writes that
         buffer ahead of every pass of the step, so the value holds the
-        buffer from the step's start.  A view of ``view_reads`` takes no
+        buffer from the step's start; a value whose loads run only when its
+        pieces' block changes (``_block_loads``) holds it across steps.  A
+        view of ``view_reads`` takes no
         buffer either: each pass reading it reads the value it regroups
         (``_read_views_in_place``).
 
         Raises:
             CannotFuse: A result is stored from a window of a tile that is
                 no scratch tile: the store reads a kernel input's or a
-                result's tile, which is not built.  Or a kernel input is
-                both loaded into a window and read as a tile of its own,
-                which is not built.
+                result's tile, which is not built.
         """
         kernel = self.kernel
         self._read_views_in_place(drafts, tile)
+        block_loads = self._block_loads(drafts, tile)
         # The kernel inputs a pass reads, whole or through a window of its
         # tile, and the slices the passes read.
         read, slices = set(), []
@@ -792,10 +886,14 @@ class PassPlanner:
             buffers[placeholder] = spec
         self._window_reads_of_whole_inputs(drafts, buffers, tile)
         # The last pass writing each value, whose steps a result's store
-        # waits for (``store_guards``).
+        # waits for (``store_guards``); a pass carrying loads into a
+        # value's buffer (``Draft.loads``) writes it too, the only writer
+        # of a cat whose pieces all come from outside the kernel.
         last_writer = {}
         for index, draft in enumerate(drafts):
             for _, kept in draft.writes:
+                last_writer[kept] = index
+            for _, kept, _ in draft.loads:
                 last_writer[kept] = index
         for result in kernel.results:
             spec = self.spec_of_output(result, tile)
@@ -807,7 +905,15 @@ class PassPlanner:
                     spec, guards=store_guards(spec, guards, tile.grid)
                 )
             buffers[result] = spec
-        buffers.update(self.fixed_buffers(tile))
+        # A value loaded into a window of a cat's buffer holds no tile.
+        window_loaded = {
+            piece for draft in drafts for piece, _, _ in draft.loads
+        }
+        buffers.update(
+            (value, spec)
+            for value, spec in self.fixed_buffers(tile).items()
+            if value not in window_loaded
+        )
         for draft, window in slices:
             if window.args[0].op == "placeholder":
                 self._read_input_slice(draft, window, buffers, tile)
@@ -837,6 +943,12 @@ class PassPlanner:
                 sources = [value]
                 if (draft, value) in slices and value not in buffers:
                     sources.append(value.args[0])
+                    # A window of a result stored from a window of a kept
+                    # value, or of a slice of it, reads that value's tile.
+                    if value.args[0] in stored_from:
+                        sources.append(stored_from[value.args[0]])
+                    elif is_window(value.args[0]):
+                        sources.append(value.args[0].args[0])
                 for source in sources:
                     last_read[source] = index
                     first_read.setdefault(source, index)
@@ -867,7 +979,7 @@ class PassPlanner:
             writer = written.get(value)
             if writer is None:
                 return False
-            if fills_moving_window(value):
+            if fills_moving_window(value) or value in block_loads:
                 return True
             ahead = (writer, value) in loaded_ahead
             return any(
@@ -995,6 +1107,7 @@ class PassPlanner:
             writer = written.get(value)
             return (
                 writer is not None
+                and value not in block_loads
                 and not drafts[writer].guards
                 and not fills_moving_window(value)
                 and (
@@ -1015,20 +1128,44 @@ class PassPlanner:
             ]
             kept = [v for v in values if not written_each_step_before_read(v)]
             maps = {self.kept_index_map(v, tile) for v in kept}
-            if not kept:
+            repeat = None
+            blocks = [block_loads[v] for v in kept if v in block_loads]
+            if blocks:
+                # A cat its pieces' loads fill once per block of theirs,
+                # which it holds alone (``persists``).
+                (dim, steps), rest = blocks[0], (None,) * (len(spec.shape) - 1)
+                index_map = (dim,) + rest
+                repeat = (steps,) + (1,) * len(rest)
+            elif not kept:
                 index_map = every_step + (None,) * (len(spec.shape) - 1)
             elif len(maps) == 1:
                 index_map = maps.pop()
             else:
                 index_map = None
-            mapped = replace(spec, index_map=index_map)
+            mapped = replace(spec, index_map=index_map, repeat=repeat)
             for value in values:
                 buffers[value] = mapped
         for draft, window in slices:
             # A slice of a computed value: each pass reading it reads a
-            # window of the value's buffer.
-            if window.args[0].op != "placeholder":
-                self._read_window(draft, window, window.args[0], buffers, tile)
+            # window of the value's buffer, or of the tile the value is a
+            # stored window of.
+            source = window.args[0]
+            if source.op == "placeholder":
+                continue
+            if source in stored_from and is_window(self.window_stores[source]):
+                self._read_window_of_window(
+                    draft, window, source, stored_from[source], buffers, tile
+                )
+            elif (
+                source not in buffers
+                and is_window(source)
+                and source.args[0] in buffers
+            ):
+                self._read_window_of_window(
+                    draft, window, source, source.args[0], buffers, tile
+                )
+            else:
+                self._read_window(draft, window, source, buffers, tile)
         stores = {}
         for result, source in self.window_stores.items():
             kept = stored_from[result]
@@ -1045,63 +1182,133 @@ class PassPlanner:
                     "not built",
                     not_built=True,
                 )
+            moving = None
             if is_window(source):
+                moving = self.moving_window(source, kept, tile)
+            if moving is None and is_window(source):
                 offsets, sizes, _ = self.slice_window(source, kept, tile)
             else:
                 offsets = (0,) * len(holder.shape)
                 sizes = self.tile_of(kept, tile)
             writer = last_writer[kept]
             spec = self.spec_of_output(result, tile)
+            guards = store_guards(spec, drafts[writer].guards, tile.grid)
+            if moving is not None:
+                # Each tile inside the slice is stored whole, the slice's
+                # start back along the result dim that holds it.
+                dim, start, inside = moving
+                position, back = self._slice_start(result, kept, dim, start)
+                if spec.permutation is not None:
+                    position = spec.permutation[position]
+                shift = list(spec.offsets or (0,) * len(spec.shape))
+                shift[position] -= back
+                # The tiles walk the sliced value's run up to the slice's
+                # end; the result's tensor is the slice.
+                walked = list(spec.shape)
+                walked[position] += back
+                spec = replace(
+                    spec,
+                    shape=tuple(walked),
+                    offsets=tuple(shift),
+                    whole=spec.whole or tuple(spec.shape),
+                )
+                guards = tuple(guards) + inside
             spec = replace(
                 spec,
                 stored_from=Window(holder, offsets, tuple(sizes)),
-                guards=store_guards(spec, drafts[writer].guards, tile.grid),
+                guards=guards,
             )
             stores.setdefault(writer, []).append(spec)
-        # The kernel inputs loaded as tiles of their own, a second read
-        # known by the input it reads again.
-        tiled = {
-            kernel.input_reads.get(value, value)
-            for value in buffers
-            if isinstance(value, Node) and value.op == "placeholder"
-        }
-        for draft in drafts:
-            for placeholder, _, _ in draft.loads:
-                if kernel.input_reads.get(placeholder, placeholder) in tiled:
-                    raise CannotFuse(
-                        f"{kernel.node.name}: kernel input "
-                        f"{placeholder.name} is a cat's piece loaded into "
-                        "the cat's buffer and also a tile of its own; "
-                        "loading one input both ways is not built",
-                        not_built=True,
-                    )
         return tuple(
-            self._pass(draft, buffers, tile, stores.get(index, ()))
+            self._pass(
+                draft,
+                buffers,
+                tile,
+                stores.get(index, ()),
+                self._load_guards(draft, block_loads, tile),
+            )
             for index, draft in enumerate(drafts)
         )
 
+    def _block_loads(self, drafts, tile):
+        """The values whose window loads (``Draft.loads``) run only on the
+        first step of each block of their pieces (``window_block``), so a
+        block is loaded once, as a tile load is, not on every step that
+        reads it: ``{value: (grid dim, repeat)}``.
+
+        A pass's loads qualify when it runs on every step, no other pass
+        loads or writes a value it loads, so each buffer holds what the
+        loads put there until the pieces' block changes, and that block
+        comes round at a fixed period of more than one step.  A block that
+        changes on every step saves no load, and its buffer, written and
+        read within the step, may then be shared.
+        """
+        carriers, written = {}, set()
+        for draft in drafts:
+            written.update(kept for _, kept in draft.writes)
+            for _, kept, _ in draft.loads:
+                carriers.setdefault(kept, set()).add(id(draft))
+        blocks = {}
+        for draft in drafts:
+            filled = {kept for _, kept, _ in draft.loads}
+            if (
+                not filled
+                or draft.guards
+                or filled & written
+                or any(carriers[kept] != {id(draft)} for kept in filled)
+            ):
+                continue
+            specs = [
+                self._loaded_spec(placeholder, tile)
+                for placeholder, _, _ in draft.loads
+            ]
+            block = window_block(specs, tile.grid)
+            if block is None:
+                continue
+            dim, repeat = block
+            inner = tile.grid if dim is None else tile.grid[dim + 1 :]
+            if repeat * math.prod(inner) > 1:
+                blocks.update(dict.fromkeys(filled, block))
+        return blocks
+
+    def _load_guards(self, draft, block_loads, tile):
+        """``Pass.load_guards`` of ``draft``: the first step of each block
+        of what its loads fill (``block_start_guards``) when they are in
+        ``block_loads``; else ``None``."""
+        if not draft.loads:
+            return None
+        _, kept, _ = draft.loads[0]
+        if kept not in block_loads:
+            return None
+        return block_start_guards(block_loads[kept], tile.grid)
+
     def _check_shared_store(self, result, source, holder, tile):
-        """Check that kernel result ``result``, a rename of ``source``,
-        another result whose tile is ``holder``, can be stored from that
-        tile at each of its stores: ``source`` is the whole value, no
-        window of it, and the two results' tiles move on the same grid
-        dims, so each finishes on the same steps.
+        """Check that kernel result ``result``, a rename of ``source``, the
+        value or a window of it another result's tile ``holder`` keeps, can
+        be stored from that tile at each of its stores: the two results'
+        tiles move on the same grid dims, so each finishes on the same
+        steps.
 
         Raises:
-            CannotFuse: Either does not hold; a store of a window of
-                another result's tile, or one on other steps, is not built.
+            CannotFuse: It does not hold; a store from another result's
+                tile on other steps is not built.
         """
         mine = self.output_spec(result, tile)
         stepped = [
-            {g for g in spec.index_map if g is not None and tile.grid[g] > 1}
+            {
+                g
+                for entry in spec.index_map
+                for g, _ in entry_steps(entry, 1, tile.grid)
+                if tile.grid[g] > 1
+            }
             for spec in (mine, holder)
         ]
-        if is_window(source) or stepped[0] != stepped[1]:
+        if stepped[0] != stepped[1]:
             raise CannotFuse(
                 f"{self.kernel.node.name}: {result.name} renames "
-                f"{getattr(source, 'name', source)}, a window of another "
-                "result's tile or one stepped on other grid dims; storing "
-                "it from that tile is not built",
+                f"{getattr(source, 'name', source)}, of another result's "
+                "tile stepped on other grid dims; storing it from that tile "
+                "is not built",
                 not_built=True,
             )
 
@@ -1271,7 +1478,13 @@ class PassPlanner:
             return None
         return tuple(
             (
-                tuple(tile.grid_dims[a] for a in axis)
+                tuple(
+                    grid_dim
+                    for a in axis
+                    for grid_dim, _ in entry_steps(
+                        tile.grid_dims[a], 1, tile.grid
+                    )
+                )
                 if isinstance(axis, tuple)
                 else None if axis is None else tile.grid_dims[axis]
             )
@@ -1350,6 +1563,81 @@ class PassPlanner:
         buffers[window] = buffers[source]
         draft.windows[window] = self.slice_window(window, source, tile)
 
+    def _read_window_of_window(
+        self, draft, window, source, kept, buffers, tile
+    ):
+        """Record that ``draft`` reads ``window``, a slice of ``source``,
+        which holds no tile of its own -- a kernel result stored from a
+        window of ``kept``'s tile (``window_stores``), or a slice of
+        ``kept`` -- as the window of ``kept``'s buffer the two slices
+        compose to."""
+        outer, _, outer_steps = self.slice_window(source, kept, tile)
+        offsets, sizes, steps = self.slice_window(window, source, tile)
+        buffers[window] = buffers[kept]
+        draft.windows[window] = (
+            tuple(o + i * s for o, i, s in zip(outer, offsets, outer_steps)),
+            sizes,
+            tuple(s * t for s, t in zip(outer_steps, steps)),
+        )
+
+    def moving_window(self, window, source, tile):
+        """How a tile that cuts the dim ``window``, a unit-step slice of
+        ``source``, slices holds runs of it: ``(dim, start, guards)``, the
+        sliced dim, the slice's start and the ``Pass.guards`` of the steps
+        whose tile lies inside the slice, each tile then holding a run of
+        it whole.  ``None`` when the tile holds that dim whole, or cuts it
+        inside a tile.
+        """
+        rank = len(self.kernel.shapes[source])
+        dim = get_arg_value(window, 1, "dim", 0) % rank
+        axis = self.axes[source][dim]
+        if axis is None or tile.count(axis) == 1 or window_step(window) != 1:
+            return None
+        grid_dim = tile.grid_dims[axis]
+        size = tile.sizes[axis]
+        start = window_start(window, self.kernel.shapes[source][dim])
+        end = start + self.kernel.shapes[window][dim]
+        if not isinstance(grid_dim, int) or start % size or end % size:
+            return None
+        guards = []
+        if start:
+            guards.append((grid_dim, start // size - 1, operator.gt))
+        if end // size < tile.grid[grid_dim]:
+            guards.append((grid_dim, end // size, operator.lt))
+        return dim, start, tuple(guards)
+
+    def _slice_start(self, result, kept, dim, start):
+        """Where kernel result ``result``, a unit-step slice of ``kept``
+        along ``dim`` from ``start`` or a view of one (``moving_window``),
+        holds the slice's start: ``(position, count)``, the result dim that
+        holds the sliced dim, or its outermost digit (``AxisDigit``), and
+        ``start`` in that dim's elements.
+
+        Raises:
+            CannotFuse: No result dim holds the sliced dim or its outermost
+                digit, or ``start`` is no whole number of that digit's
+                elements; such a store is not built.
+        """
+        axis = self.axes[kept][dim]
+        shape = self.kernel.shapes[result]
+        for position, entry in enumerate(self.axes[result]):
+            step = 1 if entry == axis else None
+            if (
+                isinstance(entry, AxisDigit)
+                and entry.axis == axis
+                and entry.step * shape[position] == entry.extent
+            ):
+                step = entry.step
+            if step is not None and start % step == 0:
+                return position, start // step
+        raise CannotFuse(
+            f"{result.name} regroups a slice of "
+            f"{getattr(kept, 'name', kept)} from {start} along a dim it "
+            "holds no whole elements of; storing it from tiles that move "
+            "with the grid is not built",
+            not_built=True,
+        )
+
     def slice_window(self, window, source, tile):
         """Where in the tile of ``source`` is its slice ``window``?
 
@@ -1399,11 +1687,13 @@ class PassPlanner:
     def load_move_spec(self, value, tile):
         """The ``InputSpec`` of the tile of ``value``, a kernel input moved
         by its load (``load_moves``): the moved value's tile, loaded from
-        the input through the move's permutation, window and pad.  When
-        views behind the moves regroup the moved value, the load lands the
-        tile of the last move's value (``InputSpec.landed``), which the
-        views name in their shape: the same elements in the same order, as
-        the axes a view merges are held whole (``view_axes``).  A permute
+        the input through the move's permutation, window and pad; a piece
+        of an input (``KernelGraph.input_pieces``) from its run of the
+        input.  When views behind the moves regroup the moved value, the
+        load lands the tile of the last move's value
+        (``InputSpec.landed``), which the views name in their shape: the
+        same elements in the same order, as the axes a view merges are held
+        whole (``view_axes``).  A permute
         behind those views (``LoadMove.late_permute``) is landed with the
         tile: its dims permuted so the views and the permute name it
         regrouped (``_late_order``).  A dim the moves repeat ``r`` times is
@@ -1425,6 +1715,17 @@ class PassPlanner:
         kernel = self.kernel
         move = self.load_moves[value]
         source = self._loaded_from(move)
+        region = move.region
+        if source in kernel.input_pieces:
+            # A piece of an input is loaded from its run of the input.
+            source, start = kernel.input_pieces[source]
+            if region is None:
+                piece = kernel.shapes[move.source]
+                region = (start, piece, (1,) * len(piece))
+            else:
+                offsets, sizes, steps = region
+                shifted = tuple(a + b for a, b in zip(start, offsets))
+                region = (shifted, sizes, steps)
         landed = value if move.landed is None else move.landed
         sizes = self.tile_of(landed, tile)
         index_map = self.index_map(landed, tile)
@@ -1444,8 +1745,15 @@ class PassPlanner:
                 cut, move.pad, move.bounds, shape
             )
         )
+        repeats = move.repeat
+        if repeats is not None and move.landed_dims is None:
+            # A tile that cuts a dim its views split reads its repeats by
+            # replicating them too, so no block index repeats.
+            repeats, region = self._replicated(
+                move, landed, sizes, repeats, region, any(cut)
+            )
         if any(cut) and (
-            move.landed_dims is not None or move.repeat is not None or padded
+            move.landed_dims is not None or repeats is not None or padded
         ):
             raise CannotFuse(
                 f"a tile of {landed.name} cuts a dim its views split, on a "
@@ -1461,19 +1769,20 @@ class PassPlanner:
                 None if d is None else index_map[d] for d in picked
             )
             shape = tuple(1 if d is None else shape[d] for d in picked)
-        for size, count in zip(sizes, move.repeat or ()):
-            if count != 1 and size != 1:
-                raise CannotFuse(
-                    f"a tile of {size} along a dim {landed.name} repeats "
-                    f"{count} times holds several repeats of one element; a "
-                    "load replicating them is not built",
-                    not_built=True,
-                )
         # Each landed tile dim -> the input dim it holds, and its pad, bound
         # and repeat, all in the landed tile's dims.
         order = move.permutation or tuple(range(len(sizes)))
         pad, bounds = move.pad, move.bounds
-        repeat = move.repeat or digit_repeat
+        repeat = repeats or digit_repeat
+        for size, count in zip(sizes, repeats or ()):
+            if count != 1 and size != 1:
+                raise CannotFuse(
+                    f"a tile of {size} along a dim {landed.name} repeats "
+                    f"{count} times holds several repeats of one element, on "
+                    "a load that drops a dim of one element; a load "
+                    "replicating them is not built",
+                    not_built=True,
+                )
         if move.late_permute is not None:
             late = self._late_order(move, sizes, tile)
             sizes, index_map, shape, order = (
@@ -1497,7 +1806,7 @@ class PassPlanner:
             pad_value=None if pad is None else move.pad_value,
             bounds=bounds,
             permutation=order,
-            region=move.region,
+            region=region,
             repeat=repeat,
             wrap=wrap,
             name=self.load_move_name(value),
@@ -1526,6 +1835,54 @@ class PassPlanner:
             source=spec.source,
             landed=spec,
         )
+
+    def _replicated(self, move, landed, sizes, repeat, region, every):
+        """``(repeat, region)`` of the load ``move``, a repeat of each
+        input dim of one element whose tile of ``sizes`` holds several of
+        its repeats (or any, when ``every``) read by the load instead: the
+        element read ``count`` times at a step of 0 (``region``; a DMA level
+        of source stride 0, ``soc/emitter/DMAModel.h`` ``dma_level_t``), so
+        the tile lands its repeats and no block index repeats along the dim.
+        ``repeat`` is ``None`` once no dim repeats so.
+
+        Raises:
+            CannotFuse: Such a tile along a repeat of an input dim longer
+                than one element, or on a load that also pads, which is not
+                built.
+        """
+        shape = self.kernel.shapes[move.source]
+        order = move.permutation or tuple(range(len(sizes)))
+        replicated = [
+            index
+            for index, (size, count) in enumerate(zip(sizes, repeat))
+            if count != 1 and (size != 1 or every)
+        ]
+        if not replicated:
+            return repeat, region
+        if move.pad is not None or any(
+            shape[order[index]] != 1 for index in replicated
+        ):
+            if every:
+                return repeat, region
+            index = replicated[0]
+            raise CannotFuse(
+                f"a tile of {sizes[index]} along a dim {landed.name} repeats "
+                f"{repeat[index]} times holds several repeats of one "
+                "element of a dim longer than one, or on a load that pads; a "
+                "load replicating them is not built",
+                not_built=True,
+            )
+        if region is None:
+            region = ((0,) * len(shape), tuple(shape), (1,) * len(shape))
+        starts, counts, steps = map(list, region)
+        repeat = list(repeat)
+        for index in replicated:
+            counts[order[index]], steps[order[index]] = repeat[index], 0
+            repeat[index] = 1
+        region = (tuple(starts), tuple(counts), tuple(steps))
+        if all(count == 1 for count in repeat):
+            return None, region
+        return tuple(repeat), region
 
     def _late_order(self, move, sizes, tile):
         """The order the load lands a tile of ``move``'s last move through
@@ -1626,9 +1983,11 @@ class PassPlanner:
             return Window(spec, *map(tuple, draft.windows[value]))
         return spec
 
-    def _pass(self, draft, buffers, tile, stores):
+    def _pass(self, draft, buffers, tile, stores, load_guards):
         """``draft`` as a ``Pass`` that carries the ``OutputSpec``s of
-        ``stores``, the results stored from a window of what it writes."""
+        ``stores``, the results stored from a window of what it writes, and
+        runs its window loads on the steps ``load_guards`` names
+        (``Pass.load_guards``)."""
         kernel = self.kernel
         graph = PassGraph()
         for value in draft.reads:
@@ -1683,6 +2042,7 @@ class PassPlanner:
                 )
                 for placeholder, kept, window in draft.loads
             ),
+            load_guards=load_guards,
         )
 
     def _loaded_spec(self, placeholder, tile):
@@ -1690,17 +2050,49 @@ class PassPlanner:
         load copies into a window (``Draft.loads``): a second read of an
         input (``KernelGraph.input_reads``) is loaded from the input.
 
-        The spec is always the plain ``input_spec`` of a placeholder only
-        the cat reads, and the load (``pipeline._kernel_function``) copies
-        one block of it per step at its element offsets, its repeats and
-        broadcasts read by ``block_address``; a planner whose
-        ``spec_of_input`` gave a loaded piece a stride, a pad, a transpose,
-        a region, a landed view or a copy of its own must extend that load.
+        The spec is the plain ``input_spec`` of a placeholder only the cat
+        reads, or the ``load_move_spec`` of a piece its load moves, and the
+        load (``pipeline._kernel_function``) copies one block of it per
+        step at its element offsets, its repeats and broadcasts read by
+        ``block_address``, through the spec's permutation, region, pad and
+        landed view; a planner whose ``spec_of_input`` gave a loaded piece
+        a stride or a copy of its own must extend that load.
         """
+        if placeholder in self.load_moves:
+            return self._window_load_move_spec(placeholder, tile)
         spec = self.spec_of_input(placeholder, tile)
         source = self.kernel.input_reads.get(placeholder)
         if source is not None:
             spec = replace(spec, source=self.kernel.names[source])
+        return spec
+
+    def _window_load_move_spec(self, value, tile):
+        """The ``load_move_spec`` of ``value``, a cat's piece its load
+        moves, loaded into its window of the cat's buffer: the same block
+        of its input on every step that loads it.
+
+        Raises:
+            CannotFuse: The tile cuts a dim the load pads, whose blocks
+                each move another part of the input: a window load moving
+                that is not built.
+        """
+        spec = self.load_move_spec(value, tile)
+        if spec.pad is None:
+            return spec
+        shape = self.kernel.shapes[value]
+        repeat = spec.repeat or (1,) * len(shape)
+        if spec.landed is not None or any(
+            size != full and (low or bound * count != full)
+            for size, full, low, bound, count in zip(
+                spec.tile_sizes, shape, spec.pad, spec.bounds, repeat
+            )
+        ):
+            raise CannotFuse(
+                f"a tile of {value.name}, a cat's piece its load pads, cuts "
+                "a padded dim or is landed through views; a window load "
+                "moving another part of its input per block is not built",
+                not_built=True,
+            )
         return spec
 
     def moves_elements(self, op, tile):

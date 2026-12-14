@@ -33,6 +33,7 @@ from voyager_compiler.codegen.iteration_space import AddressMap
 from voyager_compiler.codegen.node_info import (
     CAST_OPS,
     PERMUTE_OP_NAMES,
+    is_data_move,
     is_pooling,
     last_two_swapped,
     op_name,
@@ -326,9 +327,29 @@ def lane_spread(kernel, lanes):
                 elif name in PERMUTE_OP_NAMES:
                     order = permutation(reader, len(address.dims))
                     pending.append((reader, address.permute(order)))
+                elif _loaded_by_matrix_op(kernel, reader):
+                    continue
                 elif not is_gemm_op(reader) and _mixes(address, lanes):
                     return expand, reader
     return _mixed_read_back(kernel, lanes)
+
+
+def _loaded_by_matrix_op(kernel, move):
+    """Whether ``move``, a data move, and the moves, permutes and views
+    behind it, each read by the next alone, end in a matrix op: the
+    operand's DMA load does them, reading a repeat ahead of them by block
+    index, not a vector fetch."""
+    node = move
+    while (
+        is_data_move(node)
+        or op_name(node) in _REGROUP_OPS
+        or op_name(node) in PERMUTE_OP_NAMES
+    ):
+        readers = kernel.readers(node)
+        if node in kernel.results or len(readers) != 1:
+            return False
+        node = readers[0]
+    return node is not move and is_gemm_op(node)
 
 
 def _mixed_read_back(kernel, lanes):
@@ -339,10 +360,15 @@ def _mixed_read_back(kernel, lanes):
     element over every lane of a vector (``rduplicate``, TC
     ``LayerNorm.h``), so it may spread over whole vectors; no fetch repeats
     an element over part of a vector beside others (``lane_spread``).
+    An expand is no such reader: ``lane_spread`` follows its readers.
     ``None`` when no op reads a value so.
     """
     for reader in kernel.ops:
-        if is_gemm_op(reader) or reader not in kernel.shapes:
+        if (
+            is_gemm_op(reader)
+            or op_name(reader) == "expand"
+            or reader not in kernel.shapes
+        ):
             continue
         shape = kernel.shapes[reader]
         for value in reader.all_input_nodes:

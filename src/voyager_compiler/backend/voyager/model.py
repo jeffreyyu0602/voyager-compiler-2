@@ -30,6 +30,8 @@ from voyager_compiler.codegen.tiling import (
     RuntimeModel,
     kernel_store_lag,
     matrix_layer,
+    load_moves_through_cats,
+    quantize_after_loaded_transposes,
     read_kernel,
     split_at_cat,
     store_moves,
@@ -190,6 +192,9 @@ class VoyagerModel(RuntimeModel):
     # A store writes its tile through any permutation of its block
     # (``voyager.async_store``), priced as a plain store of its bytes.
     moving_stores = True
+    # An op reading the anchor's result broadcast opens a vector pass that
+    # reads it through a repeating fetch (``Planner.reads_broadcast``).
+    broadcast_epilogues = True
 
     def __init__(self, config):
         super().__init__(config)
@@ -215,21 +220,27 @@ class VoyagerModel(RuntimeModel):
         (``MatrixPlanner.splits_heads``) is a ``PassListChoice`` of that model
         over two planners: one whose matrix pass's writer may store the
         split, one that leaves it to a vector pass
-        (``MatrixPlanner.writer_splits``)."""
+        (``MatrixPlanner.writer_splits``).  Every kernel is also offered its
+        first planner's list writing in place what that one stages
+        (``Planner.staged``)."""
         planner = self.select_instructions(node)
+        in_place = self.select_instructions(node)
+        in_place.staged = False
         if not isinstance(planner, MatrixPlanner):
-            model = VoyagerGrid(planner, self.grid_space, self.config)
+            models = [VoyagerGrid(planner, self.grid_space, self.config)]
             joined = self._joined_planner(node, planner)
-            if joined is None:
-                return model
-            return PassListChoice(
-                (model, VoyagerGrid(joined, self.grid_space, self.config))
+            if joined is not None:
+                models.append(VoyagerGrid(joined, self.grid_space, self.config))
+            models.append(VoyagerGrid(in_place, self.grid_space, self.config))
+            return PassListChoice(models, quiet=1)
+        models = [self._matrix_model(node, planner)]
+        if any(planner.splits_heads(op) for op in planner.tail):
+            plain = MatrixPlanner(
+                planner.kernel, self.config, writer_splits=False
             )
-        model = self._matrix_model(node, planner)
-        if not any(planner.splits_heads(op) for op in planner.tail):
-            return model
-        plain = MatrixPlanner(planner.kernel, self.config, writer_splits=False)
-        return PassListChoice((model, self._matrix_model(node, plain)))
+            models.append(self._matrix_model(node, plain))
+        models.append(self._matrix_model(node, in_place))
+        return PassListChoice(models, quiet=1)
 
     def _joined_planner(self, node, planner):
         """The planner of kernel ``node`` joining its cat on chip, its
@@ -241,7 +252,7 @@ class VoyagerModel(RuntimeModel):
         whole joined dim in each tile."""
         if not planner.kernel.result_pieces:
             return None
-        kernel = read_kernel(node)
+        kernel = load_moves_through_cats(read_kernel(node))
         store_moves(kernel)
         try:
             joined = type(planner)(kernel, self.config)
@@ -274,7 +285,11 @@ class VoyagerModel(RuntimeModel):
         """Kernel ``node``'s planner, by the unit that produces its values:
         a matrix op's (``MatrixPlanner``), a pool's (``PoolPlanner``), an
         outlier quantize's row sweep (``OutlierPlanner``), else the vector
-        unit's own (``VectorPlanner``).  The vector unit writes densely, so
+        unit's own (``VectorPlanner``).  An MX quantize of a loaded input
+        whose scales and codes are both transposed quantizes the input as
+        its load lands it transposed
+        (``quantize_after_loaded_transposes``).  The vector unit writes
+        densely, so
         a vector or pool kernel holding a ``cat`` is planned with the cat
         moved to its results, each piece a buffer of its own
         (``split_at_cat``; ``prepare`` offers the joined form beside it);
@@ -294,7 +309,10 @@ class VoyagerModel(RuntimeModel):
             NotImplementedError: A microscaling quantize blocks other than
                 one matrix-unit output row (``_check_block_sizes``).
         """
-        kernel = read_kernel(node)
+        # No unit permutes an MX quantize's scales (RTL
+        # src/vector_unit/VectorFetch.h, OutputController.h), so a quantize
+        # whose results are transposed quantizes its load's transpose.
+        kernel = quantize_after_loaded_transposes(read_kernel(node))
         _check_lane_spread(kernel, self.config.vector_lanes)
         ops = kernel.ops
         joined = any(op_name(op) == "cat" for op in ops)
@@ -309,6 +327,7 @@ class VoyagerModel(RuntimeModel):
         if joined and planner is OutlierPlanner:
             raise CannotFuse("a cat beside an outlier quantize", not_built=True)
         if joined:
+            kernel = load_moves_through_cats(kernel)
             kernel = split_at_cat(kernel) or kernel
         # The store DMA writes a tile through the permutes behind it.
         store_moves(kernel)

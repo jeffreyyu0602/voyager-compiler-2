@@ -28,11 +28,8 @@ from fusion_record import (
     MATRIX_OPS,
     TAIL,
     assert_pattern,
-    grouping,
     kernel_of,
-    op_kind,
     ops_of_kind,
-    tail_ops,
 )
 from pattern_templates import (
     BF16,
@@ -66,11 +63,9 @@ PAD_COLUMNS = 64
 # 16 columns are not a multiple of the BF array's 64 columns.
 GROUPS, GROUP_SIZE = 16, 16
 # The pass lists of the kernel holding the named op, every grid step: one
-# vector pass, two or three; a matrix pass, then a vector pass.
+# vector pass, or two.
 ONE_PASS = {("vector", "every"): 1}
 TWO_PASSES = {("vector", "every"): 2}
-THREE_PASSES = {("vector", "every"): 3}
-MATRIX_THEN_VECTOR = {("matrix", "every"): 1, ("vector", "every"): 1}
 # The output features of a GEMM whose result is transposed.
 FEATURES = 128
 # The heads a GEMM's result of WIDTH features is split into: 64 each.
@@ -300,11 +295,12 @@ def test_head_split_on_a_projection_cut_along_heads_and_k(tmp_path):
     assert_pattern(run, merged=TAIL)
 
 
-def test_rotary_never_joins_its_projection(tmp_path):
+def test_rotary_joins_its_projection(tmp_path):
     """R5.5 in Llama's form: rotary on a projection split into heads reads
-    the heads' halves beside tables of the whole head, two loops of
-    different extents, so the merge is not built (iteration space); the
-    rotary is a kernel of its own."""
+    the heads' halves beside tables of the whole head; the halves run in
+    the projection's order, the head split moving onto the results' stores
+    and the tables read beside the heads, so the rotary joins its
+    projection's kernel."""
     case = Case(
         "R5.5: rotary on q_proj's heads",
         lambda: Gemm(
@@ -319,17 +315,7 @@ def test_rotary_never_joins_its_projection(tmp_path):
         ),
         "NF4",
     )
-    run = case.run(tmp_path)
-    rotary_ops = [n for n in tail_ops(run) if op_kind(run, n) not in MATRIX_OPS]
-    (linear,) = [n for n in tail_ops(run) if op_kind(run, n) in MATRIX_OPS]
-    projection = kernel_of(run, linear)
-    joined = projection is kernel_of(run, rotary_ops[0])
-    assert not joined, f"rotary joined its projection: {grouping(run)}"
-    assert_pattern(
-        run,
-        merged=rotary_ops,
-        refused=("iteration space", "", "not_built"),
-    )
+    assert_pattern(case.run(tmp_path), merged=TAIL)
 
 
 LOADED_MOVES = [
@@ -598,9 +584,9 @@ def test_lift_over_an_op_reading_one_value_twice(tmp_path):
 def test_a_transpose_fetch_0_cannot_read_is_loaded_by_its_reader(tmp_path):
     """R5.2a: ``sum(x.view(64, 16, 16), 2).t() + y``: fetch 0 swaps the
     last two dims only when both are multiples of the array's columns, so
-    the sum and the add stay two kernels (legal passes), and the add's
-    kernel loads the stored sum through the transpose (R5.6): no host op
-    copies it."""
+    no pass reads the transpose: it moves behind the add into the store,
+    the add reading ``y`` through its load's transpose, and the sum and the
+    add are one kernel; no host op copies it."""
     case = Case(
         "R5.2a: a transpose of a [64, 16] sum",
         lambda: Pointwise(
@@ -608,12 +594,7 @@ def test_a_transpose_fetch_0_cannot_read_is_loaded_by_its_reader(tmp_path):
         ),
         lambda: (bf16(ROWS, WIDTH), bf16(GROUPS, ROWS)),
     )
-    assert_pattern(
-        case.run(tmp_path),
-        merged=None,
-        refused=("legal passes", "permutes"),
-        no_host_copy=True,
-    )
+    assert_pattern(case.run(tmp_path), merged=ALL, no_host_copy=True)
 
 
 def transposed_product(q, a, w):
@@ -656,18 +637,16 @@ def reduction_transposed_beside(rows, passes):
 
 BESIDE_A_SIDE_OPERAND = [
     reduction_transposed_beside(ROWS, TWO_PASSES),
-    reduction_transposed_beside(2 * ROWS, THREE_PASSES),
+    reduction_transposed_beside(2 * ROWS, TWO_PASSES),
 ]
 
 
 @pytest.mark.parametrize("case", BESIDE_A_SIDE_OPERAND, ids=lambda c: c.test_id)
 def test_a_transposed_read_beside_a_side_operand(case, tmp_path):
-    """R5.2c: a transpose behind a reduction stays in the merged kernel,
-    read by fetch 0 swapping the last two dims; fetch 0 delivers such a
-    tile in tile order and fetches 1 and 2 row-major, so the add reading
-    ``y`` shares the transpose's pass only when the source has as many
-    rows as the array's columns (64): otherwise the transpose takes a pass
-    of its own."""
+    """R5.2c: a transpose behind a reduction moves behind the add reading
+    ``y`` into the store, ``y`` loaded through the transpose's inverse, so
+    the merged kernel runs the reduction's pass and the add's, whatever
+    the source's rows."""
     assert_pattern(case.run(tmp_path), **case.expect)
 
 
@@ -678,9 +657,9 @@ def head_split_plus(q, y, b):
 
 def test_a_head_split_result_is_read_by_its_epilogue(tmp_path):
     """R5.3b: a GEMM's result viewed into heads and transposed, then added
-    to ``b``: the add reads the result through the view and the permute,
-    which stay in the GEMM's kernel and fetch 0 reads, so the GEMM and the
-    add are one kernel, a matrix pass then a vector pass."""
+    to ``b``: the add runs in the GEMM's order, ``b`` loaded through the
+    head split's inverse, and the head split moves into the store, so the
+    GEMM and the add are one kernel, the add riding the matrix pass."""
     case = Case(
         "R5.3b: head split + b",
         lambda: Gemm(WIDTH, WIDTH, epilogue=head_split_plus),
@@ -692,7 +671,7 @@ def test_a_head_split_result_is_read_by_its_epilogue(tmp_path):
     assert_pattern(
         case.run(tmp_path),
         merged=ALL,
-        passes=("linear", MATRIX_THEN_VECTOR),
+        passes=("linear", {("matrix+vector", "every"): 1}),
     )
 
 

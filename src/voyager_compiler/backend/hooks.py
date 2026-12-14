@@ -120,6 +120,11 @@ class Backend:
             ``transform()`` runs in place once every GEMM's weight is in
             its layout, before the vector ops are padded; ``None`` for
             none.
+        reads_stepped_last_dim: Whether the target's units read a slice
+            that steps along a value's last dim element by element.  When
+            they do not, ``Program.transform`` computes each value so read
+            in the order that makes its slices contiguous
+            (``reorder_stepped_reads``).
     """
 
     builders: tuple[BuilderRule, ...]
@@ -132,3 +137,4 @@ class Backend:
     sync_units: Optional[SyncUnits] = None
     store_lag: int = 1
     transform: Optional[Callable[[GraphModule], None]] = None
+    reads_stepped_last_dim: bool = True

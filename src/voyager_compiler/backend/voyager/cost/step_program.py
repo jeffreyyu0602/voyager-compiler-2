@@ -48,12 +48,14 @@ from voyager_compiler.codegen.tiling import (
     InputSpec,
     OutputSpec,
     ScratchSpec,
+    entry_steps,
     kernel_buffers,
     revisit_guards,
     scratch_slot_moves,
     scratch_steps_per_block,
     shared_output,
     window_load_positions,
+    window_load_guards,
     window_loaded_inputs,
     window_of,
     window_stored_outputs,
@@ -69,9 +71,13 @@ from .pricing import (
     held_passes,
     host_pass_cycles,
     is_padded,
+    landed_spec,
+    padded_block_index,
+    padded_blocks,
     record_write_cycles,
     transfer_bytes,
     transfer_cycles,
+    window_load_bytes,
 )
 
 # The sync pass's unit counters: a matrix-class pass waits under the first,
@@ -383,7 +389,7 @@ def program_timer(
         else:
             target[spec.name] = transfer_cycles(spec, config)
     for _, spec, _ in window_loaded_inputs(passes):
-        loads[spec.name] = transfer_cycles(spec, config)
+        loads[spec.name] = dram_cycles(window_load_bytes(spec), config)
     if gather is not None:
         for name, n_bytes, _ in gather.copies(grid):
             loads[name] = dram_cycles(n_bytes, config)
@@ -392,17 +398,20 @@ def program_timer(
     return ProgramTimer(program, slots, loads, stores)
 
 
-def _tiled_dims(spec, grid):
-    """``(grid dim, repeat)`` of each dim of ``spec`` the grid moves
+def _tiled_dims(spec, grid, full_grid):
+    """``(grid dim, repeat)`` of each grid dim moving a dim of ``spec``
+    that ``grid``, the step table's over the kernel's ``full_grid``, steps
     (``pipeline.spec_tiled_dims``)."""
     broadcast = getattr(spec, "is_broadcast", None)
     repeat = getattr(spec, "repeat", None)
     return [
-        (g, repeat[d] if repeat is not None else 1)
-        for d, g in enumerate(spec.index_map)
-        if g is not None
-        and grid[g] > 1
-        and not (broadcast is not None and broadcast[d])
+        (g, r)
+        for d, entry in enumerate(spec.index_map)
+        if not (broadcast is not None and broadcast[d])
+        for g, r in entry_steps(
+            entry, repeat[d] if repeat is not None else 1, full_grid
+        )
+        if grid[g] > 1
     ]
 
 
@@ -535,9 +544,9 @@ def _grid_stretches(passes, grid, slots):
         repeat = getattr(spec, "repeat", None)
         if repeat is None:
             continue
-        for d, g in enumerate(spec.index_map):
-            if g is not None:
-                repeat_of[g] = math.lcm(repeat_of[g], repeat[d])
+        for entry, held in zip(spec.index_map, repeat):
+            for g, every in entry_steps(entry, held, grid):
+                repeat_of[g] = math.lcm(repeat_of[g], every)
     pinned = set()
     # A padded load's edge blocks move less: the grid dims that clip them
     # are kept whole, so the table locates each clipped block.
@@ -545,7 +554,12 @@ def _grid_stretches(passes, grid, slots):
         if isinstance(spec, InputSpec) and is_padded(spec):
             pinned |= _clipped_grid_dims(spec, grid)
     for kernel_pass in passes:
-        for dim, value, _ in kernel_pass.guards:
+        guards = list(kernel_pass.guards) + list(
+            window_load_guards(kernel_pass)
+        )
+        for spec, _ in kernel_pass.loads:
+            guards += spec.guards
+        for dim, value, _ in guards:
             dims = dim if isinstance(dim, tuple) else (dim,)
             if value not in (0, math.prod(grid[d] for d in dims) - 1):
                 pinned.update(dims)
@@ -598,13 +612,15 @@ def _step_kinds(
     # A sparse GEMM's table lands on chip before the loop runs.
     prologue = [] if gather is None else [("load", BLOCK_TABLE, BLOCK_TABLE, 0)]
     for spec in inputs:
-        dims = _tiled_dims(spec, grid)
+        dims = _tiled_dims(spec, grid, full_grid)
         block = _block_ids(dims, index, grid)
         count, ahead = slot_count(spec), prefetch(spec)
         single = all(grid[g] <= r for g, r in dims)
         # The prologue primes the first ``ahead`` positions, one copy per
         # block, or the one block of a single-block operand.
-        moved = _moved_bytes(spec, index) if is_padded(spec) else None
+        moved = (
+            _moved_bytes(spec, index, full_grid) if is_padded(spec) else None
+        )
         copies = 0
         for position in range(min(ahead, steps) or single):
             if position == 0 or block[position] != block[position - 1]:
@@ -636,12 +652,22 @@ def _step_kinds(
             )
     entries = {}
     for spec in outputs:
-        dims = _tiled_dims(spec, grid)
+        dims = _tiled_dims(spec, grid, full_grid)
         block = _block_ids(dims, index, grid)
         # An output stored from another output's tile moves through that
-        # one's slots with it (``shared_output``).
+        # one's slots with it (``shared_output``), one stored from a
+        # scratch tile the sweep moves through that tile's
+        # (``_store_sources``).
         shared = shared_output(spec)
-        count = slot_count(spec if shared is None else shared)
+        source, source_slot = store_source[spec.name]
+        count = slots.get(source, 1)
+        # The store reads the slot its tile was written in, but a scratch
+        # tile of one slot whole and one the sweep keeps still at its slot.
+        follows = (
+            spec.stored_from is None
+            or shared is not None
+            or (count > 1 and source_slot is None)
+        )
         # A tile with guards is complete only on a step its writer runs
         # on (``OutputSpec.guards``).
         written = _guards_hold_at(spec.guards, grid, index, full_grid)
@@ -651,7 +677,6 @@ def _step_kinds(
         # output advances every step, else one per finished tile.
         entry = flat if advances else _before(finishes)
         entries[spec.name] = (entry, advances, finishes)
-        own = spec.stored_from is None or shared is not None
         if spec.stored_from is None:
             columns[("write", spec.name)] = entry % count
         # A tile an outer loop revisits is stored on its last visit only.
@@ -668,12 +693,16 @@ def _step_kinds(
             stored = (advances | finishes) & last_visit
         slot = (
             (entry - lag) % count
-            if own
-            else _source_column(store_source[spec.name][1], steps)
+            if follows
+            else _source_column(source_slot, steps)
         )
         columns[("store", spec.name)] = np.where(stored, slot, -2)
     # Each scratch tile's slot as ``PipelinedKernel._scratch_slot`` picks
     # it, a sparse GEMM's staging tile's as its gather does.
+    stored_by = {}
+    for spec in outputs:
+        if spec.stored_from is not None and shared_output(spec) is None:
+            stored_by.setdefault(store_source[spec.name][0], spec.name)
     for spec in scratch:
         count = slot_count(spec)
         moves = scratch_slot_moves(spec, grid, lag)
@@ -687,6 +716,8 @@ def _step_kinds(
         elif not moves:
             # Every slot.
             slot = np.full(steps, -1)
+        elif spec.name in stored_by:
+            slot = entries[stored_by[spec.name]][0] % count
         elif spec.index_map is None:
             slot = entries[outputs[0].name][0] % count
         else:
@@ -697,6 +728,10 @@ def _step_kinds(
         columns[("runs", position)] = _guards_hold_at(
             kernel_pass.guards, grid, index, full_grid
         )
+        for spec, _ in kernel_pass.loads:
+            columns[("loads", position, spec.name)] = _guards_hold_at(
+                window_load_guards(kernel_pass, spec), grid, index, full_grid
+            )
     if gather is not None:
         gathers, _ = gather_step(index.T, grid, gather.grid_m, gather.grid_k, 1)
         columns[("gathers",)] = np.broadcast_to(gathers, steps)
@@ -731,13 +766,15 @@ def _step_kinds(
     if lag and steps >= 1:
         for spec in outputs:
             buffer, source = store_source[spec.name]
-            shared = shared_output(spec)
-            if spec.stored_from is None or shared is not None:
+            count = slots.get(buffer, 1)
+            if (
+                spec.stored_from is None
+                or shared_output(spec) is not None
+                or (count > 1 and source is None)
+            ):
                 entry, advances, finishes = entries[spec.name]
                 stored = int(entry[-1]) + (1 if advances else int(finishes[-1]))
-                slot = (stored - 1) % slot_count(
-                    spec if shared is None else shared
-                )
+                slot = (stored - 1) % count
             else:
                 slot = source
             epilogue.append(("store", spec.name, buffer, slot))
@@ -782,13 +819,14 @@ def _store_sources(outputs, grid, slots, lag):
     """Each output's stored buffer and slot: its own tile (slot ``None``:
     the step's), another output's tile it is stored from with it
     (``shared_output``, slot ``None``: that output's of the step), or the
-    scratch tile it is stored from, slot 0 of several
-    (``PipelinedKernel._source_tile``).
+    scratch tile it is stored from: slot ``None`` for one of one slot,
+    read whole, or of several the sweep moves with the output's tiles,
+    read at the step's, else slot 0 (``PipelinedKernel._source_tile``).
 
     Raises:
         NotImplementedError: An output is stored from a scratch tile of
-            several slots that the sweep moves between or that the kernel
-            is handed whole, which the builder does not build.
+            several slots that the kernel is handed whole, which the builder
+            does not build.
     """
     found = {}
     for spec in outputs:
@@ -801,14 +839,16 @@ def _store_sources(outputs, grid, slots, lag):
             continue
         holder = spec.stored_from.spec
         count = slots.get(holder.name, 1)
-        if count > 1 and (
-            holder.index_map is None or scratch_slot_moves(holder, grid, lag)
-        ):
+        moves = scratch_slot_moves(holder, grid, lag)
+        if count > 1 and holder.index_map is None and not moves:
             raise NotImplementedError(
                 f"{spec.name} is stored from {holder.name}, whose slots the "
-                "sweep moves between or the kernel picks from"
+                "kernel picks from"
             )
-        found[spec.name] = (holder.name, 0 if count > 1 else None)
+        found[spec.name] = (
+            holder.name,
+            0 if count > 1 and not moves else None,
+        )
     return found
 
 
@@ -826,29 +866,14 @@ def _block_ids(dims, index, grid):
     return block
 
 
-def _block_index(spec, index):
-    """Per step, the block index along each of ``spec``'s dims at the
-    steps' grid ``index`` (``pricing.padded_blocks``), one row per step."""
-    repeat = spec.repeat or (1,) * len(spec.index_map)
-    broadcast = spec.is_broadcast or (False,) * len(spec.index_map)
-    columns = [
-        (
-            np.zeros(len(index), dtype=np.int64)
-            if grid_dim is None or skipped
-            else index[:, grid_dim] // held
-        )
-        for grid_dim, held, skipped in zip(spec.index_map, repeat, broadcast)
-    ]
-    return np.stack(columns, axis=1)
-
-
-def _moved_bytes(spec, index):
+def _moved_bytes(spec, index, grid):
     """Per step, the bytes a DMA of padded load ``spec`` moves of the
-    block at the steps' grid ``index`` (``pricing.transfer_bytes``).  The
-    grid dims the moved part varies along are kept whole in the step table
-    (``_grid_stretches``), so ``index`` locates every clipped block."""
+    block at the steps' grid ``index`` over the kernel's ``grid``
+    (``pricing.transfer_bytes``).  The grid dims the moved part varies
+    along are kept whole in the step table (``_grid_stretches``), so
+    ``index`` locates every clipped block."""
     blocks, step_of = np.unique(
-        _block_index(spec, index), axis=0, return_inverse=True
+        padded_block_index(spec, index, grid), axis=0, return_inverse=True
     )
     found = np.array(
         [transfer_bytes(spec, tuple(map(int, b))) for b in blocks],
@@ -859,27 +884,26 @@ def _moved_bytes(spec, index):
 
 def _clipped_grid_dims(spec, grid):
     """The grid dims along which the part of padded load ``spec``'s
-    blocks inside its source changes (``padded_load_block``)."""
-    repeat = spec.repeat or (1,) * len(spec.index_map)
-    broadcast = spec.is_broadcast or (False,) * len(spec.index_map)
-    strides = spec.strides or spec.tile_sizes
+    blocks inside its source changes (``padded_load_block``), over the
+    blocks ``grid`` loads (``pricing.padded_blocks``)."""
+    landed = landed_spec(spec)
+    strides = landed.strides or landed.tile_sizes
+    blocks = padded_blocks(spec, grid)
     found = set()
-    for d, (grid_dim, held, skipped) in enumerate(
-        zip(spec.index_map, repeat, broadcast)
-    ):
-        if grid_dim is None or skipped:
+    for d, entry in enumerate(landed.index_map):
+        if entry is None:
             continue
         moved = {
             padded_load_block(
-                [block * strides[d]],
-                [spec.tile_sizes[d]],
-                [spec.pad[d]],
-                [spec.bounds[d]],
+                [block[d] * strides[d]],
+                [landed.tile_sizes[d]],
+                [landed.pad[d]],
+                [landed.bounds[d]],
             )[1][0]
-            for block in range(math.ceil(grid[grid_dim] / held))
+            for block in blocks
         }
         if len(moved) > 1:
-            found.add(grid_dim)
+            found.update(g for g, _ in entry_steps(entry, 1, grid))
     return found
 
 
@@ -966,16 +990,16 @@ def _step_events(
     for spec in scratch:
         slot = row[("scratch", spec.name)]
         slot_of[spec.name] = None if slot < 0 else slot
-    # Each running pass's window loads, at their place among the tile
-    # loads.
+    # Each window load of a step it runs on (``window_load_guards``), at
+    # its place among the tile loads.
     window_events = {}
     places = window_load_positions(passes, [spec.name for spec in inputs])
     for index, place in places.items():
-        if row[("runs", index)]:
-            window_events.setdefault(place, []).extend(
-                ("load", spec.name, window.spec.name, slot_of[window.spec.name])
-                for spec, window in passes[index].loads
-            )
+        window_events.setdefault(place, []).extend(
+            ("load", spec.name, window.spec.name, slot_of[window.spec.name])
+            for spec, window in passes[index].loads
+            if row[("loads", index, spec.name)]
+        )
     events = []
     for place, spec in enumerate(inputs):
         events += window_events.get(place, [])
@@ -1132,6 +1156,8 @@ class ProgramTimer:
             each access, the indices into ``names``.
         sync_commands: Per dispatch event, the waits and the post the CPU
             writes for it.
+        dispatch_slots: Per dispatch event, the ``(buffer, slot)`` pairs it
+            accesses, in event order, each once.
     """
 
     def __init__(self, program, slots, loads, stores):
@@ -1204,6 +1230,14 @@ class ProgramTimer:
             for event, plan in keyed.items()
             if event[0] == "dispatch"
         }
+        self.dispatch_slots = {}
+        for event in events:
+            if event[0] != "dispatch":
+                continue
+            _, _, _, unit_reads, writes = event
+            accessed = [pair for _, reads in unit_reads for pair in reads]
+            accessed += writes
+            self.dispatch_slots[event] = tuple(dict.fromkeys(accessed))
 
     def step(self, events, passes, windows=None):
         """The max-plus matrix of ``events`` under ``passes``, the
@@ -1213,9 +1247,12 @@ class ProgramTimer:
         Args:
             events: The step's events.
             passes: The ``PassTerms`` of each pass, by index.
-            windows: A list each dispatch's compute window is appended to,
-                ``(pass index, start, end)``, each a row of latencies from
-                the state before the events; ``None`` records none.
+            windows: A list each dispatch's compute windows are appended
+                to, ``((pass index, riding, slots), start, end)``, each a
+                row of latencies from the state before the events: its
+                matrix-class or vector-only pass's, then its riding half's
+                (``riding`` true) from its first row to its done; ``slots``
+                its ``dispatch_slots``.  ``None`` records none.
         """
         size = len(self.names)
         rows = list(_unchanged(size))
@@ -1289,11 +1326,15 @@ class ProgramTimer:
                 )
             for agent, waits, _ in plan:
                 floors[agent] = np.maximum(floors[agent], wait(waits))
-            handshakes, post_time, window = self._compute(
+            handshakes, post_time, found = self._compute(
                 pass_terms, floors, state, finish
             )
             if windows is not None:
-                windows.append((event[1], *window))
+                slots = self.dispatch_slots[event]
+                windows += [
+                    ((event[1], riding, slots), start, end)
+                    for riding, start, end in found
+                ]
             for lane, taken in handshakes.items():
                 queues[lane] = (queues[lane] + taken)[-held_passes(lane) :]
             own = handshakes.get("vector", [])
@@ -1316,9 +1357,10 @@ class ProgramTimer:
     @staticmethod
     def _compute(terms, floors, state, finish):
         """Stamp one dispatch's passes (``ResourceState.compute``): its
-        handshakes per lane, the cycle it posts and its compute window,
-        ``(start, end)`` of the matrix-class unit or, alone, the vector
-        unit."""
+        handshakes per lane, the cycle it posts and its compute windows,
+        ``(riding, start, end)``: the matrix-class unit's or, alone, the
+        vector unit's, then a riding half's from its first row to its
+        done."""
         if not terms.engine:
             ready = floors[VECTOR]
             start = np.maximum(ready + terms.fill, state["vector_free"])
@@ -1329,7 +1371,7 @@ class ProgramTimer:
                 start + math.floor(fraction * terms.span)
                 for fraction in terms.internal_starts
             ]
-            return {"vector": starts}, end + terms.tail, (start, end)
+            return {"vector": starts}, end + terms.tail, [(False, start, end)]
         engine = terms.engine
         ready = floors[MATRIX]
         start = np.maximum(ready + terms.fill, state[f"{engine}_free"])
@@ -1337,6 +1379,7 @@ class ProgramTimer:
         handshakes = {engine: [np.maximum(ready, state[f"{engine}_start"])]}
         state[f"{engine}_start"] = start
         post_time = end + terms.tail
+        riding = []
         if terms.vector:
             riding_start = np.maximum(floors[VECTOR], state["vector_free"])
             # Past its lead the matrix pass holds until the half starts
@@ -1351,9 +1394,10 @@ class ProgramTimer:
             state["vector_free"] = post_time
             handshakes["vector"] = [riding_start]
             finish(end + terms.tail)
+            riding = [(True, first_row, post_time)]
         state[f"{engine}_free"] = end
         finish(post_time)
-        return handshakes, post_time, (start, end)
+        return handshakes, post_time, [(False, start, end), *riding]
 
     def latency(self, passes, windows=None):
         """Cycles the program takes under ``passes``, the ``PassTerms`` of
@@ -1365,9 +1409,9 @@ class ProgramTimer:
 
         Args:
             passes: The ``PassTerms`` of each pass, by index.
-            windows: A list the compute window of each dispatch of a step
-                the state is carried through (not stepped over) is
-                appended to, ``(pass index, start cycle, end cycle)``;
+            windows: A list the compute windows of each dispatch of a step
+                the state is carried through (not stepped over) are
+                appended to, ``(key, start cycle, end cycle)`` (``step``'s);
                 ``None`` records none.
         """
         prologue, (distinct, tree), epilogue = self.program
@@ -1444,11 +1488,11 @@ class _Step:
         matrix: The step's matrix (``ProgramTimer.step``).
         rows: The indices of the state entries the step sets.
         changed: Their rows of ``matrix``.
-        dispatches: The pass index of each dispatch whose compute window
-            was recorded, in program order; empty when none was.
-        window_rows: Per recorded dispatch, its window's start then its
-            end, each a row of latencies from the state before the step;
-            ``None`` without one.
+        dispatches: The key of each compute window recorded
+            (``ProgramTimer.step``), in program order; empty when none was.
+        window_rows: Per recorded window, its start then its end, each a
+            row of latencies from the state before the step; ``None``
+            without one.
     """
 
     matrix: np.ndarray
@@ -1469,7 +1513,7 @@ class _Step:
             matrix,
             rows,
             matrix[rows],
-            tuple(index for index, _, _ in found),
+            tuple(key for key, _, _ in found),
             np.stack([row for _, start, end in found for row in (start, end)]),
         )
 
