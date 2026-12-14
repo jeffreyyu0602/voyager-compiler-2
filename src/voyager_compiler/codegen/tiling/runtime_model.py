@@ -460,9 +460,10 @@ class OpModel(ABC):
 
         Returns:
             A :class:`Cost` whose ``latency`` no tiling of the pair beats
-            and whose ``dram_bytes`` each of them moves; ``None`` when the
-            pair has no pass list.  This default bounds nothing -- latency
-            0 and no byte count -- so every pair is searched.
+            and whose ``dram_bytes`` none of them moves fewer than;
+            ``None`` when the pair has no pass list.  This default bounds
+            nothing -- latency 0 and no byte count -- so every pair is
+            searched.
         """
         return Cost(0.0)
 

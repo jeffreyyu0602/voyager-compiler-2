@@ -608,24 +608,54 @@ def _tile_bytes(load, block):
     return math.ceil(elements * element_bits(load.stored_dtype) / 8)
 
 
-def tiled_reads(load, grid):
+def tiled_reads(load, grid, slots):
     """The bytes ``load`` reads from DRAM over the walk of ``grid`` (the
-    last grid dim innermost): one copy of its tile per run of consecutive
-    steps that address the same block."""
+    last grid dim innermost) in ``slots`` slots: the fewer of one copy of
+    its tile per run of consecutive steps that address the same block, and
+    one copy per block per sweep, a sweep being the longest run of
+    innermost grid dims over which the load reads at most ``slots``
+    blocks, each block of a sweep held in a slot of its own."""
     walked = [d for d, span in enumerate(load.spans) if span is not None]
     if not walked:
         return _tile_bytes(load, (0,) * len(load.tile))
-    innermost = max(load.spans[d] for d in walked)
-    total, last = 0, None
-    for step in itertools.product(*(range(n) for n in grid[: innermost + 1])):
-        block = tuple(
+
+    def block_at(step):
+        return tuple(
             0 if span is None else step[span] // held
             for span, held in zip(load.spans, load.repeat)
         )
+
+    steps = list(itertools.product(*(range(n) for n in grid)))
+    runs, last = 0, None
+    for step in steps:
+        block = block_at(step)
         if block != last:
-            total += _tile_bytes(load, block)
+            runs += _tile_bytes(load, block)
             last = block
-    return total
+    start = len(grid)
+    while (
+        start > 0
+        and len({block_at(s) for s in steps if not any(s[: start - 1])})
+        <= slots
+    ):
+        start -= 1
+    # Each step of the dims outside the sweep starts another sweep, the one
+    # just outside it every block of it (its repeat).
+    held = dict(
+        (span, every)
+        for span, every in zip(load.spans, load.repeat)
+        if span is not None
+    )
+    swept, seen = 0, set()
+    for step in steps:
+        outer = step[: max(start - 1, 0)]
+        if start > 0:
+            outer += (step[start - 1] // held.get(start - 1, grid[start - 1]),)
+        key = (outer, block_at(step))
+        if key not in seen:
+            seen.add(key)
+            swept += _tile_bytes(load, key[1])
+    return min(runs, swept)
 
 
 def _once(load):
@@ -706,7 +736,10 @@ def dram_failures(run):
         want_once, want_written = expected_traffic(run, kernel)
         grid, loads = run.loads[name]
         loaded_once = sum(_once(load) for load in loads)
-        tiled = sum(tiled_reads(load, grid) for load in loads)
+        slots = kernel["slots"]
+        tiled = sum(
+            tiled_reads(load, grid, slots.get(load.name, 1)) for load in loads
+        )
         got = run.traffic.get(name)
         if loaded_once != want_once:
             failures.append(

@@ -2,12 +2,13 @@
 count by it.
 
 The GEMM / conv builders emit the L3 grid in the mapping's loop order
-(``l3_order``, ``tile_counts``) and load an operand only when its block
-changes, whatever hardware runs the kernel, so every runtime model counts
-tiles, steps and fetches the same way; a batched GEMM's builder wraps the
-mapping in a batch loop (``gemm_batch``, ``batch_loads``).  A pass list's
-buffer is loaded once per run of steps that address one tile of it
-(``buffer_transfers``), and a pass runs on the steps its guards hold
+(``l3_order``, ``tile_counts``), whatever hardware runs the kernel, so
+every runtime model counts tiles and steps the same way; a batched GEMM's
+builder wraps the mapping in a batch loop.  A pass list's buffer is loaded
+once per run of steps that address one tile of it (``buffer_transfers``),
+or, an input holding the blocks its sweep comes back to, once per sweep
+(``held_blocks``); ``slotted_transfers`` counts either, for every model
+and the builder alike.  A pass runs on the steps its guards hold
 (``guarded_steps``).  The flash-attention builder ends a causal query
 block's key loop at ``attention_kv_last``, adds the causal mask where
 ``attention_crosses`` says and loads an explicit mask's tile along
@@ -18,9 +19,14 @@ loads by them too.
 import itertools
 import math
 import operator
+from dataclasses import dataclass
 
 from voyager_compiler.codegen.tiling.loop_space import gemm_batch_and_rows
-from voyager_compiler.codegen.tiling.pass_list import OutputSpec, entry_steps
+from voyager_compiler.codegen.tiling.pass_list import (
+    InputSpec,
+    OutputSpec,
+    entry_steps,
+)
 from voyager_compiler.codegen.tiling.runtime_model import (
     GridTiling,
     Loop,
@@ -101,22 +107,6 @@ def l3_loads(mapping, dims):
     return steps
 
 
-def batch_loads(mapping, dims, batch, held_loads):
-    """Fetches of an operand spanning ``dims`` over the whole sweep, the
-    ``batch`` loop the builder wraps the mapping in included.
-
-    Diced inside a batch step, the operand re-reads in full on every one: the
-    next step restarts the sequence, so its first block differs from the last
-    one loaded and the guard never fires.  Held whole, the tile survives into
-    the next step and only a change of block costs -- ``held_loads`` of them
-    over the batch (``buffer_transfers`` over the batch loop), which is fewer
-    than ``batch`` for an operand a group shares and 1 for one they all
-    share.
-    """
-    per_step = l3_loads(mapping, dims) if dims else 1
-    return per_step * (batch if per_step > 1 else held_loads)
-
-
 def l3_order(mapping, conv):
     """The non-reduction grid dims of a GEMM, or of a conv when ``conv``,
     in the L3 loop order ``mapping`` chose, outermost first.
@@ -166,17 +156,6 @@ def tile_counts(node, tiling):
     batch_dims, _ = gemm_batch_and_rows(node)
     counts = batch_dims + tuple(blockings[loop][3] for loop in loops)
     return counts, l3_order(tiling, conv)
-
-
-def gemm_batch(anchor):
-    """Batch elements the builder loops a GEMM ``anchor`` over, outside its
-    mapping: every dim of its result ahead of the rows and the features,
-    the batch axes of its loop space (``matrix_axes``); 1 for a conv, whose
-    mapping holds its images."""
-    if is_conv2d(anchor):
-        return 1
-    batch, _ = gemm_batch_and_rows(anchor)
-    return math.prod(batch)
 
 
 def block_transfers(spans, grid):
@@ -302,6 +281,139 @@ def buffer_transfers(spec, grid):
         for grid_dim, held in entry_steps(entry, repeat_of, grid)
     }
     return block_transfers(spans, grid)
+
+
+@dataclass(frozen=True)
+class HeldBlocks:
+    """How an input keeps in its slots the blocks its sweep comes back to.
+
+    A sweep is a run of the innermost grid dims over which the input reads
+    no more blocks than it has slots.  Each block is loaded on its first
+    step in the sweep and read from its slot on every later one.  The
+    input's loads number its blocks in load order, and load ``n`` takes
+    slot ``n`` modulo the slots: the ``slots - 1`` loads before it fill the
+    other slots, and each is read between the last read of what load ``n``
+    replaces and load ``n``'s first, so no load, even one issued
+    ``slots - 1`` steps ahead, overwrites a block a later step still reads.
+
+    Attributes:
+        counted: ``(grid dim, repeat, blocks)`` outermost first: a step's
+            block is the input's load numbered by the row-major index of
+            its ``index // repeat`` over these dims, ``blocks`` values
+            each.
+        firsts: ``(grid dim, period)``: a step loads its block when its
+            index along each is a multiple of the period, or 0 for a
+            period ``None`` (a dim the block does not follow).
+        loads: The loads over the grid.
+        num_slots: The input's slots.
+    """
+
+    counted: tuple
+    firsts: tuple
+    loads: int
+    num_slots: int
+
+    def slot(self, index):
+        """The slot of the block of grid ``index`` (ints, traced ints or
+        arrays of them): its load's number modulo ``num_slots``, each
+        dim's step taken modulo the slots, so a dim whose step is a
+        multiple of them drops out, and no modulo when the sum stays below
+        them."""
+        num_slots = self.num_slots
+        found, stride, largest = None, 1, 0
+        for g, repeat, blocks in reversed(self.counted):
+            step = stride % num_slots
+            stride *= blocks
+            if not step:
+                continue
+            coord = index[g] if repeat == 1 else index[g] // repeat
+            term = coord if step == 1 else coord * step
+            found = term if found is None else found + term
+            largest += (blocks - 1) * step
+        if found is None:
+            return 0
+        return found if largest < num_slots else found % num_slots
+
+    def loads_at(self, index):
+        """Whether grid ``index`` loads its block: ``True``, or the AND of
+        its index tests (traced or arrays)."""
+        holds = True
+        for g, period in self.firsts:
+            term = index[g] == 0 if period is None else index[g] % period == 0
+            holds = term if holds is True else holds & term
+        return holds
+
+
+def held_blocks(spec, grid, num_slots):
+    """The ``HeldBlocks`` of input ``spec`` in ``num_slots`` slots over
+    ``grid``, or ``None`` when holding them loads no fewer blocks than
+    loading one per run of steps on a tile (``buffer_transfers``).
+
+    The sweep spans the longest run of innermost grid dims whose blocks of
+    the input number at most ``num_slots``; a dim the input repeats over
+    counts ``grid // repeat`` of them, and the dim just outside, which the
+    sweep's blocks change with, starts a sweep every ``repeat`` steps.  An
+    input whose block index wraps, or that two of its dims move along one
+    grid dim, is left to its runs.
+    """
+    if not isinstance(spec, InputSpec):
+        return None
+    rank = len(spec.index_map)
+    repeat = spec.repeat or (1,) * rank
+    broadcast = spec.is_broadcast or (False,) * rank
+    wrap = spec.wrap or (None,) * rank
+    moved = []
+    for entry, held, skipped, wraps in zip(
+        spec.index_map, repeat, broadcast, wrap
+    ):
+        if skipped:
+            continue
+        for g, every in entry_steps(entry, held, grid):
+            if grid[g] == 1:
+                continue
+            if wraps is not None:
+                return None
+            moved.append((g, every))
+    repeat_of = dict(moved)
+    if len(repeat_of) < len(moved):
+        return None
+    stepped = [g for g in range(len(grid)) if grid[g] > 1]
+    swept, start = 1, len(stepped)
+    while start > 0:
+        g = stepped[start - 1]
+        if g in repeat_of:
+            blocks = -(-grid[g] // repeat_of[g])
+            if swept * blocks > num_slots:
+                break
+            swept *= blocks
+        start -= 1
+    counted, firsts = [], []
+    for position, g in enumerate(stepped):
+        every = repeat_of.get(g)
+        # Each index of a dim outside the sweep's starts another sweep.
+        if position < start - 1:
+            counted.append((g, 1, grid[g]))
+            continue
+        # Inside it, a dim the block does not follow comes back to it.
+        if every is None:
+            firsts.append((g, None))
+            continue
+        counted.append((g, every, -(-grid[g] // every)))
+        if every > 1:
+            firsts.append((g, every))
+    loads = math.prod(blocks for _, _, blocks in counted)
+    if loads >= buffer_transfers(spec, grid):
+        return None
+    return HeldBlocks(tuple(counted), tuple(firsts), loads, num_slots)
+
+
+def slotted_transfers(spec, grid, num_slots):
+    """DMAs buffer ``spec`` makes over ``grid`` in ``num_slots`` slots: an
+    input holding the blocks its sweep comes back to loads each once per
+    sweep (``held_blocks``), any other buffer once per run of steps on a
+    tile (``buffer_transfers``)."""
+    held = held_blocks(spec, grid, num_slots)
+    return buffer_transfers(spec, grid) if held is None else held.loads
 
 
 def guarded_steps(guards, grid):

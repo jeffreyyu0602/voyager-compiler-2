@@ -221,8 +221,8 @@ class _Pair:
         l3_order: The DRAM level's loop order (``_level_orders``).
         split_batch: Its tilings' ``MappingPoint.split_batch``.
         floor: A latency none of its tilings beats (``OpModel.bound``).
-        dram_bytes: The DRAM bytes each of its tilings moves; ``None`` when
-            the model does not say.
+        dram_bytes: DRAM bytes none of its tilings moves fewer than;
+            ``None`` when the model does not say.
     """
 
     tile: tuple
@@ -440,7 +440,7 @@ def _search_pair(search, pair, threshold):
 
     Raises:
         RuntimeError: A tiling of the pair beats the pair's floor or moves
-            other DRAM bytes than the pair's, which ``OpModel.bound``
+            fewer DRAM bytes than the pair's, which ``OpModel.bound``
             rules out.
     """
     op, space = search.op, search.op.space
@@ -462,11 +462,11 @@ def _search_pair(search, pair, threshold):
                 continue
             placement, cost = cheapest
             priced += 1
-            moves_other_bytes = (
+            moves_fewer_bytes = (
                 pair.dram_bytes is not None
-                and cost.dram_bytes != pair.dram_bytes
+                and cost.dram_bytes < pair.dram_bytes
             )
-            if cost.latency < pair.floor or moves_other_bytes:
+            if cost.latency < pair.floor or moves_fewer_bytes:
                 raise RuntimeError(
                     f"{search.name}: a tiling prices {cost.latency} cycles "
                     f"and {cost.dram_bytes} DRAM bytes, outside its pair's "

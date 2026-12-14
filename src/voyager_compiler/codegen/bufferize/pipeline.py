@@ -52,6 +52,7 @@ from voyager_compiler.codegen.tiling import (
     ScratchSpec,
     Window,
     entry_steps,
+    held_blocks,
     kernel_buffers,
     kernel_store_lag,
     read_kernel,
@@ -259,6 +260,10 @@ class _BufferedRef:
         # and a lagged kernel keeps one more for the dispatch still in flight.
         self.D = max(0, num_slots - 1 - lag)
         self.slots = slots  # SRAM window: [num_slots, *tile_sizes]
+        # An input keeping the blocks its sweep comes back to in its slots
+        # (``held_blocks``) loads and reads the slot its grid index names,
+        # with no cursor; ``None`` for any other buffer.
+        self.held = held_blocks(spec, grid, num_slots)
         # The copy issuing this input's tile in place of the DMA
         # (``KernelExtension.loads``), its buffers bound; ``None`` for the
         # DMA.
@@ -351,6 +356,12 @@ class _BufferedRef:
             g == inner and r == 1
             for _, g, r in spec_tiled_dims(self.spec, self.grid)
         )
+
+    def _follows_cursor(self):
+        """Whether this input's loads and reads take their slots from a
+        load and a read cursor: its block neither changes on every step
+        nor is held (``held``)."""
+        return self.held is None and not self._advances_every_step()
 
     def _unravel(self, flat):
         """The row-major grid coords of flat index ``flat`` as plain Python
@@ -474,15 +485,21 @@ class _BufferedRef:
         deduplicating reused blocks (positions are static concrete coords, so
         the dedup is a Python ``if``).  A single-block operand primes its one
         block even at ``D == 0`` — the slot is never overwritten, and priming
-        here keeps the load off the loop body's critical path.  Return the
-        number of copies issued, the seed of the input's copy cursor.
+        here keeps the load off the loop body's critical path.  A held input
+        (``held``) primes the positions that load their block, each into the
+        slot its grid index names.  Return the number of copies issued, the
+        seed of the input's copy cursor.
         """
         num_copies = 0
         prev_idx = None
         for p in range(min(self.D, self.num_steps) or self._single_block()):
             idx = self._unravel(p)
-            if p == 0 or self._indices_differ(prev_idx, idx):
+            if self.held is not None:
+                loads, slot = self.held.loads_at(idx), self.held.slot(idx)
+            else:
+                loads = p == 0 or self._indices_differ(prev_idx, idx)
                 slot = num_copies % self.num_slots
+            if loads:
                 self._load_tile(src, slot, idx)
                 num_copies += 1
             prev_idx = idx
@@ -492,10 +509,12 @@ class _BufferedRef:
         """Phase 1 — prefetch the block ``D`` steps ahead of DRAM ``src`` into
         ``copy_slot``.  An always-advance input copies on every step that has
         a block left to fetch (``has_fetch``), its slot following the step,
-        and carries no cursor (``load_count`` ``None``); a guarded one copies
-        only when a new block enters the window edge, its slot following its
-        cursor.  Returns the copy cursor ``load_count`` advanced by this
-        step's copy.
+        and carries no cursor (``load_count`` ``None``); a held one
+        (``held``) copies a block on its first step in its sweep, into the
+        slot its grid index names, and carries none either; a guarded one
+        copies only when a new block enters the window edge, its slot
+        following its cursor.  Returns the copy cursor ``load_count``
+        advanced by this step's copy.
         """
         if self.D == 0 and self._single_block():
             # The prologue primed the operand's only block.
@@ -503,7 +522,12 @@ class _BufferedRef:
         nb = self.num_slots
         w = ctx.windows[nb]
         has_fetch = w.has_fetch if self.D > 0 else True
-        if self._advances_every_step():
+        if self.held is not None:
+            copy_slot = self.held.slot(w.fetch_idx)
+            loads = self.held.loads_at(w.fetch_idx)
+            should_copy = loads if has_fetch is True else has_fetch & loads
+            next_count = None
+        elif self._advances_every_step():
             copy_slot = _slot_of(ctx.step + self.D, nb)
             should_copy = has_fetch
             next_count = None
@@ -525,10 +549,12 @@ class _BufferedRef:
 
     def read_slot(self, ctx, wait_count):
         """Phase 2 — the tile of the block this step reads: an always-advance
-        input reads block ``step``, a reused input the block its consumer
-        cursor names.
+        input reads block ``step``, a held one the slot its grid index names,
+        a reused input the block its consumer cursor names.
         """
-        if self._advances_every_step():
+        if self.held is not None:
+            rs = self.held.slot(ctx.cur)
+        elif self._advances_every_step():
             rs = ctx.windows[self.num_slots].cur_slot
         else:
             rs = _slot_of(wait_count, self.num_slots)
@@ -988,7 +1014,7 @@ class PipelinedKernel(torch.nn.Module):
         for i, (inp, spec) in enumerate(tiled):
             ref = in_refs[i]
             c = ref.prime_prologue(inp)
-            if not ref._advances_every_step():
+            if ref._follows_cursor():
                 init_copy_in.append(c)
 
         def cond_fn(step, load_counts, wait_counts, store_counts):
@@ -1009,7 +1035,7 @@ class PipelinedKernel(torch.nn.Module):
                         continue
                     for _ in _input_pieces(entry):
                         ref = in_refs[i]
-                        if ref._advances_every_step():
+                        if not ref._follows_cursor():
                             in_slots.append(ref.read_slot(ctx, None))
                         else:
                             in_slots.append(ref.read_slot(ctx, wait_counts[g]))
@@ -1062,7 +1088,7 @@ class PipelinedKernel(torch.nn.Module):
                 if i in self.window_loads:
                     self.window_loads[i](ctx.cur, inputs, *slots[1])
                 ref = in_refs[i]
-                if not ref._advances_every_step():
+                if ref._follows_cursor():
                     next_load_counts.append(
                         ref.copy_in(ctx, inp, load_counts[g])
                     )
@@ -1095,7 +1121,7 @@ class PipelinedKernel(torch.nn.Module):
             # 5. Consumer advance (guarded inputs), in ``tiled`` order.
             next_wait_counts, g = [], 0
             for in_ref in in_refs:
-                if in_ref._advances_every_step():
+                if not in_ref._follows_cursor():
                     continue
                 next_wait_counts.append(
                     in_ref.advance_consumer(ctx, wait_counts[g])

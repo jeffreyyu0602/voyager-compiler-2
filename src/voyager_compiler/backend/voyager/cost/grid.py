@@ -37,6 +37,7 @@ from voyager_compiler.codegen.tiling import (
     kernel_buffers,
     scratch_slot_moves,
     shared_output,
+    slotted_transfers,
     window_load_guards,
     window_loaded_inputs,
     window_of,
@@ -507,7 +508,9 @@ class VoyagerGrid(OpModel):
         traffic = 0
         for spec in kernel_buffers(passes) + window_stored_outputs(passes):
             if isinstance(spec, (InputSpec, OutputSpec)):
-                transfers = buffer_transfers(spec, grid)
+                transfers = slotted_transfers(
+                    spec, grid, slots.get(spec.name, 1)
+                )
                 moved, _ = swept_transfers(spec, transfers, grid, self.config)
                 traffic += moved
         # An input loaded into a window is loaded on every step its load
