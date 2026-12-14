@@ -191,6 +191,10 @@ model or the estimator is the user's call.
   runs generic mechanisms every backend runs the same way; each backend feeds
   its own rules into them through hooks. The test: can a change made for one
   backend change another backend's behavior?
+- **General changes go in the shared path.** A general behavior, optimization,
+  mechanism or fix lives in the shared path and runs on every backend; each
+  backend's pricing is updated to match. It is never switched off for one
+  backend to keep that backend's output unchanged.
 - **Split when sharing gets expensive.** When serving one backend would take
   large edits inside the shared path, give that piece to each backend instead of
   sharing it. Accuracy and performance come before code size or repetition.
