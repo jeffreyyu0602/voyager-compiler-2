@@ -3929,13 +3929,17 @@ class KernelWriter:
             raise NotImplementedError(
                 f"{node.name}: a {condition[0]} condition"
             )
+        # Where a negation writes the condition: as it is stored, a column's
+        # one element on each partition (a write through a read along the
+        # row writes each element many times, which neuronx-cc refuses).
+        stored = condition[1]
         if condition[0] == "column":
             # One condition per row, read along the row by a step of 0.
             condition = ("tile", _along_row(condition[1], chunk.cols))
         if out == condition[1]:
             raise NotImplementedError(f"{node.name}: into its condition")
         if x[0] == "tile" and y[0] == "tile":
-            self._two_tile_where(out, condition, x, y)
+            self._two_tile_where(out, condition, x, y, stored)
             return
         reverse = y[0] == "tile"
         selected, other = (y, x) if reverse else (x, y)
@@ -3943,7 +3947,9 @@ class KernelWriter:
             # neuronx-cc refuses a select of one column with a constant
             # side (NCC_IBIR211), and VectorE's select takes no 32-bit
             # integer operand.
-            self._copy_where(node, out, condition, selected, other, reverse)
+            self._copy_where(
+                node, out, condition, selected, other, reverse, stored
+            )
             return
         if selected[0] == "tile":
             self._emit(f"nisa.tensor_copy(dst={out}, src={selected[1]})")
@@ -3958,13 +3964,14 @@ class KernelWriter:
             f"on_true={out}, on_false={other[1]}, reverse_pred={reverse})"
         )
 
-    def _two_tile_where(self, out, condition, x, y):
+    def _two_tile_where(self, out, condition, x, y, stored):
         """``where(c, x, y)`` of two tile sides into ``out``: ``out`` takes
         ``y`` (copied, in its type), then ``x`` where the condition holds
         (``tensor_copy_predicated``).  Into ``x``'s own tile, ``out`` takes
         ``y`` where the condition does not hold instead: neuronx-cc refuses
         a reversed predicate on a tensor copy, so the condition is negated
-        in place around the copy and restored after it."""
+        in place, where it is ``stored``, around the copy and restored
+        after it."""
         predicate = condition[1]
         if out != x[1]:
             if out != y[1]:
@@ -3975,7 +3982,7 @@ class KernelWriter:
             )
             return
         negate = (
-            f"nisa.tensor_scalar(dst={predicate}, data={predicate}, "
+            f"nisa.tensor_scalar(dst={stored}, data={stored}, "
             "op0=nl.equal, operand0=0)"
         )
         self._emit(negate)
@@ -3985,15 +3992,17 @@ class KernelWriter:
         )
         self._emit(negate)
 
-    def _copy_where(self, node, out, condition, selected, other, reverse):
+    def _copy_where(
+        self, node, out, condition, selected, other, reverse, stored
+    ):
         """A ``where`` of a tile side ``selected`` and a constant ``other``
         without a select (an integer one, or one of one column), exact
         whatever the values: ``out`` is set to the constant, then takes the
         tile where the condition (``reverse``: its negation) holds
         (``tensor_copy_predicated``, in ``out``'s type).  neuronx-cc
         refuses a reversed predicate on a tensor copy, so a ``reverse``
-        condition is negated in place around the copy and restored after
-        it, since other ops may read it.
+        condition is negated in place, where it is ``stored``, around the
+        copy and restored after it, since other ops may read it.
 
         Raises:
             NotImplementedError: Two constant sides, a column side, or
@@ -4013,7 +4022,7 @@ class KernelWriter:
             f"nisa.memset(dst={out}, value={value}, engine=nisa.vector_engine)"
         )
         negate = (
-            f"nisa.tensor_scalar(dst={condition[1]}, data={condition[1]}, "
+            f"nisa.tensor_scalar(dst={stored}, data={stored}, "
             "op0=nl.equal, operand0=0)"
         )
         if reverse:

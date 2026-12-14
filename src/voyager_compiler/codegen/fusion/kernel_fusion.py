@@ -1334,8 +1334,13 @@ class _Grouping:
 
     def _join_copy(self, copy, original):
         """Have the readers of ``copy``, a copy ``_copied_for`` made, read
-        ``original`` again, and drop the copy."""
+        ``original`` again, and drop the copy.  A copy made of ``copy``
+        becomes a copy of ``original``, which the commit then joins or keeps
+        (``_join_untaken_copies``)."""
         copy.replace_all_uses_with(original)
+        for later, source in self.copied.items():
+            if source is copy:
+                self.copied[later] = original
         self._erase(copy)
 
     def _join_alike(self, kernel):
