@@ -13,7 +13,7 @@ from voyager_compiler.codegen.node_info import csr_quantize_node
 
 from . import units
 from .bufferize import build_quantize_mx_outlier, build_sparse_gemm
-from .decompositions import DECOMPOSITIONS, split_unfoldable_softmaxes
+from .decompositions import DECOMPOSITIONS, rewrite_for_vector_unit
 from .emit import emit
 from .model import VoyagerModel
 
@@ -49,11 +49,12 @@ def backend(config):
     (``units.py``; the CPU runs an op no unit computes), the ops that must
     or may share a kernel (``units.fusion_groups``), its decomposition
     table, which rewrites such ops into vector ops (``decompositions.py``),
-    the reduction width its matrix-vector unit adds, and its own rewrite,
-    a softmax no tile holds a row of split into its sweeps
-    (``decompositions.split_unfoldable_softmaxes``), that its vector fetch
-    reads no slice stepping along the last dim, and its output: the
-    memory plan, sync pass and ``voyager`` IR (``emit.py``).
+    the reduction width its matrix-vector unit adds, and its own rewrite
+    (``decompositions.rewrite_for_vector_unit``): a softmax no tile holds a
+    row of split into its sweeps, a layer norm without a weight given one of
+    ones; that its vector fetch reads no slice stepping along the last dim,
+    and its output: the memory plan, sync pass and ``voyager`` IR
+    (``emit.py``).
 
     The sparse GEMM's rule goes first, ahead of the dense GEMM's (no conv
     carries a CSR), and the outlier quantize's ahead of the last shared
@@ -85,7 +86,7 @@ def backend(config):
             config=config,
         ),
         sync_units=sync_units,
-        transform=functools.partial(split_unfoldable_softmaxes, config=config),
+        transform=functools.partial(rewrite_for_vector_unit, config=config),
         # Fetch 0 steps a last-dim slice in whole vectors, never elements
         # (RTL src/vector_unit/VectorFetch.h, send_request_0).
         reads_stepped_last_dim=False,

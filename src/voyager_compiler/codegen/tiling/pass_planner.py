@@ -8,6 +8,7 @@ assembles each pass's graph (``PassGraph``).  ``PoolPassPlanner`` holds the
 tiles of a kernel that opens with a 2-D pool.  Nothing here knows a target.
 """
 
+import itertools
 import math
 import operator
 from dataclasses import dataclass, field, replace
@@ -278,6 +279,38 @@ def _condition_implies(held, wanted):
     # and ``index < value`` implies ``index < target`` when ``value <=
     # target``.
     return value == target or cond_fn(value, target)
+
+
+def _hold_on_every_step(guard_sets, grid):
+    """Whether passes with ``Pass.guards`` ``guard_sets`` together run on
+    every step of ``grid``: each step meets every guard of one of them, a
+    guard of several dims testing their flattened index."""
+    named = sorted(
+        {
+            d
+            for guards in guard_sets
+            for dim, _, _ in guards
+            for d in (dim if isinstance(dim, tuple) else (dim,))
+        }
+    )
+
+    def flattened(dim, index):
+        position = 0
+        for d in dim if isinstance(dim, tuple) else (dim,):
+            position = position * grid[d] + index[d]
+        return position
+
+    for step in itertools.product(*(range(grid[d]) for d in named)):
+        index = dict(zip(named, step))
+        if not any(
+            all(
+                cond_fn(flattened(dim, index), value)
+                for dim, value, cond_fn in guards
+            )
+            for guards in guard_sets
+        ):
+            return False
+    return True
 
 
 def guards_imply(guards, others):
@@ -927,22 +960,32 @@ class PassPlanner:
         # The last pass writing each value, whose steps a result's store
         # waits for (``store_guards``); a pass carrying loads into a
         # value's buffer (``Draft.loads``) writes it too, the only writer
-        # of a cat whose pieces all come from outside the kernel.
-        last_writer = {}
+        # of a cat whose pieces all come from outside the kernel.  The
+        # carriers of a value's loads each load it whole, on steps no
+        # earlier carrier runs on (a split reduction's first and later
+        # rounds): the loads run on every step one of them runs on.
+        # ``written_on``: the guards of the steps a value's last writes
+        # run on.
+        last_writer, written_on, carried = {}, {}, {}
         for index, draft in enumerate(drafts):
             for _, kept in draft.writes:
                 last_writer[kept] = index
+                written_on[kept] = draft.guards
             for _, kept, _ in draft.loads:
                 last_writer[kept] = index
+                carried.setdefault(kept, []).append(draft.guards)
+                written_on[kept] = (
+                    ()
+                    if _hold_on_every_step(carried[kept], tile.grid)
+                    else draft.guards
+                )
         for result in kernel.results:
             spec = self.spec_of_output(result, tile)
             if spec is None:
                 continue
-            if result in last_writer:
-                guards = drafts[last_writer[result]].guards
-                spec = replace(
-                    spec, guards=store_guards(spec, guards, tile.grid)
-                )
+            if result in written_on:
+                guards = store_guards(spec, written_on[result], tile.grid)
+                spec = replace(spec, guards=guards)
             buffers[result] = spec
         # A value loaded into a window of a cat's buffer holds no tile.
         window_loaded = {
@@ -1251,7 +1294,7 @@ class PassPlanner:
                 sizes = self.tile_of(kept, tile)
             writer = last_writer[kept]
             spec = self.spec_of_output(result, tile)
-            guards = store_guards(spec, drafts[writer].guards, tile.grid)
+            guards = store_guards(spec, written_on[kept], tile.grid)
             inside = last = None
             if moving is not None:
                 # Each tile inside the slice is stored whole, the slice's

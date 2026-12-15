@@ -483,6 +483,16 @@ def _unread_view(node):
     )
 
 
+def _moves_computed_value(move, inside):
+    """Whether data move ``move`` moves a value the nodes ``inside``
+    compute, read through the connectors and data moves among them, rather
+    than one of their inputs."""
+    source = move.args[0]
+    while source in inside and (_is_connector(source) or is_data_move(source)):
+        source = source.args[0]
+    return source in inside
+
+
 def _copy_key(producer, readers):
     """What ``refused`` holds for copying ``producer`` into ``readers``
     refused: a copy is another candidate once its readers changed."""
@@ -3714,7 +3724,9 @@ class _Grouping:
         taken behind a view, and a per-tensor quantize or dequantize
         (``is_per_tensor_qdq``), which takes it onto its input alone: any
         other ``quantized_ops`` op reads block scales and codebooks, which a
-        view would misplace (``commutes_with_views``).
+        view would misplace (``commutes_with_views``).  A data move inside
+        the producer of a value it computes, such as a pad, is not built
+        behind a view: the copy would compute on the fill.
         """
         views = list(
             dict.fromkeys(
@@ -3744,6 +3756,17 @@ class _Grouping:
                     f"{node.name} ({op_name(node)}) is no ATen pointwise op, "
                     "whose operands broadcast by position: a view "
                     f"({views[0].name}) would misplace what it reads"
+                )
+        inside = set(producer.nodes)
+        for node in producer.nodes:
+            if (
+                not _is_connector(node)
+                and is_data_move(node)
+                and _moves_computed_value(node, inside)
+            ):
+                return (
+                    f"{node.name}: copying {producer.names} behind a "
+                    "view, through a pad of a value it computes"
                 )
         return None
 
@@ -3976,8 +3999,8 @@ class _Grouping:
             and every node made, in program order.
 
         Raises:
-            NotImplementedError: ``path`` is not empty and the producer
-                pads a value it computes.
+            RuntimeError: ``path`` is not empty and the producer pads a
+                value it computes, which ``_behind_view_refusal`` refuses.
         """
         graph = self.model.graph
         inside = set(producer.nodes)
@@ -4053,14 +4076,9 @@ class _Grouping:
                 # A pad the producer's load does is redone on its input,
                 # the views after it, as a connector is.  A pad of a value
                 # the producer computes is not: the copy would compute on
-                # the fill.
-                source = node.args[0]
-                while source in inside and (
-                    _is_connector(source) or is_data_move(source)
-                ):
-                    source = source.args[0]
-                if source in inside:
-                    raise NotImplementedError(
+                # the fill (refused by ``_behind_view_refusal``).
+                if _moves_computed_value(node, inside):
+                    raise RuntimeError(
                         f"{node.name}: copying {producer.names} behind a "
                         "view, through a pad of a value it computes"
                     )
@@ -4836,6 +4854,21 @@ class _Grouping:
             readers' chains that was erased and made again on a refusal
             (``_recreate``) -> its new node.
         """
+        # The sharers' chains' readers read ``end`` in their place: the nodes
+        # of the part standing after the first of those readers move right
+        # ahead of it, so each node still stands after what it reads.  Each
+        # part node reads the one before it and what its alike node in every
+        # sharer's chain reads, which stands ahead of those readers.
+        rewired = [user for _, chain in sharers for user in chain[-1].users]
+        first = min(rewired)
+        late = [node for node in part if node > first]
+        before = first.prev
+        while before not in self.order:
+            before = before.prev
+        low, high = self.order[before], self.order[first]
+        for index, node in enumerate(late, 1):
+            first.prepend(node)
+            self.order[node] = low + index * (high - low) / (len(late) + 1)
         moved, erased, state, restarted = [], [], {}, []
         for reader, chain in sharers:
             state.setdefault(

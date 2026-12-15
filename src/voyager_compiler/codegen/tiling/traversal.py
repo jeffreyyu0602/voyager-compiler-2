@@ -28,6 +28,7 @@ from voyager_compiler.codegen.tiling.pass_list import (
     entry_steps,
 )
 from voyager_compiler.codegen.tiling.runtime_model import (
+    CannotFuse,
     GridTiling,
     Loop,
 )
@@ -214,10 +215,10 @@ def store_guards(spec, guards, grid):
         grid: The kernel's grid.
 
     Raises:
-        NotImplementedError: A guard holds on other steps than the last
-            along its dims, or the tile steps along a dim one names: a
-            tile that finishes on a step its pass does not run on, whose
-            store is not built.
+        CannotFuse: A guard holds on other steps than the last along its
+            dims, or the tile steps along a dim one names: a tile that
+            finishes on a step its pass does not run on, whose store is not
+            built.
     """
     stepped = _stepped_dims(spec, grid)
     guarded = [d for d in _guard_dims(guards) if grid[d] > 1]
@@ -227,14 +228,16 @@ def store_guards(spec, guards, grid):
         dims = dim if isinstance(dim, tuple) else (dim,)
         steps = math.prod(grid[d] for d in dims)
         if cond_fn is not operator.eq or value != steps - 1:
-            raise NotImplementedError(
+            raise CannotFuse(
                 f"{spec.name}: written on grid steps other than the last "
-                f"along dims {dims}; a store waiting for them is not built"
+                f"along dims {dims}; a store waiting for them is not built",
+                not_built=True,
             )
     if set(guarded) & set(stepped):
-        raise NotImplementedError(
+        raise CannotFuse(
             f"{spec.name}: its tile steps along a grid dim its writer runs "
-            "on the last step of only; its store is not built"
+            "on the last step of only; its store is not built",
+            not_built=True,
         )
     return tuple(guards)
 

@@ -23,6 +23,7 @@ from voyager_compiler.codegen.node_info import (
 )
 from voyager_compiler.codegen.tiling import (
     NO_PASS_LIST,
+    NOT_PRICED,
     PING_PONG_SLOTS,
     CannotFuse,
     Cost,
@@ -299,8 +300,23 @@ class VoyagerGrid(OpModel):
 
         Returns:
             A ``Placement`` naming each group's buffers and every buffer's
-            slot count.  ``None`` when the tiling has no pass list or does
-            not fit even as one group.
+            slot count.  ``None`` when the tiling has no pass list, does
+            not fit even as one group, or the model cannot price its
+            placement (``CannotFuse``), the refusal counted as ``price``
+            counts it.
+        """
+        try:
+            return self._fit(tiling)
+        except CannotFuse as refusal:
+            return self.refuse(
+                f"{NOT_PRICED}: {refusal.reason}", refusal.not_built
+            )
+
+    def _fit(self, tiling):
+        """``fit``'s answer.
+
+        Raises:
+            CannotFuse: The model cannot price a placement of ``tiling``.
         """
         config = self.config
         try:

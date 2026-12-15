@@ -297,10 +297,10 @@ def test_head_split_on_a_projection_cut_along_heads_and_k(tmp_path):
 
 def test_rotary_joins_its_projection(tmp_path):
     """R5.5 in Llama's form: rotary on a projection split into heads reads
-    the heads' halves beside tables of the whole head; the halves run in
-    the projection's order, the head split moving onto the results' stores
-    and the tables read beside the heads, so the rotary joins its
-    projection's kernel."""
+    the heads' halves beside tables of the whole head.  A half of a
+    64-element head is 32 elements, less than the vector the build's fetch
+    moves (``OC_DIMENSION`` 64), so the rotary cannot read it where the
+    projection keeps it and stays a kernel of its own."""
     case = Case(
         "R5.5: rotary on q_proj's heads",
         lambda: Gemm(
@@ -315,7 +315,11 @@ def test_rotary_joins_its_projection(tmp_path):
         ),
         "NF4",
     )
-    assert_pattern(case.run(tmp_path), merged=TAIL)
+    assert_pattern(
+        case.run(tmp_path),
+        merged=None,
+        refused=("fit", "pitched window"),
+    )
 
 
 LOADED_MOVES = [

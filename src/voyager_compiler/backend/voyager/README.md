@@ -481,6 +481,9 @@ The toolchain runs some ops as several launches, each paying the launch cycles
   a row of, is rewritten before tiling as `amax`, `sum(exp(x - max))` and the
   normalize, the reductions split across tiles; the log runs on the host
   (`decompositions.split_unfoldable_softmaxes`).
+- The layer norm mapper always multiplies by a weight; a layer norm without one
+  is given a weight of ones before tiling, which is exact
+  (`decompositions.supply_layer_norm_weights`).
 
 ### Ops no unit computes
 

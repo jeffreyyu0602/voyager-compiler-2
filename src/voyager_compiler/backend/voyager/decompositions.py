@@ -35,8 +35,10 @@ and a flash attention's running max needs, is ``a + relu(b - a)``.  It is
 exact where ``b`` is not above ``a``; elsewhere ``b - a`` rounds, which
 loses ``b`` beside a much larger ``a``, and a ``-inf`` ``a`` gives NaN.
 
-Beside the table, ``split_unfoldable_softmaxes`` rewrites a softmax the
-vector unit computes only over a last-dim row a tile holds whole.
+Beside the table, ``rewrite_for_vector_unit`` (Voyager's own rewrite of
+the graph) splits a softmax the vector unit computes only over a last-dim
+row a tile holds whole, and gives a layer norm without a weight a weight of
+ones, which the toolchain reads.
 """
 
 import math
@@ -48,7 +50,8 @@ from voyager_compiler.codegen.transform import (
     decompose_unsupported_ops,
     pad_softmax_lanes,
 )
-from voyager_compiler.shape_prop import get_arg_value
+from voyager_compiler.export_utils import create_getattr_from_value
+from voyager_compiler.shape_prop import get_arg_value, propagate_shape
 
 aten = torch.ops.aten
 
@@ -404,3 +407,46 @@ def split_unfoldable_softmaxes(model, config):
             not _over_last_dim(node) or search_tiling(node, tiler) is None
         ),
     )
+
+
+def supply_layer_norm_weights(model):
+    """Give each layer norm of ``model`` that has no weight a weight of ones,
+    of its normalized shape and its input's dtype.
+
+    The toolchain's layer norm always multiplies by a weight it fetches
+    (``map_layer_norm``, ``toolchain/LayerNorm.h``); only its bias is
+    optional.  A product by one is exact, so the result is unchanged.
+
+    Args:
+        model: The graph module, rewritten in place.
+    """
+    for node in list(model.graph.nodes):
+        if node.target is not aten.layer_norm.default:
+            continue
+        if get_arg_value(node, 2, "weight") is not None:
+            continue
+        source, normalized_shape = node.args[:2]
+        ones = torch.ones(normalized_shape, dtype=source.value.dtype)
+        with model.graph.inserting_before(node):
+            weight = create_getattr_from_value(
+                model, model.graph, f"{node.name}_weight", ones
+            )
+        propagate_shape(weight, model)
+        if len(node.args) > 2:
+            node.update_arg(2, weight)
+        else:
+            node.update_kwarg("weight", weight)
+
+
+def rewrite_for_vector_unit(model, config):
+    """Voyager's own rewrite of the graph (``Backend.transform``): the
+    softmaxes the vector unit cannot run as one op split into sweeps
+    (``split_unfoldable_softmaxes``), and every layer norm given the weight
+    the toolchain reads (``supply_layer_norm_weights``).
+
+    Args:
+        model: The graph module, rewritten in place.
+        config: The ``AcceleratorConfig``.
+    """
+    split_unfoldable_softmaxes(model, config)
+    supply_layer_norm_weights(model)
