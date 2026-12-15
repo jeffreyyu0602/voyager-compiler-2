@@ -327,20 +327,6 @@ def result_dtypes(node: Node, count: int) -> list:
     return [dtypes] * count
 
 
-def tensor_bytes(node):
-    """Bytes ``node``'s tensors take in DRAM, from their shapes and stored
-    dtypes."""
-    value = getattr(node, "value", None)
-    values = value if isinstance(value, (tuple, list)) else [value]
-    total = 0
-    for tensor, dtype in zip(values, result_dtypes(node, len(values))):
-        if isinstance(tensor, torch.Tensor):
-            total += math.ceil(
-                tensor.numel() * dtype_byte_size(dtype or tensor.dtype)
-            )
-    return total
-
-
 def conv_reduction_dims(conv: Node) -> tuple:
     """What does one output element of ``conv`` reduce over?
 
@@ -1154,6 +1140,111 @@ def composed_window_offset(carried, offset, stride):
     return None
 
 
+class PresentedDim(NamedTuple):
+    """One dim of a window stated over a buffer's presented dims: the
+    dim's extent in the presentation, the window's offset, size and step
+    along it, and the dim of the window's source it stands for (``None``
+    for a dim the source does not present: one the window squeezes, or a
+    unit dim it takes one element of)."""
+
+    extent: int
+    offset: object
+    size: int
+    stride: int
+    source_dim: Optional[int]
+
+
+def presented_window(extents, window, squeezed, shape) -> Optional[list]:
+    """A window over a buffer of ``extents`` as ``PresentedDim``s over the
+    buffer presented so that the window's dims are ``shape``, the dims a
+    view of the window regroups it into; ``None`` when no presentation of
+    the buffer makes the regrouped region one window of it.
+
+    A window dim the view keeps is kept.  Window dims the view merges or
+    splits are one run of the buffer only when every one but the first
+    spans its whole extent at step 1; the run splits into the view's dims
+    when its length and its start are whole multiples of the inner dims'
+    span, and the buffer is presented with the run's dims so split.
+
+    Args:
+        extents: The buffer's dims the window indexes.
+        window: The window's ``(offsets, sizes, strides)``, one entry per
+            dim of ``extents``; an offset that is no ``int`` is known only
+            at run time.
+        squeezed: The window dims its result drops.
+        shape: The dims the view presents the window's result at.
+    """
+    offsets, sizes, strides = (list(arg) for arg in window)
+    kept = [d for d in range(len(sizes)) if d not in squeezed]
+    dims = []
+    i = j = 0
+
+    def carry(d, source_dim):
+        dims.append(
+            PresentedDim(
+                extents[d], offsets[d], sizes[d], strides[d], source_dim
+            )
+        )
+
+    position = 0
+    while i < len(kept) or j < len(shape):
+        d = kept[i] if i < len(kept) else None
+        # The squeezed dims ahead of ``d`` stay in place.
+        while position < len(sizes) and (d is None or position < d):
+            if position in squeezed:
+                carry(position, None)
+            position += 1
+        if d is not None and j < len(shape) and sizes[d] == shape[j]:
+            carry(d, j)
+            i, j, position = i + 1, j + 1, d + 1
+            continue
+        if d is not None and sizes[d] == 1:
+            carry(d, None)
+            i, position = i + 1, d + 1
+            continue
+        if j < len(shape) and shape[j] == 1:
+            dims.append(PresentedDim(1, 0, 1, 1, j))
+            j += 1
+            continue
+        if d is None or j >= len(shape):
+            return None
+        # The fewest window dims and view dims of one element count.
+        i_end, j_end = i + 1, j + 1
+        run, wanted = sizes[d], shape[j]
+        while run != wanted:
+            if run < wanted and i_end < len(kept):
+                run *= sizes[kept[i_end]]
+                i_end += 1
+            elif wanted < run and j_end < len(shape):
+                wanted *= shape[j_end]
+                j_end += 1
+            else:
+                return None
+        merged = kept[i:i_end]
+        if merged != list(range(merged[0], merged[-1] + 1)):
+            return None
+        if any(strides[m] != 1 for m in merged) or not isinstance(
+            offsets[d], int
+        ):
+            return None
+        if any(offsets[m] != 0 or sizes[m] != extents[m] for m in merged[1:]):
+            return None
+        span = math.prod(extents[m] for m in merged)
+        start = offsets[d] * math.prod(extents[m] for m in merged[1:])
+        inner = math.prod(shape[j + 1 : j_end])
+        if span % inner or start % inner:
+            return None
+        dims.append(PresentedDim(span // inner, start // inner, shape[j], 1, j))
+        for k in range(j + 1, j_end):
+            dims.append(PresentedDim(shape[k], 0, shape[k], 1, k))
+        i, j, position = i_end, j_end, merged[-1] + 1
+    while position < len(sizes):
+        if position in squeezed:
+            carry(position, None)
+        position += 1
+    return dims
+
+
 def window_step(node):
     """How many elements apart along its dim does the window ``node``
     (``is_window``) read?  1 for a contiguous run."""
@@ -1563,6 +1654,20 @@ def activation_transforms(node: Node):
 # --------------------------------------------------------------------------
 # Dtype access
 # --------------------------------------------------------------------------
+
+
+def stored_bytes(node):
+    """Bytes ``node``'s tensors take in DRAM, from their shapes and stored
+    dtypes (``result_dtypes``)."""
+    value = getattr(node, "value", None)
+    values = value if isinstance(value, (tuple, list)) else [value]
+    total = 0
+    for tensor, dtype in zip(values, result_dtypes(node, len(values))):
+        if isinstance(tensor, torch.Tensor):
+            total += math.ceil(
+                tensor.numel() * dtype_byte_size(dtype or tensor.dtype)
+            )
+    return total
 
 
 def dtype_byte_size(dtype):

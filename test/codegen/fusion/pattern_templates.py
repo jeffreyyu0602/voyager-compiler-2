@@ -11,13 +11,40 @@ The compile runs with ``benchmark_fusion`` off, so a merge stands when
 it is legal and fits and competing merges go by DRAM saving; the speed
 tests pass ``compile_options={"benchmark_fusion": True}`` (the compiler's
 default) to price every merge.
+
+Opt-in stages, off unless a test calls them:
+
+- ``run_split_cache_decode``: one decode step over a KIVI split KV cache
+  (2-bit main chunks and a full-precision residual), lowered as
+  ``test_program_e2e.py``'s KIVI builds lower their decode, so the
+  compiler builds its own cache fold (a ``cond`` writing a completed
+  chunk back into the main cache).
+- ``check_emitted_dma`` (a ``run_pattern`` argument): after the compile,
+  each kernel's DRAM bytes as ``model.txt``'s DMAs move them, its control
+  code run, must be the estimator's (``assert_emitted_dma``); a mismatch
+  fails naming the kernel and both figures.
+- ``fixed_prices`` (a ``run_pattern`` argument): fusion prices each kernel
+  named, by its ops, at a given ``(cycles, DRAM bytes)`` instead of its
+  tile search's (``prices_fixed``), so a priced compile's merge rule can
+  be tested at its tolerance end to end.  A name ``+<move>`` in a
+  kernel's key prices it only while it holds that view or data move, so a
+  test can price a load's or a store's take of the move.
+- ``forced_plan`` (a ``run_pattern`` argument): fusion builds a hand-given
+  grouping, each kernel a list of op names of the graph it receives (an op
+  listed in two kernels is copied into both), each kernel tiled by its own
+  search (``forced_kernels``); ``plan_outcome`` reads what was built, its
+  numerics, cycles and DRAM bytes, for a best-plan test to price every
+  plan of a small graph.
 """
 
+import importlib.util
 import json
 import math
 import operator
 import re
-from dataclasses import dataclass, field
+from collections import ChainMap
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Optional
 from unittest import mock
@@ -30,25 +57,45 @@ from voyager_compiler import (
     QuantizationSpec,
     Stage,
     get_default_quantizer,
+    split_kv_cache,
 )
 from voyager_compiler import pipeline
 from voyager_compiler.codegen.bufferize import kernel_check
+from voyager_compiler.codegen.fusion import kernel_fusion
 from voyager_compiler.codegen.fusion.kernel_fusion import STACKED_LINEARS_META
+from voyager_compiler.codegen import voyager_ir_pb2
 from voyager_compiler.codegen.node_info import (
     commutes_with_views,
+    dtype_byte_size,
+    is_kernel_node,
     kernel_inputs,
 )
 from voyager_compiler.codegen.transform.rewrites import (
     replace_conv2d_with_im2col,
 )
-from voyager_compiler.codegen.tiling import InputSpec, Window
+from voyager_compiler.codegen.fusion.replay import (
+    DECISIONS_VERSION,
+    RecordedKernel,
+    load_decisions,
+    member_index,
+    program_decisions,
+)
+from voyager_compiler.codegen.tiling import (
+    GridTiling,
+    InputSpec,
+    MappingPoint,
+    Window,
+    search_tiling,
+)
 from voyager_compiler.estimator import estimate_schedule, kernel_rows
 from voyager_compiler.hardware_config import (
     AcceleratorConfig,
     integer_accumulation,
 )
-from voyager_compiler.quantization import parse_dtype
+from voyager_compiler.program import GRADIENT
+from voyager_compiler.quantization import TRAINING, parse_dtype
 from voyager_compiler.quantization.dtypes import quantize_to_nf
+from voyager_compiler.shape_prop import set_node_value
 
 from fusion_common import (
     CALIBRATION_RUNS,
@@ -57,6 +104,7 @@ from fusion_common import (
     held_values,
     identical,
     install_deferred_constants,
+    read_program,
 )
 
 BF16 = torch.bfloat16
@@ -152,6 +200,10 @@ SCHEMES = {
         "MF4", 32, "fp4_e2m1,qs=microscaling,bs=32,pot=1", 0.5, ("fp4_e2m1",)
     ),
 }
+# The decisions file a recording compile writes into its output folder:
+# the name the CI's ``--check baseline`` reads (test/models/voyager.py).
+DECISIONS_FILE = "decisions.json"
+
 # What a scheme's training step's matrix unit takes beyond its inference,
 # by ``SCHEMES`` key: FP8's e5m2 gradients (the CI's
 # ``_TRAINING_MATRIX_INPUTS``).
@@ -549,13 +601,13 @@ def _buffer_sources(node):
 
 def _fits(extent, tile, blocks, stride, pad, padded):
     """Whether ``blocks`` tiles of ``tile`` elements, ``stride`` apart from
-    ``-pad``, can walk a tensor dim of ``extent`` elements: the last tile starts
-    inside it, and a tile is no longer than the dim and its padding on both
-    sides, but a ``padded`` load's, whose fill may run past the dim's end by
-    more than ``pad`` (a pad on the high side only).  A strided conv's tiles may
-    stop short of the end."""
+    ``-pad``, can walk a tensor dim of ``extent`` elements padded by ``pad``
+    on both sides: the last tile starts inside the padded dim, and a tile is
+    no longer than the padded dim, but a ``padded`` load's, whose fill may run
+    past the dim's end by more than ``pad`` (a pad on the high side only).
+    A strided conv's tiles may stop short of the end."""
     last_start = (blocks - 1) * stride - pad
-    return last_start < extent and (padded or tile <= extent + 2 * pad)
+    return last_start < extent + pad and (padded or tile <= extent + 2 * pad)
 
 
 def _load_of(spec, source, grid):
@@ -563,17 +615,25 @@ def _load_of(spec, source, grid):
     input node it is cut from.
 
     The spec's dims follow the kernel's view of the input.  A spec that says
-    which elements its load reads states its extent: a padded load's ``bounds``,
-    else the run it reads (``region``, the whole input without one) through the
-    ``permutation`` it lands it in.  Otherwise the extent is the input's shape
-    or its last two dims swapped.  The tiles must walk the extent (``_fits``).
-    A buffer of another rank than its input is laid out by the kernel (an
-    outlier CSR, cut per K slice): its extent is its tiles' whole walk.
+    which elements its load reads states its extent: a padded load's
+    ``bounds``, else the run it reads (``region``, the whole input without
+    one) through the ``permutation`` it lands it in, both naming dims of the
+    shape the load views the input as (``source_shape``); a load landing a
+    tile its spec names regrouped is read from the landed spec
+    (``InputSpec.landed``).  Otherwise the extent is the input's shape or
+    its last two dims swapped.  The tiles
+    must walk the extent (``_fits``).  A buffer of another rank than its
+    input is laid out by the kernel (an outlier CSR, cut per K slice): its
+    extent is its tiles' whole walk.
 
     Raises:
         ValueError: Neither orientation of the input's shape, of the
             spec's rank, matches the spec's tiles.
     """
+    if spec.landed is not None:
+        # The load lands a tile its spec names regrouped; the landed spec
+        # describes the load.
+        return _load_of(spec.landed, source, grid)
     tensor = source.value
     rank = len(spec.tile_sizes)
     repeat = spec.repeat or (1,) * rank
@@ -610,12 +670,20 @@ def _load_of(spec, source, grid):
                 for g in range(grid[span])
             )
     blocks = [-(-count // held) for count, held in zip(steps, repeat)]
+    # A dim whose block index wraps (``InputSpec.wrap``) walks that many.
+    blocks = [
+        count if wraps is None else min(count, wraps)
+        for count, wraps in zip(blocks, spec.wrap or (None,) * rank)
+    ]
     shape = tuple(tensor.shape)
     stated = None
     if spec.bounds is not None:
         stated = tuple(spec.bounds)
     elif spec.region is not None or spec.permutation is not None:
-        run = shape if spec.region is None else tuple(spec.region[1])
+        # ``region`` and ``permutation`` name dims of the shape the load
+        # views the input as (``source_shape``), the input's own without one.
+        viewed = shape if spec.source_shape is None else spec.source_shape
+        run = tuple(viewed) if spec.region is None else tuple(spec.region[1])
         order = spec.permutation or range(len(run))
         stated = tuple(run[d] for d in order)
     if stated is not None:
@@ -835,6 +903,12 @@ def run_pattern(
     compile_options=None,
     meta=(),
     unquantized=(),
+    check_graph_order=False,
+    record_decisions=False,
+    replay_decisions=None,
+    check_emitted_dma=False,
+    fixed_prices=None,
+    forced_plan=None,
 ):
     """``model`` lowered under ``scheme``, compiled end to end, and what
     the compile decided read back.
@@ -855,6 +929,21 @@ def run_pattern(
             ``(op name, key, value, operand)`` sets it on that op's
             operand instead, by position or keyword (a stored dtype).
         unquantized: Module names left in bf16.
+        check_graph_order: Lint the graph after each rewrite fusion
+            commits (``graph_order_checked``).
+        record_decisions: Write the compile's kernels to
+            ``output_dir / DECISIONS_FILE`` (``recorded_decisions``).
+        replay_decisions: A decisions file whose kernels fusion takes
+            instead of its own, as ``--replay_decisions`` does.
+        check_emitted_dma: Fail unless each kernel's DMA bytes in
+            ``model.txt`` are the estimator's (``assert_emitted_dma``).
+        fixed_prices: ``{op names: (cycles, DRAM bytes)}``: the price
+            fusion takes for each kernel named instead of its tile
+            search's (``prices_fixed``); ``None`` for none.
+        forced_plan: The kernels fusion builds, each a list of op names of
+            the graph it receives, every kernel tiled by its own search
+            (``forced_kernels``); ``PlanOutcome.builds`` says whether the
+            compile built them.
 
     Returns:
         The ``PatternRun``.
@@ -873,7 +962,133 @@ def run_pattern(
                 elif operand:
                     target = node.kwargs[operand[0]]
                 target.meta[key] = value
-    return compile_pattern(program, STAGE, scheme, output_dir, compile_options)
+    return compile_pattern(
+        program,
+        STAGE,
+        scheme,
+        output_dir,
+        compile_options,
+        check_graph_order=check_graph_order,
+        record_decisions=record_decisions,
+        replay_decisions=replay_decisions,
+        check_emitted_dma=check_emitted_dma,
+        fixed_prices=fixed_prices,
+        forced_plan=forced_plan,
+    )
+
+
+# A float32 training build (the CI's ``*_training_float32`` entries):
+# GEMMs accumulate and the vector unit computes in float32, and the
+# model's float32 casts are kept.
+FLOAT32_TRAINING = dict(
+    accumulation_dtype="float32", vector_unit_dtype=torch.float32
+)
+
+
+def run_training_step(
+    model, batch, scheme, output_dir, *, float32=False, compile_options=None
+):
+    """``model``'s training step (forward, loss and backward, gradients
+    written in place) quantized under ``scheme``'s training specs
+    (``TRAINING_SPECS``) and compiled end to end as ``compile_model.py
+    --stage training`` does; the gradient program's ``PatternRun``.
+
+    A bf16 scheme is given a quantizer with no specs, as the CI's bf16
+    training entries are: the training flow annotates every export with
+    the quantizer it is given.
+
+    Args:
+        model: The eager module in bf16; its ``forward`` returns the loss.
+        batch: Its inputs, also its calibration data.
+        scheme: The ``SCHEMES`` key: ``BF`` or a ``TRAINING_SPECS`` key.
+        output_dir: Where ``compile()`` writes.
+        float32: Build for ``FLOAT32_TRAINING`` and keep the model's
+            float32 casts (no ``--remove_fp32_casts``).
+        compile_options: Further ``compile()`` options; they override
+            ``NO_PRICING``.
+    """
+    config = accelerator(
+        SCHEMES[scheme],
+        matrix_input_dtypes=(
+            SCHEMES[scheme].matrix_inputs
+            + TRAINING_MATRIX_INPUTS.get(scheme, ())
+        ),
+        **(FLOAT32_TRAINING if float32 else {}),
+    )
+    if scheme in TRAINING_SPECS:
+        activation, error = TRAINING_SPECS[scheme]
+        quantizer = get_default_quantizer(
+            input_activation=activation, weight=activation, error=error
+        )
+    else:
+        quantizer = get_default_quantizer()
+    model = model.to(BF16).train()
+    program = Program(
+        model, quantizer, {}, training=Stage(model, batch), config=config
+    )
+    program.calibrate([[(TRAINING, batch, {})]] * CALIBRATION_RUNS)
+    program.convert(optimizer=torch.optim.AdamW)
+    with torch.no_grad():
+        program.transform(keep_fp32=float32, **CI_LAYOUT)
+    return compile_pattern(
+        program, GRADIENT, scheme, output_dir, compile_options
+    )
+
+
+def _tiling_record(tiling):
+    """``tiling`` as a decisions file states it (``replay.py``): a matrix
+    ``MappingPoint``, a ``GridTiling`` or an attention tiling, which a
+    replay does not take."""
+    if isinstance(tiling, MappingPoint):
+        return {
+            "kind": "matrix",
+            "loop_orders": tiling.loop_orders,
+            "loop_blockings": tiling.loop_blockings,
+            "loop_partitionings": tiling.loop_partitionings,
+            "split_batch": tiling.split_batch,
+        }
+    if isinstance(tiling, GridTiling):
+        return {
+            "kind": "grid",
+            "tile_sizes": list(tiling.tile_sizes),
+            "grid": list(tiling.grid),
+        }
+    return {"kind": "attention"}
+
+
+def recorded_decisions(grouped, keys, stage):
+    """The decisions file (``replay.py``'s format, version
+    ``DECISIONS_VERSION``) of ``grouped``, a module fusion has grouped:
+    each kernel of its own graph (a replay takes no ``cond`` branch's) by
+    its name, its members by their ``(scope, target, index)`` in the graph
+    fusion received (``keys``, by name) and its tiling.  An op fusion made
+    (a copy, a stacked linear, an op moved out of a kernel) names no op of
+    that graph and is left out, and so is a kernel of such ops alone."""
+    kernels = []
+    for node in grouped.graph.nodes:
+        if "tile_result" not in node.meta:
+            continue
+        if node.op == "call_module":
+            members = node.meta["submodule"].graph.nodes
+        else:
+            members = [node]
+        recorded = [
+            dict(zip(("scope", "target", "index"), keys[member.name]))
+            for member in members
+            if member.op == "call_function" and member.name in keys
+        ]
+        if recorded:
+            kernels.append(
+                {
+                    "anchor": node.name,
+                    "members": recorded,
+                    "tiling": _tiling_record(node.meta["tile_result"].tiling),
+                }
+            )
+    return {
+        "version": DECISIONS_VERSION,
+        "programs": [{"name": stage, "kernels": kernels}],
+    }
 
 
 def _run_on_copies(graph_module, inputs):
@@ -891,7 +1106,133 @@ def _run_on_copies(graph_module, inputs):
     return results, copies, held_values(graph_module)
 
 
-def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
+def _linted(rewrite, graph_of):
+    """``rewrite`` followed by a lint of the graph ``graph_of`` names from
+    its arguments: a node read before it is defined fails the test at the
+    rewrite that left it so."""
+
+    def checked(*args, **kwargs):
+        result = rewrite(*args, **kwargs)
+        graph_of(*args, **kwargs).lint()
+        return result
+
+    return checked
+
+
+@contextmanager
+def graph_order_checked():
+    """Lint the model's graph after each rewrite fusion commits to it: a
+    kernel's commit step, once its call is inserted and the readers standing
+    ahead of it are moved behind it (``_Grouping._move_early_readers``), and
+    a shared store take (``_Grouping._take_shared``).  ``fuse_kernels``
+    lints only once at its end, after later rewrites may have put back an
+    order an earlier one broke."""
+    grouping = kernel_fusion._Grouping
+    step = _linted(
+        grouping._move_early_readers,
+        lambda self, *args, **kwargs: self.model.graph,
+    )
+    take = _linted(
+        grouping._take_shared, lambda self, *args, **kwargs: self.model.graph
+    )
+    with (
+        mock.patch.object(grouping, "_move_early_readers", step),
+        mock.patch.object(grouping, "_take_shared", take),
+    ):
+        yield
+
+
+# Marks a name in a ``fixed_prices`` key as a view or data move the kernel
+# holds (``prices_fixed``).
+HELD_MOVE_PREFIX = "+"
+
+
+@contextmanager
+def prices_fixed(prices):
+    """Fusion prices each kernel named in ``prices`` at the price given
+    there instead of its tile search's.
+
+    Every decision fusion makes reads a kernel's price from its search
+    (``_Grouping.search``): the merge rule (``pick``) compares a merged
+    kernel with the kernels it takes apart, and the options of a choice
+    sum the kernels they leave.  The patch keeps each kernel's search and
+    tiling and replaces only the ``Cost``'s latency and DRAM bytes, so the
+    compile still builds, emits and runs every kernel, and a test sets the
+    prices ``pick`` compares end to end.  Only fusion's decisions read the
+    fixed prices: the kernels it keeps are stamped by fusion's final
+    search, so ``kernels.json``'s predictions and the estimator are the
+    cost model's.
+
+    Args:
+        prices: ``{op names: (cycles, DRAM bytes)}``: a kernel is named by
+            the graph ops it holds (``_Kernel.names``), in any order, a bare
+            op by its own name.  A name ``+<move>`` (``HELD_MOVE_PREFIX``)
+            makes the key match only while the kernel holds that view or
+            data move (a take into its load or store); the key naming the
+            most such moves wins.
+
+    Raises:
+        ValueError: A kernel ``prices`` names was never priced, so a test
+            would check a decision its prices did not reach.
+    """
+    fixed = {}
+    for names, price in prices.items():
+        ops = frozenset(n for n in names if not n.startswith(HELD_MOVE_PREFIX))
+        moves = frozenset(
+            n.removeprefix(HELD_MOVE_PREFIX)
+            for n in names
+            if n.startswith(HELD_MOVE_PREFIX)
+        )
+        fixed[ops, moves] = price
+    grouping = kernel_fusion._Grouping
+    real_search = grouping.search
+    priced = set()
+
+    def key_of(kernel):
+        """The key of ``fixed`` pricing ``kernel``, or ``None``."""
+        held = {node.name for node in kernel.nodes}
+        keys = [
+            (ops, moves)
+            for ops, moves in fixed
+            if ops == frozenset(kernel.names) and moves <= held
+        ]
+        return max(keys, key=lambda key: len(key[1]), default=None)
+
+    def search(self, kernel):
+        result = real_search(self, kernel)
+        key = key_of(kernel)
+        if result is None or key is None:
+            return result
+        priced.add(key)
+        latency, dram_bytes = fixed[key]
+        cost = replace(result.cost, latency=latency, dram_bytes=dram_bytes)
+        kernel.result = replace(result, cost=cost)
+        return kernel.result
+
+    with mock.patch.object(grouping, "search", search):
+        yield
+    unpriced = [
+        sorted(ops) + sorted(HELD_MOVE_PREFIX + m for m in moves)
+        for ops, moves in fixed
+        if (ops, moves) not in priced
+    ]
+    if unpriced:
+        raise ValueError(f"fusion never priced the kernels {unpriced}")
+
+
+def compile_pattern(
+    program,
+    stage,
+    scheme,
+    output_dir,
+    compile_options=None,
+    check_graph_order=False,
+    record_decisions=False,
+    replay_decisions=None,
+    check_emitted_dma=False,
+    fixed_prices=None,
+    forced_plan=None,
+):
     """Stage ``stage`` of ``program``, a transformed ``Program``, compiled
     end to end (``Program.compile``) on its example's positional inputs,
     and what the compile decided read back.
@@ -908,11 +1249,34 @@ def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
         output_dir: Where ``compile()`` writes.
         compile_options: Further ``compile()`` options; they override
             ``NO_PRICING``.
+        check_graph_order: Lint the graph after each rewrite fusion
+            commits (``graph_order_checked``).
+        record_decisions: Write the compile's kernels to
+            ``output_dir / DECISIONS_FILE`` (``recorded_decisions``).
+        replay_decisions: A decisions file whose kernels fusion takes
+            instead of its own, read as ``--replay_decisions`` reads it
+            (``load_decisions``, ``program_decisions``).
+        check_emitted_dma: Fail unless each kernel's DMA bytes in
+            ``model.txt`` are the estimator's (``assert_emitted_dma``).
+        fixed_prices: ``{op names: (cycles, DRAM bytes)}``: the price
+            fusion takes for each kernel named instead of its tile
+            search's (``prices_fixed``); ``None`` for none.
+        forced_plan: The kernels fusion builds instead of its own, each a
+            list of op names of the graph it receives, replayed with every
+            kernel tiled by its own search (``forced_kernels``,
+            ``searched_forced_tilings``); an op several kernels list is
+            copied into each.  A kernel the replay cannot take falls back
+            to fusion's choice, its reason in ``record.replay``.
 
     Returns:
         The ``PatternRun``.
     """
     output_dir = Path(output_dir)
+    compile_options = {**NO_PRICING, **(compile_options or {})}
+    if replay_decisions is not None:
+        decisions = load_decisions(replay_decisions)
+        replayed = program_decisions(decisions, stage, [stage])
+        compile_options["replay"] = {stage: replayed}
     config = program.config
     graph_module = program.graphs[stage]
     inputs = program.stages[stage].args
@@ -922,7 +1286,23 @@ def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
     def recording_fuse(model, tiler, *args, **kwargs):
         captured["graph"] = view_of(model)
         mark_origins(model)
+        keys = {}
+        if record_decisions:
+            nodes = (n for n in model.graph.nodes if n.op == "call_function")
+            keys = {n.name: key for key, n in member_index(nodes).items()}
+        if forced_plan is not None:
+            benchmark_fusion, stored, _ = args
+            args = (
+                benchmark_fusion,
+                stored,
+                forced_kernels(model, forced_plan),
+            )
         captured["record"] = real_fuse(model, tiler, *args, **kwargs)
+        if record_decisions:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            (output_dir / DECISIONS_FILE).write_text(
+                json.dumps(recorded_decisions(model, keys, stage), indent=1)
+            )
         captured["loads"] = kernel_loads(model)
         captured["created"] = created_ops(model, captured["graph"])
         captured["copied_from"] = copied_from(model, captured["graph"])
@@ -955,11 +1335,29 @@ def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
             for name, value in reference_state.items()
             if not identical(value, state[name])
         ]
-        with mock.patch.object(pipeline, "fuse_kernels", recording_fuse):
+        order_check = (
+            graph_order_checked() if check_graph_order else nullcontext()
+        )
+        price_fix = (
+            nullcontext()
+            if fixed_prices is None
+            else prices_fixed(fixed_prices)
+        )
+        searched = (
+            searched_forced_tilings()
+            if forced_plan is not None
+            else nullcontext()
+        )
+        with (
+            mock.patch.object(pipeline, "fuse_kernels", recording_fuse),
+            order_check,
+            price_fix,
+            searched,
+        ):
             program.compile(
                 {stage: str(output_dir)},
                 dump_tensors=False,
-                **{**NO_PRICING, **(compile_options or {})},
+                **compile_options,
             )
         values, compiled_inputs, compiled_state = _run_on_copies(
             graph_module, inputs
@@ -970,7 +1368,7 @@ def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
     values += tuple(compiled_inputs[i] for i in written_inputs)
     values += tuple(compiled_state[name] for name in written_buffers)
     kernels = json.loads((output_dir / "kernels.json").read_text())
-    return PatternRun(
+    run = PatternRun(
         scheme=SCHEMES[scheme],
         config=config,
         graph=captured["graph"],
@@ -992,6 +1390,410 @@ def compile_pattern(program, stage, scheme, output_dir, compile_options=None):
         output_dir=output_dir,
         grading=grading,
     )
+    if check_emitted_dma:
+        assert_emitted_dma(run)
+    return run
+
+
+# A KIVI decode's matrix unit inputs, as the CI's llama_mp decode sets them
+# (``test/models/voyager.py``'s ``_A_INT6_INPUTS``): MXNF4's elements and
+# int6, which the main cache's re-encode and its query are quantized to;
+# the residual's unquantized products run as vector-unit dot products.
+KIVI_MATRIX_INPUTS = ("lut4_to_int6", "int6")
+# Positions per chunk of a split cache: one KIVI group along the sequence
+# (``quantization_configs.KIVI_BLOCK_SIZE``).
+KIVI_RESIDUAL_LENGTH = 64
+# Where the language-modeling example keeps the KIVI quantizer settings,
+# from the source tree's root.
+KIVI_CONFIGS = Path("examples", "language_modeling", "quantization_configs.py")
+
+
+def _kivi_configs():
+    """The example's ``quantization_configs`` module, loaded from the
+    source tree of the ``voyager_compiler`` under test."""
+    root = Path(pipeline.__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "quantization_configs", root / KIVI_CONFIGS
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def lower_split_cache_decode(model, inputs, config, residual_length):
+    """``model``, one decode step, as the one stage (``STAGE``) of a
+    ``Program`` lowered as a KIVI decode under MXNF4
+    (``test_program_e2e.py``'s ``build`` for a ``kivi`` case): each KV cache
+    split into completed chunks and a residual of ``residual_length``
+    positions (``split_kv_cache``), the main caches quantized to KIVI's
+    2-bit groups (``annotate_kivi_cache``), the attention matmuls
+    configured for them (``set_kivi_attention_qconfig``), then calibrated,
+    converted and transformed with the CI's layouts.
+
+    Args:
+        model: The eager module in bf16.  It writes each cache buffer in
+            place (``index_copy_`` along the positions) and reads it in
+            its attention matmuls, which run inside a submodule named
+            ``self_attn``, where the KIVI quantizer settings find them.
+        inputs: Its inputs, also its calibration data.
+        config: The accelerator.
+        residual_length: Positions per chunk; the caches' length is a
+            multiple of it.
+
+    Returns:
+        The transformed ``Program``.
+    """
+    kivi = _kivi_configs()
+    quantizer = quantizer_for(SCHEMES["NF4"])
+
+    def rewrite(graph_module, _):
+        split_kv_cache(graph_module, residual_length, 0)
+        kivi.set_kivi_attention_qconfig(quantizer)
+        kivi.annotate_kivi_cache(graph_module)
+
+    with torch.no_grad():
+        program = Program(
+            model,
+            quantizer,
+            {STAGE: Stage(model, inputs)},
+            rewrite=rewrite,
+            config=config,
+        )
+        program.calibrate([[(STAGE, inputs, {})]] * CALIBRATION_RUNS)
+        program.convert()
+        program.transform(keep_fp32=False, **CI_LAYOUT)
+    return program
+
+
+def run_split_cache_decode(
+    model,
+    inputs,
+    output_dir,
+    *,
+    residual_length=KIVI_RESIDUAL_LENGTH,
+    compile_options=None,
+    check_graph_order=False,
+):
+    """Opt-in stage: ``model``, one decode step over a KIVI split KV cache,
+    lowered (``lower_split_cache_decode``) on the MXNF4 build whose matrix
+    unit also takes int6 (``KIVI_MATRIX_INPUTS``), compiled end to end
+    (``compile_pattern``) and read back.  Its transform turns each split
+    cache's chunk rewrite into a cache fold, a ``cond`` that stores the
+    completed chunk into the main cache, which fusion then places behind
+    the cache's last reader.  The numerics check runs the step at the
+    position ``inputs`` give and compares the caches it writes too.
+
+    Args:
+        model: The eager module (``lower_split_cache_decode``).
+        inputs: Its inputs: the step's tensors and its position.
+        output_dir: Where ``compile()`` writes.
+        residual_length: Positions per chunk.
+        compile_options: Further ``compile()`` options.
+        check_graph_order: Lint the graph after each rewrite fusion
+            commits (``graph_order_checked``).
+
+    Returns:
+        The ``PatternRun``.
+    """
+    config = accelerator(SCHEMES["NF4"], matrix_input_dtypes=KIVI_MATRIX_INPUTS)
+    model = model.to(BF16).requires_grad_(False)
+    program = lower_split_cache_decode(model, inputs, config, residual_length)
+    return compile_pattern(
+        program,
+        STAGE,
+        "NF4",
+        output_dir,
+        compile_options,
+        check_graph_order=check_graph_order,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Option ``check_emitted_dma``: each kernel's DRAM bytes as model.txt's DMAs
+# move them, against the estimator's.
+# ---------------------------------------------------------------------------
+
+# The IR's copies between DRAM and on-chip memory, by target: whether each
+# reads DRAM (a load) or writes it (a store).
+DMA_READS_DRAM = {"voyager::async_load": True, "voyager::async_store": False}
+# The scalar ops of the IR's control code (``op: "cpu"``) that take two
+# operands, by target, an ``aten::`` prefix aside.
+SCALAR_OPS = {
+    "add": operator.add,
+    "sub": operator.sub,
+    "mul": operator.mul,
+    "mod": operator.mod,
+    "floordiv": operator.floordiv,
+    "eq": operator.eq,
+    "ne": operator.ne,
+    "ge": operator.ge,
+    "gt": operator.gt,
+    "lt": operator.lt,
+    "le": operator.le,
+    "and_": operator.and_,
+    "or_": operator.or_,
+}
+
+
+class _Unknown:
+    """A scalar the control code reads off a tensor (a CSR's fill), which
+    the walk of ``emitted_dma_bytes`` does not hold."""
+
+
+UNKNOWN = _Unknown()
+
+
+def _scalar(value, scope):
+    """The value of IR ``ScalarValue`` ``value``: a literal, or the scalar
+    ``scope`` binds its node name to."""
+    kind = value.WhichOneof("value")
+    if kind == "node":
+        if value.node not in scope:
+            raise ValueError(f"model.txt reads {value.node} before it is set")
+        return scope[value.node]
+    if kind is None:
+        raise ValueError("model.txt holds a scalar with no value")
+    return getattr(value, kind)
+
+
+def _argument(argument, scope):
+    """An IR ``Argument``'s scalar value or list of them; ``UNKNOWN`` for a
+    tensor, which the control code's scalar ops do not compute on."""
+    kind = argument.WhichOneof("arg_type")
+    if kind == "scalar":
+        return _scalar(argument.scalar, scope)
+    if kind == "scalar_list":
+        return [_scalar(v, scope) for v in argument.scalar_list.values]
+    return UNKNOWN
+
+
+def _known(value, what):
+    """``value``, which ``what`` needs to be computed.
+
+    Raises:
+        NotImplementedError: ``value`` is read off a tensor.
+    """
+    if value is UNKNOWN or (
+        isinstance(value, list) and any(v is UNKNOWN for v in value)
+    ):
+        raise NotImplementedError(f"{what} depends on a tensor's contents")
+    return value
+
+
+def _scalar_results(prim, scope, count):
+    """The ``count`` scalar results of control-code op ``prim``: ``UNKNOWN``
+    for each when an operand is read off a tensor or the op is not one the
+    walk computes."""
+    kwargs = {key: _argument(arg, scope) for key, arg in prim.kwargs.items()}
+    args = [_argument(arg, scope) for arg in prim.args]
+    target = prim.target.removeprefix("aten::")
+    if target == "voyager::delinearize_index":
+        linear, basis = kwargs["linear"], kwargs["basis"]
+        if linear is UNKNOWN:
+            return [UNKNOWN] * count
+        strides = [math.prod(basis[d + 1 :]) for d in range(len(basis))]
+        return [linear // s % n for s, n in zip(strides, basis)]
+    if target == "sym_ite":
+        chosen = kwargs["b"]
+        if chosen is UNKNOWN:
+            return [UNKNOWN]
+        return [kwargs["t"] if chosen else kwargs["f"]]
+    operands = args or [
+        kwargs.get("input", kwargs.get("self")),
+        kwargs.get("other"),
+    ]
+    if (
+        target not in SCALAR_OPS
+        or len(operands) != 2
+        or any(o is None or o is UNKNOWN for o in operands)
+    ):
+        return [UNKNOWN] * count
+    return [SCALAR_OPS[target](*operands)]
+
+
+def _dma_bytes(prim, scope):
+    """``(reads DRAM, bytes)`` of copy ``prim``: the DRAM elements its block
+    covers, at the DRAM buffer's dtype.  The block is the on-chip tile read
+    back through the copy's ``permutation``; a padded load reads only the
+    part inside its source, and a ``count`` cuts the block to its leading
+    run (``bufferize.ops.copy_block``).
+
+    Raises:
+        ValueError: Neither side of the copy is DRAM.
+    """
+    reads = DMA_READS_DRAM[prim.target]
+    kwargs = prim.kwargs
+    dram, tile = (
+        (kwargs["src"], kwargs["dst"])
+        if reads
+        else (kwargs["dst"], kwargs["src"])
+    )
+    dram, tile = dram.tensor_box, tile.tensor_box
+    if dram.box.memory.level != voyager_ir_pb2.MEMORY_LEVEL_DRAM:
+        raise ValueError(f"{prim.name} moves no DRAM buffer")
+    tile_shape = list(tile.output_shape or tile.box.shape)
+    block = list(tile_shape)
+    if "permutation" in kwargs:
+        order = _argument(kwargs["permutation"], scope)
+        for tile_dim, dram_dim in enumerate(order):
+            block[dram_dim] = tile_shape[tile_dim]
+    if "padding" in kwargs:
+        what = f"{prim.name}'s padded block"
+        offsets = _known(_argument(kwargs["offsets"], scope), what)
+        padding = _known(_argument(kwargs["padding"], scope), what)
+        extents = dram.output_shape or dram.box.shape
+        block = [
+            min(max(first + size, 0), extent) - min(max(first, 0), extent)
+            for first, size, extent in zip(
+                (o - p for o, p in zip(offsets, padding)), block, extents
+            )
+        ]
+    elif "count" in kwargs:
+        count = _known(
+            _argument(kwargs["count"], scope), f"{prim.name}'s count"
+        )
+        block = [min(size, c) for size, c in zip(block, count)]
+    elements = math.prod(block)
+    return reads, math.ceil(elements * dtype_byte_size(dram.box.dtype))
+
+
+def _run_region(region, scope, counts):
+    """Run the ops of IR ``Region`` ``region`` in ``scope``, their copies'
+    bytes added to ``counts``; return its yielded values."""
+    for op in region.ops:
+        _run_op(op, scope, counts)
+    return [_scalar(value, scope) for value in region.yields]
+
+
+def _bind(op, values, scope):
+    """Bind each result name of IR op ``op`` to its value of ``values``."""
+    for output, value in zip(op.outputs, values):
+        scope[output.name] = value
+
+
+def _run_op(op, scope, counts):
+    """Run IR ``Operation`` ``op``: its control code's scalars into
+    ``scope``, the bytes of each copy it issues added to ``counts``,
+    ``[bytes read, bytes written]``.
+
+    Raises:
+        NotImplementedError: A loop bound or a branch taken depends on a
+            tensor's contents, or ``op`` is a ``while_loop``.
+    """
+    kind = op.WhichOneof("op_type")
+    if kind == "prim":
+        prim = op.prim
+        if prim.target in DMA_READS_DRAM:
+            reads, n_bytes = _dma_bytes(prim, scope)
+            counts[0 if reads else 1] += n_bytes
+            return
+        scalars = [
+            output
+            for output in op.outputs
+            if output.WhichOneof("result_type") == "scalar"
+        ]
+        if scalars:
+            _bind(op, _scalar_results(prim, scope, len(scalars)), scope)
+    elif kind == "loop":
+        if op.loop.WhichOneof("loop_type") != "for_loop":
+            raise NotImplementedError(f"{op.name}: a while_loop")
+        loop = op.loop.for_loop
+        bounds = [
+            _known(_scalar(value, scope), f"{op.name}'s bounds")
+            for value in (loop.start, loop.end, loop.step)
+        ]
+        carried = [_scalar(arg.initial, scope) for arg in loop.iter_args]
+        for index in range(*bounds):
+            body = scope.new_child({loop.iv: index})
+            body.update(
+                (arg.name, value) for arg, value in zip(loop.iter_args, carried)
+            )
+            carried = _run_region(loop.body, body, counts)
+        _bind(op, carried, scope)
+    elif kind == "cond":
+        taken = _known(_scalar(op.cond.predicate, scope), f"{op.name}'s branch")
+        region = op.cond.true_region if taken else op.cond.false_region
+        _bind(op, _run_region(region, scope.new_child(), counts), scope)
+    elif kind == "async":
+        _run_region(getattr(op, "async").body, scope.new_child(), counts)
+
+
+def _computes_on_dram(op):
+    """Is top-level IR op ``op`` an op the CPU computes on DRAM tensors (a
+    ``sin``, a ``where`` no unit runs): a prim outside the ``voyager``
+    library writing a DRAM tensor?"""
+    return (
+        op.WhichOneof("op_type") == "prim"
+        and not op.prim.target.startswith("voyager::")
+        and any(
+            output.WhichOneof("result_type") == "tensor_box"
+            and output.tensor_box.memory.level
+            == voyager_ir_pb2.MEMORY_LEVEL_DRAM
+            for output in op.outputs
+        )
+    )
+
+
+def emitted_dma_bytes(output_dir):
+    """Each kernel's DRAM ``[bytes read, bytes written]`` as the
+    ``model.txt`` in ``output_dir`` moves them, by name: its control code
+    run (loops, branches, index arithmetic) and the bytes of every
+    ``async_load`` and ``async_store`` it issues summed.  A copy is
+    charged to the ``layers.txt`` layer whose range holds its top-level op
+    (every layer listed, at zero bytes when it copies nothing), or to that
+    op's own name outside every layer, as the estimator names a kernel.  A
+    layer the CPU computes on DRAM tensors and that issues no copy
+    (``_computes_on_dram``) moves its bytes without a DMA and is left
+    out.
+
+    Raises:
+        NotImplementedError: A loop bound, a branch taken or a copy's block
+            depends on a tensor's contents (a CSR's fill).
+    """
+    output_dir = Path(output_dir)
+    program = read_program(output_dir)
+    position = {op.name: index for index, op in enumerate(program.ops)}
+    kernel_of = {}
+    moved = {}
+    for row in (output_dir / "layers.txt").read_text().splitlines():
+        name, start, end = row.split()[:3]
+        moved[name] = [0, 0]
+        for index in range(position[start], position[end] + 1):
+            kernel_of[program.ops[index].name] = name
+    scope = ChainMap()
+    host_run = set()
+    for op in program.ops:
+        kernel = kernel_of.get(op.name, op.name)
+        if _computes_on_dram(op):
+            host_run.add(kernel)
+        counts = moved.setdefault(kernel, [0, 0])
+        _run_op(op, scope, counts)
+    return {
+        kernel: tuple(counts)
+        for kernel, counts in moved.items()
+        if any(counts)
+        or (kernel in kernel_of.values() and kernel not in host_run)
+    }
+
+
+def assert_emitted_dma(run):
+    """Each kernel's DRAM bytes read and written, as ``run``'s ``model.txt``
+    moves them (``emitted_dma_bytes``), are what the estimator counts
+    (``run.traffic``); a kernel the estimator lists no row for counts zero.
+    The estimator's rows of host work on DRAM tensors (a copy between
+    kernels, an op the CPU computes), which moves data without a DMA, are
+    not compared.
+
+    Raises:
+        AssertionError: Naming each kernel whose figures differ, with both.
+    """
+    failures = [
+        f"{kernel}: model.txt's DMAs read {moved[0]} and write {moved[1]} "
+        f"bytes; the estimator counts {estimated[0]} and {estimated[1]}"
+        for kernel, moved in emitted_dma_bytes(run.output_dir).items()
+        if moved != (estimated := tuple(run.traffic.get(kernel, (0, 0))))
+    ]
+    assert not failures, "\n".join(failures)
 
 
 # ---------------------------------------------------------------------------
@@ -1358,3 +2160,188 @@ class Case:
         return run_pattern(
             model, self.inputs(), self.scheme, output_dir, **self.kwargs
         )
+
+
+# ---------------------------------------------------------------------------
+# Option ``forced_plan``: fusion builds a hand-given grouping, each kernel
+# tiled by its own search.
+# ---------------------------------------------------------------------------
+
+# The tiling of a kernel a forced plan names (``forced_kernels``): none, so
+# the tile search tiles it as it tiles any kernel fusion forms
+# (``searched_forced_tilings``).
+SEARCHED_TILING = {"kind": "search"}
+
+
+def forced_kernels(model, plan):
+    """The kernels ``plan`` forces on ``model``, the graph fusion receives,
+    as a replay's records (``RecordedKernel``) tiled by the search
+    (``SEARCHED_TILING``).
+
+    ``plan`` lists each kernel's ops by name.  An op several kernels list
+    is computed in each, as fusion copies a pointwise producer into its
+    readers: the first kernel keeps the op, and each later one reads a copy
+    of its own, placed right behind the op in ``model``.  A cat a kernel
+    reads and computes no piece of is recorded in it, so the replay takes
+    it as fusion's cat round first offers a cat, to the kernel reading it
+    (``_cat_reads``); a pinned kernel takes no cat afterwards.
+
+    Raises:
+        NotImplementedError: A kernel lists an op it reads only through
+            another node (a view, a ``getitem``), which is not copied.
+    """
+    graph = model.graph
+    nodes = {node.name: node for node in graph.nodes}
+    placed = set()
+    kernels = []
+    for names in plan:
+        members = [nodes[name] for name in names]
+        for position, node in enumerate(members):
+            if node.name not in placed:
+                placed.add(node.name)
+                continue
+            readers = [m for m in members if node in m.all_input_nodes]
+            if not readers:
+                raise NotImplementedError(
+                    f"forced plan: {node.name} is listed in {names}, which "
+                    "reads it only through another node"
+                )
+            with graph.inserting_after(node):
+                copy = graph.node_copy(node)
+            set_node_value(copy, node.value)
+            for reader in readers:
+                reader.replace_input_with(node, copy)
+            members[position] = copy
+        kernels.append(members + _cat_reads(members))
+    calls = (n for n in graph.nodes if n.op == "call_function")
+    keys = {node: key for key, node in member_index(calls).items()}
+    return [
+        RecordedKernel(
+            f"forced_{number}", [keys[n] for n in members], SEARCHED_TILING
+        )
+        for number, members in enumerate(kernels)
+    ]
+
+
+def _connector_sources(node):
+    """The nodes ``node`` reads, looked through the connectors ahead of
+    them (views, data moves, cats, ``getitem``) to the compute ops and graph
+    inputs they start at, with the connectors on the way."""
+    sources, connectors = set(), set()
+    pending = list(node.all_input_nodes)
+    while pending:
+        source = pending.pop()
+        if source.op != "call_function" or is_kernel_node(source):
+            sources.add(source)
+        elif source not in connectors:
+            connectors.add(source)
+            pending += source.all_input_nodes
+    return sources, connectors
+
+
+def _cat_reads(members):
+    """The cats kernel ``members`` reads through connectors and computes no
+    piece of."""
+    cats = []
+    for member in members:
+        _, connectors = _connector_sources(member)
+        for cat in connectors:
+            pieces, _ = _connector_sources(cat)
+            if (
+                cat.target is torch.ops.aten.cat.default
+                and cat not in cats
+                and not pieces & set(members)
+            ):
+                cats.append(cat)
+    return cats
+
+
+@contextmanager
+def searched_forced_tilings():
+    """Let the replay take a kernel whose record names ``SEARCHED_TILING``
+    and tile it by the search: the replay reads that record's tiling as the
+    marker, and pricing the marker runs the tile search (``search_tiling``)
+    on the kernel's trial and again on the committed kernel, as fusion's
+    own search does.  Every other record replays as recorded."""
+    recorded, priced = kernel_fusion.recorded_tiling, kernel_fusion.price_tiling
+
+    def recorded_or_searched(record):
+        if record.tiling is SEARCHED_TILING:
+            return SEARCHED_TILING, None
+        return recorded(record)
+
+    def priced_or_searched(node, tiler, tiling):
+        if tiling is SEARCHED_TILING:
+            return search_tiling(node, tiler, tiler.model.prepare(node))
+        return priced(node, tiler, tiling)
+
+    with (
+        mock.patch.object(
+            kernel_fusion, "recorded_tiling", recorded_or_searched
+        ),
+        mock.patch.object(kernel_fusion, "price_tiling", priced_or_searched),
+    ):
+        yield
+
+
+@dataclass(frozen=True)
+class PlanOutcome:
+    """What a compile of a grouping built, as a best-plan test scores it.
+
+    Attributes:
+        kernels: Each kernel built, as the sorted names of the ops of the
+            graph fusion received it holds, a copy named by the op it
+            copies; in program order.
+        fallbacks: ``(kernel, reason)`` per forced kernel the replay did
+            not take; empty for an unforced compile.
+        numerics: Each result the compiled graph computes otherwise than
+            the uncompiled one, graded as ``--debug`` grades it.
+        cycles: The estimator's total cycles of the built program.
+        dram_bytes: The estimator's DRAM bytes read and written.
+        predicted_ms: The runtime model's latency summed over the kernels
+            (``kernels.json``'s ``pred_ms``), host ops left out.
+        predicted_dram_mb: The runtime model's DRAM traffic summed over
+            the kernels (``dram_mb``).
+    """
+
+    kernels: tuple
+    fallbacks: tuple
+    numerics: tuple
+    cycles: int
+    dram_bytes: int
+    predicted_ms: float
+    predicted_dram_mb: float
+
+    def builds(self, plan):
+        """Did the compile build ``plan`` (kernels of op names), kernel for
+        kernel, with no forced kernel falling back?  Kernels holding none
+        of the plan's ops (a host copy's) are not compared."""
+        named = {name for names in plan for name in names}
+        built = [
+            tuple(name for name in names if name in named)
+            for names in self.kernels
+        ]
+        wanted = sorted(tuple(sorted(names)) for names in plan)
+        return not self.fallbacks and sorted(filter(None, built)) == wanted
+
+
+def plan_outcome(run):
+    """The ``PlanOutcome`` of ``run``, a ``PatternRun``."""
+    replay = run.record.replay
+    grades = kernel_check.grade_outputs(run.grading, run.reference, run.values)
+    return PlanOutcome(
+        kernels=tuple(
+            tuple(sorted(run.copied_from.get(op, op) for op in kernel["ops"]))
+            for kernel in run.kernels
+        ),
+        fallbacks=tuple(replay.fallbacks) if replay is not None else (),
+        numerics=tuple(
+            f"result {index}: {grade.detail}"
+            for index, grade in enumerate(grades)
+            if not grade.passed
+        ),
+        cycles=run.schedule.total_latency,
+        dram_bytes=run.schedule.dram_read_bytes + run.schedule.dram_write_bytes,
+        predicted_ms=sum(kernel["pred_ms"] or 0 for kernel in run.kernels),
+        predicted_dram_mb=sum(kernel["dram_mb"] or 0 for kernel in run.kernels),
+    )

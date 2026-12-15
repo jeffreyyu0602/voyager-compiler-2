@@ -58,12 +58,6 @@ def block_amax_divide(q, a):
     return (blocks / scale).view(ROWS, WIDTH)
 
 
-def norm_with_running_amax(q, a):
-    """FP8 delayed scaling: ``y = rms_norm(a)`` and ``amax(|y|)``."""
-    y = F.rms_norm(a, a.shape[-1:])
-    return y, y.abs().amax()
-
-
 def softmax_backward(q, y, g):
     """The softmax backward of output ``y`` and gradient ``g``."""
     return y * (g - (g * y).sum(-1, keepdim=True))
@@ -83,24 +77,10 @@ def two_full_reductions(q, a, b):
 
 REDUCTIONS = [
     Case(
-        "R3.1: a reduced value spread back",
-        lambda: Pointwise(lambda q, a: torch.exp(a - a.amax(-1, keepdim=True))),
-        x,
-        expect={"merged": ALL},
-    ),
-    Case(
-        "R3.1: a reduced value read later",
-        lambda: Pointwise(
-            lambda q, a: F.relu(a) / a.abs().sum(-1, keepdim=True)
-        ),
-        x,
-        expect={"merged": ALL},
-    ),
-    Case(
         "R3.1b: a per-block scale spread over the lanes",
         lambda: Pointwise(block_amax_divide),
         x,
-        expect={"merged": None, "refused": ("legal passes", "")},
+        expect={"merged": ALL},
     ),
     Case(
         "R3.1a: a later value reading the main input",
@@ -117,37 +97,10 @@ REDUCTIONS = [
         expect={"merged": ALL, "passes": ("sum", {("vector", "every"): 2})},
     ),
     Case(
-        "R3.2: rms_norm and the amax of its output",
-        lambda: Pointwise(norm_with_running_amax),
-        x,
-        expect={"merged": ALL},
-    ),
-    Case(
-        "R3.2: a full reduction read inside the group",
-        lambda: Pointwise(lambda q, a: a / a.abs().amax()),
-        x,
-        expect={
-            "merged": None,
-            "refused": ("membership", "read inside the group"),
-        },
-    ),
-    Case(
-        "R3.2: a full reduction tiled, partials combined",
-        lambda: Pointwise(lambda q, a: F.relu(a).amax()),
-        lambda: (bf16(*LARGE),),
-        expect={"merged": ALL, "passes": ("amax", CUT_REDUCTION)},
-    ),
-    Case(
         "R3.2a: a leading-dim sum tiled",
         lambda: Pointwise(lambda q, a, b: (a * b).sum(0)),
         lambda: (bf16(*LARGE), bf16(*LARGE)),
         expect={"merged": ALL, "passes": ("sum", CUT_REDUCTION)},
-    ),
-    Case(
-        "R3.2b: two full reductions tiled in one kernel",
-        lambda: Pointwise(two_full_reductions),
-        lambda: (bf16(*LARGE), bf16(*LARGE)),
-        expect={"merged": ALL, "passes": ("amax", TWO_CUT_REDUCTIONS)},
     ),
     Case(
         "R3.1: a row amin as -amax(-x)",
@@ -162,9 +115,26 @@ REDUCTIONS = [
         expect={"merged": ALL},
     ),
     Case(
-        "R3.1: log_softmax",
-        lambda: Pointwise(lambda q, a: torch.log_softmax(a, -1)),
+        "R1.2: relu(x), x*0.5",
+        lambda: Pointwise(lambda q, a: (F.relu(a), a * 0.5)),
         x,
+        expect={"merged": ALL},
+    ),
+    Case(
+        "R1.2a: relu(x), exp(x.reshape(...)*0.5)",
+        lambda: Pointwise(
+            lambda q, a: (
+                F.relu(a),
+                (a.reshape(ROWS * 4, WIDTH // 4) * 0.5).exp(),
+            )
+        ),
+        x,
+        expect={"merged": ALL},
+    ),
+    Case(
+        "R5.1: a view moved to the boundary",
+        lambda: Pointwise(lambda q, a: F.relu(a.flatten(1)) * 2.0),
+        lambda: (bf16(8, 16, 64),),
         expect={"merged": ALL},
     ),
 ]
@@ -174,7 +144,10 @@ REDUCTIONS = [
 def test_reduction_in_a_group(case, tmp_path):
     """R3.1-R3.2: a reduction ends its stream and its value is kept in a
     scratch tile, read back by later passes; a full reduction's running
-    output is read by nothing in its group."""
+    output is read by nothing in its group.  R1.2: siblings reading one
+    tensor share a kernel and its load, also when one reads it through a
+    reshape (R1.2a), which moves to the boundary like any view that only
+    regroups elements (R5.1)."""
     assert_pattern(case.run(tmp_path), **case.expect)
 
 

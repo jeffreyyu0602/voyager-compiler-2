@@ -384,9 +384,11 @@ may stack; any other dequantize stays whole.
   of one part) is offered to the kernels that read it, as the moves present at
   the start are.
 - **`quantize_mx`.** A tile holds whole blocks: one scale per block.
-- **`quantize_mx_outlier`.** It never joins a matrix op, and it ends its group.
-  Its CSR is cut once, to the tiles of the first GEMM that consumes it; later
-  consumers are pinned to those tiles.
+- **`quantize_mx_outlier`.** It never joins a matrix op, and it ends its group:
+  only its results leave the group, so no kernel follows it and a kernel ahead
+  of it joins only when nothing else reads it. Its CSR is cut once, to the
+  tiles of the first GEMM that consumes it; later consumers are pinned to those
+  tiles.
 - **Pools.** A pool is a later pass on a tile that holds every tap its windows
   read. A pool whose windows cross a cut tile stays apart. On Trainium a pool
   joins no group.
@@ -738,12 +740,16 @@ of choosing its own. The file (`"version": 1`) lists, per program, each kernel's
 members and tiling. A member is named by its module scope, its op and its place
 among the ops of that scope and op before grouping; a tiling is a matrix
 `MappingPoint` or a `GridTiling`. Right after the fusion groups are built, each
-recorded kernel's members are merged through the checks every merge passes, and
-its tiling is pinned (priced as `price_tiling` does: the cheapest placement
-`fit` gives). The search then decides only the ops no recorded kernel took, and
-pinned kernels take no further merge. A recorded kernel that cannot be taken (a
-member the graph does not hold, a refused merge, a tiling that does not fit, an
-attention tiling) leaves its ops to the search. The compile prints
+recorded kernel's members are merged through the checks every merge passes, a
+recorded cat no kernel holds is taken as the cat round takes it (through the
+take's checks, not its rule), and its tiling is pinned (priced as
+`price_tiling` does: the cheapest placement `fit` gives). The search then
+decides only the ops no recorded kernel took, and pinned kernels take no further
+merge or take. A recorded kernel that cannot be taken (a member the graph does
+not hold, a refused merge, a tiling its kernel's search would not list, such as
+tiles that no longer cover a grown shape, an attention tiling) leaves its ops to
+the search; one that does not hold a recorded member once taken (a take the
+replay does not restore) is left to the search as merged. The compile prints
 `[replay] kernels=<recorded> replayed=<n> fallback=<m>`, then per recorded
 kernel `[replay] <anchor>: replayed` or
 `[replay] <anchor>: fell back: <reason>`, and writes the same under `"replay"`

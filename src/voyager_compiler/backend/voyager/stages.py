@@ -117,8 +117,9 @@ _RENAME_OPS = frozenset(
         "as_strided",
     }
 )
-# The shape ops whose address map a value keeps through (``lane_spread``):
-# they regroup its digits, an expand adds zero-stride ones.
+# The shape ops whose address map a value keeps through
+# (``short_row_repeat``): they regroup its digits, an expand adds zero-stride
+# ones.
 _REGROUP_OPS = frozenset(
     {
         "view",
@@ -212,6 +213,19 @@ MAX_FETCH_LOOP = (1 << 11) - 1
 # build.
 FLAT_RANK_LIMIT = 6
 TILED_DIMS_LIMIT = 3
+# The dims fetches 1 and 2 walk for an op's tensor operand beside the
+# stream (``bind_side_operand``, ``toolchain/VectorOps.h``):
+# ``broadcast_shape`` drops the dims of one element of the op's result
+# from the result and both operands (lines 22-50); the operand, its leading
+# ones squeezed, is padded to 3 dims on either fetch (lines 63, 110), the
+# result to 6 on fetch 1 (line 82) and to 3 on fetch 2 (line 132), and
+# ``pad_shape_to_ndim`` throws on more (``runtime/Utils.h`` lines 43-46).
+# Literals, the same for every build.
+SIDE_OPERAND_RANK_LIMIT = 3
+SIDE_FETCH_RESULT_RANK_LIMIT = {1: 6, 2: 3}
+# The stage rules whose tensor operand ``bind_side_operand`` broadcasts
+# against the stream; a quantize's tensor scale is bound another way.
+SIDE_BROADCAST_KINDS = frozenset({"add", "sub", "rsub", "mul", "div"})
 
 
 def squeezed_permute(order, sizes):
@@ -276,26 +290,87 @@ def fetch_mode(order, sizes, pack):
     return TILED
 
 
-def lane_spread(kernel, lanes):
+def side_fetch_groups(result, operands, side, fetch):
+    """How does side fetch ``fetch`` walk an op of tile ``result`` whose
+    operand ``side`` it reads: the result's dims longer than one element,
+    grouped so the fetch's limits hold?
+
+    The fetch walks the result and the side operand with the dims of one
+    element of the result dropped and the operand's leading ones squeezed:
+    at most ``SIDE_FETCH_RESULT_RANK_LIMIT[fetch]`` and
+    ``SIDE_OPERAND_RANK_LIMIT`` dims.  Two adjacent dims fold into one when
+    every operand is whole along both or one element along both, and the
+    fold is at most ``MAX_FETCH_LOOP`` elements unless it holds the last
+    dim, which the fetch walks in vectors.  Only the folds the limits need
+    are taken: inside the side operand's dims while it is over its limit,
+    the outermost first, a fold holding the last dim last.  For example a
+    result ``[16, 2, 32, 64]`` beside ``[32, 64]`` on fetch 2 is walked as
+    ``[32, 32, 64]``.
+
+    Args:
+        result: The op's tile.
+        operands: The tiles of the op's tensor operands, ``side`` among
+            them.
+        side: The position in ``operands`` of the operand the fetch reads.
+        fetch: 1 or 2.
+
+    Returns:
+        The groups of dims of ``result``, in order, one dim each when the
+        fetch walks the shapes as they are; ``None`` when no fold meets the
+        limits.
+    """
+    rank = len(result)
+    aligned = [(1,) * (rank - len(shape)) + tuple(shape) for shape in operands]
+    groups = [[dim] for dim in range(rank) if result[dim] > 1]
+
+    def foldable(merged):
+        if any(len({shape[d] == 1 for d in merged}) > 1 for shape in aligned):
+            return False
+        return (
+            rank - 1 in merged
+            or math.prod(result[d] for d in merged) <= MAX_FETCH_LOOP
+        )
+
+    while True:
+        sizes = [math.prod(aligned[side][d] for d in g) for g in groups]
+        spanned = next((i for i, s in enumerate(sizes) if s > 1), len(sizes))
+        over_result = len(groups) > SIDE_FETCH_RESULT_RANK_LIMIT[fetch]
+        over_side = len(groups) - spanned > SIDE_OPERAND_RANK_LIMIT
+        if not (over_result or over_side):
+            return groups
+        # A fold inside the side operand's dims shortens both walks.
+        candidates = [
+            index
+            for index in range(spanned if over_side else 0, len(groups) - 1)
+            if foldable(groups[index] + groups[index + 1])
+        ]
+        if not candidates:
+            return None
+        outer = [i for i in candidates if rank - 1 not in groups[i + 1]]
+        index = (outer or candidates)[0]
+        groups[index : index + 2] = [groups[index] + groups[index + 1]]
+
+
+def short_row_repeat(kernel, lanes):
     """Which ``expand`` of ``kernel`` would a vector fetch have to read
-    with one element repeated over part of a vector beside other elements,
-    and which op reads it so?
+    repeating a run of elements that is not whole vectors, and which op
+    reads it so?
 
     A fetch reads ``lanes`` consecutive elements per vector, and a
     broadcast sets a loop's stride to 0, so whole vectors repeat
     (``vector_fetch_{1,2}_broadcast`` in ``VectorFetch::send_request_1`` /
     ``send_request_2``, ``src/vector_unit/VectorFetch.h``); the toolchain
     walks the last dim in packs of ``OC_DIMENSION`` elements
-    (``set_vector_fetch_2``, ``toolchain/VectorOps.h``).  One element
-    spread over every lane of a vector, a value per row broadcast along a
-    last dim of whole vectors, is read too (an assumption about the
+    (``set_vector_fetch_2``, ``toolchain/VectorOps.h``).  A value
+    broadcast along the last dim, one element spread over consecutive
+    lanes, is read whatever the last dim's width (an assumption about the
     hardware, ``backend/voyager/README.md``).  An expand read through the
-    shape ops behind it is refused when the innermost ``lanes`` elements
-    of what its reader reads, row-major, hold a zero-stride digit and a
-    moving one (``_mixes``): a value per block spread back over a block
-    narrower than a vector, or along rows shorter than a lane group.  A
-    matrix op reads its operands through DMA, not a vector fetch.  ``None``
-    when no expand is read so.
+    shape ops behind it is refused when what its reader reads, row-major,
+    repeats a run that moves and is not whole vectors
+    (``_repeats_short_run``); such an expand is stored before the kernel
+    (``decompositions.store_short_row_repeats`` makes the stored repeats).
+    A matrix op reads its operands through DMA, not a vector fetch.
+    ``None`` when no expand is read so.
 
     Args:
         kernel: The ``KernelGraph``.
@@ -303,7 +378,7 @@ def lane_spread(kernel, lanes):
 
     Returns:
         ``(expand, reader)``: the expand, and the op (or kernel result)
-        reading it spread over the lanes.
+        reading it so.
     """
     for expand in kernel.graph.nodes:
         if expand.op != "call_function" or op_name(expand) != "expand":
@@ -313,7 +388,7 @@ def lane_spread(kernel, lanes):
         pending = [(expand, start.expand(kernel.shapes[expand]))]
         while pending:
             value, address = pending.pop()
-            if value in kernel.results and _mixes(address, lanes):
+            if value in kernel.results and _repeats_short_run(address, lanes):
                 return expand, value
             for reader in kernel.readers(value):
                 name = op_name(reader)
@@ -327,9 +402,9 @@ def lane_spread(kernel, lanes):
                 elif name in PERMUTE_OP_NAMES:
                     order = permutation(reader, len(address.dims))
                     pending.append((reader, address.permute(order)))
-                elif _loaded_by_matrix_op(kernel, reader):
+                elif _loaded_by_matrix_op(kernel, reader) or is_gemm_op(reader):
                     continue
-                elif not is_gemm_op(reader) and _mixes(address, lanes):
+                elif _repeats_short_run(address, lanes):
                     return expand, reader
     return _mixed_read_back(kernel, lanes)
 
@@ -354,14 +429,14 @@ def _loaded_by_matrix_op(kernel, move):
 
 def _mixed_read_back(kernel, lanes):
     """Which value the kernel computes would a vector op read broadcast
-    with several of its elements in one vector, and which op reads it so?
+    repeating a run of its elements that is not whole vectors, and which
+    op reads it so?
 
-    A reduced value kept in scratch is read back as duplicated packs, one
-    element over every lane of a vector (``rduplicate``, TC
-    ``LayerNorm.h``), so it may spread over whole vectors; no fetch repeats
-    an element over part of a vector beside others (``lane_spread``).
-    An expand is no such reader: ``lane_spread`` follows its readers.
-    ``None`` when no op reads a value so.
+    A value broadcast along the last dim, one element over consecutive
+    lanes, is read (``short_row_repeat``); no fetch repeats a run of
+    elements that is not whole vectors.  An expand is no such reader:
+    ``short_row_repeat`` follows its readers.  ``None`` when no op reads a
+    value so.
     """
     for reader in kernel.ops:
         if (
@@ -382,24 +457,94 @@ def _mixed_read_back(kernel, lanes):
                 address = AddressMap.arange(aligned).expand(shape)
             except ValueError:
                 continue
-            if _mixes(address, lanes):
+            if _repeats_short_run(address, lanes):
                 return value, reader
     return None
 
 
-def _mixes(address, lanes):
-    """Does ``address`` repeat an element over part of a vector beside
-    other elements: among the innermost digits that span ``lanes``
-    elements, a zero-stride digit and one that moves?"""
-    spanned, repeats, moves = 1, False, False
+def stored_repeat(source, shape, lanes):
+    """How is ``source``, an operand an elementwise op broadcasts to its
+    result ``shape``, stored so a vector fetch reads it?
+
+    A fetch reads ``lanes`` consecutive elements per vector and repeats
+    whole vectors only, so a broadcast dim with a run of moving elements
+    inside it that is not whole vectors is read wrong
+    (``_repeats_short_run``).  The operand is then stored repeated along
+    that dim, the innermost such, only as many times as make the run whole
+    vectors: the dim splits into ``(size / k, k)`` and the ``k`` copies are
+    stored, ``k`` the fewest that divide it.  When none does, the whole
+    dim is stored and the next such dim outward is judged on the longer
+    run.  For example ``[32]`` broadcast to ``[4, 32]`` over 64 lanes is
+    stored as ``[2, 32]``, read beside the result viewed ``[2, 2, 32]``.
+
+    Args:
+        source: The operand's shape.
+        shape: The op's result.
+        lanes: The elements one vector holds.
+
+    Returns:
+        ``None`` when the fetch reads the broadcast as it is; else
+        ``(split, viewed, stored, copied)``: the result's shape with the
+        split dim, the operand's shape in those dims, the shape stored, and
+        the first of the split dims the stored copies span, which with the
+        dims inside it hold the stored run.
+    """
+    rank = len(shape)
+    source = (1,) * (rank - len(source)) + tuple(source)
+    address = AddressMap.arange(source).expand(shape)
+    if not _repeats_short_run(address, lanes):
+        return None
+    split, viewed, stored = [], [], []
+    run, moving, whole, copied = 1, False, False, 0
+    for size, kept in reversed(list(zip(shape, source))):
+        repeat = 1
+        if kept == 1 and size > 1 and moving and not whole:
+            # The fewest copies making the run whole vectors.
+            repeat = next(
+                (
+                    k
+                    for k in range(1, size + 1)
+                    if size % k == 0 and run * k % lanes == 0
+                ),
+                size,
+            )
+            whole = run * repeat % lanes == 0
+        if 1 < repeat < size:
+            split[:0], viewed[:0] = [size // repeat, repeat], [1, 1]
+            stored[:0] = [1, repeat]
+        else:
+            split.insert(0, size)
+            viewed.insert(0, kept)
+            stored.insert(0, max(kept, repeat))
+        if repeat > 1:
+            copied = len(split) - (1 if repeat < size else 0)
+        run *= size
+        moving |= kept > 1
+    return split, viewed, stored, len(split) - copied
+
+
+def _repeats_short_run(address, lanes):
+    """Does a fetch reading ``address`` repeat a run of moving elements
+    that is not whole vectors of ``lanes``: a zero-stride digit outside a
+    moving one, the elements inside it fewer than ``lanes`` or, when no
+    element inside spreads over lanes, no multiple of them?  A vector then
+    holds the end of one copy and the start of the next.  A zero-stride
+    digit inside every moving one spreads each element over consecutive
+    lanes, a broadcast along the last dim, which is read (an assumption
+    about the hardware, ``backend/voyager/README.md``)."""
+    spanned, moves, spreads = 1, False, False
     for radix, stride in reversed([d for dim in address.dims for d in dim]):
-        if spanned >= lanes:
-            break
         if radix > 1:
-            repeats |= stride == 0
+            if (
+                stride == 0
+                and moves
+                and (spanned < lanes or not spreads and spanned % lanes)
+            ):
+                return True
+            spreads |= stride == 0 and not moves
             moves |= stride != 0
         spanned *= radix
-    return repeats and moves
+    return False
 
 
 def _regrouped(address, reshape, kernel):
@@ -602,7 +747,7 @@ def opening_refusal(kernel, op, kind, side, pipeline):
         return f"no stage of the vector pipeline computes {name}"
     if kind in REDUCE_KINDS:
         return None
-    if pipeline.take(kind, side, blocks_along_last_axis(kernel, op)):
+    if pipeline.take(kind, side, blocks_along_last_axis(kernel, op), op):
         return None
     return (
         f"the vector pipeline has no stage for {name} with {side} tensor "
@@ -654,6 +799,12 @@ class Pipeline:
         quantize_only: An activation holds the whole middle, so only a
             quantize may still follow.
         dequantized: The scale ahead of the first stage is taken.
+        side_fetch: The side fetch (1 or 2) of the operand beside the
+            stream of the op placed last; ``None`` when it read none.
+        side_fetches: Each op placed with its tensor operand broadcast
+            against the stream (``SIDE_BROADCAST_KINDS``) on a pass reading
+            a buffer -> the side fetch that reads the operand, whose shapes
+            the toolchain walks (``side_fetch_groups``).
     """
 
     def __init__(
@@ -680,6 +831,8 @@ class Pipeline:
         self.expanded = False
         self.quantize_only = False
         self.dequantized = False
+        self.side_fetch = None
+        self.side_fetches = {}
 
     def fork(self):
         """A copy to try an op on."""
@@ -699,11 +852,13 @@ class Pipeline:
                 if not self.side_at_later:
                     continue
                 self.side_at_later = False
+            if side:
+                self.side_fetch = 1 if stage == FIRST_ARITHMETIC else 2
             self.stage = stage + 1
             return True
         return False
 
-    def take(self, kind, side, last_axis_blocks=True):
+    def take(self, kind, side, last_axis_blocks=True, op=None):
         """Place one op, or refuse it and leave the pipeline unchanged.
 
         Args:
@@ -711,16 +866,27 @@ class Pipeline:
             side: Tensor operands arriving beside the pipeline value.
             last_axis_blocks: A ``quantize_mx`` whose scales group along
                 the last axis.
+            op: The op placed, whose side fetch ``side_fetches`` records;
+                ``None`` records none.
 
         Returns:
             Whether the op was placed.
         """
         trial = self.fork()
+        trial.side_fetch = None
         if not trial._place(kind, side, last_axis_blocks):
             return False
         # A cast or a relayout takes no stage.
         if kind not in _UNSTAGED_KINDS:
             trial.placed += 1
+        if (
+            op is not None
+            and trial.side_fetch is not None
+            and trial.reads_buffer
+            and kind in SIDE_BROADCAST_KINDS
+        ):
+            # A new dict: a fork shares the one it was copied from.
+            trial.side_fetches = {**trial.side_fetches, op: trial.side_fetch}
         self.__dict__.update(trial.__dict__)
         return True
 

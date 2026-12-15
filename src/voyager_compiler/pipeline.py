@@ -23,6 +23,7 @@ from voyager_compiler.codegen import (
     eliminate_reshape_with_no_effect,
     flatten_nested_cats,
     fold_constant_generators,
+    fold_spmm_into_gemms,
     functionalize_buffer_writes,
     fuse_kernels,
     fuse_quantize_dequantize_with_producer,
@@ -33,10 +34,12 @@ from voyager_compiler.codegen import (
     normalize_gemm_weight_layout,
     pad_matrix_op_dimensions,
     pad_vector_op_dimensions,
+    permute_ahead_of_repeats,
     read_expands_unexpanded,
     remove_fp32_casts,
     remove_prunable_ops,
     rename_nodes_with_param_names,
+    restate_as_strided,
     reshape_vector_activations,
     scalarize_single_elements,
     slice_split_pieces,
@@ -162,6 +165,8 @@ def transform(
         ValueError: ``model`` has an op with no decomposition into Voyager's
             op set, or writes a split cache's residual but no
             ``cache_formats`` say how its chunks are stored.
+        NotImplementedError: ``model`` has an ``as_strided`` that reads
+            elements no views name (``restate_as_strided``).
     """
     if example_kwargs is None:
         example_kwargs = {}
@@ -177,6 +182,7 @@ def transform(
     # Functionalized first, so the lowering meets no in-place op.
     functionalize_buffer_writes(model)
     lower_to_core_aten(model)
+    restate_as_strided(model)
     slice_split_pieces(model)
     if not keep_fp32:
         remove_fp32_casts(model)
@@ -198,6 +204,7 @@ def transform(
     flatten_nested_cats(model)
     normalize_attention_operands(model)
     reshape_vector_activations(model)
+    permute_ahead_of_repeats(model)
     read_expands_unexpanded(model, lanes)
     # A null config models no hardware: no unit to judge, no width to pad.
     backend = config.backend() if config.pe_array_size is not None else None
@@ -217,6 +224,7 @@ def transform(
         )
         tabulate_unsupported_ops(model, backend.unit_of)
     fuse_quantize_dequantize_with_producer(model)
+    fold_spmm_into_gemms(model)
     writes_residual = any(
         target.endswith("_residual") for target in written_buffers(model.graph)
     )

@@ -1628,7 +1628,12 @@ def _kernel_function(
         if not isinstance(results, (tuple, list)):
             results = (results,)
         for value, entry in zip(results, kernel_pass.out_specs):
-            voyager.insert(value, _tile_of(entry, tiles, grid_index))
+            tile = _tile_of(entry, tiles, grid_index)
+            if tuple(value.shape) != tuple(tile.shape):
+                # A pass computing its result with the tile's dims folded
+                # (a backend's fetch walk) writes the tile viewed so.
+                tile = tile.view(value.shape)
+            voyager.insert(value, tile)
 
     def named(slots):
         """``slots``, the kernel function's arguments: a kernel input by

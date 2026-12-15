@@ -587,6 +587,19 @@ class MatrixPlanner(Planner):
             seed_axes_backward(
                 kernel, operand, crossed, self.axes, self.whole_axes
             )
+        # The walk reads a value with two tile maps made again on the later
+        # path: an operand read through its load's views (a weight read
+        # transposed) whose source the activation's prologue also reads
+        # (``matmul(w * 0.5, w.t())``) then reads a second load of it, which
+        # takes the operand's role; the prologue keeps the first.
+        for role, operand in zip(("x", "w"), operands):
+            source = operand
+            while source in self.absorbed or source is self.riding_dequantize:
+                source = source.args[0]
+            if source is not self.sources[role]:
+                del self.operands[self.sources[role]]
+                self.operands[source] = role
+                self.sources[role] = source
         # A value read with two tile maps was made again on the way.
         self._split_ops()
         assign_axes(kernel, self.prologue, self.axes, self.whole_axes)

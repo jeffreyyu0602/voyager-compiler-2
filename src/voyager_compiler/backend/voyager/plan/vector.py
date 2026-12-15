@@ -66,6 +66,8 @@ from ..stages import (
     REDUCE_KINDS,
     REDUCE_LIMIT,
     REDUCER_OPS,
+    SIDE_FETCH_RESULT_RANK_LIMIT,
+    SIDE_OPERAND_RANK_LIMIT,
     TILED,
     TILED_DIMS_LIMIT,
     Pipeline,
@@ -74,7 +76,9 @@ from ..stages import (
     fetch_mode,
     opening_refusal,
     reduces_trailing_dims,
+    side_fetch_groups,
     squeezed_permute,
+    stored_repeat,
 )
 from ..units import MATRIX, MVM, unit_of
 
@@ -106,6 +110,18 @@ _FETCH_LIMIT = (
     "and it slices one dim (RTL src/vector_unit/VectorFetch.h, "
     "VectorFetch::send_request_0: has_permute or else has_slicing, one "
     "vector_fetch_0_slice_dim)"
+)
+# What fetches 1 and 2 walk (``stages.side_fetch_groups``).
+_SIDE_FETCH_LIMIT = (
+    f"toolchain limit: a side fetch walks the op's result, its dims of one "
+    f"element dropped, in at most {SIDE_FETCH_RESULT_RANK_LIMIT[1]} dims on "
+    f"fetch 1 and {SIDE_FETCH_RESULT_RANK_LIMIT[2]} on fetch 2, and the "
+    f"operand in at most {SIDE_OPERAND_RANK_LIMIT}; adjacent dims fold only "
+    "when every operand is whole or one element along both "
+    "(toolchain/VectorOps.h broadcast_shape, set_vector_fetch_1, "
+    "set_vector_fetch_2; runtime/Utils.h pad_shape_to_ndim); and a fetch "
+    "repeats whole vectors of the operand only (RTL "
+    "src/vector_unit/VectorFetch.h, vector_fetch_1/2_broadcast)"
 )
 # Fetch 0's slice steps its loop along the sliced dim, and along the last dim
 # that loop counts whole vectors.
@@ -418,9 +434,15 @@ def _through_views(value):
 @dataclass(eq=False)
 class Draft(PassDraft):
     """A pass before its buffers are chosen; the vector unit runs it unless
-    its planner says otherwise."""
+    its planner says otherwise.
+
+    Attributes:
+        folds: Each op whose side fetch walks its operands with dims folded
+            -> the groups of its tile's dims (``stages.side_fetch_groups``).
+    """
 
     units: tuple = VECTOR
+    folds: dict = field(default_factory=dict)
 
 
 @dataclass(eq=False)
@@ -495,8 +517,11 @@ class Planner(PassPlanner):
                 and self.moves_elements(step, tile)
             ):
                 steps += self._squeezed_steps(step, tile)
+            elif step in draft.folds:
+                steps += self._folded_steps(step, draft.folds[step], tile)
             else:
                 steps.append(step)
+        steps += self._folded_result(draft, buffers, tile)
         squeezed = replace(draft, steps=steps)
         return super()._pass(squeezed, buffers, tile, stores, load_guards)
 
@@ -527,6 +552,181 @@ class Planner(PassPlanner):
                 permute,
             ),
         ]
+
+    def _folded_steps(self, op, groups, tile):
+        """Which steps spell ``op`` with its tile's dims folded into
+        ``groups``, as its side fetch walks it (``Draft.folds``)?  A view of
+        each tensor operand's tile to the groups, the op on those, and a
+        view back to its tile naming its result by ``op``; the emitter
+        folds the views into the op's operands."""
+        kernel = self.kernel
+        result = self.tile_of(op, tile)
+        restated = self.restate(op, tile)
+        args, kwargs, target = op.args, op.kwargs, op.target
+        if restated is not None:
+            args, kwargs = restated[:2]
+            target = restated[2] if len(restated) > 2 else target
+        steps, folded = [], {}
+        for operand in op.all_input_nodes:
+            if operand not in kernel.shapes or operand in kernel.whole:
+                continue
+            shape = self.tile_of(operand, tile)
+            aligned = (1,) * (len(result) - len(shape)) + tuple(shape)
+            sizes = [math.prod(aligned[dim] for dim in g) for g in groups]
+            folded[operand] = Token(f"{operand.name}_folded")
+            steps.append(Call(_VIEW, (operand, sizes), {}, folded[operand]))
+
+        def swap(argument):
+            if isinstance(argument, torch.fx.Node):
+                return folded.get(argument, argument)
+            return argument
+
+        value = Token(f"{op.name}_folded")
+        args = tuple(swap(argument) for argument in args)
+        kwargs = {key: swap(argument) for key, argument in kwargs.items()}
+        steps.append(Call(target, args, kwargs, value, op))
+        steps.append(Call(_VIEW, (value, list(result)), {}, op, op))
+        return steps
+
+    def _folded_result(self, draft, buffers, tile):
+        """Which step writes ``draft``'s result as its first fetch walks
+        it?  When a folded op streams the pass's first fetch (no op of the
+        pass computes the operand it streams), the mapper walks fetch 0 at
+        that op's folded shapes, and it walks the output and sets fetch 0's
+        broadcasts dim by dim against them (``map_vector_operations``,
+        ``toolchain/VectorOps.h``): the pass writes its result viewed at the
+        op's groups.  A reduction's pass walks both as counts of vectors
+        (``map_reducer_op``, ``toolchain/Reduction.h``) and needs none.
+
+        Returns:
+            ``[]``, or the view of the result naming it.
+
+        Raises:
+            CannotFuse: The pass writes another tile than the op's, several
+                results, or a window of a buffer.
+        """
+        head = next(
+            (op for op in draft.folds if self._streams_fetch_0(op, draft)),
+            None,
+        )
+        if head is None or draft.stream.reduced:
+            return []
+        groups = draft.folds[head]
+        shape = self.tile_of(head, tile)
+        written = [value for value, _ in draft.writes]
+        if (
+            len(written) != 1
+            or isinstance(written[0], Token)
+            or self.tile_of(written[0], tile) != shape
+            or isinstance(
+                self._entry(draft.writes[0][1], draft, buffers), Window
+            )
+        ):
+            raise CannotFuse(
+                f"{head.name} streams the first fetch of its pass folded "
+                f"for its side fetch, and the pass writes other than one "
+                f"dense tile of its {list(shape)}; "
+                f"{_SIDE_FETCH_LIMIT}"
+            )
+        sizes = [math.prod(shape[dim] for dim in g) for g in groups]
+        (value,) = written
+        return [Call(_VIEW, (value, sizes), {}, value, value)]
+
+    def _streams_fetch_0(self, op, draft):
+        """Whether ``op`` streams the first fetch of ``draft``: no step
+        ahead of it computes one of its operands, a view or the dequantize
+        scaling its side operand (``_scales_side_operand``) being no
+        computation."""
+        made = set()
+        for step in draft.steps:
+            if step is op:
+                break
+            if isinstance(step, Call):
+                made.add(step.value)
+            elif not is_view(step) and step not in self._side_dequantized:
+                made.add(step)
+        return not any(
+            _through_views(operand) in made for operand in op.all_input_nodes
+        )
+
+    def _take(self, draft, op, stream, kind, side, tile):
+        """Place ``op`` on ``draft``'s pipeline behind ``stream`` when a
+        stage takes it and its side fetch walks its operands, folded if
+        need be (``_side_fetch_fold``), which ``Draft.folds`` records.
+
+        Returns:
+            Whether the op was placed.
+        """
+        trial = draft.stream.fork()
+        last_axis = blocks_along_last_axis(self.kernel, op)
+        if not trial.take(kind, side, last_axis, op):
+            return False
+        groups = self._side_fetch_fold(op, stream, trial, tile)
+        if groups is None:
+            return False
+        draft.stream.__dict__.update(trial.__dict__)
+        if groups:
+            draft.folds[op] = groups
+        return True
+
+    def _side_fetch_fold(self, op, stream, pipeline, tile):
+        """How does the side fetch reading ``op``'s tensor operand beside
+        ``stream`` group its tile's dims (``stages.side_fetch_groups``),
+        ``op`` just placed on ``pipeline``?
+
+        Args:
+            op: The op.
+            stream: The operand on the pipeline; ``None`` for the first
+                tensor operand of an op opening its pass.
+            pipeline: The ``Pipeline`` holding ``op``.
+            tile: The tiling.
+
+        Returns:
+            The groups when the fetch walks the shapes folded; ``[]`` when
+            it walks them as they are or reads no operand of ``op``.
+            ``None`` when the fetch would repeat a run of the operand that
+            is not whole vectors (``stages.stored_repeat``), when no fold
+            meets its limits, or when one is needed on an operand read
+            through a slice, whose window no view regroups.
+        """
+        fetch = pipeline.side_fetches.get(op)
+        if fetch is None:
+            return []
+        kernel = self.kernel
+        operands = [
+            a
+            for a in op.all_input_nodes
+            if a in kernel.shapes and a not in kernel.whole
+        ]
+        if stream is None:
+            stream = operands[0]
+        side = next(
+            a
+            for a in operands
+            if a is not stream and math.prod(kernel.shapes[a]) > 1
+        )
+        result = self.tile_of(op, tile)
+        side_tile = self.tile_of(side, tile)
+        aligned = (1,) * (len(result) - len(side_tile)) + tuple(side_tile)
+        broadcast = all(s in (1, r) for s, r in zip(aligned, result))
+        if broadcast and stored_repeat(
+            side_tile, result, self.config.vector_lanes
+        ):
+            # The tile cuts the run the operand was stored repeated for.
+            return None
+        groups = side_fetch_groups(
+            result,
+            [self.tile_of(a, tile) for a in operands],
+            operands.index(side),
+            fetch,
+        )
+        if groups is None:
+            return None
+        if all(len(group) == 1 for group in groups):
+            return []
+        if any(self.fetched_window(a) for a in operands):
+            return None
+        return groups
 
     def _refuse_pitched_permutes(self, drafts, tile):
         """Refuse a tiling on which a permute that moves elements reads its
@@ -1097,7 +1297,15 @@ class Planner(PassPlanner):
                 (a for a in op.all_input_nodes if self.fetched_window(a)), None
             )
             taker = None
-            for open_pass in reversed(open_passes):
+            # A pass that only expands a buffer's value cannot end: its
+            # readers would read the expansion where the buffer keeps it,
+            # which no fetch does (``_read_renamed_in_place``).  The op
+            # tries it first, so the pass's fetch repeats the value for it.
+            candidates = sorted(
+                reversed(open_passes),
+                key=lambda open_pass: not self._only_expands(open_pass, tile),
+            )
+            for open_pass in candidates:
                 if self._takes_unstaged(op, ops, open_pass, tile):
                     taker = open_pass
                     break
@@ -1122,6 +1330,24 @@ class Planner(PassPlanner):
         for window in returned_windows:
             self._store_returned_window(window, ended, tile)
         return [d for d in ended if d not in self._read_in_place]
+
+    def _only_expands(self, open_pass, tile):
+        """Whether ``open_pass`` has computed nothing and its first fetch
+        repeats the buffer it reads: its steps move no element, one at
+        least an expand, and its stream neither permutes nor slices (the
+        toolchain sets ``vector_fetch_0_broadcast`` only on such a read,
+        ``map_vector_operations`` in ``toolchain/VectorOps.h``)."""
+        stream = open_pass.draft.stream
+        steps = open_pass.draft.steps + open_pass.deferred
+        if stream is None or not stream.reads_buffer:
+            return False
+        if stream.permuted or stream.sliced:
+            return False
+        return any(op_name(step) == "expand" for step in steps) and all(
+            isinstance(step, torch.fx.Node)
+            and self.classify(step, None, tile)[0] == "rename"
+            for step in steps
+        )
 
     def reads_broadcast(self, op, value, tile):
         """Does elementwise ``op`` read ``value`` broadcast onto its larger
@@ -1280,9 +1506,7 @@ class Planner(PassPlanner):
             # that reads dense blocks only.
             window is None
             and self._operands_kept(op, value, draft, deferred)
-            and draft.stream.take(
-                kind, side, blocks_along_last_axis(kernel, op)
-            )
+            and self._take(draft, op, value, kind, side, tile)
         ):
             draft.steps += deferred + [op]
             self._note_moves(draft, deferred + [op], tile)
@@ -1379,7 +1603,14 @@ class Planner(PassPlanner):
             chain, reads = self._recomputed[stream]
             draft.steps += chain
             draft.reads += reads
-            self._replay(chain, draft.stream, tile)
+            folds = self._replay(chain, draft.stream, tile)
+            if folds is None:
+                # ``_flows_on`` replayed the chain on a free pipeline too.
+                raise RuntimeError(
+                    f"{kernel.node.name}: the ops computing {stream.name} "
+                    "no longer fit the pass that computes it again"
+                )
+            draft.folds.update(folds)
             # A norm or softmax computed again keeps its own regions.
             for step in chain:
                 draft.regions += self.regions(step, tile)
@@ -1421,6 +1652,20 @@ class Planner(PassPlanner):
                     f"the pass that computes its operand again: {refusal}"
                 )
             raise CannotFuse(refusal)
+        folds = self._side_fetch_fold(op, stream, draft.stream, tile)
+        if folds is None:
+            shapes = [
+                list(self.tile_of(a, tile))
+                for a in op.all_input_nodes
+                if a in kernel.shapes
+            ]
+            raise CannotFuse(
+                f"{op.name} on {list(self.tile_of(op, tile))} reads "
+                f"{shapes}, and no fold of its dims fits its side fetch; "
+                f"{_SIDE_FETCH_LIMIT}"
+            )
+        if folds:
+            draft.folds[op] = folds
         draft.steps += head + [op]
         self._note_moves(draft, head + [op], tile)
         self._read_operands(draft, op, stream)
@@ -1598,13 +1843,25 @@ class Planner(PassPlanner):
 
     def _replay(self, chain, pipeline, tile):
         """Place the ops of ``chain``, one pass's ops in order, on
-        ``pipeline``; whether every one took a stage."""
-        stream = None
+        ``pipeline``.
+
+        Returns:
+            The folds of the ops whose side fetches walk them folded
+            (``Draft.folds``); ``None`` when an op takes no stage or no
+            fold lets its side fetch walk it (``_side_fetch_fold``).
+        """
+        stream, folds = None, {}
         for step in chain:
-            if not pipeline.take(*self.classify(step, stream, tile)):
-                return False
+            kind, side = self.classify(step, stream, tile)
+            if not pipeline.take(kind, side, op=step):
+                return None
+            groups = self._side_fetch_fold(step, stream, pipeline, tile)
+            if groups is None:
+                return None
+            if groups:
+                folds[step] = groups
             stream = step
-        return True
+        return folds
 
     def _flows_on(self, value, op, draft, deferred, tile):
         """Whether ``value`` may stay on the open pass's pipeline for
@@ -1659,8 +1916,10 @@ class Planner(PassPlanner):
             last_axis = blocks_along_last_axis(kernel, reader)
             kind, side = self.classify(reader, value, tile)
             if not (
-                self._replay(chain, pipeline, tile)
-                and pipeline.take(kind, side, last_axis)
+                self._replay(chain, pipeline, tile) is not None
+                and pipeline.take(kind, side, last_axis, reader)
+                and self._side_fetch_fold(reader, value, pipeline, tile)
+                is not None
             ):
                 return False
         return True
@@ -2166,11 +2425,26 @@ class Planner(PassPlanner):
         the window is the piece's run of the joined dim in every row of the
         cat's tile.
 
+        A piece a pass also reads keeps a tile of its own
+        (``PassPlanner._passes``), which follows the piece's axes as the
+        pass's other values do (``tile_shape``), not the run of the joined
+        dim the cat's tile holds.  The two agree only on a tile holding the
+        joined dim whole.
+
         Raises:
             CannotFuse: No pass reads or writes the cat's buffer, so no
-                pass would carry the load, which is not built; or as
-                ``_piece_window``.
+                pass would carry the load, which is not built; a pass also
+                reads a piece the grid steps along the joined dim, whose
+                tile is then read under two tile maps, which is not built;
+                or as ``_piece_window``.
         """
+        # A pass reading a view in place reads the value it regroups
+        # (``_read_views_in_place``).
+        read = {
+            self.view_reads.get(value, (value,))[0]
+            for draft in drafts
+            for value in draft.reads
+        }
         for cat, pieces in self._outside_pieces.items():
             carriers = []
             for draft in drafts:
@@ -2198,6 +2472,15 @@ class Planner(PassPlanner):
                 (piece, self._outside_piece_window(cat, piece, position, tile))
                 for piece, position in pieces
             ]
+            for piece, _ in pieces:
+                if piece in self._moving_pieces and piece in read:
+                    raise CannotFuse(
+                        f"a pass reads {piece.name}, a piece of {cat.name} "
+                        "the grid steps along the joined dim: a tile of it "
+                        "in the pass's own tile map and its run of the cat "
+                        "differ; reading both is not built",
+                        not_built=True,
+                    )
             for carrier in carriers:
                 for piece, window in windows:
                     carrier.loads.append((piece, cat, window))

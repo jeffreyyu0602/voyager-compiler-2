@@ -14,6 +14,10 @@ left as it is.  A torch prim is outside the op set too: the two a graph
 meets lower by the table (``lowering_decompositions``), and an op whose
 decomposition holds any other has no lowering.  Every other node --
 quantized ops, ``operator`` calls, control flow -- is kept.
+
+``restate_as_strided`` does for a model's ``as_strided`` what the lowering
+does for its ``view``: it becomes the views that read the same elements on
+any layout, or is refused when none do.
 """
 
 import torch
@@ -26,10 +30,11 @@ from voyager_compiler.export_utils import (
     decompose_node,
     lowering_decompositions,
 )
-from voyager_compiler.shape_prop import fetch_attr
+from voyager_compiler.shape_prop import fetch_attr, get_arg_value
 
 _VIEW = torch.ops.aten.view.default
 _RESHAPE = torch.ops.aten.reshape.default
+_AS_STRIDED = torch.ops.aten.as_strided.default
 
 
 def lower_to_core_aten(model: GraphModule) -> None:
@@ -106,3 +111,86 @@ def _lower(model: GraphModule, table: dict) -> None:
             )
     graph.lint()
     model.recompile()
+
+
+def restate_as_strided(model: GraphModule) -> None:
+    """Replace each ``as_strided`` of ``model``, and of the graphs it holds,
+    by the ``reshape``, ``slice`` and ``permute`` that read the same
+    elements of its operand (``_restate_as_strided``).
+
+    It runs on a model's graph only, not inside ``lower_to_core_aten``,
+    which bufferize also runs on a kernel's loop body: the ``as_strided`` a
+    builder makes there (a conv's result restated at its tile's dense
+    strides) restates a host tensor's strides and stays.
+
+    Args:
+        model: The graph module, its nodes' values propagated
+            (``ShapeProp``); rewritten in place.
+
+    Raises:
+        NotImplementedError: An ``as_strided`` reads elements no views name
+            (``_restate_as_strided``).
+    """
+    for graph_module in list(model.modules()):
+        if not isinstance(graph_module, GraphModule):
+            continue
+        graph = graph_module.graph
+        for node in graph.find_nodes(op="call_function", target=_AS_STRIDED):
+            _restate_as_strided(graph_module, node)
+        graph.lint()
+        graph_module.recompile()
+
+
+def _restate_as_strided(model: GraphModule, node) -> None:
+    """Replace ``node``, an ``as_strided``, by the ``reshape``, ``slice``
+    and ``permute`` that read the same elements of its operand.
+
+    An ``as_strided`` addresses its operand's memory in the layout it had
+    when the model was traced, which no pass keeps.  Over an operand that
+    was contiguous, it reads elements the views can name when its dims,
+    ordered from the largest stride to the smallest, are contiguous and
+    span a run of the operand's elements: the run is a ``slice`` of the
+    flattened operand (none when it is all of it), reshaped to those dims
+    in that order, then permuted back to the ``as_strided``'s order (no
+    ``permute`` when the order is already its own).  On a contiguous
+    ``[8, 8]`` ``x``, ``x.as_strided((8, 8), (1, 8))`` is
+    ``x.reshape(8, 8).permute(1, 0)``, and ``x.as_strided((4, 8), (8, 1),
+    16)`` is ``x.reshape(64)[16:48].reshape(4, 8)``.
+
+    Raises:
+        NotImplementedError: ``node``'s operand was not contiguous, or
+            ``node`` reads elements no such run gives (an overlap, a
+            broadcast, a gap between rows), which no lowering builds.
+    """
+    operand = node.args[0]
+    source = getattr(operand, "value", operand.meta.get("val"))
+    size, stride = node.args[1:3]
+    offset = get_arg_value(node, 3, "storage_offset")
+    start = 0 if offset is None else offset - source.storage_offset()
+    order = sorted(range(len(size)), key=lambda dim: -stride[dim])
+    run = torch.empty_strided(size, stride, device="meta").permute(order)
+    if not (
+        source.is_contiguous()
+        and run.is_contiguous()
+        and 0 <= start <= source.numel() - run.numel()
+    ):
+        raise NotImplementedError(
+            f"transform: {node.name}, an as_strided of sizes {list(size)}, "
+            f"strides {list(stride)} and offset {offset} over a "
+            f"{list(source.shape)} operand (contiguous: "
+            f"{source.is_contiguous()}), reads no run of its operand's "
+            "elements: not built"
+        )
+    inverse = sorted(range(len(order)), key=order.__getitem__)
+
+    # Takes the ``as_strided``'s arguments; only the operand is read, the
+    # rest being fixed above.
+    def read_run(operand, *arguments, **keywords):
+        if run.numel() != operand.numel():
+            operand = operand.reshape(-1)[start : start + run.numel()]
+        operand = operand.reshape(run.shape)
+        if order == sorted(order):
+            return operand
+        return operand.permute(inverse)
+
+    decompose_node(model, node, {_AS_STRIDED: read_run})

@@ -249,21 +249,6 @@ def _keeps_input_shape(item: fx.Node) -> bool:
     )
 
 
-def _moves_elements(node: fx.Node) -> bool:
-    """Whether ``node`` is an ``as_strided`` other than the identity view."""
-    if node.target is not torch.ops.aten.as_strided.default:
-        return False
-    source = node.args[0].value
-    size, stride = node.args[1:3]
-    offset = get_arg_value(node, 3, "storage_offset")
-    return not (
-        tuple(size) == tuple(source.shape)
-        and source.is_contiguous()
-        and torch.empty_strided(size, stride, device="meta").is_contiguous()
-        and offset in (None, source.storage_offset())
-    )
-
-
 def _replay(node: fx.Node, value: AddressMap) -> AddressMap:
     """``value`` read through the shape op ``node``.
 
@@ -271,12 +256,9 @@ def _replay(node: fx.Node, value: AddressMap) -> AddressMap:
     op (view, reshape, squeeze, unsqueeze, size-1 select) regroups digits.
 
     Raises:
-        NormalizationError: If the map cannot take the op, as for any
-            ``as_strided``.
+        NormalizationError: If the map cannot take the op.
     """
     target = node.target
-    if target is torch.ops.aten.as_strided.default:
-        raise NormalizationError("Unsupported shape no-op", node=node)
     try:
         if target is torch.ops.aten.permute.default:
             return value.permute(node.args[1])
@@ -728,11 +710,6 @@ def _propagate(
         ):
             source = env[node.all_input_nodes[0]]
             env[node] = None if source is None else _replay(node, source)
-        elif _moves_elements(node):
-            raise NormalizationError(
-                "An as_strided that moves elements has no address map",
-                node=node,
-            )
         elif node.target is operator.getitem:
             # A data result reads what the op read; a value per block or
             # per row starts a new stream, as a reduction does.
@@ -773,7 +750,7 @@ def _propagate(
                     node=node,
                 )
             env[node] = maps.pop() if maps else None
-        elif node.op != "output":
+        else:
             raise NormalizationError(
                 "Cannot propagate address map through node", node=node
             )
@@ -801,13 +778,13 @@ def _strip_output_relayout(
     The chain's last op may also be read by ops that keep its elements in
     place (``_keeps_elements_in_place``); every op under it has one user.
     Returns the core and the chain, output-first, but only when the chain
-    holds a transpose, permute or non-identity ``as_strided``, which no
-    parent view can express; otherwise ``(value, ())``.
+    holds a transpose or permute, which no parent view can express;
+    otherwise ``(value, ())``.
     """
     chain = []
     node = value
     while (
-        (is_reshape_op(node) or is_aliasing_op(node) or _moves_elements(node))
+        (is_reshape_op(node) or is_aliasing_op(node))
         and node.all_input_nodes
         and (
             len(node.users) == 1
@@ -819,7 +796,7 @@ def _strip_output_relayout(
     ):
         chain.append(node)
         node = node.all_input_nodes[0]
-    if not any(is_reshape_op(n) or _moves_elements(n) for n in chain):
+    if not any(is_reshape_op(n) for n in chain):
         return value, ()
     return node, tuple(chain)
 
@@ -842,11 +819,7 @@ def _moves_nothing(node: fx.Node) -> bool:
     if is_reshape_op(node):
         moved = _replay(node, AddressMap.arange(source.shape))
         return moved == AddressMap.arange(node.shape)
-    return (
-        is_nop(node)
-        and tuple(node.shape) == tuple(source.shape)
-        and not _moves_elements(node)
-    )
+    return is_nop(node) and tuple(node.shape) == tuple(source.shape)
 
 
 def _argument_position(node, name):
@@ -1482,7 +1455,8 @@ def strong_anchor(ops: Sequence[fx.Node]) -> Optional[fx.Node]:
     is no leading dequantize, when it is a norm (a K-major RMS norm too), a
     softmax or a pool.
     ``None`` when no op is such an anchor: a reduction, a pick, a slice, a
-    cat, a quantize and any elementwise or shape op are not anchors."""
+    cat, a quantize and any elementwise or shape op are not anchors.
+    ``ops`` holds at least one op (a ``call_function`` node)."""
     anchor = None
     for op in ops:
         if op.op != "call_function":
@@ -1495,8 +1469,6 @@ def strong_anchor(ops: Sequence[fx.Node]) -> Optional[fx.Node]:
             or anchor.target is torch.ops.quantized_ops.dequantize.default
         ):
             anchor = op
-    if anchor is None:
-        return None
     if is_gemm_op(anchor) or anchor.target in NORM_OPS | SOFTMAX_OPS:
         return anchor
     if anchor.target in REGISTERED_NORM_OPS:
@@ -1918,8 +1890,6 @@ def _move_cat_out(
         for operand in node.all_input_nodes:
             if operand not in behind and operand.op != "placeholder":
                 return None
-    if any(piece in behind for piece in pieces):
-        return None
     for index, piece in enumerate(pieces):
         computed_from = ancestors(piece) | {piece}
         if index != kept and any(n.op == "get_attr" for n in computed_from):
@@ -3127,10 +3097,6 @@ def _normalized(
     results = (
         list(returned) if isinstance(returned, (tuple, list)) else [returned]
     )
-    if not all(isinstance(result, fx.Node) for result in results):
-        raise NormalizationError(
-            "Only tensor outputs are supported", node=output_node
-        )
     anchor = _strong_anchor(call_node)
     # Each placeholder's argument, and each input's by name for the share
     # of a moved cat the parent computes.

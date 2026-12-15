@@ -54,9 +54,8 @@ the cache's window there, and folds like one, in every graph of the model
 redirect is host-copied into the window.
 """
 
-import math
 import operator
-from typing import NamedTuple, Optional
+from typing import Optional
 
 import torch
 from torch.fx import GraphModule, Node
@@ -69,6 +68,7 @@ from voyager_compiler.codegen.node_info import (
     is_nop,
     is_read_in_place,
     names_before_write,
+    presented_window,
     reads_before_write,
     store_destination,
     viewed_buffer,
@@ -257,20 +257,6 @@ def _fold_slice(model: GraphModule, node: Node) -> None:
     graph.erase_node(node)
 
 
-class _Dim(NamedTuple):
-    """One dim of a window stated over a buffer's presented dims: the
-    dim's extent in the presentation, the window's offset, size and step
-    along it, and the dim of the window's source it stands for (``None``
-    for a dim the source does not present: one the window squeezes, or a
-    unit dim it takes one element of)."""
-
-    extent: int
-    offset: object
-    size: int
-    stride: int
-    source_dim: Optional[int]
-
-
 def _window_under(node: Node) -> Optional[Node]:
     """The ``voyager.subview`` ``node`` is, or whose result it regroups
     through order-preserving views (reshapes, squeezes, unsqueezes);
@@ -286,92 +272,9 @@ def _window_under(node: Node) -> Optional[Node]:
     return node
 
 
-def _presented_dims(window: Node, shape) -> Optional[list]:
-    """``window``, a ``voyager.subview``, as ``_Dim``s over its source's
-    buffer presented so that the window's dims are ``shape``, the dims a
-    view of the window regroups it into; ``None`` when no presentation of
-    the buffer makes the regrouped region one window of it.
-
-    A window dim the view keeps is kept.  Window dims the view merges or
-    splits are one run of the buffer only when every one but the first
-    spans its whole extent at step 1; the run splits into the view's dims
-    when its length and its start are whole multiples of the inner dims'
-    span, and the buffer is presented with the run's dims so split.
-    """
-    extents = list(window.args[0].value.shape)
-    offsets, sizes, strides = (list(arg) for arg in window.args[1:4])
-    squeezed = set(get_arg_value(window, 4, "squeeze_dim", ()))
-    kept = [d for d in range(len(sizes)) if d not in squeezed]
-    dims = []
-    i = j = 0
-
-    def carry(d, source_dim):
-        dims.append(
-            _Dim(extents[d], offsets[d], sizes[d], strides[d], source_dim)
-        )
-
-    position = 0
-    while i < len(kept) or j < len(shape):
-        d = kept[i] if i < len(kept) else None
-        # The squeezed dims ahead of ``d`` stay in place.
-        while position < len(sizes) and (d is None or position < d):
-            if position in squeezed:
-                carry(position, None)
-            position += 1
-        if d is not None and j < len(shape) and sizes[d] == shape[j]:
-            carry(d, j)
-            i, j, position = i + 1, j + 1, d + 1
-            continue
-        if d is not None and sizes[d] == 1:
-            carry(d, None)
-            i, position = i + 1, d + 1
-            continue
-        if j < len(shape) and shape[j] == 1:
-            dims.append(_Dim(1, 0, 1, 1, j))
-            j += 1
-            continue
-        if d is None or j >= len(shape):
-            return None
-        # The fewest window dims and view dims of one element count.
-        i_end, j_end = i + 1, j + 1
-        run, wanted = sizes[d], shape[j]
-        while run != wanted:
-            if run < wanted and i_end < len(kept):
-                run *= sizes[kept[i_end]]
-                i_end += 1
-            elif wanted < run and j_end < len(shape):
-                wanted *= shape[j_end]
-                j_end += 1
-            else:
-                return None
-        merged = kept[i:i_end]
-        if merged != list(range(merged[0], merged[-1] + 1)):
-            return None
-        if any(strides[m] != 1 for m in merged) or not isinstance(
-            offsets[d], int
-        ):
-            return None
-        if any(offsets[m] != 0 or sizes[m] != extents[m] for m in merged[1:]):
-            return None
-        span = math.prod(extents[m] for m in merged)
-        start = offsets[d] * math.prod(extents[m] for m in merged[1:])
-        inner = math.prod(shape[j + 1 : j_end])
-        if span % inner or start % inner:
-            return None
-        dims.append(_Dim(span // inner, start // inner, shape[j], 1, j))
-        for k in range(j + 1, j_end):
-            dims.append(_Dim(shape[k], 0, shape[k], 1, k))
-        i, j, position = i_end, j_end, merged[-1] + 1
-    while position < len(sizes):
-        if position in squeezed:
-            carry(position, None)
-        position += 1
-    return dims
-
-
 def _restate(graph, node: Node) -> bool:
     """Restate ``node``, a ``voyager.subview`` of another window or of a
-    view of one, over that window's buffer (``_presented_dims``), in place:
+    view of one, over that window's buffer (``presented_window``), in place:
     its source becomes the buffer, reshaped to the presentation when it
     differs, and its window the composition of the two.  A window of a
     buffer is left as it is.
@@ -383,7 +286,12 @@ def _restate(graph, node: Node) -> bool:
     if carried is None:
         return True
     shape = list(node.args[0].value.shape)
-    dims = _presented_dims(carried, shape)
+    dims = presented_window(
+        list(carried.args[0].value.shape),
+        carried.args[1:4],
+        set(get_arg_value(carried, 4, "squeeze_dim", ())),
+        shape,
+    )
     if dims is None:
         return False
     offsets, sizes, strides = (list(arg) for arg in node.args[1:4])
@@ -696,12 +604,17 @@ def _store_scatter(gm: GraphModule, node: Node, writable) -> None:
     graph.erase_node(node)
 
 
-def _written_placeholder(node: Node) -> Optional[Node]:
-    """The placeholder whose contents ``node``, a branch's result, is:
-    the placeholder itself, or a chain of scatters into it; else ``None``."""
-    while node.op == "call_function" and node.target in FUNCTIONAL_WRITES:
-        node = node.args[0]
-    return node if node.op == "placeholder" else None
+def _result_chain(node: Node) -> list:
+    """``node``, a branch's result, then each scatter or ``clone`` it is
+    made from, back to the first node that is neither: when that is a
+    placeholder, ``node`` is the placeholder's contents, as they came in
+    or written."""
+    chain = [node]
+    while chain[-1].op == "call_function" and (
+        chain[-1].target in FUNCTIONAL_WRITES or chain[-1].target is _CLONE
+    ):
+        chain.append(chain[-1].args[0])
+    return chain
 
 
 def _store_cond(model: GraphModule, cond: Node, writable) -> None:
@@ -710,7 +623,15 @@ def _store_cond(model: GraphModule, cond: Node, writable) -> None:
     graph may write (an ``alloc``, or a buffer or input of ``writable``):
     the branches' scatters become stores (``_store_writes``), each
     result's readers read that operand, and the branches return nothing.
-    A ``cond`` returning anything else is left as it is."""
+    A ``cond`` returning anything else is left as it is.  ``torch.cond``
+    forbids a branch to return an operand itself, so a user's branch
+    returns a ``clone`` of one it leaves as it is, or scatters into a
+    clone: written in place, each such clone is the operand.
+
+    Raises:
+        NotImplementedError: A branch reads an operand's old contents
+            after a scatter into it, so the scatter is not stored in place.
+    """
     branches = [fetch_attr(model, handle.target) for handle in cond.args[1:3]]
     operands = cond.args[3]
     positions = []
@@ -719,8 +640,8 @@ def _store_cond(model: GraphModule, cond: Node, writable) -> None:
         (results,) = branch.graph.output_node().args
         if not isinstance(results, (tuple, list)):
             return
-        written = [_written_placeholder(r) for r in results]
-        if None in written:
+        written = [_result_chain(r)[-1] for r in results]
+        if any(node.op != "placeholder" for node in written):
             return
         positions.append([placeholders.index(p) for p in written])
     if not positions[0] or positions[0] != positions[1]:
@@ -733,7 +654,21 @@ def _store_cond(model: GraphModule, cond: Node, writable) -> None:
             return
     for branch in branches:
         placeholders = branch.graph.find_nodes(op="placeholder")
+        (results,) = branch.graph.output_node().args
+        chains = [node for result in results for node in _result_chain(result)]
+        for node in dict.fromkeys(chains):
+            if node.target is _CLONE:
+                node.replace_all_uses_with(node.args[0])
+                branch.graph.erase_node(node)
         _store_writes(branch, {placeholders[p].target for p in positions[0]})
+        (results,) = branch.graph.output_node().args
+        for result, position in zip(results, positions[0]):
+            if _buffer_root(result) is not placeholders[position]:
+                raise NotImplementedError(
+                    f"{cond.name}: a branch reads the old contents of "
+                    f"{placeholders[position].name} after {result.name} "
+                    "writes it, so the write is not stored in place"
+                )
         branch.graph.output_node().args = ((0,),)
         branch.recompile()
     for result in list(cond.users):

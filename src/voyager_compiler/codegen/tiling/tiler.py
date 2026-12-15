@@ -8,8 +8,14 @@ space selects; ``price_tiling`` prices one tiling given to it instead.
 
 from dataclasses import dataclass, field, replace
 
-from voyager_compiler.codegen.tiling.grid_search import search_grid_kernel
-from voyager_compiler.codegen.tiling.matrix_search import matrix_op_tiling
+from voyager_compiler.codegen.tiling.grid_search import (
+    grid_lists,
+    search_grid_kernel,
+)
+from voyager_compiler.codegen.tiling.matrix_search import (
+    matrix_lists,
+    matrix_op_tiling,
+)
 from voyager_compiler.codegen.tiling.runtime_model import (
     GridSpace,
     MatrixSpace,
@@ -128,13 +134,22 @@ def price_tiling(node, tiler, tiling):
     """What ``TileResult`` would kernel ``node`` take had its search picked
     ``tiling``?  The tiling laid out as the cheapest placement the
     backend's ``fit`` gives it, priced exactly, with its pass list and
-    grid; ``None`` when it does not fit.
+    grid; ``None`` when it does not fit: the kernel's search does not list
+    it (``matrix_lists``, ``grid_lists``: its tiles do not cover the
+    kernel, say), or ``fit`` places it nowhere.
 
     Raises:
         CannotFuse: ``node`` is a group with no pass list, or ``tiling``
             gives it none.
     """
     op = tiler.model.prepare(node)
+    listed = (
+        matrix_lists(node, op, tiler, tiling)
+        if isinstance(op.space, MatrixSpace)
+        else grid_lists(op, tiling)
+    )
+    if not listed:
+        return None
     fitted = op.fit(tiling)
     if fitted is None:
         return None

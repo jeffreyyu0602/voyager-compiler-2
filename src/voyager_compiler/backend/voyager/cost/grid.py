@@ -10,6 +10,7 @@ import functools
 import itertools
 import math
 import operator
+from dataclasses import replace
 
 from voyager_compiler.codegen.csr import (
     BLOCK_TABLE,
@@ -114,7 +115,10 @@ def stored_source_slots(passes, grid, lag):
     sweep moves the tile between slots (``scratch_slot_moves``): those of
     the result's own tile (``buffer_slots``), which it stands in for.  The
     store reads a tile a step after its pass wrote it, so the next tile
-    goes to the other slot (``PipelinedKernel._source_slots``).
+    goes to the other slot (``PipelinedKernel._source_slots``).  The pass
+    writes the tile on every tile of the result, whichever of them a
+    window's ``guards`` store, so the slots count them all, as the store
+    counter does (``_BufferedRef._counts_tile``).
 
     Args:
         passes: The kernel's ``Pass`` tuple.
@@ -133,10 +137,10 @@ def stored_source_slots(passes, grid, lag):
         if isinstance(holder, ScratchSpec) and scratch_slot_moves(
             holder, grid, lag
         ):
-            # A tile stored through several windows (a slice's whole
-            # tiles and the clipped one it ends in) takes the most slots.
+            # A tile several windows are stored from takes the most slots.
+            whole = replace(spec, guards=())
             slots[holder.name] = max(
-                slots.get(holder.name, 1), buffer_slots(spec, grid)
+                slots.get(holder.name, 1), buffer_slots(whole, grid)
             )
     return slots
 

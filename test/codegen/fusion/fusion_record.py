@@ -388,15 +388,23 @@ def _read_sources(run, name, members, pads=frozenset()):
     value, order)`` per value in memory it reaches, walking up layout ops,
     the constant pads its loads do (``pads``, ``PatternRun.pads``) and cats
     (a slice reads only its part, a broadcast reads its source, a pad reads
-    its source and fills its padding on chip; a pad left on the host is a
-    value in memory).  ``order`` names the permutes on the way, outermost
-    first: views read in one order share a load.  A value made inside the
-    kernel or a one-element immediate is no load."""
+    its source and fills its padding on chip; a pad or other layout op the
+    host copies, ``host_copies``, is a value in memory).  ``order`` names
+    the permutes on the way, outermost first: views read in one order share
+    a load.  A value made inside the kernel or a one-element immediate is no
+    load."""
+    # A layout op the host copies (an expand a fetch cannot repeat onto
+    # lanes) is a value in memory: the kernel loads the host's copy.
+    copied = host_copies(run)
     chain = [run.graph.nodes[name]]
-    while is_layout(run, chain[-1].name) or chain[-1].name in pads:
-        if _computed_inside(run, chain[-1], members):
+    while True:
+        node = chain[-1]
+        moves = is_layout(run, node.name) or node.name in pads
+        if not moves or node.name in copied:
             break
-        chain.append(run.graph.nodes[chain[-1].inputs[0]])
+        if _computed_inside(run, node, members):
+            break
+        chain.append(run.graph.nodes[node.inputs[0]])
     source = chain[-1]
     if _computed_inside(run, source, members):
         return []

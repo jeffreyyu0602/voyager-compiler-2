@@ -50,11 +50,11 @@ def backend(config):
     or may share a kernel (``units.fusion_groups``), its decomposition
     table, which rewrites such ops into vector ops (``decompositions.py``),
     the reduction width its matrix-vector unit adds, and its own rewrite
-    (``decompositions.rewrite_for_vector_unit``): a softmax no tile holds a
-    row of split into its sweeps, a layer norm without a weight given one of
-    ones; that its vector fetch reads no slice stepping along the last dim,
-    and its output: the memory plan, sync pass and ``voyager`` IR
-    (``emit.py``).
+    (``decompositions.rewrite_for_vector_unit``): a softmax or norm no
+    tile holds a row of split into its sweeps, a layer norm without a
+    weight given one of ones; that its vector fetch reads no slice
+    stepping along the last dim, and its output: the memory plan, sync
+    pass and ``voyager`` IR (``emit.py``).
 
     The sparse GEMM's rule goes first, ahead of the dense GEMM's (no conv
     carries a CSR), and the outlier quantize's ahead of the last shared

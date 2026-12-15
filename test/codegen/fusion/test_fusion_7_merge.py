@@ -1,10 +1,11 @@
 """Pattern tests, category 7 of README.md: the merge machinery.
 
-Candidates (CPU-routed ops join nothing, R7.1), the order merges are tried
-in (R7.2), no cycle (R7.3), no group-size cap but the 31 sync counters
-(R7.4), settling a group that fails fit at the end (R7.5), an unpriced
-merge refused for the DRAM it adds (R7.6) and a tiling the cost model
-cannot price left out of the search (R7.7, priced). The cost check is the speed
+Candidates (CPU-routed ops join nothing, R7.1), no cycle (R7.3), no
+group-size cap but the 31 sync counters (R7.4), settling a group that
+fails fit at the end (R7.5) and a tiling the cost model cannot price left
+out of the search (R7.7, priced). The order merges are tried in (R7.2) is
+a speed test's, and the unpriced DRAM refusal (R7.6) is checked with the
+qmx tile (``test_fusion_2_anchor.py``). The cost check is the speed
 tests' (``test_fusion_8_speed.py``).
 Each test compiles end to end with ``benchmark_fusion`` off (merges
 decided by legality and DRAM saving, no pricing) and checks numerics, the
@@ -22,17 +23,14 @@ import torch.nn.functional as F
 from fusion_common import compile_and_read
 from fusion_record import (
     ALL,
-    TAIL,
     assert_pattern,
     grouping,
     kernel_of,
-    ops_of_kind,
 )
 from pattern_templates import (
     SCHEMES,
     SMALL_SCRATCHPAD_BYTES,
     Case,
-    Gemm,
     Linears,
     Pointwise,
     accelerator,
@@ -40,9 +38,6 @@ from pattern_templates import (
 )
 
 ROWS, WIDTH = 64, 256
-# The sync counters a kernel may use: 31 in the RTL, one kept
-# (Voyager.scala numCounters).
-COUNTERS = 31
 # A row the reducer cannot sum in one pass at 64 lanes (> 1023 vectors).
 LONG_ROW = 64 * 1024
 
@@ -94,27 +89,6 @@ def test_cpu_routed_op_joins_nothing(op, arity, body, tmp_path):
     assert_pattern(run, merged=None)
 
 
-def test_the_larger_saving_merges_first(tmp_path):
-    """R7.2: an add two GEMMs could take as their epilogue joins the one
-    whose product it saves more DRAM for: the full ``[64, 256]`` product,
-    not the one-row one."""
-
-    def body(q, linears, a, b):
-        return linears[0](a) + linears[1](b)
-
-    case = Case(
-        "R7.2: an op two GEMMs could take",
-        lambda: Linears([(WIDTH, WIDTH), (WIDTH, WIDTH)], body),
-        lambda: (bf16(ROWS, WIDTH), bf16(1, WIDTH)),
-    )
-    run = case.run(tmp_path)
-    big, small = ops_of_kind(run, "linear")
-    if run.graph.nodes[big].shape[0] < run.graph.nodes[small].shape[0]:
-        big, small = small, big
-    (add,) = ops_of_kind(run, "add")
-    assert_pattern(run, merged=[big, add])
-
-
 def test_a_merge_closing_a_cycle_is_refused(tmp_path):
     """R7.3: ``p + (p @ w1) @ w2`` with ``p = softmax(x)``: merging the add
     with ``p``'s kernel makes a path leave the group and come back."""
@@ -151,27 +125,49 @@ def test_a_chain_of_30_binary_ops_merges(tmp_path):
     assert_pattern(case.run(tmp_path), merged=ALL)
 
 
-def test_31_adds_over_32_inputs_split_on_counters(tmp_path):
-    """R7.4: 31 adds over 32 inputs need more than the 31 sync
-    counters in one kernel, so the group splits: refused by the pass
-    list ("legal passes"), naming the counters."""
+def sum_of_inputs(q, *inputs):
+    """The sum of every input, one add after another."""
+    total = inputs[0]
+    for value in inputs[1:]:
+        total = total + value
+    return total
 
-    def body(q, *inputs):
-        total = inputs[0]
-        for value in inputs[1:]:
-            total = total + value
-        return total
 
-    case = Case(
+def scaled_by_a_shared_immediate(q, a, b, s):
+    """``a*s + 1`` and ``b*s``: two chains sharing only ``s``, one
+    element."""
+    return a * s + 1.0, b * s
+
+
+NO_LEGAL_PASS_LIST = [
+    Case(
         "R7.4: 31 adds over 32 inputs",
-        lambda: Pointwise(body),
+        lambda: Pointwise(sum_of_inputs),
         lambda: tuple(bf16(ROWS, WIDTH) for _ in range(32)),
-    )
-    assert_pattern(
-        case.run(tmp_path),
-        merged=None,
-        refused=("legal passes", "counters"),
-    )
+        expect={"merged": None, "refused": ("legal passes", "counters")},
+    ),
+    Case(
+        "R1.2b: a*s + 1, b*s with a one-element s",
+        lambda: Pointwise(scaled_by_a_shared_immediate),
+        lambda: (bf16(ROWS, WIDTH), bf16(ROWS, WIDTH), bf16(1)),
+        expect={
+            "merged": None,
+            "refused": ("legal passes", "no op links", "not_built"),
+        },
+    ),
+]
+
+
+@pytest.mark.parametrize("case", NO_LEGAL_PASS_LIST, ids=lambda c: c.test_id)
+def test_31_adds_over_32_inputs_split_on_counters(case, tmp_path):
+    """R7.4: 31 adds over 32 inputs need more than the 31 sync counters in
+    one kernel, so the group splits: refused by the pass list ("legal
+    passes"), naming the counters.  R1.2b: ``a*s + 1`` and ``b*s`` share
+    only ``s``, a one-element value passed whole, which gives no dim of
+    the one a loop axis: nothing links the two loops, so the merge is
+    refused (fusion README, Loop axes, step 4) and they stay two
+    kernels."""
+    assert_pattern(case.run(tmp_path), **case.expect)
 
 
 def test_settle_splits_a_group_failing_fit(tmp_path):
@@ -195,27 +191,6 @@ def test_settle_splits_a_group_failing_fit(tmp_path):
     run = case.run(tmp_path)
     assert len(run.kernels) >= 2, [k["ops"] for k in run.kernels]
     assert_pattern(run, merged=None, refused=("fit", ""))
-
-
-def test_a_merge_that_adds_dram_is_refused(tmp_path):
-    """R7.6: unpriced, a merge stands when the merged kernel moves no more
-    DRAM than its two sides apart, so one that moves more is refused
-    ("DRAM").  The input quantize of an MXNF4 GEMM ``[64, 256] @ [256,
-    512]`` on a 64 KiB scratchpad: merged, the kernel's searched tiling
-    moves more DRAM than the quantize and the GEMM apart."""
-    case = Case(
-        "R7.6: a merge that adds DRAM",
-        lambda: Gemm(256, 512),
-        lambda: (bf16(64, 256),),
-        "NF4",
-        {
-            "config": accelerator(
-                SCHEMES["NF4"], scratchpad_size=SMALL_SCRATCHPAD_BYTES
-            )
-        },
-    )
-    run = case.run(tmp_path)
-    assert_pattern(run, merged=TAIL, refused=("DRAM", ""))
 
 
 class SquaredWithASibling(torch.nn.Module):

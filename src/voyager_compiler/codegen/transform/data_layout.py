@@ -93,9 +93,15 @@ def extract_conv2d_graph(
     }
 
     def should_traverse(node: Node) -> bool:
-        # Only include reshape if the input is a 4D tensor
+        # The group holds 4-D tensors: a value of another rank (a conv's
+        # bias, an operand broadcast onto a feature map's trailing dims)
+        # stays outside it, and ``_permute_inputs`` relays it where a
+        # group op reads it.
+        value = getattr(node, "value", None)
+        if isinstance(value, torch.Tensor) and value.ndim != 4:
+            return False
         if is_reshape_op(node):
-            return len(node.shape) == 4
+            return True
 
         if node.target == operator.getitem:
             src = node.args[0]
@@ -174,74 +180,58 @@ def _reads_as_data(reader: Node, node: Node) -> bool:
     return reader.target in QUANTIZE_FAMILY_OPS and reader.args[0] is node
 
 
-def _conv_weighted_by(node: Node) -> Optional[Node]:
-    """Which conv takes ``node``'s value as its weight or weight scale through
-    the quantize-family ops that re-encode it (and the ``getitem`` picking a
-    result of one)?  ``None`` when the value reaches no conv's weight that
+def _conv_weighted_by(node: Node, nhwc_nodes: Set[Node]) -> Optional[Node]:
+    """Which conv takes ``node``'s value as its weight or weight scale:
+    directly, through the quantize-family ops that re-encode it (and the
+    ``getitem`` picking a result of one), or through the ops of the NHWC
+    group (``nhwc_nodes``) that compute the weight from it (an elementwise
+    op, a pad)?  ``None`` when the value reaches no conv's weight that
     way."""
     stack = [node]
+    seen = {node}
     while stack:
         value = stack.pop()
         for user in value.users:
-            if is_conv2d(user) and value in (
-                get_arg_value(user, 1, "weight"),
-                user.kwargs.get("weight_scale"),
-            ):
-                return user
-            if _reads_as_data(user, value) or (
-                user.target is operator.getitem
-                and user.args[0].target in QUANTIZE_FAMILY_OPS
-            ):
+            if is_conv2d(user):
+                if value in (
+                    get_arg_value(user, 1, "weight"),
+                    user.kwargs.get("weight_scale"),
+                ):
+                    return user
+                continue
+            carries = (
+                _reads_as_data(user, value)
+                or (
+                    user.target is operator.getitem
+                    and user.args[0].target in QUANTIZE_FAMILY_OPS
+                )
+                or (
+                    user in nhwc_nodes
+                    and user.target not in QUANTIZE_FAMILY_OPS
+                )
+            )
+            if carries and user not in seen:
+                seen.add(user)
                 stack.append(user)
     return None
 
 
 def _permute_inputs(
-    node: Node, model: GraphModule, nhwc_nodes: List[Node]
+    node: Node, model: GraphModule, nhwc_nodes: Set[Node]
 ) -> Optional[Node]:
     """Bring one input of the NHWC group into that layout, and return the node
     whose value it left stale for the caller to restamp.
 
-    A conv's weight (or weight scale), read directly or through the quantize
-    ops that re-encode it, and a 4-D constant an aten op reads or a quantize
-    re-encodes for a conv's activation are read through a view of the
-    constant (``constant_view``), and a 4-D activation goes through a
-    permute.  An operand the group's elementwise ops broadcast onto its
-    activations (a per-channel scale ``[C, 1, 1]``, a spatial mask ``[1, 1,
-    H, W]``) is ranked up to 4-D first."""
+    A value a dense conv takes as its weight (or weight scale), directly or
+    through the ops that re-encode it or compute the weight from it, is
+    relaid OIHW to HWIO; a grouped conv's stays OIHW.  Any other 4-D value an
+    aten op reads or a quantize re-encodes for a conv's activation is relaid
+    NCHW to NHWC.  A constant is read through a view of it
+    (``constant_view``), any other value through a permute.  An operand the
+    group's elementwise ops broadcast onto its tensors (a per-channel scale
+    ``[C, 1, 1]``, a spatial mask ``[1, 1, H, W]``) is ranked up to 4-D
+    first."""
     graph = model.graph
-
-    # Case A: Input is a weight (Parameter) or weight scale, read by the
-    # conv or by the quantize ops that re-encode it for the conv.
-    conv = None
-    if node.op == "get_attr":
-        conv = next((n for n in node.users if is_conv2d(n)), None)
-        if conv is None:
-            conv = _conv_weighted_by(node)
-        elif node not in [
-            get_arg_value(conv, 1, "weight"),
-            conv.kwargs.get("weight_scale"),
-        ]:
-            return None
-    if conv is not None:
-        if is_depthwise_conv(conv):
-            return None
-
-        logger.debug(f"Relaying {conv} parameter: {node}")
-        relaid = constant_view(
-            model, node, node.shape, OIHW_TO_HWIO, node.name + "_hwio"
-        )
-        relaid.meta["dims"] = OIHW_TO_HWIO
-        for reader in list(node.users):
-            if reader in nhwc_nodes and (
-                is_conv2d(reader) or _reads_as_data(reader, node)
-            ):
-                reader.replace_input_with(node, relaid)
-        return relaid
-
-    # Case B: an activation flowing into the group from outside, or a
-    # broadcast operand of its aten elementwise ops (a quantize's scales
-    # follow its axis argument instead)
     readers = [u for u in node.users if u in nhwc_nodes]
     rank = len(node.shape)
     broadcast = (
@@ -253,50 +243,83 @@ def _permute_inputs(
         )
     )
     constant = node.op == "get_attr" and node.target not in state_buffers(model)
-    # A 4-D constant read as an activation (a causal conv's zero left
-    # context, joined by a ``cat``, or re-encoded by the quantize ahead of
-    # it) is relaid like one; a quantize's scales follow its axis argument
-    # instead.
-    activation = rank == 4 and (
-        not constant
-        or all(
-            u.target.namespace == "aten" or _reads_as_data(u, node)
-            for u in readers
+
+    # A constant a conv reads directly but not as its weight (its bias)
+    # keeps its form.
+    direct_conv = next((n for n in node.users if is_conv2d(n)), None)
+    if node.op == "get_attr" and direct_conv is not None:
+        if node not in [
+            get_arg_value(direct_conv, 1, "weight"),
+            direct_conv.kwargs.get("weight_scale"),
+        ]:
+            return None
+    conv = _conv_weighted_by(node, nhwc_nodes)
+    if conv is not None:
+        if is_depthwise_conv(conv) or not (rank == 4 or broadcast):
+            return None
+        dims, suffix = OIHW_TO_HWIO, "_hwio"
+    else:
+        # A 4-D constant read as an activation (a causal conv's zero left
+        # context, joined by a ``cat``, or re-encoded by the quantize ahead
+        # of it) is relaid like one; a quantize's scales follow its axis
+        # argument instead.
+        activation = rank == 4 and (
+            not constant
+            or all(
+                u.target.namespace == "aten" or _reads_as_data(u, node)
+                for u in readers
+            )
         )
-    )
-    if not broadcast and not activation:
-        return None
+        if not broadcast and not activation:
+            return None
+        dims, suffix = NCHW_TO_NHWC, "_nhwc"
 
     full = (1,) * (4 - rank) + tuple(node.shape)
-    logger.debug(f"Relaying {node} {full} with dims {NCHW_TO_NHWC}")
+    logger.debug(f"Relaying {node} {full} with dims {dims}")
     if constant:
-        relaid = constant_view(
-            model, node, full, NCHW_TO_NHWC, node.name + "_nhwc"
-        )
+        relaid = constant_view(model, node, full, dims, node.name + suffix)
     else:
-        with graph.inserting_after(node):
-            view = node
-            if rank < 4:
-                view = graph.call_function(
-                    torch.ops.aten.reshape.default, (node, full)
-                )
-                view.meta["dtype"] = node.meta.get("dtype")
-                propagate_shape(view, model)
-            relaid = graph.call_function(
-                torch.ops.aten.permute.default, (view, NCHW_TO_NHWC)
-            )
+        # Each new node goes right after its own input, so the reshape
+        # stands ahead of the permute that reads it.
+        relaid = node
+        steps = [(torch.ops.aten.permute.default, dims)]
+        if rank < 4:
+            steps.insert(0, (torch.ops.aten.reshape.default, full))
+        for target, arg in steps:
+            with graph.inserting_after(relaid):
+                relaid = graph.call_function(target, (relaid, arg))
             relaid.meta["dtype"] = node.meta.get("dtype")
+            propagate_shape(relaid, model)
 
-    relaid.meta["dims"] = NCHW_TO_NHWC
+    relaid.meta["dims"] = dims
     for user in readers:
         user.replace_input_with(node, relaid)
     return relaid
 
 
 def _rewrite_node_args_for_layout(node: Node) -> None:
-    input_dims = node.all_input_nodes[0].meta.get("dims")
+    # The node holds its tensor as its relaid inputs do; with none relaid
+    # (a grouped conv's weight, computed in the group), its arguments stand.
+    input_dims = next(
+        (
+            n.meta["dims"]
+            for n in node.all_input_nodes
+            if n.meta.get("dims") is not None
+        ),
+        None,
+    )
     node.meta["dims"] = input_dims
 
+    if node.target in NHWC_OP_VARIANTS:
+        node.target = NHWC_OP_VARIANTS[node.target]
+    elif is_conv2d(node):
+        # aten.conv2d takes no layout, so it runs as its quantized_ops twin.
+        if node.target is torch.ops.aten.conv2d.default:
+            node.target = torch.ops.quantized_ops.conv2d.default
+        node.kwargs = {**node.kwargs, "layout": "nhwc"}
+
+    if input_dims is None:
+        return
     args = tuple(node.args)
 
     if node.target == torch.ops.aten.constant_pad_nd.default:
@@ -323,14 +346,6 @@ def _rewrite_node_args_for_layout(node: Node) -> None:
         axes = tuple(input_dims.index(a) for a in axes)
         node.update_arg(idx, axes)
 
-    if node.target in NHWC_OP_VARIANTS:
-        node.target = NHWC_OP_VARIANTS[node.target]
-    elif is_conv2d(node):
-        # aten.conv2d takes no layout, so it runs as its quantized_ops twin.
-        if node.target is torch.ops.aten.conv2d.default:
-            node.target = torch.ops.quantized_ops.conv2d.default
-        node.kwargs = {**node.kwargs, "layout": "nhwc"}
-
 
 def normalize_conv2d_layout(model: GraphModule):
     graph = model.graph
@@ -345,6 +360,7 @@ def normalize_conv2d_layout(model: GraphModule):
 
         # The connected group of nodes that can share the NHWC layout
         nhwc_nodes = extract_conv2d_graph(model, node, visited)
+        group = set(nhwc_nodes)
         touched.update(nhwc_nodes)
 
         for n in nhwc_nodes:
@@ -352,7 +368,7 @@ def normalize_conv2d_layout(model: GraphModule):
                 if input_node in nhwc_nodes or "dims" in input_node.meta:
                     continue
 
-                stale = _permute_inputs(input_node, model, nhwc_nodes)
+                stale = _permute_inputs(input_node, model, group)
                 if stale is not None:
                     touched.add(stale)
 

@@ -112,7 +112,6 @@ class OutlierPlanner(Planner):
         refuse_unfetchable_reads(kernel, kernel.ops[:-1], config, ())
         ops = kernel.ops
         self.quantize = ops[-1]
-        self.prefix = ops[:-1]
         quantize = self.quantize
         activation = quantize.args[0]
         self.shape = kernel.shapes[activation]
@@ -122,7 +121,7 @@ class OutlierPlanner(Planner):
                 f"{kernel.node.name}: a {rank}-D activation has no rows to "
                 "sweep"
             )
-        for op in self.prefix:
+        for op in ops[:-1]:
             name = op_name(op)
             if "softmax" in name:
                 dim = get_arg_value(op, 1, "dim", -1) % rank
@@ -138,7 +137,11 @@ class OutlierPlanner(Planner):
         # The quantize's activation has the loop space's dims.
         self.axes[activation] = tuple(range(rank))
         assign_axes(kernel, ops, self.axes, self.whole_axes)
-        self.hold_reductions_whole(ops)
+        # The walk makes a value again for a reader that tiles it otherwise
+        # (``KernelGraph.read_again``): the prefix is read after it, with
+        # the copies.
+        self.prefix = [op for op in kernel.ops if op is not quantize]
+        self.hold_reductions_whole(self.prefix)
         self.results = kernel.values_of(quantize)
         self.nnz, self.pos = Token("nnz"), Token(STREAM_POSITION)
         self.table = Token(BLOCK_TABLE)
@@ -206,13 +209,26 @@ class OutlierPlanner(Planner):
         the nonzeros one block may hold is its share of the declared
         stream, and the op is called with the fraction that pads a block
         to exactly that many entries and leaves its outliers past them in
-        the inliers."""
+        the inliers.
+
+        Raises:
+            CannotFuse: A block has room for no entry, which the CSR store
+                is not built for (it stages and stores a block's entries
+                in tiles of the budget's size); a larger block may have.
+        """
         rows, width = tile.sizes[-2], tile.sizes[-1]
         argument = self.quantize.target._schema.arguments[_MAX_PCT_ARG]
         max_pct = get_arg_value(
             self.quantize, _MAX_PCT_ARG, argument.name, argument.default_value
         )
         budget = int(rows * width * max_pct)
+        if budget == 0:
+            raise CannotFuse(
+                f"a {rows}-row CSR block of a {width}-wide K slice has room "
+                f"for no outlier entry at max_pct={max_pct}; the CSR store "
+                "stages and stores a block's entries in tiles of that size",
+                not_built=True,
+            )
         return rows, width, budget, max_pct
 
     def spec_of_input(self, placeholder, tile):

@@ -8,6 +8,7 @@ from voyager_compiler.codegen.subgraph import rename_nodes_with_param_names
 from voyager_compiler.codegen.emit import gen_compute_graph
 from voyager_compiler.codegen.transform.core_aten import (
     lower_to_core_aten,
+    restate_as_strided,
 )
 from voyager_compiler.codegen.transform.buffer_writes import (
     functionalize_buffer_writes,
@@ -41,6 +42,8 @@ from voyager_compiler.codegen.transform.rewrites import (
     drop_empty_cat_operands,
     extract_input_preprocessor,
     fold_constant_generators,
+    fold_spmm_into_gemms,
+    permute_ahead_of_repeats,
     read_expands_unexpanded,
     tabulate_unsupported_ops,
     match_and_fuse_rms_norm,
@@ -76,6 +79,8 @@ __all__ = [
     "empty_cache_fills",
     "extract_input_preprocessor",
     "fold_constant_generators",
+    "fold_spmm_into_gemms",
+    "permute_ahead_of_repeats",
     "read_expands_unexpanded",
     "tabulate_unsupported_ops",
     "functionalize_buffer_writes",
@@ -83,6 +88,7 @@ __all__ = [
     "main_cache_reads",
     "gen_compute_graph",
     "lower_to_core_aten",
+    "restate_as_strided",
     "match_and_fuse_rms_norm",
     "move_folds_out",
     "normalize_attention_operands",

@@ -13,6 +13,7 @@ none for cost) and each kernel's DRAM bytes against the tensor sizes
     python -m pytest test/codegen/fusion/test_fusion_6_special.py
 """
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -85,31 +86,6 @@ class SharedCsr(torch.nn.Module):
         )
 
 
-def test_an_outlier_quantize_ends_its_group(tmp_path):
-    """R6.1: Llama's input norm into its outlier quantize
-    (llama_prefill_spmm): the outlier quantize never joins its consumer
-    GEMM (refused by membership), and no kernel holds both; the merge of
-    the norm and the quantize is legal and fits, so with no cost check it
-    stands, and the kernel ``rms -> qmx_outlier`` writes the CSR."""
-    case = Case(
-        "R6.1: an outlier quantize ends its group",
-        lambda: NormedSparseGemm(WIDTH, 64, BLOCK),
-        lambda: (bf16(ROWS, WIDTH),),
-        "SPMM",
-        {"meta": OUTLIER_META},
-    )
-    run = case.run(tmp_path)
-    (quantize,) = ops_of_kind(run, "quantize_mx_outlier")
-    (norm,) = ops_of_kind(run, "rms_norm")
-    (gemm,) = ops_of_kind(run, "linear_mx")
-    assert kernel_of(run, quantize) is not kernel_of(run, gemm), grouping(run)
-    assert_pattern(
-        run,
-        merged=[norm, quantize],
-        refused=("membership", "an outlier quantize never joins a matrix op"),
-    )
-
-
 def test_a_move_on_an_outlier_kernel_input_is_not_built(tmp_path):
     """R6.1a: an outlier quantize's kernel loads its inputs as they are
     stored: ``rms_norm(x.t())`` ahead of it reads ``x`` through a
@@ -133,18 +109,61 @@ def test_a_move_on_an_outlier_kernel_input_is_not_built(tmp_path):
     )
 
 
-def test_a_shared_csr_is_cut_once(tmp_path):
+def _outlier_quantize_ends_its_group(run):
+    """The outlier quantize stays apart from the GEMM it feeds (refused by
+    membership) and joins the norm ahead of it."""
+    (quantize,) = ops_of_kind(run, "quantize_mx_outlier")
+    (norm,) = ops_of_kind(run, "rms_norm")
+    (gemm,) = ops_of_kind(run, "linear_mx")
+    assert kernel_of(run, quantize) is not kernel_of(run, gemm), grouping(run)
+    assert_pattern(
+        run,
+        merged=[norm, quantize],
+        refused=("membership", "an outlier quantize never joins a matrix op"),
+    )
+
+
+SHARED_CSR = Case(
+    "R6.2: a shared CSR",
+    SharedCsr,
+    lambda: (bf16(ROWS, WIDTH),),
+    "SPMM",
+    {"meta": OUTLIER_META},
+)
+OUTLIER_QUANTIZE_ENDS_ITS_GROUP = Case(
+    "R6.1: an outlier quantize ends its group",
+    lambda: NormedSparseGemm(WIDTH, 64, BLOCK),
+    lambda: (bf16(ROWS, WIDTH),),
+    "SPMM",
+    {"meta": OUTLIER_META},
+)
+
+
+@pytest.mark.parametrize(
+    "case,check",
+    [
+        pytest.param(SHARED_CSR, None, id=SHARED_CSR.test_id),
+        pytest.param(
+            OUTLIER_QUANTIZE_ENDS_ITS_GROUP,
+            _outlier_quantize_ends_its_group,
+            id=OUTLIER_QUANTIZE_ENDS_ITS_GROUP.test_id,
+        ),
+    ],
+)
+def test_a_shared_csr_is_cut_once(case, check, tmp_path):
     """R6.2: one CSR read by two GEMMs is cut once, to the first
     consumer's tiles; the second is pinned to them (or the record names
-    the "CSR tiles" it cannot pin, NOT BUILT); both compute right."""
-    case = Case(
-        "R6.2: a shared CSR",
-        SharedCsr,
-        lambda: (bf16(ROWS, WIDTH),),
-        "SPMM",
-        {"meta": OUTLIER_META},
-    )
-    assert_pattern(case.run(tmp_path), merged=None)
+    the "CSR tiles" it cannot pin, NOT BUILT); both compute right.  R6.1:
+    Llama's input norm into its outlier quantize (llama_prefill_spmm): the
+    outlier quantize never joins its consumer GEMM (refused by
+    membership), and no kernel holds both; the merge of the norm and the
+    quantize is legal and fits, so with no cost check it stands, and the
+    kernel ``rms -> qmx_outlier`` writes the CSR."""
+    run = case.run(tmp_path)
+    if check is None:
+        assert_pattern(run, merged=None)
+    else:
+        check(run)
 
 
 class CacheStore(torch.nn.Module):

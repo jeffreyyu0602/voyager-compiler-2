@@ -33,6 +33,7 @@ of tile 1.  Each batch element owns its own stream, ``nnz`` and ``pos``,
 because its CSR is independent and its pointers restart at zero.
 """
 
+import operator
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -56,8 +57,10 @@ from voyager_compiler.codegen.csr import (
     CSR_INDPTR_BUFFER,
     STREAM_POSITION,
 )
-from voyager_compiler.codegen.node_info import csr_quantize_node
+from voyager_compiler.codegen.node_info import csr_quantize_node, is_nop
 from voyager_compiler.codegen.tiling import kernel_buffers
+
+from ..plan.outlier import DATA, INDICES, INDPTR
 
 _SRAM = int(MemoryLevel.SRAM)
 
@@ -320,7 +323,31 @@ def build_quantize_mx_outlier(
 
     Returns:
         The bufferized gm.
+
+    Raises:
+        NotImplementedError: The program returns one of the CSR's arrays,
+            directly or through views: they are stored as the blocks the
+            SpMM unit reads (each block's rows and K slice, its entries at
+            a run-time position, its column indices within the slice, the
+            entries past its count unwritten), not as the op's one CSR of
+            the whole matrix.
     """
+    for item in node.users:
+        if item.target is not operator.getitem:
+            continue
+        if item.args[1] not in (DATA, INDICES, INDPTR):
+            continue
+        readers = list(item.users)
+        while readers:
+            reader = readers.pop()
+            if reader.op == "output":
+                raise NotImplementedError(
+                    f"{node.name}: the program returns the outlier CSR's "
+                    f"result {item.args[1]}, which is stored as the SpMM "
+                    "unit's blocks, not as the op's CSR of the whole matrix"
+                )
+            if is_nop(reader):
+                readers.extend(reader.users)
     qnode = csr_quantize_node(node)
     result = node.meta["tile_result"]
     tiling = result.tiling

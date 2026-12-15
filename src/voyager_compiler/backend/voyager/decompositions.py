@@ -36,11 +36,13 @@ exact where ``b`` is not above ``a``; elsewhere ``b - a`` rounds, which
 loses ``b`` beside a much larger ``a``, and a ``-inf`` ``a`` gives NaN.
 
 Beside the table, ``rewrite_for_vector_unit`` (Voyager's own rewrite of
-the graph) splits a softmax the vector unit computes only over a last-dim
-row a tile holds whole, and gives a layer norm without a weight a weight of
-ones, which the toolchain reads.
+the graph) splits a softmax or norm whose row no tile holds into ops whose
+reductions split across tiles, gives a layer norm without a weight a
+weight of ones, which the toolchain reads, and has an op read a broadcast
+operand no fetch repeats stored repeated to whole vectors.
 """
 
+import functools
 import math
 
 import torch
@@ -52,6 +54,9 @@ from voyager_compiler.codegen.transform import (
 )
 from voyager_compiler.export_utils import create_getattr_from_value
 from voyager_compiler.shape_prop import get_arg_value, propagate_shape
+
+from .stages import stored_repeat
+from .units import VECTOR_UNIT, unit_of
 
 aten = torch.ops.aten
 
@@ -65,6 +70,8 @@ _SAMPLE_CORRECTION = 1
 _CHANNEL_DIM = 1
 # ``aten.group_norm``'s default epsilon.
 _GROUP_NORM_EPS = 1e-5
+# ``aten.layer_norm``'s default epsilon.
+_LAYER_NORM_EPS = 1e-5
 
 
 def _rsub(node, emit):
@@ -187,10 +194,11 @@ def _centered(source, dims, emit):
     return emit(aten.sub.Tensor, source, mean), mean
 
 
-def _reciprocal_std(centered, dims, eps, emit):
-    """``rsqrt(mean(c * c) + eps)`` over ``dims`` of a centered ``c``: the
-    biased variance a norm divides by, its dims kept."""
-    squares = emit(aten.mul.Tensor, centered, centered)
+def _reciprocal_std(values, dims, eps, emit):
+    """``rsqrt(mean(v * v) + eps)`` over ``dims`` of ``values``, its dims
+    kept: of centered values, the biased variance a layer norm divides by;
+    of the input itself, the root mean square an RMS norm divides by."""
+    squares = emit(aten.mul.Tensor, values, values)
     variance = emit(aten.mean.dim, squares, dims, True)
     return emit(aten.rsqrt.default, emit(aten.add.Tensor, variance, eps))
 
@@ -242,10 +250,10 @@ def _var(node, emit):
     return emit(aten.div.Tensor, total, divisor)
 
 
-def _native_layer_norm(node, emit):
+def _layer_norm_chain(source, normalized_shape, weight, bias, eps, emit):
     """``(x - mean) * rstd * weight + bias`` over the normalized trailing
-    dims, with the mean and ``rstd`` it returns beside it."""
-    source, normalized_shape, weight, bias, eps = node.args
+    dims, with the mean and ``rstd`` beside it; a ``None`` weight or bias
+    is left out."""
     rank = source.value.dim()
     dims = list(range(rank - len(normalized_shape), rank))
     centered, mean = _centered(source, dims, emit)
@@ -256,6 +264,11 @@ def _native_layer_norm(node, emit):
     if bias is not None:
         result = emit(aten.add.Tensor, result, bias)
     return result, mean, rstd
+
+
+def _native_layer_norm(node, emit):
+    """``native_layer_norm``'s three results (``_layer_norm_chain``)."""
+    return _layer_norm_chain(*node.args, emit)
 
 
 def _inference_batch_norm(source, weight, bias, mean, variance, eps, emit):
@@ -364,49 +377,173 @@ def _softmax_sweeps(node, emit):
     return emit(aten.div.Tensor, exponentials, total)
 
 
-# The softmaxes ``split_unfoldable_softmaxes`` splits when the vector unit
-# cannot run them as one op.
+def _layer_norm_sweeps(node, emit, ones_weights):
+    """A layer norm as its mean, the mean square of the centered row and
+    the map that normalizes (``_layer_norm_chain``), each reduction an op
+    of its own so it may be split across tiles.  A weight of
+    ``ones_weights`` (``supply_layer_norm_weights``) is left out: its
+    product is exact."""
+    source, normalized_shape = node.args[:2]
+    weight = get_arg_value(node, 2, "weight")
+    if weight in ones_weights:
+        weight = None
+    bias = get_arg_value(node, 3, "bias")
+    eps = get_arg_value(node, 4, "eps", _LAYER_NORM_EPS)
+    result, _, _ = _layer_norm_chain(
+        source, normalized_shape, weight, bias, eps, emit
+    )
+    return result
+
+
+def _rms_norm_sweeps(node, emit):
+    """An RMS norm as its mean square, then ``x * rsqrt(mean_square + eps)
+    * weight``, the reduction an op of its own so it may be split across
+    tiles.  A ``None`` eps is ATen's: the machine epsilon of the float type
+    it computes in, float32 for a 16-bit input."""
+    source, normalized_shape = node.args[:2]
+    weight = get_arg_value(node, 2, "weight")
+    eps = get_arg_value(node, 3, "eps")
+    if eps is None:
+        dtype = torch.promote_types(source.value.dtype, torch.float32)
+        eps = torch.finfo(dtype).eps
+    rank = source.value.dim()
+    dims = list(range(rank - len(normalized_shape), rank))
+    rstd = _reciprocal_std(source, dims, eps, emit)
+    result = emit(aten.mul.Tensor, source, rstd)
+    if weight is not None:
+        result = emit(aten.mul.Tensor, result, weight)
+    return result
+
+
+def _reduction_pieces(node, emit, lanes):
+    """A sum, mean or maximum over one dim as the same reduction of two
+    pieces of the dim, then of their two partials: the first piece the
+    longest run of ``lanes`` times a power of two elements, which cuts into
+    tiles of whole lane groups, each round count a power of two, the second
+    the rest.  A mean is the sum scaled by one over the dim's length.
+    ``None`` for a reduction over several dims, or one no such cut
+    shortens."""
+    source = node.args[0]
+    dims = get_arg_value(node, 1, "dim")
+    if dims is None or len(dims) != 1:
+        return None
+    dim = dims[0] % source.value.dim()
+    extent = source.value.shape[dim]
+    vectors = extent // lanes
+    if vectors == 0:
+        return None
+    cut = lanes << (vectors.bit_length() - 1)
+    if cut == extent:
+        return None
+    keepdim = get_arg_value(node, 2, "keepdim", False)
+    dtype = node.kwargs.get("dtype")
+    kwargs = {} if dtype is None else {"dtype": dtype}
+    reducer = (
+        aten.amax.default
+        if node.target is aten.amax.default
+        else aten.sum.dim_IntList
+    )
+    partials = [
+        emit(
+            reducer,
+            emit(aten.slice.Tensor, source, dim, start, end),
+            [dim],
+            True,
+            **kwargs,
+        )
+        for start, end in ((0, cut), (cut, extent))
+    ]
+    joined = emit(aten.cat.default, partials, dim)
+    result = emit(reducer, joined, [dim], keepdim, **kwargs)
+    if node.target is aten.mean.dim:
+        result = emit(aten.mul.Tensor, result, 1 / extent)
+    return result
+
+
 _SOFTMAXES = (aten.softmax.int, aten._log_softmax.default)
+# The reductions the vector unit folds a row with, which a softmax or norm
+# is split into; one no tile holds is cut into pieces of its dim.
+_REDUCTIONS = (aten.sum.dim_IntList, aten.mean.dim, aten.amax.default)
 
 
-def _over_last_dim(softmax):
-    """Whether ``softmax`` (one of ``_SOFTMAXES``) normalizes its input's
-    last dim."""
-    rank = len(softmax.args[0].shape)
-    return softmax.args[1] % rank == rank - 1
+def _over_last_dim(row_op):
+    """Whether ``row_op``, a softmax, a norm or a reduction, reduces its
+    input's last dim as its split requires: a norm's normalized dims
+    always end with it, and a reduction's pieces may be of any dim."""
+    if row_op.target not in _SOFTMAXES:
+        return True
+    rank = len(row_op.args[0].shape)
+    return row_op.args[1] % rank == rank - 1
 
 
-def split_unfoldable_softmaxes(model, config):
-    """Rewrite each softmax and log-softmax the vector unit cannot run as
-    one op as its three sweeps (``_softmax_sweeps``): one over a dim other
-    than the last, or one no tile of ``config``'s accelerator holds a row
-    of.
+def split_unfoldable_row_reductions(model, config, ones_weights):
+    """Rewrite each softmax, log-softmax, layer norm, RMS norm, sum, mean
+    and maximum the vector unit cannot run as one op into ops it can: a
+    softmax over a dim other than the last, or an op no tile of
+    ``config``'s accelerator holds.
 
-    The vector unit computes a softmax as three passes over each last-dim
-    row held whole in the scratchpad, each folding the row in one reduce
-    pass (``toolchain/Softmax.h``).  The tile search of the softmax as a
-    kernel of its own decides whether a row fits: a row the scratchpad
-    cannot hold, or one over the vectors a reduce pass folds
-    (``Planner.regions``), has no tiling.  Such a softmax is reduced by its
-    maximum and its sum, which the search splits across tiles, then
-    normalized.  Each last-dim row is first padded to whole lane groups
+    The vector unit computes each as passes over a last-dim row held whole
+    in the scratchpad, each folding the row in one reduce pass
+    (``toolchain/Softmax.h``, ``LayerNorm.h``, ``RMSNorm.h``).  The tile
+    search of the op as a kernel of its own decides whether a row fits: a
+    row the scratchpad cannot hold, or one over the vectors a reduce pass
+    folds (``Planner.regions``, from the build's ``reduce_count`` and
+    ``reducer_lanes``), has no tiling.  Such an op is rewritten into its
+    reductions (a softmax's maximum and sum of exponentials, a layer norm's
+    mean and variance, an RMS norm's mean square), which the search splits
+    across tiles, and the elementwise map that normalizes.  Each softmax's
+    last-dim row is first padded to whole lane groups
     (``pad_softmax_lanes``), the shape the search must hold.
+
+    A reduction over one dim the search cuts into no tiles (a last dim not
+    whole lane groups that no tile holds whole, a count of rounds or of
+    vectors with no factor one pass folds) is the reduction of two pieces
+    of the dim and of their partials (``_reduction_pieces``).  Each op the
+    rewrites make is judged in turn, until none is rewritten.
 
     Args:
         model: The graph module, rewritten in place.
         config: The ``AcceleratorConfig``.
+        ones_weights: The weights of ones ``supply_layer_norm_weights``
+            gave the layer norms that had none, so each norm is judged as
+            the toolchain runs it; a split norm leaves its weight out, and
+            the weight is dropped.
     """
     for node in list(model.graph.nodes):
         if node.target in _SOFTMAXES and _over_last_dim(node):
             pad_softmax_lanes(model, node, config.vector_lanes)
-    tiler = build_tiler(config)
-    decompose_unsupported_ops(
-        model,
-        dict.fromkeys(_SOFTMAXES, _softmax_sweeps),
-        lambda node: (
-            not _over_last_dim(node) or search_tiling(node, tiler) is None
-        ),
+    sweeps = dict.fromkeys(_SOFTMAXES, _softmax_sweeps)
+    sweeps[aten.layer_norm.default] = functools.partial(
+        _layer_norm_sweeps, ones_weights=ones_weights
     )
+    sweeps[aten.rms_norm.default] = _rms_norm_sweeps
+    pieces = functools.partial(_reduction_pieces, lanes=config.vector_lanes)
+    sweeps.update(dict.fromkeys(_REDUCTIONS, pieces))
+    tiler = build_tiler(config)
+    judged = set()
+
+    def unfoldable(node):
+        if node in judged:
+            return False
+        judged.add(node)
+        # A reduction the CPU runs is no tile's.
+        if (
+            node.target in _REDUCTIONS
+            and unit_of(node, config).unit != VECTOR_UNIT
+        ):
+            return False
+        return not _over_last_dim(node) or search_tiling(node, tiler) is None
+
+    # A walk that rewrites nothing judges no new op.
+    while True:
+        count = len(judged)
+        decompose_unsupported_ops(model, sweeps, unfoldable)
+        if len(judged) == count:
+            break
+    for weight in ones_weights:
+        if not weight.users:
+            model.graph.erase_node(weight)
+            delattr(model, weight.target)
 
 
 def supply_layer_norm_weights(model):
@@ -419,7 +556,11 @@ def supply_layer_norm_weights(model):
 
     Args:
         model: The graph module, rewritten in place.
+
+    Returns:
+        The ``get_attr`` nodes of the weights it made.
     """
+    weights = []
     for node in list(model.graph.nodes):
         if node.target is not aten.layer_norm.default:
             continue
@@ -436,17 +577,179 @@ def supply_layer_norm_weights(model):
             node.update_arg(2, weight)
         else:
             node.update_kwarg("weight", weight)
+        weights.append(weight)
+    return weights
+
+
+_SPMM_CSR = torch.ops.quantized_ops.spmm_csr.default
+
+
+def refuse_lone_spmm(model):
+    """Refuse an ``spmm_csr`` no GEMM took in as its CSR operands
+    (``fold_spmm_into_gemms``): the SpMM unit runs only beside the systolic
+    array's GEMM, adding its product into the GEMM's sums
+    (``map_matrix_operation``, ``toolchain/MatrixOps.h``).
+
+    Raises:
+        NotImplementedError: ``model`` holds such an ``spmm_csr``.
+    """
+    for spmm in model.graph.find_nodes(op="call_function", target=_SPMM_CSR):
+        raise NotImplementedError(
+            f"{spmm.name}: an spmm_csr not added to an MX GEMM on its "
+            "weight; the SpMM unit runs only beside the systolic array's "
+            "GEMM (map_matrix_operation, toolchain/MatrixOps.h)"
+        )
+
+
+# The ops whose tensor operand a vector fetch reads beside the stream,
+# broadcast (``stages.SIDE_BROADCAST_KINDS``).
+_SIDE_BROADCAST_OPS = (
+    aten.add.Tensor,
+    aten.sub.Tensor,
+    aten.mul.Tensor,
+    aten.div.Tensor,
+)
+
+
+def store_short_row_repeats(model, config):
+    """Have each vector op read a broadcast operand a fetch cannot repeat
+    stored repeated to whole vectors (``stages.stored_repeat``).
+
+    A fetch repeats whole vectors of consecutive elements, so an
+    operand broadcast across a dim with a run of moving elements inside it
+    that is not whole vectors is read wrong.  The op then reads the
+    operand through an ``expand`` to the copies that make the run whole
+    vectors, the op's operands and result viewed with the dim split: for
+    ``x [4, 32] * s [32]`` over 64 lanes, ``x`` viewed ``[2, 2, 32]`` times
+    ``s`` expanded to ``[1, 2, 32]``, viewed back to ``[4, 32]``.  The
+    expand repeats a short run itself, so no kernel reads it
+    (``stages.short_row_repeat``): it is stored before the kernel that
+    reads it, and priced as the copy it is.
+
+    Args:
+        model: The graph module, rewritten in place.
+        config: The ``AcceleratorConfig``; a vector holds its
+            ``vector_lanes`` elements.
+    """
+    graph = model.graph
+    for node in list(graph.nodes):
+        if node.target not in _SIDE_BROADCAST_OPS:
+            continue
+        if unit_of(node, config).unit != VECTOR_UNIT:
+            continue
+        shape = tuple(node.value.shape)
+        for operand in node.args[:2]:
+            if not isinstance(operand, torch.fx.Node):
+                continue
+            source = operand
+            if source.target is aten.expand.default:
+                source = source.args[0]
+            value = getattr(source, "value", None)
+            if not isinstance(value, torch.Tensor) or value.numel() == 1:
+                continue
+            plan = stored_repeat(tuple(value.shape), shape, config.vector_lanes)
+            if plan is not None:
+                _read_stored_repeat(model, node, operand, source, plan)
+                break
+    graph.lint()
+    model.recompile()
+
+
+def _read_stored_repeat(model, node, operand, source, plan):
+    """Have ``node`` read ``operand``, a broadcast of ``source``, through
+    the stored repeat ``plan`` (``stages.stored_repeat``): it computes on
+    the split dims, and its readers read it viewed back."""
+    graph = model.graph
+    split, viewed, stored, copied = plan
+    shape = list(node.value.shape)
+
+    def make(target, args, like):
+        made = graph.call_function(target, args)
+        propagate_shape(made, model)
+        made.meta["dtype"] = like.meta.get("dtype")
+        return made
+
+    def in_split(value_shape):
+        # The value's dims in the split dims: a split dim of one element
+        # stays one element in both its parts.
+        aligned = [1] * (len(shape) - len(value_shape)) + list(value_shape)
+        sizes, position = [], 0
+        for size, full in zip(aligned, shape):
+            parts = []
+            product = 1
+            while product < full or not parts:
+                parts.append(split[position])
+                product *= split[position]
+                position += 1
+            sizes += parts if size == full else [1] * len(parts)
+        return sizes
+
+    tensors = [
+        argument
+        for argument in node.args
+        if argument is not operand
+        and isinstance(getattr(argument, "value", None), torch.Tensor)
+    ]
+    shapes = [in_split(tuple(t.value.shape)) for t in tensors] + [stored]
+    # A split adds a dim; the stored run and what reads it beside it then
+    # fold into one dim when every operand is whole or one element along
+    # all of them, so the op has no more dims than it had.
+    folds = len(split) > len(shape) and all(
+        all(d == 1 for d in s[copied:]) or s[copied:] == split[copied:]
+        for s in shapes
+    )
+
+    def fold(sizes):
+        if not folds:
+            return sizes
+        return sizes[:copied] + [math.prod(sizes[copied:])]
+
+    with graph.inserting_before(node):
+        args = []
+        for argument in node.args:
+            if argument is operand:
+                viewed_source = make(
+                    aten.reshape.default, (source, viewed), source
+                )
+                expanded = make(
+                    aten.expand.default, (viewed_source, stored), source
+                )
+                if fold(stored) != stored:
+                    expanded = make(
+                        aten.reshape.default, (expanded, fold(stored)), source
+                    )
+                args.append(expanded)
+            elif argument in tensors:
+                sizes = fold(in_split(tuple(argument.value.shape)))
+                args.append(
+                    make(aten.reshape.default, (argument, sizes), argument)
+                )
+            else:
+                args.append(argument)
+    node.args = tuple(args)
+    propagate_shape(node, model)
+    with graph.inserting_after(node):
+        result = make(aten.reshape.default, (node, shape), node)
+    node.replace_all_uses_with(result, delete_user_cb=lambda u: u is not result)
+    if operand.target is aten.expand.default and not operand.users:
+        graph.erase_node(operand)
 
 
 def rewrite_for_vector_unit(model, config):
-    """Voyager's own rewrite of the graph (``Backend.transform``): the
-    softmaxes the vector unit cannot run as one op split into sweeps
-    (``split_unfoldable_softmaxes``), and every layer norm given the weight
-    the toolchain reads (``supply_layer_norm_weights``).
+    """Voyager's own rewrite of the graph (``Backend.transform``): an
+    ``spmm_csr`` left apart from a GEMM refused (``refuse_lone_spmm``),
+    every layer norm given the weight the toolchain reads
+    (``supply_layer_norm_weights``), then the softmaxes and norms the
+    vector unit cannot run as one op split into sweeps
+    (``split_unfoldable_row_reductions``), and each broadcast operand no
+    fetch repeats read stored repeated to whole vectors
+    (``store_short_row_repeats``).
 
     Args:
         model: The graph module, rewritten in place.
         config: The ``AcceleratorConfig``.
     """
-    split_unfoldable_softmaxes(model, config)
-    supply_layer_norm_weights(model)
+    refuse_lone_spmm(model)
+    ones_weights = supply_layer_norm_weights(model)
+    split_unfoldable_row_reductions(model, config, ones_weights)
+    store_short_row_repeats(model, config)

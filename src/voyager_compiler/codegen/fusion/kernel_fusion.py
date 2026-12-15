@@ -65,8 +65,8 @@ from voyager_compiler.codegen.node_info import (
     op_name,
     reads_before_write,
     repeated_dims,
+    stored_bytes,
     swaps_last_two_dims,
-    tensor_bytes,
     weight_is_ck,
     writes_transposed,
 )
@@ -115,6 +115,7 @@ DEFAULT_BENCHMARK_FUSION = True
 MAX_COPIED_OPS = 30
 MAX_COPY_READERS = 4
 
+_CLONE = torch.ops.aten.clone.default
 _COND = torch.ops.higher_order.cond
 _COPY = torch.ops.aten.copy_.default
 _OUTLIER_QUANTIZE = torch.ops.quantized_ops.quantize_mx_outlier.default
@@ -325,7 +326,7 @@ class _BuiltCopies:
         merged: Each reader merged with its copies, in ``readers``' order;
             shorter when a check refused one.
         host: The ``Cost`` of the host ops the copies leave outside every
-            kernel (``host_copy_cost``).
+            kernel (``_host_copy_cost``).
     """
 
     producer: "_Kernel"
@@ -526,6 +527,13 @@ def _chain_key(chain):
     )
 
 
+def _host_copy_cost(nodes, model):
+    """What do the host ops among ``nodes`` cost, as a ``Cost``: what each
+    costs the target when it stays outside every kernel
+    (``RuntimeModel.host_copy_cost``), summed."""
+    return _summed_cost([model.host_copy_cost(node) for node in nodes])
+
+
 def _loaded_bytes(node, paths):
     """How many bytes of ``node``'s tensors does a kernel reading it along
     ``paths`` (each the connectors from ``node`` to one of its readers)
@@ -533,7 +541,7 @@ def _loaded_bytes(node, paths):
     path's last slice cuts; all of them when a path reads through no
     slice.  A strided slice counts its own bytes, once however many paths
     read it."""
-    size = tensor_bytes(node)
+    size = stored_bytes(node)
     runs, strided = {}, set()
     for path in paths:
         windows = [connector for connector in path if is_window(connector)]
@@ -549,13 +557,13 @@ def _loaded_bytes(node, paths):
         runs.setdefault((source, dim), []).append(
             (start, start + window.shape[dim])
         )
-    loaded = sum(map(tensor_bytes, strided))
+    loaded = sum(map(stored_bytes, strided))
     for (source, dim), spans in runs.items():
         covered, reached = 0, 0
         for start, end in sorted(spans):
             covered += max(end - max(start, reached), 0)
             reached = max(reached, end)
-        loaded += tensor_bytes(source) * covered // source.shape[dim]
+        loaded += stored_bytes(source) * covered // source.shape[dim]
     return min(loaded, size)
 
 
@@ -709,8 +717,6 @@ def _split_parts(linear, copied):
     interleave."""
     if STACKED_LINEARS_META in linear.meta:
         return None
-    if _result_feature_dim(linear) != -1:
-        return None
     whole, _ = _parts_of(linear)
     if whole is None:
         return None
@@ -816,13 +822,6 @@ def _siblings(first, second, nodes):
             or len(stored[0][1]) % 2 != len(stored[1][1]) % 2
         ):
             return False
-        if role == "weight":
-            dim = _operand_feature_dim(first, role)
-            shapes = [list(operand.value.shape) for operand in operands]
-            for shape in shapes:
-                del shape[dim]
-            if shapes[0] != shapes[1]:
-                return False
     return True
 
 
@@ -1116,6 +1115,10 @@ class _Grouping:
         # (``_judged_copy``), by the nodes of the producer and of each
         # reader and the paths it reads through.
         self.judged_copies = {}
+        # What taking a part of a chain of moves adds to a kernel's cost,
+        # by the kernel's and the part's nodes and what they read
+        # (``_taken_part_cost``).
+        self.part_takes = {}
         # Each kept copy of a pointwise producer whose readers read the
         # producer's value through views that keep its element order, by
         # its result -> that value (``_keep_copies``, ``_rejoin_copies``).
@@ -1128,8 +1131,6 @@ class _Grouping:
         for node in model.graph.nodes:
             kernel = is_kernel_node(node) or backend.is_kernel_move(node)
             if not kernel or "tile_result" in node.meta:
-                continue
-            if node.target is operator.getitem or _is_connector(node):
                 continue
             reason = unit_of(node).cpu_reason
             if reason is not None:
@@ -1533,8 +1534,6 @@ class _Grouping:
         (``_legal_trial``), which is recorded.  Returns whether it took
         any."""
         new = [n for n in taken if n not in self.kernel_of]
-        if not new:
-            return False
         nodes = sorted(set(kernel.nodes) | set(new), key=self.order.__getitem__)
         views = tuple(node.name for node in new)
         trial, failure = self._legal_trial(nodes)
@@ -1551,10 +1550,6 @@ class _Grouping:
             kernel.searched,
             kernel.refused,
         )
-        if kernel.without_views is not None:
-            # Views taken before and not yet searched join these.
-            state, earlier = kernel.without_views
-            new = earlier + new
         kernel.without_views = (state, new)
         kernel.nodes, kernel.trial, kernel.searched = nodes, trial, False
         for node in new:
@@ -1784,7 +1779,7 @@ class _Grouping:
 
         for node, kernel in list(self.kernel_of.items()):
             everyone = self._all_readers(node)
-            size = tensor_bytes(node)
+            size = stored_bytes(node)
             paths = self._through_connectors(node)
             readers = {
                 other: path
@@ -1839,7 +1834,7 @@ class _Grouping:
                 for reader, path in self._reading_kernels(node).items()
                 if reader is not producer
             ]
-            size = tensor_bytes(node)
+            size = stored_bytes(node)
             paths = {}
             for reader, path in self._through_connectors(node):
                 paths.setdefault(self.kernel_of[reader], []).append(path)
@@ -1894,26 +1889,36 @@ class _Grouping:
         path leaves them and comes back.  A kernel on the path is one node:
         it is reached through any member and left through every member's
         users; a node of ``given_back``, which its kernel gives to the host,
-        is a node of its own.  A view of a kernel's input (and of the
-        merge's) is no result of it: the commit gives its other readers a
-        copy of it (``_read_input_views_outside``).  No node is passed by
-        for standing after ``nodes``: a path may enter a kernel through a
-        late member and leave it through an early one."""
+        is a node of its own.  So is a view of a kernel's input (and of the
+        merge's), no result of the kernel: the commit gives its other
+        readers a copy of it (``_read_input_views_outside``), which reads
+        that input.  No node is passed by for standing after ``nodes``: a
+        path may enter a kernel through a late member and leave it through
+        an early one."""
         inside = set(nodes)
         outside = set(given_back)
+        held_by = {}
+
+        def held(kernel):
+            if kernel not in held_by:
+                held_by[kernel] = set(kernel.nodes) - outside
+            return held_by[kernel]
 
         def kernel_of(node):
-            return None if node in outside else self.kernel_of.get(node)
+            kernel = None if node in outside else self.kernel_of.get(node)
+            if kernel is None or _view_of_group_input(node, held(kernel)):
+                return None
+            return kernel
 
         def members_of(node):
             kernel = kernel_of(node)
             if kernel is None:
                 return [node]
-            held = set(kernel.nodes) - outside
             return [
                 n
                 for n in kernel.nodes
-                if n in held and not _view_of_group_input(n, held)
+                if n in held(kernel)
+                and not _view_of_group_input(n, held(kernel))
             ]
 
         def users_of(node):
@@ -2170,14 +2175,14 @@ class _Grouping:
                 continue
             for part, piece in zip(stack.parts, pieces):
                 if isinstance(piece, Node):
-                    copies.append(tensor_bytes(piece))
+                    copies.append(stored_bytes(piece))
                 elif piece is not None:
                     stored = part.dtypes.get(role) or piece.dtype
                     copies.append(piece.numel() * dtype_byte_size(stored))
         if stack.block is not None:
             inside = self._parts_read_inside(stack, nodes)
             copies += [
-                tensor_bytes(part.result)
+                stored_bytes(part.result)
                 for index, part in enumerate(stack.parts)
                 if index not in inside
             ]
@@ -2216,26 +2221,28 @@ class _Grouping:
             linear, views, chain = _emit_stack(
                 graph, stack, lambda node: node, constant, everything
             )
-        # Each copy of an old part's view gets a copy of the new view.
+        # Each copy of an old part's view gets a copy of the new view, each
+        # node written after the one before it (``inserting_after`` puts
+        # every node of one block right after its anchor, in reverse).
         copy_of_end, made = {}, list(chain)
-        with graph.inserting_after(chain[-1]):
-            for end, index in ends.items():
-                if end is stack.parts[index].result:
-                    continue
-                path, node = [], views[index]
-                while node is not linear:
-                    path.append(node)
-                    node = node.args[0]
-                remap = {}
-                for node in reversed(path):
+        for end, index in ends.items():
+            if end is stack.parts[index].result:
+                continue
+            path, node = [], views[index]
+            while node is not linear:
+                path.append(node)
+                node = node.args[0]
+            remap = {}
+            for node in reversed(path):
+                with graph.inserting_after(made[-1]):
                     copy = graph.node_copy(
                         node, lambda arg: remap.get(arg, arg)
                     )
-                    set_node_value(copy, node.value)
-                    self.copied[copy] = node
-                    remap[node] = copy
-                    made.append(copy)
-                copy_of_end[end] = remap[views[index]]
+                set_node_value(copy, node.value)
+                self.copied[copy] = node
+                remap[node] = copy
+                made.append(copy)
+            copy_of_end[end] = remap[views[index]]
         self._move_readers_behind(stack, made[-1])
         # A transpose the stack replaces is erased with it.
         old_operands = [
@@ -2296,8 +2303,8 @@ class _Grouping:
         """Have ``kernel``, which holds views of a stacked part (merge
         connectors, or moves its load does), take ``taken``, the views of the
         new stack it reads, in place of ``replaced``, the views the new stack
-        replaced, and plan it again; so too the state it returns to without
-        the views it took since its last search (``without_views``).
+        replaced, and plan it again.  Every take is settled by then
+        (``without_views`` is ``None``).
 
         Raises:
             NotImplementedError: The group so rewritten has no iteration
@@ -2328,11 +2335,6 @@ class _Grouping:
         kernel.result, kernel.searched, kernel.refused = None, False, None
         for node in taken:
             self.kernel_of[node] = kernel
-        if kernel.without_views is not None:
-            (nodes, *_), views = kernel.without_views
-            nodes = swapped(nodes)
-            state = (nodes, planned(nodes), None, False, None)
-            kernel.without_views = (state, swapped(views))
 
     def _store_windows(self, linear, parts, block):
         """Record where each part's constant operands sit in the stacked
@@ -2673,7 +2675,7 @@ class _Grouping:
         (``_judged_copy``), is priced with the other kernels the options
         take left apart and with each host op another option's merged kernel
         holds (a connector no kernel holds yet) that it leaves to the host, a
-        DRAM copy (``host_copy_cost``), so every option prices the same ops.
+        DRAM copy (``_host_copy_cost``), so every option prices the same ops.
         The tile search's rule chooses among them, each option compared with
         the fastest over the parts on which the two differ, so a kernel
         neither changes does not widen the tolerance.  The
@@ -2811,8 +2813,9 @@ class _Grouping:
         answer is kept while the producer's and the readers' nodes stand.
 
         Returns:
-            ``(merged, costs, host)``: each reader merged with its copies,
-            what each costs and the ``Cost`` of the host ops the copies
+            ``(merged, settled, host)``: each reader merged with its copies,
+            what each costs with the moves it leaves outside it
+            (``_settled``) and the ``Cost`` of the host ops the copies
             leave; ``None``, with the refusal recorded, when a check or the
             merge rule refuses the copy.
         """
@@ -2831,8 +2834,8 @@ class _Grouping:
                 )
             kept = None
             if failure is None:
-                costs = [kernel.result.cost for kernel in built.merged]
-                kept = (built.merged, costs, built.host)
+                settled = [self._settled(kernel) for kernel in built.merged]
+                kept = (built.merged, settled, built.host)
             self._drop_copies(built)
             if failure is not None:
                 self._refuse_copy(producer, readers, *failure)
@@ -2844,22 +2847,27 @@ class _Grouping:
         as ``kept`` (``_judged_copy``), priced with the other kernels of
         ``involved`` left apart and the ``host_ops`` it leaves to the host
         (priced with the kernels as they stand, which the model holds while
-        options are priced), each a part of its price, and the copies' host
-        ops charged to the first reader; an infinite price when one of the
+        options are priced), each a part of its price, every kernel with the
+        moves it leaves outside it (``_settled``), and the copies' host ops
+        charged to the first reader; an infinite price when one of the
         kernels left apart fits no tiling."""
         producer, _, readers = candidate
-        merged, costs, host = kept
-        parts = dict(zip(merged, costs))
-        parts[merged[0]] = _summed_cost([costs[0], host])
+        merged, settled, host = kept
+        parts = {}
+        for kernel, (cost, left) in zip(merged, settled):
+            parts[kernel] = cost
+            parts.update(left)
+        parts[merged[0]] = _summed_cost([parts[merged[0]], host])
         parts.update(self._left_ops_parts(host_ops, {}))
         for kernel in involved:
             if kernel is producer or kernel in readers:
                 continue
-            result = self.search(kernel)
-            if result is None:
+            prices = self._settled(kernel)
+            if prices is None:
                 infinite = Cost(math.inf, math.inf)
                 return _PricedCopy(candidate, infinite, {merged[0]: infinite})
-            parts[kernel] = result.cost
+            parts[kernel] = prices[0]
+            parts.update(prices[1])
         return _PricedCopy(candidate, _summed_cost(parts.values()), parts)
 
     def _judged_merges(self, options, connectors_of):
@@ -2869,7 +2877,8 @@ class _Grouping:
         option a check refused before is not built again; one refused now is
         built and judged again with parts of the moves its kernels' loads
         took given back, the longest kept first, until one stays
-        (``_without_takes``)."""
+        (``_without_takes``); a candidate one of whose versions stays is no
+        refused option, so it is built again whenever it is an option."""
         before = {taken for taken in options if taken in self.refused}
         built = {
             taken: (
@@ -2896,6 +2905,7 @@ class _Grouping:
             for taken, merged in self._judged(again).items():
                 if merged is not None:
                     built[taken] = merged
+                    self.refused.discard(taken)
                     del pending[taken]
         return built
 
@@ -2924,15 +2934,18 @@ class _Grouping:
     def _priced_merge(self, merged, taken, involved, host_ops):
         """``merged``, which takes the kernels ``taken``, priced with the
         other kernels of ``involved`` left apart and the ``host_ops`` it
-        leaves to the host, each a part of its price; an infinite price
-        when one of the kernels fits no tiling, since it cannot be left
-        apart."""
+        leaves to the host, each a part of its price, every kernel with the
+        moves it leaves outside it (``_settled``); an infinite price when
+        one of the kernels fits no tiling, since it cannot be left apart."""
         kernels = [merged] + [k for k in involved if k not in taken]
-        results = {kernel: self.search(kernel) for kernel in kernels}
-        if any(result is None for result in results.values()):
+        settled = {kernel: self._settled(kernel) for kernel in kernels}
+        if any(prices is None for prices in settled.values()):
             infinite = Cost(math.inf, math.inf)
             return _PricedMerge(merged, infinite, {merged: infinite})
-        parts = {kernel: result.cost for kernel, result in results.items()}
+        parts = {}
+        for kernel, (cost, host) in settled.items():
+            parts[kernel] = cost
+            parts.update(host)
         parts[merged] = self._with_given_back(parts[merged], merged)
         parts.update(
             self._left_ops_parts(host_ops, dict.fromkeys(taken, merged))
@@ -2946,9 +2959,10 @@ class _Grouping:
         cost of the first kernel it offers the cat to that takes it, each
         kernel ``standing_for`` maps being that one in the option, with the
         moves on its pieces that read nothing else (``_pieces_moves``),
-        which that kernel's loads then take (``_take_views``); any other
-        op, or a cat no kernel takes with them, its host copy
-        (``host_copy_cost``).  An op that costs nothing is no part."""
+        which that kernel's loads then take (``_take_views``), and the moves
+        the kernel then leaves outside it (``_settled``); any other op, or a
+        cat no kernel takes with them, its host copy (``_host_copy_cost``).
+        An op that costs nothing is no part."""
         parts, taken = {}, set()
         cats = [node for node in host_ops if node.target is _CAT]
         for cat in cats:
@@ -2957,25 +2971,27 @@ class _Grouping:
                 (standing_for.get(kernel, kernel), [*path, *moves])
                 for kernel, path in self._cat_offers(cat)
             )
-            cost = next(
+            priced = next(
                 (
-                    cost
-                    for cost in (
+                    priced
+                    for priced in (
                         self._cat_take_cost(cat, *offer) for offer in offers
                     )
-                    if cost is not None
+                    if priced is not None
                 ),
                 None,
             )
-            if cost is None:
+            if priced is None:
                 continue
+            cost, host = priced
             taken.update([cat, *moves])
+            parts.update(host)
             if cost.latency or cost.dram_bytes:
                 parts[cat] = cost
         for node in host_ops:
             if node in taken:
                 continue
-            cost = self.tiler.model.host_copy_cost([node])
+            cost = self.tiler.model.host_copy_cost(node)
             if cost.latency or cost.dram_bytes:
                 parts[node] = cost
         return parts
@@ -2998,21 +3014,82 @@ class _Grouping:
         return moves
 
     def _cat_take_cost(self, cat, kernel, path):
-        """How much more ``kernel`` costs with ``cat`` and the connectors
-        ``path`` taken (``_cat_taken``): its whole cost with them when it has
-        no tiling without them; ``None`` when it does not take them."""
+        """What ``kernel`` with ``cat`` and the connectors ``path`` taken
+        (``_cat_taken``) adds, each with the moves it leaves outside it
+        (``_settled``): ``(cost, host)``, the change in the kernel's cost,
+        its whole cost with them when it has no tiling without them, and the
+        host copies of the moves it then leaves by node; ``None`` when it
+        does not take them."""
         taken, failure = self._cat_taken(cat, kernel, path)
         if failure is not None:
             return None
-        after = taken.result.cost
-        before = self.search(kernel)
+        after, host = self._settled(taken)
+        before = self._settled(kernel)
         if before is None:
             # Only with the cat does the kernel have a tiling.
-            return after
-        return Cost(
-            after.latency - before.cost.latency,
-            after.dram_bytes - before.cost.dram_bytes,
+            return after, host
+        cost = Cost(
+            after.latency - before[0].latency,
+            after.dram_bytes - before[0].dram_bytes,
         )
+        return cost, host
+
+    def _settled(self, kernel):
+        """``kernel``'s price with the moves it leaves outside it, as
+        ``(cost, host)``; ``None`` when it fits no tiling.
+
+        Each chain no kernel holds on a value it loads (``_loaded_moves``)
+        is settled as its loads will take it (``_take_moves``): the longest
+        part not tried yet for the same readers and members (``untaken``)
+        that the take rule keeps (``_taken_part_cost``) is taken, its change
+        in the kernel's cost added to ``cost``; the moves ahead of it, or
+        the whole chain when no part is kept, stay on the host, each one's
+        host copy (``_host_copy_cost``) in ``host`` by node, so a move
+        several kernels leave is charged once.
+        """
+        result = self.search(kernel)
+        if result is None:
+            return None
+        cost, host = result.cost, {}
+        inside = set(kernel.nodes)
+        members = frozenset(kernel.members)
+        for chain in self._loaded_moves(kernel):
+            readers = frozenset(u for u in chain[-1].users if u in inside)
+            left = chain
+            for start in _take_starts(chain):
+                part = chain[start:]
+                if (part[0], part[-1], readers, members) in self.untaken:
+                    continue
+                added = self._taken_part_cost(kernel, part)
+                if added is not None:
+                    cost = _summed_cost([cost, added])
+                    left = chain[:start]
+                    break
+            for node in left:
+                moved = self.tiler.model.host_copy_cost(node)
+                if moved.latency or moved.dram_bytes:
+                    host[node] = moved
+        return cost, host
+
+    def _taken_part_cost(self, kernel, part):
+        """What taking ``part``, views and moves no kernel holds behind a
+        value ``kernel`` loads, adds to ``kernel``'s cost when the take
+        rule keeps it (``_kept_take_cost``), each move another node also
+        reads copied for the kernel (``_copied_for``) and joined again
+        after; ``None`` when it does not.  Each answer is kept while the
+        nodes of ``kernel`` and ``part`` read what they read."""
+        nodes = (*kernel.nodes, *part)
+        key = (
+            tuple(kernel.nodes),
+            tuple(part),
+            tuple(repr(node.args) for node in nodes),
+        )
+        if key not in self.part_takes:
+            own, copies = self._copied_for(kernel, part)
+            self.part_takes[key] = self._kept_take_cost(kernel, own)
+            for original, copy in reversed(copies):
+                self._join_copy(copy, original)
+        return self.part_takes[key]
 
     def _merged(self, kernels, connectors):
         """``kernels`` merged through ``connectors`` (``candidates``) when
@@ -3342,7 +3419,7 @@ class _Grouping:
 
         It needs a tiling that fits.  A take is then ruled as a merge of the
         host ops into the kernel: ``before`` with the DRAM copies of
-        ``taken`` charged to them (``host_copy_cost``) is what a refusal
+        ``taken`` charged to them (``_host_copy_cost``) is what a refusal
         leaves, compared by the merge rule (``_merge_rule``) when merges
         are priced, else by the DRAM rule.  With a kernel of ``before``
         that has no tiling, the take stays.
@@ -3354,7 +3431,7 @@ class _Grouping:
             return None
         apart = _summed_cost(
             [apart.result.cost for apart in before]
-            + [self.tiler.model.host_copy_cost(taken)]
+            + [_host_copy_cost(taken, self.tiler.model)]
         )
         if self.benchmark:
             return self._merge_rule(kernel.result.cost, apart, None)
@@ -3375,7 +3452,7 @@ class _Grouping:
         cannot stay.  Each kernel's bytes are its tiling's, all its passes
         included, plus each copy a stack causes written and read
         (``_Kernel.copies``); ``host_bytes``, what host ops made for
-        ``merged`` move (``host_copy_cost``), are charged to it too."""
+        ``merged`` move (``_host_copy_cost``), are charged to it too."""
         prefetch_tilings(self._prepared(merged + apart), self.tiler)
         results = [self.search(kernel) for kernel in apart]
         if any(result is None for result in results):
@@ -3425,20 +3502,22 @@ class _Grouping:
         changes in the stores of the sides' moves
         (``_stacked_store_charge``) are charged to it.  A version one of
         whose kernels fits no tiling is not compared with; with neither
-        left, the group stays.
+        left, the group stays.  Each version is priced with the moves it
+        leaves outside its kernels (``_cost_apart``, ``_settled``).
         """
         prefetch_tilings(self._prepared(self._compared(kernel)), self.tiler)
         unfit = self._fit_refusal(kernel)
         if unfit is not None:
             return unfit
-        result = kernel.result
-        sides = self._cost_apart(self._merged_from(kernel))
-        originals = self._cost_apart(kernel.originals)
+        sides = self._cost_apart(self._merged_from(kernel), kernel)
+        originals = self._cost_apart(kernel.originals, kernel)
         apart = [cost for cost in (sides, originals) if cost is not None]
         if not apart:
             return None
         kernel.apart = min(cost.latency for cost in apart)
-        latency, dram_bytes = result.cost.latency, result.cost.dram_bytes
+        settled, host = self._settled(kernel)
+        settled = _summed_cost([settled, *host.values()])
+        latency, dram_bytes = settled.latency, settled.dram_bytes
         for size in kernel.copies:
             # Each copy a stack causes is one DMA out of DRAM and one in.
             latency += 2 * dram_cycles(size, self.tiler.config)
@@ -3457,11 +3536,8 @@ class _Grouping:
         stacked linear stores its parts as one tensor, which may not hold
         the moves a part's own store would.  Only the longest part of each
         chain that ends at a move, and that no cat ``take_host_cats`` has yet
-        to offer reads (``_read_by_unoffered_cat``), is priced; a target
-        whose store moves no data charges nothing."""
+        to offer reads (``_read_by_unoffered_cat``), is priced."""
         charge = Cost(0, 0)
-        if not self.tiler.model.moving_stores:
-            return charge
         members = set(merged.nodes)
         for side in self._merged_from(merged):
             for chains in self._stored_moves(side):
@@ -3497,22 +3573,31 @@ class _Grouping:
     def _stored_part_cost(self, kernel, part):
         """What storing ``kernel``'s value through ``part``, views and
         moves behind it, adds to ``kernel``'s cost: the change in its cost
-        with ``part`` taken into its store, when it has a pass list and a
-        tiling with it and the take rule keeps it (``_take_refusal``);
-        else the host copies of ``part`` (``host_copy_cost``)."""
-        host = self.tiler.model.host_copy_cost(part)
+        with ``part`` taken into its store when the take rule keeps it
+        (``_kept_take_cost``); else the host copies of ``part``
+        (``_host_copy_cost``)."""
+        added = self._kept_take_cost(kernel, part)
+        if added is None:
+            return _host_copy_cost(part, self.tiler.model)
+        return added
+
+    def _kept_take_cost(self, kernel, part):
+        """The change in ``kernel``'s cost with ``part``, views and moves
+        no kernel holds, taken, when it has a pass list and a tiling with
+        them and the take rule keeps them (``_take_refusal``); ``None``
+        otherwise."""
         before = self.search(kernel)
         if before is None:
-            return host
+            return None
         nodes = sorted(
             set(kernel.nodes) | set(part), key=self.order.__getitem__
         )
         trial, failure = self._legal_trial(nodes, kernel.stack)
         if failure is not None:
-            return host
+            return None
         taken = _Kernel(nodes, trial=trial)
         if self._take_refusal(taken, [kernel], part) is not None:
-            return host
+            return None
         return Cost(
             taken.result.cost.latency - before.cost.latency,
             taken.result.cost.dram_bytes - before.cost.dram_bytes,
@@ -3520,7 +3605,7 @@ class _Grouping:
 
     def _with_given_back(self, cost, kernel):
         """``cost`` with the host copies of the moves merged ``kernel``
-        gives back (``_Kernel.given_back``) added (``host_copy_cost``).  A
+        gives back (``_Kernel.given_back``) added (``_host_copy_cost``).  A
         copy of a move no kernel holds (``copied``) adds none: it joins
         that move at the commit (``_join_untaken_copies``)."""
         added = [
@@ -3528,17 +3613,23 @@ class _Grouping:
             for node in kernel.given_back
             if node not in self.copied or self.copied[node] in self.kernel_of
         ]
-        return _summed_cost([cost, self.tiler.model.host_copy_cost(added)])
+        return _summed_cost([cost, _host_copy_cost(added, self.tiler.model)])
 
-    def _cost_apart(self, kernels):
-        """What do ``kernels`` cost run one after another, each with the
-        tiling its own search found?  ``None`` when one of them fits no
-        tiling: that version cannot be built, so a group is not compared
-        with it."""
-        results = [self.search(kernel) for kernel in kernels]
-        if any(result is None for result in results):
+    def _cost_apart(self, kernels, merged):
+        """What do ``kernels`` cost in place of ``merged``, run one after
+        another, each with the tiling its own search found
+        (``_plan_total``), with each node of ``merged`` that no kernel
+        holds left to the host?  ``None`` when one of them fits no tiling:
+        that version cannot be built, so a group is not compared with it."""
+        if any(self.search(kernel) is None for kernel in kernels):
             return None
-        return _summed_cost([result.cost for result in results])
+        left = [
+            node
+            for node in merged.nodes
+            if node not in self.kernel_of
+            and node.target is not operator.getitem
+        ]
+        return self._plan_total(kernels, left)
 
     def _merge_rule(self, merged, sides, originals):
         """Why do kernels that cost ``merged`` as one not stay merged?
@@ -3688,10 +3779,12 @@ class _Grouping:
         A pointwise op commutes with a view that moves or picks elements:
         a permute, a view or reshape, a slice, an expand, a unit select.  It
         does not commute with a connector of ``_NOT_COMMUTING_VIEWS`` (a
-        ``cat``, an ``as_strided``, a ``getitem``), on the readers' paths or
-        inside the producer, where the views are pushed through its
-        connectors; a ``cat`` ends a reader's path instead
-        (``_copy_reads``), so none is on one.
+        ``cat``, an ``as_strided``, a ``getitem``) inside the producer,
+        where the views are pushed through its connectors.  None is on a
+        reader's path: a ``cat`` ends the path (``_copy_reads``), the
+        transform restates every ``as_strided`` as views
+        (``restate_as_strided``), and a ``getitem`` picks a result of an op
+        of several, which no node of a path is.
         Only an ATen op's operands broadcast by position, so only ATen ops are
         taken behind a view, and a per-tensor quantize or dequantize
         (``is_per_tensor_qdq``), which takes it onto its input alone: any
@@ -3710,12 +3803,6 @@ class _Grouping:
         )
         if not views:
             return None
-        for view in views:
-            if view.target in _NOT_COMMUTING_VIEWS:
-                return (
-                    f"{view.name} ({op_name(view)}) reads {value.name}: a "
-                    "pointwise op does not commute with it"
-                )
         for node in producer.nodes:
             if node.target in _NOT_COMMUTING_VIEWS:
                 return (
@@ -3868,7 +3955,7 @@ class _Grouping:
                 ],
             )
         ]
-        built.host = self.tiler.model.host_copy_cost(unloaded)
+        built.host = _host_copy_cost(unloaded, self.tiler.model)
         return built, None
 
     def _drop_copies(self, built):
@@ -3923,7 +4010,7 @@ class _Grouping:
         does not stay, by fit or by the merge rule against ``producer`` and
         ``readers`` apart, as ``(check, detail)``; ``None`` when it stays.
         ``host``, the ``Cost`` of the copies' host ops
-        (``host_copy_cost``), is charged to ``merged``.  One pool searches
+        (``_host_copy_cost``), is charged to ``merged``.  One pool searches
         the kernels apart and merged."""
         searched = [producer, *readers, *merged]
         prefetch_tilings(self._prepared(searched), self.tiler)
@@ -3936,10 +4023,22 @@ class _Grouping:
             return "fit", no_tiling_reason(unfit[0].refused)
         for kernel, reader in zip(merged, apart[1:]):
             kernel.apart = apart[0].cost.latency + reader.cost.latency
-        merged_cost = _summed_cost([result.cost for result in results] + [host])
+        merged_cost = _summed_cost([self._plan_total(merged), host])
         # The producer and the readers are the kernels a refusal leaves.
-        apart_cost = _summed_cost([result.cost for result in apart])
+        apart_cost = self._plan_total([producer, *readers])
         return self._merge_rule(merged_cost, apart_cost, None)
+
+    def _plan_total(self, kernels, left=()):
+        """What ``kernels``, each of which has a tiling, cost run one after
+        another: each with the moves it leaves outside it (``_settled``),
+        and the ops ``left`` they leave to the host (``_left_ops_parts``),
+        a move several of them leave charged once."""
+        settled = [self._settled(kernel) for kernel in kernels]
+        host = {}
+        for _, moved in settled:
+            host.update(moved)
+        host.update(self._left_ops_parts(left, {}))
+        return _summed_cost([cost for cost, _ in settled] + [*host.values()])
 
     def _duplicate(self, producer, value, path, sites, position):
         """Copy ``producer`` into the model behind it, as a kernel of its
@@ -4049,11 +4148,6 @@ class _Grouping:
                 # the views after it, as a connector is.  A pad of a value
                 # the producer computes is not: the copy would compute on
                 # the fill (refused by ``_behind_view_refusal``).
-                if _moves_computed_value(node, inside):
-                    raise RuntimeError(
-                        f"{node.name}: copying {producer.names} behind a "
-                        "view, through a pad of a value it computes"
-                    )
                 new = behind(node.args[0], (node,) + views)
             else:
                 # A per-tensor quantize or dequantize takes the views onto
@@ -4108,8 +4202,6 @@ class _Grouping:
         once, and the latest first, so a view is unread by the time its
         input is looked at."""
         for node in sorted(views, key=self.order.__getitem__, reverse=True):
-            if node.users:
-                continue
             # A view a reader's kernel took (a data move its load does)
             # leaves that kernel too.
             self._erase(node)
@@ -4169,8 +4261,6 @@ class _Grouping:
                 if node in self.kernel_of
             )
         )
-        if not kernels:
-            return "none of its nodes is in a kernel"
         if len(kernels) == 1 and not moves:
             return None
         rejected = len(self.record.rejected)
@@ -4260,22 +4350,28 @@ class _Grouping:
     def _replay_kernel(self, record, index):
         """Take recorded kernel ``record``; why it cannot be taken, or
         ``None`` when it was.  ``index`` finds a member by its ``(scope,
-        target, index)`` (``member_index``)."""
+        target, index)`` (``member_index``).
+
+        A recorded cat no kernel holds is taken as ``take_host_cats`` took
+        it, through the take's structural checks (``_cat_built``): by the
+        kernel's ops reading it, with the connectors on the way, or by the
+        kernel computing its pieces.  A member of the graph the kernel
+        holds no more once adopted is a take the replay does not restore:
+        the kernel, as merged, is left to the search."""
         tiling, reason = recorded_tiling(record)
         if tiling is None:
             return reason
-        nodes = []
+        nodes, cats, host = [], [], []
         for scope, target, position in record.members:
             node = index.get((scope, target, position))
             if node is None:
                 if target_name(target) in VIEW_OPS:
                     continue
                 return f"no {target} #{position} of {scope} in this graph"
+            if node not in self.kernel_of:
+                (cats if node.target is _CAT else host).append(node)
             # A flash attention is searched again: it joins no group.
-            if (
-                node in self.kernel_of
-                and self.kernel_of[node].attention is None
-            ):
+            elif self.kernel_of[node].attention is None:
                 nodes.append(node)
         if not nodes:
             return "none of its members is a kernel op of this graph"
@@ -4292,6 +4388,21 @@ class _Grouping:
         merged, reason = self._merged_as_recorded(kernels)
         if merged is None:
             return reason
+        for cat in cats:
+            if self.tiler.config.backend().unit_of(cat).unsupported_dtype:
+                return f"no unit takes the dtype of {cat.name}"
+            path = [
+                connector
+                for node, connectors in self._through_connectors(cat)
+                if node in merged.nodes
+                for connector in connectors
+            ]
+            merged, failure = self._cat_built(
+                cat, merged, list(dict.fromkeys(path))
+            )
+            if merged is None:
+                check, detail, _ = failure
+                return f"{cat.name}: {check}: {detail}"
         try:
             result = price_tiling(merged.trial, self.tiler, tiling)
         except CannotFuse as refusal:
@@ -4301,6 +4412,14 @@ class _Grouping:
         merged.result, merged.searched = result, True
         if merged not in kernels:
             self._adopt(merged)
+        # The views and moves the adoption's loads take (``_take_views``)
+        # are those the recording's took.
+        untaken = [n.name for n in host if self.kernel_of.get(n) is not merged]
+        if untaken:
+            # Not the kernel recorded: its tiling, merges and takes are the
+            # search's.
+            merged.searched = False
+            return f"{untaken} stay host ops: the replay takes none of them"
         self.pinned[merged] = tiling
         return None
 
@@ -4835,8 +4954,6 @@ class _Grouping:
         first = min(rewired)
         late = [node for node in part if node > first]
         before = first.prev
-        while before not in self.order:
-            before = before.prev
         low, high = self.order[before], self.order[first]
         for index, node in enumerate(late, 1):
             first.prepend(node)
@@ -5003,7 +5120,7 @@ class _Grouping:
         taken = _summed_cost([kernel.result.cost for kernel in after])
         apart = _summed_cost(
             [kernel.result.cost for kernel in before]
-            + [self.tiler.model.host_copy_cost(part)]
+            + [_host_copy_cost(part, self.tiler.model)]
         )
         if self.benchmark:
             return self._merge_rule(taken, apart, None)
@@ -5144,7 +5261,7 @@ class _Grouping:
         merged = _summed_cost([kernel.result.cost for kernel in taken])
         apart = _summed_cost(
             [reader.result.cost for reader in readers]
-            + [self.tiler.model.host_copy_cost(host)]
+            + [_host_copy_cost(host, self.tiler.model)]
         )
         if self.benchmark:
             refusal = self._merge_rule(merged, apart, None)
@@ -5165,8 +5282,29 @@ class _Grouping:
 
         Returns:
             ``(kernel, None)``, or ``(None, failure)`` with the
-            ``(check, detail, not_built)`` of the check or the take rule
-            (``_take_refusal``) that refuses the take.
+            ``(check, detail, not_built)`` of the check (``_cat_built``) or
+            the take rule (``_take_refusal``) that refuses the take.
+        """
+        kernel, failure = self._cat_built(cat, reader, path)
+        if failure is not None:
+            return None, failure
+        # Apart, the connectors the reader already holds are its load's
+        # moves, no host copies.
+        held = set(reader.nodes)
+        taken = [node for node in [cat, *path] if node not in held]
+        refusal = self._take_refusal(kernel, [reader], taken)
+        if refusal is not None:
+            return None, (*refusal, False)
+        return kernel, None
+
+    def _cat_built(self, cat, reader, path):
+        """``reader``, a kernel reading ``cat`` through the connectors
+        ``path`` or computing its pieces (``path`` empty), with them taken
+        when the structural checks of a take pass, not ruled.
+
+        Returns:
+            ``(kernel, None)``, or ``(None, failure)`` with the
+            ``(check, detail, not_built)`` of the check that refuses it.
         """
         nodes = set(reader.nodes) | {cat} | set(path)
         nodes = sorted(
@@ -5182,15 +5320,7 @@ class _Grouping:
         trial, failure = self._legal_trial(nodes)
         if failure is not None:
             return None, failure
-        kernel = _Kernel(nodes, trial=trial)
-        # Apart, the connectors the reader already holds are its load's
-        # moves, no host copies.
-        held = set(reader.nodes)
-        taken = [node for node in [cat, *path] if node not in held]
-        refusal = self._take_refusal(kernel, [reader], taken)
-        if refusal is not None:
-            return None, (*refusal, False)
-        return kernel, None
+        return _Kernel(nodes, trial=trial), None
 
     def _prepared(self, kernels):
         """``(node, op model)`` of each kernel that has a pass list, for
@@ -5334,10 +5464,8 @@ class _Grouping:
         graph = self.model.graph
         nodes = sorted(made, key=list(graph.nodes).index)
         # The made nodes stand right behind the call, where the group's last
-        # node stood, and ahead of the next node the grouping numbered.
+        # node stood, and ahead of the next node, which the grouping numbered.
         following = nodes[-1].next
-        while following not in self.order:
-            following = following.next
         start = self.order[kernel.nodes[-1]]
         step = (self.order[following] - start) / (len(nodes) + 1)
         for index, node in enumerate(nodes, 1):
@@ -5500,15 +5628,21 @@ def _view_of_group_input(node, inside):
 def _folded_buffers(model, cond):
     """Which buffers does cache fold ``cond`` write?  The targets of the
     ``get_attr`` operands its ``true`` branch writes in place
-    (``index_write``), the buffers ``_sink_cache_folds`` places it behind
-    every reader of."""
+    (``index_write``), directly or through a ``clone`` of the operand (a
+    user's ``torch.cond`` writing a buffer), the buffers
+    ``_sink_cache_folds`` places it behind every reader of."""
     true_graph = getattr(model, cond.args[1].target).graph
     placeholders = [n for n in true_graph.nodes if n.op == "placeholder"]
     written = set()
     for node in true_graph.nodes:
         write = index_write(node)
-        if write is not None and write[0] in placeholders:
-            operand = cond.args[3][placeholders.index(write[0])]
+        if write is None:
+            continue
+        base = write[0]
+        while base.target is _CLONE:
+            base = base.args[0]
+        if base in placeholders:
+            operand = cond.args[3][placeholders.index(base)]
             written.add(operand.target)
     return written
 
