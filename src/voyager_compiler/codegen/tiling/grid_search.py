@@ -22,7 +22,7 @@ from voyager_compiler.codegen.tiling.runtime_model import (
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["search_grid_kernel"]
+__all__ = ["grid_lists", "search_grid_kernel"]
 
 
 def get_valid_tiling(
@@ -208,3 +208,24 @@ def search_grid_kernel(op, tolerance):
         if result is not None:
             return result
     return None
+
+
+def grid_lists(op, tiling):
+    """Whether the grid search of a kernel whose model is ``op`` lists
+    ``tiling``: its tile sizes are valid ones of the model's
+    ``GridLimits`` under one of its ``whole_from`` choices
+    (``get_valid_tiling``), and its grid holds the tiles that cover the
+    limits' shape."""
+    limits = op.limits
+    return any(
+        tiling == GridTiling(tile_sizes, grid)
+        for whole_from in limits.whole_from
+        for tile_sizes, grid in get_valid_tiling(
+            limits.shape,
+            multiple_of=limits.multiple_of,
+            last_dim=whole_from,
+            pinned=limits.pinned,
+            exhaustive=True,
+            largest=limits.largest,
+        )
+    )

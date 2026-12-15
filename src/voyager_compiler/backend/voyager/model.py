@@ -12,17 +12,20 @@ a tiling priced by the ``RuntimeCalculator``; any other kernel is a
 """
 
 import math
+import operator
 
 import torch
 
 from voyager_compiler.codegen.node_info import (
     csr_quantize_node,
+    is_data_move,
     is_kernel_node,
     is_nop,
     is_pooling,
     is_read_in_place,
+    is_view,
     op_name,
-    tensor_bytes,
+    stored_bytes,
 )
 from voyager_compiler.codegen.tiling import (
     AttentionSpace,
@@ -47,7 +50,7 @@ from voyager_compiler.shape_prop import get_arg_value
 from .cost import PassListChoice, VoyagerAttention, VoyagerGemm, VoyagerGrid
 from .cost.pricing import IMAGE_CHANNELS, internal_passes
 from .plan import MatrixPlanner, OutlierPlanner, PoolPlanner, VectorPlanner
-from .stages import BLOCK_QUANTIZE_OPS, EXPANDED_OPS, lane_spread
+from .stages import BLOCK_QUANTIZE_OPS, EXPANDED_OPS, short_row_repeat
 from .units import (
     MVM,
     NUM_COUNTERS,
@@ -99,6 +102,41 @@ def _feeds_matrix_op(producer, consumer):
     return False
 
 
+# Nodes that read no value out of a group when nothing reads them: the
+# pick of one result, and a broadcast (``_read_outside``).
+_PASS_THROUGHS = (
+    operator.getitem,
+    torch.ops.aten.expand.default,
+    torch.ops.aten.repeat.default,
+)
+
+
+def _read_outside(producer, consumer):
+    """Is a value kernel ``producer`` computes read by anything but
+    ``consumer``: another kernel, the program's output or a host op (a
+    cache write), directly or through views and data moves?  Both are read
+    as the model nodes they stand for (``_feeds_matrix_op``); a view or
+    move nothing reads is no reader, as the fusion driver stores no value
+    for one (``_unread_view``)."""
+    sources = set(producer.meta.get("trial_of") or (producer,))
+    members = set(consumer.meta.get("trial_of") or (consumer,))
+    stack = [user for node in sources for user in node.users]
+    seen = set()
+    while stack:
+        node = stack.pop()
+        if node in seen or node in sources or node in members:
+            continue
+        seen.add(node)
+        if node.op == "output" or is_kernel_node(node):
+            return True
+        if not node.users and not (
+            is_view(node) or is_data_move(node) or node.target in _PASS_THROUGHS
+        ):
+            return True
+        stack.extend(node.users)
+    return False
+
+
 # The loop orders a GEMM / conv's nest is pinned to, as ``MatrixSpace``
 # reads them.  The array unrolls the output features inside the reduction.
 # At L1 the reduction is outermost and the window loops are pinned to
@@ -144,31 +182,25 @@ def _matrix_space(config):
     )
 
 
-def _check_lane_spread(kernel, lanes):
-    """Check that no vector op of ``kernel`` reads an expand with one
-    element repeated over part of a vector beside other elements
-    (``stages.lane_spread``).
-
-    Which unit should write such a spread (the KIVI cache's MX scale over
-    the 64 channels of a key block, or over the 64 tokens of a value block,
-    rows of two scales) is an open hardware question; today the parent
-    writes it on the host and the kernel that reads it loads it dense.
+def _check_short_row_repeats(kernel, lanes):
+    """Check that no vector op of ``kernel`` reads an expand repeating a
+    run of elements that is not whole vectors (``stages.short_row_repeat``):
+    such an expand is stored before the kernel.
 
     Raises:
         CannotFuse: Naming the expand and its reader.
     """
-    spread = lane_spread(kernel, lanes)
-    if spread is None:
+    repeat = short_row_repeat(kernel, lanes)
+    if repeat is None:
         return
-    expand, reader = spread
+    expand, reader = repeat
     raise CannotFuse(
-        f"{reader.name} reads {expand.name} with one element repeated over "
-        "part of a vector beside other elements, and a vector fetch reads "
-        "consecutive elements per vector, repeating whole vectors or one "
-        "element over a whole vector only (RTL src/vector_unit/VectorFetch.h, "
-        "vector_fetch_1/2_broadcast in VectorFetch::send_request_1/2; "
-        "src/vector_unit/VectorOps.h, fetch_vector_input; "
-        "toolchain/VectorOps.h, set_vector_fetch_2)"
+        f"{reader.name} reads {expand.name} repeating a run of elements that "
+        "is not whole vectors, and a vector fetch reads "
+        "consecutive elements per vector, repeating whole vectors only (RTL "
+        "src/vector_unit/VectorFetch.h, vector_fetch_1/2_broadcast in "
+        "VectorFetch::send_request_1/2; src/vector_unit/VectorOps.h, "
+        "unpack_vector_data; toolchain/VectorOps.h, set_vector_fetch_2)"
     )
 
 
@@ -209,28 +241,6 @@ class VoyagerModel(RuntimeModel):
         self.attention_space = AttentionSpace(
             unit=max(config.pe_array_size),
             head_multiple=math.lcm(*config.pe_array_size),
-        )
-
-    def host_copy_cost(self, nodes):
-        """What do the host ops among ``nodes`` cost, as a ``Cost``?  Each one
-        that is no view in DRAM (``is_nop``) nor a slice read in place
-        (``is_read_in_place``) reads each tensor input, a read capped at the
-        result's size, and writes its result, one DMA each, as the estimator
-        charges a DRAM copy: each DMA's cycles (``dram_cycles``) and bytes,
-        summed.  Nothing when no op copies."""
-        sizes = []
-        for node in nodes:
-            if is_nop(node) or is_read_in_place(node):
-                continue
-            written = tensor_bytes(node)
-            sizes.append(written)
-            sizes += [
-                min(tensor_bytes(source), written)
-                for source in node.all_input_nodes
-            ]
-        sizes = [size for size in sizes if size]
-        return Cost(
-            sum(dram_cycles(size, self.config) for size in sizes), sum(sizes)
         )
 
     def prepare(self, node):
@@ -330,9 +340,9 @@ class VoyagerModel(RuntimeModel):
         Raises:
             CannotFuse: A ``cat`` beside an outlier quantize, which the
                 compiler does not build; a vector op reading an expand
-                spread over the lanes, which no fetch reads
-                (``stages.lane_spread``); or a kernel needing more counters
-                than the sync pass has (``_check_counters``).
+                that repeats a run that is not whole vectors, which no
+                fetch reads (``stages.short_row_repeat``); or a kernel needing
+                more counters than the sync pass has (``_check_counters``).
             NotImplementedError: A microscaling quantize blocks other than
                 one matrix-unit output row (``_check_block_sizes``).
         """
@@ -340,7 +350,7 @@ class VoyagerModel(RuntimeModel):
         # src/vector_unit/VectorFetch.h, OutputController.h), so a quantize
         # whose results are transposed quantizes its load's transpose.
         kernel = quantize_after_loaded_transposes(read_kernel(node))
-        _check_lane_spread(kernel, self.config.vector_lanes)
+        _check_short_row_repeats(kernel, self.config.vector_lanes)
         ops = kernel.ops
         joined = any(op_name(op) == "cat" for op in ops)
         if any(is_gemm_op(op) for op in ops):
@@ -407,6 +417,25 @@ class VoyagerModel(RuntimeModel):
                 "the compiler)"
             )
 
+    def host_copy_cost(self, node):
+        """What host op ``node`` costs as the estimator charges a DRAM copy
+        (``estimator.interpret``, ``_copy_traffic``): nothing for a view in
+        DRAM (``is_nop``) or a slice read in place (``is_read_in_place``);
+        else each tensor input read, a read capped at the result's size,
+        and the result written, one synchronous DMA each, each DMA's cycles
+        (``dram_cycles``) and bytes summed."""
+        if is_nop(node) or is_read_in_place(node):
+            return Cost(0, 0)
+        written = stored_bytes(node)
+        sizes = [written] + [
+            min(stored_bytes(source), written)
+            for source in node.all_input_nodes
+        ]
+        sizes = [size for size in sizes if size]
+        return Cost(
+            sum(dram_cycles(size, self.config) for size in sizes), sum(sizes)
+        )
+
     def internal_passes(self, kernel_pass):
         """The launches of the vector pipeline the toolchain runs for
         ``kernel_pass`` (``pricing.internal_passes``)."""
@@ -422,12 +451,13 @@ class VoyagerModel(RuntimeModel):
         """May two kernels share a group on Voyager, and if not, why?
 
         Every rule here is one the fusion design decides, and its reason
-        cites the section.  An outlier quantize ends a group and never joins
-        a matrix op, whose tiling it would restrict.  A softmax or a norm is
-        never a matrix op's prologue, and a conv wider than one tap takes no
-        prologue; ``producer`` is a prologue only when its value reaches the
-        matrix op (``_feeds_matrix_op``), so a sibling beside it is judged
-        alike in either graph order.
+        cites the section.  An outlier quantize never joins a matrix op,
+        whose tiling it would restrict, and ends its group: only its results
+        leave it, whichever side of the pair holds it.  A softmax or a norm
+        is never a matrix op's prologue, and a conv wider than one tap takes
+        no prologue; ``producer`` is a prologue only when its value reaches
+        the matrix op (``_feeds_matrix_op``), so a sibling beside it is
+        judged alike in either graph order.
 
         Returns:
             ``(True, "")`` when the pair may share a group, else
@@ -442,7 +472,12 @@ class VoyagerModel(RuntimeModel):
                 "it would restrict (decided: fusion README, Special rules, "
                 "quantize_mx_outlier)"
             )
-        if csr_quantize_node(producer) is not None:
+        # Only the quantize's results leave its group: no kernel follows
+        # it, and a kernel ahead of it joins only if nothing else reads it.
+        if csr_quantize_node(producer) is not None or (
+            csr_quantize_node(consumer) is not None
+            and _read_outside(producer, consumer)
+        ):
             return False, (
                 "an outlier quantize ends its group (decided: fusion "
                 "README, Special rules, quantize_mx_outlier)"

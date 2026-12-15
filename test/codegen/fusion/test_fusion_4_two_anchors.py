@@ -17,6 +17,7 @@ import torch
 import torch.nn.functional as F
 
 from fusion_record import (
+    ALL,
     MATRIX_OPS,
     assert_pattern,
     grouping,
@@ -105,6 +106,13 @@ def test_flash_attention_with_an_int1_causal_mask(tmp_path):
     assert_pattern(run, merged=None)
 
 
+# The matrix op anchors and refuses a softmax or norm as its prologue.
+NO_PROLOGUE = {
+    "merged": None,
+    "refused": ("membership", "never the prologue of a matrix op"),
+}
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -114,6 +122,7 @@ def test_flash_attention_with_an_int1_causal_mask(tmp_path):
                 [(WIDTH, WIDTH)], lambda q, l, x: l[0](torch.softmax(x, -1))
             ),
             lambda: (bf16(64, WIDTH),),
+            expect=NO_PROLOGUE,
         ),
         Case(
             "R4.2: rms_norm -> GEMM (Llama's input norm)",
@@ -123,6 +132,13 @@ def test_flash_attention_with_an_int1_causal_mask(tmp_path):
             ),
             lambda: (bf16(64, WIDTH),),
             "NF4",
+            expect=NO_PROLOGUE,
+        ),
+        Case(
+            "R3.1: log_softmax",
+            lambda: Pointwise(lambda q, a: torch.log_softmax(a, -1)),
+            lambda: (bf16(64, WIDTH),),
+            expect={"merged": ALL},
         ),
     ],
     ids=lambda c: c.test_id,
@@ -131,12 +147,9 @@ def test_softmax_or_norm_is_never_a_gemm_prologue(case, tmp_path):
     """R4.2: ``linear(softmax(x))`` or ``linear(rms_norm(x))``: both ops
     could anchor; the matrix op anchors and refuses the softmax or norm as
     its prologue (under MXNF4 the norm keeps the linear's input quantize,
-    R2.9)."""
-    assert_pattern(
-        case.run(tmp_path),
-        merged=None,
-        refused=("membership", "never the prologue of a matrix op"),
-    )
+    R2.9).  R3.1: with no matrix op, ``log_softmax`` is one kernel: the
+    row reduction merges with the pointwise ops around it."""
+    assert_pattern(case.run(tmp_path), **case.expect)
 
 
 def qkv(q, linears, x):

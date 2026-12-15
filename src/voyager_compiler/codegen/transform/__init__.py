@@ -2,6 +2,7 @@
 
 from voyager_compiler.codegen.transform.core_aten import (
     lower_to_core_aten,
+    restate_as_strided,
 )
 from voyager_compiler.codegen.transform.buffer_writes import (
     functionalize_buffer_writes,
@@ -30,6 +31,8 @@ from voyager_compiler.codegen.transform.rewrites import (
     deduplicate_nodes,
     extract_input_preprocessor,
     fold_constant_generators,
+    fold_spmm_into_gemms,
+    permute_ahead_of_repeats,
     read_expands_unexpanded,
     tabulate_unsupported_ops,
     match_and_fuse_rms_norm,
@@ -59,12 +62,15 @@ __all__ = [
     "eliminate_reshape_with_no_effect",
     "extract_input_preprocessor",
     "fold_constant_generators",
+    "fold_spmm_into_gemms",
+    "permute_ahead_of_repeats",
     "read_expands_unexpanded",
     "tabulate_unsupported_ops",
     "functionalize_buffer_writes",
     "fuse_quantize_dequantize_with_producer",
     "main_cache_reads",
     "lower_to_core_aten",
+    "restate_as_strided",
     "match_and_fuse_rms_norm",
     "normalize_attention_operands",
     "reshape_vector_activations",

@@ -74,9 +74,9 @@ https://github.com/jeffreyyu0602/sphinx (its `sims/vcs/run_soc.py`).
 - **Vector unit:** can also read and write `--accumulation_dtype` (assumed for
   now), so every cast between the two runs on the vector unit.
 - **Vector unit:** a fetch reads a value broadcast along the last dim, one
-  element per row spread over every lane of its vectors (a `[rows, 1]` value
-  read as `[rows, width]`, width a whole number of vectors), with no expanded
-  copy loaded (the owner's assumption, 2026-11-29).
+  element per row spread over consecutive lanes (a `[rows, 1]` value read as
+  `[rows, width]`, of any width), with no expanded copy loaded (the owner's
+  assumption, 2026-11-29 and 2026-12-15; today's RTL does not do it).
 - BF16 and FP16 can run on FP32 hardware, not the reverse.
 
 ### 3. Placement
@@ -295,10 +295,23 @@ used. An op with no such stage opens the next pass.
 - A slice of a kernel input the kernel also reads whole is a window of that
   input's tile, which fetch 0 reads.
 - Fetch 1 and fetch 2 read a dense block, or repeat whole vectors.
-- A fetch spreads one element over every lane of a vector (a value per row
+- Fetch 1 and fetch 2 walk an op's result, its dims of 1 dropped, in at most 6
+  and 3 dims, and the operand they read in at most 3 (the toolchain's limits).
+  An op over them is written with adjacent dims folded where every operand is
+  whole or one element along both, only the folds needed, the last dim last:
+  `[16, 2, 32, 64]` beside `[32, 64]` on fetch 2 is walked as `[32, 32, 64]`.
+  When that op streams fetch 0, its pass writes its result folded alike. An op
+  no fold fits does not join the pass; opening one, it has no pass list on that
+  tiling.
+- A fetch spreads one element over consecutive lanes (a value per row
   broadcast along the last dim, section 2), so an elementwise op reads such an
-  expand's source. No fetch repeats an element over part of a vector beside
-  other elements: an expand read that way has no pass list.
+  expand's source. No fetch repeats a run of elements that is not whole
+  vectors. An operand broadcast so is stored first, repeated only as many
+  times as make the run whole vectors, the op's dims split to match: `s [32]`
+  beside `x [4, 32]` over 64 lanes is stored as `[2, 32]` (128 B) and read
+  beside `x` viewed `[2, 2, 32]`; when no split does, the whole broadcast dim
+  is stored. The store is a host copy, priced as one. A kernel reading such an
+  expand, or a tile cutting the stored run, has no pass list.
 
 **Permuted reads**
 
@@ -479,11 +492,20 @@ The toolchain runs some ops as several launches, each paying the launch cycles
 - A softmax or norm holds its reduced dims whole in a tile.
 - A softmax or log-softmax over a dim other than the last, or one no tile holds
   a row of, is rewritten before tiling as `amax`, `sum(exp(x - max))` and the
-  normalize, the reductions split across tiles; the log runs on the host
-  (`decompositions.split_unfoldable_softmaxes`).
+  normalize, the reductions split across tiles; the log runs on the host. A
+  layer norm or RMS norm no tile holds a row of is rewritten the same way, as
+  its `mean`s and the normalize
+  (`decompositions.split_unfoldable_row_reductions`).
+- A `sum`, `mean` or `amax` over one dim that no tiling cuts (a last dim not
+  whole lane groups too long to hold whole, or a prime count of rounds or
+  vectors over what one pass folds) is rewritten as the same reduction of two
+  pieces of the dim, then of the two partials. The first piece is the longest
+  run of lanes times a power of two, whose rounds always fold; the rest is
+  judged again. Example: a row of 32992 = 1031 x 32 is 32768 + 224.
 - The layer norm mapper always multiplies by a weight; a layer norm without one
   is given a weight of ones before tiling, which is exact
-  (`decompositions.supply_layer_norm_weights`).
+  (`decompositions.supply_layer_norm_weights`). The split above judges the norm
+  with that weight, and a norm it splits leaves the weight out.
 
 ### Ops no unit computes
 
@@ -659,7 +681,9 @@ K grid index (`MatrixPlanner.drafts`):
   (`OutlierPlanner.drafts`, `plan/outlier.py`). The ops ahead of it run on a row
   block's first slice into a scratch tile that every slice step reads.
 - Its CSR blocks are packed end to end; its builder stores each block at a
-  run-time position (`bufferize/quantize_mx_outlier.py`).
+  run-time position (`bufferize/quantize_mx_outlier.py`). This is the SpMM
+  unit's form, not the op's one CSR of the whole matrix, so a program that
+  returns a CSR array raises `NotImplementedError`.
 - The consuming GEMM gathers its row tile's blocks on chip before each step
   (`bufferize/sparse_gemm.py`).
 - A CSR's row blocks divide its consumer's row tile.
@@ -752,7 +776,7 @@ adds:
 | softmax or norm | never a matrix op's prologue | `VoyagerModel.can_fuse` |
 | conv wider than one tap | takes no prologue | `VoyagerModel.can_fuse` |
 | `cat` beside an outlier quantize | not built | `VoyagerModel.select_instructions` |
-| expand read across a vector's lanes | no pass list | `model._check_lane_spread` |
+| expand repeating a run that is not whole vectors | no pass list | `model._check_short_row_repeats` |
 | more than 31 counters | no pass list | `VoyagerModel._check_counters` |
 | softmax off the last dim + outlier quantize | apart | `OutlierPlanner.__init__` (`plan/outlier.py`) |
 | data move on an input of an outlier quantize's kernel | not built | `OutlierPlanner.__init__` (`plan/outlier.py`) |
@@ -771,7 +795,4 @@ adds:
 
 ## Open hardware questions
 
-- Which unit should write an expand spread over a vector's lanes (KIVI's MX
-  scale over a key or value block)? Today the parent writes it on the host
-  (`model._check_lane_spread`).
 - `toolchain/LayerNorm.h` never adds eps in its variance pass.

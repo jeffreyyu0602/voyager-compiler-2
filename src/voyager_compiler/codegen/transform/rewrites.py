@@ -22,13 +22,18 @@ from voyager_compiler.codegen.node_info import (
     CAST_OPS,
     FLASH_ATTENTION_OPS,
     gemm_layout,
+    is_broadcast_op,
     is_nop,
     is_per_tensor_qdq,
     is_prunable_op,
     is_relayout_op,
+    is_view,
+    moves_only_unit_dims,
     op_name,
     out_of_place,
+    permutation,
     placeholder_nodes,
+    repeated_dims,
 )
 from voyager_compiler.codegen.subgraph import replace_node_with_graph_module
 from voyager_compiler.export_utils import (
@@ -1688,18 +1693,25 @@ _HALF = (torch.bfloat16, torch.float16)
 
 def _vector_fetch_broadcasts(source, shape, lanes) -> bool:
     """Whether a vector fetch reads ``source`` broadcast to ``shape``: it
-    is one element (an immediate), or the last dim of ``shape`` is a whole
-    number of vectors of ``lanes`` elements and ``source`` either keeps it
-    (whole vectors repeat: ``vector_fetch_{1,2}_broadcast`` in
-    ``VectorFetch::send_request_1`` / ``send_request_2``,
-    ``src/vector_unit/VectorFetch.h``) or holds one element per row,
-    spread along it over the lanes of each vector (an assumption about the
-    hardware, ``backend/voyager/README.md``)."""
+    is one element (an immediate), or no run of elements it keeps is
+    repeated inside one vector of ``lanes`` elements.  Whole vectors repeat
+    (``vector_fetch_{1,2}_broadcast`` in ``VectorFetch::send_request_1`` /
+    ``send_request_2``, ``src/vector_unit/VectorFetch.h``), and one element
+    spreads over consecutive lanes, a broadcast along the last dim (an
+    assumption about the hardware, ``backend/voyager/README.md``)."""
     if source.numel() == 1:
         return True
-    if source.ndim == 0 or shape[-1] % lanes:
-        return False
-    return source.shape[-1] in (1, shape[-1])
+    kept_sizes = (1,) * (len(shape) - source.ndim) + tuple(source.shape)
+    spanned, keeps = 1, False
+    for size, kept in reversed(list(zip(shape, kept_sizes))):
+        if spanned >= lanes:
+            break
+        if size > 1:
+            if kept == 1 and keeps:
+                return False
+            keeps |= kept != 1
+        spanned *= size
+    return True
 
 
 _EXPAND = torch.ops.aten.expand.default
@@ -1879,6 +1891,86 @@ def _compute_on_sources(model, node) -> bool:
     return True
 
 
+_PERMUTE = torch.ops.aten.permute.default
+_CLONE = torch.ops.aten.clone.default
+_UNSQUEEZE = torch.ops.aten.unsqueeze.default
+
+
+def permute_ahead_of_repeats(model: GraphModule) -> GraphModule:
+    """Have each permute of a repeat permute the repeat's source instead,
+    the repeat then done on the permuted value: ``transpose(
+    repeat_interleave(x, 2, dim=2), 1, 2)`` becomes ``repeat_interleave(
+    transpose(x, 1, 2), 2, dim=1)``, the same elements in the same order.
+
+    A repeat is the longest run of views, broadcasts and copies, each read
+    by the next alone, that only repeats one dim of its source
+    (``repeated_dims``), as ``repeat_interleave`` decomposes (GQA's
+    unsqueeze, expand, clone, reshape); it is made again as an unsqueeze,
+    an expand and a reshape of the permuted source.  So moved, the permute
+    stands right behind the moves ahead of the repeat, which a load does
+    with them, and the repeat stays a broadcast its reader's fetch reads:
+    no unit permutes the copies.  A permute of dims of one element moves no
+    data and stays; so does one of a run read by another op, or of a run
+    that repeats several dims.
+
+    Args:
+        model: The graph, shape-propagated, rewritten in place.
+
+    Returns:
+        ``model``.
+    """
+    graph = model.graph
+    for permute in list(graph.nodes):
+        if permute.target is not _PERMUTE or moves_only_unit_dims(permute):
+            continue
+        run, node = [], permute.args[0]
+        while (
+            node.op == "call_function"
+            and (
+                is_view(node) or is_broadcast_op(node) or node.target is _CLONE
+            )
+            and len(node.users) == 1
+        ):
+            run.insert(0, node)
+            node = node.args[0]
+        found = next(
+            (
+                (start, repeat)
+                for start in range(len(run))
+                if any(map(is_broadcast_op, run[start:]))
+                and (repeat := repeated_dims(run[start].args[0], run[start:]))
+            ),
+            None,
+        )
+        if found is None:
+            continue
+        start, repeat = found
+        source = run[start].args[0]
+        order = permutation(permute, len(repeat))
+        count = max(repeat)
+        dim = order.index(repeat.index(count))
+        shape = [source.value.shape[d] for d in order]
+        with graph.inserting_before(permute):
+            moved = graph.call_function(_PERMUTE, (source, order))
+            unsqueezed = graph.call_function(_UNSQUEEZE, (moved, dim + 1))
+            copies = shape[: dim + 1] + [count] + shape[dim + 1 :]
+            expanded = graph.call_function(_EXPAND, (unsqueezed, copies))
+            repeated = graph.call_function(
+                _RESHAPE, (expanded, list(permute.value.shape))
+            )
+        for made in (moved, unsqueezed, expanded, repeated):
+            propagate_shape(made, model)
+            # Stored as the value they move is (a quantized value's codes).
+            made.meta["dtype"] = source.meta.get("dtype")
+        permute.replace_all_uses_with(repeated)
+        for dead in [permute, *reversed(run)]:
+            if not dead.users:
+                graph.erase_node(dead)
+    graph.lint()
+    model.recompile()
+    return model
+
+
 def read_expands_unexpanded(model: GraphModule, lanes: int) -> GraphModule:
     """Have each op that gives the same result on every copy an ``expand``
     makes compute on the expand's source, and each elementwise ATen op read
@@ -1887,7 +1979,7 @@ def read_expands_unexpanded(model: GraphModule, lanes: int) -> GraphModule:
 
     An elementwise operand is read so when a vector fetch reads the
     broadcast (``_vector_fetch_broadcasts``) and the op's result keeps its
-    dtype; an expand that spreads one element over part of a vector stays.
+    dtype; an expand that repeats a run narrower than a vector stays.
     When no other operand gives the result its shape, the op runs on the
     sources and its result is expanded instead, for its readers to read
     unexpanded in turn: ``expand(c) / n`` of one element ``c`` computes
@@ -2203,4 +2295,95 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
 
     graph.lint()
     model.recompile()
+    return model
+
+
+_SPMM_CSR = torch.ops.quantized_ops.spmm_csr.default
+_QUANTIZE_MX_OUTLIER = torch.ops.quantized_ops.quantize_mx_outlier.default
+_MX_GEMMS = (
+    torch.ops.quantized_ops.linear_mx.default,
+    torch.ops.quantized_ops.matmul_mx.default,
+)
+
+
+def _gemm_beside(spmm):
+    """The MX GEMM ``spmm``'s product alone is added to, reading the same
+    weight as ``spmm`` (codes, scales, codebook, block, layout) and in the
+    sum's dtype, whose CSR operands are free; ``None`` when there is
+    none."""
+    if len(spmm.users) != 1:
+        return None
+    (add,) = spmm.users
+    if add.target is not torch.ops.aten.add.Tensor or len(add.args) != 2:
+        return None
+    gemm = next((a for a in add.args if a is not spmm), None)
+    if (
+        not isinstance(gemm, Node)
+        or gemm.target not in _MX_GEMMS
+        or len(gemm.users) != 1
+        or gemm.kwargs.get("A_data") is not None
+        or gemm.value.dtype != add.value.dtype
+    ):
+        return None
+    weight = (
+        gemm.args[1],
+        gemm.kwargs.get("weight_scale"),
+        gemm.kwargs.get("weight_code"),
+        gemm.kwargs.get("block_size"),
+        gemm_layout(gemm).weight,
+    )
+    read = (
+        spmm.args[3],
+        get_arg_value(spmm, 4, "B_scale"),
+        get_arg_value(spmm, 5, "B_code"),
+        get_arg_value(spmm, 6, "block_size"),
+        get_arg_value(spmm, 7, "weight_layout", "kc"),
+    )
+    return gemm if weight == read else None
+
+
+def fold_spmm_into_gemms(model: GraphModule) -> GraphModule:
+    """Fold each ``spmm_csr`` whose product is added to an MX GEMM's on the
+    same weight into that GEMM's CSR operands (``A_data``, ``A_indices``,
+    ``A_indptr``): the form quantization makes when the GEMM is quantized
+    after its activation's outliers is the one GEMM op that adds the
+    outlier product into its own sums and rounds once.  The GEMM takes the
+    ``outlier_rate`` calibration recorded on the ``quantize_mx_outlier``
+    the CSR comes from, when it has one.  Any other ``spmm_csr`` stays as
+    it is.
+
+    Args:
+        model: The graph, rewritten in place.
+
+    Returns:
+        ``model``.
+    """
+    graph = model.graph
+    folded = False
+    for spmm in graph.find_nodes(op="call_function", target=_SPMM_CSR):
+        gemm = _gemm_beside(spmm)
+        data, indices, indptr = spmm.args[:3]
+        if (
+            gemm is None
+            or data.target is not operator.getitem
+            or data.args[0].target is not _QUANTIZE_MX_OUTLIER
+        ):
+            continue
+        gemm.kwargs = {
+            **gemm.kwargs,
+            "A_data": data,
+            "A_indices": indices,
+            "A_indptr": indptr,
+        }
+        rate = data.args[0].meta.get("outlier_rate")
+        if rate is not None:
+            gemm.meta["outlier_rate"] = rate
+        (add,) = spmm.users
+        add.replace_all_uses_with(gemm)
+        graph.erase_node(add)
+        graph.erase_node(spmm)
+        folded = True
+    if folded:
+        graph.lint()
+        model.recompile()
     return model

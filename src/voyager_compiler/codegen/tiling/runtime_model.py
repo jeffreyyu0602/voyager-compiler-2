@@ -562,12 +562,11 @@ class RuntimeModel(ABC):
         """
 
     @abstractmethod
-    def host_copy_cost(self, nodes):
-        """What do the host ops among ``nodes`` cost on this target, as a
-        ``Cost`` in its cycles and DRAM bytes?  Fusion asks it of the ops an
-        option leaves outside its kernels (connectors: views, data moves,
-        cats), to weigh them against a kernel taking them.  Nothing when no
-        op moves data."""
+    def host_copy_cost(self, node):
+        """What host op ``node`` costs when it stays outside every kernel,
+        as a ``Cost``: the time and DRAM bytes the target's host program
+        takes to make its value, as the backend's report prices it.  An op
+        that moves no data (a view) costs nothing."""
 
     def internal_passes(self, kernel_pass):
         """How many hardware passes the target's toolchain runs for

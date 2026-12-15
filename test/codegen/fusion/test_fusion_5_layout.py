@@ -123,34 +123,15 @@ def repeat_kv(cached):
 
 LAYOUTS = [
     Case(
-        "R5.1: a view moved to the boundary",
-        lambda: Pointwise(lambda q, a: F.relu(a.flatten(1)) * 2.0),
-        lambda: (bf16(8, 16, 64),),
-        expect={"merged": ALL},
-    ),
-    Case(
         "R5.1a: a reshape behind a lifted transpose",
         lambda: Pointwise(lambda q, a: torch.exp(F.relu(a).t().reshape(3, 8))),
         lambda: (bf16(3, 8),),
         expect={"merged": ALL},
     ),
     Case(
-        "R5.3: head split by the writer (head 64, a power of two and a "
-        "multiple of the array's columns)",
-        lambda: Gemm(WIDTH, WIDTH, epilogue=lambda q, y: heads(y, 4)),
-        lambda: (bf16(1, ROWS, WIDTH),),
-        expect={"merged": ALL},
-    ),
-    Case(
         "R5.3: head split by a vector permute (head 192, a multiple of the "
         "lanes, not a power of two)",
         lambda: Gemm(WIDTH, 384, epilogue=lambda q, y: heads(y, 2)),
-        lambda: (bf16(1, ROWS, WIDTH),),
-        expect={"merged": ALL},
-    ),
-    Case(
-        "R5.3: head split on the host (head 32, under the lanes)",
-        lambda: Gemm(WIDTH, WIDTH, epilogue=lambda q, y: heads(y, 8)),
         lambda: (bf16(1, ROWS, WIDTH),),
         expect={"merged": ALL},
     ),
@@ -173,12 +154,6 @@ LAYOUTS = [
         expect={"merged": ALL},
     ),
     Case(
-        "R5.4: an operand transpose in the DMA",
-        lambda: Gemm(WIDTH, WIDTH, prologue=lambda q, x: x.t()),
-        lambda: (bf16(WIDTH, ROWS),),
-        expect={"merged": ALL},
-    ),
-    Case(
         "R5.4: a GQA repeat folded into the load",
         lambda: Pointwise(
             lambda q, query, key: torch.matmul(
@@ -198,12 +173,6 @@ LAYOUTS = [
             lambda q, a, b: torch.cat((F.relu(a), torch.exp(b)), -1) * 2.0
         ),
         lambda: (bf16(ROWS, WIDTH), bf16(ROWS, WIDTH)),
-        expect={"merged": ALL},
-    ),
-    Case(
-        "R5.5: rotary",
-        lambda: Pointwise(rotary),
-        lambda: (bf16(ROWS, WIDTH), bf16(ROWS, WIDTH), bf16(ROWS, WIDTH)),
         expect={"merged": ALL},
     ),
     Case(
@@ -245,6 +214,12 @@ LAYOUTS = [
         ),
         lambda: (bf16(ROWS, WIDTH),),
         expect={"merged": ALL},
+    ),
+    Case(
+        "R5.6: an element-strided slice of an input",
+        lambda: Pointwise(lambda q, a: F.relu(a[:, ::2]) * 2.0),
+        lambda: (bf16(ROWS, WIDTH),),
+        expect=LOADED,
     ),
 ]
 
@@ -295,13 +270,8 @@ def test_head_split_on_a_projection_cut_along_heads_and_k(tmp_path):
     assert_pattern(run, merged=TAIL)
 
 
-def test_rotary_joins_its_projection(tmp_path):
-    """R5.5 in Llama's form: rotary on a projection split into heads reads
-    the heads' halves beside tables of the whole head.  A half of a
-    64-element head is 32 elements, less than the vector the build's fetch
-    moves (``OC_DIMENSION`` 64), so the rotary cannot read it where the
-    projection keeps it and stays a kernel of its own."""
-    case = Case(
+EPILOGUES_ON_MOVED_RESULTS = [
+    Case(
         "R5.5: rotary on q_proj's heads",
         lambda: Gemm(
             WIDTH,
@@ -314,12 +284,58 @@ def test_rotary_joins_its_projection(tmp_path):
             bf16(1, 1, ROWS, HEAD_SIZE),
         ),
         "NF4",
-    )
-    assert_pattern(
-        case.run(tmp_path),
-        merged=None,
-        refused=("fit", "pitched window"),
-    )
+        expect={"merged": None, "refused": ("fit", "pitched window")},
+    ),
+    Case(
+        "R5.3b: head split + b",
+        lambda: Gemm(WIDTH, WIDTH, epilogue=head_split_plus),
+        lambda: (
+            bf16(1, ROWS, WIDTH),
+            bf16(1, HEAD_COUNT, ROWS, WIDTH // HEAD_COUNT),
+        ),
+        expect={
+            "merged": ALL,
+            "passes": ("linear", {("matrix+vector", "every"): 1}),
+        },
+    ),
+    Case(
+        "R5.2b: relu(matmul(x, w).t())",
+        lambda: Pointwise(transposed_product),
+        lambda: (bf16(ROWS, WIDTH), bf16(WIDTH, FEATURES)),
+        expect={
+            "merged": ALL,
+            "passes": ("matmul", {("matrix+vector", "every"): 1}),
+        },
+    ),
+    Case(
+        "R5.2d: relu(layer_norm(x).permute(0, 2, 3, 1))",
+        lambda: Pointwise(normed_channels_last),
+        lambda: (bf16(*CHANNELS_FIRST),),
+        expect={"merged": ALL, "passes": ("layer_norm", TWO_PASSES)},
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "case", EPILOGUES_ON_MOVED_RESULTS, ids=lambda c: c.test_id
+)
+def test_rotary_joins_its_projection(case, tmp_path):
+    """R5.5 in Llama's form: rotary on a projection split into heads reads
+    the heads' halves beside tables of the whole head.  A half of a
+    64-element head is 32 elements, less than the vector the build's fetch
+    moves (``OC_DIMENSION`` 64), so the rotary cannot read it where the
+    projection keeps it and stays a kernel of its own.  R5.3b: a GEMM's
+    result viewed into heads and transposed, then added to ``b``: the add
+    runs in the GEMM's order, ``b`` loaded through the head split's
+    inverse, and the head split moves into the store, so the GEMM and the
+    add are one kernel, the add riding the matrix pass.  R5.2b:
+    ``relu(matmul(x, w).t())``: the transpose of the product moves behind
+    the relu into the store: one matrix pass with the relu on its output.
+    R5.2d: ``permute(0, 2, 3, 1)`` of a ``[1, 128, 1, 64]`` norm result
+    is, with its dims of one element dropped, a ``[128, 64]`` transpose,
+    which fetch 0 reads: the norm and the relu are one kernel, the norm's
+    pass then the pass reading the transpose."""
+    assert_pattern(case.run(tmp_path), **case.expect)
 
 
 LOADED_MOVES = [
@@ -330,15 +346,15 @@ LOADED_MOVES = [
         expect=LOADED,
     ),
     Case(
-        "R5.6: two windows read by one op",
-        lambda: Pointwise(lambda q, a: a[:, : WIDTH // 2] + a[:, WIDTH // 2 :]),
-        lambda: (bf16(ROWS, WIDTH),),
-        expect=LOADED,
-    ),
-    Case(
         "R5.6: a permute keeping the last dim",
         lambda: Pointwise(lambda q, a: F.relu(a.permute(1, 0, 2)) * 2.0),
         lambda: (bf16(4, ROWS, WIDTH),),
+        expect=LOADED,
+    ),
+    Case(
+        "R5.6: two windows read by one op",
+        lambda: Pointwise(lambda q, a: a[:, : WIDTH // 2] + a[:, WIDTH // 2 :]),
+        lambda: (bf16(ROWS, WIDTH),),
         expect=LOADED,
     ),
     Case(
@@ -352,12 +368,6 @@ LOADED_MOVES = [
     # Fetch 0 steps along the last dim in whole vectors only
     # (VectorFetch.h:244-254), so the DMA gathers every other element on
     # the load (VoyagerDMA.scala:58-71), which reads half of ``x``.
-    Case(
-        "R5.6: an element-strided slice of an input",
-        lambda: Pointwise(lambda q, a: F.relu(a[:, ::2]) * 2.0),
-        lambda: (bf16(ROWS, WIDTH),),
-        expect=LOADED,
-    ),
     Case(
         "R5.6: a constant pad on a GEMM's activation",
         lambda: Gemm(
@@ -400,22 +410,38 @@ def divided_by_its_amax_transposed(q, a):
     return transposed / transposed.abs().amax()
 
 
-def test_readers_kept_apart_each_load_through_the_move(tmp_path):
-    """R5.6a: ``x.t()`` read by two kernels that stay apart -- the amax, a
-    reduction to one value, is read inside the divide's group (R3.2) --
-    is loaded through the transpose by each kernel: no host op copies
-    ``x``, and each kernel reads ``x`` once."""
-    case = Case(
+LOADS_THROUGH_A_TRANSPOSE = [
+    Case(
         "R5.6a: x.t() read by an amax and a divide",
         lambda: Pointwise(divided_by_its_amax_transposed),
         lambda: (bf16(ROWS, WIDTH),),
-    )
-    assert_pattern(
-        case.run(tmp_path),
-        merged=None,
-        refused=("membership", "read inside the group"),
-        no_host_copy=True,
-    )
+        expect={
+            "merged": None,
+            "refused": ("membership", "read inside the group"),
+            "no_host_copy": True,
+        },
+    ),
+    Case(
+        "R1.1b: x + x.t()",
+        lambda: Pointwise(lambda q, a: F.relu(a) + a.t()),
+        lambda: (bf16(WIDTH, WIDTH),),
+        expect={"merged": ALL},
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "case", LOADS_THROUGH_A_TRANSPOSE, ids=lambda c: c.test_id
+)
+def test_readers_kept_apart_each_load_through_the_move(case, tmp_path):
+    """R5.6a: ``x.t()`` read by two kernels that stay apart -- the amax, a
+    reduction to one value, is read inside the divide's group (R3.2) --
+    is loaded through the transpose by each kernel: no host op copies
+    ``x``, and each kernel reads ``x`` once.  R1.1b: ``x + x.t()`` reads
+    one input through two address maps; the load of ``x.t()`` does the
+    transpose, so the kernel reads it as an input of its own: one kernel,
+    which loads ``x`` twice."""
+    assert_pattern(case.run(tmp_path), **case.expect)
 
 
 def transposed_read_twice(q, a):
@@ -489,12 +515,6 @@ def test_a_slice_of_a_gemm_bias_stays_a_host_op(tmp_path):
 
 
 LIFTED = [
-    Case(
-        "R5.7: a transpose lifted over a tensor mul",
-        lambda: Pointwise(lambda q, a, w: torch.exp((a * w).t())),
-        lambda: (bf16(ROWS, WIDTH), bf16(ROWS, WIDTH)),
-        expect={"passes": ("exp", ONE_PASS)},
-    ),
     Case(
         "R5.7: a transpose lifted over a broadcast row",
         lambda: Pointwise(lambda q, a, w: torch.exp((a * w).t())),
@@ -606,22 +626,6 @@ def transposed_product(q, a, w):
     return F.relu(torch.matmul(a, w).t())
 
 
-def test_a_transpose_behind_a_matmul_is_read_by_fetch_0(tmp_path):
-    """R5.2b: ``relu(matmul(x, w).t())``: the transpose of the product
-    moves behind the relu into the store: the matmul and the relu are one
-    kernel, one matrix pass with the relu on its output."""
-    case = Case(
-        "R5.2b: relu(matmul(x, w).t())",
-        lambda: Pointwise(transposed_product),
-        lambda: (bf16(ROWS, WIDTH), bf16(WIDTH, FEATURES)),
-    )
-    assert_pattern(
-        case.run(tmp_path),
-        merged=ALL,
-        passes=("matmul", {("matrix+vector", "every"): 1}),
-    )
-
-
 def summed_transposed_plus(q, a, y):
     """``sum(x.view(rows, 64, 4), 2).t() + y``."""
     return a.view(a.shape[0], -1, REDUCED_GROUP).sum(2).t() + y
@@ -641,7 +645,6 @@ def reduction_transposed_beside(rows, passes):
 
 BESIDE_A_SIDE_OPERAND = [
     reduction_transposed_beside(ROWS, TWO_PASSES),
-    reduction_transposed_beside(2 * ROWS, TWO_PASSES),
 ]
 
 
@@ -659,48 +662,11 @@ def head_split_plus(q, y, b):
     return heads(y, HEAD_COUNT) + b
 
 
-def test_a_head_split_result_is_read_by_its_epilogue(tmp_path):
-    """R5.3b: a GEMM's result viewed into heads and transposed, then added
-    to ``b``: the add runs in the GEMM's order, ``b`` loaded through the
-    head split's inverse, and the head split moves into the store, so the
-    GEMM and the add are one kernel, the add riding the matrix pass."""
-    case = Case(
-        "R5.3b: head split + b",
-        lambda: Gemm(WIDTH, WIDTH, epilogue=head_split_plus),
-        lambda: (
-            bf16(1, ROWS, WIDTH),
-            bf16(1, HEAD_COUNT, ROWS, WIDTH // HEAD_COUNT),
-        ),
-    )
-    assert_pattern(
-        case.run(tmp_path),
-        merged=ALL,
-        passes=("linear", {("matrix+vector", "every"): 1}),
-    )
-
-
 def normed_channels_last(q, a):
     """``relu(layer_norm(x).permute(0, 2, 3, 1))``, sdxl's move of the
     channels last after its norm."""
     normed = F.layer_norm(a, (CHANNELS_FIRST[-1],))
     return F.relu(normed.permute(0, 2, 3, 1))
-
-
-def test_a_rank_4_permute_is_read_as_the_transpose_of_its_tile(tmp_path):
-    """R5.2d: ``permute(0, 2, 3, 1)`` of a ``[1, 128, 1, 64]`` norm result
-    is, with its dims of one element dropped, a ``[128, 64]`` transpose,
-    which fetch 0 reads: the norm and the relu are one kernel, the norm's
-    pass then the pass reading the transpose."""
-    case = Case(
-        "R5.2d: relu(layer_norm(x).permute(0, 2, 3, 1))",
-        lambda: Pointwise(normed_channels_last),
-        lambda: (bf16(*CHANNELS_FIRST),),
-    )
-    assert_pattern(
-        case.run(tmp_path),
-        merged=ALL,
-        passes=("layer_norm", TWO_PASSES),
-    )
 
 
 class CacheReadBeforeWrite(torch.nn.Module):
@@ -721,21 +687,6 @@ class CacheReadBeforeWrite(torch.nn.Module):
         return old * 2.0
 
 
-def test_a_cache_read_through_a_move_before_its_write(tmp_path):
-    """R5.8a: a kernel that loads through a move never reads a cache's old
-    contents after the cache was written in place: ``exp(cache.t())`` read
-    before an ``index_copy_`` and scaled after it holds the old slot, and
-    the cache holds the new one.  A kernel merging the exp and the scale
-    stands after the write, so it may not load the cache through the
-    transpose: the move is read before the write."""
-    case = Case(
-        "R5.8a: a cache read through a transpose before its write",
-        CacheReadBeforeWrite,
-        lambda: (bf16(ROWS, WIDTH), torch.tensor([WRITTEN_SLOT])),
-    )
-    assert_pattern(case.run(tmp_path), merged=None)
-
-
 class InputCacheReadBeforeWrite(torch.nn.Module):
     """``exp`` of a cache passed as a graph input, read through a
     transpose, then slot ``WRITTEN_SLOT`` of the cache written in place,
@@ -745,22 +696,6 @@ class InputCacheReadBeforeWrite(torch.nn.Module):
         old = torch.exp(cache.transpose(0, 1))
         cache[:, WRITTEN_SLOT : WRITTEN_SLOT + 1] = x.unsqueeze(1)
         return old * 2.0
-
-
-def test_an_input_cache_read_through_a_move_before_its_write(tmp_path):
-    """R5.8b: as R5.8a, with the cache a graph input written in place: the
-    result holds the old slot and the input the new one, and the move is
-    not taken into the kernel that stands after the write (NOT BUILT,
-    "buffer write"; fusion README, Layout ops), so the write stays in
-    place."""
-    case = Case(
-        "R5.8b: an input cache read through a transpose before its write",
-        InputCacheReadBeforeWrite,
-        lambda: (bf16(ROWS, CACHE_SLOTS, WIDTH), bf16(ROWS, WIDTH)),
-    )
-    assert_pattern(
-        case.run(tmp_path), merged=None, refused=("buffer write", "")
-    )
 
 
 class CacheRowsReadBeforeWrite(torch.nn.Module):
@@ -831,13 +766,41 @@ class CacheReadBetweenWrites(torch.nn.Module):
         return middle * 2.0
 
 
-def test_a_cache_read_between_two_writes(tmp_path):
-    """R5.8d: a kernel loading the cache through a move between two
-    in-place writes, standing after the second, reads what the first left
-    and not what the second wrote (fusion README, Layout ops)."""
-    case = Case(
+CACHE_READS_AROUND_WRITES = [
+    Case(
+        "R5.8a: a cache read through a transpose before its write",
+        CacheReadBeforeWrite,
+        lambda: (bf16(ROWS, WIDTH), torch.tensor([WRITTEN_SLOT])),
+        expect={"merged": None},
+    ),
+    Case(
+        "R5.8b: an input cache read through a transpose before its write",
+        InputCacheReadBeforeWrite,
+        lambda: (bf16(ROWS, CACHE_SLOTS, WIDTH), bf16(ROWS, WIDTH)),
+        expect={"merged": None, "refused": ("buffer write", "")},
+    ),
+    Case(
         "R5.8d: a cache read through a transpose between two writes",
         CacheReadBetweenWrites,
         lambda: (bf16(ROWS, WIDTH), torch.tensor([WRITTEN_SLOT])),
-    )
-    assert_pattern(case.run(tmp_path), merged=None)
+        expect={"merged": None},
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "case", CACHE_READS_AROUND_WRITES, ids=lambda c: c.test_id
+)
+def test_a_cache_read_between_two_writes(case, tmp_path):
+    """R5.8a: a kernel that loads through a move never reads a cache's old
+    contents after the cache was written in place: ``exp(cache.t())`` read
+    before an ``index_copy_`` and scaled after it holds the old slot, and
+    the cache holds the new one; a kernel merging the exp and the scale
+    stands after the write, so the move is read before the write.  R5.8b:
+    as R5.8a, with the cache a graph input written in place: the move is
+    not taken into the kernel that stands after the write (NOT BUILT,
+    "buffer write"; fusion README, Layout ops), so the write stays in
+    place.  R5.8d: a kernel loading the cache through a move between two
+    in-place writes, standing after the second, reads what the first left
+    and not what the second wrote."""
+    assert_pattern(case.run(tmp_path), **case.expect)

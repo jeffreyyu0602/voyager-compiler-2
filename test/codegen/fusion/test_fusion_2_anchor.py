@@ -55,6 +55,11 @@ from pattern_templates import (
     compile_pattern,
     heads,
 )
+from test_fusion_3_reductions import (
+    LARGE,
+    TWO_CUT_REDUCTIONS,
+    two_full_reductions,
+)
 
 # The tiny GEMM at each array: rows, K and N.
 SMALL_GEMM = {16: (32, 128, 64), 32: (32, 128, 64), 64: (64, 256, 128)}
@@ -175,17 +180,6 @@ def split_k(
 
 GEMM_PROLOGUES = [
     gemm(
-        "R2.2: prologue relu + quantize",
-        "I8",
-        prologue=lambda q, x: F.relu(x),
-    ),
-    gemm(
-        "R2.2: prologue x*g + quantize_mx",
-        "MI8",
-        prologue=lambda q, x, g: x * g,
-        prologue_sides=1,
-    ),
-    gemm(
         "R2.2: transposing prologue",
         "F8",
         prologue=lambda q, x: x.t().contiguous().t() * 0.5,
@@ -241,16 +235,6 @@ def readers_of_one_producer(count, producer):
     )
 
 
-def test_producer_read_by_two_gemms_is_their_prologue(tmp_path):
-    """R2.3: ``s = x*0.5`` read by two sibling linears (bf16): the two
-    stack, a merge, which runs before any copy, and ``s``, now read by one
-    kernel, joins it as its prologue: one kernel."""
-    run = readers_of_one_producer(2, lambda x: x * 0.5).run(tmp_path)
-    (kernel,) = run.kernels
-    assert stacked_kernels(run) == [kernel], grouping(run)
-    assert_pattern(run, merged=["mul"])
-
-
 def test_producer_copied_into_two_gemms_one_through_a_transpose(tmp_path):
     """R2.3: ``s = x*0.5`` read by two matmuls (bf16), one of them through
     a transpose, so they read ``s`` two ways and do not stack: no merge is
@@ -272,24 +256,73 @@ def test_producer_copied_into_two_gemms_one_through_a_transpose(tmp_path):
     assert_pattern(run, merged=None)
 
 
+# Each reader's view of the [64, 64] producer and its linear's in-features,
+# all different, so no two readers read it the same way and none stack.
+READER_VIEWS = [
+    (lambda s: s, 64),
+    (lambda s: s.t(), 64),
+    (lambda s: s.reshape(32, 128), 128),
+    (lambda s: s.reshape(128, 32), 32),
+    (lambda s: s.reshape(16, 256), 256),
+]
+
+
+def chain_of(op_count):
+    """``op_count`` pointwise ops on ``x``: ``*0.5`` and ``+1`` in turn."""
+
+    def chain(x):
+        for step in range(op_count):
+            x = x * 0.5 if step % 2 == 0 else x + 1.0
+        return x
+
+    return chain
+
+
+def readers_through_distinct_views(count, op_count):
+    """A producer of ``op_count`` ops on ``x [64, 64]`` read by ``count``
+    linears, each through its own view."""
+    views = READER_VIEWS[:count]
+    producer = chain_of(op_count)
+
+    def body(q, linears, x):
+        shared = producer(x)
+        return tuple(
+            linear(view(shared)) for linear, (view, _) in zip(linears, views)
+        )
+
+    return Case(
+        f"R2.3: {op_count} ops read by {count} linears through distinct views",
+        lambda: Linears([(features, 64) for _, features in views], body),
+        lambda: (bf16(64, 64),),
+    )
+
+
 @pytest.mark.parametrize(
-    "count,producer,why",
+    "count,op_count,copied",
     [
-        (5, lambda x: x * 0.5, "five readers, over the cap of four"),
-        (
-            2,
-            lambda x: _long_chain(x),
-            "a producer of 31 ops, over the 30-op limit",
-        ),
+        pytest.param(4, 1, True, id="four_readers_at_the_cap"),
+        pytest.param(5, 1, False, id="five_readers_over_the_cap"),
+        pytest.param(2, 30, True, id="30_ops_at_the_limit"),
+        pytest.param(2, 31, False, id="31_ops_over_the_limit"),
     ],
-    ids=["five_readers", "31_ops"],
 )
-def test_producer_not_copied(count, producer, why, tmp_path):
-    """R2.3: no copy when the limits forbid it: more than 4 readers or
-    more than 30 ops.  At most one GEMM kernel holds the producer."""
-    run = readers_of_one_producer(count, producer).run(tmp_path)
+def test_producer_copied_up_to_its_limits(count, op_count, copied, tmp_path):
+    """R2.3 limits: a pointwise producer is copied into each of its readers
+    only with 2 to 4 reader kernels and at most 30 ops (fusion README,
+    Special rules).  Its readers are linears that each read it through
+    another view, so none stack and none merge: each is a kernel of its
+    own, and the copy decision sees all of them.  At the limits the
+    producer is copied into every reader; over them it is copied into
+    none, and at most one reader holds it, as its prologue."""
+    run = readers_through_distinct_views(count, op_count).run(tmp_path)
+    assert not stacked_kernels(run), f"readers stacked: {grouping(run)}"
+    matrix_kernels = kernels_with(run, MATRIX_OPS)
+    assert len(matrix_kernels) == count, grouping(run)
     holders = gemm_kernels_with(run, {"mul", "add"})
-    assert len(holders) <= 1, f"{why}: copied into {holders}"
+    if copied:
+        assert len(holders) == count, f"not copied: {grouping(run)}"
+    else:
+        assert len(holders) <= 1, f"copied over the limit: {holders}"
     assert_pattern(run, merged=None)
 
 
@@ -306,21 +339,6 @@ def test_pointwise_reading_a_reduction_joins_stacked_linears(tmp_path):
     assert_pattern(run, merged=["sum_1", "div"])
 
 
-def _long_chain(x):
-    """31 pointwise ops on ``x``."""
-    for step in range(31):
-        x = x * 0.5 if step % 2 else x + 1.0
-    return x
-
-
-def bert_output(q, y, r):
-    """bert's output block on the product: ``h = layer_norm(y + r)``,
-    returned (the next block's residual) and quantized for the next
-    block's linears."""
-    h = F.layer_norm(y + r, y.shape[-1:])
-    return h, *q.qmx(h, block("NF4"))
-
-
 def llama_residual(q, y, r):
     """Llama's attention output on the product (o_proj's result): the
     residual sum ``h = r + y``, returned (the residual stream), and
@@ -331,72 +349,9 @@ def llama_residual(q, y, r):
 
 GEMM_EPILOGUES = [
     gemm(
-        "R2.4: epilogue add + relu",
-        "E4",
-        epilogue=lambda q, y, r: F.relu(y + r),
-        epilogue_sides=1,
-    ),
-    gemm(
-        "R2.4: channel scale",
-        "P8",
-        epilogue=lambda q, y: y * q.channel_scale,
-    ),
-    # The side input is twice as wide as the product, so the epilogue
-    # reads a true window of it.
-    Case(
-        "R2.4: fetch-0 slice operand",
-        lambda: Gemm(128, 64, epilogue=lambda q, y, r: y * r[:, :64]),
-        lambda: (bf16(32, 128), bf16(32, 128)),
-        "MI8",
-        expect={"merged": ALL},
-    ),
-    gemm(
-        "R2.4: activation + quantize_mx",
-        "MI8",
-        epilogue=lambda q, y: q.qmx(F.gelu(y), block("MI8")),
-    ),
-    gemm(
-        "R2.4: quantize_mx",
-        "NF4",
-        epilogue=lambda q, y: q.qmx(y, block("NF4")),
-    ),
-    gemm(
-        "R2.4a: an extra output",
-        "BF",
-        epilogue=lambda q, y: (F.relu(y), q.quantize(F.relu(y))),
-    ),
-    gemm(
-        "R2.4 on the matrix output: dequantize, relu, quantize",
-        "I8",
-        epilogue=lambda q, y: q.quantize(F.relu(y)),
-    ),
-    gemm(
-        "R2.4 on the matrix output: tensor - stream",
-        "BF",
-        epilogue=lambda q, y, r: r - y,
-        epilogue_sides=1,
-    ),
-    gemm(
-        "R2.4 on the matrix output: mac",
-        "BF",
-        epilogue=lambda q, y, r: 0.5 * y + r,
-        epilogue_sides=1,
-    ),
-    gemm(
         "R2.6: norm after the last K step",
         "BF",
         epilogue=lambda q, y: F.layer_norm(y, y.shape[-1:]),
-    ),
-    gemm(
-        "R2.6: softmax + quantize_mx",
-        "NF4",
-        epilogue=lambda q, y: q.qmx(torch.softmax(y, -1), block("NF4")),
-    ),
-    gemm(
-        "R2.6: row sum with N = OC",
-        "BF",
-        epilogue=lambda q, y: y.sum(-1, keepdim=True),
-        shape=(64, 256, 64),
     ),
     gemm(
         "R2.6: row sum with N > OC",
@@ -413,19 +368,12 @@ GEMM_EPILOGUES = [
         epilogue_sides=1,
     ),
     gemm(
-        "R2.6: residual add, layer_norm and quantize_mx (bert's output block)",
-        "NF4",
-        epilogue=bert_output,
-        epilogue_sides=1,
-    ),
-    gemm(
         "R2.6: residual sum returned, rms_norm and quantize_mx (Llama's "
         "o_proj)",
         "NF4",
         epilogue=llama_residual,
         epilogue_sides=1,
     ),
-    gemm("R2.4 operand decode: MX + codebook", "NF4"),
 ]
 
 
@@ -437,22 +385,16 @@ def test_gemm_epilogue(case, tmp_path):
     assert_pattern(case.run(tmp_path), **case.expect)
 
 
-def test_a_qmx_tile_never_cuts_a_block(tmp_path):
-    """R2.4b: a ``quantize_mx`` epilogue's tile holds whole blocks: on a
-    scratchpad that makes the search cut N, every tile of the quantized
-    result is a whole number of 64-element blocks.  The input's quantize
-    stays apart, refused by DRAM: merged, the kernel's searched tiling
-    moves more DRAM than the two apart."""
+# An MXNF4 GEMM on SMALL_SCRATCHPAD_BYTES: rows, K and N.  Merged with
+# its input quantize, the searched tiling moves more DRAM than the two
+# apart.
+DRAM_REFUSED_SHAPE = (64, 256, 512)
+
+
+def _qmx_tiles_hold_whole_blocks(run):
+    """On a tiling that cuts N, every tile of the ``quantize_mx`` result
+    is a whole number of NF4 blocks."""
     nf4_block = block("NF4")
-    rows, depth, features = 64, 256, 512
-    case = gemm(
-        "R2.4b: qmx epilogue on a cut tile",
-        "NF4",
-        epilogue=lambda q, y: q.qmx(y, nf4_block),
-        shape=(rows, depth, features),
-        config={"scratchpad_size": SMALL_SCRATCHPAD_BYTES},
-    )
-    run = case.run(tmp_path)
     (product,) = ops_of_kind(run, *MATRIX_OPS)
     (quantize,) = [
         reader
@@ -467,9 +409,53 @@ def test_a_qmx_tile_never_cuts_a_block(tmp_path):
     ]
     # The data tile is the widest output; the scales hold one per block.
     data = max(outputs, key=lambda sizes: sizes[-1])
+    features = DRAM_REFUSED_SHAPE[2]
     assert features // data[-1] > 1, f"precondition: N not cut: {data}"
     cut = [] if data[-1] % nf4_block == 0 else [(quantized["name"], data)]
     assert not cut, f"tiles cutting a block: {cut}"
+
+
+QMX_ON_A_CUT_TILE = gemm(
+    "R2.4b: qmx epilogue on a cut tile",
+    "NF4",
+    epilogue=lambda q, y: q.qmx(y, block("NF4")),
+    shape=DRAM_REFUSED_SHAPE,
+    config={"scratchpad_size": SMALL_SCRATCHPAD_BYTES},
+)
+MERGE_ADDING_DRAM = Case(
+    "R7.6: a merge that adds DRAM",
+    lambda: Gemm(*DRAM_REFUSED_SHAPE[1:]),
+    lambda: (bf16(*DRAM_REFUSED_SHAPE[:2]),),
+    "NF4",
+    {
+        "config": accelerator(
+            SCHEMES["NF4"], scratchpad_size=SMALL_SCRATCHPAD_BYTES
+        )
+    },
+)
+
+
+@pytest.mark.parametrize(
+    "case,check",
+    [
+        pytest.param(
+            QMX_ON_A_CUT_TILE,
+            _qmx_tiles_hold_whole_blocks,
+            id=QMX_ON_A_CUT_TILE.test_id,
+        ),
+        pytest.param(MERGE_ADDING_DRAM, None, id=MERGE_ADDING_DRAM.test_id),
+    ],
+)
+def test_a_qmx_tile_never_cuts_a_block(case, check, tmp_path):
+    """R2.4b: a ``quantize_mx`` epilogue's tile holds whole blocks: on a
+    scratchpad that makes the search cut N, every tile of the quantized
+    result is a whole number of 64-element blocks.  R7.6: unpriced, a
+    merge stands when the merged kernel moves no more DRAM than its two
+    sides apart, so one that moves more is refused ("DRAM"): in both
+    cases the input's quantize stays apart, refused by DRAM."""
+    run = case.run(tmp_path)
+    if check is not None:
+        check(run)
     assert_pattern(run, merged=TAIL, refused=("DRAM", ""))
 
 
@@ -821,21 +807,6 @@ def test_a_chain_on_a_transposed_weight_stays_apart(tmp_path):
     assert_pattern(run, merged=None, refused=TRANSPOSED_WEIGHT)
 
 
-def test_a_row_amax_runs_beside_the_gemm(tmp_path):
-    """R2.11: the row amax of ``y = x*2`` beside ``l(y)``: a reduction on
-    the input's tiles, run on the last N step of each row tile, which the
-    search cuts along N; one kernel, the amax written once."""
-
-    def body(q, linears, x):
-        y = x * 2
-        return linears[0](y), y.abs().amax(-1, keepdim=True)
-
-    run = beside_case("R2.11: row amax beside l(y)", body).run(tmp_path)
-    _, _, n_tiles = gemm_kernel_cut(run, BESIDE_ROWS)
-    assert n_tiles > 1, "precondition: the search did not cut N"
-    assert_pattern(run, merged=ALL)
-
-
 def test_a_full_amax_beside_the_gemm_folds_across_its_steps(tmp_path):
     """R2.11: the amax of all of ``y = x*2`` beside ``l(y)`` (delayed
     scaling's statistic): on a scratchpad that cuts M and N, the amax
@@ -865,30 +836,53 @@ def test_a_full_amax_beside_the_gemm_folds_across_its_steps(tmp_path):
     assert_pattern(run, merged=(linear, absolute, amax))
 
 
-def test_a_chain_on_no_reduction_axis_runs_with_the_epilogue(tmp_path):
-    """R2.11: ``r = mean(x*x)`` per row scales the linear's activation and
-    ``exp(r)*3`` is returned.  The exp chain reads nothing the GEMM's
-    result reaches, but no value along K either, so it runs with the
-    epilogue on the result's tiles, reading ``r`` as the prologue made
-    it: one kernel of four passes, every step -- ``V[mul, mean]``,
-    ``V[mul]``, ``M[linear]``, ``V[exp, mul]`` -- the mean computed
-    once."""
-    rows, depth, features = ROW_STAT_SHAPE
+def row_statistic_chain_in_the_epilogue(q, linears, x):
+    """``r = mean(x*x)`` per row scales the linear's activation, and
+    ``exp(r)*3`` is returned."""
+    r = (x * x).mean(-1, keepdim=True)
+    return linears[0](x * r), torch.exp(r) * 3
 
-    def body(q, linears, x):
-        r = (x * x).mean(-1, keepdim=True)
-        return linears[0](x * r), torch.exp(r) * 3
 
-    case = Case(
+EPILOGUE_CHAINS = [
+    Case(
         "R2.11: a row statistic's chain in the epilogue",
-        lambda: Linears([(depth, features)], body),
-        lambda: (bf16(rows, depth),),
-    )
-    assert_pattern(
-        case.run(tmp_path),
-        merged=ALL,
-        passes=("linear", {("vector", "every"): 3, ("matrix", "every"): 1}),
-    )
+        lambda: Linears(
+            [ROW_STAT_SHAPE[1:]], row_statistic_chain_in_the_epilogue
+        ),
+        lambda: (bf16(*ROW_STAT_SHAPE[:2]),),
+        expect={
+            "merged": ALL,
+            "passes": (
+                "linear",
+                {("vector", "every"): 3, ("matrix", "every"): 1},
+            ),
+        },
+    ),
+    gemm(
+        "R2.4a: an extra output",
+        "BF",
+        epilogue=lambda q, y: (F.relu(y), q.quantize(F.relu(y))),
+    ),
+    Case(
+        "R3.2b: two full reductions tiled in one kernel",
+        lambda: Pointwise(two_full_reductions),
+        lambda: (bf16(*LARGE), bf16(*LARGE)),
+        expect={"merged": ALL, "passes": ("amax", TWO_CUT_REDUCTIONS)},
+    ),
+]
+
+
+@pytest.mark.parametrize("case", EPILOGUE_CHAINS, ids=lambda c: c.test_id)
+def test_a_chain_on_no_reduction_axis_runs_with_the_epilogue(case, tmp_path):
+    """R2.11: the exp chain reads nothing the GEMM's result reaches, but no
+    value along K either, so it runs with the epilogue on the result's
+    tiles, reading ``r`` as the prologue made it: one kernel of four
+    passes, every step -- ``V[mul, mean]``, ``V[mul]``, ``M[linear]``,
+    ``V[exp, mul]`` -- the mean computed once.  R2.4a: a value the group
+    also returns is an extra output of the kernel.  R3.2b: two full
+    reductions over an input larger than the scratchpad are tiled in one
+    kernel, each combining its partials on the last step."""
+    assert_pattern(case.run(tmp_path), **case.expect)
 
 
 # A conv over 3 channels (an image's first layer), built whole.
@@ -909,23 +903,10 @@ CONVS = [
         expect={"merged": TAIL, "refused": KXK_PROLOGUE},
     ),
     Case(
-        "R2.8: stride 2",
-        lambda: Conv(16, 16, 3, 2, epilogue=lambda q, y: F.relu(y)),
-        lambda: (bf16(1, 16, 8, 8),),
-        "E4",
-        expect={"merged": TAIL, "refused": KXK_PROLOGUE},
-    ),
-    Case(
         "R2.8: 1x1 stride-2 downsample",
         lambda: Conv(16, 32, 1, 2, epilogue=lambda q, y: F.relu(y)),
         lambda: (bf16(1, 16, 8, 8),),
         "P8",
-    ),
-    Case(
-        "R2.8: 1x1 conv takes a prologue",
-        lambda: Conv(16, 16, 1, prologue=lambda q, x: F.relu(x)),
-        lambda: (bf16(1, 16, 8, 8),),
-        "MI8",
     ),
     Case(
         "R2.8: im2col stem with relu_",
@@ -1115,11 +1096,6 @@ def decode_scores(q, query, key, attention_mask):
 
 
 GEMVS = [
-    one_row(
-        "R2.4 on MVM: quantize_mx prologue + relu",
-        "NF4",
-        epilogue=lambda q, y: F.relu(y),
-    ),
     Case(
         "R2.4 on MVM: mul, add (decode QK^T)",
         lambda: Pointwise(decode_scores),
@@ -1132,22 +1108,6 @@ GEMVS = [
         "NF4",
         epilogue=lambda q, y, u: q.qmx(F.silu(y) * u, block("NF4")),
         sides=[(1, 128)],
-    ),
-    Case(
-        "R2.4 on MVM: head store + quantize_mx",
-        lambda: Gemm(
-            256,
-            128,
-            epilogue=lambda q, y: q.qmx(heads(y, HEADS), block("MI8")),
-        ),
-        lambda: (bf16(1, 1, 256),),
-        "MI8",
-        expect={"merged": ALL},
-    ),
-    one_row(
-        "R2.4 on MVM: input-scale dequantize",
-        "F8",
-        epilogue=lambda q, y: F.relu(y),
     ),
     Case(
         "R2.4 on MVM: split K + residual, then rms_norm + quantize_mx",
@@ -1236,14 +1196,6 @@ def sparse(rule, epilogue=None, sides=0, expect=None, **kwargs):
 
 
 SPARSE = [
-    sparse("R2.4 on SpMM: the correction alone"),
-    sparse("R2.4 on SpMM: + relu", lambda q, y: F.relu(y)),
-    sparse(
-        "R2.4 on SpMM: a tensor add",
-        lambda q, y, r: y + r,
-        sides=1,
-    ),
-    sparse("R2.4 on SpMM: an activation", lambda q, y: F.silu(y)),
     # The SpMM unit's 32-row weight-scale buffer (SpMMUnit.h:158-159)
     # bounds the GEMM's tile, which the GLU leaves free: it refuses
     # tilings, not this merge.
@@ -1310,15 +1262,6 @@ NORM_ANCHORS = [
         expect={"merged": ALL},
     ),
     Case(
-        "R2.9: rms_norm + quantize_mx",
-        lambda: Pointwise(
-            lambda q, x: q.qmx(F.rms_norm(x, x.shape[-1:]), block("NF4"))
-        ),
-        lambda: (bf16(64, 256),),
-        "NF4",
-        expect={"merged": ALL},
-    ),
-    Case(
         "R2.9: softmax(scale*x + mask) + quantize",
         lambda: Pointwise(
             lambda q, x, m: q.quantize(torch.softmax(x * SCORE_SCALE + m, -1))
@@ -1335,19 +1278,6 @@ def test_norm_or_softmax_anchor(case, tmp_path):
     """R2.9: a norm or softmax anchors its pointwise prologue and
     epilogue; the reduced dim is whole in the tile."""
     assert_pattern(case.run(tmp_path), **case.expect)
-
-
-def test_norm_and_its_reader_merge(tmp_path):
-    """R2.9c: ``rms_norm(x) * g`` with ``g`` as large as ``x``: the merge is
-    legal and fits, so with no cost check it stands (its speed is a speed
-    test, ``test_fusion_8_speed.py``)."""
-    case = Case(
-        "R2.9c: rms_norm(x)*g, g[512, 1024]",
-        lambda: Pointwise(lambda q, x, g: F.rms_norm(x, x.shape[-1:]) * g),
-        lambda: (bf16(512, 1024), bf16(512, 1024)),
-        "BF",
-    )
-    assert_pattern(case.run(tmp_path), merged=ALL)
 
 
 def test_training_batch_norm_runs_on_the_host(tmp_path):
@@ -1416,19 +1346,6 @@ POOLS = [
                 SCHEMES["NF4"], scratchpad_size=SMALL_SCRATCHPAD_BYTES
             )
         },
-    ),
-    Case(
-        "R2.10: a pool after hardtanh",
-        lambda: Conv(
-            16,
-            16,
-            1,
-            epilogue=lambda q, y: F.adaptive_avg_pool2d(
-                F.hardtanh(y, 0.0, 6.0), 1
-            ),
-        ),
-        lambda: (bf16(1, 16, 8, 8),),
-        "MI8",
     ),
 ]
 

@@ -69,6 +69,7 @@ from voyager_compiler.codegen.node_info import (
     owns_storage,
     results_own_storage,
     placeholder_nodes,
+    presented_window,
     quant_param_arg_nodes,
     require_allocation,
     store_destination,
@@ -94,7 +95,11 @@ from voyager_compiler.codegen.voyager_ir_pb2 import (
     TensorBoxRef,
     Tiling,
 )
-from voyager_compiler.shape_prop import ShapeProp, materialized_values
+from voyager_compiler.shape_prop import (
+    ShapeProp,
+    constant_value,
+    materialized_values,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -551,71 +556,75 @@ class _Emitter:
         one graph (``lower_views``); a region's operand (a loop body's, a
         branch's, a fused kernel's) is a placeholder there, and the window
         it stands for is known only here, where ``bind`` ties it to the
-        caller's reference.  So emit composes across that binding alone, and
-        only through dims the carried window squeezed: its dims match the
-        new subview's one for one by size, a carried size-1 dim the source
-        no longer presents passing through (unambiguous, as an offset into
-        a size-1 dim can only be 0).  Per matched dim the strides multiply,
-        the new sizes stand, and the offsets compose by the rule view
-        lowering composes by (``composed_window_offset``); a dim whose sum
-        no one scalar carries raises.
+        caller's reference.  So emit composes across that binding alone:
+        the carried window is presented at ``shape``, the dims the subview
+        indexes, which views inside the region may regroup it into, by the
+        rule view lowering presents a window at (``presented_window``); a
+        carried size-1 dim the source no longer presents passes through.
+        Per presented dim the strides multiply, the new sizes stand, and
+        the offsets compose by the rule view lowering composes by
+        (``composed_window_offset``).  A window no presentation makes one
+        window of the buffer, or a dim whose sum no one scalar carries,
+        raises.
         """
+        # A pipelined buffer's window leads with the slot dim, which
+        # ``box.shape`` leaves out.
+        slot_dims = len(ref.offsets) - len(ref.box.shape)
+        extents = [ref.box.bank_count] * slot_dims + list(ref.box.shape)
+        carried_offsets = [
+            (
+                offset.int_value
+                if offset.WhichOneof("value") == "int_value"
+                else offset
+            )
+            for offset in ref.offsets
+        ]
+        dims = presented_window(
+            extents, (carried_offsets, ref.sizes, ref.strides), (), shape
+        )
+        if dims is None:
+            raise ValueError(
+                f"'{node.name}': the windowed source's shape {shape} is no "
+                f"one window of '{ref.box.node}' under the carried window "
+                f"(sizes {list(ref.sizes)}, box {list(ref.box.shape)})"
+            )
         composed = TensorBoxRef()
         composed.CopyFrom(ref)
+        del composed.box.shape[:]
+        composed.box.shape.extend(dim.extent for dim in dims[slot_dims:])
         del composed.offsets[:]
         del composed.sizes[:]
         del composed.strides[:]
-        j = 0
-        for inner_off, inner_size, inner_stride in zip(
-            ref.offsets, ref.sizes, ref.strides
-        ):
-            if j >= len(shape) or inner_size != shape[j]:
-                if inner_size != 1:
-                    raise ValueError(
-                        f"'{node.name}': the windowed source's shape "
-                        f"{shape} does not match the carried window's "
-                        f"sizes {list(ref.sizes)}"
-                    )
-                # A squeezed dim of the carried window: the new subview
-                # never sees it, so it passes through unchanged.
-                composed.offsets.append(inner_off)
-                composed.sizes.append(inner_size)
-                composed.strides.append(inner_stride)
-                continue
-            outer_off = offsets[j]
-            outer_size = int(sizes[j])
-            outer_stride = int(strides[j])
-            j += 1
-            carried = (
-                inner_off.int_value
-                if inner_off.WhichOneof("value") == "int_value"
-                else inner_off
-            )
-            offset = composed_window_offset(
-                carried,
-                outer_off if isinstance(outer_off, Node) else int(outer_off),
-                int(inner_stride),
-            )
-            if offset is None:
-                raise ValueError(
-                    f"'{node.name}' offsets a dim of '{ref.box.node}' whose "
-                    f"window already offsets it at runtime: the sum does "
-                    f"not fit one ScalarValue"
-                )
-            if isinstance(offset, int):
-                off = ScalarValue(int_value=offset)
-            elif isinstance(offset, Node):
-                off = self._scalar(offset, env)
+        for dim in dims:
+            if dim.source_dim is None:
+                # A dim the new subview never sees passes through unchanged.
+                offset, size, stride = dim.offset, dim.size, dim.stride
             else:
-                off = offset
-            composed.offsets.append(off)
-            composed.sizes.append(outer_size)
-            composed.strides.append(int(inner_stride) * outer_stride)
-        if j != len(shape):
-            raise ValueError(
-                f"'{node.name}': the windowed source's shape {shape} does "
-                f"not match the carried window's sizes {list(ref.sizes)}"
-            )
+                j = dim.source_dim
+                outer_off = offsets[j]
+                offset = composed_window_offset(
+                    dim.offset,
+                    (
+                        outer_off
+                        if isinstance(outer_off, Node)
+                        else int(outer_off)
+                    ),
+                    dim.stride,
+                )
+                if offset is None:
+                    raise ValueError(
+                        f"'{node.name}' offsets a dim of '{ref.box.node}' "
+                        f"whose window already offsets it at runtime: the "
+                        f"sum does not fit one ScalarValue"
+                    )
+                size, stride = int(sizes[j]), dim.stride * int(strides[j])
+            if isinstance(offset, int):
+                offset = ScalarValue(int_value=offset)
+            elif isinstance(offset, Node):
+                offset = self._scalar(offset, env)
+            composed.offsets.append(offset)
+            composed.sizes.append(size)
+            composed.strides.append(stride)
         return composed
 
     def _scalar(self, value, env) -> ScalarValue:
@@ -897,12 +906,17 @@ class _Emitter:
                 call.op == "cpu"
                 and isinstance(value, Node)
                 and value.op == "get_attr"
-                and value.meta.get("space") != "DRAM"
+                and "memory" not in value.meta
                 and _value(value).numel() == 1
             ):
-                # A one-element constant the memory plan placed nowhere:
-                # the CPU takes it as a literal, as it takes its scalars.
-                literal = self._scalar(_value(value).item(), env)
+                # A one-element constant the memory plan placed nowhere: the
+                # plan places every buffer an op of any region stores into,
+                # so nothing writes this one and the CPU takes its contents
+                # as a literal, as it takes its scalars.  They come from the
+                # module: a fake run stamps a buffer a region reads with a
+                # stand-in (``written_buffers``).
+                constant = constant_value(value.graph.owning_module, value)
+                literal = self._scalar(constant.item(), env)
                 call.kwargs[key].scalar.CopyFrom(literal)
                 continue
             call.kwargs[key].CopyFrom(self._argument(value, env, internal))

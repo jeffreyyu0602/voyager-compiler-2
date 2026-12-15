@@ -907,7 +907,8 @@ class PassPlanner:
         no pass reads, which the builder stores after the passes (an
         outlier quantize's CSR), also holds its tile to the end of the step.
         A kernel input a pass loads into a window of a value's buffer
-        (``Draft.loads``) takes no tile of its own; the load writes that
+        (``Draft.loads``) takes no tile of its own unless a pass also reads
+        it, which reads it from a load of its own; the load writes that
         buffer ahead of every pass of the step, so the value holds the
         buffer from the step's start; a value whose loads run only when its
         pieces' block changes (``_block_loads``) holds it across steps.  A
@@ -987,10 +988,11 @@ class PassPlanner:
                 guards = store_guards(spec, written_on[result], tile.grid)
                 spec = replace(spec, guards=guards)
             buffers[result] = spec
-        # A value loaded into a window of a cat's buffer holds no tile.
+        # A value loaded into a window of a cat's buffer holds no tile,
+        # unless a pass also reads it.
         window_loaded = {
             piece for draft in drafts for piece, _, _ in draft.loads
-        }
+        } - read
         buffers.update(
             (value, spec)
             for value, spec in self.fixed_buffers(tile).items()
@@ -1112,15 +1114,26 @@ class PassPlanner:
             )
 
         def free_for(spec, value, start, stop):
+            # A value block loads fill (``block_loads``) is never written
+            # over: the later steps of its block read it without loading it
+            # again.
             low, high = span(value, start, stop)
             for other_start, other_stop, other in held.get(spec.name, ()):
                 other_low, other_high = span(other, other_start, other_stop)
                 if other_high < low or high < other_low:
                     continue
-                if other_stop == start and overwrites(start, other):
+                if (
+                    other_stop == start
+                    and overwrites(start, other)
+                    and other not in block_loads
+                ):
                     # The pass that writes the value writes over the old.
                     continue
-                if stop == other_start and overwrites(stop, value):
+                if (
+                    stop == other_start
+                    and overwrites(stop, value)
+                    and value not in block_loads
+                ):
                     # The pass that writes the next writes over the value.
                     continue
                 return False
@@ -1194,7 +1207,7 @@ class PassPlanner:
             return (
                 value not in fixed
                 and value not in holders
-                and not persists(value)
+                and value not in block_loads
             )
 
         self._stage_in_place(

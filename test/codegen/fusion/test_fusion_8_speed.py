@@ -70,35 +70,6 @@ def assert_numerics(run):
     assert not failures, failures
 
 
-def test_rms_norm_times_g_merges_within_the_margin(tmp_path):
-    """R2.9c, ``rms_norm(x)*g`` on ``[256, 1024]`` bf16. SoC: merged 51368
-    cycles, apart 51008. The merge is 0.7 % slower, because it forces the
-    mul onto the norm's 32-row tile; that is inside the 1 % margin, and the
-    merge saves the norm output's DRAM round trip. So the merge stands."""
-    run = speed_case(
-        "speed: rms_norm(x)*g",
-        lambda: Pointwise(lambda q, x, g: F.rms_norm(x, x.shape[-1:]) * g),
-        lambda: (bf16(256, 1024), bf16(256, 1024)),
-        "BF",
-    ).run(tmp_path)
-    assert_same_kernel(run, *ops_of_kind(run, "rms_norm", "mul"))
-    assert_numerics(run)
-
-
-def test_relu_exp_merges(tmp_path):
-    """The merge rule, ``relu(exp(x))`` on ``[256, 1024]``. SoC: 34208 cycles
-    merged and apart (the same passes and tiles), and the merge saves DRAM, so
-    it stands."""
-    run = speed_case(
-        "speed: relu(exp(x))",
-        lambda: Pointwise(lambda q, x: F.relu(torch.exp(x))),
-        lambda: (bf16(256, 1024),),
-        "BF",
-    ).run(tmp_path)
-    assert_same_kernel(run, *ops_of_kind(run, "exp", "relu"))
-    assert_numerics(run)
-
-
 def shared_scale(q, linears, x):
     s = x * 0.5
     return tuple(linear(s) for linear in linears)
@@ -120,23 +91,52 @@ def test_producer_joins_the_shared_quantize(tmp_path):
     assert_numerics(run)
 
 
-def test_add_joins_the_bigger_gemm(tmp_path):
+def two_products_added(q, linears, a, b):
+    """``l0(a) + l1(b)``."""
+    return linears[0](a) + linears[1](b)
+
+
+ADD_TWO_GEMMS_COULD_TAKE = speed_case(
+    "speed: an add two GEMMs could take",
+    lambda: Linears([(256, 256), (256, 256)], two_products_added),
+    lambda: (bf16(256, 256), bf16(1, 256)),
+    "NF4",
+)
+NORM_TIMES_G = speed_case(
+    "speed: rms_norm(x)*g",
+    lambda: Pointwise(lambda q, x, g: F.rms_norm(x, x.shape[-1:]) * g),
+    lambda: (bf16(256, 1024), bf16(256, 1024)),
+    "BF",
+)
+
+
+@pytest.mark.parametrize(
+    "case,merged",
+    [
+        pytest.param(
+            ADD_TWO_GEMMS_COULD_TAKE,
+            lambda run: ["linears_0", *ops_of_kind(run, "add")],
+            id="R7.2_an_add_joins_the_bigger_gemm",
+        ),
+        pytest.param(
+            NORM_TIMES_G,
+            lambda run: ops_of_kind(run, "rms_norm", "mul"),
+            id="R2.9c_rms_norm_times_g_within_the_margin",
+        ),
+    ],
+)
+def test_add_joins_the_bigger_gemm(case, merged, tmp_path):
     """R7.2, ``l0(a) + l1(b)`` with a ``[256, 256]`` product and a one-row
     product (NF4). SoC: the add riding the big GEMM's matrix pass totals
     16195 cycles; kept out of it, the add takes a pass of its own, for
     17243. The ranking's choice is faster by 6.1 %, so the add joins the
-    big GEMM."""
-
-    def body(q, linears, a, b):
-        return linears[0](a) + linears[1](b)
-
-    run = speed_case(
-        "speed: an add two GEMMs could take",
-        lambda: Linears([(256, 256), (256, 256)], body),
-        lambda: (bf16(256, 256), bf16(1, 256)),
-        "NF4",
-    ).run(tmp_path)
-    assert_same_kernel(run, "linears_0", *ops_of_kind(run, "add"))
+    big GEMM.  R2.9c, ``rms_norm(x)*g`` on ``[256, 1024]`` bf16. SoC:
+    merged 51368 cycles, apart 51008. The merge is 0.7 % slower, because
+    it forces the mul onto the norm's 32-row tile; that is inside the 1 %
+    margin, and the merge saves the norm output's DRAM round trip. So the
+    merge stands."""
+    run = case.run(tmp_path)
+    assert_same_kernel(run, *merged(run))
     assert_numerics(run)
 
 

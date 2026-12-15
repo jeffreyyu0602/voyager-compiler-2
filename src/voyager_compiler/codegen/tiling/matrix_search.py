@@ -45,6 +45,7 @@ from voyager_compiler.codegen.tiling.runtime_model import (
     TileResult,
     pick,
 )
+from voyager_compiler.codegen.tiling.traversal import total_extent
 from voyager_compiler.ops import is_conv2d
 from voyager_compiler.ops.layout import (
     NCHW_TO_NHWC,
@@ -800,3 +801,24 @@ def matrix_op_tiling(node, op, tiler):
     )
     tiler.cache[search.key] = result
     return result
+
+
+def matrix_lists(node, op, tiler, tiling):
+    """Whether the matrix search of kernel ``node``, whose model is
+    ``op``, lists ``tiling``: a ``MappingPoint`` that unrolls the loops
+    the PE array does, whose blockings and partitionings through DRAM
+    make each loop's extent in the anchor's ``MatrixLayer``, whose
+    scratchpad tile meets the search's constraint and whose batch split the
+    model takes (``OpModel.batch_splits``)."""
+    if not isinstance(tiling, MappingPoint):
+        return False
+    search = _prepare_search(node, op, tiler)
+    unrolled = [tuple(p) for p in tiling.loop_partitionings]
+    covers = unrolled == _partitionings(op.space) and all(
+        total_extent(tiling, loop, _LEVELS - 1) == extent
+        for loop, extent in enumerate(search.layer.sizes)
+    )
+    allowed = search.constraint is None or search.constraint.allows(
+        functools.partial(total_extent, tiling, level=_LEVELS - 2)
+    )
+    return covers and allowed and tiling.split_batch in op.batch_splits
