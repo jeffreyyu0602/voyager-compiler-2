@@ -71,6 +71,7 @@ from voyager_compiler.codegen.node_info import (
 from voyager_compiler.codegen.subgraph import create_and_insert_subgraph
 from voyager_compiler.codegen.tiling import (
     InputSpec,
+    OutputSpec,
     ScratchSpec,
     kernel_buffers,
 )
@@ -90,22 +91,17 @@ from ..cost.gemm import (
 )
 from ..hardware import (
     MX_GEMMS,
+    STAGED_TRANSPOSES,
     channel_layouts,
     computes,
+    copied_tiles,
     pass_ops,
-    replicated_elements,
     row_step,
     staged_loads,
     sums_blocks,
 )
-from ..plan.base import STAGED_TRANSPOSES
 from ..plan.chunks import group_regions
-from .layouts import (
-    stamp_broadcast_rows,
-    stamp_replicated,
-    stamp_shared_layouts,
-    stamp_split_layouts,
-)
+from .layouts import stamp_shared_layouts, stamp_split_layouts
 
 voyager = torch.ops.voyager
 WITH_SCRATCH = torch.ops.higher_order.with_scratch
@@ -120,6 +116,14 @@ SLICE_OPS = {
 # The relayouts a slice's riding ops re-map its region through.
 RELAYOUTS = (torch.ops.aten.permute.default,)
 _VIEW = torch.ops.aten.view.default
+# The no-ops that keep their input's shape and values, which ride a matmul as
+# their input does.
+_KEPT_NOPS = (
+    torch.ops.aten._to_copy.default,
+    torch.ops.aten.clone.default,
+    torch.ops.aten.alias.default,
+)
+_SLICE = torch.ops.aten.slice.Tensor
 
 
 def window(tensor, starts, sizes, squeeze=()):
@@ -192,6 +196,113 @@ def _reshaped(region, shape, new_shape):
     if math.prod(h - lo for lo, h in zip(low, high)) != box.shape[1]:
         raise NotImplementedError(f"a slice of {shape} viewed as {new_shape}")
     return tuple((lo, h - lo) for lo, h in zip(low, high))
+
+
+def _spec_shape(entry):
+    """The tile shape a pass's spec ``entry`` names, ``None`` for a kernel
+    input passed whole."""
+    sizes = getattr(entry, "tile_sizes", None)
+    return None if sizes is None else tuple(sizes)
+
+
+def _broadcast(region, shape, widths):
+    """The region and tile-wide shape of an elementwise op reading the
+    slice ``region`` of a value of ``shape`` beside operands of the
+    tile-wide shapes ``widths`` (``None`` for an unknown one): the
+    broadcast of the shapes, each dim the value holds one element of and
+    the result more read whole (an epilogue reading the matmul's result
+    broadcast along a new dim, ``broadcast_epilogues``)."""
+    known = [tuple(shape)] + [tuple(w) for w in widths if w is not None]
+    result = tuple(torch.broadcast_shapes(*known))
+    lead = len(result) - len(shape)
+    widened = []
+    for d, size in enumerate(result):
+        if d < lead or (shape[d - lead] == 1 and size > 1):
+            widened.append((0, size))
+        else:
+            widened.append(region[d - lead])
+    return tuple(widened), result
+
+
+def _sliced(node, region, shape):
+    """What slice ``node`` gives of the slice ``region`` -- ``(start,
+    size)`` per dim -- of its input of tile-wide ``shape``: its region of
+    its own tile-wide result, that result's shape, and ``(dim, start,
+    end)`` of the slice on the region's values.  ``region`` holds the
+    slice's window along its dim, or lies inside it: an eviction slice
+    before a crop's end (``plan.gemm.crop_windows``, ``_cropped_region``),
+    all of whose values the slice keeps.
+
+    Raises:
+        NotImplementedError: The slice steps, or ``region`` and the slice's
+            window along its dim each hold only part of the other.
+    """
+    arguments = list(node.args[1:])
+    defaults = [0, None, None, 1]
+    dim, start, end, step = arguments + defaults[len(arguments) :]
+    dim %= len(shape)
+    start = start or 0
+    end = shape[dim] if end is None else min(end, shape[dim])
+    if step != 1:
+        raise NotImplementedError(f"{node.name}: a slice with a step")
+    low, size = region[dim]
+    holds_window = low <= start and end <= low + size
+    inside_window = start <= low and low + size <= end
+    if not holds_window and not inside_window:
+        raise NotImplementedError(
+            f"{node.name}: a slice of [{start}, {end}) of an eviction slice "
+            f"over [{low}, {low + size})"
+        )
+    kept_low, kept_end = max(low, start), min(low + size, end)
+    cut = list(region)
+    cut[dim] = (kept_low - start, kept_end - kept_low)
+    sliced = list(shape)
+    sliced[dim] = end - start
+    return tuple(cut), tuple(sliced), (dim, kept_low - low, kept_end - low)
+
+
+def _cropped_region(behind, returned, acc_shape, region):
+    """``(crop, region)``: the crop among ``behind`` (the ops behind the
+    matmul) of the last dim of the matmul's result, from its first column,
+    the one reader of its source (``plan.gemm.crop_windows``), that ends
+    inside the eviction slice ``region`` of the result tile ``acc_shape``,
+    and the part of ``region`` before its end; ``(None, region)`` when no
+    crop ends inside it.  Every value the ops return then lies behind the
+    crop, so the ops run on the kept columns alone.
+
+    Raises:
+        NotImplementedError: Two crops end in ``region``, or a value
+            returned does not lie behind the crop.
+    """
+    rank = len(acc_shape)
+    low, size = region[-1]
+    ends = []
+    for node in behind:
+        if op_name(node) != "slice" or len(node.args[0].users) != 1:
+            continue
+        arguments = list(node.args[1:])
+        dim, start, end, step = arguments + [0, None, None, 1][len(arguments) :]
+        if dim % rank != rank - 1 or start or step != 1 or end is None:
+            continue
+        if low < end < low + size:
+            ends.append((node, end))
+    if not ends:
+        return None, region
+    if len(ends) > 1:
+        raise NotImplementedError(
+            f"{ends[0][0].name}: two crops end in one eviction slice"
+        )
+    crop, end = ends[0]
+    behind_crop = {crop}
+    for node in behind:
+        if any(n in behind_crop for n in node.all_input_nodes):
+            behind_crop.add(node)
+    outside = [n for n in returned if n not in behind_crop]
+    if outside:
+        raise NotImplementedError(
+            f"{outside[0].name}: a result beside the crop {crop.name}"
+        )
+    return crop, (*region[:-1], (low, end - low))
 
 
 def _scales_region(quantize, region):
@@ -412,7 +523,17 @@ class SliceTail:
             returned = [returned]
         graph = torch.fx.Graph()
         product = graph.placeholder("product")
+        behind = nodes[nodes.index(head) + 1 :]
+        crop, region = _cropped_region(behind, returned, acc_shape, region)
         remap = {head: product}
+        if crop is not None:
+            # The ops run on the columns the crop keeps alone.
+            kept = region[-1][1]
+            narrowed = graph.call_function(
+                _SLICE, (product, len(region) - 1, 0, kept)
+            )
+            narrowed.meta = dict(crop.meta)
+            remap[head] = narrowed
         regions, shapes = {head: region}, {head: tuple(acc_shape)}
         operands = {}
 
@@ -431,7 +552,6 @@ class SliceTail:
                 operands[node] = None
             return remap[node]
 
-        behind = nodes[nodes.index(head) + 1 :]
         for node in behind:
             if node.op != "call_function":
                 continue
@@ -443,6 +563,20 @@ class SliceTail:
                 regions[node], shapes[node] = regions[source], shapes[source]
                 if node.args[1] == 0:
                     regions[node] = _scales_region(source, regions[source])
+                remap[node] = graph.node_copy(node, tile_of)
+                continue
+            if op_name(node) == "slice":
+                regions[node], shapes[node], cut = _sliced(
+                    node, regions[source], shapes[source]
+                )
+                window_node = graph.call_function(_SLICE, (remap[source], *cut))
+                window_node.name, window_node.meta = node.name, dict(node.meta)
+                remap[node] = window_node
+                continue
+            if is_nop(node) and node.target in _KEPT_NOPS:
+                # A cast to its own dtype (left by ``transform``'s removal of
+                # float32 casts) passes its value on as it is.
+                regions[node], shapes[node] = regions[source], shapes[source]
                 remap[node] = graph.node_copy(node, tile_of)
                 continue
             if is_nop(node):
@@ -463,13 +597,19 @@ class SliceTail:
                 regions[node] = _permuted(node, regions[source])
                 shapes[node] = _permuted(node, shapes[source])
             else:
-                regions[node], shapes[node] = regions[source], shapes[source]
+                widths = [
+                    shapes.get(n) or _spec_shape(entries.get(n))
+                    for n in node.all_input_nodes
+                ]
+                regions[node], shapes[node] = _broadcast(
+                    regions[source], shapes[source], widths
+                )
                 for operand in node.all_input_nodes:
                     if operand.op != "placeholder":
                         continue
                     tile_of(operand)
-                    read = operands[operand] or regions[source]
-                    if read != regions[source]:
+                    read = operands[operand] or regions[node]
+                    if read != regions[node]:
                         raise NotImplementedError(
                             f"{operand.name}: two regions"
                         )
@@ -912,20 +1052,19 @@ def build_vector(node, ctx):
     ``TensorTranspose`` writes it; a depthwise conv's and a pool's feature
     maps, and a depthwise conv's bias, laid with their channels on the
     partitions (``channel_layouts``), a tile a sum over its second-last dim
-    reads with that dim on the free axis (``block_sum_layouts``), a tile of
-    fewer rows read beside more copied onto every partition
-    (``stamp_broadcast_rows``)."""
+    reads with that dim on the free axis (``block_sum_layouts``), a tile
+    read beside tiles of more rows copied onto their partitions
+    (``hardware.copied_tiles``)."""
     result = node.meta["tile_result"]
     passes = result.passes
     runs = tensor_transposes(passes, result.grid)
     gm = build_kernel(node, ctx, extension=KernelExtension(runs=runs))
     parts = result.placement.spread_parts
     if parts is None:
-        stamp_shared_layouts(gm)
-        stamp_split_layouts(
+        stamp_shared_layouts(gm, copied_tiles(passes))
+        return stamp_split_layouts(
             gm, channel_layouts(passes) | block_sum_layouts(passes)
         )
-        return stamp_broadcast_rows(gm)
     regions = {
         spec.name for kernel_pass in passes for _, spec in kernel_pass.scratch
     }
@@ -934,7 +1073,7 @@ def build_vector(node, ctx):
         for spec in kernel_buffers(passes)
         if spec.name not in regions
     )
-    return stamp_shared_layouts(gm, (parts, size))
+    return stamp_shared_layouts(gm, copied_tiles(passes, parts), (parts, size))
 
 
 def block_sum_layouts(passes):
@@ -955,14 +1094,70 @@ def block_sum_layouts(passes):
     return layouts
 
 
+def _cropped_store(extents, tiles, _, src, dst, offsets, permutation=None):
+    """``voyager.async_store`` of tile ``src`` to ``dst`` at ``offsets``,
+    each dim of ``extents`` (its extent, by dim) cut to the elements before
+    that extent: the whole tile but in the last block along the dim, which
+    holds the tail ``extent % tile``."""
+    count = list(tiles)
+    for d, extent in extents.items():
+        tile = tiles[d]
+        inside = offsets[d] + tile <= extent
+        count[d] = torch.sym_ite(inside, tile, extent % tile)
+    voyager.async_store(src, dst, offsets, count=count)
+
+
+def cropped_stores(passes, grid):
+    """``KernelExtension.stores`` of each output of ``passes`` whose tiles
+    run past its end along a dim (a crop of a matmul's result,
+    ``plan.gemm.crop_windows``), for a kernel swept over ``grid``: each
+    tile stored but for its part past the end (``_cropped_store``).
+
+    Raises:
+        NotImplementedError: Such an output is a piece of a result, stored
+            through a permutation, or tiled along the cut dim by more than
+            one grid dim or by a block wholly past its end.
+    """
+    stores = {}
+    for kernel_pass in passes:
+        for spec in kernel_pass.out_specs:
+            if not isinstance(spec, OutputSpec) or spec.name in stores:
+                continue
+            # ``shape`` is in the result's dim order, the tile in its own.
+            order = spec.permutation or range(len(spec.tile_sizes))
+            extents = {
+                d: spec.shape[dim]
+                for d, (dim, tile) in enumerate(zip(order, spec.tile_sizes))
+                if spec.shape[dim] % tile
+            }
+            if not extents:
+                continue
+            if spec.offsets is not None or spec.permutation is not None:
+                raise NotImplementedError(
+                    f"{spec.name}: a piece or a permuted store cut at its end"
+                )
+            for d, extent in extents.items():
+                g = spec.index_map[d]
+                tile = spec.tile_sizes[d]
+                if not isinstance(g, int) or (grid[g] - 1) * tile >= extent:
+                    raise NotImplementedError(
+                        f"{spec.name}: dim {d} of {extent} cut by tiles of "
+                        f"{tile} the grid does not step one by one"
+                    )
+            store = functools.partial(
+                _cropped_store, extents, tuple(spec.tile_sizes)
+            )
+            stores[spec.name] = (store, lambda tiles: None)
+    return stores
+
+
 def build_gemm(node, ctx, extension=None):
     """Trainium's builder of a kernel around a matmul: the shared loop over
     its pass list, each pass holding the matmul written as ``GemmSteps``
     writes it and a transpose on TensorE as ``TensorTranspose`` does, an
     operand TensorE transposes as it loads loaded by ``load_transposed``
-    (``hardware.staged_loads``), a one-element tile a pass reads beside
-    a result of several rows on every partition
-    (``hardware.replicated_elements``).
+    (``hardware.staged_loads``), a tile read beside tiles of more rows
+    copied onto their partitions (``hardware.copied_tiles``).
 
     Args:
         node: The kernel.
@@ -983,15 +1178,15 @@ def build_gemm(node, ctx, extension=None):
 
     runs = tensor_transposes(passes, grid)
     loads = {}
-    convs = False
     for index, kernel_pass, anchor in matmul_passes(passes):
         steps = GemmSteps
         if is_conv2d(anchor):
-            steps, convs = ConvSteps, True
+            steps = ConvSteps
         runs[index] = steps(kernel_pass, index, config, grid).run
         for spec, staging, psum in staged_loads(kernel_pass):
             buffers = functools.partial(transposed_load_buffers, staging, psum)
             loads[spec.name] = (load_transposed, buffers)
+    stores = cropped_stores(passes, grid)
     if extension is not None:
         both = set(loads) & set(extension.loads)
         if both:
@@ -999,14 +1194,20 @@ def build_gemm(node, ctx, extension=None):
                 f"{node.name}: {sorted(both)} loaded by its builder and "
                 "transposed by TensorE as it loads"
             )
+        if set(stores) & set(extension.stores):
+            raise NotImplementedError(
+                f"{node.name}: {sorted(stores)} stored by its builder and "
+                "cut at their end"
+            )
         loads.update(extension.loads)
-        extension = replace(extension, loads=loads, runs=runs)
+        stores.update(extension.stores)
+        extension = replace(extension, loads=loads, stores=stores, runs=runs)
     else:
-        extension = KernelExtension(loads=loads, runs=runs)
-    gm = stamp_shared_layouts(build_kernel(node, ctx, extension))
-    if convs:
-        stamp_split_layouts(gm, channel_layouts(passes))
-    stamp_replicated(gm, replicated_elements(passes))
+        extension = KernelExtension(loads=loads, stores=stores, runs=runs)
+    gm = build_kernel(node, ctx, extension)
+    stamp_shared_layouts(gm, copied_tiles(passes))
+    # A conv's feature maps, and a stacked linear's parts, lie split.
+    stamp_split_layouts(gm, channel_layouts(passes))
     outline_tail_results(gm)
     return gm
 

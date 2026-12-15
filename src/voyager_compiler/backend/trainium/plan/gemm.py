@@ -96,6 +96,7 @@ from ..hardware import (
 )
 from ..ops import RMS_NORM_KMAJOR
 from .chunks import F32, chain_ops, chain_tiles, scratch_regions
+from .vector import row_major
 
 _SCALE_KWARGS = ("input_scale", "weight_scale")
 # The role of each operand a load may transpose, by the matmul's operand.
@@ -125,6 +126,86 @@ def _splits_last_dim(op):
     return len(before) > 0 and len(after) > 0 and after[-1] < before[-1]
 
 
+def part_windows(ops):
+    """The slices among ``ops`` that read one part of a stacked linear's
+    result: a window of the last dim of a view splitting a matmul's
+    result's last dim into blocks (``[.., 2F]`` as ``[.., F / g, 2g]``, the
+    interleaved parts' blocks side by side), the matmul among ``ops``."""
+    found = set()
+    for op in ops:
+        if op_name(op) != "slice":
+            continue
+        view = op.args[0]
+        if view.op != "call_function" or not _splits_last_dim(view):
+            continue
+        rank = len(view.value.shape)
+        if op.args[1] % rank == rank - 1 and view.args[0] in ops:
+            if is_gemm_op(view.args[0]):
+                found.add(op)
+    return found
+
+
+def _live_values(ops):
+    """The most values the writer holds at once in float32 slots running
+    ``ops`` as one chain (``KernelWriter._chain``): each computed value but
+    the last, from the instruction writing it to its last reader, its slot
+    taken before the instruction's operands are released."""
+    computing = [op for op in ops if computes(op)]
+    if len(computing) < 2:
+        return 0
+
+    def computed(op):
+        """The computed values ``op`` reads, through views."""
+        found = set()
+        for node in op.all_input_nodes:
+            while node in ops and not computes(node) and node.all_input_nodes:
+                node = node.all_input_nodes[0]
+            if node in computing:
+                found.add(node)
+        return found
+
+    last_read = {}
+    for position, op in enumerate(computing):
+        for value in computed(op):
+            last_read[value] = position
+    held, most = set(), 0
+    for position, op in enumerate(computing[:-1]):
+        most = max(most, len(held) + 1)
+        held.add(op)
+        held -= {v for v in computed(op) if last_read.get(v) == position}
+    return most
+
+
+def crop_windows(ops):
+    """The slices among ``ops`` that crop the last dim of a matmul's result
+    among them, or of a value of its shape that rides it (output features
+    padded to the PE array, then cut back): from its first column, at unit
+    steps, the one reader of the value, so no op reads the columns cut off.
+    The riding ops read the columns of each slice PSUM holds that the crop
+    keeps (``bufferize.gemm.SliceTail``), and a tile past the crop's end is
+    stored cut (``bufferize.gemm.cropped_stores``)."""
+    results = {tuple(op.value.shape) for op in ops if is_gemm_op(op)}
+    found = set()
+    for op in ops:
+        source = op.args[0]
+        if op_name(op) != "slice" or source not in ops:
+            continue
+        if len(source.users) != 1:
+            continue
+        shape = tuple(source.value.shape)
+        dim = get_arg_value(op, 1, "dim", 0)
+        start = get_arg_value(op, 2, "start", None)
+        step = get_arg_value(op, 4, "step", 1)
+        if (
+            shape in results
+            and dim % len(shape) == len(shape) - 1
+            and not start
+            and step == 1
+        ):
+            found.add(op)
+    return found
+
+
 def _repeats(operand, source):
     """Whether the views between ``source`` and the matmul ``operand`` read
     from it repeat it along a dim (an ``expand``, a GQA head read for
@@ -138,21 +219,34 @@ def _repeats(operand, source):
 
 
 def row_reorder_load(move, kernel) -> bool:
-    """Whether load ``move`` (``LoadMove``) only reorders and windows the
-    rows of its input, keeping its last dim in place, and lands the moved
-    value as it is: one access pattern of whole runs of the input lands
-    it (a matmul weight read so, ``TrainiumMatrixPlanner``).  The moved
-    value may also swap its last two dims (a ``Kᵀ``): the DMA lands the
-    tile before the swap in whole runs, and TensorE transposes it
+    """Whether load ``move`` (``LoadMove``) only reorders and windows (at
+    unit steps) the rows of its input, keeping its last dim in place: one
+    access pattern of whole runs of the input lands it (a matmul operand
+    read so, ``TrainiumMatrixPlanner``), and views behind the moves
+    only regroup its leading dims in order (``plan.vector.row_major``); a
+    load viewing the input in other dims (``source_shape``) is not built.
+    The moved value may also swap its last two dims (a ``Kᵀ``): the DMA
+    lands the tile before the swap in whole runs, and TensorE transposes it
     (``bufferize.gemm.load_transposed``)."""
-    rank = len(kernel.shapes[move.source])
+    viewed = kernel.shapes[move.source]
+    rank = len(viewed)
     order = move.permutation or tuple(range(rank))
-    return (
-        rank - 1 in order[-2:]
-        and move.pad is None
-        and move.repeat is None
-        and not move.viewed
-    )
+    if move.source_shape is not None:
+        return False
+    if move.region is not None and any(step != 1 for step in move.region[2]):
+        return False
+    if rank - 1 not in order[-2:] or move.repeat is not None:
+        return False
+    # A pad stays the prologue's op: a padded load would memset its whole
+    # tile every step.
+    if move.pad is not None:
+        return False
+    if not move.viewed:
+        return True
+    window = move.region[1] if move.region is not None else viewed
+    landed = tuple(window[d] for d in order)
+    value = tuple(kernel.shapes[move.nodes[-1]])
+    return landed[-2:] == value[-2:] and row_major(move.pieces, landed)
 
 
 class TrainiumMatrixPlanner(TrainiumPlanner):
@@ -172,6 +266,12 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         riding: The ops behind it that run as the move out of PSUM.
         later: The ops behind those, each an instruction on the tile in
             SBUF.
+        batch_group: ``(batch axis, group size)`` of the batch dim the grid
+            may split into groups (``MappingPoint.split_batch``), or
+            ``None``.
+        tail_shares: Each op behind the matmul, by name -> the elements its
+            instructions run on per element of the matmul's result
+            (``_tail_shares``).
     """
 
     def __init__(self, kernel, config):
@@ -208,8 +308,13 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         ):
             kernel.read_again(activation, readers)
         self._refuse_what_is_not_built(rest)
-        # A view a load folds in is the DMA's access pattern, free.
-        self.refuse_views_across_partitions(self.prologue + rest)
+        # A view a load folds in is the DMA's access pattern, free.  The
+        # views reading a stacked linear's parts apart regroup each slice
+        # the builder evicts within its own rows (``_parts_chain``).
+        parts = self._parts_chain()
+        self.refuse_views_across_partitions(
+            self.prologue + [op for op in rest if op not in parts]
+        )
         gemm_count = sum(1 for op in ops if is_gemm_op(op))
         self._assign_axes(rest)
         if sum(1 for op in kernel.ops if is_gemm_op(op)) > gemm_count:
@@ -231,11 +336,34 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         )
         self.riding = self._riding(tail)
         self.later = tail[len(self.riding) :]
-        if any(_splits_last_dim(op) for op in self.later):
+        if any(
+            _splits_last_dim(op) or op_name(op) == "slice" for op in self.later
+        ):
             raise CannotFuse(
-                "a view cutting the last dim of a tile the kernel computes",
+                "a view cutting the last dim of a tile the kernel computes, "
+                "or a window of it, not riding the eviction",
                 not_built=True,
             )
+        # A part's tile lies with the result's rows on the partitions and
+        # its blocks beside them (``hardware.channel_layouts``); an op
+        # needing whole rows reads its rows on the partitions.
+        part_ranks = {len(self.kernel.shapes[view]) for view in parts}
+        if any(
+            (
+                op.target in ROW_OPS
+                or op.target is RMS_NORM_KMAJOR
+                or self.reduced(op)
+            )
+            and len(self.kernel.shapes[op.args[0]]) in part_ranks
+            for op in self.later
+        ):
+            raise CannotFuse(
+                "a row op or a reduction over a stacked linear's part, its "
+                "blocks beside the rows",
+                not_built=True,
+            )
+        self.batch_group = self._grouped_batch()
+        self.tail_shares = self._tail_shares()
 
     # ------------------------------------------------------------------
     # Reading the kernel
@@ -305,28 +433,75 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
                 "one buffer read as two operands of a matmul", not_built=True
             )
 
+    def _tail_shares(self):
+        """Each op behind the matmul, by name -> the elements its
+        instructions run on per element of the matmul's result: an op on
+        a part of a stacked linear's result (behind a ``part_windows``
+        slice), or one whose result is larger (read broadcast along a new
+        dim), its result's share; any other op the whole tile."""
+        shapes = self.kernel.shapes
+        whole = math.prod(shapes[self.anchor])
+        ops = self.kernel.ops
+        parted = set(part_windows(ops)) | crop_windows(ops)
+        shares = {}
+        for op in self.riding + self.later:
+            if parted & set(op.all_input_nodes):
+                parted.add(op)
+            # An op of several results (a select's values and positions)
+            # makes each of its values.
+            size = max(
+                math.prod(shapes[value]) for value in self.kernel.values_of(op)
+            )
+            share = 1.0
+            if op in parted or size > whole:
+                share = size / whole
+            shares[op.name] = share
+        return shares
+
+    def _grouped_batch(self):
+        """Which batch dim may the grid split into groups, and how many
+        elements is a group (``MappingPoint.split_batch``)?  A dim an
+        operand's load repeats over by a group (a GQA key or value, one
+        head read for a group of query heads): walking a group's elements
+        inside the output tiles keeps that operand's tile, and the tile of
+        an input broadcast over the dim (a mask), for the whole group.
+
+        Returns:
+            ``(axis, group size)``, or ``None`` when no dim is such.
+        """
+        nb = self.batch_rank
+        for repeat in filter(None, self.repeat.values()):
+            lead = len(repeat) - 2
+            for position, count in enumerate(repeat[:lead]):
+                if count > 1:
+                    return nb - lead + position, count
+        return None
+
     def _read_moved_activation(self, activation):
-        """Have the activation's load do the permute and the views between
-        a kernel input and a K-major matmul's ``activation``
-        (``load_moves``) when the permute keeps the input's last dim and
-        the chain does nothing else: each element stays in its row's
-        column, so the load lands the tile the matmul reads through one
-        access pattern -- ``[2, 640, 256]`` read as ``[640, 512]``, a batch
-        of K-major token blocks side by side.  Any other chain stays the
-        prologue's."""
+        """Have the activation's load do the moves and the views between a
+        kernel input and the matmul's ``activation`` (``load_moves``): for
+        a K-major matmul a permute keeping the input's last dim last
+        followed by any views -- each element stays in its row's column, so
+        one access pattern lands ``[2, 640, 256]`` read as ``[640, 512]``,
+        a batch of K-major token blocks side by side --; else a row reorder
+        (``row_reorder_load``): a window, a pad, views of the leading dims,
+        the last two dims then swapped or not, TensorE transposing a
+        swapped tile as it loads.  Any other chain stays the prologue's."""
         move = load_moves(self.kernel).get(activation)
-        if move is None or self.mx or not reads_kmajor(self.anchor):
+        if move is None or self.mx:
             return
         rank = len(self.kernel.shapes[move.source])
-        if (
-            move.permutation is None
-            or move.permutation[-1] != rank - 1
-            or move.region is not None
-            or move.pad is not None
-            or move.repeat is not None
-            or move.source_shape is not None
-            or any(map(is_data_move, move.views))
-        ):
+        regrouped = (
+            reads_kmajor(self.anchor)
+            and move.permutation is not None
+            and move.permutation[-1] == rank - 1
+            and move.region is None
+            and move.pad is None
+            and move.repeat is None
+            and move.source_shape is None
+            and not any(map(is_data_move, move.views))
+        )
+        if not regrouped and not row_reorder_load(move, self.kernel):
             return
         self.load_moves = {activation: move}
         self.absorbed |= set(move.nodes)
@@ -471,7 +646,7 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
                 break
             if self.reduced(op):
                 break
-            if _splits_last_dim(op):
+            if _splits_last_dim(op) and not self._parts_view(op):
                 # The writer holds a tile's last dim on the free axis.
                 break
             if swaps_last_two_dims(op):
@@ -496,6 +671,38 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             made |= set(kernel.values_of(op))
         return riding
 
+    def _parts_chain(self):
+        """The views reading a stacked linear's parts apart: each view of
+        the matmul's result into its parts' blocks (``_parts_view``), the
+        windows of it (``part_windows``) and each view of a window."""
+        windows = part_windows(self.kernel.ops)
+        chain = {window.args[0] for window in windows}
+        chain = {view for view in chain if self._parts_view(view)}
+        windows = {window for window in windows if window.args[0] in chain}
+        merged = {
+            reader
+            for window in windows
+            for reader in self.kernel.readers(window)
+            if op_name(reader) in ("view", "reshape")
+        }
+        return chain | windows | merged
+
+    def _parts_view(self, view):
+        """Whether ``view`` splits the matmul's result's last dim into the
+        blocks of a stacked linear's interleaved parts, read only one part
+        at a time (``part_windows``), and a PSUM bank's columns hold whole
+        blocks: each slice the builder evicts then holds every part's
+        block, a run of its columns each."""
+        block = self.kernel.shapes[view][-1]
+        readers = self.kernel.readers(view)
+        windows = part_windows(self.kernel.ops)
+        return (
+            view.args[0] is self.anchor
+            and self.config.moving_free_max % block == 0
+            and bool(readers)
+            and all(reader in windows for reader in readers)
+        )
+
     # ------------------------------------------------------------------
     # Tilings
     # ------------------------------------------------------------------
@@ -517,6 +724,7 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             tuple(total_extent(tiling, loop, 2) for loop in loops),
             tuple(tiling.loop_blockings[loop][3] for loop in loops),
             self._l3_order(tiling),
+            tiling.split_batch,
         )
 
     def _l3_order(self, mapping):
@@ -572,9 +780,14 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
     def tile(self, tiling):
         """The kernel's tile: each batch dim one element at a time, then
         the rows, the output features and the reduction, as a grid over
-        ``(rows, reduction, features)`` or a matrix mapping cuts them."""
+        ``(rows, reduction, features)`` or a matrix mapping cuts them.  A
+        mapping splitting the batch (``MappingPoint.split_batch``) walks
+        the elements of a group of the grouped batch dim
+        (``batch_group``) between the output tiles and the reduction, the
+        dim's grid index their group's and theirs flattened."""
         batch, rows, features, reduction = self.extents()
         nb = self.batch_rank
+        split = False
         if isinstance(tiling, GridTiling):
             tile_m, tile_k, tile_n = tiling.tile_sizes
             order = GEMM_L3_ORDER
@@ -583,17 +796,31 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             tile_n = total_extent(tiling, Loop.OC, 2)
             tile_k = total_extent(tiling, Loop.IC, 2)
             order = self._l3_order(tiling)
+            split = tiling.split_batch
         counts = {"M": rows // tile_m, "N": features // tile_n}
+        batch_grid, batch_dims, group = tuple(batch), tuple(range(nb)), ()
+        if split:
+            axis, size = self.batch_group
+            batch_grid = (
+                batch_grid[:axis]
+                + (batch[axis] // size,)
+                + batch_grid[axis + 1 :]
+            )
+            batch_dims = (
+                batch_dims[:axis] + ((axis, nb + 2),) + batch_dims[axis + 1 :]
+            )
+            group = (size,)
         grid = (
-            tuple(batch)
+            batch_grid
             + tuple(counts[d] for d in order)
+            + group
             + (reduction // tile_k,)
         )
         grid_m, grid_n = (nb + order.index(d) for d in GEMM_L3_ORDER)
         return Tile(
             batch + (rows, features, reduction),
             (1,) * nb + (tile_m, tile_n, tile_k),
-            tuple(range(nb)) + (grid_m, grid_n, nb + 2),
+            batch_dims + (grid_m, grid_n, nb + 2 + len(group)),
             grid,
         )
 
@@ -696,6 +923,7 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
 
     def drafts(self, tile):
         self._refuse_row_broadcast_prologue(tile)
+        self._refuse_crop_off_its_tiles(tile)
         k_dim = tile.grid_dims[self.k_axis]
         rounds = tile.grid[k_dim]
         last = (guard(k_dim, rounds - 1, operator.eq),) if rounds > 1 else ()
@@ -751,6 +979,48 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
                         "rows of a GEMM's prologue; not built",
                         not_built=True,
                     )
+
+    def _refuse_crop_off_its_tiles(self, tile):
+        """Refuse a ``tile`` cutting the output features into several tiles
+        under which a crop of the matmul's result (``crop_windows``) is not
+        tiled as the result is -- the search sizes each value's tile from
+        its own extent, so a crop of 3200 columns to 3136 in four takes
+        tiles of 784 against the result's 800 -- or an op behind the crop
+        reads a kernel input of the crop's width, whose last tile would
+        run past its end.  Only the crop's last tile, stored cut
+        (``bufferize.gemm.cropped_stores``), may run past its end.
+
+        Raises:
+            CannotFuse: ``tile`` tiles such a crop.
+        """
+        n_dim = tile.grid_dims[self.n_axis]
+        if tile.grid[n_dim] == 1:
+            return
+        kernel = self.kernel
+        for crop in crop_windows(kernel.ops):
+            source = crop.args[0]
+            cols = self.tile_of(crop, tile)[-1]
+            if cols != self.tile_of(source, tile)[-1]:
+                raise CannotFuse(
+                    f"{crop.name}: a crop tiled off its matmul's tiles",
+                    not_built=True,
+                )
+            width = kernel.shapes[crop][-1]
+            behind, frontier = set(), [crop]
+            while frontier:
+                for user in frontier.pop().users:
+                    if user in kernel.ops and user not in behind:
+                        behind.add(user)
+                        frontier.append(user)
+            for op in behind:
+                for operand in op.all_input_nodes:
+                    shape = kernel.shapes.get(operand)
+                    if operand.op == "placeholder" and shape[-1:] == (width,):
+                        raise CannotFuse(
+                            f"{operand.name}: an input of a crop's width "
+                            "read in tiles past its end",
+                            not_built=True,
+                        )
 
     def _round_draft(self, tile, guards, regions, starts, finishes):
         """The pass of the reduction's rounds that ``guards`` name: the
@@ -897,9 +1167,32 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             psum_rows, psum_cols = cols, rows
         transposes = self.needs_transposes(tile)
 
+        # The riding ops run on a slice's columns, or, behind a stacked
+        # linear's parts view, on a part's share of them.
+        shapes = kernel.shapes
+        shares = {
+            math.prod(shapes[op]) / math.prod(shapes[anchor])
+            for op in self.riding
+            if computes(op)
+        } or {1}
         evict = set()
         for width in extents(psum_cols, free):
-            evict |= chain_tiles(chain_ops(self.riding), width)
+            for share in shares:
+                evict |= chain_tiles(
+                    chain_ops(self.riding), math.ceil(width * share)
+                )
+        # A chain holding more values at once than a pair of float32 slots
+        # (a value a later op reads again, ``rwkv7``'s value residual
+        # ``v + (v0 - v) * g``) takes a slot for each.
+        live = _live_values(self.riding)
+        evict = {
+            (
+                (kind, cols, dtype, max(slots, live), space)
+                if kind == "t"
+                else (kind, cols, dtype, slots, space)
+            )
+            for kind, cols, dtype, slots, space in evict
+        }
         ones = set()
         bias = self.sources.get("bias")
         if bias is not None:

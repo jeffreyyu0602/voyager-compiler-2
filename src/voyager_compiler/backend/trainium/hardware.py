@@ -20,6 +20,7 @@ from voyager_compiler.codegen.node_info import (
     RMS_NORM_OPS,
     SOFTMAX_OPS,
     get_dtype_width,
+    index_write,
     is_compute_op,
     is_nop,
     is_pooling,
@@ -31,7 +32,9 @@ from voyager_compiler.codegen.node_info import (
 )
 from voyager_compiler.codegen.tiling import (
     HOST_UNIT,
+    CannotFuse,
     PING_PONG_SLOTS,
+    InputSpec,
     MemoryLevel,
     OpUnit,
     Placement,
@@ -41,13 +44,24 @@ from voyager_compiler.codegen.tiling import (
     window_of,
 )
 from voyager_compiler.ops import is_conv2d, is_gemm_op
-from voyager_compiler.shape_prop import get_arg_value
+from voyager_compiler.shape_prop import get_arg_value, viewed_root
 
 from .ops import BLOCK_GEMM, CONTRACTION_MAJOR_CONV, RMS_NORM_KMAJOR
 from .rewritten import rewrite_reason
 
 # SBUF partitions: TensorE's rows, the same on every core.
 PARTITIONS = 128
+# The writes of a computed value into a window of a buffer, which
+# bufferization makes the computing kernel's store (``_scattered_into``),
+# and the ops making a buffer it may write into.
+SCATTERS = (
+    torch.ops.aten.slice_scatter.default,
+    torch.ops.aten.select_scatter.default,
+)
+EMPTY = (torch.ops.aten.empty.memory_format, torch.ops.aten.empty_like.default)
+# The bits of each type NKI holds in another than its own, on chip and in
+# HBM (``writer.NL_DTYPES``): a bool as a uint8, an int64 as an int32.
+HELD_BITS = {torch.bool: 8, torch.int64: 32}
 # neuronx-cc takes a ``double_row`` matmul operand ``[128, 2, X]`` only with
 # its two 128-row chunks a multiple of this many elements apart.
 DOUBLE_ROW_STEP = 16
@@ -164,6 +178,23 @@ def hbm_rows(shape, sizes):
         else:
             row_dims.append((sizes[d], strides[d]))
     return row_dims
+
+
+def moved_row_runs(sizes, strides):
+    """``(count, stride)`` of each run of a tile's rows one HBM stride walks,
+    outermost first, for a tile whose row dims are ``sizes`` and whose HBM
+    strides are ``strides`` (each row dim's, in the tile's order, as a
+    load's permutation lands it): consecutive row dims whose strides chain
+    are one run."""
+    merged = []
+    for count, stride in reversed(
+        [(n, s) for n, s in zip(sizes, strides) if n > 1]
+    ):
+        if merged and stride == merged[0][1] * merged[0][0]:
+            merged[0] = (count * merged[0][0], merged[0][1])
+        else:
+            merged.insert(0, (count, stride))
+    return merged or [(1, 0)]
 
 
 def sbuf_bytes(rows, cols, bits, partitions):
@@ -521,6 +552,57 @@ def holds_channels_on_partitions(op):
     return is_depthwise(op) and op_name(op) == "conv2d"
 
 
+def _widened_tiles(kernel_pass):
+    """``{tile shape: lead}`` of the tiles of a matmul's pass one dim
+    longer than the matmul's result, when the ops riding it read the
+    result in an interleaved stacked linear's parts (``[.., 2F]`` viewed as
+    ``[.., F / g, 2g]``, ``_is_part_window``) or broadcast along a new dim
+    (``post[..., 4, 1] * out[..., None, :]``, a tile holding more elements
+    than the result's).  Each lies with the result's rows on the
+    partitions and the rest beside them, as the result does."""
+    ops = pass_ops(kernel_pass)
+    gemms = [op for op in ops if is_gemm_op(op)]
+    if not gemms:
+        return {}
+    gemm = gemms[0]
+    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
+    read = dict(zip(placeholders, kernel_pass.in_specs))
+    operands = [read.get(arg) for arg in gemm.args[:2]]
+    if not all(hasattr(spec, "tile_sizes") for spec in operands):
+        return {}
+    rank = max(len(spec.tile_sizes) for spec in operands)
+    activation, weight = (tuple(spec.tile_sizes) for spec in operands)
+    # The result tile's elements: the activation's rows by the weight's
+    # columns.
+    result = math.prod(activation) * weight[-1] // weight[-2]
+    shapes = [
+        tuple(getattr(spec, "tile_sizes", ()) or ())
+        for spec in [*kernel_pass.in_specs, *kernel_pass.out_specs]
+    ]
+    wider = [shape for shape in shapes if len(shape) == rank + 1]
+    parts = any(_is_part_window(op, gemm) for op in ops)
+    broadcast = any(math.prod(shape) > result for shape in wider)
+    if not parts and not broadcast:
+        return {}
+    return {shape: rank - 1 for shape in wider}
+
+
+def _is_part_window(op, gemm):
+    """Whether ``op`` is a window of the last dim of a view splitting the
+    last dim of ``gemm``'s result (or of the sum a split reduction adds it
+    to) into blocks: one part of an interleaved stacked linear."""
+    if op_name(op) != "slice" or not isinstance(op.args[0], torch.fx.Node):
+        return False
+    view = op.args[0]
+    if view.op != "call_function" or op_name(view) not in ("view", "reshape"):
+        return False
+    source = view.args[0]
+    return source is gemm or (
+        source.target is torch.ops.aten.add.Tensor
+        and gemm in source.all_input_nodes
+    )
+
+
 def channel_layouts(passes):
     """``{tile shape: lead}`` of the tiles of a kernel with pass list
     ``passes`` that do not lie in rows (``rows_cols``) but with their first
@@ -533,12 +615,17 @@ def channel_layouts(passes):
     - a dense conv's weight, stored ``[in, kH, kW, out]``, with lead 1;
     - the bias of a depthwise conv and the weight and bias of a group
       norm, one value per channel, with lead 1, a column the op reads on
-      every partition.
+      every partition;
+    - in a kernel whose ops behind its matmul view the result with one dim
+      more (an interleaved stacked linear's parts, a result read broadcast
+      along a new dim), each tile of that rank, the result's rows on the
+      partitions and the rest beside them (``_widened_tiles``).
 
     Raises:
-        NotImplementedError: A dense conv's weight tile has a feature
-            map's shape, or a per-channel operand is no kernel input tile
-            of one dim.
+        CannotFuse: A dense conv's weight tile has a feature map's shape,
+            or a per-channel operand is no kernel input tile of one dim:
+            forms the compiler does not build (``not_built``), which a
+            fusion trial or a tiling may reach.
     """
     ops = [op for kernel_pass in passes for op in pass_ops(kernel_pass)]
     layouts = {}
@@ -553,6 +640,7 @@ def channel_layouts(passes):
             n for n in kernel_pass.graph.nodes if n.op == "placeholder"
         ]
         read = dict(zip(placeholders, kernel_pass.in_specs))
+        layouts.update(_widened_tiles(kernel_pass))
         for op in pass_ops(kernel_pass):
             if is_conv2d(op) and not is_depthwise(op):
                 spec = read.get(op.args[1])
@@ -574,9 +662,10 @@ def channel_layouts(passes):
                 spec = read.get(column)
                 shape = tuple(getattr(spec, "tile_sizes", ()) or ())
                 if len(shape) != 1:
-                    raise NotImplementedError(
+                    raise CannotFuse(
                         f"{op.name}: a per-channel operand {shape} that is "
-                        "no kernel input of one dim"
+                        "no kernel input of one dim",
+                        not_built=True,
                     )
                 layouts[shape] = 1
     for shape, spec in weights.items():
@@ -587,29 +676,126 @@ def channel_layouts(passes):
             and tuple(getattr(other, "tile_sizes", ()) or ()) == shape
         ]
         if maps:
-            raise NotImplementedError(
-                f"a conv's weight tile of a feature map's shape {shape}"
+            raise CannotFuse(
+                f"a conv's weight tile of a feature map's shape {shape}",
+                not_built=True,
             )
         layouts[shape] = 1
     return layouts
 
 
-def replicated_elements(passes):
-    """Slot shapes of the one-element tiles of a GEMM kernel with pass list
-    ``passes`` that a pass reads beside a result of several rows: an engine
-    reads an operand on the partitions it computes on, so such a tile is
-    loaded onto every partition (``layouts.REPLICATED``)."""
-    shapes = set()
+def tensor_operands(passes):
+    """Names of the buffers of a kernel with pass list ``passes`` that only
+    TensorE reads, on their own partitions: a matmul's operands and the
+    source of a pass TensorE transposes a tile in (``STAGED_TRANSPOSES``),
+    reached through views alone."""
+    on_tensor, elsewhere = set(), set()
     for kernel_pass in passes:
-        results = [window_of(entry)[0] for entry in kernel_pass.out_specs]
-        if all(rows_cols(spec.tile_sizes)[0] == 1 for spec in results):
-            continue
-        for entry in kernel_pass.in_specs:
+        transposes = STAGED_TRANSPOSES in dict(kernel_pass.scratch)
+        placeholders = [
+            n for n in kernel_pass.graph.nodes if n.op == "placeholder"
+        ]
+        for node, entry in zip(placeholders, kernel_pass.in_specs):
             spec, _ = window_of(entry)
-            if isinstance(spec, int) or math.prod(spec.tile_sizes) != 1:
+            if isinstance(spec, int):
                 continue
-            shapes.add(tuple(spec.tile_sizes))
-    return shapes
+            readers, pending = [], list(node.users)
+            while pending:
+                user = pending.pop()
+                if user.op == "call_function" and is_nop(user):
+                    pending += list(user.users)
+                else:
+                    readers.append(user)
+            tensor_only = transposes or all(
+                user.op == "call_function" and is_gemm_op(user)
+                for user in readers
+            )
+            (on_tensor if tensor_only else elsewhere).add(spec.name)
+    return on_tensor - elsewhere
+
+
+def _broadcasts(shape, other):
+    """Whether a tensor of ``shape`` broadcasts to ``other``."""
+    try:
+        return torch.broadcast_shapes(shape, other) == torch.Size(other)
+    except RuntimeError:
+        return False
+
+
+def copied_tiles(passes, spread_parts=None):
+    """Slot shape -> partitions of each tile of a kernel with pass list
+    ``passes`` the writer copies onto more partitions than its rows take
+    (``layouts.Replicated``): an engine reads an operand on the partitions
+    it computes on.
+
+    A tile of one row (or one element) is copied onto the kernel's
+    partitions -- its tiles' most rows, at most 128 -- and a tile of
+    several rows onto the most rows, at most 128, of the tiles of more rows
+    it broadcasts to.  The kernel's tiles are its buffers but its scratch
+    regions and the buffers only TensorE reads (``tensor_operands``).  What
+    TensorE alone reads -- those buffers and a transposing load's staging
+    (``staged_loads``) -- is not copied, nor is a tile of its shape (the
+    builder states a layout per slot shape), unless an engine reads an input
+    of that shape (a layer norm's weight beside a GEMM's bias of its
+    shape): TensorE then reads its row on partition 0 of the copies.  A
+    transposing load's staging is never copied.  In a kernel whose tiles are
+    cut across ``spread_parts`` partitions, each tile of one element is
+    copied onto those.
+    """
+    buffers = kernel_buffers(passes)
+    if spread_parts is not None:
+        return {
+            tuple(spec.tile_sizes): spread_parts
+            for spec in buffers
+            if math.prod(spec.tile_sizes) == 1
+        }
+    regions = {
+        spec.name for kernel_pass in passes for _, spec in kernel_pass.scratch
+    }
+    on_tensor = tensor_operands(passes)
+    shapes = {
+        tuple(spec.tile_sizes)
+        for spec in buffers
+        if spec.name not in regions | on_tensor
+    }
+    # The shapes of the inputs an engine reads, copied even when TensorE
+    # alone reads another tile of that shape.
+    engine_inputs = {
+        tuple(spec.tile_sizes)
+        for spec in buffers
+        if isinstance(spec, InputSpec) and spec.name not in regions | on_tensor
+    }
+    # What TensorE alone reads: those buffers and a transposing load's
+    # staging (``staged_loads``).
+    held = {
+        tuple(spec.tile_sizes)
+        for spec in buffers
+        if spec.name in on_tensor
+        and tuple(spec.tile_sizes) not in engine_inputs
+    } | {
+        tuple(staging.tile_sizes)
+        for kernel_pass in passes
+        for _, staging, _ in staged_loads(kernel_pass)
+    }
+    most = max((rows_cols(shape)[0] for shape in shapes), default=1)
+    copies = {}
+    for shape in shapes - held:
+        rows = rows_cols(shape)[0]
+        if rows == 1:
+            parts = most
+        else:
+            parts = max(
+                (
+                    rows_cols(other)[0]
+                    for other in shapes
+                    if rows_cols(other)[0] > rows and _broadcasts(shape, other)
+                ),
+                default=0,
+            )
+        parts = min(parts, PARTITIONS)
+        if rows < parts:
+            copies[shape] = parts
+    return copies
 
 
 def layout_rows_cols(shape, layouts):
@@ -635,9 +821,65 @@ def widest_bits(node):
     return max(bits) if isinstance(bits, list) else bits
 
 
+def held_bits(dtype):
+    """The width NKI holds an element of ``dtype`` at (``HELD_BITS``)."""
+    return HELD_BITS.get(dtype) or get_dtype_width(dtype)
+
+
 def spec_bits(spec):
-    """The width a buffer of a pass list stores its elements at."""
-    return get_dtype_width(spec.logical_dtype or spec.dtype)
+    """The width a buffer of a pass list stores its elements at, as NKI
+    holds them (``held_bits``)."""
+    if spec.logical_dtype is None:
+        return held_bits(spec.dtype)
+    return get_dtype_width(spec.logical_dtype)
+
+
+def _scattered_into(write, value):
+    """The buffer write ``write`` makes the store of ``value`` into, when
+    bufferization makes it the store of the kernel computing ``value``: a
+    ``slice_scatter`` / ``select_scatter`` of it, or an ``index_put`` of it
+    at constant positions (a runtime position stays the program's own
+    write); else ``None``."""
+    if write.target in SCATTERS and write.args[1] is value:
+        base = write.args[0]
+    else:
+        indexed = index_write(write)
+        if indexed is None or indexed[3] is not value:
+            return None
+        base, _, index, _ = indexed
+        if index.op != "get_attr":
+            return None
+    while isinstance(base, torch.fx.Node) and base.target in SCATTERS:
+        base = base.args[0]
+    root = viewed_root(base)
+    if root.op in ("placeholder", "get_attr") or root.target in EMPTY:
+        return root
+    return None
+
+
+def taken_tensors(node):
+    """The values of the tensors kernel ``node`` stores a result into
+    without making them: each buffer -- an input, a weight or state, or an
+    ``empty`` the program makes -- a result of it, through views, is
+    written into (``_scattered_into``), which bufferization makes the
+    kernel's store into a window of that buffer.  The NKI writer copies
+    such a tensor whole into a result of its own at the kernel's start
+    (``KernelWriter._write_into_argument``)."""
+    results = [node] + [u for u in node.users if u.target is operator.getitem]
+    taken = {}
+    for result in results:
+        pending = [(result, user) for user in result.users]
+        while pending:
+            value, user = pending.pop()
+            if user.op != "call_function":
+                continue
+            if is_nop(user):
+                pending += [(user, reader) for reader in user.users]
+                continue
+            root = _scattered_into(user, value)
+            if root is not None:
+                taken[root] = root.value
+    return list(taken.values())
 
 
 # The relayouts a chain of the writer's only re-maps elements through.
@@ -678,6 +920,9 @@ def pass_ops(kernel_pass):
     ]
 
 
+# The key of the PSUM tiles of a pass transposing a tile on TensorE, and
+# the stem of their box's name.
+STAGED_TRANSPOSES = "staged_transposes"
 # A transposing load's PSUM box, the activation's and the weight's, and
 # its staging slots, each by the scratch key its pass names it by.
 ACTIVATION_LOAD = "activation_load"
@@ -789,10 +1034,59 @@ def mx_tiles(passes):
     return tiles
 
 
-def moved_bytes(moves):
-    """DRAM bytes ``moves`` -- ``(buffer spec, transfers)`` -- carry."""
+def moved_tile(spec, grid=None, full=None, lead=None):
+    """The extents of the block a transfer of buffer ``spec`` moves: its
+    tile (the landed one, for a load that moves its input), but a padded
+    load moves only the part of each block inside its tensor
+    (``InputSpec.bounds``, else ``full``) and fills the rest on chip
+    (``KernelWriter._padded_load``): each dim from ``lead`` on (the last,
+    by default) clamped to the tensor, averaged over the blocks the sweep
+    of ``grid`` loads.
+
+    Args:
+        spec: The buffer's spec.
+        grid: The sweep's grid; ``None`` for a store.
+        full: The shape of the tensor the tile is cut from.
+        lead: The tile's dims on the partitions, never clamped.
+    """
+    spec = getattr(spec, "landed", None) or spec
+    tile = tuple(spec.tile_sizes)
+    pad = getattr(spec, "pad", None)
+    if grid is None or not pad or not any(pad):
+        return tile
+    bounds = spec.bounds or full
+    steps = spec.strides or tile
+    lead = len(tile) - 1 if lead is None else lead
+    extents = list(tile)
+    for d in range(lead, len(tile)):
+        axis = spec.index_map[d]
+        blocks = grid[axis] if axis is not None and axis >= 0 else 1
+        inside = 0
+        for block in range(blocks):
+            start = block * steps[d] - pad[d]
+            end = min(start + tile[d], bounds[d])
+            inside += max(0, end - max(start, 0))
+        extents[d] = inside / blocks
+    return tuple(extents)
+
+
+def transfer_bytes(transfer):
+    """HBM bytes one transfer of a tile moves: ``transfer`` -- the
+    ``(rows, cols, bits, count)`` runs of its ``dma_copy`` instructions, as
+    ``TrainiumModel.buffer_transfer`` describes them and
+    ``TrainiumModel.transfer_ns`` prices them -- each moving ``rows`` rows
+    of ``cols`` ``bits``-wide elements."""
     return sum(
-        count * math.ceil(math.prod(spec.tile_sizes) * spec_bits(spec) / 8)
+        rows * math.ceil(cols * bits / 8) for rows, cols, bits, _ in transfer
+    )
+
+
+def moved_bytes(moves, transfer):
+    """HBM bytes ``moves`` -- ``(buffer spec, transfers)`` -- carry, each
+    transfer of a buffer what ``transfer(spec, load)`` describes
+    (``transfer_bytes``), a buffer a load when it is a kernel input."""
+    return sum(
+        count * transfer_bytes(transfer(spec, isinstance(spec, InputSpec)))
         for spec, count in moves
     )
 
@@ -837,7 +1131,10 @@ def place(op_model, passes, grid, parts=None, spread=False):
         spec.name for kernel_pass in passes for _, spec in kernel_pass.scratch
     }
     buffers = kernel_buffers(passes)
-    layouts = channel_layouts(passes)
+    try:
+        layouts = channel_layouts(passes)
+    except CannotFuse as refusal:
+        return op_model.refuse(refusal.reason, refusal.not_built)
     # The staging of an operand TensorE transposes on load
     # (``staged_loads``) holds a tile per slot of the operand.
     staged = {

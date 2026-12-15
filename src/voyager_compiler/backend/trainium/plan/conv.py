@@ -84,8 +84,10 @@ class TrainiumConvPlanner(TrainiumMatrixPlanner):
         if hasattr(bias, "op"):
             self.sources["bias"] = bias
         self.absorbed = set()
-        # No operand's load transposes or repeats it.
+        # No operand's load transposes or repeats it, so no batch dim
+        # splits into groups.
         self.transposed, self.repeat = {}, {}
+        self.batch_group = None
         self.role_of = {source: role for role, source in self.sources.items()}
         upstream = self._upstream()
         self.prologue = [op for op in ops if op in upstream]

@@ -21,6 +21,14 @@ import operator
 
 import torch
 
+from voyager_compiler.codegen.node_info import (
+    is_kernel_node,
+    is_read_in_place,
+    is_view,
+    is_window,
+)
+from voyager_compiler.codegen.tiling import Cost
+
 from ..hardware import half_bank_blocks
 
 SUBVIEW = torch.ops.voyager.subview.default
@@ -176,6 +184,15 @@ class HostMoves:
         allocation, a kernel's result."""
         self.values[name] = _meta(node.value)
 
+    def written_back(self, tensor, result):
+        """The program copies kernel result ``result`` back into program
+        tensor ``tensor``, which the kernel stored into a copy of
+        (``KernelWriter._write_into_argument``): the whole tensor, one
+        contiguous run."""
+        value = self.values[result]
+        bits = value.element_size() * 8
+        self._add(tensor, "copy_", _bytes(value), bits, value.numel())
+
     def host(self, node):
         """Host statement ``node``: record its meta result and any data it
         writes."""
@@ -267,3 +284,47 @@ class HostMoves:
                 bits = tensor.element_size() * 8
                 run = contiguous_run(tensor)
                 self._add(name, "contiguous", _bytes(tensor), bits, run)
+
+
+def host_ops_cost(model, nodes):
+    """What host ops ``nodes`` move, as the host program runs them
+    (``TrainiumModel.host_copy_cost``).
+
+    ``nodes`` run in graph order on meta tensors (``HostMoves.host``), a
+    value from outside them as contiguous storage, together with the views
+    and windows outside ``nodes`` that read their results, through each
+    other.  A kernel reading any of these is handed it as a contiguous copy
+    when it is not (``HostMoves.kernel``), unless it is a window the kernel
+    reads in place (``is_read_in_place``).  Any other reader copies the
+    value anyway, so a view it reads moves nothing.
+
+    Args:
+        model: The core's ``TrainiumModel``.
+        nodes: Ops fusion leaves to the host.
+
+    Returns:
+        The ``Cost``: the moves' time in TensorE cycles and the DRAM bytes
+        they read and write.
+    """
+    replayed = set(nodes)
+    frontier = list(nodes)
+    while frontier:
+        for reader in frontier.pop().users:
+            if reader not in replayed and (
+                is_view(reader) or is_window(reader)
+            ):
+                replayed.add(reader)
+                frontier.append(reader)
+    moves = HostMoves(model)
+    for node in sorted(replayed):
+        moves.host(node)
+    for node in sorted(replayed):
+        if is_read_in_place(node):
+            continue
+        if any(
+            user not in replayed and is_kernel_node(user) for user in node.users
+        ):
+            moves.kernel([node.name], [node])
+    seconds = sum(move["s"] for move in moves.moves)
+    moved = sum(move["bytes"] for move in moves.moves)
+    return Cost(seconds * 1e9 * model.config.frequency, 2 * moved)

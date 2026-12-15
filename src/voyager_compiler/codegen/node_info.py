@@ -327,6 +327,20 @@ def result_dtypes(node: Node, count: int) -> list:
     return [dtypes] * count
 
 
+def tensor_bytes(node):
+    """Bytes ``node``'s tensors take in DRAM, from their shapes and stored
+    dtypes."""
+    value = getattr(node, "value", None)
+    values = value if isinstance(value, (tuple, list)) else [value]
+    total = 0
+    for tensor, dtype in zip(values, result_dtypes(node, len(values))):
+        if isinstance(tensor, torch.Tensor):
+            total += math.ceil(
+                tensor.numel() * dtype_byte_size(dtype or tensor.dtype)
+            )
+    return total
+
+
 def conv_reduction_dims(conv: Node) -> tuple:
     """What does one output element of ``conv`` reduce over?
 

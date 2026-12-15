@@ -66,6 +66,8 @@ from voyager_compiler.codegen.bufferize.utils import (
     nest_operands,
     outline_dps_ops,
 )
+from voyager_compiler.codegen.node_info import kernel_inputs
+from voyager_compiler.codegen.tiling import attention_loads
 from voyager_compiler.export_utils import export_model
 from voyager_compiler.shape_prop import ShapeProp, get_arg_value
 
@@ -153,6 +155,12 @@ class TrainiumFlashAttention(torch.nn.Module):
         mask_scale: The reciprocal scale the identity matmul adding the
             mask in PSUM scales it by (``mask_on_tensor``); ``None`` adds
             it as the scores leave PSUM.
+        operand_index: Each operand's position among the kernel's inputs,
+            by its name (``attention_loads``).
+        moves: The ``LoadMove`` each of the query, key and value is read
+            through, by name; ``None`` for a plain load.
+        heads: The heads of each operand, by name: a block's head counts
+            the batch's heads one after another.
     """
 
     def __init__(
@@ -173,6 +181,9 @@ class TrainiumFlashAttention(torch.nn.Module):
         mask_rows,
         mask_heads,
         mask_scale,
+        operand_index,
+        moves,
+        heads,
     ):
         super().__init__()
         tq, tkv = walk.tq, walk.tkv
@@ -192,9 +203,12 @@ class TrainiumFlashAttention(torch.nn.Module):
         self.transposed, self.causal = transposed, causal
         self.masked, self.mask_rows = masked, mask_rows
         self.mask_heads, self.mask_scale = mask_heads, mask_scale
+        self.operand_index, self.moves, self.heads = operand_index, moves, heads
         # The mask is added as the scores leave PSUM, not on TensorE.
         self.vector_mask = masked and mask_scale is None
         self.one_token = sq == 1
+        if self.one_token and moves.get("query") is not None:
+            raise NotImplementedError("a one-token query read through moves")
         self.per_head = max(1, sq // tq)
         by_role = {
             role: (shape, slots) for role, shape, *_, slots, _ in buffers
@@ -218,6 +232,52 @@ class TrainiumFlashAttention(torch.nn.Module):
             with layout(buffer_layout):
                 allocs[role] = voyager.alloc(list(shape), dtype, space, slots)
         return allocs
+
+    def _load(self, name, src, dst, offsets):
+        """DMA the block of operand ``name`` at ``offsets`` -- ``[0, head,
+        row, column]``, the batch's heads counted one after another --
+        from ``src`` into ``dst``.  An operand read through data moves
+        (``moves``) is loaded from the kernel input the moves read: the
+        block's offsets, in the operand's ``[batch, head, row, column]``,
+        each go to the input dim the moves' permutation puts there, the
+        tile lands through that permutation, a pad among the moves pads
+        the block, and a window shifts the offsets (a stepped one is a
+        ``voyager.subview`` of the input)."""
+        move = self.moves.get(name)
+        if move is None:
+            voyager.async_load(src, dst, offsets)
+            return
+        _, head, *rest = offsets
+        heads = self.heads[name]
+        moved = [head // heads, head % heads, *rest]
+        order = move.permutation or tuple(range(len(moved)))
+        stored = [0] * len(moved)
+        for dim, offset in zip(order, moved):
+            stored[dim] = offset
+        padding, value = None, None
+        if move.pad is not None:
+            padding = [0] * len(moved)
+            for dim, before in zip(order, move.pad):
+                padding[dim] = before
+            value = move.pad_value
+        if move.region is not None:
+            start, sizes, steps = move.region
+            if padding is None and all(step == 1 for step in steps):
+                stored = [o if s == 0 else o + s for o, s in zip(stored, start)]
+            else:
+                src = voyager.subview(
+                    src, list(start), list(sizes), list(steps)
+                )
+        permutation = list(order) if list(order) != sorted(order) else None
+        lead = len(moved) - dst.dim()
+        voyager.async_load(
+            src,
+            dst.view([1] * lead + list(dst.shape)),
+            stored,
+            permutation=permutation,
+            padding=padding,
+            value=value,
+        )
 
     def _tile_coords(self, tile):
         """``(head, first query token)`` of query tile ``tile``, and the
@@ -247,7 +307,9 @@ class TrainiumFlashAttention(torch.nn.Module):
                 mask, get_slot(b["mask"], slot), [0, mask_head, q_start, 0]
             )
         if not self.one_token:
-            voyager.async_load(q, get_slot(b["q"], slot), [0, head, 0, q_start])
+            self._load(
+                "query", q, get_slot(b["q"], slot), [0, head, 0, q_start]
+            )
             return 0
         rows = get_slot(b["q_rows"], 0)
         voyager.async_load(q, rows, [0, head, 0, 0])
@@ -278,8 +340,8 @@ class TrainiumFlashAttention(torch.nn.Module):
     def _load_heads(self, b, k, v, head_kv):
         """Key / value head ``head_kv``'s ``Kᵀ`` and ``V`` into its slots."""
         slot = head_kv % 2
-        voyager.async_load(k, get_slot(b["k"], slot), [0, head_kv, 0, 0])
-        voyager.async_load(v, get_slot(b["v"], slot), [0, head_kv, 0, 0])
+        self._load("key", k, get_slot(b["k"], slot), [0, head_kv, 0, 0])
+        self._load("value", v, get_slot(b["v"], slot), [0, head_kv, 0, 0])
         return 0
 
     def _scores(self, b, it, u, unit):
@@ -522,12 +584,23 @@ class TrainiumFlashAttention(torch.nn.Module):
             value = positions.reshape(cols, PARTITIONS).t()
         voyager.insert(value, bounds)
 
-    def forward(self, q, k, v, mask=None):
+    def forward(self, *operands):
         walk = self.walk
         units, last = walk.units, len(walk.units) - 1
+        index = self.operand_index
+        q, k, v = (operands[index[n]] for n in ("query", "key", "value"))
+        mask = operands[index["attn_mask"]] if "attn_mask" in index else None
         # A batch's heads one after another, as the heads of one element:
-        # the same bytes.
-        q, k, v = (t.reshape(1, -1, *t.shape[2:]) for t in (q, k, v))
+        # the same bytes.  An operand read through moves is loaded from
+        # the input they read, its blocks addressed in it (``_load``).
+        q, k, v = (
+            (
+                t
+                if self.moves.get(n) is not None
+                else t.reshape(1, -1, *t.shape[2:])
+            )
+            for n, t in zip(("query", "key", "value"), (q, k, v))
+        )
         if self.one_token:
             # The heads' one-token queries, a row each: the same bytes.
             q = q.reshape(1, q.shape[1], 1, self.d)
@@ -599,13 +672,11 @@ def build_attention(
             wider than one P·V matmul's moving free dim (a PSUM bank of
             float32), or a tile the schedule does not build.
     """
+    group, (node, loads) = node, attention_loads(node)
     q_node, k_node, v_node = node.args[:3]
     mask_node = get_arg_value(node, 3, "attn_mask", None)
     causal = bool(get_arg_value(node, 5, "is_causal", False))
-    operands = [q_node, k_node, v_node]
     per_query = mask_rows(node)
-    if mask_node is not None:
-        operands.append(mask_node)
     q, k, v = (n.value for n in (q_node, k_node, v_node))
     if q.dim() != 4:
         raise NotImplementedError(f"{node.name}: a query of {q.shape}")
@@ -613,7 +684,7 @@ def build_attention(
     if head_dim > ctx.config.moving_free_max:
         raise NotImplementedError(f"{node.name}: a head of {head_dim}")
     scale = node.kwargs.get("scale") or 1.0 / math.sqrt(head_dim)
-    result = node.meta["tile_result"]
+    result = group.meta["tile_result"]
     *_, q_blocks, _ = result.grid
     tile_sizes = result.tiling.tile_sizes
     pattern = TrainiumFlashAttention(
@@ -632,8 +703,16 @@ def build_attention(
         mask_rows=per_query,
         mask_heads=mask_node.value.shape[1] if per_query else 1,
         mask_scale=mask_scale(node) if mask_on_tensor(node) else None,
+        operand_index={name: position for name, (position, _) in loads.items()},
+        moves={name: move for name, (_, move) in loads.items()},
+        heads={
+            name: operand.value.shape[1]
+            for name, operand in zip(("query", "key", "value"), node.args[:3])
+        },
     )
-    inputs = tuple(n.value.clone() for n in operands)
+    # ``forward`` takes the kernel's inputs, each operand from its position
+    # (``attention_loads``).
+    inputs = tuple(n.value.clone() for n in kernel_inputs(group))
     with _lenient_verifier(), fx_traceback.preserve_node_meta():
         gm = export_model(pattern, inputs)
     gm = _finalize_exported_gm(gm)

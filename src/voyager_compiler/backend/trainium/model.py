@@ -40,6 +40,7 @@ Times are nanoseconds here and TensorE cycles to the search.
 """
 
 import math
+from dataclasses import replace
 from collections import Counter
 
 import torch
@@ -58,9 +59,11 @@ from voyager_compiler.codegen.tiling import (
     Loop,
     MatrixSpace,
     RuntimeModel,
-    load_moves,
+    load_moves_through_cats,
     read_kernel,
+    split_at_cat,
     step_classes,
+    store_moves,
 )
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value
@@ -75,21 +78,26 @@ from .cost import (
     TrainiumPool,
     TrainiumVector,
 )
+from .cost.host import host_ops_cost
 from .hardware import (
     HOISTED_SBUF,
     MX_PACK,
     QUADRANT,
     QUADRANT_SCALES,
+    STAGED_TRANSPOSES,
     extents,
     half_bank_blocks,
     hbm_rows,
+    held_bits,
     is_depthwise,
-    layout_rows_cols,
+    moved_tile,
     rows_cols,
     sbuf_bytes,
     BLOCK_SUMS,
     spec_bits,
     sums_blocks,
+    taken_tensors,
+    transfer_bytes,
 )
 from .ops import BLOCK_GEMM, SDPA_KMAJOR
 from .plan import (
@@ -100,8 +108,7 @@ from .plan import (
     TrainiumPoolPlanner,
     TrainiumVectorPlanner,
 )
-from .plan.base import STAGED_TRANSPOSES
-from .plan.gemm import row_reorder_load
+from .plan.gemm import crop_windows, part_windows
 from .plan.index import GATHERS
 
 MAX_POOL2D = torch.ops.aten.max_pool2d.default
@@ -164,14 +171,6 @@ def _dma_count(tile, full, partitions):
     return math.prod(count for count, _ in outer) * inner
 
 
-def _gemm_weight_only(value) -> bool:
-    """Whether every op reading ``value`` is a GEMM reading it as its
-    weight."""
-    return bool(value.users) and all(
-        is_gemm_op(user) and user.args[1] is value for user in value.users
-    )
-
-
 class TrainiumModel(RuntimeModel):
     """One NeuronCore: TensorE, VectorE and ScalarE beside SBUF and PSUM,
     and DMA to HBM.
@@ -194,12 +193,21 @@ class TrainiumModel(RuntimeModel):
             in whole partitions, the head unpadded, since it lies on the
             partitions QKᵀ contracts over or is P·V's moving free dim.
 
-    A step pays a kernel's latency, so latency alone decides every search
-    and every merge (``bytes_break_ties``): the fastest tiling wins, the
-    first found of equally fast ones.
+    Every search and every merge takes, among the tilings within the
+    runtime tolerance of the fastest, the one moving the fewest DRAM bytes
+    (``bytes_break_ties``, the shared default): each op model counts the
+    bytes its kernel's DMAs move.
     """
 
-    bytes_break_ties = False
+    # A DMA lands a tile from any access pattern of HBM, so a load does a
+    # kernel input's slices, permutes and pads, and a store writes its tile
+    # through the permutes behind it (``KernelWriter._dma``), each priced by
+    # the copies its access pattern takes (``dma_ns``).
+    moving_loads = True
+    moving_stores = True
+    # The GEMM builder evicts a result read broadcast along a new dim
+    # (``bufferize.gemm.SliceTail``, ``hardware.channel_layouts``).
+    broadcast_epilogues = True
 
     def __init__(self, config):
         super().__init__(config)
@@ -255,37 +263,42 @@ class TrainiumModel(RuntimeModel):
                 max pool or a global average pool, or an outlier CSR (a
                 ``quantize_mx_outlier`` or a GEMM reading one), which do
                 not lower to Trainium.
-            CannotFuse: ``node`` holds a ``cat``, or a ``slice`` no load
-                takes with a permute (``load_moves``), which stay the
-                host's on Trainium, or a view moving elements across the
+            CannotFuse: ``node`` holds a ``cat`` that does not move to
+                its results (``split_at_cat``), a ``slice`` no load takes
+                nor a stacked linear's part (``part_windows``) nor a crop
+                of a matmul's result (``crop_windows``), a store moving a
+                result's last dim, or a view moving elements across the
                 partitions (``refuse_views_across_partitions``): a merge
                 the compiler does not build.
         """
         kernel = read_kernel(node)
         ops = kernel.ops
-        arguments = (kernel, self.config)
         if any(op.target in GATHERS for op in ops):
-            return TrainiumGatherPlanner(*arguments)
+            return TrainiumGatherPlanner(kernel, self.config)
         if any(op.target is BLOCK_GEMM for op in ops):
-            return TrainiumBlockGemmPlanner(*arguments)
-        # A window a load takes together with a reorder of the rows, read
-        # as a matmul's weight (a head-major view of a token-major result,
-        # ``TrainiumMatrixPlanner``), is the load's; any other cat or slice
-        # is the host's.
-        moved = {
-            node
-            for move in load_moves(kernel).values()
-            if move.permutation is not None
-            and row_reorder_load(move, kernel)
-            and _gemm_weight_only(move.nodes[-1])
-            for node in move.nodes
-        }
-        if any(
-            op_name(op) in ("cat", "slice") and op not in moved for op in ops
-        ):
-            raise CannotFuse(
-                "a cat or a slice in a Trainium kernel", not_built=True
-            )
+            return TrainiumBlockGemmPlanner(kernel, self.config)
+        if any(op_name(op) == "cat" for op in ops):
+            # The cat moves to the kernel's results: each piece is computed
+            # on its operands' pieces, each loaded from its run of its
+            # input with the moves behind the cat, and stored to its run of
+            # the result (``split_at_cat``).
+            kernel = load_moves_through_cats(kernel)
+            kernel = split_at_cat(kernel) or kernel
+            ops = kernel.ops
+        arguments = (kernel, self.config)
+        # A cat no split moved is the host's.
+        if any(op_name(op) == "cat" for op in ops):
+            raise CannotFuse("a cat in a Trainium kernel", not_built=True)
+        # The store DMA writes a tile through the permutes behind it, each
+        # row a run of the result: a permute moving the last dim would
+        # store single elements, which TensorE transposes, not built.
+        store_moves(kernel)
+        for value, move in kernel.stored_moves.items():
+            if move.permutation[-1] != len(move.permutation) - 1:
+                raise CannotFuse(
+                    f"a store of {value.name} moving its last dim",
+                    not_built=True,
+                )
         for op in ops:
             if is_pooling(op) and not _lowered_pool(op, kernel.shapes):
                 raise NotImplementedError(f"{op}: not lowered on Trainium")
@@ -300,12 +313,31 @@ class TrainiumModel(RuntimeModel):
                 )
         dense = [op for op in ops if is_gemm_op(op) and not is_depthwise(op)]
         if any(is_conv2d(op) for op in dense):
-            return TrainiumConvPlanner(*arguments)
-        if dense:
-            return TrainiumMatrixPlanner(*arguments)
-        if is_pooling(ops[0]):
-            return TrainiumPoolPlanner(*arguments)
-        return TrainiumVectorPlanner(*arguments)
+            planner = TrainiumConvPlanner(*arguments)
+        elif dense:
+            planner = TrainiumMatrixPlanner(*arguments)
+        elif is_pooling(ops[0]):
+            planner = TrainiumPoolPlanner(*arguments)
+        else:
+            planner = TrainiumVectorPlanner(*arguments)
+        # A slice no load of the planner's takes would be an op of a pass,
+        # which no instruction computes.
+        taken = {n for move in planner.load_moves.values() for n in move.nodes}
+        taken |= part_windows(kernel.ops)
+        taken |= crop_windows(kernel.ops)
+        if any(op_name(op) == "slice" and op not in taken for op in kernel.ops):
+            raise CannotFuse(
+                "a slice no load of the kernel takes", not_built=True
+            )
+        return planner
+
+    def interleave_block(self):
+        """Half a matmul's output columns, ``config.moving_free_max`` (a PSUM
+        bank of float32): a stacked linear's slice of the bank holds
+        one block of each of two interleaved parts side by side, so the ops
+        riding its eviction read each part as one run of the bank's columns
+        (``TrainiumMatrixPlanner``)."""
+        return self.config.moving_free_max // 2
 
     def can_fuse(self, producer, consumer):
         """May two kernels share a group on one NeuronCore, and if not,
@@ -356,8 +388,10 @@ class TrainiumModel(RuntimeModel):
     def prepare_attention(self, node, acc_dtype, bool_mask, read_extents):
         """A ``TrainiumAttention`` for the flash-attention ``node``.
 
-        ``read_extents`` is the interface's: a Trainium load moves no data,
-        so no load pads.
+        The query, key and value loads do the data moves fusion gives
+        them (``attention_loads``), each priced by the runs it moves
+        (``TrainiumAttention``); ``read_extents`` is the interface's: a
+        padded load is priced as a whole one.
 
         Raises:
             NotImplementedError: ``node`` is not K-major (``sdpa_kmajor``):
@@ -366,6 +400,12 @@ class TrainiumModel(RuntimeModel):
         if not reads_kmajor(node):
             raise NotImplementedError(f"{node}: not lowered on Trainium")
         return TrainiumAttention(node, self, acc_dtype, bool_mask)
+
+    def host_copy_cost(self, nodes):
+        """What host ops ``nodes`` cost as the host program moves their
+        data (``cost.host.host_ops_cost``): a view moves nothing unless a
+        kernel reads it, which is handed a contiguous copy."""
+        return host_ops_cost(self, nodes)
 
     def engine_ns(self, engine, elements, bits):
         """One instruction on ``engine`` over ``elements`` per partition, its
@@ -409,6 +449,16 @@ class TrainiumModel(RuntimeModel):
         idle = config.dma_copy_idle_ns * min(1.0, issue / copy)
         return count * max(issue, copy + config.dma_copy_ns + idle)
 
+    def store_copies(self, spec):
+        """The ``dma_copy`` instructions ScalarE issues for one store of
+        output ``spec``: a store through a permutation one per run of its
+        rows in the result (``_dma_count``), any other one."""
+        if spec.permutation is None:
+            return 1
+        tile = tuple(spec.tile_sizes)
+        tile = tuple(tile[i] for i in inverse_permutation(spec.permutation))
+        return _dma_count(tile, spec.shape, self.config.partitions)
+
     def store_issue_ns(self, stores, steps):
         """ScalarE's time per step issuing ``stores`` output stores over a
         sweep of ``steps`` steps: the step compile issues a store's
@@ -433,15 +483,6 @@ class TrainiumModel(RuntimeModel):
         bits = 8 if scales else 32
         return sbuf_bytes(partitions, words, bits, self.config.partitions)
 
-    def mx_dma_ns(self, depth, other, scales):
-        """One transfer of an MX codes tile in one ``dma_copy``, or of its
-        ``scales`` in one per quadrant."""
-        partitions, words = self._mx_layout(depth, other)
-        if not scales:
-            return self.dma_ns(partitions, words, 32)
-        quadrants = math.ceil(partitions / QUADRANT)
-        return quadrants * self.dma_ns(QUADRANT_SCALES, words, 8)
-
     def buffer_sbuf(self, spec, mx, parts=1, spread=False):
         """SBUF bytes of one slot of the buffer ``spec`` of a pass list:
         its rows on the partitions -- cut evenly across ``parts`` of them
@@ -455,56 +496,101 @@ class TrainiumModel(RuntimeModel):
             rows, cols = parts, rows * cols // parts
         return sbuf_bytes(rows, cols, spec_bits(spec), self.config.partitions)
 
-    def buffer_dma_ns(self, spec, full, mx, load, parts=1, spread=False):
+    def buffer_transfer(
+        self, spec, full, mx, load, copies=1, spread=None, grid=None
+    ):
         """One transfer of the tile of buffer ``spec`` of a pass list, a
-        ``load`` or a store: its ``dma_copy`` instructions (``_dma_count``),
-        or the MX layout's transfers.  A load moves a tile as stored,
-        before it lands transposed.  A tile lies on ``parts`` partitions,
-        as the writer lays out a vector kernel's
-        (``TrainiumVectorPlanner.row_parts``): cut evenly across them in
-        one ``dma_copy`` when ``spread``, else a load of fewer rows copied
-        onto each: one row in one ``dma_copy``, several in one per copy,
-        row ``p % rows`` onto partition ``p`` (the writer's ``Replicated``
-        layout).
+        ``load`` or a store, as the writer moves it: ``(rows, cols, bits,
+        count)`` per run of ``count`` ``dma_copy`` instructions moving
+        ``rows`` rows of ``cols`` ``bits``-wide elements, which
+        ``transfer_ns`` prices and ``hardware.transfer_bytes`` counts.
+
+        An MX tile moves its codes in one ``dma_copy`` and its scales in
+        one per quadrant.  A load moves a tile as stored, before it lands
+        transposed, a padded load its in-bounds block (``moved_tile``).  A
+        tile cut evenly across ``spread`` partitions moves in one
+        ``dma_copy``; a load copied onto ``copies`` partitions, more than
+        its rows (``hardware.copied_tiles``), reads its one row onto each in
+        one ``dma_copy``, or its several rows in one per copy, row ``p %
+        rows`` onto partition ``p`` (the writer's ``Replicated`` layout);
+        any other moves in its ``dma_copy`` instructions (``_dma_count``).
 
         Args:
             spec: The buffer's spec.
             full: The shape of the tensor the tile is cut from.
             mx: The kernel's MX tiles (``mx_tiles``).
             load: The transfer is a load.
-            parts: The partitions the tile lies on.
-            spread: The tile is cut across them.
+            copies: The partitions a load's copies fill.
+            spread: The partitions the tile is cut across; ``None`` for a
+                tile in rows.
+            grid: The sweep's grid, which places a padded load's blocks.
         """
         if spec.name in mx:
             depth, other, scales, _ = mx[spec.name]
-            return self.mx_dma_ns(depth, other, scales)
-        tile = tuple(spec.tile_sizes)
+            partitions, words = self._mx_layout(depth, other)
+            if not scales:
+                return [(partitions, words, 32, 1)]
+            quadrants = math.ceil(partitions / QUADRANT)
+            return [(QUADRANT_SCALES, words, 8, 1)] * quadrants
+        tile = moved_tile(spec, grid if load else None, full)
         order = getattr(spec, "permutation", None)
         if order is not None:
             # The tile as stored: dim ``d`` of the input is tile dim
             # ``inverse[d]``.
             tile = tuple(tile[i] for i in inverse_permutation(order))
         rows, cols = rows_cols(tile)
+        bits = spec_bits(spec)
+        if spread is not None:
+            return [(spread, rows * cols // spread, bits, 1)]
+        if load and rows < copies:
+            if rows == 1:
+                return [(copies, cols, bits, 1)]
+            return [
+                (min(rows, copies - start), cols, bits, 1)
+                for start in range(0, copies, rows)
+            ]
         count = _dma_count(tile, full, self.config.partitions)
-        copies = 1
-        if spread:
-            rows, cols, count = parts, rows * cols // parts, 1
-        elif rows == 1 and load:
-            rows = parts
-        elif rows < parts and load:
-            copies = math.ceil(parts / rows)
-        return copies * self.dma_ns(rows, cols, spec_bits(spec), count, load)
+        return [(rows, cols, bits, count)]
 
-    def channel_dma_ns(self, spec, layouts, load):
-        """One transfer of the tile of buffer ``spec`` that lies with its
-        channels on the partitions (``layouts``, ``channel_layouts``): one
-        ``dma_copy`` of its whole runs of 128 rows and one of the rows after
-        them, as the writer moves it; a padded load moves its whole
-        halo."""
-        rows, cols = layout_rows_cols(spec.tile_sizes, layouts)
+    def channel_transfer(self, spec, layouts, full=None, grid=None):
+        """``buffer_transfer`` of the tile of buffer ``spec`` that lies with
+        its channels on the partitions (``layouts``, ``channel_layouts``):
+        one ``dma_copy`` of its whole runs of 128 rows and one of the rows
+        after them, as the writer moves it; a padded load, given its
+        tensor's shape ``full`` and the sweep's ``grid``, its in-bounds
+        blocks (``moved_tile``)."""
+        lead = layouts[tuple(spec.tile_sizes)]
+        tile = moved_tile(spec, grid, full, lead)
+        rows, cols = math.prod(tile[:lead]), math.prod(tile[lead:])
         p = self.config.partitions
         count = 2 if rows > p and rows % p else 1
-        return self.dma_ns(rows, cols, spec_bits(spec), count, load)
+        return [(rows, cols, spec_bits(spec), count)]
+
+    def with_taken_copies(self, cost, node):
+        """``cost`` of kernel ``node`` with the copies it makes of the
+        tensors it stores into without making them (``taken_tensors``):
+        each moved whole at the kernel's start in one HBM-to-HBM
+        ``dma_copy`` of one row, its bytes read and written."""
+        ns = moved = 0
+        for value in taken_tensors(node):
+            copy = [(1, value.numel(), held_bits(value.dtype), 1)]
+            ns += self.transfer_ns(copy, False)
+            moved += 2 * transfer_bytes(copy)
+        if not ns:
+            return cost
+        return replace(
+            cost,
+            latency=cost.latency + ns * self.config.frequency,
+            dram_bytes=cost.dram_bytes + moved,
+        )
+
+    def transfer_ns(self, transfer, load):
+        """The time of one transfer of a tile, a ``load`` or a store:
+        ``transfer`` (``buffer_transfer``), each run's ``dma_ns``."""
+        return sum(
+            self.dma_ns(rows, cols, bits, count, load)
+            for rows, cols, bits, count in transfer
+        )
 
     def quantize_mx_busy(self, rows, cols):
         """Each engine's busy time quantizing a ``rows x cols`` tile, rows on

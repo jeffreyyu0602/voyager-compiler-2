@@ -54,7 +54,6 @@ from voyager_compiler.codegen.node_info import (
     is_kernel_node,
     is_nop,
     is_per_tensor_qdq,
-    is_read_in_place,
     is_view,
     is_reduction,
     is_reshape_op,
@@ -66,8 +65,8 @@ from voyager_compiler.codegen.node_info import (
     op_name,
     reads_before_write,
     repeated_dims,
-    result_dtypes,
     swaps_last_two_dims,
+    tensor_bytes,
     weight_is_ck,
     writes_transposed,
 )
@@ -326,7 +325,7 @@ class _BuiltCopies:
         merged: Each reader merged with its copies, in ``readers``' order;
             shorter when a check refused one.
         host: The ``Cost`` of the host ops the copies leave outside every
-            kernel (``_host_copy_cost``).
+            kernel (``host_copy_cost``).
     """
 
     producer: "_Kernel"
@@ -527,41 +526,6 @@ def _chain_key(chain):
     )
 
 
-def _tensor_bytes(node):
-    """Bytes ``node``'s tensors take in DRAM, from their shapes and stored
-    dtypes."""
-    value = getattr(node, "value", None)
-    values = value if isinstance(value, (tuple, list)) else [value]
-    total = 0
-    for tensor, dtype in zip(values, result_dtypes(node, len(values))):
-        if isinstance(tensor, torch.Tensor):
-            total += math.ceil(
-                tensor.numel() * dtype_byte_size(dtype or tensor.dtype)
-            )
-    return total
-
-
-def _host_copy_cost(nodes, config):
-    """What do the host ops among ``nodes`` cost, as a ``Cost``?  Each one
-    that is no view in DRAM (``is_nop``) nor a slice read in place
-    (``is_read_in_place``) reads each tensor input, a read capped at the
-    result's size, and writes its result, one DMA each, as the estimator
-    charges a DRAM copy: each DMA's cycles (``dram_cycles``) and bytes,
-    summed.  Nothing when no op copies."""
-    sizes = []
-    for node in nodes:
-        if is_nop(node) or is_read_in_place(node):
-            continue
-        written = _tensor_bytes(node)
-        sizes.append(written)
-        sizes += [
-            min(_tensor_bytes(source), written)
-            for source in node.all_input_nodes
-        ]
-    sizes = [size for size in sizes if size]
-    return Cost(sum(dram_cycles(size, config) for size in sizes), sum(sizes))
-
-
 def _loaded_bytes(node, paths):
     """How many bytes of ``node``'s tensors does a kernel reading it along
     ``paths`` (each the connectors from ``node`` to one of its readers)
@@ -569,7 +533,7 @@ def _loaded_bytes(node, paths):
     path's last slice cuts; all of them when a path reads through no
     slice.  A strided slice counts its own bytes, once however many paths
     read it."""
-    size = _tensor_bytes(node)
+    size = tensor_bytes(node)
     runs, strided = {}, set()
     for path in paths:
         windows = [connector for connector in path if is_window(connector)]
@@ -585,13 +549,13 @@ def _loaded_bytes(node, paths):
         runs.setdefault((source, dim), []).append(
             (start, start + window.shape[dim])
         )
-    loaded = sum(map(_tensor_bytes, strided))
+    loaded = sum(map(tensor_bytes, strided))
     for (source, dim), spans in runs.items():
         covered, reached = 0, 0
         for start, end in sorted(spans):
             covered += max(end - max(start, reached), 0)
             reached = max(reached, end)
-        loaded += _tensor_bytes(source) * covered // source.shape[dim]
+        loaded += tensor_bytes(source) * covered // source.shape[dim]
     return min(loaded, size)
 
 
@@ -923,7 +887,9 @@ class _NodeOps:
         self.meta = meta
 
     def view(self, node, shape):
-        return _call(self.graph, _VIEW, (node, list(shape)), meta=self.meta)
+        # A reshape, as ``_TensorOps.view``: an operand computed at run time
+        # may be permuted, and so may the cat of such operands.
+        return _call(self.graph, _RESHAPE, (node, list(shape)), meta=self.meta)
 
     def cat(self, nodes, dim):
         return _call(self.graph, _CAT, (list(nodes), dim), meta=self.meta)
@@ -1818,7 +1784,7 @@ class _Grouping:
 
         for node, kernel in list(self.kernel_of.items()):
             everyone = self._all_readers(node)
-            size = _tensor_bytes(node)
+            size = tensor_bytes(node)
             paths = self._through_connectors(node)
             readers = {
                 other: path
@@ -1873,7 +1839,7 @@ class _Grouping:
                 for reader, path in self._reading_kernels(node).items()
                 if reader is not producer
             ]
-            size = _tensor_bytes(node)
+            size = tensor_bytes(node)
             paths = {}
             for reader, path in self._through_connectors(node):
                 paths.setdefault(self.kernel_of[reader], []).append(path)
@@ -2204,14 +2170,14 @@ class _Grouping:
                 continue
             for part, piece in zip(stack.parts, pieces):
                 if isinstance(piece, Node):
-                    copies.append(_tensor_bytes(piece))
+                    copies.append(tensor_bytes(piece))
                 elif piece is not None:
                     stored = part.dtypes.get(role) or piece.dtype
                     copies.append(piece.numel() * dtype_byte_size(stored))
         if stack.block is not None:
             inside = self._parts_read_inside(stack, nodes)
             copies += [
-                _tensor_bytes(part.result)
+                tensor_bytes(part.result)
                 for index, part in enumerate(stack.parts)
                 if index not in inside
             ]
@@ -2514,10 +2480,16 @@ class _Grouping:
                 )
             remap = {}
             for view in chain:
+                following = anchor.next
                 with graph.inserting_after(anchor):
                     copy = graph.node_copy(
                         view, lambda arg: remap.get(arg, arg)
                     )
+                # Number the copy where it stands, so the commit's later
+                # steps order it among the nodes (``_take``).
+                self.order[copy] = (
+                    self.order[anchor] + self.order[following]
+                ) / 2
                 copy.meta = dict(view.meta)
                 # A later group reading the copy takes its value as an
                 # operand.
@@ -2701,7 +2673,7 @@ class _Grouping:
         (``_judged_copy``), is priced with the other kernels the options
         take left apart and with each host op another option's merged kernel
         holds (a connector no kernel holds yet) that it leaves to the host, a
-        DRAM copy (``_host_copy_cost``), so every option prices the same ops.
+        DRAM copy (``host_copy_cost``), so every option prices the same ops.
         The tile search's rule chooses among them, each option compared with
         the fastest over the parts on which the two differ, so a kernel
         neither changes does not widen the tolerance.  The
@@ -2976,7 +2948,7 @@ class _Grouping:
         moves on its pieces that read nothing else (``_pieces_moves``),
         which that kernel's loads then take (``_take_views``); any other
         op, or a cat no kernel takes with them, its host copy
-        (``_host_copy_cost``).  An op that costs nothing is no part."""
+        (``host_copy_cost``).  An op that costs nothing is no part."""
         parts, taken = {}, set()
         cats = [node for node in host_ops if node.target is _CAT]
         for cat in cats:
@@ -3003,7 +2975,7 @@ class _Grouping:
         for node in host_ops:
             if node in taken:
                 continue
-            cost = _host_copy_cost([node], self.tiler.config)
+            cost = self.tiler.model.host_copy_cost([node])
             if cost.latency or cost.dram_bytes:
                 parts[node] = cost
         return parts
@@ -3370,7 +3342,7 @@ class _Grouping:
 
         It needs a tiling that fits.  A take is then ruled as a merge of the
         host ops into the kernel: ``before`` with the DRAM copies of
-        ``taken`` charged to them (``_host_copy_cost``) is what a refusal
+        ``taken`` charged to them (``host_copy_cost``) is what a refusal
         leaves, compared by the merge rule (``_merge_rule``) when merges
         are priced, else by the DRAM rule.  With a kernel of ``before``
         that has no tiling, the take stays.
@@ -3382,7 +3354,7 @@ class _Grouping:
             return None
         apart = _summed_cost(
             [apart.result.cost for apart in before]
-            + [_host_copy_cost(taken, self.tiler.config)]
+            + [self.tiler.model.host_copy_cost(taken)]
         )
         if self.benchmark:
             return self._merge_rule(kernel.result.cost, apart, None)
@@ -3403,7 +3375,7 @@ class _Grouping:
         cannot stay.  Each kernel's bytes are its tiling's, all its passes
         included, plus each copy a stack causes written and read
         (``_Kernel.copies``); ``host_bytes``, what host ops made for
-        ``merged`` move (``_host_copy_cost``), are charged to it too."""
+        ``merged`` move (``host_copy_cost``), are charged to it too."""
         prefetch_tilings(self._prepared(merged + apart), self.tiler)
         results = [self.search(kernel) for kernel in apart]
         if any(result is None for result in results):
@@ -3527,8 +3499,8 @@ class _Grouping:
         moves behind it, adds to ``kernel``'s cost: the change in its cost
         with ``part`` taken into its store, when it has a pass list and a
         tiling with it and the take rule keeps it (``_take_refusal``);
-        else the host copies of ``part`` (``_host_copy_cost``)."""
-        host = _host_copy_cost(part, self.tiler.config)
+        else the host copies of ``part`` (``host_copy_cost``)."""
+        host = self.tiler.model.host_copy_cost(part)
         before = self.search(kernel)
         if before is None:
             return host
@@ -3548,7 +3520,7 @@ class _Grouping:
 
     def _with_given_back(self, cost, kernel):
         """``cost`` with the host copies of the moves merged ``kernel``
-        gives back (``_Kernel.given_back``) added (``_host_copy_cost``).  A
+        gives back (``_Kernel.given_back``) added (``host_copy_cost``).  A
         copy of a move no kernel holds (``copied``) adds none: it joins
         that move at the commit (``_join_untaken_copies``)."""
         added = [
@@ -3556,7 +3528,7 @@ class _Grouping:
             for node in kernel.given_back
             if node not in self.copied or self.copied[node] in self.kernel_of
         ]
-        return _summed_cost([cost, _host_copy_cost(added, self.tiler.config)])
+        return _summed_cost([cost, self.tiler.model.host_copy_cost(added)])
 
     def _cost_apart(self, kernels):
         """What do ``kernels`` cost run one after another, each with the
@@ -3896,7 +3868,7 @@ class _Grouping:
                 ],
             )
         ]
-        built.host = _host_copy_cost(unloaded, self.tiler.config)
+        built.host = self.tiler.model.host_copy_cost(unloaded)
         return built, None
 
     def _drop_copies(self, built):
@@ -3951,7 +3923,7 @@ class _Grouping:
         does not stay, by fit or by the merge rule against ``producer`` and
         ``readers`` apart, as ``(check, detail)``; ``None`` when it stays.
         ``host``, the ``Cost`` of the copies' host ops
-        (``_host_copy_cost``), is charged to ``merged``.  One pool searches
+        (``host_copy_cost``), is charged to ``merged``.  One pool searches
         the kernels apart and merged."""
         searched = [producer, *readers, *merged]
         prefetch_tilings(self._prepared(searched), self.tiler)
@@ -5031,7 +5003,7 @@ class _Grouping:
         taken = _summed_cost([kernel.result.cost for kernel in after])
         apart = _summed_cost(
             [kernel.result.cost for kernel in before]
-            + [_host_copy_cost(part, self.tiler.config)]
+            + [self.tiler.model.host_copy_cost(part)]
         )
         if self.benchmark:
             return self._merge_rule(taken, apart, None)
@@ -5172,7 +5144,7 @@ class _Grouping:
         merged = _summed_cost([kernel.result.cost for kernel in taken])
         apart = _summed_cost(
             [reader.result.cost for reader in readers]
-            + [_host_copy_cost(host, self.tiler.config)]
+            + [self.tiler.model.host_copy_cost(host)]
         )
         if self.benchmark:
             refusal = self._merge_rule(merged, apart, None)

@@ -36,7 +36,7 @@ import operator
 import torch
 from torch.fx import Node
 
-from voyager_compiler.codegen.node_info import is_nop, op_name
+from voyager_compiler.codegen.node_info import is_nop, op_name, reduced_dims
 from voyager_compiler.codegen.tiling import MemoryLevel
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.quantization.dtypes import MinifloatDtype
@@ -45,6 +45,7 @@ from voyager_compiler.shape_prop import get_arg_value
 from .bufferize.layouts import (
     LAYOUT_META,
     REPLICATED,
+    ROWS,
     Replicated,
     Split,
     Spread,
@@ -58,6 +59,7 @@ from .hardware import (
     hbm_rows,
     is_depthwise,
     is_group_norm,
+    moved_row_runs,
     pair_distance,
     row_groups,
     sums_blocks,
@@ -366,6 +368,28 @@ def _keeps_value(before, after):
     )
 
 
+def _windowed(node, source):
+    """Slice ``node`` of the on-chip view ``source``: its window of
+    ``source``.
+
+    Raises:
+        NotImplementedError: The slice steps.
+    """
+    shape = source.shape
+    arguments = list(node.args[1:])
+    defaults = [0, None, None, 1]
+    dim, start, end, step = arguments + defaults[len(arguments) :]
+    if step != 1:
+        raise NotImplementedError(f"{node.name}: a slice with a step")
+    dim %= len(shape)
+    start = start or 0
+    end = shape[dim] if end is None else min(end, shape[dim])
+    offsets = [0] * len(shape)
+    sizes = list(shape)
+    offsets[dim], sizes[dim] = start, end - start
+    return subview(source, offsets, sizes)
+
+
 class Permuted:
     """``value`` permuted by ``order``, which only a permute undoing it
     reads (``_permuted``)."""
@@ -419,15 +443,16 @@ def _normalizes_last_dim(node, args):
 
 def _reduces_last_dim(node):
     """Whether ``node`` is a reduction of ``REDUCTIONS`` of each row of its
-    input along its last dim alone."""
+    input along its last dim alone: the dims it reduces (``reduced_dims``,
+    every dim when it names none) are the last and dims of one element."""
     if node.op != "call_function" or op_name(node) not in REDUCTIONS:
         return False
-    rank = len(node.args[0].value.shape)
-    dims = get_arg_value(node, 1, "dim", None)
-    if dims is None:
-        return rank == 1
-    dims = [dims] if isinstance(dims, int) else list(dims)
-    return [d % rank for d in dims] == [rank - 1]
+    shape = node.args[0].value.shape
+    rank = len(shape)
+    reduced = reduced_dims(node, rank)
+    return rank - 1 in reduced and all(
+        shape[d] == 1 for d in reduced if d != rank - 1
+    )
 
 
 def _per_dim(value, spatial):
@@ -571,8 +596,8 @@ class Tile:
     ``Split`` the first ``lead`` dims are the rows and the others,
     flattened, the columns.  Under
     ``REPLICATED`` the slot's rows are copied onto partitions, row ``p %
-    rows`` onto partition ``p``: one row onto every partition, several onto
-    the ``Replicated`` layout's partitions (``filled``).
+    rows`` onto partition ``p``: onto the ``Replicated`` layout's
+    partitions (``filled``), every partition for a plain ``REPLICATED``.
     Under ``Spread`` its elements, row-major, are cut evenly across the
     layout's partitions.  A slot is one array, or in PSUM one per
     ``bank_cols`` elements of its free dim: no array outgrows a PSUM bank.
@@ -698,26 +723,66 @@ def indirect(hbm, rows, offsets, skip=False):
 class HbmWindow:
     """A window of HBM tensor ``tensor`` (an ``Hbm``) from ``starts``, its
     rank's, which the program passes as a view: the kernel moves the
-    tensor's elements there."""
+    tensor's elements there.  ``dims`` is, for a window the program also
+    regroups by unit dims, the tensor's dim each dim of the kernel's value
+    is (``None`` for a unit dim the tensor's window does not have); ``None``
+    when the value has the tensor's dims."""
 
-    def __init__(self, tensor, starts):
-        self.tensor, self.starts = tensor, starts
+    def __init__(self, tensor, starts, dims=None):
+        self.tensor, self.starts, self.dims = tensor, starts, dims
+
+
+# The host views that only add or drop dims of one element.
+UNIT_VIEWS = (
+    aten.reshape.default,
+    aten.view.default,
+    aten.unsqueeze.default,
+    aten.squeeze.dim,
+)
 
 
 def _host_window(node):
-    """Whether ``node`` is a window of an HBM tensor the program takes (a
-    host ``voyager.subview`` of whole steps, no dim dropped, at a start
-    known as it is written)."""
+    """``(window, dims)`` when ``node`` is a window of an HBM tensor the
+    program takes -- a host ``voyager.subview`` of whole steps at a start
+    known as it is written -- seen through host views that only add or
+    drop dims of one element: ``dims`` is ``HbmWindow.dims``, ``None`` for
+    the window itself; else ``None``."""
+    value = node
+    while (
+        node.op == "call_function"
+        and node.target in UNIT_VIEWS
+        and not is_on_chip(node)
+    ):
+        node = node.args[0]
     if node.op != "call_function" or node.target is not voyager.subview.default:
-        return False
+        return None
     src, offsets, sizes, strides, *rest = node.args
     squeeze = rest[0] if rest else node.kwargs.get("squeeze_dim")
-    return (
-        not is_on_chip(src)
-        and not squeeze
-        and all(s == 1 for s in strides)
-        and all(isinstance(o, int) for o in offsets)
-    )
+    if (
+        is_on_chip(src)
+        or any(s != 1 for s in strides)
+        or not all(isinstance(o, int) for o in offsets)
+    ):
+        return None
+    if value is node and not squeeze:
+        return node, None
+    # Each dim of the value longer than one is the next such dim of the
+    # window; the value's other dims are none of the tensor's.
+    shape = tuple(value.value.shape)
+    long = [d for d, n in enumerate(sizes) if n != 1]
+    if [n for n in shape if n != 1] != [sizes[d] for d in long]:
+        return None
+    dims, at = [], 0
+    for n in shape:
+        if n == 1:
+            dims.append(None)
+        else:
+            dims.append(long[at])
+            at += 1
+    if not dims or dims[-1] != len(sizes) - 1:
+        # A tile's columns are a run of the tensor's last dim only so.
+        return None
+    return node, dims
 
 
 class View:
@@ -781,6 +846,13 @@ class View:
         """Rows ``start .. start + count`` of the view, whose rows are one
         dim."""
         lead = len(self.tile.shape) - 1
+        if not lead:
+            # A tile of one dim is one row.
+            if (start, count) != (0, 1):
+                raise NotImplementedError(
+                    f"{self.tile.var}: rows {start}+{count} of one row"
+                )
+            return self
         dim = next((d for d in range(lead) if self.sizes[d] > 1), lead - 1)
         return self.moved(dim, start, count)
 
@@ -809,6 +881,16 @@ def subview(src, offsets, sizes, squeeze=()):
         if size != 1:
             raise NotImplementedError("a window of several slots")
         squeeze = [d - 1 for d in squeeze if d != 0]
+    missing = len(src.dims) - len(offsets)
+    if missing:
+        # A slot of a 0-d tile holds its element as shape ``(1,)``
+        # (``Tile``): the window of a 0-d value names no dim of it.
+        if missing != 1 or src.tile.shape != (1,) or offsets:
+            raise NotImplementedError(
+                f"{src.tile.var}: a window of {len(offsets)} dims of a "
+                f"view of {len(src.dims)}"
+            )
+        offsets, sizes, squeeze = [0], [1], [0]
     starts, extents = list(src.starts), list(src.sizes)
     for i, d in enumerate(src.dims):
         if d is None:
@@ -970,12 +1052,18 @@ class Regions:
         return cls(op.name, tiles)
 
     def tile(self, kind, cols):
-        """The region of ``kind`` and ``cols`` columns.
+        """The region of ``kind`` and ``cols`` columns, or else the
+        narrowest of ``kind`` wider than that, whose first ``cols`` columns
+        a narrower chunk takes (an eviction slice a crop ends inside,
+        ``bufferize.gemm._cropped_region``).
 
         Raises:
             NotImplementedError: The op has no such region.
         """
         tile = self.tiles.get((kind, cols))
+        if tile is None:
+            wider = [c for k, c in self.tiles if k == kind and c > cols]
+            tile = self.tiles[kind, min(wider)] if wider else None
         if tile is None:
             raise NotImplementedError(
                 f"{self.name}: no {kind} scratch of {cols} columns"
@@ -1051,6 +1139,9 @@ class KernelWriter:
         nodes: The kernel's top-level nodes of ``gm``, in order.
         psum_bank_bytes: Bytes of a PSUM bank, per partition
             (``TrainiumConfig.psum_bank_bytes``).
+        written: The HBM tensors a step before wrote under another name: a
+            window of one regrouped by unit dims is read as the program
+            hands it, not as the tensor.
 
     Attributes:
         reads: The HBM tensors the kernel reads, its arguments, in order.
@@ -1058,8 +1149,9 @@ class KernelWriter:
         lines: The body, statement by statement.
     """
 
-    def __init__(self, gm, nodes, psum_bank_bytes):
+    def __init__(self, gm, nodes, psum_bank_bytes, written=()):
         self.psum_bank_bytes = psum_bank_bytes
+        self.written = set(written)
         # The variables of the kernel's PSUM tiles.
         self.psum = set()
         self.reads, self.writes, self.results = [], [], []
@@ -1068,6 +1160,12 @@ class KernelWriter:
         # (``_write_into_argument``).
         self.read_vars, self.arguments = [], {}
         self.written_arguments = set()
+        # Each one-element HBM operand's column, loaded once (``(tile,
+        # slot)``, by the ``Hbm``'s id), the line the top-level node being
+        # written starts at, the HBM tensors that node stores into and the
+        # columns it reads.
+        self.scalar_columns, self.top_start = {}, 0
+        self.top_stored, self.top_columns = set(), set()
         self.lines = []
         self.count = 0
         self.depth = 1
@@ -1090,6 +1188,8 @@ class KernelWriter:
                 else:
                     # A subgraph a loop, cond or op names.
                     env[arg] = arg.target
+            self.top_start = len(self.lines)
+            self.top_stored, self.top_columns = set(), set()
             self._write(gm, node, env)
 
     # ------------------------------------------------------------------
@@ -1126,9 +1226,17 @@ class KernelWriter:
         tensor; a window of an HBM tensor the program takes (a host
         ``voyager.subview``), its tensor's argument and the window's start
         (``HbmWindow``)."""
-        if _host_window(node):
-            source, offsets = node.args[0], node.args[1]
-            return HbmWindow(self._read(source), list(offsets))
+        found = _host_window(node)
+        if found is not None and found[1] is not None:
+            root = found[0].args[0]
+            while root.op == "call_function" and root.target in VIEWS:
+                root = root.args[0]
+            if root in self.written:
+                found = None
+        if found is not None:
+            window, dims = found
+            source, offsets = window.args[0], window.args[1]
+            return HbmWindow(self._read(source), list(offsets), dims)
         if node not in self.arguments:
             self.reads.append(node)
             self.read_vars.append(f"in{len(self.reads) - 1}")
@@ -1148,13 +1256,34 @@ class KernelWriter:
         dtype = nl_dtype(hbm.node)
         whole = math.prod(hbm.shape)
         pattern = [[whole, 1], [1, whole]]
-        self.lines[0:0] = [
+        lines = [
             f"    {name} = nl.ndarray({hbm.shape}, dtype={dtype}, "
             "buffer=nl.shared_hbm)",
             f"    nisa.dma_copy(dst={name}.ap(pattern={pattern}, offset=0), "
             f"src={hbm.var}.ap(pattern={pattern}, offset=0))",
         ]
+        self.lines[0:0] = lines
+        # The top-level node being written starts as many lines later.
+        self.top_start += len(lines)
         hbm.var, hbm.argument = name, False
+
+    def _stored(self, hbm):
+        """Note a store into ``hbm`` (an ``Hbm`` or ``HbmWindow``): a
+        column loaded of it before (``_scalar_column``) is stale.
+
+        Raises:
+            NotImplementedError: A loop stores into a one-element operand
+                whose column it reads.
+        """
+        tensor = hbm.tensor if isinstance(hbm, HbmWindow) else hbm
+        if id(tensor) in self.top_columns and self.depth > 1:
+            # A later step of the loop would read the column, not the store.
+            raise NotImplementedError(
+                f"{tensor.var}: a one-element operand stored in a loop "
+                "reading it"
+            )
+        self.top_stored.add(id(tensor))
+        self.scalar_columns.pop(id(tensor), None)
 
     def _arg(self, arg, env):
         """A scalar argument: an int, or an expression of the kernel's
@@ -1169,7 +1298,9 @@ class KernelWriter:
     # Access patterns
     # ------------------------------------------------------------------
 
-    def ap(self, view, parts=None, first=0, columns=None, widen=None):
+    def ap(
+        self, view, parts=None, first=0, columns=None, widen=None, walk=None
+    ):
         """The access pattern of on-chip ``view``: ``[[free, rows], [1,
         cols]]`` within one run of 128 rows, ``[[free, 128], [cols, runs],
         [1, cols]]`` over several; a replicated tile read on ``parts``
@@ -1178,7 +1309,10 @@ class KernelWriter:
         partitions all of it.  Given ``columns``, a window within one run
         walks its columns as rows of that many (an operand walked so, a
         conv's output rows).  A view of one column read ``widen`` columns
-        wide steps 0 along them."""
+        wide steps 0 along them.  Given ``walk``, ``[step, count]`` pairs in
+        elements of the tile's free axis, a window within one run walks
+        them in place of its columns (an operand read broadcast along a
+        dim, ``_broadcast_free``)."""
         tile = view.tile
         if tile.spread:
             if widen is not None:
@@ -1193,11 +1327,12 @@ class KernelWriter:
             array = tile.array(view.slot)
             if parts is None:
                 parts, first = rows, row
-            elif tile.rows > 1:
-                self._assert(
-                    _same(_binary(first, "%", tile.rows), row),
-                    f"{tile.var}: rows read on partitions holding others",
-                )
+            else:
+                if tile.rows > 1:
+                    self._assert(
+                        _same(_binary(first, "%", tile.rows), row),
+                        f"{tile.var}: rows read on partitions holding others",
+                    )
                 self._assert(
                     (
                         _binary(first, "+", parts) <= tile.filled
@@ -1236,6 +1371,9 @@ class KernelWriter:
         if rows <= PARTITIONS:
             offset = _sum([_binary(first, "*", free), base])
             pattern = [[free, rows], inner]
+            if walk is not None:
+                pattern[1:] = [[step * a, n] for a, n in walk]
+                return f"{array}.ap(pattern={pattern}, offset={offset})"
             if columns is not None and widen is None and cols > columns:
                 if cols % columns:
                     raise NotImplementedError(
@@ -1415,96 +1553,191 @@ class KernelWriter:
             pair = (on_chip, in_hbm) if load else (in_hbm, on_chip)
             self._emit(f"nisa.dma_copy(dst={pair[0]}, src={pair[1]})")
 
-    def _padded_load(self, hbm, view, offsets, pad, value):
+    def _padded_load(self, hbm, view, offsets, pad, value, order=None):
         """A padded ``async_load`` into whole slot ``view``: the slot set to
         ``value``, then the part of the block -- ``pad`` elements before
-        ``offsets`` on, as long as the slot -- that lies inside ``hbm``
-        copied to where it lands in the slot, taken only when that part is
-        not empty: one ``dma_copy`` of its whole runs of 128 rows and one of
-        the rows after them.  Its extents are worked out at run time.
+        ``offsets`` on, per dim of ``hbm``, as long as the slot -- that lies
+        inside ``hbm`` copied to where it lands in the slot, taken only when
+        that part is not empty.  Given ``order``, a load's permutation, view
+        dim ``i`` holds ``hbm`` dim ``order[i]``.  The rows are one run, one
+        ``dma_copy`` of its whole runs of 128 rows and one of the rows after
+        them: of several row dims one HBM stride apart, none cut by the
+        block's edge, or of one row dim cut from its first row on (a pad
+        after the end) or, on 128 rows or fewer, anywhere.  Its extents are
+        worked out at run time.
 
         Raises:
             NotImplementedError: ``view`` is part of its slot, cut across
-                the partitions or replicated, or the padding is on a dim of
-                its rows.
+                the partitions or replicated, or its rows are not such a
+                run.
         """
         tile = view.tile
+        rank = len(hbm.shape)
+        order = list(order or range(rank))
+        lead = tile.lead
+        # A replicated tile of one row: the row loaded onto every partition.
+        replicated = (
+            tile.layout == REPLICATED and math.prod(tile.shape[:lead]) == 1
+        )
         if (
             not view.whole()
             or tile.spread
-            or tile.layout == REPLICATED
-            or len(hbm.shape) != len(tile.shape)
+            or (tile.layout == REPLICATED and not replicated)
+            or len(view.dims) != rank
         ):
-            raise NotImplementedError(f"{tile.var}: a padded load of it")
-        lead = tile.lead
-        if any(pad[d] for d in range(lead)):
-            raise NotImplementedError(f"{tile.var}: padding on a row dim")
-        self.memset(view, value=float(value), engine="vector_engine")
-        shape = hbm.shape
-        strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
-        lows, moved, landed = [], [], []
-        for d in range(lead, len(shape)):
-            first = self._bind(_binary(offsets[d], "-", pad[d]))
-            low = self._bind(_clamped(first, 0, shape[d]))
-            high = _clamped(_binary(first, "+", tile.shape[d]), 0, shape[d])
-            lows.append(low)
-            moved.append(self._bind(_binary(high, "-", low)))
-            landed.append(_binary(low, "-", first))
-        rows = math.prod(tile.shape[:lead])
-        row_offset = _sum(
-            [_binary(offsets[d], "*", strides[d]) for d in range(lead)]
-        )
-        row_dims = [d for d in range(lead) if tile.shape[d] > 1]
-        row_stride = strides[row_dims[-1]] if row_dims else 0
-        if any(
-            strides[a] != strides[b] * tile.shape[b]
-            for a, b in zip(row_dims, row_dims[1:])
-        ):
-            raise NotImplementedError(f"{tile.var}: rows not one HBM stride")
-        cols, chip_offset, far_offset = [], 0, row_offset
-        for i, d in enumerate(range(lead, len(shape))):
-            col_stride = math.prod(tile.shape[d + 1 :])
-            cols.append(([col_stride, moved[i]], [strides[d], moved[i]]))
-            chip_offset = _sum(
-                [chip_offset, _binary(landed[i], "*", col_stride)]
+            raise NotImplementedError(
+                f"{tile.var}: a padded load of {view.shape} from "
+                f"{hbm.shape} into a {tile.layout} tile {tile.shape}"
             )
-            far_offset = _sum([far_offset, _binary(lows[i], "*", strides[d])])
-        condition = " and ".join(
-            f"{m} > 0" for m in moved if not isinstance(m, int)
-        )
-        if any(isinstance(m, int) and m <= 0 for m in moved):
-            return
-        if condition:
-            self._emit(f"if {condition}:")
-            self.depth += 1
-        # The whole runs of 128 rows in one copy, the rows after them in
-        # another.
-        whole = rows // PARTITIONS * PARTITIONS if rows > PARTITIONS else 0
-        segments = [(0, whole), (whole, rows - whole)]
-        for start, count in segments:
-            if not count:
+        shape = hbm.shape
+        strides = [math.prod(shape[d + 1 :]) for d in range(rank)]
+        held = {t: order[i] for i, t in enumerate(view.dims) if t is not None}
+        if replicated:
+            self._emit(
+                f"nisa.memset(dst={self.ap(view, PARTITIONS)}, "
+                f"value={float(value)!r}, engine=nisa.vector_engine)"
+            )
+            tile.narrow = False
+        else:
+            self.memset(view, value=float(value), engine="vector_engine")
+        far_offset, conditions = 0, []
+        for d in set(range(rank)) - set(held.values()):
+            # An HBM dim of one element the tile does not hold.
+            first = _binary(offsets[d], "-", pad[d])
+            if not isinstance(first, int):
+                first = self._bind(first)
+                conditions.append(f"0 <= {first} < {shape[d]}")
+            elif not 0 <= first < shape[d]:
+                return
+            far_offset = _sum([far_offset, _binary(first, "*", strides[d])])
+        # Per tile dim: the HBM dim it holds, where its moved part starts in
+        # HBM and in the slot, and how many elements it moves.
+        low, moved, landed = {}, {}, {}
+        for t, size in enumerate(tile.shape):
+            d = held.get(t)
+            if d is None:
+                low[t], moved[t], landed[t] = 0, size, 0
                 continue
-            if count <= PARTITIONS:
-                chip, far = [[tile.free, count]], [[row_stride, count]]
-            else:
-                runs = count // PARTITIONS
-                chip = [[tile.free, PARTITIONS], [tile.cols, runs]]
-                far = [
-                    [row_stride, PARTITIONS],
-                    [row_stride * PARTITIONS, runs],
-                ]
-            chip += [c for c, _ in cols]
-            far += [f for _, f in cols]
-            on_chip = _sum([start // PARTITIONS * tile.cols, chip_offset])
-            in_hbm = _sum([start * row_stride, far_offset])
+            first = self._bind(_binary(offsets[d], "-", pad[d]))
+            low[t] = self._bind(_clamped(first, 0, shape[d]))
+            high = _clamped(_binary(first, "+", size), 0, shape[d])
+            moved[t] = self._bind(_binary(high, "-", low[t]))
+            landed[t] = _binary(low[t], "-", first)
+            far_offset = _sum([far_offset, _binary(low[t], "*", strides[d])])
+        row_dims = [t for t in range(lead) if tile.shape[t] > 1]
+        cols, chip_offset = [], 0
+        for t in range(lead, len(tile.shape)):
+            col_stride = math.prod(tile.shape[t + 1 :])
+            far_stride = strides[held[t]] if t in held else 0
+            cols.append(([col_stride, moved[t]], [far_stride, moved[t]]))
+            chip_offset = _sum(
+                [chip_offset, _binary(landed[t], "*", col_stride)]
+            )
+        if len(row_dims) <= 1:
+            # One row dim: its moved rows, from where they land.
+            t = row_dims[0] if row_dims else None
+            rows = 1 if t is None else moved[t]
+            first_row = 0 if t is None else landed[t]
+            row_stride = strides[held[t]] if t in held else 0
+            if t in held and tile.shape[t] > PARTITIONS and pad[held[t]]:
+                raise NotImplementedError(
+                    f"{tile.var}: a pad before the rows of a tile of more "
+                    "than 128 rows"
+                )
+        else:
+            # Rows of several dims, one HBM stride apart, none cut.
+            if any(pad[held[t]] for t in row_dims if t in held):
+                raise NotImplementedError(f"{tile.var}: padding on a row dim")
+            rows = math.prod(tile.shape[:lead])
+            first_row = 0
+            if any(
+                strides[held[a]] != strides[held[b]] * tile.shape[b]
+                for a, b in zip(row_dims, row_dims[1:])
+            ):
+                raise NotImplementedError(
+                    f"{tile.var}: rows not one HBM stride"
+                )
+            row_stride = strides[held[row_dims[-1]]]
+        conditions += [
+            f"{m} > 0"
+            for m in [rows, *(c[0][1] for c in cols)]
+            if not isinstance(m, int)
+        ]
+        if any(
+            isinstance(m, int) and m <= 0
+            for m in [rows, *(c[0][1] for c in cols)]
+        ):
+            return
+        if conditions:
+            self._emit(f"if {' and '.join(conditions)}:")
+            self.depth += 1
+        chip_cols = [c for c, _ in cols]
+        far_cols = [f for _, f in cols]
+        array = tile.array(view.slot)
+
+        def copy(chip, far, chip_at, far_at):
             chip = "[" + ", ".join(f"[{a}, {b}]" for a, b in chip) + "]"
             far = "[" + ", ".join(f"[{a}, {b}]" for a, b in far) + "]"
             self._emit(
-                f"nisa.dma_copy(dst={tile.array(view.slot)}.ap(pattern="
-                f"{chip}, offset={on_chip}), src={hbm.var}.ap(pattern={far}, "
-                f"offset={in_hbm}))"
+                f"nisa.dma_copy(dst={array}.ap(pattern={chip}, offset="
+                f"{chip_at}), src={hbm.var}.ap(pattern={far}, offset="
+                f"{far_at}))"
             )
-        if condition:
+
+        if replicated:
+            copy(
+                [[tile.free, PARTITIONS]] + chip_cols,
+                [[0, PARTITIONS]] + far_cols,
+                chip_offset,
+                far_offset,
+            )
+        elif math.prod(tile.shape[:lead]) <= PARTITIONS:
+            at = _sum([_binary(first_row, "*", tile.free), chip_offset])
+            copy(
+                [[tile.free, rows]] + chip_cols,
+                [[row_stride, rows]] + far_cols,
+                at,
+                far_offset,
+            )
+        else:
+            # The whole runs of 128 rows in one copy, the rows after them
+            # in another.
+            runs = self._bind(_binary(rows, "//", PARTITIONS))
+            rest = self._bind(_binary(rows, "%", PARTITIONS))
+            for count, chip, far, chip_at, far_at in (
+                (
+                    runs,
+                    [[tile.free, PARTITIONS], [tile.cols, runs]],
+                    [[row_stride, PARTITIONS], [row_stride * PARTITIONS, runs]],
+                    chip_offset,
+                    far_offset,
+                ),
+                (
+                    rest,
+                    [[tile.free, rest]],
+                    [[row_stride, rest]],
+                    _sum([_binary(runs, "*", tile.cols), chip_offset]),
+                    _sum(
+                        [
+                            _binary(
+                                _binary(runs, "*", PARTITIONS),
+                                "*",
+                                row_stride,
+                            ),
+                            far_offset,
+                        ]
+                    ),
+                ),
+            ):
+                if isinstance(count, int):
+                    if count:
+                        copy(chip + chip_cols, far + far_cols, chip_at, far_at)
+                    continue
+                self._emit(f"if {count} > 0:")
+                self.depth += 1
+                copy(chip + chip_cols, far + far_cols, chip_at, far_at)
+                self.depth -= 1
+        if conditions:
             self.depth -= 1
 
     def _split_dmas(self, hbm, offsets, sizes, view, order=None):
@@ -1531,15 +1764,9 @@ class KernelWriter:
             raise NotImplementedError(
                 f"{tile.var}: a window {view.shape} of a split tile moved"
             )
-        row_dims = [(sizes[d], strides[d]) for d in range(lead) if sizes[d] > 1]
-        while len(row_dims) > 1 and row_dims[-2][1] == (
-            row_dims[-1][1] * row_dims[-1][0]
-        ):
-            (outer, _), (inner, stride) = row_dims[-2:]
-            row_dims[-2:] = [(outer * inner, stride)]
-        if len(row_dims) > 1:
-            raise NotImplementedError(f"{sizes} of {shape}: several row dims")
-        rows, row_stride = row_dims[0] if row_dims else (1, 0)
+        *outer, (rows, row_stride) = moved_row_runs(
+            sizes[:lead], strides[:lead]
+        )
         col_dims = []
         for d in range(lead, len(sizes)):
             if sizes[d] == 1:
@@ -1558,29 +1785,51 @@ class KernelWriter:
         whole = rows // PARTITIONS * PARTITIONS if rows > PARTITIONS else 0
         array = tile.array(view.slot)
         dmas = []
-        for start, count in ((0, whole), (whole, rows - whole)):
-            if not count:
-                continue
-            if count <= PARTITIONS:
-                chip = [[tile.free, count]] + chip_cols
-                far = [[row_stride, count]] + hbm_cols
-            else:
-                runs = count // PARTITIONS
-                chip = [[tile.free, PARTITIONS], [tile.cols, runs]]
-                chip += chip_cols
-                far = [
-                    [row_stride, PARTITIONS],
-                    [row_stride * PARTITIONS, runs],
-                ] + hbm_cols
-            on_chip = start // PARTITIONS * tile.cols
-            in_hbm = _sum([offset, start * row_stride])
-            dmas.append(
-                (
-                    f"{array}.ap(pattern={chip}, offset={on_chip})",
-                    f"{hbm.var}.ap(pattern={far}, offset={in_hbm}"
-                    f"{hbm.indirect})",
+        # Rows of several runs one stride apart (a permute keeping the last
+        # dim): one DMA per run, each its rows' partitions.
+        for index in range(math.prod(count for count, _ in outer)):
+            first, far_first, rest = 0, 0, index
+            for count, stride in reversed(outer):
+                digit = rest % count
+                rest //= count
+                far_first += digit * stride
+            first = index * rows
+            pieces = ((0, whole), (whole, rows - whole))
+            if first % PARTITIONS:
+                # A run starting inside a block of 128 rows: cut where each
+                # block ends.
+                pieces = []
+                for start in range(0, rows):
+                    if start == 0 or (first + start) % PARTITIONS == 0:
+                        pieces.append([start, 0])
+                    pieces[-1][1] += 1
+            for start, count in pieces:
+                if not count:
+                    continue
+                if count <= PARTITIONS:
+                    chip = [[tile.free, count]] + chip_cols
+                    far = [[row_stride, count]] + hbm_cols
+                else:
+                    runs = count // PARTITIONS
+                    chip = [[tile.free, PARTITIONS], [tile.cols, runs]]
+                    chip += chip_cols
+                    far = [
+                        [row_stride, PARTITIONS],
+                        [row_stride * PARTITIONS, runs],
+                    ] + hbm_cols
+                row = first + start
+                on_chip = (
+                    row // PARTITIONS * tile.cols
+                    + (row % PARTITIONS) * tile.free
                 )
-            )
+                in_hbm = _sum([offset, far_first + start * row_stride])
+                dmas.append(
+                    (
+                        f"{array}.ap(pattern={chip}, offset={on_chip})",
+                        f"{hbm.var}.ap(pattern={far}, offset={in_hbm}"
+                        f"{hbm.indirect})",
+                    )
+                )
         if hbm.indirect and len(dmas) > 1:
             raise NotImplementedError(
                 f"{tile.var}: an indirect DMA of {rows} rows, not whole runs "
@@ -1776,6 +2025,21 @@ class KernelWriter:
                 raise NotImplementedError(
                     f"{node.name}: a window of HBM dropping dims {squeeze}"
                 )
+            elif isinstance(source, HbmWindow) and source.dims is not None:
+                # A window of the value: its start moves the tensor's dims
+                # the value's are.
+                starts = list(source.starts)
+                for value_dim, root in enumerate(source.dims):
+                    if root is not None:
+                        starts[root] = _binary(
+                            starts[root], "+", offsets[value_dim]
+                        )
+                dims = [
+                    root
+                    for value_dim, root in enumerate(source.dims)
+                    if value_dim not in (squeeze or ())
+                ]
+                env[node] = HbmWindow(source.tensor, starts, dims)
             elif isinstance(source, HbmWindow):
                 starts = [
                     _binary(a, "+", b) for a, b in zip(source.starts, offsets)
@@ -1842,8 +2106,10 @@ class KernelWriter:
             name = f"out{len(self.writes)}"
             self.writes.append(node)
             self.results.append(name)
+            # A kernel returns no 0-d tensor: a scalar as one element, as
+            # it takes one (``runtime/check.as_kernel_argument``).
             self._emit(
-                f"{name} = nl.ndarray({tuple(shape)}, dtype="
+                f"{name} = nl.ndarray({tuple(shape) or (1,)}, dtype="
                 f"{nl_dtype(node, dtype)}, buffer=nl.shared_hbm)"
             )
             return Hbm(name, shape, False)
@@ -1888,34 +2154,134 @@ class KernelWriter:
         replicated tile's one row read onto every partition, a tile cut
         across the partitions moved as it is cut."""
         load = node.target is voyager.async_load.default
-        order = get_arg_value(node, 4, "permutation", None) if load else None
-        if not load and get_arg_value(node, 5, "permutation", None):
-            raise NotImplementedError(f"{node.name}: a permuted store")
+        order = get_arg_value(node, 4 if load else 5, "permutation", None)
         src, dst, offsets = node.args[:3]
         offsets = [self._arg(o, env) for o in offsets]
         hbm, view = (env[src], env[dst]) if load else (env[dst], env[src])
-        if isinstance(hbm, HbmWindow):
+        if not load:
+            self._stored(hbm)
+        padding = get_arg_value(node, 5, "padding", None) if load else None
+        if isinstance(hbm, HbmWindow) and hbm.dims is not None:
+            view, offsets, order, padding = self._rooted(
+                hbm, view, offsets, order, padding
+            )
+            hbm = hbm.tensor
+        elif isinstance(hbm, HbmWindow):
             offsets = [_binary(a, "+", b) for a, b in zip(hbm.starts, offsets)]
             hbm = hbm.tensor
         hbm, offsets = self._register_offset(hbm, offsets, node)
+        if padding:
+            value = get_arg_value(node, 6, "value", None)
+            self._padded_load(hbm, view, offsets, padding, value or 0.0, order)
+            return
+        count = None if load else get_arg_value(node, 4, "count", None)
+        if count is not None:
+            if order:
+                raise NotImplementedError(
+                    f"{node.name}: a permuted store cut at its end"
+                )
+            self._cut_store(node, hbm, view, offsets, count, env)
+            return
         if order:
-            if get_arg_value(node, 5, "padding", None):
-                raise NotImplementedError(f"{node.name}: a permuted pad")
+            if not load and hbm.argument:
+                self._write_into_argument(hbm)
             sizes = self._window(hbm, view)
             for on_chip, far in self._split_dmas(
                 hbm, offsets, sizes, view, order
             ):
-                self._emit(f"nisa.dma_copy(dst={on_chip}, src={far})")
-            return
-        padding = get_arg_value(node, 5, "padding", None) if load else None
-        if padding:
-            value = get_arg_value(node, 6, "value", None)
-            self._padded_load(hbm, view, offsets, padding, value or 0.0)
+                pair = (on_chip, far) if load else (far, on_chip)
+                self._emit(f"nisa.dma_copy(dst={pair[0]}, src={pair[1]})")
             return
         if not load and hbm.argument:
             # A kernel returns only what it allocates.
             self._write_into_argument(hbm)
         self._move(hbm, view, offsets, load)
+
+    def _cut_store(self, node, hbm, view, offsets, count, env):
+        """A store of on-chip ``view`` to ``hbm`` at ``offsets`` that moves
+        its leading ``count`` elements per dim (``bufferize.gemm.
+        cropped_stores``): the whole tile, or the tail of a dim cut at its
+        end, whichever the ``sym_ite`` choosing that dim's count picks.
+
+        Raises:
+            NotImplementedError: More than one dim's count is chosen as the
+                kernel runs, or a device loop's step chooses it.
+        """
+        if hbm.argument:
+            self._write_into_argument(hbm)
+        lead = len(offsets) - len(view.shape)
+        sizes = [
+            self._arg(c, env) if not isinstance(c, Node) else c for c in count
+        ]
+        chosen = [d for d, c in enumerate(sizes) if isinstance(c, Node)]
+        if not chosen:
+            self._move(hbm, self._leading(view, sizes, lead), offsets, False)
+            return
+        if len(chosen) > 1 or sizes[chosen[0]].target is not torch.sym_ite:
+            raise NotImplementedError(
+                f"{node.name}: a store cut along {len(chosen)} dims"
+            )
+        d = chosen[0]
+        inside, whole, tail = sizes[d].args
+        inside = self._arg(inside, env)
+        if inside is None or isinstance(inside, Register):
+            raise NotImplementedError(
+                f"{node.name}: a store cut at its end in a device loop"
+            )
+        self._emit(f"if {inside}:")
+        for size, keyword in ((whole, None), (tail, "else:")):
+            if keyword:
+                self._emit(keyword)
+            self.depth += 1
+            sizes[d] = size
+            self._move(hbm, self._leading(view, sizes, lead), offsets, False)
+            self.depth -= 1
+
+    @staticmethod
+    def _leading(view, sizes, lead):
+        """The leading ``sizes`` elements of on-chip ``view`` per dim of
+        the HBM tensor it is stored to, whose first ``lead`` dims it
+        lacks."""
+        sizes = list(sizes[lead:])
+        if sizes == list(view.shape):
+            return view
+        return subview(view, [0] * len(sizes), sizes)
+
+    @staticmethod
+    def _rooted(window, view, offsets, order, padding):
+        """A DMA of on-chip ``view`` at ``offsets`` (through permutation
+        ``order``, padded by ``padding``, per dim of the kernel's value)
+        restated on the tensor ``window`` (an ``HbmWindow`` regrouped by
+        unit dims, ``dims``) is a window of: ``(view, offsets, order,
+        padding)`` in the tensor's dims, the view's unit dims the tensor
+        lacks dropped and those it has added ahead."""
+        dims = window.dims
+        rank = len(dims)
+        view = reshape(view, (1,) * (rank - len(view.shape)) + view.shape)
+        order = list(order or range(rank))
+        mapped = {d for d in dims if d is not None}
+        missing = [d for d in range(len(window.starts)) if d not in mapped]
+        kept = [t for t in range(rank) if dims[order[t]] is not None]
+        sizes = [1] * len(missing) + [view.shape[t] for t in kept]
+        rooted = missing + [dims[order[t]] for t in kept]
+        starts = list(window.starts)
+        for value_dim, root in enumerate(dims):
+            if root is not None:
+                starts[root] = _binary(starts[root], "+", offsets[value_dim])
+        if padding:
+            pad = [0] * len(starts)
+            for value_dim, root in enumerate(dims):
+                if root is not None:
+                    pad[root] = padding[value_dim]
+            padding = pad
+        long = [d for d, n in zip(rooted, sizes) if n != 1]
+        if long == sorted(long):
+            # Only dims of one element move: the view in the tensor's order.
+            in_order = [1] * len(starts)
+            for d, n in zip(rooted, sizes):
+                in_order[d] = n
+            return reshape(view, in_order), starts, None, padding
+        return reshape(view, sizes), starts, rooted, padding
 
     def _register_offset(self, hbm, offsets, node):
         """``(hbm, offsets)`` of a DMA, an offset held in a register (a
@@ -1953,7 +2319,13 @@ class KernelWriter:
         offsets = [self._arg(o, env) for o in offsets]
         load = node.target is not SCATTER_STORE
         hbm, view = (env[src], env[dst]) if load else (env[dst], env[src])
+        if not load:
+            self._stored(hbm)
         if isinstance(hbm, HbmWindow):
+            if hbm.dims is not None:
+                raise NotImplementedError(
+                    f"{node.name}: rows of a regrouped HBM window moved"
+                )
             # A window from the tensor's first row: its start moves the
             # columns of each row the positions name.
             first, *starts = hbm.starts
@@ -2038,8 +2410,8 @@ class KernelWriter:
             return
         on_chip = self.ap(view)
         if load and view.tile.layout == REPLICATED:
-            hbm_ap = self.hbm_ap(hbm, offsets, sizes, PARTITIONS)
-            on_chip = self.ap(view, PARTITIONS)
+            hbm_ap = self.hbm_ap(hbm, offsets, sizes, view.tile.filled)
+            on_chip = self.ap(view, view.tile.filled)
             # The row is on every partition once all of it is loaded.
             view.tile.narrow = view.tile.narrow and not view.whole()
         else:
@@ -2292,12 +2664,21 @@ class KernelWriter:
             dsts = [stored.get(i) for i in range(2)]
             self.top_k(node, dsts, args, regions)
             return
-        outputs = {}
+        outputs, copies = {}, []
         for index, view in stored.items():
             result = results[index]
+            if isinstance(result, View):
+                # A tile the chain passes on as it is (a cast of an input
+                # that keeps its values): copied into its store.
+                copies.append((result, view))
+                continue
             if not isinstance(result, OpRef):
                 raise NotImplementedError(f"{op.name}: a result no op makes")
             outputs[result.node] = view
+        for source, view in copies:
+            self._chain([], source, view, regions)
+        if not outputs:
+            return
         last = ops[-1][0]
         if last not in outputs:
             raise NotImplementedError(f"{op.name}: its last op not stored")
@@ -3129,6 +3510,16 @@ class KernelWriter:
             return source
         if node.target is aten.permute.default:
             return _permuted(node, source)
+        if node.target is aten.slice.Tensor:
+            if node.value.shape == node.args[0].value.shape:
+                # A window holding its whole source: a crop's on an
+                # eviction slice inside it (``bufferize.gemm._sliced``).
+                return source
+            if isinstance(source, View):
+                # A window of an on-chip tile: one part of a stacked
+                # linear's result as its eviction reads it, or the columns
+                # a crop keeps.
+                return _windowed(node, source)
         if node.target not in CHAIN_VIEWS:
             raise NotImplementedError(f"{node.name}: {node.target} in a chain")
         if node.target is aten.expand.default:
@@ -3252,7 +3643,7 @@ class KernelWriter:
             for i, (node, args) in enumerate(ops):
                 for arg in args:
                     if isinstance(arg, Hbm) and id(arg) not in columns:
-                        columns[id(arg)] = self._load_scalar(arg, regions)
+                        columns[id(arg)] = self._scalar_column(arg, regions)
                 for arg in args:
                     if isinstance(arg, OpRef) and arg.node in (given or {}):
                         live[arg.node] = WholeRows(given[arg.node])
@@ -3521,24 +3912,45 @@ class KernelWriter:
         offset = _sum([_binary(chunk.first, "*", tile.free), col])
         return f"{tile.array(slot)}.ap(pattern={pattern}, offset={offset})"
 
-    def _load_scalar(self, hbm, regions):
-        """Load the one element of ``hbm`` onto every partition of the next
-        ``sc`` column, which it holds (``Regions.take``).
+    def _scalar_column(self, hbm, regions):
+        """``(tile, slot)``, a column holding the one element of ``hbm`` on
+        every partition: a column of its own, loaded once where the
+        top-level node being written starts and read by every chain after
+        it until a store into ``hbm``; for an ``hbm`` that node stores into,
+        the next ``sc`` column of ``regions``, loaded here (``Regions.take``).
 
         Raises:
             NotImplementedError: ``hbm`` holds more than one element.
         """
         if math.prod(hbm.shape) != 1:
             raise NotImplementedError(f"{hbm.var}: an elementwise HBM operand")
-        taken = regions.take(COLUMNS, 1)
+        if id(hbm) in self.top_stored:
+            taken = regions.take(COLUMNS, 1)
+            self._emit(self._scalar_load(hbm, taken))
+            return taken
+        self.top_columns.add(id(hbm))
+        if id(hbm) in self.scalar_columns:
+            return self.scalar_columns[id(hbm)]
+        tile = Tile(self._name("s"), (PARTITIONS, 1), 1, ROWS, torch.float32)
+        taken = (tile, 0)
+        self.lines[self.top_start : self.top_start] = [
+            f"    {tile.var} = nl.ndarray(({PARTITIONS}, 1), "
+            "dtype=nl.float32, buffer=nl.sbuf)",
+            f"    {self._scalar_load(hbm, taken)}",
+        ]
+        self.scalar_columns[id(hbm)] = taken
+        return taken
+
+    def _scalar_load(self, hbm, taken):
+        """The ``dma_copy`` of the one element of ``hbm`` onto every
+        partition of column slot ``taken``."""
         tile, slot = taken
         dst = (
             f"{tile.array(slot)}.ap(pattern=[[{tile.free}, {PARTITIONS}], "
             "[1, 1]], offset=0)"
         )
         src = self.hbm_ap(hbm, [0] * len(hbm.shape), hbm.shape, PARTITIONS)
-        self._emit(f"nisa.dma_copy(dst={dst}, src={src})")
-        return taken
+        return f"nisa.dma_copy(dst={dst}, src={src})"
 
     def _column(self, taken, chunk):
         """``("column", access)`` of ``chunk``'s rows of column slot
@@ -3615,6 +4027,9 @@ class KernelWriter:
                 _same(self.first_partition(view), chunk.first),
                 f"{tile.var}: an operand on other partitions",
             )
+            walk = self._broadcast_free(view, chunk)
+            if walk is not None:
+                return "tile", self.ap(view, walk=walk), []
             access = self.ap(view)
         if kind != "column" or tile.dtype == F32 or predicate:
             return kind, access, []
@@ -3632,6 +4047,52 @@ class KernelWriter:
         column = self._region_ap(taken, chunk, 1)
         self._emit(f"nisa.tensor_copy(dst={column}, src={access})")
         return "column", column, [taken]
+
+    @staticmethod
+    def _broadcast_free(view, chunk):
+        """``[step, count]`` per free dim of ``chunk`` that ``view``, an
+        operand window of the chunk's rows, is read along when it holds
+        more than one element per row but fewer than the chunk (a dim of
+        one read broadcast, step 0), else ``None``.  The chunk's free dims
+        are those after its rows' (``chunk.parts``); a step is the view's
+        dim's stride on its tile's free axis.
+
+        Raises:
+            NotImplementedError: The view holds a row dim the chunk walks
+                on its free axis.
+        """
+        box = chunk.box
+        lead, rows = 0, 1
+        while lead < len(box) and rows < chunk.parts:
+            rows *= box[lead][1]
+            lead += 1
+        sizes = [size for _, size in box[lead:]]
+        # The view's dims right-aligned on the chunk's, a missing one of 1.
+        pad = len(box) - len(view.shape)
+        if pad < 0:
+            return None
+        own = (1,) * pad + tuple(view.shape)
+        dims = (None,) * pad + tuple(view.dims)
+        held = math.prod(own[lead:])
+        if held in (1, math.prod(sizes)):
+            # A column (one value per row) is read as one; a view of the
+            # chunk's own shape as it is.
+            return None
+        tile = view.tile
+        walk = []
+        for d, size in zip(range(lead, len(box)), sizes):
+            if size == 1:
+                continue
+            if own[d] == 1:
+                walk.append([0, size])
+                continue
+            dim = dims[d]
+            if dim is None or dim < tile.lead:
+                raise NotImplementedError(
+                    f"{tile.var}: a row dim read along a chunk's columns"
+                )
+            walk.append([math.prod(tile.shape[dim + 1 :]), size])
+        return walk
 
     # ------------------------------------------------------------------
     # One elementwise op, one chunk
