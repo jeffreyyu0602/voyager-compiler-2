@@ -33,6 +33,7 @@ from voyager_compiler.codegen.bufferize import (
 from voyager_compiler.codegen.node_info import kernel_inputs
 from voyager_compiler.codegen.tiling import InputSpec, MemoryLevel, OutputSpec
 
+from ..hardware import copied_tiles
 from ..ops import GATHER_LOAD, OFFSET_LOAD, SCATTER_STORE
 from ..plan.block_gemm import BLOCK_COUNT, BLOCK_EXPERT, BLOCK_ROWS
 from ..plan.index import INDEX, SHIFT
@@ -91,7 +92,7 @@ def build_gather(node, ctx):
             )
 
     gm = build_kernel(node, ctx, KernelExtension(runs={0: run}))
-    stamp_shared_layouts(gm)
+    stamp_shared_layouts(gm, copied_tiles(result.passes))
     return stamp_columns(gm, {tuple(positions.tile_sizes)})
 
 

@@ -59,6 +59,7 @@ from ..hardware import (
     QUANTIZE_MX,
     WEIGHT_LOAD,
     channel_layouts,
+    copied_tiles,
     computes,
     contraction_runs,
     extents,
@@ -70,9 +71,9 @@ from ..hardware import (
     pass_engines,
     pass_ops,
     place,
-    replicated_elements,
     rows_cols,
     spec_bits,
+    transfer_bytes,
 )
 from ..ops import RMS_NORM_KMAJOR, SDPA_KMAJOR
 from .vector import rms_norm_kmajor_busy
@@ -86,6 +87,12 @@ RESULTS = "results"
 ACCUMULATE = torch.ops.aten.add.Tensor
 TRANSPOSES = "transposes"
 TRANSPOSED = "transposed"
+# The bits of an entry of a block loop's tables: its block count, each
+# block's row positions and its expert.
+BLOCK_TABLE_BITS = 32
+# The standard deviations either side of a binomial's mean that
+# ``expected_blocks`` sums its probabilities over.
+BINOMIAL_SPAN = 12
 # The op groups the writer computes the matmul's pass in, each with its
 # scratch regions: the riding ops' chain on each slice, and a slice's
 # product on the step adding the bias.
@@ -171,8 +178,9 @@ def gemm_step_busy(
         bits: ``(activation, weight, output)`` element widths.
         weight_k_major: The weight tile lands ``[depth, cols]``, the
             contraction on the partitions.
-        tail_engines: The engine of each pass the tail's arithmetic
-            makes over an output tile, in order (``pass_engines``).
+        tail_engines: ``(engine, share)`` of each pass the tail's
+            arithmetic makes, in order (``tail_passes``): its engine and the
+            elements it computes per element of the output tile.
         tail_quantizes_mx: The tail runs a ``quantize_mx``.
         num_k: Steps of the reduction.
         mx: The operands are MX.
@@ -239,7 +247,7 @@ def gemm_step_busy(
             model.engine_ns("vector", w, 32) for w in widths
         )
     busy["tensor"] = tensor_cycles / config.frequency
-    tail = [(e, 1.0, 32) for e in tail_engines]
+    tail = [(e, share, 32) for e, share in tail_engines]
     tail_busy = model.passes_busy(tail, rows, cols)
     if tail_quantizes_mx:
         tail_busy.update(model.quantize_mx_busy(rows, cols))
@@ -249,6 +257,20 @@ def gemm_step_busy(
     busy.update(model.passes_busy(prologue, rows, depth))
     busy["scalar"] += store_issue
     return busy
+
+
+def tail_passes(ops, shares):
+    """``(engine, share)`` of each pass the arithmetic of ``ops`` -- ops of
+    a pass list behind its matmul, in order -- makes over the output tile
+    (``pass_engines``), ``share`` the elements its instructions run on per
+    element of the matmul's result (``TrainiumMatrixPlanner.tail_shares``,
+    by op name in ``shares``); an op a pass restates under another name
+    (a copy the pass list makes) runs on the whole tile."""
+    return [
+        (engine, shares.get(op.name, 1.0))
+        for op in ops
+        for engine in pass_engines([op.target])
+    ]
 
 
 def kmajor_norm_busy(model, kernel_pass):
@@ -450,7 +472,10 @@ class TrainiumMatmul(OpModel):
             if computes(op)
         ]
         num_k = reduction_rounds(passes)
-        stores = sum(buffer_transfers(spec, tile.grid) for spec in outputs)
+        stores = sum(
+            buffer_transfers(spec, tile.grid) * model.store_copies(spec)
+            for spec in outputs
+        )
         store_issue = model.store_issue_ns(stores, steps)
         busy = gemm_step_busy(
             model,
@@ -459,7 +484,7 @@ class TrainiumMatmul(OpModel):
             cols,
             bits,
             weight_k_major,
-            tail_engines=pass_engines(op.target for op in behind),
+            tail_engines=tail_passes(behind, planner.tail_shares),
             tail_quantizes_mx=any(op.target is QUANTIZE_MX for op in behind),
             num_k=num_k,
             mx=self.mx,
@@ -550,9 +575,17 @@ class TrainiumMatmul(OpModel):
             for spec in kernel_buffers(passes)
             if isinstance(spec, OutputSpec)
         ]
-        stores = sum(buffer_transfers(spec, tile.grid) for spec in outputs)
+        stores = sum(
+            buffer_transfers(spec, tile.grid) * model.store_copies(spec)
+            for spec in outputs
+        )
         busy["scalar"] += model.store_issue_ns(stores, math.prod(tile.grid))
         return busy
+
+    def taken(self, cost):
+        """``cost`` with the kernel's taken copies
+        (``TrainiumModel.with_taken_copies``)."""
+        return self.model.with_taken_copies(cost, self.node)
 
     def moves(self, tiling, slots):
         """``(spec, transfers)`` of each buffer the sweep of ``tiling``
@@ -571,41 +604,51 @@ class TrainiumMatmul(OpModel):
             for spec in moved
         ]
 
-    def dmas(self, tiling, moves):
-        """``(ns, transfers)`` per buffer of ``moves`` as
-        ``TrainiumModel.sweep_ns`` takes them: the results' stores as one,
-        first, then each load, a one-element tile read beside rows loaded
-        onto every partition (``replicated_elements``)."""
+    def transfer(self, tiling):
+        """``transfer(spec, load)``: one transfer of a buffer the sweep of
+        ``tiling`` moves (``TrainiumModel.buffer_transfer``), a tile read
+        beside tiles of more rows copied onto their partitions
+        (``copied_tiles``)."""
         model = self.model
         passes = self.make_passes(tiling)
         mx = mx_tiles(passes)
         layouts = channel_layouts(passes)
-        replicated = replicated_elements(passes)
+        copies = copied_tiles(passes)
         shapes = self.make_passes.kernel_shapes
 
-        def dma_ns(spec, load):
-            if tuple(spec.tile_sizes) in layouts:
-                return model.channel_dma_ns(spec, layouts, load)
+        grid = self.make_passes.tile(tiling).grid
+
+        def transfer(spec, load):
             if not load:
-                return model.buffer_dma_ns(spec, spec.shape, mx, load)
+                if tuple(spec.tile_sizes) in layouts:
+                    return model.channel_transfer(spec, layouts)
+                return model.buffer_transfer(spec, spec.shape, mx, load)
             # A load that moves its input (named after the input and the
             # moved value) lands the tile of the moved value
             # (``InputSpec.landed``), read from the input as stored.
             full = shapes.get(spec.name) or shapes[spec.source]
-            parts = 1
-            if tuple(spec.tile_sizes) in replicated:
-                parts = PARTITIONS
-            return model.buffer_dma_ns(
-                spec.landed or spec, full, mx, load, parts
+            if tuple(spec.tile_sizes) in layouts:
+                return model.channel_transfer(spec, layouts, full, grid)
+            copied = copies.get(tuple(spec.tile_sizes), 1)
+            return model.buffer_transfer(
+                spec.landed or spec, full, mx, load, copied, grid=grid
             )
 
+        return transfer
+
+    def dmas(self, tiling, moves):
+        """``(ns, transfers)`` per buffer of ``moves`` as
+        ``TrainiumModel.sweep_ns`` takes them: the results' stores as one,
+        first, then each load (``transfer``)."""
+        model = self.model
+        transfer = self.transfer(tiling)
         stores = [
-            (dma_ns(spec, False), count)
+            (model.transfer_ns(transfer(spec, False), False), count)
             for spec, count in moves
             if isinstance(spec, OutputSpec)
         ]
         loads = [
-            (dma_ns(spec, True), count)
+            (model.transfer_ns(transfer(spec, True), True), count)
             for spec, count in moves
             if isinstance(spec, InputSpec)
         ]
@@ -626,6 +669,9 @@ class TrainiumGemm(TrainiumMatmul):
             (``KernelGraph.signature``), whether its first loads are exposed
             and what a running sum accumulates in.
         constraint: The ``TileConstraint`` the search runs under.
+        batch_splits: Both for a GEMM with a grouped batch dim
+            (``TrainiumMatrixPlanner.batch_group``), so the search prices
+            its grid split into groups too.
     """
 
     def __init__(self, node, planner, model):
@@ -646,6 +692,8 @@ class TrainiumGemm(TrainiumMatmul):
             self.first_load_exposed,
         )
         self.constraint = planner.constraint()
+        if planner.batch_group is not None:
+            self.batch_splits = (False, True)
 
     def layer(self, anchor):
         """A dense conv's ``MatrixLayer``, its weight stored ``[in, kH, kW,
@@ -684,7 +732,11 @@ class TrainiumGemm(TrainiumMatmul):
             self.first_load_exposed,
             held=True,
         )
-        return Cost(latency * frequency, moved_bytes(moves))
+        return self.taken(
+            Cost(
+                latency * frequency, moved_bytes(moves, self.transfer(mapping))
+            )
+        )
 
 
 class TrainiumGemv(TrainiumMatmul):
@@ -759,9 +811,9 @@ class TrainiumGemv(TrainiumMatmul):
         behind = riding_ops(kernel_pass, anchor)
         behind += [op for p in passes[index + 1 :] for op in pass_ops(p)]
         behind = [op for op in behind if computes(op)]
-        tail_engines = pass_engines(op.target for op in behind)
+        tail_engines = tail_passes(behind, planner.tail_shares)
         if tail_engines:
-            tail = [(e, 1.0, 32) for e in tail_engines]
+            tail = [(e, share, 32) for e, share in tail_engines]
             finish = max(model.passes_busy(tail, rows, cols).values())
         else:
             finish = row_chunks * sum(
@@ -781,16 +833,45 @@ class TrainiumGemv(TrainiumMatmul):
             last + finish / slices,
             held=True,
         )
-        return Cost(latency * config.frequency, moved_bytes(moves))
+        return self.taken(
+            Cost(
+                latency * config.frequency,
+                moved_bytes(moves, self.transfer(tiling)),
+            )
+        )
 
 
 def expected_blocks(rows, experts, block):
     """How many blocks of ``block`` rows a ``block_gemm`` of ``rows`` rows
-    over ``experts`` experts runs when the routing spreads its rows evenly:
-    ``min(rows, experts)`` experts, each ``ceil(rows / min(rows, experts))``
-    rows in blocks of ``block``."""
+    over ``experts`` experts is expected to run: each expert runs
+    ``ceil(n / block)`` blocks of the ``n`` rows routed to it, ``n`` drawn
+    as though each row picked its expert at random (binomial, ``1 /
+    experts``), and no fewer than when the routing spreads the rows evenly
+    -- ``min(rows, experts)`` experts, each ``ceil(rows / min(rows,
+    experts))`` rows -- since a token's rows go to distinct experts."""
     active = min(rows, experts)
-    return active * math.ceil(math.ceil(rows / active) / block)
+    even = active * math.ceil(math.ceil(rows / active) / block)
+    if experts == 1:
+        return even
+    p = 1 / experts
+    mean = rows * p
+    # The binomial's mass beyond BINOMIAL_SPAN deviations is negligible.
+    reach = BINOMIAL_SPAN * math.sqrt(mean * (1 - p)) + 1
+    low = max(0, math.floor(mean - reach))
+    high = min(rows, math.ceil(mean + reach))
+    log_choose = math.lgamma(rows + 1)
+    expected = sum(
+        math.exp(
+            log_choose
+            - math.lgamma(n + 1)
+            - math.lgamma(rows - n + 1)
+            + n * math.log(p)
+            + (rows - n) * math.log1p(-p)
+        )
+        * math.ceil(n / block)
+        for n in range(low, high + 1)
+    )
+    return max(even, experts * expected)
 
 
 class BlockLoop:
@@ -799,29 +880,62 @@ class BlockLoop:
     once per block the routing is expected to run (``expected_blocks``),
     each block's first loads exposed, as no block prefetches the next, and
     the reads of the block loop's tiles: the block count once, and each
-    block's row positions and expert, which its loads wait on.
+    block's row positions and expert, which its loads wait on.  A block
+    moves its expert's weights whole, but only the rows routed to it: the
+    rows' loads and stores skip a block's unused positions, so they move
+    each of the kernel's rows once.
 
     Attributes:
         trips: The blocks the kernel is expected to run.
+        rows: The kernel's rows.
     """
 
     def _block_loop(self, planner):
         op = planner.op
         x, weight, _, rows = op.args[:4]
+        self.rows = x.value.shape[0]
         self.trips = expected_blocks(
-            x.value.shape[0], weight.value.shape[0], rows.value.shape[-1]
+            self.rows, weight.value.shape[0], rows.value.shape[-1]
         )
         self.first_load_exposed = True
 
-    def blocks_cost(self, block):
-        """The kernel's ``Cost``, its block's product priced ``block``."""
+    def taken(self, cost):
+        """A block's ``cost`` as it is: the kernel's taken copies are added
+        once, to its whole cost (``blocks_cost``)."""
+        return cost
+
+    def weight_bytes(self, tiling, placement):
+        """The HBM bytes a block's sweep under ``tiling`` moves of its
+        expert's weights."""
+        weight = self.make_passes.sources["w"].name
+        transfer = self.transfer(tiling)
+        return sum(
+            count * transfer_bytes(transfer(spec, True))
+            for spec, count in self.moves(tiling, placement.slots)
+            if spec.name == weight
+        )
+
+    def blocks_cost(self, block, weights):
+        """The kernel's ``Cost``, its block's product priced ``block``, of
+        which ``weights`` bytes are its expert's weights."""
         model = self.model
-        table = model.dma_ns(1, 1, 32)
-        rows = model.dma_ns(self.make_passes.block, 1, 32)
-        reads = table + self.trips * (rows + table)
-        cycles = reads * model.config.frequency
-        return Cost(
-            self.trips * block.latency + cycles, self.trips * block.dram_bytes
+        table = [(1, 1, BLOCK_TABLE_BITS, 1)]
+        rows = [(self.make_passes.block, 1, BLOCK_TABLE_BITS, 1)]
+        reads = model.transfer_ns(table, False) + self.trips * (
+            model.transfer_ns(rows + table, False)
+        )
+        read_bytes = transfer_bytes(table) + self.trips * transfer_bytes(
+            rows + table
+        )
+        routed = (
+            (block.dram_bytes - weights) * self.rows / self.make_passes.block
+        )
+        return model.with_taken_copies(
+            Cost(
+                self.trips * block.latency + reads * model.config.frequency,
+                self.trips * weights + routed + read_bytes,
+            ),
+            self.node,
         )
 
 
@@ -862,7 +976,10 @@ class TrainiumBlockGemm(BlockLoop, TrainiumGemm):
     def cost(self, mapping, placement, bound=math.inf):
         """``TrainiumGemm.cost`` of a block, run ``trips`` times
         (``BlockLoop.blocks_cost``)."""
-        return self.blocks_cost(super().cost(mapping, placement, bound))
+        return self.blocks_cost(
+            super().cost(mapping, placement, bound),
+            self.weight_bytes(mapping, placement),
+        )
 
 
 class TrainiumBlockGemv(BlockLoop, TrainiumGemv):
@@ -876,4 +993,7 @@ class TrainiumBlockGemv(BlockLoop, TrainiumGemv):
     def cost(self, tiling, placement, bound=math.inf):
         """``TrainiumGemv.cost`` of a block, run ``trips`` times
         (``BlockLoop.blocks_cost``)."""
-        return self.blocks_cost(super().cost(tiling, placement, bound))
+        return self.blocks_cost(
+            super().cost(tiling, placement, bound),
+            self.weight_bytes(tiling, placement),
+        )

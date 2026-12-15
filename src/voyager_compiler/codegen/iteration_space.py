@@ -1178,9 +1178,11 @@ def _rewrite_child(
             continue
         if node in relayout and node.target not in _VIEW_OPS:
             source = node.args[0]
+            # A reshape, not a view: the source may be a permuted value,
+            # not contiguous.
             with child.graph.inserting_before(node):
                 view = child.graph.call_function(
-                    torch.ops.aten.view.default,
+                    torch.ops.aten.reshape.default,
                     (source, list(arg_shapes[0])),
                 )
             propagate_shape(view, child)
@@ -2412,10 +2414,12 @@ def _split_view(
         propagate_shape(node)
         return node
 
+    # A reshape, not a view: the permuted value is not contiguous in general.
+    reshape = torch.ops.aten.reshape.default
     with graph.inserting_before(permute):
-        split = add(_VIEW_OPS[0], (view.args[0], list(refined)))
+        split = add(reshape, (view.args[0], list(refined)))
         moved = add(_PERMUTE, (split, [d for dim in order for d in runs[dim]]))
-        merged = add(_VIEW_OPS[0], (moved, list(permute.shape)))
+        merged = add(reshape, (moved, list(permute.shape)))
     permute.replace_all_uses_with(merged)
     graph.erase_node(permute)
     graph.erase_node(view)
@@ -2462,7 +2466,11 @@ def _lift_view(child: fx.GraphModule, view: fx.Node) -> None:
         if operand in taken:
             return taken[operand]
         operand_shape = _viewed_operand_shape(operand, op, shape)
-        new = graph.call_function(_VIEW_OPS[0], (operand, list(operand_shape)))
+        # A reshape: an op's result takes its inputs' strides, so it may be
+        # a value no view regroups.
+        new = graph.call_function(
+            torch.ops.aten.reshape.default, (operand, list(operand_shape))
+        )
         new.meta["dtype"] = operand.meta.get("dtype")
         propagate_shape(new)
         taken[operand] = new

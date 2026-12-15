@@ -234,9 +234,11 @@ class TrainiumConfig(AcceleratorConfig):
         (NKI orders the work by its dependences), its activation layout
         under ``kmajor_activations`` and its conv weights contraction-major
         (``layout.transform_layouts``), each GEMM's weight stored in its own
-        form (a transposing load runs on TensorE every call), and its
-        output: NKI written from the bufferized graph, with its references
-        (``emit.py``)."""
+        form (a transposing load runs on TensorE every call), each value
+        read by slices stepping along its last dim computed in the order
+        that makes them contiguous (a DMA moves runs of contiguous
+        elements), and its output: NKI written from the bufferized graph,
+        with its references (``emit.py``)."""
         return Backend(
             (
                 GATHER_RULE,
@@ -257,6 +259,7 @@ class TrainiumConfig(AcceleratorConfig):
                 kmajor=self.kmajor_activations,
                 partition_bytes=self.partition_bytes,
             ),
+            reads_stepped_last_dim=False,
             transposing_weight_loads=False,
         )
 

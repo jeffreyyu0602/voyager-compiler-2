@@ -29,6 +29,7 @@ from voyager_compiler.codegen.tiling import (
     PoolPassPlanner,
     Tile,
     assign_axes,
+    load_moves,
 )
 
 from voyager_compiler.shape_prop import get_arg_value
@@ -365,6 +366,85 @@ def tile_run(tile, full):
     return math.prod(tile[cut:])
 
 
+def lands_in_rows(move, kernel) -> bool:
+    """Whether load ``move`` (``LoadMove``) lands a tile of rows each of
+    which is a run of its input, so one access pattern per run of rows
+    moves it (``KernelWriter._dma``): a permute that keeps the input's last
+    dim last, a window of
+    unit steps, a pad of the last dim alone (of an unpermuted input, no
+    view behind it), and views regrouping the landed tile's rows or merging
+    its trailing dims into its columns (``_regroups_rows``).  A repeat, a
+    pad of a row dim and a load viewing the input in other dims
+    (``source_shape``) are not built."""
+    viewed = kernel.shapes[move.source]
+    rank = len(viewed)
+    order = move.permutation or tuple(range(rank))
+    if move.source_shape is not None:
+        # A load viewing the input in other dims is not built.
+        return False
+    if move.repeat is not None or order[-1] != rank - 1:
+        return False
+    if move.region is not None and any(step != 1 for step in move.region[2]):
+        return False
+    if move.pad is not None:
+        shape = kernel.shapes[move.nodes[-1]]
+        if move.permutation is not None or move.viewed:
+            return False
+        if any(move.pad[:-1]) or any(
+            bound != size for bound, size in zip(move.bounds[:-1], shape[:-1])
+        ):
+            return False
+    if not move.viewed:
+        return True
+    window = move.region[1] if move.region is not None else viewed
+    landed = tuple(window[d] for d in order)
+    return row_major(move.pieces, landed) and _regroups_rows(
+        landed, kernel.shapes[move.nodes[-1]]
+    )
+
+
+def row_major(pieces, landed):
+    """Whether the value a load's views make (``LoadMove.pieces``) is its
+    landed tile of shape ``landed`` regrouped in row-major order: its
+    parts, dim after dim, walk the landed dims in order, each landed dim's
+    parts outermost first down to a step of one."""
+    if pieces is None:
+        return True
+    parts = [part for dim in pieces for part in dim]
+    for (dim, length, step), after in zip(parts, parts[1:] + [None]):
+        if after is None or after[0] != dim:
+            if step != 1:
+                return False
+        elif after[2] * after[1] != step:
+            return False
+        if after is not None and after[0] < dim:
+            return False
+    return all(
+        math.prod(n for d, n, _ in parts if d == dim) == size
+        for dim, size in enumerate(landed)
+        if size > 1
+    )
+
+
+def _regroups_rows(landed, viewed):
+    """Whether views of a landed tile of shape ``landed`` as ``viewed``
+    regroup its rows and merge its trailing dims into the last
+    (``writer.reshape``): the last dim of ``viewed`` holds whole trailing
+    dims of ``landed`` and ``landed`` has at most one dim longer than 1
+    ahead of those."""
+    width = 1
+    for count, size in enumerate(reversed(landed), 1):
+        width *= size
+        if width == viewed[-1]:
+            ahead = [n for n in landed[: len(landed) - count] if n != 1]
+            if count == 1:
+                return math.prod(ahead) == math.prod(viewed[:-1])
+            return len(ahead) <= 1
+        if width > viewed[-1]:
+            return False
+    return False
+
+
 class TrainiumVectorPlanner(TrainiumPlanner):
     """A kernel of vector ops.  Its grid tiles its loop space
     (``KernelGraph.loop_shape``).
@@ -384,16 +464,45 @@ class TrainiumVectorPlanner(TrainiumPlanner):
 
     def __init__(self, kernel, config):
         super().__init__(kernel, config)
-        ops = kernel.ops
+        self.load_moves = {
+            value: move
+            for value, move in load_moves(kernel).items()
+            if lands_in_rows(move, kernel)
+        }
+        moved = {
+            node for move in self.load_moves.values() for node in move.nodes
+        }
+        self.computed = [op for op in kernel.ops if op not in moved]
+        ops = self.computed
         self.refuse_views_across_partitions(ops)
         self.shape = kernel.loop_shape
         for anchor in kernel.loop_anchors:
             self.axes[anchor] = tuple(range(len(self.shape)))
-        assign_axes(kernel, ops, self.axes, self.whole_axes)
+        load_views = {
+            view for move in self.load_moves.values() for view in move.views
+        }
+        assign_axes(
+            kernel,
+            kernel.ops,
+            self.axes,
+            self.whole_axes,
+            load_views=load_views,
+        )
         self.row_op = next(
             (op.target for op in ops if op.target in ROW_OPS), None
         )
-        self.flat = may_cut_across_partitions(
+        # A moved load lands its tile in rows, each row a run of its input,
+        # and a piece of a cat is a run of its input or result.  A swap of
+        # the last two dims is a TensorE transpose of a tile in rows.
+        self.flat = (
+            not self.load_moves
+            and not kernel.stored_moves
+            and not kernel.input_pieces
+            and not kernel.result_pieces
+            and not any(
+                swaps_last_two_dims(op) and not is_nop(op) for op in ops
+            )
+        ) and may_cut_across_partitions(
             [op_name(op) for op in ops if not is_nop(op)]
         )
         if self.flat:
@@ -577,7 +686,7 @@ class TrainiumVectorPlanner(TrainiumPlanner):
         """``instruction_drafts`` of the kernel's ops; a depthwise conv's
         pass reads its input's windows until its last tap, so it never
         writes over a buffer it reads."""
-        drafts = self.instruction_drafts(self.kernel.ops, tile)
+        drafts = self.instruction_drafts(self.computed, tile)
         shapes = self.kernel.shapes
         for draft in drafts:
             if any(is_depthwise(op) for op in draft.steps):
@@ -601,7 +710,7 @@ class TrainiumVectorPlanner(TrainiumPlanner):
         rank = len(self.shape)
         multiples = list(self.axis_multiples(self.shape))
         held = None
-        for op in self.kernel.ops:
+        for op in self.computed:
             # An op whose first argument is a constant holds no dim whole.
             source = op.args[0] if op.args else None
             source_axes = ()
@@ -627,14 +736,23 @@ class TrainiumVectorPlanner(TrainiumPlanner):
             whole_from = (rank - 1, None)
         return GridLimits(tuple(self.shape), tuple(multiples), whole_from)
 
-    def row_parts(self, out_tile, tile):
-        """``(parts, spread)`` for an output tile ``out_tile``: the
-        partitions the writer lays the kernel's tiles on, and whether it
-        cuts them across them.  A flat kernel -- an RMS norm only on one
-        row -- cuts its tiles evenly across the most partitions it can
-        (``spread_partitions``), an operand of one element copied onto each;
-        any other puts its rows on the partitions, an operand of fewer rows
-        copied onto each partition its rows take.  A flat kernel spreads
+    def output_tile(self, tile):
+        """``(result, out_tile)``: the kernel's result of the most elements
+        in its tile under ``tile``, and that tile.  A kernel cut across the
+        partitions cuts the tiles of its size (``build_vector``), so a
+        result of fewer elements does not set it."""
+        tiles = [(r, self.tile_of(r, tile)) for r in self.kernel.results]
+        return max(tiles, key=lambda pair: math.prod(pair[1]))
+
+    def row_parts(self, tile):
+        """``(parts, spread)`` under ``tile``: the partitions the writer
+        lays the kernel's tiles on, and whether it cuts them across them,
+        for its output tile ``out_tile`` (``output_tile``).  A flat kernel
+        -- an RMS norm only on one row -- cuts its tiles evenly across the
+        most partitions it can (``spread_partitions``), an operand of one
+        element copied onto each; any other puts its rows on the
+        partitions, an operand of fewer rows copied onto each partition its
+        rows take.  A flat kernel spreads
         only when each stored input's tile -- its shape cut to ``out_tile``,
         a broadcast dim staying 1 -- is the output tile's size or one
         element; its runs fit the contiguous HBM runs the kernel's tiles of
@@ -643,18 +761,21 @@ class TrainiumVectorPlanner(TrainiumPlanner):
         in in its tensors or whole such runs (``spread_run``), the cuts the
         writer moves.  The runs are read off the shapes the kernel sees: a
         window of a wider tensor counts as its own tensor."""
+        result, out_tile = self.output_tile(tile)
         rows, cols = rows_cols(out_tile)
+        if not self.flat:
+            return min(rows, PARTITIONS), False
         size = rows * cols
-        shape = self.kernel.shapes[self.kernel.results[-1]]
+        shape = self.kernel.shapes[result]
         parts = spread_partitions(
             size,
             *window_blocks(shape, out_tile),
             runs=self._hbm_runs(tile, size),
         )
-        uses = self._spread_uses(out_tile, size) if self.flat else []
+        uses = self._spread_uses(out_tile, size)
         # The planner knows of no buffer held on one partition or read by
         # TensorE, and prices a kernel spread only when every op is.
-        flat = self.flat and len(spread_ops(uses, held=())) == len(uses)
+        flat = len(spread_ops(uses, held=())) == len(uses)
         if flat and (rows == 1 or self.row_op is None) and parts > 1:
             share, run = size // parts, self.spread_run(out_tile, size)
             if run is None and out_tile[-1] % share == 0:
@@ -673,6 +794,9 @@ class TrainiumVectorPlanner(TrainiumPlanner):
         values = [p for p in kernel.inputs if p not in kernel.whole]
         runs = set()
         for value in values + list(kernel.results):
+            if value not in self.axes:
+                # An input read only through a load's moves.
+                continue
             sizes = self.tile_of(value, tile)
             if math.prod(sizes) != size:
                 continue
@@ -700,12 +824,25 @@ class TrainiumVectorPlanner(TrainiumPlanner):
             )
             if placeholder is None:
                 return False
+            placeholder = self._outer_input(placeholder)
+            if placeholder not in outer:
+                return False
             shape = windowed_rows(outer[placeholder])
             if shape is None:
                 return False
         sizes = tuple(spec.tile_sizes)
         sizes = (1,) * (len(shape) - len(sizes)) + sizes
         return len(hbm_rows(shape, sizes)) <= 1
+
+    def _outer_input(self, placeholder):
+        """The kernel input ``placeholder`` reads: a second read's input
+        (``KernelGraph.input_reads``), a piece's whole input
+        (``input_pieces``), else itself."""
+        kernel = self.kernel
+        placeholder = kernel.input_reads.get(placeholder, placeholder)
+        if placeholder in kernel.input_pieces:
+            placeholder = kernel.input_pieces[placeholder][0]
+        return placeholder
 
     def spread_run(self, out_tile, size):
         """The values a tile ``out_tile`` of ``size`` elements lies
@@ -724,7 +861,10 @@ class TrainiumVectorPlanner(TrainiumPlanner):
         fulls = [tuple(self.kernel.shapes[r]) for r in self.kernel.results]
         outer = dict(zip(self.kernel.inputs, kernel_inputs(node)))
         for placeholder in self.stored_inputs:
-            fulls.append(windowed_shape(outer[placeholder]))
+            source = self._outer_input(placeholder)
+            if source not in outer:
+                return None
+            fulls.append(windowed_shape(outer[source]))
         if None in fulls:
             return None
         runs = []
@@ -746,7 +886,7 @@ class TrainiumVectorPlanner(TrainiumPlanner):
             for placeholder, shape in zip(self.stored_inputs, self.inputs)
         }
         uses = []
-        for op in self.kernel.ops:
+        for op in self.computed:
             if is_nop(op):
                 continue
             sources = set()
@@ -816,12 +956,11 @@ class TrainiumVectorPlanner(TrainiumPlanner):
             )
         if self.channels_first:
             return self._channel_chain_regions(group, tile)
-        out_tile = self.tile_of(self.kernel.results[-1], tile)
-        parts, spread = self.row_parts(out_tile, tile)
+        parts, spread = self.row_parts(tile)
         if not spread:
             return super().regions(group, tile)
         self.keep_rows_whole(group, tile)
-        cols = math.prod(out_tile) // parts
+        cols = math.prod(self.output_tile(tile)[1]) // parts
         if self.row_op is not None:
             tiles = rms_norm_spread_tiles(cols)
         else:

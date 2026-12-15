@@ -18,12 +18,16 @@ import torch
 from voyager_compiler.codegen.node_info import (
     csr_quantize_node,
     is_kernel_node,
+    is_nop,
     is_pooling,
+    is_read_in_place,
     op_name,
+    tensor_bytes,
 )
 from voyager_compiler.codegen.tiling import (
     AttentionSpace,
     CannotFuse,
+    Cost,
     GridSpace,
     Loop,
     MatrixSpace,
@@ -36,6 +40,7 @@ from voyager_compiler.codegen.tiling import (
     split_at_cat,
     store_moves,
 )
+from voyager_compiler.hardware_config import dram_cycles
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value
 
@@ -204,6 +209,28 @@ class VoyagerModel(RuntimeModel):
         self.attention_space = AttentionSpace(
             unit=max(config.pe_array_size),
             head_multiple=math.lcm(*config.pe_array_size),
+        )
+
+    def host_copy_cost(self, nodes):
+        """What do the host ops among ``nodes`` cost, as a ``Cost``?  Each one
+        that is no view in DRAM (``is_nop``) nor a slice read in place
+        (``is_read_in_place``) reads each tensor input, a read capped at the
+        result's size, and writes its result, one DMA each, as the estimator
+        charges a DRAM copy: each DMA's cycles (``dram_cycles``) and bytes,
+        summed.  Nothing when no op copies."""
+        sizes = []
+        for node in nodes:
+            if is_nop(node) or is_read_in_place(node):
+                continue
+            written = tensor_bytes(node)
+            sizes.append(written)
+            sizes += [
+                min(tensor_bytes(source), written)
+                for source in node.all_input_nodes
+            ]
+        sizes = [size for size in sizes if size]
+        return Cost(
+            sum(dram_cycles(size, self.config) for size in sizes), sum(sizes)
         )
 
     def prepare(self, node):

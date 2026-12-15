@@ -13,8 +13,11 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
 from voyager_compiler.codegen.node_info import (
+    PERMUTE_OP_NAMES,
     attention_shapes,
     node_dtype_bits,
+    op_name,
+    permutation,
     query_kmajor,
     writes_transposed,
 )
@@ -247,6 +250,25 @@ def spans(width, size):
     return [(lo, min(size, width - lo)) for lo in range(0, width, size)]
 
 
+def moves_last_dim(operand) -> bool:
+    """Whether the data moves an attention in a kernel's graph
+    (``read_kernel``, a graph of no module) reads ``operand`` through (the
+    chain from a kernel input, ``attention_loads``) put another dim of the
+    input last: its load then moves single elements.  A bare attention's
+    operand is loaded as it is."""
+    if operand.graph.owning_module is not None:
+        return False
+    node, chain = operand, []
+    while node.op == "call_function":
+        chain.insert(0, node)
+        node = node.args[0]
+    order = list(range(len(operand.value.shape)))
+    for move in chain:
+        if op_name(move) in PERMUTE_OP_NAMES:
+            order = [order[d] for d in permutation(move, len(order))]
+    return order[-1] != len(order) - 1
+
+
 class TrainiumAttention(OpModel):
     """A K-major flash attention (``sdpa_kmajor``) under ``TrainiumModel``:
     the buffers of its kernel (``TrainiumFlashAttention``) and its runtime.
@@ -317,6 +339,10 @@ class TrainiumAttention(OpModel):
         self.vector_mask = bool(self.mask_bits) and not self.mask_on_tensor
         self.query_kmajor = query_kmajor(node)
         self.transposed_output = writes_transposed(node)
+        # The operands whose loads move single elements (``moves_last_dim``).
+        self.element_loads = tuple(
+            moves_last_dim(operand) for operand in (query, key, value)
+        )
         self.dtypes = (
             query.value.dtype,
             key.value.dtype,
@@ -543,9 +569,18 @@ class TrainiumAttention(OpModel):
         elif self.mask_bits:
             moves.append(((PARTITIONS, skv), self.mask_bits))
             counts.append(1)
+        # A load moving single elements moves each as a row of its own.
+        elements = (False, *self.element_loads) + (False,) * (len(moves) - 4)
         dmas = [
-            (model.dma_ns(*tile, bits, load=i > 0), n)
-            for i, ((tile, bits), n) in enumerate(zip(moves, counts))
+            (
+                model.dma_ns(
+                    *((math.prod(tile), 1) if one else tile), bits, load=i > 0
+                ),
+                n,
+            )
+            for i, ((tile, bits), n, one) in enumerate(
+                zip(moves, counts, elements)
+            )
         ]
         latency = model.sweep_ns(dmas, walk.tiles, iteration / walk.inner)
         latency += scores + chain + back
@@ -553,4 +588,6 @@ class TrainiumAttention(OpModel):
             n * math.ceil(math.prod(tile) * bits / 8)
             for (tile, bits), n in zip(moves, counts)
         )
-        return Cost(latency * config.frequency, traffic)
+        return model.with_taken_copies(
+            Cost(latency * config.frequency, traffic), self.node
+        )

@@ -19,7 +19,7 @@ from voyager_compiler.codegen.tiling import (
     slotted_transfers,
 )
 
-from ..hardware import moved_bytes, place, spec_bits
+from ..hardware import moved_bytes, place, spec_bits, transfer_bytes
 
 # The VectorE instructions counting a step's negative positions from the
 # end of the rows: a compare, a multiply and an add, each over one column.
@@ -79,18 +79,24 @@ class TrainiumGather(OpModel):
         (out,) = gather.out_specs
         count = math.prod(positions.tile_sizes)
         cols = math.prod(out.tile_sizes) // count
-        bits = spec_bits(out)
-        step = model.dma_ns(count, 1, POSITION_BITS, load=True)
+        # The positions one to a partition; the gathered rows and the
+        # stored tile each a row per position.
+        positions_load = [(count, 1, POSITION_BITS, 1)]
+        rows = [(count, cols, spec_bits(out), 1)]
+        step = model.transfer_ns(positions_load, True)
         if planner.wraps:
             step += WRAP_INSTRUCTIONS * model.engine_ns("vector", 1, SHIFT_BITS)
-        step += model.dma_ns(count, cols, bits)
-        step += model.dma_ns(count, cols, bits)
+        step += 2 * model.transfer_ns(rows, False)
         steps = math.prod(grid)
         latency = steps * step + model.config.dram_access_latency
         moves = [
             (spec, slotted_transfers(spec, grid, placement.slots[spec.name]))
             for spec in (positions, out)
         ]
-        gathered = steps * count * math.ceil(cols * bits / 8)
+        transfers = {positions.name: positions_load, out.name: rows}
+        moved = moved_bytes(moves, lambda spec, _: transfers[spec.name])
+        gathered = steps * transfer_bytes(rows)
         frequency = model.config.frequency
-        return Cost(latency * frequency, moved_bytes(moves) + gathered)
+        return model.with_taken_copies(
+            Cost(latency * frequency, moved + gathered), self.node
+        )

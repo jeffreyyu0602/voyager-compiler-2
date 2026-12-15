@@ -46,6 +46,7 @@ from ..hardware import (
     ROW_OPS,
     SELECTS,
     SRAM,
+    STAGED_TRANSPOSES,
     ACCUMULATORS,
     computes,
     extents,
@@ -71,8 +72,6 @@ from .chunks import (
 
 # The op group the writer names an instruction's scratch regions by.
 OP_GROUP = "op"
-# The key of the PSUM tiles of a pass transposing a tile on TensorE.
-STAGED_TRANSPOSES = "staged_transposes"
 # The 128-row blocks of a K-major RMS norm's tile ScalarE squares in one
 # instruction.
 SQUARE_BLOCKS = 8
@@ -549,7 +548,11 @@ class TrainiumPlanner(PassPlanner):
     def _through_tensor_engine(self, draft, op, tile):
         """Make ``draft``, a transpose of a finished tile's last two dims,
         TensorE's: its blocks of 128 rows side by side through two PSUM
-        tiles of half a bank (``half_bank_blocks``), then copied out.
+        tiles of half a bank (``half_bank_blocks``), then copied out.  The
+        PSUM box is named by the element format it holds, as TensorE
+        writes the transpose in its input's format: the passes of a kernel
+        transposing tiles of one format share one box, tiles of another
+        format take their own.
 
         Raises:
             CannotFuse: The tile holds a batch of matrices (a leading dim
@@ -573,7 +576,9 @@ class TrainiumPlanner(PassPlanner):
         logical = kernel.logical[source]
         bits = get_dtype_width(logical or dtype)
         shape = (p, half_bank_blocks(config, bits) * p)
-        box = ScratchSpec(shape, dtype, 2, LOCAL, STAGED_TRANSPOSES, logical)
+        element = logical or str(dtype).removeprefix("torch.")
+        name = f"{STAGED_TRANSPOSES}.{element}"
+        box = ScratchSpec(shape, dtype, 2, LOCAL, name, logical)
         draft.regions = ((STAGED_TRANSPOSES, box),)
         draft.units = ("tensor", "vector")
         # The blocks of the tile read are written before all are read.

@@ -140,6 +140,161 @@ def _steps(gm):
     return [step for kind, item in steps for step in _split_allocs(kind, item)]
 
 
+CLONE = torch.ops.aten.clone.default
+# The ops that read their HBM operands and write none: a window, a view, a
+# load to chip, a clone (``_storage_writes``).
+READ_ONLY = (
+    *HOST_VIEWS,
+    CLONE,
+    torch.ops.voyager.async_load.default,
+    operator.getitem,
+)
+# The ops that write into their operand at this position, its storage
+# alone.
+WRITES_ARGUMENT = {
+    INSERT: 1,
+    torch.ops.voyager.async_store.default: 1,
+}
+
+
+def _subgraph_writes(module, graph, operands):
+    """The ``operands`` (the outer nodes bound to ``graph``'s placeholders,
+    in order) whose storage a node of ``graph``, a loop's body or a
+    ``cond``'s branch of ``module``, may write into."""
+    placeholders = [n for n in graph.nodes if n.op == "placeholder"]
+    bound = dict(zip(placeholders, operands))
+    written = set()
+    for node in graph.nodes:
+        for root in _storage_writes(node, module):
+            if root in bound:
+                written.add(bound[root])
+    return written
+
+
+def _storage_writes(node, module):
+    """The HBM tensors ``node`` of a graph of ``module`` may write into,
+    each by the node its storage is (``_view_root``): a store's or a copy's
+    destination, an in-place op's written operands, what a loop's body or
+    a ``cond``'s branches write of the operands they are handed; any other
+    op is taken to write every HBM operand it is handed."""
+    if node.op != "call_function":
+        return set()
+    target = node.target
+    if target in WRITES_ARGUMENT:
+        return {_view_root(node.args[WRITES_ARGUMENT[target]])}
+    if target in READ_ONLY:
+        return set()
+    if target is torch.ops.higher_order.while_loop:
+        _, body, carried, extra = node.args
+        operands = [*carried, *extra]
+        sub = getattr(module, body.target)
+        return {
+            _view_root(a)
+            for a in _subgraph_writes(sub, sub.graph, operands)
+            if isinstance(a, Node)
+        }
+    if target is torch.ops.higher_order.cond:
+        _, true_branch, false_branch, operands = node.args
+        written = set()
+        for branch in (true_branch, false_branch):
+            sub = getattr(module, branch.target)
+            written |= _subgraph_writes(sub, sub.graph, list(operands))
+        return {_view_root(a) for a in written if isinstance(a, Node)}
+    schema = getattr(target, "_schema", None)
+    if schema is not None and target.namespace == "aten":
+        return {
+            _view_root(arg)
+            for arg, spec in zip(node.args, schema.arguments)
+            if isinstance(arg, Node)
+            and spec.alias_info is not None
+            and spec.alias_info.is_write
+        }
+    if target in SCALAR_OPS or target is torch.sym_ite:
+        return set()
+    return {_view_root(arg) for arg in node.all_input_nodes}
+
+
+def _view_readers(node):
+    """The nodes reading ``node``'s storage through host views
+    (``HOST_VIEWS``), the views among them."""
+    found, todo = [], list(node.users)
+    while todo:
+        user = todo.pop()
+        found.append(user)
+        if user.op == "call_function" and user.target in HOST_VIEWS:
+            todo += user.users
+    return found
+
+
+def _contiguous(node):
+    """Whether ``node`` names a contiguous run of its storage: each window
+    on its host views' path (``voyager.subview``) cuts no dim after its
+    first one longer than one element, at unit steps."""
+    while node.op == "call_function" and node.target in HOST_VIEWS:
+        if node.target is SUBVIEW:
+            src, offsets, sizes, strides = node.args[:4]
+            shape = tuple(src.value.shape)
+            if any(step != 1 for step in strides):
+                return False
+            cut = [d for d, size in enumerate(sizes) if size > 1]
+            if cut and any(
+                sizes[d] != shape[d] for d in range(cut[0] + 1, len(shape))
+            ):
+                return False
+        node = node.args[0]
+    return True
+
+
+def drop_host_clones(model):
+    """Read each host ``clone`` of an HBM tensor as the tensor itself when
+    the copy changes nothing: the clone is never written, and nothing
+    writes the tensor's storage from the clone on to the clone's last
+    reader (through host views), so every reader sees the same values
+    either way.  A clone of a clone, a clone copied into a buffer
+    (``view_lowering``'s ``clone`` before an ``insert``) and a clone of a
+    state read before the state is written back are such copies.  Kept: a
+    clone of a window that is no contiguous run read by a kernel (the
+    program would hand the kernel a copy of the window anyway), and one of
+    a program input the program returns.
+    """
+    graph = model.graph
+    for clone in list(graph.nodes):
+        if (
+            clone.target is not CLONE
+            or _in_kernel(clone)
+            or is_on_chip(clone)
+            or not isinstance(clone.args[0], Node)
+        ):
+            continue
+        source = clone.args[0]
+        if (
+            tuple(source.value.shape) != tuple(clone.value.shape)
+            or source.value.dtype != clone.value.dtype
+            or source.meta.get("dtype") != clone.meta.get("dtype")
+        ):
+            continue
+        nodes = list(graph.nodes)
+        at = nodes.index(clone)
+        readers = set(_view_readers(clone))
+        # The nodes from the clone on to its last reader, every later one
+        # for a clone the program returns.
+        last = max(i for i, n in enumerate(nodes) if n in readers or i == at)
+        written = set()
+        for node in nodes[at + 1 : last + 1]:
+            written |= _storage_writes(node, model)
+        if clone in written or _view_root(source) in written:
+            continue
+        if not _contiguous(source) and any(map(_in_kernel, readers)):
+            # A kernel would be handed the window as a contiguous copy.
+            continue
+        if nodes[-1] in readers and _view_root(source).op == "placeholder":
+            # A program input returned: the caller may write either.
+            continue
+        clone.replace_all_uses_with(source)
+        graph.erase_node(clone)
+    graph.lint()
+
+
 def _split_allocs(kind, item):
     """A step, its HBM allocations no node of its own reads put in a step
     ahead of it: the program allocates them, for later kernels to write
@@ -278,7 +433,15 @@ def _kernel_step(model, nodes, config, latest, prefix, label):
         label: The step's label: a tensor the kernel stores into and also
             reads comes back as ``<tensor>@<label>``.
     """
-    writer = KernelWriter(model, nodes, config.psum_bank_bytes)
+    nodes_by_name = {n.name: n for n in model.graph.nodes}
+    # The tensors a step before wrote under another name: a kernel reads
+    # each through that name, never as the tensor a window of it is in.
+    written = {
+        _view_root(nodes_by_name[name])
+        for name in latest
+        if name in nodes_by_name
+    }
+    writer = KernelWriter(model, nodes, config.psum_bank_bytes, written)
     body = writer.source("kernel")
     name = f"{prefix}_" + hashlib.sha1(body.encode()).hexdigest()[:12]
     reads = [latest.get(n.name, n.name) for n in writer.reads]
@@ -493,6 +656,7 @@ def emit(model, config, flat_args, output_dir, *, install_constants, **_):
         The manifest written to ``manifest.json``.
     """
     install_constants(model)
+    drop_host_clones(model)
     sources, steps, lines = {}, [], []
     moves = HostMoves(config.runtime_model())
     # The inner kernels of the kernels holding several (``_inner_steps``).
@@ -566,11 +730,17 @@ def emit(model, config, flat_args, output_dir, *, install_constants, **_):
             )
             outs = ", ".join(f"t[{b!r}]" for b in writes)
             line = f"{outs}, = call_kernel({name!r}, {args})"
-            # A result NKI holds in another type, back in its value's.
+            # A result NKI holds in another type, back in its value's; a
+            # scalar, returned as one element, back to 0-d.
             line += "".join(
                 f"; t[{b!r}] = t[{b!r}].to({n.value.dtype})"
                 for b, n in zip(writes, writer.writes)
                 if _kernel_cast(n)
+            )
+            line += "".join(
+                f"; t[{b!r}] = t[{b!r}].reshape(())"
+                for b, n in zip(writes, writer.writes)
+                if n.value.dim() == 0
             )
             line += "".join(
                 f"; t[{b!r}].copy_(t[{result!r}])"
@@ -579,6 +749,7 @@ def emit(model, config, flat_args, output_dir, *, install_constants, **_):
             for b, result in written.items():
                 aliases[result] = b
                 latest[b] = result
+                moves.written_back(b, result)
         steps.append(step)
         lines.append(line)
     with open(os.path.join(output_dir, "kernels.py"), "w") as f:

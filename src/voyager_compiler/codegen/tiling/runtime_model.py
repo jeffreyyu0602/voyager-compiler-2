@@ -561,6 +561,14 @@ class RuntimeModel(ABC):
             CannotFuse: ``node`` is a merged group with no pass list.
         """
 
+    @abstractmethod
+    def host_copy_cost(self, nodes):
+        """What do the host ops among ``nodes`` cost on this target, as a
+        ``Cost`` in its cycles and DRAM bytes?  Fusion asks it of the ops an
+        option leaves outside its kernels (connectors: views, data moves,
+        cats), to weigh them against a kernel taking them.  Nothing when no
+        op moves data."""
+
     def internal_passes(self, kernel_pass):
         """How many hardware passes the target's toolchain runs for
         ``kernel_pass``, one pass of a kernel's list: 1 unless the backend

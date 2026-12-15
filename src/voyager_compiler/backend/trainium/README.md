@@ -15,7 +15,11 @@ run for Trainium.
    `TrainiumModel`, what fits SBUF and PSUM and what each tiling costs:
    an analytic model (`cost/`) of the instructions and DMAs the builders
    would write for it, on the core's calibrated engine and DMA rates, with
-   no kernel built during the search.
+   no kernel built during the search; a DMA's time and its HBM bytes are
+   read off one description of its `dma_copy` instructions, copies onto
+   partitions included. Among the tilings and merges within
+   1% of the fastest, the one moving the fewest DRAM bytes wins, as on
+   every backend.
    `bufferize_graph` builds each kernel with Trainium's builder rules, and
    `compile()` hands the bufferized graph to Trainium's `emit`
    (`emit.py`), which writes into the output directory:
@@ -66,12 +70,14 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
    Attention has its own schedule (`bufferize/attention.py`).
 3. **Hooks, not shared switches.** Trainium reaches the shared compiler
    through `Backend` (`builders`, `unit_of`, `emit`, `store_lag`,
-   `transform`, `transposing_weight_loads`), `RuntimeModel` / `OpModel`
-   and the op registry (`ops.py`). Shared code carries no Trainium field
-   or op name. A weight read in the other order would cost TensorE
-   transposes on every call, so each GEMM reads a copy stored in its own
-   form: a tied embedding is held `[vocab, hidden]` for its gather and
-   `[hidden, vocab]` for the LM head.
+   `transform`, `reads_stepped_last_dim`, `transposing_weight_loads`),
+   `RuntimeModel` / `OpModel` and the op registry (`ops.py`). Shared code
+   carries no Trainium field or op name. A weight read in the other order
+   would cost TensorE transposes on every call, so each GEMM reads a copy
+   stored in its own form: a tied embedding is held `[vocab, hidden]` for
+   its gather and `[hidden, vocab]` for the LM head. A DMA moves runs of
+   contiguous elements, so a value read by stepped slices (`x[..., ::2]`)
+   is computed in the order that makes them contiguous.
 4. **Its own ops, registered by class.** `sdpa_kmajor` and
    `rms_norm_kmajor` live in the `trainium` op library (`ops.py`) and are
    registered with the shared passes as a flash attention and a norm
@@ -138,6 +144,11 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
 
 ## How the bufferized graph becomes NKI
 
+- **Host copies that change nothing are dropped.** A host `clone` of an
+  HBM tensor is read as the tensor when the clone is never written and
+  nothing writes the tensor from the clone to its last reader (a clone of
+  a clone, a clone copied into a buffer, a clone of a state read before
+  the state is written back).
 - **Steps.** The bufferized graph's top-level nodes are cut into steps:
   each run of nodes working on chip is a kernel, each other op on HBM
   tensors a host statement of `program.py` (a window of an HBM tensor a
@@ -153,10 +164,11 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
   holds only for some of its values is an `assert` the frontend checks.
 - **Buffers.** An on-chip `voyager.alloc` is a `Tile` of its slots, laid
   out as its builder stated: `rows` (its leading dims flattened, row `r` on
-  partition `r % 128`), `replicated` (one row held whole on every
-  partition, for a one-row operand read beside tiles of many rows;
-  `Replicated` for a few rows read beside more, row `p % rows` copied onto
-  each partition `p` the readers use, one load per copy), or
+  partition `r % 128`), `Replicated` (a tile read beside tiles of more
+  rows, row `p % rows` copied onto each partition `p` they lie on: an
+  engine reads an operand on the partitions it computes on; one load for a
+  one-row tile, one per copy for several rows; a tile only TensorE reads,
+  a matmul's operand, stays in rows), or
   `Spread` (a tile's elements cut evenly across the partitions, for a
   kernel whose fit cut it so), or `Split` (its first dims the rows, the
   others flattened into its columns: a conv's or a pool's tiles, their
@@ -172,6 +184,22 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
   one HBM stride apart, or not whole runs of 128, is several. A padded
   load sets its tile to the fill and copies the part of its block inside
   the tensor, its extents worked out as the kernel runs.
+- **Data moves in loads and stores** (`moving_loads`, `moving_stores`). A
+  load does the slices, permutes and pads fusion gives a kernel input, and
+  a store the permutes behind a result, as access patterns: each tile row
+  a run of the input's last dim, one `dma_copy` per run of rows one stride
+  walks (a head split `[b, s, h, d] -> [b, h, s, d]` lands `d`-element
+  rows). A vector kernel's load takes a permute keeping the last dim, a
+  window and a pad of the last dim; a GEMM operand's also a pad and a swap
+  of the last two dims, TensorE transposing the tile as it loads; a flash
+  attention's query, key and value any move, a load of single elements
+  priced as one DMA row per element. A move the planner does not take
+  stays in the kernel (a swap of the last two dims on TensorE) or goes
+  back to the host. A cat moves to the kernel's results (`split_at_cat`):
+  each piece computed on its operands' pieces and stored to its run of the
+  result. A window of a program tensor, also seen through views adding or
+  dropping unit dims, is passed as the tensor, the kernel addressing the
+  window.
 - **Compute** is written where a `voyager.insert` stores it: a recorded
   instruction form, a transpose on TensorE, a GEMM into PSUM, a split
   reduction's GEMM adding into its PSUM sum (`matmul_accumulate`), a
@@ -233,9 +261,26 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
   writing into a slot of the regions its planner declared, held while a
   later op reads it. A view, or a cast that keeps values (between floats,
   or widening), computes nothing: the next instruction reads through it.
-  A scalar in HBM is loaded onto every partition, and a column not in
+  A scalar in HBM is loaded onto every partition once, into a column of
+  its own, before the kernel's first loop reading it; a column not in
   float32 is copied into one first. A chain whose leading dims would cut
   a run of rows where no engine may start runs over its rows flattened.
+- **Stacked linears.** Sibling linears whose results combine elementwise
+  (gate and up) stack into one GEMM, their output features interleaved in
+  blocks of half a PSUM bank (`TrainiumModel.interleave_block`, 256), so
+  each bank a matmul writes holds one block of each part: its eviction
+  runs the combining ops on the bank's two runs of 256 columns, and each
+  part's tile lies with its rows on the partitions and its blocks beside
+  them. More than two interleaved parts are not built.
+- **Broadcast epilogues.** An op behind a matmul may read its result
+  broadcast along a new dim (hyper-connections' `post[..., 4, 1] *
+  out[..., None, :]`): the kernel runs over the larger shape, its tiles
+  of that shape lie with the result's rows on the partitions and the new
+  dim beside them, and each eviction reads the PSUM slice with a step of
+  0 along the new dim.
+- **GQA GEMMs** may walk a group of query heads inside their output tiles
+  (the grouped-batch grid), keeping the shared key or value tile, and a
+  mask's row tile, for the whole group; the search prices both walks.
 - **Reductions** (sum, mean, max, min, product, `any`) over the last dim
   are one VectorE `tensor_reduce` per 128 rows; a reduction dropping its
   dim is restated keeping it (`layout.py`). A sum, mean, max or min of
@@ -324,4 +369,6 @@ other form -- a reduction or a relayout inside a chain (but a permute
 undone by the next), an elementwise op of an operand laid out unlike its
 result, a grouped conv other than a depthwise one, a pool other than an
 NCHW max pool or a global average pool, MX -- raises `NotImplementedError`
-naming it.
+naming it. A cat whose pieces cannot be computed apart (a reduction or a
+GEMM contraction across it) and a store moving a result's last dim stay
+host operations.
