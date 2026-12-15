@@ -41,6 +41,7 @@ from voyager_compiler.codegen.tiling.loop_space import (
     digit_tile,
     entry_axis,
     tile_shape,
+    view_axes,
 )
 from voyager_compiler.codegen.tiling.pass_list import (
     InputSpec,
@@ -362,7 +363,7 @@ def _stepped(spec, grid):
 def _plain(spec):
     """Is input ``spec`` a plain load: its tiles cut from the whole input,
     one block per step at the block's own index, with no stride, pad,
-    permutation, window or landed view?"""
+    permutation, window, view of the input or landed view?"""
     return (
         isinstance(spec, InputSpec)
         and all(r == 1 for r in spec.repeat or ())
@@ -370,8 +371,45 @@ def _plain(spec):
         and spec.pad is None
         and spec.permutation is None
         and spec.region is None
+        and spec.source_shape is None
         and spec.landed is None
     )
+
+
+def _piece_window(move, piece, whole, start):
+    """``(region, source_shape)`` of ``move``'s load of a piece of an input
+    (``KernelGraph.input_pieces``) of shape ``piece`` from ``start`` in the
+    input of shape ``whole``: its window, per dim of the input as the load
+    views it, shifted by the piece's start, which falls on the outermost
+    part a view cut each input dim in; that part then spans the whole dim.
+
+    Raises:
+        CannotFuse: A start inside an element of such an outermost part,
+            which no window of the view reads from; not built.
+    """
+    viewed = list(move.source_shape or piece)
+    offsets, sizes, steps = move.region or (
+        (0,) * len(viewed),
+        tuple(viewed),
+        (1,) * len(viewed),
+    )
+    offsets, at = list(offsets), 0
+    for length, full, begin in zip(piece, whole, start):
+        first, span = at, 1
+        while at == first or span < length:
+            span *= viewed[at]
+            at += 1
+        inner = length // viewed[first]
+        if begin % inner or full % inner:
+            raise CannotFuse(
+                f"a piece of {move.source.name} starts inside a part a view "
+                "cut its dim in; a load of it is not built",
+                not_built=True,
+            )
+        offsets[first] += begin // inner
+        viewed[first] = full // inner
+    source_shape = None if viewed == list(whole) else tuple(viewed)
+    return (tuple(offsets), sizes, steps), source_shape
 
 
 def _share_alike_loads(buffers):
@@ -1071,6 +1109,23 @@ class PassPlanner:
                 if kept in holders:
                     # A result is stored from a window of it.
                     outputs = []
+                # A value later steps read never moves to a stage twin
+                # (``movable``): when a staged pass writes a result over it,
+                # it takes a twin of the result's tile from the start, so
+                # that pass reads the twin and writes the result.
+                staged_over = []
+                if (
+                    persists(kept)
+                    and stop < end
+                    and self.stages_in_place(drafts[stop])
+                    and overwrites(stop, kept)
+                ):
+                    staged_over = [
+                        s
+                        for s in outputs
+                        if any(first == stop for first, _, _ in held[s.name])
+                    ]
+                    outputs = [s for s in outputs if s not in staged_over]
                 chosen = next((s for s in outputs + scratch if fits(s)), None)
                 if chosen is None:
                     name = getattr(kept, "name", None)
@@ -1081,6 +1136,9 @@ class PassPlanner:
                         dtype,
                         name=self.made_name(name, scratch),
                         logical_dtype=logical,
+                        staging_of=(
+                            staged_over[0].name if staged_over else None
+                        ),
                     )
                     scratch.append(chosen)
                 buffers[kept] = chosen
@@ -1186,19 +1244,29 @@ class PassPlanner:
             moving = None
             if is_window(source):
                 moving = self.moving_window(source, kept, tile)
-            if moving is None and is_window(source):
-                offsets, sizes, _ = self.slice_window(source, kept, tile)
+            if moving is None:
+                offsets, sizes = self.stored_window(result, source, tile)
             else:
                 offsets = (0,) * len(holder.shape)
                 sizes = self.tile_of(kept, tile)
             writer = last_writer[kept]
             spec = self.spec_of_output(result, tile)
             guards = store_guards(spec, drafts[writer].guards, tile.grid)
+            inside = last = None
             if moving is not None:
                 # Each tile inside the slice is stored whole, the slice's
                 # start back along the result dim that holds it.
-                dim, start, inside = moving
-                position, back = self._slice_start(result, kept, dim, start)
+                dim, start, inside, last = moving
+                if math.prod(spec.tile_sizes) != math.prod(sizes):
+                    raise CannotFuse(
+                        f"{result.name}: its tile {spec.tile_sizes} is no "
+                        f"regroup of the tile {tuple(sizes)} of "
+                        f"{getattr(kept, 'name', kept)} it would be stored "
+                        "from; such a store is not built",
+                        not_built=True,
+                    )
+                tiled, back = self._slice_start(result, kept, dim, start)
+                position = tiled
                 if spec.permutation is not None:
                     position = spec.permutation[position]
                 shift = list(spec.offsets or (0,) * len(spec.shape))
@@ -1213,13 +1281,43 @@ class PassPlanner:
                     offsets=tuple(shift),
                     whole=spec.whole or tuple(spec.shape),
                 )
-                guards = tuple(guards) + inside
-            spec = replace(
-                spec,
-                stored_from=Window(holder, offsets, tuple(sizes)),
-                guards=guards,
-            )
-            stores.setdefault(writer, []).append(spec)
+            if moving is None or inside is not None:
+                stores.setdefault(writer, []).append(
+                    replace(
+                        spec,
+                        stored_from=Window(holder, offsets, tuple(sizes)),
+                        guards=tuple(guards) + (inside or ()),
+                    )
+                )
+            if last is not None:
+                # The tile the slice ends in stores its run up to the end,
+                # at the whole tiles' pitch.
+                end_guard, run = last
+                clipped_sizes = list(sizes)
+                clipped_sizes[dim] = run
+                clipped_tile = list(spec.tile_sizes)
+                clipped_tile[tiled], left = divmod(
+                    clipped_tile[tiled] * run, sizes[dim]
+                )
+                if left:
+                    raise CannotFuse(
+                        f"{result.name} regroups the slice's last "
+                        f"{run} elements into no whole rows; their store "
+                        "is not built",
+                        not_built=True,
+                    )
+                stores.setdefault(writer, []).append(
+                    replace(
+                        spec,
+                        name=self.made_name(f"{spec.name}_end"),
+                        tile_sizes=tuple(clipped_tile),
+                        strides=spec.strides or spec.tile_sizes,
+                        stored_from=Window(
+                            holder, offsets, tuple(clipped_sizes)
+                        ),
+                        guards=tuple(guards) + (end_guard,),
+                    )
+                )
         return tuple(
             self._pass(
                 draft,
@@ -1282,6 +1380,17 @@ class PassPlanner:
         if kept not in block_loads:
             return None
         return block_start_guards(block_loads[kept], tile.grid)
+
+    def stored_window(self, result, source, tile):
+        """``(offsets, sizes)`` of the window of the kept tile that kernel
+        result ``result`` is stored from (``window_stores``), ``source``
+        being what the store reads: a slice's window of the value it slices,
+        or the whole tile of the value itself."""
+        if is_window(source):
+            offsets, sizes, _ = self.slice_window(source, source.args[0], tile)
+            return offsets, sizes
+        sizes = self.tile_of(source, tile)
+        return (0,) * len(sizes), sizes
 
     def _check_shared_store(self, result, source, holder, tile):
         """Check that kernel result ``result``, a rename of ``source``, the
@@ -1583,11 +1692,13 @@ class PassPlanner:
 
     def moving_window(self, window, source, tile):
         """How a tile that cuts the dim ``window``, a unit-step slice of
-        ``source``, slices holds runs of it: ``(dim, start, guards)``, the
-        sliced dim, the slice's start and the ``Pass.guards`` of the steps
+        ``source``, slices holds runs of it: ``(dim, start, guards, end)``,
+        the sliced dim, the slice's start, the ``Pass.guards`` of the steps
         whose tile lies inside the slice, each tile then holding a run of
-        it whole.  ``None`` when the tile holds that dim whole, or cuts it
-        inside a tile.
+        it whole (``None`` when none does), and for a slice ending inside
+        a tile ``(guard, run)``, the guard of the step of that tile and the
+        slice's elements in it (else ``None``).  ``None`` when the tile
+        holds that dim whole, or the slice starts inside a tile.
         """
         rank = len(self.kernel.shapes[source])
         dim = get_arg_value(window, 1, "dim", 0) % rank
@@ -1598,14 +1709,18 @@ class PassPlanner:
         size = tile.sizes[axis]
         start = window_start(window, self.kernel.shapes[source][dim])
         end = start + self.kernel.shapes[window][dim]
-        if not isinstance(grid_dim, int) or start % size or end % size:
+        if not isinstance(grid_dim, int) or start % size:
             return None
         guards = []
         if start:
             guards.append((grid_dim, start // size - 1, operator.gt))
         if end // size < tile.grid[grid_dim]:
             guards.append((grid_dim, end // size, operator.lt))
-        return dim, start, tuple(guards)
+        inside = tuple(guards) if end // size > start // size else None
+        last = None
+        if end % size:
+            last = ((grid_dim, end // size, operator.eq), end % size)
+        return dim, start, inside, last
 
     def _slice_start(self, result, kept, dim, start):
         """Where kernel result ``result``, a unit-step slice of ``kept``
@@ -1687,51 +1802,58 @@ class PassPlanner:
 
     def load_move_spec(self, value, tile):
         """The ``InputSpec`` of the tile of ``value``, a kernel input moved
-        by its load (``load_moves``): the moved value's tile, loaded from
-        the input through the move's permutation, window and pad; a piece
-        of an input (``KernelGraph.input_pieces``) from its run of the
-        input.  When views behind the moves regroup the moved value, the
-        load lands the tile of the last move's value
-        (``InputSpec.landed``), which the views name in their shape: the
-        same elements in the same order, as the axes a view merges are held
-        whole (``view_axes``).  A permute
-        behind those views (``LoadMove.late_permute``) is landed with the
-        tile: its dims permuted so the views and the permute name it
-        regrouped (``_late_order``).  A dim the moves repeat ``r`` times is
-        read by block index, one input element per tile, the grid stepping
-        ``r`` tiles over each (``InputSpec.repeat``).  A dim of the landed
-        value holding a digit of its axis (``AxisDigit``, a head of a batch
-        of images x heads) is read by its own block index, the axis's block
-        index held for ``repeat`` steps and started again after ``wrap``
-        blocks (``digit_blocks``).
+        by its load (``load_moves``): one strided read of the input through
+        the move's view of it, permutation, window and pad
+        (``composed_load``); a piece of an input
+        (``KernelGraph.input_pieces``) from its run of the input.  When a
+        dim of the value merges dims of that read, or the value adds or
+        drops dims of one element, the load lands the tile in the read's
+        dims (``InputSpec.landed``), which the value names regrouped
+        (``_landed_tile``).  A dim the moves repeat ``r`` times is read by
+        block index, one input element per tile, the grid stepping ``r``
+        tiles over each (``InputSpec.repeat``).  A dim holding a digit of
+        its axis (``AxisDigit``, a head of a batch of images x heads) is
+        read by its own block index, the axis's block index held for
+        ``repeat`` steps and started again after ``wrap`` blocks
+        (``digit_blocks``).
 
         Raises:
             CannotFuse: A tile of several elements along a repeated dim,
                 which several repeats of one element would fill: a load
                 replicating them is not built, and the search takes another
                 tiling.  Or a load that cuts a digit dim and also repeats
-                a dim, pads the digit dim, or drops a dim of one element,
-                which is not built.
+                a dim or pads the digit dim, which is not built.
         """
         kernel = self.kernel
         move = self.load_moves[value]
         source = self._loaded_from(move)
-        region = move.region
+        region, source_shape = move.region, move.source_shape
         if source in kernel.input_pieces:
             # A piece of an input is loaded from its run of the input.
             source, start = kernel.input_pieces[source]
-            if region is None:
-                piece = kernel.shapes[move.source]
-                region = (start, piece, (1,) * len(piece))
-            else:
-                offsets, sizes, steps = region
-                shifted = tuple(a + b for a, b in zip(start, offsets))
-                region = (shifted, sizes, steps)
-        landed = value if move.landed is None else move.landed
-        sizes = self.tile_of(landed, tile)
-        index_map = self.index_map(landed, tile)
-        shape = kernel.shapes[landed]
-        digit_repeat, wrap, _ = self.digit_blocks(landed, tile)
+            region, source_shape = _piece_window(
+                move, kernel.shapes[move.source], kernel.shapes[source], start
+            )
+        order, sizes, index_map, shape, digit_repeat, wrap = self._landed_tile(
+            value, move, tile
+        )
+        permutation, pad, bounds, repeats = (
+            move.permutation,
+            move.pad,
+            move.bounds,
+            move.repeat,
+        )
+        if order is not None:
+            # The landed dims in the tile's order.
+            permutation = tuple(
+                (permutation or range(len(order)))[d] for d in order
+            )
+            if permutation == tuple(sorted(permutation)):
+                permutation = None
+            pad, bounds, repeats = (
+                None if values is None else tuple(values[d] for d in order)
+                for values in (pad, bounds, repeats)
+            )
         cut = [
             count != 1 or blocks is not None
             for count, blocks in zip(
@@ -1740,65 +1862,23 @@ class PassPlanner:
         ]
         # A padded dim reads less of the input than its length, or from
         # before it.
-        padded = move.pad is not None and any(
+        padded = pad is not None and any(
             is_cut and (low or bound != size)
-            for is_cut, low, bound, size in zip(
-                cut, move.pad, move.bounds, shape
-            )
+            for is_cut, low, bound, size in zip(cut, pad, bounds, shape)
         )
-        repeats = move.repeat
-        if repeats is not None and move.landed_dims is None:
-            # A tile that cuts a dim its views split reads its repeats by
-            # replicating them too, so no block index repeats.
+        if repeats is not None:
+            # A tile that cuts a digit dim reads its repeats by replicating
+            # them too, so no block index repeats.
             repeats, region = self._replicated(
-                move, landed, sizes, repeats, region, any(cut)
+                move, permutation, value, sizes, repeats, region, any(cut)
             )
-        if any(cut) and (
-            move.landed_dims is not None or repeats is not None or padded
-        ):
+        if any(cut) and (repeats is not None or padded):
             raise CannotFuse(
-                f"a tile of {landed.name} cuts a dim its views split, on a "
-                "load that also repeats a dim, pads that dim or drops a dim "
-                "of one element; one load doing both is not built",
+                f"a tile of {value.name} cuts a dim a view split, on a load "
+                "that also repeats a dim or pads that dim; one load doing "
+                "both is not built",
                 not_built=True,
             )
-        if move.landed_dims is not None:
-            # An input dim of one element a view dropped is landed as it is.
-            picked = move.landed_dims
-            sizes = tuple(1 if d is None else sizes[d] for d in picked)
-            index_map = tuple(
-                None if d is None else index_map[d] for d in picked
-            )
-            shape = tuple(1 if d is None else shape[d] for d in picked)
-        # Each landed tile dim -> the input dim it holds, and its pad, bound
-        # and repeat, all in the landed tile's dims.
-        order = move.permutation or tuple(range(len(sizes)))
-        pad, bounds = move.pad, move.bounds
-        repeat = repeats or digit_repeat
-        for size, count in zip(sizes, repeats or ()):
-            if count != 1 and size != 1:
-                raise CannotFuse(
-                    f"a tile of {size} along a dim {landed.name} repeats "
-                    f"{count} times holds several repeats of one element, on "
-                    "a load that drops a dim of one element; a load "
-                    "replicating them is not built",
-                    not_built=True,
-                )
-        if move.late_permute is not None:
-            late = self._late_order(move, sizes, tile)
-            sizes, index_map, shape, order = (
-                tuple(dims[d] for d in late)
-                for dims in (sizes, index_map, shape, order)
-            )
-            if pad is not None:
-                pad = tuple(pad[d] for d in late)
-                bounds = tuple(bounds[d] for d in late)
-            if repeat is not None:
-                repeat = tuple(repeat[d] for d in late)
-            if wrap is not None:
-                wrap = tuple(wrap[d] for d in late)
-        if list(order) == sorted(order):
-            order = None
         spec = InputSpec(
             sizes,
             index_map,
@@ -1806,28 +1886,20 @@ class PassPlanner:
             pad=pad,
             pad_value=None if pad is None else move.pad_value,
             bounds=bounds,
-            permutation=order,
+            permutation=permutation,
             region=region,
-            repeat=repeat,
+            repeat=repeats or digit_repeat,
             wrap=wrap,
             name=self.load_move_name(value),
             dtype=kernel.dtypes[move.source],
             logical_dtype=kernel.logical[move.source],
             source=kernel.names[source],
+            source_shape=source_shape,
         )
-        if move.landed is None:
+        if move.pieces is None:
             return spec
-        sizes = self.tile_of(value, tile)
-        # The axes a view merges are held whole (``view_axes``), so a tile of
-        # the view is one tile of the landed value regrouped.
-        if math.prod(sizes) != math.prod(spec.tile_sizes):
-            raise CannotFuse(
-                f"a tile {sizes} of {value.name} is no tile "
-                f"{spec.tile_sizes} of {landed.name}, which it views, "
-                "regrouped; the load lands one tile of it"
-            )
         return InputSpec(
-            sizes,
+            self.tile_of(value, tile),
             self.index_map(value, tile),
             tuple(size == 1 for size in kernel.shapes[value]),
             name=spec.name,
@@ -1837,7 +1909,131 @@ class PassPlanner:
             landed=spec,
         )
 
-    def _replicated(self, move, landed, sizes, repeat, region, every):
+    def _landed_tile(self, value, move, tile):
+        """``(order, sizes, index_map, shape, repeat, wrap)`` of the tile the
+        load of ``value`` (``move``) lands: ``order`` the landed dims
+        (``LoadMove.pieces``) in the tile's order, ``None`` when they are the
+        value's, and per dim in that order its tile, grid dim, length,
+        repeat and wrap.  A landed dim a dim of the value holds whole takes
+        that dim's tile; a part of a value dim, the digit of the dim's axis
+        it holds (``AxisDigit``, ``digit_tile``); a landed dim whose parts
+        several value dims hold, the box their tiles make, its block the
+        parts' blocks flattened; a dim of one element a view dropped, whole.
+        The landed dims the tile cuts follow the value's order of their
+        parts, the others keep their place.
+
+        Raises:
+            CannotFuse: The parts of a landed dim the tile holds are no box
+                of it, lie apart in the value's tile, or step by digits; one
+                load landing that is not built.
+        """
+        sizes = self.tile_of(value, tile)
+        index_map = self.index_map(value, tile)
+        repeat, wrap, _ = self.digit_blocks(value, tile)
+        shape = self.kernel.shapes[value]
+        if move.pieces is None:
+            return None, sizes, index_map, shape, repeat, wrap
+        repeat = repeat or (1,) * len(shape)
+        wrap = wrap or (None,) * len(shape)
+        rank = len(move.source_shape or self.kernel.shapes[move.source])
+        # The dims of a view that ends no landed part are held whole.
+        if any(
+            size != full and (not group or group[0][2] == 0)
+            for size, full, group in zip(sizes, shape, move.pieces)
+        ):
+            raise CannotFuse(
+                f"a tile {tuple(sizes)} of {value.name} cuts a dim of a view "
+                "whose dims end no part of the dims the load lands; one load "
+                "landing it is not built",
+                not_built=True,
+            )
+        # Each landed dim's parts: ``(length, step, tile, grid dim, repeat,
+        # wrap)``; and the landed dims of the parts the tile holds more
+        # than one element of, in the value's order.
+        parts, seen, last = [[] for _ in range(rank)], [], {}
+        for dim, group in enumerate(move.pieces):
+            entry = self.axes[value][dim]
+            inner = math.prod(length for _, length, _ in group)
+            for landed, length, step in group:
+                inner //= length
+                row = (sizes[dim], index_map[dim], repeat[dim], wrap[dim])
+                if len(group) == 1:
+                    # A whole dim of the value, as long as the value's.
+                    length = shape[dim]
+                elif entry is None or step == 0:
+                    row = (length, None, 1, None)
+                else:
+                    axis = entry_axis(entry)
+                    digit = AxisDigit(axis, shape[dim], inner)
+                    if isinstance(entry, AxisDigit):
+                        digit = AxisDigit(
+                            axis, entry.extent, entry.step * inner
+                        )
+                    held, count, blocks = digit_tile(
+                        length,
+                        digit,
+                        tile.extents[axis],
+                        tile.sizes[axis],
+                        value.name,
+                    )
+                    grid_dim = None if held == length else tile.grid_dims[axis]
+                    row = (held, grid_dim, count, blocks)
+                parts[landed].append((length, step) + row)
+                if row[0] == 1:
+                    continue
+                if step >= last.get(landed, math.inf):
+                    seen.append(None)
+                seen.append(landed)
+                last[landed] = step
+        ranked = list(dict.fromkeys(seen))
+        runs = [d for d, after in zip(seen, seen[1:] + [-1]) if d != after]
+        if None in seen or len(runs) != len(ranked):
+            raise CannotFuse(
+                f"on a tile of {tuple(sizes)}, {value.name} holds parts of "
+                "one landed dim apart; one load landing that is not built",
+                not_built=True,
+            )
+        rows = []
+        for found in parts:
+            if len(found) < 2:
+                # A dim of one element a view dropped, or one part.
+                part = found[0] if found else (1, 1, 1, None, 1, None)
+                rows.append(part[2:] + part[:1])
+                continue
+            found.sort(key=lambda part: -part[1])
+            lengths = [part[0] for part in found]
+            tiles = [part[2] for part in found]
+            cut = next((i for i, size in enumerate(tiles) if size != 1), 0)
+            grid_dims = [p[3] for p in found[: cut + 1] if p[3] is not None]
+            if (
+                tiles[cut + 1 :] != lengths[cut + 1 :]
+                or any(part[4] != 1 or part[5] for part in found)
+                or any(not isinstance(g, int) for g in grid_dims)
+            ):
+                raise CannotFuse(
+                    f"on a tile of {tuple(sizes)}, {value.name} holds parts "
+                    "of a landed dim that are no box of it or step by "
+                    "digits; one load landing that is not built",
+                    not_built=True,
+                )
+            grid_dim = tuple(grid_dims) if len(grid_dims) > 1 else None
+            if len(grid_dims) == 1:
+                grid_dim = grid_dims[0]
+            held = tiles[cut] * math.prod(lengths[cut + 1 :])
+            rows.append((held, grid_dim, 1, None, math.prod(lengths)))
+        cut_in_order = iter(ranked)
+        order = [next(cut_in_order) if d in ranked else d for d in range(rank)]
+        sizes, index_map, repeat, wrap, shape = zip(*(rows[d] for d in order))
+        return (
+            order,
+            sizes,
+            index_map,
+            shape,
+            None if all(count == 1 for count in repeat) else repeat,
+            None if all(blocks is None for blocks in wrap) else wrap,
+        )
+
+    def _replicated(self, move, order, value, sizes, repeat, region, every):
         """``(repeat, region)`` of the load ``move``, a repeat of each
         input dim of one element whose tile of ``sizes`` holds several of
         its repeats (or any, when ``every``) read by the load instead: the
@@ -1851,8 +2047,8 @@ class PassPlanner:
                 than one element, or on a load that also pads, which is not
                 built.
         """
-        shape = self.kernel.shapes[move.source]
-        order = move.permutation or tuple(range(len(sizes)))
+        shape = move.source_shape or self.kernel.shapes[move.source]
+        order = order or tuple(range(len(sizes)))
         replicated = [
             index
             for index, (size, count) in enumerate(zip(sizes, repeat))
@@ -1867,7 +2063,7 @@ class PassPlanner:
                 return repeat, region
             index = replicated[0]
             raise CannotFuse(
-                f"a tile of {sizes[index]} along a dim {landed.name} repeats "
+                f"a tile of {sizes[index]} along a dim {value.name} repeats "
                 f"{repeat[index]} times holds several repeats of one "
                 "element of a dim longer than one, or on a load that pads; a "
                 "load replicating them is not built",
@@ -1884,73 +2080,6 @@ class PassPlanner:
         if all(count == 1 for count in repeat):
             return None, region
         return tuple(repeat), region
-
-    def _late_order(self, move, sizes, tile):
-        """The order the load lands a tile of ``move``'s last move through
-        to do its permute behind the views (``LoadMove.late_permute``):
-        tile dim ``i`` holds the landed tile's dim ``order[i]``, so that
-        the permute's tile is that tile regrouped, the same elements in
-        the same order.
-
-        The landed tile's dims of more than one element and those of the
-        tile the permute reads pair into groups of equal size: one landed
-        dim split into several, several merged into one, or one for one.
-        The permute is landed when it keeps each group's dims together and
-        in order; the landed dims then follow the groups in the permute's
-        order, its dims of one element first.
-
-        Args:
-            move: The ``LoadMove``.
-            sizes: The landed tile's sizes.
-            tile: The tiling.
-
-        Raises:
-            CannotFuse: The views split a landed dim on this tiling into
-                dims the permute moves apart, which one load does not land.
-        """
-        permute = move.late_permute
-        viewed = self.tile_of(permute.args[0], tile)
-        landed = [d for d, size in enumerate(sizes) if size != 1]
-        views = [d for d, size in enumerate(viewed) if size != 1]
-        order = [d for d in permutation(permute, len(viewed)) if viewed[d] != 1]
-        if math.prod(sizes) != math.prod(viewed):
-            raise CannotFuse(
-                f"a tile {tuple(viewed)} of {permute.args[0].name} is no tile "
-                f"{tuple(sizes)} of {move.landed.name}, which it views, "
-                "regrouped; the load lands one tile of it"
-            )
-        # ``(landed dims, viewed dims)`` of each group, in the viewed order:
-        # the fewest dims of each side whose sizes multiply alike.
-        groups, at, seen = [], 0, 0
-        while seen < len(views):
-            landed_group, viewed_group = [landed[at]], [views[seen]]
-            landed_size, viewed_size = sizes[landed[at]], viewed[views[seen]]
-            at, seen = at + 1, seen + 1
-            while landed_size != viewed_size:
-                if landed_size < viewed_size:
-                    landed_group.append(landed[at])
-                    landed_size *= sizes[landed[at]]
-                    at += 1
-                else:
-                    viewed_group.append(views[seen])
-                    viewed_size *= viewed[views[seen]]
-                    seen += 1
-            groups.append((landed_group, viewed_group))
-        first_seen = []
-        for landed_group, viewed_group in groups:
-            where = order.index(viewed_group[0])
-            if order[where : where + len(viewed_group)] != viewed_group:
-                raise CannotFuse(
-                    f"on a tile of {tuple(viewed)}, {permute.name} moves "
-                    "apart dims its views split from one dim of the "
-                    f"{tuple(sizes)} tile the load of {move.landed.name} "
-                    "lands; one load landing that is not built",
-                    not_built=True,
-                )
-            first_seen.append(where)
-        ranked = sorted(range(len(groups)), key=first_seen.__getitem__)
-        ones = [d for d, size in enumerate(sizes) if size == 1]
-        return tuple(ones + [d for g in ranked for d in groups[g][0]])
 
     def _loaded_from(self, move):
         """The kernel input ``move``'s load reads: a second read of an input

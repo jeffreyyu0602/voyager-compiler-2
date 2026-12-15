@@ -163,11 +163,16 @@ may stack; any other dequantize stays whole.
   no broadcast, so the run is a load's repeat even with no move around it. Each
   target's GEMM planner reads its operands' repeats from these loads
   (`repeated_loads`).
-- **A view after a move only regroups the loaded tile.** The load lands a tile
-  of the last move's value and the kernel reads it in the view's shape: same
-  elements, same order. A tile holds whole every dim a view merges, so it is one
-  block of the moved value (a GEMM reading the head merge
-  `o.transpose(1, 2).reshape(b, s, h * d)`). A padded load lands one too.
+- **The views after the moves are the load's too,** with a permute behind them
+  and the views behind that: the load does the whole chain as one strided read
+  (`composed_load`). A view that splits a dim splits the input dim in the read:
+  q sliced from a stacked q/k/v output `[1, 4, 3072]`, split by heads and
+  transposed to `[1, 8, 4, 128]`, is read from the stack viewed
+  `[1, 4, 24, 128]`. A view that merges dims leaves them apart in the read, and
+  the kernel names the tile merged: same elements, same order (a GEMM reading
+  the head merge `o.transpose(1, 2).reshape(b, s, h * d)`). A split of a padded,
+  repeated or stepped dim, or of a window that is no whole number of the inner
+  part, lands the dim whole, the parts its digits.
 - **A pad behind those views moves ahead of them** when every dim it pads is
   one the views and permutes carry whole (not merged with or split from
   another): the load pads its block and the views regroup the padded tile. A
@@ -175,11 +180,12 @@ may stack; any other dequantize stays whole.
   `pad(x.permute(...).reshape(h, n, d * e).mT)` padding `n`, is so loaded. A
   pad of a dim the views merge stays a host op.
 - **A crop is a window.** A pad's negative side cuts the dim, as a slice does.
-- **A permute behind those views is landed with the tile** when the views
-  regroup the tile without splitting one of its dims into dims the permute moves
-  apart: `pad(b).reshape(1, 4, 4, 64, 128).transpose(-1, -2)` read by a GEMM
-  lands each chunk of 64 rows transposed, so the transpose costs no pass. A
-  tiling whose tile holds several chunks is refused.
+- **A tile is one block of the read**: each of its dims a merged dim's part or
+  a dim landed whole holds is a box of it, and the parts of one landed dim the
+  tile cuts stay together in order. `pad(b).reshape(1, 4, 4, 64, 128)
+  .transpose(-1, -2)` read by a GEMM, the padded rows landed whole, lands each
+  chunk of 64 rows transposed; a tiling whose tile holds several chunks is
+  refused.
 - **The input under a padded load sets no tile multiple.** The load clips each
   block to it; the padded value sets the tiles.
 - **A GEMM's activation and weight load every move**, in the order the GEMM
@@ -343,9 +349,12 @@ may stack; any other dequantize stays whole.
 - **A copy behind views.** An ATen pointwise op commutes with a permute, a view
   or reshape, a slice and an expand (`commutes_with_views`, which the
   normalizer's lift of moves reads too), so a reader's copy is placed behind
-  them: `exp(s.t())` with `s = x * 0.5` becomes `exp(x.t() * 0.5)`. No copy goes
-  behind a `cat`, an `as_strided` or a `getitem`, and a `quantized_ops` op is
-  not copied behind a view (it reads block scales and codebooks by position).
+  them: `exp(s.t())` with `s = x * 0.5` becomes `exp(x.t() * 0.5)`. A per-tensor
+  quantize or dequantize takes the views onto its input alone. No copy goes
+  behind a `cat`, an `as_strided` or a `getitem`: a `cat` on a reader's path
+  reads the copy placed ahead of it, and joins that reader's kernel. Any other
+  `quantized_ops` op is not copied behind a view (it reads block scales and
+  codebooks by position).
 - **Sibling stacking.** Linears that read one activation the same way, with one
   weight dtype, scale dtype and codebook, become one GEMM over stacked weights,
   on a backend with an `interleave_block` (Voyager). When their results combine

@@ -53,6 +53,7 @@ from voyager_compiler.codegen.node_info import (
     is_elementwise_node,
     is_kernel_node,
     is_nop,
+    is_per_tensor_qdq,
     is_read_in_place,
     is_view,
     is_reduction,
@@ -1917,9 +1918,11 @@ class _Grouping:
         path leaves them and comes back.  A kernel on the path is one node:
         it is reached through any member and left through every member's
         users; a node of ``given_back``, which its kernel gives to the host,
-        is a node of its own.  No node is passed by for standing after
-        ``nodes``: a path may enter a kernel through a late member and leave
-        it through an early one."""
+        is a node of its own.  A view of a kernel's input (and of the
+        merge's) is no result of it: the commit gives its other readers a
+        copy of it (``_read_input_views_outside``).  No node is passed by
+        for standing after ``nodes``: a path may enter a kernel through a
+        late member and leave it through an early one."""
         inside = set(nodes)
         outside = set(given_back)
 
@@ -1930,7 +1933,12 @@ class _Grouping:
             kernel = kernel_of(node)
             if kernel is None:
                 return [node]
-            return [n for n in kernel.nodes if n not in outside]
+            held = set(kernel.nodes) - outside
+            return [
+                n
+                for n in kernel.nodes
+                if n in held and not _view_of_group_input(n, held)
+            ]
 
         def users_of(node):
             # In graph order: the path a reason names is the first found.
@@ -1940,7 +1948,8 @@ class _Grouping:
 
         seen, stack = set(), []
         for node in nodes:
-            stack += [u for u in users_of(node) if u not in inside]
+            if not _view_of_group_input(node, inside):
+                stack += [u for u in node.users if u not in inside]
         while stack:
             node = stack.pop()
             # A kernel is left the same way whichever member reached it.
@@ -3239,10 +3248,14 @@ class _Grouping:
             # (``_link_csr_consumers``).
             kernel.result = None if result is None else replace(result)
         elif kernel.attention is not None:
-            # The attention search raises when no tiling fits.
-            kernel.result = tile_attention(kernel.trial, self.tiler)
+            # The attention search raises when no tiling fits; the kernel
+            # then has no tiling, the refusal its reason.
+            try:
+                kernel.result = tile_attention(kernel.trial, self.tiler)
+            except CannotFuse as refusal:
+                kernel.result, kernel.refused = None, {refusal.reason: 1}
             if inputs is not None:
-                self.searches[inputs] = (kernel.result, None)
+                self.searches[inputs] = (kernel.result, kernel.refused)
         else:
             op = self.tiler.model.prepare(kernel.trial)
             kernel.result = search_tiling(kernel.trial, self.tiler, op)
@@ -3635,18 +3648,42 @@ class _Grouping:
     def _copy_reads(self, producer, value):
         """How do kernels other than ``producer`` read ``value``?
 
+        A ``cat``, which a pointwise op does not commute with as it joins
+        other values too, ends a path as a reader node of the one kernel
+        that reads it, through connectors: the copy is placed behind the
+        views ahead of it, and the cat joins the copy's result in place of
+        ``value``'s view.
+
         Returns:
             ``{reader kernel: {path: [reader nodes]}}``, in the order the
             reads are found from ``value``'s users: ``path`` is the tuple
             of connectors from ``value`` to the reader nodes, empty for a
             direct read.  ``None`` when a node that is no connector and in
             no kernel (a graph output, a CPU op) or ``producer`` itself
-            reads it.
+            reads it, or a ``cat`` on the way is read by no kernel or by
+            several.
         """
         readers = {}
 
+        def reading_kernels(node):
+            kernels = set()
+            for user in node.users:
+                kernel = self.kernel_of.get(user)
+                if kernel is not None:
+                    kernels.add(kernel)
+                elif _is_connector(user):
+                    kernels |= reading_kernels(user)
+                else:
+                    kernels.add(None)
+            return kernels
+
         def visit(node, path):
             reader = self.kernel_of.get(node)
+            if reader is None and node.target is _CAT:
+                kernels = reading_kernels(node)
+                reader = kernels.pop() if len(kernels) == 1 else None
+                if reader is None:
+                    return False
             if reader is not None and reader.attention is not None:
                 return False
             if reader is not None and reader is not producer:
@@ -3670,10 +3707,14 @@ class _Grouping:
         a permute, a view or reshape, a slice, an expand, a unit select.  It
         does not commute with a connector of ``_NOT_COMMUTING_VIEWS`` (a
         ``cat``, an ``as_strided``, a ``getitem``), on the readers' paths or
-        inside the producer, where the views are pushed through its connectors.
+        inside the producer, where the views are pushed through its
+        connectors; a ``cat`` ends a reader's path instead
+        (``_copy_reads``), so none is on one.
         Only an ATen op's operands broadcast by position, so only ATen ops are
-        taken behind a view: a ``quantized_ops`` op reads block scales and
-        codebooks, which a view would misplace (``commutes_with_views``).
+        taken behind a view, and a per-tensor quantize or dequantize
+        (``is_per_tensor_qdq``), which takes it onto its input alone: any
+        other ``quantized_ops`` op reads block scales and codebooks, which a
+        view would misplace (``commutes_with_views``).
         """
         views = list(
             dict.fromkeys(
@@ -3698,7 +3739,7 @@ class _Grouping:
                     f"a view ({views[0].name}) does not commute with it"
                 )
         for node in producer.members:
-            if not commutes_with_views(node):
+            if not commutes_with_views(node) and not is_per_tensor_qdq(node):
                 return (
                     f"{node.name} ({op_name(node)}) is no ATen pointwise op, "
                     "whose operands broadcast by position: a view "
@@ -3775,7 +3816,28 @@ class _Grouping:
         built = _BuiltCopies(producer, value, readers, copies, [], Cost(0, 0))
         for reader in readers:
             own = [copy for owner, copy, *_ in copies if owner is reader]
-            nodes = set(reader.nodes).union(*(copy.nodes for copy in own))
+            # A connector that reads a copy and is in no kernel (a cat,
+            # ``_copy_reads``) joins the reader, with the connectors from
+            # it to the reader.
+            joining = [
+                site
+                for owner, _, _, sites, _ in copies
+                if owner is reader
+                for site in sites
+                if site not in self.kernel_of
+            ]
+            connectors = set()
+            while joining:
+                node = joining.pop()
+                connectors.add(node)
+                joining += [
+                    user
+                    for user in node.users
+                    if user not in self.kernel_of and _is_connector(user)
+                ]
+            nodes = set(reader.nodes).union(
+                connectors, *(copy.nodes for copy in own)
+            )
             nodes = sorted(nodes, key=self.order.__getitem__)
             cycle = self._closes_cycle(nodes)
             if cycle is not None:
@@ -4004,8 +4066,14 @@ class _Grouping:
                     )
                 new = behind(node.args[0], (node,) + views)
             else:
+                # A per-tensor quantize or dequantize takes the views onto
+                # its input alone: every element reads its scale and tables
+                # alike.
+                viewed_args = node.all_input_nodes
+                if is_per_tensor_qdq(node):
+                    viewed_args = [node.args[0]]
                 copied = {
-                    arg: operand(arg, node, views)
+                    arg: operand(arg, node, views if arg in viewed_args else ())
                     for arg in node.all_input_nodes
                 }
                 new = insert(lambda: graph.node_copy(node, copied.get))

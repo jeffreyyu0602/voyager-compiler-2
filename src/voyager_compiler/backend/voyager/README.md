@@ -276,9 +276,10 @@ used. An op with no such stage opens the next pass.
 **Loads**
 
 - **A kernel input's DMA load does the data moves on it.** A chain of permutes,
-  slices (a step per dim) and constant pads lands as one tile of the moved
-  value, which a pass reads like any input tile. `voyager.async_load` reads a
-  window of the input (a step per dim is the window's stride,
+  slices (a step per dim), constant pads and the views between them lands as
+  one tile of the moved value, which a pass reads like any input tile.
+  `voyager.async_load` reads a window of the input, viewed with a dim a view
+  splits cut in its parts (a step per dim is the window's stride,
   `voyager.subview`), permutes it by `permutation` and pads it by `padding` and
   `value`.
 - Not built: a slice of a padded dim, a pad of a sliced dim, a pad that crops,
@@ -345,6 +346,9 @@ request walks.
   reads a window of the tile (a slice behind the result): one descriptor
   repeats a contiguous run along at most 3 strided dims, each with its own
   source and destination stride (`soc/src/main/scala/VoyagerDMA.scala`).
+  When the tiles cut the slice, each tile inside it is stored whole and the
+  tile it ends in only up to its end (a padded vocabulary sliced back); a
+  slice starting inside a tile is not built.
 - The tile a window is stored from stands in for the result's own tile. In a
   matrix kernel the store trails the compute by a step, so that tile takes
   two slots as an output does: the next step writes one while the store
@@ -420,7 +424,12 @@ request walks.
 - An op that reads the pipeline's value broadcast, each element at several
   positions (`post[..., 4, 1] * out[..., 1, n]`), joins no pass: each pipeline
   step pops one input vector for one output vector. The value is written and
-  the op's pass reads it through a fetch that repeats its vectors.
+  the op's pass reads it through a fetch that repeats its vectors. The
+  exception is a vector-only pass that reads a buffer as is (no permute, slice
+  or reduction) and has so far written nothing and computed only elementwise
+  ops with no tensor operand beside the pipeline's value: it runs whole at the
+  op's larger tile, its first fetch repeating each element along the broadcast
+  dims, and reads no more than the op's own pass would.
 - A pass ends when an op reads its result from a buffer, or at once when the
   result needs one.
 - A value with several readers takes no buffer when its ops fit the pipeline of
@@ -721,6 +730,8 @@ One rule for every kernel (`banks.group_buffers`):
   (`hardware_config.dram_cycles`).
 - A GEMV takes its reduction in chunks of the MVM width (`cost/pricing.py`
   `gemv_cycles`).
+- A vector pass ending in the reducer writes one value per row; one ending in
+  the accumulator writes its result in whole lane groups.
 - Each pass's price is stamped on its dispatch for the estimator;
   `cost/step_program.py` times a kernel's program by the estimator's rules.
 

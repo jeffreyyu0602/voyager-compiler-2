@@ -949,13 +949,13 @@ class Planner(PassPlanner):
 
     def reads_broadcast(self, op, value, tile):
         """Does elementwise ``op`` read ``value`` broadcast onto its larger
-        tile, each element at several positions?  Such an op does not take
-        ``value`` on a pipeline: every step of it pops one vector of its
-        input stream, from a producing unit or the first fetch, for one
-        output vector (``VectorPipeline::run``,
-        ``src/vector_unit/VectorPipeline.h``; ``write_vector_output``,
-        ``src/vector_unit/OutputController.h``).  It reads ``value`` from a
-        buffer instead, through a fetch whose address steps by 0 along the
+        tile, each element at several positions?  Every step of a pipeline
+        pops one vector of its input stream for one output vector
+        (``VectorPipeline::run``, ``src/vector_unit/VectorPipeline.h``;
+        ``write_vector_output``, ``src/vector_unit/OutputController.h``), so
+        such an op takes ``value`` on a pipeline only when the pass's first
+        fetch repeats it (``_fetch_broadcasts``).  Else it reads ``value``
+        from a buffer, through a fetch whose address steps by 0 along the
         broadcast dims (``vector_fetch_0_mode`` 2,
         ``src/vector_unit/VectorFetch.h``).  A value that only views or
         expands a one-element kernel input is no stream: that element is an
@@ -971,6 +971,39 @@ class Planner(PassPlanner):
         return math.prod(self.tile_of(value, tile)) < math.prod(
             self.tile_of(op, tile)
         )
+
+    def _fetch_broadcasts(self, draft):
+        """Does ``draft`` run whole at a broadcasting reader's larger tile?
+        It does when the vector unit runs it alone, its stream is a buffer
+        read that neither permutes, slices nor reduces, and it has written
+        nothing and computed only elementwise ops and views, none reading a
+        tensor beside the pipeline's value (``classify``): its first fetch
+        then repeats each element along the broadcast dims
+        (``vector_fetch_0_broadcast``, ``src/vector_unit/VectorFetch.h``;
+        the toolchain sets them from the fused op's input and output shapes,
+        ``toolchain/VectorOps.h``) and every op is computed at each
+        position.  The pass then reads no more than the reader's pass would
+        read back from a buffer, and saves writing it.  An op with an
+        operand stream would read that stream again at each repeat, so its
+        value is written instead."""
+        stream = draft.stream
+        if not (
+            draft.units == VECTOR
+            and stream.reads_buffer
+            and not (stream.permuted or stream.sliced or stream.reduced)
+            and not draft.writes
+        ):
+            return False
+        value = None
+        for step in draft.steps:
+            if (
+                not isinstance(step, torch.fx.Node)
+                or not (is_elementwise_node(step) or is_view(step))
+                or classify(self.kernel, step, value)[1]
+            ):
+                return False
+            value = step
+        return True
 
     def _needs_buffer(self, value, draft):
         """Must ``draft`` write ``value``, the value on its pipeline,
@@ -1395,18 +1428,20 @@ class Planner(PassPlanner):
         ``op`` and take no buffer.
 
         It may not when its pass must write it whichever op reads it
-        (``_needs_buffer``), nor when ``op`` or another reader reads it
-        broadcast (``reads_broadcast``).  Else it may when ``op`` is its
-        only reader.  Read by several ops, it is computed again at the head
-        of each other reader's pass when its ops and that reader fit one
-        pipeline, as the toolchain's own softmax and layer norm do; a
-        reader it does not fit, or whose pass already computes another
-        of its operands again, makes it a buffer.
+        (``_needs_buffer``), nor when another reader reads it broadcast
+        (``reads_broadcast``), or ``op`` does and the pass's first fetch
+        cannot repeat it (``_fetch_broadcasts``).  Else it may when ``op`` is
+        its only reader.  Read by several ops, it is computed again at the
+        head of each other reader's pass when its ops and that reader fit
+        one pipeline, as the toolchain's own softmax and layer norm do; a
+        reader it does not fit, or whose pass already computes another of
+        its operands again, makes it a buffer.
         """
         kernel = self.kernel
         if self._needs_buffer(value, draft):
             return False
-        if self.reads_broadcast(op, value, tile):
+        broadcast = self.reads_broadcast(op, value, tile)
+        if broadcast and not self._fetch_broadcasts(draft):
             return False
         readers = kernel.readers(value)
         if len(readers) == 1:
@@ -1565,7 +1600,7 @@ class Planner(PassPlanner):
             self._read_in_place.add(draft)
             return
         for written in self._written(value):
-            cat = self._cat_written_by(written)
+            cat = self._cat_written_by(written, tile)
             if cat is None:
                 draft.writes.append((written, written))
                 self._writer_of[written] = draft
@@ -1590,6 +1625,9 @@ class Planner(PassPlanner):
             # The window is part of the buffer, never what the pass reads.
             draft.in_place = False
             self._windowed_pieces.add(written)
+            if written in kernel.results:
+                # Stored from its run of the cat's tile (``stored_window``).
+                self.window_stores[written] = cat
 
     def _read_renamed_in_place(self, draft, value, tile):
         """Have the readers of ``value`` and its store read it where the one
@@ -1735,20 +1773,35 @@ class Planner(PassPlanner):
     # A cat joined on chip
     # ------------------------------------------------------------------
 
-    def _cat_written_by(self, piece):
+    def _cat_written_by(self, piece, tile):
         """The cat whose buffer the pass computing ``piece`` writes it into,
-        through a window: the cat is the piece's only reader, takes it once,
-        and the kernel does not return the piece.  ``None`` otherwise, when
-        the piece has a buffer of its own (``_check_pieces_written``)."""
+        through a window, under ``tile``: the cat is the piece's only reader
+        in the kernel and takes it once.  A piece the kernel returns is then
+        stored from that window (``stored_window``), unless a builder
+        stores it from a tile of its own.  ``None`` otherwise, when the
+        piece has a buffer of its own (``_check_pieces_written``)."""
         if isinstance(piece, Token):
             return None
         readers = self.kernel.readers(piece)
         if len(readers) != 1 or op_name(readers[0]) != "cat":
             return None
         cat = readers[0]
-        if piece in self.kernel.results or cat.args[0].count(piece) != 1:
+        if cat.args[0].count(piece) != 1:
+            return None
+        if (
+            piece in self.kernel.results
+            and self.spec_of_output(piece, tile) is None
+        ):
             return None
         return cat
+
+    def stored_window(self, result, source, tile):
+        """``PassPlanner.stored_window``; a piece of ``source``, a cat
+        whose buffer its pass writes it into (``_cat_written_by``), is
+        stored from its run of the cat's tile (``_piece_window``)."""
+        if self._cat_written_by(result, tile) is source:
+            return self._piece_window(source, result, tile)
+        return super().stored_window(result, source, tile)
 
     def _piece_window(self, cat, piece, tile, position=None):
         """``(offsets, sizes)`` of the window of ``cat``'s buffer that its
@@ -1841,7 +1894,7 @@ class Planner(PassPlanner):
         if moving is None:
             return spec
         dim, start, guards = moving
-        if spec.landed is not None:
+        if spec.landed is not None or spec.source_shape is not None:
             raise CannotFuse(
                 f"{placeholder.name}, a cat's piece the grid steps along the "
                 "joined dim, is landed through views; shifting such a load "

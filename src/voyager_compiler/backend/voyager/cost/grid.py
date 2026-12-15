@@ -44,7 +44,7 @@ from voyager_compiler.codegen.tiling import (
     window_stored_outputs,
 )
 
-from ..banks import bank_loads, group_buffers, phase_loads
+from ..banks import OneSlotRoom, bank_loads, group_buffers, phase_loads
 from ..units import MATRIX, MVM, VECTOR_UNIT
 from .pricing import (
     KERNEL_LAUNCH_OVERHEAD,
@@ -132,7 +132,11 @@ def stored_source_slots(passes, grid, lag):
         if isinstance(holder, ScratchSpec) and scratch_slot_moves(
             holder, grid, lag
         ):
-            slots[holder.name] = buffer_slots(spec, grid)
+            # A tile stored through several windows (a slice's whole
+            # tiles and the clipped one it ends in) takes the most slots.
+            slots[holder.name] = max(
+                slots.get(holder.name, 1), buffer_slots(spec, grid)
+            )
     return slots
 
 
@@ -180,7 +184,7 @@ def _written_ahead_of_its_store(spec, passes, grid, lag):
     return False
 
 
-def one_slot_placements(buffers, slots, lag, place, passes, grid):
+def one_slot_placements(buffers, slots, lag, place, passes, grid, room=None):
     """The placements of a kernel whose buffers do not fit at ``slots``
     with the fewest of its ping-ponged inputs and outputs at one slot: every
     set of that many that ``place`` fits, in buffer order.
@@ -202,6 +206,10 @@ def one_slot_placements(buffers, slots, lag, place, passes, grid):
             it is given, or ``None`` when they do not fit.
         passes: The kernel's pass list.
         grid: The kernel's grid.
+        room: Rules out the sets ``place`` cannot fit before it groups
+            them (``banks.OneSlotRoom``), for a ``place`` that groups the
+            buffers by ``banks.group_buffers`` at the slot counts it is
+            given; ``None`` to place every set.
 
     Returns:
         The placements; empty when none fits even with every such buffer
@@ -226,9 +234,12 @@ def one_slot_placements(buffers, slots, lag, place, passes, grid):
     if not names or place({**slots, **dict.fromkeys(names, 1)}) is None:
         return []
     for count in range(1, len(names) + 1):
+        if room is not None and not room.fits_any(names, count):
+            continue
         chosen_slots = (
             {**slots, **dict.fromkeys(chosen, 1)}
             for chosen in itertools.combinations(names, count)
+            if room is None or room.fits(chosen)
         )
         placements = [
             placement
@@ -373,6 +384,15 @@ class VoyagerGrid(OpModel):
             sizes: Each buffer's bytes per slot, by name.
             slots: Each buffer's slot count, by name, which do not fit.
         """
+        config = self.config
+        room = OneSlotRoom(
+            tuple(
+                (spec.name, sizes[spec.name], slots[spec.name])
+                for spec in buffers
+            ),
+            config.usable_scratchpad_banks,
+            config.scratchpad_bank_bytes,
+        )
         placements = one_slot_placements(
             buffers,
             slots,
@@ -380,6 +400,7 @@ class VoyagerGrid(OpModel):
             lambda choice: self._place(tiling, buffers, passes, sizes, choice),
             passes,
             self.make_passes.tile(tiling).grid,
+            room,
         )
         if not placements:
             return None

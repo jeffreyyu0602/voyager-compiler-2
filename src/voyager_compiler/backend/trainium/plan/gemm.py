@@ -29,6 +29,7 @@ from voyager_compiler.codegen.node_info import (
     ancestors,
     gemm_layout,
     get_dtype_width,
+    is_data_move,
     last_two_swapped,
     op_name,
     reads_kmajor,
@@ -150,8 +151,7 @@ def row_reorder_load(move, kernel) -> bool:
         rank - 1 in order[-2:]
         and move.pad is None
         and move.repeat is None
-        and move.late_permute is None
-        and move.landed is None
+        and not move.viewed
     )
 
 
@@ -324,7 +324,8 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             or move.region is not None
             or move.pad is not None
             or move.repeat is not None
-            or move.late_permute is not None
+            or move.source_shape is not None
+            or any(map(is_data_move, move.views))
         ):
             return
         self.load_moves = {activation: move}

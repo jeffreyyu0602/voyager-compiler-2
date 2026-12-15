@@ -31,6 +31,7 @@ from voyager_compiler.codegen.node_info import (
     node_dtype_bits,
     op_name,
     permutation,
+    reduced_dims,
     require_allocation,
     tensor_alloc_bytes,
     weight_transforms,
@@ -350,6 +351,20 @@ def internal_passes(kernel_pass):
     return (True,)
 
 
+def _ends_in_accumulator(kernel_pass):
+    """Does ``kernel_pass``, which ends in a reduction, fold its operand's
+    leading dims, on the accumulator, rather than its last dims, on the
+    reducer (``stages.reduces_trailing_dims``)?"""
+    last = [
+        node
+        for node in kernel_pass.graph.nodes
+        if node.op == "call_function" and op_name(node) != "getitem"
+    ][-1]
+    rank = _value_rank(kernel_pass, last.args[0])
+    dims = reduced_dims(last, rank)
+    return dims != list(range(rank - len(dims), rank))
+
+
 def _placeholder_entry(kernel_pass, operand):
     """Which spec entry of ``kernel_pass`` does graph value ``operand``
     read, through views?  ``None`` for one no placeholder holds."""
@@ -426,7 +441,9 @@ def vector_pass_phases(kernel_pass, config):
     the bus.  Which internal pass reads and writes what follows the
     toolchain (``_INTERNAL_STREAMS``, ``_MX_SCALE_PASS``); any other pass
     is one internal pass that reads every operand and writes every result,
-    or, ending in a reduction, one value per row.
+    or, ending in a reduction, one value per row of the reducer's, or the
+    accumulator's result (of leading dims) in ``record_writes`` per lane
+    group of it.
 
     An internal pass's own cycles are its lane groups at the unit's rate: a
     lane group costs the greater of its read cycles, the bus beats its
@@ -499,6 +516,13 @@ def vector_pass_phases(kernel_pass, config):
     def stores(entry):
         return groups * record_writes(lanes * _bits(window_of(entry)[0]), beat)
 
+    def accumulated(entry):
+        # The accumulator pushes one vector of lanes per value it folds
+        # (``Accumulator::run_accumulation``), which the output controller
+        # writes whole (``VectorUnit::send_outputs``).
+        vectors = math.ceil(_elements(entry) / lanes)
+        return vectors * record_writes(lanes * _bits(window_of(entry)[0]), beat)
+
     def name(entry):
         return window_of(entry)[0].name
 
@@ -511,7 +535,10 @@ def vector_pass_phases(kernel_pass, config):
     if table is None:
         fetched = [(name(e), fetches(e)) for e in reads]
         if internal_passes(kernel_pass) == (False,):
-            written = [(name(e), _elements(e)) for e in writes]
+            if _ends_in_accumulator(kernel_pass):
+                written = [(name(e), accumulated(e)) for e in writes]
+            else:
+                written = [(name(e), _elements(e)) for e in writes]
             return (phase(False, fetched, written),)
         written = [(name(values), stores(values))] if values else []
         written += [(name(e), _elements(e)) for e in scales]

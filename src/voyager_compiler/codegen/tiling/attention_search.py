@@ -538,7 +538,7 @@ def _unbuilt_move(name, move):
         return f"the {name}'s loads do no data move"
     if move.repeat is not None:
         return "a repeat"
-    if move.landed is not None:
+    if move.viewed:
         return "a view behind the moves"
     return None
 
