@@ -51,6 +51,7 @@ from voyager_compiler.hardware_config import dram_cycles
 from voyager_compiler.shape_prop import get_arg_value
 
 from ..banks import (
+    OneSlotRoom,
     Phase,
     PhaseLoad,
     Stream,
@@ -2767,15 +2768,29 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
             if placement is not None:
                 placements.append(placement)
         if not placements:
+            slots = facts.slot_choices[0]
+            room = None
+            # The gather staging takes the row pointers' slots, which
+            # ``OneSlotRoom`` does not follow: such a kernel places every set.
+            if self.bank_size and self._with_gather_staging(slots) is slots:
+                room = OneSlotRoom(
+                    tuple(
+                        (spec.name, sizes[spec.name], slots[spec.name])
+                        for spec in facts.buffers
+                    ),
+                    self.config.usable_scratchpad_banks,
+                    self.bank_size,
+                )
             placements = one_slot_placements(
                 facts.buffers,
-                facts.slot_choices[0],
+                slots,
                 self.lag,
                 lambda choice: self._place(
                     mapping, facts, sizes, self._with_gather_staging(choice)
                 ),
                 facts.passes,
                 facts.grid,
+                room,
             )
         if not placements:
             return self.refuse(SCRATCHPAD_LIMIT)

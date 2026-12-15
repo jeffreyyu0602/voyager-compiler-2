@@ -260,16 +260,35 @@ def revisit_guards(spec, grid):
     )
 
 
+def _held_steps(guards, dim, size):
+    """How many of the ``size`` steps along grid dim ``dim`` do ``guards``
+    hold on?  Each index meeting the guards that name ``dim`` alone; one
+    for a dim a guard names with others, which holds on their last step
+    only (``store_guards``)."""
+    if any(isinstance(d, tuple) and dim in d for d, _, _ in guards):
+        return 1
+    named = [(value, cond_fn) for d, value, cond_fn in guards if d == dim]
+    if not named:
+        return size
+    return sum(
+        all(cond_fn(index, value) for value, cond_fn in named)
+        for index in range(size)
+    )
+
+
 def buffer_transfers(spec, grid):
     """DMAs buffer ``spec`` makes over the whole ``grid``: one per run of
     steps that address the same tile of it.  An output stored only on the
-    last step along the dims its ``guards`` name (``store_guards``), or
-    the dims that revisit its tiles (``revisit_guards``), is stored once
-    per run of the grid with those dims held there."""
-    guarded = _guard_dims(getattr(spec, "guards", ()))
+    steps its ``guards`` hold on (``store_guards``, a window store's tiles
+    inside its slice), or on the last of the steps that revisit its tiles
+    (``revisit_guards``), is stored once per run of the grid with each
+    dim held to those steps."""
+    guards = tuple(getattr(spec, "guards", ()))
     if isinstance(spec, OutputSpec):
-        guarded |= _guard_dims(revisit_guards(spec, grid))
-    grid = tuple(1 if d in guarded else size for d, size in enumerate(grid))
+        guards += revisit_guards(spec, grid)
+    grid = tuple(
+        _held_steps(guards, dim, size) for dim, size in enumerate(grid)
+    )
     repeat = getattr(spec, "repeat", None) or (1,) * len(spec.index_map)
     broadcast = getattr(spec, "is_broadcast", None) or (False,) * len(
         spec.index_map

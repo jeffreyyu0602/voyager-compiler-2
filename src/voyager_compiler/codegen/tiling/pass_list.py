@@ -148,19 +148,25 @@ class InputSpec:
                        elements, every ``strides``-th one, per dim (``None`` =>
                        the whole input).  The tile's offsets count elements of
                        the window.
-      ``landed``       the ``InputSpec`` of the tile the load lands when views
-                       behind its moves regroup it (a ``LoadMove``'s
-                       ``landed`` value): the same elements in the same order,
-                       which this spec's tile names in the views' shape; its
-                       ``permutation`` and ``region`` describe the load, which
-                       then leaves this spec's own unset.  ``None`` => the load
-                       lands this spec's tile.
+      ``landed``       the ``InputSpec`` of the tile the load lands when the
+                       value it moves merges dims of it, or adds or drops
+                       dims of one element (``LoadMove.pieces``): the same
+                       elements in the same order, which this spec's tile
+                       names regrouped; its ``permutation``, ``region`` and
+                       ``source_shape`` describe the load, which then leaves
+                       this spec's own unset.  ``None`` => the load lands
+                       this spec's tile.
       ``guards``       the steps a window load of the tile runs on
                        (``Pass.loads``), as ``Pass.guards`` states them, on
                        top of its pass's (``window_load_guards``): a cat's
                        piece whose tile the grid steps along the joined dim
                        is loaded on the steps whose tile lies in it.  Empty
                        => every step its pass's loads run on.
+      ``source_shape`` the shape the load views the kernel input as, whose
+                       dims ``region`` and ``permutation`` name: each input
+                       dim a view splits cut in its parts
+                       (``kernel_graph.composed_load``); ``None`` => the
+                       input's own.
     """
 
     tile_sizes: Tuple[int, ...]
@@ -181,6 +187,7 @@ class InputSpec:
     region: Optional[Tuple[Tuple[int, ...], ...]] = None
     landed: Optional["InputSpec"] = None
     guards: tuple = ()
+    source_shape: Optional[Tuple[int, ...]] = None
 
     @property
     def shape(self):

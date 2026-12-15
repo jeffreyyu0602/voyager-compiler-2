@@ -128,10 +128,13 @@ def _load_block(copy, src, dst, spec, grid, grid_index):
     holding the input's dims in another order is named by its block in the
     input's own dims, which the DMA lands through its ``permutation``.  A
     tile its views regroup (``InputSpec.landed``) is loaded as the landed
-    tile, into ``dst`` viewed in the landed tile's shape."""
+    tile, into ``dst`` viewed in the landed tile's shape, and from ``src``
+    viewed as the load reads it (``source_shape``)."""
     if spec.landed is not None:
         spec = spec.landed
         dst = dst.view(list(spec.tile_sizes))
+    if spec.source_shape is not None:
+        src = src.view(list(spec.source_shape))
     offsets = block_address(spec, grid, grid_index)
     pad = spec.pad
     if spec.permutation is not None:

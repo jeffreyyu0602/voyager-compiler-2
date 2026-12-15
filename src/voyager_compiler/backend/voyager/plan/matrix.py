@@ -488,7 +488,7 @@ class MatrixPlanner(Planner):
                 # The swap an operand's own load folds in.
                 continue
             role = self.operands.get(value)
-            whole_block = move.region is None and move.landed is None
+            whole_block = move.region is None and not move.viewed
             conv_input = (
                 self.conv
                 and role in ("x", "input_scale")
@@ -601,19 +601,6 @@ class MatrixPlanner(Planner):
             self.whole_axes,
             stored_views=store_views(kernel),
         )
-        # The value a load lands, back from the views behind its moves that
-        # the kernel reads it through, each part of a split dim the digit
-        # of its axis it holds.
-        for value, move in self.load_moves.items():
-            if move.landed is not None and value in self.axes:
-                seed_axes_backward(
-                    kernel,
-                    value,
-                    move.views,
-                    self.axes,
-                    self.whole_axes,
-                    move.views,
-                )
         # A value read with two tile maps was made again on the way, and a
         # copy made again since is read by no op.
         self.tail, self.beside = matrix_op_sides(

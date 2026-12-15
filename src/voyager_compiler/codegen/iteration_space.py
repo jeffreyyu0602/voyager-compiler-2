@@ -500,16 +500,13 @@ def _reading(
             raise
         if order == tuple(range(len(order))):
             # Row-major in the split, broadcast along a dim the split makes
-            # (a table per head position, read beside heads ``h * d``): the
-            # input as traced, when its dims of more than one element are
-            # the boundary's.
-            boundary = _boundary_shape(value, value.shape, node)
-            traced = tuple(node.shape)
-            if value.shape == tuple(shape) or [
-                size for size in boundary if size != 1
-            ] != [size for size in traced if size != 1]:
+            # (a table per head position, read beside heads ``h * d``), or
+            # at a stream's own shape (``v`` per head beside the state
+            # ``k^T v``): the input as traced.
+            if value.shape == tuple(shape):
                 raise
-            return traced, order
+            _boundary_shape(value, value.shape, node)
+            return tuple(node.shape), order
     own = value.permute(order)
     return _boundary_shape(own, own.shape, node), order
 
@@ -1337,7 +1334,7 @@ def _input_shapes(
     Raises:
         NormalizationError: If an anchor input is read by the tail at
             another shape or order, or an input has no boundary shape or
-            two different readings.
+            readings one placeholder does not serve.
     """
     anchor_inputs = ancestors(anchor)
     quant_tables = set()
@@ -1367,13 +1364,24 @@ def _input_shapes(
                     node=placeholder,
                 )
             continue
-        if len(boundaries) > 1:
+        # Streams that read the input row-major, in loop order or in its
+        # own order unpermuted, load its elements in one order (the parent
+        # only views it): one placeholder serves them all, at the boundary
+        # of those in loop order; the others read it through their own ops
+        # (``_rewrite_child``).
+        in_loop_order = {b for b, order in boundaries if order is None}
+        boundary_shapes = in_loop_order or {b for b, _ in boundaries}
+        row_major = all(
+            order is None or order == tuple(range(len(order)))
+            for _, order in boundaries
+        )
+        if len(boundaries) > 1 and (len(boundary_shapes) > 1 or not row_major):
             raise NormalizationError(
                 "Two streams read the input as "
                 f"{sorted(boundaries, key=str)}",
                 node=placeholder,
             )
-        ((boundary, _),) = boundaries
+        (boundary,) = boundary_shapes
         shapes[placeholder.name] = (shape, boundary)
     return shapes
 
@@ -2290,7 +2298,9 @@ def _split_sizes(source: Shape, target: Shape) -> Optional[list]:
     elements in row-major order: ``[1, 32, 10240]`` and ``[1, 320, 32, 32]``
     give ``[(1,), (32,), (10, 32, 32)]``.  ``None`` when no shape refines
     both: a dim of one ends inside a dim of the other at no multiple of its
-    size."""
+    size, or the shapes hold different numbers of elements."""
+    if math.prod(source) != math.prod(target):
+        return None
     bounds = set()
     for shape in (source, target):
         inner = 1

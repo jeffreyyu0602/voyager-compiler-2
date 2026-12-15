@@ -248,6 +248,79 @@ def _added_cycles(first, second, own, runs):
     return added
 
 
+def _held_by_depth(buffers):
+    """Per slot depth k from 1 to the deepest buffer's slots, the bytes of
+    one slot of every buffer of ``buffers`` (``group_buffers``') with k or
+    more slots."""
+    deepest = max(slots for _, _, slots in buffers)
+    return [
+        sum(size for _, size, slots in buffers if slots >= depth)
+        for depth in range(1, deepest + 1)
+    ]
+
+
+def fewest_banks(held, bank_bytes):
+    """The fewest banks any bank grouping of a kernel's buffers takes, from
+    ``held``, per slot depth k from 1, the bytes of one slot of the buffers
+    with k or more slots (``_held_by_depth``).
+
+    A group of ``s`` slots takes ``s`` rounds of whole banks, each holding
+    its bytes.  Its k-th rounds, over every group of k or more slots, hold
+    every buffer of k or more slots, so no grouping takes fewer banks than
+    those buffers' bytes in whole banks, summed over k.
+    """
+    return sum(math.ceil(size / bank_bytes) for size in held)
+
+
+class OneSlotRoom:
+    """Which of a kernel's ping-ponged buffers, dropped to one slot, may
+    let the kernel fit the banks (``grid.one_slot_placements``): a set
+    whose grouping takes more than the banks under every grouping
+    (``fewest_banks``) is ruled out before it is grouped, and so is every
+    set of a size when even the largest buffers of each slot depth dropped
+    together leave too many.
+
+    Args:
+        buffers: ``(name, bytes of one slot, slots)`` of each buffer, at its
+            slots before any is dropped.
+        banks: The usable banks.
+        bank_bytes: Bytes of a scratchpad bank.
+    """
+
+    def __init__(self, buffers, banks, bank_bytes):
+        self.banks = banks
+        self.bank_bytes = bank_bytes
+        self._held = _held_by_depth(buffers)
+        self._size = {name: size for name, size, _ in buffers}
+        self._slots = {name: slots for name, _, slots in buffers}
+
+    def fits(self, dropped):
+        """Whether the buffers may fit with those named ``dropped`` at one
+        slot."""
+        held = list(self._held)
+        for name in dropped:
+            for depth in range(1, self._slots[name]):
+                held[depth] -= self._size[name]
+        return fewest_banks(held, self.bank_bytes) <= self.banks
+
+    def fits_any(self, names, count):
+        """Whether the buffers may fit with some ``count`` of ``names`` at
+        one slot: each depth is lowered by its ``count`` largest buffers
+        among ``names``, a bound no set of ``count`` lowers further."""
+        held = list(self._held)
+        for depth in range(1, len(held)):
+            largest = sorted(
+                (
+                    self._size[name]
+                    for name in names
+                    if self._slots[name] > depth
+                ),
+                reverse=True,
+            )
+            held[depth] -= sum(largest[:count])
+        return fewest_banks(held, self.bank_bytes) <= self.banks
+
+
 def group_buffers(buffers, kernel_loads, banks, bank_bytes):
     """How are a kernel's ``buffers`` grouped into scratchpad banks, and how
     many of the merges that grouped them cost cycles?
@@ -287,9 +360,8 @@ def group_buffers(buffers, kernel_loads, banks, bank_bytes):
     )
     if needed <= banks:
         return tuple((name,) for name, _, _ in buffers), 0
-    # A group takes at least its members' bytes once per slot of each, so
-    # buffers whose slot bytes overflow the banks fit under no grouping.
-    if sum(size * slots for _, size, slots in buffers) > banks * bank_bytes:
+    # Every merge order ends above the banks when every grouping does.
+    if fewest_banks(_held_by_depth(buffers), bank_bytes) > banks:
         return None
     loads = tuple(kernel_loads())
     for deepening in (True, False):
