@@ -17,6 +17,8 @@ from typing import NamedTuple, Optional, Tuple
 import torch
 from torch.fx import Node
 
+from voyager_compiler.codegen.tiling.runtime_model import CannotFuse
+
 # The unit a backend's ``unit_of`` names for an op the control CPU runs.  A
 # pass the CPU runs records no units (``Pass.units`` is empty).
 HOST_UNIT = "cpu"
@@ -338,8 +340,8 @@ def entry_steps(entry, repeat, grid):
         giving ``grid[g] // repeat`` blocks; empty for ``None``.
 
     Raises:
-        NotImplementedError: The repeat neither spans an inner grid dim
-            whole nor divides it, which no block index of this form says.
+        CannotFuse: The repeat neither spans an inner grid dim whole nor
+            divides it, which no block index of this form says.
     """
     if entry is None:
         return ()
@@ -351,9 +353,10 @@ def entry_steps(entry, repeat, grid):
             repeat //= grid[dim]
             continue
         if grid[dim] % repeat:
-            raise NotImplementedError(
+            raise CannotFuse(
                 f"a block held still for {repeat} steps of the flattened "
-                f"grid dims {entry} ({[grid[d] for d in entry]}) is not built"
+                f"grid dims {entry} ({[grid[d] for d in entry]}) is not built",
+                not_built=True,
             )
         steps.append((dim, repeat))
         repeat = 1

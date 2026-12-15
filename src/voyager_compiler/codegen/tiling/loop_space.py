@@ -294,9 +294,9 @@ def _assign_windowed_whole_axes(kernel, op, axes, whole_axes):
     depthwise conv's, which follow the channel axis.
 
     Raises:
-        NotImplementedError: The weight or bias already follows other axes:
-            an op ahead of it in the kernel reads or makes it under another
-            tile map.
+        CannotFuse: The weight or bias already follows other axes: an op
+            ahead of it in the kernel reads or makes it under another tile
+            map, which is not built.
     """
     free = _free_leading_dims(kernel, op)
     source = op.args[0]
@@ -324,9 +324,10 @@ def _assign_windowed_whole_axes(kernel, op, axes, whole_axes):
         operand_rank = len(kernel.shapes[operand])
         wanted = (channel_axis,) + (None,) * (operand_rank - 1)
         if axes.setdefault(operand, wanted) != wanted:
-            raise NotImplementedError(
+            raise CannotFuse(
                 f"{op.name}: {op_name(op)} reads {operand.name} whole, but "
-                "an op ahead of it in the kernel tiles it"
+                "an op ahead of it in the kernel tiles it",
+                not_built=True,
             )
 
 
@@ -821,12 +822,11 @@ def assign_axes(kernel, ops, axes, whole_axes, load_views=(), stored_views=()):
     Raises:
         CannotFuse: An op that no link reaches from the values the walk
             starts from: a merge whose parts share no value with a tile
-            map, which is not built.
+            map, which is not built; or an op with tensor operands whose
+            dims no rule here maps onto the loop axes: aligning it by
+            broadcasting could cut a dim it reduces.
         RuntimeError: An operand of a walked op left without axes, a gap
             in the rules here.
-        NotImplementedError: An op with tensor operands whose dims no rule
-            here maps onto the loop axes: aligning it by broadcasting could
-            cut a dim it reduces.
     """
     pending = list(ops)
     while pending:
@@ -946,9 +946,10 @@ def _assign_op_axes(kernel, op, axes, whole_axes, split=False):
         or _aligns_by_broadcast(op)
     )
     if operands and not has_rule:
-        raise NotImplementedError(
+        raise CannotFuse(
             f"{op.name}: no rule maps the dims of {name} ({op.target}) "
-            "onto a kernel's loop axes"
+            "onto a kernel's loop axes",
+            not_built=True,
         )
     results = kernel.values_of(op)
     # Both ahead of the skip below: a matrix op's backward walk gives an

@@ -43,6 +43,7 @@ from voyager_compiler.codegen.tiling import (
     ScratchSpec,
     Tile,
     Token,
+    Window,
     assign_axes,
     guards_imply,
     pool_window,
@@ -51,11 +52,13 @@ from voyager_compiler.codegen.tiling import (
     reduction_rounds,
     window_of,
 )
+from voyager_compiler.ops import is_gemm_op
 from voyager_compiler.ops.layout import NHWC_OP_VARIANTS
 from voyager_compiler.quantization import stored_dtype_name
 from voyager_compiler.shape_prop import get_arg_value
 from ..stages import (
     ACCUMULATE,
+    EXPANDED_OPS,
     FLAT_RANK_LIMIT,
     FULL,
     MAX_FETCH_LOOP,
@@ -112,6 +115,35 @@ _LAST_DIM_STEP_LIMIT = (
     "slice's start and step scale the loop index; toolchain/VectorOps.h "
     "counts the last dim in vectors of OC_DIMENSION)"
 )
+# Which reads of a pass walk a pitched window (``_pitched_run``): fetch 0 of
+# an elementwise pass alone.
+_PITCHED_FETCH_LIMIT = (
+    "toolchain limit: only fetch 0 of an elementwise pass reads a pitched "
+    "window; fetches 1 and 2 refuse one (toolchain/VectorOps.h:52-56, "
+    "99-103), a reduction streams none (toolchain/Reduction.h:81-85), a "
+    "norm or softmax reads its input as dense rows, so SystemC computes "
+    "wrong values (toolchain/LayerNorm.h:66, RMSNorm.h:67, Softmax.h:61 "
+    "set vector_fetch_0_offset alone), and fetch 0 streams the first op's "
+    "first operand, or an add's or a mul's second when only that one is "
+    "pitched (toolchain/Common.h:972-990)"
+)
+# Fetch 0 walks a pitched window's rows in whole vectors.
+_PITCHED_RUN_LIMIT = (
+    "hardware limit: a fetch moves whole vectors of OC_DIMENSION lanes, "
+    "so a pitched window's rows and run are whole vectors; it crops no "
+    "lanes off a row (RTL src/vector_unit/VectorFetch.h:170-171, 256-266)"
+)
+# The toolchain fetches a pitched window as a slice of the last dim that
+# starts at a whole vector.
+_PITCHED_START_LIMIT = (
+    "toolchain limit: fetch 0 reads a pitched window as a slice of its "
+    "rows' vectors, its run within one row and starting at a whole vector "
+    "(toolchain/VectorOps.h:366-377); the fetch's byte offset may allow "
+    "any start (RTL src/vector_unit/VectorOps.h:297-303), not verified"
+)
+# The ops the toolchain may stream either operand of
+# (``is_commutative``, ``toolchain/Common.h``).
+_COMMUTATIVE_OP_NAMES = frozenset({"add", "add_", "mul", "mul_"})
 # What fetch 0 reads permuted (``stages.fetch_mode``).
 _PERMUTE_FETCH_LIMIT = (
     f"fetch 0 reads a permuted tile whose dims are at most {MAX_FETCH_LOOP} "
@@ -307,6 +339,82 @@ def _is_contiguous_run(sizes, shape):
     )
 
 
+def _pitched_run(window):
+    """``(pitch, run, starts)`` of ``window``, a :class:`Window` of a
+    buffer, when a read walks it as runs a fixed pitch apart, as the
+    runtime reads a ``voyager.subview`` (``window_pitch`` and
+    ``window_run``, ``runtime/GraphUtils.cc``); ``None`` for a contiguous
+    window.  ``pitch`` and ``run`` count elements; ``starts`` holds, per
+    dim, the elements its offset moves the window's start by, a grid-stepped
+    offset's by its step.
+
+    A window stepping a dim is runs of the dims behind it, the step times
+    that apart.  Else its one partial dim behind its outermost dim of more
+    than one element (the dims behind it whole) is runs of that dim's
+    elements times the dims behind it, the dim's extent times that apart.
+    """
+    dims = window.spec.tile_sizes
+    strides = [math.prod(dims[d + 1 :]) for d in range(len(dims))]
+    starts = [
+        (o if isinstance(o, int) else o[1]) * stride
+        for o, stride in zip(window.offsets, strides)
+    ]
+    steps = window.steps or (1,) * len(dims)
+    stepped = [d for d, step in enumerate(steps) if step != 1]
+    if stepped:
+        stride = strides[stepped[0]]
+        return steps[stepped[0]] * stride, stride, starts
+    outer = next(
+        (d for d, size in enumerate(window.sizes) if size > 1), len(dims)
+    )
+    partial = next(
+        (d for d in range(outer + 1, len(dims)) if window.sizes[d] != dims[d]),
+        None,
+    )
+    if partial is None:
+        return None
+    stride = strides[partial]
+    return dims[partial] * stride, window.sizes[partial] * stride, starts
+
+
+def _fetch_0_read(ops, pitched):
+    """Which read does the toolchain stream through fetch 0 on a vector
+    pass of ``ops``, its ops in order, views left out: ``(op, operand)``.
+
+    The first op's first operand (``pipeline_head``,
+    ``toolchain/VectorOps.h``), past a first dequantize that a later op
+    reads beside its pipeline: an add or a mul as either operand, another
+    op as other than its first (``is_side_operand_dequantize``,
+    ``toolchain/Common.h``).  Of an add or a mul, its second operand when
+    only that one is in ``pitched`` (``pipeline_operand_key``,
+    ``toolchain/Common.h:972-990``).
+    """
+    head = ops[0]
+    for later in ops[1:] if op_name(head) == "dequantize" else ():
+        reads = [_through_views(a) for a in later.args]
+        if head in reads and (
+            op_name(later) in _COMMUTATIVE_OP_NAMES or reads[0] is not head
+        ):
+            head = ops[1]
+            break
+    operands = [_through_views(a) for a in head.args[:2]] or [None]
+    if (
+        op_name(head) in _COMMUTATIVE_OP_NAMES
+        and len(operands) == 2
+        and operands[1] in pitched
+        and operands[0] not in pitched
+    ):
+        return head, operands[1]
+    return head, operands[0]
+
+
+def _through_views(value):
+    """The value ``value`` views, through every view between."""
+    while isinstance(value, torch.fx.Node) and is_view(value):
+        value = value.args[0]
+    return value
+
+
 @dataclass(eq=False)
 class Draft(PassDraft):
     """A pass before its buffers are chosen; the vector unit runs it unless
@@ -357,11 +465,13 @@ class Planner(PassPlanner):
         passes = super()._passes(drafts, tile)
         self._refuse_pitched_permutes(drafts, tile)
         made = list(kernel_buffers(passes))
-        return tuple(
+        passes = tuple(
             part
             for kernel_pass in passes
             for part in self._split_scalar_work(kernel_pass, tile, made)
         )
+        self._refuse_unfetchable_windows(passes)
+        return passes
 
     def _pass(self, draft, buffers, tile, stores, load_guards):
         """What ``Pass`` does ``draft`` make, each permute that moves
@@ -446,6 +556,72 @@ class Planner(PassPlanner):
                         f"{step.args[0].name}; fetch 0 reads a permute "
                         "from a whole buffer or a contiguous run of it"
                     )
+
+    def _refuse_unfetchable_windows(self, passes):
+        """Refuse a tiling on which the vector unit reads a pitched window
+        (``_pitched_run``) that the toolchain or the hardware does not
+        fetch: on other than fetch 0 of an elementwise pass
+        (``_PITCHED_FETCH_LIMIT``), with rows or a run that are not whole
+        vectors of the build's ``OC_DIMENSION`` lanes
+        (``_PITCHED_RUN_LIMIT``), or with a run spanning rows or starting
+        inside a vector (``_PITCHED_START_LIMIT``).  A GEMM's operands are
+        its own unit's reads.
+
+        Raises:
+            CannotFuse: Such a read is on one of ``passes``.
+        """
+        lanes = self.config.pe_array_size[1]
+        for kernel_pass in passes:
+            if VECTOR[0] not in kernel_pass.units:
+                continue
+            graph = kernel_pass.graph
+            placeholders = [n for n in graph.nodes if n.op == "placeholder"]
+            pitched = {
+                placeholder: entry
+                for placeholder, entry in zip(
+                    placeholders, kernel_pass.in_specs
+                )
+                if isinstance(entry, Window) and _pitched_run(entry)
+            }
+            if not pitched:
+                continue
+            ops = [
+                n
+                for n in graph.nodes
+                if n.op == "call_function" and not is_view(n)
+            ]
+            elementwise = tuple(kernel_pass.units) == VECTOR and not any(
+                is_reduction(op)
+                or is_pooling(op)
+                or op_name(op) in EXPANDED_OPS
+                for op in ops
+            )
+            streamed = (
+                _fetch_0_read(ops, pitched) if elementwise and ops else None
+            )
+            for placeholder, window in pitched.items():
+                readers = [
+                    op
+                    for op in ops
+                    for a in (*op.args, *op.kwargs.values())
+                    if _through_views(a) is placeholder
+                ]
+                if all(is_gemm_op(op) for op in readers):
+                    continue
+                read = (
+                    f"{readers[0].name} reads a pitched window of "
+                    f"{window.spec.name} ({window.sizes} of "
+                    f"{window.spec.tile_sizes})"
+                )
+                if len(readers) > 1 or streamed != (readers[0], placeholder):
+                    raise CannotFuse(f"{read}; {_PITCHED_FETCH_LIMIT}")
+                pitch, run, starts = _pitched_run(window)
+                if pitch % lanes or run % lanes:
+                    raise CannotFuse(f"{read}; {_PITCHED_RUN_LIMIT}")
+                if run != window.sizes[-1] or any(
+                    start % lanes for start in starts
+                ):
+                    raise CannotFuse(f"{read}; {_PITCHED_START_LIMIT}")
 
     def _split_scalar_work(self, kernel_pass, tile, made):
         """``kernel_pass`` as consecutive passes, each a run of its ops
@@ -985,7 +1161,9 @@ class Planner(PassPlanner):
         position.  The pass then reads no more than the reader's pass would
         read back from a buffer, and saves writing it.  An op with an
         operand stream would read that stream again at each repeat, so its
-        value is written instead."""
+        value is written instead.  A dequantize the pass holds as the scale
+        of the next op's operand (``_scales_side_operand``) is no such op:
+        that op's stage fetches the operand at its own tile."""
         stream = draft.stream
         if not (
             draft.units == VECTOR
@@ -996,6 +1174,8 @@ class Planner(PassPlanner):
             return False
         value = None
         for step in draft.steps:
+            if step in self._side_dequantized:
+                continue
             if (
                 not isinstance(step, torch.fx.Node)
                 or not (is_elementwise_node(step) or is_view(step))
@@ -1200,6 +1380,9 @@ class Planner(PassPlanner):
             draft.steps += chain
             draft.reads += reads
             self._replay(chain, draft.stream, tile)
+            # A norm or softmax computed again keeps its own regions.
+            for step in chain:
+                draft.regions += self.regions(step, tile)
         if window is not None:
             if again:
                 # ``_flows_on`` keeps a value a slice's reader reads in
@@ -1932,14 +2115,14 @@ class Planner(PassPlanner):
                 result, which its combine pass writes), or a slice of a
                 kernel input: the cat's reader would fetch two buffers as
                 one tile, and a fetch stream reads one buffer from one base
-                address.
-            NotImplementedError: A piece passed whole.
+                address; or a piece passed whole, which is not built.
         """
         kernel = self.kernel
         for position, piece in enumerate(cat.args[0]):
             if piece in kernel.whole:
-                raise NotImplementedError(
-                    f"{kernel.node.name}: a cat piece passed whole"
+                raise CannotFuse(
+                    f"{kernel.node.name}: a cat piece passed whole",
+                    not_built=True,
                 )
             if piece in self._windowed_pieces:
                 continue

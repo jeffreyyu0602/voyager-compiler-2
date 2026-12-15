@@ -21,6 +21,7 @@ from voyager_compiler.codegen.node_info import (
     node_dtype_bits,
 )
 from voyager_compiler.codegen.tiling import (
+    NOT_PRICED,
     CannotFuse,
     Cost,
     INPUT_DIMS,
@@ -2700,9 +2701,14 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
             return self.refuse(
                 f"{NO_PASS_LIST}: {refusal.reason}", refusal.not_built
             )
-        dram_bytes, dma_cycles, feeds = self._floor(
-            mapping, facts, facts.slot_choices[0]
-        )
+        try:
+            dram_bytes, dma_cycles, feeds = self._floor(
+                mapping, facts, facts.slot_choices[0]
+            )
+        except CannotFuse as refusal:
+            return self.refuse(
+                f"{NOT_PRICED}: {refusal.reason}", refusal.not_built
+            )
         return Cost(max(dma_cycles, feeds), dram_bytes)
 
     def fit(self, mapping):
@@ -2738,8 +2744,23 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
             A ``Placement`` naming each bank group's buffers in layout
             order and every buffer's slot count, or a tuple of several when
             a scratch tile may take a second slot or several buffers one.
-            ``None`` when the tiling has no pass list, does not fit, or its
-            block scales overflow the SpMM unit's buffer.
+            ``None`` when the tiling has no pass list, does not fit, its
+            block scales overflow the SpMM unit's buffer, or the model
+            cannot price its placement (``CannotFuse``), the refusal
+            counted as ``price`` counts it.
+        """
+        try:
+            return self._fit(mapping)
+        except CannotFuse as refusal:
+            return self.refuse(
+                f"{NOT_PRICED}: {refusal.reason}", refusal.not_built
+            )
+
+    def _fit(self, mapping):
+        """``fit``'s answer.
+
+        Raises:
+            CannotFuse: The model cannot price a placement of ``mapping``.
         """
         blockings = mapping.loop_blockings
         # TEMPORARY WORKAROUND: veto a tile whose block scales overflow the

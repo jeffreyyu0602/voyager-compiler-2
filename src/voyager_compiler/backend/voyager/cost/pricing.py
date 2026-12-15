@@ -37,6 +37,7 @@ from voyager_compiler.codegen.node_info import (
     weight_transforms,
 )
 from voyager_compiler.codegen.tiling import (
+    CannotFuse,
     Loop,
     ScratchSpec,
     entry_steps,
@@ -1494,7 +1495,8 @@ def runs_per_sweep(kernel_pass, grid):
     dims no guard names.
 
     Raises:
-        NotImplementedError: Guards on overlapping sets of grid dims.
+        CannotFuse: Guards on overlapping sets of grid dims, which are not
+            priced.
     """
     by_dims = {}
     for dim, value, cond_fn in kernel_pass.guards:
@@ -1502,8 +1504,8 @@ def runs_per_sweep(kernel_pass, grid):
         by_dims.setdefault(dims, []).append((value, cond_fn))
     named = [d for dims in by_dims for d in dims]
     if len(named) != len(set(named)):
-        raise NotImplementedError(
-            "a pass guarded on overlapping sets of grid dims"
+        raise CannotFuse(
+            "a pass guarded on overlapping sets of grid dims", not_built=True
         )
     count = math.prod(
         extent for dim, extent in enumerate(grid) if dim not in named
@@ -2259,8 +2261,8 @@ def swept_transfers(spec, transfers, grid, config):
     passes over them (``padded_blocks``).
 
     Raises:
-        NotImplementedError: A padded load whose ``transfers`` do not load
-            every block equally often.
+        CannotFuse: A padded load whose ``transfers`` do not load every
+            block equally often, which is not priced.
     """
     if not is_padded(spec):
         return (
@@ -2270,9 +2272,10 @@ def swept_transfers(spec, transfers, grid, config):
     blocks = padded_blocks(spec, grid)
     passes, left = divmod(transfers, len(blocks))
     if left:
-        raise NotImplementedError(
+        raise CannotFuse(
             f"padded load {spec.name}: {transfers} DMAs over "
-            f"{len(blocks)} blocks load them unequally"
+            f"{len(blocks)} blocks load them unequally",
+            not_built=True,
         )
     n_bytes = sum(transfer_bytes(spec, block) for block in blocks)
     cycles = sum(transfer_cycles(spec, config, block) for block in blocks)

@@ -40,7 +40,7 @@ from voyager_compiler.codegen.node_info import (
     permutation,
     reduced_dims,
 )
-from voyager_compiler.codegen.tiling import read_kernel
+from voyager_compiler.codegen.tiling import CannotFuse, read_kernel
 from voyager_compiler.ops import is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value
 
@@ -406,15 +406,16 @@ def _regrouped(address, reshape, kernel):
     """``address`` read through the shape op ``reshape``.
 
     Raises:
-        NotImplementedError: The reshape regroups an expanded value at a
-            boundary inside a digit, which no address map states.
+        CannotFuse: The reshape regroups an expanded value at a boundary
+            inside a digit, which no address map states.
     """
     try:
         return address.reshape(kernel.shapes[reshape])
     except ValueError as error:
-        raise NotImplementedError(
+        raise CannotFuse(
             f"{kernel.node.name}: {reshape.name} regroups an expanded value "
-            "inside a digit of its address map"
+            "inside a digit of its address map",
+            not_built=True,
         ) from error
 
 

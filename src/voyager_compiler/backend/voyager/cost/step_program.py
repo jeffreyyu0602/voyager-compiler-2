@@ -45,6 +45,7 @@ from voyager_compiler.codegen.csr import (
 )
 from voyager_compiler.codegen.node_info import is_nop
 from voyager_compiler.codegen.tiling import (
+    CannotFuse,
     InputSpec,
     OutputSpec,
     ScratchSpec,
@@ -842,9 +843,9 @@ def _store_sources(outputs, grid, slots, lag):
     read at the step's, else slot 0 (``PipelinedKernel._source_tile``).
 
     Raises:
-        NotImplementedError: An output is stored from a scratch tile of
-            several slots that the kernel is handed whole, which the builder
-            does not build.
+        CannotFuse: An output is stored from a scratch tile of several
+            slots that the kernel is handed whole, which the builder does
+            not build.
     """
     found = {}
     for spec in outputs:
@@ -859,9 +860,10 @@ def _store_sources(outputs, grid, slots, lag):
         count = slots.get(holder.name, 1)
         moves = scratch_slot_moves(holder, grid, lag)
         if count > 1 and holder.index_map is None and not moves:
-            raise NotImplementedError(
+            raise CannotFuse(
                 f"{spec.name} is stored from {holder.name}, whose slots the "
-                "kernel picks from"
+                "kernel picks from",
+                not_built=True,
             )
         found[spec.name] = (
             holder.name,
