@@ -35,6 +35,7 @@ from voyager_compiler.codegen.node_info import (
     swaps_last_two_dims,
     written_buffer,
 )
+from voyager_compiler.codegen.transform.dim_order import RESULT, DimOrder
 from voyager_compiler.codegen.transform.data_layout import (
     STORED_AS,
     constant_view,
@@ -54,7 +55,7 @@ from voyager_compiler.shape_prop import (
     state_buffers,
 )
 
-from .hardware import PARTITIONS
+from .hardware import IMMEDIATE, PARTITIONS
 from .ops import (
     CONTRACTION_MAJOR_CONV,
     CONV_WEIGHT_DIMS,
@@ -1659,6 +1660,24 @@ def keep_reduced_dims(model: GraphModule) -> GraphModule:
     return model
 
 
+def mark_immediates(model: GraphModule) -> None:
+    """Record on each one-element floating constant of ``model`` -- a
+    ``get_attr`` no program writes (``state_buffers``), such as a per-tensor
+    FP8 scale -- its value (``IMMEDIATE``), which the instructions reading
+    it take as an immediate operand.  A scale the program computes or
+    writes (delayed scaling) is no constant and stays a tensor it loads."""
+    state = state_buffers(model)
+    for node in model.graph.find_nodes(op="get_attr"):
+        value = getattr(node, "value", None)
+        if (
+            isinstance(value, torch.Tensor)
+            and value.numel() == 1
+            and value.is_floating_point()
+            and node.target not in state
+        ):
+            node.meta[IMMEDIATE] = constant_value(model, node).item()
+
+
 def float64_as_float32(model: GraphModule) -> None:
     """Store every float64 constant of ``model`` as float32: no Trainium
     engine holds float64, so the values the graph computes from one (a
@@ -2087,6 +2106,32 @@ def casts_as_products(model: GraphModule) -> GraphModule:
     return model
 
 
+def dim_order_relation(node: Node, key, order: DimOrder) -> Optional[dict]:
+    """Relates the dim orders of ``sdpa_kmajor``'s query and key.
+
+    Trainium's ``Backend.dim_order_relation``. The query and key hold their
+    head dim second-last (``[..., head_dim, tokens]``) and contract it, so
+    an order of that dim on one of them ends there when the other holds the
+    same order, as a GEMM's contraction does.
+
+    Args:
+        node: The op the order reaches.
+        key: The operand key the order arrives on.
+        order: The order of that operand.
+
+    Returns:
+        The order the other operand must hold, with no order on the result;
+        None for any other op, operand or dim, which takes no order.
+    """
+    if node.target is not SDPA_KMAJOR or key not in ((0,), (1,)):
+        return None
+    if order.dim != len(node.args[key[0]].value.shape) - 2:
+        return None
+    other = (1,) if key == (0,) else (0,)
+    rank = len(node.args[other[0]].value.shape)
+    return {other: DimOrder(rank - 2, order.order), RESULT: None}
+
+
 def transform_layouts(
     model: GraphModule, kmajor: bool, partition_bytes: int
 ) -> GraphModule:
@@ -2104,8 +2149,10 @@ def transform_layouts(
     average pool, a stem's kernel rows folded onto its channels, every dense
     conv's weight contraction-major, then, given ``kmajor``
     (``TrainiumConfig.kmajor_activations``), the activations K-major
-    (``normalize_activation_layout``), and each permute swapping two groups of
-    dims a swap of the last two (``permutes_as_swaps``)."""
+    (``normalize_activation_layout``), each permute swapping two groups of
+    dims a swap of the last two (``permutes_as_swaps``), and each one-element
+    floating constant's value recorded for its readers to take as an
+    immediate (``mark_immediates``)."""
     float64_as_float32(model)
     drop_contiguous_clones(model)
     fold_constant_selects(model)
@@ -2124,4 +2171,5 @@ def transform_layouts(
     if kmajor:
         normalize_activation_layout(model)
     permutes_as_swaps(model)
+    mark_immediates(model)
     return model

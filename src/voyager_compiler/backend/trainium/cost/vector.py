@@ -39,6 +39,7 @@ from voyager_compiler.codegen.tiling import (
     OutputSpec,
     kernel_buffers,
     slotted_transfers,
+    window_loaded_inputs,
 )
 from voyager_compiler.codegen.node_info import (
     is_pooling,
@@ -48,6 +49,7 @@ from voyager_compiler.codegen.node_info import (
 from voyager_compiler.shape_prop import get_arg_value
 
 from ..hardware import (
+    IMMEDIATE,
     PARTITIONS,
     QUANTIZE_MX,
     ROW_OPS,
@@ -439,17 +441,24 @@ def _reads(planner, tile, values):
 def _moves(passes, grid, slots):
     """``(spec, transfers)`` of each buffer the sweep of ``grid`` moves
     for a kernel with pass list ``passes``, its buffers at ``slots`` slots
-    each by name (``slotted_transfers``), the results first."""
+    each by name (``slotted_transfers``), the results first; then each
+    kernel input loaded into a window of a buffer (a cat's piece,
+    ``window_loaded_inputs``), once per block of its own."""
     moved = [
         spec
         for spec in kernel_buffers(passes)
         if isinstance(spec, (InputSpec, OutputSpec))
     ]
     moved.sort(key=lambda spec: isinstance(spec, InputSpec))
-    return [
+    moves = [
         (spec, slotted_transfers(spec, grid, slots[spec.name]))
         for spec in moved
     ]
+    moves += [
+        (spec, slotted_transfers(spec, grid, 1))
+        for _, spec, _ in window_loaded_inputs(passes)
+    ]
+    return moves
 
 
 class TrainiumVector(OpModel):
@@ -570,6 +579,12 @@ class TrainiumVector(OpModel):
             ]
             share = max(math.prod(spec.tile_sizes) for spec in entries) / full
             bits = max(spec_bits(spec) for spec in entries)
+            names = {op_name(op) for op in pass_ops(kernel_pass)}
+            if names == {"slice"}:
+                # A pass of slices alone copies a window into the buffer it
+                # writes, a cat's piece (``KernelWriter`` ``tensor_copy``).
+                priced.append(("vector", share, bits))
+                continue
             if pass_form(kernel_pass) is not None:
                 # The ops are one instruction, a pass of its engine.
                 (engine,) = kernel_pass.units
@@ -642,13 +657,16 @@ class TrainiumVector(OpModel):
         """The kernel's loads of its one-element HBM operands, as
         ``TrainiumModel.buffer_transfer`` describes them: each loaded once
         onto every partition, before the sweep, as the writer does
-        (``KernelWriter._scalar_column``)."""
+        (``KernelWriter._scalar_column``); a constant the instructions take
+        as an immediate (``IMMEDIATE``) is not loaded."""
         inputs = kernel_inputs(self.node)
         scalars = {
             entry
             for kernel_pass in passes
             for entry in kernel_pass.in_specs
-            if isinstance(entry, int) and inputs[entry].value.numel() == 1
+            if isinstance(entry, int)
+            and inputs[entry].value.numel() == 1
+            and IMMEDIATE not in inputs[entry].meta
         }
         return [
             (PARTITIONS, 1, held_bits(inputs[entry].value.dtype), 1)

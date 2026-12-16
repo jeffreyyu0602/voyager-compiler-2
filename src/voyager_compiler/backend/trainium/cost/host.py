@@ -4,10 +4,12 @@ A host statement that only names an HBM tensor's elements anew -- a window,
 a view, a reshape of a contiguous tensor, a permute read by another view --
 moves nothing.  One that writes data does: an op whose result is new
 storage (a reshape of a permuted tensor, a ``cat``, a ``clone``, a pad, a
-cast), a copy into a tensor (``copy_``, ``index_put_``), and a kernel
-argument that is not contiguous, which the program hands to the kernel as a
-contiguous copy.  Which statement moves what is found by running the host
-statements on meta tensors, so torch's own view rules decide it.
+cast), a copy into a tensor (``copy_``, ``index_put_``), a kernel argument
+that is not contiguous, which the program hands to the kernel as a
+contiguous copy, and a program output that is not contiguous: the traced
+step is one XLA graph, whose outputs are dense, so the device copies it.
+Which statement moves what is found by running the host statements on meta
+tensors, so torch's own view rules decide it.
 
 Each move is priced as the on-chip move of the same bytes would cost: one
 DMA from HBM to HBM whose rows are the move's runs, the elements contiguous
@@ -21,13 +23,7 @@ import operator
 
 import torch
 
-from voyager_compiler.codegen.node_info import (
-    is_kernel_node,
-    is_read_in_place,
-    is_view,
-    is_window,
-)
-from voyager_compiler.codegen.tiling import Cost
+from voyager_compiler.codegen.node_info import is_kernel_node, is_read_in_place
 
 from ..hardware import half_bank_blocks
 
@@ -285,46 +281,62 @@ class HostMoves:
                 run = contiguous_run(tensor)
                 self._add(name, "contiguous", _bytes(tensor), bits, run)
 
+    def returned(self, names):
+        """The program returns tensors ``names``: each one not contiguous
+        is copied into a dense output (``"output"``)."""
+        for name in names:
+            tensor = self.values.get(name)
+            if tensor is None or tensor.numel() <= 1:
+                continue
+            if not tensor.is_contiguous():
+                bits = tensor.element_size() * 8
+                run = contiguous_run(tensor)
+                self._add(name, "output", _bytes(tensor), bits, run)
 
-def host_ops_cost(model, nodes):
-    """What host ops ``nodes`` move, as the host program runs them
-    (``TrainiumModel.host_copy_cost``).
 
-    ``nodes`` run in graph order on meta tensors (``HostMoves.host``), a
-    value from outside them as contiguous storage, together with the views
-    and windows outside ``nodes`` that read their results, through each
-    other.  A kernel reading any of these is handed it as a contiguous copy
-    when it is not (``HostMoves.kernel``), unless it is a window the kernel
-    reads in place (``is_read_in_place``).  Any other reader copies the
-    value anyway, so a view it reads moves nothing.
+def host_copy_moves(model, node):
+    """The moves host op ``node`` makes when it stays outside every kernel,
+    as ``HostMoves`` records them: the host ops ahead of it that are no
+    kernel and pick no result (a ``getitem``) are run first, so it reads
+    their values as the program holds them (a view's strides), then its own
+    statement, and, when a kernel reads it, the contiguous copy the kernel
+    is handed of a value that is not contiguous and is no window it reads
+    in place (``HostMoves.kernel``, ``is_read_in_place``), and,
+    when the program returns it, the dense output it is copied into when it
+    is not contiguous (``HostMoves.returned``).
 
     Args:
-        model: The core's ``TrainiumModel``.
-        nodes: Ops fusion leaves to the host.
+        model: The core's ``TrainiumModel``, which prices each move.
+        node: The host op, in a graph not yet bufferized.
 
     Returns:
-        The ``Cost``: the moves' time in TensorE cycles and the DRAM bytes
-        they read and write.
+        Its moves, each a dict of ``HostMoves.moves``.
     """
-    replayed = set(nodes)
-    frontier = list(nodes)
-    while frontier:
-        for reader in frontier.pop().users:
-            if reader not in replayed and (
-                is_view(reader) or is_window(reader)
-            ):
-                replayed.add(reader)
-                frontier.append(reader)
     moves = HostMoves(model)
-    for node in sorted(replayed):
-        moves.host(node)
-    for node in sorted(replayed):
-        if is_read_in_place(node):
-            continue
-        if any(
-            user not in replayed and is_kernel_node(user) for user in node.users
+    _run_ahead(moves, node, set())
+    count = len(moves.moves)
+    moves.host(node)
+    # A kernel reads a window read in place by address, with no copy.
+    if not is_read_in_place(node) and any(
+        is_kernel_node(user) for user in node.users
+    ):
+        moves.kernel([node.name], [node])
+    if any(user.op == "output" for user in node.users):
+        moves.returned([node.name])
+    return moves.moves[count:]
+
+
+def _run_ahead(moves, node, done):
+    """Run the host ops ``node`` reads, directly or through others, that
+    are no kernel and pick no result, operands first, on ``moves``."""
+    for source in node.all_input_nodes:
+        if (
+            source in done
+            or source.op != "call_function"
+            or source.target is operator.getitem
+            or is_kernel_node(source)
         ):
-            moves.kernel([node.name], [node])
-    seconds = sum(move["s"] for move in moves.moves)
-    moved = sum(move["bytes"] for move in moves.moves)
-    return Cost(seconds * 1e9 * model.config.frequency, 2 * moved)
+            continue
+        done.add(source)
+        _run_ahead(moves, source, done)
+        moves.host(source)

@@ -65,7 +65,11 @@ from voyager_compiler.shape_prop import (
     state_buffers,
 )
 
-__all__ = ["StoredWeights", "share_weights"]
+__all__ = ["StoredWeights", "WINDOW_META", "share_weights"]
+
+# The ``Window`` of a stacked tensor the last view reading it holds, on that
+# view's meta (``StoredWeights.read_windows``).
+WINDOW_META = "stored_window"
 
 _RESHAPE = torch.ops.aten.reshape.default
 _SLICE = torch.ops.aten.slice.Tensor
@@ -785,7 +789,8 @@ class StoredWeights:
         """Point every reader of a weight an earlier program stacked at
         its window of the stacked tensor, in place: a slice of the stacked
         ``get_attr``, or for interleaved parts the view of its blocks and
-        a slice of them.  A name names one tensor in the set
+        a slice of them, its last view carrying the window
+        (``WINDOW_META``).  A name names one tensor in the set
         (``share_weights``), so the node of a part's name is that part.
 
         Raises:
@@ -821,6 +826,7 @@ class StoredWeights:
                 self.members.setdefault(module, set()).add(window.stacked)
             with graph.inserting_before(node):
                 view = _window_view(graph, module, read, window, node)
+            view.meta[WINDOW_META] = window
             node.replace_all_uses_with(view)
             graph.erase_node(node)
             _drop_unread(module, node.target)

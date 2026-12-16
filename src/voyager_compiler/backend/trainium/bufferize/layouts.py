@@ -116,13 +116,19 @@ def stamp_shared_layouts(gm, copies, spread=None):
         gm: The built kernel.
         copies: ``{slot shape: partitions}`` of the tiles copied onto more
             partitions than their rows take (``hardware.copied_tiles``).
-        spread: ``(parts, size)``: the partitions the fit cut the tiles
-            across and the elements of a tile; ``None`` for tiles in rows.
+        spread: ``(parts, size, pieces)``: the partitions the fit cut the
+            tiles across, the elements of a tile, and the shapes of the
+            tiles of its rows and fewer columns, a cat's pieces along the
+            last dim (``TrainiumVectorPlanner.joins_columns``), cut so too,
+            each partition holding the same rows; ``None`` for tiles in
+            rows.
     """
     for alloc in _on_chip_allocs(gm):
         shape = tuple(alloc.args[0])
         layout = ROWS
-        if spread is not None and math.prod(shape) == spread[1]:
+        if spread is not None and (
+            math.prod(shape) == spread[1] or shape in spread[2]
+        ):
             layout = Spread(spread[0])
         elif shape in copies:
             layout = Replicated(copies[shape])

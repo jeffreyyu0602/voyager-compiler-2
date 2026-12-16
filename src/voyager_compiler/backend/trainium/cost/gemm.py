@@ -48,6 +48,7 @@ from voyager_compiler.codegen.tiling import (
     matrix_layer,
     slotted_transfers,
 )
+from voyager_compiler.codegen.aten_classifier import is_elementwise_op
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value
 
@@ -111,12 +112,14 @@ def first_load_exposed(node):
 
     ``node`` is judged where it stands in its graph, and the detached copy
     of a group grouping tries (``meta["trial_of"]``, the model's nodes it
-    stands for) where its first member stands.
+    stands for) where its first member stands.  An elementwise op alone
+    reading a matrix-matrix GEMM's result (an epilogue grouping gives that
+    GEMM) is no kernel before it: it joins the GEMM, which is.
     """
     members = node.meta.get("trial_of") or (node,)
     before = members[0].prev
     while before.op != "root" and (
-        not is_kernel_node(before) or before in members
+        not is_kernel_node(before) or before in members or _joins_gemm(before)
     ):
         before = before.prev
     if before.op == "root":
@@ -125,6 +128,20 @@ def first_load_exposed(node):
     if anchor.target is SDPA_KMAJOR:
         return attention_shapes(anchor)[2][-2] == 1
     return not is_gemm_op(anchor) or is_fully_connected(anchor)
+
+
+def _joins_gemm(node):
+    """Whether ``node`` is a bare elementwise op reading the result of a
+    matrix-matrix GEMM that only it reads: an epilogue of that GEMM, which
+    grouping gives the GEMM's kernel."""
+    if node.op != "call_function" or not is_elementwise_op(node):
+        return False
+    return any(
+        is_gemm_op(operand)
+        and not is_fully_connected(operand)
+        and set(operand.users) == {node}
+        for operand in node.all_input_nodes
+    )
 
 
 def gemm_step_busy(
@@ -697,9 +714,11 @@ class TrainiumGemm(TrainiumMatmul):
 
     def layer(self, anchor):
         """A dense conv's ``MatrixLayer``, its weight stored ``[in, kH, kW,
-        out]`` (``layout.store_conv_weights``); a GEMM's the default."""
+        out]`` (``layout.store_conv_weights``); a GEMM's that of the
+        planner's matmul, which may compute a window of ``anchor``'s output
+        features alone (``plan.gemm.narrow_to_windows``)."""
         if not is_conv2d(anchor):
-            return None
+            return matrix_layer(self.make_passes.anchor)
         in_channels, kernel_h, kernel_w, out_channels = anchor.args[1].shape
         _, _, height, width = anchor.shape
         stride_h, stride_w = _pair(get_arg_value(anchor, 3, "stride", 1))

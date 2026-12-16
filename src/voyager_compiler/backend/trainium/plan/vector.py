@@ -492,15 +492,33 @@ class TrainiumVectorPlanner(TrainiumPlanner):
             (op.target for op in ops if op.target in ROW_OPS), None
         )
         # A moved load lands its tile in rows, each row a run of its input,
-        # and a piece of a cat is a run of its input or result.  A swap of
-        # the last two dims is a TensorE transpose of a tile in rows.
+        # and a piece of a cat is a run of its input or result, but for a
+        # cat of the last dim whose moved loads are windows of it
+        # (``joins_columns``): each piece then lies beside the others in a
+        # partition's rows.  A swap of the last two dims is a TensorE
+        # transpose of a tile in rows, and a slice with a step a window
+        # stepping along a row (``View.step``).
+        self.columns_join = self.joins_columns(ops)
+        # A slice of an input the kernel also reads whole, a window of its
+        # tile's columns (``TrainiumModel.select_instructions``).
+        self.input_windows = any(
+            op_name(op) == "slice" and op.args[0].op == "placeholder"
+            for op in ops
+        )
         self.flat = (
-            not self.load_moves
+            (not self.load_moves or self.columns_join)
+            and (
+                not any(op_name(op) == "cat" for op in ops) or self.columns_join
+            )
             and not kernel.stored_moves
             and not kernel.input_pieces
             and not kernel.result_pieces
             and not any(
                 swaps_last_two_dims(op) and not is_nop(op) for op in ops
+            )
+            and not any(
+                op_name(op) == "slice" and get_arg_value(op, 4, "step", 1) != 1
+                for op in ops
             )
         ) and may_cut_across_partitions(
             [op_name(op) for op in ops if not is_nop(op)]
@@ -685,8 +703,13 @@ class TrainiumVectorPlanner(TrainiumPlanner):
     def drafts(self, tile):
         """``instruction_drafts`` of the kernel's ops; a depthwise conv's
         pass reads its input's windows until its last tap, so it never
-        writes over a buffer it reads."""
-        drafts = self.instruction_drafts(self.computed, tile)
+        writes over a buffer it reads.  A cat is the buffer its pieces are
+        written and loaded into (``_join_on_chip``)."""
+        cats = [op for op in self.computed if op_name(op) == "cat"]
+        ops = [op for op in self.computed if op not in cats]
+        drafts = self.instruction_drafts(ops, tile)
+        for cat in cats:
+            self._join_on_chip(cat, drafts, tile)
         shapes = self.kernel.shapes
         for draft in drafts:
             if any(is_depthwise(op) for op in draft.steps):
@@ -717,6 +740,11 @@ class TrainiumVectorPlanner(TrainiumPlanner):
             if isinstance(source, torch.fx.Node):
                 source_axes = self.axes.get(source, ())
             dims = self.reduced(op)
+            if op_name(op) == "cat":
+                # Its pieces fill runs of the joined dim, which a tile
+                # holds whole (``_join_on_chip``).
+                source_axes = self.axes[op]
+                dims = [get_arg_value(op, 1, "dim", 0)]
             if op_name(op) in PERMUTE_OP_NAMES:
                 sizes = self.kernel.shapes[source]
                 dims = moved_dims(permutation(op, len(sizes)), sizes)
@@ -743,6 +771,59 @@ class TrainiumVectorPlanner(TrainiumPlanner):
         result of fewer elements does not set it."""
         tiles = [(r, self.tile_of(r, tile)) for r in self.kernel.results]
         return max(tiles, key=lambda pair: math.prod(pair[1]))
+
+    def joins_columns(self, ops):
+        """Whether the kernel's cats each join the last dim, and every load
+        it moves (``load_moves``) is a unit-step window of its input's last
+        dim alone: the kernel's values then differ in their last dim only,
+        and a tile cut across the partitions holds whole rows of each
+        (``row_parts``), a piece a window of the cat's rows."""
+        cats = [op for op in ops if op_name(op) == "cat"]
+        if not cats:
+            return False
+        for cat in cats:
+            rank = len(self.kernel.shapes[cat])
+            if get_arg_value(cat, 1, "dim", 0) % rank != rank - 1:
+                return False
+        for move in self.load_moves.values():
+            if (
+                move.region is None
+                or move.permutation is not None
+                or move.pad is not None
+                or move.repeat is not None
+                or move.viewed
+            ):
+                return False
+            offsets, sizes, strides = move.region
+            shape = self.kernel.shapes[move.source]
+            if any(step != 1 for step in strides) or any(
+                offset != 0 or size != extent
+                for offset, size, extent in zip(
+                    offsets[:-1], sizes[:-1], shape[:-1]
+                )
+            ):
+                return False
+        return True
+
+    def _pieces_one_run(self, tile):
+        """Whether each tile a cat's piece loads under ``tile`` -- a moved
+        load's window, or an input the cat reads -- takes rows one HBM
+        stride apart (``hbm_rows``), which one DMA moves into a window of
+        a tile cut across the partitions (``KernelWriter.
+        _spread_window_dma``)."""
+        kernel = self.kernel
+        loads = {
+            value: kernel.shapes[move.source]
+            for value, move in self.load_moves.items()
+        }
+        for cat in (op for op in kernel.ops if op_name(op) == "cat"):
+            for piece in cat.args[0]:
+                if piece.op == "placeholder" and piece not in kernel.whole:
+                    loads.setdefault(piece, kernel.shapes[piece])
+        return all(
+            len(hbm_rows(tuple(shape), self.tile_of(value, tile))) <= 1
+            for value, shape in loads.items()
+        )
 
     def row_parts(self, tile):
         """``(parts, spread)`` under ``tile``: the partitions the writer
@@ -776,6 +857,17 @@ class TrainiumVectorPlanner(TrainiumPlanner):
         # The planner knows of no buffer held on one partition or read by
         # TensorE, and prices a kernel spread only when every op is.
         flat = len(spread_ops(uses, held=())) == len(uses)
+        whole_rows = (size // max(parts, 1)) % cols == 0
+        if self.columns_join and (
+            not whole_rows or not self._pieces_one_run(tile)
+        ):
+            # Each partition holds whole rows, so a cat's piece is a window
+            # of its rows' columns, loaded from rows one stride apart.
+            flat = False
+        if self.input_windows and not whole_rows:
+            # A window of an input's columns is read from whole rows
+            # (``writer._spread_window``).
+            flat = False
         if flat and (rows == 1 or self.row_op is None) and parts > 1:
             share, run = size // parts, self.spread_run(out_tile, size)
             if run is None and out_tile[-1] % share == 0:
@@ -895,16 +987,21 @@ class TrainiumVectorPlanner(TrainiumPlanner):
                     operand = operand.all_input_nodes[0]
                 sources.add(operand)
             tiles = {
-                source: math.prod(
+                source: tuple(
                     min(d, t)
                     for d, t in zip(stored[source][::-1], out_tile[::-1])
-                )
+                )[::-1]
                 for source in sources
                 if source in stored
             }
             uses.append(
                 SpreadUse(
-                    all(t in (1, size) for t in tiles.values()),
+                    all(
+                        math.prod(t) in (1, size)
+                        # A window of the columns of the kernel's rows.
+                        or (self.columns_join and t[:-1] == out_tile[:-1])
+                        for t in tiles.values()
+                    ),
                     frozenset({op.name, *(s.name for s in tiles)}),
                     frozenset({op.name, *(s.name for s in sources)}),
                 )

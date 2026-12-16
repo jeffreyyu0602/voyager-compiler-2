@@ -47,23 +47,31 @@ import torch
 
 from voyager_compiler.codegen.node_info import (
     inverse_permutation,
+    is_data_move,
     is_fully_connected,
     is_pooling,
+    is_view,
     op_name,
     reads_kmajor,
 )
 from voyager_compiler.codegen.tiling import (
+    DEFAULT_RUNTIME_TOLERANCE,
     AttentionSpace,
     CannotFuse,
+    Cost,
     GridSpace,
     Loop,
     MatrixSpace,
     RuntimeModel,
+    Tiler,
     load_moves_through_cats,
+    pick,
     read_kernel,
+    search_tiling,
     split_at_cat,
     step_classes,
     store_moves,
+    window_of,
 )
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value
@@ -78,13 +86,14 @@ from .cost import (
     TrainiumPool,
     TrainiumVector,
 )
-from .cost.host import host_ops_cost
+from .cost.host import contiguous_run, host_copy_moves, move_ns
 from .hardware import (
     HOISTED_SBUF,
     MX_PACK,
     QUADRANT,
     QUADRANT_SCALES,
     STAGED_TRANSPOSES,
+    computes,
     extents,
     half_bank_blocks,
     hbm_rows,
@@ -108,15 +117,18 @@ from .plan import (
     TrainiumPoolPlanner,
     TrainiumVectorPlanner,
 )
-from .plan.gemm import crop_windows, part_windows
+from .plan.gemm import crop_windows, narrow_to_windows, part_windows
 from .plan.index import GATHERS
 
 MAX_POOL2D = torch.ops.aten.max_pool2d.default
+PERMUTE = torch.ops.aten.permute.default
 # The names of a 2-D adaptive average pool's ops.
 ADAPTIVE_AVG_POOLS = ("adaptive_avg_pool2d", "_adaptive_avg_pool2d")
 QUANTIZE_MX_OUTLIER = torch.ops.quantized_ops.quantize_mx_outlier.default
 # The ops that write into a buffer the model keeps: a cache store.
 _COPY_OPS = frozenset({"index_put", "copy"})
+# Nanoseconds per second: a host move's time is recorded in seconds.
+NS_PER_S = 1e9
 
 
 def _lowered_pool(pool, shapes):
@@ -129,6 +141,26 @@ def _lowered_pool(pool, shapes):
     if op_name(pool) in ADAPTIVE_AVG_POOLS:
         return tuple(shapes[pool][-2:]) == (1, 1)
     return False
+
+
+def _transposed_behind(kernel, cat):
+    """Whether ``cat``, through moves and views each read by the next alone,
+    is read by a permute moving its operand's last dim: a load doing that
+    permute on a piece lands single elements, or each piece is transposed
+    on TensorE on its own, so the cat is joined first and its tile
+    transposed once."""
+    node = cat
+    while True:
+        readers = kernel.readers(node)
+        if len(readers) != 1:
+            return False
+        node = readers[0]
+        if not (is_data_move(node) or is_view(node)):
+            return False
+        if node.target is PERMUTE and is_data_move(node):
+            order = list(node.args[1])
+            if order[-1] % len(order) != len(order) - 1:
+                return True
 
 
 def _kernel_ops(node):
@@ -230,13 +262,49 @@ class TrainiumModel(RuntimeModel):
         (``select_instructions``): a ``TrainiumGemm`` for a kernel around a
         matmul, a ``TrainiumGemv`` for one around a matrix-vector matmul,
         which the grid search tiles, a ``TrainiumPool`` for one a pool
-        opens and a ``TrainiumVector`` for a kernel of vector ops.
+        opens and a ``TrainiumVector`` for a kernel of vector ops.  A
+        kernel of vector ops whose cat may move to its results or be joined
+        on chip takes the form whose best tiling is the cheaper
+        (``_cheaper_form``).
 
         Raises:
             NotImplementedError: ``node`` holds a pool that does not lower
                 to Trainium (``select_instructions``).
         """
-        planner = self.select_instructions(node)
+        op = self._model_of(node, self.select_instructions(node))
+        if not isinstance(op, TrainiumVector) or not getattr(
+            op.make_passes, "split_cat", False
+        ):
+            return op
+        try:
+            joined = self.select_instructions(node, split=False)
+        except CannotFuse:
+            return op
+        if not isinstance(joined, TrainiumVectorPlanner):
+            return op
+        return self._cheaper_form(node, op, TrainiumVector(node, joined, self))
+
+    def _cheaper_form(self, node, split, joined):
+        """Which of kernel ``node``'s models, its cat moved to its results
+        (``split``) or joined on chip (``joined``), has the cheaper best
+        tiling (``pick``): the split one on a tie, or when the joined one
+        fits none."""
+        tiler = Tiler(self, DEFAULT_RUNTIME_TOLERANCE)
+        results = []
+        for op in (split, joined):
+            try:
+                result = search_tiling(node, tiler, op)
+            except CannotFuse:
+                result = None
+            if result is not None:
+                results.append((result, op))
+        if not results:
+            return split
+        best = pick([result for result, _ in results], tiler.runtime_tolerance)
+        return next(op for result, op in results if result is best)
+
+    def _model_of(self, node, planner):
+        """Kernel ``node``'s model around ``planner`` (``prepare``)."""
         if isinstance(planner, TrainiumGatherPlanner):
             return TrainiumGather(node, planner, self)
         if isinstance(planner, TrainiumBlockGemmPlanner):
@@ -251,12 +319,14 @@ class TrainiumModel(RuntimeModel):
             return TrainiumGemv(node, planner, self)
         return TrainiumGemm(node, planner, self)
 
-    def select_instructions(self, node):
+    def select_instructions(self, node, split=True):
         """Kernel ``node``'s planner, by what produces its values: a
         dense conv's (``TrainiumConvPlanner``), a matmul's
         (``TrainiumMatrixPlanner``), a pool's (``TrainiumPoolPlanner``),
         else a vector kernel's (``TrainiumVectorPlanner``), a depthwise
-        conv's among them.
+        conv's among them.  Its cat moves to its results (``split_at_cat``)
+        when it can, unless not ``split``; the planner says whether it did
+        (``split_cat``).
 
         Raises:
             NotImplementedError: ``node`` holds a pool other than an NCHW
@@ -273,6 +343,7 @@ class TrainiumModel(RuntimeModel):
         """
         kernel = read_kernel(node)
         ops = kernel.ops
+        split_cat = False
         if any(op.target in GATHERS for op in ops):
             return TrainiumGatherPlanner(kernel, self.config)
         if any(op.target is BLOCK_GEMM for op in ops):
@@ -281,14 +352,20 @@ class TrainiumModel(RuntimeModel):
             # The cat moves to the kernel's results: each piece is computed
             # on its operands' pieces, each loaded from its run of its
             # input with the moves behind the cat, and stored to its run of
-            # the result (``split_at_cat``).
-            kernel = load_moves_through_cats(kernel)
-            kernel = split_at_cat(kernel) or kernel
+            # the result (``split_at_cat``).  A cat a transpose reads keeps
+            # the moves behind it (``_transposed_behind``).
+            cats = [op for op in ops if op_name(op) == "cat"]
+            if not any(_transposed_behind(kernel, cat) for cat in cats):
+                kernel = load_moves_through_cats(kernel)
+            moved = split_at_cat(kernel) if split else None
+            split_cat = moved is not None
+            kernel = moved or kernel
             ops = kernel.ops
         arguments = (kernel, self.config)
-        # A cat no split moved is the host's.
-        if any(op_name(op) == "cat" for op in ops):
-            raise CannotFuse("a cat in a Trainium kernel", not_built=True)
+        # A cat no split moved is joined on chip by a kernel of vector ops
+        # or ahead of a matmul (``TrainiumPlanner._join_on_chip``); a conv
+        # or pool kernel leaves it to the host.
+        joined = any(op_name(op) == "cat" for op in ops)
         # The store DMA writes a tile through the permutes behind it, each
         # row a run of the result: a permute moving the last dim would
         # store single elements, which TensorE transposes, not built.
@@ -311,7 +388,16 @@ class TrainiumModel(RuntimeModel):
                 raise NotImplementedError(
                     f"{op}: an outlier CSR is not lowered on Trainium"
                 )
+        if any(is_gemm_op(op) for op in ops):
+            kernel = narrow_to_windows(kernel)
+            ops = kernel.ops
         dense = [op for op in ops if is_gemm_op(op) and not is_depthwise(op)]
+        conv = any(is_conv2d(op) for op in dense)
+        if joined and (conv or is_pooling(ops[0])):
+            raise CannotFuse(
+                "a cat joined on chip in a conv or pool kernel",
+                not_built=True,
+            )
         if any(is_conv2d(op) for op in dense):
             planner = TrainiumConvPlanner(*arguments)
         elif dense:
@@ -325,19 +411,82 @@ class TrainiumModel(RuntimeModel):
         taken = {n for move in planner.load_moves.values() for n in move.nodes}
         taken |= part_windows(kernel.ops)
         taken |= crop_windows(kernel.ops)
+        # A stepped slice riding a matmul's eviction is a stepped window
+        # the eviction reads (``bufferize.gemm._sliced``).
+        if type(planner) is TrainiumMatrixPlanner:
+            # A conv's or a block GEMM's eviction reads no stepped window.
+            taken |= {
+                op
+                for op in planner.riding
+                if op_name(op) == "slice"
+                and get_arg_value(op, 4, "step", 1) != 1
+            }
+        # A stepped slice of a value a vector kernel computes, along its
+        # last dim, read by ops that compute: their instruction reads it
+        # as a stepped window (``writer._windowed``).
+        if isinstance(planner, TrainiumVectorPlanner):
+            taken |= {
+                op
+                for op in kernel.ops
+                if op_name(op) == "slice"
+                and get_arg_value(op, 4, "step", 1) != 1
+                and op.args[0] in kernel.ops
+                and get_arg_value(op, 1, "dim", 0) % len(kernel.shapes[op])
+                == len(kernel.shapes[op]) - 1
+                and all(
+                    computes(user) for user in op.users if user in kernel.ops
+                )
+                and op not in kernel.results
+            }
+        # A slice of the last dim of a kernel input a vector kernel also
+        # reads whole is a window of the input's tile's columns
+        # (``PassPlanner._read_input_slice``).
+        if isinstance(planner, TrainiumVectorPlanner):
+            read_whole = {
+                kernel.input_reads.get(placeholder, placeholder)
+                for placeholder in kernel.inputs
+                if any(
+                    not is_data_move(reader)
+                    for reader in kernel.readers(placeholder)
+                )
+            }
+            taken |= {
+                op
+                for op in kernel.ops
+                if op_name(op) == "slice"
+                and kernel.input_reads.get(op.args[0], op.args[0]) in read_whole
+                and get_arg_value(op, 1, "dim", 0) % len(kernel.shapes[op])
+                == len(kernel.shapes[op]) - 1
+            }
         if any(op_name(op) == "slice" and op not in taken for op in kernel.ops):
             raise CannotFuse(
                 "a slice no load of the kernel takes", not_built=True
             )
+        planner.split_cat = split_cat
         return planner
 
     def interleave_block(self):
-        """Half a matmul's output columns, ``config.moving_free_max`` (a PSUM
-        bank of float32): a stacked linear's slice of the bank holds
-        one block of each of two interleaved parts side by side, so the ops
-        riding its eviction read each part as one run of the bank's columns
-        (``TrainiumMatrixPlanner``)."""
-        return self.config.moving_free_max // 2
+        """The partitions, ``config.partitions`` (128): a stacked linear's
+        parts interleave in blocks of 128 features.  A result with its
+        features on the free axis holds a block of each part side by side
+        in each PSUM bank, which the eviction reads apart with a stepped
+        access pattern; one stored transposed (``"kx"``, its features on
+        the partitions) holds each part's block as one run of the
+        partitions, the two runs of a pair in one PSUM tile
+        (``bufferize.gemm.GemmSteps``), so the ops riding the eviction read
+        both on the same partitions."""
+        return self.config.partitions
+
+    def host_copy_cost(self, node):
+        """What host op ``node`` costs as the host program's moves are
+        priced in ``predicted.json`` (``cost.host``, ``host_copy_moves``):
+        their time at TensorE's clock, and the bytes they move."""
+        moves = host_copy_moves(self, node)
+        seconds = sum(move["s"] for move in moves)
+        return Cost(
+            seconds * NS_PER_S * self.config.frequency,
+            sum(move["bytes"] for move in moves),
+        )
 
     def can_fuse(self, producer, consumer):
         """May two kernels share a group on one NeuronCore, and if not,
@@ -400,12 +549,6 @@ class TrainiumModel(RuntimeModel):
         if not reads_kmajor(node):
             raise NotImplementedError(f"{node}: not lowered on Trainium")
         return TrainiumAttention(node, self, acc_dtype, bool_mask)
-
-    def host_copy_cost(self, nodes):
-        """What host ops ``nodes`` cost as the host program moves their
-        data (``cost.host.host_ops_cost``): a view moves nothing unless a
-        kernel reads it, which is handed a contiguous copy."""
-        return host_ops_cost(self, nodes)
 
     def engine_ns(self, engine, elements, bits):
         """One instruction on ``engine`` over ``elements`` per partition, its
@@ -567,13 +710,21 @@ class TrainiumModel(RuntimeModel):
         return [(rows, cols, spec_bits(spec), count)]
 
     def with_taken_copies(self, cost, node):
-        """``cost`` of kernel ``node`` with the copies it makes of the
-        tensors it stores into without making them (``taken_tensors``):
-        each moved whole at the kernel's start in one HBM-to-HBM
-        ``dma_copy`` of one row, its bytes read and written."""
+        """``cost`` of kernel ``node`` with the copies of the tensors it
+        stores into without making them (``taken_tensors``): a window the
+        kernel returns alone, the program's copy of it into the tensor,
+        priced as the host program's moves are (``move_ns``); any other
+        tensor, moved whole at the kernel's start in one HBM-to-HBM
+        ``dma_copy`` of one row.  Each copy's bytes are read and written."""
         ns = moved = 0
-        for value in taken_tensors(node):
-            copy = [(1, value.numel(), held_bits(value.dtype), 1)]
+        for value, window in taken_tensors(node):
+            bits = held_bits(value.dtype)
+            if window is not None:
+                run = contiguous_run(window)
+                ns += move_ns(self, window.numel(), bits, run)[1]
+                moved += 2 * math.ceil(window.numel() * bits / 8)
+                continue
+            copy = [(1, value.numel(), bits, 1)]
             ns += self.transfer_ns(copy, False)
             moved += 2 * transfer_bytes(copy)
         if not ns:
@@ -622,14 +773,16 @@ class TrainiumModel(RuntimeModel):
             return Counter()
         config = self.config
         (source,) = kernel_pass.in_specs
-        (destination,) = kernel_pass.out_specs
+        # The destination may be a window of a buffer (a joined cat's).
+        buffer, window = window_of(kernel_pass.out_specs[0])
+        destination = window.sizes if window else buffer.tile_sizes
         bits = spec_bits(source)
         *lead, rows, cols = source.tile_sizes
         runs = math.prod(lead) * math.ceil(cols / config.partitions)
         # A matrix the pass reads through views repeating it (a key head
         # for several query heads) is transposed once and copied out to
         # each (``bufferize.gemm.leading_copies``).
-        held = math.prod(destination.tile_sizes[:-2]) / max(1, math.prod(lead))
+        held = math.prod(destination[:-2]) / max(1, math.prod(lead))
         rate = config.fp32_transpose_rate if bits > 16 else 1
         tensor = sum(
             r / rate + config.tensor_overhead_cycles

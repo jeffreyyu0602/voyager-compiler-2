@@ -49,6 +49,9 @@ MS_PER_S = 1e3
 # compiler's kernels (``_inner_steps``), which only ``runtime/check.py``
 # runs.
 INNER_KERNELS_FILE = "inner_kernels.py"
+# The suffix of the name of a window a kernel returns of a tensor it stores
+# into (``_kernel_step``).
+WINDOW = ".window"
 # What the program does to a kernel argument NKI holds in another type
 # (``writer.NL_DTYPES``).
 KERNEL_CASTS = {
@@ -431,7 +434,11 @@ def _kernel_step(model, nodes, config, latest, prefix, label):
             result it was left as, which the kernel reads it as.
         prefix: The function name's prefix.
         label: The step's label: a tensor the kernel stores into and also
-            reads comes back as ``<tensor>@<label>``.
+            reads comes back as ``<tensor>@<label>``, or, when the kernel
+            returns only the window it stores (``KernelWriter.windows``),
+            that window as ``<tensor>@<label>.window`` -- the step's
+            ``windows`` holds its ``[start, stop]`` per dim -- and the
+            tensor once the program copied it in as ``<tensor>@<label>``.
     """
     nodes_by_name = {n.name: n for n in model.graph.nodes}
     # The tensors a step before wrote under another name: a kernel reads
@@ -445,13 +452,25 @@ def _kernel_step(model, nodes, config, latest, prefix, label):
     body = writer.source("kernel")
     name = f"{prefix}_" + hashlib.sha1(body.encode()).hexdigest()[:12]
     reads = [latest.get(n.name, n.name) for n in writer.reads]
-    written = {n.name: f"{n.name}@{label}" for n in writer.written_arguments}
+    written = {
+        n.name: f"{n.name}@{label}" + (WINDOW if n in writer.windows else "")
+        for n in writer.written_arguments
+    }
     writes = [written.get(n.name, n.name) for n in writer.writes]
     step = {"kernel": name, "inputs": reads, "outputs": writes}
     step["partial"] = {}
     step["ops"] = [nodes[0].name, nodes[-1].name]
     step["positions"] = _select_positions(model, nodes, writes, writer)
     step["written"] = {result: b for b, result in written.items()}
+    if writer.windows:
+        step["windows"] = {
+            written[n.name]: [[a, a + size] for a, size in zip(*host)]
+            for n, host in writer.windows.items()
+        }
+        # Each tensor as the program's copy of its window leaves it.
+        step["written"].update(
+            (f"{n.name}@{label}", n.name) for n in writer.windows
+        )
     return writer, step, body.replace("def kernel(", f"def {name}(", 1)
 
 
@@ -567,7 +586,8 @@ def _inner_steps(model, nodes, config, latest, label):
         step["positions"] = [own.get(b, b) for b in step["positions"]]
         step["written"].update((result, b) for b, result in own.items())
         for result, b in step["written"].items():
-            latest[b] = result
+            if result not in step.get("windows", {}):
+                latest[b] = result
         inner.append((step, source))
     return inner
 
@@ -705,8 +725,10 @@ def emit(model, config, flat_args, output_dir, *, install_constants, **_):
             )
             sources[step["kernel"]] = body
             moves.kernel(step["inputs"], writer.reads)
+            windows = step.get("windows", {})
             for b, n in zip(step["outputs"], writer.writes):
-                moves.fresh(b, n)
+                if b not in windows:
+                    moves.fresh(b, n)
             # Only the references' check reads the inner kernels.
             inner = (
                 _inner_steps(model, item, config, latest, f"{len(steps)}")
@@ -723,7 +745,6 @@ def emit(model, config, flat_args, output_dir, *, install_constants, **_):
                 step["inputs"],
                 step["outputs"],
             )
-            written = {b: result for result, b in step["written"].items()}
             args = ", ".join(
                 f"t[{b!r}]{_kernel_cast(n)}"
                 for b, n in zip(reads, writer.reads)
@@ -742,14 +763,20 @@ def emit(model, config, flat_args, output_dir, *, install_constants, **_):
                 for b, n in zip(writes, writer.writes)
                 if n.value.dim() == 0
             )
-            line += "".join(
-                f"; t[{b!r}].copy_(t[{result!r}])"
-                for b, result in written.items()
-            )
-            for b, result in written.items():
+            for result, b in step["written"].items():
                 aliases[result] = b
+                if result in windows:
+                    # Priced in the kernel's cost (``with_taken_copies``).
+                    index = ", ".join(f"{a}:{z}" for a, z in windows[result])
+                    line += f"; t[{b!r}][{index}].copy_(t[{result!r}])"
+                    continue
+                if result in writes:
+                    line += f"; t[{b!r}].copy_(t[{result!r}])"
+                    moves.written_back(b, result)
+                else:
+                    line += f"; t[{result!r}] = t[{b!r}]"
+                    moves.alias(result, b)
                 latest[b] = result
-                moves.written_back(b, result)
         steps.append(step)
         lines.append(line)
     with open(os.path.join(output_dir, "kernels.py"), "w") as f:
@@ -760,7 +787,17 @@ def emit(model, config, flat_args, output_dir, *, install_constants, **_):
             f.write(_kernels_source(inner_sources))
     (output,) = [n for n in model.graph.nodes if n.op == "output"]
     outputs = [n.name for n in output.args[0]]
-    statements = [(s["inputs"], s["outputs"], x) for s, x in zip(steps, lines)]
+    moves.returned(outputs)
+    # A step's writes: its results and the names it gives the tensors it
+    # stores into.
+    statements = [
+        (
+            s["inputs"],
+            list(dict.fromkeys(s["outputs"] + [*s.get("written", ())])),
+            x,
+        )
+        for s, x in zip(steps, lines)
+    ]
     with open(os.path.join(output_dir, "program.py"), "w") as f:
         f.write(program_source(statements, outputs, [], set()))
     hbm = [
@@ -773,6 +810,9 @@ def emit(model, config, flat_args, output_dir, *, install_constants, **_):
     shapes = {n.name: list(n.value.shape) for n in hbm}
     for result, b in aliases.items():
         dtypes[result], shapes[result] = dtypes[b], shapes[b]
+    for step in steps + [c for s in steps for c in s.get("inner", ())]:
+        for result, window in step.get("windows", {}).items():
+            shapes[result] = [z - a for a, z in window]
     manifest = {
         "inputs": [n.name for n in model.graph.nodes if n.op == "placeholder"],
         "params": [

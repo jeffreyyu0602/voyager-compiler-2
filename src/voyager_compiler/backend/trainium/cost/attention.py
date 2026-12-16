@@ -250,14 +250,14 @@ def spans(width, size):
     return [(lo, min(size, width - lo)) for lo in range(0, width, size)]
 
 
-def moves_last_dim(operand) -> bool:
-    """Whether the data moves an attention in a kernel's graph
+def load_order(operand):
+    """The order the data moves an attention in a kernel's graph
     (``read_kernel``, a graph of no module) reads ``operand`` through (the
-    chain from a kernel input, ``attention_loads``) put another dim of the
-    input last: its load then moves single elements.  A bare attention's
-    operand is loaded as it is."""
+    chain from a kernel input, ``attention_loads``) put the input's dims
+    in: dim ``i`` of the operand holds dim ``order[i]`` of the input.
+    ``None`` for a bare attention's operand, loaded as it is."""
     if operand.graph.owning_module is not None:
-        return False
+        return None
     node, chain = operand, []
     while node.op == "call_function":
         chain.insert(0, node)
@@ -266,7 +266,25 @@ def moves_last_dim(operand) -> bool:
     for move in chain:
         if op_name(move) in PERMUTE_OP_NAMES:
             order = [order[d] for d in permutation(move, len(order))]
-    return order[-1] != len(order) - 1
+    return order
+
+
+def transposed_load(order) -> bool:
+    """Whether a load through ``order`` (``load_order``) swaps the input's
+    last dim into the tile's second last, its last the input's rows: the
+    tile as stored, rows of the input's last dim, lands in a staging tile
+    by DMA and TensorE transposes it into place (a token-major query or key
+    read as ``Qᵀ`` / ``Kᵀ``)."""
+    if order is None:
+        return False
+    last = len(order) - 1
+    return order[-2] == last and order[-1] != last
+
+
+def element_load(order) -> bool:
+    """Whether a load through ``order`` (``load_order``) puts another dim
+    of the input last: it moves single elements."""
+    return order is not None and order[-1] != len(order) - 1
 
 
 class TrainiumAttention(OpModel):
@@ -286,7 +304,10 @@ class TrainiumAttention(OpModel):
     into PSUM tiles of half a bank, each copied into Pᵀ on VectorE, P·V
     into PSUM, and on VectorE the output: ``o = pv`` at the first tile,
     ``o = o·alpha + pv`` past it, and at the last ``o / l`` into the
-    output tile (``pv / l`` from PSUM for a block of one key tile).  An
+    output tile (``pv / l`` from PSUM for a block of one key tile).  A
+    token-major query or key read through moves is loaded as stored and
+    transposed on TensorE (``transposed_load``): a query tile's at its
+    first unit, a key head's spread over the iterations.  An
     output stored transposed is transposed on TensorE a 128-row block at a
     time and copied out of PSUM on VectorE; a one-token query (a decode
     step's, not ``query_kmajor``) is loaded as rows and transposed
@@ -339,9 +360,19 @@ class TrainiumAttention(OpModel):
         self.vector_mask = bool(self.mask_bits) and not self.mask_on_tensor
         self.query_kmajor = query_kmajor(node)
         self.transposed_output = writes_transposed(node)
-        # The operands whose loads move single elements (``moves_last_dim``).
+        orders = [load_order(operand) for operand in (query, key, value)]
+        # The query and key loaded as stored and transposed on TensorE
+        # (``transposed_load``), the key only beside a query of its type,
+        # which shares its PSUM box; a one-token query is loaded as rows.
+        q_staged = transposed_load(orders[0]) and self.sq > 1
+        k_staged = transposed_load(orders[1]) and (
+            not q_staged or query.value.dtype == key.value.dtype
+        )
+        self.staged = (q_staged, k_staged)
+        # The operands whose loads move single elements (``element_load``).
         self.element_loads = tuple(
-            moves_last_dim(operand) for operand in (query, key, value)
+            element_load(order) and not staged
+            for order, staged in zip(orders, (*self.staged, False))
         )
         self.dtypes = (
             query.value.dtype,
@@ -379,7 +410,11 @@ class TrainiumAttention(OpModel):
         transposed its rows (``out``) and ``out_t`` per query-tile parity.
         In PSUM: per unit parity the scores (``s_psum``, a slot per bank),
         P's transposes (``pt_psum``) and P·V (``pv``); Oᵀ (``out_t_psum``);
-        and a one-token query's Qᵀ per query-tile parity (``q_t_psum``)."""
+        and a one-token query's Qᵀ per query-tile parity (``q_t_psum``).
+        A query or key loaded as stored (``transposed_load``) lands in its
+        staging tile (``q_stage`` ``[1, 1, tq, head_dim]``, ``k_stage``
+        ``[1, 1, skv, head_dim]``) and is transposed through two tiles of
+        half a bank (``stage_psum``)."""
         config = self.model.config
         tq, tkv = tiling.tile_sizes
         d, skv = self.head_dim, self.skv
@@ -440,6 +475,17 @@ class TrainiumAttention(OpModel):
                 ("q_rows", (1, tq, 1, d), q_dtype, q_bits, 1, SRAM),
                 ("q_t_psum", (d, tq), q_dtype, q_bits, 2, LOCAL),
             ]
+        q_staged, k_staged = self.staged
+        if q_staged:
+            buffers.append(("q_stage", (1, 1, tq, d), q_dtype, q_bits, 1, SRAM))
+        if k_staged:
+            shape = (1, 1, skv, d)
+            buffers.append(("k_stage", shape, k_dtype, k_bits, 1, SRAM))
+        if q_staged or k_staged:
+            dtype, bits = (q_dtype, q_bits) if q_staged else (k_dtype, k_bits)
+            width = half_bank_blocks(config, bits) * PARTITIONS
+            shape = (PARTITIONS, width)
+            buffers.append(("stage_psum", shape, dtype, bits, 2, LOCAL))
         return tuple(buffers)
 
     def _group_keys(self):
@@ -517,8 +563,9 @@ class TrainiumAttention(OpModel):
             # alpha on ScalarE and the running sum on VectorE.
             busy["scalar"] += ns("scalar", 1)
             busy[ALU_ENGINE] += ns(ALU_ENGINE, 1)
-        if unit.tile_first and not self.query_kmajor:
-            # The one-token query's rows transposed, copied out of PSUM.
+        if unit.tile_first and (not self.query_kmajor or self.staged[0]):
+            # The one-token query's rows, or a query loaded as stored,
+            # transposed, copied out of PSUM.
             busy["tensor"] += tensor_ns([rows] * walk.row_blocks * head_runs)
             busy[ALU_ENGINE] += ns(ALU_ENGINE, walk.tq, q_bits)
         back = products + copies + output
@@ -556,10 +603,27 @@ class TrainiumAttention(OpModel):
         *_, back = self._unit_busy(walk, walk.units[-1])
 
         kv_heads = math.prod(tiling.grid[:-2])
+        if self.staged[1]:
+            # Each key head loaded as stored, transposed and copied out of
+            # PSUM once, the work spread over the iterations.
+            head_runs = math.ceil(d / PARTITIONS)
+            blocks = math.ceil(skv / PARTITIONS) * head_runs
+            overhead = config.tensor_overhead_cycles
+            transposes = blocks * (PARTITIONS + overhead) / config.frequency
+            copies = head_runs * model.engine_ns(ALU_ENGINE, skv, k_bits)
+            head_ns = max(transposes, copies)
+            iteration += head_ns * kv_heads / walk.iterations
         moves = [
             ((d, tq) if self.transposed_output else (tq, d), out_bits),
-            ((d, tq) if self.query_kmajor else (tq, d), q_bits),
-            ((d, skv), k_bits),
+            (
+                (
+                    (d, tq)
+                    if self.query_kmajor and not self.staged[0]
+                    else (tq, d)
+                ),
+                q_bits,
+            ),
+            ((skv, d) if self.staged[1] else (d, skv), k_bits),
             ((skv, d), v_bits),
         ]
         counts = [walk.tiles, walk.tiles, kv_heads, kv_heads]

@@ -45,7 +45,10 @@ with the others one at a time through these checks.
 
 1. **Cycle.** No path leaves the group and comes back.
 2. **Stored weight.** A weight that an earlier program of the set already stores
-   is not stacked again.
+   is not stacked again. Linears whose weights are windows of a stack an earlier
+   program stores stack when the windows form one run of it in the new stack's
+   order (a decode's gate and up after the prefill stacked them): the new stack
+   reads that run.
 3. **Membership.** The backend's `can_fuse` allows the pair. The group holds at
    most one matrix op; stacked linears count as one. A reduction to one value is
    read by nothing inside the group.
@@ -357,11 +360,14 @@ may stack; any other dequantize stays whole.
   codebooks by position).
 - **Sibling stacking.** Linears that read one activation the same way, with one
   weight dtype, scale dtype and codebook, become one GEMM over stacked weights,
-  on a backend with an `interleave_block` (Voyager). When their results combine
-  elementwise (gate and up), the weights interleave in blocks of the backend's
-  block, rounded to whole scale blocks; otherwise they stack one after another
-  (q, k, v). Linears on two units never stack. The stack is judged by the merge
-  rule as a trial, and the graph is rewritten only when it passes.
+  on a backend with an `interleave_block` (Voyager). One activation means one
+  value: two copies of one move that the linears' loads took apart count as one.
+  When their results combine elementwise (gate and up), the weights interleave
+  in blocks of the backend's block, rounded to whole scale blocks, along the
+  results' feature dim (the last, or the second last for a result stored
+  transposed); otherwise they stack one after another (q, k, v). Linears on two
+  units never stack. The stack is judged by the merge rule as a trial, and the
+  graph is rewritten only when it passes.
 - **A linear read in parts stacks as its parts.** A linear whose result is read
   only through slices of its features, of equal widths one after another, whose
   readers combine them elementwise (`a, b = linear(x).chunk(2, -1)`, GeGLU and

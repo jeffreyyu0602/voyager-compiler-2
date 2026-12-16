@@ -57,7 +57,7 @@ from .bufferize import (
 from .decompositions import DECOMPOSITIONS
 from .emit import emit
 from .hardware import HOISTED_SBUF, PARTITIONS, is_depthwise, unit_of
-from .layout import transform_layouts
+from .layout import dim_order_relation, transform_layouts
 from .model import TrainiumModel
 from .ops import BLOCK_GEMM, SDPA_KMAJOR
 from .plan.index import GATHERS
@@ -261,6 +261,7 @@ class TrainiumConfig(AcceleratorConfig):
             ),
             reads_stepped_last_dim=False,
             transposing_weight_loads=False,
+            dim_order_relation=dim_order_relation,
         )
 
 

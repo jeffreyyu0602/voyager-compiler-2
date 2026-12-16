@@ -82,6 +82,7 @@ from ..cost.attention import (
 )
 from ..hardware import PARTITIONS
 from ..ops import EXP_SUM, SELECT_MAX
+from .gemm import transpose_through
 from .layouts import REPLICATED, ROWS, instruction, layout, stamp_layouts
 
 voyager = torch.ops.voyager
@@ -94,6 +95,10 @@ KMAJOR_MATMUL = torch.ops.quantized_ops.matmul.default
 # The engines the ALU passes and the bias run on, as NKI names them.
 ALU = f"{ALU_ENGINE}_engine"
 BIAS = f"{BIAS_ENGINE}_engine"
+# The staging tile of each operand loaded as stored and transposed on
+# TensorE (``cost.attention.transposed_load``), and the turn its transposes
+# start on in the PSUM box they share.
+STAGES = {"query": ("q_stage", 0), "key": ("k_stage", 1)}
 
 
 def _matmul(stationary, moving):
@@ -233,31 +238,51 @@ class TrainiumFlashAttention(torch.nn.Module):
                 allocs[role] = voyager.alloc(list(shape), dtype, space, slots)
         return allocs
 
-    def _load(self, name, src, dst, offsets):
+    def _load(self, b, name, src, dst, offsets):
         """DMA the block of operand ``name`` at ``offsets`` -- ``[0, head,
         row, column]``, the batch's heads counted one after another --
-        from ``src`` into ``dst``.  An operand read through data moves
-        (``moves``) is loaded from the kernel input the moves read: the
-        block's offsets, in the operand's ``[batch, head, row, column]``,
-        each go to the input dim the moves' permutation puts there, the
-        tile lands through that permutation, a pad among the moves pads
-        the block, and a window shifts the offsets (a stepped one is a
-        ``voyager.subview`` of the input)."""
+        from ``src`` into ``dst``, of the buffers ``b``.  An operand read
+        through data moves (``moves``) is loaded from the kernel input the
+        moves read: the block's offsets, in the operand's ``[batch, head,
+        row, column]``, each go to the input dim the moves' permutation
+        puts there, the tile lands through that permutation, a pad among
+        the moves pads the block, and a window shifts the offsets (a
+        stepped one is a ``voyager.subview`` of the input).  One the tiling
+        stages (``STAGES``) lands as stored, its last two dims swapped
+        back, in its staging tile, and TensorE transposes it into ``dst``
+        (``transpose_through``)."""
         move = self.moves.get(name)
         if move is None:
             voyager.async_load(src, dst, offsets)
             return
+        role, turn = STAGES.get(name, (None, 0))
+        if role not in b:
+            self._moved_load(move, name, src, dst, offsets, swap=False)
+            return
+        stage = get_slot(b[role], 0)
+        swapped = [*offsets[:-2], offsets[-1], offsets[-2]]
+        self._moved_load(move, name, src, stage, swapped, swap=True)
+        transpose_through(stage, dst, b["stage_psum"], turn)
+
+    def _moved_load(self, move, name, src, dst, offsets, swap):
+        """``_load``'s DMA of operand ``name`` read through ``move``, its
+        tile's last two dims swapped when ``swap``."""
         _, head, *rest = offsets
         heads = self.heads[name]
         moved = [head // heads, head % heads, *rest]
-        order = move.permutation or tuple(range(len(moved)))
+        order = list(move.permutation or range(len(moved)))
+        pad = list(move.pad) if move.pad is not None else None
+        if swap:
+            order[-2:] = order[:-3:-1]
+            if pad is not None:
+                pad[-2:] = pad[:-3:-1]
         stored = [0] * len(moved)
         for dim, offset in zip(order, moved):
             stored[dim] = offset
         padding, value = None, None
-        if move.pad is not None:
+        if pad is not None:
             padding = [0] * len(moved)
-            for dim, before in zip(order, move.pad):
+            for dim, before in zip(order, pad):
                 padding[dim] = before
             value = move.pad_value
         if move.region is not None:
@@ -268,7 +293,7 @@ class TrainiumFlashAttention(torch.nn.Module):
                 src = voyager.subview(
                     src, list(start), list(sizes), list(steps)
                 )
-        permutation = list(order) if list(order) != sorted(order) else None
+        permutation = order if order != sorted(order) else None
         lead = len(moved) - dst.dim()
         voyager.async_load(
             src,
@@ -308,7 +333,7 @@ class TrainiumFlashAttention(torch.nn.Module):
             )
         if not self.one_token:
             self._load(
-                "query", q, get_slot(b["q"], slot), [0, head, 0, q_start]
+                b, "query", q, get_slot(b["q"], slot), [0, head, 0, q_start]
             )
             return 0
         rows = get_slot(b["q_rows"], 0)
@@ -340,8 +365,8 @@ class TrainiumFlashAttention(torch.nn.Module):
     def _load_heads(self, b, k, v, head_kv):
         """Key / value head ``head_kv``'s ``Kᵀ`` and ``V`` into its slots."""
         slot = head_kv % 2
-        self._load("key", k, get_slot(b["k"], slot), [0, head_kv, 0, 0])
-        self._load("value", v, get_slot(b["v"], slot), [0, head_kv, 0, 0])
+        self._load(b, "key", k, get_slot(b["k"], slot), [0, head_kv, 0, 0])
+        self._load(b, "value", v, get_slot(b["v"], slot), [0, head_kv, 0, 0])
         return 0
 
     def _scores(self, b, it, u, unit):
