@@ -398,7 +398,8 @@ def check_program(directory, kernels, manifest, tensors):
     latest = {}
     for step in manifest["steps"]:
         for result, name in step.get("written", {}).items():
-            latest[name] = result
+            if result not in step.get("windows", {}):
+                latest[name] = result
     positions = {b for s in manifest["steps"] for b in s.get("positions", ())}
     for value, name in zip(got, manifest["outputs"]):
         reference = latest.get(name, name)

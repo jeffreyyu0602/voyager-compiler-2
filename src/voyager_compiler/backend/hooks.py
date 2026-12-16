@@ -150,6 +150,13 @@ class Backend:
             transposes it (``decide_stored_layouts``); False for a target
             whose transposing load costs every call, where each GEMM reads
             a copy of the weight stored in its own form.
+        dim_order_relation: How an op of the target's own library relates
+            the dim orders of its operands and result
+            (``reorder_stepped_reads``): ``(node, key, order)`` -> the order
+            each operand (by key) and the result (``dim_order.RESULT``)
+            must hold when operand or result ``key`` holds ``order``, or
+            None when the op takes no order there; ``None`` for a target
+            with no such op.
     """
 
     builders: tuple[BuilderRule, ...]
@@ -166,3 +173,4 @@ class Backend:
     transform: Optional[Callable[[GraphModule], None]] = None
     reads_stepped_last_dim: bool = True
     transposing_weight_loads: bool = True
+    dim_order_relation: Optional[Callable] = None

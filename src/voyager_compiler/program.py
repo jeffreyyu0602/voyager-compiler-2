@@ -896,9 +896,12 @@ class Program(nn.Module):
         config = self.config
         if config is None or config.pe_array_size is None:
             return {}
-        if config.backend().reads_stepped_last_dim:
+        backend = config.backend()
+        if backend.reads_stepped_last_dim:
             return {}
-        return reorder_stepped_reads(graphs, decided)
+        return reorder_stepped_reads(
+            graphs, decided, backend.dim_order_relation
+        )
 
     def _transposing_loads(self) -> bool:
         """Whether the target's GEMM loads may transpose a stored weight

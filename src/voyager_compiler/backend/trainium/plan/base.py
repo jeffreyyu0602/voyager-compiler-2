@@ -584,6 +584,146 @@ class TrainiumPlanner(PassPlanner):
         # The blocks of the tile read are written before all are read.
         draft.in_place = False
 
+    def _join_on_chip(self, cat, drafts, tile):
+        """Join ``cat`` in its own buffer: each piece a pass computes is
+        written into its run of the joined dim (``Draft.windows``), and
+        each piece from outside the kernel -- an input, or a value its load
+        moves -- is loaded into its run by the first pass that reads the
+        cat (``Draft.loads``).  The tile holds the joined dim whole
+        (``grid_limits``), so a piece's run is the same on every step.
+
+        Raises:
+            CannotFuse: ``tile`` cuts the joined dim; the cat joins a dim
+                of rows where a piece a pass computes starts off a block of
+                the partitions (``_rows_join_written``); a piece is
+                passed whole, read by another op, joined twice or written
+                beside another piece by one pass; or no pass reads the cat
+                to carry the loads; or a piece's pass reads a value
+                written after the cat's first reader
+                (``_write_pieces_first``).  None is built.
+        """
+        kernel = self.kernel
+        rank = len(kernel.shapes[cat])
+        dim = get_arg_value(cat, 1, "dim", 0) % rank
+        pieces = cat.args[0]
+        held = self.tile_of(cat, tile)
+        if held[dim] != kernel.shapes[cat][dim]:
+            raise CannotFuse(
+                f"a tile cutting the dim {cat.name} joins; a piece's window "
+                "moving with the grid is not built",
+                not_built=True,
+            )
+        if dim != rank - 1 and not self._rows_join_written(cat, dim, held):
+            raise CannotFuse(
+                f"{cat.name} joins a dim of rows on chip from a piece it "
+                "computes off a block of the partitions",
+                not_built=True,
+            )
+        writers = {
+            value: draft
+            for draft in drafts
+            for value, kept in draft.writes
+            if value is kept
+        }
+        outside, start = [], 0
+        for piece in pieces:
+            offsets = [0] * rank
+            offsets[dim] = start
+            window = (tuple(offsets), tuple(self.tile_of(piece, tile)))
+            start += kernel.shapes[piece][dim]
+            if piece in kernel.whole or pieces.count(piece) > 1:
+                raise CannotFuse(
+                    f"{cat.name} joins {piece.name} whole or twice",
+                    not_built=True,
+                )
+            if piece.op == "placeholder" or piece in self.load_moves:
+                outside.append((piece, window))
+                continue
+            draft = writers.get(piece)
+            if (
+                draft is None
+                or kernel.readers(piece) != [cat]
+                or piece in kernel.results
+                or cat in draft.windows
+            ):
+                raise CannotFuse(
+                    f"{piece.name}, a piece of {cat.name}, is read beside "
+                    "the cat or written beside another piece",
+                    not_built=True,
+                )
+            draft.writes = [
+                (value, cat if value is piece else kept)
+                for value, kept in draft.writes
+            ]
+            draft.windows[cat] = window
+            # The window is part of the cat's buffer, never what it reads.
+            draft.in_place = False
+        self._write_pieces_first(cat, drafts)
+        if not outside:
+            return
+        carrier = next((d for d in drafts if cat in d.reads), None)
+        if carrier is None:
+            raise CannotFuse(
+                f"no pass reads {cat.name} to load its pieces into it",
+                not_built=True,
+            )
+        for piece, window in outside:
+            carrier.loads.append((piece, cat, window))
+
+    def _write_pieces_first(self, cat, drafts):
+        """Move each pass writing a piece of ``cat`` (``Draft.windows``)
+        ahead of the first pass reading the cat: ``instruction_drafts``
+        orders passes by the ops it is given, which leave the cat out, so a
+        piece no op among them reads -- a cast, a pass of its own -- comes
+        last.
+
+        Raises:
+            CannotFuse: Such a pass reads a value a pass it moves ahead of
+                writes.
+        """
+        first = next((i for i, d in enumerate(drafts) if cat in d.reads), None)
+        if first is None:
+            return
+        late = [d for d in drafts[first:] if cat in d.windows]
+        if not late:
+            return
+        passed, moved = set(), []
+        for draft in drafts[first:]:
+            if draft in late:
+                if passed & set(draft.reads):
+                    raise CannotFuse(
+                        f"a piece of {cat.name} reading a value written "
+                        "after the cat's first reader",
+                        not_built=True,
+                    )
+                continue
+            passed |= {value for pair in draft.writes for value in pair}
+            moved.append(draft)
+        drafts[first:] = late + moved
+
+    def _rows_join_written(self, cat, dim, held):
+        """Whether each piece of ``cat`` a pass computes, joined along
+        ``dim``, a dim of its tile ``held``'s rows, starts on the first
+        partition of a block of 128 rows: the writer writes an instruction's
+        result on the partitions of its operands, each value's tile from
+        partition 0, so a piece starting inside a block would move rows
+        across the partitions, which no pass builds; a piece a DMA loads may
+        start on any.  The tile holds one element of every dim ahead of
+        ``dim``, so each piece is one run of rows."""
+        if math.prod(held[:dim]) != 1:
+            return False
+        kernel = self.kernel
+        below = math.prod(held[dim + 1 : -1])
+        start = 0
+        for piece in cat.args[0]:
+            computed = (
+                piece.op != "placeholder" and piece not in self.load_moves
+            )
+            if computed and start * below % PARTITIONS:
+                return False
+            start += kernel.shapes[piece][dim]
+        return True
+
     def _made(self, group):
         """The values the ops of ``group`` make."""
         return {value for op in group for value in self.kernel.values_of(op)}

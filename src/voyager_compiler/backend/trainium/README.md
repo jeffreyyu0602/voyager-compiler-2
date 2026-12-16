@@ -154,9 +154,15 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
   tensors a host statement of `program.py` (a window of an HBM tensor a
   view of it, a store into one a copy, an allocation alone an empty
   tensor). An int64 is handed to a kernel as int32 and a boolean as a
-  byte. A kernel storing into a tensor it takes (or into a window of one)
-  copies the tensor in at its start, returns the copy, and the program
-  copies it back into the tensor; later kernels read the returned copy.
+  byte. A kernel storing into a tensor it takes through one window the
+  program hands it (a KV cache's rows a prefill writes) returns only that
+  window, which the program copies into the tensor, when the loop storing
+  it loads nothing of the window and every later access of the tensor is
+  inside the window (read from the returned window) or apart from it (read
+  from the tensor). Any other
+  kernel storing into a tensor it takes copies the tensor in at its start,
+  returns the copy, and the program copies it back. Later kernels read the
+  tensor as the copy leaves it.
 - **The kernel is plain NKI.** neuronx-cc's NKI frontend takes a subset
   of Python, so the writer works out every access pattern as it writes
   the kernel: a value known only at run time (a loop's step, a window's
@@ -261,17 +267,24 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
   writing into a slot of the regions its planner declared, held while a
   later op reads it. A view, or a cast that keeps values (between floats,
   or widening), computes nothing: the next instruction reads through it.
-  A scalar in HBM is loaded onto every partition once, into a column of
-  its own, before the kernel's first loop reading it; a column not in
-  float32 is copied into one first. A chain whose leading dims would cut
+  A one-element float constant no program writes (a per-tensor FP8
+  scale) is an immediate of each instruction reading it. Any other scalar
+  in HBM is loaded onto every partition once, into a column of its own,
+  before the kernel's first loop reading it; a column not in float32 is
+  copied into one first. A chain whose leading dims would cut
   a run of rows where no engine may start runs over its rows flattened.
-- **Stacked linears.** Sibling linears whose results combine elementwise
-  (gate and up) stack into one GEMM, their output features interleaved in
-  blocks of half a PSUM bank (`TrainiumModel.interleave_block`, 256), so
-  each bank a matmul writes holds one block of each part: its eviction
-  runs the combining ops on the bank's two runs of 256 columns, and each
-  part's tile lies with its rows on the partitions and its blocks beside
-  them. More than two interleaved parts are not built.
+- **Stacked linears.** Sibling linears stack into one GEMM. Parts one
+  after another (q, k, v) each run their own ops as their columns (or runs
+  of rows) are evicted; a tile cutting the stack's features holds a share
+  of each part side by side, its weight gathered from every part in one
+  DMA each. Parts whose results combine elementwise (gate and up)
+  interleave in blocks of 128 features (`TrainiumModel.interleave_block`):
+  with the features on the free axis each PSUM bank holds a block of each,
+  which the eviction reads apart with stepped access patterns; with the
+  features on the partitions (a K-major result) each block is one run of
+  the partitions, and the two runs of a pair are written into one PSUM
+  tile and evicted together, so the combining ops read both on the same
+  partitions.
 - **Broadcast epilogues.** An op behind a matmul may read its result
   broadcast along a new dim (hyper-connections' `post[..., 4, 1] *
   out[..., None, :]`): the kernel runs over the larger shape, its tiles

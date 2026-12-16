@@ -52,6 +52,7 @@ from .bufferize.layouts import (
     instruction_of,
 )
 from .hardware import (
+    IMMEDIATE,
     SELECT_WIDTH,
     SELECTS,
     computes,
@@ -328,6 +329,7 @@ def _tile_order(view, order, strides):
     Raises:
         NotImplementedError: ``view`` has another rank than ``order``.
     """
+    view.unstepped()
     if len(view.dims) != len(order):
         raise NotImplementedError(
             f"{view.tile.var}: a window {view.shape} landed through {order}"
@@ -370,24 +372,38 @@ def _keeps_value(before, after):
 
 def _windowed(node, source):
     """Slice ``node`` of the on-chip view ``source``: its window of
-    ``source``.
+    ``source``, stepping (``View.step``) for a slice with a step along the
+    tile's last dim.
 
     Raises:
-        NotImplementedError: The slice steps.
+        NotImplementedError: The slice steps along another dim than the
+            tile's last, of a window that steps already, or of a tile cut
+            across the partitions.
     """
     shape = source.shape
     arguments = list(node.args[1:])
     defaults = [0, None, None, 1]
     dim, start, end, step = arguments + defaults[len(arguments) :]
-    if step != 1:
-        raise NotImplementedError(f"{node.name}: a slice with a step")
     dim %= len(shape)
     start = start or 0
     end = shape[dim] if end is None else min(end, shape[dim])
     offsets = [0] * len(shape)
     sizes = list(shape)
-    offsets[dim], sizes[dim] = start, end - start
-    return subview(source, offsets, sizes)
+    offsets[dim], sizes[dim] = start, max(0, -(-(end - start) // step))
+    window = subview(source, offsets, sizes)
+    if step == 1:
+        return window
+    if (
+        source.dims[dim] != len(source.tile.shape) - 1
+        or source.step != 1
+        or source.tile.spread
+    ):
+        raise NotImplementedError(
+            f"{node.name}: a slice with a step of a tile dim other than "
+            "its last, or of a stepped window"
+        )
+    window.step = step
+    return window
 
 
 class Permuted:
@@ -483,6 +499,36 @@ def _widened(access, cols):
     columns wide, stepping 0 along them."""
     head, tail = access.rsplit("[1, 1]]", 1)
     return f"{head}[0, {cols}]]{tail}"
+
+
+def _spread_window(view):
+    """``(start, width, row, rows)`` of ``view``, a window of the columns of
+    a tile cut across the partitions whose partitions each hold whole rows:
+    its first column and width, the tile's row length and the rows each
+    partition holds; ``None`` for a whole slot.
+
+    Raises:
+        NotImplementedError: The window is no window of whole rows'
+            columns, or the partitions do not hold whole rows.
+    """
+    if view.whole():
+        return None
+    tile = view.tile
+    shape, last = tile.shape, len(tile.shape) - 1
+    row = shape[-1]
+    start = view.starts[last]
+    if (
+        view.step != 1
+        or not isinstance(start, int)
+        or tile.free % row
+        or any(view.starts[d] != 0 for d in range(last))
+        or tuple(view.sizes[:last]) != tuple(shape[:last])
+    ):
+        raise NotImplementedError(
+            f"{tile.var}: part of a tile cut across the partitions other "
+            "than a window of its rows' columns"
+        )
+    return start, view.sizes[last], row, tile.free // row
 
 
 def _pieces(n, size):
@@ -726,10 +772,53 @@ class HbmWindow:
     tensor's elements there.  ``dims`` is, for a window the program also
     regroups by unit dims, the tensor's dim each dim of the kernel's value
     is (``None`` for a unit dim the tensor's window does not have); ``None``
-    when the value has the tensor's dims."""
+    when the value has the tensor's dims.  A window within a host window of
+    an argument (a host ``voyager.subview``) names it in ``host``, ``(starts,
+    sizes)`` in the tensor's dims, its own start from the host window's in
+    ``inner``; ``host`` is ``None`` for any other."""
 
-    def __init__(self, tensor, starts, dims=None):
+    def __init__(self, tensor, starts, dims=None, host=None, inner=None):
         self.tensor, self.starts, self.dims = tensor, starts, dims
+        self.host, self.inner = host, inner
+
+
+class StoredWindow:
+    """The result a kernel stores host window ``host`` (``HbmWindow.host``)
+    of an argument into: ``result``, an ``Hbm`` of the window's shape;
+    ``loops``, the loops open at the first store into it."""
+
+    def __init__(self, host, result, loops):
+        self.host, self.result, self.loops = host, result, loops
+
+
+class SharedWindow(Exception):
+    """A kernel accesses argument ``node``, which it stores into through
+    one host window, otherwise than ``KernelWriter._retarget`` allows: it is
+    written again with ``node`` copied whole."""
+
+    def __init__(self, node):
+        super().__init__(node.name)
+        self.node = node
+
+
+def _within(inner, outer):
+    """Whether host window ``inner`` lies inside ``outer`` (``(starts,
+    sizes)`` each)."""
+    return all(
+        o <= i and i + n <= o + m
+        for i, n, o, m in zip(inner[0], inner[1], outer[0], outer[1])
+    )
+
+
+def _apart(one, other):
+    """Whether host windows ``one`` and ``other`` share no element; a
+    ``None`` window, the whole tensor, shares one with any."""
+    if one is None:
+        return False
+    return any(
+        a + n <= b or b + m <= a
+        for a, n, b, m in zip(one[0], one[1], other[0], other[1])
+    )
 
 
 # The host views that only add or drop dims of one element.
@@ -790,32 +879,72 @@ class View:
     expressions) and ``sizes`` per dim of the tile's shape, ``dims`` the
     tile dim each dim of the view is (a squeezed dim is dropped; ``None`` a
     unit dim the tile has not), ``slotted`` when the view still holds every
-    slot, its slot dim leading."""
+    slot, its slot dim leading.  ``step`` is the elements between two the
+    window reads along the tile's last dim (a slice with a step): its size
+    there counts the elements read, its start the first."""
 
-    def __init__(self, tile, slot, starts, sizes, dims, slotted=False):
+    def __init__(self, tile, slot, starts, sizes, dims, slotted=False, step=1):
         self.tile, self.slot = tile, slot
         self.starts, self.sizes = tuple(starts), tuple(sizes)
         self.dims, self.slotted = tuple(dims), slotted
+        self.step = step
+
+    def unstepped(self):
+        """The view, which a reader of unit-step windows alone takes.
+
+        Raises:
+            NotImplementedError: The view steps along the tile's last dim.
+        """
+        if self.step != 1:
+            raise NotImplementedError(
+                f"{self.tile.var}: a window stepping by {self.step} read "
+                "where only unit-step windows are built"
+            )
+        return self
 
     @property
     def shape(self):
         return tuple(1 if d is None else self.sizes[d] for d in self.dims)
 
+    def walks_columns(self):
+        """Whether an access pattern reads the view's columns by a walk of
+        its column dims (``column_walk``) rather than as one run: it steps,
+        or it cuts a column dim beside another longer than one (a head's
+        half of each of several heads, ``[rows, heads, half]`` of ``[rows,
+        heads, head]``)."""
+        if self.step != 1:
+            return True
+        shape, sizes = self.tile.shape, self.sizes
+        inner = False
+        for d in range(self.tile.lead, len(shape)):
+            if inner and sizes[d] != shape[d]:
+                return True
+            inner = inner or sizes[d] > 1
+        return False
+
     def whole(self):
         """Whether the view is all of its slot."""
-        return all(s == 0 for s in self.starts) and (
-            self.sizes == self.tile.shape
+        return (
+            self.step == 1
+            and all(s == 0 for s in self.starts)
+            and self.sizes == self.tile.shape
         )
 
-    def span(self):
+    def span(self, stepped=False):
         """``(row, rows, col, cols)`` of the window in the tile's rows and
-        columns, ``row`` and ``col`` ints or expressions.
+        columns, ``row`` and ``col`` ints or expressions; for a view whose
+        columns an access pattern walks (``walks_columns``), which a caller
+        ``stepped`` reads, ``col`` is its first column and ``cols`` counts
+        the columns it reads (``column_walk``).
 
         Raises:
-            NotImplementedError: The window's rows are not one run.
+            NotImplementedError: The window's rows are not one run, or its
+                columns are walked and the caller reads one run alone.
         """
         shape, starts, sizes = self.tile.shape, self.starts, self.sizes
         lead = self.tile.lead
+        if self.step != 1 and not stepped:
+            self.unstepped()
         row, inner = 0, False
         for d in range(lead):
             if inner and sizes[d] != shape[d]:
@@ -824,19 +953,37 @@ class View:
             row = _binary(_binary(row, "*", shape[d]), "+", starts[d])
         col, inner = 0, False
         for d in range(lead, len(shape)):
-            if inner and sizes[d] != shape[d]:
+            if inner and sizes[d] != shape[d] and not stepped:
                 raise NotImplementedError(f"{sizes} of {shape}: split columns")
             inner = inner or sizes[d] > 1
             col = _binary(_binary(col, "*", shape[d]), "+", starts[d])
         return row, math.prod(sizes[:lead]), col, math.prod(sizes[lead:])
 
+    def column_walk(self):
+        """``[step, count]`` per column dim of the view longer than one, and
+        its last, in elements of the tile's free axis: the last dim's by
+        the view's ``step``, each other by its stride on the free axis."""
+        shape, sizes = self.tile.shape, self.sizes
+        walk = []
+        for d in range(self.tile.lead, len(shape)):
+            stride = math.prod(shape[d + 1 :])
+            if d == len(shape) - 1:
+                stride = self.step
+            if sizes[d] > 1 or d == len(shape) - 1:
+                walk.append([stride, sizes[d]])
+        return walk
+
     def moved(self, dim, start, count):
         """The view with dim ``dim``'s window moved ``start`` on and cut to
-        ``count`` elements."""
+        ``count`` elements (elements read, along a stepped last dim)."""
         starts, sizes = list(self.starts), list(self.sizes)
+        if dim == len(self.tile.shape) - 1:
+            start = _binary(start, "*", self.step)
         starts[dim] = _binary(starts[dim], "+", start)
         sizes[dim] = count
-        return View(self.tile, self.slot, starts, sizes, self.dims)
+        return View(
+            self.tile, self.slot, starts, sizes, self.dims, step=self.step
+        )
 
     def columns(self, start, count):
         """Columns ``start .. start + count`` of the view."""
@@ -858,7 +1005,7 @@ class View:
 
     def runs(self):
         """The view cut into its runs of at most 128 rows, each a view."""
-        _, rows, _, _ = self.span()
+        _, rows, _, _ = self.span(stepped=True)
         if rows <= PARTITIONS or self.tile.layout == REPLICATED:
             return [self]
         lead = self.tile.lead
@@ -892,13 +1039,18 @@ def subview(src, offsets, sizes, squeeze=()):
             )
         offsets, sizes, squeeze = [0], [1], [0]
     starts, extents = list(src.starts), list(src.sizes)
+    last = len(src.tile.shape) - 1
     for i, d in enumerate(src.dims):
         if d is None:
             continue
-        starts[d] = _binary(starts[d], "+", offsets[i])
+        offset = offsets[i]
+        if d == last:
+            # Along a stepped last dim the offset counts elements read.
+            offset = _binary(offset, "*", src.step)
+        starts[d] = _binary(starts[d], "+", offset)
         extents[d] = sizes[i]
     dims = [d for i, d in enumerate(src.dims) if i not in squeeze]
-    return View(src.tile, slot, starts, extents, dims)
+    return View(src.tile, slot, starts, extents, dims, step=src.step)
 
 
 def reshape(src, shape):
@@ -925,7 +1077,7 @@ def reshape(src, shape):
         else:
             dims.append(kept[i])
             i += 1
-    return View(src.tile, src.slot, src.starts, src.sizes, dims)
+    return View(src.tile, src.slot, src.starts, src.sizes, dims, step=src.step)
 
 
 def _regrouped(src, shape):
@@ -1143,23 +1295,49 @@ class KernelWriter:
             window of one regrouped by unit dims is read as the program
             hands it, not as the tensor.
 
+    A kernel storing into an argument through one host window returns
+    only that window, which the program copies into the tensor
+    (``windows``), when every access of the argument after its first store
+    is inside the window or apart from it; otherwise it copies the argument
+    whole and returns the copy (``_write_into_argument``).
+
     Attributes:
         reads: The HBM tensors the kernel reads, its arguments, in order.
         writes: The HBM tensors it allocates and returns, in order.
+        written_arguments: The reads it stores into, which it returns.
+        windows: The host window, ``(starts, sizes)``, each one of
+            ``written_arguments`` it returns only a window of is stored by.
         lines: The body, statement by statement.
     """
 
     def __init__(self, gm, nodes, psum_bank_bytes, written=()):
         self.psum_bank_bytes = psum_bank_bytes
         self.written = set(written)
+        # The arguments stored into that are copied whole (``_retarget``).
+        self.whole_copies = set()
+        while True:
+            try:
+                self._write_kernel(gm, nodes)
+                return
+            except SharedWindow as shared:
+                self.whole_copies.add(shared.node)
+
+    def _write_kernel(self, gm, nodes):
+        """Write the kernel's ``nodes`` of ``gm`` from a fresh state."""
         # The variables of the kernel's PSUM tiles.
         self.psum = set()
         self.reads, self.writes, self.results = [], [], []
         # The kernel's argument names, one per read, the ``Hbm`` of each
         # read, and the reads it stores into, which it returns copied
-        # (``_write_into_argument``).
+        # (``_write_into_argument``) or as the window it stores
+        # (``_retarget``), by argument.
         self.read_vars, self.arguments = [], {}
         self.written_arguments = set()
+        self.windows, self.stored_windows = {}, {}
+        # The loops open where each statement is written, outermost first,
+        # and each argument's loads before its first store, ``(host window
+        # or None, the loops open there)`` (``_retarget``).
+        self.open_loops, self.early_loads = [], {}
         # Each one-element HBM operand's column, loaded once (``(tile,
         # slot)``, by the ``Hbm``'s id), the line the top-level node being
         # written starts at, the HBM tensors that node stores into and the
@@ -1235,14 +1413,86 @@ class KernelWriter:
                 found = None
         if found is not None:
             window, dims = found
-            source, offsets = window.args[0], window.args[1]
-            return HbmWindow(self._read(source), list(offsets), dims)
+            source, offsets, sizes = window.args[:3]
+            tensor = self._read(source)
+            host = (tuple(offsets), tuple(sizes))
+            if not isinstance(tensor, Hbm) or not tensor.argument:
+                host = None
+            inner = [0] * len(offsets)
+            return HbmWindow(tensor, list(offsets), dims, host, inner)
         if node not in self.arguments:
             self.reads.append(node)
             self.read_vars.append(f"in{len(self.reads) - 1}")
             var = self.read_vars[-1]
             self.arguments[node] = Hbm(var, node.value.shape, True, node)
         return self.arguments[node]
+
+    def _retarget(self, hbm, store):
+        """What a DMA of ``hbm`` (an ``Hbm`` or ``HbmWindow``), a ``store``
+        or a load, moves.  The first store into an argument through a host
+        window makes the window a result of its own (``StoredWindow``);
+        from then on an access inside the window moves that result, a load
+        apart from it the argument.  A load sharing an element with the
+        window inside a loop open at that first store runs both before and
+        after stores of the loop's other steps, which the whole copy alone
+        gives it.
+
+        Raises:
+            SharedWindow: The argument stored into through a host window is
+                accessed otherwise after that store: through no host window,
+                or one that overlaps it in part, or stored apart from it; or
+                a loop open at that store loads an element of the window.
+        """
+        tensor = hbm.tensor if isinstance(hbm, HbmWindow) else hbm
+        host = hbm.host if isinstance(hbm, HbmWindow) else None
+        stored = self.stored_windows.get(tensor.node)
+        if stored is None:
+            if not tensor.argument or tensor.node in self.whole_copies:
+                return hbm
+            if not store:
+                loads = self.early_loads.setdefault(tensor.node, [])
+                loads.append((host, tuple(self.open_loops)))
+                return hbm
+            if host is None:
+                return hbm
+            stored = self._stored_window(tensor, host)
+            for early, loops in self.early_loads.get(tensor.node, ()):
+                if set(loops) & set(stored.loops) and not _apart(early, host):
+                    raise SharedWindow(tensor.node)
+        in_loop = set(self.open_loops) & set(stored.loops)
+        if not store and in_loop and not _apart(host, stored.host):
+            raise SharedWindow(tensor.node)
+        if host is not None and _within(host, stored.host):
+            inner = [
+                _binary(i, "+", start - outer)
+                for i, start, outer in zip(hbm.inner, host[0], stored.host[0])
+            ]
+            return HbmWindow(stored.result, inner, hbm.dims)
+        if host is not None and not store and _apart(host, stored.host):
+            return hbm
+        raise SharedWindow(tensor.node)
+
+    def _stored_window(self, tensor, host):
+        """Make host window ``host`` of argument ``tensor`` a result the
+        kernel allocates and returns, which the program copies into the
+        tensor's window (``windows``)."""
+        name = f"out{len(self.writes)}"
+        self.writes.append(tensor.node)
+        self.results.append(name)
+        self.written_arguments.add(tensor.node)
+        self.windows[tensor.node] = host
+        sizes = host[1]
+        self._prepend(
+            [
+                f"    {name} = nl.ndarray({tuple(sizes)}, dtype="
+                f"{nl_dtype(tensor.node)}, buffer=nl.shared_hbm)"
+            ]
+        )
+        stored = StoredWindow(
+            host, Hbm(name, sizes, False), tuple(self.open_loops)
+        )
+        self.stored_windows[tensor.node] = stored
+        return stored
 
     def _write_into_argument(self, hbm):
         """Make argument ``hbm``, which the kernel stores into, a result:
@@ -1256,16 +1506,21 @@ class KernelWriter:
         dtype = nl_dtype(hbm.node)
         whole = math.prod(hbm.shape)
         pattern = [[whole, 1], [1, whole]]
-        lines = [
-            f"    {name} = nl.ndarray({hbm.shape}, dtype={dtype}, "
-            "buffer=nl.shared_hbm)",
-            f"    nisa.dma_copy(dst={name}.ap(pattern={pattern}, offset=0), "
-            f"src={hbm.var}.ap(pattern={pattern}, offset=0))",
-        ]
+        self._prepend(
+            [
+                f"    {name} = nl.ndarray({hbm.shape}, dtype={dtype}, "
+                "buffer=nl.shared_hbm)",
+                f"    nisa.dma_copy(dst={name}.ap(pattern={pattern}, "
+                f"offset=0), src={hbm.var}.ap(pattern={pattern}, offset=0))",
+            ]
+        )
+        hbm.var, hbm.argument = name, False
+
+    def _prepend(self, lines):
+        """Put ``lines`` at the kernel's start."""
         self.lines[0:0] = lines
         # The top-level node being written starts as many lines later.
         self.top_start += len(lines)
-        hbm.var, hbm.argument = name, False
 
     def _stored(self, hbm):
         """Note a store into ``hbm`` (an ``Hbm`` or ``HbmWindow``): a
@@ -1312,8 +1567,28 @@ class KernelWriter:
         wide steps 0 along them.  Given ``walk``, ``[step, count]`` pairs in
         elements of the tile's free axis, a window within one run walks
         them in place of its columns (an operand read broadcast along a
-        dim, ``_broadcast_free``)."""
+        dim, ``_broadcast_free``).  A view whose columns are no one run
+        (``walks_columns``: a stepped one, or a window of a column dim
+        beside another) walks its column dims, in a tile in rows only.
+
+        Raises:
+            NotImplementedError: Such a view of a tile cut across the
+                partitions or replicated, or read widened, walked or as
+                rows of ``columns``.
+        """
         tile = view.tile
+        if view.walks_columns() and (
+            tile.spread
+            or tile.layout == REPLICATED
+            or widen is not None
+            or walk is not None
+            or columns is not None
+        ):
+            raise NotImplementedError(
+                f"{tile.var}: a window {view.sizes} of {tile.shape} whose "
+                "columns are walked, read widened, walked by its reader, as "
+                "rows, replicated or cut across the partitions"
+            )
         if tile.spread:
             if widen is not None:
                 raise NotImplementedError(
@@ -1321,7 +1596,7 @@ class KernelWriter:
                     "partitions read widened"
                 )
             return self.spread_ap(view, 0, tile.free)
-        row, rows, col, cols = view.span()
+        row, rows, col, cols = view.span(stepped=True)
         inner = [1, cols] if widen is None else [0, widen]
         if tile.layout == REPLICATED:
             array = tile.array(view.slot)
@@ -1347,20 +1622,24 @@ class KernelWriter:
         run = _binary(row, "//", PARTITIONS)
         base = _binary(_binary(run, "*", tile.cols), "+", col)
         first = _binary(row, "%", PARTITIONS)
+        # The free elements the columns read span (``column_walk``).
+        walks = view.walks_columns()
+        walked = view.column_walk() if walks else [[1, cols]]
+        extent = sum((n - 1) * a for a, n in walked) + 1
         if rows <= PARTITIONS:
             last = _binary(_binary(row, "+", rows - 1), "//", PARTITIONS)
             self._assert(
                 _same(run, last),
                 f"rows {rows} of {tile.var} cross a run of 128",
             )
-            width = cols
+            width = extent
         else:
             if rows % PARTITIONS:
                 raise NotImplementedError(f"{rows} rows: not whole runs")
             self._assert(
                 _same(first, 0), f"rows of {tile.var} not from a run's start"
             )
-            width = (rows // PARTITIONS - 1) * tile.cols + cols
+            width = (rows // PARTITIONS - 1) * tile.cols + extent
         bank, base = self._bank(tile, base, width)
         # Elements ``spacing`` apart (an 8-bit float in PSUM).
         step = tile.spacing
@@ -1368,6 +1647,9 @@ class KernelWriter:
         base = _binary(base, "*", step)
         array = tile.array(view.slot, bank)
         inner = [step, cols] if widen is None else [0, widen]
+        if walks:
+            # The view walks its column dims (``column_walk``).
+            walk = walked
         if rows <= PARTITIONS:
             offset = _sum([_binary(first, "*", free), base])
             pattern = [[free, rows], inner]
@@ -1387,24 +1669,33 @@ class KernelWriter:
         pattern = [
             [free, PARTITIONS],
             [tile.cols * step, rows // PARTITIONS],
-            inner,
+            *([[step * a, n] for a, n in walked] if walks else [inner]),
         ]
         return f"{array}.ap(pattern={pattern}, offset={base})"
 
     def spread_ap(self, view, lo, cols):
         """Each partition's elements ``lo .. lo + cols`` of ``view``, all of
-        a tile cut across the partitions.
+        a tile cut across the partitions or a window of its rows' columns
+        (``_spread_window``), counted in the window's elements.
 
         Raises:
-            NotImplementedError: ``view`` is part of its slot.
+            NotImplementedError: ``view`` is another part of its slot, or
+                ``lo`` and ``cols`` cut a row of the window.
         """
         tile = view.tile
-        if not view.whole():
+        window = _spread_window(view)
+        array = tile.array(view.slot)
+        if window is None:
+            pattern = [[tile.free, tile.parts], [1, cols]]
+            return f"{array}.ap(pattern={pattern}, offset={lo})"
+        start, width, row, _ = window
+        if lo % width or cols % width:
             raise NotImplementedError(
-                f"{tile.var}: part of a tile cut across the partitions"
+                f"{tile.var}: elements {lo}+{cols} of a window {width} wide"
             )
-        pattern = [[tile.free, tile.parts], [1, cols]]
-        return f"{tile.array(view.slot)}.ap(pattern={pattern}, offset={lo})"
+        pattern = [[tile.free, tile.parts], [row, cols // width], [1, width]]
+        offset = lo // width * row + start
+        return f"{array}.ap(pattern={pattern}, offset={offset})"
 
     @staticmethod
     def first_partition(view):
@@ -1414,7 +1705,7 @@ class KernelWriter:
             return None
         if view.tile.spread:
             return 0
-        row, _, _, _ = view.span()
+        row, _, _, _ = view.span(stepped=True)
         return _binary(row, "%", PARTITIONS)
 
     @staticmethod
@@ -1852,12 +2143,11 @@ class KernelWriter:
                 of the other dims.
         """
         tile = view.tile
-        if not view.whole():
-            raise NotImplementedError(
-                f"{tile.var}: part of a tile cut across the partitions"
-            )
+        window = _spread_window(view)
         shape = hbm.shape
         strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
+        if window is not None:
+            return [self._spread_window_dma(hbm, offsets, sizes, view, window)]
         cut = max(
             (d for d in range(len(shape)) if sizes[d] != shape[d]), default=0
         )
@@ -1893,6 +2183,40 @@ class KernelWriter:
                 )
             )
         return dmas
+
+    def _spread_window_dma(self, hbm, offsets, sizes, view, window):
+        """``(on-chip, HBM)`` access patterns of the one DMA moving
+        ``view``, a window of the rows' columns of a tile cut across the
+        partitions (``_spread_window``), and the ``sizes`` window of
+        ``hbm`` at ``offsets``: each partition's rows, each a run of the
+        window's columns, from rows one HBM stride apart.
+
+        Raises:
+            NotImplementedError: The HBM window's rows are not one stride
+                apart, or are not the tile's rows.
+        """
+        tile = view.tile
+        start, width, row, rows = window
+        row_dims = hbm_rows(hbm.shape, sizes)
+        total = math.prod(sizes[:-1])
+        if (
+            len(row_dims) > 1
+            or sizes[-1] != width
+            or total != rows * tile.parts
+        ):
+            raise NotImplementedError(
+                f"{tile.var}: a window {sizes} of {hbm.shape} into the "
+                "columns of a tile cut across the partitions"
+            )
+        stride = row_dims[0][1] if row_dims else hbm.shape[-1]
+        strides = [math.prod(hbm.shape[d + 1 :]) for d in range(len(hbm.shape))]
+        offset = _sum([_binary(o, "*", s) for o, s in zip(offsets, strides)])
+        chip = [[tile.free, tile.parts], [row, rows], [1, width]]
+        far = [[stride * rows, tile.parts], [stride, rows], [1, width]]
+        return (
+            f"{tile.array(view.slot)}.ap(pattern={chip}, offset={start})",
+            f"{hbm.var}.ap(pattern={far}, offset={offset})",
+        )
 
     @staticmethod
     def _spread_blocks(tile, sizes, strides, outer, block):
@@ -2039,12 +2363,30 @@ class KernelWriter:
                     for value_dim, root in enumerate(source.dims)
                     if value_dim not in (squeeze or ())
                 ]
-                env[node] = HbmWindow(source.tensor, starts, dims)
+                inner = None
+                if source.host is not None:
+                    inner = list(source.inner)
+                    for value_dim, root in enumerate(source.dims):
+                        if root is not None:
+                            inner[root] = _binary(
+                                inner[root], "+", offsets[value_dim]
+                            )
+                env[node] = HbmWindow(
+                    source.tensor, starts, dims, source.host, inner
+                )
             elif isinstance(source, HbmWindow):
                 starts = [
                     _binary(a, "+", b) for a, b in zip(source.starts, offsets)
                 ]
-                env[node] = HbmWindow(source.tensor, starts)
+                inner = None
+                if source.host is not None:
+                    inner = [
+                        _binary(a, "+", b)
+                        for a, b in zip(source.inner, offsets)
+                    ]
+                env[node] = HbmWindow(
+                    source.tensor, starts, None, source.host, inner
+                )
             else:
                 # A window of an HBM tensor the kernel allocates: DMAs
                 # through it move that tensor's elements there.
@@ -2158,6 +2500,7 @@ class KernelWriter:
         src, dst, offsets = node.args[:3]
         offsets = [self._arg(o, env) for o in offsets]
         hbm, view = (env[src], env[dst]) if load else (env[dst], env[src])
+        hbm = self._retarget(hbm, not load)
         if not load:
             self._stored(hbm)
         padding = get_arg_value(node, 5, "padding", None) if load else None
@@ -2319,6 +2662,7 @@ class KernelWriter:
         offsets = [self._arg(o, env) for o in offsets]
         load = node.target is not SCATTER_STORE
         hbm, view = (env[src], env[dst]) if load else (env[dst], env[src])
+        hbm = self._retarget(hbm, not load)
         if not load:
             self._stored(hbm)
         if isinstance(hbm, HbmWindow):
@@ -2511,8 +2855,10 @@ class KernelWriter:
         self._emit(f"nisa.register_load({trips}, {array}[0:1, 0:1])")
         self._emit(f"for {step} in nl.dynamic_range({trips}):")
         self.depth += 1
+        self.open_loops.append(self._name("loop"))
         values = [Register(step)] + [env[a] for a in extra]
         self._body(gm, getattr(gm, body.target), values)
+        self.open_loops.pop()
         self.depth -= 1
         env[node] = [None]
 
@@ -2535,12 +2881,14 @@ class KernelWriter:
         trips = len(range(start, end, step))
         self._emit(f"for _ in nl.static_range({trips}):")
         self.depth += 1
+        self.open_loops.append(self._name("loop"))
         values = state + [env[a] for a in extra]
         results = self._body(gm, getattr(gm, body.target), values)
         # Through temporaries: a result may be another carried value.
         temporaries = [self._bind(r) for r in results[: len(state)]]
         for var, value in zip(state, temporaries):
             self._emit(f"{var} = {value}")
+        self.open_loops.pop()
         self.depth -= 1
         env[node] = state
 
@@ -3119,7 +3467,7 @@ class KernelWriter:
             )
             if kind != "tile":
                 raise NotImplementedError(f"{first.name}: of a {kind}")
-            if column_kind != "column":
+            if column_kind not in ("column", "scalar"):
                 # VectorE reads a per-row operand as a float32 column.
                 raise NotImplementedError(
                     f"{first.name}: a column with no float32 column planned"
@@ -3419,9 +3767,11 @@ class KernelWriter:
         """``(ops, result)`` of the ops of ``graph_module`` -- its fused ops
         inlined -- run on ``inputs``, one per placeholder: each op that
         computes with its arguments, each an on-chip ``View``, an ``Hbm``
-        tensor, a constant or the ``OpRef`` of an earlier op; ``result``
-        what the graph returns, a view or a cast of either folded into it
-        (``_fold``), or given ``many`` the list of what it returns.
+        tensor, a constant (an ``Hbm`` constant known as the kernel is
+        written, ``IMMEDIATE``, taken as its value) or the ``OpRef`` of an
+        earlier op; ``result`` what the graph returns, a view or a cast of
+        either folded into it (``_fold``), or given ``many`` the list of
+        what it returns.
 
         Raises:
             NotImplementedError: A graph of several results, unless
@@ -3431,7 +3781,14 @@ class KernelWriter:
         placeholders = [
             n for n in graph_module.graph.nodes if n.op == "placeholder"
         ]
-        local.update(zip(placeholders, inputs))
+        for placeholder, value in zip(placeholders, inputs):
+            if (
+                isinstance(value, Hbm)
+                and value.node is not None
+                and IMMEDIATE in value.node.meta
+            ):
+                value = value.node.meta[IMMEDIATE]
+            local[placeholder] = value
 
         def resolve(arg):
             if isinstance(arg, Node):
@@ -3643,6 +4000,7 @@ class KernelWriter:
             for i, (node, args) in enumerate(ops):
                 for arg in args:
                     if isinstance(arg, Hbm) and id(arg) not in columns:
+                        self._retarget(arg, False)
                         columns[id(arg)] = self._scalar_column(arg, regions)
                 for arg in args:
                     if isinstance(arg, OpRef) and arg.node in (given or {}):
@@ -3750,7 +4108,12 @@ class KernelWriter:
         """``view`` seen as ``[rows, cols]``, its leading dims flattened,
         when its rows are one run of its tile in rows; else ``None``."""
         tile = view.tile
-        if tile.spread or tile.layout == REPLICATED:
+        if (
+            tile.spread
+            or tile.layout == REPLICATED
+            or isinstance(tile.layout, Split)
+        ):
+            # Its rows are its leading dims only (``Split``).
             return None
         rows = math.prod(view.shape[:-1])
         try:
@@ -3771,9 +4134,18 @@ class KernelWriter:
         own rows' partitions (and marked ``narrow``)."""
         tile = dst.tile
         if tile.spread:
+            window = _spread_window(dst)
+            if window is None:
+                return [
+                    Chunk(dst.shape, None, lo, w, tile.parts, 0)
+                    for lo, w in _pieces(tile.free, CHUNK_FREE)
+                ]
+            # A window of the rows' columns, whole rows of it a chunk.
+            _, width, _, rows = window
+            step = max(width, CHUNK_FREE // width * width)
             return [
                 Chunk(dst.shape, None, lo, w, tile.parts, 0)
-                for lo, w in _pieces(tile.free, CHUNK_FREE)
+                for lo, w in _pieces(rows * width, step)
             ]
         if isinstance(tile.layout, Split) and len(dst.shape) > tile.lead:
             return self._position_chunks(dst)
@@ -4018,7 +4390,7 @@ class KernelWriter:
                 self._narrow_read(view, chunk.parts, chunk.first)
             access = self.ap(view, chunk.parts, chunk.first)
         else:
-            _, rows, _, _ = view.span()
+            _, rows, _, _ = view.span(stepped=True)
             if rows != chunk.parts:
                 raise NotImplementedError(
                     f"{tile.var}: {rows} rows read beside {chunk.parts}"
@@ -5002,7 +5374,7 @@ class KernelWriter:
     def _first_run(self, view, channel_dim, lo):
         """``(run, row)`` of channel ``lo`` of ``view`` of a ``Split`` tile:
         the 128-row run it starts, its row asserted a run's first."""
-        tile = view.tile
+        tile = view.unstepped().tile
         lead = tile.lead
         row = 0
         for d in range(lead):

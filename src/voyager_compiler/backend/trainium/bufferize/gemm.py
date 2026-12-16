@@ -74,6 +74,7 @@ from voyager_compiler.codegen.tiling import (
     OutputSpec,
     ScratchSpec,
     kernel_buffers,
+    window_of,
 )
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value
@@ -96,7 +97,10 @@ from ..hardware import (
     computes,
     copied_tiles,
     pass_ops,
+    SLICE_TO_END,
     row_step,
+    run_groups,
+    stacked_parts,
     staged_loads,
     sums_blocks,
 )
@@ -224,41 +228,125 @@ def _broadcast(region, shape, widths):
     return tuple(widened), result
 
 
-def _sliced(node, region, shape):
-    """What slice ``node`` gives of the slice ``region`` -- ``(start,
-    size)`` per dim -- of its input of tile-wide ``shape``: its region of
-    its own tile-wide result, that result's shape, and ``(dim, start,
-    end)`` of the slice on the region's values.  ``region`` holds the
-    slice's window along its dim, or lies inside it: an eviction slice
-    before a crop's end (``plan.gemm.crop_windows``, ``_cropped_region``),
-    all of whose values the slice keeps.
-
-    Raises:
-        NotImplementedError: The slice steps, or ``region`` and the slice's
-            window along its dim each hold only part of the other.
-    """
+def _slice_window(node):
+    """``(dim, start, end, step)`` of slice ``node``, ``end`` ``None`` for
+    its input's end."""
     arguments = list(node.args[1:])
     defaults = [0, None, None, 1]
     dim, start, end, step = arguments + defaults[len(arguments) :]
+    if end is not None and end >= SLICE_TO_END:
+        end = None
+    return dim, start or 0, end, step
+
+
+def _sliced(node, region, shape, extent):
+    """What slice ``node`` gives of the slice ``region`` -- ``(start,
+    size)`` per dim -- of its input of tile-wide ``shape``: its region of
+    its own tile-wide result, that result's shape, and ``(dim, start,
+    end)`` of the slice on the region's values, its step after them when
+    it is not 1; or ``None`` when ``region`` holds none of the slice's
+    elements (a part of a stack one after another the eviction slice does
+    not reach).  The slice keeps those of its elements ``region`` holds,
+    every ``step``-th from its start: an eviction slice before a crop's end
+    (``plan.gemm.crop_windows``, ``_cropped_region``) lies inside its
+    window.  The window is stated over its input's untiled ``extent``
+    along its dim: a tile of a stack one after another holds each part's
+    share of its features side by side, in order, as its gathering load
+    lands them (``load_parts``), so the window is scaled to the tile.
+
+    Raises:
+        NotImplementedError: A stepped window scaled to a tile, or a tile
+            holding no whole number of the window's elements.
+    """
+    dim, start, end, step = _slice_window(node)
     dim %= len(shape)
-    start = start or 0
-    end = shape[dim] if end is None else min(end, shape[dim])
-    if step != 1:
-        raise NotImplementedError(f"{node.name}: a slice with a step")
+    end = extent if end is None else min(end, extent)
+    if extent != shape[dim]:
+        if (
+            step != 1
+            or (start * shape[dim]) % extent
+            or (end * shape[dim]) % extent
+        ):
+            raise NotImplementedError(
+                f"{node.name}: a window [{start}, {end}) step {step} of "
+                f"{extent} that a tile of {shape[dim]} does not hold in "
+                "whole elements"
+            )
+        start = start * shape[dim] // extent
+        end = end * shape[dim] // extent
     low, size = region[dim]
-    holds_window = low <= start and end <= low + size
-    inside_window = start <= low and low + size <= end
-    if not holds_window and not inside_window:
-        raise NotImplementedError(
-            f"{node.name}: a slice of [{start}, {end}) of an eviction slice "
-            f"over [{low}, {low + size})"
-        )
     kept_low, kept_end = max(low, start), min(low + size, end)
+    # The first element the slice keeps from ``kept_low`` on, and how many.
+    first = start + -(-(kept_low - start) // step) * step
+    count = -(-(kept_end - first) // step)
+    if count < 1:
+        return None
     cut = list(region)
-    cut[dim] = (kept_low - start, kept_end - kept_low)
+    cut[dim] = ((first - start) // step, count)
     sliced = list(shape)
-    sliced[dim] = end - start
-    return tuple(cut), tuple(sliced), (dim, kept_low - low, kept_end - low)
+    sliced[dim] = -(-(end - start) // step)
+    window = (dim, first - low, kept_end - low)
+    return tuple(cut), tuple(sliced), window + ((step,) if step != 1 else ())
+
+
+def _slice_extent(node, shape):
+    """The untiled extent of slice ``node``'s input along its dim, as the
+    slices of that input state it: the furthest end among them (parts one
+    after another cover their stack), at least the tile's ``shape``."""
+    dim = _slice_window(node)[0] % len(shape)
+    ends = [
+        _slice_window(user)[2]
+        for user in node.args[0].users
+        if user.op == "call_function"
+        and op_name(user) == "slice"
+        and _slice_window(user)[0] % len(shape) == dim
+    ]
+    if any(end is None for end in ends):
+        return shape[dim]
+    return max([shape[dim], *ends])
+
+
+def load_parts(stack, slot, src, dst, offsets, **copy):
+    """Load the tile of a stack one after another's operand (its weight or
+    bias, ``KernelExtension.loads``) gathered from each part: a tile
+    holding ``tile`` of the stack's features holds each part's share of
+    them side by side, in order -- at step ``n`` part ``i``'s features
+    ``start_i + n * share_i`` on -- so the ops riding the matmul read each
+    part as one window of the tile (``SliceTail``).  One DMA per part.
+
+    Args:
+        stack: ``(parts, extent)`` (``hardware.stacked_parts``).
+        slot: The operand's slot (unused: ``dst`` is it).
+        src: The operand in DRAM, its last dim the stack's features.
+        dst: The slot's tile.
+        offsets: Where the tile starts in ``src``, per dim of ``src``.
+        **copy: The rest of ``voyager.async_load``'s arguments.
+
+    Raises:
+        NotImplementedError: The load moves its tile (a permutation or a
+            pad).
+    """
+    if copy.get("permutation") is not None or copy.get("padding") is not None:
+        raise NotImplementedError("a gathered stack load that moves its tile")
+    parts, extent = stack
+    tile = dst.shape[-1]
+    lead = list(offsets[:-1])
+    step = offsets[-1] // tile
+    column = 0
+    for start, end in parts:
+        share = (end - start) * tile // extent
+        piece = window(
+            dst,
+            [0] * (dst.dim() - 1) + [column],
+            list(dst.shape[:-1]) + [share],
+        )
+        voyager.async_load(src, piece, lead + [start + step * share])
+        column += share
+
+
+def _stack_buffers(stack, scratch):
+    """``load_parts``' bound argument, ``stack`` (it takes no scratch)."""
+    return stack
 
 
 def _cropped_region(behind, returned, acc_shape, region):
@@ -470,9 +558,12 @@ class SliceTail:
             slice's sizes, every other op as it is.
         returned: The positions of the values among the steps' results,
             the product's left out.
-        copied: The positions among the pass's values of the product
-            itself, which the steps do not return (a subgraph may not
-            return its input): ``_evict`` copies it out of PSUM.
+        copied: The positions among the values the slice writes of the
+            product itself, which the steps do not return (a subgraph may
+            not return its input): ``_evict`` copies it out of PSUM.
+        present: The positions among the pass's values of those the slice
+            writes: all but a part of a stack one after another the slice
+            does not reach (``_sliced``).
         operands: ``(in_specs entry, region)`` of each operand the ops
             read, in the order ``steps`` take them: the region of its tile
             the slice reads, ``None`` for one passed whole.
@@ -482,6 +573,7 @@ class SliceTail:
     steps: list
     returned: tuple
     copied: tuple
+    present: tuple
     operands: tuple
     results: tuple
 
@@ -552,8 +644,13 @@ class SliceTail:
                 operands[node] = None
             return remap[node]
 
+        # The values of parts the slice does not reach (``_sliced``).
+        absent = set()
         for node in behind:
             if node.op != "call_function":
+                continue
+            if absent & set(node.all_input_nodes):
+                absent.add(node)
                 continue
             computed = [n for n in node.all_input_nodes if n in regions]
             if not computed:
@@ -566,9 +663,16 @@ class SliceTail:
                 remap[node] = graph.node_copy(node, tile_of)
                 continue
             if op_name(node) == "slice":
-                regions[node], shapes[node], cut = _sliced(
-                    node, regions[source], shapes[source]
+                sliced = _sliced(
+                    node,
+                    regions[source],
+                    shapes[source],
+                    _slice_extent(node, shapes[source]),
                 )
+                if sliced is None:
+                    absent.add(node)
+                    continue
+                regions[node], shapes[node], cut = sliced
                 window_node = graph.call_function(_SLICE, (remap[source], *cut))
                 window_node.name, window_node.meta = node.name, dict(node.meta)
                 remap[node] = window_node
@@ -615,6 +719,8 @@ class SliceTail:
                         )
                     operands[operand] = read
             remap[node] = graph.node_copy(node, tile_of)
+        present = tuple(p for p, n in enumerate(returned) if n not in absent)
+        returned = [returned[p] for p in present]
         copied = tuple(p for p, n in enumerate(returned) if n is head)
         graph.output(tuple(remap[n] for n in returned if n is not head))
         # The ops may only view the product, which the matmul computes.
@@ -623,6 +729,7 @@ class SliceTail:
             steps,
             positions,
             copied,
+            present,
             tuple(
                 (
                     entries[operand],
@@ -738,7 +845,11 @@ class GemmSteps:
             ``accumulates``.
         copy_record: What it records on a slice's copy out of PSUM: the
             pass's matmul, stored in its dtype.
+        group: The row chunks one eviction reads together (``run_groups``).
     """
+
+    # A conv's steps (``ConvSteps``) evict each chunk alone.
+    group = 1
 
     def __init__(self, kernel_pass, index, config, grid):
         self.kernel_pass, self.index, self.grid = kernel_pass, index, grid
@@ -787,6 +898,12 @@ class GemmSteps:
         riding = riding_ops(kernel_pass, anchor)
         *batch, rows, cols = self.acc_shape
         p = row_step(rows, cols, riding_views(riding))
+        # Row chunks one eviction reads together: a pair of an interleaved
+        # stack's parts, one run of the partitions each, of a result with
+        # its features on the partitions.
+        self.group = 1
+        if self.out_transposed:
+            self.group = run_groups(rows, cols, riding_views(riding))
         free = slice_width(config.moving_free_max, riding, cols)
         self.row_chunks = [
             (tuple(int(c) for c in np.unravel_index(e, batch)), i, r)
@@ -800,7 +917,8 @@ class GemmSteps:
         self.deferred = self.split and all(is_nop(op) for op in riding)
         self.tails = {}
         if riding and not self.keeps:
-            for c, (coords, i, r) in enumerate(self.row_chunks):
+            for c in range(0, len(self.row_chunks), self.group):
+                coords, i, r = self._evicted_rows(c)
                 for t, (j, w) in enumerate(self.columns):
                     region = tuple((x, 1) for x in coords) + ((i, r), (j, w))
                     self.tails[c, t] = SliceTail.build(
@@ -848,27 +966,44 @@ class GemmSteps:
                     with fx_traceback.annotate(self.accumulate_record):
                         product = product + psum
                 voyager.insert(product, psum)
-                if evict:
-                    self._evict(tiles, outs, boxes, psum, c, t)
+                if evict and c % self.group == self.group - 1:
+                    first = c - self.group + 1
+                    held = self._psum(boxes, step, first, t, whole=True)
+                    self._evict(tiles, outs, boxes, held, first, t)
         if self.deferred and not self.keeps:
-            for c in range(len(self.row_chunks)):
+            for c in range(0, len(self.row_chunks), self.group):
                 for t in range(len(self.columns)):
-                    psum = self._psum(boxes, step, c, t)
+                    psum = self._psum(boxes, step, c, t, whole=True)
                     self._evict(tiles, outs, boxes, psum, c, t)
 
-    def _psum(self, boxes, step, c, t):
+    def _evicted_rows(self, c):
+        """``(batch coordinates, row, rows)`` one eviction from row chunk
+        ``c`` reads: the chunk, or the group of ``group`` chunks it
+        starts."""
+        coords, i, _ = self.row_chunks[c]
+        last = self.row_chunks[c + self.group - 1]
+        return coords, i, last[1] + last[2] - i
+
+    def _psum(self, boxes, step, c, t, whole=False):
         """The PSUM tile slice ``t`` of row chunk ``c`` writes: its bank of a
-        split reduction's sum, or the next of the rotating accumulators."""
-        slices = len(self.row_chunks) * len(self.columns)
-        index = c * len(self.columns) + t
+        split reduction's sum, or the next of the rotating accumulators.  A
+        group of chunks one eviction reads (``group``) shares one tile, a
+        run of its partitions each; ``whole`` gives the group's rows from
+        chunk ``c``, the group's first."""
+        slices = len(self.row_chunks) // self.group * len(self.columns)
+        index = c // self.group * len(self.columns) + t
         if not self.split:
             index = (step * slices + index) % self.results.num_slots
-        rows, cols = self.row_chunks[c][2], self.columns[t][1]
+        cols = self.columns[t][1]
         # One bank is allocated unslotted (``PipelinedKernel._allocate``).
         tile = boxes[RESULTS]
         if self.results.num_slots > 1:
             tile = get_slot(tile, index)
-        return window(tile, (0, 0), (rows, cols))
+        if whole:
+            _, _, rows = self._evicted_rows(c)
+            return window(tile, (0, 0), (rows, cols))
+        start = c % self.group * self.row_chunks[0][2]
+        return window(tile, (start, 0), (self.row_chunks[c][2], cols))
 
     def _product(self, tiles, boxes, activation, weight, chunk, j, w):
         """The GEMM of one slice, ``chunk``'s rows and columns ``j .. j +
@@ -942,11 +1077,11 @@ class GemmSteps:
         return window(at, (0, 0), (depth, r))
 
     def _evict(self, tiles, outs, boxes, psum, c, t):
-        """Evict slice ``t`` of row chunk ``c`` from ``psum``: through the
-        ops riding the pass (``tails``), or copied, into the tiles the pass
-        writes.  A copy records the pass's matmul, whose result it
-        stores."""
-        coords, i, r = self.row_chunks[c]
+        """Evict slice ``t`` of row chunk ``c`` -- of the group of chunks it
+        starts (``group``) -- from ``psum``: through the ops riding the
+        pass (``tails``), or copied, into the tiles the pass writes.  A
+        copy records the pass's matmul, whose result it stores."""
+        coords, i, r = self._evicted_rows(c)
         j, w = self.columns[t]
         value = psum
         if self.copies:
@@ -976,6 +1111,7 @@ class GemmSteps:
                     copy = psum.clone().view(value.shape)
                 evicted.insert(position, copy)
             results = zip(evicted, tail.results)
+            outs = [outs[p] for p in tail.present]
         for (result, region), out in zip(results, outs):
             voyager.insert(result, _region_window(out, region))
 
@@ -1000,6 +1136,9 @@ class TensorTranspose:
     Attributes:
         source: The name of the buffer the pass reads, whole.
         destination: The name of the buffer it writes.
+        written: ``(offsets, sizes)`` of the window of it the pass writes (a
+            joined cat's piece, ``plan.base._join_on_chip``), ``None`` for
+            all of it.
         box: The name of its PSUM box (``STAGED_TRANSPOSES``).
         record: What the trace records on each op, the pass's transpose
             (``pass_op_record``).
@@ -1009,8 +1148,11 @@ class TensorTranspose:
     def __init__(self, kernel_pass, index, grid):
         *views, transpose = pass_ops(kernel_pass)
         (source,) = kernel_pass.in_specs
-        (destination,) = kernel_pass.out_specs
+        destination, written = window_of(kernel_pass.out_specs[0])
         self.source, self.destination = source.name, destination.name
+        self.written = None
+        if written is not None:
+            self.written = (tuple(written.offsets), tuple(written.sizes))
         # The views the transpose reads its input through (a repeat of key
         # heads): each matrix of the input transposed once, copied out to
         # every head holding it.
@@ -1025,10 +1167,13 @@ class TensorTranspose:
 
     def run(self, grid_index, tiles):
         """One step of the pass, its tiles by buffer name."""
+        destination = tiles[self.destination]
+        if self.written is not None:
+            destination = window(destination, *self.written)
         with fx_traceback.annotate(self.record):
             transpose_through(
                 tiles[self.source],
-                tiles[self.destination],
+                destination,
                 tiles[self.box],
                 _step_number(grid_index, self.grid),
                 self.copies,
@@ -1068,12 +1213,22 @@ def build_vector(node, ctx):
     regions = {
         spec.name for kernel_pass in passes for _, spec in kernel_pass.scratch
     }
-    size = max(
-        math.prod(spec.tile_sizes)
+    shapes = [
+        tuple(spec.tile_sizes)
         for spec in kernel_buffers(passes)
         if spec.name not in regions
-    )
-    return stamp_shared_layouts(gm, copied_tiles(passes, parts), (parts, size))
+    ]
+    largest = max(shapes, key=math.prod)
+    # A cat's pieces along the last dim: tiles of the largest's rows.
+    pieces = {
+        shape
+        for shape in shapes
+        if len(shape) == len(largest)
+        and shape[:-1] == largest[:-1]
+        and shape[-1] < largest[-1]
+    }
+    spread = (parts, math.prod(largest), pieces)
+    return stamp_shared_layouts(gm, copied_tiles(passes, parts), spread)
 
 
 def block_sum_layouts(passes):
@@ -1186,6 +1341,26 @@ def build_gemm(node, ctx, extension=None):
         for spec, staging, psum in staged_loads(kernel_pass):
             buffers = functools.partial(transposed_load_buffers, staging, psum)
             loads[spec.name] = (load_transposed, buffers)
+        # The weight-side operands of a stack one after another tiled over
+        # its features are gathered from each part.
+        stack = stacked_parts(kernel_pass)
+        if stack is not None:
+            entries = operand_entries(kernel_pass, anchor)
+            for role in ("w", "bias", "weight_scale"):
+                spec = entries.get(role)
+                if not hasattr(spec, "tile_sizes"):
+                    continue
+                # A tile holding the parts whole, or one value for the
+                # whole tensor (a scale per tensor), is loaded as it is.
+                if spec.tile_sizes[-1] == 1 or spec.tile_sizes[-1] >= stack[1]:
+                    continue
+                if spec.name in loads:
+                    raise NotImplementedError(
+                        f"{node.name}: {spec.name} gathered from a stack's "
+                        "parts and transposed by TensorE as it loads"
+                    )
+                buffers = functools.partial(_stack_buffers, stack)
+                loads[spec.name] = (load_parts, buffers)
     stores = cropped_stores(passes, grid)
     if extension is not None:
         both = set(loads) & set(extension.loads)

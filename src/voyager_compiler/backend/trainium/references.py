@@ -31,7 +31,8 @@ def record(gm, args, manifest, path, steps=True):
     inputs and parameters as they come in, a box a kernel reads as the
     first such kernel starts -- finished, and not yet reused by the memory
     plan -- a box a kernel stores into under its result's name as that
-    kernel leaves it, and the rest as the run leaves them.  A step's inner
+    kernel leaves it (only the window a step's ``windows`` names, for a
+    result of one), and the rest as the run leaves them.  A step's inner
     kernels (its ``inner``, each one of the compiler's kernels the step's
     kernel holds) are kernels here too.  These are the references the
     kernels are checked against; without ``steps`` only the inputs and
@@ -72,8 +73,10 @@ def record(gm, args, manifest, path, steps=True):
         for call in step.get("inner") or [step]
     ]
     inner = [c for s in manifest["steps"] for c in s.get("inner", ())]
-    before, after = {}, {}
+    before, after, windows = {}, {}, {}
     for step in manifest["steps"] + inner:
+        for result, window in step.get("windows", {}).items():
+            windows[result] = tuple(slice(a, z) for a, z in window)
         # The kernels' inputs alone: a host statement before a kernel may
         # read a tensor (a view of it) the host writes after it.
         if step["kernel"] is not None:
@@ -152,12 +155,18 @@ def record(gm, args, manifest, path, steps=True):
             for name, tensor, step in allocated.get(node.name, ()):
                 # The kernel's last op may be the allocation itself.
                 result = value if tensor is node else self.env[tensor]
-                if result.is_floating_point():
+                if name in windows:
+                    window = result[windows[name]].clone()
+                    if window.is_floating_point():
+                        mark_partial(name, step, window)
+                    result[windows[name]] = window
+                elif result.is_floating_point():
                     mark_partial(name, step, result)
             if node.name in ends:
                 current.clear()
             for result, name in after.get(node.name, ()):
-                keep(result, self.env[nodes[name]])
+                kept = self.env[nodes[name]]
+                keep(result, kept[windows.get(result, ())])
             if node.name in given:
                 keep(node.name, value)
             if node.name in scalars:

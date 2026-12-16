@@ -2,11 +2,13 @@
 contiguous one.
 
 A read of every ``k``-th element along a tensor's last dim (``x[..., ::2]``,
-an interleaved rotary's pairs) is a gather: its elements are not adjacent
-in memory.  When every op between the producers of ``x`` and that read
-leaves the elements of the dim where they are, the producers can write the
-dim in another order at no cost, each step's elements side by side.  For a
-head of 8 features, the projection writes ``x0 x2 x4 x6 x1 x3 x5 x7``, so
+an interleaved rotary's pairs, or ``x.unflatten(-1, (-1, 2))[..., 0]``, the
+same read through a view of pairs, which is restated as that slice) is a
+gather: its elements are not adjacent in memory.  When every op between the
+producers of ``x`` and that read leaves the elements of the dim where they
+are, the producers can write the dim in another order at no cost, each
+step's elements side by side.  For a head of 8 features, the projection
+writes ``x0 x2 x4 x6 x1 x3 x5 x7``, so
 ``x[..., ::2]`` becomes ``x[..., :4]`` and ``x[..., 1::2]`` becomes
 ``x[..., 4:]``.  ``Program.transform`` runs it for a target whose units
 cannot read such a gather (``Backend.reads_stepped_last_dim``).
@@ -24,6 +26,9 @@ value of the group relates its operands' and result's orders:
   turns contiguous, which becomes that contiguous slice;
 - a GEMM ends it on the contracted dim when both operands carry the same
   order, and carries an operand's output dim to the result's;
+- a backend's own op relates the orders as the backend says
+  (``Backend.dim_order_relation``), e.g. an attention ending it on the
+  head dim its query and key contract;
 - a write into a state buffer (a KV cache) carries it to the buffer, so to
   every program of the set that reads or writes the buffer.
 
@@ -70,12 +75,15 @@ from voyager_compiler.shape_prop import (
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["DimOrder", "reorder_stepped_reads", "reordered_tensor"]
+__all__ = ["RESULT", "DimOrder", "reorder_stepped_reads", "reordered_tensor"]
 
 aten = torch.ops.aten
 quantized_ops = torch.ops.quantized_ops
 
 _RESULT = "result"
+# The key a relation (``_relate``, ``Backend.dim_order_relation``) states
+# the result's order under; an operand's is its position or keyword.
+RESULT = _RESULT
 _VIEWS = (
     aten.reshape.default,
     aten.view.default,
@@ -478,10 +486,11 @@ def _quantize_keys(node: Node) -> set:
     return {_schema_key(node, n) for n in _QUANTIZE_OPERANDS[node.target]}
 
 
-def _relate(node: Node, key, order: DimOrder) -> dict:
+def _relate(node: Node, key, order: DimOrder, relation=None) -> dict:
     """The order each operand and the result of ``node`` must hold, by key
     (``_keys``, ``_RESULT``), when operand (or result) ``key`` holds
-    ``order``; None for the model's own.
+    ``order``; None for the model's own.  An op of no rule here is related
+    by ``relation`` (``Backend.dim_order_relation``) when it knows it.
 
     Raises:
         _Stop: ``node`` cannot take the order there.
@@ -533,6 +542,9 @@ def _relate(node: Node, key, order: DimOrder) -> dict:
         return _elementwise(node, key, order, _quantize_keys(node))
     if target in _COPIES or is_elementwise_op(node):
         return _elementwise(node, key, order, {k for k, _ in _keys(node)})
+    related = relation(node, key, order) if relation is not None else None
+    if related is not None:
+        return related
     raise _Stop(f"{node.name}: {target} takes no order")
 
 
@@ -624,12 +636,17 @@ class _Group:
             in an order through a copy made at no cost.
         windows: Each stepped slice the order turns contiguous -> the
             bounds of that contiguous slice.
+        passed: The nodes of the pair reads restated as stepped slices
+            (``_restate_pair_reads``), unread until restored or erased,
+            which the group passes by.
     """
 
-    def __init__(self, holders, stateful, decided):
+    def __init__(self, holders, stateful, decided, relation=None, passed=()):
         self.holders = holders
         self.stateful = stateful
         self.decided = decided
+        self.relation = relation
+        self.passed = passed
         self.orders: Dict[Node, DimOrder] = {}
         self.states: Dict[int, DimOrder] = {}
         self.copies = {}
@@ -697,10 +714,13 @@ class _Group:
         and to its readers."""
         order = self.orders[node]
         if node.op == "call_function":
-            for key, needed in _relate(node, _RESULT, order).items():
+            related = _relate(node, _RESULT, order, self.relation)
+            for key, needed in related.items():
                 if key != _RESULT:
                     self.read(node, key, _operand(node, key), needed)
         for user in node.users:
+            if user in self.passed:
+                continue
             if user.op == "output":
                 raise _Stop(f"{node.name}: a program output")
             for key, operand in _keys(user):
@@ -715,7 +735,8 @@ class _Group:
                     self.windows[user] = _contiguous_window(user, order)
                     self.take(user, None)
                     continue
-                for each, needed in _relate(user, key, order).items():
+                related = _relate(user, key, order, self.relation)
+                for each, needed in related.items():
                     if each == _RESULT:
                         self.take(user, needed)
                     elif each != key:
@@ -834,16 +855,22 @@ def _erase_unread(nodes, stateful) -> None:
     """Erase each of ``nodes`` that nothing reads any more, and what only
     it read; a constant no node reads leaves its graph module
     (``drop_constant``).  A state buffer (``stateful``) stays."""
-    pending = list(nodes)
+    pending, erased = list(nodes), set()
     while pending:
         node = pending.pop()
-        if node.users or node.op not in ("call_function", "get_attr"):
+        # A node read through several copies is listed once for each.
+        if (
+            node in erased
+            or node.users
+            or node.op not in ("call_function", "get_attr")
+        ):
             continue
         module = node.graph.owning_module
         if node.op == "get_attr" and node.target in stateful[module]:
             continue
         operands = node.all_input_nodes
         node.graph.erase_node(node)
+        erased.add(node)
         if node.op == "get_attr":
             drop_constant(module, node.target)
         pending.extend(operands)
@@ -867,8 +894,99 @@ def _apply(group: _Group) -> None:
         value.copy_(reordered_tensor(value, order.dim, list(order.order)))
 
 
+def _pair_read(node: Node):
+    """``(x, start, step)`` when ``node`` reads element ``start`` of each
+    group of ``step`` of ``x``'s last dim through a view of the groups
+    (``x.unflatten(-1, (-1, step))[..., start]``): a ``select`` of the
+    view's last dim, or the ``squeeze`` of a one-wide ``slice`` of it;
+    else None."""
+    if node.op != "call_function":
+        return None
+    if node.target is aten.select.int:
+        view, dim, start = node.args
+    elif node.target in (aten.squeeze.dim, aten.squeeze.dims):
+        dims = node.args[1]
+        dims = list(dims) if isinstance(dims, (list, tuple)) else [dims]
+        window = node.args[0]
+        if (
+            len(dims) != 1
+            or not isinstance(window, Node)
+            or not is_window(window)
+            or window_step(window) != 1
+        ):
+            return None
+        view = window.args[0]
+        dim, start, end, _ = _slice_bounds(window)
+        if end != start + 1 or dims[0] % len(_shape(view)) != dim:
+            return None
+    else:
+        return None
+    if not isinstance(view, Node) or view.target not in _VIEWS:
+        return None
+    x = view.args[0]
+    if not isinstance(x, Node) or not isinstance(
+        getattr(x, "value", None), torch.Tensor
+    ):
+        return None
+    viewed, shape = _shape(view), _shape(x)
+    step = viewed[-1]
+    rank = len(viewed)
+    if (
+        dim % rank != rank - 1
+        or step < 2
+        or viewed[:-2] != shape[:-1]
+        or viewed[-2] * step != shape[-1]
+    ):
+        return None
+    return x, start % step, step
+
+
+def _restate_pair_reads(graphs) -> list:
+    """Restate each pair read (``_pair_read``) of ``graphs`` as the stepped
+    slice of its operand that reads the same elements, the seed form;
+    ``(slice, read, chain)`` for each: the read, left in place unread to
+    restore one the order does not make contiguous
+    (``_restore_pair_reads``), and its chain of nodes from the operand,
+    which a group passes by (``_Group.passed``)."""
+    restated = []
+    for graph in graphs:
+        for node in list(graph.graph.nodes):
+            found = _pair_read(node)
+            if found is None:
+                continue
+            x, start, step = found
+            chain, link = [], node
+            while link is not x:
+                chain.append(link)
+                link = link.args[0]
+            with graph.graph.inserting_before(node):
+                stepped = graph.graph.call_function(
+                    aten.slice.Tensor,
+                    (x, len(_shape(x)) - 1, start, _shape(x)[-1], step),
+                )
+            propagate_shape(stepped, graph)
+            stepped.meta["dtype"] = node.meta.get("dtype")
+            node.replace_all_uses_with(stepped)
+            restated.append((stepped, node, chain))
+    return restated
+
+
+def _restore_pair_reads(restated, stateful, ordered) -> None:
+    """Put back each pair read (``_restate_pair_reads``) whose stepped slice
+    still steps and holds no order (``ordered``, the values of the groups
+    applied), and erase the others: a group passes a read by, so only its
+    stepped slice reads an operand in the group's order."""
+    for stepped, read, _ in restated:
+        if window_step(stepped) > 1 and stepped not in ordered:
+            stepped.replace_all_uses_with(read)
+            stepped.graph.erase_node(stepped)
+    _erase_unread([read for _, read, _ in restated], stateful)
+
+
 def reorder_stepped_reads(
-    graphs: Sequence[GraphModule], decided: Optional[dict]
+    graphs: Sequence[GraphModule],
+    decided: Optional[dict],
+    relation=None,
 ) -> Dict[int, DimOrder]:
     """Rewrite ``graphs``, the programs of one set, in place so each value
     read by slices stepping along its last dim is computed in the order
@@ -880,6 +998,9 @@ def reorder_stepped_reads(
         decided: The state buffers' orders a call over the set's first
             programs returned, for programs lowered later, which take a
             state in exactly that order; None for that first call.
+        relation: The target's relation of its own ops' orders
+            (``Backend.dim_order_relation``); None for a target that has
+            none.
 
     Returns:
         The order of each state buffer a group reordered, by tensor id.
@@ -897,7 +1018,9 @@ def reorder_stepped_reads(
             if node.target in stateful[graph]:
                 tensor = id(fetch_attr(graph, node.target))
                 holders.setdefault(tensor, []).append(node)
-    states = {}
+    restated = _restate_pair_reads(graphs)
+    passed = {node for _, read, chain in restated for node in chain}
+    states, ordered = {}, set()
     tried = set()
     for graph in graphs:
         for node in list(graph.graph.nodes):
@@ -907,7 +1030,7 @@ def reorder_stepped_reads(
             if source in tried:
                 continue
             tried.add(source)
-            group = _Group(holders, stateful, decided)
+            group = _Group(holders, stateful, decided, relation, passed)
             try:
                 group.grow(source, _seed_order(source))
             except _Stop as stop:
@@ -919,6 +1042,8 @@ def reorder_stepped_reads(
             )
             _apply(group)
             states.update(group.states)
+            ordered.update(group.orders)
+    _restore_pair_reads(restated, stateful, ordered)
     if decided is not None:
         missed = [t for t, order in decided.items() if t in holders]
         missed = [t for t in missed if t not in states]

@@ -70,7 +70,11 @@ from voyager_compiler.codegen.node_info import (
     weight_is_ck,
     writes_transposed,
 )
-from voyager_compiler.codegen.shared_weights import StoredWeights, Window
+from voyager_compiler.codegen.shared_weights import (
+    WINDOW_META,
+    StoredWeights,
+    Window,
+)
 from voyager_compiler.codegen.subgraph import (
     NORMALIZED_META,
     create_and_insert_subgraph,
@@ -582,8 +586,9 @@ class _StackPart:
             result that holds its features.
         features: Its output features.
         operands: Its weight-side operands by role (``_WEIGHT_SIDE``): a
-            constant's value, the node a value computed at run time is read
-            from, or ``None`` for one it lacks.
+            constant's value, its window of a stack an earlier program of
+            the set stored (``_StoredWindow``), the node a value computed
+            at run time is read from, or ``None`` for one it lacks.
         dtypes: The stored (quantized) dtype of each operand that has one
             (``meta["dtype"]``), which its stack keeps.
         names: The name of each operand that is a constant, which a later
@@ -621,6 +626,20 @@ class _Stack:
     linears: tuple
     parts: list
     block: Optional[int]
+
+
+@dataclass(frozen=True)
+class _StoredWindow:
+    """A weight-side operand read as its window of a stack an earlier
+    program of the set stored (``StoredWeights.read_windows``).
+
+    Attributes:
+        stacked: The ``get_attr`` of the stored stack.
+        window: The operand's ``Window`` of it.
+    """
+
+    stacked: Node
+    window: Window
 
 
 def _weight_side(linear):
@@ -687,14 +706,22 @@ def _parts_of(linear):
         if operand is not None and "dtype" in operand.meta:
             dtypes[role] = operand.meta["dtype"]
         stored, transposes = _stored_operand(operand)
-        if stored is None or stored.op != "get_attr":
+        if isinstance(stored, Node) and WINDOW_META in stored.meta:
+            # The last view of a window of a stored stack.
+            stacked = stored
+            while stacked.op != "get_attr":
+                stacked = stacked.args[0]
+            window = stored.meta[WINDOW_META]
+            operands[role] = _StoredWindow(stacked, window)
+        elif stored is None or stored.op != "get_attr":
             operands[role] = operand
             continue
-        value = fetch_attr(stored.graph.owning_module, stored.target)
-        if isinstance(value, FakeTensor):
-            return None, None
-        operands[role] = value
-        names[role] = stored.name
+        else:
+            value = fetch_attr(stored.graph.owning_module, stored.target)
+            if isinstance(value, FakeTensor):
+                return None, None
+            operands[role] = value
+            names[role] = stored.name
         if len(transposes) % 2:
             transposed.add(role)
     features = linear.value.shape[_result_feature_dim(linear)]
@@ -706,34 +733,38 @@ def _parts_of(linear):
 
 def _split_parts(linear, copied):
     """The parts of ``linear`` read apart: when its result is read only by
-    slices of its features (the last dim), of one step and equal widths,
-    that cut it into two or more runs one after another, one ``_StackPart``
-    per slice, its weight-side constants cut to the slice's features; else
-    ``None``, also for a stacked linear and one with a weight-side operand
-    computed at run time.  A copy of a slice made for a reader's load
-    (``copied``: copy -> the node it copies) stands for the slice's part.
-    The parts stack as sibling linears do (``_stacking``), so a gated
-    activation's halves (``a, b = linear(x).chunk(2, -1)``) can
-    interleave."""
+    slices of its features (``_result_feature_dim``), of one step and equal
+    widths, that cut it into two or more runs one after another, one
+    ``_StackPart`` per slice, its weight-side constants cut to the slice's
+    features; else ``None``, also for a stacked linear and one with a
+    weight-side operand computed at run time or read from a stored stack.
+    A copy of a slice made for a reader's load (``copied``: copy -> the
+    node it copies) stands for the slice's part.  The parts stack as
+    sibling linears do (``_stacking``), so a gated activation's halves
+    (``a, b = linear(x).chunk(2, -1)``) can interleave."""
     if STACKED_LINEARS_META in linear.meta:
         return None
     whole, _ = _parts_of(linear)
     if whole is None:
         return None
     (whole,) = whole
-    if any(isinstance(operand, Node) for operand in whole.operands.values()):
+    if any(
+        isinstance(operand, (Node, _StoredWindow))
+        for operand in whole.operands.values()
+    ):
         return None
     rank = linear.value.ndim
+    feature_dim = _result_feature_dim(linear)
     runs = []
     for reader in linear.users:
         if reader in copied:
             continue
         if reader.target is not _SLICE or window_step(reader) != 1:
             return None
-        if get_arg_value(reader, 1, "dim") % rank != rank - 1:
+        if get_arg_value(reader, 1, "dim") % rank != feature_dim % rank:
             return None
         start = get_arg_value(reader, 2, "start") or 0
-        width = reader.value.shape[-1]
+        width = reader.value.shape[feature_dim]
         runs.append((start, width, reader))
     runs.sort(key=lambda run: run[0])
     widths = {width for _, width, _ in runs}
@@ -773,17 +804,28 @@ def _same_operand(first, second):
     return torch.equal(first.value, second.value)
 
 
+def _value_key(node):
+    """What makes ``node`` hold the value another node holds: a data move or
+    view its op and arguments, each operand named by its own key
+    (``_address_key``), so copies of one move its readers took apart
+    (``_copied_for``) share a key; any other node itself."""
+    key = _address_key(node, _value_key)
+    return node if key is None else key
+
+
 def _siblings(first, second, nodes):
     """Whether linears ``first`` and ``second`` may become one stacked
-    linear: they read one activation the same way, their weights share a
-    dtype, a scale dtype and a codebook, their results a dtype, each
-    weight-side operand is read through as many transposes on both
-    (``_stored_operand``), and no weight-side operand is computed inside
-    the group ``nodes`` (its stack would be computed there too); a
+    linear: they read one activation value (``_value_key``) the same way,
+    their weights share a dtype, a scale dtype and a codebook, their results
+    a dtype, each weight-side operand is read through as many transposes on
+    both (``_stored_operand``), and no weight-side operand is computed
+    inside the group ``nodes`` (its stack would be computed there too); a
     constant's transposes, which the load folds in, compute nothing.  A
     linear consuming an outlier CSR, which has one consumer, stacks with
     none."""
-    if first.target is not second.target or first.args[0] is not second.args[0]:
+    if first.target is not second.target:
+        return False
+    if _value_key(first.args[0]) != _value_key(second.args[0]):
         return False
     if any(
         linear.kwargs.get(key) is not None
@@ -846,11 +888,12 @@ def _elementwise_reach(node):
     return found
 
 
-def _scale_blocks(results):
+def _scale_blocks(results, feature_dim):
     """The block sizes of the block quantizes whose blocks run along the
-    last dim of what ``results``, the nodes standing for a stack's parts,
-    are combined into: an interleave block holds whole such blocks, so a
-    tile never cuts one."""
+    feature dim ``feature_dim`` (``_result_feature_dim``) of what
+    ``results``, the nodes standing for a stack's parts, are combined into:
+    an interleave block holds whole such blocks, so a tile never cuts
+    one."""
     blocks = []
     reached = set().union(*map(_elementwise_reach, results))
     for value in reached | set(results):
@@ -859,7 +902,7 @@ def _scale_blocks(results):
                 continue
             rank = len(user.args[0].value.shape)
             axes = get_arg_value(user, 2, "axes", None) or ()
-            if [axis % rank for axis in axes] == [rank - 1]:
+            if [axis % rank for axis in axes] == [feature_dim % rank]:
                 blocks.append(get_arg_value(user, 3, "block_size"))
     return blocks
 
@@ -892,6 +935,23 @@ class _NodeOps:
 
     def cat(self, nodes, dim):
         return _call(self.graph, _CAT, (list(nodes), dim), meta=self.meta)
+
+
+def _replace_in_merge_tree(kernel, node, replacement):
+    """Have every kernel ``kernel`` was merged from, down to its original
+    kernels, hold ``replacement`` in place of ``node``, a node of ``kernel``
+    erased (``_join_alike``), or no longer hold it when ``replacement`` is
+    ``None``.  Judging a later merge prices those kernels apart
+    (``judge``), and an erased node has no place in the program order."""
+    below = [kernel.left, kernel.right]
+    while below:
+        part = below.pop()
+        if part is None:
+            continue
+        below += [part.left, part.right]
+        if node in part.nodes:
+            kept = (replacement if n is node else n for n in part.nodes)
+            part.nodes[:] = [n for n in dict.fromkeys(kept) if n is not None]
 
 
 def _call(graph, target, args, kwargs=None, meta=None, name=None):
@@ -936,6 +996,42 @@ def _stacked(pieces, dim, block, ops):
     return ops.view(joined, whole)
 
 
+def _stored_span(stack, role):
+    """The run of a stored stack that ``stack`` reads as its weight-side
+    operand ``role`` when every part reads a window of that stack
+    (``_StoredWindow``): ``(stacked, dim, start, end)``, its ``get_attr``
+    and the features ``start`` to ``end`` along ``dim`` the parts' windows
+    cover in the stack's order, the whole stack for interleaved parts.
+    ``None`` when the windows form no such run: a part reads none, or they
+    lie in another stack, dim, block or order than ``stack`` stacks."""
+    windows = [part.operands[role] for part in stack.parts]
+    if not all(isinstance(window, _StoredWindow) for window in windows):
+        return None
+    stacked = windows[0].stacked
+    rank = stacked.value.ndim
+    transposed = role in stack.parts[0].transposed
+    dim = _stored_feature_dim(stack.linears[0], role, transposed) % rank
+    if any(
+        window.stacked.target != stacked.target
+        or window.window.dim % rank != dim
+        or window.window.block != stack.block
+        for window in windows
+    ):
+        return None
+    if stack.block is not None:
+        indices = [window.window.index for window in windows]
+        whole = list(range(windows[0].window.count))
+        if indices != whole:
+            return None
+        return stacked, dim, 0, stacked.value.shape[dim]
+    start = end = windows[0].window.start
+    for window in windows:
+        if window.window.start != end:
+            return None
+        end += window.window.size
+    return stacked, dim, start, end
+
+
 def _emit_stack(graph, stack, read, constant, emitted_parts):
     """Write the stacked linear into ``graph``, and each part's view of its
     result.
@@ -960,10 +1056,25 @@ def _emit_stack(graph, stack, read, constant, emitted_parts):
         pieces = [part.operands[role] for part in stack.parts]
         if all(piece is None for piece in pieces):
             continue
-        known = next(p for p in pieces if p is not None)
-        dtype = known.value.dtype if isinstance(known, Node) else known.dtype
         # Every part reads a constant of the role alike (``_siblings``).
         transposed = role in stack.parts[0].transposed
+        span = _stored_span(stack, role)
+        if span is not None:
+            # The parts' run of the stored stack, read as the parts are.
+            stacked, dim, start, end = span
+            stored = [p.dtypes[role] for p in stack.parts if role in p.dtypes]
+            meta = {"dtype": stored[0]} if stored else {}
+            operand = read(stacked)
+            if (start, end) != (0, stacked.value.shape[dim]):
+                window = (operand, dim, start, end)
+                operand = _call(graph, _SLICE, window, meta=meta)
+            if transposed:
+                swap = (operand, last_two_swapped(stacked.value.ndim))
+                operand = _call(graph, _PERMUTE, swap, meta=meta)
+            operands[role] = operand
+            continue
+        known = next(p for p in pieces if p is not None)
+        dtype = known.value.dtype if isinstance(known, Node) else known.dtype
         pieces = [
             (
                 torch.zeros(part.features, dtype=dtype)
@@ -1028,9 +1139,10 @@ def _emit_stack(graph, stack, read, constant, emitted_parts):
             linear.meta[key] = template.meta[key]
 
     views = {}
-    lead = list(linear.value.shape[:-1])
+    feature_dim = _result_feature_dim(template)
+    shape = list(linear.value.shape)
+    dim = feature_dim % len(shape)
     if stack.block is None:
-        dim = _result_feature_dim(template) % linear.value.ndim
         offset = 0
         for index, part in enumerate(stack.parts):
             if index in emitted_parts:
@@ -1040,19 +1152,22 @@ def _emit_stack(graph, stack, read, constant, emitted_parts):
                 )
             offset += part.features
     elif emitted_parts:
+        # The feature dim splits into ``[blocks, count * block]``; each
+        # part is one block of every row of blocks, so the block dim keeps
+        # the feature dim's index counted from the end.
         block, count = stack.block, len(stack.parts)
         features = stack.parts[0].features
-        pairs = _call(
-            graph,
-            _VIEW,
-            (linear, lead + [features // block, count * block]),
-            meta=meta,
-        )
+        before_dim, after_dim = shape[:dim], shape[dim + 1 :]
+        split = before_dim + [features // block, count * block] + after_dim
+        pairs = _call(graph, _VIEW, (linear, split), meta=meta)
         for index in sorted(emitted_parts):
             span = (index * block, (index + 1) * block)
-            part = _call(graph, _SLICE, (pairs, -1, *span), meta=meta)
+            part = _call(graph, _SLICE, (pairs, feature_dim, *span), meta=meta)
             views[index] = _call(
-                graph, _RESHAPE, (part, lead + [features]), meta=meta
+                graph,
+                _RESHAPE,
+                (part, before_dim + [features] + after_dim),
+                meta=meta,
             )
     chain = [node for node in graph.nodes if node not in before]
     return linear, views, chain
@@ -1343,6 +1458,7 @@ class _Grouping:
             node.replace_all_uses_with(first)
             unread = list(node.all_input_nodes)
             self._erase(node)
+            _replace_in_merge_tree(kernel, node, first)
             while unread:
                 copy = unread.pop()
                 if (
@@ -1352,6 +1468,7 @@ class _Grouping:
                 ):
                     unread += copy.all_input_nodes
                     self._erase(copy)
+                    _replace_in_merge_tree(kernel, copy, None)
 
     def _host_original(self, node):
         """The node ``node`` stands for when it is a copy of a move or view
@@ -2032,14 +2149,10 @@ class _Grouping:
             len(side) == 1 or side_block is not None
             for side, side_block in ((parts, block), (other, other_block))
         )
-        if (
-            reached[0] & reached[1]
-            and len(features) == 1
-            and uniform
-            and _result_feature_dim(linears[0]) == -1
-        ):
+        if reached[0] & reached[1] and len(features) == 1 and uniform:
+            feature_dim = _result_feature_dim(linears[0])
             interleave = math.lcm(
-                backend_block, *_scale_blocks(ends[0] + ends[1])
+                backend_block, *_scale_blocks(ends[0] + ends[1], feature_dim)
             )
             if features.pop() % interleave == 0:
                 return _Stack(tuple(linears), parts + other, interleave)
@@ -2066,7 +2179,10 @@ class _Grouping:
         reached = [set().union(*map(_elementwise_reach, e)) for e in by_part]
         if not set.intersection(*reached):
             return None
-        interleave = math.lcm(backend_block, *_scale_blocks(list(ends)))
+        feature_dim = _result_feature_dim(linear)
+        interleave = math.lcm(
+            backend_block, *_scale_blocks(list(ends), feature_dim)
+        )
         if parts[0].features % interleave:
             return None
         stack = _Stack((linear,), parts, interleave)
@@ -2078,9 +2194,28 @@ class _Grouping:
         """Why ``stack`` would store a weight a second time, or ``None``:
         a weight-side operand of a linear it stacks is, or is a view of, a
         tensor a program of the set compiled before this one holds, so its
-        stored form is decided, and a stacked copy would be a second one."""
+        stored form is decided, and a stacked copy would be a second one.
+        A role whose parts read windows of a stored stack is stored once
+        when they read one run of it in the stack's order
+        (``_stored_span``): the stack reads that run."""
+        from_stored = set()
+        for role in _WEIGHT_SIDE:
+            pieces = [part.operands[role] for part in stack.parts]
+            windows = [p for p in pieces if isinstance(p, _StoredWindow)]
+            if not windows:
+                continue
+            if _stored_span(stack, role) is None:
+                return (
+                    f"the {role}s of {' + '.join(map(str, stack.linears))} "
+                    f"are not one run of {windows[0].stacked.name}, the "
+                    "stack an earlier program of the set stores them in: "
+                    "stacked, they would be stored twice"
+                )
+            from_stored.add(role)
         for linear in stack.linears:
-            for operand in _weight_side(linear).values():
+            for role, operand in _weight_side(linear).items():
+                if role in from_stored:
+                    continue
                 root = operand
                 while isinstance(root, Node) and (
                     root.target is _SLICE
@@ -2117,24 +2252,51 @@ class _Grouping:
 
     def _replaced_by(self, stack):
         """The nodes ``stack`` replaces: its two linears, the transposes
-        they alone read their weight-side constants through, and, of one
-        that is a stack already, the views of its result that stand for
-        its parts (``_part_ends``).
+        they alone read their weight-side constants through, and the views
+        and moves they alone read a weight-side operand through that the
+        stack reads from a stored stack (``_stored_span``), the data moves
+        and views the later linear alone reads its activation through when
+        they are not the first's (the stacked linear reads the first's,
+        which holds the same value, ``_siblings``), and, of one that is a
+        stack already, the views of its result that stand for its parts
+        (``_part_ends``).
 
         Raises:
             RuntimeError: A stacked linear is read other than through
                 views that end at its parts.
         """
         replaced = set(stack.linears)
+        from_stored = {
+            role
+            for role in _WEIGHT_SIDE
+            if _stored_span(stack, role) is not None
+        }
         for linear in stack.linears:
-            for operand in _weight_side(linear).values():
-                root, transposes = _stored_operand(operand)
-                if not isinstance(root, Node) or root.op != "get_attr":
-                    continue
-                for view in transposes:
+            for role, operand in _weight_side(linear).items():
+                if role in from_stored:
+                    # The views of the stored stack down to its get_attr.
+                    chain = []
+                    while operand.op != "get_attr":
+                        chain.append(operand)
+                        operand = operand.args[0]
+                else:
+                    root, chain = _stored_operand(operand)
+                    if not isinstance(root, Node) or root.op != "get_attr":
+                        continue
+                for view in chain:
                     if len(view.users) != 1:
                         break
                     replaced.add(view)
+        activation = stack.linears[0].args[0]
+        for linear in stack.linears[1:]:
+            reader, node = linear, linear.args[0]
+            while (
+                node is not activation
+                and (is_data_move(node) or is_view(node))
+                and set(node.users) == {reader}
+            ):
+                replaced.add(node)
+                reader, node = node, node.args[0]
         ends = self._part_ends(stack.parts)
         for linear in stack.linears:
             pending = [] if linear in ends else list(linear.users)
@@ -2250,6 +2412,7 @@ class _Grouping:
             for old in stack.linears
             for operand in _weight_side(old).values()
             if operand is not None
+            and _stored_operand(operand)[0] not in replaced
         ]
         parts = []
         for index, part in enumerate(stack.parts):
@@ -2961,8 +3124,9 @@ class _Grouping:
         moves on its pieces that read nothing else (``_pieces_moves``),
         which that kernel's loads then take (``_take_views``), and the moves
         the kernel then leaves outside it (``_settled``); any other op, or a
-        cat no kernel takes with them, its host copy (``_host_copy_cost``).
-        An op that costs nothing is no part."""
+        cat no kernel takes with them, its host copy (``_host_copy_cost``),
+        keyed by the node the commit joins it to (``_host_original``).  An
+        op that costs nothing is no part."""
         parts, taken = {}, set()
         cats = [node for node in host_ops if node.target is _CAT]
         for cat in cats:
@@ -2993,7 +3157,7 @@ class _Grouping:
                 continue
             cost = self.tiler.model.host_copy_cost(node)
             if cost.latency or cost.dram_bytes:
-                parts[node] = cost
+                parts[self._host_original(node)] = cost
         return parts
 
     def _pieces_moves(self, cat, host_ops):
@@ -3044,8 +3208,9 @@ class _Grouping:
         that the take rule keeps (``_taken_part_cost``) is taken, its change
         in the kernel's cost added to ``cost``; the moves ahead of it, or
         the whole chain when no part is kept, stay on the host, each one's
-        host copy (``_host_copy_cost``) in ``host`` by node, so a move
-        several kernels leave is charged once.
+        host copy (``_host_copy_cost``) in ``host`` by the node the commit
+        joins it to (``_host_original``), so a move several kernels leave,
+        or copies of it their loads took apart, is charged once.
         """
         result = self.search(kernel)
         if result is None:
@@ -3053,6 +3218,9 @@ class _Grouping:
         cost, host = result.cost, {}
         inside = set(kernel.nodes)
         members = frozenset(kernel.members)
+        # The parts kept so far, priced together: a take can change how the
+        # kernel is built, so the takes' changes do not add up one by one.
+        kept = []
         for chain in self._loaded_moves(kernel):
             readers = frozenset(u for u in chain[-1].users if u in inside)
             left = chain
@@ -3060,15 +3228,16 @@ class _Grouping:
                 part = chain[start:]
                 if (part[0], part[-1], readers, members) in self.untaken:
                     continue
-                added = self._taken_part_cost(kernel, part)
+                added = self._taken_part_cost(kernel, [*kept, *part])
                 if added is not None:
-                    cost = _summed_cost([cost, added])
+                    cost = _summed_cost([result.cost, added])
+                    kept += part
                     left = chain[:start]
                     break
             for node in left:
                 moved = self.tiler.model.host_copy_cost(node)
                 if moved.latency or moved.dram_bytes:
-                    host[node] = moved
+                    host[self._host_original(node)] = moved
         return cost, host
 
     def _taken_part_cost(self, kernel, part):
@@ -3419,19 +3588,25 @@ class _Grouping:
 
         It needs a tiling that fits.  A take is then ruled as a merge of the
         host ops into the kernel: ``before`` with the DRAM copies of
-        ``taken`` charged to them (``_host_copy_cost``) is what a refusal
-        leaves, compared by the merge rule (``_merge_rule``) when merges
-        are priced, else by the DRAM rule.  With a kernel of ``before``
-        that has no tiling, the take stays.
+        ``taken`` charged to them (``_host_copy_cost``), but of those
+        another kernel keeps reading (``_stays_on_host``), is what a refusal
+        leaves, compared by the merge rule (``_merge_rule``) when merges are
+        priced, else by the DRAM rule.  With a kernel of ``before`` that has
+        no tiling, the take stays.
         """
         unfit = self._fit_refusal(kernel)
         if unfit is not None:
             return unfit
         if any(self.search(apart) is None for apart in before):
             return None
+        # A host op another kernel keeps reading is made either way.
+        inside = {node for apart in (kernel, *before) for node in apart.nodes}
+        charged = [
+            node for node in taken if not self._stays_on_host(node, inside)
+        ]
         apart = _summed_cost(
             [apart.result.cost for apart in before]
-            + [_host_copy_cost(taken, self.tiler.model)]
+            + [_host_copy_cost(charged, self.tiler.model)]
         )
         if self.benchmark:
             return self._merge_rule(kernel.result.cost, apart, None)
@@ -3503,7 +3678,8 @@ class _Grouping:
         (``_stacked_store_charge``) are charged to it.  A version one of
         whose kernels fits no tiling is not compared with; with neither
         left, the group stays.  Each version is priced with the moves it
-        leaves outside its kernels (``_cost_apart``, ``_settled``).
+        leaves outside its kernels (``_cost_apart``, ``_settled``) but those
+        another kernel also reads (``_charged_host``).
         """
         prefetch_tilings(self._prepared(self._compared(kernel)), self.tiler)
         unfit = self._fit_refusal(kernel)
@@ -3516,6 +3692,7 @@ class _Grouping:
             return None
         kernel.apart = min(cost.latency for cost in apart)
         settled, host = self._settled(kernel)
+        host = self._charged_host(host, [kernel])
         settled = _summed_cost([settled, *host.values()])
         latency, dram_bytes = settled.latency, settled.dram_bytes
         for size in kernel.copies:
@@ -4032,13 +4209,48 @@ class _Grouping:
         """What ``kernels``, each of which has a tiling, cost run one after
         another: each with the moves it leaves outside it (``_settled``),
         and the ops ``left`` they leave to the host (``_left_ops_parts``),
-        a move several of them leave charged once."""
+        a move several of them leave charged once, and none another kernel
+        also reads (``_charged_host``)."""
         settled = [self._settled(kernel) for kernel in kernels]
         host = {}
         for _, moved in settled:
             host.update(moved)
         host.update(self._left_ops_parts(left, {}))
+        host = self._charged_host(host, kernels)
         return _summed_cost([cost for cost, _ in settled] + [*host.values()])
+
+    def _charged_host(self, host, kernels):
+        """``host``, host ops by node with their cost, without each one that
+        stays a host op whatever ``kernels`` become (``_stays_on_host``), so
+        no option for them pays for it."""
+        inside = {node for kernel in kernels for node in kernel.nodes}
+        return {
+            node: cost
+            for node, cost in host.items()
+            if not self._stays_on_host(node, inside)
+        }
+
+    def _stays_on_host(self, node, inside):
+        """Whether the host op ``node`` stands for is read by a kernel node
+        outside the nodes ``inside``: that kernel keeps reading it from the
+        host, so a host copy of it is made whatever the nodes ``inside`` do.
+        ``node`` stands for the move the commit joins it to, followed
+        through copies as ``_host_original`` does, a node among ``inside``
+        counted as not held (it is the one being priced): a copy whose
+        original a kernel holds stays a host op of its own.  A node a kernel
+        holds outside ``inside`` is no host op.
+        """
+        while (
+            node in self.copied
+            and (node in inside or node not in self.kernel_of)
+            and self.copied[node] not in self.kernel_of
+        ):
+            node = self.copied[node]
+        if node in self.kernel_of and node not in inside:
+            return False
+        return any(
+            user not in inside and user in self.kernel_of for user in node.users
+        )
 
     def _duplicate(self, producer, value, path, sites, position):
         """Copy ``producer`` into the model behind it, as a kernel of its

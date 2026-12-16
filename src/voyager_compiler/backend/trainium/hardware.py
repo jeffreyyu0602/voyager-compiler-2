@@ -22,6 +22,7 @@ from voyager_compiler.codegen.node_info import (
     get_dtype_width,
     index_write,
     is_compute_op,
+    kernel_inputs,
     is_nop,
     is_pooling,
     is_reduction,
@@ -29,6 +30,8 @@ from voyager_compiler.codegen.node_info import (
     node_dtype_bits,
     op_name,
     reduced_dims,
+    window_step,
+    writes_transposed,
 )
 from voyager_compiler.codegen.tiling import (
     HOST_UNIT,
@@ -59,6 +62,9 @@ SCATTERS = (
     torch.ops.aten.select_scatter.default,
 )
 EMPTY = (torch.ops.aten.empty.memory_format, torch.ops.aten.empty_like.default)
+# A state write: a value copied into a buffer, which bufferization makes the
+# computing kernel's store into it (``view_lowering._fold_copy``).
+COPY = torch.ops.aten.copy_.default
 # The bits of each type NKI holds in another than its own, on chip and in
 # HBM (``writer.NL_DTYPES``): a bool as a uint8, an int64 as an int32.
 HELD_BITS = {torch.bool: 8, torch.int64: 32}
@@ -68,6 +74,10 @@ DOUBLE_ROW_STEP = 16
 # The largest step of an access pattern's free dim: neuronx-cc holds it in an
 # int16.
 AP_STEP_MAX = 2**15 - 1
+# ``Node.meta`` key of a one-element floating constant no program writes:
+# its value, which every instruction reading it takes as an immediate
+# operand, so no kernel loads it (``layout.mark_immediates``).
+IMMEDIATE = "trainium_immediate"
 # Bytes of each SBUF partition a kernel leaves free for the loads of the
 # kernels after it, which the step compile starts under it: without them
 # the step spills tiles of both.
@@ -238,18 +248,23 @@ def footprints(buffers, scratch):
 
 
 def fits_psum(config, buffers, scratch):
-    """Whether a kernel's ``buffers`` and ``scratch`` in PSUM fit the core,
-    each slot within a bank (``footprints``)."""
+    """Whether a kernel's ``buffers`` and ``scratch`` in PSUM fit the core
+    (``footprints``), each slot within a bank, or a slot of several runs
+    of 128 rows (a pair of an interleaved stack's parts, ``run_groups``)
+    one whole bank a run: the writer holds a PSUM tile as one array per
+    bank, and an access lies within one."""
     psum = [
         (shape, bits, slots)
         for shape, bits, slots, space in footprints(buffers, scratch)
         if space == LOCAL
     ]
-    if any(
-        psum_bytes(config, [(shape, bits, 1)]) > config.psum_bank_bytes
-        for shape, bits, _ in psum
-    ):
-        return False
+    for shape, bits, _ in psum:
+        slot = psum_bytes(config, [(shape, bits, 1)])
+        if slot <= config.psum_bank_bytes:
+            continue
+        run = psum_bytes(config, [((1, rows_cols(shape)[1]), bits, 1)])
+        if run != config.psum_bank_bytes:
+            return False
     return psum_bytes(config, psum) <= config.psum_bytes
 
 
@@ -453,6 +468,77 @@ def row_step(rows, cols, views):
     return step
 
 
+# The end ``aten.slice`` takes for its input's end (INT64_MAX).
+SLICE_TO_END = torch.iinfo(torch.int64).max
+
+
+def stacked_parts(kernel_pass):
+    """``(parts, extent)`` of a stack one after another whose parts the ops
+    riding ``kernel_pass``'s matmul read apart: each part's ``(start,
+    end)`` along the matmul result's features, in order, as the pass's
+    slices of the result state them (over the untiled stack), and the end
+    of the last; ``None`` when no op reads such parts, or the windows read
+    do not follow one another from the first feature, or the last runs to
+    its input's end, which leaves the stack's extent unstated (the planner
+    then holds the stack whole, ``TrainiumMatrixPlanner``)."""
+    ops = pass_ops(kernel_pass)
+    gemms = [op for op in ops if is_gemm_op(op)]
+    if not gemms:
+        return None
+    gemm = gemms[0]
+    sources = {gemm} | {
+        op
+        for op in ops
+        if op.target is torch.ops.aten.add.Tensor and gemm in op.all_input_nodes
+    }
+    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
+    read = dict(zip(placeholders, kernel_pass.in_specs))
+    operands = [read.get(arg) for arg in gemm.args[:2]]
+    if not all(hasattr(spec, "tile_sizes") for spec in operands):
+        return None
+    rank = max(len(spec.tile_sizes) for spec in operands)
+    feature = (-2 if writes_transposed(gemm) else -1) % rank
+    windows = set()
+    for op in ops:
+        if (
+            op_name(op) != "slice"
+            or op.args[0] not in sources
+            or window_step(op) != 1
+        ):
+            continue
+        if get_arg_value(op, 1, "dim") % rank == feature:
+            start = get_arg_value(op, 2, "start", 0) or 0
+            end = get_arg_value(op, 3, "end", None)
+            if end is None or end >= SLICE_TO_END:
+                return None
+            windows.add((start, end))
+    parts = sorted(windows)
+    # A stack's parts follow one another from its first feature; other
+    # windows (a chunk read alone) are no stack.
+    starts = [start for start, _ in parts]
+    if not parts or starts != [0] + [end for _, end in parts[:-1]]:
+        return None
+    return parts, parts[-1][1]
+
+
+def run_groups(rows, cols, views):
+    """How many runs of 128 rows of a matmul's result ``[rows, cols]``, its
+    features on the partitions, one eviction reads together: a riding view
+    of it as ``[..., blocks, block, cols]`` (an interleaved stacked
+    linear's parts, ``block`` rows a pair of parts) with ``block`` whole
+    runs of more than one, the runs of each block; else 1.  ``views``: the
+    shapes the riding views give the result."""
+    for shape in views:
+        if len(shape) < 3 or shape[-1] != cols:
+            continue
+        block = shape[-2]
+        if shape[-3] * block != rows:
+            continue
+        if block > PARTITIONS and block % PARTITIONS == 0:
+            return block // PARTITIONS
+    return 1
+
+
 # The convs Trainium's ``transform`` leaves only depthwise ones as
 # (``is_depthwise``).
 DEPTHWISE_CONVS = (torch.ops.aten.conv1d.default, torch.ops.aten.conv2d.default)
@@ -565,6 +651,10 @@ def _widened_tiles(kernel_pass):
     if not gemms:
         return {}
     gemm = gemms[0]
+    if writes_transposed(gemm):
+        # Its features lie on the partitions: a part's blocks are runs of
+        # them, laid in rows as they are.
+        return {}
     placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
     read = dict(zip(placeholders, kernel_pass.in_specs))
     operands = [read.get(arg) for arg in gemm.args[:2]]
@@ -837,10 +927,10 @@ def spec_bits(spec):
 def _scattered_into(write, value):
     """The buffer write ``write`` makes the store of ``value`` into, when
     bufferization makes it the store of the kernel computing ``value``: a
-    ``slice_scatter`` / ``select_scatter`` of it, or an ``index_put`` of it
-    at constant positions (a runtime position stays the program's own
-    write); else ``None``."""
-    if write.target in SCATTERS and write.args[1] is value:
+    ``slice_scatter`` / ``select_scatter`` of it, a ``copy_`` of it (a
+    state write), or an ``index_put`` of it at constant positions (a
+    runtime position stays the program's own write); else ``None``."""
+    if write.target in SCATTERS + (COPY,) and write.args[1] is value:
         base = write.args[0]
     else:
         indexed = index_write(write)
@@ -858,13 +948,18 @@ def _scattered_into(write, value):
 
 
 def taken_tensors(node):
-    """The values of the tensors kernel ``node`` stores a result into
-    without making them: each buffer -- an input, a weight or state, or an
-    ``empty`` the program makes -- a result of it, through views, is
-    written into (``_scattered_into``), which bufferization makes the
-    kernel's store into a window of that buffer.  The NKI writer copies
-    such a tensor whole into a result of its own at the kernel's start
-    (``KernelWriter._write_into_argument``)."""
+    """The tensors kernel ``node`` stores a result into without making
+    them, as ``(value, window)``: each buffer -- an input, a weight or
+    state, or an ``empty`` the program makes -- a result of it, through
+    views, is written into (``_scattered_into``), which bufferization makes
+    the kernel's store into a window of that buffer.  ``window`` is the
+    view of a meta tensor laid out as the buffer that the write stores
+    into, which the kernel returns alone for the program to copy in
+    (``KernelWriter._retarget``); ``None`` for a write into no one window,
+    or one the kernel also reads an element of (its sweep's loads then run
+    beside its stores, for which the writer copies the tensor whole), for
+    which the kernel copies the tensor whole into a result of its own at its
+    start (``KernelWriter._write_into_argument``)."""
     results = [node] + [u for u in node.users if u.target is operator.getitem]
     taken = {}
     for result in results:
@@ -877,9 +972,136 @@ def taken_tensors(node):
                 pending += [(user, reader) for reader in user.users]
                 continue
             root = _scattered_into(user, value)
-            if root is not None:
-                taken[root] = root.value
+            if root is None:
+                continue
+            window = _scattered_window(user, root)
+            if window is not None and _reads_window(node, root, window):
+                window = None
+            taken[root] = (root.value, window)
     return list(taken.values())
+
+
+def _reads_window(node, root, window):
+    """Whether kernel ``node`` reads an element of ``window`` (a view of a
+    meta tensor laid out as buffer ``root``'s value): through an input
+    naming ``root``'s storage whose view of it is no box apart from the
+    window (``_box``)."""
+    stored = _box(window)
+    for value in kernel_inputs(node):
+        if viewed_root(value) is not root:
+            continue
+        read = _box(_meta_view(value, root))
+        if read is None or stored is None:
+            return True
+        if all(
+            read_start < stored_stop and stored_start < read_stop
+            for (read_start, read_stop), (stored_start, stored_stop) in zip(
+                read, stored
+            )
+        ):
+            return True
+    return False
+
+
+def _box(view):
+    """``[(start, stop)]`` per dim of the dense tensor meta view ``view``
+    names a box of, from its root's strides (``view._base``); ``None`` when
+    its elements are no box (a dim stepping by no one dim's stride, or
+    running past that dim's end)."""
+    base = view._base if view._base is not None else view
+    dims = sorted(
+        (d for d in range(base.dim()) if base.shape[d] > 1),
+        key=lambda d: -base.stride(d),
+    )
+    offset, box = view.storage_offset(), [(0, 1)] * base.dim()
+    for d in dims:
+        start, offset = divmod(offset, base.stride(d))
+        box[d] = (start, start + 1)
+    if offset:
+        return None
+    by_stride = {base.stride(d): d for d in dims}
+    spanned = set()
+    for size, stride in zip(view.shape, view.stride()):
+        if size == 1:
+            continue
+        d = by_stride.get(stride)
+        if d is None or d in spanned or box[d][0] + size > base.shape[d]:
+            return None
+        spanned.add(d)
+        box[d] = (box[d][0], box[d][0] + size)
+    return box
+
+
+def _meta_view(value, root):
+    """``value``, a view of buffer ``root``, replayed through its views on
+    a meta tensor laid out as ``root``'s value."""
+    if value is root:
+        tensor = root.value
+        return torch.empty_strided(
+            tensor.shape, tensor.stride(), dtype=tensor.dtype, device="meta"
+        )
+    source = _meta_view(value.args[0], root)
+    return value.target(source, *value.args[1:], **value.kwargs)
+
+
+def _scattered_window(write, root):
+    """The window of buffer ``root`` that write ``write`` stores into, as
+    a view of a meta tensor laid out as ``root``'s value: a
+    ``slice_scatter`` or ``select_scatter`` of step one, a ``copy_`` into
+    a view of it, or an ``index_put`` at a constant ascending run of
+    positions (which bufferization makes a store into the window there);
+    else ``None`` (a ``copy_`` into the whole buffer, which the kernel
+    stores into as the tensor, not through a window)."""
+    if write.target is COPY:
+        base = write.args[0]
+        return None if base is root else _meta_view(base, root)
+    if write.target in SCATTERS:
+        base = write.args[0]
+    else:
+        base, dim, index, value = index_write(write)
+        start = _constant_run_start(index, value.value.shape[dim])
+        if start is None:
+            return None
+        end = start + value.value.shape[dim]
+    while base.target in SCATTERS:
+        base = base.args[0]
+    viewed = _meta_view(base, root)
+    if write.target not in SCATTERS:
+        dim %= viewed.dim()
+        return viewed[(slice(None),) * dim + (slice(start, end),)]
+    dim = get_arg_value(write, 2, "dim", 0)
+    if write.target is torch.ops.aten.select_scatter.default:
+        return viewed.select(dim, get_arg_value(write, 3, "index"))
+    start = get_arg_value(write, 3, "start", None)
+    end = get_arg_value(write, 4, "end", None)
+    if get_arg_value(write, 5, "step", 1) != 1:
+        return None
+    return viewed[(slice(None),) * (dim % viewed.dim()) + (slice(start, end),)]
+
+
+def _constant_run_start(index, length):
+    """The first position of constant positions ``index`` (a ``get_attr``)
+    when they are ``length`` consecutive ascending ones, judged as
+    bufferization judges them (``view_lowering._run_start``): by the call
+    computing the constant, an ``arange`` of step one or a ``full`` naming
+    one position; else ``None``."""
+    producer = index.meta.get("producer")
+    if not isinstance(producer, torch.fx.GraphModule):
+        return None
+    (output,) = producer.graph.find_nodes(op="output")
+    call = output.args[0]
+    if not isinstance(call, torch.fx.Node) or call.op != "call_function":
+        return None
+    if call.target is torch.ops.aten.full.default and length == 1:
+        start = call.args[1]
+    elif call.target is torch.ops.aten.arange.start_step:
+        start, end = call.args[:2]
+        step = call.args[2] if len(call.args) > 2 else 1
+        if step != 1 or end - start != length:
+            return None
+    else:
+        return None
+    return start if isinstance(start, int) and start >= 0 else None
 
 
 # The relayouts a chain of the writer's only re-maps elements through.
