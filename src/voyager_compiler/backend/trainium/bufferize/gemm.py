@@ -128,6 +128,8 @@ _KEPT_NOPS = (
     torch.ops.aten.alias.default,
 )
 _SLICE = torch.ops.aten.slice.Tensor
+# The ops a slice's tail traces that return a view of their input.
+_ALIASING = (_SLICE, _VIEW, torch.ops.aten.alias.default)
 
 
 def window(tensor, starts, sizes, squeeze=()):
@@ -162,17 +164,19 @@ def _matrix(tile, coords, starts, sizes):
     )
 
 
-def _aligned(tile, region):
-    """``tile``'s window over ``region``, a region of a shape ``tile``
-    broadcasts to: its dims right-aligned on it, a dim of 1 whole."""
-    lead = len(region) - tile.dim()
-    return _region_window(
-        tile,
-        [
-            (0, 1) if n == 1 else region[lead + d]
-            for d, n in enumerate(tile.shape)
-        ],
+def _operand_region(shape, region):
+    """The region of a tile of ``shape`` an op reads over ``region``, a
+    region of a shape the tile broadcasts to: its dims right-aligned on it,
+    a dim of 1 whole."""
+    lead = len(region) - len(shape)
+    return tuple(
+        (0, 1) if n == 1 else region[lead + d] for d, n in enumerate(shape)
     )
+
+
+def _aligned(tile, region):
+    """``tile``'s window over ``region`` (``_operand_region``)."""
+    return _region_window(tile, _operand_region(tile.shape, region))
 
 
 def riding_views(riding):
@@ -557,10 +561,14 @@ class SliceTail:
             slice's product, then the operands, in; its views at the
             slice's sizes, every other op as it is.
         returned: The positions of the values among the steps' results,
-            the product's left out.
+            the product's and its views' left out.
         copied: The positions among the values the slice writes of the
             product itself, which the steps do not return (a subgraph may
             not return its input): ``_evict`` copies it out of PSUM.
+        viewed: The positions among them of the values that only view the
+            product, which the steps do not return either.
+        views: ``(steps, positions)`` of those views, as ``pass_steps``
+            spells them, the product in.
         present: The positions among the pass's values of those the slice
             writes: all but a part of a stack one after another the slice
             does not reach (``_sliced``).
@@ -573,6 +581,8 @@ class SliceTail:
     steps: list
     returned: tuple
     copied: tuple
+    viewed: tuple
+    views: tuple
     present: tuple
     operands: tuple
     results: tuple
@@ -712,8 +722,16 @@ class SliceTail:
                     if operand.op != "placeholder":
                         continue
                     tile_of(operand)
+                    if isinstance(entries[operand], int):
+                        # Passed whole: every op reads all of it.
+                        continue
+                    # The parts of a stack one after another the slice
+                    # holds each have their own region; an operand they
+                    # broadcast is read over one window of its tile.
+                    shape = _spec_shape(entries[operand])
                     read = operands[operand] or regions[node]
-                    if read != regions[node]:
+                    region_read = _operand_region(shape, regions[node])
+                    if _operand_region(shape, read) != region_read:
                         raise NotImplementedError(
                             f"{operand.name}: two regions"
                         )
@@ -722,13 +740,42 @@ class SliceTail:
         present = tuple(p for p, n in enumerate(returned) if n not in absent)
         returned = [returned[p] for p in present]
         copied = tuple(p for p, n in enumerate(returned) if n is head)
-        graph.output(tuple(remap[n] for n in returned if n is not head))
+        # A value that only views the product is traced apart from the
+        # steps, which may run beside scratch (``with_scratch``), whose
+        # subgraph may not return a view of its input.
+        viewed, chains = [], set()
+        for p, n in enumerate(returned):
+            node, chain = remap[n], []
+            while node.target in _ALIASING:
+                chain.append(node)
+                node = node.args[0]
+            if n is not head and node is product:
+                viewed.append(p)
+                chains.update(chain)
+        views = torch.fx.Graph()
+        copies = {product: views.placeholder(product.name)}
+        for node in graph.nodes:
+            if node in chains:
+                copies[node] = views.node_copy(node, copies.__getitem__)
+        views.output(tuple(copies[remap[returned[p]]] for p in viewed))
+        graph.output(
+            tuple(
+                remap[n]
+                for p, n in enumerate(returned)
+                if n is not head and p not in viewed
+            )
+        )
+        for node in reversed(list(graph.nodes)):
+            if node in chains and not node.users:
+                graph.erase_node(node)
         # The ops may only view the product, which the matmul computes.
         steps, positions = pass_steps(graph, index, computed=(product.name,))
         return cls(
             steps,
             positions,
             copied,
+            tuple(viewed),
+            pass_steps(views, index, computed=(product.name,)),
             present,
             tuple(
                 (
@@ -744,6 +791,30 @@ class SliceTail:
         """The values of the ops on the slice's product and operand
         ``tiles``."""
         return run_steps(self.steps, self.returned, tiles)
+
+    def values(self, product, compute, copy):
+        """The values the slice writes, in order: the views of the product
+        (``viewed``), the steps' values and copies of the product itself
+        (``copied``), traced in that order.
+
+        Args:
+            product: The slice's product.
+            compute: Gives the steps' values (``run`` on the product and
+                the operand tiles, beside the eviction's scratch); called
+                only when the steps return a value.
+            copy: Gives the product copied out of PSUM.
+        """
+        values = dict(zip(self.viewed, run_steps(*self.views, [product])))
+        computed = [
+            p
+            for p in range(len(self.results))
+            if p not in values and p not in self.copied
+        ]
+        if computed:
+            values.update(zip(computed, compute()))
+        for position in self.copied:
+            values[position] = copy()
+        return [values[p] for p in range(len(self.results))]
 
 
 def _entry_tile(entry, tiles):
@@ -797,7 +868,10 @@ class GemmSteps:
     pass's graph (``KernelExtension.runs``).  What the pass's graph and
     specs state decides what a step does: a pass that reads the sum PSUM
     keeps adds its products to it, and one that does not write the sum
-    back evicts it.
+    back evicts it.  ``slicing``, the ops riding the kernel's eviction of
+    the result (in its last round when the reduction is split), decides
+    the slices of every pass alike (``row_step``, ``run_groups``,
+    ``slice_width``), so each round sums a slice in the same PSUM bank.
 
     Attributes:
         kernel_pass: The matmul's pass.
@@ -851,7 +925,7 @@ class GemmSteps:
     # A conv's steps (``ConvSteps``) evict each chunk alone.
     group = 1
 
-    def __init__(self, kernel_pass, index, config, grid):
+    def __init__(self, kernel_pass, index, config, grid, slicing):
         self.kernel_pass, self.index, self.grid = kernel_pass, index, grid
         ops = pass_ops(kernel_pass)
         self.anchor = anchor = next(op for op in ops if is_gemm_op(op))
@@ -897,14 +971,15 @@ class GemmSteps:
 
         riding = riding_ops(kernel_pass, anchor)
         *batch, rows, cols = self.acc_shape
-        p = row_step(rows, cols, riding_views(riding))
+        views = riding_views(slicing)
+        p = row_step(rows, cols, views)
         # Row chunks one eviction reads together: a pair of an interleaved
         # stack's parts, one run of the partitions each, of a result with
         # its features on the partitions.
         self.group = 1
         if self.out_transposed:
-            self.group = run_groups(rows, cols, riding_views(riding))
-        free = slice_width(config.moving_free_max, riding, cols)
+            self.group = run_groups(rows, cols, views)
+        free = slice_width(config.moving_free_max, slicing, cols)
         self.row_chunks = [
             (tuple(int(c) for c in np.unravel_index(e, batch)), i, r)
             for e in range(math.prod(batch))
@@ -1099,17 +1174,21 @@ class GemmSteps:
                 )
                 for entry, region in tail.operands
             ]
-            evicted = list(
-                self._beside_scratch(
-                    EVICT_GROUP, tail.run, [value, *windows], boxes
-                )
-            )
-            # The product the pass also writes as it is: a copy out of
-            # PSUM, as a pass with no op riding it.
-            for position in tail.copied:
+
+            def copy():
+                # The product the pass also writes as it is: a copy out of
+                # PSUM, as a pass with no op riding it.
                 with fx_traceback.annotate(self.copy_record):
-                    copy = psum.clone().view(value.shape)
-                evicted.insert(position, copy)
+                    return psum.clone().view(value.shape)
+
+            compute = functools.partial(
+                self._beside_scratch,
+                EVICT_GROUP,
+                tail.run,
+                [value, *windows],
+                boxes,
+            )
+            evicted = tail.values(value, compute, copy)
             results = zip(evicted, tail.results)
             outs = [outs[p] for p in tail.present]
         for (result, region), out in zip(results, outs):
@@ -1333,11 +1412,19 @@ def build_gemm(node, ctx, extension=None):
 
     runs = tensor_transposes(passes, grid)
     loads = {}
-    for index, kernel_pass, anchor in matmul_passes(passes):
+    found = matmul_passes(passes)
+    # Every round of a split reduction slices the result as the round that
+    # evicts it does, so each slice sums in the same PSUM bank.
+    slicing = [
+        op
+        for _, matmul_pass, matmul in found
+        for op in riding_ops(matmul_pass, matmul)
+    ]
+    for index, kernel_pass, anchor in found:
         steps = GemmSteps
         if is_conv2d(anchor):
             steps = ConvSteps
-        runs[index] = steps(kernel_pass, index, config, grid).run
+        runs[index] = steps(kernel_pass, index, config, grid, slicing).run
         for spec, staging, psum in staged_loads(kernel_pass):
             buffers = functools.partial(transposed_load_buffers, staging, psum)
             loads[spec.name] = (load_transposed, buffers)

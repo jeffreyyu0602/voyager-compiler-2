@@ -531,6 +531,35 @@ def _spread_window(view):
     return start, view.sizes[last], row, tile.free // row
 
 
+def _independent_chains(ops):
+    """``ops`` (``KernelWriter._flatten``'s) cut into the chains no op of
+    another reads, each in order, the chains in the order of their first
+    ops."""
+    position = {node: i for i, (node, _) in enumerate(ops)}
+    joined = list(range(len(ops)))
+
+    def root(i):
+        while joined[i] != i:
+            i = joined[i]
+        return i
+
+    def refs(args):
+        for arg in args:
+            if isinstance(arg, OpRef):
+                yield arg
+            elif isinstance(arg, (list, tuple)):
+                yield from refs(arg)
+
+    for i, (_, args) in enumerate(ops):
+        for ref in refs(args):
+            if ref.node in position:
+                joined[root(position[ref.node])] = root(i)
+    chains = {}
+    for i, op in enumerate(ops):
+        chains.setdefault(root(i), []).append(op)
+    return list(chains.values())
+
+
 def _pieces(n, size):
     """``(start, extent)`` of ``n`` cut into pieces of at most ``size``."""
     return [(lo, min(size, n - lo)) for lo in range(0, n, size)]
@@ -1762,22 +1791,25 @@ class KernelWriter:
         return f"{hbm.var}.ap(pattern={pattern}, offset={offset}{hbm.indirect})"
 
     def _split_partial_run(self, hbm, view, offsets, load):
-        """Move a window of more than 128 rows of a tile in rows, not whole
-        runs of 128, as its whole runs and the rows after them; returns
-        whether it did.  The cut is on the window's outermost row dim, whose
-        inner rows divide 128, each part one ``_move``; or, for rows one
-        HBM stride apart from the slot's first row, anywhere
-        (``_rows_in_two``).
+        """Move a window of a tile in rows that crosses a run of 128 rows
+        without being whole runs as one ``_move`` per run it touches the
+        rows of: the rows up to the next run's first, its whole runs, and
+        the rows after them; returns whether it did.  The cuts are on the
+        window's outermost row dim, whose inner rows divide 128 and the
+        window's offset in its first run; or, for rows one HBM stride apart
+        from the slot's first row, anywhere (``_rows_in_two``).  A first
+        row known only as the kernel runs is taken as a run's first.
 
         Raises:
-            NotImplementedError: Its whole runs end inside that dim's rows,
-                which are not one HBM stride apart.
+            NotImplementedError: The cuts fall inside that dim's rows,
+                which are not one HBM stride apart from the slot's first.
         """
         tile = view.tile
         if tile.spread or tile.layout == REPLICATED:
             return False
-        _, rows, _, _ = view.span()
-        if rows <= PARTITIONS or rows % PARTITIONS == 0:
+        row, rows, _, _ = view.span()
+        lead = row % PARTITIONS if isinstance(row, int) else 0
+        if lead + rows <= PARTITIONS or (lead == 0 and rows % PARTITIONS == 0):
             return False
         position = next(
             i
@@ -1786,12 +1818,20 @@ class KernelWriter:
         )
         dim = view.dims[position]
         inner = rows // view.sizes[dim]
-        if PARTITIONS % inner:
+        if PARTITIONS % inner or lead % inner:
+            if lead:
+                raise NotImplementedError(
+                    f"{tile.var}: rows {row}+{rows} cut inside blocks of "
+                    f"{inner} rows"
+                )
             self._rows_in_two(hbm, view, offsets, load)
             return True
-        whole = rows // PARTITIONS * PARTITIONS // inner
+        first = (PARTITIONS - lead) % PARTITIONS
+        runs_end = first + (rows - first) // PARTITIONS * PARTITIONS
+        cuts = sorted({0, min(first, rows), runs_end, rows})
         hbm_dim = position + len(hbm.shape) - len(view.shape)
-        for start, count in ((0, whole), (whole, view.sizes[dim] - whole)):
+        for low, high in zip(cuts, cuts[1:]):
+            start, count = low // inner, (high - low) // inner
             moved = list(offsets)
             moved[hbm_dim] = _binary(offsets[hbm_dim], "+", start)
             self._move(hbm, view.moved(dim, start, count), moved, load)
@@ -3027,10 +3067,18 @@ class KernelWriter:
             self._chain([], source, view, regions)
         if not outputs:
             return
-        last = ops[-1][0]
-        if last not in outputs:
-            raise NotImplementedError(f"{op.name}: its last op not stored")
-        self._chain(ops, OpRef(last), outputs[last], regions, outputs=outputs)
+        chains = [ops]
+        if len({view.shape for view in outputs.values()}) > 1:
+            # Results of other shapes (the parts of a stacked linear an
+            # eviction slice holds) are written chain by chain, each over
+            # its own result.
+            chains = _independent_chains(ops)
+        for chain in chains:
+            last = chain[-1][0]
+            if last not in outputs:
+                raise NotImplementedError(f"{op.name}: its last op not stored")
+            own = {node: outputs[node] for node, _ in chain if node in outputs}
+            self._chain(chain, OpRef(last), outputs[last], regions, outputs=own)
 
     def _instruction(self, dst, src, record, env):
         """An instruction a builder recorded on the ops making ``src``
@@ -4539,8 +4587,31 @@ class KernelWriter:
     def _alu(self, node, out, a, b, op):
         """``out = a op b``: ``tensor_tensor`` of two tiles, else
         ``tensor_scalar`` of the tile by the other, reversed when the tile
-        is the right operand."""
+        is the right operand.  No VectorE instruction reads both operands
+        from PSUM: a PSUM tile times itself is ScalarE's ``square`` of it,
+        and plus itself one ``tensor_scalar`` doubling it.
+
+        Raises:
+            NotImplementedError: Two PSUM operands of another form.
+        """
         (kind_a, x), (kind_b, y) = a, b
+        in_psum = [
+            kind == "tile" and data.split(".")[0].split("[")[0] in self.psum
+            for kind, data in (a, b)
+        ]
+        if all(in_psum):
+            if x == y and op == "multiply":
+                self._emit(
+                    f"nisa.activation(dst={out}, op=nl.square, data={x})"
+                )
+                return
+            if x == y and op == "add":
+                self._emit(
+                    f"nisa.tensor_scalar(dst={out}, data={x}, "
+                    "op0=nl.multiply, operand0=2.0)"
+                )
+                return
+            raise NotImplementedError(f"{node.name}: a {op} of two PSUM tiles")
         if kind_a == "tile" and kind_b == "tile":
             self._emit(
                 f"nisa.tensor_tensor(dst={out}, data1={x}, data2={y}, "

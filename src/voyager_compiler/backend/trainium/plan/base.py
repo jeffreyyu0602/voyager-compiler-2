@@ -26,6 +26,7 @@ from voyager_compiler.codegen.node_info import (
     is_global_pool,
     is_nop,
     is_reduction,
+    is_window,
     op_name,
     permutation,
     reduced_dims,
@@ -439,6 +440,10 @@ class TrainiumPlanner(PassPlanner):
         drafts = []
         for group, form in groups:
             draft = self._instruction(group, tile, guards)
+            if not draft.steps:
+                # A slice read only through its window (``_instruction``):
+                # nothing to compute or write.
+                continue
             if form is not None:
                 # One instruction: no scratch region but the float32 column
                 # a per-row operand of another type is copied into.
@@ -752,10 +757,28 @@ class TrainiumPlanner(PassPlanner):
         for op in group:
             for value in kernel.values_of(op):
                 readers = kernel.readers(value)
-                if value in kernel.results or any(
-                    reader not in inside for reader in readers
+                if value not in kernel.results and all(
+                    reader in inside for reader in readers
                 ):
-                    draft.writes.append((value, value))
+                    continue
+                outside = [r for r in readers if r not in inside]
+                kept = value
+                while (
+                    kept not in kernel.results
+                    and is_window(kept)
+                    and not any(op_name(r) == "cat" for r in outside)
+                ):
+                    # A pass reads a slice of a computed value as a window
+                    # of the value's buffer (``PassPlanner._read_window``):
+                    # the value is kept, never the slice on its own.  A cat
+                    # copies its piece into its own buffer instead.
+                    kept = kept.args[0]
+                if kept in made and (kept, kept) not in draft.writes:
+                    draft.writes.append((kept, kept))
+                if kept is not value and not set(readers) & inside:
+                    # Only read through its window: the pass computes none
+                    # of it.
+                    draft.steps.remove(op)
         draft.regions = self.regions(group, tile)
         return draft
 

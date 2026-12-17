@@ -489,7 +489,7 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             self.prologue + [op for op in rest if op not in parts]
         )
         gemm_count = sum(1 for op in ops if is_gemm_op(op))
-        self._assign_axes(rest)
+        rest = self._assign_axes()
         if sum(1 for op in kernel.ops if is_gemm_op(op)) > gemm_count:
             # A value behind the matmul read with two tile maps is made
             # again (``read_again``), and so was the matmul it comes from:
@@ -563,6 +563,10 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         self.absorbed = set()
 
         activation, transposed = activation_transforms(anchor.args[0])
+        if anchor.args[0] in self.kernel.results:
+            # The kernel also returns the operand: a pass of its own writes
+            # it into the result's tile, which the matmul then reads.
+            activation, transposed = anchor.args[0], False
         self._absorb(anchor.args[0], activation)
         self.sources["x"] = activation
         self.transposed["x"] = transposed
@@ -615,6 +619,14 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         if len(self.role_of) != len(self.sources):
             raise CannotFuse(
                 "one buffer read as two operands of a matmul", not_built=True
+            )
+        returned = self.absorbed & set(self.kernel.results)
+        if returned:
+            names = ", ".join(sorted(node.name for node in returned))
+            raise CannotFuse(
+                f"{names}: a view a load folds in that the kernel also "
+                "returns, which no pass writes",
+                not_built=True,
             )
 
     def _tail_shares(self):
@@ -672,7 +684,13 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         the last two dims then swapped or not, TensorE transposing a
         swapped tile as it loads.  Any other chain stays the prologue's."""
         move = load_moves(self.kernel).get(activation)
-        if move is None or self.mx:
+        if (
+            move is None
+            or self.mx
+            or set(move.nodes) & set(self.kernel.results)
+        ):
+            # A moved value the kernel also returns stays a pass of the
+            # prologue, which writes it into the result's tile.
             return
         rank = len(self.kernel.shapes[move.source])
         regrouped = (
@@ -745,22 +763,15 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
     def _refuse_what_is_not_built(self, rest):
         """Refuse a prologue on an MX activation, which the plan leaves for
         later, and the merges the hardware allows and the builder does not
-        make: a prologue value the kernel also returns, a prologue input
-        also read by an op of ``rest`` (the ops behind and beside the
-        matmul), and a prologue value a load would have to transpose or
-        repeat."""
+        make: a prologue input also read by an op of ``rest`` (the ops
+        behind and beside the matmul), and a prologue value a load would
+        have to transpose or repeat."""
         kernel = self.kernel
         if self.prologue and self.mx:
             raise CannotFuse(
                 "a prologue on an MX activation (decided: Trainium README, "
                 "How the IR becomes NKI)"
             )
-        results = set(kernel.results)
-        for op in self.prologue:
-            if any(value in results for value in kernel.values_of(op)):
-                raise CannotFuse(
-                    "a prologue value the kernel also returns", not_built=True
-                )
         read_ahead = {
             operand
             for op in self.prologue
@@ -797,13 +808,18 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
                     not_built=True,
                 )
 
-    def _assign_axes(self, rest):
+    def _assign_axes(self):
         """Name the grid axes -- the batch dims, then the rows, the output
         features and the reduction -- and say which each operand, the
         matmul's result and every value around it follows: the matmul's
         own from its layout (``matrix_axes``), its operands' carried back
         through the prologue, then every other value from its ops, those
-        of ``rest`` (the ops behind and beside the matmul) in one walk."""
+        behind and beside the matmul in one walk.
+
+        Returns:
+            The ops behind and beside the matmul, among them the copy of a
+            prologue value made again for them (``seed_axes_backward``).
+        """
         anchor, kernel = self.anchor, self.kernel
         found = matrix_axes(anchor, kernel.shapes)
         self.batch_rank = len(found.batch)
@@ -832,26 +848,63 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             for op in kernel.ops
             if op in upstream and op not in self.absorbed
         ]
+
+        def rest():
+            return [
+                op
+                for op in kernel.ops
+                if op not in upstream
+                and op is not anchor
+                and op not in self.absorbed
+            ]
+
         assign_axes(kernel, self.prologue, self.axes, self.whole_axes)
-        assign_axes(kernel, rest, self.axes, self.whole_axes)
+        assign_axes(kernel, rest(), self.axes, self.whole_axes)
+        # The walk makes a prologue value again for an op behind or beside
+        # the matmul that reads it with another tile map: the copy is
+        # computed there too.
+        return rest()
 
     def _riding(self, tail):
         """The ops of ``tail`` that run as the move out of PSUM: the
         elementwise ops and views from its head, each reading a value the
-        pass makes, up to the first op that needs a whole row, a reduction,
-        or a swap of the result's last two dims that the next op does not
-        undo, which TensorE transposes in a pass of its own, a view
-        cutting the result's last dim (``_splits_last_dim``), or a slice
-        stepping along another dim than the last.  A ``quantize_mx`` rides
-        when its blocks lie along the free dim, the result's last."""
+        pass makes, up to the first op that combines parts of a stack one
+        after another that different evictions read, that needs a whole row,
+        a reduction, or a swap of the result's last two dims that the next
+        op does not undo, which TensorE transposes in a pass of its own, a
+        view cutting the result's last dim (``_splits_last_dim``), or a
+        slice stepping along another dim than the last. A ``quantize_mx``
+        rides when its blocks lie along the free dim, the result's last."""
         kernel = self.kernel
         made = {self.anchor}
         riding = []
         undoing = None
+        # The parts of a stack one after another (windows of the result
+        # along its features) each op reads; a result wider than one
+        # eviction leaves PSUM a part at a time.
+        windows = [
+            window
+            for window in part_windows(kernel.ops)
+            if window.args[0] is self.anchor
+        ]
+        evicted = self.config.moving_free_max
+        if writes_transposed(self.anchor):
+            evicted = self.config.partitions
+        extent = kernel.shapes[self.anchor][_feature_dim(self.anchor)]
+        reached = {window: {window} for window in windows}
         for position, op in enumerate(tail):
             last = position == len(tail) - 1
             if not any(operand in made for operand in op.all_input_nodes):
                 break
+            parts = set().union(
+                *(reached.get(node, set()) for node in op.all_input_nodes)
+            )
+            if len(parts) > 1 and extent > evicted:
+                # It combines parts different evictions read: it runs on
+                # the evicted result, after the move out of PSUM.
+                break
+            if parts:
+                reached[op] = parts
             if op.target in ROW_OPS or op.target is RMS_NORM_KMAJOR:
                 break
             if self.reduced(op):
@@ -884,6 +937,43 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             riding.append(op)
             made |= set(kernel.values_of(op))
         return riding
+
+    def window_is_run(self, window):
+        """``PassPlanner.window_is_run``: not a part of a stack one after
+        another (``_stack_windows``): a tile cutting the stack's features
+        holds each part's share of them side by side
+        (``bufferize.gemm.load_parts``), so a part returned bare is tiled
+        as an op on it is, its share of each tile."""
+        return window not in self._stack_windows()
+
+    def _stack_windows(self):
+        """The windows of the matmul's result along its features that make
+        a stack one after another: two or more, read apart, following one
+        another from its first feature to its last; else none."""
+        anchor = getattr(self, "anchor", None)
+        if anchor is None:
+            return set()
+        windows = [
+            window
+            for window in part_windows(self.kernel.ops)
+            if window.args[0] is anchor
+        ]
+        extent = self.kernel.shapes[anchor][_feature_dim(anchor)]
+        spans = []
+        for window in windows:
+            end = get_arg_value(window, 3, "end", None)
+            if end is None or end >= SLICE_TO_END:
+                end = extent
+            spans.append((get_arg_value(window, 2, "start", 0) or 0, end))
+        spans.sort()
+        starts = [start for start, _ in spans]
+        if (
+            len(spans) < 2
+            or starts != [0] + [end for _, end in spans[:-1]]
+            or spans[-1][1] != extent
+        ):
+            return set()
+        return set(windows)
 
     def _refuse_parts_across_runs(self, tile):
         """Refuse a tiling of a stack one after another (a window of the
@@ -1226,23 +1316,30 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         k_dim = tile.grid_dims[self.k_axis]
         rounds = tile.grid[k_dim]
         last = (guard(k_dim, rounds - 1, operator.eq),) if rounds > 1 else ()
-        cats = [op for op in self.prologue if op_name(op) == "cat"]
+        ops = [
+            *self.prologue,
+            *self.later,
+            *(op for c in self.beside for op in c),
+        ]
+        cats = [op for op in ops if op_name(op) == "cat"]
         ahead = [op for op in self.prologue if op not in cats]
         drafts = self._drafts(tile, k_dim, rounds, last, ahead)
-        # A cat ahead of the matmul is the buffer its pieces are written
-        # and loaded into (``_join_on_chip``).
+        # A cat ahead of, behind or beside the matmul is the buffer its
+        # pieces are written and loaded into (``_join_on_chip``).
         for cat in cats:
             self._join_on_chip(cat, drafts, tile)
         return drafts
 
     def _drafts(self, tile, k_dim, rounds, last, ahead):
         """``drafts``' passes, the prologue's ops ``ahead`` of the matmul
-        but its cats."""
+        and the ops beside and behind it, but their cats."""
         prologue = self.instruction_drafts(ahead, tile)
         for chain in self.beside:
             guards = self.beside_guards(chain, tile)
+            chain = [op for op in chain if op_name(op) != "cat"]
             prologue += self.instruction_drafts(chain, tile, guards=guards)
-        later = self.instruction_drafts(self.later, tile, guards=last)
+        later = [op for op in self.later if op_name(op) != "cat"]
+        later = self.instruction_drafts(later, tile, guards=last)
         others = [
             spec for draft in prologue + later for _, spec in draft.regions
         ]
@@ -1509,7 +1606,9 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         # The riding ops run on a slice's columns, or, behind a stacked
         # linear's parts view, on a part's share of them; a result stored
         # transposed holds its parts in runs of rows, each on all of the
-        # slice's columns.
+        # slice's columns.  A tile of a stack one after another holds each
+        # part's share of its columns side by side (``load_parts``), so a
+        # slice holds a run of a part up to that share, or the whole slice.
         shapes = kernel.shapes
         shares = {1}
         if not writes_transposed(anchor):
@@ -1518,12 +1617,14 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
                 for op in self.riding
                 if computes(op)
             } or {1}
+        one_after_another = bool(self._stack_windows())
         evict = set()
         for width in extents(psum_cols, free):
             for share in shares:
-                evict |= chain_tiles(
-                    chain_ops(self.riding), math.ceil(width * share)
-                )
+                cols = math.ceil(width * share)
+                if one_after_another:
+                    cols = min(width, math.ceil(psum_cols * share))
+                evict |= chain_tiles(chain_ops(self.riding), cols)
         # A chain holding more values at once than a pair of float32 slots
         # (a value a later op reads again, ``rwkv7``'s value residual
         # ``v + (v0 - v) * g``) takes a slot for each.

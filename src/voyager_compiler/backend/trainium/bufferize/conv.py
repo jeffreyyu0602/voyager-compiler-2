@@ -11,6 +11,8 @@ of the window (``KernelWriter.conv``), the taps summed in PSUM.  The ops
 riding the pass run on each slice as it is evicted, as a GEMM's do.
 """
 
+import functools
+
 import torch
 from torch.fx import traceback as fx_traceback
 from torch.nn.modules.utils import _pair
@@ -47,6 +49,9 @@ class ConvSteps(GemmSteps):
     ``[in, kH, kW, out]``: ``GemmSteps``'s steps, a slice being 128 output
     channels of whole output rows (``output_slices``).
 
+    ``slicing`` is taken for ``GemmSteps``'s signature: a conv's slices
+    are whole output rows of 128 channels, whatever rides them.
+
     Attributes:
         geometry: The conv's ``(kernel, stride, dilation)`` pairs.
         conv_args: Its ``stride``, ``padding``, ``dilation`` and
@@ -57,7 +62,7 @@ class ConvSteps(GemmSteps):
         out_cols, rows * out_cols)`` per slice of whole output rows)
     """
 
-    def __init__(self, kernel_pass, index, config, grid):
+    def __init__(self, kernel_pass, index, config, grid, slicing):
         self.kernel_pass, self.index, self.grid = kernel_pass, index, grid
         ops = pass_ops(kernel_pass)
         self.anchor = anchor = next(op for op in ops if is_conv2d(op))
@@ -186,9 +191,21 @@ class ConvSteps(GemmSteps):
                 )
                 for entry, region in tail.operands
             ]
-            evicted = self._beside_scratch(
-                EVICT_GROUP, tail.run, [value, *windows], boxes
+
+            def copy():
+                # The product the pass also writes as it is: a copy out of
+                # PSUM, as a pass with no op riding it.
+                with fx_traceback.annotate(self.copy_record):
+                    return psum.clone().view(value.shape)
+
+            compute = functools.partial(
+                self._beside_scratch,
+                EVICT_GROUP,
+                tail.run,
+                [value, *windows],
+                boxes,
             )
+            evicted = tail.values(value, compute, copy)
             results = zip(evicted, tail.results)
         for (result, region), out in zip(results, outs):
             voyager.insert(result, _region_window(out, region))
