@@ -751,6 +751,8 @@ class PassPlanner:
             window = chain[-1]
             if not is_window(window) or window_step(window) != 1:
                 continue
+            if not self.window_is_run(window):
+                continue
             rank = len(self.kernel.shapes[window])
             dim = get_arg_value(window, 1, "dim", 0) % rank
             axes = self.axes.get(window.args[0])
@@ -769,6 +771,15 @@ class PassPlanner:
                     move = self.load_moves.get(piece)
                     piece = None if move is None else move.source
         return runs
+
+    def window_is_run(self, window):
+        """Whether ``window``, a unit-step slice a kernel result is or views,
+        is stored as a moving window of the loop axis its dim follows
+        (``_runs``): each tile holding the run of the axis the tile cuts.
+        A backend's planner says no for a window its tiles hold otherwise
+        (a part of a stacked linear whose tiles hold a share of each
+        part); the default is yes."""
+        return True
 
     def index_map(self, value, tile):
         """The grid dim each dim of ``value`` is stepped along; ``None``

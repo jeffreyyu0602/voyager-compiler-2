@@ -972,7 +972,10 @@ class TrainiumVectorPlanner(TrainiumPlanner):
         an output tile ``out_tile`` of ``size`` elements: flat when each
         stored input it reads (through views) has a tile -- its shape cut
         to ``out_tile``, a broadcast dim staying 1 -- of ``size`` elements
-        or one; holding its result and those inputs as rows."""
+        or one; holding its result and those inputs as rows.  In a kernel
+        joining a cat of the last dim (``joins_columns``) the values it
+        computes and reads count too, and a window of the columns of the
+        kernel's rows is flat as well."""
         stored = {
             placeholder: shape
             for placeholder, shape in zip(self.stored_inputs, self.inputs)
@@ -986,13 +989,25 @@ class TrainiumVectorPlanner(TrainiumPlanner):
                 while is_nop(operand) and operand.all_input_nodes:
                     operand = operand.all_input_nodes[0]
                 sources.add(operand)
-            tiles = {
-                source: tuple(
-                    min(d, t)
-                    for d, t in zip(stored[source][::-1], out_tile[::-1])
-                )[::-1]
+            shapes = dict(
+                (source, stored[source])
                 for source in sources
                 if source in stored
+            )
+            if self.columns_join:
+                # Values the kernel computes differ in size too (a cat's
+                # pieces, a broadcast operand): each, and the op's own
+                # result, is read or written cut across the partitions.
+                shapes.update(
+                    (value, self.kernel.shapes[value])
+                    for value in (*sources, op)
+                    if value not in stored and value in self.kernel.shapes
+                )
+            tiles = {
+                value: tuple(
+                    min(d, t) for d, t in zip(shape[::-1], out_tile[::-1])
+                )[::-1]
+                for value, shape in shapes.items()
             }
             uses.append(
                 SpreadUse(
