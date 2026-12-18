@@ -150,16 +150,14 @@ model or the estimator is the user's call.
 ## Design Principles
 
 - **Choosing between designs**, in this order:
-  1. Correctness: wrong values are never an option; a case that is not built
-     raises NotImplementedError naming it.
+  1. Correctness: wrong values are never an option.
   2. Performance: latency and DRAM traffic, measured on the chip when there is
      one (Trainium), by RTL simulation for Voyager (no chip), and by the runtime
      model only as the last resort (a choice made on the model is measured again
      later).
   3. Simplicity and generality. General means not special-cased: a fix serves an
      op or a mechanism, not one model, so no branches keyed to a model, a shape
-     or a name. A rule that covers only the forms seen so far states its limit
-     and raises for the rest.
+     or a name.
   4. The smaller output change.
 - **Simplicity first.** The minimum code that solves the problem, nothing
   speculative.
@@ -171,13 +169,15 @@ model or the estimator is the user's call.
 
   Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes,
   simplify.
+- **An unbuilt case never crashes.** Code checks every condition it relies
+  on. A case it has not built raises a warning naming it, and the merge, take
+  or plan that needs it is not made.
 - **No build-arounds.** When a new mechanism supersedes an existing one, replace
   the old one rather than adding the new one on top of it. The key test:
   designed from scratch, knowing every need it now serves, would both the old
   and the new mechanism exist?
-- **One owner per fact.** Each fact is decided once by the code that owns it. A
-  small, simple helper may be duplicated; only a large chunk of complicated
-  logic duplicated in different places is a design flaw.
+- **One owner per fact.** Each fact is decided once by the code that owns it.
+  Small, simple helpers may be duplicated.
 - **Any Voyager instance.** The compiler targets every Voyager accelerator
   build. A hardware rule is stated in the build's parameters, read from the
   config; a number is written as a literal only when the RTL shows it is the
@@ -190,7 +190,7 @@ model or the estimator is the user's call.
   decodes) lives in that target's backend. Shared code, such as fusion, only
   runs generic mechanisms every backend runs the same way; each backend feeds
   its own rules into them through hooks. The test: can a change made for one
-  backend change another backend's behavior?
+  backend impact another backend's behavior?
 - **General changes go in the shared path.** A general behavior, optimization,
   mechanism or fix lives in the shared path and runs on every backend; each
   backend's pricing is updated to match. It is never switched off for one
@@ -228,22 +228,17 @@ flowchart TD
     P --> U{User approves the plan?}
     U -- revise --> P
     U -- yes --> I[Implementer implements the design]
-    U -- yes --> T[Test designer drafts the tests]
-    I --> R[Implementer runs the designed tests and fixes the bugs]
-    T --> R
-    R --> CI[Full CI, all tests and the benchmark, against the targets]
+    I --> PT[All pattern tests pass]
+    PT --> CI[Full CI, all tests and the benchmark, against the targets]
     CI --> E{Regressions or failures?}
-    E -- yes --> F[One agent fixes them all]
-    F --> CI
+    E -- yes --> F[Fix agents reproduce each as a small pattern test, then fix it]
+    F --> PT
     E -- no --> S[RTL agent compiles the new tests to SoC C code]
     S --> X[It runs them on RTL at the accelerator level and the SoC level]
     X --> C{Right values, and the cost model's cycles accurate?}
     C -- no --> F
     C -- yes --> D[Done]
 ```
-
-- The implementer and the test designer work in parallel, both from the approved
-  plan; the test designer does not see the implementation.
 
 ## How the agent makes decisions
 
@@ -283,20 +278,20 @@ flowchart TD
 
 ## Test design
 
-- **The implementer does not write a feature's tracked tests.** Tests written to
-  debug stay out of the repo. They never go into tracked files, and are deleted
-  when the task is done. The tests an implementer writes to check its own work
-  are such tests.
-- **A separate agent designs the tracked tests.** An independent test designer
-  drafts them from the design alone, without seeing the implementation's code,
-  tests or report. Each test names the rule of the design it covers and the
-  nearest existing test, and a test of new behaviour must fail on the code from
-  before the change.
+- **Pattern tests cover every regression and crash.** Each regression or crash
+  found in a model test has a pattern test that fails on the code that had it,
+  or is exempted with evidence the user approves. Several may share one test
+  when they come from the same pattern. Before proposing a test, look for the
+  pattern test that already covers the case; a model test that runs it does not
+  count.
+- **A test runs the whole compilation from model-level ops.** It starts from a
+  PyTorch module or a plain callable and goes through quantize, `transform()`
+  and `compile()`. Its body is model-level ops, close to the model's own code
+  but not necessarily line by line, and never a graph a compiler pass already
+  rewrote: the pass would then have nothing to do and its bugs could not show.
+  A test of a regression only needs such ops to reproduce it.
 - **Tracked tests use standard quantization schemes,** such as INT8, MXINT8,
   FP8, MXFP4 or MXFP6, and a test may run under several of them.
-- **Check coverage before proposing a test.** If a case seems untested, first
-  look for the pattern test or model test that already runs it. Add a test only
-  when none does.
 - **Never change a designed test's model to make it pass.** When a decided
   change alters what a designed test compiles to, update only its expectation
   and report it. A designed test that fails for any other reason is a bug in the
@@ -325,6 +320,13 @@ seconds and isolates the problem from everything else in a model. Work on that
 small test until the problem is fully solved; no long run after an individual
 fix.
 
-Work in rounds: one agent fixes every known bug on small reproducible tests;
+The small test that reproduces a regression or crash becomes its tracked
+pattern test, unless an existing one already covers it. It must fail on the
+code before the fix and pass after it. All pattern tests pass before a full CI
+starts.
+
+Work in rounds: fix agents fix every known bug on small reproducible tests;
 then the full CI, all tests and the benchmark run once, judged against the
-expected-improvement targets; repeat with what still fails.
+expected-improvement targets; repeat with what still fails. Use as few fix
+agents as the bugs need: bugs in the same code go to one agent, so no two
+agents change code they cannot see each other changing.
