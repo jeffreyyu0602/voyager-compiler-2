@@ -10,14 +10,11 @@ what an entry holds while written (``holds``) and the longest row it
 takes (``row_limit``).  ``TrainiumConfig`` imports the writer and the
 builders, so the registry is full before any planning starts.
 
-The role each op plays in a form follows.
-
-A ``Form`` is a chain of ops, each checked by an ``OpMatcher``, and the
-roles of its instruction: the op each operator role applies, the argument
-of an op each operand role reads, and the op whose value each result role
-writes.  Trainium's planner joins the ops of a chain one form makes into
-one pass (``plan.TrainiumPlanner``) and records the form on the kernel's
-plan (``KernelPlan.forms``).
+A ``Form`` is a chain of ops, each checked by an ``OpMatcher``.
+Trainium's planner joins the ops of a chain one form makes into one pass
+(``plan.TrainiumPlanner``) and records the form on the kernel's plan
+(``KernelPlan.forms``); the builders trace it with its operands in the
+instruction's order (``bufferize.gemm.FormPass``).
 """
 
 from dataclasses import dataclass
@@ -86,24 +83,13 @@ class Form:
     Attributes:
         name: The instruction (``TENSOR_SCALAR``, ...).
         engine: The engine that runs it.
-        size: The number of ops in the chain.
-        operators: ``(role, position)`` of each operator role: the op of
-            the chain whose target the role applies.
-        operands: ``(role, position, argument)`` of each operand role: the
-            argument, by schema keyword, of the op the role reads.
-        results: ``(role, position)`` of each result role: the op whose
-            value the role writes.
-        matchers: The ``OpMatcher`` of each op, which the planner matches
-            a pass's ops by; empty for a form only a builder writes.
+        matchers: The ``OpMatcher`` of each op of the chain, in order,
+            which the planner matches a pass's ops by.
     """
 
     name: str
     engine: str
-    size: int
-    operators: tuple
-    operands: tuple
-    results: tuple
-    matchers: tuple = ()
+    matchers: tuple
 
 
 def _unscaled(node):
@@ -151,14 +137,6 @@ ROW_MAX_OR_SUM = OpMatcher(
 TENSOR_SCALAR_FORM = Form(
     TENSOR_SCALAR,
     "vector",
-    2,
-    operators=(("op0", 0), ("op1", 1)),
-    operands=(
-        ("data", 0, "input"),
-        ("operand0", 0, "other"),
-        ("operand1", 1, "other"),
-    ),
-    results=(("dst", 1),),
     matchers=(
         OpMatcher(*ALU_OPS, predicate=_by_column),
         OpMatcher(*ALU_OPS, predicate=_by_constant),
@@ -170,10 +148,6 @@ TENSOR_SCALAR_FORM = Form(
 TENSOR_SCALAR_REDUCE_CAST_FORM = Form(
     TENSOR_SCALAR_REDUCE,
     "vector",
-    3,
-    operators=(("op0", 0), ("reduce_op", 2)),
-    operands=(("data", 0, "input"), ("operand0", 0, "other")),
-    results=(("dst", 1), ("reduce_res", 2)),
     matchers=(
         OpMatcher(*ALU_OPS, predicate=_by_constant),
         OpMatcher("_to_copy"),
@@ -183,10 +157,6 @@ TENSOR_SCALAR_REDUCE_CAST_FORM = Form(
 TENSOR_SCALAR_REDUCE_FORM = Form(
     TENSOR_SCALAR_REDUCE,
     "vector",
-    2,
-    operators=(("op0", 0), ("reduce_op", 1)),
-    operands=(("data", 0, "input"), ("operand0", 0, "other")),
-    results=(("dst", 0), ("reduce_res", 1)),
     matchers=(OpMatcher(*ALU_OPS, predicate=_by_constant), ROW_MAX_OR_SUM),
 )
 # ScalarE's ``activation`` with a ``reduce_op``: ``exp(tile + column)`` and
@@ -194,10 +164,6 @@ TENSOR_SCALAR_REDUCE_FORM = Form(
 ACTIVATION_REDUCE_FORM = Form(
     ACTIVATION_REDUCE,
     "scalar",
-    3,
-    operators=(("function", 1), ("reduce_op", 2)),
-    operands=(("data", 0, "input"), ("bias", 0, "other")),
-    results=(("dst", 1), ("reduce_res", 2)),
     matchers=(
         OpMatcher("add", predicate=_by_column),
         OpMatcher("exp"),

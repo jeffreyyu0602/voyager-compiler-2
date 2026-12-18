@@ -24,20 +24,15 @@ from voyager_compiler.codegen.tiling import (
     Tile,
 )
 
-from ..hardware import PARTITIONS
+from ..hardware import EMBEDDING, PARTITIONS
+from ..rewritten import EXACT_FLOAT32
 from .record import KernelPlan
 
-EMBEDDING = torch.ops.aten.embedding.default
-INDEX = torch.ops.aten.index.Tensor
-GATHERS = (EMBEDDING, INDEX)
 # The unit a pass of DMAs alone runs on, as the kernel table names it.
 DMA_UNIT = "dma"
 # The scratch tile a step counts its negative positions from the end
 # through: the rows each position moves by, in float32.
 SHIFT = "shift"
-# The rows the float32 shift of the wrap counts exactly: every integer
-# below 2**24 is a float32.
-MAX_WRAP_ROWS = 2**24
 
 
 def gathered_table(op):
@@ -132,17 +127,17 @@ class TrainiumIndexPlanner:
 
     def check_wrap_exact(self, rows):
         """Raise unless the wrap counts negative positions from the end of
-        ``rows`` rows exactly, its shift a float32 (``MAX_WRAP_ROWS``); an
+        ``rows`` rows exactly, its shift a float32 (``EXACT_FLOAT32``); an
         op that does not wrap passes.
 
         Raises:
-            NotImplementedError: The op wraps over ``MAX_WRAP_ROWS`` rows
+            NotImplementedError: The op wraps over ``EXACT_FLOAT32`` rows
                 or more.
         """
-        if self.wraps and rows >= MAX_WRAP_ROWS:
+        if self.wraps and rows >= EXACT_FLOAT32:
             raise NotImplementedError(
                 f"{self.op.name}: an index along a dim of "
-                f"{rows} rows, {MAX_WRAP_ROWS} or more, is not lowered on "
+                f"{rows} rows, {EXACT_FLOAT32} or more, is not lowered on "
                 "Trainium: its negative positions are counted from the end "
                 "in float32"
             )

@@ -48,6 +48,7 @@ from ..hardware import (
     is_group_norm,
     row_groups,
     rows_cols,
+    sums_blocks,
     sums_rows,
     widest_bits,
 )
@@ -777,7 +778,9 @@ class TrainiumVectorPlanner(TrainiumPlanner):
         or a relayout needs whole kept whole.  A K-major RMS norm holds only
         the rows it normalizes whole, by their multiple, and leaves its
         columns free: the writer normalizes its tile 512 columns at a
-        time (``rms_norm_kmajor_tiles``).  A kernel of elementwise ops keeps
+        time (``rms_norm_kmajor_tiles``); a sum over the second-last dim
+        (``sums_blocks``) holds only that dim whole, each column summed
+        alone.  A kernel of elementwise ops keeps
         its rows whole when a tiling that does so fits."""
         rank = len(self.shape)
         multiples = list(self.axis_multiples(self.shape))
@@ -801,7 +804,11 @@ class TrainiumVectorPlanner(TrainiumPlanner):
                 axis = source_axes[dim]
                 if axis is None:
                     continue
-                if op.target is RMS_NORM_KMAJOR:
+                # Each column of its tile reduced alone: only the reduced
+                # dim is held whole.
+                if op.target is RMS_NORM_KMAJOR or sums_blocks(
+                    op, len(source_axes)
+                ):
                     multiples[axis] = self.shape[axis]
                     continue
                 held = axis if held is None else min(held, axis)
@@ -1227,7 +1234,7 @@ class TrainiumVectorPlanner(TrainiumPlanner):
 class TrainiumPoolPlanner(PoolPassPlanner, TrainiumPlanner):
     """A kernel that opens with an NCHW 2-D max pool or a global average
     pool, its feature maps laid with their channels on the partitions and
-    their positions flattened beside them (``hardware.channel_layouts``):
+    their positions flattened beside them (``hardware.split_layouts``):
     the pool's pass -- the max of each window's taps
     (``KernelWriter.max_pool``), or each channel's sum scaled by one over
     its positions (``KernelWriter.mean_pool``) -- then the ops behind it,

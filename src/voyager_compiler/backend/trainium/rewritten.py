@@ -30,8 +30,9 @@ CASTS = (
     torch.ops.aten._to_copy.default,
     torch.ops.prims.convert_element_type.default,
 )
-# Every integer below this is a float32: the one-hot compares and float32
-# sums of the rewrites are exact under it.
+# Every integer below this is a float32, so float32 counts, compares and
+# sums of positions and rows below it exactly (the rewrites' one-hot
+# compares, a chunked select's positions, a gather's wrap shift).
 EXACT_FLOAT32 = 2**24
 GROUPED_MM = torch.ops.aten._grouped_mm.default
 INDEX = torch.ops.aten.index.Tensor

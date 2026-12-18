@@ -60,7 +60,7 @@ from .hardware import HOISTED_SBUF, PARTITIONS, is_depthwise, unit_of
 from .layout import dim_order_relation, transform_layouts
 from .model import TrainiumModel
 from .ops import BLOCK_GEMM, SDPA_KMAJOR
-from .plan.index import GATHERS
+from .hardware import GATHERS
 
 # Bytes of each SBUF partition a step's neuronx-cc compile pins for itself:
 # its dynamic DMA scratch (``--dynamic-dma-scratch-size-per-partition``,

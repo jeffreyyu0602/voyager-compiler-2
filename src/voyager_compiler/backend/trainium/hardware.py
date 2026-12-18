@@ -55,6 +55,10 @@ from .ops import BLOCK_GEMM, CONTRACTION_MAJOR_CONV, RMS_NORM_KMAJOR
 from .rewritten import rewrite_reason
 from .tile_layouts import REPLICATED, Replicated, Split, Spread
 
+# The gathers: rows of a table moved by positions read at run time.
+EMBEDDING = torch.ops.aten.embedding.default
+INDEX = torch.ops.aten.index.Tensor
+GATHERS = (EMBEDDING, INDEX)
 # SBUF partitions: TensorE's rows, the same on every core.
 PARTITIONS = 128
 # The bytes an instruction's PSUM access starts on a multiple of
@@ -654,7 +658,7 @@ def is_group_norm(op):
 def holds_channels_on_partitions(op):
     """Whether ``op`` computes on feature maps that lie with their channels
     on the partitions and their positions flattened on the free dim
-    (``channel_layouts``): a depthwise ``conv2d``, a max pool or an average
+    (``split_layouts``): a depthwise ``conv2d``, a max pool or an average
     pool, which slide a 2-D window over them, or a group norm of them,
     which reduces each channel's positions."""
     if is_pooling(op) or is_group_norm(op):
@@ -663,8 +667,8 @@ def holds_channels_on_partitions(op):
 
 
 def _widened_tiles(kernel_pass):
-    """``{tile shape: lead}`` of the tiles of a matmul's pass one dim
-    longer than the matmul's result, when the ops riding it read the
+    """``{buffer name: Split(lead)}`` of the buffers of a matmul's pass one
+    dim longer than the matmul's result, when the ops riding it read the
     result in an interleaved stacked linear's parts (``[.., 2F]`` viewed as
     ``[.., F / g, 2g]``, ``_is_part_window``) or broadcast along a new dim
     (``post[..., 4, 1] * out[..., None, :]``, a tile holding more elements
@@ -688,16 +692,16 @@ def _widened_tiles(kernel_pass):
     # The result tile's elements: the activation's rows by the weight's
     # columns.
     result = math.prod(activation) * weight[-1] // weight[-2]
-    shapes = [
-        tuple(getattr(spec, "tile_sizes", ()) or ())
-        for spec in [*kernel_pass.in_specs, *kernel_pass.out_specs]
+    wider = [
+        entry
+        for entry in [*kernel_pass.in_specs, *kernel_pass.out_specs]
+        if len(getattr(entry, "tile_sizes", ()) or ()) == rank + 1
     ]
-    wider = [shape for shape in shapes if len(shape) == rank + 1]
     parts = any(_is_part_window(op, gemm) for op in ops)
-    broadcast = any(math.prod(shape) > result for shape in wider)
+    broadcast = any(math.prod(entry.tile_sizes) > result for entry in wider)
     if not parts and not broadcast:
         return {}
-    return {shape: rank - 1 for shape in wider}
+    return {window_of(entry)[0].name: Split(rank - 1) for entry in wider}
 
 
 def _is_part_window(op, gemm):
@@ -716,26 +720,32 @@ def _is_part_window(op, gemm):
     )
 
 
-def channel_layouts(passes):
-    """``{buffer name: Split(lead)}`` of the buffers of a kernel with pass
-    list ``passes`` whose tiles do not lie in rows (``rows_cols``) but with
-    their first ``lead`` dims on the partitions and the others flattened
-    beside them (``tile_layouts.Split``):
+def split_layouts(passes):
+    """``{buffer name: Split(lead)}`` of each buffer of a kernel with pass
+    list ``passes`` whose tile does not lie in rows (``rows_cols``) but with
+    its first ``lead`` dims on the partitions and the others flattened
+    beside them (``tile_layouts.Split``), decided for the buffer itself:
 
-    - in a kernel of a conv2d (dense or depthwise) or a pool every 4-D
-      tile, a feature map ``[batch, channels, rows, columns]`` or a
-      depthwise conv's weight ``[channels, 1, kH, kW]``, with lead 2;
-    - a dense conv's weight, stored ``[in, kH, kW, out]``, with lead 1;
+    - in a kernel of a conv2d (dense or depthwise) or a pool, each buffer of
+      a 4-D tile, a feature map ``[batch, channels, rows, columns]`` or a
+      depthwise conv's weight ``[channels, 1, kH, kW]``, with lead 2, but a
+      dense conv's weight, stored ``[in, kH, kW, out]``, with lead 1;
     - the bias of a depthwise conv and the weight and bias of a group
       norm, one value per channel, with lead 1, a column the op reads on
       every partition;
-    - in a kernel whose ops behind its matmul view the result with one dim
-      more (an interleaved stacked linear's parts, a result read broadcast
-      along a new dim), each tile of that rank, the result's rows on the
-      partitions and the rest beside them (``_widened_tiles``).
-
-    Each rule but the conv weight's names tile shapes and holds for every
-    buffer of the shape.
+    - in a matmul's pass whose ops behind the matmul view its result with
+      one dim more (an interleaved stacked linear's parts, a result read
+      broadcast along a new dim), each buffer of that rank it reads or
+      writes, the result's rows on the partitions and the rest beside them
+      (``_widened_tiles``);
+    - a loaded tile a sum over its second-last dim reads (``sums_blocks``),
+      that dim and the last on the free axis, so VectorE adds its blocks of
+      columns (a tile the kernel computes stays in rows: such a sum of it
+      reduces groups of its rows, ``KernelWriter.group_reduce``);
+    - a gather's positions, one to a partition (lead its rank);
+    - and each buffer a pass of no TensorE op reads or writes beside one so
+      laid out, of its tile shape: the pass computes elementwise on its
+      tiles of one shape, which lie alike.
 
     Raises:
         CannotFuse: A per-channel operand is no kernel input tile of one
@@ -746,17 +756,36 @@ def channel_layouts(passes):
     buffers = kernel_buffers(passes)
     layouts = {}
     if any(holds_channels_on_partitions(op) or is_conv2d(op) for op in ops):
-        for spec in buffers:
-            shape = tuple(getattr(spec, "tile_sizes", ()) or ())
-            if len(shape) == 4:
-                layouts[shape] = 2
-    weights = set()
+        layouts = {
+            spec.name: Split(2)
+            for spec in buffers
+            if len(getattr(spec, "tile_sizes", ()) or ()) == 4
+        }
     for kernel_pass in passes:
         read = pass_reads(kernel_pass)
         layouts.update(_widened_tiles(kernel_pass))
+        source = kernel_pass.in_specs[0] if kernel_pass.in_specs else None
         for op in pass_ops(kernel_pass):
             if is_conv2d(op) and not is_depthwise(op):
-                weights.add(window_of(read[op.args[1]])[0].name)
+                layouts[window_of(read[op.args[1]])[0].name] = Split(1)
+                continue
+            if op.target in GATHERS:
+                # The positions: the one buffer the gather's pass loads (its
+                # table stays in HBM, a kernel input passed whole).
+                positions = next(
+                    window_of(entry)[0]
+                    for entry in kernel_pass.in_specs
+                    if not isinstance(entry, int)
+                )
+                layouts[positions.name] = Split(len(positions.tile_sizes))
+                continue
+            sizes = getattr(source, "tile_sizes", None)
+            if (
+                isinstance(window_of(source)[0], InputSpec)
+                and sizes is not None
+                and sums_blocks(op, len(sizes))
+            ):
+                layouts[window_of(source)[0].name] = Split(len(sizes) - 2)
                 continue
             if is_depthwise(op):
                 columns = [get_arg_value(op, 2, "bias", None)]
@@ -778,13 +807,41 @@ def channel_layouts(passes):
                         "no kernel input of one dim",
                         not_built=True,
                     )
-                layouts[shape] = 1
-    by_name = {
-        spec.name: Split(layouts[tuple(spec.tile_sizes)])
-        for spec in buffers
-        if tuple(spec.tile_sizes) in layouts
-    }
-    return by_name | dict.fromkeys(weights, Split(1))
+                layouts[window_of(spec)[0].name] = Split(1)
+    return _laid_alike(passes, layouts)
+
+
+def _laid_alike(passes, layouts):
+    """``layouts`` (by buffer name) with each buffer a pass of no TensorE op
+    reads or writes beside a buffer of its tile shape that ``layouts`` lays
+    out laid out as that one, repeated until nothing changes
+    (``split_layouts``)."""
+    groups = []
+    for kernel_pass in passes:
+        if any(is_gemm_op(op) for op in pass_ops(kernel_pass)):
+            continue
+        if STAGED_TRANSPOSES in dict(kernel_pass.scratch):
+            continue
+        specs = [
+            window_of(entry)[0]
+            for entry in (*kernel_pass.in_specs, *kernel_pass.out_specs)
+            if not isinstance(entry, int)
+        ]
+        by_shape = {}
+        for spec in specs:
+            by_shape.setdefault(tuple(spec.tile_sizes), set()).add(spec.name)
+        groups += [names for names in by_shape.values() if len(names) > 1]
+    changed = True
+    while changed:
+        changed = False
+        for names in groups:
+            laid = [layouts[name] for name in names if name in layouts]
+            if not laid:
+                continue
+            for name in names - set(layouts):
+                layouts[name] = laid[0]
+                changed = True
+    return layouts
 
 
 def tensor_operands(passes):
@@ -823,64 +880,36 @@ def _broadcasts(shape, other):
 
 
 def copied_tiles(passes, spread_parts=None):
-    """Slot shape -> partitions of each tile of a kernel with pass list
+    """Buffer name -> partitions of each buffer of a kernel with pass list
     ``passes`` the writer copies onto more partitions than its rows take
     (``layouts.Replicated``): an engine reads an operand on the partitions
     it computes on.
 
-    A tile of one row (or one element) is copied onto the kernel's
-    partitions -- its tiles' most rows, at most 128 -- and a tile of
-    several rows onto the most rows, at most 128, of the tiles of more rows
-    it broadcasts to.  The kernel's tiles are its buffers but its scratch
-    regions and the buffers only TensorE reads (``tensor_operands``).  What
-    TensorE alone reads -- those buffers and a transposing load's staging
-    (``MatmulRound.staged_loads``) -- is not copied, nor is a tile of its
-    shape (the layouts follow the slot shape), unless an engine reads an
-    input of that shape (a layer norm's weight beside a GEMM's bias of its
-    shape): TensorE then reads its row on partition 0 of the copies.  A
-    transposing load's staging is never copied.  In a kernel whose tiles are
-    cut across ``spread_parts`` partitions, each tile of one element is
-    copied onto those.
+    Of the buffers an engine reads -- all but the scratch regions, the
+    buffers only TensorE reads (``tensor_operands``) and a transposing
+    load's staging (``MatmulRound.staged_loads``) -- a tile of one row (or
+    one element) is copied onto the kernel's partitions, its tiles' most
+    rows, at most 128, and a tile of several rows onto the most rows, at
+    most 128, of the tiles of more rows it broadcasts to.  In a kernel whose
+    tiles are cut across ``spread_parts`` partitions, each buffer of one
+    element is copied onto those.
     """
     buffers = kernel_buffers(passes)
     if spread_parts is not None:
         return {
-            tuple(spec.tile_sizes): spread_parts
+            spec.name: spread_parts
             for spec in buffers
             if math.prod(spec.tile_sizes) == 1
         }
-    regions = {
+    held = tensor_operands(passes) | {
         spec.name for kernel_pass in passes for _, spec in kernel_pass.scratch
     }
-    on_tensor = tensor_operands(passes)
-    shapes = {
-        tuple(spec.tile_sizes)
-        for spec in buffers
-        if spec.name not in regions | on_tensor
-    }
-    # The shapes of the inputs an engine reads, copied even when TensorE
-    # alone reads another tile of that shape.
-    engine_inputs = {
-        tuple(spec.tile_sizes)
-        for spec in buffers
-        if isinstance(spec, InputSpec) and spec.name not in regions | on_tensor
-    }
-    # What TensorE alone reads: those buffers and a transposing load's
-    # staging.
-    held = {
-        tuple(spec.tile_sizes)
-        for spec in buffers
-        if spec.name in on_tensor
-        and tuple(spec.tile_sizes) not in engine_inputs
-    } | {
-        tuple(staging.tile_sizes)
-        for kernel_pass in passes
-        for key, staging in kernel_pass.scratch
-        if key in LOAD_STAGING.values()
-    }
+    engine = [spec for spec in buffers if spec.name not in held]
+    shapes = {tuple(spec.tile_sizes) for spec in engine}
     most = max((rows_cols(shape)[0] for shape in shapes), default=1)
     copies = {}
-    for shape in shapes - held:
+    for spec in engine:
+        shape = tuple(spec.tile_sizes)
         rows = rows_cols(shape)[0]
         if rows == 1:
             parts = most
@@ -895,14 +924,14 @@ def copied_tiles(passes, spread_parts=None):
             )
         parts = min(parts, PARTITIONS)
         if rows < parts:
-            copies[shape] = parts
+            copies[spec.name] = parts
     return copies
 
 
 def layout_rows_cols(spec, layouts):
     """Buffer ``spec``'s tile as ``(rows, cols)`` as it lies on chip: its
     first ``lead`` dims on the partitions when ``layouts`` (by buffer name,
-    ``channel_layouts`` or ``KernelPlan.layouts``) lays it ``Split``, else
+    ``split_layouts`` or ``KernelPlan.layouts``) lays it ``Split``, else
     in rows (``rows_cols``)."""
     shape = tuple(spec.tile_sizes)
     layout = layouts.get(spec.name)
@@ -1328,29 +1357,6 @@ def moved_bytes(moves, transfer):
     )
 
 
-def block_sum_layouts(passes):
-    """``{buffer name: Split(lead)}`` of each buffer whose slot has the
-    shape of a loaded tile of ``passes`` a sum over its second-last dim
-    reads (``sums_blocks``): that dim and the last on the free axis, so
-    VectorE adds its blocks of columns.  A tile the kernel computes stays in
-    rows: such a sum of it reduces groups of its rows
-    (``KernelWriter.group_reduce``)."""
-    layouts = {}
-    for kernel_pass in passes:
-        for op in pass_ops(kernel_pass):
-            source = kernel_pass.in_specs[0] if kernel_pass.in_specs else None
-            if not isinstance(getattr(source, "spec", source), InputSpec):
-                continue
-            sizes = getattr(source, "tile_sizes", None)
-            if sizes is not None and sums_blocks(op, len(sizes)):
-                layouts[tuple(sizes)] = Split(len(sizes) - 2)
-    return {
-        spec.name: layouts[tuple(spec.tile_sizes)]
-        for spec in kernel_buffers(passes)
-        if tuple(spec.tile_sizes) in layouts
-    }
-
-
 def buffer_layouts(passes, splits, spread_parts=None):
     """Each buffer of pass list ``passes`` laid out otherwise than in rows,
     by name (``KernelPlan.layouts``): in a kernel whose tiles are cut
@@ -1385,8 +1391,8 @@ def buffer_layouts(passes, splits, spread_parts=None):
             math.prod(shape) == math.prod(largest) or shape in pieces
         ):
             layouts[spec.name] = Spread(spread_parts)
-        elif shape in copies:
-            layouts[spec.name] = Replicated(copies[shape])
+        elif spec.name in copies:
+            layouts[spec.name] = Replicated(copies[spec.name])
         if spread_parts is None and spec.name in splits:
             layouts[spec.name] = splits[spec.name]
     return layouts
@@ -1418,9 +1424,8 @@ def place(op_model, plan, parts=None, spread=False):
             partitions.
         spread: The tiles are cut across ``parts``.
 
-    A tile ``channel_layouts`` names lies with its channels on the
-    partitions, and one ``block_sum_layouts`` names with its last two dims
-    on the free axis (both ``Split``).
+    A buffer ``split_layouts`` names lies ``Split``, sized so, in a kernel
+    whose tiles keep their rows on the partitions.
     """
     model = op_model.model
     config = model.config
@@ -1436,9 +1441,12 @@ def place(op_model, plan, parts=None, spread=False):
     }
     buffers = kernel_buffers(passes)
     try:
-        layouts = channel_layouts(passes)
+        layouts = split_layouts(passes)
     except CannotFuse as refusal:
         return op_model.refuse(refusal.reason, refusal.not_built)
+    # A kernel cut across the partitions lays no tile ``Split``.
+    if spread:
+        layouts = {}
     # The staging of an operand TensorE transposes on load
     # (``MatmulRound.staged_loads``) holds a tile per slot of the operand.
     staged = {}
@@ -1485,10 +1493,9 @@ def place(op_model, plan, parts=None, spread=False):
     if needed > config.usable_scratchpad_size:
         return op_model.refuse(SBUF_LIMIT)
     spread_parts = parts if spread else None
-    splits = layouts | block_sum_layouts(passes)
     return TrainiumPlacement(
         slots=slots,
         scratch=scratch,
         spread_parts=spread_parts,
-        plan=plan.with_layouts(buffer_layouts(passes, splits, spread_parts)),
+        plan=plan.with_layouts(buffer_layouts(passes, layouts, spread_parts)),
     )

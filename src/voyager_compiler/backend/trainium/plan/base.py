@@ -535,12 +535,13 @@ class TrainiumPlanner(PassPlanner):
         chain, through views or not, any other only by the next op.
         """
         for form in FORMS:
+            size = len(form.matchers)
             ops, chain, count = [], [], 0
-            while len(chain) < form.size and start + count < len(groups):
+            while len(chain) < size and start + count < len(groups):
                 ops += groups[start + count]
                 chain += [op for op in groups[start + count] if not is_nop(op)]
                 count += 1
-            if len(chain) != form.size:
+            if len(chain) != size:
                 continue
             if not all(m.matches(op) for m, op in zip(form.matchers, chain)):
                 continue

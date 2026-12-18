@@ -211,9 +211,11 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
   `Spread` (a tile's elements cut evenly across the partitions, for a
   kernel whose fit cut it so), or `Split` (its first dims the rows, the
   others flattened into its columns: a conv's or a pool's tiles, their
-  channels on
-  the partitions). A PSUM tile is one array per PSUM bank of its free
-  dim, and a window of it lies within one bank.
+  channels on the partitions; a gather's positions, one to a partition).
+  The fit decides each buffer's layout for the buffer itself
+  (`hardware.place`); a value a pass computes elementwise lies as the
+  tiles of its shape that pass reads. A PSUM tile is one array per PSUM
+  bank of its free dim, and a window of it lies within one bank.
 - **Windows** (`voyager.subview`, a view of an on-chip buffer) are `View`s
   of a tile; each instruction takes its operands' access patterns (`ap`),
   cut only by the NeuronCore's fixed limits: 128 rows per instruction,
@@ -253,7 +255,7 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
   pool and a group norm compute on feature maps that lie with their
   channels on the partitions and their positions flattened beside them
   (`Split(2)`; a per-channel bias or affine weight is a column,
-  `Split(1)`; `hardware.channel_layouts`, which the fit and the cost read; the
+  `Split(1)`; `hardware.split_layouts`, which the fit and the cost read; the
   fit records each such buffer's layout on the plan).  A depthwise conv runs on
   TensorE: per 128 channels an identity from an `iota`, each tap's diagonal
   matrix of weights, then per PSUM bank of output positions one matmul per tap,
