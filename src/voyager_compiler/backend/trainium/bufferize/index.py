@@ -26,6 +26,7 @@ from torch.fx import traceback as fx_traceback
 from torch._higher_order_ops.while_loop import while_loop
 
 from voyager_compiler.codegen.bufferize import (
+    BUFFER_META,
     KernelExtension,
     build_kernel,
     pass_op_record,
@@ -35,7 +36,8 @@ from voyager_compiler.codegen.tiling import InputSpec, MemoryLevel, OutputSpec
 
 from ..ops import GATHER_LOAD, OFFSET_LOAD, SCATTER_STORE
 from ..plan.block_gemm import BLOCK_COUNT, BLOCK_EXPERT, BLOCK_ROWS
-from ..plan.index import INDEX, SHIFT
+from ..hardware import INDEX
+from ..plan.index import SHIFT
 from .gemm import build_gemm
 from ..tile_layouts import Split
 from ..forms import builds
@@ -65,8 +67,9 @@ def _count_from_end(positions, shift, rows):
 @builds("embedding", "index")
 def build_gather(node, ctx):
     """Trainium's builder of a gather kernel: the shared loop over its one
-    pass, written as the module docstring says; the positions tile laid
-    out one position to a partition."""
+    pass, written as the module docstring says, each buffer laid out as the
+    fit decided (``KernelPlan.layouts``: the positions tile one position to
+    a partition)."""
     result = node.meta["tile_result"]
     (gather,) = result.passes
     table = next(e for e in gather.in_specs if isinstance(e, int))
@@ -91,21 +94,19 @@ def build_gather(node, ctx):
             )
 
     gm = build_kernel(node, ctx, KernelExtension(runs={0: run}))
-    stamp_plan_layouts(gm, result.placement.plan)
-    return stamp_columns(gm, {tuple(positions.tile_sizes)})
+    return stamp_plan_layouts(gm, result.placement.plan)
 
 
-def stamp_columns(gm, shapes):
+def stamp_columns(gm, names):
     """State ``Split(rank)`` -- one row per element -- on each top-level
-    integer on-chip buffer of ``gm`` whose slot shape ``shapes`` names: the
-    positions tiles, one position to a partition."""
+    on-chip buffer of ``gm`` its builder allocates that ``names`` names
+    (``BUFFER_META``): a ``block_gemm``'s row table, one position to a
+    partition."""
     for alloc in gm.graph.nodes:
         if alloc.target is not voyager.alloc.default or len(alloc.args) < 3:
             continue
-        shape = tuple(alloc.args[0])
-        integer = not alloc.args[1].is_floating_point
-        if alloc.args[2] == SRAM and shape in shapes and integer:
-            alloc.meta[LAYOUT_META] = Split(len(shape))
+        if alloc.args[2] == SRAM and alloc.meta.get(BUFFER_META) in names:
+            alloc.meta[LAYOUT_META] = Split(len(alloc.args[0]))
     return gm
 
 
@@ -198,7 +199,7 @@ def build_block_gemm(node, ctx):
         stores={out.name: (scatter_rows, owner)},
     )
     gm = build_gemm(node, ctx, extension)
-    stamp_columns(gm, {tuple(tables[BLOCK_ROWS].shape)})
+    stamp_columns(gm, {tables[BLOCK_ROWS].name})
     steps = math.prod(result.grid)
     (device,) = [
         n

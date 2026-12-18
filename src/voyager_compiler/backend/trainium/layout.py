@@ -51,6 +51,7 @@ from voyager_compiler.shape_prop import (
 )
 
 from .forms import entry_of
+from .rewritten import EXACT_FLOAT32
 from .hardware import IMMEDIATE, PARTITIONS, SELECTS, TOP_K
 from .ops import (
     CONTRACTION_MAJOR_CONV,
@@ -89,9 +90,6 @@ SUMMING_REDUCTIONS = frozenset({aten.sum.dim_IntList, aten.mean.dim})
 # The fewest of each chunk's largest a select cut into chunks keeps
 # (``_select_in_chunks``).
 SELECTED_PER_CHUNK = 2
-# The most elements a row may hold for float32 to hold each position
-# exactly: every integer up to 2**24.
-FLOAT32_EXACT_INTEGERS = 2**24
 # The softmaxes taking ``half_to_float``.
 HALF_TO_FLOAT = frozenset({aten._softmax.default, aten._log_softmax.default})
 # The arguments of a quantize after its input and scale that make it more
@@ -1580,7 +1578,7 @@ def _select_in_chunks(model: GraphModule, node: Node, chunk: int, emit):
     which the kernel graph cannot fold into the select as a select along
     another dim.  Each final value's position is picked from the winners'
     by a one-hot sum in float32, exact for a row of at most
-    ``FLOAT32_EXACT_INTEGERS`` elements: ``sum_j (pick == j) * position_j``.
+    ``EXACT_FLOAT32`` elements: ``sum_j (pick == j) * position_j``.
 
     Returns:
         ``(values, positions)``, nodes standing for the select's results.
@@ -1600,7 +1598,7 @@ def _select_in_chunks(model: GraphModule, node: Node, chunk: int, emit):
             f"{node.name}: a select of {k} of {cols} elements, whose chunks "
             f"of {chunk} or their {count * kept} winners no select holds"
         )
-    if cols > FLOAT32_EXACT_INTEGERS:
+    if cols > EXACT_FLOAT32:
         raise NotImplementedError(
             f"{node.name}: a select along a row of {cols} elements, whose "
             "positions float32 does not hold exactly"

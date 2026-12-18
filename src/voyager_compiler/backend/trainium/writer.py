@@ -29,6 +29,7 @@ computes nothing: the instruction reading it reads its source, converting
 the type as it reads.
 """
 
+import inspect
 import itertools
 import math
 import operator
@@ -143,6 +144,8 @@ CHAIN_VIEWS = (
 # The ops that pass a value on as it is, converting its type at most.
 CHAIN_COPIES = (aten.clone.default, aten._to_copy.default)
 SCALAR_TENSOR = aten.scalar_tensor.default
+# The arguments of the writer method of a chain op (``KernelWriter._apply``).
+CHAIN_OP_ARGUMENTS = ("node", "out", "pieces", "chunk", "regions")
 # The ALU operator of each binary op, by the op's name.
 ALU_OPS = {
     **FORM_ALU_OPS,
@@ -1898,8 +1901,9 @@ class KernelWriter:
 
     def _rows_in_two(self, hbm, view, offsets, load):
         """Move ``view``, more than 128 rows of a tile in rows from the slot's
-        first row, its rows one HBM stride apart, in two ``dma_copy``: its
-        whole runs of 128 rows, then the rows after them.
+        first row, its rows one HBM stride apart, a ``dma_copy`` per piece
+        of ``run_pieces``: its whole runs of 128 rows, then the rows after
+        them.
 
         Raises:
             NotImplementedError: The rows are not one HBM stride apart, or
@@ -1916,26 +1920,16 @@ class KernelWriter:
         ((_, stride),) = runs
         shape = hbm.shape
         strides, base = _hbm_strides(shape, offsets)
-        whole = rows // PARTITIONS * PARTITIONS
-        parts = (
-            (
-                [[tile.free, PARTITIONS], [tile.cols, whole // PARTITIONS]],
-                [
-                    [stride, PARTITIONS],
-                    [stride * PARTITIONS, whole // PARTITIONS],
-                ],
-                col,
-                base,
-            ),
-            (
-                [[tile.free, rows - whole]],
-                [[stride, rows - whole]],
-                _sum([whole // PARTITIONS * tile.cols, col]),
-                _sum([base, whole * stride]),
-            ),
-        )
         array = tile.array(view.slot)
-        for chip, far, chip_offset, far_offset in parts:
+        for start, count in run_pieces(0, rows):
+            if count < PARTITIONS:
+                chip, far = [[tile.free, count]], [[stride, count]]
+            else:
+                runs = count // PARTITIONS
+                chip = [[tile.free, PARTITIONS], [tile.cols, runs]]
+                far = [[stride, PARTITIONS], [stride * PARTITIONS, runs]]
+            chip_offset = _sum([start // PARTITIONS * tile.cols, col])
+            far_offset = _sum([base, start * stride])
             chip, far = chip + [[1, cols]], far + [[1, cols]]
             on_chip = f"{array}.ap(pattern={chip}, offset={chip_offset})"
             in_hbm = f"{hbm.var}.ap(pattern={far}, offset={far_offset})"
@@ -4463,14 +4457,27 @@ class KernelWriter:
         """Write the instruction(s) computing ``node`` on ``chunk`` into
         ``out``, its operands ``pieces`` (``_piece``'s ``(kind, access)``
         each), by the method that builds it (``forms.entry_of``), which
-        takes these arguments."""
+        takes these arguments.
+
+        Raises:
+            NotImplementedError: No entry builds ``node``, or its entry's
+                builder is no method of a chain op.
+        """
+        entry = entry_of(node)
+        if entry is None or tuple(
+            inspect.signature(entry.build).parameters
+        ) != ("self", *CHAIN_OP_ARGUMENTS):
+            raise NotImplementedError(
+                f"{node.name}: {node.target} is no op of a chain the writer "
+                "builds"
+            )
         kinds = [kind for kind, _ in pieces]
         if "tile" not in kinds and "column" in kinds and chunk.cols > 1:
             # No tile to run along: the column read the chunk's width.
             at = kinds.index("column")
             pieces = list(pieces)
             pieces[at] = ("tile", _widened(pieces[at][1], chunk.cols))
-        entry_of(node).build(self, node, out, pieces, chunk, regions)
+        entry.build(self, node, out, pieces, chunk, regions)
 
     @builds("reciprocal", *ACTIVATIONS, accepts=_activation_accepts)
     def _activation(self, node, out, pieces, chunk, regions):

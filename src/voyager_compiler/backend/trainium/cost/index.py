@@ -19,7 +19,13 @@ from voyager_compiler.codegen.tiling import (
     slotted_transfers,
 )
 
-from ..hardware import moved_bytes, place, spec_bits, transfer_bytes
+from ..hardware import (
+    layout_rows_cols,
+    moved_bytes,
+    place,
+    spec_bits,
+    transfer_bytes,
+)
 
 # The VectorE instructions counting a step's negative positions from the
 # end of the rows: a compare, a multiply and an add, each over one column.
@@ -79,9 +85,15 @@ class TrainiumGather(OpModel):
         (out,) = gather.out_specs
         count = math.prod(positions.tile_sizes)
         cols = math.prod(out.tile_sizes) // count
-        # The positions one to a partition; the gathered rows and the
-        # stored tile each a row per position.
-        positions_load = [(count, 1, POSITION_BITS, 1)]
+        # The positions as the fit laid them out, one to a partition; the
+        # gathered rows and the stored tile each a row per position.
+        positions_load = [
+            (
+                *layout_rows_cols(positions, placement.plan.layouts),
+                POSITION_BITS,
+                1,
+            )
+        ]
         rows = [(count, cols, spec_bits(out), 1)]
         step = model.transfer_ns(positions_load, True)
         if planner.wraps:

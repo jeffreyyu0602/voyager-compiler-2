@@ -19,7 +19,7 @@ lists (``plan/vector.py``).
   lie there (``on_reading_partitions``) does not fit.
 - A depthwise conv and a pool lie with their channels on the partitions,
   a ``conv2d``'s and a pool's feature maps with their positions flattened
-  beside them (``channel_layouts``); VectorE runs one instruction per tap of
+  beside them (``split_layouts``); VectorE runs one instruction per tap of
   the window (``windowed_busy``).
 """
 
@@ -353,7 +353,7 @@ def group_reduce_busy(model, group, spec):
 def on_channel_partitions(tile, out_tile):
     """Whether each row of an operand's ``tile`` lies on the partition of
     the output tile ``out_tile`` reading it, in a kernel whose feature maps
-    lie with their channels on the partitions (``channel_layouts``): a map
+    lie with their channels on the partitions (``split_layouts``): a map
     of the output's tile, or a value of one element per channel (or one in
     all) broadcast along the positions, which lies as a column of one value
     per channel."""
@@ -592,7 +592,7 @@ class TrainiumVector(OpModel):
 class TrainiumPool(OpModel):
     """A kernel an NCHW 2-D max pool or a global average pool opens, its
     feature maps laid with their channels on the partitions and their
-    positions flattened beside them (``channel_layouts``).
+    positions flattened beside them (``split_layouts``).
 
     Attributes:
         node: The kernel.

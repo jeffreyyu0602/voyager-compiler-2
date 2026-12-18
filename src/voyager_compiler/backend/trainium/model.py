@@ -119,7 +119,7 @@ from .plan import (
     TrainiumVectorPlanner,
 )
 from .plan.gemm import narrow_to_windows
-from .plan.index import GATHERS
+from .hardware import GATHERS
 
 MAX_POOL2D = torch.ops.aten.max_pool2d.default
 PERMUTE = torch.ops.aten.permute.default
@@ -285,7 +285,7 @@ class TrainiumModel(RuntimeModel):
     moving_loads = True
     moving_stores = True
     # The GEMM builder evicts a result read broadcast along a new dim
-    # (``bufferize.gemm.SliceTail``, ``hardware.channel_layouts``).
+    # (``bufferize.gemm.SliceTail``, ``hardware.split_layouts``).
     broadcast_epilogues = True
 
     def __init__(self, config):
