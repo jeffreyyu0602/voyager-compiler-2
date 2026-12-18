@@ -36,23 +36,22 @@ import operator
 import torch
 from torch.fx import Node
 
-from voyager_compiler.codegen.node_info import is_nop, op_name, reduced_dims
+from voyager_compiler.codegen.node_info import (
+    SOFTMAX_OPS,
+    op_name,
+    reduced_dims,
+)
 from voyager_compiler.codegen.tiling import MemoryLevel
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.quantization.dtypes import MinifloatDtype
 from voyager_compiler.shape_prop import get_arg_value
 
-from .bufferize.layouts import (
-    LAYOUT_META,
-    REPLICATED,
-    ROWS,
-    Replicated,
-    Split,
-    Spread,
-    instruction_of,
-)
+from .bufferize.layouts import LAYOUT_META, instruction_of
 from .hardware import (
+    PARTITIONS,
     IMMEDIATE,
+    ROW_OPS,
+    SELECT_ROW_MAX,
     SELECT_WIDTH,
     SELECTS,
     computes,
@@ -66,11 +65,25 @@ from .hardware import (
     sums_blocks,
     sums_rows,
 )
+from .tile_layouts import REPLICATED, ROWS, Replicated, Split, Spread
 from .ops import GATHER_LOAD, OFFSET_LOAD, RMS_NORM_KMAJOR, SCATTER_STORE
-from .patterns import TENSOR_SCALAR_FORM, TENSOR_SCALAR_REDUCE_FORM
+from .forms import (
+    CHAIN_OP,
+    OP_CLASS,
+    REDUCTION,
+    ROW_OP,
+    SELECT,
+    TENSOR_SCALAR_FORM,
+    builds,
+)
 from .plan.base import SQUARE_BLOCKS
 from .plan.vector import staged_kind
-from .plan.chunks import CHUNK_FREE, position_pieces
+from .plan.chunks import (
+    CHUNK_FREE,
+    STATS_FREE,
+    STATS_PER_CHUNK,
+    position_pieces,
+)
 
 voyager = torch.ops.voyager
 aten = torch.ops.aten
@@ -79,16 +92,9 @@ PAD = torch.ops.aten.constant_pad_nd.default
 DEQUANTIZE = torch.ops.quantized_ops.dequantize.default
 WITH_SCRATCH = torch.ops.higher_order.with_scratch
 
-# SBUF and PSUM partitions: the rows one instruction covers and TensorE's
-# contraction chunk.
-PARTITIONS = 128
 # The bytes an instruction's PSUM access starts on a multiple of
 # (neuronx-cc's verifier).
 PSUM_ALIGN = 4
-# The columns one ``bn_stats`` reads, and the statistics it writes per
-# chunk.
-STATS_FREE = 512
-STATS_PER_CHUNK = 6
 # An int64 (a position) is carried as int32, as wide as NKI computes; a
 # boolean is a byte, 0 or 1.
 NL_DTYPES = {
@@ -133,8 +139,6 @@ TOP_K_FILL = -3.0e38
 # value, and ``-inf``, written over each value found, ranks below every key
 # in the next rounds.  A value found at it is ``-inf``.
 TOP_K_FLOOR = -float(torch.finfo(torch.float32).max)
-# The most elements of a row ``max8`` reads.
-SELECT_ROW_MAX = 16384
 VIEWS = (voyager.subview.default, aten.reshape.default, aten.view.default)
 # The views an elementwise chain reads a value through, unchanged.
 CHAIN_VIEWS = (
@@ -201,13 +205,11 @@ ACTIVATIONS = frozenset(
 # ``x`` past its threshold, which differs from it by ``log(1 + exp(-x))``,
 # below a float32 ulp of ``x`` from a threshold of 20 on.
 SOFTPLUS_MIN_THRESHOLD = 20
-# The row ops a store writes beside their scratch regions.
-ROW_OPS = (
-    aten.rms_norm.default,
-    aten.layer_norm.default,
-    aten.softmax.int,
-    RMS_NORM_KMAJOR,
-)
+# The row ops a store writes beside their scratch regions: the planner's
+# (``hardware.ROW_OPS``) and the K-major RMS norm.
+WRITTEN_ROW_OPS = ROW_OPS | {RMS_NORM_KMAJOR}
+# The softmaxes, each of ``(x, dim, ...)``.
+SOFTMAXES = (aten.softmax.int, aten._softmax.default)
 # The ALU operator of a reduction over a tile's last dim, by its name.
 # A boolean is a byte of 0 or 1, so ``any`` is its maximum and ``all`` its
 # minimum.
@@ -310,14 +312,12 @@ def _sum(terms):
     return total
 
 
-def _along_row(column, cols):
-    """The access pattern ``column`` -- of one element on each partition,
-    as ``KernelWriter.ap`` writes it -- read ``cols`` times along the
-    partition's free dim, by a step of 0."""
-    head, sep, tail = column.partition("], [1, 1]]")
-    if not sep:
-        raise NotImplementedError(f"{column}: no column access pattern")
-    return f"{head}], [0, {cols}]]{tail}"
+def _hbm_strides(shape, offsets):
+    """``(strides, offset)`` of a row-major HBM tensor of ``shape``: each
+    dim's element stride, and the element offset of ``offsets`` (one
+    expression or int per dim)."""
+    strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
+    return strides, _sum([_binary(o, "*", s) for o, s in zip(offsets, strides)])
 
 
 def _tile_order(view, order, strides):
@@ -451,7 +451,7 @@ def _clamped(value, low, high):
 def _normalizes_last_dim(node, args):
     """Whether row op ``node`` of ``args`` normalizes its input's last dim
     alone: a softmax over it, a norm of a one-dim normalized shape."""
-    if node.target is aten.softmax.int:
+    if node.target in SOFTMAX_OPS:
         rank = len(args[0].shape)
         return args[1] % rank == rank - 1
     return len(args[1]) == 1
@@ -1311,6 +1311,65 @@ class Chunk:
         self.parts, self.first = parts, first
 
 
+def _alu_accepts(op):
+    """Whether an engine's ALU takes ``op``: an unscaled operand (an
+    ``add``'s ``alpha`` of 1), a bitwise op of booleans."""
+    if op.kwargs.get("alpha", 1) != 1:
+        return False
+    return not op_name(op).startswith("bitwise") or op.value.dtype == torch.bool
+
+
+def _of_booleans(op):
+    """Whether ``op`` reads a boolean, as a negation compares it with 0."""
+    return op.args[0].value.dtype == torch.bool
+
+
+def _rounds(op):
+    """Whether division ``op`` rounds its quotient (a floor division)."""
+    return op.kwargs.get("rounding_mode") is not None
+
+
+def _activation_accepts(op):
+    """Whether ScalarE's activation of ``op``'s name computes ``op``: a
+    softplus only of beta 1 past ``SOFTPLUS_MIN_THRESHOLD``."""
+    if op_name(op) != "softplus":
+        return True
+    return (
+        get_arg_value(op, 1, "beta", 1) == 1
+        and get_arg_value(op, 2, "threshold", SOFTPLUS_MIN_THRESHOLD)
+        >= SOFTPLUS_MIN_THRESHOLD
+    )
+
+
+def _selects_largest(op):
+    """Whether select ``op`` takes the largest of a row: a ``topk`` of the
+    largest, or a ``max`` along a dim."""
+    if op.target is aten.topk.default:
+        return get_arg_value(op, 3, "largest", True)
+    return op.target is aten.max.dim
+
+
+def _stored(node):
+    """Whether a store writes ``node``, or an alias a builder recorded the
+    result's op on (``bufferize.gemm.FormPass``)."""
+    return any(
+        user.target is voyager.insert.default
+        or (user.target is aten.alias.default and _stored(user))
+        for user in node.users
+    )
+
+
+def _rms_norm_args(node, args):
+    """``(x, normalized_shape, weight, eps)`` of RMS norm ``node`` read with
+    operands ``args``: an argument FX left out at its default (``weight``
+    ``None``), and ``eps`` ``None`` as torch takes it, its input's dtype's
+    epsilon."""
+    x, normalized, weight, eps = (list(args) + [None, None])[:4]
+    if eps is None:
+        eps = torch.finfo(node.args[0].value.dtype).eps
+    return x, normalized, weight, eps
+
+
 class KernelWriter:
     """One kernel's NKI source, written from its nodes of the bufferized
     graph ``gm``.
@@ -1381,10 +1440,6 @@ class KernelWriter:
         # The destinations of the stored results of each op of several,
         # by result index (``_store_result``).
         self.result_stores = {}
-        # The destination of the value a ``tensor_scalar_reduce`` writes
-        # beside its reduction, by the store of the reduction
-        # (``_scalar_reduce_store``).
-        self.scalar_reduce_values = {}
         env = {}
         for node in nodes:
             for arg in node.all_input_nodes:
@@ -1767,8 +1822,7 @@ class KernelWriter:
         (``ap``); a replicated one reads its row on ``parts``
         partitions."""
         shape = hbm.shape
-        strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
-        offset = _sum([_binary(o, "*", s) for o, s in zip(offsets, strides)])
+        strides, offset = _hbm_strides(shape, offsets)
         lead = [d for d in range(len(shape) - 1) if sizes[d] > 1]
         row_dims = hbm_rows(shape, sizes)
         cols = sizes[-1]
@@ -1856,8 +1910,7 @@ class KernelWriter:
             )
         ((_, stride),) = runs
         shape = hbm.shape
-        strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
-        base = _sum([_binary(o, "*", s) for o, s in zip(offsets, strides)])
+        strides, base = _hbm_strides(shape, offsets)
         whole = rows // PARTITIONS * PARTITIONS
         parts = (
             (
@@ -2087,8 +2140,7 @@ class KernelWriter:
         """
         tile = view.tile
         shape, lead = hbm.shape, tile.lead
-        strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
-        offset = _sum([_binary(o, "*", s) for o, s in zip(offsets, strides)])
+        strides, offset = _hbm_strides(shape, offsets)
         if order is not None:
             sizes, strides = _tile_order(view, order, strides)
         if not view.whole() or len(sizes) != len(tile.shape):
@@ -2249,8 +2301,7 @@ class KernelWriter:
                 "columns of a tile cut across the partitions"
             )
         stride = row_dims[0][1] if row_dims else hbm.shape[-1]
-        strides = [math.prod(hbm.shape[d + 1 :]) for d in range(len(hbm.shape))]
-        offset = _sum([_binary(o, "*", s) for o, s in zip(offsets, strides)])
+        strides, offset = _hbm_strides(hbm.shape, offsets)
         chip = [[tile.free, tile.parts], [row, rows], [1, width]]
         far = [[stride * rows, tile.parts], [stride, rows], [1, width]]
         return (
@@ -2826,8 +2877,7 @@ class KernelWriter:
             )
         ((rows, stride),) = row_dims
         shape = hbm.shape
-        strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
-        offset = _sum([_binary(o, "*", s) for o, s in zip(offsets, strides)])
+        strides, offset = _hbm_strides(shape, offsets)
         cols, free = sizes[-1], tile.free
         array = tile.array(view.slot)
         for start in range(0, tile.filled, rows):
@@ -2965,6 +3015,10 @@ class KernelWriter:
         while src.target in (aten.reshape.default, aten.view.default):
             views.insert(0, src)
             src = src.args[0]
+        if src.target is aten.alias.default:
+            # A builder's record of a result's op (``bufferize.gemm.
+            # FormPass``): the result itself.
+            src = src.args[0]
         if src.target is operator.getitem and env.get(src) is src:
             self._store_result(gm, src, dst, env)
             return
@@ -2973,13 +3027,6 @@ class KernelWriter:
             # compute it again on operands that may have changed since.
             raise NotImplementedError(f"{src.name}: a value stored twice")
         self.stored.add(src)
-        if not views and self._scalar_reduce_store(gm, node, src) is not None:
-            # Written by the next store's instruction, with its reduction.
-            self.scalar_reduce_values[node.next] = dst
-            return
-        if node in self.scalar_reduce_values:
-            self._scalar_reduce(gm, src, node, dst, env)
-            return
         record = instruction_of(src)
         if src.op == "call_module":
             sub = getattr(gm, src.target)
@@ -3022,10 +3069,7 @@ class KernelWriter:
         stored = self.result_stores.setdefault(op, {})
         stored[item.args[1]] = dst
         items = [
-            u
-            for u in op.users
-            if u.target is operator.getitem
-            and any(w.target is voyager.insert.default for w in u.users)
+            u for u in op.users if u.target is operator.getitem and _stored(u)
         ]
         if len(stored) < len(items):
             return
@@ -3379,7 +3423,11 @@ class KernelWriter:
             dsts[result.index or 0] = dst
             self.top_k(node, dsts, args, regions)
             return
-        at = [i for i, (node, _) in enumerate(ops) if node.target in ROW_OPS]
+        at = [
+            i
+            for i, (node, _) in enumerate(ops)
+            if node.target in WRITTEN_ROW_OPS
+        ]
         if not at:
             self._chain(ops, result, dst, regions)
             return
@@ -3413,81 +3461,10 @@ class KernelWriter:
         self._row_op(node, dst, args, regions)
 
     @staticmethod
-    def _scalar_reduce_store(gm, insert, src):
-        """The store right after ``insert`` (of op ``src``) when it stores a
-        fused op whose chain is the planner's ``TENSOR_SCALAR_REDUCE_FORM``
-        on ``src`` again: ``src`` (an ALU op of a tile by a constant), then
-        each row of its value reduced.  The shared loop stores such a
-        pass's two results so, the reduction's op computing ``src`` once
-        more; both are one VectorE ``tensor_scalar_reduce``.  ``None``
-        otherwise."""
-        store = insert.next
-        if store.target is not voyager.insert.default:
-            return None
-        module = store.args[0]
-        if module.op != "call_module":
-            return None
-        sub = getattr(gm, module.target)
-        ops = [
-            n
-            for n in sub.graph.nodes
-            if n.op == "call_function" and not is_nop(n)
-        ]
-        matchers = TENSOR_SCALAR_REDUCE_FORM.matchers
-        if len(ops) != len(matchers) or not all(
-            matcher.matches(op) for matcher, op in zip(matchers, ops)
-        ):
-            return None
-        first, reduction = ops
-        placeholders = [n for n in sub.graph.nodes if n.op == "placeholder"]
-        bound = dict(zip(placeholders, module.args))
-        operands = tuple(bound.get(a, a) for a in first.args)
-        if (
-            first.target is not src.target
-            or operands != tuple(src.args)
-            or reduction.args[0] is not first
-        ):
-            return None
-        return store
-
-    def _scalar_reduce(self, gm, module, store, top, env):
-        """Fused op ``module`` (``_scalar_reduce_store``) as one VectorE
-        ``tensor_scalar_reduce`` a run of 128 rows: its ALU op's value into
-        the destination the store before ``store`` took, each row's
-        reduction of it into ``top``.
-
-        Raises:
-            NotImplementedError: The ALU op reads no tile of the value's
-                shape, or the tiles split into other runs of rows.
-        """
-        value = self.scalar_reduce_values[store]
-        (first, (data, constant)), (reduction, _) = self._collect(
-            gm, module, env
-        )[0]
-        if not isinstance(data, View) or data.shape != value.shape:
-            raise NotImplementedError(
-                f"{first.name}: a {data} scaled into {value.shape}"
-            )
-        runs = [value.runs(), top.runs(), data.runs()]
-        if len({len(r) for r in runs}) != 1:
-            raise NotImplementedError(
-                f"{first.name}: its tiles in runs of other rows"
-            )
-        for out, total, src in zip(*runs):
-            self._emit(
-                f"nisa.tensor_scalar_reduce(dst={self.ap(out)}, "
-                f"data={self.ap(src)}, "
-                f"op0=nl.{ALU_OPS[first.target._opname]}, "
-                f"operand0={constant!r}, "
-                f"reduce_op=nl.{REDUCTIONS[op_name(reduction)]}, "
-                f"reduce_res={self.ap(total)})"
-            )
-
-    @staticmethod
     def _one_tensor_scalar(ops):
         """Whether chain ``ops`` is the planner's ``TENSOR_SCALAR_FORM``,
         one instruction: an ALU op of a tile by a column, then one of its
-        value by a constant (``patterns.pass_form``)."""
+        value by a constant (``KernelPlan.forms``)."""
         if len(ops) != 2:
             return False
         (first, _), (second, args) = ops
@@ -3530,6 +3507,7 @@ class KernelWriter:
             )
             self._release(regions, held + taken)
 
+    @builds(REDUCTION, *REDUCTIONS)
     def _row_reduction(self, node, args, dst):
         """A reduction (``REDUCTIONS``) of a tile into ``dst``: over its
         second-last dim a ``block_sum``, over its last dim a ``row_reduce``.
@@ -3551,12 +3529,13 @@ class KernelWriter:
         self.row_reduce(dst, node, x)
 
     def block_sum(self, node, x, dst):
-        """A sum or mean of tile ``x`` over its second-last dim
+        """A sum, mean, max or min of tile ``x`` over its second-last dim
         (``hardware.sums_blocks``) into ``dst``: ``x`` laid out with that
-        dim and the last on the free axis (``Split``, the builder's), its
-        blocks of columns added on VectorE into ``dst``, a run of 128 rows
-        at a time, each sum rounded as ``dst`` holds it; a mean's scaled on
-        the way out.
+        dim and the last on the free axis (``Split``, the fit's), its blocks
+        of columns combined on VectorE by the reduction's operator
+        (``REDUCTIONS``) into ``dst``, a run of 128 rows at a time, each
+        partial result rounded as ``dst`` holds it; a mean's scaled on the
+        way out.
 
         Raises:
             NotImplementedError: ``x`` is not laid out so.
@@ -3570,6 +3549,7 @@ class KernelWriter:
         *lead, blocks, cols = x.shape
         out = reshape(dst, (*lead, 1, cols))
         mean = node.target is aten.mean.dim
+        operator_name = REDUCTIONS[op_name(node)]
         for box in row_runs((*lead, cols)):
             starts = [start for start, _ in box[:-1]]
             sizes = [size for _, size in box[:-1]]
@@ -3586,7 +3566,8 @@ class KernelWriter:
             for n, other in enumerate(rest):
                 self._emit(
                     f"nisa.tensor_tensor(dst={total}, data1="
-                    f"{first if n == 0 else total}, data2={other}, op=nl.add)"
+                    f"{first if n == 0 else total}, data2={other}, "
+                    f"op=nl.{operator_name})"
                 )
             if mean:
                 self._emit(
@@ -3594,11 +3575,18 @@ class KernelWriter:
                     f"op0=nl.multiply, operand0={1 / blocks!r})"
                 )
 
+    @builds(
+        SELECT,
+        "topk",
+        "max",
+        accepts=_selects_largest,
+        row_limit=SELECT_ROW_MAX,
+    )
     def top_k(self, node, dsts, args, regions):
         """A select (``topk``, or ``max`` over a dim keeping it) of each
         row's ``k`` largest along the last dim into ``dsts`` -- its values
         and their positions, each ``None`` when not stored.  Per run of 128
-        rows, in rounds (``top_k_rounds``): ``max8`` takes the row's eight
+        rows, in rounds: ``max8`` takes the row's eight
         largest into the ``v8`` region and ``nc_match_replace8`` writes the
         position of each into ``i8``, lowest first among ties, and the row
         with them replaced into a slot of ``w``, which the next round reads.
@@ -3742,8 +3730,9 @@ class KernelWriter:
             regions.release(taken)
 
     def _row_op(self, node, dst, args, regions):
-        """Row op ``node`` of ``args`` into ``dst``: a softmax, a layer norm
-        or an RMS norm (in rows, cut across the partitions or K-major).  An
+        """Row op ``node`` of ``args`` into ``dst``: a softmax, a
+        log-softmax, a layer norm or an RMS norm (in rows, cut across the
+        partitions or K-major).  An
         input of several leading dims and its result are seen as their rows
         and columns (``_flat``) when both can be, so the op runs on runs of
         128 rows from a run's first partition; ``dst`` may hold the same
@@ -3760,11 +3749,13 @@ class KernelWriter:
             flat_x, flat_dst = self._flat(x), self._flat(dst)
             if flat_x is not None and flat_dst is not None:
                 args = [flat_x, *args[1:]]
-                if node.target is aten.softmax.int:
+                if node.target in SOFTMAX_OPS:
                     args[1] = -1
                 dst = flat_dst
-        if node.target is aten.softmax.int:
+        if node.target in SOFTMAXES:
             self.softmax(node, dst, args, regions)
+        elif node.target is aten._log_softmax.default:
+            self.log_softmax(node, dst, args, regions)
         elif node.target is aten.layer_norm.default:
             self.layer_norm(node, dst, args, regions)
         elif node.target is RMS_NORM_KMAJOR:
@@ -4377,6 +4368,10 @@ class KernelWriter:
         ``taken``."""
         return "column", self._region_ap(taken, chunk, 1)
 
+    def _in_psum(self, access):
+        """Whether access pattern ``access`` reads a PSUM tile."""
+        return access.split(".")[0].split("[")[0] in self.psum
+
     def _piece(
         self, chunk, value, regions, live, predicate=False, per_row=False
     ):
@@ -4518,6 +4513,7 @@ class KernelWriter:
     # One elementwise op, one chunk
     # ------------------------------------------------------------------
 
+    @builds(CHAIN_OP, "reciprocal", *ACTIVATIONS, accepts=_activation_accepts)
     def _apply(self, node, out, pieces, chunk, regions):
         """Write the instruction(s) computing ``node`` on ``chunk`` into
         ``out``, its operands ``pieces`` (``_piece``'s ``(kind, access)``
@@ -4584,6 +4580,9 @@ class KernelWriter:
         else:
             raise NotImplementedError(f"{node.name}: {node.target}")
 
+    @builds(CHAIN_OP, *ALU_OPS, accepts=_alu_accepts)
+    @builds(CHAIN_OP, "neg", "dequantize")
+    @builds(CHAIN_OP, *NOTS, accepts=_of_booleans)
     def _alu(self, node, out, a, b, op):
         """``out = a op b``: ``tensor_tensor`` of two tiles, else
         ``tensor_scalar`` of the tile by the other, reversed when the tile
@@ -4596,8 +4595,7 @@ class KernelWriter:
         """
         (kind_a, x), (kind_b, y) = a, b
         in_psum = [
-            kind == "tile" and data.split(".")[0].split("[")[0] in self.psum
-            for kind, data in (a, b)
+            kind == "tile" and self._in_psum(data) for kind, data in (a, b)
         ]
         if all(in_psum):
             if x == y and op == "multiply":
@@ -4630,6 +4628,7 @@ class KernelWriter:
         else:
             raise NotImplementedError(f"{node.name}: no tile operand")
 
+    @builds(CHAIN_OP, "pow")
     def _power(self, node, out, piece, exponent):
         """``out`` = ``piece``, a tile, to the power ``exponent``: its square
         as one ``tensor_tensor`` multiply, or ScalarE's ``square`` of a PSUM
@@ -4644,7 +4643,7 @@ class KernelWriter:
             raise NotImplementedError(
                 f"{node.name}: a {kind} to the power {exponent}"
             )
-        if exponent == 2 and data.split(".")[0].split("[")[0] in self.psum:
+        if exponent == 2 and self._in_psum(data):
             self._emit(f"nisa.activation(dst={out}, op=nl.square, data={data})")
             return
         if exponent == 2:
@@ -4655,6 +4654,7 @@ class KernelWriter:
             return
         self._emit(f"nisa.activation(dst={out}, op=nl.sqrt, data={data})")
 
+    @builds(CHAIN_OP, *CLAMPS)
     def _clamp(self, node, out, piece):
         """``out`` = ``piece``, a tile, clamped to the op's bounds
         (``CLAMPS``): one ``tensor_scalar`` taking the max with the lower
@@ -4687,6 +4687,7 @@ class KernelWriter:
         )
         self._emit(f"nisa.tensor_scalar(dst={out}, data={data}, {operators})")
 
+    @builds(CHAIN_OP, "clone", "_to_copy")
     def _truncate(self, node, out, piece):
         """A cast of a float tile to an integer into ``out``: a VectorE copy,
         whose write truncates toward zero as the cast does.
@@ -4702,6 +4703,7 @@ class KernelWriter:
             "engine=nisa.vector_engine)"
         )
 
+    @builds(CHAIN_OP, "div", accepts=_rounds)
     def _floor_divide(self, node, out, pieces):
         """``div(x, 2**n, rounding_mode="floor")`` of an integer tile into
         ``out``, as its arithmetic right shift by ``n``, which floors a
@@ -4734,6 +4736,7 @@ class KernelWriter:
             f"operand0={exponent})"
         )
 
+    @builds(CHAIN_OP, "div", holds=1)
     def _divide(self, node, out, pieces, chunk, regions):
         """``out = a / b`` as ``a`` times ``b``'s reciprocal (no engine's
         ALU divides): a constant's taken as the kernel is written, a
@@ -4750,6 +4753,7 @@ class KernelWriter:
         self._alu(node, out, (kind_a, x), (kind_b, inverse), "multiply")
         regions.release(taken)
 
+    @builds(CHAIN_OP, "quantize")
     def _quantize(self, node, out, pieces, chunk, regions):
         """``quantize`` into an 8-bit float: the value times the scale's
         reciprocal into a bfloat16 ``qt`` region slot, rounded there as the
@@ -4775,6 +4779,7 @@ class KernelWriter:
         )
         regions.release(taken)
 
+    @builds(CHAIN_OP, *SINE_SHIFTS, holds=2)
     def _sine(self, out, angle, shift, chunk, regions):
         """``sin(angle + shift)`` on ScalarE, the angle first brought into
         [-pi, pi]: ``k`` whole turns off by a cast to int32 (whichever way
@@ -4810,6 +4815,7 @@ class KernelWriter:
         self._emit(f"nisa.activation(dst={out}, op=nl.sin, data={reduced})")
         self._release(regions, held)
 
+    @builds(CHAIN_OP, "where")
     def _where(self, node, out, pieces, chunk, regions):
         """``where(c, x, y)`` as VectorE's select (``select_reduce``) of a
         boolean condition -- a tile, or a column read along the rows -- in
@@ -4839,7 +4845,7 @@ class KernelWriter:
         stored = condition[1]
         if condition[0] == "column":
             # One condition per row, read along the row by a step of 0.
-            condition = ("tile", _along_row(condition[1], chunk.cols))
+            condition = ("tile", _widened(condition[1], chunk.cols))
         if out == condition[1]:
             raise NotImplementedError(f"{node.name}: into its condition")
         if x[0] == "tile" and y[0] == "tile":
@@ -4958,6 +4964,7 @@ class KernelWriter:
             runs.append((box, self.first_partition(window)))
         return runs
 
+    @builds(ROW_OP, "softmax", "_softmax")
     def softmax(self, node, dst, args, regions):
         """Softmax over the last dim of each run of 128 rows into ``dst``:
         the row maximum, negated, the exponentials on ScalarE summed on the
@@ -4997,12 +5004,54 @@ class KernelWriter:
             )
             self._release(regions, held)
 
+    @builds(ROW_OP, "_log_softmax")
+    def log_softmax(self, node, dst, args, regions):
+        """Log-softmax over the last dim of each run of 128 rows into
+        ``dst``: the row maximum, negated, the exponentials of the shifted
+        rows on ScalarE summed on the way into a float32 column, its log,
+        and ``(x - max) - log(sum)`` on VectorE."""
+        x, dim = args[:2]
+        if dim % len(x.shape) != len(x.shape) - 1:
+            raise NotImplementedError(f"{node.name}: not over the last dim")
+        cols = x.shape[-1]
+        self._rows_written(dst)
+        for box, first in self._row_runs(x):
+            rows = math.prod(s for _, s in box[:-1])
+            chunk = Chunk(x.shape, box, 0, cols, rows, first or 0)
+            data = self.ap(self._box(x, x.shape, box))
+            held = [
+                regions.take("mx", 1),
+                regions.take("sm", 1),
+                regions.take(VALUES, cols),
+            ]
+            top, total = (self._region_ap(t, chunk, 1) for t in held[:2])
+            exps = self._region_ap(held[2], chunk)
+            self._emit(
+                f"nisa.tensor_reduce(dst={top}, op=nl.maximum, data={data}, "
+                "axis=1, negate=True, keepdims=True)"
+            )
+            self._emit(
+                f"nisa.activation(dst={exps}, op=nl.exp, data={data}, "
+                f"bias={top}, reduce_op=nl.add, reduce_res={total}, "
+                "reduce_cmd=nisa.reduce_cmd.reset_reduce)"
+            )
+            self._emit(f"nisa.activation(dst={total}, op=nl.log, data={total})")
+            self._emit(
+                f"nisa.tensor_scalar(dst={self._result_ap(chunk, dst)}, "
+                f"data={data}, op0=nl.add, operand0={top}, "
+                f"op1=nl.subtract, operand1={total})"
+            )
+            self._release(regions, held)
+
+    @builds(ROW_OP, "rms_norm")
     def rms_norm(self, node, dst, args, regions):
         """RMS norm of each row of ``x`` over its columns into ``dst``,
-        scaled by the replicated ``weight``: the moments (``_moments``),
-        the mean square as ``mean ** 2 + variance`` plus ``eps`` and its
-        rsqrt into ``rs``, then one pass scaling by that and the weight."""
-        x, normalized, weight, eps = args
+        scaled by the replicated ``weight`` if given: the moments
+        (``_moments``), the mean square as ``mean ** 2 + variance`` plus
+        ``eps`` (torch's default, its dtype's epsilon, when ``None``) and
+        its rsqrt into ``rs``, then one pass scaling by that and the
+        weight."""
+        x, normalized, weight, eps = _rms_norm_args(node, args)
         for chunk, data, mean, var, rs, held in self._moments(
             node, dst, x, normalized, regions
         ):
@@ -5016,14 +5065,22 @@ class KernelWriter:
                 f"operand0={float(eps)!r})"
             )
             self._emit(f"nisa.activation(dst={rs}, op=nl.rsqrt, data={rs})")
-            _, scale, _ = self._piece(chunk, weight, regions, {})
-            self._emit(
-                f"nisa.scalar_tensor_tensor(dst={self._result_ap(chunk, dst)}"
-                f", data={self.ap(data)}, op0=nl.multiply, operand0={rs}, "
-                f"op1=nl.multiply, operand1={scale})"
-            )
+            out = self._result_ap(chunk, dst)
+            if weight is None:
+                self._emit(
+                    f"nisa.tensor_scalar(dst={out}, data={self.ap(data)}, "
+                    f"op0=nl.multiply, operand0={rs})"
+                )
+            else:
+                _, scale, _ = self._piece(chunk, weight, regions, {})
+                self._emit(
+                    f"nisa.scalar_tensor_tensor(dst={out}, "
+                    f"data={self.ap(data)}, op0=nl.multiply, operand0={rs}, "
+                    f"op1=nl.multiply, operand1={scale})"
+                )
             self._release(regions, held)
 
+    @builds(ROW_OP, "layer_norm")
     def layer_norm(self, node, dst, args, regions):
         """Layer norm of each row of ``x`` over its columns into ``dst``:
         the moments (``_moments``), the variance plus ``eps`` and its rsqrt
@@ -5131,17 +5188,16 @@ class KernelWriter:
         ``dst``, laid out the same: each partition's squares on ScalarE,
         summed on the way, the partitions' sums totalled onto every
         partition by a ones-matmul into PSUM, the mean square plus eps and
-        its rsqrt, then one pass scaling by it and the weight."""
-        x, normalized, weight, eps = args
+        its rsqrt, then one pass scaling by it and the weight if given."""
+        x, normalized, weight, eps = _rms_norm_args(node, args)
         tile = dst.tile
         parts, free = tile.parts, tile.free
         if list(normalized) != [parts * free]:
             raise NotImplementedError(f"{node.name}: over several dims")
-        if not weight.tile.spread:
+        if weight is not None and not weight.tile.spread:
             raise NotImplementedError(f"{node.name}: a weight in rows")
         chunk = Chunk(dst.shape, None, 0, free, parts, 0)
         data = self.spread_ap(x, 0, free)
-        scale = self.spread_ap(weight, 0, free)
         held = [
             regions.take("one", PARTITIONS),
             regions.take("sq", free),
@@ -5171,13 +5227,21 @@ class KernelWriter:
             f"operand1={float(eps)!r})"
         )
         self._emit(f"nisa.activation(dst={rstd}, op=nl.rsqrt, data={rstd})")
-        self._emit(
-            f"nisa.scalar_tensor_tensor(dst={self.spread_ap(dst, 0, free)}, "
-            f"data={data}, op0=nl.multiply, operand0={rstd}, "
-            f"op1=nl.multiply, operand1={scale})"
-        )
+        out = self.spread_ap(dst, 0, free)
+        if weight is None:
+            self._emit(
+                f"nisa.tensor_scalar(dst={out}, data={data}, "
+                f"op0=nl.multiply, operand0={rstd})"
+            )
+        else:
+            self._emit(
+                f"nisa.scalar_tensor_tensor(dst={out}, data={data}, "
+                f"op0=nl.multiply, operand0={rstd}, op1=nl.multiply, "
+                f"operand1={self.spread_ap(weight, 0, free)})"
+            )
         self._release(regions, held)
 
+    @builds(ROW_OP, "rms_norm_kmajor")
     def rms_norm_kmajor(self, node, dst, args, regions):
         """RMS norm of a K-major ``[..., H, T]`` tile over ``H``, which lies
         across the partitions, into ``dst``.  Per run of a matmul's moving
@@ -5635,6 +5699,7 @@ class KernelWriter:
             for index in itertools.product(*(range(k) for k in kernel))
         ]
 
+    @builds(OP_CLASS, "conv1d", "conv2d", accepts=is_depthwise)
     def depthwise(self, node, dst, args, regions):
         """Depthwise conv ``node`` of ``args`` into ``dst`` on TensorE, its
         channels on the partitions and its positions flattened beside them.
@@ -5753,6 +5818,7 @@ class KernelWriter:
                 regions.release(taken)
             self._release(regions, held)
 
+    @builds(OP_CLASS, "group_norm", "native_group_norm", accepts=is_group_norm)
     def group_norm(self, node, dst, args, regions):
         """Group norm ``node`` of ``args`` into ``dst``, one image's feature
         map of at most 128 channels in whole groups, its channels on the
@@ -5892,6 +5958,7 @@ class KernelWriter:
             )
         self._release(regions, held)
 
+    @builds(OP_CLASS, "max_pool2d")
     def max_pool(self, dst, node, x):
         """Max pool ``node`` of ``x`` into ``dst`` on VectorE, the channels
         on the partitions and the positions flattened beside them: per run
@@ -6058,6 +6125,7 @@ class KernelWriter:
         regions.release(totals)
         regions.release(back)
 
+    @builds(OP_CLASS, "adaptive_avg_pool2d", "_adaptive_avg_pool2d")
     def mean_pool(self, dst, node, x, regions):
         """Global average pool ``node`` of ``x`` into ``dst``: per run of
         128 channels, each channel's positions summed by one VectorE
@@ -6146,24 +6214,35 @@ class KernelWriter:
             f"range_start={start}, on_false_value={fill!r})"
         )
 
-    def tensor_scalar_reduce(self, dst, top, data):
-        """``dst = data`` on VectorE, ``top`` each row's max of it."""
-        self._emit(
-            f"nisa.tensor_scalar_reduce(dst={self.ap(dst)}, "
-            f"data={self.ap(data)}, op0=nl.multiply, operand0=1.0, "
-            f"reduce_op=nl.maximum, reduce_res={self.ap(top)})"
-        )
+    def tensor_scalar_reduce(
+        self, dst, top, data, *, op0="mul", operand0=1.0, reduce_op="amax"
+    ):
+        """``dst = data op0 operand0`` on VectorE, cast as ``dst`` holds it,
+        and ``top`` each row's ``reduce_op`` of it, a run of 128 rows at a
+        time; the operators by their aten names (``ALU_OPS``,
+        ``REDUCTIONS``)."""
+        for out, total, src in zip(dst.runs(), top.runs(), data.runs()):
+            self._emit(
+                f"nisa.tensor_scalar_reduce(dst={self.ap(out)}, "
+                f"data={self.ap(src)}, op0=nl.{ALU_OPS[op0]}, "
+                f"operand0={_literal(operand0)}, "
+                f"reduce_op=nl.{REDUCTIONS[reduce_op]}, "
+                f"reduce_res={self.ap(total)})"
+            )
 
     def activation_reduce(self, dst, sums, data, bias, *, func, scale):
         """``dst = func(data * scale + bias)`` on ScalarE, ``bias`` a
-        column, ``sums`` each row's sum of it."""
-        self._emit(
-            f"nisa.activation(dst={self.ap(dst)}, op=nl.{func}, "
-            f"data={self._read_ap(data, dst)}, "
-            f"bias={self._read_ap(bias, dst)}, scale={scale!r}, "
-            f"reduce_op=nl.add, reduce_res={self.ap(sums)}, "
-            "reduce_cmd=nisa.reduce_cmd.reset_reduce)"
-        )
+        column, ``sums`` each row's sum of it, a run of 128 rows at a
+        time."""
+        runs = zip(dst.runs(), sums.runs(), data.runs(), bias.runs())
+        for out, total, src, column in runs:
+            self._emit(
+                f"nisa.activation(dst={self.ap(out)}, op=nl.{func}, "
+                f"data={self._read_ap(src, out)}, "
+                f"bias={self._read_ap(column, out)}, scale={scale!r}, "
+                f"reduce_op=nl.add, reduce_res={self.ap(total)}, "
+                "reduce_cmd=nisa.reduce_cmd.reset_reduce)"
+            )
 
     def reciprocal(self, dst, data):
         """``dst = 1 / data`` on VectorE, a run of rows at a time."""

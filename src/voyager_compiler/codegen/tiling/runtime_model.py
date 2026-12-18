@@ -23,6 +23,10 @@ from typing import Tuple
 
 from voyager_compiler.ops import is_gemm_op
 
+# How much longer than the best modeled runtime a tiling may take and still be
+# chosen; the least-traffic one among those wins.  0.0 = only the fastest.
+DEFAULT_RUNTIME_TOLERANCE = 0.01
+
 
 class CannotFuse(Exception):
     """A kernel has no pass list on this target: the hardware forbids the
@@ -518,6 +522,8 @@ class RuntimeModel(ABC):
         bool_mask: An ``is_causal`` flash attention stores its mask table
             as int1 codes plus a scale, rather than the additive fill;
             ``build_tiler`` sets it.
+        runtime_tolerance: The compile's runtime tolerance, for a search
+            the model runs itself; ``build_tiler`` sets it.
         bytes_break_ties: Latencies within the runtime tolerance count as
             equal and the fewer DRAM bytes win (``pick``); else latency
             alone decides every search and every merge.
@@ -546,6 +552,7 @@ class RuntimeModel(ABC):
     def __init__(self, config):
         self.config = config
         self.bool_mask = False
+        self.runtime_tolerance = DEFAULT_RUNTIME_TOLERANCE
 
     @abstractmethod
     def prepare(self, node):

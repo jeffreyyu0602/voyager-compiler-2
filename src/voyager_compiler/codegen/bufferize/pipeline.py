@@ -1271,6 +1271,9 @@ _PASS_META = "pass"
 # are stored in: that dtype, which no copy into the buffer may change
 # (``propagate_logical_dtypes``).
 SPEC_DTYPE_META = "spec_dtype"
+# Stamped on each scratchpad alloc: the name its pass list gives the buffer,
+# by which a backend's builder states what it decided of the buffer.
+BUFFER_META = "buffer"
 
 
 def pass_op_record(index, name, dtype):
@@ -1380,7 +1383,9 @@ def run_steps(steps, results, operands):
 
 
 def _stamp_pass_meta(gm, passes, grid):
-    """Turn what the trace recorded on the nest's nodes into their meta:
+    """Turn what the trace recorded on the nest's nodes into their meta,
+    keeping in ``meta["custom"]`` any key the trace recorded beside its own
+    (a backend's instruction record):
     ``meta[_PASS_META]``, the ``Pass`` that ran the op, and
     ``meta["dtype"]``, the dtype the op's result is stored in, read from
     the kernel op it was built from.  A ``getitem`` takes its element of a
@@ -1399,7 +1404,16 @@ def _stamp_pass_meta(gm, passes, grid):
         for node in module.graph.nodes:
             if node.op != "call_function":
                 continue
-            record = node.meta.pop("custom", None) or {}
+            # A backend's own keys (an instruction record) stay for its
+            # emitter; this pass's are taken off.
+            custom = node.meta.pop("custom", None) or {}
+            record = {
+                key: custom.pop(key)
+                for key in (_PASS_INDEX, _PASS_OP, _STORED_DTYPE)
+                if key in custom
+            }
+            if custom:
+                node.meta["custom"] = custom
             if _PASS_INDEX not in record:
                 if record.get(_STORED_DTYPE) is not None:
                     node.meta["dtype"] = record[_STORED_DTYPE]
@@ -1712,7 +1726,8 @@ def _stamp_scratchpad_allocs(gm, declared):
     exactly the kernel's declared buffers, in allocation order, by shape
     and dtype: a buffer the pass list does not name would escape the fit.
 
-    An alloc whose spec has a stored dtype gets it (``meta["dtype"]`` and
+    Each alloc gets its buffer's name (``BUFFER_META``).  An alloc whose
+    spec has a stored dtype gets it (``meta["dtype"]`` and
     ``SPEC_DTYPE_META``), so every view of the buffer has that dtype whether
     the nest takes the view before or after its first write; a copy of
     another dtype into it raises (``propagate_logical_dtypes``).
@@ -1737,6 +1752,7 @@ def _stamp_scratchpad_allocs(gm, declared):
             f"list declares {list(zip(names, wanted))}"
         )
     for alloc, spec in zip(allocs, declared):
+        alloc.meta[BUFFER_META] = spec.name
         if spec.logical_dtype is not None:
             alloc.meta["dtype"] = spec.logical_dtype
             alloc.meta[SPEC_DTYPE_META] = spec.logical_dtype

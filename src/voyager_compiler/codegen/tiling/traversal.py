@@ -474,8 +474,8 @@ def step_classes(dmas, steps):
     periods nest -- each is a suffix-product of the grid times a repeat on a
     batch dim -- so the longest one dividing a step fixes what it owes and the
     class sizes come out by subtraction.  Non-nested periods (a repeat
-    somewhere other than a batch dim) have no such structure and are counted
-    directly.
+    somewhere other than a batch dim) have no such structure: the steps are
+    counted by the set of periods dividing each, by inclusion-exclusion.
 
     Cheapest class first, and the classes always cover every step: a DMA that
     recurs on all of them may be absent, and then the steps nothing lands on
@@ -495,10 +495,26 @@ def step_classes(dmas, steps):
 
     periods = sorted(by_period)
     if any(b % a for a, b in zip(periods, periods[1:])):
+        # A step owes the DMAs whose periods divide it.  The steps divisible
+        # by every period of a set number ceil(steps / lcm); those divisible
+        # by exactly that set follow by inclusion-exclusion over its
+        # supersets.
+        subsets = [
+            frozenset(subset)
+            for size in range(len(by_period) + 1)
+            for subset in itertools.combinations(by_period, size)
+        ]
+        divisible = {s: -(-steps // math.lcm(*s)) for s in subsets}
         counts = {}
-        for s in range(steps):
-            owed = sum(c for p, c in by_period.items() if s % p == 0)
-            counts[owed] = counts.get(owed, 0) + 1
+        for subset in subsets:
+            exact = sum(
+                (-1) ** len(other - subset) * divisible[other]
+                for other in subsets
+                if subset <= other
+            )
+            if exact:
+                owed = sum(c for p, c in by_period.items() if p in subset)
+                counts[owed] = counts.get(owed, 0) + exact
         return sorted(counts.items())
 
     classes, owed = [], 0.0
@@ -509,7 +525,7 @@ def step_classes(dmas, steps):
     return classes
 
 
-def sweep_cycles(dmas, steps, compute):
+def sweep_cycles(dmas, steps, compute, step=max, stores=1):
     """Cycles a double-buffered sweep of ``steps`` grid steps takes.
 
     A guarded load makes the DRAM stream uneven, so ``step_classes`` sorts the
@@ -527,34 +543,38 @@ def sweep_cycles(dmas, steps, compute):
 
     Args:
         dmas: ``(cycles, transfers)`` per operand over the whole grid, the
-            output store first.
+            first ``stores`` the output stores.
         steps: Grid steps the sweep runs.
         compute: Cycles one tile costs the compute engine.
+        step: ``step(owed, compute)``, the cycles of a step whose DMAs owe
+            ``owed`` and whose compute takes ``compute``: the busier of the
+            two by default.
+        stores: How many of ``dmas`` are stores.
 
     Returns:
         Cycles the sweep takes, the exposed ends included.
     """
-    store = dmas[0][0]
-    prologue = sum(cycles for cycles, _ in dmas[1:])
+    store = sum(cycles for cycles, _ in dmas[:stores])
+    prologue = sum(cycles for cycles, _ in dmas[stores:])
     if steps == 1:
         return prologue + compute + store
 
     total = sum(
-        count * max(owed, compute) for owed, count in step_classes(dmas, steps)
+        count * step(owed, compute) for owed, count in step_classes(dmas, steps)
     )
 
     # ``recur`` is what a step past the first reloads, ``held`` the same without
     # the store; the test is the period ``step_classes`` bucketed them under,
     # so the slots it priced and the ones unbooked below cancel exactly.
     recur = sum(c for c, t in dmas if steps // t == 1)
-    held = sum(c for c, t in dmas[1:] if steps // t == 1)
+    held = sum(c for c, t in dmas[stores:] if steps // t == 1)
     return (
         total
-        - max(prologue + store, compute)  # step 0 is the prologue: no compute
-        - max(recur, compute)  # step 1 has no prior tile to store
+        - step(prologue + store, compute)  # step 0 is the prologue: no compute
+        - step(recur, compute)  # step 1 has no prior tile to store
         + prologue  # prologue fetch, overlapping nothing
-        + max(held, compute)  # compute tile 0 while tile 1 loads; no store
-        + max(store, compute)  # compute the last tile; no load left to issue
+        + step(held, compute)  # compute tile 0 while tile 1 loads; no store
+        + step(store, compute)  # compute the last tile; no load left to issue
         + store  # the last store, once that compute ends
     )
 

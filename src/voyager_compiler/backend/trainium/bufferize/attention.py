@@ -83,7 +83,9 @@ from ..cost.attention import (
 from ..hardware import PARTITIONS
 from ..ops import EXP_SUM, SELECT_MAX
 from .gemm import transpose_through
-from .layouts import REPLICATED, ROWS, instruction, layout, stamp_layouts
+from ..forms import OP_CLASS, builds
+from ..tile_layouts import REPLICATED, ROWS
+from .layouts import instruction, layout, stamp_layouts
 
 voyager = torch.ops.voyager
 # The score a dropped key takes, its exponential 0: float32's lowest, the
@@ -684,6 +686,7 @@ class TrainiumFlashAttention(torch.nn.Module):
         )
 
 
+@builds(OP_CLASS, "sdpa_kmajor")
 def build_attention(
     node: torch.fx.Node, ctx: BuildContext
 ) -> torch.fx.GraphModule:

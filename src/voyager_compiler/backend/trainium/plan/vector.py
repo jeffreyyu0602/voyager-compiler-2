@@ -4,6 +4,7 @@ opens, on the rule ``TrainiumPlanner`` (``base.py``) holds.  A kernel
 around a matmul is in ``gemm.py``.
 """
 
+import functools
 import math
 from dataclasses import dataclass, replace
 from operator import getitem
@@ -12,6 +13,7 @@ import torch
 
 from voyager_compiler.codegen.node_info import (
     PERMUTE_OP_NAMES,
+    is_data_move,
     is_nop,
     is_read_in_place,
     kernel_inputs,
@@ -51,11 +53,12 @@ from ..hardware import (
 )
 from ..ops import RMS_NORM_KMAJOR
 from .base import OP_GROUP, TrainiumPlanner, as_regions
+from .record import INPUT_COLUMNS, STEPPED_WINDOW
 from .chunks import (
     F32,
     SCALAR_COLUMNS,
     STATS_FREE,
-    chain_ops,
+    STATS_PER_CHUNK,
     chain_tiles,
     group_ops,
     group_tiles,
@@ -223,7 +226,7 @@ def group_norm_tiles(positions):
     (``ss``)."""
     pieces = math.ceil(positions / STATS_FREE)
     return {
-        ("st", 6 * pieces, F32, 1, SRAM),
+        ("st", STATS_PER_CHUNK * pieces, F32, 1, SRAM),
         ("mv", 2, F32, 1, SRAM),
         ("gi", PARTITIONS, torch.int32, 1, SRAM),
         ("gm", PARTITIONS, F32, 1, SRAM),
@@ -366,6 +369,17 @@ def tile_run(tile, full):
     return math.prod(tile[cut:])
 
 
+def plain_move(move) -> bool:
+    """Whether load ``move`` (``LoadMove``) reads its input as stored, at
+    unit steps and once: no view of the input in other dims
+    (``source_shape``), no stepped window, no repeat."""
+    return (
+        move.source_shape is None
+        and move.repeat is None
+        and (move.region is None or all(step == 1 for step in move.region[2]))
+    )
+
+
 def lands_in_rows(move, kernel) -> bool:
     """Whether load ``move`` (``LoadMove``) lands a tile of rows each of
     which is a run of its input, so one access pattern per run of rows
@@ -379,12 +393,7 @@ def lands_in_rows(move, kernel) -> bool:
     viewed = kernel.shapes[move.source]
     rank = len(viewed)
     order = move.permutation or tuple(range(rank))
-    if move.source_shape is not None:
-        # A load viewing the input in other dims is not built.
-        return False
-    if move.repeat is not None or order[-1] != rank - 1:
-        return False
-    if move.region is not None and any(step != 1 for step in move.region[2]):
+    if not plain_move(move) or order[-1] != rank - 1:
         return False
     if move.pad is not None:
         shape = kernel.shapes[move.nodes[-1]]
@@ -699,6 +708,47 @@ class TrainiumVectorPlanner(TrainiumPlanner):
             tuple(range(len(self.shape))),
             tuple(tiling.grid),
         )
+
+    @functools.cached_property
+    def slice_kinds(self):
+        """``TrainiumPlanner.slice_kinds``, and the windows a vector
+        instruction reads: a stepped slice of a value the kernel computes,
+        along its last dim, read by ops that compute (``writer._windowed``),
+        and a slice of the last dim of a kernel input the kernel also reads
+        whole, a window of the input's tile's columns
+        (``PassPlanner._read_input_slice``)."""
+        kinds = dict(super().slice_kinds)
+        kernel = self.kernel
+        slices = [op for op in kernel.ops if op_name(op) == "slice"]
+
+        def along_last_dim(op):
+            rank = len(kernel.shapes[op])
+            return get_arg_value(op, 1, "dim", 0) % rank == rank - 1
+
+        for op in slices:
+            if (
+                get_arg_value(op, 4, "step", 1) != 1
+                and op.args[0] in kernel.ops
+                and along_last_dim(op)
+                and all(
+                    computes(user) for user in op.users if user in kernel.ops
+                )
+                and op not in kernel.results
+            ):
+                kinds[op] = STEPPED_WINDOW
+        read_whole = {
+            kernel.input_reads.get(placeholder, placeholder)
+            for placeholder in kernel.inputs
+            if any(
+                not is_data_move(reader)
+                for reader in kernel.readers(placeholder)
+            )
+        }
+        for op in slices:
+            source = kernel.input_reads.get(op.args[0], op.args[0])
+            if source in read_whole and along_last_dim(op):
+                kinds[op] = INPUT_COLUMNS
+        return kinds
 
     def drafts(self, tile):
         """``instruction_drafts`` of the kernel's ops; a depthwise conv's
@@ -1171,7 +1221,7 @@ class TrainiumVectorPlanner(TrainiumPlanner):
             return super(TrainiumVectorPlanner, self).regions(group, tile)
         tiles = set()
         for width in position_widths(result_tile[2:]):
-            tiles |= chain_tiles(chain_ops(group), width)
+            tiles |= chain_tiles(group, width)
         return as_regions(scratch_regions(OP_GROUP, tiles))
 
 

@@ -42,7 +42,7 @@ from ..cost.gemm import EVICT_GROUP, PRODUCT_GROUP, RESULTS
 from ..hardware import ACCUMULATORS, LOCAL, SRAM, output_slices
 from ..ops import CONTRACTION_MAJOR_CONV
 from .base import TrainiumPlanner, as_regions
-from .chunks import F32, chain_ops, chain_tiles, scratch_regions
+from .chunks import F32, chain_tiles, scratch_regions
 from .gemm import TrainiumMatrixPlanner
 
 
@@ -85,9 +85,10 @@ class TrainiumConvPlanner(TrainiumMatrixPlanner):
             self.sources["bias"] = bias
         self.absorbed = set()
         # No operand's load transposes or repeats it, so no batch dim
-        # splits into groups.
+        # splits into groups; no op reads parts of a conv's result.
         self.transposed, self.repeat = {}, {}
         self.batch_group = None
+        self.stack, self.stack_windows = None, set()
         self.role_of = {source: role for role, source in self.sources.items()}
         upstream = self._upstream()
         self.prologue = [op for op in ops if op in upstream]
@@ -296,7 +297,7 @@ class TrainiumConvPlanner(TrainiumMatrixPlanner):
         slices = output_slices(rows, cols, free)
         evict = set()
         for _, count in slices:
-            evict |= chain_tiles(chain_ops(self.riding), count * cols)
+            evict |= chain_tiles(self.riding, count * cols)
         ones = set()
         bias = self.sources.get("bias")
         if bias is not None:

@@ -17,9 +17,17 @@ run for Trainium.
    would write for it, on the core's calibrated engine and DMA rates, with
    no kernel built during the search; a DMA's time and its HBM bytes are
    read off one description of its `dma_copy` instructions, copies onto
-   partitions included. Among the tilings and merges within
-   1% of the fastest, the one moving the fewest DRAM bytes wins, as on
-   every backend.
+   partitions included. Every op model prices one list of a kernel's DMAs
+   (`cost/dmas.py`): each buffer, each cat piece loaded into its window,
+   each one-element operand, and each store at its own count. The sweep's
+   ends are priced as the shared `sweep_cycles` prices them, by
+   Trainium's step price. A load TensorE transposes is priced as the
+   builder makes it (a transpose per 128 x 128 block, a copy out of PSUM
+   per box width), as often as the operand loads. A tensor the kernel
+   stores into without making it costs both copies: the kernel's copy in
+   and the program's copy back. Among the tilings and merges within the
+   compile's runtime tolerance of the fastest, the one moving the fewest
+   DRAM bytes wins, as on every backend.
    `bufferize_graph` builds each kernel with Trainium's builder rules, and
    `compile()` hands the bufferized graph to Trainium's `emit`
    (`emit.py`), which writes into the output directory:
@@ -55,18 +63,23 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
    `while_loop` is a loop over its extent, a `cond` an `if`, a scalar op a
    Python expression, a DMA and a compute op one `nisa` call each, its
    operands' access patterns worked out as it is written. Every on-chip
-   buffer's layout
-   is the one its builder stated (`bufferize/layouts.py`,
+   buffer's layout is the one its builder stated (`bufferize/layouts.py`,
    `LAYOUT_META`), every compute op one instruction form a builder
    recorded or a form the writer reads off the op itself (a copy, a
    transpose, a GEMM). Anything else raises `NotImplementedError`.
-2. **Builders decide.** Partition layout, PSUM use, engine and
-   instruction form are decided by Trainium's builders, which record them
-   on the ops they emit (`layouts.instruction`). A kernel with the shared
-   schedule runs the shared `PipelinedKernel` and hands it a
-   `KernelExtension`: `runs` for the passes it writes itself (a matmul on
-   TensorE, a transpose through PSUM) and `loads` for an operand it loads
-   itself (a tile TensorE transposes as it loads, `load_transposed`).
+2. **One record per kernel; builders read it.** Each kernel's decisions
+   under its tiling are one `KernelPlan` (`plan/record.py`), made once per
+   tiling: the planner fills in each pass's instruction form, the
+   matmul's rounds, operands, transposing loads, stack, crops and
+   eviction slices, and what each slice is; the fit (`hardware.place`)
+   fills in each buffer's layout, by name. It rides on the placement to
+   the cost model and the builders, which read it and derive none of it
+   again. A kernel with the shared schedule runs the shared
+   `PipelinedKernel` and hands it a `KernelExtension`: `runs` for the
+   passes it writes itself (a matmul on TensorE, a transpose through
+   PSUM) and `loads` for an operand it loads itself (a tile TensorE
+   transposes as it loads, `load_transposed`). Each buffer's alloc carries
+   its pass-list name, by which the builder stamps the fit's layout.
    Attention has its own schedule (`bufferize/attention.py`).
 3. **Hooks, not shared switches.** Trainium reaches the shared compiler
    through `Backend` (`builders`, `unit_of`, `emit`, `store_lag`,
@@ -86,9 +99,9 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
 5. **Two levels of fusion.** Kernel fusion runs in `compile()`
    (`fuse_kernels`, by `TrainiumModel.can_fuse` and its prices). Which ops
    share one NKI instruction the planner decides once: it joins the passes
-   whose ops make one form's chain in `patterns.py` into one pass, priced
-   as one pass of its engine; the builder finds the form again from the
-   pass's ops (`patterns.pass_form`).
+   whose ops make one form's chain in `forms.py` into one pass, priced
+   as one pass of its engine, and records the form on the plan
+   (`KernelPlan.forms`).
 6. **Operand layouts are an argument, not an op variant.** A GEMM op takes
    one `layout` string, `"<activation>,<weight>-><output>"` (`x` the rows,
    `c` the contraction, `k` the output columns): `"cx,ck->xk"`, or
@@ -107,40 +120,53 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
   class and prices what they share.
 - `hardware.py`: the NeuronCore's facts: the partitions, the engines of an
   op (`unit_of`), the SBUF and PSUM sizes of placed buffers, a kernel's
-  placement (`place`) and the loads TensorE transposes (`staged_loads`).
-- `patterns.py`: the instruction forms.
+  placement and its buffers' layouts (`place`, `buffer_layouts`).
+- `tile_layouts.py`: the layouts an on-chip buffer takes on the
+  partitions (`ROWS`, `Replicated`, `Spread`, `Split`).
+- `forms.py`: what Trainium builds. Each writer method and builder
+  declares the ops it builds (`builds`): the op names it takes, which of
+  them (its arguments, dtypes), the float32 values it holds while writing
+  one, beside its operands and result, and the longest row one
+  instruction takes. `unit_of` sends an op that computes and that no
+  entry takes to the host, naming what is missing, and the planner reads
+  the values held and the row limit from the entry, so what is planned is
+  what is written. It also holds the instruction forms.
 - `decompositions.py`: the ops no engine computes as they stand, which
   `transform()` rewrites into ops one does (`Backend.decompositions`): a
   `pow` but a square (which the writer squares) as squares and multiplies
-  or a root, a unit-triangular solve as matmuls
-  by its inverse, a floating-point `cumsum` as a matmul by a triangle of
-  ones, a running product of `exp(w)` (the lowered `cumprod`) as
-  `exp(cumsum(w))`, a group norm of rows as a layer norm of its groups.
+  or a root, a unit-triangular solve as matmuls by its inverse, a
+  `cumsum` as a matmul by a triangle of ones (of integers, in float32), a
+  running product of `exp(w)` (the lowered `cumprod`) as `exp(cumsum(w))`,
+  a group norm of rows as a layer norm of its groups. Which rewrite takes
+  an op, and why, is decided once (`rewritten.rewrite_of`), which
+  `unit_of` and the table both read.
 - `layout.py`: the layouts `transform()` runs through the `Backend` hook
-  (`transform_layouts`): a select by a constant condition folded to its
-  side, a constant pad moved below the per-tensor quantize reading it (so
-  it ends its chain), every reduction keeping its reduced dims, convs restated (a dense
-  `conv1d` as one row, a patch conv as a GEMM, no grouped conv but a
-  depthwise one, a stem's kernel rows folded onto its channels, the weight
-  contraction-major), a mean of a map over its positions as a global
-  average pool, and the K-major activation layout
-  (`normalize_activation_layout`), a constant whose K-major form only
-  moves unit axes read through a reshape of its one stored tensor. A view
-  the K-major storage cannot reshape (a batch of `[tokens, hidden]`
-  matrices flattened for a GEMM) reads its input through a permute keeping
-  the innermost dim, which the GEMM's activation load does: `[2, 640, S]`
-  is read as `[640, 2S]` in one access pattern.
-- `plan/`: each kernel's pass list (`conv.py` a dense conv's); `cost/`:
-  each op class's fit and price.
+  (`transform_layouts`): a constant pad moved below the per-tensor quantize
+  reading it (so it ends its chain), every reduction keeping its reduced dims,
+  convs restated (a dense `conv1d` as one row, a patch conv as a GEMM, no
+  grouped conv but a depthwise one, a stem's kernel rows folded onto its
+  channels, the weight contraction-major), a mean of a map over its positions as
+  a global average pool, and the K-major activation layout
+  (`normalize_activation_layout`), a constant whose K-major form only moves unit
+  axes read through a reshape of its one stored tensor. A view the K-major
+  storage cannot reshape (a batch of `[tokens, hidden]` matrices flattened for a
+  GEMM) reads its input through a permute keeping the innermost dim, which the
+  GEMM's activation load does: `[2, 640, S]` is read as `[640, 2S]` in one
+  access pattern.
+- `plan/`: each kernel's pass list and its record (`record.py`,
+  `KernelPlan`; `conv.py` a dense conv's); `cost/`: each op class's fit
+  and price, and the kernel's DMA list they share (`dmas.py`).
 - `bufferize/`: the builders: `gemm.py` (a GEMM's matmul pass on TensorE,
   `build_gemm`, and the shared kernels of vector ops, `build_vector`),
   `conv.py` (a dense conv's pass, `ConvSteps`),
   `attention.py` (the flash attention's own schedule, `build_attention`),
-  `layouts.py` (the layout and instruction records the builders leave).
+  `layouts.py` (the layouts and instruction records the builders leave on
+  the ops they emit).
 - `emit.py`: `emit`, the program's output; `writer.py`: `KernelWriter`,
   one kernel as NKI; `host_program.py`: `program.py`; `references.py`:
   `tensors.pt`.
-- `runtime/`: simulation, tracing and device runs.
+- `runtime/`: simulation, tracing and device runs (`weights.py`: which
+  file of a checkpoint holds each tensor, sharded or not).
 
 ## How the bufferized graph becomes NKI
 
@@ -219,16 +245,15 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
   pool and a group norm compute on feature maps that lie with their
   channels on the partitions and their positions flattened beside them
   (`Split(2)`; a per-channel bias or affine weight is a column,
-  `Split(1)`; `hardware.channel_layouts`, which the fit, the cost and the
-  builder read).  A depthwise conv runs on TensorE: per 128 channels an
-  identity from an `iota`, each tap's diagonal matrix of weights, then per
-  PSUM bank of output positions one matmul per tap, the tap's diagonal by
-  the input window `tap * dilation + output * stride` of the input tile
-  (loaded padded, by the conv's padding and by a constant pad of its
-  positions only the conv reads), the bias added as the bank is written
-  out.  A max pool
-  takes the max of its taps' windows on VectorE; a global average pool
-  (also a mean of a map over its positions, restated as one) sums each
+  `Split(1)`; `hardware.channel_layouts`, which the fit and the cost read; the
+  fit records each such buffer's layout on the plan).  A depthwise conv runs on
+  TensorE: per 128 channels an identity from an `iota`, each tap's diagonal
+  matrix of weights, then per PSUM bank of output positions one matmul per tap,
+  the tap's diagonal by the input window `tap * dilation + output * stride` of
+  the input tile (loaded padded, by the conv's padding and by a constant pad of
+  its positions only the conv reads), the bias added as the bank is written out.
+  A max pool takes the max of its taps' windows on VectorE; a global average
+  pool (also a mean of a map over its positions, restated as one) sums each
   channel with one `tensor_reduce` and scales it.  A group norm takes one
   image of at most 128 channels in whole groups a tile: each channel's
   moments (`bn_stats`, `bn_aggr`), each group's averaged onto its channels
@@ -244,15 +269,15 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
   block computes only the 128-key blocks up to its last row's key, a
   width fixed as the kernel is written. A unit's QKᵀ fills a PSUM bank per
   512 keys, one matmul per 128 rows of the head (a head of up to 512, P·V's
-  moving free dim); one VectorE pass per bank copies the scores out with their row
-  max, dropping the keys past each row (`range_select`); ScalarE takes the
-  exponentials with their row sum in one instruction. An explicit mask is
-  added as the scores leave PSUM, the row max then a pass of its own; a
-  constant bfloat16 mask, finite, whose scale's reciprocal bfloat16
-  holds, is instead added in PSUM by an identity matmul (`mask_on_tensor`;
-  a runtime mask may hold -inf, and the matmul's 0 x -inf is NaN). P is
-  transposed on TensorE, half a PSUM bank of 128-key blocks per copy out,
-  and P·V runs.
+  moving free dim); one VectorE pass per bank copies the scores out with
+  their row max, dropping the keys past each row (`range_select`); ScalarE
+  takes the exponentials with their row sum in one instruction. An
+  explicit mask is added as the scores leave PSUM, the row max then a pass
+  of its own; a constant bfloat16 mask, finite, whose scale's reciprocal
+  bfloat16 holds, is instead added in PSUM by an identity matmul
+  (`mask_on_tensor`; a runtime mask may hold -inf, and the matmul's 0 x
+  -inf is NaN). P is transposed on TensorE, half a PSUM bank of 128-key
+  blocks per copy out, and P·V runs.
   A unit's QKᵀ is issued before the P·V of the unit before, so the engines
   overlap, and each next query tile and key / value head is loaded while
   the one before computes. A batch's heads are walked one after another,
@@ -307,15 +332,19 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
   constant whose rows are then reduced, both values kept, is one
   `tensor_scalar_reduce`.
 - **A row too long for a partition** (more elements than the tiles the
-  writer holds it in fit, each in two slots: a reduction's input, a
-  softmax's input, result and float32 exponentials; `layout.longest_row`)
-  is cut into equal chunks, the largest divisor of
+  writer holds it in fit, each in two slots: a reduction's input; a
+  softmax's input, result and float32 exponentials; a select's input and
+  float32 row; and no more than the op's registry entry takes;
+  `layout.longest_row`) is cut into equal chunks, the largest divisor of
   the row up to that (`layout.split_long_rows`). A sum, mean, max or min
   reduces each chunk, then the chunks' results, a low-precision sum in
   float32. A softmax or log-softmax (a vocabulary-wide row) takes each
   chunk's max `m_c` and sum of `exp(x - m_c)` `l_c`, the row's max `M` and
   sum `L = sum_c l_c exp(m_c - M)`, then writes `exp(x - M) / L` (or `x -
-  (M + log L)`), all in float32, rounding once.
+  (M + log L)`), all in float32, rounding once. A select of the `k`
+  largest keeps each chunk's `max(k, 2)` largest with their positions
+  moved by the chunk's start, then selects the `k` largest of those; each
+  final position is picked from the winners' by a one-hot sum in float32.
 - **References.** `tensors.pt` holds each HBM tensor as the bufferized
   graph computes it; a result a kernel allocates and writes only part of
   is graded on the part it writes (the step's `partial`, found by running
@@ -330,14 +359,13 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
 
 ## Index ops and rewrites
 
-- **Rewrites.** `transform()` rewrites each op no engine runs as it stands
-  into ops one does (`decompositions.py`; `rewritten.rewrite_reason` names
-  them): a `sort` is a counting sort, a `histc` one-hot sums, a cumsum a
-  matmul by a triangle, an unsorted `topk` the sorted one (the select's
-  order), a batched matmul contracting at most 8 elements its products
-  summed on VectorE (TensorE would pad the contraction to 128 partitions,
-  one matmul a batch), and a `_grouped_mm` a `block_gemm` over a block
-  schedule.
+- **Rewrites.** `transform()` rewrites each op no engine runs as it stands into
+  ops one does (`decompositions.py`; `rewritten.rewrite_of` decides which
+  rewrite takes it): a `sort` is a counting sort, a `histc` one-hot sums, a
+  cumsum a matmul by a triangle, an unsorted `topk` the sorted one (the select's
+  order), a batched matmul contracting at most 8 elements its products summed on
+  VectorE (TensorE would pad the contraction to 128 partitions, one matmul a
+  batch), and a `_grouped_mm` a `block_gemm` over a block schedule.
 - **Gathers.** An `embedding` or an `index` no rewrite took is a kernel of
   its own (`Backend.is_kernel_move`): rows moved by positions an on-chip
   tile holds, one indirect DMA each (`gather_load`, `scatter_store`,
@@ -350,7 +378,9 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
   of 120), so the weights, most of the kernel's DRAM traffic, move no
   padding.
 - **Selects.** A `topk` (or a `max` keeping its dim) is rounds of `max8`
-  and `nc_match_replace8`, largest first, the lowest position among ties.
+  and `nc_match_replace8`, largest first, the lowest position among ties,
+  over a row of at most 16384 elements; a longer row is cut into chunks
+  (above).
 
 ## Hardware and toolchain facts
 

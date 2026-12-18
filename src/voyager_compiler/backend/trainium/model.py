@@ -53,9 +53,9 @@ from voyager_compiler.codegen.node_info import (
     is_view,
     op_name,
     reads_kmajor,
+    swaps_last_two_dims,
 )
 from voyager_compiler.codegen.tiling import (
-    DEFAULT_RUNTIME_TOLERANCE,
     AttentionSpace,
     CannotFuse,
     Cost,
@@ -69,7 +69,7 @@ from voyager_compiler.codegen.tiling import (
     read_kernel,
     search_tiling,
     split_at_cat,
-    step_classes,
+    sweep_cycles,
     store_moves,
     window_of,
 )
@@ -93,7 +93,6 @@ from .hardware import (
     QUADRANT,
     QUADRANT_SCALES,
     STAGED_TRANSPOSES,
-    computes,
     extents,
     half_bank_blocks,
     hbm_rows,
@@ -102,7 +101,7 @@ from .hardware import (
     moved_tile,
     rows_cols,
     sbuf_bytes,
-    BLOCK_SUMS,
+    BLOCK_ADDS,
     spec_bits,
     sums_blocks,
     taken_tensors,
@@ -117,7 +116,7 @@ from .plan import (
     TrainiumPoolPlanner,
     TrainiumVectorPlanner,
 )
-from .plan.gemm import crop_windows, narrow_to_windows, part_windows
+from .plan.gemm import narrow_to_windows
 from .plan.index import GATHERS
 
 MAX_POOL2D = torch.ops.aten.max_pool2d.default
@@ -199,8 +198,16 @@ def _dma_count(tile, full, partitions):
     if not runs:
         return 1
     *outer, (rows, _) = runs
-    inner = 1 if rows <= partitions or rows % partitions == 0 else 2
-    return math.prod(count for count, _ in outer) * inner
+    return math.prod(count for count, _ in outer) * _row_copies(
+        rows, partitions
+    )
+
+
+def _row_copies(rows, partitions):
+    """``dma_copy`` instructions the writer moves a run of ``rows`` rows
+    in: its whole blocks of ``partitions`` rows in one, the rows after them
+    in another."""
+    return 2 if rows > partitions and rows % partitions else 1
 
 
 class TrainiumModel(RuntimeModel):
@@ -289,7 +296,7 @@ class TrainiumModel(RuntimeModel):
         (``split``) or joined on chip (``joined``), has the cheaper best
         tiling (``pick``): the split one on a tie, or when the joined one
         fits none."""
-        tiler = Tiler(self, DEFAULT_RUNTIME_TOLERANCE)
+        tiler = Tiler(self, self.runtime_tolerance)
         results = []
         for op in (split, joined):
             try:
@@ -334,12 +341,12 @@ class TrainiumModel(RuntimeModel):
                 ``quantize_mx_outlier`` or a GEMM reading one), which do
                 not lower to Trainium.
             CannotFuse: ``node`` holds a ``cat`` that does not move to
-                its results (``split_at_cat``), a ``slice`` no load takes
-                nor a stacked linear's part (``part_windows``) nor a crop
-                of a matmul's result (``crop_windows``), a store moving a
+                its results (``split_at_cat``), a ``slice`` no load or pass
+                of its planner takes (``slice_kinds``), a store moving a
                 result's last dim, or a view moving elements across the
                 partitions (``refuse_views_across_partitions``): a merge
-                the compiler does not build.
+                the compiler does not build; or a transpose of an integer
+                tile, which TensorE does not take.
         """
         kernel = read_kernel(node)
         ops = kernel.ops
@@ -398,7 +405,7 @@ class TrainiumModel(RuntimeModel):
                 "a cat joined on chip in a conv or pool kernel",
                 not_built=True,
             )
-        if any(is_conv2d(op) for op in dense):
+        if conv:
             planner = TrainiumConvPlanner(*arguments)
         elif dense:
             planner = TrainiumMatrixPlanner(*arguments)
@@ -406,58 +413,26 @@ class TrainiumModel(RuntimeModel):
             planner = TrainiumPoolPlanner(*arguments)
         else:
             planner = TrainiumVectorPlanner(*arguments)
-        # A slice no load of the planner's takes would be an op of a pass,
-        # which no instruction computes.
-        taken = {n for move in planner.load_moves.values() for n in move.nodes}
-        taken |= part_windows(kernel.ops)
-        taken |= crop_windows(kernel.ops)
-        # A stepped slice riding a matmul's eviction is a stepped window
-        # the eviction reads (``bufferize.gemm._sliced``).
-        if type(planner) is TrainiumMatrixPlanner:
-            # A conv's or a block GEMM's eviction reads no stepped window.
-            taken |= {
-                op
-                for op in planner.riding
-                if op_name(op) == "slice"
-                and get_arg_value(op, 4, "step", 1) != 1
-            }
-        # A stepped slice of a value a vector kernel computes, along its
-        # last dim, read by ops that compute: their instruction reads it
-        # as a stepped window (``writer._windowed``).
-        if isinstance(planner, TrainiumVectorPlanner):
-            taken |= {
-                op
-                for op in kernel.ops
-                if op_name(op) == "slice"
-                and get_arg_value(op, 4, "step", 1) != 1
-                and op.args[0] in kernel.ops
-                and get_arg_value(op, 1, "dim", 0) % len(kernel.shapes[op])
-                == len(kernel.shapes[op]) - 1
-                and all(
-                    computes(user) for user in op.users if user in kernel.ops
+        loaded = {n for move in planner.load_moves.values() for n in move.nodes}
+        # TensorE transposes, as it multiplies, floating-point tiles only.
+        # Refused before any tiling, so fusion tries the group with the
+        # transpose left behind the ops it was lifted past (a cast to
+        # float), which TensorE then transposes.
+        for op in ops:
+            source = op.args[0] if op.args else None
+            if (
+                swaps_last_two_dims(op)
+                and op not in loaded
+                and kernel.logical.get(source) is None
+                and not kernel.dtypes[source].is_floating_point
+            ):
+                raise CannotFuse(
+                    f"{op.name} transposes a tile of {kernel.dtypes[source]}"
+                    " on TensorE, which takes floating-point tiles only"
                 )
-                and op not in kernel.results
-            }
-        # A slice of the last dim of a kernel input a vector kernel also
-        # reads whole is a window of the input's tile's columns
-        # (``PassPlanner._read_input_slice``).
-        if isinstance(planner, TrainiumVectorPlanner):
-            read_whole = {
-                kernel.input_reads.get(placeholder, placeholder)
-                for placeholder in kernel.inputs
-                if any(
-                    not is_data_move(reader)
-                    for reader in kernel.readers(placeholder)
-                )
-            }
-            taken |= {
-                op
-                for op in kernel.ops
-                if op_name(op) == "slice"
-                and kernel.input_reads.get(op.args[0], op.args[0]) in read_whole
-                and get_arg_value(op, 1, "dim", 0) % len(kernel.shapes[op])
-                == len(kernel.shapes[op]) - 1
-            }
+        # A slice no load or pass of the planner's takes would be an op of a
+        # pass, which no instruction computes.
+        taken = planner.slice_kinds
         if any(op_name(op) == "slice" and op not in taken for op in kernel.ops):
             raise CannotFuse(
                 "a slice no load of the kernel takes", not_built=True
@@ -520,7 +495,7 @@ class TrainiumModel(RuntimeModel):
                 "positions read at run time (Trainium README, Index ops)"
             )
         if any(
-            op.target in BLOCK_SUMS and sums_blocks(op, len(op.args[0].shape))
+            op.target in BLOCK_ADDS and sums_blocks(op, len(op.args[0].shape))
             for op in ops
         ):
             return False, (
@@ -591,16 +566,6 @@ class TrainiumModel(RuntimeModel):
         copy = moved / bandwidth / count
         idle = config.dma_copy_idle_ns * min(1.0, issue / copy)
         return count * max(issue, copy + config.dma_copy_ns + idle)
-
-    def store_copies(self, spec):
-        """The ``dma_copy`` instructions ScalarE issues for one store of
-        output ``spec``: a store through a permutation one per run of its
-        rows in the result (``_dma_count``), any other one."""
-        if spec.permutation is None:
-            return 1
-        tile = tuple(spec.tile_sizes)
-        tile = tuple(tile[i] for i in inverse_permutation(spec.permutation))
-        return _dma_count(tile, spec.shape, self.config.partitions)
 
     def store_issue_ns(self, stores, steps):
         """ScalarE's time per step issuing ``stores`` output stores over a
@@ -705,8 +670,7 @@ class TrainiumModel(RuntimeModel):
         lead = layouts[tuple(spec.tile_sizes)]
         tile = moved_tile(spec, grid, full, lead)
         rows, cols = math.prod(tile[:lead]), math.prod(tile[lead:])
-        p = self.config.partitions
-        count = 2 if rows > p and rows % p else 1
+        count = _row_copies(rows, self.config.partitions)
         return [(rows, cols, spec_bits(spec), count)]
 
     def with_taken_copies(self, cost, node):
@@ -715,7 +679,9 @@ class TrainiumModel(RuntimeModel):
         kernel returns alone, the program's copy of it into the tensor,
         priced as the host program's moves are (``move_ns``); any other
         tensor, moved whole at the kernel's start in one HBM-to-HBM
-        ``dma_copy`` of one row.  Each copy's bytes are read and written."""
+        ``dma_copy`` of one row, and the result copied back whole by the
+        program (``HostMoves.written_back``).  Each copy's bytes are read
+        and written."""
         ns = moved = 0
         for value, window in taken_tensors(node):
             bits = held_bits(value.dtype)
@@ -726,7 +692,8 @@ class TrainiumModel(RuntimeModel):
                 continue
             copy = [(1, value.numel(), bits, 1)]
             ns += self.transfer_ns(copy, False)
-            moved += 2 * transfer_bytes(copy)
+            ns += move_ns(self, value.numel(), bits, value.numel())[1]
+            moved += 4 * transfer_bytes(copy)
         if not ns:
             return cost
         return replace(
@@ -768,7 +735,8 @@ class TrainiumModel(RuntimeModel):
         columns, a transpose per 128 of its rows, at
         ``fp32_transpose_rate`` for 32-bit elements, then a VectorE copy
         out of PSUM per half a bank of them (``half_bank_blocks``) into
-        each element of the result's leading dims holding it."""
+        each element of the result's leading dims holding it
+        (``transposes_busy``)."""
         if STAGED_TRANSPOSES not in dict(kernel_pass.scratch):
             return Counter()
         config = self.config
@@ -777,18 +745,30 @@ class TrainiumModel(RuntimeModel):
         buffer, window = window_of(kernel_pass.out_specs[0])
         destination = window.sizes if window else buffer.tile_sizes
         bits = spec_bits(source)
-        *lead, rows, cols = source.tile_sizes
-        runs = math.prod(lead) * math.ceil(cols / config.partitions)
+        lead = source.tile_sizes[:-2]
         # A matrix the pass reads through views repeating it (a key head
         # for several query heads) is transposed once and copied out to
         # each (``bufferize.gemm.leading_copies``).
         held = math.prod(destination[:-2]) / max(1, math.prod(lead))
+        width = half_bank_blocks(config, bits) * config.partitions
+        return self.transposes_busy(source.tile_sizes, bits, width, held)
+
+    def transposes_busy(self, sizes, bits, width, held=1.0):
+        """Each engine's busy time transposing the last two dims of a tile
+        of ``sizes`` on TensorE through PSUM
+        (``bufferize.gemm.transpose_through``): per element of its leading
+        dims and 128 of its columns, a transpose per 128 of its rows, at
+        ``fp32_transpose_rate`` for 32-bit elements, then a VectorE copy out
+        of PSUM per ``width`` of its rows into each of ``held`` destinations.
+        """
+        config = self.config
+        *lead, rows, cols = sizes
+        runs = math.prod(lead) * math.ceil(cols / config.partitions)
         rate = config.fp32_transpose_rate if bits > 16 else 1
         tensor = sum(
             r / rate + config.tensor_overhead_cycles
             for r in extents(rows, config.partitions)
         )
-        width = half_bank_blocks(config, bits) * config.partitions
         copies = sum(
             self.engine_ns("vector", r, bits) for r in extents(rows, width)
         )
@@ -840,11 +820,13 @@ class TrainiumModel(RuntimeModel):
         apart=(),
         last=None,
         held=False,
+        stores=1,
     ):
         """A double-buffered sweep of ``steps`` grid steps of ``compute``
-        each, moving ``dmas`` -- ``(ns, transfers)`` per buffer, the output
-        first.  ``step_classes`` sorts the steps by what each reloads, each
-        priced by ``step_ns``, and the ends are priced on their own as
+        each, moving ``dmas`` -- ``(ns, transfers)`` per buffer, the first
+        ``stores`` the outputs' stores.  ``step_classes`` sorts the steps
+        by what each reloads, each priced by ``step_ns``, and the ends are
+        priced on their own as
         ``sweep_cycles`` prices them: the first loads overlap no compute of
         the kernel's, the first compute stores nothing and the last loads
         nothing, and the last store waits on it.  The first loads and the
@@ -870,18 +852,24 @@ class TrainiumModel(RuntimeModel):
         step reading the slot frees it.  ``held`` is a step whose matmuls
         read the tiles it reloads until its compute ends (a GEMM's), so the
         refill's rows also start to move only ``dram_access_latency`` after
-        that; otherwise the issue alone counts."""
+        that; otherwise the issue alone counts.  The stores' ends sum
+        every store, each stored at the end of the sweep."""
         config = self.config
         latency = config.dram_access_latency
         refill = config.dma_issue_ns + (latency if held else 0.0)
-        store = dmas[0][0]
+        store = sum(ns for ns, _ in dmas[:stores])
         queue = [
             (0.0 if i in apart else ns, t) for i, (ns, t) in enumerate(dmas)
         ]
-        loads = sum(ns for ns, _ in queue[1:])
+        queued_store = sum(ns for ns, _ in queue[:stores])
+        loads = sum(ns for ns, _ in queue[stores:])
         first = max(
             loads,
-            sum(ns for i, (ns, _) in enumerate(dmas) if i and i in apart),
+            sum(
+                ns
+                for i, (ns, _) in enumerate(dmas)
+                if i >= stores and i in apart
+            ),
         )
         fixed = config.kernel_overhead_ns
         if first_load:
@@ -889,29 +877,23 @@ class TrainiumModel(RuntimeModel):
         else:
             hoisted = config.partitions * HOISTED_SBUF / config.dram_bandwidth
             fixed += max(0.0, first - hoisted)
+        sweep = sweep_cycles(
+            queue,
+            steps,
+            compute,
+            step=lambda owed, busy: self.step_ns(owed, busy, refill),
+            stores=stores,
+        )
+        # The shared sweep pays the first loads in full and the stores as
+        # queued: the first loads are ``fixed``'s, and a store moved apart
+        # still ends the sweep.
+        sweep += fixed + store - queued_store - loads
         if steps == 1:
-            return fixed + compute + store
-        total = sum(
-            count * self.step_ns(owed, compute, refill)
-            for owed, count in step_classes(queue, steps)
-        )
-        # What a step past the first reloads, and the same without the
-        # store, as ``sweep_cycles`` counts them.
-        recur = sum(ns for ns, t in queue if steps // t == 1)
-        recur_loads = sum(ns for ns, t in queue[1:] if steps // t == 1)
-        if last is None:
-            end = self.step_ns(queue[0][0], compute, refill)
-        else:
+            return sweep
+        if last is not None:
+            recur_loads = sum(ns for ns, t in queue[stores:] if steps // t == 1)
             end = max(last + latency, min(compute, 2 * compute - recur_loads))
-        sweep = (
-            total
-            - self.step_ns(loads + queue[0][0], compute, refill)
-            - self.step_ns(recur, compute, refill)
-            + self.step_ns(recur_loads, compute, refill)
-            + end
-            + store
-            + fixed
-        )
+            sweep += end - self.step_ns(queued_store, compute, refill)
         if not apart:
             return sweep
         beside = sum(ns * t for i, (ns, t) in enumerate(dmas) if i in apart)

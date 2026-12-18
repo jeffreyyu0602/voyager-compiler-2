@@ -2,7 +2,7 @@
 
 A pass is one instruction -- an elementwise op, a row op (a norm, a
 softmax), a reduction, a ``quantize_mx``, or a chain of ops one NKI
-instruction computes (``patterns.FORMS``) --
+instruction computes (``forms.FORMS``) --
 writing its result to an SBUF tile the next pass reads; a view or a
 relayout computes nothing and goes with the instruction that reads or
 writes it.  ``TrainiumPlanner`` holds that rule and the scratch regions
@@ -40,7 +40,8 @@ from voyager_compiler.codegen.tiling import (
 )
 from voyager_compiler.shape_prop import get_arg_value
 
-from ..patterns import FORMS
+from ..forms import FORMS
+from .record import LOAD_MOVE, KernelPlan
 from ..hardware import (
     LOCAL,
     PARTITIONS,
@@ -82,6 +83,18 @@ SQUARE_BLOCKS = 8
 # the last two dims as they are (``_leading_views``): a GQA attention's
 # repeat of a key or value head.
 LEADING_VIEW_NAMES = ("unsqueeze", "expand", "reshape", "view")
+
+
+def _take_read(op, waiting):
+    """``(read, rest)``: the ops of ``waiting`` (relayouts waiting for an
+    instruction, in order) that ``op`` reads, directly or through one
+    another, in order, and the others."""
+    wanted, read = set(op.all_input_nodes), []
+    for relayout in reversed(waiting):
+        if relayout in wanted:
+            read.insert(0, relayout)
+            wanted |= set(relayout.all_input_nodes)
+    return read, [w for w in waiting if w not in read]
 
 
 def _leading_views(swap, ahead):
@@ -208,7 +221,7 @@ def rms_norm_kmajor_tiles(hidden, dtype, cols, free, post):
     """The tiles the writer computes a K-major RMS norm over ``hidden``
     rows of ``dtype`` in (``KernelWriter.rms_norm_kmajor``), on a tile
     ``cols`` wide ``free`` columns at a time (a matmul's moving free size),
-    its result read by the chain ``post`` (``chain_ops``) if any: a ones
+    its result read by the chain of FX ops ``post`` if any: a ones
     tile and the PSUM banks its sums land in, the weight's float32 columns,
     ``SQUARE_BLOCKS`` blocks' squares and the rstd, and the float32 result
     the chain after it reads, with that chain's."""
@@ -220,7 +233,7 @@ def rms_norm_kmajor_tiles(hidden, dtype, cols, free, post):
         ("sq", SQUARE_BLOCKS * free, dtype, 2, SRAM),
         ("rq", free, F32, 2, SRAM),
     }
-    if post:
+    if chain_ops(post):
         tiles.add(("rw", free, F32, 2, SRAM))
         for width in extents(cols, free):
             tiles |= chain_tiles(post, width)
@@ -237,7 +250,76 @@ def as_regions(regions):
 
 
 class TrainiumPlanner(PassPlanner):
-    """A Trainium kernel's pass list as a function of its tiling."""
+    """A Trainium kernel's pass list as a function of its tiling, and the
+    record of what it decided under each (``plan``)."""
+
+    def __init__(self, kernel, config):
+        super().__init__(kernel, config)
+        self._plans = {}
+
+    def __call__(self, tiling):
+        """``PassPlanner.__call__``: the passes of ``plan(tiling)``.
+
+        Raises:
+            CannotFuse: ``tiling`` has no list.
+        """
+        return self.plan(tiling).passes
+
+    def plan(self, tiling):
+        """The ``KernelPlan`` of ``tiling``: its pass list, made as
+        ``PassPlanner.__call__`` makes it, and what the planner decided
+        on the way (``record``), made once per tiling.
+
+        Raises:
+            CannotFuse: ``tiling`` has no list.
+        """
+        key = self.tiling_key(tiling)
+        if key not in self._plans:
+            self._begin()
+            try:
+                tile = self.tile(tiling)
+                self._check_whole_axes(tile)
+                drafts = self.drafts(tile)
+                passes = self._passes(drafts, tile)
+                self._check_results_are_written(passes, tile)
+                self._plans[key] = self.record(drafts, passes, tile)
+            except CannotFuse as refusal:
+                self._plans[key] = refusal
+        found = self._plans[key]
+        if isinstance(found, CannotFuse):
+            raise found
+        return found
+
+    def record(self, drafts, passes, tile):
+        """The ``KernelPlan`` of ``passes``, made from ``drafts`` under
+        ``tile``: each pass's instruction form (``Draft.stream``) and what
+        each slice is (``slice_kinds``)."""
+        position = {node: at for at, node in enumerate(self.kernel.graph.nodes)}
+        return KernelPlan(
+            passes=passes,
+            grid=tuple(tile.grid),
+            forms=tuple(
+                None if draft.stream is None else draft.stream.name
+                for draft in drafts
+            ),
+            slices={
+                position[op]: kind for op, kind in self.slice_kinds.items()
+            },
+        )
+
+    @functools.cached_property
+    def slice_kinds(self):
+        """Each slice of the kernel a load or a pass takes -> what it is
+        (``record.LOAD_MOVE``, ...): here the slices a kernel input's load
+        lands (``load_moves``); a planner adds the windows its passes read.
+        A slice it leaves out would be an op of a pass, which no instruction
+        computes (``TrainiumModel.select_instructions`` refuses it)."""
+        return {
+            node: LOAD_MOVE
+            for move in self.load_moves.values()
+            for node in move.nodes
+            if op_name(node) == "slice"
+        }
 
     def _passes(self, drafts, tile):
         """``PassPlanner._passes``, refusing a list with a pass that writes
@@ -399,26 +481,14 @@ class TrainiumPlanner(PassPlanner):
         groups, waiting = [], []
         for op in ops:
             if computes(op):
-                head = []
-                wanted = set(op.all_input_nodes)
-                for relayout in reversed(waiting):
-                    if relayout in wanted:
-                        head.insert(0, relayout)
-                        wanted |= set(relayout.all_input_nodes)
-                waiting = [w for w in waiting if w not in head]
+                head, waiting = _take_read(op, waiting)
                 groups.append(head + [op])
                 continue
             if self._on_tensor_engine([op], tile):
                 # The views of leading dims it reads straight before it
                 # join its pass, which reads its input through them; any
                 # other relayout it reads is a copy of its own before it.
-                wanted = set(op.all_input_nodes)
-                ahead = []
-                for relayout in reversed(waiting):
-                    if relayout in wanted:
-                        ahead.insert(0, relayout)
-                        wanted |= set(relayout.all_input_nodes)
-                waiting = [w for w in waiting if w not in ahead]
+                ahead, waiting = _take_read(op, waiting)
                 views = _leading_views(op, ahead)
                 groups += [[r] for r in ahead if r not in views]
                 groups.append(views + [op])
@@ -447,6 +517,7 @@ class TrainiumPlanner(PassPlanner):
             if form is not None:
                 # One instruction: no scratch region but the float32 column
                 # a per-row operand of another type is copied into.
+                draft.stream = form
                 draft.units = (form.engine,)
                 tiles = set()
                 for _, kinds in chain_ops(group):
@@ -460,9 +531,9 @@ class TrainiumPlanner(PassPlanner):
     def _join_forms(self, groups):
         """``(ops, form)`` of each pass of ``groups``, the ops of each in
         order: the groups whose ops make one instruction form's chain
-        (``_match_form``) joined into one pass of that ``Form``, which its
-        builder finds again from its ops alone (``patterns.pass_form``),
-        every other group a pass of its own with ``None``."""
+        (``_match_form``) joined into one pass of that ``Form``, which the
+        plan records (``KernelPlan.forms``), every other group a pass of its
+        own with ``None``."""
         joined = []
         start = 0
         while start < len(groups):
@@ -593,9 +664,10 @@ class TrainiumPlanner(PassPlanner):
         """Join ``cat`` in its own buffer: each piece a pass computes is
         written into its run of the joined dim (``Draft.windows``), and
         each piece from outside the kernel -- an input, or a value its load
-        moves -- is loaded into its run by the first pass that reads the
-        cat (``Draft.loads``).  The tile holds the joined dim whole
-        (``grid_limits``), so a piece's run is the same on every step.
+        moves -- is loaded into its run by the passes that read the cat, as
+        the shared carrier rule picks them (``carry_outside_loads``).  The
+        tile holds the joined dim whole (``grid_limits``), so a piece's run
+        is the same on every step.
 
         Raises:
             CannotFuse: ``tile`` cuts the joined dim; the cat joins a dim
@@ -666,14 +738,13 @@ class TrainiumPlanner(PassPlanner):
         self._write_pieces_first(cat, drafts)
         if not outside:
             return
-        carrier = next((d for d in drafts if cat in d.reads), None)
-        if carrier is None:
+        readers = [draft for draft in drafts if cat in draft.reads]
+        if not readers:
             raise CannotFuse(
                 f"no pass reads {cat.name} to load its pieces into it",
                 not_built=True,
             )
-        for piece, window in outside:
-            carrier.loads.append((piece, cat, window))
+        self.carry_outside_loads(cat, outside, readers)
 
     def _write_pieces_first(self, cat, drafts):
         """Move each pass writing a piece of ``cat`` (``Draft.windows``)
@@ -814,7 +885,7 @@ class TrainiumPlanner(PassPlanner):
                 kernel.dtypes[source],
                 cols,
                 self.config.moving_free_max,
-                chain_ops(group[group.index(norm) + 1 :]),
+                group[group.index(norm) + 1 :],
             )
         return as_regions(scratch_regions(OP_GROUP, tiles))
 

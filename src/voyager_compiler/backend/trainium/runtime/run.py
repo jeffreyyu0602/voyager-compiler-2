@@ -28,6 +28,9 @@ from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from safetensors.torch import load_file
 
+# The module beside this script, which runs by path.
+from weights import weight_files
+
 
 def compare(got, want):
     """``got`` against reference ``want``: the largest absolute difference
@@ -54,8 +57,7 @@ def restore_weights(step, step_dir):
     path = snapshot_download(
         recipe["model"], revision=recipe["revision"], local_files_only=True
     )
-    with open(os.path.join(path, "model.safetensors.index.json")) as f:
-        files = json.load(f)["weight_map"]
+    files = weight_files(path)
     extra = load_file(os.path.join(step_dir, "extra.safetensors"))
     weights = {}
     for slot, source in recipe["slots"].items():

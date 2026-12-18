@@ -38,9 +38,14 @@ No engine casts a float to a boolean as torch does: an engine's conversion
 truncates, so 0.3 would be false.  Such a cast is ``x != 0``, true for any
 nonzero value, NaN included.
 
-A ``max`` over a dim dropping it is the ``max`` keeping it, which VectorE
-selects, and a view of each result without the dim; a ``min`` along a dim
-whose positions nothing reads is an ``amin``.
+A ``max`` or ``min`` along a dim whose positions nothing reads is an
+``amax`` or ``amin``, exact in any dtype; another ``max`` over a dim
+dropping it is the ``max`` keeping it, which VectorE selects, and a view
+of each result without the dim.
+
+Which rewrite takes an op, and why, is decided once (``rewritten.
+rewrite_of``): the table's one rule builds the chain that decision names
+(``RULES``).
 
 An ``addmm`` (lowering an LSTM to core ATen writes its gates so, after the
 export rewrote the GEMMs) is rewritten as the export rewrites one, the
@@ -89,13 +94,9 @@ from .rewritten import (
     SQUARE_POWER,
     ZERO_POWER,
     constant_index_positions,
-    float_to_bool,
-    is_constant_index,
-    is_narrow_gather,
-    is_row_group_norm,
     narrow_rows,
-    positions_read,
     positions_run,
+    rewrite_of,
     running_product_of_exp,
     whole_power,
 )
@@ -169,11 +170,11 @@ CASTS = (aten._to_copy.default,)
 
 def _cumsum(node, emit):
     """How does TensorE compute ``cumsum(x, dim, dtype)``?  As a scan of
-    ``x`` along ``dim`` moved last (``_scan_last``).  A cumsum casting to an
-    integer dtype -- explicitly, or summing integers or booleans, whose
-    cumsum is ``int64`` -- scans ``x`` in float32 and casts the sums: exact
-    when ``x`` holds integers (``_holds_integers``) and every partial sum
-    is below ``2**24`` in magnitude, which ``hardware.unit_of`` checks of an
+    ``x`` along ``dim`` moved last (``_scan_last``).  A cumsum of integers
+    or booleans, or one casting to an integer dtype, scans ``x`` in float32
+    (TensorE multiplies no integers) and casts the sums back: exact when
+    ``x`` holds integers (``_holds_integers``) and every partial sum is
+    below ``2**24`` in magnitude, which ``hardware.unit_of`` checks of an
     integer ``x`` (``counts_flags``).
 
     Raises:
@@ -190,7 +191,8 @@ def _cumsum(node, emit):
             f"{node.name}: a cumsum casting {value.dtype} to {dtype}: "
             "Trainium casts a scan only of integers, to an integer dtype"
         )
-    if casts and value.dtype != torch.float32:
+    in_float32 = casts or not value.is_floating_point()
+    if in_float32 and value.dtype != torch.float32:
         source = emit(aten._to_copy.default, source, dtype=torch.float32)
     rank = value.dim()
     dim %= rank
@@ -207,7 +209,7 @@ def _cumsum(node, emit):
         moved = emit(aten.permute.default, source, order)
         scanned = _scan_last(node, moved, emit)
         scanned = emit(aten.permute.default, scanned, order)
-    if casts:
+    if in_float32 and dtype != torch.float32:
         return emit(aten._to_copy.default, scanned, dtype=dtype)
     return scanned
 
@@ -311,13 +313,10 @@ def _holds_integers(node):
     )
 
 
-def _max(node, emit):
-    """``max`` along a dim: the ``amax`` over it when nothing reads its
-    positions (``_reduced_values``), else the ``max`` keeping the dim
-    (``_max_keeping_dim``)."""
-    if not positions_read(node):
-        return _reduced_values(node, emit, aten.amax.default)
-    return _max_keeping_dim(node, emit)
+def _max_values(node, emit):
+    """``max`` along a dim whose positions nothing reads
+    (``rewritten.positions_read``) as the ``amax`` over the dim."""
+    return _reduced_values(node, emit, aten.amax.default)
 
 
 def _reduced_values(node, emit, reduction):
@@ -650,17 +649,6 @@ def _writes_inverse(node, perm, length):
     )
 
 
-def _index(node, emit):
-    """An ``index`` by constants (``hardware.is_constant_index``), or one
-    gathering narrow rows (``hardware.is_narrow_gather``); ``None`` for
-    another, which a gather kernel moves."""
-    if is_constant_index(node):
-        return _constant_index(node, emit)
-    if is_narrow_gather(node):
-        return _narrow_gather(node, emit)
-    return None
-
-
 def _constant_index(node, emit):
     """How does ``source[i0, i1, ...]``, every index a constant tensor over
     the source's leading dims, read the source?  As its rows ``[M,
@@ -906,10 +894,7 @@ def _block_schedule(node, offs, rows, emit):
 
 
 def _nonzero(node, emit):
-    """How does VectorE cast floats to booleans, as torch does: ``x != 0``.
-    ``None`` for any other cast, which an engine's conversion computes."""
-    if not float_to_bool(node):
-        return None
+    """How does VectorE cast floats to booleans, as torch does: ``x != 0``."""
     return emit(aten.ne.Scalar, node.args[0], 0)
 
 
@@ -949,30 +934,18 @@ def _pow(node, emit):
     or ``rsqrt(x)``; a whole power from 3 squares and multiplies, squaring
     left to right over its bits (``x^5 = (x^2)^2 * x``), each square a
     ``pow(., 2)`` the writer squares, each product rounded to the result's
-    dtype (torch's ``pow`` rounds once).  ``None`` for a square, which the
-    writer computes.
-
-    Raises:
-        NotImplementedError: Any other exponent.
+    dtype (torch's ``pow`` rounds once).  ``rewritten.rewrite_of`` takes no
+    square, which the writer computes, and refuses any other exponent.
     """
     source, exponent = node.args
-    if exponent == SQUARE_POWER:
-        return None
     if exponent == IDENTITY_POWER:
         return source
     if exponent == ZERO_POWER:
         return emit(aten.full_like.default, source, 1.0)
     if exponent in ROOT_POWERS:
         return emit(ROOT_POWERS[exponent], source)
-    power = whole_power(exponent)
-    if power is None:
-        raise NotImplementedError(
-            f"{node.name}: pow to the exponent {exponent}: no Trainium "
-            "engine raises to it (the engines multiply to whole powers, "
-            "ScalarE takes square roots)"
-        )
     result = source
-    for bit in bin(power)[3:]:
+    for bit in bin(whole_power(exponent))[3:]:
         result = emit(aten.pow.Tensor_Scalar, result, SQUARE_POWER)
         if bit == "1":
             result = emit(aten.mul.Tensor, result, source)
@@ -986,11 +959,8 @@ def _running_product_of_exp(node, emit):
     product through, its inserted dim dropped, scanned along its last dim
     (``_scan_last``), exponentiated, and viewed as ``node``'s result: one
     rounding of the sum and one of the exponential, where the product
-    rounds once per factor.  ``None`` for any other ``prod``."""
-    found = running_product_of_exp(node)
-    if found is None:
-        return None
-    exp, views = found
+    rounds once per factor."""
+    exp, views = running_product_of_exp(node)
     value = exp.args[0]
     for view in views:
         value = emit(view.target, value, *view.args[1:])
@@ -1010,8 +980,6 @@ def _group_norm_rows(node, emit):
     ``[N, G, C / G]``, viewed back, times ``weight`` plus ``bias`` (each
     if given), which broadcast along the rows.  ``None`` for an input with
     spatial dims (``is_row_group_norm``), which this rule leaves."""
-    if not is_row_group_norm(node):
-        return None
     x, groups = node.args[:2]
     weight, bias, eps = (list(node.args[2:5]) + [None, None, 1e-5])[:3]
     rows, channels = x.value.shape
@@ -1087,25 +1055,66 @@ def _solve_unit_triangular(node, emit):
     return emit(aten._to_copy.default, solved, dtype=dtype)
 
 
+# The chain each rewrite ``rewritten.rewrite_of`` names is built by.
+RULES = {
+    "cumsum": _cumsum,
+    "histc": _histc,
+    "sort": _sort,
+    "constant_index": _constant_index,
+    "narrow_gather": _narrow_gather,
+    "grouped_mm": _grouped_mm,
+    "nonzero": _nonzero,
+    "accumulate_rows": _accumulate_rows,
+    "max_values": _max_values,
+    "max_keeping_dim": _max_keeping_dim,
+    "min_values": _min_values,
+    "addmm": _addmm,
+    "sorted_topk": _sorted_topk,
+    "vector_matmul": _vector_matmul,
+    "pow": _pow,
+    "solve_unit_triangular": _solve_unit_triangular,
+    "running_product_of_exp": _running_product_of_exp,
+    "group_norm_rows": _group_norm_rows,
+}
+
+
+def _rewrite(node, emit):
+    """The chain of the rewrite ``rewritten.rewrite_of`` decides for
+    ``node``, built by its rule (``RULES``); ``None`` for an op it leaves,
+    or of integer operands its rule does not compute exactly.  Every
+    entry of the table is marked ``ExactOnIntegers``: the decision says
+    which integer ops a rule takes."""
+    rewrite = rewrite_of(node)
+    if rewrite is None or rewrite.rule is None:
+        return None
+    source = node.args[0].value
+    if not rewrite.integers and not source.is_floating_point():
+        return None
+    return RULES[rewrite.rule](node, emit)
+
+
 DECOMPOSITIONS = {
-    aten.cumsum.default: ExactOnIntegers(_cumsum),
-    aten.histc.default: _histc,
-    aten.sort.default: ExactOnIntegers(_sort),
-    aten.sort.stable: ExactOnIntegers(_sort),
-    aten.index.Tensor: ExactOnIntegers(_index),
-    aten._grouped_mm.default: _grouped_mm,
-    aten._to_copy.default: _nonzero,
-    aten.index_put.default: _accumulate_rows,
-    torch.ops.prims.convert_element_type.default: _nonzero,
-    aten.max.dim: _max,
-    aten.min.dim: ExactOnIntegers(_min_values),
-    aten.addmm.default: _addmm,
-    aten.topk.default: _sorted_topk,
-    aten.matmul.default: _vector_matmul,
-    aten.bmm.default: _vector_matmul,
-    torch.ops.quantized_ops.matmul.default: _vector_matmul,
-    aten.pow.Tensor_Scalar: _pow,
-    aten.linalg_solve_triangular.default: _solve_unit_triangular,
-    aten.prod.dim_int: _running_product_of_exp,
-    aten.group_norm.default: _group_norm_rows,
+    target: ExactOnIntegers(_rewrite)
+    for target in (
+        aten.cumsum.default,
+        aten.histc.default,
+        aten.sort.default,
+        aten.sort.stable,
+        aten.index.Tensor,
+        aten._grouped_mm.default,
+        aten._to_copy.default,
+        aten.index_put.default,
+        torch.ops.prims.convert_element_type.default,
+        aten.max.dim,
+        aten.min.dim,
+        aten.addmm.default,
+        aten.topk.default,
+        aten.matmul.default,
+        aten.bmm.default,
+        torch.ops.quantized_ops.matmul.default,
+        aten.pow.Tensor_Scalar,
+        aten.linalg_solve_triangular.default,
+        aten.prod.dim_int,
+        aten.group_norm.default,
+    )
 }

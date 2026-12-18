@@ -50,6 +50,7 @@ from voyager_compiler.codegen.bufferize.builders import (
     BuilderRule,
 )
 from voyager_compiler.codegen.bufferize.pipeline import (
+    BUFFER_META,
     KernelExtension,
     build_kernel,
     get_slot,
@@ -77,6 +78,7 @@ has_side_effect(torch.ops.higher_order.commit)
 has_side_effect(torch.ops.higher_order.with_scratch)
 
 __all__ = [
+    "BUFFER_META",
     "ROUNDED_ONCE",
     "rounded_once_kernels",
     "bufferize_graph",

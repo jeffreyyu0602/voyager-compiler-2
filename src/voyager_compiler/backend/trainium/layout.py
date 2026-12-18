@@ -1,19 +1,13 @@
-"""Trainium's own layouts, which its ``Backend`` runs from ``transform()``
-(``Backend.transform``, ``transform_layouts``): every dense ``conv1d`` a
-``conv2d`` of one row (``conv1d_as_conv2d``), every conv whose windows tile
-its input a GEMM over its regrouped input (``patch_convs_as_gemms``), every
-dense conv's weight stored contraction-major (``store_conv_weights``), every
-mean of a feature map over its positions a global average pool
-(``spatial_means_as_pools``), and the activations between matrix-matrix
-GEMMs stored K-major wherever that transposes fewer blocks
-(``normalize_activation_layout``) when its config asks for it
-(``TrainiumConfig.kmajor_activations``).  A grouped conv other
-than a depthwise one is refused (``refuse_grouped_convs``).
+"""Trainium's own graph rewrites and layouts, which its ``Backend`` runs
+from ``transform()`` (``Backend.transform``): ``transform_layouts`` runs
+them in order and names each.
 """
 
+import functools
 import itertools
 import logging
 import math
+import operator
 from typing import Dict, List, Optional, Set, Tuple
 
 import torch
@@ -35,9 +29,10 @@ from voyager_compiler.codegen.node_info import (
     swaps_last_two_dims,
     written_buffer,
 )
-from voyager_compiler.codegen.transform.dim_order import RESULT, DimOrder
-from voyager_compiler.codegen.transform.data_layout import (
+from voyager_compiler.codegen.transform import (
+    RESULT,
     STORED_AS,
+    DimOrder,
     constant_view,
 )
 from voyager_compiler.export_utils import (
@@ -55,7 +50,8 @@ from voyager_compiler.shape_prop import (
     state_buffers,
 )
 
-from .hardware import IMMEDIATE, PARTITIONS
+from .forms import entry_of
+from .hardware import IMMEDIATE, PARTITIONS, SELECTS, TOP_K
 from .ops import (
     CONTRACTION_MAJOR_CONV,
     CONV_WEIGHT_DIMS,
@@ -70,12 +66,6 @@ quantized_ops = torch.ops.quantized_ops
 
 SDPA = aten.scaled_dot_product_attention.default
 # A select, its sides tensors or numbers.
-WHERES = (
-    aten.where.self,
-    aten.where.ScalarSelf,
-    aten.where.ScalarOther,
-    aten.where.Scalar,
-)
 PAD = aten.constant_pad_nd.default
 QUANTIZE = quantized_ops.quantize.default
 FLOAT32 = torch.float32
@@ -96,6 +86,9 @@ CHUNKED_REDUCTIONS = frozenset(
 # Those of them that add their elements, which a low-precision row adds in
 # float32.
 SUMMING_REDUCTIONS = frozenset({aten.sum.dim_IntList, aten.mean.dim})
+# The fewest of each chunk's largest a select cut into chunks keeps
+# (``_select_in_chunks``).
+SELECTED_PER_CHUNK = 2
 # The softmaxes taking ``half_to_float``.
 HALF_TO_FLOAT = frozenset({aten._softmax.default, aten._log_softmax.default})
 # The arguments of a quantize after its input and scale that make it more
@@ -947,13 +940,16 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
                 node, activation="cx", output="kx" if transposed else "xk"
             )
 
+    # The tables go ahead of every op: ``rotations`` follows the islands,
+    # not the graph, so a later cat's matmul may come first.
+    first_op = next(n for n in graph.nodes if n.op != "placeholder")
     tables = {}
     for cat, x, size in rotations:
         while x in moved:
             x = moved[x]
         key = (size, cat.value.dtype)
         if key not in tables:
-            with graph.inserting_before(cat):
+            with graph.inserting_before(first_op):
                 tables[key] = create_getattr_from_value(
                     model, graph, "rotate_half", _rotation(*key)
                 )
@@ -968,7 +964,7 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
     return model
 
 
-def _constant_read(node: Node) -> Optional[Tuple[Node, tuple, tuple]]:
+def constant_weight(node: Node) -> Optional[Tuple[Node, tuple, tuple]]:
     """Which constant does ``node`` read, and in which form: ``(constant,
     shape, dims)``, the constant regrouped to ``shape`` and permuted by
     ``dims``.  ``node`` is the constant's ``get_attr`` itself, read as it
@@ -984,6 +980,16 @@ def _constant_read(node: Node) -> Optional[Tuple[Node, tuple, tuple]]:
         # The view's regrouping ``reshape``.
         return source.args[0], tuple(source.args[1]), dims
     return source, tuple(source.shape), dims
+
+
+def _regrouped_constant(weight: Node) -> Optional[Node]:
+    """The constant ``weight`` reads when it reads it in its stored order,
+    only regrouped (``constant_weight`` with no permute), so any regrouping
+    of ``weight`` is one of the constant; ``None`` otherwise."""
+    read = constant_weight(weight)
+    if read is None or read[2] != tuple(range(len(read[2]))):
+        return None
+    return read[0]
 
 
 def store_conv_weights(model: GraphModule) -> GraphModule:
@@ -1004,7 +1010,7 @@ def store_conv_weights(model: GraphModule) -> GraphModule:
         if not is_conv2d(conv) or get_arg_value(conv, 6, "groups", 1) != 1:
             continue
         weight = conv.args[1]
-        read = _constant_read(weight)
+        read = constant_weight(weight)
         if read is None or conv.kwargs.get("layout") not in (None, "nchw"):
             raise NotImplementedError(
                 f"{conv.name}: a conv weight {weight.name} that is no "
@@ -1076,14 +1082,19 @@ def conv1d_as_conv2d(model: GraphModule) -> GraphModule:
         if get_arg_value(conv, 6, "groups", 1) != 1:
             continue
         source, weight = conv.args[:2]
-        if weight.op != "get_attr":
+        constant = _regrouped_constant(weight)
+        if constant is None:
             raise NotImplementedError(
                 f"{conv.name}: a conv1d weight {weight.name} that is no "
-                "constant of the model"
+                "constant of the model read as stored"
             )
         shape = (*weight.shape[:2], 1, weight.shape[2])
         row_weight = constant_view(
-            model, weight, shape, tuple(range(len(shape))), weight.name + "_row"
+            model,
+            constant,
+            shape,
+            tuple(range(len(shape))),
+            constant.name + "_row",
         )
         # A row of one: stride and dilation 1, no padding, along it.
         arguments = [
@@ -1153,20 +1164,21 @@ def patch_convs_as_gemms(model: GraphModule) -> GraphModule:
         ):
             continue
         source, weight = conv.args[:2]
-        if weight.op != "get_attr":
+        constant = _regrouped_constant(weight)
+        if constant is None:
             raise NotImplementedError(
                 f"{conv.name}: a conv weight {weight.name} that is no "
-                "constant of the model"
+                "constant of the model read as stored"
             )
         kernel_h, kernel_w = kernel
         rows, cols = height // kernel_h, width // kernel_w
         depth = channels * kernel_h * kernel_w
         stored = constant_view(
             model,
-            weight,
+            constant,
             (weight.shape[0], depth),
             (1, 0),
-            f"{weight.name}_patches",
+            f"{constant.name}_patches",
         )
         dtype = source.meta.get("dtype")
         with graph.inserting_before(conv):
@@ -1230,11 +1242,12 @@ def fold_kernel_rows(model: GraphModule) -> GraphModule:
             continue
         source, weight = conv.args[:2]
         out_channels, channels, kernel_h, kernel_w = weight.shape
+        constant = _regrouped_constant(weight)
         if (
             get_arg_value(conv, 6, "groups", 1) != 1
             or kernel_h == 1
             or channels * kernel_h > PARTITIONS
-            or weight.op != "get_attr"
+            or constant is None
         ):
             continue
         stride_h, stride_w = _pair(get_arg_value(conv, 3, "stride", 1))
@@ -1244,10 +1257,10 @@ def fold_kernel_rows(model: GraphModule) -> GraphModule:
         span = (out_rows - 1) * stride_h + 1
         folded_weight = constant_view(
             model,
-            weight,
+            constant,
             (out_channels, channels * kernel_h, 1, kernel_w),
             (0, 1, 2, 3),
-            weight.name + "_rows",
+            constant.name + "_rows",
         )
         dtype = source.meta.get("dtype")
         made = []
@@ -1338,51 +1351,6 @@ def spatial_means_as_pools(model: GraphModule) -> GraphModule:
     return model
 
 
-def fold_constant_selects(model: GraphModule) -> GraphModule:
-    """Replace each ``where`` whose condition is a constant of the model
-    holding one value throughout (rwkv7's decode cumprod of one element,
-    ``where(ones(1, 1), x, 1)``) by the side it picks, expanded to the
-    result's shape if it broadcasts and cast to its dtype: exact, and no
-    instruction.  VectorE selects by a tile condition only, so a
-    one-element one would not be built otherwise."""
-    graph = model.graph
-    for node in list(graph.nodes):
-        if node.target not in WHERES:
-            continue
-        condition = node.args[0]
-        if not isinstance(condition, Node) or condition.op != "get_attr":
-            continue
-        value = constant_value(model, condition)
-        if isinstance(value, FakeTensor) or value.numel() == 0:
-            continue
-        held = bool(value.flatten()[0])
-        if not bool((value.bool() == held).all()):
-            continue
-        side = node.args[1] if held else node.args[2]
-        shape = list(node.value.shape)
-        dtype = node.value.dtype
-        with graph.inserting_before(node):
-            if not isinstance(side, Node):
-                side = graph.call_function(
-                    aten.full.default, (shape, side), {"dtype": dtype}
-                )
-                propagate_shape(side, model)
-            if list(side.value.shape) != shape:
-                side = graph.call_function(aten.expand.default, (side, shape))
-                propagate_shape(side, model)
-            if side.value.dtype != dtype:
-                side = graph.call_function(
-                    aten._to_copy.default, (side,), {"dtype": dtype}
-                )
-                propagate_shape(side, model)
-        node.replace_all_uses_with(side)
-        graph.erase_node(node)
-    graph.eliminate_dead_code()
-    graph.lint()
-    model.recompile()
-    return model
-
-
 def _quantized_fill(
     model: GraphModule, quantize: Node, fill
 ) -> Optional[float]:
@@ -1451,13 +1419,22 @@ def longest_row(node: Node, partition_bytes: int) -> int:
     partition -- take, of a partition's ``partition_bytes``?  As many as the
     writer's tiles for it fit (``plan/chunks.row_op_tiles``): a reduction's
     input in its slots (its result is one column); a softmax's input, its
-    result and its float32 exponentials, each in its slots.
-    ``transform()`` asks it before any tile search, since cutting a row
-    changes the graph the search sees."""
+    result and its float32 exponentials, each in its slots; a select's
+    input and its float32 row with the values found replaced, each in its
+    slots (``plan/chunks.select_tiles``); and no more than the op's
+    registry entry takes (``forms.Entry.row_limit``: the most ``max8``
+    reads).  ``transform()`` asks it before any tile search, since cutting
+    a row changes the graph the search sees."""
     row_bytes = node.args[0].value.dtype.itemsize
     if node.target in SOFTMAX_OPS:
         row_bytes += node.value.dtype.itemsize + FLOAT32.itemsize
-    return partition_bytes // (ROW_SLOTS * row_bytes)
+    if node.target in SELECTS:
+        row_bytes += FLOAT32.itemsize
+    longest = partition_bytes // (ROW_SLOTS * row_bytes)
+    entry = entry_of(node)
+    if entry is not None and entry.row_limit is not None:
+        longest = min(longest, entry.row_limit)
+    return longest
 
 
 def _row_chunk(node: Node, cols: int, longest: int) -> int:
@@ -1578,6 +1555,92 @@ def _softmax_in_chunks(node: Node, chunk: int, emit) -> Node:
     return result
 
 
+def _selects_largest_along_last(node: Node, rank: int) -> bool:
+    """Whether select ``node`` takes the largest of each row along the last
+    dim of its input of ``rank`` dims, a ``max`` keeping that dim."""
+    if node.target is TOP_K:
+        dim = get_arg_value(node, 2, "dim", -1)
+        largest = get_arg_value(node, 3, "largest", True)
+        return largest and dim % rank == rank - 1
+    dim = get_arg_value(node, 1, "dim")
+    return get_arg_value(node, 2, "keepdim", False) and dim % rank == rank - 1
+
+
+def _select_in_chunks(model: GraphModule, node: Node, chunk: int, emit):
+    """Select ``node`` -- the ``k`` largest of each row of its input along
+    the last dim (a ``topk``, or a ``max`` keeping the dim, ``k`` 1) -- of
+    its row cut into chunks of ``chunk`` elements: each chunk's largest,
+    ``k`` and at least ``SELECTED_PER_CHUNK`` (``max8`` finds 8 a round
+    anyway), their positions moved by the chunk's first, then the ``k``
+    largest of the chunks' winners.  The winners lie a chunk to a row; at
+    least two a chunk make their regrouping into one row merge two dims,
+    which the kernel graph cannot fold into the select as a select along
+    another dim.  Each final value's position is picked from the winners'
+    by a one-hot sum in float32, exact below ``2**24``: ``sum_j (pick ==
+    j) * position_j``.
+
+    Returns:
+        ``(values, positions)``, nodes standing for the select's results.
+
+    Raises:
+        NotImplementedError: A chunk holds fewer than ``k`` elements, or
+            the chunks' winners make a row longer than a chunk.
+    """
+    source = node.args[0]
+    *lead, cols = source.shape
+    count = cols // chunk
+    k = node.args[1] if node.target is TOP_K else 1
+    kept = max(k, SELECTED_PER_CHUNK)
+    if kept > chunk or count * kept > chunk:
+        raise NotImplementedError(
+            f"{node.name}: a select of {k} of {cols} elements, whose chunks "
+            f"of {chunk} or their {count * kept} winners no select holds"
+        )
+
+    def select(value):
+        if node.target is TOP_K:
+            return emit(TOP_K, value, k, -1)
+        return emit(aten.max.dim, value, -1, True)
+
+    rows = emit(aten.reshape.default, source, [*lead, count, chunk])
+    found = emit(TOP_K, rows, kept, -1)
+    values = emit(operator.getitem, found, 0)
+    positions = emit(operator.getitem, found, 1)
+    graph = model.graph
+    with graph.inserting_before(node):
+        starts = create_getattr_from_value(
+            model,
+            graph,
+            f"{node.name}_chunk_starts",
+            (torch.arange(count) * chunk).view(count, 1),
+        )
+        levels = create_getattr_from_value(
+            model,
+            graph,
+            f"{node.name}_winner_levels",
+            torch.arange(count * kept, dtype=FLOAT32),
+        )
+    for constant in (starts, levels):
+        propagate_shape(constant, model)
+    positions = emit(aten.add.Tensor, positions, starts)
+    values = emit(aten.reshape.default, values, [*lead, count * kept])
+    positions = emit(aten.reshape.default, positions, [*lead, count * kept])
+    final = select(values)
+    picked = emit(operator.getitem, final, 1)
+    picked = emit(aten._to_copy.default, picked, dtype=FLOAT32)
+    hits = emit(
+        aten.eq.Tensor, emit(aten.unsqueeze.default, picked, -1), levels
+    )
+    hits = emit(aten._to_copy.default, hits, dtype=FLOAT32)
+    winners = emit(aten._to_copy.default, positions, dtype=FLOAT32)
+    weighted = emit(
+        aten.mul.Tensor, hits, emit(aten.unsqueeze.default, winners, -2)
+    )
+    chosen = emit(aten.sum.dim_IntList, weighted, [-1])
+    chosen = emit(aten._to_copy.default, chosen, dtype=torch.int64)
+    return emit(operator.getitem, final, 0), chosen
+
+
 def split_long_rows(model: GraphModule, partition_bytes: int) -> GraphModule:
     """Restate each reduction over the last dim (a sum, mean, max or min,
     ``CHUNKED_REDUCTIONS``) and each softmax or log-softmax whose rows are
@@ -1586,7 +1649,9 @@ def split_long_rows(model: GraphModule, partition_bytes: int) -> GraphModule:
     into equal chunks of at most that many (``_row_chunk``): a reduction
     reduces each chunk, then the chunks' results (``_reduce_in_chunks``);
     a softmax reads its row twice and writes it once
-    (``_softmax_in_chunks``).  A row op holds its row whole on its
+    (``_softmax_in_chunks``); a select of the largest along the last dim
+    selects in each chunk, then among the chunks' winners
+    (``_select_in_chunks``).  A row op holds its row whole on its
     partition, which a longer row outgrows."""
     graph = model.graph
     for node in list(graph.nodes):
@@ -1596,6 +1661,8 @@ def split_long_rows(model: GraphModule, partition_bytes: int) -> GraphModule:
             rewrite = _softmax_in_chunks
         elif node.target in CHUNKED_REDUCTIONS:
             rewrite = _reduce_in_chunks
+        elif node.target in SELECTS:
+            rewrite = functools.partial(_select_in_chunks, model)
         else:
             continue
         shape = tuple(node.args[0].shape)
@@ -1605,12 +1672,20 @@ def split_long_rows(model: GraphModule, partition_bytes: int) -> GraphModule:
             continue
         if node.target in SOFTMAX_OPS:
             last = node.args[1] % rank == rank - 1
+        elif node.target in SELECTS:
+            last = _selects_largest_along_last(node, rank)
         else:
             last = reduced_dims(node, rank) == [rank - 1]
         if not last:
             continue
         chunk = _row_chunk(node, shape[-1], longest)
         result = rewrite(node, chunk, _chunk_emitter(model, node))
+        if isinstance(result, tuple):
+            for user in list(node.users):
+                user.replace_all_uses_with(result[user.args[1]])
+                graph.erase_node(user)
+            graph.erase_node(node)
+            continue
         result.meta["dtype"] = node.meta.get("dtype")
         node.replace_all_uses_with(result)
         graph.erase_node(node)
@@ -1792,42 +1867,6 @@ def permutes_as_swaps(model: GraphModule) -> GraphModule:
     return model
 
 
-def drop_contiguous_clones(model: GraphModule) -> GraphModule:
-    """Read each ``clone`` of a computed value regrouped only by views
-    (``VIEW_OPS``) as that value: on chip every computed value is a fresh
-    contiguous buffer, and the graph is functional, so neither is written
-    after and the clone only copied the data (a lowered ``einsum``'s
-    ``contiguous()``).  A clone reading through a permute, an expand or a
-    slice stays (it lays the data out anew), and so does one of a model
-    input, a constant, a state buffer or an in-place write: a write to the
-    buffer after it would change what the clone holds."""
-    graph = model.graph
-    for clone in list(graph.nodes):
-        if clone.target is not aten.clone.default:
-            continue
-        if clone.kwargs.get("memory_format") not in (
-            None,
-            torch.contiguous_format,
-        ):
-            continue
-        source = clone.args[0]
-        root = source
-        while root.op == "call_function" and root.target in VIEW_OPS:
-            root = root.args[0]
-        if (
-            root.op != "call_function"
-            or root.target in SHAPE_OPS | DIM_OPS
-            or getattr(root.target, "_schema", None) is None
-            or root.target._schema.is_mutable
-        ):
-            continue
-        clone.replace_all_uses_with(source)
-        graph.erase_node(clone)
-    graph.lint()
-    model.recompile()
-    return model
-
-
 # The softmax ops ``fold_softmax_cats`` restates.
 SOFTMAXES = (aten.softmax.int, aten._softmax.default)
 
@@ -1843,7 +1882,7 @@ def _softmax_of_cat(cat: Node):
     dim, the second one column wide, a softmax over that dim reads it (or
     ``cat - amax(cat)``), and the softmax is read only through slices
     keeping the first piece's columns; else None (``fold_softmax_cats``)."""
-    pieces, dim = cat.args[0], cat.args[1] if len(cat.args) > 1 else 0
+    pieces, dim = cat.args[0], _cat_dim(cat)
     if len(pieces) != 2 or not _last_dim(cat, dim):
         return None
     if pieces[1].value.shape[-1] != 1:
@@ -1945,7 +1984,7 @@ def _cat_pieces(node: Node) -> Optional[List[Node]]:
     by part); None for any other node."""
     width = node.value.shape[-1]
     if node.target is aten.cat.default:
-        dim = node.args[1] if len(node.args) > 1 else 0
+        dim = _cat_dim(node)
         return list(node.args[0]) if _last_dim(node, dim) else None
     spans = []
     while node.target is aten.slice_scatter.default:
@@ -2136,26 +2175,23 @@ def transform_layouts(
     model: GraphModule, kmajor: bool, partition_bytes: int
 ) -> GraphModule:
     """Trainium's ``Backend.transform``: its float64 constants stored as
-    float32, a clone of a contiguous computed value read as that value, a select
-    by a constant condition folded to its side, a pad moved below the quantize
-    reading it, a softmax over a cat read back on its first piece restated
-    without the cat, a decode step's matmul by a transposed joined key a sum
-    over its pieces, a cast of an integer tensor read only by GEMMs a product by
-    one, its reductions and softmaxes over rows longer than a partition of
-    ``partition_bytes`` holds over chunks of them (``split_long_rows``), every
-    reduction keeping its reduced dims, no grouped conv but depthwise ones,
-    every dense ``conv1d`` a ``conv2d`` of one row, every conv whose windows
-    tile its input a GEMM, every mean of a map over its positions a global
-    average pool, a stem's kernel rows folded onto its channels, every dense
-    conv's weight contraction-major, then, given ``kmajor``
+    float32, a pad moved below the quantize reading it, a softmax over a
+    cat read back on its first piece restated without the cat, a decode
+    step's matmul by a transposed joined key a sum over its pieces, a cast
+    of an integer tensor read only by GEMMs a product by one, its
+    reductions and softmaxes over rows longer than a partition of
+    ``partition_bytes`` holds over chunks of them (``split_long_rows``),
+    every reduction keeping its reduced dims, no grouped conv but depthwise
+    ones, every dense ``conv1d`` a ``conv2d`` of one row, every conv whose
+    windows tile its input a GEMM, every mean of a map over its positions a
+    global average pool, a stem's kernel rows folded onto its channels,
+    every dense conv's weight contraction-major, then, given ``kmajor``
     (``TrainiumConfig.kmajor_activations``), the activations K-major
     (``normalize_activation_layout``), each permute swapping two groups of
-    dims a swap of the last two (``permutes_as_swaps``), and each one-element
-    floating constant's value recorded for its readers to take as an
-    immediate (``mark_immediates``)."""
+    dims a swap of the last two (``permutes_as_swaps``), and each
+    one-element floating constant's value recorded for its readers to take
+    as an immediate (``mark_immediates``)."""
     float64_as_float32(model)
-    drop_contiguous_clones(model)
-    fold_constant_selects(model)
     pads_after_quantizes(model)
     fold_softmax_cats(model)
     split_matmuls_over_cats(model)

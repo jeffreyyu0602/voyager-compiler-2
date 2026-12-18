@@ -19,10 +19,12 @@ from torch.utils._pytree import tree_flatten
 from voyager_compiler.codegen import (
     decompose_unsupported_ops,
     deduplicate_nodes,
+    drop_contiguous_clones,
     drop_empty_cat_operands,
     eliminate_reshape_with_no_effect,
     flatten_nested_cats,
     fold_constant_generators,
+    fold_constant_selects,
     fold_spmm_into_gemms,
     functionalize_buffer_writes,
     fuse_kernels,
@@ -255,8 +257,13 @@ def transform(
     gemv_weight = GemmLayout.parse(gemv_layout).weight
     normalize_gemm_weight_layout(model, gemm.weight, gemv_weight)
 
-    if backend is not None and backend.transform is not None:
-        backend.transform(model)
+    if backend is not None:
+        # Exact on any target: a computed value is a fresh buffer, and a
+        # select by a constant condition picks one side.
+        drop_contiguous_clones(model)
+        fold_constant_selects(model)
+        if backend.transform is not None:
+            backend.transform(model)
 
     return model
 

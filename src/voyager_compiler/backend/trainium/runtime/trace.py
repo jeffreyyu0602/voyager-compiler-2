@@ -32,6 +32,9 @@ from neuronx_distributed_inference.models.layer_boundary_marker import (
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+# The module beside this script, which runs by path.
+from weights import SINGLE_FILE, weight_files
+
 MARKERS = {"start": ModuleMarkerStartWrapper(), "end": ModuleMarkerEndWrapper()}
 
 # The torch type a kernel takes a weight of each IR type as (``check.py``).
@@ -161,17 +164,9 @@ def checkpoint_sources(params, model):
     ``model.layers.0.self_attn.q_proj.weight``, transposed); ``lm_head``
     is the input embedding in a checkpoint storing only that.
     """
-    path = snapshot_download(model, allow_patterns=["*.json"])
-    index = os.path.join(path, "model.safetensors.index.json")
-    if os.path.exists(index):
-        with open(index) as f:
-            files = json.load(f)["weight_map"]
-    else:
-        # An unsharded checkpoint is one file, with no index.
-        single = "model.safetensors"
-        path = snapshot_download(model, allow_patterns=[single])
-        with safe_open(os.path.join(path, single), "pt") as f:
-            files = dict.fromkeys(f.keys(), single)
+    # The index of a sharded checkpoint, or an unsharded one's one file.
+    path = snapshot_download(model, allow_patterns=["*.json", SINGLE_FILE])
+    files = weight_files(path)
     keys = {key.replace(".", "_"): key for key in files}
     # A checkpoint tying its output projection to the input embedding
     # stores only the embedding.

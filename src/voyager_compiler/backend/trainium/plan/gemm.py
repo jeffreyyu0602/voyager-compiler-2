@@ -74,6 +74,14 @@ from ..cost.gemm import (
     TRANSPOSES,
 )
 from .base import TrainiumPlanner, as_regions
+from .record import (
+    CROP,
+    STACK_PART,
+    STEPPED_EVICTION,
+    MatmulPlan,
+    MatmulRound,
+    StagedLoad,
+)
 from ..hardware import (
     ACCUMULATORS,
     ACTIVATION_LOAD,
@@ -90,7 +98,8 @@ from ..hardware import (
     extents,
     half_bank_blocks,
     op_engines,
-    SLICE_TO_END,
+    pass_ops,
+    pass_reads,
     psum_bytes,
     row_groups,
     row_step,
@@ -100,8 +109,8 @@ from ..hardware import (
     sums_rows,
 )
 from ..ops import RMS_NORM_KMAJOR
-from .chunks import F32, chain_ops, chain_tiles, scratch_regions
-from .vector import row_major
+from .chunks import F32, chain_tiles, scratch_regions
+from .vector import plain_move, row_major
 
 _SCALE_KWARGS = ("input_scale", "weight_scale")
 # The role of each operand a load may transpose, by the matmul's operand.
@@ -174,37 +183,6 @@ def _feature_dim(gemm):
     """The dim of ``gemm``'s result that holds its output features: the
     last, or the second-last of one stored transposed."""
     return -2 if writes_transposed(gemm) else -1
-
-
-def _live_values(ops):
-    """The most values the writer holds at once in float32 slots running
-    ``ops`` as one chain (``KernelWriter._chain``): each computed value but
-    the last, from the instruction writing it to its last reader, its slot
-    taken before the instruction's operands are released."""
-    computing = [op for op in ops if computes(op)]
-    if len(computing) < 2:
-        return 0
-
-    def computed(op):
-        """The computed values ``op`` reads, through views."""
-        found = set()
-        for node in op.all_input_nodes:
-            while node in ops and not computes(node) and node.all_input_nodes:
-                node = node.all_input_nodes[0]
-            if node in computing:
-                found.add(node)
-        return found
-
-    last_read = {}
-    for position, op in enumerate(computing):
-        for value in computed(op):
-            last_read[value] = position
-    held, most = set(), 0
-    for position, op in enumerate(computing[:-1]):
-        most = max(most, len(held) + 1)
-        held.add(op)
-        held -= {v for v in computed(op) if last_read.get(v) == position}
-    return most
 
 
 def narrow_to_windows(kernel):
@@ -404,11 +382,7 @@ def row_reorder_load(move, kernel) -> bool:
     viewed = kernel.shapes[move.source]
     rank = len(viewed)
     order = move.permutation or tuple(range(rank))
-    if move.source_shape is not None:
-        return False
-    if move.region is not None and any(step != 1 for step in move.region[2]):
-        return False
-    if rank - 1 not in order[-2:] or move.repeat is not None:
+    if not plain_move(move) or rank - 1 not in order[-2:]:
         return False
     # A pad stays the prologue's op: a padded load would memset its whole
     # tile every step.
@@ -420,6 +394,170 @@ def row_reorder_load(move, kernel) -> bool:
     landed = tuple(window[d] for d in order)
     value = tuple(kernel.shapes[move.nodes[-1]])
     return landed[-2:] == value[-2:] and row_major(move.pieces, landed)
+
+
+def stack_spans(kernel, anchor):
+    """``(spans, extent)`` of the stack one after another whose parts the
+    ops behind ``anchor``, the kernel's matmul, read apart: each part's
+    ``(start, end)`` along the result's features, in order, its end clamped
+    to the features (torch allows a slice to end past its dim), and the
+    features; ``None`` unless two or more windows of the features
+    (``part_windows``) follow one another from the first feature to the
+    last.  The one reading of a stack's parts the planner, the cost and the
+    builder share."""
+    spans = _feature_windows(kernel, anchor)
+    extent = kernel.shapes[anchor][_feature_dim(anchor)]
+    starts = [start for start, _ in spans]
+    if (
+        len(spans) < 2
+        or starts != [0] + [end for _, end in spans[:-1]]
+        or spans[-1][1] != extent
+    ):
+        return None
+    return tuple(spans), extent
+
+
+def _feature_windows(kernel, anchor):
+    """``(start, end)`` of each window of the features of ``anchor``'s
+    result the kernel reads (``part_windows``), sorted, its end clamped to
+    the features."""
+    extent = kernel.shapes[anchor][_feature_dim(anchor)]
+    windows = []
+    for window in part_windows(kernel.ops):
+        if window.args[0] is not anchor:
+            continue
+        start = get_arg_value(window, 2, "start", 0) or 0
+        end = get_arg_value(window, 3, "end", None)
+        windows.append((start, extent if end is None else min(end, extent)))
+    return sorted(windows)
+
+
+def _matmul_rounds(passes):
+    """``(index, pass, matmul)`` of each pass of ``passes`` holding the
+    kernel's matmul, in order.
+
+    Raises:
+        ValueError: No pass holds one.
+    """
+    found = [
+        (index, kernel_pass, node)
+        for index, kernel_pass in enumerate(passes)
+        for node in pass_ops(kernel_pass)
+        if is_gemm_op(node)
+    ]
+    if not found:
+        raise ValueError("the pass list of a kernel around a matmul holds none")
+    return found
+
+
+def _keeps_sum(kernel_pass):
+    """Whether ``kernel_pass``, holding a matmul, writes its result back to
+    its ``RESULTS`` box, for a later round to add to."""
+    box = dict(kernel_pass.scratch)[RESULTS]
+    return any(
+        isinstance(entry, ScratchSpec) and entry == box
+        for entry in kernel_pass.out_specs
+    )
+
+
+def _running_sum(kernel_pass, anchor):
+    """The op of ``kernel_pass`` that adds the product of its matmul
+    ``anchor`` to the sum PSUM keeps, the pass reading its ``RESULTS``
+    box; ``None`` when the pass reads no sum."""
+    box = dict(kernel_pass.scratch)[RESULTS]
+    kept = {
+        placeholder
+        for placeholder, entry in pass_reads(kernel_pass).items()
+        if isinstance(entry, ScratchSpec) and entry == box
+    }
+    for user in anchor.users:
+        if user.target is ACCUMULATE and kept & set(user.all_input_nodes):
+            return user
+    return None
+
+
+def _operand_entries(kernel_pass, anchor):
+    """The ``in_specs`` entry each operand of ``kernel_pass``'s matmul
+    ``anchor`` reads, by role."""
+    read = pass_reads(kernel_pass)
+    operands = {
+        "x": anchor.args[0],
+        "w": anchor.args[1],
+        "bias": get_arg_value(anchor, 2, "bias", None),
+        "input_scale": anchor.kwargs.get("input_scale"),
+        "weight_scale": anchor.kwargs.get("weight_scale"),
+    }
+    return {
+        role: read[operand]
+        for role, operand in operands.items()
+        if operand in read
+    }
+
+
+def _staged_loads(kernel_pass, anchor):
+    """The ``StagedLoad`` of each operand of ``kernel_pass``'s matmul
+    ``anchor`` whose staging slots and PSUM box the planner gave the pass
+    (``_load_regions``)."""
+    regions = dict(kernel_pass.scratch)
+    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
+    found = []
+    for position, role in enumerate((ACTIVATION_LOAD, WEIGHT_LOAD)):
+        staging = regions.get(LOAD_STAGING[role])
+        if staging is None:
+            continue
+        operand = anchor.args[position]
+        while operand.op != "placeholder":
+            operand = operand.args[0]
+        spec = kernel_pass.in_specs[placeholders.index(operand)]
+        found.append(
+            StagedLoad(getattr(spec, "spec", spec), staging, regions[role])
+        )
+    return tuple(found)
+
+
+def _riding(kernel_pass, anchor):
+    """The ops of ``kernel_pass`` riding the result of its matmul
+    ``anchor`` out of PSUM: those behind the matmul, or behind the add to
+    the running sum when the pass has one."""
+    ops = pass_ops(kernel_pass)
+    head = _running_sum(kernel_pass, anchor) or anchor
+    return ops[ops.index(head) + 1 :]
+
+
+def _matmul_round(index, kernel_pass, anchor):
+    """The ``MatmulRound`` of ``kernel_pass``, at ``index``, holding the
+    matmul ``anchor``."""
+    head = _running_sum(kernel_pass, anchor)
+    position = {node: at for at, node in enumerate(kernel_pass.graph.nodes)}
+    return MatmulRound(
+        index=index,
+        anchor=position[anchor],
+        head=position[head or anchor],
+        accumulates=head is not None,
+        keeps=_keeps_sum(kernel_pass),
+        riding=tuple(position[op] for op in _riding(kernel_pass, anchor)),
+        operands=_operand_entries(kernel_pass, anchor),
+        staged_loads=_staged_loads(kernel_pass, anchor),
+    )
+
+
+def _evict_width(free, riding, cols):
+    """The columns of each slice evicted from a result ``cols`` wide: the
+    most, up to ``free`` (a PSUM bank of float32), that hold whole blocks
+    of the last dim each view of ``riding`` (the ops riding the eviction)
+    splits the result's last dim into, so each slice is a box of every
+    value they make; ``free`` when none splits it, or when a block is wider
+    than ``free``."""
+    block = 1
+    for op in riding:
+        if op_name(op) not in ("view", "reshape", "_unsafe_view"):
+            continue
+        inner = list(op.args[1])[-1]
+        if 0 < inner < cols and cols % inner == 0:
+            block = math.lcm(block, inner)
+    if block > free:
+        return free
+    return free // block * block
 
 
 class TrainiumMatrixPlanner(TrainiumPlanner):
@@ -546,6 +684,14 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             )
         self.batch_group = self._grouped_batch()
         self.tail_shares = self._tail_shares()
+        self.stack = stack_spans(kernel, anchor)
+        self.stack_windows = set()
+        if self.stack is not None:
+            self.stack_windows = {
+                window
+                for window in part_windows(kernel.ops)
+                if window.args[0] is anchor
+            }
 
     # ------------------------------------------------------------------
     # Reading the kernel
@@ -938,42 +1084,33 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             made |= set(kernel.values_of(op))
         return riding
 
+    @functools.cached_property
+    def slice_kinds(self):
+        """``TrainiumPlanner.slice_kinds``, and the windows of the matmul's
+        result: a part of a stacked linear's (``part_windows``), a crop
+        (``crop_windows``) and, for a GEMM's eviction alone, a stepped
+        window riding it (``bufferize.gemm._sliced``)."""
+        kinds = dict(super().slice_kinds)
+        ops = self.kernel.ops
+        kinds.update(dict.fromkeys(part_windows(ops), STACK_PART))
+        kinds.update(dict.fromkeys(crop_windows(ops), CROP))
+        # A conv's or a block GEMM's eviction reads no stepped window.
+        if type(self) is TrainiumMatrixPlanner:
+            kinds.update(
+                dict.fromkeys(
+                    (op for op in self.riding if _stepped_slice(op)),
+                    STEPPED_EVICTION,
+                )
+            )
+        return kinds
+
     def window_is_run(self, window):
         """``PassPlanner.window_is_run``: not a part of a stack one after
-        another (``_stack_windows``): a tile cutting the stack's features
+        another (``stack_windows``): a tile cutting the stack's features
         holds each part's share of them side by side
         (``bufferize.gemm.load_parts``), so a part returned bare is tiled
         as an op on it is, its share of each tile."""
-        return window not in self._stack_windows()
-
-    def _stack_windows(self):
-        """The windows of the matmul's result along its features that make
-        a stack one after another: two or more, read apart, following one
-        another from its first feature to its last; else none."""
-        anchor = getattr(self, "anchor", None)
-        if anchor is None:
-            return set()
-        windows = [
-            window
-            for window in part_windows(self.kernel.ops)
-            if window.args[0] is anchor
-        ]
-        extent = self.kernel.shapes[anchor][_feature_dim(anchor)]
-        spans = []
-        for window in windows:
-            end = get_arg_value(window, 3, "end", None)
-            if end is None or end >= SLICE_TO_END:
-                end = extent
-            spans.append((get_arg_value(window, 2, "start", 0) or 0, end))
-        spans.sort()
-        starts = [start for start, _ in spans]
-        if (
-            len(spans) < 2
-            or starts != [0] + [end for _, end in spans[:-1]]
-            or spans[-1][1] != extent
-        ):
-            return set()
-        return set(windows)
+        return window not in self.stack_windows
 
     def _refuse_parts_across_runs(self, tile):
         """Refuse a tiling of a stack one after another (a window of the
@@ -989,21 +1126,10 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         Raises:
             CannotFuse: Such a tiling.
         """
-        stated = [
-            (
-                get_arg_value(window, 2, "start", 0) or 0,
-                get_arg_value(window, 3, "end", None),
-            )
-            for window in part_windows(self.kernel.ops)
-            if window.args[0] is self.anchor
-        ]
-        if not stated:
+        windows = _feature_windows(self.kernel, self.anchor)
+        if not windows:
             return
         extent = self.kernel.shapes[self.anchor][_feature_dim(self.anchor)]
-        windows = sorted(
-            (start, extent if end is None else min(end, extent))
-            for start, end in stated
-        )
         rows = tile.sizes[self.n_axis]
         if rows == extent:
             shares = [end - start for start, end in windows]
@@ -1016,17 +1142,7 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
                     "weight read through moves",
                     not_built=True,
                 )
-            if any(end is None or end >= SLICE_TO_END for _, end in stated):
-                # The pass's slices then leave the stack's extent unstated
-                # (``hardware.stacked_parts``).
-                raise CannotFuse(
-                    "a stack one after another whose last part runs to its "
-                    "input's end, tiled over its features",
-                    not_built=True,
-                )
-            starts = [start for start, _ in windows]
-            covered = starts == [0] + [end for _, end in windows[:-1]]
-            if not covered or windows[-1][1] != extent:
+            if self.stack is None:
                 raise CannotFuse(
                     "a tile holding a share of windows of a matmul's "
                     "result that are no stack one after another",
@@ -1310,9 +1426,93 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             fixed[self._sum] = self._sum_box
         return fixed
 
+    def record(self, drafts, passes, tile):
+        """``TrainiumPlanner.record``, and the ``MatmulPlan`` of the matmul's
+        passes: each round's ops and operands as its pass names them, how
+        each operand lands, the stack, the crops and, for a GEMM, the
+        result tile and the eviction width."""
+        plan = super().record(drafts, passes, tile)
+        found = _matmul_rounds(passes)
+        rounds = tuple(
+            _matmul_round(index, kernel_pass, anchor)
+            for index, kernel_pass, anchor in found
+        )
+        _, finishing, _ = found[-1]
+        placed = {key for key, _ in finishing.scratch}
+        steps = [
+            value
+            for _, value, cond_fn in finishing.guards
+            if cond_fn is operator.eq
+        ]
+        transposes = TRANSPOSES in placed
+        result_tile = evict_width = None
+        views = ()
+        if not is_conv2d(self.anchor):
+            result_tile = self._result_tile(rounds[-1], transposes)
+            # Every round slices the result as the finishing one does, so
+            # each slice sums in the same PSUM bank.
+            riding = [
+                op
+                for _, kernel_pass, anchor in found
+                for op in _riding(kernel_pass, anchor)
+            ]
+            views = tuple(
+                tuple(op.args[1])
+                for op in riding
+                if op_name(op) in ("view", "reshape")
+            )
+            evict_width = _evict_width(
+                self.config.moving_free_max, riding, result_tile[-1]
+            )
+        # The finishing round's pass holds the ops riding the eviction, each
+        # under its kernel op's name.
+        position = {
+            node.name: at for at, node in enumerate(finishing.graph.nodes)
+        }
+        crops = {}
+        for crop in crop_windows(self.kernel.ops):
+            end = get_arg_value(crop, 3, "end", None)
+            if end is not None and crop.name in position:
+                crops[position[crop.name]] = end
+        matmul = MatmulPlan(
+            rounds=rounds,
+            reduction_steps=steps[0] + 1 if steps else 1,
+            transposes_activation=transposes,
+            stack=self.stack,
+            stack_windows=tuple(
+                sorted(
+                    position[window.name]
+                    for window in self.stack_windows
+                    if window.name in position
+                )
+            ),
+            crops=crops,
+            result_tile=result_tile,
+            evict_views=views,
+            evict_width=evict_width,
+        )
+        return replace(plan, matmul=matmul)
+
+    def _result_tile(self, finishing, transposes):
+        """The matmul's result tile as PSUM holds it, read off the operand
+        tiles of the ``finishing`` round: ``[rows, cols]`` behind the batch
+        dims, ``[cols, rows]`` when stored transposed; the rows the
+        activation's last dim when it lands K-major (``transposes`` false,
+        not MX), else its second-last."""
+        weight = finishing.operands["w"].tile_sizes
+        activation = finishing.operands["x"].tile_sizes
+        kmajor = not self.mx and not transposes
+        rows = activation[-1] if kmajor else activation[-2]
+        batch = (1,) * max(len(weight) - 2, len(activation) - 2)
+        cols = weight[-1]
+        if writes_transposed(self.anchor):
+            return batch + (cols, rows)
+        return batch + (rows, cols)
+
     def drafts(self, tile):
         self._refuse_row_broadcast_prologue(tile)
         self._refuse_parts_across_runs(tile)
+        self._refuse_activation_read_across_contraction(tile)
         k_dim = tile.grid_dims[self.k_axis]
         rounds = tile.grid[k_dim]
         last = (guard(k_dim, rounds - 1, operator.eq),) if rounds > 1 else ()
@@ -1359,6 +1559,33 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
                 self._round_draft(tile, between, regions, False, False)
             )
         return prologue + matmuls + [finish] + later
+
+    def _refuse_activation_read_across_contraction(self, tile):
+        """Refuse a ``tile`` cutting the contraction of a matmul storing its
+        result transposed (``"cx,ck->kx"``) when an op riding it reads the
+        matmul's own activation (``x + rot(x)``): the op reads it from the
+        activation's tile, a window of it per tile of the output features
+        (``bufferize.gemm.SliceTail``), which only a tile holding the whole
+        contraction has.
+
+        Raises:
+            CannotFuse: ``tile`` makes such a read.
+        """
+        if not writes_transposed(self.anchor):
+            return
+        kernel, activation = self.kernel, self.sources["x"]
+        reads = any(
+            kernel.input_reads.get(operand, operand) is activation
+            for op in self.riding
+            for operand in op.all_input_nodes
+        )
+        held = tile.sizes[self.k_axis] == tile.extents[self.k_axis]
+        if reads and not held:
+            raise CannotFuse(
+                "an op riding a matmul stored transposed reads its "
+                "activation under a tile cutting the contraction",
+                not_built=True,
+            )
 
     def _refuse_row_broadcast_prologue(self, tile):
         """Refuse a ``tile`` under which a prologue op reads a kernel input
@@ -1617,26 +1844,14 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
                 for op in self.riding
                 if computes(op)
             } or {1}
-        one_after_another = bool(self._stack_windows())
+        one_after_another = bool(self.stack_windows)
         evict = set()
         for width in extents(psum_cols, free):
             for share in shares:
                 cols = math.ceil(width * share)
                 if one_after_another:
                     cols = min(width, math.ceil(psum_cols * share))
-                evict |= chain_tiles(chain_ops(self.riding), cols)
-        # A chain holding more values at once than a pair of float32 slots
-        # (a value a later op reads again, ``rwkv7``'s value residual
-        # ``v + (v0 - v) * g``) takes a slot for each.
-        live = _live_values(self.riding)
-        evict = {
-            (
-                (kind, cols, dtype, max(slots, live), space)
-                if kind == "t"
-                else (kind, cols, dtype, slots, space)
-            )
-            for kind, cols, dtype, slots, space in evict
-        }
+                evict |= chain_tiles(self.riding, cols)
         ones = set()
         bias = self.sources.get("bias")
         if bias is not None:
@@ -1712,7 +1927,7 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
     def _load_regions(self, tile, regions, others):
         """The staging slots and the PSUM box of each operand a load
         transposes on TensorE, which the builder finds by their keys
-        (``hardware.staged_loads``).
+        (``MatmulRound.staged_loads``).
 
         Args:
             tile: The tiling.
