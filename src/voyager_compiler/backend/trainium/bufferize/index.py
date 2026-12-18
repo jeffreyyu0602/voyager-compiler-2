@@ -38,7 +38,7 @@ from ..plan.block_gemm import BLOCK_COUNT, BLOCK_EXPERT, BLOCK_ROWS
 from ..plan.index import INDEX, SHIFT
 from .gemm import build_gemm
 from ..tile_layouts import Split
-from ..forms import OP_CLASS, builds
+from ..forms import builds
 from .layouts import LAYOUT_META, instruction, stamp_plan_layouts
 
 voyager = torch.ops.voyager
@@ -62,7 +62,7 @@ def _count_from_end(positions, shift, rows):
     voyager.insert(wrapped, flat)
 
 
-@builds(OP_CLASS, "embedding", "index")
+@builds("embedding", "index")
 def build_gather(node, ctx):
     """Trainium's builder of a gather kernel: the shared loop over its one
     pass, written as the module docstring says; the positions tile laid
@@ -152,7 +152,7 @@ class BlockLoop(torch.nn.Module):
         return results[0]
 
 
-@builds(OP_CLASS, "block_gemm")
+@builds("block_gemm")
 def build_block_gemm(node, ctx):
     """Trainium's builder of a ``block_gemm`` kernel (module docstring):
     the product's GEMM as ``build_gemm`` writes it, inside ``BlockLoop``,

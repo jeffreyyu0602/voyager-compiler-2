@@ -92,7 +92,13 @@ from ..hardware import (
     run_groups,
 )
 from ..plan.chunks import group_regions
-from ..forms import ACTIVATION_REDUCE, OP_CLASS, TENSOR_SCALAR_REDUCE, builds
+from ..forms import (
+    ACTIVATION_REDUCE,
+    ALU_OPS,
+    TENSOR_SCALAR,
+    TENSOR_SCALAR_REDUCE,
+    builds,
+)
 from .layouts import instruction, stamp_plan_layouts
 
 voyager = torch.ops.voyager
@@ -1236,8 +1242,8 @@ class TensorTranspose:
             )
 
 
-# The Trainium op each two-result form a vector kernel's pass joins is
-# traced as (``FormPass``), by the form's name.
+# The Trainium op each two-result form is traced as (``FormPass``), by the
+# form's name.
 FORM_OPS = {
     ACTIVATION_REDUCE: torch.ops.trainium.exp_sum.default,
     TENSOR_SCALAR_REDUCE: torch.ops.trainium.scalar_reduce.default,
@@ -1245,16 +1251,16 @@ FORM_OPS = {
 
 
 class FormPass:
-    """A pass whose ops are one instruction of two results
-    (``KernelPlan.forms``): ``activation_reduce`` (``exp(x + column)`` and
-    each row's sum of it) or ``tensor_scalar_reduce`` (``x op constant``,
-    cast or not, and each row's max or sum of it).  It is traced as the one
-    Trainium op it is (``FORM_OPS``) under the form's instruction record
-    (``layouts.instruction``), its operands in the form's role order, so
-    the writer writes it as the form's instruction; each of the pass's ops
-    is recorded on a node of the trace (``pass_op_record``), the op on the
-    Trainium op, the stored value and the reduction each on an alias of
-    its result.
+    """A pass whose ops are one instruction (``KernelPlan.forms``):
+    ``tensor_scalar`` (``(x op0 column) op1 constant``), ``activation_reduce``
+    (``exp(x + column)`` and each row's sum of it) or ``tensor_scalar_reduce``
+    (``x op constant``, cast or not, and each row's max or sum of it).  It is
+    traced under the form's instruction record (``layouts.instruction``),
+    its operands in the form's role order, so the writer writes it by the
+    form's method: ``tensor_scalar`` as its two ops, a two-result form as the
+    one Trainium op it is (``FORM_OPS``), the stored value and the reduction
+    each on an alias of its result.  Each of the pass's ops is recorded on a
+    node of the trace (``pass_op_record``).
 
     Raises:
         NotImplementedError: An operand or a result of the form is read or
@@ -1263,97 +1269,104 @@ class FormPass:
 
     def __init__(self, kernel_pass, index, form):
         chain = [op for op in pass_ops(kernel_pass) if not is_nop(op)]
-        first, value, reduction = chain[0], chain[-2], chain[-1]
+        first, last = chain[0], chain[-1]
+        results = [last] if form == TENSOR_SCALAR else [chain[-2], last]
         reads = pass_reads(kernel_pass)
         output = next(n for n in kernel_pass.graph.nodes if n.op == "output")
         returned = output.args[0]
         if not isinstance(returned, (list, tuple)):
             returned = [returned]
         written = dict(zip(returned, kernel_pass.out_specs))
-        if first.args[0] not in reads or not {value, reduction} <= set(written):
+        if first.args[0] not in reads or not set(results) <= set(written):
             raise NotImplementedError(
                 f"{first.name}: a {form} reading or writing through a view"
             )
         self.data = reads[first.args[0]]
-        self.value, self.reduced = written[value], written[reduction]
-        dtype = window_of(self.value)[0].dtype
-        self.op = FORM_OPS[form]
-        if form == ACTIVATION_REDUCE:
+        self.results = [written[op] for op in results]
+        self.form, self.column = form, None
+        if form != TENSOR_SCALAR_REDUCE:
             self.column = reads[first.args[1]]
+        if form == TENSOR_SCALAR:
+            self.ops = (first.target, last.target)
+            operand = last.args[1]
+            self.params = {
+                "op0": ALU_OPS[op_name(first)],
+                "op1": ALU_OPS[op_name(last)],
+                "operand1": operand,
+            }
+            self.arguments = (operand,)
+        elif form == ACTIVATION_REDUCE:
+            dtype = window_of(self.results[0])[0].dtype
+            self.ops = (FORM_OPS[form],)
             self.arguments = (1.0, dtype)
-            self.params = {"func": op_name(value), "scale": 1.0}
+            self.params = {"func": op_name(results[0]), "scale": 1.0}
         else:
-            self.column = None
+            dtype = window_of(self.results[0])[0].dtype
+            self.ops = (FORM_OPS[form],)
             operand = first.args[1]
-            self.arguments = (
-                op_name(first),
-                operand,
-                dtype,
-                op_name(reduction),
-            )
+            self.arguments = (op_name(first), operand, dtype, op_name(last))
             self.params = {
                 "op0": op_name(first),
                 "operand0": operand,
-                "reduce_op": op_name(reduction),
+                "reduce_op": op_name(last),
             }
-        self.form = form
         self.records = [
             pass_op_record(index, op.name, op.meta.get("dtype"))
-            for op in (first, value, reduction)
+            for op in (first, *results)
         ]
 
     def run(self, grid_index, tiles):
         """One step of the pass, its tiles by buffer name."""
-        data = _entry_tile(self.data, tiles, grid_index)
-        operands = [data]
+        operands = [_entry_tile(self.data, tiles, grid_index)]
         if self.column is not None:
             operands.append(_entry_tile(self.column, tiles, grid_index))
-        made, value, reduced = self.records
-        with fx_traceback.annotate(made), instruction(self.form, **self.params):
-            results = self.op(*operands, *self.arguments)
+        dsts = [_entry_tile(r, tiles, grid_index) for r in self.results]
+        made, *kept = self.records
+        with instruction(self.form, **self.params):
+            if self.form == TENSOR_SCALAR:
+                first, last = self.ops
+                with fx_traceback.annotate(made):
+                    value = first(*operands)
+                with fx_traceback.annotate(kept[0]):
+                    value = last(value, *self.arguments)
+                voyager.insert(value, dsts[0])
+                return
+            (op,) = self.ops
+            with fx_traceback.annotate(made):
+                results = op(*operands, *self.arguments)
         # Each result's op of the pass is recorded on an alias of it: the
         # trace makes the results' getitems as it calls the op.
-        with fx_traceback.annotate(value):
-            stored = torch.ops.aten.alias.default(results[0])
-        with fx_traceback.annotate(reduced):
-            total = torch.ops.aten.alias.default(results[1])
-        voyager.insert(stored, _entry_tile(self.value, tiles, grid_index))
-        voyager.insert(total, _entry_tile(self.reduced, tiles, grid_index))
+        for result, record, dst in zip(results, kept, dsts):
+            with fx_traceback.annotate(record):
+                voyager.insert(torch.ops.aten.alias.default(result), dst)
 
 
-def form_passes(plan):
-    """``KernelExtension.runs`` of the passes of ``plan`` whose ops are one
-    instruction of two results (``FormPass``), by position."""
-    return {
-        position: FormPass(kernel_pass, position, form).run
-        for position, (kernel_pass, form) in enumerate(
-            zip(plan.passes, plan.forms)
-        )
-        if form in FORM_OPS
-    }
-
-
-def tensor_transposes(passes, grid):
-    """``KernelExtension.runs`` of the passes of ``passes`` TensorE
-    transposes a tile in (``TensorTranspose``), by position, for a kernel
-    swept over ``grid``."""
-    return {
-        position: TensorTranspose(kernel_pass, position, grid).run
-        for position, kernel_pass in enumerate(passes)
+def pass_runs(plan):
+    """``KernelExtension.runs`` every Trainium builder installs for the
+    passes of ``plan`` it writes as its hardware runs them, by position: a
+    transpose on TensorE (``TensorTranspose``) and a pass that is one
+    instruction (``FormPass``)."""
+    runs = {
+        position: TensorTranspose(kernel_pass, position, plan.grid).run
+        for position, kernel_pass in enumerate(plan.passes)
         if STAGED_TRANSPOSES in dict(kernel_pass.scratch)
     }
+    for position, (kernel_pass, form) in enumerate(
+        zip(plan.passes, plan.forms)
+    ):
+        if form is not None:
+            runs[position] = FormPass(kernel_pass, position, form).run
+    return runs
 
 
 def build_vector(node, ctx):
     """Trainium's builder of a kernel of vector ops or one a pool opens:
-    the shared loop over its pass list, a transpose on TensorE written as
-    ``TensorTranspose`` writes it, a pass of one instruction of two results
-    as ``FormPass`` does, each buffer laid out as the fit decided
+    the shared loop over its pass list, the passes ``pass_runs`` writes as
+    it writes them, each buffer laid out as the fit decided
     (``KernelPlan.layouts``)."""
     result = node.meta["tile_result"]
     plan = result.placement.plan
-    runs = tensor_transposes(result.passes, result.grid)
-    runs.update(form_passes(plan))
+    runs = pass_runs(plan)
     gm = build_kernel(node, ctx, extension=KernelExtension(runs=runs))
     return stamp_plan_layouts(gm, plan)
 
@@ -1416,7 +1429,6 @@ def cropped_stores(passes, grid):
 
 
 @builds(
-    OP_CLASS,
     "linear",
     "matmul",
     "conv2d",
@@ -1427,7 +1439,7 @@ def cropped_stores(passes, grid):
 def build_gemm(node, ctx, extension=None):
     """Trainium's builder of a kernel around a matmul: the shared loop over
     its pass list, each pass holding the matmul written as ``GemmSteps``
-    writes it and a transpose on TensorE as ``TensorTranspose`` does, an
+    writes it and the passes ``pass_runs`` writes as it writes them, an
     operand TensorE transposes as it loads loaded by ``load_transposed``
     (``MatmulRound.staged_loads``), each buffer laid out as the fit decided
     (``KernelPlan.layouts``).
@@ -1450,7 +1462,7 @@ def build_gemm(node, ctx, extension=None):
     from .conv import ConvSteps
 
     matmul = result.placement.plan.matmul
-    runs = tensor_transposes(passes, grid)
+    runs = pass_runs(result.placement.plan)
     loads = {}
     for matmul_round in matmul.rounds:
         kernel_pass = passes[matmul_round.index]

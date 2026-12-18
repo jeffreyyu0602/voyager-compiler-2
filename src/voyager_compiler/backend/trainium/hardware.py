@@ -12,6 +12,7 @@ import math
 import operator
 from dataclasses import dataclass, field
 
+import numpy as np
 import torch
 
 from voyager_compiler.codegen.node_info import (
@@ -46,15 +47,19 @@ from voyager_compiler.codegen.tiling import (
     window_of,
 )
 from voyager_compiler.ops import is_conv2d, is_gemm_op
+from voyager_compiler.quantization.dtypes import MinifloatDtype
 from voyager_compiler.shape_prop import get_arg_value, viewed_root
 
 from .forms import entry_of
 from .ops import BLOCK_GEMM, CONTRACTION_MAJOR_CONV, RMS_NORM_KMAJOR
 from .rewritten import rewrite_reason
-from .tile_layouts import Replicated, Split, Spread
+from .tile_layouts import REPLICATED, Replicated, Split, Spread
 
 # SBUF partitions: TensorE's rows, the same on every core.
 PARTITIONS = 128
+# The bytes an instruction's PSUM access starts on a multiple of
+# (neuronx-cc's verifier).
+PSUM_ALIGN = 4
 # The writes of a computed value into a window of a buffer, which
 # bufferization makes the computing kernel's store (``_scattered_into``),
 # and the ops making a buffer it may write into.
@@ -217,15 +222,51 @@ ACCUMULATORS = 4
 TRANSPOSE_TILES = 4
 
 
+def run_pieces(first, rows):
+    """``(start, count)`` of each ``dma_copy`` moving rows ``first`` to
+    ``first + rows`` of an on-chip tile: from the start of a block of 128
+    rows, its whole blocks in one and the rows after them in another; from
+    inside a block, one per block it touches.  The writer cuts a moved run
+    of rows so (``KernelWriter``), and the cost model counts its copies so
+    (``TrainiumModel.buffer_transfer``)."""
+    if first % PARTITIONS:
+        pieces = []
+        for start in range(rows):
+            if start == 0 or (first + start) % PARTITIONS == 0:
+                pieces.append([start, 0])
+            pieces[-1][1] += 1
+        return [tuple(piece) for piece in pieces]
+    whole = rows // PARTITIONS * PARTITIONS
+    return [
+        (start, count)
+        for start, count in ((0, whole), (whole, rows - whole))
+        if count
+    ]
+
+
+def psum_run_cols(rows, cols, bits):
+    """The elements a run of 128 rows of a PSUM slot of ``rows x cols``
+    elements of ``bits`` takes per partition: ``cols``, padded to a
+    ``PSUM_ALIGN`` boundary when the slot holds several runs, where an
+    instruction's PSUM access must start.  The planner (``psum_bytes``) and
+    the writer (``writer.Tile``) lay a slot out by it."""
+    if rows <= PARTITIONS:
+        return cols
+    align = max(1, PSUM_ALIGN // max(bits // 8, 1))
+    return math.ceil(cols / align) * align
+
+
 def psum_bytes(config, buffers):
     """PSUM bytes per partition ``buffers`` take, ``(shape, bits, slots)``
-    each: rows on the partitions, an element of under 16 bits two bytes
-    apart, as TensorE writes an 8-bit transpose."""
+    each: rows on the partitions, each run's columns as ``psum_run_cols``
+    lays them, an element of under 16 bits two bytes apart, as TensorE
+    writes an 8-bit transpose."""
     total = 0
     for shape, bits, slots in buffers:
         rows, cols = rows_cols(shape)
         blocks = math.ceil(rows / config.partitions)
-        total += slots * blocks * cols * max(bits, 16) // 8
+        run = psum_run_cols(rows, cols, bits)
+        total += slots * blocks * run * max(bits, 16) // 8
     return total
 
 
@@ -411,6 +452,31 @@ def pass_engines(targets):
 def extents(n, size):
     """The extents of ``n`` cut into pieces of at most ``size``."""
     return [min(size, n - start) for start in range(0, n, size)]
+
+
+def stored_fp8(stored):
+    """The 8-bit float format of a tensor stored as ``stored`` (its
+    ``meta["dtype"]``, a buffer's ``logical_dtype``), or ``None`` when it is
+    stored otherwise."""
+    if not isinstance(stored, str):
+        return None
+    fmt = MinifloatDtype.parse(stored)
+    return fmt if fmt is not None and fmt.bits == 8 else None
+
+
+def takes_double_row(operands):
+    """Whether TensorE's ``double_row`` mode multiplies a matmul's
+    ``operands``, ``(stored, layout)`` each -- how it is stored
+    (``stored_fp8``) and laid out (``tile_layouts``): both 8-bit floats, in
+    rows or ``Split``, neither copied onto more partitions nor cut across
+    them.  The cost model prices a matmul by it and the writer writes one
+    by it."""
+    return all(
+        stored_fp8(stored) is not None
+        and not isinstance(layout, (Replicated, Spread))
+        and layout != REPLICATED
+        for stored, layout in operands
+    )
 
 
 def pair_distance(steps):
@@ -651,10 +717,10 @@ def _is_part_window(op, gemm):
 
 
 def channel_layouts(passes):
-    """``{tile shape: lead}`` of the tiles of a kernel with pass list
-    ``passes`` that do not lie in rows (``rows_cols``) but with their first
-    ``lead`` dims on the partitions and the others flattened beside them
-    (``layouts.Split``):
+    """``{buffer name: Split(lead)}`` of the buffers of a kernel with pass
+    list ``passes`` whose tiles do not lie in rows (``rows_cols``) but with
+    their first ``lead`` dims on the partitions and the others flattened
+    beside them (``tile_layouts.Split``):
 
     - in a kernel of a conv2d (dense or depthwise) or a pool every 4-D
       tile, a feature map ``[batch, channels, rows, columns]`` or a
@@ -668,28 +734,29 @@ def channel_layouts(passes):
       along a new dim), each tile of that rank, the result's rows on the
       partitions and the rest beside them (``_widened_tiles``).
 
+    Each rule but the conv weight's names tile shapes and holds for every
+    buffer of the shape.
+
     Raises:
-        CannotFuse: A dense conv's weight tile has a feature map's shape,
-            or a per-channel operand is no kernel input tile of one dim:
-            forms the compiler does not build (``not_built``), which a
+        CannotFuse: A per-channel operand is no kernel input tile of one
+            dim: a form the compiler does not build (``not_built``), which a
             fusion trial or a tiling may reach.
     """
     ops = [op for kernel_pass in passes for op in pass_ops(kernel_pass)]
+    buffers = kernel_buffers(passes)
     layouts = {}
     if any(holds_channels_on_partitions(op) or is_conv2d(op) for op in ops):
-        for spec in kernel_buffers(passes):
+        for spec in buffers:
             shape = tuple(getattr(spec, "tile_sizes", ()) or ())
             if len(shape) == 4:
                 layouts[shape] = 2
-    weights = {}
+    weights = set()
     for kernel_pass in passes:
         read = pass_reads(kernel_pass)
         layouts.update(_widened_tiles(kernel_pass))
         for op in pass_ops(kernel_pass):
             if is_conv2d(op) and not is_depthwise(op):
-                spec = read.get(op.args[1])
-                shape = tuple(getattr(spec, "tile_sizes", ()) or ())
-                weights[shape] = spec
+                weights.add(window_of(read[op.args[1]])[0].name)
                 continue
             if is_depthwise(op):
                 columns = [get_arg_value(op, 2, "bias", None)]
@@ -712,20 +779,12 @@ def channel_layouts(passes):
                         not_built=True,
                     )
                 layouts[shape] = 1
-    for shape, spec in weights.items():
-        maps = [
-            other
-            for other in kernel_buffers(passes)
-            if other is not spec
-            and tuple(getattr(other, "tile_sizes", ()) or ()) == shape
-        ]
-        if maps:
-            raise CannotFuse(
-                f"a conv's weight tile of a feature map's shape {shape}",
-                not_built=True,
-            )
-        layouts[shape] = 1
-    return layouts
+    by_name = {
+        spec.name: Split(layouts[tuple(spec.tile_sizes)])
+        for spec in buffers
+        if tuple(spec.tile_sizes) in layouts
+    }
+    return by_name | dict.fromkeys(weights, Split(1))
 
 
 def tensor_operands(passes):
@@ -840,14 +899,37 @@ def copied_tiles(passes, spread_parts=None):
     return copies
 
 
-def layout_rows_cols(shape, layouts):
-    """A tile shape as ``(rows, cols)`` as it lies on chip: its first
-    ``lead`` dims on the partitions when ``layouts`` (``channel_layouts``)
-    names it, else in rows (``rows_cols``)."""
-    lead = layouts.get(tuple(shape))
-    if lead is None:
+def layout_rows_cols(spec, layouts):
+    """Buffer ``spec``'s tile as ``(rows, cols)`` as it lies on chip: its
+    first ``lead`` dims on the partitions when ``layouts`` (by buffer name,
+    ``channel_layouts`` or ``KernelPlan.layouts``) lays it ``Split``, else
+    in rows (``rows_cols``)."""
+    shape = tuple(spec.tile_sizes)
+    layout = layouts.get(spec.name)
+    if not isinstance(layout, Split):
         return rows_cols(shape)
-    return math.prod(shape[:lead]), math.prod(shape[lead:])
+    return math.prod(shape[: layout.lead]), math.prod(shape[layout.lead :])
+
+
+def on_reading_partitions(tile, out_tile):
+    """Whether each row of an operand's ``tile`` lies on the partition of
+    every row of the output tile ``out_tile`` of the vector op reading it, as
+    the writer lays it out: a tile of fewer rows than the partitions
+    the output takes copied onto each, row ``p % rows`` onto partition
+    ``p`` (the writer's ``REPLICATED`` layout), any other with row ``j`` on
+    partition ``j % 128``.  Only a tile broadcast along the output's rows
+    can miss."""
+    rows, out_rows = rows_cols(tile)[0], rows_cols(out_tile)[0]
+    if rows == 1 or rows >= out_rows:
+        return True
+    index = np.arange(rows).reshape(tile[:-1])
+    try:
+        reads = np.broadcast_to(index, out_tile[:-1]).ravel()
+    except ValueError:
+        # Rows regrouped past a broadcast: no partition holds them.
+        return False
+    partitions = np.arange(out_rows) % PARTITIONS
+    return np.array_equal(reads % PARTITIONS, partitions % rows)
 
 
 def row_partition(row, span=PARTITIONS):
@@ -1247,11 +1329,12 @@ def moved_bytes(moves, transfer):
 
 
 def block_sum_layouts(passes):
-    """``{slot shape: lead}`` of each loaded tile of ``passes`` a sum over
-    its second-last dim reads (``sums_blocks``): ``Split`` with that dim
-    and the last on the free axis, so VectorE adds its blocks of columns.
-    A tile the kernel computes stays in rows: such a sum of it reduces
-    groups of its rows (``KernelWriter.group_reduce``)."""
+    """``{buffer name: Split(lead)}`` of each buffer whose slot has the
+    shape of a loaded tile of ``passes`` a sum over its second-last dim
+    reads (``sums_blocks``): that dim and the last on the free axis, so
+    VectorE adds its blocks of columns.  A tile the kernel computes stays in
+    rows: such a sum of it reduces groups of its rows
+    (``KernelWriter.group_reduce``)."""
     layouts = {}
     for kernel_pass in passes:
         for op in pass_ops(kernel_pass):
@@ -1260,8 +1343,12 @@ def block_sum_layouts(passes):
                 continue
             sizes = getattr(source, "tile_sizes", None)
             if sizes is not None and sums_blocks(op, len(sizes)):
-                layouts[tuple(sizes)] = len(sizes) - 2
-    return layouts
+                layouts[tuple(sizes)] = Split(len(sizes) - 2)
+    return {
+        spec.name: layouts[tuple(spec.tile_sizes)]
+        for spec in kernel_buffers(passes)
+        if tuple(spec.tile_sizes) in layouts
+    }
 
 
 def buffer_layouts(passes, splits, spread_parts=None):
@@ -1271,8 +1358,7 @@ def buffer_layouts(passes, splits, spread_parts=None):
     and for the tiles of its rows and fewer columns (a cat's pieces along
     the last dim, cut so too), ``Replicated`` for one copied onto more
     partitions (``copied_tiles``); in any other kernel ``Replicated`` for a
-    copied one, and ``Split`` for one whose slot shape ``splits`` names
-    (``{shape: lead}``)."""
+    copied one, and the ``Split`` that ``splits`` names it by."""
     buffers = kernel_buffers(passes)
     regions = {
         spec.name for kernel_pass in passes for _, spec in kernel_pass.scratch
@@ -1301,12 +1387,12 @@ def buffer_layouts(passes, splits, spread_parts=None):
             layouts[spec.name] = Spread(spread_parts)
         elif shape in copies:
             layouts[spec.name] = Replicated(copies[shape])
-        if spread_parts is None and shape in splits:
-            layouts[spec.name] = Split(splits[shape])
+        if spread_parts is None and spec.name in splits:
+            layouts[spec.name] = splits[spec.name]
     return layouts
 
 
-def place(op_model, plan, parts=None, spread=False, splits=None):
+def place(op_model, plan, parts=None, spread=False):
     """The ``TrainiumPlacement`` of a kernel's buffers, as the pass list of
     its ``KernelPlan`` ``plan`` names them, carrying ``plan`` with each
     buffer's layout (``buffer_layouts``); or ``None`` when they do not fit
@@ -1331,12 +1417,10 @@ def place(op_model, plan, parts=None, spread=False, splits=None):
             (``TrainiumVector.row_parts``); ``None`` for rows on the
             partitions.
         spread: The tiles are cut across ``parts``.
-        splits: ``{slot shape: lead}`` of the tiles laid out ``Split``
-            (``buffer_layouts``); ``None`` for the kernel's channel
-            layouts (``channel_layouts``).
 
     A tile ``channel_layouts`` names lies with its channels on the
-    partitions.
+    partitions, and one ``block_sum_layouts`` names with its last two dims
+    on the free axis (both ``Split``).
     """
     model = op_model.model
     config = model.config
@@ -1390,8 +1474,8 @@ def place(op_model, plan, parts=None, spread=False, splits=None):
             count = moved_slots(spec)
         slots[spec.name] = count
         cut = spread and math.prod(shape) > 1
-        if shape in layouts:
-            rows, cols = layout_rows_cols(shape, layouts)
+        if spec.name in layouts:
+            rows, cols = layout_rows_cols(spec, layouts)
             needed += count * sbuf_bytes(rows, cols, spec_bits(spec), p)
         else:
             needed += count * model.buffer_sbuf(spec, mx, parts or 1, cut)
@@ -1401,8 +1485,7 @@ def place(op_model, plan, parts=None, spread=False, splits=None):
     if needed > config.usable_scratchpad_size:
         return op_model.refuse(SBUF_LIMIT)
     spread_parts = parts if spread else None
-    if splits is None:
-        splits = layouts
+    splits = layouts | block_sum_layouts(passes)
     return TrainiumPlacement(
         slots=slots,
         scratch=scratch,

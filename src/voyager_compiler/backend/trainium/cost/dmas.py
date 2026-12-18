@@ -9,8 +9,6 @@ entries ``TrainiumModel.sweep_ns`` prices: each store its own entry, at its
 own count, then the loads.
 """
 
-import math
-
 from voyager_compiler.codegen.node_info import kernel_inputs
 from voyager_compiler.codegen.tiling import (
     InputSpec,
@@ -23,13 +21,12 @@ from voyager_compiler.codegen.tiling import (
 from ..hardware import (
     IMMEDIATE,
     PARTITIONS,
-    channel_layouts,
-    copied_tiles,
     held_bits,
     moved_bytes,
     mx_tiles,
     transfer_bytes,
 )
+from ..tile_layouts import Replicated, Split, Spread
 
 
 def kernel_moves(passes, grid, slots):
@@ -76,44 +73,38 @@ def scalar_loads(node, passes):
     ]
 
 
-def kernel_transfer(model, planner, tiling, parts=None):
+def kernel_transfer(model, plan, shapes):
     """``transfer(spec, load)``: one transfer of a buffer the sweep of
-    ``tiling`` moves (``TrainiumModel.buffer_transfer``), a tile with its
-    channels on the partitions moved as ``channel_transfer`` says, a tile
-    read beside tiles of more rows copied onto their partitions
-    (``copied_tiles``).
+    ``plan`` moves (``TrainiumModel.buffer_transfer``), the buffer laid out
+    as the fit decided (``KernelPlan.layouts``): a ``Split`` tile moved as
+    ``channel_transfer`` says, a ``Replicated`` load copied onto its
+    partitions, a ``Spread`` tile cut across its partitions.
 
     Args:
         model: The ``TrainiumModel``.
-        planner: The kernel's planner.
-        tiling: The tiling.
-        parts: The partitions each tile of more than one element is cut
-            across (``TrainiumVectorPlanner.row_parts``), ``None`` for tiles
-            in rows.
+        plan: The kernel's ``KernelPlan`` (``TrainiumPlacement.plan``).
+        shapes: Each kernel input's untiled shape, by buffer name
+            (``TrainiumPlanner.kernel_shapes``).
     """
-    passes = planner(tiling)
-    layouts = channel_layouts(passes)
-    mx = mx_tiles(passes)
-    shapes = planner.kernel_shapes
-    copies = copied_tiles(passes, parts)
-    grid = planner.tile(tiling).grid
+    mx = mx_tiles(plan.passes)
 
     def transfer(spec, load):
-        shape = tuple(spec.tile_sizes)
-        cut = parts if parts is not None and math.prod(shape) > 1 else None
+        layout = plan.layouts.get(spec.name)
         if not load:
-            if shape in layouts:
-                return model.channel_transfer(spec, layouts)
-            return model.buffer_transfer(spec, spec.shape, mx, load, spread=cut)
+            if isinstance(layout, Split):
+                return model.channel_transfer(spec, layout.lead)
+            spread = layout.parts if isinstance(layout, Spread) else None
+            return model.buffer_transfer(spec, spec.shape, mx, load, 1, spread)
         # A load that moves its input (named after the input and the moved
         # value) lands the tile of the moved value (``InputSpec.landed``),
         # read from the input as stored.
         full = shapes.get(spec.name) or shapes[spec.source]
-        if shape in layouts:
-            return model.channel_transfer(spec, layouts, full, grid)
-        copied = copies.get(shape, 1)
+        if isinstance(layout, Split):
+            return model.channel_transfer(spec, layout.lead, full, plan.grid)
+        copies = layout.parts if isinstance(layout, Replicated) else 1
+        spread = layout.parts if isinstance(layout, Spread) else None
         return model.buffer_transfer(
-            spec.landed or spec, full, mx, load, copied, cut, grid
+            spec.landed or spec, full, mx, load, copies, spread, plan.grid
         )
 
     return transfer

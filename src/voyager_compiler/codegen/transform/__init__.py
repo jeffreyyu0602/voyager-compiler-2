@@ -32,6 +32,7 @@ from voyager_compiler.codegen.transform.quant_folding import (
     split_kv_cache,
 )
 from voyager_compiler.codegen.transform.rewrites import (
+    clamp_slice_ends,
     deduplicate_nodes,
     drop_contiguous_clones,
     extract_input_preprocessor,
@@ -66,6 +67,7 @@ __all__ = [
     "RESULT",
     "STORED_AS",
     "constant_view",
+    "clamp_slice_ends",
     "drop_contiguous_clones",
     "fold_constant_selects",
     "decompose_unsupported_ops",

@@ -166,6 +166,25 @@ _WHERES = (
 )
 
 
+def clamp_slice_ends(model: GraphModule) -> GraphModule:
+    """Write each slice's end past its dim (which torch allows) as the dim's
+    size: the same window, so a pass reading a slice reads its true end."""
+    for node in model.graph.nodes:
+        if node.target is not torch.ops.aten.slice.Tensor:
+            continue
+        dim = get_arg_value(node, 1, "dim", 0)
+        end = get_arg_value(node, 3, "end", None)
+        size = node.args[0].shape[dim]
+        if not isinstance(end, int) or end <= size:
+            continue
+        if len(node.args) > 3:
+            node.update_arg(3, size)
+        else:
+            node.update_kwarg("end", size)
+    model.recompile()
+    return model
+
+
 def drop_contiguous_clones(model: GraphModule) -> GraphModule:
     """Read each ``clone`` of a computed value regrouped only by views
     (``_REGROUPING_VIEWS``) as that value: on a target every computed value

@@ -195,9 +195,10 @@ def positions_score(got, want, rows):
     its tile, so a wrong pick is not averaged away among other rows), the
     worst row's grade; a pick among tied scores scores 0.  The scores are
     those of the select of ``rows`` (from ``select_rows``) whose picks are
-    ``want`` row for row, each row's moved by one constant (a select of a
-    chunk of a longer row, its positions moved by the chunk's start);
-    ``inf`` when no select's picks are, or a pick lies outside its row."""
+    ``want`` row for row, or else of the first whose picks are ``want``'s
+    each row moved by one constant (a select of a chunk of a longer row, its
+    positions moved by the chunk's start); ``inf`` when no select's picks
+    are, or a pick lies outside its row."""
     want = want.long()
     width = want.shape[-1] if want.dim() else 1
     got = to_torch(got) if not isinstance(got, torch.Tensor) else got
@@ -206,9 +207,12 @@ def positions_score(got, want, rows):
     differ = (got != want).any(1)
     if not differ.any():
         return 0.0
+    candidates = [(s, picks.long().reshape(-1, width)) for s, picks in rows]
+    # An exact match first: with one pick a row, every select's picks equal
+    # ``want`` up to a shift.
+    candidates.sort(key=lambda pair: not torch.equal(pair[1], want))
     scores = None
-    for row_scores, picks in rows:
-        picks = picks.long().reshape(-1, width)
+    for row_scores, picks in candidates:
         if picks.shape != want.shape:
             continue
         moved = want - picks

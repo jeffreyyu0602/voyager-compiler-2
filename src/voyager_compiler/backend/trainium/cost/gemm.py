@@ -44,6 +44,7 @@ from voyager_compiler.codegen.tiling import (
     guarded_steps,
     kernel_buffers,
     matrix_layer,
+    window_of,
 )
 from voyager_compiler.codegen.aten_classifier import is_elementwise_op
 from voyager_compiler.ops import is_conv2d, is_gemm_op
@@ -61,6 +62,7 @@ from ..hardware import (
     mx_tiles,
     output_slices,
     pair_distance,
+    takes_double_row,
     pass_engines,
     pass_ops,
     place,
@@ -77,6 +79,7 @@ from .dmas import (
     sweep_dmas,
 )
 from .vector import rms_norm_kmajor_busy
+from ..forms import FORM_ENGINES
 
 # The buffers the matmul's pass names beside its operands, by the key
 # Trainium's GEMM builder reads them under (``Pass.scratch``): the slices'
@@ -275,18 +278,40 @@ def gemm_step_busy(
     return busy
 
 
-def tail_passes(ops, shares):
-    """``(engine, share)`` of each pass the arithmetic of ``ops`` -- ops of
-    a pass list behind its matmul, in order -- makes over the output tile
-    (``pass_engines``), ``share`` the elements its instructions run on per
-    element of the matmul's result (``TrainiumMatrixPlanner.tail_shares``,
-    by op name in ``shares``); an op a pass restates under another name
-    (a copy the pass list makes) runs on the whole tile."""
-    return [
-        (engine, shares.get(op.name, 1.0))
-        for op in ops
-        for engine in pass_engines([op.target])
+def tail_passes(plan, shares):
+    """``(engine, share)`` of each pass the arithmetic behind a kernel's
+    matmul makes over the output tile, in order: the ops riding its result
+    (``riding_ops``) and those of the passes after its finishing round's,
+    each op's passes (``pass_engines``), but a pass whose ops are one
+    instruction (``KernelPlan.forms``) one pass of its engine.  ``share`` is
+    the elements its instructions run on per element of the matmul's result
+    (``TrainiumMatrixPlanner.tail_shares``, by op name in ``shares``, an
+    instruction's by its first op's); an op a pass restates under another
+    name (a copy the pass list makes) runs on the whole tile.
+
+    Args:
+        plan: The kernel's ``KernelPlan``.
+        shares: The shares by op name.
+    """
+    index = plan.matmul.finishing.index
+    passes = [(riding_ops(plan), None)] + [
+        (pass_ops(kernel_pass), form)
+        for kernel_pass, form in zip(
+            plan.passes[index + 1 :], plan.forms[index + 1 :]
+        )
     ]
+    found = []
+    for ops, form in passes:
+        ops = [op for op in ops if computes(op)]
+        if form is not None:
+            found.append((FORM_ENGINES[form], shares.get(ops[0].name, 1.0)))
+            continue
+        found += [
+            (engine, shares.get(op.name, 1.0))
+            for op in ops
+            for engine in pass_engines([op.target])
+        ]
+    return found
 
 
 def kmajor_norm_busy(model, kernel_pass):
@@ -392,7 +417,11 @@ class TrainiumMatmul(OpModel):
         if matmul.transposes_activation:
             act_step = min(PARTITIONS, rows)
         distance = None
-        if max(bits[:2]) <= 8:
+        operands = [window_of(entries[role])[0] for role in ("x", "w")]
+        if takes_double_row(
+            (spec.logical_dtype, plan.layouts.get(spec.name))
+            for spec in operands
+        ):
             distance = pair_distance((act_step, cols))
         # A load TensorE transposes is priced on its own below, as often as
         # the operand loads; the matmul reads it contraction-major.
@@ -407,11 +436,19 @@ class TrainiumMatmul(OpModel):
         # The passes ahead of the matmul's, each on its share of the steps:
         # every step for the prologue, fewer for a chain beside it.
         shares = [guarded_steps(p.guards, tile.grid) / steps for p in passes]
+        # A pass whose ops are one instruction (``KernelPlan.forms``) is
+        # one pass of its engine.
         ahead = [
             (engine, shares[position])
-            for position, p in enumerate(passes[:opening])
-            for engine in pass_engines(
-                op.target for op in pass_ops(p) if computes(op)
+            for position, (p, form) in enumerate(
+                zip(passes[:opening], plan.forms)
+            )
+            for engine in (
+                [FORM_ENGINES[form]]
+                if form is not None
+                else pass_engines(
+                    op.target for op in pass_ops(p) if computes(op)
+                )
             )
         ]
         behind = [
@@ -421,7 +458,7 @@ class TrainiumMatmul(OpModel):
             if computes(op)
         ]
         num_k = matmul.reduction_steps
-        transfer = self.transfer(tiling)
+        transfer = self.transfer(plan)
         stores = sum(
             buffer_transfers(spec, tile.grid)
             * store_copies(transfer(spec, False))
@@ -435,7 +472,7 @@ class TrainiumMatmul(OpModel):
             cols,
             bits,
             weight_k_major,
-            tail_engines=tail_passes(behind, planner.tail_shares),
+            tail_engines=tail_passes(plan, planner.tail_shares),
             tail_quantizes_mx=any(op.target is QUANTIZE_MX for op in behind),
             num_k=num_k,
             mx=self.mx,
@@ -491,7 +528,6 @@ class TrainiumMatmul(OpModel):
         (kernel_h, kernel_w), (stride_h, stride_w), padding, dilation = (
             planner.geometry
         )
-        index = matmul.finishing.index
         entries = matmul.finishing.operands
         act_bits = spec_bits(entries["x"])
         width = max(act_bits, spec_bits(entries["w"]))
@@ -512,19 +548,12 @@ class TrainiumMatmul(OpModel):
             )
         busy["tensor"] = chunks * cycles / config.frequency
         num_k = matmul.reduction_steps
-        riding = riding_ops(plan)
-        behind = [
-            op
-            for op in riding
-            + [op for p in passes[index + 1 :] for op in pass_ops(p)]
-            if computes(op)
-        ]
-        if not any(computes(op) for op in riding):
+        if not any(computes(op) for op in riding_ops(plan)):
             busy["vector"] += chunks * sum(
                 model.engine_ns("vector", width, 32) / num_k for width in widths
             )
         # The ops behind evict each slice as it lands.
-        tail = [(e, 1.0, 32) for e in pass_engines(op.target for op in behind)]
+        tail = [(e, 1.0, 32) for e, _ in tail_passes(plan, {})]
         for width in widths:
             for engine, ns in model.passes_busy(tail, features, width).items():
                 busy[engine] += ns / num_k
@@ -539,7 +568,7 @@ class TrainiumMatmul(OpModel):
             for spec in kernel_buffers(passes)
             if isinstance(spec, OutputSpec)
         ]
-        transfer = self.transfer(tiling)
+        transfer = self.transfer(plan)
         stores = sum(
             buffer_transfers(spec, tile.grid)
             * store_copies(transfer(spec, False))
@@ -561,17 +590,17 @@ class TrainiumMatmul(OpModel):
         grid = planner.tile(tiling).grid
         return kernel_moves(planner(tiling), grid, slots)
 
-    def transfer(self, tiling):
-        """``transfer(spec, load)`` of the sweep of ``tiling``
+    def transfer(self, plan):
+        """``transfer(spec, load)`` of the sweep of ``plan``
         (``kernel_transfer``)."""
-        return kernel_transfer(self.model, self.make_passes, tiling)
+        return kernel_transfer(self.model, plan, self.make_passes.kernel_shapes)
 
-    def sweep_dmas(self, tiling, moves, passes):
-        """``sweep_dmas`` of the sweep of ``tiling``, ``moves`` its buffers'
-        transfers and ``passes`` its pass list: each store, each load, and
-        the kernel's one-element loads (``scalar_loads``)."""
-        scalars = scalar_loads(self.node, passes)
-        return sweep_dmas(self.model, moves, self.transfer(tiling), scalars)
+    def sweep_dmas(self, plan, moves):
+        """``sweep_dmas`` of the sweep of ``plan``, ``moves`` its buffers'
+        transfers: each store, each load, and the kernel's one-element loads
+        (``scalar_loads``)."""
+        scalars = scalar_loads(self.node, plan.passes)
+        return sweep_dmas(self.model, moves, self.transfer(plan), scalars)
 
 
 class TrainiumGemm(TrainiumMatmul):
@@ -646,9 +675,7 @@ class TrainiumGemm(TrainiumMatmul):
         moves = self.moves(mapping, placement.slots)
         steps = math.prod(self.make_passes.tile(mapping).grid)
         compute = max(self.step_busy(mapping, placement.plan).values())
-        dmas, stores, _, moved = self.sweep_dmas(
-            mapping, moves, placement.plan.passes
-        )
+        dmas, stores, _, moved = self.sweep_dmas(placement.plan, moves)
         latency = model.sweep_ns(
             dmas,
             steps,
@@ -697,7 +724,7 @@ class TrainiumGemv(TrainiumMatmul):
         mx = mx_tiles(passes)
         moves = self.moves(tiling, placement.slots)
         busy = self.step_busy(tiling, plan)
-        dmas, store_count, _, moved = self.sweep_dmas(tiling, moves, passes)
+        dmas, store_count, _, moved = self.sweep_dmas(plan, moves)
         # Each result's store is an entry, then one per load.
         loads = [spec for spec, _ in moves if isinstance(spec, InputSpec)]
         stores = [spec for spec, _ in moves if isinstance(spec, OutputSpec)]
@@ -733,7 +760,7 @@ class TrainiumGemv(TrainiumMatmul):
         behind = riding_ops(plan)
         behind += [op for p in passes[index + 1 :] for op in pass_ops(p)]
         behind = [op for op in behind if computes(op)]
-        tail_engines = tail_passes(behind, planner.tail_shares)
+        tail_engines = tail_passes(plan, planner.tail_shares)
         if tail_engines:
             tail = [(e, share, 32) for e, share in tail_engines]
             finish = max(model.passes_busy(tail, rows, cols).values())
@@ -826,7 +853,7 @@ class BlockLoop:
         """The HBM bytes a block's sweep under ``tiling`` moves of its
         expert's weights."""
         weight = self.make_passes.sources["w"].name
-        transfer = self.transfer(tiling)
+        transfer = self.transfer(placement.plan)
         return sum(
             count * transfer_bytes(transfer(spec, True))
             for spec, count in self.moves(tiling, placement.slots)

@@ -53,7 +53,6 @@ from ..hardware import (
 )
 from ..ops import RMS_NORM_KMAJOR
 from .base import OP_GROUP, TrainiumPlanner, as_regions
-from .record import INPUT_COLUMNS, STEPPED_WINDOW
 from .chunks import (
     F32,
     SCALAR_COLUMNS,
@@ -710,14 +709,14 @@ class TrainiumVectorPlanner(TrainiumPlanner):
         )
 
     @functools.cached_property
-    def slice_kinds(self):
-        """``TrainiumPlanner.slice_kinds``, and the windows a vector
+    def taken_slices(self):
+        """``TrainiumPlanner.taken_slices``, and the windows a vector
         instruction reads: a stepped slice of a value the kernel computes,
         along its last dim, read by ops that compute (``writer._windowed``),
         and a slice of the last dim of a kernel input the kernel also reads
         whole, a window of the input's tile's columns
         (``PassPlanner._read_input_slice``)."""
-        kinds = dict(super().slice_kinds)
+        taken = set(super().taken_slices)
         kernel = self.kernel
         slices = [op for op in kernel.ops if op_name(op) == "slice"]
 
@@ -735,7 +734,7 @@ class TrainiumVectorPlanner(TrainiumPlanner):
                 )
                 and op not in kernel.results
             ):
-                kinds[op] = STEPPED_WINDOW
+                taken.add(op)
         read_whole = {
             kernel.input_reads.get(placeholder, placeholder)
             for placeholder in kernel.inputs
@@ -747,8 +746,8 @@ class TrainiumVectorPlanner(TrainiumPlanner):
         for op in slices:
             source = kernel.input_reads.get(op.args[0], op.args[0])
             if source in read_whole and along_last_dim(op):
-                kinds[op] = INPUT_COLUMNS
-        return kinds
+                taken.add(op)
+        return taken
 
     def drafts(self, tile):
         """``instruction_drafts`` of the kernel's ops; a depthwise conv's

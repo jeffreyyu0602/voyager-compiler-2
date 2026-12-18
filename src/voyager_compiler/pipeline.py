@@ -17,6 +17,7 @@ from torch.fx import GraphModule
 from torch.utils._pytree import tree_flatten
 
 from voyager_compiler.codegen import (
+    clamp_slice_ends,
     decompose_unsupported_ops,
     deduplicate_nodes,
     drop_contiguous_clones,
@@ -258,8 +259,10 @@ def transform(
     normalize_gemm_weight_layout(model, gemm.weight, gemv_weight)
 
     if backend is not None:
-        # Exact on any target: a computed value is a fresh buffer, and a
-        # select by a constant condition picks one side.
+        # Exact on any target: a slice ends at its dim's end at the latest,
+        # a computed value is a fresh buffer, and a select by a constant
+        # condition picks one side.
+        clamp_slice_ends(model)
         drop_contiguous_clones(model)
         fold_constant_selects(model)
         if backend.transform is not None:

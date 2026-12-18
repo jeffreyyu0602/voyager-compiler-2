@@ -4,7 +4,7 @@ than work out again.
 
 The planner fills in the pass decisions (``TrainiumPlanner.plan``): each
 pass's instruction, the matmul's rounds, operands, staged loads, stack,
-crops and eviction width, and what each slice of the kernel is.  The fit
+crops and eviction width.  The fit
 (``hardware.place``) fills in each buffer's layout on the partitions.  The
 record rides on the placement (``TrainiumPlacement.plan``) from the search
 to the builders.
@@ -13,26 +13,12 @@ The record enters the key the bufferizer caches built kernels under, with
 every other field of the kernel's ``TileResult``, so it holds only values
 with a canonical form (no ``frozenset``, no object without fields) and
 names nothing a kernel's layer names: a pass's op is its position in the
-pass's graph, a kernel op its position among the kernel's ops, a buffer
-its pass-list name (which the key maps to its position), a form its name.
+pass's graph, a buffer its pass-list name (which the key maps to its
+position), a form its name.
 """
 
 from dataclasses import dataclass, field, replace
 from typing import Optional
-
-# What a slice of a kernel is, by the name of its op (``KernelPlan.slices``).
-# A window a kernel input's load lands (``PassPlanner.load_moves``).
-LOAD_MOVE = "load move"
-# One part of a stacked linear's result (``plan.gemm.part_windows``).
-STACK_PART = "stack part"
-# A crop of a matmul's result from its first column (``crop_windows``).
-CROP = "crop"
-# A stepped window of a matmul's result the eviction reads.
-STEPPED_EVICTION = "stepped eviction window"
-# A stepped window of a computed value a vector instruction reads.
-STEPPED_WINDOW = "stepped window"
-# A window of the columns of an input tile a vector kernel reads whole.
-INPUT_COLUMNS = "column window of an input tile"
 
 
 @dataclass(frozen=True)
@@ -142,9 +128,6 @@ class KernelPlan:
             when its ops are one instruction, else ``None``, by position.
         matmul: The ``MatmulPlan`` of a kernel around a matmul, else
             ``None``.
-        slices: Each slice of the kernel the passes hold or a load takes, by
-            its position among the kernel graph's nodes -> what it is
-            (``LOAD_MOVE``, ``STACK_PART``, ...).
         layouts: Each on-chip buffer laid out otherwise than in rows, by
             name -> its layout (``bufferize.layouts``); the fit fills it in.
     """
@@ -153,7 +136,6 @@ class KernelPlan:
     grid: tuple
     forms: tuple
     matmul: Optional[MatmulPlan] = None
-    slices: dict = field(default_factory=dict)
     layouts: dict = field(default_factory=dict)
 
     def with_layouts(self, layouts):
