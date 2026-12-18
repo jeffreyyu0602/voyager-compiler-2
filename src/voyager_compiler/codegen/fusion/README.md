@@ -259,7 +259,8 @@ may stack; any other dequantize stays whole.
   attention's store takes no move.
 - **On Voyager** a store (`voyager.async_store`) writes its tile, or a window
   of it, through a permutation of its block, priced as a plain store of the
-  bytes it moves. On Trainium the store moves nothing.
+  bytes it moves. **On Trainium** a store's DMA writes its tile through the
+  permutes behind it, priced by the copies its access pattern takes.
 
 **Moves read by several kernels**
 
@@ -706,8 +707,8 @@ original kernels by more than the tolerance is refused, so a chain of merges
 never adds up one tolerance each. A version one of whose kernels fits no tiling
 is left out.
 
-Trainium optimizes latency alone: a merge stands when the group is no slower
-than the kernels it merges and no slower than its original kernels.
+Both backends rank this way: latency first, DRAM bytes breaking ties within
+the tolerance.
 
 There are two modes:
 

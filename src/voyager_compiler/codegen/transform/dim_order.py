@@ -1019,7 +1019,11 @@ def reorder_stepped_reads(
                 tensor = id(fetch_attr(graph, node.target))
                 holders.setdefault(tensor, []).append(node)
     restated = _restate_pair_reads(graphs)
+    # A chain node another op still reads (a view a non-pair read takes)
+    # is not passed by: the group must visit that reader.
     passed = {node for _, read, chain in restated for node in chain}
+    while any(not set(node.users) <= passed for node in passed):
+        passed = {node for node in passed if set(node.users) <= passed}
     states, ordered = {}, set()
     tried = set()
     for graph in graphs:

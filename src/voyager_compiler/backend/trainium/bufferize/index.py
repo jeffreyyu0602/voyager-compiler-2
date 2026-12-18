@@ -33,18 +33,16 @@ from voyager_compiler.codegen.bufferize import (
 from voyager_compiler.codegen.node_info import kernel_inputs
 from voyager_compiler.codegen.tiling import InputSpec, MemoryLevel, OutputSpec
 
-from ..hardware import copied_tiles
 from ..ops import GATHER_LOAD, OFFSET_LOAD, SCATTER_STORE
 from ..plan.block_gemm import BLOCK_COUNT, BLOCK_EXPERT, BLOCK_ROWS
 from ..plan.index import INDEX, SHIFT
 from .gemm import build_gemm
-from .layouts import LAYOUT_META, Split, instruction, stamp_shared_layouts
+from ..tile_layouts import Split
+from ..forms import OP_CLASS, builds
+from .layouts import LAYOUT_META, instruction, stamp_plan_layouts
 
 voyager = torch.ops.voyager
 SRAM = int(MemoryLevel.SRAM)
-# The kernel inputs a block's product loads: its row tile from the input
-# ``x`` and its weight tile from the experts' weights.
-X, WEIGHT = "in0", "in1"
 
 
 def _count_from_end(positions, shift, rows):
@@ -53,7 +51,7 @@ def _count_from_end(positions, shift, rows):
     ``shift = (p < 0) * rows``, ``p += shift``, three VectorE
     instructions."""
     flat = positions.view(positions.numel(), 1)
-    with instruction("tensor_scalar", op0="less", operand0=0.0):
+    with instruction("tensor_scalar", op0="less", operand0=0):
         negative = (flat < 0).to(torch.float32)
     voyager.insert(negative, shift)
     with instruction("tensor_scalar", op0="multiply", operand0=float(rows)):
@@ -64,6 +62,7 @@ def _count_from_end(positions, shift, rows):
     voyager.insert(wrapped, flat)
 
 
+@builds(OP_CLASS, "embedding", "index")
 def build_gather(node, ctx):
     """Trainium's builder of a gather kernel: the shared loop over its one
     pass, written as the module docstring says; the positions tile laid
@@ -92,7 +91,7 @@ def build_gather(node, ctx):
             )
 
     gm = build_kernel(node, ctx, KernelExtension(runs={0: run}))
-    stamp_shared_layouts(gm, copied_tiles(result.passes))
+    stamp_plan_layouts(gm, result.placement.plan)
     return stamp_columns(gm, {tuple(positions.tile_sizes)})
 
 
@@ -153,6 +152,7 @@ class BlockLoop(torch.nn.Module):
         return results[0]
 
 
+@builds(OP_CLASS, "block_gemm")
 def build_block_gemm(node, ctx):
     """Trainium's builder of a ``block_gemm`` kernel (module docstring):
     the product's GEMM as ``build_gemm`` writes it, inside ``BlockLoop``,
@@ -187,10 +187,14 @@ def build_block_gemm(node, ctx):
     def scatter_rows(block, src, dst, offsets, **_):
         SCATTER_STORE(src, dst, list(offsets[1:]), block.block_rows)
 
+    # The block's product loads its row tile from the input ``x`` and its
+    # weight tile from the experts' weights.
+    operands = result.placement.plan.matmul.finishing.operands
+    rows, weight = operands["x"].name, operands["w"].name
     extension = KernelExtension(
         buffers=tuple(tables.values()),
         wrapper=wrapper,
-        loads={X: (gather_rows, owner), WEIGHT: (expert_weights, owner)},
+        loads={rows: (gather_rows, owner), weight: (expert_weights, owner)},
         stores={out.name: (scatter_rows, owner)},
     )
     gm = build_gemm(node, ctx, extension)

@@ -18,7 +18,6 @@ the weight is stationary and the activation moves.  An MX GEMM step runs one
 """
 
 import math
-import operator
 from collections import Counter
 from dataclasses import replace
 
@@ -41,31 +40,24 @@ from voyager_compiler.codegen.tiling import (
     MatrixLayer,
     OpModel,
     OutputSpec,
-    ScratchSpec,
     buffer_transfers,
     guarded_steps,
     kernel_buffers,
     matrix_layer,
-    slotted_transfers,
 )
 from voyager_compiler.codegen.aten_classifier import is_elementwise_op
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value
 
 from ..hardware import (
-    ACTIVATION_LOAD,
     MX_GEMMS,
     MX_PACK,
     PARTITIONS,
     QUANTIZE_MX,
-    WEIGHT_LOAD,
-    channel_layouts,
-    copied_tiles,
     computes,
     contraction_runs,
     extents,
     half_bank_blocks,
-    moved_bytes,
     mx_tiles,
     output_slices,
     pair_distance,
@@ -77,6 +69,13 @@ from ..hardware import (
     transfer_bytes,
 )
 from ..ops import RMS_NORM_KMAJOR, SDPA_KMAJOR
+from .dmas import (
+    kernel_moves,
+    kernel_transfer,
+    scalar_loads,
+    store_copies,
+    sweep_dmas,
+)
 from .vector import rms_norm_kmajor_busy
 
 # The buffers the matmul's pass names beside its operands, by the key
@@ -301,83 +300,13 @@ def kmajor_norm_busy(model, kernel_pass):
     return rms_norm_kmajor_busy(model, *rows_cols(tile), tile[-2])
 
 
-def matmul_passes(passes):
-    """Which passes of ``passes`` hold the kernel's matmul?  ``(index,
-    pass, matmul)`` of each, in order: one for a reduction of one step, one
-    per kind of round for a split one, the last finishing the sum.
-
-    Raises:
-        ValueError: No pass holds one.
-    """
-    found = [
-        (index, kernel_pass, node)
-        for index, kernel_pass in enumerate(passes)
-        for node in pass_ops(kernel_pass)
-        if is_gemm_op(node)
-    ]
-    if not found:
-        raise ValueError("the pass list of a kernel around a matmul holds none")
-    return found
-
-
-def running_sum(kernel_pass, anchor):
-    """Which op of ``kernel_pass`` adds the product of its matmul
-    ``anchor`` to the sum PSUM keeps?  The add of the product and the
-    pass's read of its ``RESULTS`` box; ``None`` when the pass reads no
-    sum, so its product starts one or is the whole result."""
-    box = dict(kernel_pass.scratch)[RESULTS]
-    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
-    kept = {
-        placeholder
-        for placeholder, entry in zip(placeholders, kernel_pass.in_specs)
-        if isinstance(entry, ScratchSpec) and entry == box
-    }
-    for user in anchor.users:
-        if user.target is ACCUMULATE and kept & set(user.all_input_nodes):
-            return user
-    return None
-
-
-def riding_ops(kernel_pass, anchor):
-    """The ops of ``kernel_pass`` that ride the result of its matmul
-    ``anchor`` out of PSUM: those behind the matmul, and behind the add to
-    the running sum when the pass has one."""
-    ops = pass_ops(kernel_pass)
-    head = running_sum(kernel_pass, anchor) or anchor
-    return ops[ops.index(head) + 1 :]
-
-
-def reduction_rounds(passes):
-    """How many grid steps does the matmul of ``passes`` reduce over?  One
-    more than the index its finishing pass is guarded to, 1 for a pass
-    that runs every step."""
-    _, finishing, _ = matmul_passes(passes)[-1]
-    last = [
-        value
-        for _, value, cond_fn in finishing.guards
-        if cond_fn is operator.eq
-    ]
-    return last[0] + 1 if last else 1
-
-
-def operand_entries(kernel_pass, anchor):
-    """What the matmul ``anchor`` of ``kernel_pass`` reads each operand
-    from, by role (``"x"``, ``"w"``, ``"bias"``, ``"input_scale"``,
-    ``"weight_scale"``): the ``in_specs`` entry of its placeholder."""
-    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
-    read = dict(zip(placeholders, kernel_pass.in_specs))
-    operands = {
-        "x": anchor.args[0],
-        "w": anchor.args[1],
-        "bias": get_arg_value(anchor, 2, "bias", None),
-        "input_scale": anchor.kwargs.get("input_scale"),
-        "weight_scale": anchor.kwargs.get("weight_scale"),
-    }
-    return {
-        role: read[operand]
-        for role, operand in operands.items()
-        if operand in read
-    }
+def riding_ops(plan):
+    """The ops riding the result of a kernel's matmul out of PSUM in the
+    round finishing its sum (``MatmulRound.riding``), as its pass holds
+    them."""
+    finishing = plan.matmul.finishing
+    nodes = list(plan.passes[finishing.index].graph.nodes)
+    return [nodes[at] for at in finishing.riding]
 
 
 class TrainiumMatmul(OpModel):
@@ -412,14 +341,14 @@ class TrainiumMatmul(OpModel):
         has no pass list or its buffers do not fit, the reason recorded
         (``OpModel.refuse``)."""
         try:
-            passes = self.make_passes(tiling)
+            plan = self.make_passes.plan(tiling)
         except CannotFuse as refusal:
             return self.refuse(
                 f"{NO_PASS_LIST}: {refusal.reason}", refusal.not_built
             )
-        return place(self, passes, self.make_passes.tile(tiling).grid)
+        return place(self, plan)
 
-    def step_busy(self, tiling):
+    def step_busy(self, tiling, plan):
         """Each engine's busy time on one step of ``tiling``
         (``gemm_step_busy``), read off its pass list: the matmul's pass --
         its transposes when the list gives it transposition tiles or a
@@ -435,19 +364,18 @@ class TrainiumMatmul(OpModel):
 
         Args:
             tiling: The tiling.
+            plan: Its ``KernelPlan``.
         """
         if is_conv2d(self.make_passes.anchor):
-            return self.conv_step_busy(tiling)
+            return self.conv_step_busy(tiling, plan)
         model = self.model
         planner = self.make_passes
-        passes = planner(tiling)
+        passes, matmul = plan.passes, plan.matmul
         tile = planner.tile(tiling)
         rows, depth, cols = planner.matmul_tile(tile)
-        rounds = matmul_passes(passes)
-        opening = rounds[0][0]
-        index, kernel_pass, anchor = rounds[-1]
-        entries = operand_entries(kernel_pass, anchor)
-        placed = {key for key, _ in kernel_pass.scratch}
+        opening = matmul.rounds[0].index
+        index = matmul.finishing.index
+        entries = matmul.finishing.operands
         outputs = [
             spec
             for spec in kernel_buffers(passes)
@@ -460,17 +388,21 @@ class TrainiumMatmul(OpModel):
         )
         # The matmuls read the activation ``[depth, rows]`` when it lands
         # K-major, else TensorE's transposes of it ``[depth, 128]``.
-        act_step = min(PARTITIONS, rows) if TRANSPOSES in placed else rows
+        act_step = rows
+        if matmul.transposes_activation:
+            act_step = min(PARTITIONS, rows)
         distance = None
         if max(bits[:2]) <= 8:
             distance = pair_distance((act_step, cols))
-        act_k_major = not placed & {TRANSPOSES, ACTIVATION_LOAD}
-        weight_k_major = WEIGHT_LOAD not in placed
+        # A load TensorE transposes is priced on its own below, as often as
+        # the operand loads; the matmul reads it contraction-major.
+        act_k_major = not matmul.transposes_activation
+        weight_k_major = True
         if self.out_transposed:
             rows, cols = cols, rows
             bits = (bits[1], bits[0], bits[2])
             act_k_major, weight_k_major = weight_k_major, act_k_major
-        riding = riding_ops(kernel_pass, anchor)
+        riding = riding_ops(plan)
         steps = math.prod(tile.grid)
         # The passes ahead of the matmul's, each on its share of the steps:
         # every step for the prologue, fewer for a chain beside it.
@@ -488,9 +420,11 @@ class TrainiumMatmul(OpModel):
             + [op for p in passes[index + 1 :] for op in pass_ops(p)]
             if computes(op)
         ]
-        num_k = reduction_rounds(passes)
+        num_k = matmul.reduction_steps
+        transfer = self.transfer(tiling)
         stores = sum(
-            buffer_transfers(spec, tile.grid) * model.store_copies(spec)
+            buffer_transfers(spec, tile.grid)
+            * store_copies(transfer(spec, False))
             for spec in outputs
         )
         store_issue = model.store_issue_ns(stores, steps)
@@ -518,9 +452,21 @@ class TrainiumMatmul(OpModel):
             extra = model.transpose_busy(other) + kmajor_norm_busy(model, other)
             for engine, ns in extra.items():
                 busy[engine] += share * ns
+        staged = {
+            load.operand.name: load
+            for matmul_round in matmul.rounds
+            for load in matmul_round.staged_loads
+        }
+        for load in staged.values():
+            share = buffer_transfers(load.operand, tile.grid) / steps
+            extra = model.transposes_busy(
+                load.staging.shape, spec_bits(load.operand), load.box.shape[-1]
+            )
+            for engine, ns in extra.items():
+                busy[engine] += share * ns
         return busy
 
-    def conv_step_busy(self, tiling):
+    def conv_step_busy(self, tiling, plan):
         """Each engine's busy time on one step of a dense conv
         (``TrainiumConvPlanner``), as ``ConvSteps`` and the writer run it:
         per 128 output channels and slice of whole output rows of the tile
@@ -533,10 +479,11 @@ class TrainiumMatmul(OpModel):
 
         Args:
             tiling: The tiling.
+            plan: Its ``KernelPlan``.
         """
         model, planner = self.model, self.make_passes
         config = model.config
-        passes = planner(tiling)
+        passes, matmul = plan.passes, plan.matmul
         tile = planner.tile(tiling)
         sizes = tile.sizes
         rows, cols = sizes[planner.y_axis], sizes[planner.x_axis]
@@ -544,8 +491,8 @@ class TrainiumMatmul(OpModel):
         (kernel_h, kernel_w), (stride_h, stride_w), padding, dilation = (
             planner.geometry
         )
-        index, kernel_pass, anchor = matmul_passes(passes)[-1]
-        entries = operand_entries(kernel_pass, anchor)
+        index = matmul.finishing.index
+        entries = matmul.finishing.operands
         act_bits = spec_bits(entries["x"])
         width = max(act_bits, spec_bits(entries["w"]))
         rate = 1.0 if width <= 16 else config.fp32_matmul_rate
@@ -564,8 +511,8 @@ class TrainiumMatmul(OpModel):
                 model.engine_ns("vector", width, 16) for width in widths
             )
         busy["tensor"] = chunks * cycles / config.frequency
-        num_k = reduction_rounds(passes)
-        riding = riding_ops(kernel_pass, anchor)
+        num_k = matmul.reduction_steps
+        riding = riding_ops(plan)
         behind = [
             op
             for op in riding
@@ -592,8 +539,10 @@ class TrainiumMatmul(OpModel):
             for spec in kernel_buffers(passes)
             if isinstance(spec, OutputSpec)
         ]
+        transfer = self.transfer(tiling)
         stores = sum(
-            buffer_transfers(spec, tile.grid) * model.store_copies(spec)
+            buffer_transfers(spec, tile.grid)
+            * store_copies(transfer(spec, False))
             for spec in outputs
         )
         busy["scalar"] += model.store_issue_ns(stores, math.prod(tile.grid))
@@ -607,69 +556,22 @@ class TrainiumMatmul(OpModel):
     def moves(self, tiling, slots):
         """``(spec, transfers)`` of each buffer the sweep of ``tiling``
         moves, its buffers at ``slots`` slots each by name
-        (``slotted_transfers``), the results first."""
+        (``kernel_moves``)."""
         planner = self.make_passes
         grid = planner.tile(tiling).grid
-        moved = [
-            spec
-            for spec in kernel_buffers(planner(tiling))
-            if isinstance(spec, (InputSpec, OutputSpec))
-        ]
-        moved.sort(key=lambda spec: isinstance(spec, InputSpec))
-        return [
-            (spec, slotted_transfers(spec, grid, slots[spec.name]))
-            for spec in moved
-        ]
+        return kernel_moves(planner(tiling), grid, slots)
 
     def transfer(self, tiling):
-        """``transfer(spec, load)``: one transfer of a buffer the sweep of
-        ``tiling`` moves (``TrainiumModel.buffer_transfer``), a tile read
-        beside tiles of more rows copied onto their partitions
-        (``copied_tiles``)."""
-        model = self.model
-        passes = self.make_passes(tiling)
-        mx = mx_tiles(passes)
-        layouts = channel_layouts(passes)
-        copies = copied_tiles(passes)
-        shapes = self.make_passes.kernel_shapes
+        """``transfer(spec, load)`` of the sweep of ``tiling``
+        (``kernel_transfer``)."""
+        return kernel_transfer(self.model, self.make_passes, tiling)
 
-        grid = self.make_passes.tile(tiling).grid
-
-        def transfer(spec, load):
-            if not load:
-                if tuple(spec.tile_sizes) in layouts:
-                    return model.channel_transfer(spec, layouts)
-                return model.buffer_transfer(spec, spec.shape, mx, load)
-            # A load that moves its input (named after the input and the
-            # moved value) lands the tile of the moved value
-            # (``InputSpec.landed``), read from the input as stored.
-            full = shapes.get(spec.name) or shapes[spec.source]
-            if tuple(spec.tile_sizes) in layouts:
-                return model.channel_transfer(spec, layouts, full, grid)
-            copied = copies.get(tuple(spec.tile_sizes), 1)
-            return model.buffer_transfer(
-                spec.landed or spec, full, mx, load, copied, grid=grid
-            )
-
-        return transfer
-
-    def dmas(self, tiling, moves):
-        """``(ns, transfers)`` per buffer of ``moves`` as
-        ``TrainiumModel.sweep_ns`` takes them: the results' stores as one,
-        first, then each load (``transfer``)."""
-        model = self.model
-        transfer = self.transfer(tiling)
-        stores = [
-            (model.transfer_ns(transfer(spec, False), False), count)
-            for spec, count in moves
-            if isinstance(spec, OutputSpec)
-        ]
-        loads = [
-            (model.transfer_ns(transfer(spec, True), True), count)
-            for spec, count in moves
-            if isinstance(spec, InputSpec)
-        ]
-        return [(sum(ns for ns, _ in stores), stores[0][1])] + loads
+    def sweep_dmas(self, tiling, moves, passes):
+        """``sweep_dmas`` of the sweep of ``tiling``, ``moves`` its buffers'
+        transfers and ``passes`` its pass list: each store, each load, and
+        the kernel's one-element loads (``scalar_loads``)."""
+        scalars = scalar_loads(self.node, passes)
+        return sweep_dmas(self.model, moves, self.transfer(tiling), scalars)
 
 
 class TrainiumGemm(TrainiumMatmul):
@@ -683,8 +585,8 @@ class TrainiumGemm(TrainiumMatmul):
             each step into the array's instructions itself, so channels
             narrower than 128, or not a whole number of 128, map unpadded.
         key: What the search is cached under: the kernel's ops and values
-            (``KernelGraph.signature``), whether its first loads are exposed
-            and what a running sum accumulates in.
+            (``KernelGraph.signature``) and whether its first loads are
+            exposed.
         constraint: The ``TileConstraint`` the search runs under.
         batch_splits: Both for a GEMM with a grouped batch dim
             (``TrainiumMatrixPlanner.batch_group``), so the search prices
@@ -743,19 +645,19 @@ class TrainiumGemm(TrainiumMatmul):
         frequency = model.config.frequency
         moves = self.moves(mapping, placement.slots)
         steps = math.prod(self.make_passes.tile(mapping).grid)
-        compute = max(self.step_busy(mapping).values())
+        compute = max(self.step_busy(mapping, placement.plan).values())
+        dmas, stores, _, moved = self.sweep_dmas(
+            mapping, moves, placement.plan.passes
+        )
         latency = model.sweep_ns(
-            self.dmas(mapping, moves),
+            dmas,
             steps,
             compute,
             self.first_load_exposed,
             held=True,
+            stores=stores,
         )
-        return self.taken(
-            Cost(
-                latency * frequency, moved_bytes(moves, self.transfer(mapping))
-            )
-        )
+        return self.taken(Cost(latency * frequency, moved))
 
 
 class TrainiumGemv(TrainiumMatmul):
@@ -788,23 +690,24 @@ class TrainiumGemv(TrainiumMatmul):
         model = self.model
         config = model.config
         planner = self.make_passes
-        passes = planner(tiling)
+        plan = placement.plan
+        passes = plan.passes
         tile = planner.tile(tiling)
         rows, _, cols = planner.matmul_tile(tile)
         mx = mx_tiles(passes)
         moves = self.moves(tiling, placement.slots)
-        busy = self.step_busy(tiling)
-        dmas = self.dmas(tiling, moves)
-        # The results' stores are one entry, then one per load.
+        busy = self.step_busy(tiling, plan)
+        dmas, store_count, _, moved = self.sweep_dmas(tiling, moves, passes)
+        # Each result's store is an entry, then one per load.
         loads = [spec for spec, _ in moves if isinstance(spec, InputSpec)]
         stores = [spec for spec, _ in moves if isinstance(spec, OutputSpec)]
         apart = {
-            position + 1
+            store_count + position
             for position, spec in enumerate(loads)
             if rows_cols(spec.tile_sizes)[0] == 1
         }
         if all(rows_cols(spec.tile_sizes)[0] == 1 for spec in stores):
-            apart.add(0)
+            apart |= set(range(store_count))
         if len(apart) == len(dmas):
             # One-row tiles alone share one queue.
             apart = set()
@@ -813,7 +716,7 @@ class TrainiumGemv(TrainiumMatmul):
         shared = [
             spec
             for position, spec in enumerate(loads)
-            if position + 1 not in apart
+            if store_count + position not in apart
         ]
         weight = max(
             shared or loads, key=lambda spec: math.prod(spec.tile_sizes)
@@ -826,8 +729,8 @@ class TrainiumGemv(TrainiumMatmul):
         widths = extents(cols, config.moving_free_max)
         row_chunks = math.ceil(rows / config.partitions)
         slices = row_chunks * len(widths)
-        index, kernel_pass, anchor = matmul_passes(passes)[-1]
-        behind = riding_ops(kernel_pass, anchor)
+        index = plan.matmul.finishing.index
+        behind = riding_ops(plan)
         behind += [op for p in passes[index + 1 :] for op in pass_ops(p)]
         behind = [op for op in behind if computes(op)]
         tail_engines = tail_passes(behind, planner.tail_shares)
@@ -851,13 +754,9 @@ class TrainiumGemv(TrainiumMatmul):
             apart,
             last + finish / slices,
             held=True,
+            stores=store_count,
         )
-        return self.taken(
-            Cost(
-                latency * config.frequency,
-                moved_bytes(moves, self.transfer(tiling)),
-            )
-        )
+        return self.taken(Cost(latency * config.frequency, moved))
 
 
 def expected_blocks(rows, experts, block):
@@ -958,11 +857,6 @@ class BlockLoop:
         )
 
 
-def largest_divisor(extent, most):
-    """The largest divisor of ``extent`` no greater than ``most``."""
-    return max(d for d in range(1, min(extent, most) + 1) if extent % d == 0)
-
-
 class TrainiumBlockGemm(BlockLoop, TrainiumGemm):
     """A ``block_gemm`` whose block's product the matrix search maps.  The
     experts' weights are not padded (``decompositions._grouped_mm``), so
@@ -975,12 +869,22 @@ class TrainiumBlockGemm(BlockLoop, TrainiumGemm):
     def __init__(self, node, planner, model):
         super().__init__(node, planner, model)
         self._block_loop(planner)
-        self.key = (*self.key, self.trips)
+        # Its first loads are always exposed (``BlockLoop``).
+        self.key = (
+            planner.kernel.signature(),
+            self.first_load_exposed,
+            self.trips,
+        )
         _, depth, features = planner.op.args[1].value.shape
         self.space = replace(
             self.space,
             array=tuple(
-                largest_divisor(extent, side)
+                # The largest divisor of the extent up to the side.
+                max(
+                    d
+                    for d in range(1, min(extent, side) + 1)
+                    if extent % d == 0
+                )
                 for extent, side in zip(
                     (depth, features), model.matrix_space.array
                 )

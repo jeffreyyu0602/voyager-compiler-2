@@ -6,6 +6,7 @@ from typing import Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx import Graph, GraphModule, Interpreter, Node
 from torch.fx.node import map_aggregate, map_arg
 from torch.fx.passes.utils.matcher_utils import InternalMatch, SubgraphMatcher
@@ -139,6 +140,114 @@ def deduplicate_nodes(model: GraphModule):
     graph.lint()
     model.recompile()
     return mapping
+
+
+# The views a clone may read a computed value through and still copy it as
+# stored: regroupings of its elements.
+_REGROUPING_VIEWS = {
+    torch.ops.aten.view.default,
+    torch.ops.aten.reshape.default,
+    torch.ops.aten.unsqueeze.default,
+}
+# The ops beneath a clone's views that keep it: moves, a clone, a repeat, a
+# window and a join, whose result the clone lays out anew.
+_LAID_OUT_ANEW = {
+    torch.ops.aten.permute.default,
+    torch.ops.aten.clone.default,
+    torch.ops.aten.expand.default,
+    torch.ops.aten.slice.Tensor,
+    torch.ops.aten.cat.default,
+}
+_WHERES = (
+    torch.ops.aten.where.self,
+    torch.ops.aten.where.ScalarSelf,
+    torch.ops.aten.where.ScalarOther,
+    torch.ops.aten.where.Scalar,
+)
+
+
+def drop_contiguous_clones(model: GraphModule) -> GraphModule:
+    """Read each ``clone`` of a computed value regrouped only by views
+    (``_REGROUPING_VIEWS``) as that value: on a target every computed value
+    is a fresh contiguous buffer, and the graph is functional, so neither is
+    written after and the clone only copied the data (a lowered
+    ``einsum``'s ``contiguous()``).  A clone reading through a permute, an
+    expand or a slice stays (it lays the data out anew), and so does one of
+    a model input, a constant, a state buffer or an in-place write: a write
+    to the buffer after it would change what the clone holds."""
+    graph = model.graph
+    for clone in list(graph.nodes):
+        if clone.target is not torch.ops.aten.clone.default:
+            continue
+        if clone.kwargs.get("memory_format") not in (
+            None,
+            torch.contiguous_format,
+        ):
+            continue
+        source = clone.args[0]
+        root = source
+        while root.op == "call_function" and root.target in _REGROUPING_VIEWS:
+            root = root.args[0]
+        if (
+            root.op != "call_function"
+            or root.target in _LAID_OUT_ANEW
+            or getattr(root.target, "_schema", None) is None
+            or root.target._schema.is_mutable
+        ):
+            continue
+        clone.replace_all_uses_with(source)
+        graph.erase_node(clone)
+    graph.lint()
+    model.recompile()
+    return model
+
+
+def fold_constant_selects(model: GraphModule) -> GraphModule:
+    """Replace each ``where`` whose condition is a constant of the model
+    holding one value throughout (rwkv7's decode cumprod of one element,
+    ``where(ones(1, 1), x, 1)``) by the side it picks, expanded to the
+    result's shape if it broadcasts and cast to its dtype: exact, and no
+    instruction."""
+    graph = model.graph
+    for node in list(graph.nodes):
+        if node.target not in _WHERES:
+            continue
+        condition = node.args[0]
+        if not isinstance(condition, Node) or condition.op != "get_attr":
+            continue
+        value = constant_value(model, condition)
+        if isinstance(value, FakeTensor) or value.numel() == 0:
+            continue
+        held = bool(value.flatten()[0])
+        if not bool((value.bool() == held).all()):
+            continue
+        side = node.args[1] if held else node.args[2]
+        shape = list(node.value.shape)
+        dtype = node.value.dtype
+        with graph.inserting_before(node):
+            if not isinstance(side, Node):
+                side = graph.call_function(
+                    torch.ops.aten.full.default,
+                    (shape, side),
+                    {"dtype": dtype},
+                )
+                propagate_shape(side, model)
+            if list(side.value.shape) != shape:
+                side = graph.call_function(
+                    torch.ops.aten.expand.default, (side, shape)
+                )
+                propagate_shape(side, model)
+            if side.value.dtype != dtype:
+                side = graph.call_function(
+                    torch.ops.aten._to_copy.default, (side,), {"dtype": dtype}
+                )
+                propagate_shape(side, model)
+        node.replace_all_uses_with(side)
+        graph.erase_node(node)
+    graph.eliminate_dead_code()
+    graph.lint()
+    model.recompile()
+    return model
 
 
 def remove_prunable_ops(model: GraphModule) -> None:

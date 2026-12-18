@@ -10,7 +10,7 @@ pass runs (``pass_ops``) and the placement of its buffers (``place``).
 
 import math
 import operator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -30,7 +30,6 @@ from voyager_compiler.codegen.node_info import (
     node_dtype_bits,
     op_name,
     reduced_dims,
-    window_step,
     writes_transposed,
 )
 from voyager_compiler.codegen.tiling import (
@@ -49,8 +48,10 @@ from voyager_compiler.codegen.tiling import (
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value, viewed_root
 
+from .forms import entry_of
 from .ops import BLOCK_GEMM, CONTRACTION_MAJOR_CONV, RMS_NORM_KMAJOR
 from .rewritten import rewrite_reason
+from .tile_layouts import Replicated, Split, Spread
 
 # SBUF partitions: TensorE's rows, the same on every core.
 PARTITIONS = 128
@@ -162,8 +163,10 @@ TOP_K = torch.ops.aten.topk.default
 MAX_DIM = torch.ops.aten.max.dim
 SELECTS = (TOP_K, MAX_DIM)
 # The largest values of a row VectorE's ``max8`` finds at once: a select
-# keeps this many per round (``top_k_rounds``).
+# keeps this many per round.
 SELECT_WIDTH = 8
+# The most elements of a row ``max8`` reads.
+SELECT_ROW_MAX = 16384
 # The passes a select makes over its rows each round, both on VectorE:
 # ``max8`` finds each row's largest values, ``nc_match_replace8`` their
 # positions.
@@ -179,15 +182,8 @@ def hbm_rows(shape, sizes):
     HBM tensor of ``shape``, its leading dims: row dims one stride walks,
     the outer one's a whole multiple of the inner one's, are one run."""
     strides = [math.prod(shape[d + 1 :]) for d in range(len(shape))]
-    row_dims = []
-    for d in range(len(shape) - 1):
-        if sizes[d] <= 1:
-            continue
-        if row_dims and row_dims[-1][1] == strides[d] * sizes[d]:
-            row_dims[-1] = (row_dims[-1][0] * sizes[d], strides[d])
-        else:
-            row_dims.append((sizes[d], strides[d]))
-    return row_dims
+    runs = moved_row_runs(sizes[:-1], strides[:-1])
+    return [] if runs == [(1, 0)] else runs
 
 
 def moved_row_runs(sizes, strides):
@@ -311,11 +307,15 @@ class TrainiumPlacement(Placement):
             across, row-major (``TrainiumVectorPlanner.row_parts``);
             ``None`` for a kernel whose tiles keep their rows on the
             partitions.
+        plan: The ``KernelPlan`` of the tiling a kernel of a pass list was
+            fitted under, which the cost and the builders read; ``None``
+            for a flash attention.
     """
 
     buffers: tuple = ()
     scratch: tuple = ()
     spread_parts: int | None = None
+    plan: object = field(default=None, compare=False, repr=False)
 
 
 def target_engines(target):
@@ -334,17 +334,23 @@ def target_engines(target):
     return ("scalar" if target in SCALAR_OPS else "vector",)
 
 
-# The reductions whose blocks of a tile VectorE adds (``sums_blocks``).
-BLOCK_SUMS = (torch.ops.aten.sum.dim_IntList, torch.ops.aten.mean.dim)
+# The sums whose blocks of a tile VectorE adds, and with them the
+# reductions whose blocks it combines (``sums_blocks``).
+BLOCK_ADDS = (torch.ops.aten.sum.dim_IntList, torch.ops.aten.mean.dim)
+BLOCK_SUMS = BLOCK_ADDS + (
+    torch.ops.aten.amax.default,
+    torch.ops.aten.amin.default,
+)
 
 
 def sums_blocks(op, rank):
-    """Whether ``op`` sums or averages its operand, of ``rank`` dims, over
-    its second-last dim alone, kept or dropped: the writer lays such a
-    loaded operand out with that dim and the last on the free axis
-    (``Split``) and adds the blocks of columns (``KernelWriter.block_sum``);
-    the rows it reduces lie on other partitions as a tile's rows lie
-    (``ROWS``), where no engine but TensorE adds them."""
+    """Whether ``op`` sums, averages, maxes or mins its operand, of ``rank``
+    dims, over its second-last dim alone, kept or dropped: the writer lays
+    such a loaded operand out with that dim and the last on the free axis
+    (``Split``) and combines the blocks of columns
+    (``KernelWriter.block_sum``); the rows it reduces lie on other
+    partitions as a tile's rows lie (``ROWS``), where no engine but TensorE
+    adds them."""
     if op.target not in BLOCK_SUMS or rank < 3:
         return False
     dims = [d % rank for d in get_arg_value(op, 1, "dim", None) or ()]
@@ -357,17 +363,12 @@ def select_k(op):
     return op.args[1] if op.target is TOP_K else 1
 
 
-def top_k_rounds(k):
-    """How many rounds of ``max8`` and ``nc_match_replace8`` a select of the
-    ``k`` largest makes, each finding ``SELECT_WIDTH`` more."""
-    return math.ceil(k / SELECT_WIDTH)
-
-
 def unit_of(op):
     """Which engine runs ``op``, Trainium's ``Backend.unit_of``: the host
     program for scalar work (``is_scalar_work``), no engine (``HOST_UNIT``
     with a ``cpu_reason``) for an op ``transform()`` rewrites into ops
-    engines compute (``rewritten.rewrite_reason``), TensorE for a GEMM, a
+    engines compute (``rewritten.rewrite_reason``) or one that computes and
+    that no writer or builder builds (``forms.entry_of``), TensorE for a GEMM, a
     ``block_gemm`` or a depthwise conv, else the engine of the op's first
     pass over its tile (``target_engines``); an engine computes every other
     op.  The planner records each pass's engines in ``Pass.units`` itself:
@@ -383,6 +384,12 @@ def unit_of(op):
         return OpUnit(HOST_UNIT, reason, scalar_work=True)
     reason = rewrite_reason(op)
     if reason is not None:
+        return OpUnit(HOST_UNIT, reason)
+    if computes(op) and entry_of(op) is None:
+        reason = (
+            f"{op.name}: no Trainium writer or builder builds "
+            f"{op_name(op)} (no entry in forms.py)"
+        )
         return OpUnit(HOST_UNIT, reason)
     if is_gemm_op(op) or is_depthwise(op) or op.target is BLOCK_GEMM:
         return OpUnit("tensor")
@@ -470,55 +477,6 @@ def row_step(rows, cols, views):
 
 # The end ``aten.slice`` takes for its input's end (INT64_MAX).
 SLICE_TO_END = torch.iinfo(torch.int64).max
-
-
-def stacked_parts(kernel_pass):
-    """``(parts, extent)`` of a stack one after another whose parts the ops
-    riding ``kernel_pass``'s matmul read apart: each part's ``(start,
-    end)`` along the matmul result's features, in order, as the pass's
-    slices of the result state them (over the untiled stack), and the end
-    of the last; ``None`` when no op reads such parts, or the windows read
-    do not follow one another from the first feature, or the last runs to
-    its input's end, which leaves the stack's extent unstated (the planner
-    then holds the stack whole, ``TrainiumMatrixPlanner``)."""
-    ops = pass_ops(kernel_pass)
-    gemms = [op for op in ops if is_gemm_op(op)]
-    if not gemms:
-        return None
-    gemm = gemms[0]
-    sources = {gemm} | {
-        op
-        for op in ops
-        if op.target is torch.ops.aten.add.Tensor and gemm in op.all_input_nodes
-    }
-    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
-    read = dict(zip(placeholders, kernel_pass.in_specs))
-    operands = [read.get(arg) for arg in gemm.args[:2]]
-    if not all(hasattr(spec, "tile_sizes") for spec in operands):
-        return None
-    rank = max(len(spec.tile_sizes) for spec in operands)
-    feature = (-2 if writes_transposed(gemm) else -1) % rank
-    windows = set()
-    for op in ops:
-        if (
-            op_name(op) != "slice"
-            or op.args[0] not in sources
-            or window_step(op) != 1
-        ):
-            continue
-        if get_arg_value(op, 1, "dim") % rank == feature:
-            start = get_arg_value(op, 2, "start", 0) or 0
-            end = get_arg_value(op, 3, "end", None)
-            if end is None or end >= SLICE_TO_END:
-                return None
-            windows.add((start, end))
-    parts = sorted(windows)
-    # A stack's parts follow one another from its first feature; other
-    # windows (a chunk read alone) are no stack.
-    starts = [start for start, _ in parts]
-    if not parts or starts != [0] + [end for _, end in parts[:-1]]:
-        return None
-    return parts, parts[-1][1]
 
 
 def run_groups(rows, cols, views):
@@ -655,8 +613,7 @@ def _widened_tiles(kernel_pass):
         # Its features lie on the partitions: a part's blocks are runs of
         # them, laid in rows as they are.
         return {}
-    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
-    read = dict(zip(placeholders, kernel_pass.in_specs))
+    read = pass_reads(kernel_pass)
     operands = [read.get(arg) for arg in gemm.args[:2]]
     if not all(hasattr(spec, "tile_sizes") for spec in operands):
         return {}
@@ -726,10 +683,7 @@ def channel_layouts(passes):
                 layouts[shape] = 2
     weights = {}
     for kernel_pass in passes:
-        placeholders = [
-            n for n in kernel_pass.graph.nodes if n.op == "placeholder"
-        ]
-        read = dict(zip(placeholders, kernel_pass.in_specs))
+        read = pass_reads(kernel_pass)
         layouts.update(_widened_tiles(kernel_pass))
         for op in pass_ops(kernel_pass):
             if is_conv2d(op) and not is_depthwise(op):
@@ -782,10 +736,7 @@ def tensor_operands(passes):
     on_tensor, elsewhere = set(), set()
     for kernel_pass in passes:
         transposes = STAGED_TRANSPOSES in dict(kernel_pass.scratch)
-        placeholders = [
-            n for n in kernel_pass.graph.nodes if n.op == "placeholder"
-        ]
-        for node, entry in zip(placeholders, kernel_pass.in_specs):
+        for node, entry in pass_reads(kernel_pass).items():
             spec, _ = window_of(entry)
             if isinstance(spec, int):
                 continue
@@ -824,9 +775,9 @@ def copied_tiles(passes, spread_parts=None):
     it broadcasts to.  The kernel's tiles are its buffers but its scratch
     regions and the buffers only TensorE reads (``tensor_operands``).  What
     TensorE alone reads -- those buffers and a transposing load's staging
-    (``staged_loads``) -- is not copied, nor is a tile of its shape (the
-    builder states a layout per slot shape), unless an engine reads an input
-    of that shape (a layer norm's weight beside a GEMM's bias of its
+    (``MatmulRound.staged_loads``) -- is not copied, nor is a tile of its
+    shape (the layouts follow the slot shape), unless an engine reads an
+    input of that shape (a layer norm's weight beside a GEMM's bias of its
     shape): TensorE then reads its row on partition 0 of the copies.  A
     transposing load's staging is never copied.  In a kernel whose tiles are
     cut across ``spread_parts`` partitions, each tile of one element is
@@ -856,7 +807,7 @@ def copied_tiles(passes, spread_parts=None):
         if isinstance(spec, InputSpec) and spec.name not in regions | on_tensor
     }
     # What TensorE alone reads: those buffers and a transposing load's
-    # staging (``staged_loads``).
+    # staging.
     held = {
         tuple(spec.tile_sizes)
         for spec in buffers
@@ -865,7 +816,8 @@ def copied_tiles(passes, spread_parts=None):
     } | {
         tuple(staging.tile_sizes)
         for kernel_pass in passes
-        for _, staging, _ in staged_loads(kernel_pass)
+        for key, staging in kernel_pass.scratch
+        if key in LOAD_STAGING.values()
     }
     most = max((rows_cols(shape)[0] for shape in shapes), default=1)
     copies = {}
@@ -1133,6 +1085,13 @@ def quantizable(extent, partitions):
     )
 
 
+def pass_reads(kernel_pass):
+    """What each placeholder of ``kernel_pass``'s graph reads: its
+    ``in_specs`` entry, by placeholder."""
+    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
+    return dict(zip(placeholders, kernel_pass.in_specs))
+
+
 def pass_ops(kernel_pass):
     """The ops pass ``kernel_pass`` of a pass list runs, in order."""
     return [
@@ -1153,31 +1112,6 @@ LOAD_STAGING = {
     ACTIVATION_LOAD: "activation_staging",
     WEIGHT_LOAD: "weight_staging",
 }
-
-
-def staged_loads(kernel_pass):
-    """Which inputs of ``kernel_pass`` does TensorE transpose as they load?
-    ``(input spec, staging spec, PSUM box spec)`` of each operand of the
-    pass's matmul whose staging slots and PSUM box the planner gave the
-    pass (``TrainiumGemmPlanner``'s load regions): the DMA lands its tile
-    as stored into the staging, then TensorE transposes it through the box
-    into its slot.  Empty for a pass with no matmul or no such load."""
-    regions = dict(kernel_pass.scratch)
-    gemms = [op for op in pass_ops(kernel_pass) if is_gemm_op(op)]
-    if not gemms:
-        return []
-    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
-    found = []
-    for position, role in enumerate((ACTIVATION_LOAD, WEIGHT_LOAD)):
-        staging = regions.get(LOAD_STAGING[role])
-        if staging is None:
-            continue
-        operand = gemms[0].args[position]
-        while operand.op != "placeholder":
-            operand = operand.args[0]
-        spec = kernel_pass.in_specs[placeholders.index(operand)]
-        found.append((getattr(spec, "spec", spec), staging, regions[role]))
-    return found
 
 
 def computes(op):
@@ -1220,8 +1154,7 @@ def mx_tiles(passes):
     tiles = {}
     for kernel_pass in passes:
         nodes = list(kernel_pass.graph.nodes)
-        placeholders = [n for n in nodes if n.op == "placeholder"]
-        read = dict(zip(placeholders, kernel_pass.in_specs))
+        read = pass_reads(kernel_pass)
         returned = next(n for n in nodes if n.op == "output").args[0]
         if not isinstance(returned, (tuple, list)):
             returned = [returned]
@@ -1313,10 +1246,72 @@ def moved_bytes(moves, transfer):
     )
 
 
-def place(op_model, passes, grid, parts=None, spread=False):
-    """The ``TrainiumPlacement`` of a kernel's buffers, as its pass list
-    ``passes`` names them, or ``None`` when they do not fit the core, the
-    limit they break recorded on ``op_model`` (``OpModel.refuse``).
+def block_sum_layouts(passes):
+    """``{slot shape: lead}`` of each loaded tile of ``passes`` a sum over
+    its second-last dim reads (``sums_blocks``): ``Split`` with that dim
+    and the last on the free axis, so VectorE adds its blocks of columns.
+    A tile the kernel computes stays in rows: such a sum of it reduces
+    groups of its rows (``KernelWriter.group_reduce``)."""
+    layouts = {}
+    for kernel_pass in passes:
+        for op in pass_ops(kernel_pass):
+            source = kernel_pass.in_specs[0] if kernel_pass.in_specs else None
+            if not isinstance(getattr(source, "spec", source), InputSpec):
+                continue
+            sizes = getattr(source, "tile_sizes", None)
+            if sizes is not None and sums_blocks(op, len(sizes)):
+                layouts[tuple(sizes)] = len(sizes) - 2
+    return layouts
+
+
+def buffer_layouts(passes, splits, spread_parts=None):
+    """Each buffer of pass list ``passes`` laid out otherwise than in rows,
+    by name (``KernelPlan.layouts``): in a kernel whose tiles are cut
+    across ``spread_parts`` partitions, ``Spread`` for one of a tile's size
+    and for the tiles of its rows and fewer columns (a cat's pieces along
+    the last dim, cut so too), ``Replicated`` for one copied onto more
+    partitions (``copied_tiles``); in any other kernel ``Replicated`` for a
+    copied one, and ``Split`` for one whose slot shape ``splits`` names
+    (``{shape: lead}``)."""
+    buffers = kernel_buffers(passes)
+    regions = {
+        spec.name for kernel_pass in passes for _, spec in kernel_pass.scratch
+    }
+    copies = copied_tiles(passes, spread_parts)
+    if spread_parts is not None:
+        shapes = [
+            tuple(spec.tile_sizes)
+            for spec in buffers
+            if spec.name not in regions
+        ]
+        largest = max(shapes, key=math.prod)
+        pieces = {
+            shape
+            for shape in shapes
+            if len(shape) == len(largest)
+            and shape[:-1] == largest[:-1]
+            and shape[-1] < largest[-1]
+        }
+    layouts = {}
+    for spec in buffers:
+        shape = tuple(spec.tile_sizes)
+        if spread_parts is not None and (
+            math.prod(shape) == math.prod(largest) or shape in pieces
+        ):
+            layouts[spec.name] = Spread(spread_parts)
+        elif shape in copies:
+            layouts[spec.name] = Replicated(copies[shape])
+        if spread_parts is None and shape in splits:
+            layouts[spec.name] = Split(splits[shape])
+    return layouts
+
+
+def place(op_model, plan, parts=None, spread=False, splits=None):
+    """The ``TrainiumPlacement`` of a kernel's buffers, as the pass list of
+    its ``KernelPlan`` ``plan`` names them, carrying ``plan`` with each
+    buffer's layout (``buffer_layouts``); or ``None`` when they do not fit
+    the core, the limit they break recorded on ``op_model``
+    (``OpModel.refuse``).
 
     Every buffer the DMA moves takes the slots the bufferizer gives it: two
     for one the sweep moves more than once, one for one it moves once and
@@ -1331,12 +1326,14 @@ def place(op_model, passes, grid, parts=None, spread=False):
     Args:
         op_model: The kernel's ``OpModel``; its ``model`` is the
             ``TrainiumModel``.
-        passes: The kernel's pass list under the tiling.
-        grid: The tiling's grid.
+        plan: The kernel's ``KernelPlan`` under the tiling.
         parts: The partitions the kernel's tiles lie on
             (``TrainiumVector.row_parts``); ``None`` for rows on the
             partitions.
         spread: The tiles are cut across ``parts``.
+        splits: ``{slot shape: lead}`` of the tiles laid out ``Split``
+            (``buffer_layouts``); ``None`` for the kernel's channel
+            layouts (``channel_layouts``).
 
     A tile ``channel_layouts`` names lies with its channels on the
     partitions.
@@ -1344,6 +1341,7 @@ def place(op_model, passes, grid, parts=None, spread=False):
     model = op_model.model
     config = model.config
     p = config.partitions
+    passes, grid = plan.passes, plan.grid
     mx = mx_tiles(passes)
     for depth, _, _, result in mx.values():
         lowerable = quantizable(depth, p) if result else whole_chunks(depth, p)
@@ -1358,12 +1356,14 @@ def place(op_model, passes, grid, parts=None, spread=False):
     except CannotFuse as refusal:
         return op_model.refuse(refusal.reason, refusal.not_built)
     # The staging of an operand TensorE transposes on load
-    # (``staged_loads``) holds a tile per slot of the operand.
-    staged = {
-        staging.name: spec
-        for kernel_pass in passes
-        for spec, staging, _ in staged_loads(kernel_pass)
-    }
+    # (``MatmulRound.staged_loads``) holds a tile per slot of the operand.
+    staged = {}
+    if plan.matmul is not None:
+        staged = {
+            load.staging.name: load.operand
+            for matmul_round in plan.matmul.rounds
+            for load in matmul_round.staged_loads
+        }
 
     def moved_slots(spec):
         if buffer_transfers(spec, grid) > 1:
@@ -1400,6 +1400,12 @@ def place(op_model, passes, grid, parts=None, spread=False):
         return op_model.refuse(PSUM_LIMIT)
     if needed > config.usable_scratchpad_size:
         return op_model.refuse(SBUF_LIMIT)
+    spread_parts = parts if spread else None
+    if splits is None:
+        splits = layouts
     return TrainiumPlacement(
-        slots=slots, scratch=scratch, spread_parts=parts if spread else None
+        slots=slots,
+        scratch=scratch,
+        spread_parts=spread_parts,
+        plan=plan.with_layouts(buffer_layouts(passes, splits, spread_parts)),
     )

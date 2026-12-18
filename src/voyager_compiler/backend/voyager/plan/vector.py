@@ -45,7 +45,6 @@ from voyager_compiler.codegen.tiling import (
     Token,
     Window,
     assign_axes,
-    guards_imply,
     pool_window,
     kernel_buffers,
     load_moves,
@@ -2416,14 +2415,12 @@ class Planner(PassPlanner):
     def _load_outside_pieces(self, drafts, tile):
         """Have the passes that read or write each cat's buffer load the
         cat's pieces that are kernel inputs into their windows of it
-        (``Draft.loads``), before they run: the first such pass, and each
-        later one that runs on a step no earlier carrier runs on (a split
-        reduction's later rounds), so every step that reads the cat loads
-        its block.  A pass reads the cat's buffer also through the views
-        and permutes its read folds in (``_read_buffer``): a matrix op
-        reads its operand so.  A DMA writes any window, strided or not, so
-        the window is the piece's run of the joined dim in every row of the
-        cat's tile.
+        (``Draft.loads``), before they run, by the shared carrier rule
+        (``carry_outside_loads``).  A pass reads the cat's buffer also
+        through the views and permutes its read folds in (``_read_buffer``):
+        a matrix op reads its operand so.  A DMA writes any window, strided
+        or not, so the window is the piece's run of the joined dim in every
+        row of the cat's tile.
 
         A piece a pass also reads keeps a tile of its own
         (``PassPlanner._passes``), which follows the piece's axes as the
@@ -2446,22 +2443,19 @@ class Planner(PassPlanner):
             for value in draft.reads
         }
         for cat, pieces in self._outside_pieces.items():
-            carriers = []
-            for draft in drafts:
-                # A pass also reads values of its own making (``Token``s),
-                # which are no window of the cat.
-                touches = any(kept is cat for _, kept in draft.writes) or any(
+            # A pass also reads values of its own making (``Token``s), which
+            # are no window of the cat.
+            touching = [
+                draft
+                for draft in drafts
+                if any(kept is cat for _, kept in draft.writes)
+                or any(
                     not isinstance(value, Token)
                     and self._read_buffer(value) is cat
                     for value in draft.reads
                 )
-                covered = any(
-                    guards_imply(draft.guards, carrier.guards)
-                    for carrier in carriers
-                )
-                if touches and not covered:
-                    carriers.append(draft)
-            if not carriers:
+            ]
+            if not touching:
                 raise CannotFuse(
                     f"no pass reads or writes the buffer of {cat.name}, "
                     "so none carries the load of its pieces from outside "
@@ -2481,9 +2475,7 @@ class Planner(PassPlanner):
                         "differ; reading both is not built",
                         not_built=True,
                     )
-            for carrier in carriers:
-                for piece, window in windows:
-                    carrier.loads.append((piece, cat, window))
+            self.carry_outside_loads(cat, windows, touching)
 
     # ------------------------------------------------------------------
     # Reductions

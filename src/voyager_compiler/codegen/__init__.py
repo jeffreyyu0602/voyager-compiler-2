@@ -39,9 +39,11 @@ from voyager_compiler.codegen.transform.quant_folding import (
 )
 from voyager_compiler.codegen.transform.rewrites import (
     deduplicate_nodes,
+    drop_contiguous_clones,
     drop_empty_cat_operands,
     extract_input_preprocessor,
     fold_constant_generators,
+    fold_constant_selects,
     fold_spmm_into_gemms,
     permute_ahead_of_repeats,
     read_expands_unexpanded,
@@ -72,7 +74,9 @@ __all__ = [
     "ExactOnIntegers",
     "decompose_unsupported_ops",
     "deduplicate_nodes",
+    "drop_contiguous_clones",
     "drop_empty_cat_operands",
+    "fold_constant_selects",
     "decide_stored_layouts",
     "reorder_stepped_reads",
     "eliminate_reshape_with_no_effect",

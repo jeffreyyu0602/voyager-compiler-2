@@ -689,6 +689,32 @@ class PassPlanner:
             return ()
         return reduction_rounds(repeating, tile).last
 
+    @staticmethod
+    def carry_outside_loads(cat, windows, candidates):
+        """Have passes among ``candidates`` load the pieces of ``cat`` from
+        outside the kernel into their windows of its buffer
+        (``Draft.loads``): the first candidate, and each later one that
+        runs on a step no earlier carrier runs on (a split reduction's
+        later rounds), so every step that reads the cat loads its pieces.
+
+        Args:
+            cat: The cat whose buffer the pieces are loaded into.
+            windows: ``(piece, (offsets, sizes))`` of each outside piece.
+            candidates: The passes, in order, that may carry the loads:
+                the backend picks them (those that read the cat, or touch
+                its buffer).
+        """
+        carriers = []
+        for draft in candidates:
+            if not any(
+                guards_imply(draft.guards, carrier.guards)
+                for carrier in carriers
+            ):
+                carriers.append(draft)
+        for carrier in carriers:
+            for piece, window in windows:
+                carrier.loads.append((piece, cat, window))
+
     def tile_of(self, value, tile):
         """The tile of kernel ``value`` under ``tile``.  A cat's piece
         (``_runs``) holds a run of the joined dim: the whole run when the

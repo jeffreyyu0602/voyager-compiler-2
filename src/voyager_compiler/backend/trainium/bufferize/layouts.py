@@ -1,64 +1,25 @@
 """How each on-chip buffer a Trainium builder allocates is laid out on the
-partitions, stated by the builder as it builds the kernel
-(``LAYOUT_META``), so the NKI writer (``emit.py``) only reads it.
-
-A buffer is laid out ``ROWS`` -- its leading dims flattened into rows, row
-``r`` on partition ``r % 128`` -- unless a builder states otherwise: the
-shared kernels' builders state ``Replicated`` for a tile an instruction
-reads beside tiles of more rows (``hardware.copied_tiles``), which the
-partitions it is read on must hold, since an engine reads an operand on
-the partitions it computes on (row ``p % rows`` on partition ``p``);
-``Spread`` for the tiles of a kernel its fit cut across the partitions
-(``TrainiumPlacement.spread_parts``), and ``Split`` for a conv's tiles,
-their channels on the partitions.
+partitions (``tile_layouts``), stated by the builder on its alloc
+(``LAYOUT_META``), so the NKI writer (``emit.py``) only reads it, and what
+a builder records on the ops of an instruction it writes
+(``instruction``).  A kernel built from a pass list states the layout its
+fit decided for each buffer (``stamp_plan_layouts``); the flash attention
+states its own (``layout``, ``stamp_layouts``).
 """
-
-import math
-from dataclasses import dataclass
 
 import torch
 from torch.fx import traceback as fx_traceback
 
+from voyager_compiler.codegen.bufferize import BUFFER_META
 from voyager_compiler.codegen.tiling import MemoryLevel
+
+from ..tile_layouts import ROWS
 
 # Stamped on each on-chip ``voyager.alloc``: its layout.
 LAYOUT_META = "trn_layout"
 # What a builder records on each op of an instruction it writes
 # (``instruction``), in the op's ``meta["custom"]``.
 INSTRUCTION = "trn_instruction"
-ROWS = "rows"
-REPLICATED = "replicated"
-
-
-@dataclass(frozen=True)
-class Spread:
-    """A tile's elements, in row-major order, cut evenly across ``parts``
-    partitions: partition ``p`` holds the ``p``-th run of ``size // parts``
-    of them."""
-
-    parts: int
-
-
-@dataclass(frozen=True)
-class Replicated:
-    """``REPLICATED`` for a tile of several rows: its rows copied onto the
-    first ``parts`` partitions, row ``p % rows`` onto partition ``p`` --
-    the partitions of the tiles of more rows reading it."""
-
-    parts: int
-
-
-@dataclass(frozen=True)
-class Split:
-    """A tile's first ``lead`` dims flattened into rows, row ``r`` on
-    partition ``r % 128``, and its other dims flattened into its columns:
-    ``ROWS`` with ``lead`` its rank less one.  A conv's feature maps
-    (``[batch, channels, rows, columns]``, ``lead`` 2) and weight
-    (``[in, kH, kW, out]``, ``lead`` 1) hold their channels so."""
-
-    lead: int
-
-
 _ALLOC = torch.ops.voyager.alloc.default
 
 
@@ -106,41 +67,12 @@ def stamp_layouts(gm, default):
     return gm
 
 
-def stamp_shared_layouts(gm, copies, spread=None):
-    """State the layout of each on-chip buffer of ``gm``, a kernel the
-    shared loop built: ``Spread`` for one of a tile's size when its tiles
-    are cut across the partitions, ``Replicated`` for one whose slot shape
-    ``copies`` names, ``ROWS`` for any other.
-
-    Args:
-        gm: The built kernel.
-        copies: ``{slot shape: partitions}`` of the tiles copied onto more
-            partitions than their rows take (``hardware.copied_tiles``).
-        spread: ``(parts, size, pieces)``: the partitions the fit cut the
-            tiles across, the elements of a tile, and the shapes of the
-            tiles of its rows and fewer columns, a cat's pieces along the
-            last dim (``TrainiumVectorPlanner.joins_columns``), cut so too,
-            each partition holding the same rows; ``None`` for tiles in
-            rows.
-    """
+def stamp_plan_layouts(gm, plan):
+    """State the layout of each on-chip buffer of ``gm``, a kernel built
+    from ``plan``'s pass list: the one the fit decided for the buffer
+    (``KernelPlan.layouts``), by the name its alloc carries
+    (``BUFFER_META``), else ``ROWS``."""
     for alloc in _on_chip_allocs(gm):
-        shape = tuple(alloc.args[0])
-        layout = ROWS
-        if spread is not None and (
-            math.prod(shape) == spread[1] or shape in spread[2]
-        ):
-            layout = Spread(spread[0])
-        elif shape in copies:
-            layout = Replicated(copies[shape])
-        alloc.meta[LAYOUT_META] = layout
-    return gm
-
-
-def stamp_split_layouts(gm, leads):
-    """State ``Split(lead)`` on each on-chip buffer of built kernel ``gm``
-    whose slot shape ``leads`` names: ``{shape: lead}``."""
-    for alloc in _on_chip_allocs(gm):
-        lead = leads.get(tuple(alloc.args[0]))
-        if lead is not None:
-            alloc.meta[LAYOUT_META] = Split(lead)
+        name = alloc.meta.get(BUFFER_META)
+        alloc.meta[LAYOUT_META] = plan.layouts.get(name, ROWS)
     return gm

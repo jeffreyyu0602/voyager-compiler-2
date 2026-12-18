@@ -17,27 +17,15 @@ import torch
 from torch.fx import traceback as fx_traceback
 from torch.nn.modules.utils import _pair
 
-from voyager_compiler.codegen.bufferize import pass_op_record
-from voyager_compiler.codegen.node_info import is_nop
-from voyager_compiler.ops import is_conv2d
 from voyager_compiler.shape_prop import get_arg_value
 
-from ..cost.gemm import (
-    EVICT_GROUP,
-    PRODUCT_GROUP,
-    RESULTS,
-    operand_entries,
-    riding_ops,
-    running_sum,
-)
-from ..hardware import computes, output_slices, pass_ops
+from ..cost.gemm import EVICT_GROUP, PRODUCT_GROUP
+from ..hardware import output_slices
 from .gemm import (
     GemmSteps,
-    SliceTail,
     _aligned,
     _entry_tile,
     _region_window,
-    keeps_sum,
     window,
 )
 
@@ -49,8 +37,8 @@ class ConvSteps(GemmSteps):
     ``[in, kH, kW, out]``: ``GemmSteps``'s steps, a slice being 128 output
     channels of whole output rows (``output_slices``).
 
-    ``slicing`` is taken for ``GemmSteps``'s signature: a conv's slices
-    are whole output rows of 128 channels, whatever rides them.
+    A conv's slices are whole output rows of 128 channels, whatever rides
+    them.
 
     Attributes:
         geometry: The conv's ``(kernel, stride, dilation)`` pairs.
@@ -62,30 +50,11 @@ class ConvSteps(GemmSteps):
         out_cols, rows * out_cols)`` per slice of whole output rows)
     """
 
-    def __init__(self, kernel_pass, index, config, grid, slicing):
-        self.kernel_pass, self.index, self.grid = kernel_pass, index, grid
-        ops = pass_ops(kernel_pass)
-        self.anchor = anchor = next(op for op in ops if is_conv2d(op))
-        self.entries = operand_entries(kernel_pass, anchor)
-        head = running_sum(kernel_pass, anchor)
-        self.accumulates = head is not None
-        self.product_record = pass_op_record(index, anchor.name, None)
-        self.accumulate_record = None
-        if self.accumulates:
-            self.accumulate_record = pass_op_record(index, head.name, None)
-        self.copy_record = pass_op_record(
-            index, anchor.name, anchor.meta.get("dtype")
-        )
-        self.scratch = dict(kernel_pass.scratch)
+    def __init__(self, kernel_pass, matmul_round, matmul, config, grid):
+        riding = self._read_round(kernel_pass, matmul_round, grid)
+        anchor = self.anchor
         self.transposes, self.out_transposed, self.mx = None, False, False
         self.op = anchor.target
-        self.kwargs = {
-            k: v
-            for k, v in anchor.kwargs.items()
-            if not isinstance(v, torch.fx.Node)
-        }
-        self.results = self.scratch[RESULTS]
-        self.kwargs["out_dtype"] = self.results.dtype
         stride = _pair(get_arg_value(anchor, 3, "stride", 1))
         dilation = _pair(get_arg_value(anchor, 5, "dilation", 1))
         self.conv_args = (list(stride), [0, 0], list(dilation), 1)
@@ -109,22 +78,12 @@ class ConvSteps(GemmSteps):
             (row * cols, count * cols)
             for row, count in output_slices(rows, cols, config.moving_free_max)
         ]
-        self.keeps = keeps_sum(kernel_pass)
-        self.split = self.accumulates or self.keeps
-        riding = riding_ops(kernel_pass, anchor)
-        self.copies = not any(computes(op) for op in riding)
-        self.deferred = self.split and all(is_nop(op) for op in riding)
-        self.tails = {}
+        regions = {}
         if riding and not self.keeps:
             for c, (_, i, r) in enumerate(self.row_chunks):
                 for t, (j, w) in enumerate(self.columns):
-                    self.tails[c, t] = SliceTail.build(
-                        kernel_pass,
-                        index,
-                        head or anchor,
-                        self.acc_shape,
-                        self._region(i, r, j, w),
-                    )
+                    regions[c, t] = self._region(i, r, j, w)
+        self._build_tails(matmul_round, matmul, regions)
 
     def _region(self, i, r, j, w):
         """The region of the output tile of output channels ``i .. i + r``
@@ -169,10 +128,11 @@ class ConvSteps(GemmSteps):
             product = conv(*operands)
         return product.reshape([r, w])
 
-    def _evict(self, tiles, outs, boxes, psum, c, t):
-        """Evict slice ``t`` of channel chunk ``c`` from ``psum``: through
-        the ops riding the pass (``tails``), or copied, into the tiles the
-        pass writes, as the output rows ``[1, r, rows, columns]`` it is."""
+    def _evict(self, tiles, outs, boxes, psum, c, t, grid_index):
+        """Evict slice ``t`` of channel chunk ``c`` from ``psum`` on step
+        ``grid_index``: through the ops riding the pass (``tails``), or
+        copied, into the tiles the pass writes, as the output rows ``[1, r,
+        rows, columns]`` it is."""
         _, i, r = self.row_chunks[c]
         j, w = self.columns[t]
         value = psum
@@ -185,9 +145,9 @@ class ConvSteps(GemmSteps):
             tail = self.tails[c, t]
             windows = [
                 (
-                    _entry_tile(entry, tiles)
+                    _entry_tile(entry, tiles, grid_index)
                     if region is None
-                    else _aligned(_entry_tile(entry, tiles), region)
+                    else _aligned(_entry_tile(entry, tiles, grid_index), region)
                 )
                 for entry, region in tail.operands
             ]

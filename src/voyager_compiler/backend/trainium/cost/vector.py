@@ -38,45 +38,44 @@ from voyager_compiler.codegen.tiling import (
     OpModel,
     OutputSpec,
     kernel_buffers,
-    slotted_transfers,
-    window_loaded_inputs,
 )
 from voyager_compiler.codegen.node_info import (
     is_pooling,
-    kernel_inputs,
     op_name,
 )
 from voyager_compiler.shape_prop import get_arg_value
 
 from ..hardware import (
-    IMMEDIATE,
     PARTITIONS,
     QUANTIZE_MX,
     ROW_OPS,
     ROW_PASS_BITS,
+    block_sum_layouts,
     channel_layouts,
     computes,
-    copied_tiles,
     extents,
-    held_bits,
     is_depthwise,
     is_group_norm,
     layout_rows_cols,
-    moved_bytes,
-    mx_tiles,
     pass_ops,
+    pass_reads,
     place,
     row_groups,
     rows_cols,
     spec_bits,
     sums_rows,
     target_engines,
-    transfer_bytes,
 )
 from ..ops import RMS_NORM_KMAJOR
-from ..patterns import pass_form
+from .dmas import kernel_moves, kernel_transfer, scalar_loads, sweep_dmas
+from ..forms import FORM_ENGINES
 from ..plan.base import SQUARE_BLOCKS
-from ..plan.chunks import CHUNK_FREE, STATS_FREE, position_pieces
+from ..plan.chunks import (
+    CHUNK_FREE,
+    STATS_FREE,
+    STATS_PER_CHUNK,
+    position_pieces,
+)
 
 MAX_POOL2D = torch.ops.aten.max_pool2d.default
 EXPAND = torch.ops.aten.expand.default
@@ -175,10 +174,9 @@ def windowed_busy(model, kernel_pass):
     pool one sum of each channel and its scaling."""
     config = model.config
     op = _windowed_op(kernel_pass)
-    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
     read = {
         node: getattr(spec, "spec", spec)
-        for node, spec in zip(placeholders, kernel_pass.in_specs)
+        for node, spec in pass_reads(kernel_pass).items()
     }
     source = op.args[0]
     # A pad the input's load writes is a view of the loaded tile.
@@ -255,7 +253,7 @@ def group_norm_busy(model, kernel_pass):
     for width in extents(positions, STATS_FREE):
         busy["vector"] += vector("vector", width, ROW_PASS_BITS)
     pieces = math.ceil(positions / STATS_FREE)
-    busy["vector"] += vector("vector", 6 * pieces, ROW_PASS_BITS)
+    busy["vector"] += vector("vector", STATS_PER_CHUNK * pieces, ROW_PASS_BITS)
     busy["gpsimd"] += vector("vector", channels, 32)
     # The two compares and the matrix's copy, over the channels' columns.
     busy["vector"] += 3 * vector("vector", channels, 32)
@@ -275,10 +273,9 @@ def group_norm_busy(model, kernel_pass):
 def _sums_rows(kernel_pass):
     """Whether ``kernel_pass`` sums every row of a tile it reads
     (``sums_rows``)."""
-    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
     read = {
         node: getattr(spec, "spec", spec)
-        for node, spec in zip(placeholders, kernel_pass.in_specs)
+        for node, spec in pass_reads(kernel_pass).items()
     }
     return any(
         op.args[0] in read
@@ -315,10 +312,9 @@ def _row_groups(kernel_pass):
     """``(group, spec)`` when ``kernel_pass`` reduces groups of rows of a
     tile its kernel computes (``row_groups``; a loaded tile's is a block
     sum), the groups' size and the tile's spec; else ``None``."""
-    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
     read = {
         node: getattr(spec, "spec", spec)
-        for node, spec in zip(placeholders, kernel_pass.in_specs)
+        for node, spec in pass_reads(kernel_pass).items()
     }
     for op in pass_ops(kernel_pass):
         spec = read.get(op.args[0])
@@ -438,29 +434,6 @@ def _reads(planner, tile, values):
     return reads
 
 
-def _moves(passes, grid, slots):
-    """``(spec, transfers)`` of each buffer the sweep of ``grid`` moves
-    for a kernel with pass list ``passes``, its buffers at ``slots`` slots
-    each by name (``slotted_transfers``), the results first; then each
-    kernel input loaded into a window of a buffer (a cat's piece,
-    ``window_loaded_inputs``), once per block of its own."""
-    moved = [
-        spec
-        for spec in kernel_buffers(passes)
-        if isinstance(spec, (InputSpec, OutputSpec))
-    ]
-    moved.sort(key=lambda spec: isinstance(spec, InputSpec))
-    moves = [
-        (spec, slotted_transfers(spec, grid, slots[spec.name]))
-        for spec in moved
-    ]
-    moves += [
-        (spec, slotted_transfers(spec, grid, 1))
-        for _, spec, _ in window_loaded_inputs(passes)
-    ]
-    return moves
-
-
 class TrainiumVector(OpModel):
     """A kernel of vector ops: each step makes the instructions of its
     pass list over the tile.
@@ -500,11 +473,12 @@ class TrainiumVector(OpModel):
         (``OpModel.refuse``)."""
         planner = self.make_passes
         try:
-            passes = planner(tiling)
+            plan = planner.plan(tiling)
         except CannotFuse as refusal:
             return self.refuse(
                 f"{NO_PASS_LIST}: {refusal.reason}", refusal.not_built
             )
+        passes = plan.passes
         tile = planner.tile(tiling)
         on_partitions = on_reading_partitions
         if planner.channels_first:
@@ -520,7 +494,6 @@ class TrainiumVector(OpModel):
         ):
             return self.refuse(READING_PARTITIONS_LIMIT, not_built=True)
         parts, spread = planner.row_parts(tile)
-        grid = tile.grid
         # A tile laid with its channels on the partitions moves by its own
         # rule (``channel_transfer``).
         try:
@@ -535,9 +508,13 @@ class TrainiumVector(OpModel):
             if isinstance(spec, (InputSpec, OutputSpec))
         ):
             return self.refuse(ROW_RUNS_LIMIT)
-        return place(self, passes, grid, parts, spread)
+        # The builder lays a tile a sum over its second-last dim reads with
+        # that dim on the free axis too (``block_sum_layouts``).
+        return place(
+            self, plan, parts, spread, layouts | block_sum_layouts(passes)
+        )
 
-    def busy(self, passes, rows, cols, spread):
+    def busy(self, plan, rows, cols, spread):
         """Each engine's busy time on one step of ``passes`` over a ``rows
         x cols`` tile, and whether its instructions run one after another:
         an RMS norm of a row cut across the partitions
@@ -545,10 +522,11 @@ class TrainiumVector(OpModel):
         over the share of the tile's columns its pass's tiles cover, at its
         pass's widest element; a ``quantize_mx`` is priced by
         ``quantize_mx_busy``, a K-major RMS norm by ``rms_norm_kmajor_busy``,
-        and a pass whose ops are one instruction (``patterns.pass_form``) as
+        and a pass whose ops are one instruction (``KernelPlan.forms``) as
         one pass of its engine; a transpose on TensorE is priced by
         ``TrainiumModel.transpose_busy``."""
         model = self.model
+        passes = plan.passes
         ops = [op for kernel_pass in passes for op in pass_ops(kernel_pass)]
         if spread and any(op.target in ROW_OPS for op in ops):
             return rms_norm_spread_busy(model, cols), True
@@ -557,7 +535,7 @@ class TrainiumVector(OpModel):
         )
         priced = []
         busy = Counter()
-        for kernel_pass in passes:
+        for kernel_pass, form in zip(passes, plan.forms):
             if _windowed_op(kernel_pass) is not None:
                 busy.update(windowed_busy(model, kernel_pass))
                 continue
@@ -585,9 +563,9 @@ class TrainiumVector(OpModel):
                 # writes, a cat's piece (``KernelWriter`` ``tensor_copy``).
                 priced.append(("vector", share, bits))
                 continue
-            if pass_form(kernel_pass) is not None:
+            if form is not None:
                 # The ops are one instruction, a pass of its engine.
-                (engine,) = kernel_pass.units
+                engine = FORM_ENGINES[form]
                 priced.append((engine, share, bits))
                 continue
             for op in pass_ops(kernel_pass):
@@ -613,9 +591,9 @@ class TrainiumVector(OpModel):
         contract's: the price is always exact."""
         model = self.model
         planner = self.make_passes
-        passes = planner(tiling)
-        grid = planner.tile(tiling).grid
-        moves = _moves(passes, grid, placement.slots)
+        plan = placement.plan
+        passes, grid = plan.passes, plan.grid
+        moves = kernel_moves(passes, grid, placement.slots)
         layouts = channel_layouts(passes)
         rows, cols = max(
             (layout_rows_cols(spec.tile_sizes, layouts) for spec, _ in moves),
@@ -625,91 +603,20 @@ class TrainiumVector(OpModel):
         if spread:
             rows, cols = parts, rows * cols // parts
         steps = math.prod(grid)
-        stores = sum(
-            count * model.store_copies(spec)
-            for spec, count in moves
-            if isinstance(spec, OutputSpec)
+        transfer = kernel_transfer(
+            model, planner, tiling, parts if spread else None
         )
-        busy, in_turn = self.busy(passes, rows, cols, spread)
-        busy["scalar"] += model.store_issue_ns(stores, steps)
+        scalars = scalar_loads(self.node, passes)
+        dmas, stores, issued, moved = sweep_dmas(
+            model, moves, transfer, scalars
+        )
+        busy, in_turn = self.busy(plan, rows, cols, spread)
+        busy["scalar"] += model.store_issue_ns(issued, steps)
         compute = sum(busy.values()) if in_turn else max(busy.values())
-        transfer = self.transfer(tiling)
-        store = sum(
-            model.transfer_ns(transfer(spec, False), False)
-            for spec, _ in moves
-            if isinstance(spec, OutputSpec)
-        )
-        dmas = [(store, moves[0][1])] + [
-            (model.transfer_ns(transfer(spec, True), True), count)
-            for spec, count in moves
-            if isinstance(spec, InputSpec)
-        ]
-        scalars = self.scalar_loads(passes)
-        if scalars:
-            dmas.append((model.transfer_ns(scalars, True), 1))
-        latency = model.sweep_ns(dmas, steps, compute)
-        moved = moved_bytes(moves, transfer) + transfer_bytes(scalars)
+        latency = model.sweep_ns(dmas, steps, compute, stores=stores)
         return model.with_taken_copies(
             Cost(latency * model.config.frequency, moved), self.node
         )
-
-    def scalar_loads(self, passes):
-        """The kernel's loads of its one-element HBM operands, as
-        ``TrainiumModel.buffer_transfer`` describes them: each loaded once
-        onto every partition, before the sweep, as the writer does
-        (``KernelWriter._scalar_column``); a constant the instructions take
-        as an immediate (``IMMEDIATE``) is not loaded."""
-        inputs = kernel_inputs(self.node)
-        scalars = {
-            entry
-            for kernel_pass in passes
-            for entry in kernel_pass.in_specs
-            if isinstance(entry, int)
-            and inputs[entry].value.numel() == 1
-            and IMMEDIATE not in inputs[entry].meta
-        }
-        return [
-            (PARTITIONS, 1, held_bits(inputs[entry].value.dtype), 1)
-            for entry in sorted(scalars)
-        ]
-
-    def transfer(self, tiling):
-        """``transfer(spec, load)``: one transfer of a buffer the sweep of
-        ``tiling`` moves (``TrainiumModel.buffer_transfer``), the tiles laid
-        out as ``layout`` says, a tile read beside tiles of more rows copied
-        onto their partitions (``copied_tiles``)."""
-        model = self.model
-        planner = self.make_passes
-        passes = planner(tiling)
-        layouts = channel_layouts(passes)
-        mx = mx_tiles(passes)
-        shapes = planner.kernel_shapes
-        parts, spread = planner.row_parts(planner.tile(tiling))
-        copies = copied_tiles(passes, parts if spread else None)
-
-        grid = planner.tile(tiling).grid
-
-        def transfer(spec, load):
-            shape = tuple(spec.tile_sizes)
-            cut = parts if spread and math.prod(shape) > 1 else None
-            if not load:
-                if shape in layouts:
-                    return model.channel_transfer(spec, layouts)
-                return model.buffer_transfer(
-                    spec, spec.shape, mx, load, spread=cut
-                )
-            # A load that moves its input (named after the input and the
-            # moved value) lands the tile of the moved value
-            # (``InputSpec.landed``), read from the input as stored.
-            full = shapes.get(spec.name) or shapes[spec.source]
-            if shape in layouts:
-                return model.channel_transfer(spec, layouts, full, grid)
-            copied = copies.get(shape, 1)
-            return model.buffer_transfer(
-                spec.landed or spec, full, mx, load, copied, cut, grid
-            )
-
-        return transfer
 
 
 class TrainiumPool(OpModel):
@@ -740,12 +647,17 @@ class TrainiumPool(OpModel):
         when it has a pass list and its buffers fit, else ``None``, the
         reason recorded (``OpModel.refuse``)."""
         try:
-            passes = self.make_passes(tiling)
+            plan = self.make_passes.plan(tiling)
         except CannotFuse as refusal:
             return self.refuse(
                 f"{NO_PASS_LIST}: {refusal.reason}", refusal.not_built
             )
-        return place(self, passes, self.make_passes.tile(tiling).grid)
+        passes = plan.passes
+        try:
+            layouts = channel_layouts(passes)
+        except CannotFuse as refusal:
+            return self.refuse(refusal.reason, refusal.not_built)
+        return place(self, plan, splits=layouts | block_sum_layouts(passes))
 
     def cost(self, tiling, placement, bound=math.inf):
         """The tile sweep in TensorE cycles, and its DRAM bytes: each step
@@ -770,12 +682,7 @@ class TrainiumPool(OpModel):
             for engine in target_engines(op.target)
         ]
         busy.update(model.passes_busy(behind, rows, cols))
-        moves = _moves(passes, grid, placement.slots)
-        stores = sum(
-            count for spec, count in moves if isinstance(spec, OutputSpec)
-        )
-        busy["scalar"] += model.store_issue_ns(stores, steps)
-
+        moves = kernel_moves(passes, grid, placement.slots)
         shapes = self.make_passes.kernel_shapes
 
         def transfer(spec, load):
@@ -788,20 +695,9 @@ class TrainiumPool(OpModel):
             rows, cols = rows_cols(spec.tile_sizes)
             return [(rows, cols, spec_bits(spec), 1)]
 
-        store = sum(
-            model.transfer_ns(transfer(spec, False), False)
-            for spec, _ in moves
-            if isinstance(spec, OutputSpec)
-        )
-        dmas = [(store, moves[0][1])] + [
-            (model.transfer_ns(transfer(spec, True), True), count)
-            for spec, count in moves
-            if isinstance(spec, InputSpec)
-        ]
-        latency = model.sweep_ns(dmas, steps, max(busy.values()))
+        dmas, stores, issued, moved = sweep_dmas(model, moves, transfer)
+        busy["scalar"] += model.store_issue_ns(issued, steps)
+        latency = model.sweep_ns(dmas, steps, max(busy.values()), stores=stores)
         return model.with_taken_copies(
-            Cost(
-                latency * model.config.frequency, moved_bytes(moves, transfer)
-            ),
-            self.node,
+            Cost(latency * model.config.frequency, moved), self.node
         )

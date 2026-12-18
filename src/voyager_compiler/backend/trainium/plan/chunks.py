@@ -15,7 +15,7 @@ import torch
 
 from voyager_compiler.codegen.node_info import SOFTMAX_OPS
 
-from ..patterns import TENSOR_SCALAR_FORM
+from ..forms import TENSOR_SCALAR_FORM, entry_of
 
 from ..hardware import (
     LOCAL,
@@ -28,7 +28,6 @@ from ..hardware import (
     TRANSPOSE_TILES,
     computes,
     extents,
-    top_k_rounds,
     widest_bits,
 )
 
@@ -47,7 +46,11 @@ SINES = (torch.ops.aten.sin.default, torch.ops.aten.cos.default)
 # ``bn_stats`` takes, as the writer cuts its ops.
 CHUNK_FREE = 2048
 STATS_FREE = 512
+# The statistics one ``bn_stats`` writes per chunk of ``STATS_FREE``.
+STATS_PER_CHUNK = 6
 F32, BF16 = torch.float32, torch.bfloat16
+# The operand kinds (``chain_ops``) the writer reads as a tile.
+TILES = ("tile", "value")
 # A column of one value per row, ``[128, 1]`` float32: a scalar read from
 # DRAM, a column read as another type, a reciprocal.
 SCALAR_COLUMNS = ("sc", 1, F32, 2, SRAM)
@@ -188,15 +191,66 @@ def scalar_column_tiles(kinds):
     return set()
 
 
-def chain_tiles(chain, width):
-    """The tiles the writer computes ``chain`` (``chain_ops``) in, on
+def _held_while_written(op, kinds):
+    """The float32 values the writer holds while it writes ``op``, of
+    operands of ``kinds`` (``chain_ops``), beside its operands and result:
+    what its registry entry holds (``forms.Entry.holds``: a sine's two, a
+    division's reciprocal), a division's only when it divides by a tile
+    (a constant's or a column's is no float32 tile)."""
+    entry = entry_of(op)
+    if entry is None:
+        return 0
+    if op.target is DIV and (len(kinds) < 2 or kinds[1] not in TILES):
+        return 0
+    return entry.holds
+
+
+def values_held(ops):
+    """The most float32 values the writer holds at once running the FX ops
+    ``ops`` as one chain (``KernelWriter._chain``): each computed value but
+    the last, from the instruction writing it to its last reader, its slot
+    taken before the instruction's operands are released, and what each op
+    holds while written (``_held_while_written``)."""
+    computing = [op for op in ops if computes(op)]
+    kinds = [kinds for _, kinds in chain_ops(ops)]
+
+    def computed(op):
+        """The computed values ``op`` reads, through views."""
+        found = set()
+        for node in op.all_input_nodes:
+            while node in ops and not computes(node) and node.all_input_nodes:
+                node = node.all_input_nodes[0]
+            if node in computing:
+                found.add(node)
+        return found
+
+    last_read = {}
+    for position, op in enumerate(computing):
+        for value in computed(op):
+            last_read[value] = position
+    held, most = set(), 0
+    for position, op in enumerate(computing):
+        result = position < len(computing) - 1
+        extra = _held_while_written(op, kinds[position])
+        most = max(most, len(held) + result + extra)
+        if result:
+            held.add(op)
+        held -= {v for v in computed(op) if last_read.get(v) == position}
+    return most
+
+
+def chain_tiles(ops, width):
+    """The tiles the writer computes the chain of FX ops ``ops`` in, on
     128-row chunks ``width`` wide (``KernelWriter._chain``), as
-    ``(kind, columns, dtype, slots, space)``: a float32 pair for each result
-    before the chain's last, bfloat16 for the one a ``quantize_mx`` reads,
+    ``(kind, columns, dtype, slots, space)``: float32 slots for each result
+    before the chain's last, a pair or the most values it holds at once
+    (``values_held``), bfloat16 for the one a ``quantize_mx`` reads,
     which also stages its transposes in SBUF and PSUM; columns for a
     scalar, a column of another type or a reciprocal of one; a float32 pair
     for a reciprocal of a tile or a ``where``'s terms; a bfloat16 pair for
     a quantized quotient and an int32 pair for a sine's turns."""
+    chain = chain_ops(ops)
+    values = max(2, values_held(ops))
     tiles = set()
     targets = [target for target, _ in chain]
     for i, (target, kinds) in enumerate(chain):
@@ -209,25 +263,27 @@ def chain_tiles(chain, width):
             continue
         if i < len(chain) - 1:
             quantized = targets[i + 1] is QUANTIZE_MX
-            kind, dtype = ("q", BF16) if quantized else ("t", F32)
-            tiles.add((kind, width, dtype, 2, SRAM))
+            if quantized:
+                tiles.add(("q", width, BF16, 2, SRAM))
+            else:
+                tiles.add(("t", width, F32, values, SRAM))
         tiles |= scalar_column_tiles(kinds)
         if target in (DIV, QUANTIZE) and len(kinds) > 1:
             # The reciprocal of the divisor or scale; a constant's is taken
             # as the kernel is written.
             if kinds[1] in ("tile", "value"):
-                tiles.add(("t", width, F32, 2, SRAM))
+                tiles.add(("t", width, F32, values, SRAM))
             else:
                 tiles.add(SCALAR_COLUMNS)
         if target is QUANTIZE:
             tiles.add(("qt", width, BF16, 2, SRAM))
         if target in WHERE:
-            tiles.add(("t", width, F32, 2, SRAM))
+            tiles.add(("t", width, F32, values, SRAM))
             if kinds[0] not in ("tile", "value"):
                 tiles.add(SCALAR_COLUMNS)
         if target in SINES:
             tiles |= {
-                ("t", width, F32, 2, SRAM),
+                ("t", width, F32, values, SRAM),
                 ("k", width, torch.int32, 2, SRAM),
             }
     return tiles
@@ -236,7 +292,7 @@ def chain_tiles(chain, width):
 def row_op_tiles(target, cols, post):
     """The tiles the writer computes a row op of ``target`` in, over
     rows ``cols`` wide (``KernelWriter._row_op``), its result read by
-    the chain ``post`` (``chain_ops``) if any: a norm's statistics or a
+    the chain of FX ops ``post`` if any: a norm's statistics or a
     softmax's columns and float32 exponentials, and the float32 result the
     chain after it reads, with that chain's."""
     if target in SOFTMAX_OPS:
@@ -248,11 +304,11 @@ def row_op_tiles(target, cols, post):
     else:
         pieces = math.ceil(cols / STATS_FREE)
         tiles = {
-            ("st", 6 * pieces, F32, 2, SRAM),
+            ("st", STATS_PER_CHUNK * pieces, F32, 2, SRAM),
             ("mv", 2, F32, 2, SRAM),
             ("rs", 1, F32, 2, SRAM),
         }
-    if post:
+    if chain_ops(post):
         tiles |= {("rw", cols, F32, 2, SRAM)} | chain_tiles(post, cols)
     return tiles
 
@@ -262,7 +318,8 @@ def select_tiles(k, cols):
     in (``KernelWriter.top_k``): the values ``max8`` finds and their
     positions, ``SELECT_WIDTH`` a round, and the row with the values found
     replaced, which the next round reads, in two slots."""
-    selected = SELECT_WIDTH * top_k_rounds(k)
+    # Each round of ``max8`` and ``nc_match_replace8`` finds SELECT_WIDTH.
+    selected = SELECT_WIDTH * math.ceil(k / SELECT_WIDTH)
     return {
         ("v8", selected, F32, 1, SRAM),
         ("i8", selected, torch.uint32, 1, SRAM),
@@ -286,10 +343,10 @@ def group_tiles(group, cols):
 
 def group_ops(ops):
     """``(chain, row op, post)`` of the FX nodes ``ops`` a group runs, in
-    order: the chain (``chain_ops``) before its row op -- all of them
-    without one -- the row op's target, or ``None``, and the chain after
+    order: the ops of the chain before its row op -- all of them without
+    one -- the row op's target, or ``None``, and the ops of the chain after
     it."""
     row = next((i for i, op in enumerate(ops) if op.target in ROW_OPS), None)
     if row is None:
-        return chain_ops(ops), None, ()
-    return chain_ops(ops[:row]), ops[row].target, chain_ops(ops[row + 1 :])
+        return list(ops), None, []
+    return list(ops[:row]), ops[row].target, list(ops[row + 1 :])

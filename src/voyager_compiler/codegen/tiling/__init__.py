@@ -94,6 +94,7 @@ from voyager_compiler.codegen.tiling.pass_planner import (
     reduction_rounds,
 )
 from voyager_compiler.codegen.tiling.runtime_model import (
+    DEFAULT_RUNTIME_TOLERANCE,
     AttentionSpace,
     CannotFuse,
     Cost,
@@ -118,7 +119,6 @@ from voyager_compiler.codegen.tiling.runtime_model import (
     within_tolerance,
 )
 from voyager_compiler.codegen.tiling.tiler import (
-    DEFAULT_RUNTIME_TOLERANCE,
     Tiler,
     build_tiler,
     price_tiling,

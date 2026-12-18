@@ -25,6 +25,7 @@ from voyager_compiler.codegen.tiling import (
 )
 
 from ..hardware import PARTITIONS
+from .record import KernelPlan
 
 EMBEDDING = torch.ops.aten.embedding.default
 INDEX = torch.ops.aten.index.Tensor
@@ -108,6 +109,16 @@ class TrainiumIndexPlanner:
             CannotFuse: ``tiling`` has no pass list.
         """
         return (self._pass(self.tile(tiling)),)
+
+    def plan(self, tiling):
+        """The ``KernelPlan`` of ``tiling``: its one pass, no form.
+
+        Raises:
+            CannotFuse: ``tiling`` has no pass list.
+        """
+        return KernelPlan(
+            passes=self(tiling), grid=tuple(tiling.grid), forms=(None,)
+        )
 
     def _graph(self):
         """The pass's graph: the op on one placeholder per kernel input."""

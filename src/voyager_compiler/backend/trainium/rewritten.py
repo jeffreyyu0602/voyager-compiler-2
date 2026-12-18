@@ -10,6 +10,8 @@ also what the rewrites ask of the op they take.
 
 import math
 import operator
+from dataclasses import dataclass
+from typing import Optional
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
@@ -283,23 +285,42 @@ def whole_power(exponent):
     return int(exponent) if float(exponent).is_integer() else None
 
 
-def rewrite_reason(op):
-    """Why no engine runs ``op`` as it stands and ``transform()`` rewrites
-    it (``decompositions.DECOMPOSITIONS``); ``None`` for an op an engine
-    runs: an ``index`` by constants (a view or one gather), a cumsum (a
-    matmul), a ``histc`` (one-hot sums), a ``sort`` (a counting sort), a
-    gather of narrow rows (a one-hot matmul), a ``_grouped_mm`` (a
-    ``block_gemm`` over a block schedule), a cast of floats to booleans
-    (``x != 0``), an accumulating ``index_put`` (a one-hot matmul), a
-    ``max`` whose positions nothing reads (an ``amax``) or over a dim
-    dropping it (one keeping it), a ``min`` whose positions nothing reads
-    (an ``amin``), an ``addmm`` (a ``linear``), an unsorted ``topk`` (the
-    sorted one: the order the select makes, largest first), a batched
-    matmul contracting a few elements (products summed on VectorE), a
-    ``pow`` but a square (no op, a fill, ScalarE's root, or squares and
-    multiplies), a unit-triangular solve (matmuls), a group norm of rows (a
-    layer norm of groups) and a running product of ``exp`` (``exp`` of a
-    cumsum).
+@dataclass(frozen=True)
+class Rewrite:
+    """What ``transform()`` makes of an op no engine runs as it stands.
+
+    Attributes:
+        rule: The decomposition that rewrites it (``decompositions.RULES``),
+            or ``None`` for an op left to the host program.
+        reason: Why no engine runs the op as it stands.
+        integers: The rule's chain computes integer operands exactly, so it
+            rewrites an op of integer operands too; else such an op stays on
+            the host.
+    """
+
+    rule: Optional[str]
+    reason: str
+    integers: bool = False
+
+
+def rewrite_of(op) -> Optional[Rewrite]:
+    """How ``transform()`` rewrites ``op``, no engine running it as it
+    stands; ``None`` for an op an engine runs.  The one decision both
+    ``unit_of`` (``rewrite_reason``) and the decomposition table
+    (``decompositions.RULES``) read: an ``index`` by constants (a view or
+    one gather), a cumsum (a matmul), a ``histc`` (one-hot sums), a
+    ``sort`` (a counting sort), a gather of narrow rows (a one-hot matmul),
+    a cast of floats to booleans (``x != 0``), an accumulating
+    ``index_put`` (a one-hot matmul), a ``max`` or ``min`` whose positions
+    nothing reads (an ``amax`` or ``amin``, exact in any dtype), a ``max``
+    over a dim dropping it (one keeping it), an ``addmm`` (a ``linear``),
+    an unsorted ``topk`` (the sorted one: the order the select makes,
+    largest first), a batched matmul contracting a few elements (products
+    summed on VectorE), a ``pow`` but a square (no op, a fill, ScalarE's
+    root, or squares and multiplies), a unit-triangular solve (matmuls), a
+    group norm of rows (a layer norm of groups) and a running product of
+    ``exp`` (``exp`` of a cumsum).  An integer ``max`` whose positions are
+    read stays on the host: ``max8`` is not shown exact on integers.
 
     Raises:
         NotImplementedError: ``op`` is an integer ``cumsum`` of values the
@@ -309,43 +330,60 @@ def rewrite_reason(op):
     """
     if op.op != "call_function":
         return None
-    target = op.target
+    name, target = op.name, op.target
     if target is CUMSUM:
         if not op.args[0].value.is_floating_point() and not counts_flags(op):
             raise NotImplementedError(
-                f"{op.name}: an integer cumsum of values the graph does not "
+                f"{name}: an integer cumsum of values the graph does not "
                 "bound: no Trainium engine computes it (a floating-point "
                 "one, or a count of boolean flags, is a TensorE matmul)"
             )
-        return f"{op.name}: no engine scans; a matmul computes it"
+        reason = f"{name}: no engine scans; a matmul computes it"
+        return Rewrite("cumsum", reason, integers=True)
     if target is HISTC:
-        return f"{op.name}: no engine bins; one-hot sums compute it"
+        reason = f"{name}: no engine bins; one-hot sums compute it"
+        return Rewrite("histc", reason)
     if target in SORTS:
-        return f"{op.name}: no engine sorts; a counting sort computes it"
+        reason = f"{name}: no engine sorts; a counting sort computes it"
+        return Rewrite("sort", reason, integers=True)
     if is_constant_index(op):
-        return f"{op.name}: an index by constants is a view or one gather"
+        reason = f"{name}: an index by constants is a view or one gather"
+        return Rewrite("constant_index", reason, integers=True)
     if is_narrow_gather(op):
-        return f"{op.name}: a gather of narrow rows is a one-hot matmul"
+        reason = f"{name}: a gather of narrow rows is a one-hot matmul"
+        return Rewrite("narrow_gather", reason)
     if target is INDEX_PUT and get_arg_value(op, 3, "accumulate", False):
-        return f"{op.name}: no DMA sums repeated rows; a one-hot matmul does"
+        reason = f"{name}: no DMA sums repeated rows; a one-hot matmul does"
+        return Rewrite("accumulate_rows", reason)
     if target in CASTS and float_to_bool(op):
-        return f"{op.name}: no engine casts a float to bool; x != 0 does"
+        reason = f"{name}: no engine casts a float to bool; x != 0 does"
+        return Rewrite("nonzero", reason)
     if target is MAX_DIM and not positions_read(op):
-        return f"{op.name}: a max whose positions nothing reads, an amax"
-    if target is MAX_DIM and not get_arg_value(op, 2, "keepdim", False):
-        return f"{op.name}: a max dropping its dim; one keeping it computes it"
-    if target is MIN_DIM and not positions_read(op):
-        return f"{op.name}: a min whose positions nothing reads, an amin"
-    if target is ADDMM:
-        return f"{op.name}: an addmm, which a linear computes"
-    if small_batched_matmul(op):
-        return (
-            f"{op.name}: a batched matmul of a narrow contraction, on VectorE"
+        reason = f"{name}: a max whose positions nothing reads, an amax"
+        return Rewrite("max_values", reason, integers=True)
+    if target is MAX_DIM and not op.args[0].value.is_floating_point():
+        reason = (
+            f"{name}: an integer max whose positions are read: max8 is not "
+            "shown exact on integers"
         )
+        return Rewrite(None, reason)
+    if target is MAX_DIM and not get_arg_value(op, 2, "keepdim", False):
+        reason = f"{name}: a max dropping its dim; one keeping it computes it"
+        return Rewrite("max_keeping_dim", reason)
+    if target is MIN_DIM and not positions_read(op):
+        reason = f"{name}: a min whose positions nothing reads, an amin"
+        return Rewrite("min_values", reason, integers=True)
+    if target is ADDMM:
+        return Rewrite("addmm", f"{name}: an addmm, which a linear computes")
+    if small_batched_matmul(op):
+        reason = f"{name}: a batched matmul of a narrow contraction, on VectorE"
+        return Rewrite("vector_matmul", reason)
     if target is TOPK and not get_arg_value(op, 4, "sorted", True):
-        return f"{op.name}: an unsorted topk, in the select's order"
+        reason = f"{name}: an unsorted topk, in the select's order"
+        return Rewrite("sorted_topk", reason)
     if target is SOLVE_TRIANGULAR:
-        return f"{op.name}: no engine substitutes; matmuls invert it"
+        reason = f"{name}: no engine substitutes; matmuls invert it"
+        return Rewrite("solve_unit_triangular", reason)
     if target is POW and op.args[1] != SQUARE_POWER:
         exponent = op.args[1]
         if whole_power(exponent) is None and exponent not in (
@@ -354,15 +392,30 @@ def rewrite_reason(op):
             ZERO_POWER,
         ):
             raise NotImplementedError(
-                f"{op.name}: pow to the exponent {exponent}: no Trainium "
+                f"{name}: pow to the exponent {exponent}: no Trainium "
                 "engine raises to it (the engines multiply to whole powers "
                 "from 2, ScalarE takes square roots)"
             )
-        return f"{op.name}: pow to {exponent} is rewritten, not raised"
+        reason = f"{name}: pow to {exponent} is rewritten, not raised"
+        return Rewrite("pow", reason)
     if is_row_group_norm(op):
-        return f"{op.name}: a group norm of rows is a layer norm of groups"
+        reason = f"{name}: a group norm of rows is a layer norm of groups"
+        return Rewrite("group_norm_rows", reason)
     if running_product_of_exp(op) is not None:
-        return f"{op.name}: a running product of exp is exp of a cumsum"
+        reason = f"{name}: a running product of exp is exp of a cumsum"
+        return Rewrite("running_product_of_exp", reason)
     if target is GROUPED_MM:
-        return f"{op.name}: a grouped GEMM runs as a block_gemm"
+        reason = f"{name}: a grouped GEMM runs as a block_gemm"
+        return Rewrite("grouped_mm", reason)
     return None
+
+
+def rewrite_reason(op):
+    """Why no engine runs ``op`` as it stands (``rewrite_of``); ``None`` for
+    an op an engine runs.
+
+    Raises:
+        NotImplementedError: As ``rewrite_of``.
+    """
+    rewrite = rewrite_of(op)
+    return None if rewrite is None else rewrite.reason

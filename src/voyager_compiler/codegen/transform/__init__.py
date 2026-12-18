@@ -8,12 +8,16 @@ from voyager_compiler.codegen.transform.buffer_writes import (
     functionalize_buffer_writes,
 )
 from voyager_compiler.codegen.transform.data_layout import (
+    STORED_AS,
+    constant_view,
     decide_stored_layouts,
     eliminate_reshape_with_no_effect,
     normalize_conv2d_layout,
     normalize_gemm_weight_layout,
 )
 from voyager_compiler.codegen.transform.dim_order import (
+    RESULT,
+    DimOrder,
     reorder_stepped_reads,
 )
 from voyager_compiler.codegen.transform.padding import (
@@ -29,7 +33,9 @@ from voyager_compiler.codegen.transform.quant_folding import (
 )
 from voyager_compiler.codegen.transform.rewrites import (
     deduplicate_nodes,
+    drop_contiguous_clones,
     extract_input_preprocessor,
+    fold_constant_selects,
     fold_constant_generators,
     fold_spmm_into_gemms,
     permute_ahead_of_repeats,
@@ -55,7 +61,13 @@ from voyager_compiler.codegen.transform.scalarize import (
 )
 
 __all__ = [
+    "DimOrder",
     "ExactOnIntegers",
+    "RESULT",
+    "STORED_AS",
+    "constant_view",
+    "drop_contiguous_clones",
+    "fold_constant_selects",
     "decompose_unsupported_ops",
     "deduplicate_nodes",
     "decide_stored_layouts",

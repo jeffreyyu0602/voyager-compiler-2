@@ -57,12 +57,12 @@ class TrainiumGather(OpModel):
         ``None`` when the tiling has no pass list or its buffers do not
         fit, the reason recorded (``OpModel.refuse``)."""
         try:
-            passes = self.make_passes(tiling)
+            plan = self.make_passes.plan(tiling)
         except CannotFuse as refusal:
             return self.refuse(
                 f"{NO_PASS_LIST}: {refusal.reason}", refusal.not_built
             )
-        return place(self, passes, self.make_passes.tile(tiling).grid)
+        return place(self, plan)
 
     def cost(self, tiling, placement, bound=math.inf):
         """The tile sweep in TensorE cycles, and its DRAM bytes: per step

@@ -1,15 +1,24 @@
-"""Trainium's instruction forms: the NKI instructions that do the work of
-several aten or ``quantized_ops`` ops, and the role each op plays in one.
+"""What Trainium builds: its registry of every op and instruction an
+engine runs, and its instruction forms, the NKI instructions that do the
+work of several aten or ``quantized_ops`` ops.
+
+Each registry entry (``Entry``) is declared by ``builds`` on the writer
+method or the builder that builds it, so the registry lists exactly what
+is built: ``hardware.unit_of`` sends an op that computes and that no entry
+takes to the host program, naming what is missing, and the planner reads
+what an entry holds while written (``holds``) and the longest row it
+takes (``row_limit``).  ``TrainiumConfig`` imports the writer and the
+builders, so the registry is full before any planning starts.
+
+The role each op plays in a form follows.
 
 A ``Form`` is a chain of ops, each checked by an ``OpMatcher``, and the
 roles of its instruction: the op each operator role applies, the argument
 of an op each operand role reads, and the op whose value each result role
 writes.  Trainium's planner joins the ops of a chain one form makes into
-one pass (``plan.TrainiumPlanner``); the pass's builder finds the form
-again from the pass's ops (``pass_form``) and records it on the ops it
-traces (``bufferize.layouts.instruction``).  The GEMM and flash-attention
-builders write ``MATMUL_ACCUMULATE_FORM`` and ``SCALED_IDENTITY_FORM``
-themselves.
+one pass (``plan.TrainiumPlanner``) and records the form on the kernel's
+plan (``KernelPlan.forms``).  The GEMM and flash-attention builders write
+``MATMUL_ACCUMULATE_FORM`` and ``SCALED_IDENTITY_FORM`` themselves.
 """
 
 from dataclasses import dataclass
@@ -17,32 +26,16 @@ from dataclasses import dataclass
 import torch
 from torch.fx import Node
 
-from voyager_compiler.codegen.node_info import is_nop
+from voyager_compiler.codegen.node_info import op_name
 from voyager_compiler.shape_prop import get_arg_value
 
 # The names of the forms, each the NKI instruction it is.
 TENSOR_SCALAR = "tensor_scalar"
 TENSOR_SCALAR_REDUCE = "tensor_scalar_reduce"
 ACTIVATION_REDUCE = "activation_reduce"
-MATMUL_ACCUMULATE = "matmul_accumulate"
-SCALED_IDENTITY = "scaled_identity"
 
 # The ops an engine's ALU operator computes, on their operands in order.
 ALU_OPS = ("add", "sub", "mul", "maximum")
-# The arguments of a GEMM the writer reads, by schema keyword: a
-# ``matmul_accumulate``'s operand roles of its matmul.
-MATMUL_ARGUMENTS = (
-    "input",
-    "weight",
-    "other",
-    "bias",
-    "layout",
-    "input_scale",
-    "weight_scale",
-    "block_size",
-    "input_code",
-    "weight_code",
-)
 
 
 def _overloads(name):
@@ -206,31 +199,6 @@ ACTIVATION_REDUCE_FORM = Form(
         OpMatcher("sum", predicate=_row_reduction, keeps_input=True),
     ),
 )
-# ``nc_matmul`` or ``nc_matmul_mx`` with ``accumulate``: a K-major or MX
-# GEMM's product added to the PSUM partial sum it writes (``product +
-# partial``), e.g. a split reduction's later steps, or a mask added onto
-# scores by a matmul through an identity.  Its builders write it.
-MATMUL_ACCUMULATE_FORM = Form(
-    MATMUL_ACCUMULATE,
-    "tensor",
-    2,
-    operators=(("matmul", 0),),
-    operands=tuple((name, 0, name) for name in MATMUL_ARGUMENTS)
-    + (("partial", 1, "other"),),
-    results=(("dst", 1),),
-)
-# An identity scaled by a constant, made by GpSimd's ``affine_select``
-# keeping the diagonal of a ``memset`` of the constant, e.g. the one a mask
-# is added onto scores in PSUM through.  The flash attention writes it.
-SCALED_IDENTITY_FORM = Form(
-    SCALED_IDENTITY,
-    "gpsimd",
-    2,
-    operators=(),
-    operands=(("scale", 1, "other"),),
-    results=(("dst", 1),),
-)
-
 # The forms the planner matches a pass's ops against, the earlier first
 # where two match.
 FORMS = (
@@ -240,70 +208,67 @@ FORMS = (
     ACTIVATION_REDUCE_FORM,
 )
 # The engine running each form, by name.
-FORM_ENGINES = {
-    form.name: form.engine
-    for form in FORMS + (MATMUL_ACCUMULATE_FORM, SCALED_IDENTITY_FORM)
-}
+FORM_ENGINES = {form.name: form.engine for form in FORMS}
+
+# What a registry entry builds: an op of an elementwise chain, a row op, a
+# reduction, a select, or a class of op with a builder of its own.
+CHAIN_OP = "chain op"
+ROW_OP = "row op"
+REDUCTION = "reduction"
+SELECT = "select"
+OP_CLASS = "op class"
 
 
-def _stamp_tile_shapes(kernel_pass):
-    """Give each node of ``kernel_pass``'s graph that has none the shape of
-    its value on the pass's tiles (``.shape``), as the planner's matchers
-    read it on the kernel's nodes: a placeholder its spec's tile, a
-    ``Window``'s sizes, a whole input none; an op its value's on meta
-    tensors of those shapes.  A node whose shape cannot be had keeps
-    none."""
-    values = {}
-    placeholders = [n for n in kernel_pass.graph.nodes if n.op == "placeholder"]
-    for node, entry in zip(placeholders, kernel_pass.in_specs):
-        spec = getattr(entry, "spec", entry)
-        sizes = getattr(entry, "sizes", None) or getattr(
-            spec, "tile_sizes", None
+@dataclass(frozen=True)
+class Entry:
+    """One thing Trainium builds, declared on what builds it (``builds``).
+
+    Attributes:
+        kind: ``CHAIN_OP``, ``ROW_OP``, ``REDUCTION``, ``SELECT`` or
+            ``OP_CLASS``.
+        names: The op names (``op_name``) it takes.
+        builder: The qualified name of the writer method or builder that
+            builds it.
+        accepts: ``accepts(op)``, whether it builds this op of its names
+            (its arguments, dtypes, dims); ``None`` for every one.
+        holds: The float32 values the writer holds while it writes the op,
+            beside its operands and result.
+        row_limit: The longest row of the op one instruction takes,
+            ``None`` for no limit beyond SBUF's.
+    """
+
+    kind: str
+    names: tuple
+    builder: str
+    accepts: object = None
+    holds: int = 0
+    row_limit: int = None
+
+    def takes(self, op):
+        """Whether the entry builds ``op``, one of its names."""
+        return self.accepts is None or self.accepts(op)
+
+
+_ENTRIES = {}
+
+
+def builds(kind, *names, accepts=None, holds=0, row_limit=None):
+    """Declare that the function it decorates, a writer method or a
+    builder, builds the ops ``names`` (``Entry``); the function is
+    returned as it is."""
+
+    def register(builder):
+        entry = Entry(
+            kind, names, builder.__qualname__, accepts, holds, row_limit
         )
-        if sizes is None or getattr(spec, "dtype", None) is None:
-            continue
-        values[node] = torch.empty(
-            tuple(sizes), dtype=spec.dtype, device="meta"
-        )
-    for node in kernel_pass.graph.nodes:
-        if node.op != "call_function" or node in values:
-            continue
-        operands = node.all_input_nodes
-        if not all(n in values for n in operands):
-            continue
+        for name in names:
+            _ENTRIES.setdefault(name, []).append(entry)
+        return builder
 
-        def value(arg):
-            return values[arg] if isinstance(arg, Node) else arg
-
-        try:
-            values[node] = node.target(
-                *torch.fx.node.map_aggregate(node.args, value),
-                **torch.fx.node.map_aggregate(node.kwargs, value),
-            )
-        except (NotImplementedError, RuntimeError):
-            # An op the meta device does not run keeps no shape.
-            continue
-    for node, value in values.items():
-        if not hasattr(node, "shape") and isinstance(value, torch.Tensor):
-            node.shape = value.shape
+    return register
 
 
-def pass_form(kernel_pass):
-    """Which of ``FORMS`` are the ops of ``kernel_pass`` one instruction
-    of?  The form whose chain its ops other than views make, in order,
-    each passing its ``OpMatcher``: the form the planner joined them by
-    (``TrainiumPlanner``), its matchers reading each node's shape on the
-    pass's tiles (``_stamp_tile_shapes``); ``None`` for a pass of no
-    form's chain."""
-    _stamp_tile_shapes(kernel_pass)
-    chain = [
-        node
-        for node in kernel_pass.graph.nodes
-        if node.op == "call_function" and not is_nop(node)
-    ]
-    for form in FORMS:
-        if len(chain) == form.size and all(
-            matcher.matches(op) for matcher, op in zip(form.matchers, chain)
-        ):
-            return form
-    return None
+def entry_of(op):
+    """The first ``Entry`` that builds ``op``, or ``None`` for an op
+    Trainium builds no way."""
+    return next((e for e in _ENTRIES.get(op_name(op), ()) if e.takes(op)), None)

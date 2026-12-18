@@ -10,11 +10,15 @@ retargets to.  The attention twin, ``sdpa_kmajor``, reads its query and key
 kind of op it is (``register_flash_attention``, ``register_norm``), so they
 group and tile it as they do aten's.
 
-Two ops are instructions of the flash attention's kernel that each make
-two results (``bufferize/attention.py``): ``select_max`` copies scores out
+Three ops are instructions that each make two results: the flash
+attention's (``bufferize/attention.py``) ``select_max`` copies scores out
 with their row max -- given a ``bound`` per row, the keys whose index
 (``start`` plus the column) is past it take ``fill`` -- and ``exp_sum``
-takes ``exp(scale·scores + bias)`` at ``dtype`` with its float32 row sum.
+takes ``exp(scale·scores + bias)`` at ``dtype`` with its row sum, which a
+vector kernel's joined pass writes too; ``scalar_reduce`` is ``data op
+operand`` cast to ``dtype`` with its row ``reduction`` (``amax`` or
+``sum``), VectorE's ``tensor_scalar_reduce`` (``bufferize.gemm.
+FormPass``).
 
 ``block_gemm(input, weight, block_expert, block_rows, block_count)`` is a
 grouped GEMM run as blocks of rows, each block one expert's (the rewrite of
@@ -72,6 +76,10 @@ _LIBRARY.define(
 _LIBRARY.define(
     "exp_sum(Tensor scores, Tensor bias, float scale, ScalarType dtype) "
     "-> (Tensor, Tensor)"
+)
+_LIBRARY.define(
+    "scalar_reduce(Tensor data, str op, float operand, ScalarType dtype, "
+    "str reduction) -> (Tensor, Tensor)"
 )
 
 _LIBRARY.define(
@@ -143,6 +151,23 @@ def _select_max(scores, bound=None, start=0, fill=0.0):
 def _exp_sum(scores, bias, scale, dtype):
     exps = torch.exp(scores * scale + bias)
     return exps.to(dtype).clone(), torch.sum(exps, -1, keepdim=True)
+
+
+# The ALU ops ``scalar_reduce`` applies, by aten name, each of a tensor and
+# a number.
+_SCALAR_OPS = {
+    "add": torch.add,
+    "sub": torch.sub,
+    "mul": torch.mul,
+    "maximum": torch.clamp_min,
+}
+
+
+@torch.library.impl(_LIBRARY, "scalar_reduce", "CompositeExplicitAutograd")
+def _scalar_reduce(data, op, operand, dtype, reduction):
+    value = _SCALAR_OPS[op](data, operand).to(dtype)
+    reduced = getattr(torch, reduction)(value, -1, keepdim=True)
+    return value.clone(), reduced
 
 
 @torch.library.impl(_LIBRARY, "block_gemm", "CompositeExplicitAutograd")

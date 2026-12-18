@@ -69,14 +69,8 @@ from voyager_compiler.codegen.node_info import (
     writes_transposed,
 )
 from voyager_compiler.codegen.subgraph import create_and_insert_subgraph
-from voyager_compiler.codegen.tiling import (
-    InputSpec,
-    OutputSpec,
-    ScratchSpec,
-    kernel_buffers,
-    window_of,
-)
-from voyager_compiler.ops import is_conv2d, is_gemm_op
+from voyager_compiler.codegen.tiling import OutputSpec, Window, window_of
+from voyager_compiler.ops import is_conv2d
 from voyager_compiler.shape_prop import get_arg_value
 
 from ..cost.gemm import (
@@ -85,27 +79,21 @@ from ..cost.gemm import (
     RESULTS,
     TRANSPOSED,
     TRANSPOSES,
-    matmul_passes,
-    operand_entries,
-    riding_ops,
-    running_sum,
 )
 from ..hardware import (
     MX_GEMMS,
+    is_depthwise,
     STAGED_TRANSPOSES,
-    channel_layouts,
     computes,
-    copied_tiles,
     pass_ops,
+    pass_reads,
     SLICE_TO_END,
     row_step,
     run_groups,
-    stacked_parts,
-    staged_loads,
-    sums_blocks,
 )
 from ..plan.chunks import group_regions
-from .layouts import stamp_shared_layouts, stamp_split_layouts
+from ..forms import ACTIVATION_REDUCE, OP_CLASS, TENSOR_SCALAR_REDUCE, builds
+from .layouts import instruction, stamp_plan_layouts
 
 voyager = torch.ops.voyager
 WITH_SCRATCH = torch.ops.higher_order.with_scratch
@@ -179,16 +167,6 @@ def _aligned(tile, region):
     return _region_window(tile, _operand_region(tile.shape, region))
 
 
-def riding_views(riding):
-    """The shapes the views among ``riding`` -- the ops riding a matmul's
-    eviction -- give the values they view."""
-    return [
-        tuple(op.args[1])
-        for op in riding
-        if op.op == "call_function" and op_name(op) in ("view", "reshape")
-    ]
-
-
 def _reshaped(region, shape, new_shape):
     """``region`` -- ``(start, size)`` per dim of ``shape`` -- as a region of
     ``new_shape``, the same elements in row-major order.
@@ -207,8 +185,10 @@ def _reshaped(region, shape, new_shape):
 
 
 def _spec_shape(entry):
-    """The tile shape a pass's spec ``entry`` names, ``None`` for a kernel
-    input passed whole."""
+    """The tile shape a pass's spec ``entry`` names -- a buffer's tile, or a
+    ``Window``'s sizes -- ``None`` for a kernel input passed whole."""
+    if isinstance(entry, Window):
+        return tuple(entry.sizes)
     sizes = getattr(entry, "tile_sizes", None)
     return None if sizes is None else tuple(sizes)
 
@@ -253,10 +233,12 @@ def _sliced(node, region, shape, extent):
     not reach).  The slice keeps those of its elements ``region`` holds,
     every ``step``-th from its start: an eviction slice before a crop's end
     (``plan.gemm.crop_windows``, ``_cropped_region``) lies inside its
-    window.  The window is stated over its input's untiled ``extent``
-    along its dim: a tile of a stack one after another holds each part's
-    share of its features side by side, in order, as its gathering load
-    lands them (``load_parts``), so the window is scaled to the tile.
+    window.  A part of a stack one after another is stated over the
+    stack's untiled ``extent`` along its dim (``MatmulPlan.stack``): a tile
+    of the stack holds each part's share of its features side by side, in
+    order, as its gathering load lands them (``load_parts``), so the window
+    is scaled to the tile; any other slice (``extent`` ``None``) is stated
+    over the tile.
 
     Raises:
         NotImplementedError: A stepped window scaled to a tile, or a tile
@@ -264,6 +246,8 @@ def _sliced(node, region, shape, extent):
     """
     dim, start, end, step = _slice_window(node)
     dim %= len(shape)
+    if extent is None:
+        extent = shape[dim]
     end = extent if end is None else min(end, extent)
     if extent != shape[dim]:
         if (
@@ -293,23 +277,6 @@ def _sliced(node, region, shape, extent):
     return tuple(cut), tuple(sliced), window + ((step,) if step != 1 else ())
 
 
-def _slice_extent(node, shape):
-    """The untiled extent of slice ``node``'s input along its dim, as the
-    slices of that input state it: the furthest end among them (parts one
-    after another cover their stack), at least the tile's ``shape``."""
-    dim = _slice_window(node)[0] % len(shape)
-    ends = [
-        _slice_window(user)[2]
-        for user in node.args[0].users
-        if user.op == "call_function"
-        and op_name(user) == "slice"
-        and _slice_window(user)[0] % len(shape) == dim
-    ]
-    if any(end is None for end in ends):
-        return shape[dim]
-    return max([shape[dim], *ends])
-
-
 def load_parts(stack, slot, src, dst, offsets, **copy):
     """Load the tile of a stack one after another's operand (its weight or
     bias, ``KernelExtension.loads``) gathered from each part: a tile
@@ -319,7 +286,7 @@ def load_parts(stack, slot, src, dst, offsets, **copy):
     part as one window of the tile (``SliceTail``).  One DMA per part.
 
     Args:
-        stack: ``(parts, extent)`` (``hardware.stacked_parts``).
+        stack: ``(parts, extent)`` (``MatmulPlan.stack``).
         slot: The operand's slot (unused: ``dst`` is it).
         src: The operand in DRAM, its last dim the stack's features.
         dst: The slot's tile.
@@ -353,31 +320,25 @@ def _stack_buffers(stack, scratch):
     return stack
 
 
-def _cropped_region(behind, returned, acc_shape, region):
+def _cropped_region(behind, returned, crops, region):
     """``(crop, region)``: the crop among ``behind`` (the ops behind the
-    matmul) of the last dim of the matmul's result, from its first column,
-    the one reader of its source (``plan.gemm.crop_windows``), that ends
-    inside the eviction slice ``region`` of the result tile ``acc_shape``,
-    and the part of ``region`` before its end; ``(None, region)`` when no
-    crop ends inside it.  Every value the ops return then lies behind the
-    crop, so the ops run on the kept columns alone.
+    matmul) of the matmul's result the planner found (``crops``, each
+    crop's end by op, ``MatmulPlan.crops``) that ends inside the eviction
+    slice ``region`` of the result tile, and the part of ``region`` before
+    its end; ``(None, region)`` when no crop ends inside it.  Every value
+    the ops return then lies behind the crop, so the ops run on the kept
+    columns alone.
 
     Raises:
         NotImplementedError: Two crops end in ``region``, or a value
             returned does not lie behind the crop.
     """
-    rank = len(acc_shape)
     low, size = region[-1]
-    ends = []
-    for node in behind:
-        if op_name(node) != "slice" or len(node.args[0].users) != 1:
-            continue
-        arguments = list(node.args[1:])
-        dim, start, end, step = arguments + [0, None, None, 1][len(arguments) :]
-        if dim % rank != rank - 1 or start or step != 1 or end is None:
-            continue
-        if low < end < low + size:
-            ends.append((node, end))
+    ends = [
+        (node, crops[node])
+        for node in behind
+        if node in crops and low < crops[node] < low + size
+    ]
     if not ends:
         return None, region
     if len(ends) > 1:
@@ -588,10 +549,11 @@ class SliceTail:
     results: tuple
 
     @classmethod
-    def build(cls, kernel_pass, index, head, acc_shape, region):
+    def build(cls, kernel_pass, index, head, acc_shape, region, matmul):
         """The ``SliceTail`` of the ops behind ``head`` in ``kernel_pass``
         on the slice ``region`` -- ``(start, size)`` per dim -- of the
-        matmul's result tile ``acc_shape``.
+        matmul's result tile ``acc_shape``, the kernel's ``MatmulPlan``
+        ``matmul`` saying which slices are crops and parts of a stack.
 
         Every value carries its region of the tile-wide value its op
         computes: an elementwise op its first computed input's, which each
@@ -607,6 +569,7 @@ class SliceTail:
                 of the product to the running sum.
             acc_shape: The matmul's result tile, as PSUM holds it.
             region: The slice.
+            matmul: The kernel's ``MatmulPlan``.
 
         Raises:
             NotImplementedError: An op reads no value the pass computes,
@@ -626,7 +589,8 @@ class SliceTail:
         graph = torch.fx.Graph()
         product = graph.placeholder("product")
         behind = nodes[nodes.index(head) + 1 :]
-        crop, region = _cropped_region(behind, returned, acc_shape, region)
+        crops = {nodes[at]: end for at, end in matmul.crops.items()}
+        crop, region = _cropped_region(behind, returned, crops, region)
         remap = {head: product}
         if crop is not None:
             # The ops run on the columns the crop keeps alone.
@@ -673,12 +637,10 @@ class SliceTail:
                 remap[node] = graph.node_copy(node, tile_of)
                 continue
             if op_name(node) == "slice":
-                sliced = _sliced(
-                    node,
-                    regions[source],
-                    shapes[source],
-                    _slice_extent(node, shapes[source]),
-                )
+                extent = None
+                if nodes.index(node) in matmul.stack_windows:
+                    extent = matmul.stack[1]
+                sliced = _sliced(node, regions[source], shapes[source], extent)
                 if sliced is None:
                     absent.add(node)
                     continue
@@ -817,12 +779,22 @@ class SliceTail:
         return [values[p] for p in range(len(self.results))]
 
 
-def _entry_tile(entry, tiles):
+def _entry_tile(entry, tiles, grid_index=None):
     """The tile a pass's spec ``entry`` names among a step's ``tiles``: a
-    kernel input passed whole by its position, a buffer by its name."""
+    kernel input passed whole by its position, a buffer by its name, or the
+    window of a buffer a ``Window`` names at step ``grid_index`` (an op
+    riding a K-major matmul reading its activation's tile, ``SliceTail``)."""
     if isinstance(entry, int):
         return tiles[entry]
-    return tiles[entry.name]
+    if not isinstance(entry, Window):
+        return tiles[entry.name]
+    offsets = [
+        offset if isinstance(offset, int) else grid_index[offset[0]] * offset[1]
+        for offset in entry.offsets
+    ]
+    steps = list(entry.steps or (1,) * len(entry.sizes))
+    slot = tiles[entry.spec.name]
+    return voyager.subview(slot, offsets, list(entry.sizes), steps, [])
 
 
 def _step_number(grid_index, grid):
@@ -833,53 +805,25 @@ def _step_number(grid_index, grid):
     return step
 
 
-def keeps_sum(kernel_pass):
-    """Whether ``kernel_pass``, holding a matmul, writes its result back
-    to its ``RESULTS`` box, for a later round to add to."""
-    box = dict(kernel_pass.scratch)[RESULTS]
-    return any(
-        isinstance(entry, ScratchSpec) and entry == box
-        for entry in kernel_pass.out_specs
-    )
-
-
-def slice_width(free, riding, cols):
-    """The columns of a matmul's slices of a result ``cols`` wide: the
-    most, up to ``free`` (a PSUM bank of float32), that hold whole blocks
-    of the last dim each view of ``riding`` (the ops riding the move out of
-    PSUM) splits the result's last dim into, so each slice is a box of
-    every value they make; ``free`` when none splits it, or when a block is
-    wider than ``free``."""
-    block = 1
-    for op in riding:
-        if op_name(op) not in ("view", "reshape", "_unsafe_view"):
-            continue
-        inner = list(op.args[1])[-1]
-        if 0 < inner < cols and cols % inner == 0:
-            block = math.lcm(block, inner)
-    if block > free:
-        return free
-    return free // block * block
-
-
 class GemmSteps:
     """A pass holding a matmul as TensorE runs it: what the shared loop
     calls, on the grid steps the pass's guards name, in place of the
-    pass's graph (``KernelExtension.runs``).  What the pass's graph and
-    specs state decides what a step does: a pass that reads the sum PSUM
-    keeps adds its products to it, and one that does not write the sum
-    back evicts it.  ``slicing``, the ops riding the kernel's eviction of
-    the result (in its last round when the reduction is split), decides
-    the slices of every pass alike (``row_step``, ``run_groups``,
-    ``slice_width``), so each round sums a slice in the same PSUM bank.
+    pass's graph (``KernelExtension.runs``).  Its round of the kernel's
+    plan (``MatmulRound``) decides what a step does: a round that adds its
+    products to the sum PSUM keeps, and one that keeps it for a later
+    round, evicting nothing.  The views riding the kernel's eviction of
+    the result decide the slices of every round alike (``row_step``,
+    ``run_groups``, ``MatmulPlan.evict_width``), so each round sums a
+    slice in the same PSUM bank.
 
     Attributes:
         kernel_pass: The matmul's pass.
         index: Its position in the kernel's list.
         grid: The grid the kernel sweeps, the reduction innermost.
+        nodes: The pass's nodes, in order.
         anchor: The pass's matmul.
         entries: What the matmul reads each operand from, by role
-            (``operand_entries``).
+            (``MatmulRound.operands``).
         op: The GEMM op each slice calls.
         kwargs: The GEMM's arguments other than tensors, with each slice's
             ``layout``: the GEMM's own, or ``"cx,ck->xk"`` reading a
@@ -902,9 +846,9 @@ class GemmSteps:
         tails: The ``SliceTail`` of each slice, by ``(row chunk, column
             run)``; empty when no op rides the pass.
         accumulates: The pass adds each product to the sum PSUM keeps
-            (``running_sum``).
+            (``MatmulRound.accumulates``).
         keeps: The pass leaves its result in PSUM for a later round
-            (``keeps_sum``), evicting nothing.
+            (``MatmulRound.keeps``), evicting nothing.
         split: The pass is a round of a reduction split over grid steps.
         copies: The riding ops compute nothing: a slice is copied out of
             PSUM.
@@ -925,22 +869,22 @@ class GemmSteps:
     # A conv's steps (``ConvSteps``) evict each chunk alone.
     group = 1
 
-    def __init__(self, kernel_pass, index, config, grid, slicing):
-        self.kernel_pass, self.index, self.grid = kernel_pass, index, grid
-        ops = pass_ops(kernel_pass)
-        self.anchor = anchor = next(op for op in ops if is_gemm_op(op))
-        self.entries = operand_entries(kernel_pass, anchor)
-        head = running_sum(kernel_pass, anchor)
-        self.accumulates = head is not None
-        self.product_record = pass_op_record(index, anchor.name, None)
-        self.accumulate_record = None
-        if self.accumulates:
-            self.accumulate_record = pass_op_record(index, head.name, None)
-        self.copy_record = pass_op_record(
-            index, anchor.name, anchor.meta.get("dtype")
-        )
-        self.scratch = dict(kernel_pass.scratch)
-        self.transposes = self.scratch.get(TRANSPOSES)
+    def __init__(self, kernel_pass, matmul_round, matmul, config, grid):
+        """Read the steps of ``kernel_pass`` off the kernel's plan.
+
+        Args:
+            kernel_pass: The matmul's pass.
+            matmul_round: Its ``MatmulRound``.
+            matmul: The kernel's ``MatmulPlan``.
+            config: The ``TrainiumConfig``; taken for ``ConvSteps``, which
+                cuts its slices by it.
+            grid: The grid the kernel sweeps.
+        """
+        riding = self._read_round(kernel_pass, matmul_round, grid)
+        anchor = self.anchor
+        self.transposes = None
+        if matmul.transposes_activation:
+            self.transposes = self.scratch[TRANSPOSES]
         self.out_transposed = writes_transposed(anchor)
         if self.transposes is not None and self.out_transposed:
             raise NotImplementedError(f"{anchor}: a row-major transposed GEMM")
@@ -948,30 +892,13 @@ class GemmSteps:
         self.mx = anchor.target in MX_GEMMS
         if self.mx and self.out_transposed:
             raise NotImplementedError(f"{anchor}: a transposed MX GEMM")
-        self.kwargs = {
-            k: v
-            for k, v in anchor.kwargs.items()
-            if not isinstance(v, torch.fx.Node)
-        }
         layout = "cx,ck->xk" if self.transposes else str(gemm_layout(anchor))
         self.kwargs["layout"] = layout
-        # Each slice's product lands in a PSUM tile, summed in its dtype.
-        self.results = self.scratch[RESULTS]
-        self.kwargs["out_dtype"] = self.results.dtype
 
-        weight = self.entries["w"].tile_sizes
-        activation = self.entries["x"].tile_sizes
-        self.depth = weight[-2]
-        kmajor = not self.mx and self.transposes is None
-        rows = activation[-1] if kmajor else activation[-2]
-        batch = (1,) * max(len(weight) - 2, len(activation) - 2)
-        cols = weight[-1]
-        matrix = (cols, rows) if self.out_transposed else (rows, cols)
-        self.acc_shape = batch + matrix
-
-        riding = riding_ops(kernel_pass, anchor)
+        self.depth = self.entries["w"].tile_sizes[-2]
+        self.acc_shape = matmul.result_tile
         *batch, rows, cols = self.acc_shape
-        views = riding_views(slicing)
+        views = matmul.evict_views
         p = row_step(rows, cols, views)
         # Row chunks one eviction reads together: a pair of an interleaved
         # stack's parts, one run of the partitions each, of a result with
@@ -979,30 +906,21 @@ class GemmSteps:
         self.group = 1
         if self.out_transposed:
             self.group = run_groups(rows, cols, views)
-        free = slice_width(config.moving_free_max, slicing, cols)
+        free = matmul.evict_width
         self.row_chunks = [
             (tuple(int(c) for c in np.unravel_index(e, batch)), i, r)
             for e in range(math.prod(batch))
             for i, r in ((i, min(p, rows - i)) for i in range(0, rows, p))
         ]
         self.columns = [(j, min(free, cols - j)) for j in range(0, cols, free)]
-        self.keeps = keeps_sum(kernel_pass)
-        self.split = self.accumulates or self.keeps
-        self.copies = not any(computes(op) for op in riding)
-        self.deferred = self.split and all(is_nop(op) for op in riding)
-        self.tails = {}
+        regions = {}
         if riding and not self.keeps:
             for c in range(0, len(self.row_chunks), self.group):
                 coords, i, r = self._evicted_rows(c)
                 for t, (j, w) in enumerate(self.columns):
-                    region = tuple((x, 1) for x in coords) + ((i, r), (j, w))
-                    self.tails[c, t] = SliceTail.build(
-                        kernel_pass,
-                        index,
-                        head or anchor,
-                        self.acc_shape,
-                        region,
-                    )
+                    lead = tuple((x, 1) for x in coords)
+                    regions[c, t] = lead + ((i, r), (j, w))
+        self._build_tails(matmul_round, matmul, regions)
         if self.transposes is not None:
             # The runs of the contraction the activation is transposed in.
             per_tile = self.transposes.shape[0] // p
@@ -1013,6 +931,64 @@ class GemmSteps:
             ]
             if self.depth % p:
                 self.groups.append((whole, self.depth))
+
+    def _read_round(self, kernel_pass, matmul_round, grid):
+        """Read what the steps of any matmul's round take off its
+        ``MatmulRound``: the pass and its nodes by name, the matmul, its
+        operands and other arguments, what the trace records on its ops,
+        its scratch and its PSUM results, whether it adds to or keeps the
+        sum.
+
+        Returns:
+            The ops riding the round's eviction, as its pass holds them.
+        """
+        index = matmul_round.index
+        self.kernel_pass, self.index, self.grid = kernel_pass, index, grid
+        self.nodes = list(kernel_pass.graph.nodes)
+        self.anchor = anchor = self.nodes[matmul_round.anchor]
+        self.entries = matmul_round.operands
+        self.accumulates = matmul_round.accumulates
+        self.product_record = pass_op_record(index, anchor.name, None)
+        self.accumulate_record = None
+        if self.accumulates:
+            self.accumulate_record = pass_op_record(
+                index, self.nodes[matmul_round.head].name, None
+            )
+        self.copy_record = pass_op_record(
+            index, anchor.name, anchor.meta.get("dtype")
+        )
+        self.scratch = dict(kernel_pass.scratch)
+        self.kwargs = {
+            k: v
+            for k, v in anchor.kwargs.items()
+            if not isinstance(v, torch.fx.Node)
+        }
+        # Each slice's product lands in a PSUM tile, summed in its dtype.
+        self.results = self.scratch[RESULTS]
+        self.kwargs["out_dtype"] = self.results.dtype
+        self.keeps = matmul_round.keeps
+        self.split = self.accumulates or self.keeps
+        riding = [self.nodes[at] for at in matmul_round.riding]
+        self.copies = not any(computes(op) for op in riding)
+        self.deferred = self.split and all(is_nop(op) for op in riding)
+        return riding
+
+    def _build_tails(self, matmul_round, matmul, regions):
+        """``tails``: the ``SliceTail`` of each eviction slice ``regions``
+        names, by ``(row chunk, column run)``, of the round's result tile
+        ``acc_shape``."""
+        head = self.nodes[matmul_round.head]
+        self.tails = {
+            key: SliceTail.build(
+                self.kernel_pass,
+                self.index,
+                head,
+                self.acc_shape,
+                region,
+                matmul,
+            )
+            for key, region in regions.items()
+        }
 
     def run(self, grid_index, tiles):
         """One step of the pass, called with the step's grid coordinates
@@ -1044,12 +1020,12 @@ class GemmSteps:
                 if evict and c % self.group == self.group - 1:
                     first = c - self.group + 1
                     held = self._psum(boxes, step, first, t, whole=True)
-                    self._evict(tiles, outs, boxes, held, first, t)
+                    self._evict(tiles, outs, boxes, held, first, t, grid_index)
         if self.deferred and not self.keeps:
             for c in range(0, len(self.row_chunks), self.group):
                 for t in range(len(self.columns)):
                     psum = self._psum(boxes, step, c, t, whole=True)
-                    self._evict(tiles, outs, boxes, psum, c, t)
+                    self._evict(tiles, outs, boxes, psum, c, t, grid_index)
 
     def _evicted_rows(self, c):
         """``(batch coordinates, row, rows)`` one eviction from row chunk
@@ -1151,11 +1127,12 @@ class GemmSteps:
             voyager.insert(psum.clone(), window(at, (lo, 0), (hi - lo, r)))
         return window(at, (0, 0), (depth, r))
 
-    def _evict(self, tiles, outs, boxes, psum, c, t):
+    def _evict(self, tiles, outs, boxes, psum, c, t, grid_index):
         """Evict slice ``t`` of row chunk ``c`` -- of the group of chunks it
-        starts (``group``) -- from ``psum``: through the ops riding the
-        pass (``tails``), or copied, into the tiles the pass writes.  A
-        copy records the pass's matmul, whose result it stores."""
+        starts (``group``) -- from ``psum`` on step ``grid_index``: through
+        the ops riding the pass (``tails``), or copied, into the tiles the
+        pass writes.  A copy records the pass's matmul, whose result it
+        stores."""
         coords, i, r = self._evicted_rows(c)
         j, w = self.columns[t]
         value = psum
@@ -1168,9 +1145,9 @@ class GemmSteps:
             tail = self.tails[c, t]
             windows = [
                 (
-                    _entry_tile(entry, tiles)
+                    _entry_tile(entry, tiles, grid_index)
                     if region is None
-                    else _aligned(_entry_tile(entry, tiles), region)
+                    else _aligned(_entry_tile(entry, tiles, grid_index), region)
                 )
                 for entry, region in tail.operands
             ]
@@ -1259,6 +1236,103 @@ class TensorTranspose:
             )
 
 
+# The Trainium op each two-result form a vector kernel's pass joins is
+# traced as (``FormPass``), by the form's name.
+FORM_OPS = {
+    ACTIVATION_REDUCE: torch.ops.trainium.exp_sum.default,
+    TENSOR_SCALAR_REDUCE: torch.ops.trainium.scalar_reduce.default,
+}
+
+
+class FormPass:
+    """A pass whose ops are one instruction of two results
+    (``KernelPlan.forms``): ``activation_reduce`` (``exp(x + column)`` and
+    each row's sum of it) or ``tensor_scalar_reduce`` (``x op constant``,
+    cast or not, and each row's max or sum of it).  It is traced as the one
+    Trainium op it is (``FORM_OPS``) under the form's instruction record
+    (``layouts.instruction``), its operands in the form's role order, so
+    the writer writes it as the form's instruction; each of the pass's ops
+    is recorded on a node of the trace (``pass_op_record``), the op on the
+    Trainium op, the stored value and the reduction each on an alias of
+    its result.
+
+    Raises:
+        NotImplementedError: An operand or a result of the form is read or
+            written through a view.
+    """
+
+    def __init__(self, kernel_pass, index, form):
+        chain = [op for op in pass_ops(kernel_pass) if not is_nop(op)]
+        first, value, reduction = chain[0], chain[-2], chain[-1]
+        reads = pass_reads(kernel_pass)
+        output = next(n for n in kernel_pass.graph.nodes if n.op == "output")
+        returned = output.args[0]
+        if not isinstance(returned, (list, tuple)):
+            returned = [returned]
+        written = dict(zip(returned, kernel_pass.out_specs))
+        if first.args[0] not in reads or not {value, reduction} <= set(written):
+            raise NotImplementedError(
+                f"{first.name}: a {form} reading or writing through a view"
+            )
+        self.data = reads[first.args[0]]
+        self.value, self.reduced = written[value], written[reduction]
+        dtype = window_of(self.value)[0].dtype
+        self.op = FORM_OPS[form]
+        if form == ACTIVATION_REDUCE:
+            self.column = reads[first.args[1]]
+            self.arguments = (1.0, dtype)
+            self.params = {"func": op_name(value), "scale": 1.0}
+        else:
+            self.column = None
+            operand = first.args[1]
+            self.arguments = (
+                op_name(first),
+                operand,
+                dtype,
+                op_name(reduction),
+            )
+            self.params = {
+                "op0": op_name(first),
+                "operand0": operand,
+                "reduce_op": op_name(reduction),
+            }
+        self.form = form
+        self.records = [
+            pass_op_record(index, op.name, op.meta.get("dtype"))
+            for op in (first, value, reduction)
+        ]
+
+    def run(self, grid_index, tiles):
+        """One step of the pass, its tiles by buffer name."""
+        data = _entry_tile(self.data, tiles, grid_index)
+        operands = [data]
+        if self.column is not None:
+            operands.append(_entry_tile(self.column, tiles, grid_index))
+        made, value, reduced = self.records
+        with fx_traceback.annotate(made), instruction(self.form, **self.params):
+            results = self.op(*operands, *self.arguments)
+        # Each result's op of the pass is recorded on an alias of it: the
+        # trace makes the results' getitems as it calls the op.
+        with fx_traceback.annotate(value):
+            stored = torch.ops.aten.alias.default(results[0])
+        with fx_traceback.annotate(reduced):
+            total = torch.ops.aten.alias.default(results[1])
+        voyager.insert(stored, _entry_tile(self.value, tiles, grid_index))
+        voyager.insert(total, _entry_tile(self.reduced, tiles, grid_index))
+
+
+def form_passes(plan):
+    """``KernelExtension.runs`` of the passes of ``plan`` whose ops are one
+    instruction of two results (``FormPass``), by position."""
+    return {
+        position: FormPass(kernel_pass, position, form).run
+        for position, (kernel_pass, form) in enumerate(
+            zip(plan.passes, plan.forms)
+        )
+        if form in FORM_OPS
+    }
+
+
 def tensor_transposes(passes, grid):
     """``KernelExtension.runs`` of the passes of ``passes`` TensorE
     transposes a tile in (``TensorTranspose``), by position, for a kernel
@@ -1273,59 +1347,15 @@ def tensor_transposes(passes, grid):
 def build_vector(node, ctx):
     """Trainium's builder of a kernel of vector ops or one a pool opens:
     the shared loop over its pass list, a transpose on TensorE written as
-    ``TensorTranspose`` writes it; a depthwise conv's and a pool's feature
-    maps, and a depthwise conv's bias, laid with their channels on the
-    partitions (``channel_layouts``), a tile a sum over its second-last dim
-    reads with that dim on the free axis (``block_sum_layouts``), a tile
-    read beside tiles of more rows copied onto their partitions
-    (``hardware.copied_tiles``)."""
+    ``TensorTranspose`` writes it, a pass of one instruction of two results
+    as ``FormPass`` does, each buffer laid out as the fit decided
+    (``KernelPlan.layouts``)."""
     result = node.meta["tile_result"]
-    passes = result.passes
-    runs = tensor_transposes(passes, result.grid)
+    plan = result.placement.plan
+    runs = tensor_transposes(result.passes, result.grid)
+    runs.update(form_passes(plan))
     gm = build_kernel(node, ctx, extension=KernelExtension(runs=runs))
-    parts = result.placement.spread_parts
-    if parts is None:
-        stamp_shared_layouts(gm, copied_tiles(passes))
-        return stamp_split_layouts(
-            gm, channel_layouts(passes) | block_sum_layouts(passes)
-        )
-    regions = {
-        spec.name for kernel_pass in passes for _, spec in kernel_pass.scratch
-    }
-    shapes = [
-        tuple(spec.tile_sizes)
-        for spec in kernel_buffers(passes)
-        if spec.name not in regions
-    ]
-    largest = max(shapes, key=math.prod)
-    # A cat's pieces along the last dim: tiles of the largest's rows.
-    pieces = {
-        shape
-        for shape in shapes
-        if len(shape) == len(largest)
-        and shape[:-1] == largest[:-1]
-        and shape[-1] < largest[-1]
-    }
-    spread = (parts, math.prod(largest), pieces)
-    return stamp_shared_layouts(gm, copied_tiles(passes, parts), spread)
-
-
-def block_sum_layouts(passes):
-    """``{slot shape: lead}`` of each loaded tile of ``passes`` a sum over
-    its second-last dim reads (``hardware.sums_blocks``): ``Split`` with
-    that dim and the last on the free axis, so VectorE adds its blocks of
-    columns.  A tile the kernel computes stays in rows: such a sum of it
-    reduces groups of its rows (``KernelWriter.group_reduce``)."""
-    layouts = {}
-    for kernel_pass in passes:
-        for op in pass_ops(kernel_pass):
-            source = kernel_pass.in_specs[0] if kernel_pass.in_specs else None
-            if not isinstance(getattr(source, "spec", source), InputSpec):
-                continue
-            sizes = getattr(source, "tile_sizes", None)
-            if sizes is not None and sums_blocks(op, len(sizes)):
-                layouts[tuple(sizes)] = len(sizes) - 2
-    return layouts
+    return stamp_plan_layouts(gm, plan)
 
 
 def _cropped_store(extents, tiles, _, src, dst, offsets, permutation=None):
@@ -1385,13 +1415,22 @@ def cropped_stores(passes, grid):
     return stores
 
 
+@builds(
+    OP_CLASS,
+    "linear",
+    "matmul",
+    "conv2d",
+    "linear_mx",
+    "matmul_mx",
+    accepts=lambda op: not is_depthwise(op),
+)
 def build_gemm(node, ctx, extension=None):
     """Trainium's builder of a kernel around a matmul: the shared loop over
     its pass list, each pass holding the matmul written as ``GemmSteps``
     writes it and a transpose on TensorE as ``TensorTranspose`` does, an
     operand TensorE transposes as it loads loaded by ``load_transposed``
-    (``hardware.staged_loads``), a tile read beside tiles of more rows
-    copied onto their partitions (``hardware.copied_tiles``).
+    (``MatmulRound.staged_loads``), each buffer laid out as the fit decided
+    (``KernelPlan.layouts``).
 
     Args:
         node: The kernel.
@@ -1410,44 +1449,40 @@ def build_gemm(node, ctx, extension=None):
     # Deferred: ``conv`` builds on this module's ``GemmSteps``.
     from .conv import ConvSteps
 
+    matmul = result.placement.plan.matmul
     runs = tensor_transposes(passes, grid)
     loads = {}
-    found = matmul_passes(passes)
-    # Every round of a split reduction slices the result as the round that
-    # evicts it does, so each slice sums in the same PSUM bank.
-    slicing = [
-        op
-        for _, matmul_pass, matmul in found
-        for op in riding_ops(matmul_pass, matmul)
-    ]
-    for index, kernel_pass, anchor in found:
-        steps = GemmSteps
-        if is_conv2d(anchor):
-            steps = ConvSteps
-        runs[index] = steps(kernel_pass, index, config, grid, slicing).run
-        for spec, staging, psum in staged_loads(kernel_pass):
-            buffers = functools.partial(transposed_load_buffers, staging, psum)
-            loads[spec.name] = (load_transposed, buffers)
-        # The weight-side operands of a stack one after another tiled over
-        # its features are gathered from each part.
-        stack = stacked_parts(kernel_pass)
-        if stack is not None:
-            entries = operand_entries(kernel_pass, anchor)
-            for role in ("w", "bias", "weight_scale"):
-                spec = entries.get(role)
-                if not hasattr(spec, "tile_sizes"):
-                    continue
-                # A tile holding the parts whole, or one value for the
-                # whole tensor (a scale per tensor), is loaded as it is.
-                if spec.tile_sizes[-1] == 1 or spec.tile_sizes[-1] >= stack[1]:
-                    continue
-                if spec.name in loads:
-                    raise NotImplementedError(
-                        f"{node.name}: {spec.name} gathered from a stack's "
-                        "parts and transposed by TensorE as it loads"
-                    )
-                buffers = functools.partial(_stack_buffers, stack)
-                loads[spec.name] = (load_parts, buffers)
+    for matmul_round in matmul.rounds:
+        kernel_pass = passes[matmul_round.index]
+        anchor = list(kernel_pass.graph.nodes)[matmul_round.anchor]
+        steps = ConvSteps if is_conv2d(anchor) else GemmSteps
+        runs[matmul_round.index] = steps(
+            kernel_pass, matmul_round, matmul, config, grid
+        ).run
+        for staged in matmul_round.staged_loads:
+            buffers = functools.partial(
+                transposed_load_buffers, staged.staging, staged.box
+            )
+            loads[staged.operand.name] = (load_transposed, buffers)
+    # The weight-side operands of a stack one after another tiled over its
+    # features are gathered from each part.
+    stack = matmul.stack
+    entries = matmul.finishing.operands if stack is not None else {}
+    for role in ("w", "bias", "weight_scale"):
+        spec = entries.get(role)
+        if not hasattr(spec, "tile_sizes"):
+            continue
+        # A tile holding the parts whole, or one value for the whole tensor
+        # (a scale per tensor), is loaded as it is.
+        if spec.tile_sizes[-1] == 1 or spec.tile_sizes[-1] >= stack[1]:
+            continue
+        if spec.name in loads:
+            raise NotImplementedError(
+                f"{node.name}: {spec.name} gathered from a stack's parts and "
+                "transposed by TensorE as it loads"
+            )
+        buffers = functools.partial(_stack_buffers, stack)
+        loads[spec.name] = (load_parts, buffers)
     stores = cropped_stores(passes, grid)
     if extension is not None:
         both = set(loads) & set(extension.loads)
@@ -1467,9 +1502,7 @@ def build_gemm(node, ctx, extension=None):
     else:
         extension = KernelExtension(loads=loads, stores=stores, runs=runs)
     gm = build_kernel(node, ctx, extension)
-    stamp_shared_layouts(gm, copied_tiles(passes))
-    # A conv's feature maps, and a stacked linear's parts, lie split.
-    stamp_split_layouts(gm, channel_layouts(passes))
+    stamp_plan_layouts(gm, result.placement.plan)
     outline_tail_results(gm)
     return gm
 

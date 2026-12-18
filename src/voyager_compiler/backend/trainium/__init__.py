@@ -9,10 +9,8 @@ anything.
 
 from .config import LAYOUT, TRN2, TRN3, TrainiumConfig
 from .model import TrainiumModel
-from .patterns import FORMS
 
 __all__ = [
-    "FORMS",
     "LAYOUT",
     "TRN2",
     "TRN3",

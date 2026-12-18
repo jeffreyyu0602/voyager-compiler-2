@@ -17,16 +17,13 @@ from voyager_compiler.codegen.tiling.matrix_search import (
     matrix_op_tiling,
 )
 from voyager_compiler.codegen.tiling.runtime_model import (
+    DEFAULT_RUNTIME_TOLERANCE,
     GridSpace,
     MatrixSpace,
     Placement,
     RuntimeModel,
     TileResult,
 )
-
-# How much longer than the best modeled runtime a tiling may take and still be
-# chosen; the least-traffic one among those wins.  0.0 = only the fastest.
-DEFAULT_RUNTIME_TOLERANCE = 0.01
 
 
 @dataclass
@@ -72,7 +69,8 @@ def build_tiler(
         runtime_tolerance: How much slower than the fastest a tiling may be
             and still win on traffic, as a fraction; ``None`` takes
             ``DEFAULT_RUNTIME_TOLERANCE``.  A backend that optimizes
-            latency alone has none.
+            latency alone has none.  The model keeps it
+            (``RuntimeModel.runtime_tolerance``) for a search it runs itself.
         bool_mask: Store an ``is_causal`` flash attention's mask table as
             int1 codes plus a scale (``RuntimeModel.bool_mask``).
     """
@@ -82,6 +80,7 @@ def build_tiler(
         runtime_tolerance = None
     elif runtime_tolerance is None:
         runtime_tolerance = DEFAULT_RUNTIME_TOLERANCE
+    model.runtime_tolerance = runtime_tolerance
     return Tiler(model=model, runtime_tolerance=runtime_tolerance)
 
 
