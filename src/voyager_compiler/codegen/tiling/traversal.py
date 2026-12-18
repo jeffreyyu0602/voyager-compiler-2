@@ -525,7 +525,7 @@ def step_classes(dmas, steps):
     return classes
 
 
-def sweep_cycles(dmas, steps, compute, step=max, stores=1):
+def sweep_cycles(dmas, steps, compute):
     """Cycles a double-buffered sweep of ``steps`` grid steps takes.
 
     A guarded load makes the DRAM stream uneven, so ``step_classes`` sorts the
@@ -543,38 +543,34 @@ def sweep_cycles(dmas, steps, compute, step=max, stores=1):
 
     Args:
         dmas: ``(cycles, transfers)`` per operand over the whole grid, the
-            first ``stores`` the output stores.
+            output store first.
         steps: Grid steps the sweep runs.
         compute: Cycles one tile costs the compute engine.
-        step: ``step(owed, compute)``, the cycles of a step whose DMAs owe
-            ``owed`` and whose compute takes ``compute``: the busier of the
-            two by default.
-        stores: How many of ``dmas`` are stores.
 
     Returns:
         Cycles the sweep takes, the exposed ends included.
     """
-    store = sum(cycles for cycles, _ in dmas[:stores])
-    prologue = sum(cycles for cycles, _ in dmas[stores:])
+    store = dmas[0][0]
+    prologue = sum(cycles for cycles, _ in dmas[1:])
     if steps == 1:
         return prologue + compute + store
 
     total = sum(
-        count * step(owed, compute) for owed, count in step_classes(dmas, steps)
+        count * max(owed, compute) for owed, count in step_classes(dmas, steps)
     )
 
     # ``recur`` is what a step past the first reloads, ``held`` the same without
     # the store; the test is the period ``step_classes`` bucketed them under,
     # so the slots it priced and the ones unbooked below cancel exactly.
     recur = sum(c for c, t in dmas if steps // t == 1)
-    held = sum(c for c, t in dmas[stores:] if steps // t == 1)
+    held = sum(c for c, t in dmas[1:] if steps // t == 1)
     return (
         total
-        - step(prologue + store, compute)  # step 0 is the prologue: no compute
-        - step(recur, compute)  # step 1 has no prior tile to store
+        - max(prologue + store, compute)  # step 0 is the prologue: no compute
+        - max(recur, compute)  # step 1 has no prior tile to store
         + prologue  # prologue fetch, overlapping nothing
-        + step(held, compute)  # compute tile 0 while tile 1 loads; no store
-        + step(store, compute)  # compute the last tile; no load left to issue
+        + max(held, compute)  # compute tile 0 while tile 1 loads; no store
+        + max(store, compute)  # compute the last tile; no load left to issue
         + store  # the last store, once that compute ends
     )
 

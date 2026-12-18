@@ -20,10 +20,11 @@ run for Trainium.
    partitions included. Every op model prices one list of a kernel's DMAs
    (`cost/dmas.py`): each buffer, each cat piece loaded into its window,
    each one-element operand, and each store at its own count. The sweep's
-   ends are priced as the shared `sweep_cycles` prices them, by
-   Trainium's step price. A load TensorE transposes is priced as the
-   builder makes it (a transpose per 128 x 128 block, a copy out of PSUM
-   per box width), as often as the operand loads. A tensor the kernel
+   steps are sorted by what each reloads (the shared `step_classes`) and
+   priced by Trainium's step price, its two ends on their own. A load
+   TensorE transposes is priced as the builder makes it (a transpose per
+   128 x 128 block, a copy out of PSUM per box width), as often as the
+   operand loads. A tensor the kernel
    stores into without making it costs both copies: the kernel's copy in
    and the program's copy back. Among the tilings and merges within the
    compile's runtime tolerance of the fastest, the one moving the fewest
@@ -71,10 +72,12 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
    under its tiling are one `KernelPlan` (`plan/record.py`), made once per
    tiling: the planner fills in each pass's instruction form, the
    matmul's rounds, operands, transposing loads, stack, crops and
-   eviction slices, and what each slice is; the fit (`hardware.place`)
-   fills in each buffer's layout, by name. It rides on the placement to
-   the cost model and the builders, which read it and derive none of it
-   again. A kernel with the shared schedule runs the shared
+   eviction slices; the fit (`hardware.place`) fills in each buffer's
+   layout, by name. It rides on the placement to the cost model, which
+   prices each transfer by the buffer's layout and each pass that is one
+   instruction as that instruction, and to the builders, which stamp the
+   layouts and trace each such pass under its instruction record for the
+   writer. A kernel with the shared schedule runs the shared
    `PipelinedKernel` and hands it a `KernelExtension`: `runs` for the
    passes it writes itself (a matmul on TensorE, a transpose through
    PSUM) and `loads` for an operand it loads itself (a tile TensorE
@@ -101,7 +104,7 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
    share one NKI instruction the planner decides once: it joins the passes
    whose ops make one form's chain in `forms.py` into one pass, priced
    as one pass of its engine, and records the form on the plan
-   (`KernelPlan.forms`).
+   (`KernelPlan.forms`), which every builder traces as that instruction.
 6. **Operand layouts are an argument, not an op variant.** A GEMM op takes
    one `layout` string, `"<activation>,<weight>-><output>"` (`x` the rows,
    `c` the contraction, `k` the output columns): `"cx,ck->xk"`, or
@@ -128,9 +131,13 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
   them (its arguments, dtypes), the float32 values it holds while writing
   one, beside its operands and result, and the longest row one
   instruction takes. `unit_of` sends an op that computes and that no
-  entry takes to the host, naming what is missing, and the planner reads
-  the values held and the row limit from the entry, so what is planned is
-  what is written. It also holds the instruction forms.
+  entry takes to the host, naming what is missing, the planner reads
+  the values held and the row limit from the entry, and the writer writes
+  an elementwise op by the method its entry names. It also holds the
+  instruction forms (`FORMS`), the one list of them: the planner joins a
+  pass into one, the cost prices it as one pass of its engine, every
+  builder traces it under its instruction record (`FormPass`), and the
+  writer writes it by its method of the form's name.
 - `decompositions.py`: the ops no engine computes as they stand, which
   `transform()` rewrites into ops one does (`Backend.decompositions`): a
   `pow` but a square (which the writer squares) as squares and multiplies
@@ -227,11 +234,12 @@ for a Trn2 core, in BF16 and in FP8 (linear layers and convs per tensor,
   attention's query, key and value any move, a load of single elements
   priced as one DMA row per element. A move the planner does not take
   stays in the kernel (a swap of the last two dims on TensorE) or goes
-  back to the host. A cat moves to the kernel's results (`split_at_cat`):
-  each piece computed on its operands' pieces and stored to its run of the
-  result. A window of a program tensor, also seen through views adding or
-  dropping unit dims, is passed as the tensor, the kernel addressing the
-  window.
+  back to the host. TensorE transposes floats only: a swap of an integer
+  tile whose readers cast it to floats moves behind them. A cat moves to
+  the kernel's results (`split_at_cat`): each piece computed on its
+  operands' pieces and stored to its run of the result. A window of a
+  program tensor, also seen through views adding or dropping unit dims,
+  is passed as the tensor, the kernel addressing the window.
 - **Compute** is written where a `voyager.insert` stores it: a recorded
   instruction form, a transpose on TensorE, a GEMM into PSUM, a split
   reduction's GEMM adding into its PSUM sum (`matmul_accumulate`), a

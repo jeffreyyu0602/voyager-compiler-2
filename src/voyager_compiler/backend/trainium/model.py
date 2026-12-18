@@ -69,12 +69,13 @@ from voyager_compiler.codegen.tiling import (
     read_kernel,
     search_tiling,
     split_at_cat,
-    sweep_cycles,
+    step_classes,
     store_moves,
     window_of,
 )
+from voyager_compiler.codegen.aten_classifier import is_elementwise_op
 from voyager_compiler.ops import is_conv2d, is_gemm_op
-from voyager_compiler.shape_prop import get_arg_value
+from voyager_compiler.shape_prop import get_arg_value, set_node_value
 
 from .cost import (
     TrainiumAttention,
@@ -100,6 +101,7 @@ from .hardware import (
     is_depthwise,
     moved_tile,
     rows_cols,
+    run_pieces,
     sbuf_bytes,
     BLOCK_ADDS,
     spec_bits,
@@ -121,6 +123,7 @@ from .plan.index import GATHERS
 
 MAX_POOL2D = torch.ops.aten.max_pool2d.default
 PERMUTE = torch.ops.aten.permute.default
+TO_COPY = torch.ops.aten._to_copy.default
 # The names of a 2-D adaptive average pool's ops.
 ADAPTIVE_AVG_POOLS = ("adaptive_avg_pool2d", "_adaptive_avg_pool2d")
 QUANTIZE_MX_OUTLIER = torch.ops.quantized_ops.quantize_mx_outlier.default
@@ -162,6 +165,52 @@ def _transposed_behind(kernel, cat):
                 return True
 
 
+def _cast_before_transpose(kernel, transpose):
+    """Move ``transpose``, a swap of an integer tile's last two dims, behind
+    its readers, each an elementwise op or a cast of it alone (its other
+    operands constants) that computes floats -- the cast of a GEMM's
+    prologue -- so that they compute on the tile as stored and TensorE,
+    which takes no integers, transposes their floats.  ``kernel`` is
+    rewritten in place.
+
+    Raises:
+        CannotFuse: A reader is no such op, or a kernel result: not built.
+    """
+    graph = kernel.graph
+    source, order = transpose.args
+    readers = list(transpose.users)
+    for reader in readers:
+        if (
+            reader in kernel.results
+            or not (is_elementwise_op(reader) or reader.target is TO_COPY)
+            or reader.all_input_nodes != [transpose]
+            or not kernel.dtypes[reader].is_floating_point
+        ):
+            raise CannotFuse(
+                f"{transpose.name} transposes a tile of "
+                f"{kernel.dtypes[source]} on TensorE, which takes "
+                "floating-point tiles only",
+                not_built=True,
+            )
+    for reader in readers:
+        reader.replace_input_with(transpose, source)
+        value = reader.value
+        set_node_value(reader, value.transpose(-2, -1).contiguous())
+        kernel.shapes[reader] = tuple(reader.value.shape)
+        with graph.inserting_after(reader):
+            moved = graph.call_function(transpose.target, (reader, order))
+        set_node_value(moved, value)
+        kernel.shapes[moved] = tuple(value.shape)
+        kernel.dtypes[moved] = value.dtype
+        kernel.logical[moved] = kernel.logical.get(reader)
+        reader.replace_all_uses_with(
+            moved, delete_user_cb=lambda u: u is not moved
+        )
+    for facts in (kernel.shapes, kernel.dtypes, kernel.logical):
+        facts.pop(transpose, None)
+    graph.erase_node(transpose)
+
+
 def _kernel_ops(node):
     """The ops kernel ``node`` holds: a merged group's, or the bare op."""
     submodule = node.meta.get("submodule")
@@ -187,27 +236,18 @@ def stream_blocks(blocks, block_bytes):
     return blocks
 
 
-def _dma_count(tile, full, partitions):
+def _dma_count(tile, full):
     """``dma_copy`` instructions the writer moves a ``tile`` of a tensor
     ``full`` in (``KernelWriter._move``): one per element of the outer
     runs of rows when its rows are several runs one stride walks no
-    further (``hbm_rows``); a run of rows is one copy, two when it is more
-    than ``partitions`` rows ending inside a block of them."""
+    further (``hbm_rows``), each run of rows in its pieces from the tile's
+    first row (``run_pieces``)."""
     full = (1,) * (len(tile) - len(full)) + tuple(full)[-len(tile) :]
     runs = hbm_rows(full, tile)
     if not runs:
         return 1
     *outer, (rows, _) = runs
-    return math.prod(count for count, _ in outer) * _row_copies(
-        rows, partitions
-    )
-
-
-def _row_copies(rows, partitions):
-    """``dma_copy`` instructions the writer moves a run of ``rows`` rows
-    in: its whole blocks of ``partitions`` rows in one, the rows after them
-    in another."""
-    return 2 if rows > partitions and rows % partitions else 1
+    return math.prod(count for count, _ in outer) * len(run_pieces(0, rows))
 
 
 class TrainiumModel(RuntimeModel):
@@ -342,11 +382,12 @@ class TrainiumModel(RuntimeModel):
                 not lower to Trainium.
             CannotFuse: ``node`` holds a ``cat`` that does not move to
                 its results (``split_at_cat``), a ``slice`` no load or pass
-                of its planner takes (``slice_kinds``), a store moving a
+                of its planner takes (``taken_slices``), a store moving a
                 result's last dim, or a view moving elements across the
                 partitions (``refuse_views_across_partitions``): a merge
                 the compiler does not build; or a transpose of an integer
-                tile, which TensorE does not take.
+                tile read otherwise than cast to floats
+                (``_cast_before_transpose``).
         """
         kernel = read_kernel(node)
         ops = kernel.ops
@@ -406,33 +447,32 @@ class TrainiumModel(RuntimeModel):
                 not_built=True,
             )
         if conv:
-            planner = TrainiumConvPlanner(*arguments)
+            planner_class = TrainiumConvPlanner
         elif dense:
-            planner = TrainiumMatrixPlanner(*arguments)
+            planner_class = TrainiumMatrixPlanner
         elif is_pooling(ops[0]):
-            planner = TrainiumPoolPlanner(*arguments)
+            planner_class = TrainiumPoolPlanner
         else:
-            planner = TrainiumVectorPlanner(*arguments)
+            planner_class = TrainiumVectorPlanner
+        planner = planner_class(*arguments)
+        # TensorE transposes, as it multiplies, floating-point tiles only:
+        # an integer tile no load moves is cast before it is transposed.
         loaded = {n for move in planner.load_moves.values() for n in move.nodes}
-        # TensorE transposes, as it multiplies, floating-point tiles only.
-        # Refused before any tiling, so fusion tries the group with the
-        # transpose left behind the ops it was lifted past (a cast to
-        # float), which TensorE then transposes.
-        for op in ops:
-            source = op.args[0] if op.args else None
-            if (
-                swaps_last_two_dims(op)
-                and op not in loaded
-                and kernel.logical.get(source) is None
-                and not kernel.dtypes[source].is_floating_point
-            ):
-                raise CannotFuse(
-                    f"{op.name} transposes a tile of {kernel.dtypes[source]}"
-                    " on TensorE, which takes floating-point tiles only"
-                )
+        integer_transposes = [
+            op
+            for op in kernel.ops
+            if swaps_last_two_dims(op)
+            and op not in loaded
+            and kernel.logical.get(op.args[0]) is None
+            and not kernel.dtypes[op.args[0]].is_floating_point
+        ]
+        if integer_transposes:
+            for op in integer_transposes:
+                _cast_before_transpose(kernel, op)
+            planner = planner_class(*arguments)
         # A slice no load or pass of the planner's takes would be an op of a
         # pass, which no instruction computes.
-        taken = planner.slice_kinds
+        taken = planner.taken_slices
         if any(op_name(op) == "slice" and op not in taken for op in kernel.ops):
             raise CannotFuse(
                 "a slice no load of the kernel takes", not_built=True
@@ -657,21 +697,19 @@ class TrainiumModel(RuntimeModel):
                 (min(rows, copies - start), cols, bits, 1)
                 for start in range(0, copies, rows)
             ]
-        count = _dma_count(tile, full, self.config.partitions)
+        count = _dma_count(tile, full)
         return [(rows, cols, bits, count)]
 
-    def channel_transfer(self, spec, layouts, full=None, grid=None):
+    def channel_transfer(self, spec, lead, full=None, grid=None):
         """``buffer_transfer`` of the tile of buffer ``spec`` that lies with
-        its channels on the partitions (``layouts``, ``channel_layouts``):
-        one ``dma_copy`` of its whole runs of 128 rows and one of the rows
-        after them, as the writer moves it; a padded load, given its
-        tensor's shape ``full`` and the sweep's ``grid``, its in-bounds
-        blocks (``moved_tile``)."""
-        lead = layouts[tuple(spec.tile_sizes)]
+        its first ``lead`` dims on the partitions (``layouts.Split``): one
+        ``dma_copy`` of its whole runs of 128 rows and one of the rows after
+        them, as the writer moves it; a padded load, given its tensor's
+        shape ``full`` and the sweep's ``grid``, its in-bounds blocks
+        (``moved_tile``)."""
         tile = moved_tile(spec, grid, full, lead)
         rows, cols = math.prod(tile[:lead]), math.prod(tile[lead:])
-        count = _row_copies(rows, self.config.partitions)
-        return [(rows, cols, spec_bits(spec), count)]
+        return [(rows, cols, spec_bits(spec), len(run_pieces(0, rows)))]
 
     def with_taken_copies(self, cost, node):
         """``cost`` of kernel ``node`` with the copies of the tensors it
@@ -826,9 +864,8 @@ class TrainiumModel(RuntimeModel):
         each, moving ``dmas`` -- ``(ns, transfers)`` per buffer, the first
         ``stores`` the outputs' stores.  ``step_classes`` sorts the steps
         by what each reloads, each priced by ``step_ns``, and the ends are
-        priced on their own as
-        ``sweep_cycles`` prices them: the first loads overlap no compute of
-        the kernel's, the first compute stores nothing and the last loads
+        priced on their own: the first loads overlap no compute of the
+        kernel's, the first compute stores nothing and the last loads
         nothing, and the last store waits on it.  The first loads and the
         first DMA's latency are paid when ``first_load``; else the loads run
         under the kernel before (``cost.gemm.first_load_exposed``) for as
@@ -877,23 +914,29 @@ class TrainiumModel(RuntimeModel):
         else:
             hoisted = config.partitions * HOISTED_SBUF / config.dram_bandwidth
             fixed += max(0.0, first - hoisted)
-        sweep = sweep_cycles(
-            queue,
-            steps,
-            compute,
-            step=lambda owed, busy: self.step_ns(owed, busy, refill),
-            stores=stores,
-        )
-        # The shared sweep pays the first loads in full and the stores as
-        # queued: the first loads are ``fixed``'s, and a store moved apart
-        # still ends the sweep.
-        sweep += fixed + store - queued_store - loads
         if steps == 1:
-            return sweep
-        if last is not None:
-            recur_loads = sum(ns for ns, t in queue[stores:] if steps // t == 1)
+            return fixed + compute + store
+        total = sum(
+            count * self.step_ns(owed, compute, refill)
+            for owed, count in step_classes(queue, steps)
+        )
+        # What a step past the first reloads, and the same without the
+        # stores.
+        recur = sum(ns for ns, t in queue if steps // t == 1)
+        recur_loads = sum(ns for ns, t in queue[stores:] if steps // t == 1)
+        if last is None:
+            end = self.step_ns(queued_store, compute, refill)
+        else:
             end = max(last + latency, min(compute, 2 * compute - recur_loads))
-            sweep += end - self.step_ns(queued_store, compute, refill)
+        sweep = (
+            total
+            - self.step_ns(loads + queued_store, compute, refill)
+            - self.step_ns(recur, compute, refill)
+            + self.step_ns(recur_loads, compute, refill)
+            + end
+            + store
+            + fixed
+        )
         if not apart:
             return sweep
         beside = sum(ns * t for i, (ns, t) in enumerate(dmas) if i in apart)

@@ -525,7 +525,8 @@ class PassPlanner:
         self._lists = {}
 
     def __call__(self, tiling):
-        """The kernel's passes under ``tiling``, in execution order.
+        """The kernel's passes under ``tiling``, in execution order, as
+        ``finish`` returns them; made once per tiling.
 
         Raises:
             CannotFuse: ``tiling`` has no list.
@@ -539,13 +540,19 @@ class PassPlanner:
                 drafts = self.drafts(tile)
                 passes = self._passes(drafts, tile)
                 self._check_results_are_written(passes, tile)
-                self._lists[key] = passes
+                self._lists[key] = self.finish(drafts, passes, tile)
             except CannotFuse as refusal:
                 self._lists[key] = refusal
         found = self._lists[key]
         if isinstance(found, CannotFuse):
             raise found
         return found
+
+    def finish(self, drafts, passes, tile):
+        """What a call returns of ``passes``, made from ``drafts`` under
+        ``tile``: here the passes; a backend may return its record of them
+        instead."""
+        return passes
 
     def _check_whole_axes(self, tile):
         """Check that ``tile`` holds every axis of ``whole_axes`` whole.

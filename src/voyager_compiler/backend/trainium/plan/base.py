@@ -41,7 +41,7 @@ from voyager_compiler.codegen.tiling import (
 from voyager_compiler.shape_prop import get_arg_value
 
 from ..forms import FORMS
-from .record import LOAD_MOVE, KernelPlan
+from .record import KernelPlan
 from ..hardware import (
     LOCAL,
     PARTITIONS,
@@ -67,7 +67,6 @@ from .chunks import (
     chain_tiles,
     group_ops,
     group_tiles,
-    scalar_column_tiles,
     scratch_regions,
     select_tiles,
 )
@@ -253,10 +252,6 @@ class TrainiumPlanner(PassPlanner):
     """A Trainium kernel's pass list as a function of its tiling, and the
     record of what it decided under each (``plan``)."""
 
-    def __init__(self, kernel, config):
-        super().__init__(kernel, config)
-        self._plans = {}
-
     def __call__(self, tiling):
         """``PassPlanner.__call__``: the passes of ``plan(tiling)``.
 
@@ -266,35 +261,18 @@ class TrainiumPlanner(PassPlanner):
         return self.plan(tiling).passes
 
     def plan(self, tiling):
-        """The ``KernelPlan`` of ``tiling``: its pass list, made as
-        ``PassPlanner.__call__`` makes it, and what the planner decided
-        on the way (``record``), made once per tiling.
+        """The ``KernelPlan`` of ``tiling`` (``finish``), made once per
+        tiling.
 
         Raises:
             CannotFuse: ``tiling`` has no list.
         """
-        key = self.tiling_key(tiling)
-        if key not in self._plans:
-            self._begin()
-            try:
-                tile = self.tile(tiling)
-                self._check_whole_axes(tile)
-                drafts = self.drafts(tile)
-                passes = self._passes(drafts, tile)
-                self._check_results_are_written(passes, tile)
-                self._plans[key] = self.record(drafts, passes, tile)
-            except CannotFuse as refusal:
-                self._plans[key] = refusal
-        found = self._plans[key]
-        if isinstance(found, CannotFuse):
-            raise found
-        return found
+        return super().__call__(tiling)
 
-    def record(self, drafts, passes, tile):
-        """The ``KernelPlan`` of ``passes``, made from ``drafts`` under
-        ``tile``: each pass's instruction form (``Draft.stream``) and what
-        each slice is (``slice_kinds``)."""
-        position = {node: at for at, node in enumerate(self.kernel.graph.nodes)}
+    def finish(self, drafts, passes, tile):
+        """``PassPlanner.finish``: the ``KernelPlan`` of ``passes``, made
+        from ``drafts`` under ``tile``: each pass's instruction form
+        (``Draft.stream``)."""
         return KernelPlan(
             passes=passes,
             grid=tuple(tile.grid),
@@ -302,20 +280,17 @@ class TrainiumPlanner(PassPlanner):
                 None if draft.stream is None else draft.stream.name
                 for draft in drafts
             ),
-            slices={
-                position[op]: kind for op, kind in self.slice_kinds.items()
-            },
         )
 
     @functools.cached_property
-    def slice_kinds(self):
-        """Each slice of the kernel a load or a pass takes -> what it is
-        (``record.LOAD_MOVE``, ...): here the slices a kernel input's load
-        lands (``load_moves``); a planner adds the windows its passes read.
-        A slice it leaves out would be an op of a pass, which no instruction
-        computes (``TrainiumModel.select_instructions`` refuses it)."""
+    def taken_slices(self):
+        """The slices of the kernel a load or a pass takes: here the slices
+        a kernel input's load lands (``load_moves``); a planner adds the
+        windows its passes read.  A slice it leaves out would be an op of a
+        pass, which no instruction computes
+        (``TrainiumModel.select_instructions`` refuses it)."""
         return {
-            node: LOAD_MOVE
+            node
             for move in self.load_moves.values()
             for node in move.nodes
             if op_name(node) == "slice"
@@ -515,14 +490,12 @@ class TrainiumPlanner(PassPlanner):
                 # nothing to compute or write.
                 continue
             if form is not None:
-                # One instruction: no scratch region but the float32 column
-                # a per-row operand of another type is copied into.
+                # One instruction, which computes in no scratch region: a
+                # per-row operand of another type goes to the writer's
+                # float32 column (``KernelWriter._per_row``).
                 draft.stream = form
                 draft.units = (form.engine,)
-                tiles = set()
-                for _, kinds in chain_ops(group):
-                    tiles |= scalar_column_tiles(kinds)
-                draft.regions = as_regions(scratch_regions(OP_GROUP, tiles))
+                draft.regions = ()
             elif self._on_tensor_engine(group, tile):
                 self._through_tensor_engine(draft, group[-1], tile)
             drafts.append(draft)

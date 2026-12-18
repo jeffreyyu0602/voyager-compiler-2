@@ -74,15 +74,9 @@ from ..cost.gemm import (
     TRANSPOSES,
 )
 from .base import TrainiumPlanner, as_regions
-from .record import (
-    CROP,
-    STACK_PART,
-    STEPPED_EVICTION,
-    MatmulPlan,
-    MatmulRound,
-    StagedLoad,
-)
+from .record import MatmulPlan, MatmulRound, StagedLoad
 from ..hardware import (
+    on_reading_partitions,
     ACCUMULATORS,
     ACTIVATION_LOAD,
     LOAD_STAGING,
@@ -104,7 +98,6 @@ from ..hardware import (
     row_groups,
     row_step,
     run_groups,
-    rows_cols,
     spec_bits,
     sums_rows,
 )
@@ -399,8 +392,7 @@ def row_reorder_load(move, kernel) -> bool:
 def stack_spans(kernel, anchor):
     """``(spans, extent)`` of the stack one after another whose parts the
     ops behind ``anchor``, the kernel's matmul, read apart: each part's
-    ``(start, end)`` along the result's features, in order, its end clamped
-    to the features (torch allows a slice to end past its dim), and the
+    ``(start, end)`` along the result's features, in order, and the
     features; ``None`` unless two or more windows of the features
     (``part_windows``) follow one another from the first feature to the
     last.  The one reading of a stack's parts the planner, the cost and the
@@ -419,8 +411,8 @@ def stack_spans(kernel, anchor):
 
 def _feature_windows(kernel, anchor):
     """``(start, end)`` of each window of the features of ``anchor``'s
-    result the kernel reads (``part_windows``), sorted, its end clamped to
-    the features."""
+    result the kernel reads (``part_windows``), sorted (transform clamps a
+    slice's end to its dim, ``clamp_slice_ends``)."""
     extent = kernel.shapes[anchor][_feature_dim(anchor)]
     windows = []
     for window in part_windows(kernel.ops):
@@ -428,7 +420,7 @@ def _feature_windows(kernel, anchor):
             continue
         start = get_arg_value(window, 2, "start", 0) or 0
         end = get_arg_value(window, 3, "end", None)
-        windows.append((start, extent if end is None else min(end, extent)))
+        windows.append((start, extent if end is None else end))
     return sorted(windows)
 
 
@@ -1085,24 +1077,18 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         return riding
 
     @functools.cached_property
-    def slice_kinds(self):
-        """``TrainiumPlanner.slice_kinds``, and the windows of the matmul's
+    def taken_slices(self):
+        """``TrainiumPlanner.taken_slices``, and the windows of the matmul's
         result: a part of a stacked linear's (``part_windows``), a crop
         (``crop_windows``) and, for a GEMM's eviction alone, a stepped
         window riding it (``bufferize.gemm._sliced``)."""
-        kinds = dict(super().slice_kinds)
         ops = self.kernel.ops
-        kinds.update(dict.fromkeys(part_windows(ops), STACK_PART))
-        kinds.update(dict.fromkeys(crop_windows(ops), CROP))
+        taken = super().taken_slices | set(part_windows(ops))
+        taken |= set(crop_windows(ops))
         # A conv's or a block GEMM's eviction reads no stepped window.
         if type(self) is TrainiumMatrixPlanner:
-            kinds.update(
-                dict.fromkeys(
-                    (op for op in self.riding if _stepped_slice(op)),
-                    STEPPED_EVICTION,
-                )
-            )
-        return kinds
+            taken |= {op for op in self.riding if _stepped_slice(op)}
+        return taken
 
     def window_is_run(self, window):
         """``PassPlanner.window_is_run``: not a part of a stack one after
@@ -1426,12 +1412,12 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
             fixed[self._sum] = self._sum_box
         return fixed
 
-    def record(self, drafts, passes, tile):
-        """``TrainiumPlanner.record``, and the ``MatmulPlan`` of the matmul's
+    def finish(self, drafts, passes, tile):
+        """``TrainiumPlanner.finish``, and the ``MatmulPlan`` of the matmul's
         passes: each round's ops and operands as its pass names them, how
         each operand lands, the stack, the crops and, for a GEMM, the
         result tile and the eviction width."""
-        plan = super().record(drafts, passes, tile)
+        plan = super().finish(drafts, passes, tile)
         found = _matmul_rounds(passes)
         rounds = tuple(
             _matmul_round(index, kernel_pass, anchor)
@@ -1589,11 +1575,10 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
 
     def _refuse_row_broadcast_prologue(self, tile):
         """Refuse a ``tile`` under which a prologue op reads a kernel input
-        of several rows broadcast along more rows of its result (lfm3's
-        per-head gate ``[heads, 1, T]`` times the ``[heads, D, T]``
-        attention output): the GEMM kernel's tiles lie on their own rows,
-        and VectorE reads an operand on the partitions it computes on.  A
-        kernel of vector ops reads such an operand at another tiling.
+        whose rows do not lie on the partitions of the rows of its result
+        that read them (``on_reading_partitions``; lfm3's per-head gate
+        ``[heads, 1, T]`` times the ``[heads, D, T]`` attention output):
+        VectorE reads an operand on the partitions it computes on.
 
         Raises:
             CannotFuse: ``tile`` makes such a read.
@@ -1602,13 +1587,12 @@ class TrainiumMatrixPlanner(TrainiumPlanner):
         for op in self.prologue:
             if not computes(op):
                 continue
-            result = kernel.values_of(op)[-1]
-            out_rows = rows_cols(self.tile_of(result, tile))[0]
+            result = self.tile_of(kernel.values_of(op)[-1], tile)
             for operand in op.all_input_nodes:
                 if operand.op != "placeholder" or operand in kernel.whole:
                     continue
-                rows = rows_cols(self.tile_of(operand, tile))[0]
-                if 1 < rows < out_rows:
+                read = self.tile_of(operand, tile)
+                if not on_reading_partitions(tuple(read), tuple(result)):
                     raise CannotFuse(
                         f"{op.name} reads {operand.name} broadcast along the "
                         "rows of a GEMM's prologue; not built",

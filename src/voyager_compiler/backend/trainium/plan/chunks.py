@@ -195,12 +195,14 @@ def _held_while_written(op, kinds):
     """The float32 values the writer holds while it writes ``op``, of
     operands of ``kinds`` (``chain_ops``), beside its operands and result:
     what its registry entry holds (``forms.Entry.holds``: a sine's two, a
-    division's reciprocal), a division's only when it divides by a tile
-    (a constant's or a column's is no float32 tile)."""
+    division's or a quantize's reciprocal), a reciprocal only of a tile (a
+    constant's or a column's is no float32 tile)."""
     entry = entry_of(op)
     if entry is None:
         return 0
-    if op.target is DIV and (len(kinds) < 2 or kinds[1] not in TILES):
+    if op.target in (DIV, QUANTIZE) and (
+        len(kinds) < 2 or kinds[1] not in TILES
+    ):
         return 0
     return entry.holds
 
@@ -243,13 +245,15 @@ def chain_tiles(ops, width):
     """The tiles the writer computes the chain of FX ops ``ops`` in, on
     128-row chunks ``width`` wide (``KernelWriter._chain``), as
     ``(kind, columns, dtype, slots, space)``: float32 slots for each result
-    before the chain's last, a pair or the most values it holds at once
+    before the chain's last and for what an op holds while written
+    (``_held_while_written``), a pair or the most values it holds at once
     (``values_held``), bfloat16 for the one a ``quantize_mx`` reads,
     which also stages its transposes in SBUF and PSUM; columns for a
-    scalar, a column of another type or a reciprocal of one; a float32 pair
-    for a reciprocal of a tile or a ``where``'s terms; a bfloat16 pair for
-    a quantized quotient and an int32 pair for a sine's turns."""
+    scalar, a column of another type, a reciprocal of one or a ``where``'s
+    condition; a bfloat16 pair for a quantized quotient and an int32 pair
+    for a sine's turns."""
     chain = chain_ops(ops)
+    ops_of = [op for op in ops if computes(op)]
     values = max(2, values_held(ops))
     tiles = set()
     targets = [target for target, _ in chain]
@@ -268,24 +272,19 @@ def chain_tiles(ops, width):
             else:
                 tiles.add(("t", width, F32, values, SRAM))
         tiles |= scalar_column_tiles(kinds)
+        if _held_while_written(ops_of[i], kinds):
+            tiles.add(("t", width, F32, values, SRAM))
         if target in (DIV, QUANTIZE) and len(kinds) > 1:
-            # The reciprocal of the divisor or scale; a constant's is taken
-            # as the kernel is written.
-            if kinds[1] in ("tile", "value"):
-                tiles.add(("t", width, F32, values, SRAM))
-            else:
+            # The reciprocal of a column divisor or scale; a constant's is
+            # taken as the kernel is written.
+            if kinds[1] not in TILES:
                 tiles.add(SCALAR_COLUMNS)
         if target is QUANTIZE:
             tiles.add(("qt", width, BF16, 2, SRAM))
-        if target in WHERE:
-            tiles.add(("t", width, F32, values, SRAM))
-            if kinds[0] not in ("tile", "value"):
-                tiles.add(SCALAR_COLUMNS)
+        if target in WHERE and kinds[0] not in TILES:
+            tiles.add(SCALAR_COLUMNS)
         if target in SINES:
-            tiles |= {
-                ("t", width, F32, values, SRAM),
-                ("k", width, torch.int32, 2, SRAM),
-            }
+            tiles.add(("k", width, torch.int32, 2, SRAM))
     return tiles
 
 

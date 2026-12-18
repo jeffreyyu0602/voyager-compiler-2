@@ -26,7 +26,6 @@ lists (``plan/vector.py``).
 import math
 from collections import Counter
 
-import numpy as np
 import torch
 from torch.nn.modules.utils import _pair
 
@@ -50,13 +49,12 @@ from ..hardware import (
     QUANTIZE_MX,
     ROW_OPS,
     ROW_PASS_BITS,
-    block_sum_layouts,
-    channel_layouts,
     computes,
     extents,
     is_depthwise,
     is_group_norm,
     layout_rows_cols,
+    on_reading_partitions,
     pass_ops,
     pass_reads,
     place,
@@ -67,6 +65,7 @@ from ..hardware import (
     target_engines,
 )
 from ..ops import RMS_NORM_KMAJOR
+from ..tile_layouts import Split
 from .dmas import kernel_moves, kernel_transfer, scalar_loads, sweep_dmas
 from ..forms import FORM_ENGINES
 from ..plan.base import SQUARE_BLOCKS
@@ -351,27 +350,6 @@ def group_reduce_busy(model, group, spec):
     return busy
 
 
-def on_reading_partitions(tile, out_tile):
-    """Whether each row of an operand's ``tile`` lies on the partition of
-    every row of the output tile ``out_tile`` of the vector op reading it, as
-    the writer lays it out: a tile of fewer rows than the partitions
-    the output takes copied onto each, row ``p % rows`` onto partition
-    ``p`` (the writer's ``REPLICATED`` layout), any other with row ``j`` on
-    partition ``j % 128``.  Only a tile broadcast along the output's rows
-    can miss."""
-    rows, out_rows = rows_cols(tile)[0], rows_cols(out_tile)[0]
-    if rows == 1 or rows >= out_rows:
-        return True
-    index = np.arange(rows).reshape(tile[:-1])
-    try:
-        reads = np.broadcast_to(index, out_tile[:-1]).ravel()
-    except ValueError:
-        # Rows regrouped past a broadcast: no partition holds them.
-        return False
-    partitions = np.arange(out_rows) % PARTITIONS
-    return np.array_equal(reads % PARTITIONS, partitions % rows)
-
-
 def on_channel_partitions(tile, out_tile):
     """Whether each row of an operand's ``tile`` lies on the partition of
     the output tile ``out_tile`` reading it, in a kernel whose feature maps
@@ -494,25 +472,20 @@ class TrainiumVector(OpModel):
         ):
             return self.refuse(READING_PARTITIONS_LIMIT, not_built=True)
         parts, spread = planner.row_parts(tile)
-        # A tile laid with its channels on the partitions moves by its own
-        # rule (``channel_transfer``).
-        try:
-            layouts = channel_layouts(passes)
-        except CannotFuse as refusal:
-            return self.refuse(refusal.reason, refusal.not_built)
+        placement = place(self, plan, parts, spread)
+        if placement is None:
+            return None
+        # A tile laid ``Split`` moves by its own rule (``channel_transfer``).
+        layouts = placement.plan.layouts
         if not spread and any(
-            tuple(spec.tile_sizes) not in layouts
+            not isinstance(layouts.get(spec.name), Split)
             and cuts_rows_mid_row(tuple(spec.tile_sizes))
             and not planner.rows_one_stride_apart(spec)
             for spec in kernel_buffers(passes)
             if isinstance(spec, (InputSpec, OutputSpec))
         ):
             return self.refuse(ROW_RUNS_LIMIT)
-        # The builder lays a tile a sum over its second-last dim reads with
-        # that dim on the free axis too (``block_sum_layouts``).
-        return place(
-            self, plan, parts, spread, layouts | block_sum_layouts(passes)
-        )
+        return placement
 
     def busy(self, plan, rows, cols, spread):
         """Each engine's busy time on one step of ``passes`` over a ``rows
@@ -594,18 +567,15 @@ class TrainiumVector(OpModel):
         plan = placement.plan
         passes, grid = plan.passes, plan.grid
         moves = kernel_moves(passes, grid, placement.slots)
-        layouts = channel_layouts(passes)
         rows, cols = max(
-            (layout_rows_cols(spec.tile_sizes, layouts) for spec, _ in moves),
+            (layout_rows_cols(spec, plan.layouts) for spec, _ in moves),
             key=math.prod,
         )
         parts, spread = planner.row_parts(planner.tile(tiling))
         if spread:
             rows, cols = parts, rows * cols // parts
         steps = math.prod(grid)
-        transfer = kernel_transfer(
-            model, planner, tiling, parts if spread else None
-        )
+        transfer = kernel_transfer(model, plan, planner.kernel_shapes)
         scalars = scalar_loads(self.node, passes)
         dmas, stores, issued, moved = sweep_dmas(
             model, moves, transfer, scalars
@@ -652,12 +622,7 @@ class TrainiumPool(OpModel):
             return self.refuse(
                 f"{NO_PASS_LIST}: {refusal.reason}", refusal.not_built
             )
-        passes = plan.passes
-        try:
-            layouts = channel_layouts(passes)
-        except CannotFuse as refusal:
-            return self.refuse(refusal.reason, refusal.not_built)
-        return place(self, plan, splits=layouts | block_sum_layouts(passes))
+        return place(self, plan)
 
     def cost(self, tiling, placement, bound=math.inf):
         """The tile sweep in TensorE cycles, and its DRAM bytes: each step
@@ -665,12 +630,11 @@ class TrainiumPool(OpModel):
         instructions behind it, and stores its output tile.  ``placement``
         and ``bound`` are the contract's: the price is always exact."""
         model = self.model
-        passes = self.make_passes(tiling)
-        grid = self.make_passes.tile(tiling).grid
-        layouts = channel_layouts(passes)
+        plan = placement.plan
+        passes, grid = plan.passes, plan.grid
         output = passes[0].out_specs[0]
         output = getattr(output, "spec", output)
-        rows, cols = layout_rows_cols(output.tile_sizes, layouts)
+        rows, cols = layout_rows_cols(output, plan.layouts)
         bits = spec_bits(output)
         steps = math.prod(grid)
         busy = windowed_busy(model, passes[0])
@@ -683,18 +647,7 @@ class TrainiumPool(OpModel):
         ]
         busy.update(model.passes_busy(behind, rows, cols))
         moves = kernel_moves(passes, grid, placement.slots)
-        shapes = self.make_passes.kernel_shapes
-
-        def transfer(spec, load):
-            if tuple(spec.tile_sizes) in layouts:
-                if not load:
-                    return model.channel_transfer(spec, layouts)
-                return model.channel_transfer(
-                    spec, layouts, shapes[spec.name], grid
-                )
-            rows, cols = rows_cols(spec.tile_sizes)
-            return [(rows, cols, spec_bits(spec), 1)]
-
+        transfer = kernel_transfer(model, plan, self.make_passes.kernel_shapes)
         dmas, stores, issued, moved = sweep_dmas(model, moves, transfer)
         busy["scalar"] += model.store_issue_ns(issued, steps)
         latency = model.sweep_ns(dmas, steps, max(busy.values()), stores=stores)

@@ -17,8 +17,7 @@ roles of its instruction: the op each operator role applies, the argument
 of an op each operand role reads, and the op whose value each result role
 writes.  Trainium's planner joins the ops of a chain one form makes into
 one pass (``plan.TrainiumPlanner``) and records the form on the kernel's
-plan (``KernelPlan.forms``).  The GEMM and flash-attention builders write
-``MATMUL_ACCUMULATE_FORM`` and ``SCALED_IDENTITY_FORM`` themselves.
+plan (``KernelPlan.forms``).
 """
 
 from dataclasses import dataclass
@@ -34,8 +33,14 @@ TENSOR_SCALAR = "tensor_scalar"
 TENSOR_SCALAR_REDUCE = "tensor_scalar_reduce"
 ACTIVATION_REDUCE = "activation_reduce"
 
-# The ops an engine's ALU operator computes, on their operands in order.
-ALU_OPS = ("add", "sub", "mul", "maximum")
+# The ops an engine's ALU operator computes, on their operands in order:
+# each op's name -> the operator's name.
+ALU_OPS = {
+    "add": "add",
+    "sub": "subtract",
+    "mul": "multiply",
+    "maximum": "maximum",
+}
 
 
 def _overloads(name):
@@ -210,25 +215,15 @@ FORMS = (
 # The engine running each form, by name.
 FORM_ENGINES = {form.name: form.engine for form in FORMS}
 
-# What a registry entry builds: an op of an elementwise chain, a row op, a
-# reduction, a select, or a class of op with a builder of its own.
-CHAIN_OP = "chain op"
-ROW_OP = "row op"
-REDUCTION = "reduction"
-SELECT = "select"
-OP_CLASS = "op class"
-
 
 @dataclass(frozen=True)
 class Entry:
     """One thing Trainium builds, declared on what builds it (``builds``).
 
     Attributes:
-        kind: ``CHAIN_OP``, ``ROW_OP``, ``REDUCTION``, ``SELECT`` or
-            ``OP_CLASS``.
         names: The op names (``op_name``) it takes.
-        builder: The qualified name of the writer method or builder that
-            builds it.
+        build: The writer method or builder that builds it; the writer
+            calls a chain op's (``KernelWriter._apply``).
         accepts: ``accepts(op)``, whether it builds this op of its names
             (its arguments, dtypes, dims); ``None`` for every one.
         holds: The float32 values the writer holds while it writes the op,
@@ -237,9 +232,8 @@ class Entry:
             ``None`` for no limit beyond SBUF's.
     """
 
-    kind: str
     names: tuple
-    builder: str
+    build: object
     accepts: object = None
     holds: int = 0
     row_limit: int = None
@@ -252,15 +246,13 @@ class Entry:
 _ENTRIES = {}
 
 
-def builds(kind, *names, accepts=None, holds=0, row_limit=None):
+def builds(*names, accepts=None, holds=0, row_limit=None):
     """Declare that the function it decorates, a writer method or a
     builder, builds the ops ``names`` (``Entry``); the function is
     returned as it is."""
 
     def register(builder):
-        entry = Entry(
-            kind, names, builder.__qualname__, accepts, holds, row_limit
-        )
+        entry = Entry(names, builder, accepts, holds, row_limit)
         for name in names:
             _ENTRIES.setdefault(name, []).append(entry)
         return builder

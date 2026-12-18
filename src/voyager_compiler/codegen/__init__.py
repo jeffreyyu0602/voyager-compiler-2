@@ -38,6 +38,7 @@ from voyager_compiler.codegen.transform.quant_folding import (
     store_prompt_chunks,
 )
 from voyager_compiler.codegen.transform.rewrites import (
+    clamp_slice_ends,
     deduplicate_nodes,
     drop_contiguous_clones,
     drop_empty_cat_operands,
@@ -74,6 +75,7 @@ __all__ = [
     "ExactOnIntegers",
     "decompose_unsupported_ops",
     "deduplicate_nodes",
+    "clamp_slice_ends",
     "drop_contiguous_clones",
     "drop_empty_cat_operands",
     "fold_constant_selects",
