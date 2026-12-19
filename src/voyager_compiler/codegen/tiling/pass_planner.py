@@ -516,6 +516,13 @@ class PassPlanner:
             backend's planner has its loads do the moves.
     """
 
+    # Whether the backend's builder runs a pass reading a slice of a
+    # computed value that the tile cuts on the grid steps whose tile lies
+    # inside the slice alone, each such step reading the tile whole, and
+    # loads a kernel input those passes alone read on those steps alone
+    # (``moving_guards``).
+    reads_moving_windows = False
+
     def __init__(self, kernel, config):
         self.kernel = kernel
         self.config = config
@@ -538,6 +545,7 @@ class PassPlanner:
                 tile = self.tile(tiling)
                 self._check_whole_axes(tile)
                 drafts = self.drafts(tile)
+                self._guard_moving_reads(drafts, tile)
                 passes = self._passes(drafts, tile)
                 self._check_results_are_written(passes, tile)
                 self._lists[key] = self.finish(drafts, passes, tile)
@@ -603,6 +611,8 @@ class PassPlanner:
         and axes of each value no kernel node names, and the results stored
         from a window."""
         self._row_shapes = {}
+        # ``_run_entries``, found once per list.
+        self._run_cache = None
         # The axes of each token a pass keeps for a later step: an axis, a
         # tuple of axes whose flattened index the dim's block follows, or
         # ``None`` per dim.
@@ -727,7 +737,7 @@ class PassPlanner:
         (``_runs``) holds a run of the joined dim: the whole run when the
         tile holds the joined dim whole, else one tile of it; a digit of
         the run takes its tile within that (``_run_digit_tile``)."""
-        axis = self._runs().get(value)
+        axis, length, _ = self._run_entries().get(value, (None, None, None))
         what = getattr(value, "name", "a value")
         if axis is None:
             return tile_shape(
@@ -758,9 +768,31 @@ class PassPlanner:
                 sizes.append(part)
             elif isinstance(entry, AxisDigit):
                 sizes.append(self._run_digit_tile(size, entry, tile, what)[0])
+            elif whole:
+                sizes.append(size)
             else:
-                sizes.append(size if whole else min(size, tile.sizes[axis]))
+                sizes.append(min(size, self._run_tile(length, axis, tile)))
         return tuple(sizes)
+
+    @staticmethod
+    def _run_tile(length, axis, tile):
+        """How many elements of a run's dim one tile of ``axis`` holds: the
+        axis's tile, scaled to a dim of ``length`` cut from the axis (a
+        head's features one element of it), or as is for ``None``.
+
+        Raises:
+            CannotFuse: The tile cuts one element of such a dim.
+        """
+        if length is None:
+            return tile.sizes[axis]
+        held, cut = divmod(tile.sizes[axis] * length, tile.extents[axis])
+        if cut:
+            raise CannotFuse(
+                f"a tile of {tile.sizes[axis]} along an axis of "
+                f"{tile.extents[axis]} cuts a block of a run ({length} "
+                "along it)"
+            )
+        return held
 
     def _run_digit_tile(self, size, digit, tile, what):
         """``digit_tile`` of a dim of ``size`` holding digit ``digit`` of a
@@ -770,40 +802,108 @@ class PassPlanner:
         return digit_tile(size, digit, digit.extent, held, what)
 
     def _runs(self):
-        """Each cat's piece, and the input its load moves into it
-        (``load_moves``), and each kernel result that is a unit-step slice
-        or a view of one (a store of a window, ``moving_window``), with the
-        views between -> the loop axis of the dim the cat joins or the slice
-        cuts: a dim that holds a run of that axis, or a digit of such a run
-        (``AxisDigit``), not one element per block of it."""
+        """Each value holding a run of a loop axis (``_run_entries``) ->
+        that axis."""
+        return {
+            value: axis for value, (axis, _, _) in self._run_entries().items()
+        }
+
+    def _run_entries(self):
+        """Each value holding a run of a loop axis -> ``(axis, length,
+        slice)``.
+
+        A run is held by each cat's piece, and the input its load moves
+        into it (``load_moves``); by each kernel result that is a unit-step
+        slice or a view of one (a store of a window, ``moving_window``),
+        with the views between; and, when the backend reads them
+        (``reads_moving_windows``), by each unit-step slice of a computed
+        value shorter than it, and each value an op links to such a run
+        along a dim of the run's axis and length (the ops on the slice, an
+        input they read alongside it).  Its dim holds a run of the axis, or
+        a digit of one (``AxisDigit``), not one element per block of it.
+        ``length`` is the length of the dim a slice cuts the run from, whose
+        elements may each be several of the axis (a head's features);
+        ``None`` for a cat's piece, whose dim counts the axis's elements.
+        ``slice`` is the slice the run is cut by, ``None`` for a cat's
+        piece."""
+        if getattr(self, "_run_cache", None) is not None:
+            return self._run_cache
+        kernel = self.kernel
         runs = {}
-        for result in self.kernel.results:
+
+        def sliced(window):
+            """``(axis, length)`` of the run unit-step slice ``window`` cuts
+            from what it slices, or ``None``."""
+            if not is_window(window) or window_step(window) != 1:
+                return None
+            if not self.window_is_run(window):
+                return None
+            rank = len(kernel.shapes[window])
+            dim = get_arg_value(window, 1, "dim", 0) % rank
+            axes = self.axes.get(window.args[0])
+            if axes is None or axes[dim] is None:
+                return None
+            return axes[dim], kernel.shapes[window.args[0]][dim]
+
+        for result in kernel.results:
             chain = [result]
             while is_view(chain[-1]):
                 chain.append(chain[-1].args[0])
-            window = chain[-1]
-            if not is_window(window) or window_step(window) != 1:
-                continue
-            if not self.window_is_run(window):
-                continue
-            rank = len(self.kernel.shapes[window])
-            dim = get_arg_value(window, 1, "dim", 0) % rank
-            axes = self.axes.get(window.args[0])
-            if axes is not None and axes[dim] is not None:
-                runs.update((value, axes[dim]) for value in chain)
-        for op in self.kernel.ops:
+            found = sliced(chain[-1])
+            if found is not None:
+                runs.update((value, (*found, chain[-1])) for value in chain)
+        if self.reads_moving_windows:
+            for op in kernel.ops:
+                found = sliced(op)
+                source = op.args[0] if is_window(op) else None
+                if (
+                    found is None
+                    or not isinstance(source, Node)
+                    or source.op == "placeholder"
+                    or source in self.load_moves
+                    or not isinstance(found[0], int)
+                ):
+                    continue
+                dim = get_arg_value(op, 1, "dim", 0) % len(kernel.shapes[op])
+                if kernel.shapes[op][dim] < found[1]:
+                    self._link_run(op, dim, (*found, op), runs)
+        for op in kernel.ops:
             if op_name(op) != "cat" or op not in self.axes:
                 continue
-            rank = len(self.kernel.shapes[op])
+            rank = len(kernel.shapes[op])
             axis = self.axes[op][get_arg_value(op, 1, "dim", 0) % rank]
             if axis is None:
                 continue
             for piece in op.args[0]:
                 while isinstance(piece, Node) and piece not in runs:
-                    runs[piece] = axis
+                    runs[piece] = (axis, None, None)
                     move = self.load_moves.get(piece)
                     piece = None if move is None else move.source
+        self._run_cache = runs
         return runs
+
+    def _link_run(self, window, dim, entry, runs):
+        """Add to ``runs`` the ``entry`` of the run slice ``window`` cuts
+        along ``dim``, for it and every value an op links to it: an operand
+        or a reader of a value of the run, holding the run's axis along a
+        dim of the run's length."""
+        kernel = self.kernel
+        axis = entry[0]
+        size = kernel.shapes[window][dim]
+        pending = [window]
+        runs[window] = entry
+        while pending:
+            value = pending.pop()
+            for other in (*value.all_input_nodes, *value.users):
+                if other in runs or other not in self.axes:
+                    continue
+                shape = kernel.shapes.get(other)
+                axes = self.axes[other] or ()
+                if shape is not None and any(
+                    a == axis and n == size for a, n in zip(axes, shape)
+                ):
+                    runs[other] = entry
+                    pending.append(other)
 
     def window_is_run(self, window):
         """Whether ``window``, a unit-step slice a kernel result is or views,
@@ -989,6 +1089,11 @@ class PassPlanner:
             spec = self.spec_of_input(placeholder, tile)
             if spec is None:
                 continue
+            if self.reads_moving_windows:
+                # An input of a run is loaded on the steps that hold it.
+                guards = self.moving_guards(placeholder, tile)
+                if guards:
+                    spec = replace(spec, guards=guards)
             source = kernel.input_reads.get(placeholder)
             if source is not None:
                 # A second read of an input is loaded from the input.
@@ -1532,18 +1637,24 @@ class PassPlanner:
         them (``view_axes``).  So a pass reads the view where the source is
         kept.  ``drafts`` are updated in place.
 
+        A slice, read through a window of another value's buffer, is read
+        so when the view regroups only the sliced dim and the dims after
+        it (``_regroups_from_sliced_dim``).
+
         Raises:
             CannotFuse: The view's tile holds other elements than its
                 source's on this tiling (the search takes another), or the
-                source is a slice, read through a window of another
-                value's buffer, whose regrouping is not built.
+                source is a slice and the view regroups dims ahead of its
+                sliced dim, whose reading is not built.
         """
         for view, (source, _) in self.view_reads.items():
-            if is_window(source):
+            if is_window(source) and not _regroups_from_sliced_dim(
+                source, self.kernel.shapes[source], self.kernel.shapes[view]
+            ):
                 raise CannotFuse(
                     f"{view.name} regroups {source.name}, a slice read "
-                    "through a window of another buffer; reading a "
-                    "regrouped window is not built",
+                    "through a window of another buffer, ahead of its sliced "
+                    "dim; reading such a regrouped window is not built",
                     not_built=True,
                 )
             sizes = self.tile_of(view, tile)
@@ -1780,7 +1891,19 @@ class PassPlanner:
         which holds no tile of its own -- a kernel result stored from a
         window of ``kept``'s tile (``window_stores``), or a slice of
         ``kept`` -- as the window of ``kept``'s buffer the two slices
-        compose to."""
+        compose to.
+
+        Raises:
+            CannotFuse: ``source`` is a view of such a window, which
+                regroups its dims: reading a slice of it is not built.
+        """
+        if not is_window(source):
+            raise CannotFuse(
+                f"{window.name} slices {source.name}, a view of a window of "
+                f"{getattr(kept, 'name', kept)}; reading a slice of a "
+                "regrouped window is not built",
+                not_built=True,
+            )
         outer, _, outer_steps = self.slice_window(source, kept, tile)
         offsets, sizes, steps = self.slice_window(window, source, tile)
         buffers[window] = buffers[kept]
@@ -1806,7 +1929,9 @@ class PassPlanner:
         if axis is None or tile.count(axis) == 1 or window_step(window) != 1:
             return None
         grid_dim = tile.grid_dims[axis]
-        size = tile.sizes[axis]
+        # A tile's elements of the sliced dim, which may each be several of
+        # the axis (a head's features).
+        size = self.tile_of(source, tile)[dim]
         start = window_start(window, self.kernel.shapes[source][dim])
         end = start + self.kernel.shapes[window][dim]
         if not isinstance(grid_dim, int) or start % size:
@@ -1861,26 +1986,126 @@ class PassPlanner:
             ``(offsets, sizes, steps)``: the slice's start in the tile, its
             tile and the elements between two it reads, per dim.
 
+        A tile cutting the sliced dim of a computed value holds a run of a
+        slice its tiles start and end on (``moving_guards``) on the steps
+        whose tile lies inside it, where the window is the whole tile along
+        that dim, when the backend reads such windows
+        (``reads_moving_windows``).
+
         Raises:
-            CannotFuse: The tile cuts the sliced dim of a computed value,
-                whose buffer then holds no run of the slice: a window that
-                moves with the grid, which is not built; the search takes
-                another tiling.
+            CannotFuse: The tile cuts the sliced dim otherwise: a window
+                that moves with the grid, which is not built; the search
+                takes another tiling.
         """
         rank = len(self.kernel.shapes[source])
         dim = get_arg_value(window, 1, "dim", 0) % rank
         axis = self.axes[source][dim]
+        offsets, steps = [0] * rank, [1] * rank
+        steps[dim] = window_step(window)
         if axis is not None and tile.count(axis) > 1:
+            if not self.reads_moving_windows or window not in self._runs():
+                raise CannotFuse(
+                    f"a tile of {tile.sizes[axis]} cuts the dim "
+                    f"{getattr(source, 'name', source)} is sliced along; a "
+                    "window that moves with the grid is not built",
+                    not_built=True,
+                )
+            # Raises unless the slice starts and ends on the tiles.
+            self.moving_guards(window, tile)
+            return tuple(offsets), self.tile_of(window, tile), tuple(steps)
+        offsets[dim] = window_start(window, self.kernel.shapes[source][dim])
+        return tuple(offsets), self.tile_of(window, tile), tuple(steps)
+
+    def moving_guards(self, value, tile):
+        """On which grid steps is ``value``, a value of the run a slice of
+        a computed value cuts (``_run_entries``), held in a tile?  On
+        those whose tile lies inside the slice when the tile cuts the
+        sliced dim (``moving_window``); ``()`` when it holds the dim whole
+        or ``value`` is no such run.
+
+        Raises:
+            CannotFuse: The tile cuts the sliced dim and the slice does not
+                start and end on its tiles: a step whose tile holds a part
+                of the slice reads no whole tile, which is not built.
+        """
+        axis, _, window = self._run_entries().get(value, (None, None, None))
+        if window is None or tile.count(entry_axis(axis)) == 1:
+            return ()
+        source = window.args[0]
+        moving = self.moving_window(window, source, tile)
+        if moving is None or moving[2] is None or moving[3] is not None:
             raise CannotFuse(
-                f"a tile of {tile.sizes[axis]} cuts the dim "
-                f"{getattr(source, 'name', source)} is sliced along; a "
-                "window that moves with the grid is not built",
+                f"a tile of {tile.sizes[entry_axis(axis)]} cuts the dim "
+                f"{source.name} is sliced along, and {window.name} does not "
+                "start and end on its tiles; reading a window that moves "
+                "with the grid from a part of a tile is not built",
                 not_built=True,
             )
-        offsets, steps = [0] * rank, [1] * rank
-        offsets[dim] = window_start(window, self.kernel.shapes[source][dim])
-        steps[dim] = window_step(window)
-        return tuple(offsets), self.tile_of(window, tile), tuple(steps)
+        if moving[1]:
+            # The run's values would take their tiles from the slice's
+            # start on, a grid index shifted back by it.
+            raise CannotFuse(
+                f"{window.name} starts {moving[1]} into {source.name}; "
+                "reading a window that moves with the grid from past its "
+                "first tile is not built",
+                not_built=True,
+            )
+        return moving[2]
+
+    def _guard_moving_reads(self, drafts, tile):
+        """Have each of ``drafts`` that computes on a run a slice of a
+        computed value cuts, which the tile cuts (``moving_guards``), run
+        on the steps whose tile lies inside the slice alone: it reads,
+        computes or writes a value of the run.
+
+        Raises:
+            CannotFuse: A pass touches values of runs held on different
+                steps, or a value of the run's axis that is no run, which
+                every step holds: such a pass is not built.
+        """
+        if not self.reads_moving_windows:
+            return
+        runs = self._run_entries()
+        for draft in drafts:
+            touched = [
+                step.source if isinstance(step, Call) else step
+                for step in draft.steps
+            ]
+            touched += draft.reads
+            touched += [value for pair in draft.writes for value in pair]
+            touched = [
+                value
+                for value in dict.fromkeys(touched)
+                if isinstance(value, Node) and value in self.axes
+            ]
+            found = {self.moving_guards(value, tile) for value in touched}
+            found.discard(())
+            if not found:
+                continue
+            if len(found) > 1:
+                raise CannotFuse(
+                    "a pass reads runs that move with the grid on different "
+                    "steps; such a pass is not built",
+                    not_built=True,
+                )
+            (guards,) = found
+            moving = {entry_axis(runs[v][0]) for v in touched if v in runs}
+            for value in touched:
+                if value in runs:
+                    continue
+                if any(
+                    entry is not None and entry_axis(entry) in moving
+                    for entry in self.axes[value] or ()
+                ):
+                    raise CannotFuse(
+                        f"a pass computes on a run that moves with the grid "
+                        f"and on {value.name}, which every step holds; such a "
+                        "pass is not built",
+                        not_built=True,
+                    )
+            draft.guards = tuple(draft.guards) + tuple(
+                guard for guard in guards if guard not in draft.guards
+            )
 
     def _kept_tile(self, value, tile):
         """``(shape, dtype, stored dtype)`` of the tile a kept ``value``
@@ -2514,3 +2739,17 @@ class PoolPassPlanner(PassPlanner):
         arguments[1], arguments[2] = list(window), list(stride)
         arguments[3] = [0, 0]
         return tuple(arguments), dict(op.kwargs)
+
+
+def _regroups_from_sliced_dim(window, shape, view_shape):
+    """Whether ``view_shape`` regroups a slice ``window`` of ``shape`` only
+    from the sliced dim on: the dims ahead of it stay, so each run the
+    window cuts off a row of its buffer, contiguous with the whole dims
+    after the sliced one, holds whole runs of the view."""
+    dim = get_arg_value(window, 1, "dim", 0) % len(shape)
+    shape, view_shape = tuple(shape), tuple(view_shape)
+    return (
+        len(view_shape) > dim
+        and view_shape[:dim] == shape[:dim]
+        and math.prod(view_shape[dim:]) == math.prod(shape[dim:])
+    )

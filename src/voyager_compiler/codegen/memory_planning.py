@@ -38,12 +38,14 @@ from voyager_compiler.codegen.bufferize.utils import (
     voyager,
 )
 from voyager_compiler.codegen.node_info import (
+    is_view,
     passed_whole,
     placeholder_nodes,
     store_destination,
     subgraph_module,
     tensor_alloc_bytes,
     viewed_buffer,
+    window_read_tail,
 )
 from voyager_compiler.codegen.shared_weights import StoredWeights
 from voyager_compiler.shape_prop import get_arg_value
@@ -646,7 +648,76 @@ def _buffer_lifetimes(
     return bufs
 
 
-def _plan_scratchpad(bufs: Dict[Node, _Buf], config) -> Tuple[int, int, int]:
+def _moved_by_dma(node: Node) -> bool:
+    """Whether every use of ``node``, through views of it, is a DMA."""
+    return all(
+        _moved_by_dma(user) if is_view(user) else user.target in _COPIES
+        for user in node.users
+    )
+
+
+def _read_tails(
+    model: GraphModule,
+    buffer_of: Dict[Node, Node],
+    bufs: Dict[Node, _Buf],
+    config,
+) -> Dict[Node, int]:
+    """The bytes a vector fetch may read past the end of each Scratchpad
+    buffer through one of its windows (``window_read_tail``), by root.
+
+    Only the scratchpad's top makes such a read matter: past it some builds
+    decode no slave, and the read never completes.  Every window a node
+    other than a DMA reads or writes is counted as the fetch reads it; a
+    DMA moves it byte-exact.  Only a window in the last slot of a pipelined
+    buffer can run past the buffer.
+
+    Args:
+        model: The bufferized graph.
+        buffer_of: ``buffer_identity``'s map from a name to its buffer.
+        bufs: ``_buffer_lifetimes``' buffers.
+        config: The accelerator; a vector holds ``vector_lanes`` elements.
+    """
+    tails: Dict[Node, int] = {}
+    for node in _walk(model):
+        if node.target is not torch.ops.voyager.subview.default:
+            continue
+        root = buffer_of.get(node, node)
+        if root not in bufs or _moved_by_dma(node):
+            continue
+        view, value = _val(node), _val(root)
+        # A view of another tensor than its buffer's holds no offset in it.
+        if view.untyped_storage()._cdata != value.untyped_storage()._cdata:
+            continue
+        first = view.storage_offset() - value.storage_offset()
+        last = first + sum(
+            (size - 1) * stride
+            for size, stride in zip(view.shape, view.stride())
+        )
+        if first < 0 or last >= value.numel():
+            continue
+        largest = bufs[root].largest
+        slots = alloc_slots(largest) or 1
+        elements = value.numel() // slots
+        slot = last // elements
+        if slot < slots - 1:
+            continue
+        tail = window_read_tail(
+            view.shape,
+            view.stride(),
+            first - slot * elements,
+            largest.meta.get("dtype") or _val(largest).dtype,
+            bufs[root].size // slots,
+            config.scratchpad_word_bytes,
+            config.vector_lanes,
+        )
+        if tail:
+            tails[root] = max(tails.get(root, 0), tail)
+    return tails
+
+
+def _plan_scratchpad(
+    bufs: Dict[Node, _Buf], config, tails: Dict[Node, int]
+) -> Tuple[int, int, int]:
     """Pack every Scratchpad buffer with ``_greedy_best_fit`` and write
     ``meta['scratchpad']`` on each of its tiles.
 
@@ -662,9 +733,15 @@ def _plan_scratchpad(bufs: Dict[Node, _Buf], config) -> Tuple[int, int, int]:
     grouped pipelined tile gets ``meta['bank_group_stride']``, the region's
     size. Addresses start at ``config.scratchpad_offset``.
 
+    A read past a buffer's end (``tails``) lands on the scratchpad's next
+    bytes, harmless unless it runs past the top: a plan where one does is
+    packed again with each block grown by the bytes read past it, the room
+    the tile search reserves for it (``banks.group_banks``).
+
     Args:
         bufs: ``_buffer_lifetimes``' buffers.
         config: The accelerator.
+        tails: ``_read_tails``' bytes read past each buffer's end.
 
     Returns:
         ``(bytes used including the reserved offset, blocks placed, bank
@@ -680,14 +757,10 @@ def _plan_scratchpad(bufs: Dict[Node, _Buf], config) -> Tuple[int, int, int]:
     for roots in groups.values():
         grouped.update(roots)
 
-    requests = []
-    for root, buf in bufs.items():
-        if root not in grouped:
-            requests.append(_Request(root, buf.size, buf.birth, buf.death, 1))
-
-    # Per group: the slot region's size, and each member's (offset in the
-    # region, payload of one slot, slots).
-    layouts: Dict[tuple, Tuple[int, Dict[Node, Tuple[int, int, int]]]] = {}
+    # Per group: the slot region's size, the slots of its deepest member,
+    # each member's (offset in the region, payload of one slot, slots), and
+    # its lifetime.
+    layouts = {}
     for key, roots in groups.items():
         members = {}
         offset = 0
@@ -703,17 +776,65 @@ def _plan_scratchpad(bufs: Dict[Node, _Buf], config) -> Tuple[int, int, int]:
             members[root] = (offset, payload, slots)
             offset += payload
             depth = max(depth, slots)
-        region_bytes = _align_up(offset, bank)
-        layouts[key] = (region_bytes, members)
         birth = min(bufs[root].birth for root in roots)
         death = max(bufs[root].death for root in roots)
-        request = _Request(
-            ("bank_group", key), depth * region_bytes, birth, death, bank
-        )
-        requests.append(request)
+        layouts[key] = (_align_up(offset, bank), depth, members, birth, death)
 
-    offsets, total = _greedy_best_fit(requests)
+    def requests_reading(tails):
+        """The blocks to place, each grown by the bytes read past it: a
+        member's past its last slot, which runs past the group only from
+        the group's last region."""
+        requests = [
+            _Request(
+                root, buf.size + tails.get(root, 0), buf.birth, buf.death, 1
+            )
+            for root, buf in bufs.items()
+            if root not in grouped
+        ]
+        for key, (region, depth, members, birth, death) in layouts.items():
+            ends = [
+                offset + payload + (slots - 1) * region + tails.get(root, 0)
+                for root, (offset, payload, slots) in members.items()
+            ]
+            size = max(depth * region, *ends)
+            requests.append(
+                _Request(("bank_group", key), size, birth, death, bank)
+            )
+        return requests
+
     reserved = config.scratchpad_offset
+    read = requests_reading(tails)
+
+    def past_top(offsets):
+        """The blocks a read runs past the scratchpad's top from."""
+        return [
+            request.key
+            for request in read
+            if reserved + offsets[request.key] + request.size
+            > config.scratchpad_size
+        ]
+
+    requests = requests_reading({})
+    offsets, total = _greedy_best_fit(requests)
+    if past_top(offsets):
+        requests = read
+        offsets, total = _greedy_best_fit(requests)
+        crossing = past_top(offsets)
+        if crossing:
+            names = [
+                (
+                    key.name
+                    if isinstance(key, Node)
+                    else [root.name for root in layouts[key[1]][2]]
+                )
+                for key in crossing
+            ]
+            raise NotImplementedError(
+                f"a vector read of {names} runs past the scratchpad top "
+                "with no room left to move it: the tile search budgets "
+                "only the windows of a kernel's pass list "
+                "(pricing.window_read_tails)"
+            )
 
     for root, buf in bufs.items():
         if root in grouped:
@@ -723,7 +844,7 @@ def _plan_scratchpad(bufs: Dict[Node, _Buf], config) -> Tuple[int, int, int]:
         for tile in buf.tiles:
             tile.meta.setdefault("scratchpad", segment)
 
-    for key, (region_bytes, members) in layouts.items():
+    for key, (region_bytes, _, members, _, _) in layouts.items():
         base = reserved + offsets[("bank_group", key)]
         for root, (offset, payload, slots) in members.items():
             start = base + offset
@@ -967,7 +1088,8 @@ def plan_memory(
     blocks = 0
     groups = 0
     if capacity is not None:
-        scratchpad_bytes, blocks, groups = _plan_scratchpad(bufs, config)
+        tails = _read_tails(model, buffer_of, bufs, config)
+        scratchpad_bytes, blocks, groups = _plan_scratchpad(bufs, config, tails)
 
     _stamp_slots(order, config)
     _check_invariants(positions, bufs)

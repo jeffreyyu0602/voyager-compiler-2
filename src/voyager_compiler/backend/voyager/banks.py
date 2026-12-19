@@ -321,13 +321,35 @@ class OneSlotRoom:
         return fewest_banks(held, self.bank_bytes) <= self.banks
 
 
-def group_buffers(buffers, kernel_loads, banks, bank_bytes):
+def group_banks(members, bank_bytes):
+    """How many banks does a bank group take, laid out as ``plan_memory``
+    lays it: its members side by side in a slot region of whole banks, the
+    region repeated once per slot of its deepest member, and a fetch that
+    reads past a member's last slot (``pricing.window_read_tails``) running
+    on into the banks it reaches.
+
+    Args:
+        members: ``(bytes of one slot, slots, bytes read past the last
+            slot)`` of each member, in layout order.
+        bank_bytes: Bytes of a scratchpad bank.
+    """
+    region = math.ceil(sum(size for size, _, _ in members) / bank_bytes)
+    depth = max(slots for _, slots, _ in members)
+    end = offset = 0
+    for size, slots, tail in members:
+        offset += size
+        end = max(end, (slots - 1) * region * bank_bytes + offset + tail)
+    return max(depth * region, math.ceil(end / bank_bytes))
+
+
+def group_buffers(buffers, kernel_loads, banks, bank_bytes, tails):
     """How are a kernel's ``buffers`` grouped into scratchpad banks, and how
     many of the merges that grouped them cost cycles?
 
     Each buffer starts in a group of its own.  A group takes whole banks:
     its bytes rounded up to the bank size, once per slot of its deepest
-    member, as ``plan_memory`` lays it out.  While the groups need more
+    member, and the banks a read past a member's last slot reaches, as
+    ``plan_memory`` lays it out (``group_banks``).  While the groups need more
     than ``banks``, two merge: of the merges that lower the bank count (any
     merge when none does), the one that adds the fewest cycles
     (``_added_cycles``), then the one leaving the fewest banks, then the
@@ -349,14 +371,19 @@ def group_buffers(buffers, kernel_loads, banks, bank_bytes):
             kernel's sweep; called only when a merge is needed.
         banks: The usable banks.
         bank_bytes: Bytes of a scratchpad bank.
+        tails: The bytes a fetch reads past each buffer's last slot, by
+            name, of the buffers read past (``pricing.window_read_tails``).
 
     Returns:
         ``(groups, costly merges)``: each group a tuple of buffer names in
         buffer order, and how many merges added cycles.  ``None`` when no
         merge order fits the buffers in the banks.
     """
+    members = {
+        name: (size, slots, tails.get(name, 0)) for name, size, slots in buffers
+    }
     needed = sum(
-        slots * math.ceil(size / bank_bytes) for _, size, slots in buffers
+        group_banks((member,), bank_bytes) for member in members.values()
     )
     if needed <= banks:
         return tuple((name,) for name, _, _ in buffers), 0
@@ -365,25 +392,30 @@ def group_buffers(buffers, kernel_loads, banks, bank_bytes):
         return None
     loads = tuple(kernel_loads())
     for deepening in (True, False):
-        found = _merged(buffers, loads, needed, banks, bank_bytes, deepening)
+        found = _merged(
+            buffers, members, loads, needed, banks, bank_bytes, deepening
+        )
         if found is not None:
             return found
     # The last order prices no merge -- one phase, no beats -- so none of
     # its merges is known to be free.
     unpriced = (PhaseLoad(0.0, 1, {}),)
-    found = _merged(buffers, unpriced, needed, banks, bank_bytes, False)
+    found = _merged(
+        buffers, members, unpriced, needed, banks, bank_bytes, False
+    )
     if found is None:
         return None
     groups, _ = found
     return groups, len(buffers) - len(groups)
 
 
-def _merged(buffers, loads, needed, banks, bank_bytes, deepening):
+def _merged(buffers, members, loads, needed, banks, bank_bytes, deepening):
     """Where does ``group_buffers``' merge order end, from each buffer
     alone needing ``needed`` banks, over the phases ``loads``?
 
     Args:
         buffers: ``group_buffers``'.
+        members: Each buffer's ``group_banks`` member, by name.
         loads: The ``PhaseLoad`` of each phase the merges are priced on.
         needed: The banks the buffers take alone.
         banks: The usable banks.
@@ -400,7 +432,7 @@ def _merged(buffers, loads, needed, banks, bank_bytes, deepening):
     runs = [load.runs for load in loads]
 
     def group(names, size, slots, load):
-        banks_taken = slots * math.ceil(size / bank_bytes)
+        banks_taken = group_banks([members[n] for n in names], bank_bytes)
         return _Group(names, size, slots, banks_taken, load)
 
     # Each group keeps the position of its first buffer, so the groups
@@ -420,8 +452,8 @@ def _merged(buffers, loads, needed, banks, bank_bytes, deepening):
         # most banks saved, fewest bytes, first in buffer order; ``None``
         # for a merge not allowed.
         a, b = groups[first], groups[second]
-        slots = max(a.slots, b.slots)
-        merged = slots * math.ceil((a.size + b.size) / bank_bytes)
+        names = sorted(a.names + b.names, key=order.get)
+        merged = group_banks([members[n] for n in names], bank_bytes)
         deeper = a if a.slots > b.slots else b
         if not deepening and a.slots != b.slots and merged > deeper.banks:
             return None

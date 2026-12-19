@@ -57,7 +57,10 @@ from voyager_compiler.codegen.bufferize.ops import (
     oracle_disabled,
 )
 from voyager_compiler.codegen.bufferize.pipeline import SPEC_DTYPE_META
-from voyager_compiler.codegen.bufferize.view_lowering import lower_views
+from voyager_compiler.codegen.bufferize.view_lowering import (
+    lower_views,
+    result_chain,
+)
 from voyager_compiler.codegen.bufferize.utils import (
     BuildContext,
     collect_codebook_nodes,
@@ -1241,14 +1244,17 @@ def bufferize_graph(
 
 
 def _store_cond_results_in_parent(model: GraphModule) -> None:
-    """Give each result of a top-level ``cond`` that both branches return
-    as a DRAM buffer they allocate one buffer in the parent.
+    """Give each tensor result of a top-level ``cond`` one DRAM buffer in
+    the parent.
 
     No node outside a branch names a buffer the branch allocated.  The
     buffer moves out: one ``voyager.alloc`` ahead of the ``cond``, handed
-    to both branches as an operand that each writes in place of its own,
-    and the result's readers read it.  A result a branch returns as an
-    operand it wrote in place (a split cache's fold) already names the
+    to both branches as an operand, and the result's readers read it.  A
+    branch that allocates its result writes the operand in place of its
+    own buffer; one whose result the host makes (a ``torch.zeros``)
+    host-copies it into the operand, ``insert(clone(result), operand)``.
+    A result a branch returns as an operand it wrote in place (a split
+    cache's fold) is left to ``lower_views``, which makes it name the
     parent's buffer.
     """
     graph = model.graph
@@ -1259,32 +1265,62 @@ def _store_cond_results_in_parent(model: GraphModule) -> None:
         handles = [u for u in cond.users if u.target is operator.getitem]
         for handle in handles:
             index = handle.args[1]
-            owned = [_outputs_of(branch)[index] for branch in branches]
-            if any(node.target is not _VOYAGER_ALLOC for node in owned):
+            results = [_outputs_of(branch)[index] for branch in branches]
+            if not produces_tensor(handle) or any(
+                result_chain(result)[-1].op == "placeholder"
+                for result in results
+            ):
                 continue
+            allocs = [r for r in results if r.target is _VOYAGER_ALLOC]
             with graph.inserting_before(cond):
-                buffer = graph.node_copy(owned[0])
-            buffer.meta = dict(owned[0].meta)
-            set_node_value(buffer, owned[0].value)
-            for branch, alloc in zip(branches, owned):
-                branch_graph = branch.graph
-                last = [n for n in branch_graph.nodes if n.op == "placeholder"]
-                point = (
-                    branch_graph.inserting_after(last[-1])
-                    if last
-                    else branch_graph.inserting_before(
-                        next(iter(branch_graph.nodes))
+                if allocs:
+                    buffer = graph.node_copy(allocs[0])
+                    buffer.meta = dict(allocs[0].meta)
+                    value = allocs[0].value
+                else:
+                    value = results[0].value
+                    buffer = graph.call_function(
+                        _VOYAGER_ALLOC, (list(value.shape), value.dtype)
                     )
-                )
-                with point:
-                    operand = branch_graph.placeholder(f"{alloc.name}_result")
-                operand.meta = dict(alloc.meta)
-                set_node_value(operand, alloc.value)
-                alloc.replace_all_uses_with(operand)
-                branch_graph.erase_node(alloc)
+                    buffer.meta["dtype"] = results[0].meta.get("dtype")
+            set_node_value(buffer, value)
+            for branch, result in zip(branches, results):
+                _write_branch_result(branch, result, buffer)
             cond.update_arg(3, (*cond.args[3], buffer))
             handle.replace_all_uses_with(buffer)
             graph.erase_node(handle)
+
+
+def _write_branch_result(
+    branch: GraphModule, result: Node, buffer: Node
+) -> None:
+    """Make ``branch`` write its ``result`` into the parent's ``buffer``,
+    which it takes as a new last operand: an allocated result becomes that
+    operand; any other is host-copied into it, and the branch returns the
+    operand in its place."""
+    branch_graph = branch.graph
+    last = [n for n in branch_graph.nodes if n.op == "placeholder"]
+    point = (
+        branch_graph.inserting_after(last[-1])
+        if last
+        else branch_graph.inserting_before(next(iter(branch_graph.nodes)))
+    )
+    allocated = result.target is _VOYAGER_ALLOC
+    with point:
+        operand = branch_graph.placeholder(f"{result.name}_result")
+    operand.meta = dict((result if allocated else buffer).meta)
+    set_node_value(operand, (result if allocated else buffer).value)
+    if allocated:
+        result.replace_all_uses_with(operand)
+        branch_graph.erase_node(result)
+        return
+    output = branch_graph.output_node()
+    with branch_graph.inserting_before(output):
+        clone = branch_graph.call_function(_ATEN_CLONE, (result,))
+        branch_graph.call_function(_VOYAGER_INSERT, (clone, operand))
+    set_node_value(clone, result.value)
+    clone.meta["dtype"] = result.meta.get("dtype")
+    output.replace_input_with(result, operand)
 
 
 # Never CSE these: an ``alloc`` is a *distinct* allocation even when

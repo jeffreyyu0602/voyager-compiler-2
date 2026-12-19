@@ -2,7 +2,7 @@ import logging
 import math
 import operator
 from dataclasses import dataclass
-from typing import Mapping, NamedTuple, Optional, Tuple
+from typing import Iterator, Mapping, NamedTuple, Optional, Tuple
 
 import torch
 from torch.fx import GraphModule, Node
@@ -611,6 +611,26 @@ _COND = torch.ops.higher_order.cond
 def placeholder_nodes(gm: GraphModule) -> list:
     """The placeholders of ``gm``, in order."""
     return [n for n in gm.graph.nodes if n.op == "placeholder"]
+
+
+# The ops whose graph operands hold ops of their own: a cond's branches, a
+# while_loop's condition and body.
+CONTROL_FLOW_OPS = (
+    torch.ops.higher_order.cond,
+    torch.ops.higher_order.while_loop,
+)
+
+
+def nested_graph_modules(model: GraphModule) -> Iterator[GraphModule]:
+    """Yield ``model``, then every ``cond`` branch and ``while_loop``
+    graph under it, at any depth."""
+    yield model
+    for node in model.graph.nodes:
+        if node.target not in CONTROL_FLOW_OPS:
+            continue
+        for branch in node.args:
+            if isinstance(branch, Node) and branch.op == "get_attr":
+                yield from nested_graph_modules(getattr(model, branch.target))
 
 
 def subgraph_module(gm: GraphModule, target) -> Optional[GraphModule]:
@@ -1810,6 +1830,45 @@ def tensor_alloc_bytes(numel, dtype, bank_width, vector_lanes=None):
         beats = math.ceil(numel / vector_lanes)
         size = (beats - 1) * beat + _align_size(beat)
     return int(_align_size(size))
+
+
+def window_read_tail(
+    shape, strides, first, dtype, allocated, bank_width, vector_lanes
+):
+    """Bytes a vector fetch of a strided window of an on-chip buffer reads
+    past the buffer's ``allocated`` bytes (``tensor_alloc_bytes``).
+
+    The fetch reads each run of consecutive elements as whole vectors of
+    ``vector_lanes`` from the run's first element, so a run that starts
+    inside a vector or is no whole number of them is read up to
+    ``vector_lanes - 1`` elements past its end (half of each row of a
+    rotary, read as padded rows); the read ends on a whole word.  The tile
+    search and the memory planner both count it through here, so a tiling
+    the search fits leaves room for every such read below the scratchpad's
+    top.
+
+    Args:
+        shape: The window's shape.
+        strides: Its strides, in elements of the buffer.
+        first: Its first element's position in the buffer.
+        dtype: The buffer's logical dtype (``meta['dtype']`` when
+            quantized).
+        allocated: The buffer's bytes.
+        bank_width: Store-word width, bytes.
+        vector_lanes: Elements in a vector.
+    """
+    run = 1
+    outer = len(shape)
+    for dim in reversed(range(len(shape))):
+        if shape[dim] != 1 and strides[dim] != run:
+            break
+        run *= shape[dim]
+        outer = dim
+    last_run = first + sum(
+        (shape[dim] - 1) * strides[dim] for dim in range(outer)
+    )
+    end = last_run + math.ceil(run / vector_lanes) * vector_lanes
+    return max(0, tensor_alloc_bytes(end, dtype, bank_width) - allocated)
 
 
 # --- outlier CSR producers and consumers -------------------------------------

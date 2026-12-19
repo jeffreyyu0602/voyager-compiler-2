@@ -44,6 +44,7 @@ from voyager_compiler.codegen.tiling.kernel_graph import (
     store_moves,
 )
 from voyager_compiler.codegen.tiling.loop_space import (
+    AxisDigit,
     MatrixAxes,
     Tile,
     assign_axes,
@@ -149,6 +150,7 @@ from voyager_compiler.codegen.tiling.traversal import (
 
 __all__ = [
     "AttentionSpace",
+    "AxisDigit",
     "CONV_L3_ORDER",
     "Call",
     "CannotFuse",

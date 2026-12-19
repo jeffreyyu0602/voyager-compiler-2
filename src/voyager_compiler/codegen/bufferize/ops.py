@@ -409,12 +409,15 @@ _CPU_CONTROL_FLOW = {
 
 def _names_its_source(op: OpOverload, args, kwargs) -> bool:
     """Is ``op(*args, **kwargs)`` a copy the accelerator never makes, its
-    result naming its source's bytes: a contiguous clone or a
-    ``lift_fresh_copy`` of a contiguous tensor (``node_info.is_nop``)?  A
-    non-contiguous source is copied: the run's views of the result need
-    its strides."""
+    result naming its source's bytes: a contiguous clone, a same-dtype
+    ``_to_copy`` or a ``lift_fresh_copy`` of a contiguous tensor
+    (``node_info.is_nop``)?  A non-contiguous source is copied: the run's
+    views of the result need its strides."""
     if op is torch.ops.aten.clone.default:
         if kwargs.get("memory_format") != torch.contiguous_format:
+            return False
+    elif op is torch.ops.aten._to_copy.default:
+        if kwargs.get("dtype") != args[0].dtype:
             return False
     elif op is not torch.ops.aten.lift_fresh_copy.default:
         return False
@@ -755,6 +758,14 @@ def copy_block(
     return block[payload], tile[payload]
 
 
+def _outside_buffer(block, landing):
+    """Whether a copy moves nothing because its block lies outside its DRAM
+    buffer, which only the codegen's walk of one loop iteration out of
+    context makes (``oracle_disabled``): a copy a guard leaves off that
+    step, or a lagged kernel's last store at the walk's step count."""
+    return not _oracle_enabled and block.shape != landing.shape
+
+
 def _post_copy(counter, source, written, kind) -> None:
     """Add a copy's 1 to ``counter`` and, under the race check, audit what
     it read (``source``) and wrote (``written``); ``kind`` names the op."""
@@ -789,6 +800,8 @@ def async_load(
     if _race_check is not None:
         _race_check.before_write(dst)
     block, landing = copy_block(src, dst, offsets, permutation, padding, count)
+    if _outside_buffer(block, landing):
+        return
     if padding is not None:
         dst.fill_(0 if value is None else value)
     landing.copy_(block)
@@ -825,6 +838,8 @@ def async_store(
     if _race_check is not None:
         _race_check.before_write(dst)
     block, landing = copy_block(dst, src, offsets, permutation, count=count)
+    if _outside_buffer(block, landing):
+        return
     block.copy_(landing)
     # A permuting store reads its whole tile, through a permuted view, which
     # the race check would skip as not contiguous.

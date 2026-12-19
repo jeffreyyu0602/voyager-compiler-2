@@ -1040,6 +1040,116 @@ def pad_softmax_lanes(model, node, vector_lanes):
     slice_node.meta["dtype"] = node.meta.get("dtype")
     # The -inf lanes' exponentials are 0.
     slice_node.meta[DROPPED_VALUE] = 0
+    while (reader := _lane_by_lane_reader(slice_node)) is not None:
+        slice_node = _crop_after(model, slice_node, reader)
+
+
+# The operands of a quantize or dequantize that are lookup tables, not
+# values broadcast against its input.
+_QUANTIZE_TABLES = frozenset(
+    {"qmap", "input_qmap", "output_qmap", "output_code"}
+)
+# The quantizes and dequantizes a crop may move below, when per tensor.
+_PER_TENSOR_CODECS = (
+    torch.ops.quantized_ops.quantize.default,
+    torch.ops.quantized_ops.dequantize.default,
+)
+
+
+def _lane_by_lane_reader(crop):
+    """The op reading ``crop``, a slice of a padded last dim, that computes
+    each element of its last dim from that element of ``crop`` alone, so
+    it may compute on the padded row and be cropped after; ``None`` when
+    ``crop`` has no such single reader.
+
+    The op is elementwise, reads ``crop`` as its first operand and every
+    other operand broadcast along the last dim (one element in it); a
+    quantize or dequantize is per tensor (no axes, no block, no seed) and
+    its tables are no such operand.
+    """
+    if len(crop.users) != 1:
+        return None
+    (op,) = crop.users
+    if (
+        op.op != "call_function"
+        or not is_elementwise_node(op)
+        or not op.args
+        or op.args[0] is not crop
+    ):
+        return None
+    arguments = list(zip(op.target._schema.arguments, op.args))
+    arguments += [
+        (a, op.kwargs[a.name])
+        for a in op.target._schema.arguments
+        if a.name in op.kwargs
+    ]
+    for argument, value in arguments[1:]:
+        if op.target in _PER_TENSOR_CODECS:
+            if argument.name in ("axes", "block_size", "seed") and (
+                value is not None
+            ):
+                return None
+            if argument.name in _QUANTIZE_TABLES:
+                continue
+        if value is crop:
+            return None
+        if isinstance(value, Node) and value.shape and value.shape[-1] != 1:
+            return None
+    return op
+
+
+def _crop_after(model, crop, op):
+    """Have ``op``, ``crop``'s one reader (``_lane_by_lane_reader``),
+    compute on the padded row ``crop`` slices and crop its result instead;
+    returns the new crop.  The new crop's dropped elements hold one known
+    value (``DROPPED_VALUE``) when ``op`` computes it from ``crop``'s, its
+    other operands constants ``model`` holds."""
+    graph = model.graph
+    op.replace_input_with(crop, crop.args[0])
+    propagate_shape(op)
+    with graph.inserting_after(op):
+        moved = graph.call_function(
+            torch.ops.aten.slice.Tensor, (op, *crop.args[1:])
+        )
+    op.replace_all_uses_with(
+        moved, delete_user_cb=lambda user: user is not moved
+    )
+    propagate_shape(moved)
+    moved.meta["dtype"] = op.meta.get("dtype")
+    dropped = _computed_from_dropped(model, op, crop)
+    if dropped is not None:
+        moved.meta[DROPPED_VALUE] = dropped
+    graph.erase_node(crop)
+    return moved
+
+
+def _computed_from_dropped(model, op, crop):
+    """What ``op`` computes from an element ``crop`` dropped, when ``crop``
+    knows it (``DROPPED_VALUE``) and every other tensor operand of ``op`` is
+    a constant ``model`` holds; ``None`` otherwise."""
+    if DROPPED_VALUE not in crop.meta:
+        return None
+    source = crop.args[0].value
+    values = {}
+    for operand in op.all_input_nodes:
+        if operand is crop.args[0]:
+            values[operand] = torch.full(
+                (1,) * source.dim(),
+                crop.meta[DROPPED_VALUE],
+                dtype=source.dtype,
+            )
+            continue
+        if operand.op != "get_attr" or operand.target in state_buffers(model):
+            return None
+        value = fetch_attr(model, operand.target)
+        if isinstance(value, FakeTensor):
+            return None
+        values[operand] = value
+    args, kwargs = map_arg((op.args, op.kwargs), values.__getitem__)
+    result = op.target(*args, **kwargs)
+    if result.numel() != 1:
+        return None
+    return result.item()
 
 
 def pad_vector_op_dimensions(

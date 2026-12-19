@@ -111,6 +111,7 @@ _COUNTER = [a.name for a in _ASYNC_LOAD._schema.arguments].index("counter")
 # NOPs that copy in the FX graph but name the same DRAM bytes on the
 # accelerator (``is_nop``): the replay keeps their source's view.
 _SAME_BYTES = (
+    torch.ops.aten._to_copy.default,
     torch.ops.aten.clone.default,
     torch.ops.aten.lift_fresh_copy.default,
 )

@@ -163,7 +163,11 @@ class InputSpec:
                        top of its pass's (``window_load_guards``): a cat's
                        piece whose tile the grid steps along the joined dim
                        is loaded on the steps whose tile lies in it.  Empty
-                       => every step its pass's loads run on.
+                       => every step its pass's loads run on.  For a tile
+                       of a pass's ``in_specs``, the steps its blocks are
+                       loaded and read on: an input of a run read on the
+                       steps whose tile lies inside a slice
+                       (``PassPlanner.moving_guards``).
       ``source_shape`` the shape the load views the kernel input as, whose
                        dims ``region`` and ``permutation`` name: each input
                        dim a view splits cut in its parts

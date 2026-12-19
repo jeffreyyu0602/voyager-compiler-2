@@ -630,12 +630,21 @@ def _step_kinds(
         held = held_blocks(spec, full_grid, count)
         if held is not None:
             first, slot = held.loads_at(index.T), held.slot(index.T)
+        # An input read on some steps alone (``InputSpec.guards``) loads
+        # and reads its blocks on those alone (``_BufferedRef``), unless
+        # the sweep reads one block.
+        on = (
+            np.ones(steps, dtype=bool)
+            if single
+            else _guards_hold_at(spec.guards, grid, index, full_grid)
+        )
         copies = 0
         for position in range(min(ahead, steps) or single):
             if held is not None:
                 loads, at = first[position], int(slot[position])
             else:
                 loads = position == 0 or block[position] != block[position - 1]
+                loads = loads and on[position]
                 at = copies % count
             if loads:
                 event = ("load", spec.name, spec.name, at)
@@ -648,19 +657,23 @@ def _step_kinds(
             read = slot
             load = (flat + ahead < steps) & first[fetched]
             load_slot = slot[fetched]
-        elif _advances_every_step(dims, grid):
+        elif _advances_every_step(dims, grid) and not spec.guards:
             read = flat % count
             load = flat + ahead < steps
             load_slot = (flat + ahead) % count
         else:
-            read = _before(_finishes(block)) % count
+            read = _before(_finishes(block) & on) % count
             if ahead == 0 and single:
                 load = np.zeros(steps, dtype=bool)
             elif ahead == 0:
-                load = _changes(block)
+                load = _changes(block) & on
             else:
                 fetched = np.minimum(flat + ahead, steps - 1)
-                load = (flat + ahead < steps) & _changes(block)[fetched]
+                load = (
+                    (flat + ahead < steps)
+                    & _changes(block)[fetched]
+                    & on[fetched]
+                )
             load_slot = (copies + _before(load)) % count
         columns[("read", spec.name)] = read
         columns[("load", spec.name)] = np.where(load, load_slot, -1)

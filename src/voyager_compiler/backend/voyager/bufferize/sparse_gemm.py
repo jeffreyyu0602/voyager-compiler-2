@@ -281,6 +281,8 @@ def build_sparse_gemm(
     Raises:
         ValueError: The GEMM's pass list cuts the CSR against its blocks:
             its row tile is not a whole number of them.
+        NotImplementedError: The CSR is a program input, not a result of
+            the program's ``quantize_mx_outlier``.
     """
     anchor = get_anchor_node(node)
     result = node.meta["tile_result"]
@@ -321,6 +323,13 @@ def build_sparse_gemm(
     # entries into the staging tile.
     *_, slices, row_blocks = specs[BLOCK_TABLE].shape
     pointers = node.all_input_nodes[position[pointers_source]]
+    if PRODUCER_META not in _producer_result(pointers).meta:
+        raise NotImplementedError(
+            f"{node.name}: its outlier CSR is no result of a "
+            "quantize_mx_outlier of the program (a program input); the SpMM "
+            "unit reads the CSR as the blocks that op stores, and a load of "
+            "a CSR of the whole matrix into blocks is not built"
+        )
     # A reshape between the producer and this consumer keeps the CSR's
     # slicing.
     _retarget_pointer_view(pointers, slices)

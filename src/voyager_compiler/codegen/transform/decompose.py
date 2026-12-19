@@ -20,13 +20,12 @@ from typing import Callable
 import torch
 from torch.fx import GraphModule, Node
 
+from voyager_compiler.codegen.node_info import nested_graph_modules
 from voyager_compiler.shape_prop import propagate_shape
 
 # Meta a chain's ops do not inherit from the op they replace: the value is
 # their own, and the stored dtype is the result's only.
 _OWN_META = ("val", "dtype")
-# The ops whose graph operands hold ops of their own.
-_CONTROL_FLOW = (torch.ops.higher_order.cond, torch.ops.higher_order.while_loop)
 
 
 @dataclass(frozen=True)
@@ -66,17 +65,15 @@ def decompose_unsupported_ops(model: GraphModule, decompositions, unsupported):
             op on a unit, true for each op, the table naming only ops its
             units lack.
     """
+    for graph_module in list(nested_graph_modules(model)):
+        _decompose_graph(graph_module, decompositions, unsupported)
+
+
+def _decompose_graph(model: GraphModule, decompositions, unsupported):
+    """``decompose_unsupported_ops`` on the ops of ``model``'s own graph,
+    not those of its branches."""
     graph = model.graph
     for node in list(graph.nodes):
-        if node.target in _CONTROL_FLOW:
-            for branch in node.args:
-                if isinstance(branch, Node) and branch.op == "get_attr":
-                    decompose_unsupported_ops(
-                        getattr(model, branch.target),
-                        decompositions,
-                        unsupported,
-                    )
-            continue
         if node.op != "call_function" or node.target not in decompositions:
             continue
         rule = decompositions[node.target]

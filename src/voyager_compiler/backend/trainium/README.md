@@ -423,5 +423,7 @@ undone by the next), an elementwise op of an operand laid out unlike its
 result, a grouped conv other than a depthwise one, a pool other than an
 NCHW max pool or a global average pool, MX -- raises `NotImplementedError`
 naming it. A cat whose pieces cannot be computed apart (a reduction or a
-GEMM contraction across it) and a store moving a result's last dim stay
-host operations.
+GEMM contraction across it) stays a host operation. The store writes a result
+through the permutes behind it that keep its last dim; a permute moving the
+last dim stays an op of the kernel, a swap of the last two dims a TensorE
+transpose.

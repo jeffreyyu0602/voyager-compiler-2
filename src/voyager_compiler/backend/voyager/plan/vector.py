@@ -33,11 +33,13 @@ from voyager_compiler.codegen.node_info import (
     reduced_dims,
 )
 from voyager_compiler.codegen.tiling import (
+    AxisDigit,
     Call,
     CannotFuse,
     Draft as PassDraft,
     GridLimits,
     GridTiling,
+    InputSpec,
     PassPlanner,
     PoolPassPlanner,
     ScratchSpec,
@@ -57,7 +59,6 @@ from voyager_compiler.quantization import stored_dtype_name
 from voyager_compiler.shape_prop import get_arg_value
 from ..stages import (
     ACCUMULATE,
-    EXPANDED_OPS,
     FLAT_RANK_LIMIT,
     FULL,
     MAX_FETCH_LOOP,
@@ -131,30 +132,40 @@ _LAST_DIM_STEP_LIMIT = (
     "counts the last dim in vectors of OC_DIMENSION)"
 )
 # Which reads of a pass walk a pitched window (``_pitched_run``): fetch 0 of
-# an elementwise pass alone.
+# a vector pass that pools nothing alone.
 _PITCHED_FETCH_LIMIT = (
-    "toolchain limit: only fetch 0 of an elementwise pass reads a pitched "
-    "window; fetches 1 and 2 refuse one (toolchain/VectorOps.h:52-56, "
-    "99-103), a reduction streams none (toolchain/Reduction.h:81-85), a "
-    "norm or softmax reads its input as dense rows, so SystemC computes "
-    "wrong values (toolchain/LayerNorm.h:66, RMSNorm.h:67, Softmax.h:61 "
-    "set vector_fetch_0_offset alone), and fetch 0 streams the first op's "
-    "first operand, or an add's or a mul's second when only that one is "
-    "pitched (toolchain/Common.h:972-990)"
+    "only fetch 0 of a vector pass that pools nothing reads a pitched "
+    "window. Hardware limit: fetches 1 and 2 have no slice fields and walk "
+    "dense rows whose strides are running products of one 8-bit "
+    "vector_fetch_1/2_stride, so they skip part of a row only when its run "
+    "is one vector (RTL src/vector_unit/VectorFetch.h:170-171, 256-266, "
+    "480-516; src/Params.h vector_fetch_1/2_stride); the toolchain refuses "
+    "even that one (toolchain/VectorOps.h:52-56, 99-103). Toolchain limit: "
+    "a pool reads its input as dense rows (toolchain/Pooling.h sets no "
+    "fetch 0 window), and fetch 0 streams the "
+    "first op's first operand, or an add's or a mul's second when only that "
+    "one is pitched (toolchain/Common.h:972-990)"
 )
-# Fetch 0 walks a pitched window's rows in whole vectors.
+# Fetch 0 walks a pitched window's rows a whole number of vectors apart.
 _PITCHED_RUN_LIMIT = (
-    "hardware limit: a fetch moves whole vectors of OC_DIMENSION lanes, "
-    "so a pitched window's rows and run are whole vectors; it crops no "
-    "lanes off a row (RTL src/vector_unit/VectorFetch.h:170-171, 256-266)"
+    "hardware limit: fetch 0 steps its rows in whole vectors of "
+    "OC_DIMENSION lanes, so a pitched window's pitch is whole vectors (RTL "
+    "src/vector_unit/VectorFetch.h:170-171, 256-266)"
 )
-# The toolchain fetches a pitched window as a slice of the last dim that
-# starts at a whole vector.
+# The toolchain fetches a pitched window as a slice of its rows.
 _PITCHED_START_LIMIT = (
-    "toolchain limit: fetch 0 reads a pitched window as a slice of its "
-    "rows' vectors, its run within one row and starting at a whole vector "
-    "(toolchain/VectorOps.h:366-377); the fetch's byte offset may allow "
-    "any start (RTL src/vector_unit/VectorOps.h:297-303), not verified"
+    "toolchain limit: fetch 0 reads a pitched window as a run within each "
+    "of its rows (toolchain/Common.h, set_fetch_0_window)"
+)
+# What a vector pass reading or writing rows of other than whole vectors
+# does (``Planner._pad_rows``).
+_PADDED_ROWS_LIMIT = (
+    "a vector pass walks a row of other than whole vectors of OC_DIMENSION "
+    "lanes as whole vectors: the lanes past the row hold the elements "
+    "behind it, and the output writes whole vectors (Voyager runs "
+    "half_probe2 and half_rotary_padded, compiler-hw-ws/README.md), so such "
+    "a pass computes elementwise on rows of one length and writes rows "
+    "padded to whole vectors"
 )
 # The ops the toolchain may stream either operand of
 # (``is_commutative``, ``toolchain/Common.h``).
@@ -368,28 +379,94 @@ def _pitched_run(window):
     than one element (the dims behind it whole) is runs of that dim's
     elements times the dims behind it, the dim's extent times that apart.
     """
-    dims = window.spec.tile_sizes
+    return _pitched_run_in(
+        window.spec.tile_sizes, window.offsets, window.sizes, window.steps
+    )
+
+
+def _pitched_run_in(dims, offsets, sizes, steps):
+    """``_pitched_run`` of the window of ``offsets``, ``sizes`` and
+    ``steps`` (``None`` when contiguous) of a tile of ``dims``."""
     strides = [math.prod(dims[d + 1 :]) for d in range(len(dims))]
     starts = [
         (o if isinstance(o, int) else o[1]) * stride
-        for o, stride in zip(window.offsets, strides)
+        for o, stride in zip(offsets, strides)
     ]
-    steps = window.steps or (1,) * len(dims)
+    steps = steps or (1,) * len(dims)
     stepped = [d for d, step in enumerate(steps) if step != 1]
     if stepped:
         stride = strides[stepped[0]]
         return steps[stepped[0]] * stride, stride, starts
-    outer = next(
-        (d for d, size in enumerate(window.sizes) if size > 1), len(dims)
-    )
+    outer = next((d for d, size in enumerate(sizes) if size > 1), len(dims))
     partial = next(
-        (d for d in range(outer + 1, len(dims)) if window.sizes[d] != dims[d]),
+        (d for d in range(outer + 1, len(dims)) if sizes[d] != dims[d]),
         None,
     )
     if partial is None:
         return None
     stride = strides[partial]
-    return dims[partial] * stride, window.sizes[partial] * stride, starts
+    return dims[partial] * stride, sizes[partial] * stride, starts
+
+
+def _row_run(entry, lanes):
+    """The run of each row a pass's spec entry ``entry`` reads or writes
+    when it is a window cutting runs of other than whole vectors of
+    ``lanes`` off its buffer's rows (``_pitched_run``); ``None`` for any
+    other entry."""
+    spec, window = window_of(entry)
+    if window is None or isinstance(spec, int):
+        return None
+    found = _pitched_run(window)
+    if found is None:
+        return None
+    _, run, _ = found
+    return run if run % lanes and run == window.sizes[-1] else None
+
+
+def _padded_rows(window, lanes):
+    """Whether ``window`` is the start of each row of its buffer, the rest
+    of the row padding its run up to whole vectors of ``lanes``: a vector
+    fetch reads it as the buffer's dense rows."""
+    run = _row_run(window, lanes)
+    if run is None or any(step != 1 for step in window.steps or ()):
+        return False
+    width = window.spec.tile_sizes[-1]
+    return window.offsets[-1] == 0 and width == math.ceil(run / lanes) * lanes
+
+
+def _padded_row_shape(shape, row, width):
+    """``shape`` with its last dim, when it is ``row`` long, padded to
+    ``width``."""
+    shape = tuple(shape)
+    return shape[:-1] + (width,) if shape[-1:] == (row,) else shape
+
+
+def _repeats_rows_padded(side, result, columns, lanes):
+    """Whether a fetch of ``lanes`` elements a vector reads ``side``, an
+    operand broadcast to ``result`` along a leading dim, right only on rows
+    padded to whole vectors of ``columns`` (``_PADDED_ROWS_LIMIT``):
+    ``result``'s rows are not whole vectors, ``side`` holds the whole row,
+    and on the dense rows the fetch would repeat a run that is not whole
+    vectors (``stored_repeat``) while on padded rows it repeats whole
+    vectors."""
+    row = result[-1] if result else 1
+    aligned = (1,) * (len(result) - len(side)) + tuple(side)
+    if (
+        not row % columns
+        or aligned[-1] != row
+        or not all(s in (1, r) for s, r in zip(aligned, result))
+        or stored_repeat(side, result, lanes) is None
+    ):
+        return False
+    width = math.ceil(row / columns) * columns
+    return (
+        stored_repeat(
+            _padded_row_shape(side, row, width),
+            _padded_row_shape(result, row, width),
+            lanes,
+        )
+        is None
+    )
 
 
 def _fetch_0_read(ops, pitched):
@@ -400,18 +477,32 @@ def _fetch_0_read(ops, pitched):
     ``toolchain/VectorOps.h``), past a first dequantize that a later op
     reads beside its pipeline: an add or a mul as either operand, another
     op as other than its first (``is_side_operand_dequantize``,
-    ``toolchain/Common.h``).  Of an add or a mul, its second operand when
-    only that one is in ``pitched`` (``pipeline_operand_key``,
-    ``toolchain/Common.h:972-990``).
+    ``toolchain/Common.h``).  A dequantize of a value in ``pitched`` that
+    an add or a mul reads beside another operand from memory, not in
+    ``pitched``, stays the head: fetch 0 streams the window and the other
+    operand arrives on a side fetch (compiler-hw-ws
+    ``patches/pitched_dequantize_on_fetch_0.diff``).  Of an add or a mul,
+    its second operand when only that one is in ``pitched``
+    (``pipeline_operand_key``, ``toolchain/Common.h``).
     """
     head = ops[0]
     for later in ops[1:] if op_name(head) == "dequantize" else ():
         reads = [_through_views(a) for a in later.args]
-        if head in reads and (
-            op_name(later) in _COMMUTATIVE_OP_NAMES or reads[0] is not head
-        ):
+        if head not in reads:
+            continue
+        commutative = op_name(later) in _COMMUTATIVE_OP_NAMES
+        others = [r for r in reads[:2] if r is not head]
+        streams_window = (
+            commutative
+            and _through_views(head.args[0]) in pitched
+            and len(others) == 1
+            and isinstance(others[0], torch.fx.Node)
+            and others[0] not in pitched
+            and others[0] not in ops
+        )
+        if not streams_window and (commutative or reads[0] is not head):
             head = ops[1]
-            break
+        break
     operands = [_through_views(a) for a in head.args[:2]] or [None]
     if (
         op_name(head) in _COMMUTATIVE_OP_NAMES
@@ -473,6 +564,9 @@ class Planner(PassPlanner):
     """
 
     staged = True
+    # The shared builder runs a pass on some grid steps alone
+    # (``bufferize.pipeline``), its inputs loaded on those steps alone.
+    reads_moving_windows = True
 
     def _passes(self, drafts, tile):
         """The shared ``_passes``, each cat's pieces from outside the
@@ -491,6 +585,7 @@ class Planner(PassPlanner):
             for kernel_pass in passes
             for part in self._split_scalar_work(kernel_pass, tile, made)
         )
+        passes = self._pad_rows(passes)
         self._refuse_unfetchable_windows(passes)
         return passes
 
@@ -660,7 +755,7 @@ class Planner(PassPlanner):
         last_axis = blocks_along_last_axis(self.kernel, op)
         if not trial.take(kind, side, last_axis, op):
             return False
-        groups = self._side_fetch_fold(op, stream, trial, tile)
+        groups = self._side_fetch_fold(op, stream, trial, tile, draft.reads)
         if groups is None:
             return False
         draft.stream.__dict__.update(trial.__dict__)
@@ -668,10 +763,14 @@ class Planner(PassPlanner):
             draft.folds[op] = groups
         return True
 
-    def _side_fetch_fold(self, op, stream, pipeline, tile):
+    def _side_fetch_fold(self, op, stream, pipeline, tile, reads=()):
         """How does the side fetch reading ``op``'s tensor operand beside
         ``stream`` group its tile's dims (``stages.side_fetch_groups``),
-        ``op`` just placed on ``pipeline``?
+        ``op`` just placed on ``pipeline``?  On a pass walking rows of
+        other than whole vectors (``_short_rows``), or when ``op`` reads an
+        operand broadcast across such rows (``_broadcasts_rows``), the
+        fetch walks every tile's rows padded to whole vectors
+        (``_pad_rows``).
 
         Args:
             op: The op.
@@ -679,6 +778,7 @@ class Planner(PassPlanner):
                 tensor operand of an op opening its pass.
             pipeline: The ``Pipeline`` holding ``op``.
             tile: The tiling.
+            reads: What the pass reads beside ``op``'s operands.
 
         Returns:
             The groups when the fetch walks the shapes folded; ``[]`` when
@@ -704,8 +804,20 @@ class Planner(PassPlanner):
             for a in operands
             if a is not stream and math.prod(kernel.shapes[a]) > 1
         )
-        result = self.tile_of(op, tile)
-        side_tile = self.tile_of(side, tile)
+        result = tuple(self.tile_of(op, tile))
+        shapes = [tuple(self.tile_of(a, tile)) for a in operands]
+        columns = self.config.pe_array_size[1]
+        if result[-1] % columns and (
+            self._short_rows([*reads, *op.all_input_nodes], tile)
+            or self._broadcasts_rows(op, tile)
+        ):
+            row = result[-1]
+            width = math.ceil(row / columns) * columns
+            result, *shapes = (
+                _padded_row_shape(shape, row, width)
+                for shape in (result, *shapes)
+            )
+        side_tile = shapes[operands.index(side)]
         aligned = (1,) * (len(result) - len(side_tile)) + tuple(side_tile)
         broadcast = all(s in (1, r) for s, r in zip(aligned, result))
         if broadcast and stored_repeat(
@@ -713,12 +825,7 @@ class Planner(PassPlanner):
         ):
             # The tile cuts the run the operand was stored repeated for.
             return None
-        groups = side_fetch_groups(
-            result,
-            [self.tile_of(a, tile) for a in operands],
-            operands.index(side),
-            fetch,
-        )
+        groups = side_fetch_groups(result, shapes, operands.index(side), fetch)
         if groups is None:
             return None
         if all(len(group) == 1 for group in groups):
@@ -726,6 +833,52 @@ class Planner(PassPlanner):
         if any(self.fetched_window(a) for a in operands):
             return None
         return groups
+
+    def _broadcasts_rows(self, op, tile):
+        """Whether elementwise ``op`` reads an operand broadcast across the
+        rows of its tile that a fetch reads right only on rows padded to
+        whole vectors (``_repeats_rows_padded``): its pass then walks
+        padded rows (``_pad_rows``)."""
+        if not isinstance(op, torch.fx.Node) or not is_elementwise_node(op):
+            return False
+        kernel = self.kernel
+        result = tuple(self.tile_of(op, tile))
+        return any(
+            _repeats_rows_padded(
+                tuple(self.tile_of(operand, tile)),
+                result,
+                self.config.pe_array_size[1],
+                self.config.vector_lanes,
+            )
+            for operand in op.all_input_nodes
+            if operand in kernel.shapes and operand not in kernel.whole
+        )
+
+    def _short_rows(self, reads, tile):
+        """Whether a pass reading ``reads`` walks rows of other than whole
+        vectors of ``OC_DIMENSION`` lanes as whole vectors (``_pad_rows``):
+        it reads a slice cutting such runs off the rows of its buffer's tile
+        (``_row_run``), or a value such a pass wrote."""
+        columns = self.config.pe_array_size[1]
+        for read in map(_through_views, reads):
+            if not isinstance(read, torch.fx.Node):
+                continue
+            if read in self._row_padded:
+                return True
+            if (
+                not self.fetched_window(read)
+                or window_step(read) != 1
+                or read not in self.axes
+                or read.args[0] not in self.axes
+            ):
+                continue
+            dims = tuple(self.tile_of(read.args[0], tile))
+            sizes = tuple(self.tile_of(read, tile))
+            origin = (0,) * len(dims)
+            window = Window(ScratchSpec(dims, None), origin, sizes)
+            if len(sizes) == len(dims) and _row_run(window, columns):
+                return True
+        return False
 
     def _refuse_pitched_permutes(self, drafts, tile):
         """Refuse a tiling on which a permute that moves elements reads its
@@ -759,12 +912,14 @@ class Planner(PassPlanner):
     def _refuse_unfetchable_windows(self, passes):
         """Refuse a tiling on which the vector unit reads a pitched window
         (``_pitched_run``) that the toolchain or the hardware does not
-        fetch: on other than fetch 0 of an elementwise pass
-        (``_PITCHED_FETCH_LIMIT``), with rows or a run that are not whole
-        vectors of the build's ``OC_DIMENSION`` lanes
-        (``_PITCHED_RUN_LIMIT``), or with a run spanning rows or starting
-        inside a vector (``_PITCHED_START_LIMIT``).  A GEMM's operands are
-        its own unit's reads.
+        fetch: on other than fetch 0 of a vector pass that pools nothing
+        (``_PITCHED_FETCH_LIMIT``), a pitch of other than whole vectors of
+        the build's ``OC_DIMENSION`` lanes (``_PITCHED_RUN_LIMIT``), or a
+        run spanning rows (``_PITCHED_START_LIMIT``).  Fetch 0 reads a run
+        starting inside a vector, or of other than whole vectors, from its
+        first element as whole vectors (``_pad_rows``); rows padded to
+        whole vectors (``_padded_rows``) are dense rows to every fetch.  A
+        GEMM's operands are its own unit's reads.
 
         Raises:
             CannotFuse: Such a read is on one of ``passes``.
@@ -789,16 +944,16 @@ class Planner(PassPlanner):
                 for n in graph.nodes
                 if n.op == "call_function" and not is_view(n)
             ]
-            elementwise = tuple(kernel_pass.units) == VECTOR and not any(
-                is_reduction(op)
-                or is_pooling(op)
-                or op_name(op) in EXPANDED_OPS
-                for op in ops
+            # A norm, a softmax and a reduction fetch a pitched window
+            # through fetch 0's slice fields too (toolchain/LayerNorm.h,
+            # RMSNorm.h, Softmax.h, Reduction.h: set_fetch_0_window).
+            windowed = tuple(kernel_pass.units) == VECTOR and not any(
+                is_pooling(op) for op in ops
             )
-            streamed = (
-                _fetch_0_read(ops, pitched) if elementwise and ops else None
-            )
+            streamed = _fetch_0_read(ops, pitched) if windowed and ops else None
             for placeholder, window in pitched.items():
+                if _padded_rows(window, lanes):
+                    continue
                 readers = [
                     op
                     for op in ops
@@ -814,13 +969,281 @@ class Planner(PassPlanner):
                 )
                 if len(readers) > 1 or streamed != (readers[0], placeholder):
                     raise CannotFuse(f"{read}; {_PITCHED_FETCH_LIMIT}")
-                pitch, run, starts = _pitched_run(window)
-                if pitch % lanes or run % lanes:
+                pitch, run, _ = _pitched_run(window)
+                if pitch % lanes:
                     raise CannotFuse(f"{read}; {_PITCHED_RUN_LIMIT}")
-                if run != window.sizes[-1] or any(
-                    start % lanes for start in starts
-                ):
+                if run != window.sizes[-1]:
                     raise CannotFuse(f"{read}; {_PITCHED_START_LIMIT}")
+
+    def _pad_rows(self, passes):
+        """``passes`` with each buffer a row-padded pass reads or writes
+        whole held in rows padded to whole vectors of ``OC_DIMENSION``
+        lanes (``_PADDED_ROWS_LIMIT``).
+
+        A vector pass is row-padded when it reads or writes a window cutting
+        runs of other than whole vectors off its buffer's rows
+        (``_row_run``), when an op of it reads an operand broadcast across
+        such rows (``_broadcasts_rows_in``), or when it reads or writes a
+        buffer padded here.  Each buffer such a pass reads or writes whole,
+        its rows of other than whole vectors, is padded, and every pass
+        naming it names the window of its rows instead, until no pass is
+        added.  A scratch tile grows; a kernel input's tile is loaded into
+        its padded rows, the load filling the rest (``InputSpec.pad``); a
+        result's tile gives way to a scratch tile of padded rows the result
+        is stored from (``OutputSpec.stored_from``) after the last pass
+        writing it.
+
+        Raises:
+            CannotFuse: A row-padded pass does other than compute
+                elementwise on rows of one length, writes a window of a
+                buffer it does not pad, or a unit other than the vector
+                unit computes on a padded buffer.
+        """
+        lanes = self.config.pe_array_size[1]
+
+        def tiles(kernel_pass):
+            entries = (*kernel_pass.in_specs, *kernel_pass.out_specs)
+            return [e for e in entries if not isinstance(e, int)]
+
+        padded_passes = {
+            index
+            for index, kernel_pass in enumerate(passes)
+            if tuple(kernel_pass.units) == VECTOR
+            and (
+                any(_row_run(e, lanes) for e in tiles(kernel_pass))
+                or self._broadcasts_rows_in(kernel_pass, lanes)
+            )
+        }
+        padded = {}
+        grown = bool(padded_passes)
+        while grown:
+            grown = False
+            for index in sorted(padded_passes):
+                for spec, window in map(window_of, tiles(passes[index])):
+                    if (
+                        window is None
+                        and spec.tile_sizes
+                        and spec.tile_sizes[-1] % lanes
+                        and spec.name not in padded
+                    ):
+                        padded[spec.name] = spec
+                        grown = True
+            for index, kernel_pass in enumerate(passes):
+                if index in padded_passes or not any(
+                    window_of(e)[0].name in padded for e in tiles(kernel_pass)
+                ):
+                    continue
+                if tuple(kernel_pass.units) == VECTOR:
+                    padded_passes.add(index)
+                    grown = True
+                elif kernel_pass.units:
+                    raise CannotFuse(
+                        f"{self.kernel.node.name}: a pass of "
+                        f"{kernel_pass.units} computes on a buffer held in "
+                        "rows padded to whole vectors; such a pass is not "
+                        "built",
+                        not_built=True,
+                    )
+        for index in sorted(padded_passes):
+            self._check_padded_pass(passes[index], padded, lanes)
+        if not padded:
+            return passes
+
+        rows, stores = {}, {}
+        made = list(kernel_buffers(passes))
+        for name, spec in padded.items():
+            width = math.ceil(spec.tile_sizes[-1] / lanes) * lanes
+            if isinstance(spec, ScratchSpec):
+                rows[name] = replace(spec, shape=spec.shape[:-1] + (width,))
+            elif isinstance(spec, InputSpec):
+                rows[name] = self._padded_load(spec, width)
+            else:
+                rows[name] = ScratchSpec(
+                    tuple(spec.tile_sizes[:-1]) + (width,),
+                    spec.dtype,
+                    name=self.made_name(f"{name}_rows", made),
+                    logical_dtype=spec.logical_dtype,
+                    index_map=spec.index_map,
+                    repeat=spec.repeat,
+                )
+                made.append(rows[name])
+                # A cat's result is written by the passes computing it or
+                # loading its pieces into it (``_load_outside_pieces``).
+                writer = max(
+                    index
+                    for index, kernel_pass in enumerate(passes)
+                    if any(
+                        window_of(e)[0].name == name
+                        for e in kernel_pass.out_specs
+                    )
+                    or any(
+                        window_of(window)[0].name == name
+                        for _, window in kernel_pass.loads
+                    )
+                )
+                origin = (0,) * len(spec.tile_sizes)
+                stored = Window(rows[name], origin, tuple(spec.tile_sizes))
+                stores.setdefault(writer, []).append(
+                    replace(spec, stored_from=stored)
+                )
+
+        def in_rows(entry):
+            spec, window = window_of(entry)
+            if isinstance(spec, int) or spec.name not in rows:
+                return entry
+            if window is not None:
+                return replace(window, spec=rows[spec.name])
+            origin = (0,) * len(spec.tile_sizes)
+            return Window(rows[spec.name], origin, tuple(spec.tile_sizes))
+
+        return tuple(
+            replace(
+                kernel_pass,
+                in_specs=tuple(map(in_rows, kernel_pass.in_specs)),
+                out_specs=tuple(map(in_rows, kernel_pass.out_specs)),
+                stores=tuple(
+                    replace(spec, stored_from=in_rows(spec.stored_from))
+                    for spec in kernel_pass.stores
+                )
+                + tuple(stores.get(index, ())),
+                loads=tuple(
+                    (spec, in_rows(window))
+                    for spec, window in kernel_pass.loads
+                ),
+            )
+            for index, kernel_pass in enumerate(passes)
+        )
+
+    def _broadcasts_rows_in(self, kernel_pass, lanes):
+        """Whether an elementwise op of ``kernel_pass`` reads an operand
+        broadcast across rows of its tile that a fetch reads right only on
+        rows padded to whole vectors of ``lanes`` columns
+        (``_repeats_rows_padded``, ``_broadcasts_rows``)."""
+        graph = kernel_pass.graph
+        placeholders = [n for n in graph.nodes if n.op == "placeholder"]
+        entry_of = dict(zip(placeholders, kernel_pass.in_specs))
+        values = self._tile_values(graph, entry_of)
+        for node in graph.nodes:
+            result = values.get(node)
+            if not is_elementwise_node(node) or not isinstance(
+                result, torch.Tensor
+            ):
+                continue
+            for operand in node.all_input_nodes:
+                value = values.get(operand)
+                if (
+                    not isinstance(entry_of.get(operand), int)
+                    and isinstance(value, torch.Tensor)
+                    and value.dim()
+                    and _repeats_rows_padded(
+                        tuple(value.shape),
+                        tuple(result.shape),
+                        lanes,
+                        self.config.vector_lanes,
+                    )
+                ):
+                    return True
+        return False
+
+    def _check_padded_pass(self, kernel_pass, padded, lanes):
+        """Check that row-padded pass ``kernel_pass`` (``_pad_rows``)
+        computes elementwise on rows of one length and writes no window of
+        a buffer outside ``padded``, the buffers ``_pad_rows`` pads, by
+        name.
+
+        Raises:
+            CannotFuse: It does not (``_PADDED_ROWS_LIMIT``).
+        """
+        graph = kernel_pass.graph
+        placeholders = [n for n in graph.nodes if n.op == "placeholder"]
+        entry_of = dict(zip(placeholders, kernel_pass.in_specs))
+        values = self._tile_values(graph, entry_of)
+        runs = set()
+        for node, value in values.items():
+            # A kernel input passed whole (a dequantize's lookup table) is
+            # an operand of the instruction, not a stream of rows.
+            if isinstance(entry_of.get(node), int):
+                continue
+            if not isinstance(value, torch.Tensor) or value.numel() <= 1:
+                continue
+            if (
+                node.op == "call_function"
+                and not is_view(node)
+                and not is_elementwise_node(node)
+            ):
+                raise CannotFuse(
+                    f"{node.name} computes on rows of other than whole "
+                    f"vectors, not elementwise; {_PADDED_ROWS_LIMIT}"
+                )
+            runs.add(value.shape[-1] if value.dim() else 1)
+        if len(runs) > 1:
+            raise CannotFuse(
+                f"a pass computes on rows of {sorted(runs)} elements, not "
+                f"whole vectors; {_PADDED_ROWS_LIMIT}"
+            )
+        for entry in kernel_pass.out_specs:
+            spec, window = window_of(entry)
+            if window is not None and not (
+                spec.name in padded or _padded_rows(window, lanes)
+            ):
+                raise CannotFuse(
+                    f"a pass writes {window.sizes} into {spec.name}'s "
+                    f"{spec.tile_sizes}; {_PADDED_ROWS_LIMIT}"
+                )
+
+    def _padded_load(self, spec, width):
+        """Kernel input tile ``spec`` held in rows ``width`` long: its load
+        reads each row whole and fills the rest (``InputSpec.pad``).  The
+        row is the landed tile's dim holding the input's last dim, any dim
+        after it of one element (a permutation that puts a dim of one
+        element after the row lands the row's elements as they are).
+
+        Raises:
+            CannotFuse: The tile holds part of its input's rows, or its
+                load already pads or moves the last dim, which such a
+                load is not built for.
+        """
+        loaded = spec.landed or spec
+        names = {name: node for node, name in self.kernel.names.items()}
+        source = names.get(loaded.source or loaded.name)
+        # A piece of an input is loaded from its window alone (``region``,
+        # ``pipeline._load_block``).
+        extents = (
+            loaded.region[1]
+            if loaded.region is not None
+            else loaded.source_shape or self.kernel.shapes.get(source, ())
+        )
+        order = loaded.permutation or tuple(range(len(extents)))
+        bounds = tuple(extents[d] for d in order)
+        sizes = loaded.tile_sizes
+        row = order.index(len(extents) - 1) if bounds else 0
+        if (
+            not bounds
+            or loaded.pad is not None
+            or any(size != 1 for size in sizes[row + 1 :])
+            or bounds[row] != sizes[row]
+            or spec.tile_sizes[-1] != sizes[row]
+        ):
+            raise CannotFuse(
+                f"{spec.name}: a load of part of its input's rows into rows "
+                "padded to whole vectors is not built",
+                not_built=True,
+            )
+        rank = len(sizes)
+        rows = replace(
+            loaded,
+            tile_sizes=sizes[:row] + (width,) + sizes[row + 1 :],
+            pad=(0,) * rank,
+            bounds=bounds,
+            pad_value=0.0,
+        )
+        if spec.landed is None:
+            return rows
+        return replace(
+            spec,
+            tile_sizes=tuple(spec.tile_sizes[:-1]) + (width,),
+            landed=rows,
+        )
 
     def _split_scalar_work(self, kernel_pass, tile, made):
         """``kernel_pass`` as consecutive passes, each a run of its ops
@@ -946,7 +1369,15 @@ class Planner(PassPlanner):
                 # A cast naming its device would copy out of the meta tile.
                 if "device" in kwargs:
                     kwargs = {**kwargs, "device": torch.device("meta")}
-                values[node] = node.target(*args, **kwargs)
+                # Only the shape counts here, and a view of a repeated tile
+                # (an expand's zero strides) merging the repeat into another
+                # dim has no strides: it is taken as the reshape it is.
+                target = (
+                    torch.ops.aten.reshape.default
+                    if node.target is _VIEW
+                    else node.target
+                )
+                values[node] = target(*args, **kwargs)
         return values
 
     def _handed_tile(self, op, value, tile, made):
@@ -1083,6 +1514,9 @@ class Planner(PassPlanner):
         # The dequantizes an add's stage mac applies to the codes it
         # fetches (``_scales_side_operand``): their input is the buffer.
         self._side_dequantized = set()
+        # The values a pass walking short rows as whole vectors writes
+        # (``_short_rows``).
+        self._row_padded = set()
 
     def stages_in_place(self, draft):
         """A pass of the vector pipeline never writes the tile it reads: a
@@ -1490,6 +1924,8 @@ class Planner(PassPlanner):
         if op_name(op) in PERMUTE_OP_NAMES and kind == "alone":
             # No fetcher reads it on any pass: opening one says why.
             return False
+        if self._moves_window_off_fetch_0(draft, deferred, op, tile):
+            return False
         # What computes the value, for its other readers.
         ahead = (draft.steps + deferred, list(draft.reads))
         reduced = None
@@ -1524,6 +1960,40 @@ class Planner(PassPlanner):
             # again (``_flows_on``).
             self._recomputed[value] = ahead
         return True
+
+    def _moves_window_off_fetch_0(self, draft, deferred, op, tile):
+        """Would ``op`` joining ``draft``, a pass whose fetch 0 streams a
+        pitched window (``_pitched_run``), have fetch 0 stream another read
+        (``_fetch_0_read``), leaving the window to a side fetch, which reads
+        none (``_PITCHED_FETCH_LIMIT``)?  ``op`` then opens a pass of its
+        own, which reads what the window's pass writes."""
+        pitched = {
+            read
+            for read in draft.reads
+            if isinstance(read, torch.fx.Node)
+            and self.fetched_window(read)
+            and self._pitched_window(read, tile)
+        }
+        if not pitched:
+            return False
+        ops = [
+            step
+            for step in draft.steps + deferred
+            if isinstance(step, torch.fx.Node) and not is_view(step)
+        ]
+        if not ops:
+            return False
+        return _fetch_0_read(ops, pitched) != _fetch_0_read([*ops, op], pitched)
+
+    def _pitched_window(self, window, tile):
+        """Whether a read walks the slice ``window`` of the tile of what it
+        slices as runs a pitch apart (``_pitched_run``)."""
+        source = window.args[0]
+        offsets, sizes, steps = self.slice_window(window, source, tile)
+        return (
+            _pitched_run_in(self.tile_of(source, tile), offsets, sizes, steps)
+            is not None
+        )
 
     def _head_relayouts(self, op, read, again, window, tile):
         """Which relayouts waiting on an open pass go to the head of the
@@ -1651,7 +2121,9 @@ class Planner(PassPlanner):
                     f"the pass that computes its operand again: {refusal}"
                 )
             raise CannotFuse(refusal)
-        folds = self._side_fetch_fold(op, stream, draft.stream, tile)
+        folds = self._side_fetch_fold(
+            op, stream, draft.stream, tile, draft.reads
+        )
         if folds is None:
             shapes = [
                 list(self.tile_of(a, tile))
@@ -1849,12 +2321,13 @@ class Planner(PassPlanner):
             (``Draft.folds``); ``None`` when an op takes no stage or no
             fold lets its side fetch walk it (``_side_fetch_fold``).
         """
-        stream, folds = None, {}
+        stream, folds, reads = None, {}, []
         for step in chain:
             kind, side = self.classify(step, stream, tile)
             if not pipeline.take(kind, side, op=step):
                 return None
-            groups = self._side_fetch_fold(step, stream, pipeline, tile)
+            groups = self._side_fetch_fold(step, stream, pipeline, tile, reads)
+            reads += step.all_input_nodes
             if groups is None:
                 return None
             if groups:
@@ -1917,7 +2390,13 @@ class Planner(PassPlanner):
             if not (
                 self._replay(chain, pipeline, tile) is not None
                 and pipeline.take(kind, side, last_axis, reader)
-                and self._side_fetch_fold(reader, value, pipeline, tile)
+                and self._side_fetch_fold(
+                    reader,
+                    value,
+                    pipeline,
+                    tile,
+                    [a for step in chain for a in step.all_input_nodes],
+                )
                 is not None
             ):
                 return False
@@ -2040,6 +2519,10 @@ class Planner(PassPlanner):
             self._read_renamed_in_place(draft, value, tile)
             self._read_in_place.add(draft)
             return
+        if self._short_rows(draft.reads, tile) or any(
+            self._broadcasts_rows(step, tile) for step in draft.steps
+        ):
+            self._row_padded.update(self._written(value))
         for written in self._written(value):
             cat = self._cat_written_by(written, tile)
             if cat is None:
@@ -2201,8 +2684,11 @@ class Planner(PassPlanner):
 
     def _moves_only(self, draft, tile):
         """Whether ``draft``, a vector pass, holds only relayouts that move
-        no element of the tile: no op of it computes its result."""
-        if draft.stream is None or not draft.steps:
+        no element of the tile it reads: no op of it computes its result.
+        A pass that reads no tile spreads the one-element value its
+        instruction carries (``KernelGraph.whole``) over its tile, so it
+        computes its result and writes it."""
+        if draft.stream is None or not draft.steps or not draft.reads:
             return False
         return all(
             isinstance(step, torch.fx.Node)
@@ -3044,8 +3530,10 @@ class VectorPlanner(Planner):
         multiples = self.axis_multiples(self.shape)
         # The vector unit reads each value its passes compute on in lanes
         # along the value's last dim: that dim's axis is cut in whole lane
-        # groups.  A load that permutes lands a tile whose last dim is not
-        # the input's, so the input's last axis is no such axis then.
+        # groups, of lanes times its step when the dim holds a digit of the
+        # axis (``AxisDigit``).  A load that permutes lands a tile whose last
+        # dim is not the input's, so the input's last axis is no such axis
+        # then.
         for op in self.computed:
             for value in (*op.all_input_nodes, op):
                 value_axes = self.axes.get(value)
@@ -3054,8 +3542,11 @@ class VectorPlanner(Planner):
                     and value_axes[-1] is not None
                     and kernel.shapes[value][-1] > 1
                 ):
-                    axis = value_axes[-1]
-                    multiples[axis] = math.lcm(multiples[axis], lanes)
+                    entry = value_axes[-1]
+                    axis, group = entry, lanes
+                    if isinstance(entry, AxisDigit):
+                        axis, group = entry.axis, lanes * entry.step
+                    multiples[axis] = math.lcm(multiples[axis], group)
         held, reduces = None, False
         # A load does each move of ``load_moves`` on any block it reads.
         for op in self.computed:

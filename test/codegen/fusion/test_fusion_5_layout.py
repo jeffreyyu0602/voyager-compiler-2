@@ -284,7 +284,7 @@ EPILOGUES_ON_MOVED_RESULTS = [
             bf16(1, 1, ROWS, HEAD_SIZE),
         ),
         "NF4",
-        expect={"merged": None, "refused": ("fit", "pitched window")},
+        expect={"merged": TAIL},
     ),
     Case(
         "R5.3b: head split + b",
@@ -321,10 +321,12 @@ EPILOGUES_ON_MOVED_RESULTS = [
 )
 def test_rotary_joins_its_projection(case, tmp_path):
     """R5.5 in Llama's form: rotary on a projection split into heads reads
-    the heads' halves beside tables of the whole head.  A half of a
-    64-element head is 32 elements, less than the vector the build's fetch
-    moves (``OC_DIMENSION`` 64), so the rotary cannot read it where the
-    projection keeps it and stays a kernel of its own.  R5.3b: a GEMM's
+    the heads' halves beside tables of the whole head; the halves run in
+    the projection's order, the head split moving onto the results' stores
+    and the tables read beside the heads, so the rotary joins its
+    projection's kernel.  A half of a 64-element head is 32 elements, less
+    than the vector the build's fetch moves (``OC_DIMENSION`` 64), so its
+    passes compute on rows padded to whole vectors.  R5.3b: a GEMM's
     result viewed into heads and transposed, then added to ``b``: the add
     runs in the GEMM's order, ``b`` loaded through the head split's
     inverse, and the head split moves into the store, so the GEMM and the

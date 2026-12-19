@@ -1381,7 +1381,8 @@ def test_a_pool_across_a_cut_tile_stays_apart(tmp_path):
     )
     run = case.run(tmp_path)
     (conv,) = ops_of_kind(run, "conv2d")
-    # The conv's result is NHWC: its tile's rows are dim 1.
-    tile_rows = kernel_of(run, conv)["tile_sizes"]["out"][1]
+    # The conv's result is NHWC: its tile's rows are dim 1.  The kernel
+    # stores only the pool's 16 channels of it, so its tile is scratch.
+    tile_rows = kernel_of(run, conv)["tile_sizes"]["s1"][1]
     assert tile_rows < ROW_TILE_SIDE, "precondition: no row tiles"
     assert_pattern(run, merged=None, refused=("fit", ""))

@@ -91,8 +91,8 @@ from .pricing import (
     swept_transfers,
     systolic_skew,
     transfer_bytes,
-    transfer_cycles,
     window_load_bytes,
+    window_read_tails,
 )
 from .step_program import (
     STAGING_TILES,
@@ -364,6 +364,8 @@ class ListFacts:
             ``None`` for a reduction in one round or a staged partial.
         sizes: ``(name, bytes)`` of one slot of each buffer, sized the way
             the planner allocates it (``tensor_alloc_bytes``).
+        tails: The bytes a fetch reads past each buffer's last slot, by
+            name (``pricing.window_read_tails``).
         gather: The ``step_program.CsrGather`` of a GEMM that gathers an
             outlier CSR, ``None`` for any other.
         runs: Each pass's grid steps over the sweep (``runs_per_sweep``).
@@ -397,6 +399,7 @@ class ListFacts:
     staged: bool
     running: object
     sizes: tuple
+    tails: dict
     gather: object
     runs: tuple
     matrix_runs: int
@@ -2307,8 +2310,9 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
     Attributes:
         space: The ``MatrixSpace`` the matrix search lists.
         key: What the answers depend on beyond the hardware: the kernel's
-            whole graph (``KernelGraph.signature``), the outlier rates and
-            what a running sum accumulates in.
+            whole graph (``KernelGraph.signature``), the outlier rates, what
+            a running sum accumulates in and the blocks of the CSR it
+            consumes, once its producer is tiled (``csr_block``).
         make_passes: The kernel's planner (``select_instructions``).
         constraint: The blocks a tile must hold whole.
         consumes_csr: The GEMM consumes an outlier CSR, so its weight tile
@@ -2373,6 +2377,7 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
             outlier_pct,
             outlier_rate,
             config.accumulation_dtype,
+            planner.csr_block,
         )
         lag = kernel_store_lag(config, planner.kernel.ops)
         return cls(
@@ -2550,6 +2555,7 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
             staged=staged,
             running=running,
             sizes=sizes,
+            tails=window_read_tails(passes, tile.grid, self.config),
             gather=self._csr_gather(tile, by_name),
             runs=runs,
             matrix_runs=sum(
@@ -2823,6 +2829,7 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
         do not fit."""
         if not self.bank_size:
             needed = sum(slots[name] * size for name, size in sizes.items())
+            needed += sum(facts.tails.values())
             if needed > self.config.usable_scratchpad_size:
                 return None
             return Placement(slots=slots)
@@ -2834,6 +2841,7 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
             lambda: self._fit_loads(mapping, facts),
             self.config.usable_scratchpad_banks,
             self.bank_size,
+            facts.tails,
         )
         if grouped is None:
             return None
