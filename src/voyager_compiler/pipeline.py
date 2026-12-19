@@ -61,6 +61,12 @@ from voyager_compiler.codegen.fusion.kernel_table import (
     kernel_table,
     kernel_table_text,
 )
+from voyager_compiler.codegen.fusion.replay import (
+    DECISIONS_FILE,
+    member_keys,
+    recorded_kernels,
+    write_decisions,
+)
 from voyager_compiler.codegen.tiling import build_tiler
 from voyager_compiler.hardware_config import (
     AcceleratorConfig,
@@ -311,6 +317,7 @@ def compile(
     check_kernels=False,
     stored=None,
     replay=None,
+    name=None,
 ):
     """Compile ``model`` for ``config``'s target.
 
@@ -320,8 +327,9 @@ def compile(
 
     Writes ``<output_file>.svg`` (the compute graph), ``kernels.txt`` and
     ``kernels.json`` (each kernel op fusion and tiling decided, in program
-    order: ``kernel_table``) to ``output_dir``, beside what the target's
-    output writes.  The KV-cache buffers are left as
+    order: ``kernel_table``) and ``DECISIONS_FILE`` (the same decisions as
+    a replay takes them: ``recorded_kernels``) to ``output_dir``, beside
+    what the target's output writes.  The KV-cache buffers are left as
     ``model.meta["kv_cache_buffers"]`` (``kv_cache_buffers``) and, under
     ``check_kernels``, the kernel check as ``model.meta["kernel_values"]``
     (``KernelValues``).
@@ -368,6 +376,8 @@ def compile(
             (``fuse_kernels``' ``replay``), or ``None``.  What the replay
             took is printed (``ReplayLog.lines``) and written into
             ``kernels.json`` under ``"replay"``.
+        name: The program's name in ``DECISIONS_FILE``; ``None`` names it
+            after ``output_dir``.
 
     Returns:
         What the target's output returns (``Backend.emit``): Voyager's
@@ -398,6 +408,7 @@ def compile(
         # computed now rather than before the emitter.
         install_constants(model)
         check.before_fusion(model)
+    keys = member_keys(model.graph)
     fusion = fuse_kernels(model, tiler, benchmark_fusion, stored, replay)
     if check is not None:
         # Graded before the grouped run, so the two runs' values are
@@ -415,6 +426,12 @@ def compile(
         json.dump(table, f, indent=1)
     with open(os.path.join(output_dir, "kernels.txt"), "w") as f:
         f.write(kernel_table_text(kernels))
+    if name is None:
+        name = os.path.basename(os.path.normpath(output_dir))
+    write_decisions(
+        os.path.join(output_dir, DECISIONS_FILE),
+        [(name, recorded_kernels(model, keys))],
+    )
     # Building the text walks every kernel, so skip it unless it is logged.
     if logger.isEnabledFor(logging.DEBUG):
         logger.debug("Kernel groups:\n%s", groups_text(fusion))

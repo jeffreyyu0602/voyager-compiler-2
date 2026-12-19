@@ -1111,6 +1111,7 @@ class Program(nn.Module):
                 planned=tuple(self._planned),
                 stored=self.stored,
                 replay=(replay or {}).get(name),
+                name=name,
                 config=self.config,
                 **options,
             )

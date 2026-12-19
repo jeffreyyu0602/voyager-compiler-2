@@ -2872,123 +2872,6 @@ def _lift_pad_over_view(child: fx.GraphModule, pad: fx.Node, pads) -> None:
     _keep_name(ahead, pad)
 
 
-def _split_ahead_of_windows(child: fx.GraphModule) -> None:
-    """Read a value the group computes, one of whose unit-step slices is
-    read through a reshape that only splits the sliced dim into an outer
-    dim and inner ones of ``block`` elements (``_split_window``), through
-    one reshape of the value split so: each slice along that dim whose
-    bounds are whole blocks becomes the run of whole blocks along the outer
-    dim, the split slice read as it is and every other slice regrouped back
-    to its shape, and any other reader (a group result) reads the split
-    value regrouped back (a stacked linear's parts, one read by heads).
-    The value then has one reader, a view a pass writes in its place, each
-    slice is a window of it, and a slice behind the split reshape a window
-    of that window (``_stream_shape``)."""
-    graph = child.graph
-    for view in list(graph.nodes):
-        if view.op != "call_function":
-            continue
-        found = _split_window(view)
-        if found is None:
-            continue
-        window, dim, inner = found
-        source = window.args[0]
-        block = math.prod(inner)
-        windows = [
-            w
-            for w in source.users
-            if is_window(w)
-            and window_step(w) == 1
-            and get_arg_value(w, 1, "dim", 0) % len(source.shape) == dim
-            and isinstance(window_start(w, source.shape[dim]), int)
-            and window_start(w, source.shape[dim]) % block == 0
-            and w.shape[dim] % block == 0
-        ]
-        others = [u for u in source.users if u not in windows]
-        split = (
-            list(source.shape[:dim])
-            + [source.shape[dim] // block, *inner]
-            + list(source.shape[dim + 1 :])
-        )
-        with graph.inserting_after(source):
-            whole = graph.call_function(_RESHAPE, (source, split))
-        whole.meta = dict(view.meta)
-        propagate_shape(whole)
-        if others:
-            # Readers of the whole value (a group result) read it back.
-            with graph.inserting_after(whole):
-                undone = graph.call_function(
-                    _RESHAPE, (whole, list(source.shape))
-                )
-            undone.meta = dict(source.meta)
-            propagate_shape(undone)
-            for user in others:
-                user.replace_input_with(source, undone)
-        for cut in windows:
-            start = window_start(cut, source.shape[dim]) // block
-            with graph.inserting_before(cut):
-                run = graph.call_function(
-                    _SLICE,
-                    (whole, dim, start, start + cut.shape[dim] // block),
-                )
-                run.meta = dict(cut.meta)
-                propagate_shape(run)
-            if cut is window:
-                view.replace_all_uses_with(run)
-                graph.erase_node(view)
-                _keep_name(run, view)
-                if cut.users:
-                    with graph.inserting_after(run):
-                        back = graph.call_function(
-                            _RESHAPE, (run, list(cut.shape))
-                        )
-                    back.meta = dict(cut.meta)
-                    propagate_shape(back)
-                    cut.replace_all_uses_with(back)
-            else:
-                with graph.inserting_after(run):
-                    back = graph.call_function(_RESHAPE, (run, list(cut.shape)))
-                back.meta = dict(cut.meta)
-                propagate_shape(back)
-                cut.replace_all_uses_with(back)
-                _keep_name(back, cut)
-            graph.erase_node(cut) if not cut.users else None
-    graph.lint()
-    child.recompile()
-
-
-def _split_window(view: fx.Node):
-    """``(window, dim, inner)`` when ``view`` is a reshape of a unit-step
-    slice ``window`` of a value the group computes (not on a group input,
-    whose load moves it, ``_on_input``) that only splits the sliced dim
-    ``dim`` into an outer dim and the dims ``inner``, the slice's start and
-    the dim's length whole runs of ``inner``; else ``None``."""
-    if view.op != "call_function" or view.target not in _VIEW_OPS:
-        return None
-    window = view.args[0]
-    if not is_window(window) or window_step(window) != 1:
-        return None
-    source = window.args[0]
-    if _on_input(source):
-        return None
-    shape, view_shape = tuple(window.shape), tuple(view.shape)
-    dim = get_arg_value(window, 1, "dim", 0) % len(shape)
-    after = shape[dim + 1 :]
-    if view_shape[:dim] != shape[:dim] or (
-        after and view_shape[len(view_shape) - len(after) :] != after
-    ):
-        return None
-    middle = view_shape[dim : len(view_shape) - len(after)]
-    if len(middle) < 2 or math.prod(middle) != shape[dim]:
-        return None
-    inner = tuple(middle[1:])
-    block = math.prod(inner)
-    start = window_start(window, source.shape[dim])
-    if not isinstance(start, int) or start % block or source.shape[dim] % block:
-        return None
-    return window, dim, inner
-
-
 def _lifts_through_copies(child: fx.GraphModule) -> bool:
     """Whether a move, or a view ahead of one, stays in ``child`` that
     ``_lift_moves`` lifts once it may take copies of the ops other ops read
@@ -3343,7 +3226,6 @@ def normalize_group(
     child = parent.get_submodule(str(call_node.target))
     if config.restate is not None:
         config.restate(child)
-    _split_ahead_of_windows(child)
     lifted = _lift_moves(child, config.lift_copies) if config.lift_moves else 0
     copyable = (
         config.lift_moves

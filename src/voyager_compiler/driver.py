@@ -15,6 +15,7 @@ compiled as one connected program (``Program.compile``).  The program
 other program of a set into ``<out>/<program>/``.
 """
 
+import json
 import os
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -35,8 +36,10 @@ from voyager_compiler.codegen.bufferize import (
     rounded_once_kernels,
 )
 from voyager_compiler.codegen.fusion.replay import (
+    DECISIONS_FILE,
     load_decisions,
     program_decisions,
+    write_decisions,
 )
 from voyager_compiler.hardware_config import AcceleratorConfig
 from voyager_compiler.program import GRADIENT, UPDATE, Program
@@ -247,7 +250,9 @@ def preserved(tensors: Iterable[torch.Tensor]):
 def compile_stages(program: Program, names, dirs, args) -> None:
     """Compile the stages ``names`` of ``program`` in order, each into its
     directory of ``dirs`` (``Program.compile``), each replaying its kernels
-    of ``--replay_decisions`` (``program_decisions``)."""
+    of ``--replay_decisions`` (``program_decisions``).  The decisions each
+    stage's compile writes are gathered into one file in
+    ``--model_output_dir``, which ``--replay_decisions`` takes."""
     decisions = replay_decisions(args)
     for name in names:
         replay = {}
@@ -260,6 +265,14 @@ def compile_stages(program: Program, names, dirs, args) -> None:
         program.compile(
             {name: dirs[name]}, replay=replay, **compile_options(args)
         )
+    programs = []
+    for name in names:
+        with open(os.path.join(dirs[name], DECISIONS_FILE)) as f:
+            programs += json.load(f)["programs"]
+    write_decisions(
+        os.path.join(args.model_output_dir, DECISIONS_FILE),
+        [(recorded["name"], recorded["kernels"]) for recorded in programs],
+    )
 
 
 def run_programs(program: Program, order: Sequence[str]):

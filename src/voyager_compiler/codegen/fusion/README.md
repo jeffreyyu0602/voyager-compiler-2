@@ -32,7 +32,10 @@ holds is offered to the kernels that read it, then to the kernel that computes
 all its pieces (`take_host_cats`), and the merges are tried again. Each chain of
 permutes no kernel holds is offered to the store of the kernel that computes its
 value (`take_stored_moves`), once the loads have taken their moves and again
-after the merges and the cat round. Each branch of a `cond` at the graph's top
+after the merges and the cat round. Last, a kernel whose value is read outside
+only through alike slices that loads took stores only that window
+(`store_loaded_windows`): decided after the merges, so a merge is priced on the
+whole value. Each branch of a `cond` at the graph's top
 level is grouped as a module of its own, by the same rules, so no kernel spans a
 branch and its parent.
 
@@ -780,18 +783,20 @@ There are two modes:
 of choosing its own. The file (`"version": 1`) lists, per program, each kernel's
 members and tiling. A member is named by its module scope, its op and its place
 among the ops of that scope and op before grouping; a tiling is a matrix
-`MappingPoint` or a `GridTiling`. Right after the fusion groups are built, each
-recorded kernel's members are merged through the checks every merge passes, a
-recorded cat no kernel holds is taken as the cat round takes it (through the
-take's checks, not its rule), and its tiling is pinned (priced as
-`price_tiling` does: the cheapest placement `fit` gives). The search then
-decides only the ops no recorded kernel took, and pinned kernels take no further
-merge or take. A recorded kernel that cannot be taken (a member the graph does
-not hold, a refused merge, a tiling its kernel's search would not list, such as
-tiles that no longer cover a grown shape, an attention tiling) leaves its ops to
-the search; one that does not hold a recorded member once taken (a take the
-replay does not restore) is left to the search as merged. The compile prints
-`[replay] kernels=<recorded> replayed=<n> fallback=<m>`, then per recorded
-kernel `[replay] <anchor>: replayed` or
-`[replay] <anchor>: fell back: <reason>`, and writes the same under `"replay"`
-in `kernels.json`.
+`MappingPoint`, a `GridTiling`, or `search`: the kernel's own search tiles it (a
+plan read from an old `kernels.json`, which states no tiling). Every compile
+writes its decisions as `decisions.json` beside `kernels.json`, and the driver
+gathers a model's programs into one in its output folder. Right after the fusion
+groups are built, each recorded kernel's members are merged through the checks
+every merge passes, a recorded cat no kernel holds is taken as the cat round
+takes it (through the take's checks, not its rule), and its tiling is pinned
+(priced as `price_tiling` does: the cheapest placement `fit` gives). The search
+then decides only the ops no recorded kernel took, and pinned kernels take no
+further merge or take. A recorded kernel that cannot be taken (a member the
+graph does not hold, a refused merge, a tiling its kernel's search would not
+list, such as tiles that no longer cover a grown shape, an attention tiling)
+leaves its ops to the search; one that does not hold a recorded member once
+taken (a take the replay does not restore) is left to the search as merged. The
+compile prints `[replay] kernels=<recorded> replayed=<n> fallback=<m>`, then per
+recorded kernel `[replay] <anchor>: replayed` or `[replay] <anchor>: fell back:
+<reason>`, and writes the same under `"replay"` in `kernels.json`.
