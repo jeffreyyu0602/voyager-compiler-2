@@ -1065,13 +1065,16 @@ def _lane_by_lane_reader(crop):
     The op is elementwise, reads ``crop`` as its first operand and every
     other operand broadcast along the last dim (one element in it); a
     quantize or dequantize is per tensor (no axes, no block, no seed) and
-    its tables are no such operand.
+    its tables are no such operand.  Its own value has one reader: a value
+    several readers read is copied into them or stored, so a crop below it
+    would leave the padded rows stored for them to read again.
     """
     if len(crop.users) != 1:
         return None
     (op,) = crop.users
     if (
         op.op != "call_function"
+        or len(op.users) != 1
         or not is_elementwise_node(op)
         or not op.args
         or op.args[0] is not crop
