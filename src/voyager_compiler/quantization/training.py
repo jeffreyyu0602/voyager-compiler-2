@@ -890,7 +890,7 @@ def _maybe_insert_input_observers_for_node(
 
 def prepare_training(
     model: nn.Module,
-    quantizer: XNNPACKQuantizer,
+    quantizer: Optional[XNNPACKQuantizer],
     example_args: Tuple[Any, ...],
     example_kwargs: Optional[Dict[str, Any]],
     dynamic_shapes,
@@ -912,7 +912,8 @@ def prepare_training(
     Args:
         model: Float model, in training mode.
         quantizer: Annotates which GEMMs are quantized and how; its GEMM
-            configs carry the error spec.
+            configs carry the error spec.  None leaves both passes
+            unquantized, as traced, with no fake-quants.
         example_args: Positional inputs to export with.
         example_kwargs: Keyword inputs to export with.
         dynamic_shapes: Dynamic dimensions of the inputs.
@@ -1020,7 +1021,7 @@ def prepare_training(
             example_args,
             example_kwargs,
             dynamic_shapes,
-            make_transform,
+            None if quantizer is None else make_transform,
             hidden=("training_quantizers",),
         )
     except Exception:

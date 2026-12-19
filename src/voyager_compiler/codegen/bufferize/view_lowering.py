@@ -604,7 +604,7 @@ def _store_scatter(gm: GraphModule, node: Node, writable) -> None:
     graph.erase_node(node)
 
 
-def _result_chain(node: Node) -> list:
+def result_chain(node: Node) -> list:
     """``node``, a branch's result, then each scatter or ``clone`` it is
     made from, back to the first node that is neither: when that is a
     placeholder, ``node`` is the placeholder's contents, as they came in
@@ -640,7 +640,7 @@ def _store_cond(model: GraphModule, cond: Node, writable) -> None:
         (results,) = branch.graph.output_node().args
         if not isinstance(results, (tuple, list)):
             return
-        written = [_result_chain(r)[-1] for r in results]
+        written = [result_chain(r)[-1] for r in results]
         if any(node.op != "placeholder" for node in written):
             return
         positions.append([placeholders.index(p) for p in written])
@@ -655,7 +655,7 @@ def _store_cond(model: GraphModule, cond: Node, writable) -> None:
     for branch in branches:
         placeholders = branch.graph.find_nodes(op="placeholder")
         (results,) = branch.graph.output_node().args
-        chains = [node for result in results for node in _result_chain(result)]
+        chains = [node for result in results for node in result_chain(result)]
         for node in dict.fromkeys(chains):
             if node.target is _CLONE:
                 node.replace_all_uses_with(node.args[0])

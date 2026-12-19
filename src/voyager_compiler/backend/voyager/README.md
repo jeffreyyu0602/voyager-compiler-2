@@ -295,6 +295,25 @@ used. An op with no such stage opens the next pass.
 - A slice of a kernel input the kernel also reads whole is a window of that
   input's tile, which fetch 0 reads.
 - Fetch 1 and fetch 2 read a dense block, or repeat whole vectors.
+- A pitched window (runs of a row a fixed pitch apart) is fetch 0's alone,
+  rows padded to whole vectors (below) excepted:
+  fetches 1 and 2 have no slice fields and step their rows by the run, so they
+  skip part of a row only when the run is one vector (RTL), and the toolchain
+  refuses even that. An op that would move the window off fetch 0 opens a pass
+  of its own and reads what the window's pass writes: `gelu(a) * g` over the
+  two halves of one GEMM's tile reads `g`'s dequantize, written by a pass that
+  streams `g`'s window. A norm, a softmax and a reduction read a pitched
+  window through fetch 0 as an elementwise op does; a pool does not.
+- Fetch 0 reads each run of a window from its first element, so a run may
+  start inside a vector and be other than whole vectors; the lanes past it hold
+  the elements behind it (RTL runs). The output writes whole vectors only, so a
+  pass reading such a run computes on rows padded to whole vectors: every
+  buffer it reads or writes whole holds its rows padded (a loaded tile filled
+  by its load, a result stored back cropped), every fetch reads the padded rows
+  as dense rows, and the pass must be elementwise on rows of one length. The
+  rotary by halves on a 64-wide head reads each 32-element half of the
+  projection's tile so, and writes `[.., 32]` results into `[.., 64]` rows. It
+  is priced as the whole vectors it walks.
 - Fetch 1 and fetch 2 walk an op's result, its dims of 1 dropped, in at most 6
   and 3 dims, and the operand they read in at most 3 (the toolchain's limits).
   An op over them is written with adjacent dims folded where every operand is
@@ -310,8 +329,17 @@ used. An op with no such stage opens the next pass.
   times as make the run whole vectors, the op's dims split to match: `s [32]`
   beside `x [4, 32]` over 64 lanes is stored as `[2, 32]` (128 B) and read
   beside `x` viewed `[2, 2, 32]`; when no split does, the whole broadcast dim
-  is stored. The store is a host copy, priced as one. A kernel reading such an
-  expand, or a tile cutting the stored run, has no pass list.
+  is stored. The store is a host copy, priced as one; ops reading one value
+  repeated alike read one stored repeat. A kernel reading such an expand has
+  no pass list. An op reading a whole short row broadcast across rows runs on
+  rows padded to whole vectors, where a fetch repeats the broadcast row as a
+  whole vector: a tile cutting the stored run, and a group where the op's
+  other operand is a window of a value the group computes (a rotary's half of
+  the projection's tile, or the router's `sigmoid(gate)[:, :8] + bias`), which
+  reads the plain broadcast again, the stored repeat's first copy or the
+  repeated value itself when the group holds the repeat. A load fills the
+  padded rows from a window of its input, so `gate[:, :8]` reads 8 elements a
+  row.
 
 **Permuted reads**
 
@@ -362,6 +390,10 @@ request walks.
   When the tiles cut the slice, each tile inside it is stored whole and the
   tile it ends in only up to its end (a padded vocabulary sliced back); a
   slice starting inside a tile is not built.
+- A softmax padded to whole vectors is sliced back behind the ops after it
+  that compute each element from that element alone (a per-tensor quantize):
+  they run on whole vectors, and the store, or the pad of a reader that pads
+  the row again, drops the extra columns (`codegen/transform/padding.py`).
 - The tile a window is stored from stands in for the result's own tile. In a
   matrix kernel the store trails the compute by a step, so that tile takes
   two slots as an output does: the next step writes one while the store
@@ -723,6 +755,16 @@ One rule for every kernel (`banks.group_buffers`):
 - Each buffer starts in a group of its own.
 - A group takes its bytes rounded up to whole banks, once per slot of its
   deepest member, as `plan_memory` lays it out.
+- A fetch reads a window's runs as whole vectors from each run's first element,
+  so a window starting inside a vector reads up to `vector_lanes - 1` elements
+  past it (the second half of a 64-wide head's rotary on 64 lanes). Past the
+  buffer's last slot such a read lands on the next bytes, and past the
+  scratchpad's top it hangs on an SoC with nothing mapped there (SoC RTL). The
+  fit counts those bytes (`pricing.window_read_tails`, for the windows of the
+  pass list; flash attention's builder windows are not listed): a group takes
+  the banks they reach, and without banks they add to the sum. The memory
+  planner counts them by the same rule (`node_info.window_read_tail`) and keeps
+  every such read below the top.
 - Buffers whose slot bytes overflow the banks do not fit.
 - A kernel input or output takes two slots, so its copy overlaps the compute
   on the other, or one when its sweep moves a single tile. When the buffers do

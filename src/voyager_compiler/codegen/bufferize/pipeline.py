@@ -124,7 +124,8 @@ def _load_block(copy, src, dst, spec, grid, grid_index):
     builder's own load), carrying the input halo (``strides`` / ``pad`` /
     ``pad_value``).  A piece of an input is loaded from its window of it
     (``region``): the offsets shift by the window's start, or, for a window
-    that steps, index it as a ``voyager.subview`` of ``src``.  A tile
+    that steps or a padded load, index it as a ``voyager.subview`` of
+    ``src``.  A tile
     holding the input's dims in another order is named by its block in the
     input's own dims, which the DMA lands through its ``permutation``.  A
     tile its views regroup (``InputSpec.landed``) is loaded as the landed
@@ -145,9 +146,11 @@ def _load_block(copy, src, dst, spec, grid, grid_index):
             pad = [pad[i] for i in inverse]
     if spec.region is not None:
         start, sizes, steps = spec.region
-        if all(step == 1 for step in steps):
+        if pad is None and all(step == 1 for step in steps):
             offsets = _shifted(offsets, start)
         else:
+            # A padded load fills what lies outside the window, not what
+            # lies outside the whole input, so it reads the window alone.
             src = voyager.subview(src, list(start), list(sizes), list(steps))
     permutation = spec.permutation
     copy(
@@ -298,7 +301,9 @@ class _BufferedRef:
             self.stored_from = None
             self.tile_view = list(spec.tile_sizes)
         # An output whose tile is complete only on the steps its writer
-        # runs on (``OutputSpec.guards``) is stored on those alone.
+        # runs on (``OutputSpec.guards``) is stored on those alone; an
+        # input read on some steps alone (``InputSpec.guards``) is loaded
+        # and read on those alone.
         self.guards = getattr(spec, "guards", ())
         # An output whose tiles an outer loop revisits is stored on its
         # last visit alone (``revisit_guards``); its slots still turn on
@@ -414,14 +419,14 @@ class _BufferedRef:
         return self._indices_differ(ctx.cur, ctx.next) | ctx.last
 
     def _and_guards(self, condition, grid_index):
-        """``condition`` and, for an output with ``guards``, their holding
+        """``condition`` and, for a buffer with ``guards``, their holding
         at ``grid_index``."""
         holds = _guard_holds(self.guards, self.grid, grid_index)
         if holds is True:
             return condition
         if holds is False:
             return False
-        return condition & holds
+        return holds if condition is True else condition & holds
 
     def _on_last_visit(self, condition, grid_index):
         """``condition`` and, for an output whose tiles an outer loop
@@ -501,6 +506,8 @@ class _BufferedRef:
                 loads, slot = self.held.loads_at(idx), self.held.slot(idx)
             else:
                 loads = p == 0 or self._indices_differ(prev_idx, idx)
+                if not self._single_block():
+                    loads = self._and_guards(loads, idx)
                 slot = num_copies % self.num_slots
             if loads:
                 self._load_tile(src, slot, idx)
@@ -543,6 +550,7 @@ class _BufferedRef:
             should_copy = (
                 (w.first | differ) if self.D == 0 else (has_fetch & differ)
             )
+            should_copy = self._and_guards(should_copy, w.fetch_idx)
             next_count = torch.sym_ite(should_copy, load_count + 1, load_count)
         effect_cond(
             should_copy,
@@ -568,6 +576,10 @@ class _BufferedRef:
         next step or this is the last step; advance the consumer cursor.
         """
         finished = ctx.last | self._indices_differ(ctx.cur, ctx.next)
+        # A block is read only on the steps it is loaded on.
+        finished = self._and_guards(finished, ctx.cur)
+        if finished is False:
+            return wait_count
         return torch.sym_ite(finished, wait_count + 1, wait_count)
 
     def write_slot(self, store_count):
@@ -1369,9 +1381,13 @@ def _fill(template, values):
 
 def run_steps(steps, results, operands):
     """Replay a pass's steps (``pass_steps``) on ``operands``, each op
-    traced under its annotation, and return the pass's results."""
+    traced under its annotation, and return the pass's results.  A view is
+    replayed as the reshape it is: a view merging a dim a tile repeats (an
+    expand's zero stride) with another has no strides to alias."""
     values = list(operands)
     for target, arguments, keywords, annotation in steps:
+        if target is torch.ops.aten.view.default:
+            target = torch.ops.aten.reshape.default
         with fx_traceback.annotate(annotation):
             values.append(
                 target(

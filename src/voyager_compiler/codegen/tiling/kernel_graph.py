@@ -529,7 +529,7 @@ def _permuted_input(kernel, placeholder, order, ahead_of):
     return made
 
 
-def _sink_permutes(kernel):
+def _sink_permutes(kernel, stores_permutation):
     """Move the permutes of values the kernel computes behind the ops that
     lead from them to results (``_permuted_cone``), so that they end each
     result's chain of moves (``store_moves``): an elementwise op computes
@@ -539,7 +539,9 @@ def _sink_permutes(kernel):
     together, their cones joined (the pieces of a cat each permuted,
     ``split_at_cat``), else each alone.  The ops then run in the order of
     the permutes' operands, and a result's store writes its tile through
-    the permute, a piece of a cat at its run of the cat.
+    the permute, a piece of a cat at its run of the cat.  A permute whose
+    order the store does not write (``stores_permutation``) stays where it
+    is, an op of the kernel.
     """
     by_order = {}
     for node in kernel.graph.nodes:
@@ -548,6 +550,8 @@ def _sink_permutes(kernel):
             order = permutation(node, len(kernel.shapes[node]))
             by_order.setdefault(tuple(order), []).append(node)
     for order, permutes in by_order.items():
+        if not stores_permutation(tuple(inverse_permutation(order))):
+            continue
         cone = _permuted_cone(kernel, permutes)
         if cone is not None:
             _sink(kernel, permutes, cone, list(order))
@@ -606,7 +610,7 @@ def _sink(kernel, permutes, cone, order):
         graph.erase_node(permute)
 
 
-def store_moves(kernel):
+def store_moves(kernel, stores_permutation):
     """Have the store of each result of ``kernel`` that is a chain of
     permutes behind a value the kernel computes do those permutes, once the
     permutes ahead of elementwise ops are moved behind them
@@ -623,12 +627,20 @@ def store_moves(kernel):
     where the value's tile keeps it, through the permutes; the backend's
     planner decides whether its store can.  A piece of a result
     (``split_at_cat``) is stored through the permutes to its run of the
-    result, the computed value taking the piece's place.
+    result, the computed value taking the piece's place.  The store takes
+    the longest chain whose order it writes (``stores_permutation``); the
+    permutes under it stay ops of the kernel.
+
+    Args:
+        kernel: The ``KernelGraph``, rewritten in place.
+        stores_permutation: The backend's answer to whether its store
+            writes a tile through a ``StoreMove.permutation``
+            (``RuntimeModel.stores_permutation``).
 
     Returns:
         ``kernel``.
     """
-    _sink_permutes(kernel)
+    _sink_permutes(kernel, stores_permutation)
     output = next(n for n in kernel.graph.nodes if n.op == "output")
     for position, result in enumerate(list(kernel.results)):
         chain, value = [], result
@@ -640,6 +652,8 @@ def store_moves(kernel):
         ):
             chain.append(value)
             value = value.args[0]
+        while chain and not stores_permutation(_stored_order(kernel, chain)):
+            value = chain.pop()
         source = value
         while is_view(source):
             source = source.args[0]
@@ -660,12 +674,8 @@ def store_moves(kernel):
             _record(kernel, view, value.value, kernel.logical[value])
             chain[-1].replace_input_with(value, view)
             value = view
-        # Dim ``j`` of the result holds dim ``order[j]`` of ``value``.
-        order = list(range(len(kernel.shapes[value])))
-        for permute in reversed(chain):
-            order = [order[d] for d in permutation(permute, len(order))]
         kernel.stored_moves[value] = StoreMove(
-            kernel.shapes[result], tuple(inverse_permutation(order))
+            kernel.shapes[result], _stored_order(kernel, chain)
         )
         kernel.results[position] = value
         if result in kernel.result_pieces:
@@ -676,6 +686,17 @@ def store_moves(kernel):
                 facts.pop(node, None)
             kernel.graph.erase_node(node)
     return kernel
+
+
+def _stored_order(kernel, chain):
+    """The ``StoreMove.permutation`` of a store doing ``chain``, permutes
+    of a kernel result, the result first: dim ``i`` of the value under the
+    chain is dim ``permutation[i]`` of the result."""
+    # Dim ``j`` of the result holds dim ``order[j]`` of the value.
+    order = list(range(len(kernel.shapes[chain[-1]])))
+    for permute in reversed(chain):
+        order = [order[d] for d in permutation(permute, len(order))]
+    return tuple(inverse_permutation(order))
 
 
 def _joined_windows(kernel, window):
@@ -880,6 +901,7 @@ def load_moves(kernel):
             not built.
     """
     _hoist_pads(kernel)
+    _read_pieces_through_whole_loads(kernel)
     read_whole = {
         kernel.input_reads.get(placeholder, placeholder)
         for placeholder in kernel.inputs
@@ -919,6 +941,102 @@ def load_moves(kernel):
             load = composed_load(kernel, placeholder, chain + views, runs)
             found[load.nodes[-1]] = replace(load, views=tuple(views))
     return found
+
+
+def _read_pieces_through_whole_loads(kernel):
+    """Have each piece of a kernel input (``KernelGraph.input_pieces``)
+    whose permutes are those a load of the whole input does read its run
+    of that load's tile, a slice of the permuted whole: the input is then
+    loaded once, and the planner reads the piece as a window of its tile
+    (``PassPlanner.fetched_window``).  An elementwise op behind the permutes
+    that the whole's read does alike is computed once, on the whole, and
+    the piece reads its run of the result.  A rotary's halves, cut from a
+    head-split query loaded whole for ``x * cos``, are so read.  The piece's
+    placeholder and the nodes it read through go."""
+    for piece, (whole, offsets) in list(kernel.input_pieces.items()):
+        chain = _permutes_from(kernel, piece)
+        if not chain:
+            continue
+        orders = [permutation(n, len(kernel.shapes[n])) for n in chain]
+        loaded = next(
+            (
+                found
+                for first in kernel.readers(whole)
+                if (found := _permutes_from(kernel, whole, first))
+                and [permutation(n, len(kernel.shapes[n])) for n in found]
+                == orders
+            ),
+            None,
+        )
+        if loaded is None:
+            continue
+        # An elementwise op both read alike (a dequantize with one scale)
+        # is computed once, on the whole: the piece reads its run of it.
+        while (step := _only_reader(kernel, chain[-1])) is not None:
+            twin = next(
+                (
+                    user
+                    for user in kernel.readers(loaded[-1])
+                    if is_elementwise_node(step)
+                    and user.target is step.target
+                    and user.args[0] is loaded[-1]
+                    and user.args[1:] == step.args[1:]
+                    and user.kwargs == step.kwargs
+                ),
+                None,
+            )
+            if twin is None:
+                break
+            chain.append(step)
+            loaded.append(twin)
+        dims = [
+            d
+            for d, (size, full) in enumerate(
+                zip(kernel.shapes[piece], kernel.shapes[whole])
+            )
+            if size != full
+        ]
+        if len(dims) != 1:
+            continue
+        (dim,) = dims
+        for order in orders:
+            dim = order.index(dim)
+        start, size = offsets[dims[0]], kernel.shapes[piece][dims[0]]
+        users = kernel.readers(chain[-1])
+        position = {n: i for i, n in enumerate(kernel.graph.nodes)}
+        first_user = min(users, key=position.__getitem__)
+        if position[loaded[-1]] > position[first_user]:
+            continue
+        with kernel.graph.inserting_before(first_user):
+            window = kernel.graph.call_function(
+                _SLICE, (loaded[-1], dim, start, start + size)
+            )
+        _record(
+            kernel,
+            window,
+            loaded[-1].value.narrow(dim, start, size),
+            loaded[-1].meta.get("dtype"),
+        )
+        chain[-1].replace_all_uses_with(window)
+        for node in reversed(chain):
+            kernel.graph.erase_node(node)
+        kernel.graph.erase_node(piece)
+        kernel.inputs.remove(piece)
+        del kernel.input_pieces[piece]
+
+
+def _permutes_from(kernel, value, first=None):
+    """The permutes from ``value`` on, ``first`` (else ``value``'s one
+    reader) the first, each read by the next alone; empty when ``first``
+    is no permute."""
+    if first is None:
+        readers = kernel.readers(value)
+        first = readers[0] if len(readers) == 1 else None
+    chain = []
+    while first is not None and first.target is _PERMUTE:
+        chain.append(first)
+        first = _only_reader(kernel, first)
+    return chain
 
 
 def _load_each_branch(kernel, chain):

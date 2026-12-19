@@ -542,12 +542,16 @@ class RuntimeModel(ABC):
             anchor's whole result broadcast along new dims, so such a group
             iterates over their shape (fusion README, The iteration
             shape).  Off, the group is refused.
+        restate_group: The target's rewrite of a fused group's
+            ``GraphModule`` before it is normalized
+            (``NormalizationConfig.restate``); ``None`` for none.
     """
 
     bytes_break_ties = True
     moving_loads = False
     moving_stores = False
     broadcast_epilogues = False
+    restate_group = None
 
     def __init__(self, config):
         self.config = config
@@ -580,6 +584,14 @@ class RuntimeModel(ABC):
         ``kernel_pass``, one pass of a kernel's list: 1 unless the backend
         expands an op of it (a softmax, a norm) into several."""
         return 1
+
+    def stores_permutation(self, permutation):
+        """Whether this target's DMA store writes a computed tile through
+        ``permutation`` (``StoreMove.permutation``: dim ``i`` of the tile is
+        dim ``permutation[i]`` of the stored result) as it copies: any order
+        by default.  A permute the store does not write stays an op of its
+        kernel (``store_moves``)."""
+        return True
 
     def interleave_block(self):
         """In blocks of how many output features does this target

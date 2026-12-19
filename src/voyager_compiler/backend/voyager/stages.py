@@ -35,6 +35,8 @@ from voyager_compiler.codegen.node_info import (
     PERMUTE_OP_NAMES,
     is_data_move,
     is_pooling,
+    is_view,
+    is_window,
     last_two_swapped,
     op_name,
     permutation,
@@ -435,8 +437,9 @@ def _mixed_read_back(kernel, lanes):
     A value broadcast along the last dim, one element over consecutive
     lanes, is read (``short_row_repeat``); no fetch repeats a run of
     elements that is not whole vectors.  An expand is no such reader:
-    ``short_row_repeat`` follows its readers.  ``None`` when no op reads a
-    value so.
+    ``short_row_repeat`` follows its readers.  A kernel input, or a view or
+    window of one, is not a value the kernel computes: its load lands it.
+    ``None`` when no op reads a value so.
     """
     for reader in kernel.ops:
         if (
@@ -447,7 +450,10 @@ def _mixed_read_back(kernel, lanes):
             continue
         shape = kernel.shapes[reader]
         for value in reader.all_input_nodes:
-            if value.op == "placeholder" or value not in kernel.shapes:
+            source = value
+            while is_view(source) or is_window(source):
+                source = source.args[0]
+            if source.op == "placeholder" or value not in kernel.shapes:
                 continue
             own = kernel.shapes[value]
             if own == shape or len(own) > len(shape):

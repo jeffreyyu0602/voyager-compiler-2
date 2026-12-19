@@ -847,11 +847,15 @@ class VoyagerAttention(OpModel):
             if needed > config.usable_scratchpad_size:
                 return None
             return Placement(slots=slots)
+        # The kernel's windows are its builder's, which this model does not
+        # list: a read past a buffer they make is left to the memory
+        # planner, which moves it below the scratchpad's top or refuses.
         grouped = group_buffers(
             buffers,
             lambda: self._fit_loads(tiling),
             config.usable_scratchpad_banks,
             config.scratchpad_bank_bytes,
+            {},
         )
         if grouped is None:
             return None

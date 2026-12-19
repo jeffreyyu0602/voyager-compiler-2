@@ -20,6 +20,7 @@ from voyager_compiler.codegen.aten_classifier import (
     is_elementwise_op,
 )
 from voyager_compiler.codegen.node_info import (
+    nested_graph_modules,
     CAST_OPS,
     FLASH_ATTENTION_OPS,
     gemm_layout,
@@ -193,7 +194,10 @@ def drop_contiguous_clones(model: GraphModule) -> GraphModule:
     ``einsum``'s ``contiguous()``).  A clone reading through a permute, an
     expand or a slice stays (it lays the data out anew), and so does one of
     a model input, a constant, a state buffer or an in-place write: a write
-    to the buffer after it would change what the clone holds."""
+    to the buffer after it would change what the clone holds.  So does one
+    whose source's recorded value is not contiguous (an elementwise op on
+    permuted operands keeps their layout): later passes view the values as
+    recorded, and a view of the clone's readers would not fit it."""
     graph = model.graph
     for clone in list(graph.nodes):
         if clone.target is not torch.ops.aten.clone.default:
@@ -204,6 +208,9 @@ def drop_contiguous_clones(model: GraphModule) -> GraphModule:
         ):
             continue
         source = clone.args[0]
+        value = getattr(source, "value", None)
+        if not isinstance(value, torch.Tensor) or not value.is_contiguous():
+            continue
         root = source
         while root.op == "call_function" and root.target in _REGROUPING_VIEWS:
             root = root.args[0]
@@ -2434,6 +2441,14 @@ _MX_GEMMS = (
 )
 
 
+def _traced_dtype(node):
+    """The dtype of ``node``'s traced value: its ``ShapeProp`` value, else
+    the export's ``meta["val"]``, all a ``cond`` branch's op holds before
+    the branches are propagated."""
+    value = getattr(node, "value", None)
+    return (node.meta["val"] if value is None else value).dtype
+
+
 def _gemm_beside(spmm):
     """The MX GEMM ``spmm``'s product alone is added to, reading the same
     weight as ``spmm`` (codes, scales, codebook, block, layout) and in the
@@ -2450,7 +2465,7 @@ def _gemm_beside(spmm):
         or gemm.target not in _MX_GEMMS
         or len(gemm.users) != 1
         or gemm.kwargs.get("A_data") is not None
-        or gemm.value.dtype != add.value.dtype
+        or _traced_dtype(gemm) != _traced_dtype(add)
     ):
         return None
     weight = (
@@ -2478,7 +2493,8 @@ def fold_spmm_into_gemms(model: GraphModule) -> GraphModule:
     outlier product into its own sums and rounds once.  The GEMM takes the
     ``outlier_rate`` calibration recorded on the ``quantize_mx_outlier``
     the CSR comes from, when it has one.  Any other ``spmm_csr`` stays as
-    it is.
+    it is.  The ops of each ``cond`` branch and ``while_loop`` graph are
+    folded too.
 
     Args:
         model: The graph, rewritten in place.
@@ -2486,6 +2502,14 @@ def fold_spmm_into_gemms(model: GraphModule) -> GraphModule:
     Returns:
         ``model``.
     """
+    for graph_module in list(nested_graph_modules(model)):
+        _fold_spmm_in_graph(graph_module)
+    return model
+
+
+def _fold_spmm_in_graph(model: GraphModule) -> None:
+    """``fold_spmm_into_gemms`` on the ops of ``model``'s own graph, not
+    those of its branches."""
     graph = model.graph
     folded = False
     for spmm in graph.find_nodes(op="call_function", target=_SPMM_CSR):
@@ -2514,4 +2538,3 @@ def fold_spmm_into_gemms(model: GraphModule) -> GraphModule:
     if folded:
         graph.lint()
         model.recompile()
-    return model

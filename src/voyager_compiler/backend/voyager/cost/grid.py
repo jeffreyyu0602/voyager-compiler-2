@@ -78,6 +78,7 @@ from .pricing import (
     swept_transfers,
     transfer_bytes,
     window_load_bytes,
+    window_read_tails,
 )
 from .step_program import (
     STORED_TILES,
@@ -341,23 +342,25 @@ class VoyagerGrid(OpModel):
         }
         slots.update(stored_source_slots(passes, grid, self.lag))
         sizes = {spec.name: tile_bytes(spec, config) for spec in buffers}
+        tails = window_read_tails(passes, grid, config)
         if not config.scratchpad_bank_bytes:
             needed = sum(sizes[name] * slots[name] for name in sizes)
+            needed += sum(tails.values())
             if needed > config.usable_scratchpad_size:
                 return self.refuse(SCRATCHPAD_LIMIT)
             return Placement(slots=slots)
-        placement = self._place(tiling, buffers, passes, sizes, slots)
+        placement = self._place(tiling, buffers, passes, sizes, tails, slots)
         if placement is None:
             placement = self._with_one_slot(
-                tiling, buffers, passes, sizes, slots
+                tiling, buffers, passes, sizes, tails, slots
             )
         if placement is None:
             return self.refuse(SCRATCHPAD_LIMIT)
         return self._with_second_slots(
-            tiling, buffers, passes, placement, sizes
+            tiling, buffers, passes, placement, sizes, tails
         )
 
-    def _place(self, tiling, buffers, passes, sizes, slots):
+    def _place(self, tiling, buffers, passes, sizes, tails, slots):
         """The ``Placement`` of ``tiling``'s buffers at ``slots`` slots per
         buffer, grouped by ``banks.group_buffers``, or ``None`` when they
         do not fit.
@@ -367,6 +370,8 @@ class VoyagerGrid(OpModel):
             buffers: Its pass list's buffers (``kernel_buffers``).
             passes: Its pass list.
             sizes: Each buffer's bytes per slot, by name.
+            tails: The bytes a fetch reads past each buffer's last slot,
+                by name (``pricing.window_read_tails``).
             slots: Each buffer's slot count, by name.
         """
         grid = self.make_passes.tile(tiling).grid
@@ -387,13 +392,14 @@ class VoyagerGrid(OpModel):
             kernel_loads,
             self.config.usable_scratchpad_banks,
             self.config.scratchpad_bank_bytes,
+            tails,
         )
         if grouped is None:
             return None
         groups, tier = grouped
         return Placement(groups, slots, tier)
 
-    def _with_one_slot(self, tiling, buffers, passes, sizes, slots):
+    def _with_one_slot(self, tiling, buffers, passes, sizes, tails, slots):
         """The fastest of ``one_slot_placements`` of ``tiling``'s buffers,
         the earliest on a tie; ``None`` when none fits.
 
@@ -402,6 +408,8 @@ class VoyagerGrid(OpModel):
             buffers: Its pass list's buffers (``kernel_buffers``).
             passes: Its pass list.
             sizes: Each buffer's bytes per slot, by name.
+            tails: The bytes a fetch reads past each buffer's last slot,
+                by name (``pricing.window_read_tails``).
             slots: Each buffer's slot count, by name, which do not fit.
         """
         config = self.config
@@ -417,7 +425,9 @@ class VoyagerGrid(OpModel):
             buffers,
             slots,
             self.lag,
-            lambda choice: self._place(tiling, buffers, passes, sizes, choice),
+            lambda choice: self._place(
+                tiling, buffers, passes, sizes, tails, choice
+            ),
             passes,
             self.make_passes.tile(tiling).grid,
             room,
@@ -429,7 +439,9 @@ class VoyagerGrid(OpModel):
             key=lambda placement: self.cost(tiling, placement).latency,
         )
 
-    def _with_second_slots(self, tiling, buffers, passes, placement, sizes):
+    def _with_second_slots(
+        self, tiling, buffers, passes, placement, sizes, tails
+    ):
         """``placement``, or the placement with a second slot for each
         scratch tile another unit reads, grouped anew, when that still fits
         the banks and prices faster; a tie keeps one slot.
@@ -440,6 +452,8 @@ class VoyagerGrid(OpModel):
             passes: Its pass list.
             placement: Its placement, every scratch tile in one slot.
             sizes: Each buffer's bytes per slot, by name.
+            tails: The bytes a fetch reads past each buffer's last slot,
+                by name (``pricing.window_read_tails``).
         """
         if not self.lag:
             return placement
@@ -449,7 +463,7 @@ class VoyagerGrid(OpModel):
         if not offered:
             return placement
         slots = {**placement.slots, **dict.fromkeys(offered, PING_PONG_SLOTS)}
-        wider = self._place(tiling, buffers, passes, sizes, slots)
+        wider = self._place(tiling, buffers, passes, sizes, tails, slots)
         if wider is None:
             return placement
         faster = (

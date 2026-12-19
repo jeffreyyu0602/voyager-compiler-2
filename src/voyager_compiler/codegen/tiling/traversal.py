@@ -207,7 +207,9 @@ def store_guards(spec, guards, grid):
     whose last step stores it: ``()``.  Otherwise each guard must hold on
     the last step along its dims only, none of which the tile steps along
     (a chain beside a matrix op, ``PassPlanner.beside_guards``): the tile
-    finishes on such a step, and the store waits for ``guards``.
+    finishes on such a step, and the store waits for ``guards``.  A guard
+    on a grid dim each of whose steps the tile takes a block of its own
+    along is kept: the tile is stored on the steps it holds on.
 
     Args:
         spec: The output's ``OutputSpec``.
@@ -221,9 +223,20 @@ def store_guards(spec, guards, grid):
             built.
     """
     stepped = _stepped_dims(spec, grid)
+    # A guard on a grid dim each of whose steps the tile takes a block of
+    # its own along (a pass reading a slice the tile cuts,
+    # ``PassPlanner.moving_window``): each such step writes its tile whole,
+    # and the store holds to the guard's steps.
+    each_step = _one_block_per_step_dims(spec, grid)
+    own = tuple(
+        guard
+        for guard in guards
+        if not isinstance(guard[0], tuple) and guard[0] in each_step
+    )
+    guards = tuple(guard for guard in guards if guard not in own)
     guarded = [d for d in _guard_dims(guards) if grid[d] > 1]
     if all(d > g for d in guarded for g in stepped):
-        return ()
+        return own
     for dim, value, cond_fn in guards:
         dims = dim if isinstance(dim, tuple) else (dim,)
         steps = math.prod(grid[d] for d in dims)
@@ -239,7 +252,23 @@ def store_guards(spec, guards, grid):
             "on the last step of only; its store is not built",
             not_built=True,
         )
-    return tuple(guards)
+    return own + tuple(guards)
+
+
+def _one_block_per_step_dims(spec, grid):
+    """The grid dims of more than one step on each of which ``spec`` takes
+    a block of its own: a dim of it follows the grid dim alone, with no
+    repeat and no wrap."""
+    repeat = getattr(spec, "repeat", None) or (1,) * len(spec.index_map)
+    wrap = getattr(spec, "wrap", None) or (None,) * len(spec.index_map)
+    return {
+        entry
+        for entry, held, wraps in zip(spec.index_map, repeat, wrap)
+        if isinstance(entry, int)
+        and held == 1
+        and wraps is None
+        and grid[entry] > 1
+    }
 
 
 def revisit_guards(spec, grid):
@@ -376,9 +405,10 @@ def held_blocks(spec, grid, num_slots):
     counts ``grid // repeat`` of them, and the dim just outside, which the
     sweep's blocks change with, starts a sweep every ``repeat`` steps.  An
     input whose block index wraps, or that two of its dims move along one
-    grid dim, is left to its runs.
+    grid dim, is left to its runs, as is one loaded on some steps only
+    (``InputSpec.guards``).
     """
-    if not isinstance(spec, InputSpec):
+    if not isinstance(spec, InputSpec) or spec.guards:
         return None
     rank = len(spec.index_map)
     repeat = spec.repeat or (1,) * rank

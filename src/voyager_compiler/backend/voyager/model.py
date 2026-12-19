@@ -49,6 +49,7 @@ from voyager_compiler.shape_prop import get_arg_value
 
 from .cost import PassListChoice, VoyagerAttention, VoyagerGemm, VoyagerGrid
 from .cost.pricing import IMAGE_CHANNELS, internal_passes
+from .decompositions import read_repeats_on_padded_rows
 from .plan import MatrixPlanner, OutlierPlanner, PoolPlanner, VectorPlanner
 from .stages import BLOCK_QUANTIZE_OPS, EXPANDED_OPS, short_row_repeat
 from .units import (
@@ -232,6 +233,9 @@ class VoyagerModel(RuntimeModel):
     # An op reading the anchor's result broadcast opens a vector pass that
     # reads it through a repeating fetch (``Planner.reads_broadcast``).
     broadcast_epilogues = True
+    # An op reading a stored repeat beside a window of a value the group
+    # computes reads the broadcast on padded rows.
+    restate_group = staticmethod(read_repeats_on_padded_rows)
 
     def __init__(self, config):
         super().__init__(config)
@@ -290,7 +294,7 @@ class VoyagerModel(RuntimeModel):
         if not planner.kernel.result_pieces:
             return None
         kernel = load_moves_through_cats(read_kernel(node))
-        store_moves(kernel)
+        store_moves(kernel, self.stores_permutation)
         try:
             joined = type(planner)(kernel, self.config)
             self._check_counters(joined)
@@ -367,7 +371,7 @@ class VoyagerModel(RuntimeModel):
             kernel = load_moves_through_cats(kernel)
             kernel = split_at_cat(kernel) or kernel
         # The store DMA writes a tile through the permutes behind it.
-        store_moves(kernel)
+        store_moves(kernel, self.stores_permutation)
         made = planner(kernel, self.config)
         self._check_counters(made)
         self._check_block_sizes(kernel)
@@ -455,9 +459,10 @@ class VoyagerModel(RuntimeModel):
         whose tiling it would restrict, and ends its group: only its results
         leave it, whichever side of the pair holds it.  A softmax or a norm
         is never a matrix op's prologue, and a conv wider than one tap takes
-        no prologue; ``producer`` is a prologue only when its value reaches
-        the matrix op (``_feeds_matrix_op``), so a sibling beside it is
-        judged alike in either graph order.
+        no prologue; the side without the matrix op, in either order, is a
+        prologue only when its value reaches the matrix op
+        (``_feeds_matrix_op``), so a sibling beside it is judged alike in
+        either graph order.
 
         Returns:
             ``(True, "")`` when the pair may share a group, else
@@ -482,20 +487,23 @@ class VoyagerModel(RuntimeModel):
                 "an outlier quantize ends its group (decided: fusion "
                 "README, Special rules, quantize_mx_outlier)"
             )
-        if (
-            not matrix[1]
-            or matrix[0]
-            or not _feeds_matrix_op(producer, consumer)
-        ):
+        if matrix[0] == matrix[1]:
             return True, ""
-        expanded = sorted({op_name(op) for op in first} & _ROW_OPS)
+        # The side without the matrix op is its prologue whichever comes
+        # first: a replayed record may join them in either order.
+        prologue, anchored = (
+            (producer, consumer) if matrix[1] else (consumer, producer)
+        )
+        if not _feeds_matrix_op(prologue, anchored):
+            return True, ""
+        expanded = sorted({op_name(op) for op in _ops_of(prologue)} & _ROW_OPS)
         if expanded:
             return False, (
                 f"{expanded[0]} is never the prologue of a matrix op "
                 "(decided: fusion README, Fusion Pattern, An anchor with a "
                 "prologue and an epilogue)"
             )
-        anchor = next(op for op in second if is_gemm_op(op))
+        anchor = next(op for op in _ops_of(anchored) if is_gemm_op(op))
         if is_conv2d(anchor):
             layer = matrix_layer(anchor)
             if layer.hfil * layer.wfil > 1:

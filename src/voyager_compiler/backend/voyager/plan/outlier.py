@@ -65,11 +65,11 @@ def _buffer(result, name):
 
 
 def csr_block(producer):
-    """``(rows, entries)`` of one block of an outlier CSR, read off its
-    producer's ``TileResult``: the rows of its tile and the entries of its
-    data buffer."""
-    rows = producer.tiling.tile_sizes[-2]
-    return rows, _buffer(producer, CSR_DATA_BUFFER).tile_sizes[-1]
+    """``(rows, K slice, entries)`` of one block of an outlier CSR, read off
+    its producer's ``TileResult``: the rows and columns of its tile and the
+    entries of its data buffer."""
+    *_, rows, width = producer.tiling.tile_sizes
+    return rows, width, _buffer(producer, CSR_DATA_BUFFER).tile_sizes[-1]
 
 
 def csr_cut(consumer, rows, reduction):

@@ -43,7 +43,9 @@ candidate merges when every check passes, in this order; the record names the
 first check that fails. A candidate of several kernels merges its first kernel
 with the others one at a time through these checks.
 
-1. **Cycle.** No path leaves the group and comes back.
+1. **Cycle.** No path leaves the group and comes back. When one does, the views
+   of a value neither side computes (a stored repeat both read) stay outside,
+   each side reading them as it did apart, and the check runs again.
 2. **Stored weight.** A weight that an earlier program of the set already stores
    is not stacked again. Linears whose weights are windows of a stack an earlier
    program stores stack when the windows form one run of it in the new stack's
@@ -272,6 +274,19 @@ may stack; any other dequantize stays whole.
   their loads' moves stays outside the merged kernel, so the moves stay in its
   loads (the two halves of a rotary, each loading its half of `q`'s head split
   through `q.view(b, s, h, d).transpose(1, 2)`).
+- Views of a value neither side computes that the merged kernel cannot read in
+  place stay outside it, each side reading them as it did apart: two rotary
+  multiplies that read `cos` repeated over the heads, a repeat no vector fetch
+  makes, each loading it repeated by address. Host views and broadcasts alike
+  of one value are one input of the merged kernel, loaded once.
+- A producer merged with one reader of a move whose other readers each do that
+  same move, in their loads or as a host op, stores the moved value once: the
+  others read it as it is, and the move lifts to the merged kernel's load
+  (Mamba's `silu`, transposed and cut into x, B and C, computed once on the
+  transposed load; a router's `sigmoid` crop read by `+ bias` and a gather).
+  A reader that later joins the kernel reads the moved value on chip; the
+  store stays only while a reader outside needs it (deepseek's `kv_a` with all
+  four multiplies of its `k_pe` rotary in one kernel).
 - A move whose readers in a kernel are all moves is loaded once per reader: each
   load does the shared moves and its reader's own, so `b * h + c` with
   `b, c, h = x.t().chunk(3, 1)` is one kernel of three transposing loads, each
@@ -324,6 +339,14 @@ may stack; any other dequantize stays whole.
   stays behind the cat, and the pass reading through it loads each piece into
   its place. A piece loads only on a step where its block changes, and the cat
   keeps its buffer across the other steps.
+- A cat one reader takes while other kernels read it is stored by that reader's
+  kernel for them, in place of the host op: the take is priced so, against the
+  host copy of the cat (a UNet skip cat taken by the 1x1 conv shortcut, which
+  stores it for the group norm that cannot take it).
+- A piece of an input that a cat's split cuts, whose permutes (and the
+  elementwise ops after them) match those of a load of the whole input, is a
+  window of that load's tile: a rotary's halves of a head-split, dequantized
+  query are read from the one load of the query.
 - A cat no reader takes is offered to the kernel that computes all its pieces:
   it stores each piece to its run of the cat, so no host op joins them.
 - A cat stays out of the kernel when a tile cuts the joined dim, a piece is a
@@ -367,8 +390,11 @@ may stack; any other dequantize stays whole.
   in blocks of the backend's block, rounded to whole scale blocks, along the
   results' feature dim (the last, or the second last for a result stored
   transposed); otherwise they stack one after another (q, k, v). Linears on two
-  units never stack. The stack is judged by the merge rule as a trial, and the
-  graph is rewritten only when it passes.
+  units never stack. Weights computed at run time (a training step's) are joined
+  by a cat that the stacked kernel holds, its load reading each piece in place,
+  when the kernel has a pass list with it; otherwise the cat is a host copy,
+  charged to the merge. The stack is judged by the merge rule as a trial, and
+  the graph is rewritten only when it passes.
 - **A linear read in parts stacks as its parts.** A linear whose result is read
   only through slices of its features, of equal widths one after another, whose
   readers combine them elementwise (`a, b = linear(x).chunk(2, -1)`, GeGLU and
@@ -486,14 +512,19 @@ The normalizer then prepares the group, checks it and rewrites it:
    rules), a per-tensor quantize or dequantize (its one-element scale and its
    tables stay as they are), and a block quantize whose scales and codes are
    permuted alike (it then blocks the permuted input along the block axis
-   renumbered). A seeded quantize, whose rounding draws per position, a
+   renumbered). A slice also passes an op that computes each position along
+   its dim on its own: a layer or RMS norm that normalizes other dims, a
+   reduction over other dims, and a view that keeps the dim whole; it cuts
+   each operand at the operand's own dim, and an operand broadcast along it
+   takes none. So the last token's slice of
+   `rms_norm(experts.sum(1).view(1, t, h) + r)` reads only that token's rows
+   of `experts` and `r`. A seeded quantize, whose rounding draws per position, a
    per-channel one, and a block quantize with a global scale of more than one
-   element keep the move. A
-   move is lifted only when no op it passes has another reader and it then
-   reaches the inputs, or the data moves and views of one that its load does;
-   slices of an op of one tensor operand that read
-   windows of one dim that do not overlap each lift with a copy of the op of
-   their own (each copy loads a window of that operand), so
+   element keep the move. A move is lifted only when no op it
+   passes has another reader and it then reaches the inputs, or the data moves
+   and views of one that its load does; slices of an op of one tensor operand
+   that read windows of one dim that do not overlap each lift with a copy of
+   the op of their own (each copy loads a window of that operand), so
    `gelu(a) * b` of `a, b = dequantize(x).chunk(2)` computes each half from its
    own window of `x`. A pad is never lifted. When the lifted group is refused,
    by the normalizer or for want of a pass list, the group is tried as the
@@ -505,7 +536,10 @@ The normalizer then prepares the group, checks it and rewrites it:
    value only regroups it. A chain the group returns stays. A cat with exactly
    one piece computed from the anchor, and only ops that keep elements in place
    between it and the results, moves out to the parent: the group computes that
-   piece, the parent the others and the cat.
+   piece, the parent the others and the cat. A cat whose pieces each read a run
+   of the anchor's output along the cat's dim, alike but for the run's length
+   (a rotary's two rotated halves), stays: it reads the runs joined, one stream
+   of the anchor's output, and the kernel stores each piece to its run of it.
 3. **Track where every element comes from.** Each input carries an address map
    (`AddressMap`) through the group: for each position of a value, which element
    of the input it holds. A permute reorders the map, an expand repeats it, and

@@ -382,12 +382,11 @@ class TrainiumModel(RuntimeModel):
                 not lower to Trainium.
             CannotFuse: ``node`` holds a ``cat`` that does not move to
                 its results (``split_at_cat``), a ``slice`` no load or pass
-                of its planner takes (``taken_slices``), a store moving a
-                result's last dim, or a view moving elements across the
-                partitions (``refuse_views_across_partitions``): a merge
-                the compiler does not build; or a transpose of an integer
-                tile read otherwise than cast to floats
-                (``_cast_before_transpose``).
+                of its planner takes (``taken_slices``), or a view moving
+                elements across the partitions
+                (``refuse_views_across_partitions``): a merge the compiler
+                does not build; or a transpose of an integer tile read
+                otherwise than cast to floats (``_cast_before_transpose``).
         """
         kernel = read_kernel(node)
         ops = kernel.ops
@@ -414,16 +413,9 @@ class TrainiumModel(RuntimeModel):
         # or ahead of a matmul (``TrainiumPlanner._join_on_chip``); a conv
         # or pool kernel leaves it to the host.
         joined = any(op_name(op) == "cat" for op in ops)
-        # The store DMA writes a tile through the permutes behind it, each
-        # row a run of the result: a permute moving the last dim would
-        # store single elements, which TensorE transposes, not built.
-        store_moves(kernel)
-        for value, move in kernel.stored_moves.items():
-            if move.permutation[-1] != len(move.permutation) - 1:
-                raise CannotFuse(
-                    f"a store of {value.name} moving its last dim",
-                    not_built=True,
-                )
+        # The store DMA writes a tile through the permutes that keep its
+        # last dim (``stores_permutation``); any other stays a pass op.
+        store_moves(kernel, self.stores_permutation)
         for op in ops:
             if is_pooling(op) and not _lowered_pool(op, kernel.shapes):
                 raise NotImplementedError(f"{op}: not lowered on Trainium")
@@ -479,6 +471,14 @@ class TrainiumModel(RuntimeModel):
             )
         planner.split_cat = split_cat
         return planner
+
+    def stores_permutation(self, permutation):
+        """Whether the store DMA writes a tile through ``permutation``: when
+        it keeps the last dim last, each row of the tile a run of the
+        result.  One moving the last dim would store single elements; it
+        stays a pass op, a swap of the last two dims a TensorE transpose
+        (``moves_elements``)."""
+        return permutation[-1] == len(permutation) - 1
 
     def interleave_block(self):
         """The partitions, ``config.partitions`` (128): a stacked linear's

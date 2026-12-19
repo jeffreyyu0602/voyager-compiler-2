@@ -44,9 +44,11 @@ operand no fetch repeats stored repeated to whole vectors.
 
 import functools
 import math
+from dataclasses import dataclass
 
 import torch
 
+from voyager_compiler.codegen.node_info import is_view, is_window
 from voyager_compiler.codegen.tiling import build_tiler, search_tiling
 from voyager_compiler.codegen.transform import (
     decompose_unsupported_ops,
@@ -632,6 +634,8 @@ def store_short_row_repeats(model, config):
             ``vector_lanes`` elements.
     """
     graph = model.graph
+    # One stored repeat per source and shape, read by every op needing it.
+    repeats = {}
     for node in list(graph.nodes):
         if node.target not in _SIDE_BROADCAST_OPS:
             continue
@@ -649,16 +653,151 @@ def store_short_row_repeats(model, config):
                 continue
             plan = stored_repeat(tuple(value.shape), shape, config.vector_lanes)
             if plan is not None:
-                _read_stored_repeat(model, node, operand, source, plan)
+                _read_stored_repeat(model, node, operand, source, plan, repeats)
                 break
     graph.lint()
     model.recompile()
 
 
-def _read_stored_repeat(model, node, operand, source, plan):
+@dataclass(frozen=True)
+class StoredRepeatRead:
+    """How an op reads a stored repeat (``store_short_row_repeats``), kept
+    in its ``meta["stored_repeat"]`` so a kernel can read the broadcast
+    again (``read_repeats_on_padded_rows``).
+
+    Attributes:
+        position: The argument that is the stored repeat.
+        stored: The stored repeat's shape with the split dims, unfolded.
+        viewed: The broadcast operand's shape in those dims: a dim where it
+            is smaller than ``stored`` holds the stored copies.
+        operand: The broadcast operand's shape, aligned to ``shape``'s rank.
+        shape: The op's result before the split.
+    """
+
+    position: int
+    stored: tuple
+    viewed: tuple
+    operand: tuple
+    shape: tuple
+
+
+def read_repeats_on_padded_rows(group):
+    """Have each op of the fused ``group`` that reads a stored repeat
+    (``StoredRepeatRead``) beside an operand regrouped from a window of a
+    value the group computes read its operands as traced instead: the
+    window and the stored repeat's first copy, broadcast.  Regrouping a
+    window of another buffer is not built (``PassPlanner.
+    _read_views_in_place``); a pass reads such a window in rows padded to
+    whole vectors, where a fetch repeats the broadcast operand's padded
+    row as a whole vector (``plan.vector._pad_rows``), so the plain
+    broadcast is read right.  The stored repeat is still read, its first
+    copy only.  Voyager's ``NormalizationConfig.restate``.
+
+    Args:
+        group: The group's ``GraphModule``, rewritten in place.
+    """
+    graph = group.graph
+    changed = False
+    for node in list(graph.nodes):
+        read = node.meta.get("stored_repeat")
+        if read is None:
+            continue
+        regrouped = {
+            index: argument
+            for index, argument in enumerate(node.args)
+            if index != read.position and isinstance(argument, torch.fx.Node)
+        }
+        if not all(
+            argument.target is aten.reshape.default
+            for argument in regrouped.values()
+        ) or not any(
+            is_window(argument.args[0])
+            and argument.args[0].args[0].op != "placeholder"
+            for argument in regrouped.values()
+        ):
+            continue
+        repeat = node.args[read.position]
+        run = _first_copy_run(read, tuple(repeat.shape))
+        if run is None:
+            continue
+
+        def made(target, args):
+            new = graph.call_function(target, args)
+            new.meta["dtype"] = node.meta.get("dtype")
+            propagate_shape(new, group)
+            return new
+
+        with graph.inserting_before(node):
+            source = _repeated_in_group(repeat)
+            if source is None:
+                # The first copy, a slice of the input its load takes.
+                source = made(aten.slice.Tensor, (repeat, -1, 0, run))
+            copy = made(aten.reshape.default, (source, list(read.operand)))
+            args = list(node.args)
+            args[read.position] = copy
+            for index, argument in regrouped.items():
+                args[index] = argument.args[0]
+            plain = made(node.target, tuple(args))
+            viewed = made(aten.reshape.default, (plain, list(node.shape)))
+        node.replace_all_uses_with(viewed)
+        graph.erase_node(node)
+        for argument in regrouped.values():
+            if not argument.users:
+                graph.erase_node(argument)
+        changed = True
+    if changed:
+        graph.eliminate_dead_code()
+        graph.lint()
+        group.recompile()
+
+
+def _repeated_in_group(repeat):
+    """The value the stored repeat ``repeat`` repeats, when the group
+    computes the repeat from it through views and one ``expand``
+    (``_read_stored_repeat``); ``None`` otherwise."""
+    node, expands = repeat, 0
+    while is_view(node) or node.target is aten.expand.default:
+        expands += node.target is aten.expand.default
+        node = node.args[0]
+    return node if expands == 1 else None
+
+
+def _first_copy_run(read, repeat_shape):
+    """How many elements from the start of the stored repeat of ``read``
+    (``StoredRepeatRead``), stored as ``repeat_shape``, hold its first
+    copy along its last dim: the copies along one dim, every dim outside
+    it of one element, so the first copy is the run that starts the stored
+    repeat.  ``None`` for another layout."""
+    copied = [
+        dim
+        for dim, (kept, stored) in enumerate(zip(read.viewed, read.stored))
+        if kept != stored
+    ]
+    if (
+        len(copied) != 1
+        or math.prod(read.stored[: copied[0]]) != 1
+        or math.prod(repeat_shape[:-1]) != 1
+    ):
+        return None
+    return math.prod(read.stored[copied[0] + 1 :])
+
+
+def _regrouped_from(node):
+    """The value ``node`` regroups through views alone (``is_view``), which
+    keep its elements in row-major order: two nodes of one shape that
+    regroup one value hold the same elements."""
+    while isinstance(node, torch.fx.Node) and is_view(node):
+        node = node.args[0]
+    return node
+
+
+def _read_stored_repeat(model, node, operand, source, plan, repeats):
     """Have ``node`` read ``operand``, a broadcast of ``source``, through
     the stored repeat ``plan`` (``stages.stored_repeat``): it computes on
-    the split dims, and its readers read it viewed back."""
+    the split dims, and its readers read it viewed back.  ``repeats`` holds
+    the stored repeats made so far by the value the source regroups
+    (``_regrouped_from``) and shape: an op reading one already made reads
+    it, so the repeat is stored once and its readers share it."""
     graph = model.graph
     split, viewed, stored, copied = plan
     shape = list(node.value.shape)
@@ -708,17 +847,27 @@ def _read_stored_repeat(model, node, operand, source, plan):
         args = []
         for argument in node.args:
             if argument is operand:
-                viewed_source = make(
-                    aten.reshape.default, (source, viewed), source
+                key = (
+                    _regrouped_from(source),
+                    tuple(source.value.shape),
+                    tuple(viewed),
+                    tuple(fold(stored)),
                 )
-                expanded = make(
-                    aten.expand.default, (viewed_source, stored), source
-                )
-                if fold(stored) != stored:
-                    expanded = make(
-                        aten.reshape.default, (expanded, fold(stored)), source
+                if key not in repeats:
+                    viewed_source = make(
+                        aten.reshape.default, (source, viewed), source
                     )
-                args.append(expanded)
+                    expanded = make(
+                        aten.expand.default, (viewed_source, stored), source
+                    )
+                    if fold(stored) != stored:
+                        expanded = make(
+                            aten.reshape.default,
+                            (expanded, fold(stored)),
+                            source,
+                        )
+                    repeats[key] = expanded
+                args.append(repeats[key])
             elif argument in tensors:
                 sizes = fold(in_split(tuple(argument.value.shape)))
                 args.append(
@@ -727,6 +876,13 @@ def _read_stored_repeat(model, node, operand, source, plan):
             else:
                 args.append(argument)
     node.args = tuple(args)
+    node.meta["stored_repeat"] = StoredRepeatRead(
+        list(node.args).index(repeats[key]),
+        tuple(stored),
+        tuple(viewed),
+        (1,) * (len(shape) - source.value.dim()) + tuple(source.value.shape),
+        tuple(shape),
+    )
     propagate_shape(node, model)
     with graph.inserting_after(node):
         result = make(aten.reshape.default, (node, shape), node)

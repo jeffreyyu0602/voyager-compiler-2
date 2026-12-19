@@ -285,10 +285,15 @@ def output_grading(model: GraphModule) -> OutputGrading:
     output = next(iter(model.graph.find_nodes(op="output")))
     produced, _ = tree_flatten(output.args)
     produced = [node for node in produced if node is not None]
-    index = {node: i for i, node in enumerate(produced)}
+    # A node may be output at several positions (alike quantizes joined):
+    # each position of its codes is graded with its scales.
+    positions = {}
+    for i, node in enumerate(produced):
+        positions.setdefault(node, []).append(i)
     scales = {
-        index[codes]: (index[pair[0]], pair[1])
+        i: (positions[pair[0]][0], pair[1])
         for codes, pair in _mx_pairs(produced).items()
+        for i in positions[codes]
     }
     dtypes = [_output_dtype(node) for node in produced]
     return OutputGrading(dtypes, scales, _graph_limit(model))

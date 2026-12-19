@@ -35,11 +35,13 @@ from voyager_compiler.codegen.node_info import (
     require_allocation,
     tensor_alloc_bytes,
     weight_transforms,
+    window_read_tail,
 )
 from voyager_compiler.codegen.tiling import (
     CannotFuse,
     Loop,
     ScratchSpec,
+    Window,
     entry_steps,
     kernel_buffers,
     scratch_slot_moves,
@@ -299,6 +301,18 @@ def _elements(entry):
     return math.prod(_sizes(entry))
 
 
+def _walked(entry, columns):
+    """Elements a vector pass walks through spec entry ``entry``: a window
+    cutting rows of other than whole vectors of ``columns`` (the build's
+    ``OC_DIMENSION``) off its buffer's rows walks each row as whole
+    vectors (``Planner._pad_rows``)."""
+    spec, window = window_of(entry)
+    sizes = _sizes(entry)
+    if window is None or not sizes or sizes[-1] == spec.tile_sizes[-1]:
+        return math.prod(sizes)
+    return math.prod(sizes[:-1]) * math.ceil(sizes[-1] / columns) * columns
+
+
 def _ops(kernel_pass):
     """The ops of a pass, by name, ``getitem``s left out."""
     return [
@@ -432,7 +446,8 @@ def reads_tiled(kernel_pass, config):
 def vector_pass_phases(kernel_pass, config):
     """What does each internal pass of vector pass ``kernel_pass`` stream?
 
-    Over the pass's lane groups of ``vector_lanes`` values, a fetch makes
+    Over the pass's lane groups of ``vector_lanes`` values (a row of other
+    than whole vectors walked as whole vectors, ``_walked``), a fetch makes
     the bus beats a lane group of its operand takes, again for every lane
     group (a broadcast operand is fetched anew per lane group), except an
     operand of one value per row, which is fetched once per row.  A
@@ -464,7 +479,8 @@ def vector_pass_phases(kernel_pass, config):
     lanes = config.vector_lanes
     beat = max(1, round(config.scratchpad_bytes_per_cycle))
     entries = reads + writes
-    elements = max((_elements(entry) for entry in entries), default=0)
+    columns = config.pe_array_size[1]
+    elements = max((_walked(entry, columns) for entry in entries), default=0)
     groups = math.ceil(elements / lanes)
     widest = max(entries, key=_elements, default=None)
     row = _sizes(widest)[-1] if widest is not None and _sizes(widest) else 1
@@ -1328,6 +1344,57 @@ def tile_bytes(spec, config):
         config.scratchpad_word_bytes,
         config.vector_lanes,
     )
+
+
+def window_read_tails(passes, grid, config):
+    """How many bytes past one slot of each buffer does a vector fetch of a
+    window of it read (``node_info.window_read_tail``)?
+
+    Every window a pass reads or writes counts, at its last offset on
+    ``grid``; a window a DMA loads into or stores from (``Pass.loads``,
+    ``Pass.stores``) is moved byte-exact.  A read past the buffer lands on
+    the scratchpad's next bytes, so the fit reserves it beyond the
+    buffer's last slot, as the memory planner places it.
+
+    Args:
+        passes: The kernel's pass list.
+        grid: Its grid.
+        config: The ``AcceleratorConfig``.
+
+    Returns:
+        ``{name: bytes}`` of each buffer read past.
+    """
+    tails = {}
+    for kernel_pass in passes:
+        for entry in (*kernel_pass.in_specs, *kernel_pass.out_specs):
+            if not isinstance(entry, Window):
+                continue
+            spec = entry.spec
+            dense = [
+                math.prod(spec.tile_sizes[dim + 1 :])
+                for dim in range(len(spec.tile_sizes))
+            ]
+            steps = entry.steps or (1,) * len(entry.sizes)
+            last_offsets = [
+                (
+                    offset
+                    if isinstance(offset, int)
+                    else (grid[offset[0]] - 1) * offset[1]
+                )
+                for offset in entry.offsets
+            ]
+            tail = window_read_tail(
+                entry.sizes,
+                [pitch * step for pitch, step in zip(dense, steps)],
+                sum(o * pitch for o, pitch in zip(last_offsets, dense)),
+                spec.logical_dtype or spec.dtype,
+                tile_bytes(spec, config),
+                config.scratchpad_word_bytes,
+                config.vector_lanes,
+            )
+            if tail:
+                tails[spec.name] = max(tails.get(spec.name, 0), tail)
+    return tails
 
 
 def placement_layouts(passes, placement, config):
@@ -2231,8 +2298,11 @@ def padded_block_index(spec, steps, grid):
 
 def padded_blocks(spec, grid):
     """Each block index ``grid`` loads of padded load ``spec``, once: the
-    ``padded_block_index`` of every step along the grid dims it reads."""
+    ``padded_block_index`` of every step along the grid dims it reads, on
+    which its ``guards`` hold (an input loaded on some steps alone)."""
     landed = landed_spec(spec)
+    guards = tuple(getattr(spec, "guards", ()))
+    named = [d if isinstance(d, tuple) else (d,) for d, _, _ in guards]
     read = sorted(
         {
             d
@@ -2242,12 +2312,18 @@ def padded_blocks(spec, grid):
             )
             for d, _ in entry_steps(entry, held, grid)
         }
+        | {d for dims in named for d in dims}
     )
     steps = np.zeros((1, len(grid)), dtype=np.int64)
     if read:
         along = np.indices([grid[d] for d in read]).reshape(len(read), -1)
         steps = np.zeros((along.shape[1], len(grid)), dtype=np.int64)
         steps[:, read] = along.T
+    for dims, (_, value, cond_fn) in zip(named, guards):
+        position = np.zeros(len(steps), dtype=np.int64)
+        for d in dims:
+            position = position * grid[d] + steps[:, d]
+        steps = steps[cond_fn(position, value)]
     blocks = np.unique(padded_block_index(spec, steps, grid), axis=0)
     return [tuple(map(int, block)) for block in blocks]
 

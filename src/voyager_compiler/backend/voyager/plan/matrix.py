@@ -256,7 +256,8 @@ class MatrixPlanner(Planner):
         self.weight_dequantize = None
         sparse = anchor.kwargs.get("A_data") is not None
         # The results op fusion links to a CSR consumer: its producer's,
-        # once tiled, gives ``(rows, entries)`` of one block of the CSR; a
+        # once tiled, gives ``(rows, K slice, entries)`` of one block of the
+        # CSR, whose K slice this GEMM's K tile must then equal; a
         # consumer tiled first (a peer) gives the tiles the CSR was cut to,
         # which this GEMM's tiles must then equal (``csr_tile``).
         links = self.kernel.node.meta.get(LINKED_RESULTS_META, {})
@@ -837,6 +838,8 @@ class MatrixPlanner(Planner):
         pinned = None
         if self.csr_peer is not None:
             pinned = dict(enumerate(self.csr_tile()))
+        elif self.csr_block is not None:
+            pinned = {1: self.csr_block[1]}
         return GridLimits(
             shape,
             (
@@ -852,7 +855,8 @@ class MatrixPlanner(Planner):
         """The ``TileConstraint`` the matrix search runs under: each loop's
         tile a whole number of the blocks its values hold, and the rows
         and the reduction exactly the tiles a CSR it consumes was cut to
-        for another consumer."""
+        for another consumer.  Once the CSR's producer is tiled, the rows
+        are a whole number of its blocks and the reduction its K slice."""
         if self.conv:
             (batch, channels, features, out_h, out_w), _, _ = (
                 self._conv_geometry()
@@ -885,6 +889,11 @@ class MatrixPlanner(Planner):
         if self.csr_peer is not None:
             row_tile, k_tile = self.csr_tile()
             exact = ((Loop.IC, k_tile), (Loop.OX, row_tile))
+        elif self.csr_block is not None:
+            block_rows, k_slice, _ = self.csr_block
+            exact = ((Loop.IC, k_slice),)
+            if block_rows > 1:
+                pairs += ((Loop.OX, block_rows),)
         if not pairs and not exact:
             return None
         return TileConstraint(exact=exact, multiple=pairs)
@@ -1172,7 +1181,7 @@ class MatrixPlanner(Planner):
             fraction = stream / (rows * reduction)
             block_rows, budget = tile_m, int(tile_m * tile_k * fraction)
         else:
-            block_rows, budget = self.csr_block
+            block_rows, _, budget = self.csr_block
         if tile_m % block_rows:
             raise CannotFuse(
                 f"a row tile of {tile_m} is not a whole number of the "
