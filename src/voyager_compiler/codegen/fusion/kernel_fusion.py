@@ -29,6 +29,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 from torch._ops import OpOverload
 from torch.fx import Graph, GraphModule, Node
 
+from voyager_compiler.timing import print_tally, timed
 from voyager_compiler.codegen.fusion.kernel_table import guard_text
 from voyager_compiler.codegen.fusion.replay import (
     VIEW_OPS,
@@ -6634,23 +6635,33 @@ def fuse_kernels(
                     record.groups.append((node.name, [node.name]))
             _tile_flash_attentions(module, tiler, record)
             continue
-        grouping.merge_fusion_groups()
-        grouping.take_views()
-        grouping.take_stored_moves()
+        with timed("fusion groups"):
+            grouping.merge_fusion_groups()
+        with timed("take views"):
+            grouping.take_views()
+        with timed("take stored moves"):
+            grouping.take_stored_moves()
         if replay is not None and module is model:
             grouping.replay(replay, record.replay)
         if benchmark_fusion:
             # Every merge is compared with its kernels apart.
-            prefetch_tilings(grouping._prepared(grouping.kernels), tiler)
-        grouping.merge_while_possible()
-        if grouping.take_host_cats():
-            # A kernel that took a cat may now merge with another.
+            with timed("prefetch tilings"):
+                prefetch_tilings(grouping._prepared(grouping.kernels), tiler)
+        with timed("merge"):
             grouping.merge_while_possible()
+        with timed("cat round"):
+            if grouping.take_host_cats():
+                # A kernel that took a cat may now merge with another.
+                grouping.merge_while_possible()
         # A merged kernel may compute a value a cache write reads, and a
         # cat left on the host leaves the chains it reads to their stores.
-        grouping.take_stored_moves()
-        grouping.store_loaded_windows()
-        grouping.commit()
+        with timed("take stored moves again"):
+            grouping.take_stored_moves()
+        with timed("store loaded windows"):
+            grouping.store_loaded_windows()
+        with timed("commit"):
+            grouping.commit()
+        print_tally("tile search")
         _tile_flash_attentions(module, tiler, record)
         module.graph.lint()
         module.recompile()

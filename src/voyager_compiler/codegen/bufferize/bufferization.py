@@ -25,6 +25,7 @@ import torch.fx as fx
 from torch.fx import GraphModule, Node
 from torch.fx.graph import _illegal_names
 
+from voyager_compiler.timing import tallied
 from voyager_compiler.codegen.node_info import (
     CAST_OPS,
     bound_operands,
@@ -1130,7 +1131,8 @@ def bufferize_graph(
                     f"bufferization: no builder for {node.op} '{node.name}' "
                     f"({node.target})"
                 )
-            sub_gm = rule.build(node, ctx)
+            with tallied("build", node.name):
+                sub_gm = rule.build(node, ctx)
             val = node.value
             n_out = len(val) if isinstance(val, (list, tuple)) else 1
 
@@ -1143,7 +1145,8 @@ def bufferize_graph(
 
         if check is not None:
             producers = dict(zip(tag_sources, _producer_names(node)))
-            check.kernel(node, sub_gm, producers)
+            with tallied("debug: kernel check", node.name):
+                check.kernel(node, sub_gm, producers)
 
         # Stamp logical (quantized) dtypes on the nest
         ph_seed = {

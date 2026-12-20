@@ -1445,7 +1445,7 @@ def gen_code_bufferized(model: GraphModule, args, output_dir=None) -> Model:
     # program, so it also audits every wait (the counter oracle and the race
     # check).
     if output_dir is not None:
-        with materialized_values(), race_check():
+        with materialized_values(), race_check(computes=True):
             ShapeProp(model).propagate(*args)
 
     return _Emitter(model, output_dir).build()

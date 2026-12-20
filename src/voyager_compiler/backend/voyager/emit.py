@@ -6,6 +6,7 @@ import os
 
 from google.protobuf import text_format
 
+from voyager_compiler.timing import timed
 from voyager_compiler.codegen.emit import (
     flush_tensor_files,
     gen_code_bufferized,
@@ -57,16 +58,18 @@ def emit(
         The ``voyager`` IR ``Model`` written to ``model.txt``.
     """
     backend = config.backend()
-    model.meta["memory_plan"] = plan_memory(
-        model, config, flat_args, planned, stored
-    )
+    with timed("memory plan"):
+        model.meta["memory_plan"] = plan_memory(
+            model, config, flat_args, planned, stored
+        )
     # The builders' graph, as planned, goes to a file of its own; the log
     # shows the graph the sync pass leaves, so the two read side by side.
     with open(os.path.join(output_dir, "bufferized_pre_sync.log"), "w") as f:
         f.write(print_bufferized_graph(model, to_string=True))
     # The sync pass: every dispatch a commit, every cross-unit dependency a
     # counter wait.
-    synchronize(model, backend)
+    with timed("synchronize"):
+        synchronize(model, backend)
     print("Bufferized graph after synchronize:")
     print_bufferized_graph(model)
 
@@ -78,13 +81,15 @@ def emit(
     # A dump runs the whole program under the race check as it records the
     # values; without one, the check runs the program on its own.
     if not dump_tensors and check_sync:
-        check_synchronization(model, flat_args)
+        with timed("sync check"):
+            check_synchronization(model, flat_args)
     path = os.path.join(output_dir, "tensor_files")
-    params = gen_code_bufferized(
-        model,
-        flat_args if dump_tensors else list(map(fake_like, flat_args)),
-        path if dump_tensors else None,
-    )
+    with timed("codegen"):
+        params = gen_code_bufferized(
+            model,
+            flat_args if dump_tensors else list(map(fake_like, flat_args)),
+            path if dump_tensors else None,
+        )
 
     with open(os.path.join(output_dir, "model.txt"), "w") as f:
         f.write(text_format.MessageToString(params))

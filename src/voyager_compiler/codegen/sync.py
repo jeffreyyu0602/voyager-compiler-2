@@ -56,6 +56,7 @@ from voyager_compiler.codegen.bufferize.ops import (
     MemoryLevel,
     RaceCheck,
     COPY_OPS,
+    UncomputedRead,
     commit_hop,
     copy_args,
     copy_block,
@@ -406,9 +407,11 @@ def check_synchronization(model: GraphModule, args) -> None:
     """Does every wait of the synchronized ``model`` hold, and cover every
     access that depends on a dispatch or a copy?
 
-    Runs the whole program once, in program order, under the counter oracle
-    and the race check (``race_check``), and leaves ``args`` and the
-    model's own tensors as it found them.
+    Runs the whole program, in program order, under the counter oracle and
+    the race check (``race_check``), and leaves ``args`` and the model's
+    own tensors as it found them.  The run skips the commits' computation;
+    where the CPU reads a value it left uncomputed (``UncomputedRead``),
+    the program runs again computing every commit.
 
     Args:
         model: The bufferized graph after the sync pass.
@@ -434,7 +437,22 @@ def check_synchronization(model: GraphModule, args) -> None:
         for t in [*args, *attributes]
         if isinstance(t, torch.Tensor) and not isinstance(t, FakeTensor)
     ]
-    with torch.no_grad(), race_check(preserved):
+    uncomputed = None
+    try:
+        with torch.no_grad(), race_check(preserved, computes=False):
+            Interpreter(model).run(*args)
+    except UncomputedRead as read:
+        uncomputed = str(read)
+    if uncomputed is None:
+        return
+    # Outside the handler, so the first run's tensors, which its traceback
+    # holds, are freed before the second run allocates its own.
+    logger.warning(
+        "check_synchronization: %s; running the program again, computing "
+        "every commit",
+        uncomputed,
+    )
+    with torch.no_grad(), race_check(preserved, computes=True):
         Interpreter(model).run(*args)
 
 
