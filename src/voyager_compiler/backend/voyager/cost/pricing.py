@@ -14,6 +14,7 @@ import functools
 import itertools
 import math
 import operator
+from collections import Counter
 from dataclasses import dataclass
 
 import numpy as np
@@ -2328,6 +2329,106 @@ def padded_blocks(spec, grid):
     return [tuple(map(int, block)) for block in blocks]
 
 
+@dataclass(frozen=True)
+class PaddedSweep:
+    """A Cartesian grid of clipped blocks of an input load.
+
+    Attributes:
+        blocks: Number of distinct block indices, including empty blocks.
+        bits: Element width times the lengths of all constant dimensions.
+        varying: For each other dimension, its grid axis and the valid
+            length at each index along that axis, in step order.
+    """
+
+    blocks: int
+    bits: int
+    varying: tuple
+
+    def sizes(self):
+        """Yield (bytes per DMA, number of blocks) over one sweep."""
+        if not self.varying:
+            yield math.ceil(self.bits / 8), self.blocks
+            return
+        # Before each axis is expanded, each count still includes every
+        # index along it equally often, even for empty blocks.
+        counts = Counter({self.bits: self.blocks})
+        for _, lengths in self.varying:
+            products = Counter()
+            for length, repeats in Counter(lengths).items():
+                for bits, count in counts.items():
+                    products[bits * length] += count // len(lengths) * repeats
+            counts = products
+        for bits, count in counts.items():
+            yield math.ceil(bits / 8), count
+
+    def moved_bytes(self, index):
+        """The bytes of each step, preserving the timer's step order."""
+        if not self.varying:
+            return np.full(len(index), math.ceil(self.bits / 8), dtype=np.int64)
+        bits = np.full(len(index), self.bits, dtype=np.int64)
+        for dim, lengths in self.varying:
+            bits *= np.asarray(lengths, dtype=np.int64)[index[:, dim]]
+        return (bits + 7) // 8
+
+
+def padded_sweep(spec, grid):
+    """Factor a padded load into independent axes, when possible.
+
+    Each distinct moving axis visits every block along it exactly once.
+    A broadcast or unmapped axis stays at zero. For guarded, coupled or
+    repeated reads use the general block indexer instead.
+    """
+    load = landed_spec(spec)
+    if (
+        getattr(spec, "guards", ())
+        or any(r != 1 for r in load.repeat or ())
+        or any(w is not None for w in load.wrap or ())
+        or not load.index_map
+    ):
+        return None
+    bits = _bits(load)
+    # The step array uses int64. Keep the original floating-point ceil
+    # for sizes that cannot be represented exactly as doubles.
+    if bits <= 0 or bits * math.prod(load.tile_sizes) >= 2**53:
+        return None
+    broadcast = load.is_broadcast or (False,) * len(load.index_map)
+    strides = load.strides or load.tile_sizes
+    seen, varying = set(), []
+    blocks = 1
+    for dim, held, size, stride, pad, bound in zip(
+        load.index_map,
+        broadcast,
+        load.tile_sizes,
+        strides,
+        load.pad,
+        load.bounds,
+    ):
+        count = 1
+        if dim is not None and not held:
+            if type(dim) is not int or not 0 <= dim < len(grid) or dim in seen:
+                return None
+            seen.add(dim)
+            count = grid[dim]
+            blocks *= count
+        # Even zero low padding can clip the last block at the high end.
+        if (
+            stride >= 0
+            and pad <= 0
+            and (count - 1) * stride - pad + size <= bound
+        ):
+            bits *= size
+            continue
+        lengths = tuple(
+            padded_load_block([i * stride], [size], [pad], [bound])[1][0]
+            for i in range(count)
+        )
+        if len(set(lengths)) == 1:
+            bits *= lengths[0]
+        else:
+            varying.append((dim, lengths))
+    return PaddedSweep(blocks, bits, tuple(varying))
+
+
 def swept_transfers(spec, transfers, grid, config):
     """``(bytes, DRAM cycles)`` of ``transfers`` DMAs of buffer ``spec``
     over ``grid``.
@@ -2341,20 +2442,27 @@ def swept_transfers(spec, transfers, grid, config):
             block equally often, which is not priced.
     """
     if not is_padded(spec):
-        return (
-            transfers * transfer_bytes(spec),
-            transfers * transfer_cycles(spec, config),
-        )
-    blocks = padded_blocks(spec, grid)
-    passes, left = divmod(transfers, len(blocks))
+        size = transfer_bytes(spec)
+        return transfers * size, transfers * dram_cycles(size, config)
+    sweep = padded_sweep(spec, grid)
+    if sweep is None:
+        blocks = padded_blocks(spec, grid)
+        count = len(blocks)
+        sizes = ((transfer_bytes(spec, block), 1) for block in blocks)
+    else:
+        count = sweep.blocks
+        sizes = sweep.sizes()
+    passes, left = divmod(transfers, count)
     if left:
         raise CannotFuse(
             f"padded load {spec.name}: {transfers} DMAs over "
-            f"{len(blocks)} blocks load them unequally",
+            f"{count} blocks load them unequally",
             not_built=True,
         )
-    n_bytes = sum(transfer_bytes(spec, block) for block in blocks)
-    cycles = sum(transfer_cycles(spec, config, block) for block in blocks)
+    n_bytes = cycles = 0
+    for size, copies in sizes:
+        n_bytes += size * copies
+        cycles += dram_cycles(size, config) * copies
     return passes * n_bytes, passes * cycles
 
 

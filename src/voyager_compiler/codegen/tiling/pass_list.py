@@ -514,7 +514,7 @@ def kernel_buffers(passes):
             if isinstance(spec, int):
                 continue
             known = buffers.setdefault(spec.name, spec)
-            if known != spec:
+            if known is not spec and known != spec:
                 raise ValueError(
                     f"two buffers of one kernel are named {spec.name!r}: "
                     f"{known} and {spec}"

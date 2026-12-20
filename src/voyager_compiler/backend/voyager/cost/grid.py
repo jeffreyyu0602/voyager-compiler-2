@@ -272,6 +272,8 @@ class VoyagerGrid(OpModel):
             reads may take a second slot.
         timers: Each tiling's ``ProgramTimer`` under each set of slots
             priced so far, by ``(tiling, slots)``.
+        prices: Exact prices of placements considered during fitting and
+            ranking, local to this pass list variant.
         streams_of: Each tiling's ``streams``, read once: its fit and its
             prices under every placement read them.
     """
@@ -284,6 +286,7 @@ class VoyagerGrid(OpModel):
         self.config = config
         self.limits = planner.grid_limits(space.lanes)
         self.timers = {}
+        self.prices = {}
         self.streams_of = {}
 
     def fit(self, tiling):
@@ -513,6 +516,19 @@ class VoyagerGrid(OpModel):
         (``_beside_charge``), the DRAM bytes its sweep moves, and each
         pass's ``PassTerms`` (``Cost.passes``).  ``bound`` is the
         contract's: the price is always exact."""
+        key = (
+            tiling,
+            placement.groups,
+            tuple(placement.slots.items()),
+            placement.tier,
+        )
+        if key not in self.prices:
+            # A refusal must be counted every time the model is asked.
+            self.prices[key] = self._cost(tiling, placement)
+        return self.prices[key]
+
+    def _cost(self, tiling, placement):
+        """Compute one complete price, including pass timings."""
         config = self.config
         passes = self.make_passes(tiling)
         grid = self.make_passes.tile(tiling).grid

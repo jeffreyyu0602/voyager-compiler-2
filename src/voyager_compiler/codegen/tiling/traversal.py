@@ -481,6 +481,27 @@ def guarded_steps(guards, grid):
     def dims_of(dim):
         return dim if isinstance(dim, tuple) else (dim,)
 
+    # The first-step guards of a window load often pin independent
+    # axes, each to exactly one position, even on very large grids.
+    if not guards:
+        return math.prod(grid)
+    fixed = {}
+    for dim, value, cond_fn in guards:
+        if cond_fn is not operator.eq or type(value) is not int:
+            break
+        dims = dims_of(dim)
+        if any(d < 0 or d >= len(grid) for d in dims):
+            break
+        position = value
+        for d in reversed(dims):
+            position, digit = divmod(position, grid[d])
+            if fixed.setdefault(d, digit) != digit:
+                return 0
+        if position:
+            return 0
+    else:
+        return math.prod(size for d, size in enumerate(grid) if d not in fixed)
+
     guarded = sorted({d for dim, _, _ in guards for d in dims_of(dim)})
     held = 0
     for values in itertools.product(*(range(grid[d]) for d in guarded)):

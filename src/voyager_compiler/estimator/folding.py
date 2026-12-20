@@ -148,7 +148,7 @@ _WORD_BITS = 62
 _MAX_CLASS_PERIOD = 1 << 16
 _PREFIX = 32  # iterations at the loop's start the class period need not fit
 
-_ELEMENTWISE = frozenset(
+SCALAR_OPERATORS = frozenset(
     [
         operator.add,
         operator.sub,
@@ -183,7 +183,7 @@ def _delinearize(index, grid):
 
 def _apply(target, args, kwargs):
     """One scalar op, over tensors of every iteration's value."""
-    if target in _ELEMENTWISE:
+    if target in SCALAR_OPERATORS:
         return target(*args, **kwargs)
     if target is operator.not_:
         return ~args[0] if torch.is_tensor(args[0]) else not args[0]

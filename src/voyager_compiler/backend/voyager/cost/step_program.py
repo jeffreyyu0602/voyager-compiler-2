@@ -76,6 +76,7 @@ from .pricing import (
     landed_spec,
     padded_block_index,
     padded_blocks,
+    padded_sweep,
     record_write_cycles,
     transfer_bytes,
     transfer_cycles,
@@ -905,6 +906,9 @@ def _moved_bytes(spec, index, grid):
     (``pricing.transfer_bytes``).  The grid dims the moved part varies
     along are kept whole in the step table (``_grid_stretches``), so
     ``index`` locates every clipped block."""
+    sweep = padded_sweep(spec, grid)
+    if sweep is not None:
+        return sweep.moved_bytes(index)
     blocks, step_of = np.unique(
         padded_block_index(spec, index, grid), axis=0, return_inverse=True
     )
@@ -919,6 +923,9 @@ def _clipped_grid_dims(spec, grid):
     """The grid dims along which the part of padded load ``spec``'s
     blocks inside its source changes (``padded_load_block``), over the
     blocks ``grid`` loads (``pricing.padded_blocks``)."""
+    sweep = padded_sweep(spec, grid)
+    if sweep is not None:
+        return {dim for dim, _ in sweep.varying}
     landed = landed_spec(spec)
     strides = landed.strides or landed.tile_sizes
     blocks = padded_blocks(spec, grid)
