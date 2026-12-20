@@ -209,6 +209,44 @@ class NoTilingFitsError(RuntimeError):
     """The search found no tiling that fits on chip."""
 
 
+class _TileBlockings:
+    """The legal blockings and lower orders shared by a tile's DRAM orders.
+
+    Bounds need just the first blocking that admits an order. Only a pair
+    that reaches fitting requests the rest. Keep the order choices per
+    level, leaving their Cartesian product lazy.
+    """
+
+    def __init__(self, space, layer, tile, grid, partitionings):
+        self.space = space
+        self.partitionings = partitionings
+        self.remaining = _pair_blockings(space, layer, tile, grid)
+        self.known = []
+
+    def __iter__(self):
+        yield from self.known
+        for blockings in self.remaining:
+            orders = tuple(
+                _orders_of(self.space, blockings, self.partitionings, level)
+                for level in range(_LEVELS - 1)
+            )
+            if all(orders):
+                choice = (blockings, orders)
+                self.known.append(choice)
+                yield choice
+
+    def tilings(self, choice, l3_order, split_batch):
+        """Yield fresh mappings in the original lower-level loop order."""
+        blockings, lower_orders = choice
+        for orders in itertools.product(*lower_orders):
+            yield MappingPoint(
+                list(zip(*orders, l3_order)),
+                list(blockings),
+                list(self.partitionings),
+                split_batch,
+            )
+
+
 @dataclass(frozen=True)
 class _Pair:
     """One scratchpad tile and DRAM loop order of a search.  Its tilings
@@ -216,9 +254,7 @@ class _Pair:
     L1 / L2 loop orders.
 
     Attributes:
-        tile: The scratchpad tile's steps above the PE array, per
-            ``_CUT_LOOPS``.
-        grid: The DRAM steps of each of those loops.
+        choices: The scratchpad tile's blockings and lower loop orders.
         l3_order: The DRAM level's loop order (``_level_orders``).
         split_batch: Its tilings' ``MappingPoint.split_batch``.
         floor: A latency none of its tilings beats (``OpModel.bound``).
@@ -226,8 +262,7 @@ class _Pair:
             ``None`` when the model does not say.
     """
 
-    tile: tuple
-    grid: tuple
+    choices: _TileBlockings
     l3_order: tuple
     split_batch: bool
     floor: float
@@ -340,21 +375,6 @@ def _pair_blockings(space, layer, tile, grid):
         yield blockings
 
 
-def _tilings(space, blockings, l3_order, split_batch):
-    """Yield the ``MappingPoint`` of each L1 and L2 loop order ``space``
-    allows ``blockings`` under DRAM order ``l3_order``, its batch split as
-    ``split_batch`` says."""
-    partitionings = _partitionings(space)
-    lower_orders = [
-        _orders_of(space, blockings, partitionings, level)
-        for level in range(_LEVELS - 1)
-    ]
-    for orders in itertools.product(*lower_orders):
-        yield MappingPoint(
-            list(zip(*orders, l3_order)), blockings, partitionings, split_batch
-        )
-
-
 def _pairs(search):
     """The pairs of ``search``, each bounded by its model, the least floor
     first and the fewest bytes among equal floors.  Each tile and DRAM
@@ -390,30 +410,20 @@ def _pairs(search):
             functools.partial(tile_extent, tile)
         ):
             continue
-        first_blockings = next(_pair_blockings(space, layer, tile, grid), None)
-        if first_blockings is None:
+        choices = _TileBlockings(space, layer, tile, grid, partitionings)
+        first = next(iter(choices), None)
+        if first is None:
             continue
-        l3_orders = _orders_of(
-            space, first_blockings, partitionings, _LEVELS - 1
-        )
+        # Every blocking has the same L3 grid.
+        l3_orders = _orders_of(space, first[0], partitionings, _LEVELS - 1)
         for l3_order, split in itertools.product(l3_orders, op.batch_splits):
-            tiling = next(
-                (
-                    tiling
-                    for blockings in _pair_blockings(space, layer, tile, grid)
-                    for tiling in _tilings(space, blockings, l3_order, split)
-                ),
-                None,
-            )
-            if tiling is None:
-                continue
+            tiling = next(choices.tilings(first, l3_order, split))
             bound = op.bound(tiling)
             if bound is None:
                 continue
             pairs.append(
                 _Pair(
-                    tile,
-                    grid,
+                    choices,
                     l3_order,
                     split,
                     bound.latency,
@@ -444,12 +454,12 @@ def _search_pair(search, pair, threshold):
             fewer DRAM bytes than the pair's, which ``OpModel.bound``
             rules out.
     """
-    op, space = search.op, search.op.space
+    op = search.op
     fastest, priced = None, 0
-    for blockings in _pair_blockings(space, search.layer, pair.tile, pair.grid):
+    for choice in pair.choices:
         fitted = None
-        for tiling in _tilings(
-            space, blockings, pair.l3_order, pair.split_batch
+        for tiling in pair.choices.tilings(
+            choice, pair.l3_order, pair.split_batch
         ):
             if fitted is None:
                 fitted = op.fit(tiling)

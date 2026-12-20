@@ -379,44 +379,57 @@ def group_buffers(buffers, kernel_loads, banks, bank_bytes, tails):
         buffer order, and how many merges added cycles.  ``None`` when no
         merge order fits the buffers in the banks.
     """
-    members = {
-        name: (size, slots, tails.get(name, 0)) for name, size, slots in buffers
-    }
-    needed = sum(
-        group_banks((member,), bank_bytes) for member in members.values()
+    members = tuple(
+        (size, slots, tails.get(name, 0)) for name, size, slots in buffers
     )
+    if any(tails.values()):
+        needed = sum(group_banks((member,), bank_bytes) for member in members)
+    else:
+        needed = sum(
+            math.ceil(size / bank_bytes) * slots for size, slots, _ in members
+        )
     if needed <= banks:
         return tuple((name,) for name, _, _ in buffers), 0
     # Every merge order ends above the banks when every grouping does.
     if fewest_banks(_held_by_depth(buffers), bank_bytes) > banks:
         return None
-    loads = tuple(kernel_loads())
+    # Repeated layers and L1 splits can present the same placement
+    # problem. Only the buffers' positions matter to the merge order.
+    order = tuple(name for name, _, _ in buffers)
+    phases = tuple(
+        (load.own, load.runs, tuple(load.beats.get(n, 0.0) for n in order))
+        for load in kernel_loads()
+    )
+    result = _group_indices(members, phases, needed, banks, bank_bytes)
+    if result is None:
+        return None
+    groups, costly = result
+    return tuple(tuple(order[i] for i in group) for group in groups), costly
+
+
+@functools.lru_cache(maxsize=4096)
+def _group_indices(members, phases, needed, banks, bank_bytes):
+    """Run the ordered merges on buffer indices, including read tails."""
     for deepening in (True, False):
-        found = _merged(
-            buffers, members, loads, needed, banks, bank_bytes, deepening
-        )
+        found = _merged(members, phases, needed, banks, bank_bytes, deepening)
         if found is not None:
             return found
     # The last order prices no merge -- one phase, no beats -- so none of
     # its merges is known to be free.
-    unpriced = (PhaseLoad(0.0, 1, {}),)
-    found = _merged(
-        buffers, members, unpriced, needed, banks, bank_bytes, False
-    )
+    found = _merged(members, (), needed, banks, bank_bytes, False)
     if found is None:
         return None
     groups, _ = found
-    return groups, len(buffers) - len(groups)
+    return groups, len(members) - len(groups)
 
 
-def _merged(buffers, members, loads, needed, banks, bank_bytes, deepening):
+def _merged(members, phases, needed, banks, bank_bytes, deepening):
     """Where does ``group_buffers``' merge order end, from each buffer
-    alone needing ``needed`` banks, over the phases ``loads``?
+    alone needing ``needed`` banks, over ``phases``?
 
     Args:
-        buffers: ``group_buffers``'.
-        members: Each buffer's ``group_banks`` member, by name.
-        loads: The ``PhaseLoad`` of each phase the merges are priced on.
+        members: Each buffer's ``group_banks`` member, in buffer order.
+        phases: Own cycles, runs and beats in buffer order for each phase.
         needed: The banks the buffers take alone.
         banks: The usable banks.
         bank_bytes: Bytes of a scratchpad bank.
@@ -427,24 +440,30 @@ def _merged(buffers, members, loads, needed, banks, bank_bytes, deepening):
         ``(groups, costly merges)``, or ``None`` when the order ends above
         ``banks``.
     """
-    order = {name: index for index, (name, _, _) in enumerate(buffers)}
-    own = [load.own for load in loads]
-    runs = [load.runs for load in loads]
+    # Without read tails, every byte of every member fits inside one
+    # slot region. The order only matters when committing a merge.
+    has_tail = any(tail for _, _, tail in members)
+    own = [phase[0] for phase in phases]
+    runs = [phase[1] for phase in phases]
 
     def group(names, size, slots, load):
-        banks_taken = group_banks([members[n] for n in names], bank_bytes)
+        banks_taken = (
+            group_banks([members[n] for n in names], bank_bytes)
+            if has_tail
+            else math.ceil(size / bank_bytes) * slots
+        )
         return _Group(names, size, slots, banks_taken, load)
 
     # Each group keeps the position of its first buffer, so the groups
     # stay in buffer order by it.
     groups = {
         index: group(
-            (name,),
+            (index,),
             size,
             slots,
-            tuple(load.beats.get(name, 0.0) for load in loads),
+            tuple(beats[index] for _, _, beats in phases),
         )
-        for index, (name, size, slots) in enumerate(buffers)
+        for index, (size, slots, _) in enumerate(members)
     }
 
     def candidate(first, second):
@@ -452,9 +471,12 @@ def _merged(buffers, members, loads, needed, banks, bank_bytes, deepening):
         # most banks saved, fewest bytes, first in buffer order; ``None``
         # for a merge not allowed.
         a, b = groups[first], groups[second]
-        names = sorted(a.names + b.names, key=order.get)
-        merged = group_banks([members[n] for n in names], bank_bytes)
         deeper = a if a.slots > b.slots else b
+        if has_tail:
+            names = sorted(a.names + b.names)
+            merged = group_banks([members[n] for n in names], bank_bytes)
+        else:
+            merged = math.ceil((a.size + b.size) / bank_bytes) * deeper.slots
         if not deepening and a.slots != b.slots and merged > deeper.banks:
             return None
         return (merged - a.banks - b.banks, a.size + b.size, first, second)
@@ -497,7 +519,7 @@ def _merged(buffers, members, loads, needed, banks, bank_bytes, deepening):
         cost, lost, first, second = best
         a, b = groups[first], groups.pop(second)
         groups[first] = group(
-            tuple(sorted(a.names + b.names, key=order.get)),
+            tuple(sorted(a.names + b.names)),
             a.size + b.size,
             max(a.slots, b.slots),
             tuple(x + y for x, y in zip(a.load, b.load)),

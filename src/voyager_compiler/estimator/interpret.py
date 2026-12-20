@@ -50,6 +50,7 @@ from voyager_compiler.estimator.cost import (
 )
 from voyager_compiler.estimator.folding import (
     MAX_PERIOD,
+    SCALAR_OPERATORS,
     PeriodFinder,
     Structure,
     busy_unions,
@@ -90,6 +91,7 @@ _SUBVIEW = torch.ops.voyager.subview.default
 _ASYNC_LOAD = torch.ops.voyager.async_load.default
 _ASYNC_WAIT = torch.ops.voyager.async_wait.default
 _INSERT = torch.ops.voyager.insert.default
+_DELINEARIZE = torch.ops.voyager.delinearize_index.default
 
 
 @dataclass
@@ -120,6 +122,25 @@ def _eval(node: Node, env):
     the stand-in for a scalar read off a fake buffer."""
     args = [_resolve(a, env) for a in node.args]
     kwargs = {k: _resolve(v, env) for k, v in node.kwargs.items()}
+    # Plain Python index arithmetic cannot touch a tensor or create a
+    # fake one. Avoid tree flattening and fake-mode entry on each step.
+    if (
+        not kwargs
+        and node.target is _DELINEARIZE
+        and type(args[0]) is int
+        and isinstance(args[1], (list, tuple))
+        and all(type(n) is int for n in args[1])
+    ):
+        return node.target(*args)
+    if not kwargs and node.target in SCALAR_OPERATORS:
+        if all(type(arg) in (int, bool, float) for arg in args):
+            return node.target(*args)
+        if (
+            node.target is operator.getitem
+            and isinstance(args[0], (list, tuple))
+            and type(args[1]) is int
+        ):
+            return args[0][args[1]]
     return run_op(node.target, args, kwargs)
 
 

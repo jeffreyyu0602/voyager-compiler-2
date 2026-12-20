@@ -580,12 +580,28 @@ class Planner(PassPlanner):
         passes = super()._passes(drafts, tile)
         self._refuse_pitched_permutes(drafts, tile)
         made = list(kernel_buffers(passes))
+        # Scalar splitting and both padding checks inspect the same tile.
+        # A split creates new passes, each with its own graph and entries.
+        # Keep this cache local to this tile, before any rewrites for padding.
+        inferred = {}
+
+        def tile_data(kernel_pass):
+            graph = kernel_pass.graph
+            key = (graph, id(kernel_pass.in_specs))
+            if key not in inferred:
+                placeholders = [n for n in graph.nodes if n.op == "placeholder"]
+                entries = dict(zip(placeholders, kernel_pass.in_specs))
+                inferred[key] = (entries, self._tile_values(graph, entries))
+            return inferred[key]
+
         passes = tuple(
             part
             for kernel_pass in passes
-            for part in self._split_scalar_work(kernel_pass, tile, made)
+            for part in self._split_scalar_work(
+                kernel_pass, tile, made, tile_data
+            )
         )
-        passes = self._pad_rows(passes)
+        passes = self._pad_rows(passes, tile_data)
         self._refuse_unfetchable_windows(passes)
         return passes
 
@@ -975,7 +991,7 @@ class Planner(PassPlanner):
                 if run != window.sizes[-1]:
                     raise CannotFuse(f"{read}; {_PITCHED_START_LIMIT}")
 
-    def _pad_rows(self, passes):
+    def _pad_rows(self, passes, tile_data):
         """``passes`` with each buffer a row-padded pass reads or writes
         whole held in rows padded to whole vectors of ``OC_DIMENSION``
         lanes (``_PADDED_ROWS_LIMIT``).
@@ -1011,7 +1027,7 @@ class Planner(PassPlanner):
             if tuple(kernel_pass.units) == VECTOR
             and (
                 any(_row_run(e, lanes) for e in tiles(kernel_pass))
-                or self._broadcasts_rows_in(kernel_pass, lanes)
+                or self._broadcasts_rows_in(kernel_pass, lanes, tile_data)
             )
         }
         padded = {}
@@ -1045,7 +1061,7 @@ class Planner(PassPlanner):
                         not_built=True,
                     )
         for index in sorted(padded_passes):
-            self._check_padded_pass(passes[index], padded, lanes)
+            self._check_padded_pass(passes[index], padded, lanes, tile_data)
         if not padded:
             return passes
 
@@ -1114,15 +1130,13 @@ class Planner(PassPlanner):
             for index, kernel_pass in enumerate(passes)
         )
 
-    def _broadcasts_rows_in(self, kernel_pass, lanes):
+    def _broadcasts_rows_in(self, kernel_pass, lanes, tile_data):
         """Whether an elementwise op of ``kernel_pass`` reads an operand
         broadcast across rows of its tile that a fetch reads right only on
         rows padded to whole vectors of ``lanes`` columns
         (``_repeats_rows_padded``, ``_broadcasts_rows``)."""
         graph = kernel_pass.graph
-        placeholders = [n for n in graph.nodes if n.op == "placeholder"]
-        entry_of = dict(zip(placeholders, kernel_pass.in_specs))
-        values = self._tile_values(graph, entry_of)
+        entry_of, values = tile_data(kernel_pass)
         for node in graph.nodes:
             result = values.get(node)
             if not is_elementwise_node(node) or not isinstance(
@@ -1145,7 +1159,7 @@ class Planner(PassPlanner):
                     return True
         return False
 
-    def _check_padded_pass(self, kernel_pass, padded, lanes):
+    def _check_padded_pass(self, kernel_pass, padded, lanes, tile_data):
         """Check that row-padded pass ``kernel_pass`` (``_pad_rows``)
         computes elementwise on rows of one length and writes no window of
         a buffer outside ``padded``, the buffers ``_pad_rows`` pads, by
@@ -1154,10 +1168,7 @@ class Planner(PassPlanner):
         Raises:
             CannotFuse: It does not (``_PADDED_ROWS_LIMIT``).
         """
-        graph = kernel_pass.graph
-        placeholders = [n for n in graph.nodes if n.op == "placeholder"]
-        entry_of = dict(zip(placeholders, kernel_pass.in_specs))
-        values = self._tile_values(graph, entry_of)
+        entry_of, values = tile_data(kernel_pass)
         runs = set()
         for node, value in values.items():
             # A kernel input passed whole (a dequantize's lookup table) is
@@ -1245,7 +1256,7 @@ class Planner(PassPlanner):
             landed=rows,
         )
 
-    def _split_scalar_work(self, kernel_pass, tile, made):
+    def _split_scalar_work(self, kernel_pass, tile, made, tile_data):
         """``kernel_pass`` as consecutive passes, each a run of its ops
         that are all scalar compute ops (no unit) or all not (the pass's
         units); a view or a result pick joins the run of the value it
@@ -1257,9 +1268,7 @@ class Planner(PassPlanner):
         if tuple(kernel_pass.units) != VECTOR:
             return (kernel_pass,)
         graph = kernel_pass.graph
-        placeholders = [n for n in graph.nodes if n.op == "placeholder"]
-        entry_of = dict(zip(placeholders, kernel_pass.in_specs))
-        values = self._tile_values(graph, entry_of)
+        entry_of, values = tile_data(kernel_pass)
         ops = [n for n in graph.nodes if n.op == "call_function"]
         on_cpu = {}
         for op in ops:
@@ -1299,7 +1308,7 @@ class Planner(PassPlanner):
             env = {}
             inputs = [
                 n
-                for n in placeholders + list(handed)
+                for n in (*entry_of, *handed)
                 if run_of.get(n) != index
                 and any(run_of.get(user) == index for user in n.users)
             ]

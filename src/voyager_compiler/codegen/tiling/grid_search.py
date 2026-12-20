@@ -9,6 +9,7 @@ and ``cost`` prices it.  The candidates at the lowest tier compete, and the
 winner is returned as a ``TileResult``.
 """
 
+import functools
 import itertools
 import logging
 import math
@@ -23,6 +24,21 @@ from voyager_compiler.codegen.tiling.runtime_model import (
 logger = logging.getLogger(__name__)
 
 __all__ = ["grid_lists", "search_grid_kernel"]
+
+
+@functools.lru_cache(maxsize=512)
+def _divisors(extent):
+    """Divisors largest first, shared by all axes of this extent."""
+    if extent < 1:
+        return ()
+    small, large = [], []
+    for size in range(1, math.isqrt(extent) + 1):
+        other, left = divmod(extent, size)
+        if not left:
+            small.append(size)
+            if other != size:
+                large.append(other)
+    return (*large, *reversed(small))
 
 
 def get_valid_tiling(
@@ -81,11 +97,7 @@ def get_valid_tiling(
         if dim in fixed:
             sizes[dim] = [extent]
             continue
-        valid = [
-            s
-            for s in range(extent, 0, -1)
-            if extent % s == 0 and s % multiples[dim] == 0
-        ]
+        valid = [s for s in _divisors(extent) if s % multiples[dim] == 0]
         if not valid:
             logger.warning(
                 f"No valid tiling for dim {dim} (size={extent}, "

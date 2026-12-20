@@ -32,6 +32,7 @@ spanning the skipped time, so the trace stays readable at any trip count.
 Time is in cycles (the trace ``ts``/``dur`` unit is arbitrary).
 """
 
+import itertools
 import json
 from typing import Dict, List, Optional
 
@@ -161,73 +162,87 @@ def _stacked_slices(passes, lane: str, kind: str, parts_of, tracks: dict):
         else:
             tid = track_free[slot][0]
             track_free[slot] = (tid, last)
-        slices.extend(_slice(r, tid, part, ts, end) for ts, end, part in parts)
+        slices.extend((r, tid, part, ts, end) for ts, end, part in parts)
     return slices
 
 
-def perfetto_dict(result: ScheduleResult) -> Dict:
-    """The trace of ``result`` as a Chrome trace dict (module docstring):
-    one track per unit, plus the fill and tail tracks its matrix passes
-    need."""
+def _trace_events(result):
+    """Yield the trace in file order, with all track names first."""
     tracks = dict(_TRACK)
-    events = []
-    # The matrix-class lanes' passes have fill and tail tracks.
     matrix_passes = {lane: [] for lane in MATRIX_LANES}
-    by_eid = {r.eid: r for r in result.records}
+    # Determine the tracks before expanding records into slice dicts.
     for r in result.records:
-        for lane in r.resource:
-            tid = _TID[lane]
-            if lane in MATRIX_LANES and r.kind == "compute":
-                events.append(_slice(r, tid, "steady", r.start, r.end))
-                matrix_passes[lane].append(r)
-                continue
-            if r.rides:
-                events.extend(_riding_slices(r, tid, by_eid.get(r.rides_on)))
-                continue
-            events.append(_slice(r, tid, r.kind, r.start, r.end))
+        if r.kind == "compute":
+            for lane in r.resource:
+                if lane in MATRIX_LANES:
+                    matrix_passes[lane].append(r)
+    stacked = []
     for lane, passes in matrix_passes.items():
-        events.extend(
+        stacked.extend(
             _stacked_slices(passes, lane, "fill", _fill_parts, tracks)
         )
-        events.extend(
+        stacked.extend(
             _stacked_slices(passes, lane, "tail", _tail_parts, tracks)
         )
-    for s in result.skips:
-        events.append(
-            {
-                "name": f"{s.kernel} x{s.repeats} periods folded",
-                "cat": "fold",
-                "ph": "X",
-                "ts": s.start,
-                "dur": s.end - s.start,
-                "pid": 0,
-                "tid": _TID["control"],
-                "args": {
-                    "kernel": s.kernel,
-                    "first_step": s.first_step,
-                    "iterations": s.iterations,
-                    "period": s.period,
-                    "repeats": s.repeats,
-                    "cycles_per_period": s.shift,
-                },
-            }
-        )
-    names = [
-        {
+    for tid, name in tracks.items():
+        yield {
             "name": "thread_name",
             "ph": "M",
             "pid": 0,
             "tid": tid,
             "args": {"name": name},
         }
-        for tid, name in tracks.items()
-    ]
-    return {"traceEvents": names + events, "displayTimeUnit": "ns"}
+    rides = {r.rides_on for r in result.records if r.rides}
+    by_eid = {r.eid: r for r in result.records if r.eid in rides}
+    for r in result.records:
+        for lane in r.resource:
+            tid = _TID[lane]
+            if lane in MATRIX_LANES and r.kind == "compute":
+                yield _slice(r, tid, "steady", r.start, r.end)
+            elif r.rides:
+                yield from _riding_slices(r, tid, by_eid.get(r.rides_on))
+            else:
+                yield _slice(r, tid, r.kind, r.start, r.end)
+    for args in stacked:
+        yield _slice(*args)
+    for s in result.skips:
+        yield {
+            "name": f"{s.kernel} x{s.repeats} periods folded",
+            "cat": "fold",
+            "ph": "X",
+            "ts": s.start,
+            "dur": s.end - s.start,
+            "pid": 0,
+            "tid": _TID["control"],
+            "args": {
+                "kernel": s.kernel,
+                "first_step": s.first_step,
+                "iterations": s.iterations,
+                "period": s.period,
+                "repeats": s.repeats,
+                "cycles_per_period": s.shift,
+            },
+        }
+
+
+def perfetto_dict(result: ScheduleResult) -> Dict:
+    """The trace as a Chrome trace dict, including fill and tail tracks."""
+    return {"traceEvents": list(_trace_events(result)), "displayTimeUnit": "ns"}
 
 
 def write_perfetto(result: ScheduleResult, path: str) -> str:
     """Write the trace JSON to ``path`` (open it in ``chrome://tracing`` or
     ``ui.perfetto.dev``) and return the path."""
     with open(path, "w") as f:
-        json.dump(perfetto_dict(result), f)
+        # The C encoder used by dumps can serialize a whole batch at once.
+        # Keep the default dict and list separators, including between
+        # batches, without constructing the multi-GB trace in memory.
+        f.write('{"traceEvents": [')
+        events = _trace_events(result)
+        separator = ""
+        while batch := list(itertools.islice(events, 1024)):
+            f.write(separator)
+            f.write(json.dumps(batch)[1:-1])
+            separator = ", "
+        f.write('], "displayTimeUnit": "ns"}')
     return path
