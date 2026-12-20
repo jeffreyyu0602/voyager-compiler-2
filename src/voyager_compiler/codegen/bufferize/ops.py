@@ -562,6 +562,16 @@ class _CpuAccesses(TorchFunctionMode):
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
+        # The attention row loops select counter values many times per
+        # dispatch. Plain scalar arguments cannot read a stale tensor.
+        if (
+            func is torch.sym_ite
+            and not kwargs
+            and len(args) == 3
+            and type(args[0]) is bool
+            and type(args[1]) is type(args[2]) is int
+        ):
+            return func(*args)
         if func in _CPU_CONTROL_FLOW:
             args = self._enter_control_flow(func, args)
         elif isinstance(func, HigherOrderOperator):
@@ -571,6 +581,19 @@ class _CpuAccesses(TorchFunctionMode):
                     f"higher-order op whose regions it cannot audit"
                 )
         elif isinstance(func, OpOverload):
+            if func is _SUBVIEW and not kwargs and _plain_subview(args):
+                # Only the source is a tensor. The view reads no bytes,
+                # and its storage already carries the source's stale flag.
+                try:
+                    return func(*args)
+                except RaceCheckError:
+                    raise
+                except Exception as error:
+                    if not self.check.computes and self.check.is_stale(args[0]):
+                        raise UncomputedRead(
+                            f"{func} fails on uncomputed values"
+                        ) from error
+                    raise
             if _names_its_source(func, args, kwargs):
                 # The emitter drops such a copy (``is_nop``) and the sync
                 # pass reads its result as its source's bytes, so the run
@@ -813,6 +836,20 @@ def _subview(
 
 impl(voyager_lib, "subview", "CompositeExplicitAutograd")(_subview)
 torch.library.register_fake("voyager::subview")(_subview)
+_SUBVIEW = torch.ops.voyager.subview.default
+
+
+def _plain_subview(args):
+    """A view with a plain tensor source and integer index lists."""
+    return (
+        len(args) in (4, 5)
+        and type(args[0]) is torch.Tensor
+        and all(
+            type(indices) in (list, tuple)
+            and all(type(i) is int for i in indices)
+            for indices in args[1:]
+        )
+    )
 
 
 voyager_lib.define("insert(Tensor src, Tensor(a!) dst) -> ()")
