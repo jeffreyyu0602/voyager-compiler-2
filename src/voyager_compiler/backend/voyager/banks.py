@@ -368,7 +368,9 @@ def group_buffers(buffers, kernel_loads, banks, bank_bytes, tails):
         buffers: ``(name, bytes of one slot, slots)`` of each buffer, in
             layout order.
         kernel_loads: Returns the ``PhaseLoad`` of each phase of the
-            kernel's sweep; called only when a merge is needed.
+            kernel's sweep, called only when a merge is needed. Pass
+            ``None`` to test only the final, load-independent order. Its
+            success proves a fit for any loads. Its failure is inconclusive.
         banks: The usable banks.
         bank_bytes: Bytes of a scratchpad bank.
         tails: The bytes a fetch reads past each buffer's last slot, by
@@ -396,10 +398,12 @@ def group_buffers(buffers, kernel_loads, banks, bank_bytes, tails):
     # Repeated layers and L1 splits can present the same placement
     # problem. Only the buffers' positions matter to the merge order.
     order = tuple(name for name, _, _ in buffers)
-    phases = tuple(
-        (load.own, load.runs, tuple(load.beats.get(n, 0.0) for n in order))
-        for load in kernel_loads()
-    )
+    phases = None
+    if kernel_loads is not None:
+        phases = tuple(
+            (load.own, load.runs, tuple(load.beats.get(n, 0.0) for n in order))
+            for load in kernel_loads()
+        )
     result = _group_indices(members, phases, needed, banks, bank_bytes)
     if result is None:
         return None
@@ -410,10 +414,13 @@ def group_buffers(buffers, kernel_loads, banks, bank_bytes, tails):
 @functools.lru_cache(maxsize=4096)
 def _group_indices(members, phases, needed, banks, bank_bytes):
     """Run the ordered merges on buffer indices, including read tails."""
-    for deepening in (True, False):
-        found = _merged(members, phases, needed, banks, bank_bytes, deepening)
-        if found is not None:
-            return found
+    if phases is not None:
+        for deepening in (True, False):
+            found = _merged(
+                members, phases, needed, banks, bank_bytes, deepening
+            )
+            if found is not None:
+                return found
     # The last order prices no merge -- one phase, no beats -- so none of
     # its merges is known to be free.
     found = _merged(members, (), needed, banks, bank_bytes, False)

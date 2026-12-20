@@ -73,9 +73,9 @@ from .pricing import (
     runs_per_sweep,
     scratchpad_port_bits,
     second_slot_candidates,
+    swept_transfers,
     tile_bytes,
     tile_parks,
-    swept_transfers,
     transfer_bytes,
     window_load_bytes,
     window_read_tails,
@@ -93,6 +93,7 @@ __all__ = [
     "SCRATCHPAD_LIMIT",
     "VoyagerGrid",
     "buffer_slots",
+    "one_slot_buffers",
     "one_slot_placements",
     "record_writes",
 ]
@@ -190,6 +191,25 @@ def _written_ahead_of_its_store(spec, passes, grid, lag):
     return False
 
 
+def one_slot_buffers(buffers, slots, lag, passes, grid):
+    """The buffers ``one_slot_placements`` may drop to one slot."""
+    return [
+        spec.name
+        for spec in buffers
+        if slots[spec.name] > 1
+        and (
+            isinstance(spec, InputSpec)
+            or (
+                isinstance(spec, OutputSpec)
+                and shared_output(spec) is None
+                and not (
+                    lag and _written_ahead_of_its_store(spec, passes, grid, lag)
+                )
+            )
+        )
+    ]
+
+
 def one_slot_placements(buffers, slots, lag, place, passes, grid, room=None):
     """The placements of a kernel whose buffers do not fit at ``slots``
     with the fewest of its ping-ponged inputs and outputs at one slot: every
@@ -221,21 +241,7 @@ def one_slot_placements(buffers, slots, lag, place, passes, grid, room=None):
         The placements; empty when none fits even with every such buffer
         at one slot.
     """
-    names = [
-        spec.name
-        for spec in buffers
-        if slots[spec.name] > 1
-        and (
-            isinstance(spec, InputSpec)
-            or (
-                isinstance(spec, OutputSpec)
-                and shared_output(spec) is None
-                and not (
-                    lag and _written_ahead_of_its_store(spec, passes, grid, lag)
-                )
-            )
-        )
-    ]
+    names = one_slot_buffers(buffers, slots, lag, passes, grid)
     # One slot each for all of them is the most room the rule gives.
     if not names or place({**slots, **dict.fromkeys(names, 1)}) is None:
         return []

@@ -471,6 +471,17 @@ class OpModel(ABC):
         """
         return Cost(0.0)
 
+    def prefit_pruner(self, tiling):
+        """An optional shortcut for the matrix search, prepared once for
+        the pair containing ``tiling``.
+
+        Return a predicate of (mapping, latency limit) for that pair or
+        ``None`` to fit normally. True guarantees the mapping would fit,
+        price strictly above the limit and record no refusals. The search
+        counts it as priced and may still try other orders of its blocking.
+        """
+        return None
+
     @abstractmethod
     def fit(self, tiling):
         """The :class:`Placement` ``tiling`` takes on chip, or ``None`` when
@@ -478,10 +489,10 @@ class OpModel(ABC):
         the tiling can take instead; the matrix search prices each and keeps
         the cheapest, the earliest on a tie.
 
-        A matrix op's fit is asked once per blocking, and its answer is
-        reused for every L1 and L2 loop order of that blocking.  So it
-        reads the blockings and the DRAM loop order, never the L1 or L2
-        loop orders.
+        The search asks for a matrix op's fit at most once per blocking.
+        It shares that answer across L1 and L2 loop orders, starting with
+        the first order that survives ``prefit_pruner``. The fit may read
+        the blockings and DRAM loop order only.
         """
 
     @abstractmethod

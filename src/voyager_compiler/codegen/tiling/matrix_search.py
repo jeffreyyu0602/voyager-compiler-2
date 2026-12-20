@@ -437,11 +437,11 @@ def _pairs(search):
 def _search_pair(search, pair, threshold):
     """What is the fastest tiling of ``pair``?
 
-    Fits each blocking of the pair once and prices each loop order of those
-    that fit, laid out as the cheapest placement the fit offers; a tiling
-    the model cannot price is left out (``OpModel.price``).  A tiling
-    slower than ``threshold``, or than the pair's fastest so far, is priced
-    only up to that.
+    Fit a blocking once, on its first order that survives the model's
+    optional ``prefit_pruner``. Price each surviving order at its cheapest
+    placement, leaving out tilings the model cannot price (``OpModel.price``).
+    Pricing can stop as soon as the order is known to exceed ``threshold``
+    or the pair's fastest so far.
 
     Returns:
         ``(result, priced)``: the fastest as a ``TileResult``, the first
@@ -456,18 +456,28 @@ def _search_pair(search, pair, threshold):
     """
     op = search.op
     fastest, priced = None, 0
+    prepare = op.prefit_pruner
+    prune = None
     for choice in pair.choices:
         fitted = None
         for tiling in pair.choices.tilings(
             choice, pair.l3_order, pair.split_batch
         ):
-            if fitted is None:
-                fitted = op.fit(tiling)
-                if not fitted:
-                    break
             bound = threshold
             if fastest is not None:
                 bound = min(bound, fastest.cost.latency)
+            if fitted is None:
+                if prepare is not None and bound < math.inf:
+                    prune = prepare(tiling)
+                    prepare = None
+                # A later order can still win. Defer the shared fit until
+                # the first order the model cannot rule out.
+                if prune is not None and prune(tiling, bound):
+                    priced += 1
+                    continue
+                fitted = op.fit(tiling)
+                if not fitted:
+                    break
             cheapest = _cheapest(op, tiling, fitted, bound)
             if cheapest is None:
                 continue

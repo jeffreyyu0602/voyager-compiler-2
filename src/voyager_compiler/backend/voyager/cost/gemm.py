@@ -21,11 +21,12 @@ from voyager_compiler.codegen.node_info import (
     node_dtype_bits,
 )
 from voyager_compiler.codegen.tiling import (
+    INPUT_DIMS,
     NOT_PRICED,
+    PING_PONG_SLOTS,
+    WEIGHT_DIMS,
     CannotFuse,
     Cost,
-    INPUT_DIMS,
-    PING_PONG_SLOTS,
     InputSpec,
     Loop,
     MatrixSpace,
@@ -33,7 +34,6 @@ from voyager_compiler.codegen.tiling import (
     PassTiming,
     Placement,
     ScratchSpec,
-    WEIGHT_DIMS,
     entry_steps,
     guarded_steps,
     kernel_buffers,
@@ -63,6 +63,15 @@ from ..banks import (
     planned_bank_shares,
     slot_layouts,
 )
+from ..units import MATRIX, SPMM, VECTOR_UNIT
+from .grid import (
+    NO_PASS_LIST,
+    SCRATCHPAD_LIMIT,
+    buffer_slots,
+    one_slot_buffers,
+    one_slot_placements,
+    stored_source_slots,
+)
 from .pricing import (
     BANK_SWITCH_CYCLES,
     KERNEL_LAUNCH_OVERHEAD,
@@ -86,10 +95,10 @@ from .pricing import (
     second_slot_candidates,
     strided_bank_walk,
     strided_range_bytes,
-    tile_bytes,
-    tile_parks,
     swept_transfers,
     systolic_skew,
+    tile_bytes,
+    tile_parks,
     transfer_bytes,
     window_load_bytes,
     window_read_tails,
@@ -100,14 +109,6 @@ from .step_program import (
     PassTerms,
     ProgramTimer,
     program_timer,
-)
-from ..units import MATRIX, SPMM, VECTOR_UNIT
-from .grid import (
-    NO_PASS_LIST,
-    SCRATCHPAD_LIMIT,
-    buffer_slots,
-    one_slot_placements,
-    stored_source_slots,
 )
 
 # Output rows the direct path buffers between the array and the scratchpad
@@ -1775,12 +1776,7 @@ class RuntimeCalculator:
         if floor <= bound:
             # _cheapest prices every placement of this mapping in turn.
             # The floor excludes bank layout and switch costs.
-            if self.block_floor_of[0] is not mapping:
-                self.block_floor_of = (
-                    mapping,
-                    self._block_floor(mapping, facts),
-                )
-            floor = max(floor, self.block_floor_of[1])
+            floor = max(floor, self._cached_block_floor(mapping, facts))
         if floor > bound:
             return Cost(floor, dram_bytes)
         timing, vector_passes = self._step(mapping, placement, facts)
@@ -1843,6 +1839,12 @@ class RuntimeCalculator:
                 dma_cycles += copies * dram_cycles(n_bytes, self.config)
         self.floors_of[floor_key] = (dram_bytes, dma_cycles, feeds)
         return dram_bytes, dma_cycles, feeds
+
+    def _cached_block_floor(self, mapping, facts):
+        """Share one order's floor across its pre-fit check and placements."""
+        if self.block_floor_of[0] is not mapping:
+            self.block_floor_of = (mapping, self._block_floor(mapping, facts))
+        return self.block_floor_of[1]
 
     def _block_floor(self, mapping, facts):
         """How many cycles do the array's passes take at least under
@@ -2760,6 +2762,53 @@ class VoyagerGemm(RuntimeCalculator, OpModel):
                 f"{NOT_PRICED}: {refusal.reason}", refusal.not_built
             )
         return Cost(max(dma_cycles, feeds), dram_bytes)
+
+    def prefit_pruner(self, tiling):
+        """Prove a fit once per pair, then check each order against the
+        same latency floors used by ``cost`` before computing bank loads."""
+        # The SpMM scale limit depends on the L1 split.
+        if self.consumes_csr:
+            return None
+        try:
+            facts = self.facts(tiling)
+            if facts.gather is not None:
+                return None
+            slots = facts.slot_choices[0]
+            names = one_slot_buffers(
+                facts.buffers, slots, self.lag, facts.passes, facts.grid
+            )
+            minimum = {**slots, **dict.fromkeys(names, 1)}
+            # If no ordinary choice fits, one_slot_placements tries all
+            # eligible buffers at one slot. The last merge order depends
+            # only on these sizes, depths and read tails. Its placement
+            # is evidence of a fit, never a substitute for the real one.
+            if self._place(None, facts, dict(facts.sizes), minimum) is None:
+                return None
+            # A padded sweep can refuse a price at a different slot count.
+            # Transfers depend on each buffer's own slots only. The other
+            # primary choice changes only scratch tiles, which have no DMA.
+            _, _, feeds = self._floor(tiling, facts, slots)
+            if names:
+                self._floor(tiling, facts, minimum)
+        except CannotFuse:
+            # Let fit and price account for the refusal as usual.
+            return None
+
+        weight_rows = tiling.loop_partitionings[Loop.IC][0]
+
+        def prune(mapping, bound):
+            # In _step_counts the L1 reuse interval divides OX1 * OY1
+            # and each interval costs at least the IC unroll. L2 weight
+            # reuse changes bus traffic separately in that model.
+            blocks = mapping.loop_blockings
+            reuse = blocks[Loop.OX][1] * blocks[Loop.OY][1]
+            if feeds // reuse * weight_rows > bound:
+                return True
+            # Includes the partial-sum traffic, accumulator path and the
+            # weight held across L2 blocks under this particular order.
+            return self._cached_block_floor(mapping, facts) > bound
+
+        return prune
 
     def fit(self, mapping):
         """The placements of ``mapping``'s buffers, the ones its pass list

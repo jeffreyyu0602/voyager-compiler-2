@@ -135,17 +135,32 @@ class PassListChoice(OpModel):
             )
         return min(bounds, key=lambda b: b.latency)
 
+    def _active(self, tiling):
+        if self.quiet and not self._stages(tiling):
+            return self._heard()
+        return self.models
+
+    def prefit_pruner(self, tiling):
+        # Staging is a property of the pair's pass list. Every active
+        # variant must certify both the fit and the price, even a quiet one.
+        checks = []
+        for model in self._active(tiling):
+            check = model.prefit_pruner(tiling)
+            if check is None:
+                return None
+            checks.append(check)
+        return lambda mapping, bound: all(
+            check(mapping, bound) for check in checks
+        )
+
     def fit(self, tiling):
         """Each model's placements of ``tiling``, as ``ChosenPlacement``s;
         in a grid space only the fastest.  ``None`` when none fits.  The
         ``quiet`` models are asked only when the first model's list stages
         a pass (``ScratchSpec.staging_of``): on any other tiling the list
         writing in place is that list."""
-        models = self.models
-        if self.quiet and not self._stages(tiling):
-            models = self._heard()
         chosen = []
-        for index, model in enumerate(models):
+        for index, model in enumerate(self._active(tiling)):
             fitted = model.fit(tiling)
             if fitted is None:
                 continue
