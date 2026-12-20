@@ -27,6 +27,7 @@ from torch.fx import GraphModule
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils._pytree import tree_flatten, tree_map
 
+from voyager_compiler.timing import timed
 from voyager_compiler.backend.trainium import TRN2, TRN3
 from voyager_compiler.cli_args import TARGETS
 from voyager_compiler.codegen import replace_conv2d_with_im2col
@@ -262,9 +263,10 @@ def compile_stages(program: Program, names, dirs, args) -> None:
                 print(f"[replay] program {name}: no recorded kernels")
             else:
                 replay[name] = kernels
-        program.compile(
-            {name: dirs[name]}, replay=replay, **compile_options(args)
-        )
+        with timed(f"compile {name}"):
+            program.compile(
+                {name: dirs[name]}, replay=replay, **compile_options(args)
+            )
     programs = []
     for name in names:
         with open(os.path.join(dirs[name], DECISIONS_FILE)) as f:
@@ -407,32 +409,45 @@ def compile_model(family: Family, quantizer) -> Compiled:
     names = family.selected(args.stage)
     if names == (TRAINING,):
         return compile_training_step(family, quantizer)
-    program = family.program(quantizer, names)
-    program.calibrate(family.calibration(names))
+    with timed("export"):
+        program = family.program(quantizer, names)
+    with timed("calibrate"):
+        program.calibrate(family.calibration(names))
     program.eval()
     # The last stage compiles over the state the stages before it leave,
     # as it runs: a decode over the prompt's cache.
     for tensor in program.state().values():
         tensor.zero_()
-    for name in names[:-1]:
-        stage = program.stages[name]
-        program.run(name, *stage.args, **(stage.kwargs or {}))
-    program.convert()
+    with timed("run earlier stages"):
+        for name in names[:-1]:
+            stage = program.stages[name]
+            program.run(name, *stage.args, **(stage.kwargs or {}))
+    with timed("convert"):
+        program.convert()
     reference = transformed = gradings = None
     if args.debug:
         written = written_state(program)
-        with preserved(program.state().values()), rounded_once_kernels():
+        with (
+            timed("debug: reference run"),
+            preserved(program.state().values()),
+            rounded_once_kernels(),
+        ):
             reference = run_programs(program, names)
         gradings = {
             name: output_grading(program.graphs[name]) for name in names
         }
-    program.transform(**transform_options(args))
+    with timed("transform"):
+        program.transform(**transform_options(args))
     # Taken after the transform, which may add state (a split cache's
     # residual).
     state = program.state()
     if args.debug:
         lost = lost_writes(written, program)
-        with preserved(state.values()), rounded_once_kernels():
+        with (
+            timed("debug: transformed run"),
+            preserved(state.values()),
+            rounded_once_kernels(),
+        ):
             transformed = run_programs(program, names)
     dirs = output_dirs(args.model_output_dir, names, args.stage)
     with preserved(state.values()):
@@ -450,6 +465,7 @@ def compile_model(family: Family, quantizer) -> Compiled:
         compiled.transformed = transformed
         compiled.lost_writes = lost
         with (
+            timed("debug: compiled run"),
             preserved(state.values()),
             single_cpu_thread(),
             rounded_once_kernels(),
@@ -494,13 +510,17 @@ def compile_training_step(family: Family, quantizer) -> Compiled:
     compiled program's results differ from the reference.
     """
     args = family.args
-    program = family.program(quantizer, (TRAINING,))
-    program.calibrate(family.calibration((TRAINING,)))
-    program.convert(optimizer=OPTIMIZER)
+    with timed("export"):
+        program = family.program(quantizer, (TRAINING,))
+    with timed("calibrate"):
+        program.calibrate(family.calibration((TRAINING,)))
+    with timed("convert"):
+        program.convert(optimizer=OPTIMIZER)
     names = (GRADIENT, UPDATE)
     reference = gradings = None
     if args.debug:
-        reference = _run_training(program)
+        with timed("debug: reference run"):
+            reference = _run_training(program)
         # A training run's lists are each stage's floating inputs, then its
         # floating outputs, not the graph's outputs: each is graded as its
         # tensor dtype, at the stage's limit.
@@ -510,8 +530,12 @@ def compile_training_step(family: Family, quantizer) -> Compiled:
             )
             for name in names
         }
-    program.transform(**transform_options(args))
-    transformed = _run_training(program) if args.debug else None
+    with timed("transform"):
+        program.transform(**transform_options(args))
+    transformed = None
+    if args.debug:
+        with timed("debug: transformed run"):
+            transformed = _run_training(program)
     dirs = output_dirs(args.model_output_dir, names, args.stage)
     # A compile that runs the stages (a tensor dump, a recorded step)
     # updates the model's own parameters and state: put them back.
@@ -525,6 +549,6 @@ def compile_training_step(family: Family, quantizer) -> Compiled:
     compiled.kernels = _kernel_checks(program, names)
     family.after_compile(compiled)
     if args.debug:
-        with single_cpu_thread():
+        with timed("debug: compiled run"), single_cpu_thread():
             compiled.lowered = _run_training(program)
     return compiled

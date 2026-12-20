@@ -26,6 +26,7 @@ from voyager_compiler import (
     add_quantization_args,
     get_default_quantizer,
 )
+from voyager_compiler.timing import timed
 from voyager_compiler.backend.trainium import LAYOUT
 from voyager_compiler.codegen.bufferize import (
     BEYOND_LIMIT,
@@ -443,10 +444,12 @@ def main(argv=None):
     )
     if args.no_matmul_quantization:
         quantizer.set_object_type(torch.ops.aten.matmul.default, None)
-    compiled = compile_model(family(args, config), quantizer)
+    with timed("compile_model"):
+        compiled = compile_model(family(args, config), quantizer)
 
     if args.report:
-        print_reports(compiled, args, config)
+        with timed("report"):
+            print_reports(compiled, args, config)
 
     if compiled.lowered is None:
         print("Skipping output verification (pass --debug to run it)")

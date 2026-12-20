@@ -16,6 +16,7 @@ import torch
 from torch.fx import GraphModule
 from torch.utils._pytree import tree_flatten
 
+from voyager_compiler.timing import print_tally, timed
 from voyager_compiler.codegen import (
     clamp_slice_ends,
     decompose_unsupported_ops,
@@ -407,14 +408,17 @@ def compile(
         # The graph runs on real values: its deferred constants are
         # computed now rather than before the emitter.
         install_constants(model)
-        check.before_fusion(model)
+        with timed("debug: kernel check before fusion"):
+            check.before_fusion(model)
     keys = member_keys(model.graph)
-    fusion = fuse_kernels(model, tiler, benchmark_fusion, stored, replay)
+    with timed("fusion"):
+        fusion = fuse_kernels(model, tiler, benchmark_fusion, stored, replay)
     if check is not None:
         # Graded before the grouped run, so the two runs' values are
         # never held together.
         install_constants(model)
-        check.after_fusion(model, fusion.stands_for)
+        with timed("debug: kernel check after fusion"):
+            check.after_fusion(model, fusion.stands_for)
     # Taken now, while every kernel still carries its ``TileResult``.
     kernels = kernel_table(model, fusion, config.frequency)
     table = {"kernels": kernels}
@@ -440,21 +444,26 @@ def compile(
             passes_text(model, tiler.model.internal_passes),
         )
     if check is not None:
-        check.after_tiling(model)
-    bufferize_graph(model, config, check)
+        with timed("debug: kernel check after tiling"):
+            check.after_tiling(model)
+    with timed("bufferize"):
+        bufferize_graph(model, config, check)
+    print_tally("build")
+    print_tally("debug: kernel check")
     if check is not None:
         check.release()
         model.meta["kernel_values"] = check.values
     # What follows is the target's own: Voyager's memory plan, sync and IR,
     # or Trainium's NKI.
-    return backend.emit(
-        model,
-        config,
-        flatten_args,
-        output_dir,
-        install_constants=install_constants,
-        planned=planned,
-        stored=stored,
-        dump_tensors=dump_tensors,
-        check_sync=check_sync,
-    )
+    with timed("emit"):
+        return backend.emit(
+            model,
+            config,
+            flatten_args,
+            output_dir,
+            install_constants=install_constants,
+            planned=planned,
+            stored=stored,
+            dump_tensors=dump_tensors,
+            check_sync=check_sync,
+        )

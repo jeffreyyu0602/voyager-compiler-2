@@ -46,6 +46,7 @@ from torch._higher_order_ops.base_hop import (
 from torch._ops import HigherOrderOperator, OpOverload
 from torch.library import Library, impl
 from torch.overrides import TorchFunctionMode
+from torch.utils._pytree import tree_flatten, tree_map_only
 
 from voyager_compiler.codegen.node_info import inverse_permutation
 from voyager_compiler.codegen.tiling import MemoryLevel
@@ -144,6 +145,18 @@ def _alloc_fake(
 # soc/firmware/common/host_request.h), so its write leaves nothing pending
 # on the memory it overwrites.  A datapath op outside a commit is not done
 # by then, but it posts nothing, so nothing could wait for it either.
+#
+# The audit needs which memory each access touches and when, not what it
+# holds, so a check may skip the commits' computation (``computes`` false):
+# a commit's accesses, waits and post stay, and its region runs only the
+# first time it meets operands of their shapes, where whatever fails on
+# shapes fails.  A storage a skipped region wrote is stale, and so is every
+# one an op outside a commit writes or returns when it takes a stale one.
+# The values the CPU reads -- a scalar read, a shape only values decide, a
+# control-flow predicate -- decide what runs next, so reading them from a
+# stale storage, or an op failing on stale contents, stops the run
+# (``UncomputedRead``); until then it is the run that computes, access for
+# access.
 # ---------------------------------------------------------------------------
 class ByteRanges:
     """Disjoint byte ranges of one storage, sorted by start, each with its
@@ -196,15 +209,26 @@ class ByteRanges:
         del self.ends_and_entries[start]
 
 
+class UncomputedRead(Exception):
+    """A run that skips the commits' computation reached a value it did not
+    compute: the run that computes may go on differently."""
+
+
+class RaceCheckError(AssertionError):
+    """A verdict of the race check or the counter oracle: an access no wait
+    covers, a wait that does not hold, or a counter left unwaited."""
+
+
 class RaceCheck:
-    def __init__(self, preserved=()):
+    def __init__(self, preserved=(), computes=True):
         # Storage -> [its storage, the copy saved before the run's first
         # write into it, or None]: what ``close`` puts back.
         self.preserved = {
             t.untyped_storage().data_ptr(): [t.untyped_storage(), None]
             for t in preserved
         }
-        # A counter is named by its key and its resets so far.  Counter ->
+        # A counter is named by its key and its resets and ends so far
+        # (``generation``).  Counter ->
         # the highest count the CPU knows posted.
         self.cpu = {}
         # Counter -> {count: {counter: count}}: what is known posted once
@@ -218,14 +242,32 @@ class RaceCheck:
         self.finalizers = []
         self.seq = 0  # dispatches and copies issued so far
         self.kind = {}  # seq -> "a commit" / "an async_load" ...
-        # Per counter key: its resets so far, and the highest count posted
-        # on it since the last.  A reset closes what posted before it.
+        # Per counter key: its resets and ends so far, and the highest
+        # count posted on it since the last.  A reset or an end closes what
+        # posted before it, so a later counter at its address starts afresh.
         self.generation = {}
         self.posted = {}
+        # The keys of the live counters, in the order the run met them, and
+        # what each counter that ended with posts the CPU never learnt
+        # reports (``_end``).
+        self.counters = {}
+        self.unwaited = []
+        # Whether a commit runs its region; when not, the storages whose
+        # contents may differ from the run that does.
+        self.computes = computes
+        self.stale = set()
+        # Each (region, its operands' shapes and scalars) a commit ran.
+        self.regions_run = set()
 
-    @staticmethod
-    def key(counter):
-        return counter.untyped_storage().data_ptr()
+    def key(self, counter):
+        """The key of ``counter``'s state, which ends with its storage
+        (``_end``)."""
+        storage = counter.untyped_storage()
+        key = storage.data_ptr()
+        if key not in self.counters:
+            self.counters[key] = None
+            self.finalizers.append(weakref.finalize(storage, self._end, key))
+        return key
 
     @staticmethod
     def span(t):
@@ -325,6 +367,7 @@ class RaceCheck:
         writer (RAW, WAW) and, for a write, every reader since, on any unit
         (WAR).  A copy on counter ``stream`` is ordered behind the earlier
         copies on it: copies on one counter land in issue order."""
+        self.raise_unwaited()
         if not t.is_contiguous():
             return
         for writer, readers in self._overlapping(t):
@@ -338,7 +381,7 @@ class RaceCheck:
                 ):
                     continue
                 verb = "wrote" if producer is writer else "read"
-                raise AssertionError(
+                raise RaceCheckError(
                     f"race check: {what} accesses memory "
                     f"{self.kind[producer[0]]} #{producer[0]} {verb}, with "
                     f"no wait on its counter reaching {producer[2]}"
@@ -362,6 +405,39 @@ class RaceCheck:
             else:
                 entry[1].append(producer)
 
+    def ran_before(self, region, operands) -> bool:
+        """Has a commit run ``region`` on operands of these shapes, strides,
+        dtypes and scalar values before?  Records that it now has."""
+        key = (
+            id(region),
+            tuple(
+                (
+                    (o.shape, o.stride(), o.dtype)
+                    if isinstance(o, torch.Tensor)
+                    else o
+                )
+                for o in operands
+            ),
+        )
+        seen = key in self.regions_run
+        self.regions_run.add(key)
+        return seen
+
+    def is_stale(self, t):
+        return t.untyped_storage().data_ptr() in self.stale
+
+    def mark_stale(self, t):
+        """The storage ``t`` views may hold other contents than in the run
+        that computes, until it is freed."""
+        storage = t.untyped_storage()
+        key = storage.data_ptr()
+        if key in self.stale:
+            return
+        self.stale.add(key)
+        self.finalizers.append(
+            weakref.finalize(storage, self.stale.discard, key)
+        )
+
     def before_write(self, t):
         """Save the storage ``t`` views, if it is preserved and not saved
         yet, before the run first writes into it."""
@@ -379,18 +455,56 @@ class RaceCheck:
             finalizer.detach()
 
     def reset(self, counter):
-        """A counter reset: whatever counted on it -- on this storage,
-        which a later counter may reuse -- must have been waited at its
-        final count (every kernel ends quiescent); it then closes them."""
+        """A counter reset: whatever counted on it must have been waited at
+        its final count (every kernel ends quiescent); it then closes
+        them."""
         key = self.key(counter)
-        name = self._counter(key)
         final = max(int(counter.item()), self.posted.get(key, 0))
-        known = self.cpu.get(name, 0)
+        unwaited = self._unwaited(key, final, "is reset")
+        if unwaited is not None:
+            raise RaceCheckError(unwaited)
+        self._close(key)
+
+    def _end(self, key):
+        """The counter at ``key`` is freed: like a reset, it must have been
+        waited at its final count, which ``raise_unwaited`` reports, and it
+        closes what counted on it."""
+        self.counters.pop(key, None)
+        unwaited = self._unwaited(key, self.posted.get(key, 0), "ends")
+        if unwaited is not None:
+            self.unwaited.append(unwaited)
+        self._close(key)
+
+    def raise_unwaited(self):
+        """Raise for the first counter that ended with posts the CPU never
+        learnt (``_end``)."""
+        if self.unwaited:
+            raise RaceCheckError(self.unwaited[0])
+
+    def finish(self):
+        """The run is over: a counter still alive ends too, and the first
+        that ended unwaited raises (``raise_unwaited``)."""
+        for key in list(self.counters):
+            unwaited = self._unwaited(key, self.posted.get(key, 0), "ends")
+            if unwaited is not None:
+                self.unwaited.append(unwaited)
+        self.raise_unwaited()
+
+    def _unwaited(self, key, final, event):
+        """The report on the counter at ``key``, at count ``final``, if the
+        CPU does not know all its posts when it ``event``; else ``None``."""
+        known = self.cpu.get(self._counter(key), 0)
         if final and known < final:
-            raise AssertionError(
-                f"race check: a counter that reached {final} is reset with "
+            return (
+                f"race check: a counter that reached {final} {event} with "
                 f"the CPU knowing it posted only up to {known}"
             )
+        return None
+
+    def _close(self, key):
+        """Forget what counted on the counter at ``key``: what posted on it
+        before is closed (``covered``)."""
+        name = self._counter(key)
         self.cpu.pop(name, None)
         self.history.pop(name, None)
         self.posted.pop(key, None)
@@ -399,11 +513,12 @@ class RaceCheck:
 
 _race_check: Optional[RaceCheck] = None
 
-# The control flow the CPU runs: each op's position of its predicate (or
-# ``None``) and of the regions it calls, which run on the CPU too.
+# The control flow the CPU runs: each op's position of its predicate
+# operand, of the region returning its predicate (``None``: none), and of
+# the regions it calls, which run on the CPU too.
 _CPU_CONTROL_FLOW = {
-    torch.ops.higher_order.while_loop: (None, (0, 1)),
-    torch.ops.higher_order.cond: (0, (1, 2)),
+    torch.ops.higher_order.while_loop: (None, 0, (0, 1)),
+    torch.ops.higher_order.cond: (0, None, (1, 2)),
 }
 
 
@@ -437,7 +552,8 @@ class _CpuAccesses(TorchFunctionMode):
     ``async_load``, ``async_store`` and ``async_wait`` audit themselves,
     and so does a counter's reset (``zeros`` of a 0-d counter).  A copy the
     accelerator never makes (``_names_its_source``) is no access: its
-    result is its source.
+    result is its source.  When the check skips the commits' computation,
+    the mode also tracks which storages are stale (``_run_uncomputed``).
     """
 
     def __init__(self, check: RaceCheck):
@@ -460,53 +576,154 @@ class _CpuAccesses(TorchFunctionMode):
                 # pass reads its result as its source's bytes, so the run
                 # does too: no CPU access, and its readers read the source.
                 return torch.ops.aten.alias.default(args[0])
-            self._audit(func, args, kwargs)
+            accesses = _schema_accesses(func, args, kwargs)
+            self._audit(func, args, accesses)
+            if not self.check.computes:
+                return self._run_uncomputed(func, args, kwargs, accesses)
+        elif not self.check.computes:
+            # Neither a schema nor a region says what it reads.
+            tensors = tree_flatten((args, kwargs))[0]
+            self._read_values(str(func), tensors)
         return func(*args, **kwargs)
 
     def _enter_control_flow(self, func, args):
         """``args`` of control flow ``func`` with each region it calls
         wrapped to run with this mode active, after auditing a tensor
-        predicate as a CPU read."""
-        predicate, regions = _CPU_CONTROL_FLOW[func]
+        predicate as a CPU read; its predicate, an operand or a region's
+        result, is a value the CPU reads (``_read_values``)."""
+        predicate, deciding, regions = _CPU_CONTROL_FLOW[func]
+        what = f"the {func.name()} predicate"
         if predicate is not None and isinstance(args[predicate], torch.Tensor):
-            self.check.cpu_access(
-                f"the {func.name()} predicate", args[predicate], False
-            )
+            self.check.cpu_access(what, args[predicate], False)
+            self._read_values(what, [args[predicate]])
         args = list(args)
         for position in regions:
             region = args[position]
 
-            def audited(*operands, region=region):
+            def audited(*operands, region=region, decides=position == deciding):
                 with self:
-                    return region(*operands)
+                    result = region(*operands)
+                if decides:
+                    self._read_values(what, [result])
+                return result
 
             args[position] = audited
         return tuple(args)
 
-    def _audit(self, op: OpOverload, args, kwargs) -> None:
-        """Audit the tensors ``op`` reads and writes, issued outside a
-        commit, as accesses ordered by the CPU's waits."""
+    def _audit(self, op: OpOverload, args, accesses) -> None:
+        """Audit ``accesses`` (``_schema_accesses``), what ``op`` issued
+        outside a commit touches, as accesses ordered by the CPU's waits."""
         if op in (*COPY_OPS, torch.ops.voyager.async_wait.default):
             return
         if op is torch.ops.voyager.zeros.default and args[0].dim() == 0:
             return
-        arguments = op._schema.arguments
-        bound = list(zip(arguments, args))
-        bound += [(a, kwargs[a.name]) for a in arguments if a.name in kwargs]
-        for argument, value in bound:
-            alias = argument.alias_info
-            if alias is not None and not alias.is_write:
-                continue
-            values = value if isinstance(value, (list, tuple)) else [value]
-            for t in values:
-                if isinstance(t, torch.Tensor):
-                    self.check.cpu_access(
-                        f"{op} outside a commit", t, alias is not None
-                    )
+        for t, write in accesses:
+            self.check.cpu_access(f"{op} outside a commit", t, write)
+
+    def _read_values(self, what, values) -> None:
+        """The CPU reads the contents of each tensor in ``values`` to decide
+        what runs next.
+
+        Raises:
+            UncomputedRead: One of them is stale.
+        """
+        if self.check.computes:
+            return
+        for t in values:
+            if isinstance(t, torch.Tensor) and self.check.is_stale(t):
+                raise UncomputedRead(f"{what} reads an uncomputed tensor")
+
+    def _run_uncomputed(self, op: OpOverload, args, kwargs, accesses):
+        """Run ``op`` in a check that skips the commits' computation: when
+        any tensor it takes is stale -- one it reads or writes
+        (``accesses``: ``_schema_accesses``), or one it aliases, which a
+        view that copies reads too -- every tensor it writes or returns is
+        stale.
+
+        Raises:
+            UncomputedRead: ``op`` reads a stale tensor and its result's
+                shape is not the one its meta kernel gives from shapes
+                alone, or ``op`` returns a number or fails on stale values.
+        """
+        tensors = [
+            t
+            for t in tree_flatten((args, kwargs))[0]
+            if isinstance(t, torch.Tensor)
+        ]
+        if not any(self.check.is_stale(t) for t in tensors):
+            return op(*args, **kwargs)
+        reads_stale = any(self.check.is_stale(t) for t, _ in accesses)
+        shapes = None
+        if reads_stale and op._schema.returns:
+            # Run first on shapes: an op whose result's shape needs the
+            # values (``nonzero``, a ``repeat_interleave`` count, an
+            # ``.item()``) cannot run there.
+            shapes = _meta_shapes(op, args, kwargs)
+            if shapes is None:
+                raise UncomputedRead(f"{op} shapes its result by values")
+        try:
+            result = op(*args, **kwargs)
+        except RaceCheckError:
+            raise
+        except Exception as error:
+            raise UncomputedRead(f"{op} fails on uncomputed values") from error
+        results = tree_flatten(result)[0]
+        if any(isinstance(r, (bool, int, float)) for r in results):
+            raise UncomputedRead(f"{op} reads a number from uncomputed values")
+        if shapes is not None and shapes != _shapes(results):
+            raise UncomputedRead(f"{op} shapes its result by values")
+        written = [t for t, write in accesses if write]
+        for t in [*written, *results]:
+            if isinstance(t, torch.Tensor):
+                self.check.mark_stale(t)
+        return result
+
+
+def _shapes(values) -> list:
+    """The shape of each tensor in ``values`` (a flat list)."""
+    return [v.shape for v in values if isinstance(v, torch.Tensor)]
+
+
+def _meta_shapes(op: OpOverload, args, kwargs) -> Optional[list]:
+    """The shapes of ``op``'s result tensors, run on meta tensors, which
+    hold no values; ``None`` when it cannot run there."""
+    meta_args, meta_kwargs = tree_map_only(
+        torch.Tensor,
+        lambda t: torch.empty_strided(
+            t.shape, t.stride(), dtype=t.dtype, device="meta"
+        ),
+        (args, kwargs),
+    )
+    try:
+        result = op(*meta_args, **meta_kwargs)
+    except Exception:
+        return None
+    return _shapes(tree_flatten(result)[0])
+
+
+def _schema_accesses(op: OpOverload, args, kwargs):
+    """``[(tensor, writes)]``, the tensors ``op(*args, **kwargs)`` touches
+    as its schema says: one it mutates (``Tensor(a!)``) is written, one it
+    only aliases (a view's source) is not touched, every other is read."""
+    arguments = op._schema.arguments
+    bound = list(zip(arguments, args))
+    bound += [(a, kwargs[a.name]) for a in arguments if a.name in kwargs]
+    accesses = []
+    for argument, value in bound:
+        alias = argument.alias_info
+        if alias is not None and not alias.is_write:
+            continue
+        values = value if isinstance(value, (list, tuple)) else [value]
+        accesses += [
+            (t, alias is not None)
+            for t in values
+            if isinstance(t, torch.Tensor)
+        ]
+    return accesses
 
 
 @contextmanager
-def race_check(preserved=()):
+def race_check(preserved=(), *, computes):
     """Audit every dispatch, copy, op outside a commit and counter reset
     run in this scope (``RaceCheck``); raise on the first access not
     covered by a wait.
@@ -514,13 +731,17 @@ def race_check(preserved=()):
     Args:
         preserved: Tensors the scope leaves as it found them: the storage
             of each is saved before its first write and put back on exit.
+        computes: Run each commit's region.  When false, a commit only
+            audits and posts, and the scope raises ``UncomputedRead`` where
+            the CPU reads a value no commit computed.
     """
     global _race_check
-    check = RaceCheck(preserved)
+    check = RaceCheck(preserved, computes)
     prev, _race_check = _race_check, check
     try:
         with _CpuAccesses(check):
             yield
+        check.finish()
     finally:
         _race_check = prev
         check.close()
@@ -914,7 +1135,7 @@ def _check_wait(counter: torch.Tensor, threshold, what: str) -> None:
         return
     reached = int(counter.item())
     if reached < int(threshold):
-        raise AssertionError(
+        raise RaceCheckError(
             f"{what} waits for a counter at {reached} to reach {threshold}"
         )
 
@@ -1077,7 +1298,26 @@ class AsyncOp(BaseHOP):
                 _race_check.access(name, t, write, waits)
                 if write:
                     _race_check.before_write(t)
-        out = subgraph(*operands)
+        # A check that skips the computation skips a region that returns
+        # nothing, as it only writes its operands, once it has run on
+        # operands of the same shapes: whatever fails on shapes alone fails
+        # there.  A region run on a stale operand writes stale values.
+        skipped = stale_operands = False
+        if audited and not _race_check.computes:
+            stale_operands = any(
+                isinstance(o, torch.Tensor) and _race_check.is_stale(o)
+                for o in operands
+            )
+            seen = _race_check.ran_before(subgraph, operands)
+            skipped = seen and not subgraph.graph.output_node().args[0]
+        try:
+            out = () if skipped else subgraph(*operands)
+        except Exception as error:
+            if stale_operands:
+                raise UncomputedRead(
+                    "a commit's region fails on uncomputed values"
+                ) from error
+            raise
         if post is not None:
             post.add_(1)
         if audited:
@@ -1092,6 +1332,8 @@ class AsyncOp(BaseHOP):
                 producer = rc.producer(post, rc.key(post), waits)
             for t, write in accesses:
                 rc.record(t, write, producer)
+                if write and (skipped or stale_operands):
+                    rc.mark_stale(t)
         return out
 
 
