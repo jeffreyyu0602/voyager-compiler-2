@@ -98,12 +98,13 @@ It writes:
 | `resnet18.svg` | The compute graph |
 | `tensor_files/` | Every tensor's values (only with `--dump_tensors`) |
 
-### Host BF16 matrix products
+### Host BF16 matrix products and convolutions
 
 For Voyager, `--host_bf16_matmul auto` (the default) uses FP32 for dense
-BF16 CPU matrix products on x86-64 and AArch64 hosts without native BF16.
-Each product is rounded back to BF16. Use `--host_bf16_matmul fp32` to
-force this path or `--host_bf16_matmul bf16` for stock PyTorch behavior.
+BF16 CPU matrix products and forward convolutions on x86-64 and AArch64
+hosts without native BF16. Convolution includes the optional BF16 bias.
+Each result is rounded back to BF16. Use `--host_bf16_matmul fp32` to force
+this path or `--host_bf16_matmul bf16` for stock PyTorch behavior.
 
 This setting applies during model setup, calibration, stage execution and
 tensor dumping. It leaves target dtypes and the FP64 verification kernels
