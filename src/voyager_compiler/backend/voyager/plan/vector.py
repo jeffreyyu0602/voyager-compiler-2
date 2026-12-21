@@ -98,6 +98,41 @@ _REGIONS = {
     "rms_norm": (("mean_square",), ()),
 }
 
+# Composite quantization ops can run many meta operations to infer one
+# tile. Only reuse metadata for these functional, shape-driven overloads.
+_TILE_META_OPS = {
+    "quantized_ops::calculate_mx_qparam",
+    "quantized_ops::quantize",
+    "quantized_ops::dequantize",
+    "quantized_ops::quantize_mx",
+    "quantized_ops::dequantize_mx",
+    "quantized_ops::quantize_mx_transpose",
+    "quantized_ops::linear_mx",
+    "quantized_ops::matmul_mx",
+}
+
+
+def _tile_arg(value):
+    """The metadata of a plain meta tensor or a typed constant argument."""
+    if type(value) is torch.Tensor:
+        if (
+            value.is_meta
+            and value.layout == torch.strided
+            and not value.requires_grad
+            and not value.is_conj()
+            and not value.is_neg()
+            and not value.storage_offset()
+        ):
+            return value.shape, value.stride(), value.dtype
+    elif type(value) in (bool, int, float, str, torch.dtype, type(None)):
+        return type(value), value
+    elif isinstance(value, (tuple, list)) and all(
+        type(i) is int for i in value
+    ):
+        return type(value), tuple(value)
+    return None
+
+
 _MUL = torch.ops.aten.mul.Tensor
 _SUM = torch.ops.aten.sum.dim_IntList
 _VIEW = torch.ops.aten.view.default
@@ -567,6 +602,10 @@ class Planner(PassPlanner):
     # The shared builder runs a pass on some grid steps alone
     # (``bufferize.pipeline``), its inputs loaded on those steps alone.
     reads_moving_windows = True
+
+    def __init__(self, kernel, config):
+        super().__init__(kernel, config)
+        self._tile_metadata = {}
 
     def _passes(self, drafts, tile):
         """The shared ``_passes``, each cat's pieces from outside the
@@ -1346,6 +1385,31 @@ class Planner(PassPlanner):
             )
         return tuple(parts)
 
+    def _quantized_tile(self, target, args, kwargs):
+        """Reuse just output metadata within this planner. Different orders
+        and passes still build their own graph, guards and buffers."""
+        signature = tuple(_tile_arg(v) for v in (*args, *kwargs.values()))
+        if None in signature:
+            return target(*args, **kwargs)
+        key = target, tuple(kwargs), signature, torch.get_default_dtype()
+        known = self._tile_metadata.get(key)
+        if known is not None:
+            packed, specs = known
+            outputs = tuple(
+                torch.empty_strided(shape, stride, dtype=dtype, device="meta")
+                for shape, stride, dtype in specs
+            )
+            return outputs if packed else outputs[0]
+
+        result = target(*args, **kwargs)
+        packed = type(result) is tuple
+        outputs = result if packed else (result,)
+        if all(type(v) is torch.Tensor for v in outputs):
+            specs = tuple(_tile_arg(v) for v in outputs)
+            if None not in specs:
+                self._tile_metadata[key] = packed, specs
+        return result
+
     def _tile_values(self, graph, entry_of):
         """What each node of a pass's ``graph`` computes on one tile, as a
         meta tensor: its placeholders hold their entries' tiles
@@ -1386,7 +1450,14 @@ class Planner(PassPlanner):
                     if node.target is _VIEW
                     else node.target
                 )
-                values[node] = target(*args, **kwargs)
+                if (
+                    returns is not None
+                    and returns.name in _TILE_META_OPS
+                    and not returns.overload_name
+                ):
+                    values[node] = self._quantized_tile(target, args, kwargs)
+                else:
+                    values[node] = target(*args, **kwargs)
         return values
 
     def _handed_tile(self, op, value, tile, made):
