@@ -26,7 +26,6 @@ from voyager_compiler import (
     add_quantization_args,
     get_default_quantizer,
 )
-from voyager_compiler.timing import timed
 from voyager_compiler.backend.trainium import LAYOUT
 from voyager_compiler.codegen.bufferize import (
     BEYOND_LIMIT,
@@ -44,6 +43,8 @@ from voyager_compiler.estimator import (
     load_calibration,
     report,
 )
+from voyager_compiler.host_matmul import host_matmuls
+from voyager_compiler.timing import timed
 
 logger = logging.getLogger()
 
@@ -113,6 +114,17 @@ def make_parser():
         "--dump_tensors",
         action="store_true",
         help="Whether to save intermediate outputs for verification.",
+    )
+    parser.add_argument(
+        "--host_bf16_matmul",
+        choices=("auto", "fp32", "bf16"),
+        default="auto",
+        help=(
+            "Voyager CPU execution of BF16 matrix products. Auto uses FP32 "
+            "on CPUs without native BF16. Choose fp32 to force widening or "
+            "bf16 for stock PyTorch. FP32 can change calibration and dumped "
+            "values. Target dtypes stay unchanged."
+        ),
     )
     parser.add_argument(
         "--debug",
@@ -444,7 +456,10 @@ def main(argv=None):
     )
     if args.no_matmul_quantization:
         quantizer.set_object_type(torch.ops.aten.matmul.default, None)
-    with timed("compile_model"):
+    with (
+        timed("compile_model"),
+        host_matmuls(args.target, args.host_bf16_matmul),
+    ):
         compiled = compile_model(family(args, config), quantizer)
 
     if args.report:
