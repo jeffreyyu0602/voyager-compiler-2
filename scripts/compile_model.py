@@ -120,10 +120,10 @@ def make_parser():
         choices=("auto", "fp32", "bf16"),
         default="auto",
         help=(
-            "Voyager CPU execution of BF16 matrix products. Auto uses FP32 "
-            "on CPUs without native BF16. Choose fp32 to force widening or "
-            "bf16 for stock PyTorch. FP32 can change calibration and dumped "
-            "values. Target dtypes stay unchanged."
+            "Voyager CPU execution of BF16 matrix products and convolutions. "
+            "Auto uses FP32 on CPUs without native BF16. Choose fp32 to force "
+            "widening or bf16 for stock PyTorch. FP32 can change calibration "
+            "and dumped values. Target dtypes stay unchanged."
         ),
     )
     parser.add_argument(
