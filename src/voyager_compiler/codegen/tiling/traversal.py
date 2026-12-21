@@ -502,6 +502,35 @@ def guarded_steps(guards, grid):
     else:
         return math.prod(size for d, size in enumerate(grid) if d not in fixed)
 
+    # Each integer comparison on a single axis cuts its range to an
+    # interval. Intersect repeated constraints before multiplying the
+    # independent counts. A flattened index can couple axes.
+    intervals = {}
+    for dim, value, cond_fn in guards:
+        if (
+            type(dim) is not int
+            or type(value) is not int
+            or not 0 <= dim < len(grid)
+            or type(grid[dim]) is not int
+            or grid[dim] <= 0
+        ):
+            break
+        lo, hi = intervals.get(dim, (0, grid[dim]))
+        if cond_fn is operator.lt:
+            hi = min(hi, value)
+        elif cond_fn is operator.gt:
+            lo = max(lo, value + 1)
+        elif cond_fn is operator.eq:
+            lo, hi = max(lo, value), min(hi, value + 1)
+        else:
+            break
+        intervals[dim] = lo, hi
+    else:
+        free = math.prod(n for d, n in enumerate(grid) if d not in intervals)
+        return free * math.prod(
+            max(0, hi - lo) for lo, hi in intervals.values()
+        )
+
     guarded = sorted({d for dim, _, _ in guards for d in dims_of(dim)})
     held = 0
     for values in itertools.product(*(range(grid[d]) for d in guarded)):
