@@ -132,6 +132,16 @@ def _eval(node: Node, env):
         and all(type(n) is int for n in args[1])
     ):
         return node.target(*args)
+    # Attention loops select integer counters on every step. Keep this
+    # local to scalar evaluation so loop folding sees the same operators.
+    if (
+        node.target is torch.sym_ite
+        and not kwargs
+        and len(args) == 3
+        and type(args[0]) is bool
+        and type(args[1]) is type(args[2]) is int
+    ):
+        return torch.sym_ite(*args)
     if not kwargs and node.target in SCALAR_OPERATORS:
         if all(type(arg) in (int, bool, float) for arg in args):
             return node.target(*args)
