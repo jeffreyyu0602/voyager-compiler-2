@@ -64,6 +64,7 @@ from ..banks import (
     slot_layouts,
 )
 from ..units import MATRIX, SPMM, VECTOR_UNIT
+from . import schedule
 from .grid import (
     NO_PASS_LIST,
     SCRATCHPAD_LIMIT,
@@ -2078,7 +2079,10 @@ class RuntimeCalculator:
                     return latency, None
         if timed is None or (windowed and timed[1] is None):
             windows = [] if windowed else None
-            timed = program.timer.latency(passes, windows), windows
+            latency = schedule.latency(program.timer, passes, windows)
+            if latency is None:
+                latency = program.timer.latency(passes, windows)
+            timed = latency, windows
             program.timed_of[passes] = timed
             if timed[0] > bound:
                 program.too_slow.append((passes, timed[0]))

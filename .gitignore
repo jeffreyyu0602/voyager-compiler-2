@@ -11,3 +11,7 @@ logs
 .vscode
 tools/artifacts/shards/
 CLAUDE.local.md
+
+# In-place and editable builds of the Rust schedule timer.
+src/voyager_compiler/backend/voyager/cost/_schedule*.so
+src/voyager_compiler/backend/voyager/cost/_schedule*.pyd
