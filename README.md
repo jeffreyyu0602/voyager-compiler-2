@@ -41,7 +41,14 @@ the lowering can be checked numerically against the original model.
 
 ## Installation
 
-Python 3.10 or newer. The pinned PyTorch stack (`torch==2.13.0`,
+Use Python 3.10 or newer and a system linker for source builds.
+The build compiles Voyager’s Rust schedule timer. It uses `RUSTC` or
+`rustc` on `PATH`, including an active Conda environment. If neither is
+available, pip’s isolated build downloads a minimal Rust toolchain into
+the user cache on first use. That step needs network access. Installing a
+prebuilt wheel requires no Rust toolchain.
+
+The pinned PyTorch stack (`torch==2.13.0`,
 `torchao==0.17.0`, `transformers==5.22.2`) is required. Install it with:
 
 ```bash
@@ -49,6 +56,10 @@ git clone https://github.com/jeffreyyu0602/voyager-compiler-2.git
 cd voyager-compiler-2
 pip install -e .            # or: pip install -e ".[dev]" for black and ruff
 ```
+
+After editing `schedule.rs` in an editable checkout, rebuild the library
+with `python -m pip install -e . --no-deps`. For an offline build, supply
+an installed `rustc` and the Python build dependencies locally.
 
 You also need:
 

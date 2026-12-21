@@ -273,6 +273,16 @@ class PassTerms:
         row, before the skew, at its own span."""
         return self.steps_cycles(self.first_row_steps, self.span)
 
+    @property
+    def riding_offset(self):
+        """Signed offset of the riding half relative to the matrix compute end."""
+        return -min(self.span, self.lead)
+
+    @property
+    def handshake_cycles(self):
+        """Vector handshakes measured from the start of this pass."""
+        return tuple(math.floor(f * self.span) for f in self.internal_starts)
+
 
 @dataclass(frozen=True)
 class Stretch:
@@ -1295,13 +1305,26 @@ class ProgramTimer:
                 its ``dispatch_slots``.  ``None`` records none.
         """
         size = len(self.names)
-        rows = list(_unchanged(size))
+        rows = self.step_rows(
+            events,
+            passes,
+            windows,
+            list(_unchanged(size)),
+            np.full(size, NO_PATH),
+        )
+        return np.concatenate(rows).reshape(size, size)
+
+    def step_rows(self, events, passes, windows, rows, empty):
+        """Run the hardware rules on matrix rows or on their symbolic indices.
+
+        ``schedule`` records the same additions, maxima and dispatch windows
+        once per program. ``step`` evaluates them directly on NumPy rows.
+        """
         state = dict(zip(CLOCKS, rows))
         queues = {
             lane: rows[first : first + held_passes(lane)]
             for lane, first in self.queue_rows.items()
         }
-        empty = np.full(size, NO_PATH)
 
         def wait(indices):
             found = empty
@@ -1392,7 +1415,7 @@ class ProgramTimer:
         for lane, first in self.queue_rows.items():
             rows[first : first + held_passes(lane)] = queues[lane]
         rows[: len(CLOCKS)] = [state[name] for name in CLOCKS]
-        return np.concatenate(rows).reshape(size, size)
+        return rows
 
     @staticmethod
     def _compute(terms, floors, state, finish):
@@ -1407,10 +1430,7 @@ class ProgramTimer:
             end = start + terms.span
             state["vector_free"] = end + terms.tail
             finish(end + terms.tail)
-            starts = [
-                start + math.floor(fraction * terms.span)
-                for fraction in terms.internal_starts
-            ]
+            starts = [start + offset for offset in terms.handshake_cycles]
             return {"vector": starts}, end + terms.tail, [(False, start, end)]
         engine = terms.engine
         ready = floors[MATRIX]
@@ -1425,7 +1445,7 @@ class ProgramTimer:
             # Past its lead the matrix pass holds until the half starts
             # (``_held_end``).
             end = np.maximum(
-                end, riding_start + terms.span - min(terms.span, terms.lead)
+                end, riding_start + terms.span + terms.riding_offset
             )
             first_row = np.maximum(
                 riding_start, start + terms.skew + terms.first_row
