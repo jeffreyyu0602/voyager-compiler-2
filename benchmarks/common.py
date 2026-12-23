@@ -108,7 +108,7 @@ from voyager_compiler.shape_prop import ShapeProp, fake_like
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../scripts")
 )
-from models.clm import (  # noqa: E402
+from models.clm.clm import (  # noqa: E402
     DECODE_MAX_GEN,
     DEFAULT_MODEL,
     ROTARY_SCOPE,
@@ -719,7 +719,7 @@ MASK_QSPEC = "int1,qs=per_tensor_symmetric,qmax=1"
 
 
 def _annotate_attention_mask(gm) -> int:
-    """Annotate prefill's causal mask int1, as ``scripts/models/clm.py``
+    """Annotate prefill's causal mask int1, as ``scripts/models/clm/clm.py``
     does: the HF export builds the mask in-graph as a ``where`` that the
     attention scores' ``add`` reads, and ``convert_pt2e`` then leaves an int1
     constant plus its dequantize.  Returns how many masks were annotated;

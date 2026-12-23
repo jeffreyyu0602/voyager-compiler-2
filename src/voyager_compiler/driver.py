@@ -122,7 +122,7 @@ def single_cpu_thread():
 class Family:
     """What a model family supplies to the front end.
 
-    A family module (``scripts/models/<name>.py``) defines ``FAMILY``, a
+    A family module (``scripts/models/<kind>/<name>.py``) defines ``FAMILY``, a
     subclass constructed with the parsed command line and the accelerator
     config.  ``compile_model`` asks it for the ``Program`` of the stages it
     compiles (``program``), built for ``config`` and the model's dtype
