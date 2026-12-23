@@ -18,8 +18,6 @@ every stage can be numerically verified against the original.
 - Python ≥ 3.10, pinned deps in `pyproject.toml` (`torch==2.13.0`,
   `torchao==0.17.0`, `transformers==5.22.2` — versions are load-bearing).
   Install editable: `pip install -e .`
-- `setup_shell.sh` activates the conda env `myenv`; it `unset DISPLAY` so
-  matplotlib/graphviz run headless.
 - LLM paths download gated HF checkpoints (e.g. `meta-llama/Llama-3.1-8B`) and
   datasets (`wikitext`) — needs network + HF auth.
 

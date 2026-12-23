@@ -64,6 +64,7 @@ def write_csv(scores, out_file):
 
 
 def run_experiments(args):
+    os.makedirs(os.path.dirname(args.log_file) or '.', exist_ok=True)
     for model, dtype in itertools.product(models, dtypes):
         run_evaluation(model, dtype, args.log_file, args.gpu)
         scores = extract_f1_scores(args.log_file, args.out_file)

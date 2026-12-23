@@ -17,7 +17,6 @@ from voyager_compiler import (
     causal_lm_stages,
     get_default_quantizer,
     print_node_scope_tabular,
-    with_execution_context,
 )
 from voyager_compiler.hardware_config import accumulation_dtype
 
@@ -123,8 +122,13 @@ def prefill_loss(program):
     return loss
 
 
-@with_execution_context
 def main(args):
+    logging.basicConfig(
+        filename=args.log_file,
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+        datefmt="%m/%d/%Y %H:%M:%S",
+        level=args.log_level,
+    )
     device = torch.device(f"cuda:{args.gpu}") if args.gpu is not None else None
 
     quantizer = get_default_quantizer(

@@ -83,7 +83,6 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-import wandb
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -97,7 +96,6 @@ from voyager_compiler import (
     add_experiment_args,
     get_default_quantizer,
     prepare_training,
-    with_execution_context,
 )
 from voyager_compiler.backend.gpu.training import lower_training
 from voyager_compiler.quantization import (
@@ -397,8 +395,13 @@ def evaluate(model, loss_of, stream, num_batches, device):
     return total / num_batches
 
 
-@with_execution_context
 def main(args):
+    logging.basicConfig(
+        filename=args.log_file,
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+        datefmt="%m/%d/%Y %H:%M:%S",
+        level=args.log_level,
+    )
     set_seed(args.seed)
     os.makedirs(args.output_dir, exist_ok=True)
     with open(os.path.join(args.data_dir, "meta.json")) as f:
@@ -624,8 +627,6 @@ def main(args):
             metrics["val_perplexity"] = math.exp(val_loss)
         if metrics:
             logger.info(f"step {completed_steps}: {metrics}")
-            if wandb.run is not None:
-                wandb.log(metrics, step=completed_steps)
 
         checkpoint = (
             args.checkpointing_steps is not None

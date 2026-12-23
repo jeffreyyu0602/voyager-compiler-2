@@ -122,7 +122,6 @@ from voyager_compiler.shape_prop import (
     fetch_attr,
     propagate_shape,
 )
-from voyager_compiler.utils import with_execution_context
 
 __all__ = [
     "AcceleratorConfig",
@@ -213,5 +212,4 @@ __all__ = [
     "split_token_blocked_caches",
     "store_prompt_chunks",
     "update_program",
-    "with_execution_context",
 ]

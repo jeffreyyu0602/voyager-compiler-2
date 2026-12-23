@@ -7,7 +7,7 @@ from datasets import load_dataset
 from transformers import AutoModelForAudioClassification, AutoFeatureExtractor
 from torchaudio.sox_effects import apply_effects_file
 
-from voyager_compiler import add_experiment_args, with_execution_context
+from voyager_compiler import add_experiment_args
 
 logger = logging.getLogger(__name__)
 
@@ -58,8 +58,13 @@ def sample_noise(example):
 #     return example
 
 
-@with_execution_context
 def main(args):
+    logging.basicConfig(
+        filename=args.log_file,
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+        datefmt="%m/%d/%Y %H:%M:%S",
+        level=args.log_level,
+    )
     dataset = load_dataset("superb", "ks", split="test")
     dataset = dataset.map(map_to_array)
     sampling_rate = dataset.features["audio"].sampling_rate

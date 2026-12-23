@@ -24,7 +24,6 @@ from voyager_compiler import (
     disable_observers,
     get_default_quantizer,
     prepare_for_qat,
-    with_execution_context,
 )
 from voyager_compiler.hardware_config import accumulation_dtype
 
@@ -257,8 +256,13 @@ def parse_args():
     return parser.parse_args()
 
 
-@with_execution_context
 def main(args):
+    logging.basicConfig(
+        filename=args.log_file,
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+        datefmt="%m/%d/%Y %H:%M:%S",
+        level=args.log_level,
+    )
     if args.seed is not None:
         set_seed(args.seed)
         torch.backends.cudnn.deterministic=True

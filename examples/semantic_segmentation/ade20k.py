@@ -20,7 +20,6 @@ from voyager_compiler import (
     convert_pt2e,
     get_default_quantizer,
     prepare_pt2e,
-    with_execution_context,
 )
 from voyager_compiler.hardware_config import accumulation_dtype
 
@@ -78,8 +77,13 @@ def parse_args():
     return parser.parse_args()
 
 
-@with_execution_context
 def main(args):
+    logging.basicConfig(
+        filename=args.log_file,
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+        datefmt="%m/%d/%Y %H:%M:%S",
+        level=args.log_level,
+    )
     dataset = load_dataset("scene_parse_150", split="validation")
 
     # We can achieve mIoU 37.43 if keep the ratio of the original image.
