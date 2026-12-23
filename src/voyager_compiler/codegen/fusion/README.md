@@ -676,7 +676,7 @@ images, is refused. A K split into 16 heads x 256 features (a head merge on a
 linear's input) is cut alike: a K tile of 128 holds half of one head.
 
 A store's path is cut the same way: a view a result's store copies as it is
-(`store_views`: no op reads it). A projection to `[T, 128 x 256]` viewed as
+(no op reads it). A projection to `[T, 128 x 256]` viewed as
 `[T, 128, 256]` and stored head-major takes an N tile of 128, half of one
 head, stored at `[n // 2, t, (n % 2) * 128]` (`OutputSpec.repeat` and
 `wrap`).

@@ -391,6 +391,7 @@ class _Kernel:
     result: object = None
     searched: bool = False
     refused: object = None
+    no_pass_list: Optional[CannotFuse] = None
     stack: object = None
     copies: tuple = ()
     without_views: object = None
@@ -1813,7 +1814,8 @@ class _Grouping:
         (``pending_copies``), and the refusal is recorded.  A kernel that
         keeps them then loads each value it took two alike moves of once
         (``_join_alike``).  Settled at once, every merge is judged with the
-        kernels as the commit will build them."""
+        kernels as the commit will build them.  Returns the kernels that
+        kept their takes, even if joining alike moves erased some nodes."""
         taking = [kernel for kernel in kernels if kernel.without_views]
         before = {}
         for kernel in taking:
@@ -1829,6 +1831,7 @@ class _Grouping:
         prefetch_tilings(
             self._prepared(taking + list(before.values())), self.tiler
         )
+        kept = set()
         for kernel in taking:
             copies = self.pending_copies.pop(kernel, [])
             views = kernel.without_views[1]
@@ -1836,6 +1839,7 @@ class _Grouping:
             if refusal is None:
                 kernel.without_views = None
                 self._join_alike(kernel)
+                kept.add(kernel)
                 continue
             kernel.without_views = None
             for view in views:
@@ -1851,8 +1855,9 @@ class _Grouping:
                 # the commit joins when no kernel takes either.
                 if original not in self.kernel_of:
                     self._join_copy(copy, original)
+        return kept
 
-    def _no_pass_list(self, trial):
+    def _no_pass_list(self, trial, nodes, stack):
         """Why the backend has no pass list for the group ``trial``, a
         ``CannotFuse``, or ``None`` when it has one.  A flash attention's
         group has none: its loads do the moves it holds, or it is refused
@@ -1860,8 +1865,12 @@ class _Grouping:
         try:
             if get_anchor_node(trial).target in FLASH_ATTENTION_OPS:
                 attention_loads(trial)
-            else:
-                self.tiler.model.select_instructions(trial)
+            elif self.tiler.model.select_instructions(trial) is None:
+                # A backend that selects instructions during search returns
+                # both answers at once. Keep the fit for the later cost check.
+                kernel = _Kernel(nodes, trial=trial, stack=stack)
+                self.search(kernel)
+                return kernel.no_pass_list
         except CannotFuse as refusal:
             return refusal
         return None
@@ -1917,7 +1926,7 @@ class _Grouping:
         except NormalizationError as refusal:
             return None, ("iteration space", str(refusal), True), refusal
         normalized = trial.meta.get(NORMALIZED_META)
-        refusal = self._no_pass_list(trial)
+        refusal = self._no_pass_list(trial, nodes, stack)
         if refusal is None:
             return trial, None, normalized
         failure = ("legal passes", refusal.reason, refusal.not_built)
@@ -2989,7 +2998,8 @@ class _Grouping:
                 for end, index in self._part_ends(stack.parts).items():
                     remap[end] = views.get(index, linear)
                 members += chain
-        results = list(dict.fromkeys(remap[n] for n in self._results(nodes)))
+        outputs = tuple(self._results(nodes))
+        results = list(dict.fromkeys(remap[n] for n in outputs))
         # A result that views another one (a part of the stack the copy
         # makes) is not stored again: its readers outside read the view of
         # the other in DRAM, as the commit has them do
@@ -3012,6 +3022,10 @@ class _Grouping:
         # A backend that prices a kernel by its neighbours finds them
         # through the model's nodes the copy stands for.
         call.meta["trial_of"] = tuple(nodes)
+        # A shared move changes which outputs the other kernels read.
+        # _shared_move_trial restores those readers before judge looks up
+        # the search, so keep the outputs used to build this trial.
+        call.meta["trial_results"] = outputs
         return call
 
     def merge(self, kernels, connectors):
@@ -3791,9 +3805,13 @@ class _Grouping:
         read its stored result for good: their copies of the move go, and
         each reader kernel is made again without its copy."""
         move, readers = merged.shared_move
-        if self._shared_move(merged.left, merged.right, merged.nodes) != (
-            move,
-            readers,
+        # Undoing a competing copy trial can reorder FX users. Check the
+        # move and each copy's owner, then adopt in the original trial order.
+        current = self._shared_move(merged.left, merged.right, merged.nodes)
+        if (
+            current is None
+            or current[0] is not move
+            or set(current[1]) != set(readers)
         ):
             raise RuntimeError(
                 f"{merged.names[0]}: the readers of {move.name}'s copies "
@@ -3801,6 +3819,13 @@ class _Grouping:
             )
         stored, undo = self._store_shared_move(move, readers)
         self.stored_windows.add(stored)
+        # A stacked linear may name a part by one of the copies: ``move`` is
+        # the view of that part that stays.
+        parts, _ = move.args[0].meta.get(STACKED_LINEARS_META, ((), None))
+        copies = {copy for _, copy, *_ in undo}
+        for part in parts:
+            if part.result in copies:
+                part.result = move
         for kernel, copy, _, _ in undo:
             self.load_moves_taken.discard(copy)
             self._erase(copy)
@@ -3870,7 +3895,7 @@ class _Grouping:
         self._link_csr_consumers(kernel)
         inputs = self._trial_inputs(kernel)
         if inputs is not None and inputs in self.searches:
-            result, kernel.refused = self.searches[inputs]
+            result, kernel.refused, kernel.no_pass_list = self.searches[inputs]
             # A result object of its own, as its own search would give it:
             # a CSR's consumers are told apart by their results' identity
             # (``_link_csr_consumers``).
@@ -3882,14 +3907,17 @@ class _Grouping:
                 kernel.result = tile_attention(kernel.trial, self.tiler)
             except CannotFuse as refusal:
                 kernel.result, kernel.refused = None, {refusal.reason: 1}
-            if inputs is not None:
-                self.searches[inputs] = (kernel.result, kernel.refused)
         else:
             op = self.tiler.model.prepare(kernel.trial)
             kernel.result = search_tiling(kernel.trial, self.tiler, op)
             kernel.refused = op.refused
-            if inputs is not None:
-                self.searches[inputs] = (kernel.result, kernel.refused)
+            kernel.no_pass_list = getattr(op, "no_pass_list", None)
+        if inputs is not None:
+            self.searches[inputs] = (
+                kernel.result,
+                kernel.refused,
+                kernel.no_pass_list,
+            )
         kernel.searched = True
         return kernel.result
 
@@ -3899,18 +3927,18 @@ class _Grouping:
         A trial (``_trial``) is built from the group's nodes alone: each
         node, how it reads the nodes it reads, which nodes are read outside
         the group, and how the group is normalized; groups equal in these
-        have equal trials and so equal searches.  ``None`` for a kernel
-        whose search reads more: a bare op, which is searched in the model;
-        a group stacking linears not yet stacked in the model (``stack``);
-        a group linked to another kernel's result (``LINKED_RESULTS_META``).
+        have equal trials and so equal searches. Bare ops in the model
+        have no key. A stack or linked group can reuse only a search of
+        the same detached graph with the same linked results.
         """
         trial = kernel.trial
-        if (
-            trial.graph is self.model.graph
-            or kernel.stack is not None
-            or LINKED_RESULTS_META in trial.meta
-        ):
+        if trial.graph is self.model.graph:
             return None
+        if kernel.stack is not None or LINKED_RESULTS_META in trial.meta:
+            # These trials depend on more than their nodes. Only the same
+            # detached trial with the same linked tiles can reuse its fit.
+            links = trial.meta.get(LINKED_RESULTS_META, {})
+            return trial, tuple((k, id(v)) for k, v in links.items())
         return (
             tuple(kernel.nodes),
             tuple(
@@ -3921,7 +3949,7 @@ class _Grouping:
                 )
                 for node in kernel.nodes
             ),
-            tuple(self._results(kernel.nodes)),
+            trial.meta["trial_results"],
             repr(_normalization_of(trial)),
         )
 
@@ -5488,8 +5516,7 @@ class _Grouping:
                     else:
                         taken = self._take(kernel, part)
                         if taken:
-                            self._settle_views([kernel])
-                            taken = part[-1] in self.kernel_of
+                            taken = kernel in self._settle_views([kernel])
                     if taken:
                         break
                     for original, copy in reversed(copies):
@@ -5857,7 +5884,10 @@ class _Grouping:
             "order": self.order[node],
             "taken": node in self.load_moves_taken,
             "copy_of": self.copied.get(node),
-            "reader_copy": node in self.reader_copies,
+            # A repeat is part of the load: alike repeats of two copies met
+            # in one kernel are one load (``_join_alike``), as moves are.
+            "reader_copy": node in self.reader_copies
+            and not _is_load_chain_node(node),
         }
 
     def _recreate(self, record, remap):
@@ -6188,6 +6218,11 @@ class _Grouping:
                         LINKED_RESULTS_META
                     ]
                 self._move_early_readers(node)
+                # The ops the normalizer moved out of the group (a cat, its
+                # other pieces) have readers of their own.
+                for value in sorted(made, key=self.order.__getitem__):
+                    if not (is_nop(value) or value.target is operator.getitem):
+                        self._move_early_readers(value)
             if kernel in self.pinned:
                 result = self._pinned_result(node, self.pinned[kernel])
             elif kernel.attention is not None:
@@ -6333,9 +6368,10 @@ class _Grouping:
         raise RuntimeError(f"{node.name}: {reason}")
 
     def _move_early_readers(self, call):
-        """Move the nodes that read ``call``'s results and stand ahead of
-        it to just behind it, in their own order: a member that was not the
-        group's last had readers between it and the last."""
+        """Move the nodes that read the results of ``call``, a group's call
+        or an op moved out beside it, and stand ahead of it to just behind
+        it, in their own order: a member that was not the group's last had
+        readers between it and the last."""
         graph = self.model.graph
         # The picks of a group's several results stand right behind it,
         # and so do the views normalization restores a result's shape by.

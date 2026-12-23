@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64", "puccinialin==0.1.15"]
+requires = ["setuptools>=64", "setuptools-rust>=1.11", "puccinialin==0.1.15"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -41,8 +41,7 @@ dependencies = [
     "torchao==0.17.0",
     "torchvision==0.28.0",
     "transformers==5.22.2",
-    "wandb",
-    "xlsxwriter"
+    "wandb"
 ]
 
 [project.optional-dependencies]
@@ -51,10 +50,18 @@ dev = ["black", "ruff"]
 # install with --no-build-isolation, with an nvcc of torch's CUDA version.
 mamba = ["mamba-ssm==2.3.2.post1"]
 
+[[tool.setuptools-rust.ext-modules]]
+target = "voyager_compiler._native"
+path = "src/voyager_compiler/backend/voyager/Cargo.toml"
+binding = "PyO3"
+debug = false
+cargo-manifest-args = ["--locked"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
+"voyager_compiler.backend.voyager" = ["Cargo.toml", "Cargo.lock", "*.rs", "*/*.rs"]
 # Package data for voyager_compiler and all subpackages.
 "*" = ["*.txt", "*.json", "*.proto", "*.ini"]
 

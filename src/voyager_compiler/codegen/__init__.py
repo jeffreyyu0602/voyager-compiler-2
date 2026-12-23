@@ -5,7 +5,7 @@ pipeline applies them.
 """
 
 from voyager_compiler.codegen.subgraph import rename_nodes_with_param_names
-from voyager_compiler.codegen.emit import gen_compute_graph
+from voyager_compiler.codegen.visualize import gen_compute_graph
 from voyager_compiler.codegen.transform.core_aten import (
     lower_to_core_aten,
     restate_as_strided,

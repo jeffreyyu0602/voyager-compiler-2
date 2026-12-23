@@ -18,8 +18,9 @@ other program of a set into ``<out>/<program>/``.
 import json
 import os
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
+from types import SimpleNamespace
 from typing import Dict, Iterable, Optional, Sequence, Tuple
 
 import torch
@@ -27,7 +28,6 @@ from torch.fx import GraphModule
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils._pytree import tree_flatten, tree_map
 
-from voyager_compiler.timing import timed
 from voyager_compiler.backend.trainium import TRN2, TRN3
 from voyager_compiler.cli_args import TARGETS
 from voyager_compiler.codegen import replace_conv2d_with_im2col
@@ -52,6 +52,7 @@ from voyager_compiler.shape_prop import (
     fake_like,
     fetch_attr,
 )
+from voyager_compiler.timing import timed
 
 # The Trainium cores ``--target`` names; any other target is Voyager.
 TRAINIUM_TARGETS = {"trn2": TRN2, "trn3": TRN3}
@@ -191,6 +192,7 @@ class Compiled:
         program: The ``Program`` whose stages were compiled.
         graphs: Each compiled program's graph, by name, in compile order.
         output_dirs: Each program's output directory, by name.
+        emitted: Backend results retained for schedule reporting, by name.
         reference: Under ``--debug``, each converted program's outputs,
             before ``transform``, by name; else None.
         output_gradings: Under ``--debug``, how each program's outputs are
@@ -222,6 +224,7 @@ class Compiled:
     kernels: Optional[Dict[str, object]] = None
     lost_writes: Optional[Dict[str, list]] = None
     transformed_grades: Optional[list] = None
+    emitted: Dict[str, object] = field(default_factory=dict)
 
 
 def output_dirs(out_dir: str, names: Sequence[str], stage: Optional[str]):
@@ -248,13 +251,15 @@ def preserved(tensors: Iterable[torch.Tensor]):
             tensor.copy_(contents)
 
 
-def compile_stages(program: Program, names, dirs, args) -> None:
+def compile_stages(program: Program, names, dirs, args) -> Dict[str, object]:
     """Compile the stages ``names`` of ``program`` in order, each into its
     directory of ``dirs`` (``Program.compile``), each replaying its kernels
     of ``--replay_decisions`` (``program_decisions``).  The decisions each
     stage's compile writes are gathered into one file in
-    ``--model_output_dir``, which ``--replay_decisions`` takes."""
+    ``--model_output_dir``, which ``--replay_decisions`` takes. Return the
+    backend results for reporting when requested."""
     decisions = replay_decisions(args)
+    emitted = {}
     for name in names:
         replay = {}
         if decisions is not None:
@@ -263,10 +268,29 @@ def compile_stages(program: Program, names, dirs, args) -> None:
                 print(f"[replay] program {name}: no recorded kernels")
             else:
                 replay[name] = kernels
-        with timed(f"compile {name}"):
-            program.compile(
-                {name: dirs[name]}, replay=replay, **compile_options(args)
+        report = None
+        if getattr(args, "report", False):
+            out = dirs[name]
+            if args.report_output_dir != ".":
+                out = os.path.join(
+                    args.report_output_dir,
+                    os.path.relpath(out, args.model_output_dir),
+                )
+            report = SimpleNamespace(
+                path=os.path.join(out, args.report_basename),
+                calibration=args.calib_in,
+                perfetto=True,
             )
+        with timed(f"compile {name}"):
+            result = program.compile(
+                {name: dirs[name]},
+                replay=replay,
+                report=report,
+                **compile_options(args),
+            )
+            if getattr(args, "report", False):
+                emitted.update(result)
+            del result
     programs = []
     for name in names:
         with open(os.path.join(dirs[name], DECISIONS_FILE)) as f:
@@ -275,6 +299,7 @@ def compile_stages(program: Program, names, dirs, args) -> None:
         os.path.join(args.model_output_dir, DECISIONS_FILE),
         [(recorded["name"], recorded["kernels"]) for recorded in programs],
     )
+    return emitted
 
 
 def run_programs(program: Program, order: Sequence[str]):
@@ -451,12 +476,13 @@ def compile_model(family: Family, quantizer) -> Compiled:
             transformed = run_programs(program, names)
     dirs = output_dirs(args.model_output_dir, names, args.stage)
     with preserved(state.values()):
-        compile_stages(program, names, dirs, args)
+        emitted = compile_stages(program, names, dirs, args)
     for name in names:
         program.graphs[name].graph.print_tabular()
     compiled = Compiled(
         program, {name: program.graphs[name] for name in names}, dirs
     )
+    compiled.emitted = emitted
     compiled.kernels = _kernel_checks(program, names)
     family.after_compile(compiled)
     if args.debug:
@@ -541,11 +567,12 @@ def compile_training_step(family: Family, quantizer) -> Compiled:
     # updates the model's own parameters and state: put them back.
     tensors = {id(t): t for name in names for t in program.stages[name].args}
     with preserved(tensors.values()):
-        compile_stages(program, names, dirs, args)
+        emitted = compile_stages(program, names, dirs, args)
     for name in names:
         program.graphs[name].graph.print_tabular()
     graphs = {name: program.graphs[name] for name in names}
     compiled = Compiled(program, graphs, dirs, reference, gradings, transformed)
+    compiled.emitted = emitted
     compiled.kernels = _kernel_checks(program, names)
     family.after_compile(compiled)
     if args.debug:

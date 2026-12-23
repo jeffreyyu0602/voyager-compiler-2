@@ -507,10 +507,11 @@ def add_compile_args(parser=None):
         "--vector_input_dtype",
         nargs="+",
         type=_dtype_name,
-        help="The quantized dtypes the vector unit reads codes in, named as "
-        "--activation and --residual name them (fp8_e4m3_ieee, fp8_e5m3, "
-        "int1, ...): a vector op reading codes in another is an error.  "
-        "Unset, the vector unit's reads are not checked.",
+        help="Every dtype the vector unit fetches, for any op, a permute or "
+        "slice included (int8, fp8_e5m3, bfloat16, ...): the matrix input "
+        "dtypes, the block scales' and the vector unit's own.  It fetches "
+        "--accumulation_dtype too.  A value stored in another dtype is not "
+        "read on chip.  Unset, the vector unit's reads are not checked.",
     )
     parser.add_argument(
         "--vector_unit_width",

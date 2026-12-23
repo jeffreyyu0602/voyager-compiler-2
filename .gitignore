@@ -1,17 +1,10 @@
-*.csv
 *.egg-info
 *.log
-*.out
-*.pt
 __pycache__
-bash_scripts
-build
-data
-logs
+build/
 .vscode
-tools/artifacts/shards/
 CLAUDE.local.md
 
-# In-place and editable builds of the Rust schedule timer.
-src/voyager_compiler/backend/voyager/cost/_schedule*.so
-src/voyager_compiler/backend/voyager/cost/_schedule*.pyd
+# In-place and editable builds of the Rust libraries.
+_native*.so
+src/voyager_compiler/backend/voyager/target/

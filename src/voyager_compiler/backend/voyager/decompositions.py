@@ -48,6 +48,7 @@ from dataclasses import dataclass
 
 import torch
 
+from voyager_compiler._native import stored_repeat
 from voyager_compiler.codegen.node_info import is_view, is_window
 from voyager_compiler.codegen.tiling import build_tiler, search_tiling
 from voyager_compiler.codegen.transform import (
@@ -57,8 +58,7 @@ from voyager_compiler.codegen.transform import (
 from voyager_compiler.export_utils import create_getattr_from_value
 from voyager_compiler.shape_prop import get_arg_value, propagate_shape
 
-from .stages import stored_repeat
-from .units import VECTOR_UNIT, unit_of
+from .adapter import VECTOR_UNIT, unit_of
 
 aten = torch.ops.aten
 
@@ -604,7 +604,7 @@ def refuse_lone_spmm(model):
 
 
 # The ops whose tensor operand a vector fetch reads beside the stream,
-# broadcast (``stages.SIDE_BROADCAST_KINDS``).
+# with broadcasting.
 _SIDE_BROADCAST_OPS = (
     aten.add.Tensor,
     aten.sub.Tensor,
@@ -615,7 +615,7 @@ _SIDE_BROADCAST_OPS = (
 
 def store_short_row_repeats(model, config):
     """Have each vector op read a broadcast operand a fetch cannot repeat
-    stored repeated to whole vectors (``stages.stored_repeat``).
+    stored repeated to whole vectors (``stored_repeat``).
 
     A fetch repeats whole vectors of consecutive elements, so an
     operand broadcast across a dim with a run of moving elements inside it
@@ -624,9 +624,8 @@ def store_short_row_repeats(model, config):
     vectors, the op's operands and result viewed with the dim split: for
     ``x [4, 32] * s [32]`` over 64 lanes, ``x`` viewed ``[2, 2, 32]`` times
     ``s`` expanded to ``[1, 2, 32]``, viewed back to ``[4, 32]``.  The
-    expand repeats a short run itself, so no kernel reads it
-    (``stages.short_row_repeat``): it is stored before the kernel that
-    reads it, and priced as the copy it is.
+    expand repeats a short run itself, so it is stored before the kernel
+    that reads it and priced as a copy.
 
     Args:
         model: The graph module, rewritten in place.
@@ -793,7 +792,7 @@ def _regrouped_from(node):
 
 def _read_stored_repeat(model, node, operand, source, plan, repeats):
     """Have ``node`` read ``operand``, a broadcast of ``source``, through
-    the stored repeat ``plan`` (``stages.stored_repeat``): it computes on
+    the stored repeat ``plan`` (``stored_repeat``): it computes on
     the split dims, and its readers read it viewed back.  ``repeats`` holds
     the stored repeats made so far by the value the source regroups
     (``_regrouped_from``) and shape: an op reading one already made reads

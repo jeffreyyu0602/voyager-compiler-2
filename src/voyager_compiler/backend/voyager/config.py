@@ -6,16 +6,156 @@ An ``AcceleratorConfig`` describes a Voyager accelerator, and its
 """
 
 import functools
+import operator
 
-from voyager_compiler.backend.hooks import Backend, SyncUnits
+import torch
+
+from voyager_compiler import _native
+from voyager_compiler.backend.hooks import Backend
 from voyager_compiler.codegen.bufferize import SHARED_BUILDERS, BuilderRule
-from voyager_compiler.codegen.node_info import csr_quantize_node
+from voyager_compiler.codegen.node_info import (
+    csr_quantize_node,
+    is_data_move,
+    is_kernel_node,
+    is_nop,
+    is_read_in_place,
+    is_view,
+    op_name,
+    stored_bytes,
+)
+from voyager_compiler.codegen.tiling import Cost, RuntimeModel, matrix_layer
+from voyager_compiler.ops import is_conv2d, is_gemm_op
 
-from . import units
+from .adapter import (
+    Attention,
+    Candidate,
+    emit,
+    fusion_groups,
+    native_backend,
+    reduction_width,
+    unit_of,
+)
 from .bufferize import build_quantize_mx_outlier, build_sparse_gemm
-from .decompositions import DECOMPOSITIONS, rewrite_for_vector_unit
-from .emit import emit
-from .model import VoyagerModel
+from .decompositions import (
+    DECOMPOSITIONS,
+    read_repeats_on_padded_rows,
+    rewrite_for_vector_unit,
+)
+
+
+def _ops_of(kernel):
+    if kernel.op != "call_module":
+        return [kernel]
+    submodule = kernel.meta["submodule"]
+    return [n for n in submodule.graph.nodes if n.op == "call_function"]
+
+
+def _feeds_matrix_op(producer, consumer):
+    sources = set(producer.meta.get("trial_of") or (producer,))
+    members = set(consumer.meta.get("trial_of") or (consumer,))
+    stack = [op for op in members if is_gemm_op(op)]
+    seen = set(stack)
+    while stack:
+        node = stack.pop()
+        for operand in node.all_input_nodes:
+            if operand in sources:
+                return True
+            if operand in seen:
+                continue
+            seen.add(operand)
+            if operand in members or not is_kernel_node(operand):
+                stack.append(operand)
+    return False
+
+
+_PASS_THROUGHS = (
+    operator.getitem,
+    torch.ops.aten.expand.default,
+    torch.ops.aten.repeat.default,
+)
+
+
+def _read_outside(producer, consumer):
+    sources = set(producer.meta.get("trial_of") or (producer,))
+    members = set(consumer.meta.get("trial_of") or (consumer,))
+    stack = [user for node in sources for user in node.users]
+    seen = set()
+    while stack:
+        node = stack.pop()
+        if node in seen or node in sources or node in members:
+            continue
+        seen.add(node)
+        if node.op == "output" or is_kernel_node(node):
+            return True
+        if not node.users and (
+            not (
+                is_view(node)
+                or is_data_move(node)
+                or node.target in _PASS_THROUGHS
+            )
+        ):
+            return True
+        stack.extend(node.users)
+    return False
+
+
+class VoyagerModel(RuntimeModel):
+    moving_loads = True
+    moving_stores = True
+    broadcast_epilogues = True
+    restate_group = staticmethod(read_repeats_on_padded_rows)
+
+    def interleave_block(self):
+        return self.config.vector_lanes
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.backend = native_backend(config)
+
+    def prepare(self, node):
+        return Candidate(self.backend, node)
+
+    def select_instructions(self, node):
+        return None
+
+    def host_copy_cost(self, node):
+        if is_nop(node) or is_read_in_place(node):
+            return Cost(0, 0)
+        sizes = (stored_bytes(v) for v in node.all_input_nodes)
+        return Cost(*self.backend.host_copy(stored_bytes(node), list(sizes)))
+
+    def can_fuse(self, producer, consumer):
+        left, right = _ops_of(producer), _ops_of(consumer)
+        anchors = [
+            next((n for n in ops if is_gemm_op(n)), None)
+            for ops in (left, right)
+        ]
+        outlier = any(op_name(n) == "quantize_mx_outlier" for n in left + right)
+        ends_group = csr_quantize_node(producer) is not None or (
+            csr_quantize_node(consumer) is not None
+            and _read_outside(producer, consumer)
+        )
+        prologue, taps = [], 0
+        if (anchors[0] is None) != (anchors[1] is None):
+            first, second = (
+                (producer, consumer)
+                if anchors[1] is not None
+                else (consumer, producer)
+            )
+            if _feeds_matrix_op(first, second):
+                prologue = [op_name(n) for n in _ops_of(first)]
+                anchor = anchors[0] or anchors[1]
+                if is_conv2d(anchor):
+                    layer = matrix_layer(anchor)
+                    taps = layer.hfil * layer.wfil
+        why = _native.fusion_refusal(
+            outlier and any(anchors), ends_group, prologue, taps
+        )
+        return why is None, why or ""
+
+    def prepare_attention(self, node, acc_dtype, bool_mask, read_extents):
+        return Attention(self.backend, node, acc_dtype, bool_mask, read_extents)
+
 
 # A GEMM whose activation carries an outlier CSR: its pass list on the
 # shared loop, plus the per-step gather of the row tile's blocks.
@@ -44,48 +184,19 @@ def runtime_model(config):
 
 
 def backend(config):
-    """Voyager's hooks into ``compile()``: a ``Backend`` with the shared
-    builders and Voyager's two CSR builders, its units and counters
-    (``units.py``; the CPU runs an op no unit computes), the ops that must
-    or may share a kernel (``units.fusion_groups``), its decomposition
-    table, which rewrites such ops into vector ops (``decompositions.py``),
-    the reduction width its matrix-vector unit adds, and its own rewrite
-    (``decompositions.rewrite_for_vector_unit``): a softmax or norm no
-    tile holds a row of split into its sweeps, a layer norm without a
-    weight given one of ones; that its vector fetch reads no slice
-    stepping along the last dim, and its output: the memory plan, sync
-    pass and ``voyager`` IR (``emit.py``).
-
-    The sparse GEMM's rule goes first, ahead of the dense GEMM's (no conv
-    carries a CSR), and the outlier quantize's ahead of the last shared
-    rule, which takes any kernel with a pass list that no rule took.
-
-    Args:
-        config: The accelerator's ``AcceleratorConfig``.
-    """
-    sync_units = SyncUnits(
-        matrix_counter=units.MATRIX_COUNTER,
-        vector_counter=units.VECTOR_COUNTER,
-        vector_unit=units.VECTOR_UNIT,
-        spmm_unit=units.SPMM,
-        num_counters=units.NUM_COUNTERS,
-        reserved_counter=units.INTRA_OP_COUNTER,
-        waits_per_unit=units.WAITS_PER_UNIT,
-    )
+    """The FX hooks for this accelerator."""
     *leading, catch_all = SHARED_BUILDERS
     return Backend(
         (SPARSE_GEMM_RULE, *leading, QUANTIZE_MX_OUTLIER_RULE, catch_all),
-        functools.partial(units.unit_of, config=config),
+        functools.partial(unit_of, config=config),
         emit,
-        fusion_groups=functools.partial(units.fusion_groups, config=config),
+        fusion_groups=functools.partial(fusion_groups, config=config),
         cpu_holds_scalars=True,
         decompositions=DECOMPOSITIONS,
         reduction_width=functools.partial(
-            units.reduction_width,
-            mvm_lanes=config.matrix_vector_lanes,
+            reduction_width,
             config=config,
         ),
-        sync_units=sync_units,
         transform=functools.partial(rewrite_for_vector_unit, config=config),
         # Fetch 0 steps a last-dim slice in whole vectors, never elements
         # (RTL src/vector_unit/VectorFetch.h, send_request_0).

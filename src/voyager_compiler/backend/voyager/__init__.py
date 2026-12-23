@@ -1,8 +1,5 @@
-"""Voyager's runtime model: what the shared tile search asks about a Voyager
-accelerator -- whether a tile fits its banked scratchpad and what a tiling
-costs -- answered from its ``AcceleratorConfig`` (``VoyagerModel``).
-"""
+"""Voyager runtime model and FX hooks."""
 
-from .model import VoyagerModel
+from .config import VoyagerModel
 
 __all__ = ["VoyagerModel"]

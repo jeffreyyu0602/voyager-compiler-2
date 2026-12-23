@@ -494,7 +494,7 @@ def view_axes(in_shape, in_axes, out_shape, whole_axes, split=False):
         whole_axes: The axes a tiling must hold whole; extended in place.
         split: Whether a dim that is part of a split dim takes the digit
             it holds (set for a view no pass computes: one on a load's
-            path or on a store's, ``store_views``).
+            path or on a store's).
     """
     # Each dim of the value gets strides of its own, spaced so no two dims'
     # digits merge into one: every digit of the view then names the dim it
@@ -593,28 +593,6 @@ def view_axes(in_shape, in_axes, out_shape, whole_axes, split=False):
             merged.add(entry_axis(in_axes[first]))
         whole_axes |= merged
     return tuple(out_axes)
-
-
-def store_views(kernel):
-    """Which views of ``kernel`` does a result's store copy as they are?
-    Each regroup (a view, a squeeze, an unsqueeze, a ``select`` of a dim of
-    one) in a chain ending at a kernel result, each read by the next alone
-    or as a result: no op reads its tile, which is the tile of the value it
-    regroups, renamed, so it may hold part of a dim it splits
-    (``view_axes``' ``split``)."""
-    output = next(n for n in kernel.graph.nodes if n.op == "output")
-    found = set()
-    for result in kernel.results:
-        chain, value = [], result
-        while (
-            value.op == "call_function"
-            and _is_regroup(kernel, value, op_name(value))
-            and set(value.users) <= {output, *chain[-1:]}
-        ):
-            chain.append(value)
-            value = value.args[0]
-        found.update(chain)
-    return found
 
 
 def _expand_source_axes(source_shape, value_axes):
@@ -814,7 +792,7 @@ def assign_axes(kernel, ops, axes, whole_axes, load_views=(), stored_views=()):
         load_views: The views on a load's path, whose parts of a split dim
             take the digit they hold (``view_axes``' ``split``) when the
             walk goes back to the input they read.
-        stored_views: The views on a store's path (``store_views``), whose
+        stored_views: The views on a store's path, whose
             parts of a split dim take the digit they hold when the walk goes
             on to the result they make.  Either way the digits land on
             values no pass computes.

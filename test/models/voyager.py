@@ -39,6 +39,7 @@ Usage (from the repo root, with the conda env active)::
 import argparse
 import difflib
 import fcntl
+import itertools
 import json
 import os
 import re
@@ -106,9 +107,6 @@ SCHEME_ARGS = {
         "--residual fp8_e4m3_ieee --quantize_fc "
         "--conv2d_layout NHWC,HWIO->NHWC --gemm_layout xc,ck->xk "
         "--scratchpad_size 2097152 --scratchpad_banks 16 --conv2d_im2col"
-        # The codes the Sphinx vector unit reads (``VU_INPUT_TYPES``,
-        # ``src/ArchitectureParams.h``): MX scales, the residual and a mask.
-        " --vector_input_dtype fp8_e5m3 fp8_e4m3_ieee int1"
         # The Sphinx accelerator double-buffers its accumulation buffer.
         " --double_buffered_accum_buffer"
     ),
@@ -175,6 +173,19 @@ assert SCHEME_MATRIX_INPUTS.keys() == SCHEME_ARGS.keys()
 _TRAINING_MATRIX_INPUTS = {
     "FP8": " --matrix_input_dtype fp8_e4m3_ieee fp8_e5m2"
 }
+
+# What each scheme's vector unit fetches (``--vector_input_dtype``) besides
+# the matrix unit's inputs, the model's dtype and its own, which ``_build``
+# adds: an MX scheme's block scales, and MXNF4's residual and mask
+# (``VU_INPUT_TYPES``, ``src/ArchitectureParams.h``).
+SCHEME_VECTOR_INPUTS = {
+    "MXINT8": "fp8_e8m0",
+    "MXNF4": "fp8_e5m3 fp8_e4m3_ieee int1",
+    "MXFP4": "fp8_e8m0",
+}
+# The dtype a matrix input is fetched in, where it is not its own: a lookup
+# table's input is stored as indices.
+_FETCHED_AS = {"lut4_to_int6": "int4"}
 
 # Unit widths, as multiples of the PE array's column count, for a scheme
 # whose hardware build sizes a unit differently from the array: the MXNF4
@@ -348,8 +359,13 @@ def _with_float32_twins(commands):
     return twinned
 
 
-# The flag naming the matrix unit's input dtypes.
+# The flags naming the dtypes the matrix unit and the vector unit fetch, the
+# model's dtype, and the vector unit's own with its default (``cli_args.py``).
 _MATRIX_INPUTS = "--matrix_input_dtype"
+_VECTOR_INPUTS = "--vector_input_dtype"
+_MODEL_DTYPE = "--model_dtype"
+_VECTOR_DTYPE = "--vector_unit_dtype"
+_DEFAULT_VECTOR_DTYPE = "bfloat16"
 
 
 # What a scheme adds to an end-to-end model's command: FP8's per-tensor
@@ -606,6 +622,26 @@ def matches(label, pattern):
     )
 
 
+def _flag_values(argv, flag):
+    """The values ``argv`` gives ``flag``, empty when it does not name it."""
+    if flag not in argv:
+        return []
+    values = argv[argv.index(flag) + 1 :]
+    return list(itertools.takewhile(lambda v: not v.startswith("--"), values))
+
+
+def _vector_inputs(command, argv):
+    """The dtypes the vector unit of ``command``'s build fetches: the matrix
+    unit's inputs in ``argv`` as they are stored, what its scheme adds
+    (``SCHEME_VECTOR_INPUTS``), the model's dtype when it names one (a
+    bfloat16 model on a float32 vector unit) and the vector unit's own."""
+    matrix = [_FETCHED_AS.get(d, d) for d in _flag_values(argv, _MATRIX_INPUTS)]
+    scheme = SCHEME_VECTOR_INPUTS.get(command.scheme, "").split()
+    model = _flag_values(argv, _MODEL_DTYPE)
+    own = _flag_values(argv, _VECTOR_DTYPE) or [_DEFAULT_VECTOR_DTYPE]
+    return list(dict.fromkeys(matrix + scheme + model + own))
+
+
 def _build(command, run_dir):
     """Expand a Command into ``(label, dest, argv)`` for this run.
 
@@ -614,7 +650,7 @@ def _build(command, run_dir):
     added: without it compile_model never evaluates the lowered graph, so the
     run checks codegen only and no numeric comparison happens at all.  The
     matrix unit takes the scheme's ``SCHEME_MATRIX_INPUTS`` unless the
-    command names its own.
+    command names its own, and the vector unit fetches ``_vector_inputs``.
     """
     label = _label(command)
     dest = run_dir / label
@@ -626,6 +662,7 @@ def _build(command, run_dir):
     argv += shlex.split(command.extra)
     if _MATRIX_INPUTS not in argv:
         argv += [_MATRIX_INPUTS, *SCHEME_MATRIX_INPUTS[command.scheme].split()]
+    argv += [_VECTOR_INPUTS, *_vector_inputs(command, argv)]
     for flag, value in DEFAULT_TILER_ARGS.items():
         if flag not in argv:
             argv += [flag, value]

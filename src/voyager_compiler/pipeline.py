@@ -16,7 +16,6 @@ import torch
 from torch.fx import GraphModule
 from torch.utils._pytree import tree_flatten
 
-from voyager_compiler.timing import print_tally, timed
 from voyager_compiler.codegen import (
     clamp_slice_ends,
     decompose_unsupported_ops,
@@ -43,8 +42,8 @@ from voyager_compiler.codegen import (
     remove_fp32_casts,
     remove_prunable_ops,
     rename_nodes_with_param_names,
-    restate_as_strided,
     reshape_vector_activations,
+    restate_as_strided,
     scalarize_single_elements,
     slice_split_pieces,
     specialize_symbolic_sizes,
@@ -90,6 +89,7 @@ from voyager_compiler.shape_prop import (
     kv_cache_buffers,
     written_buffers,
 )
+from voyager_compiler.timing import print_tally, timed
 
 logger = logging.getLogger(__name__)
 
@@ -315,6 +315,7 @@ def compile(
     bool_mask=False,
     benchmark_fusion=DEFAULT_BENCHMARK_FUSION,
     check_sync=True,
+    report=None,
     check_kernels=False,
     stored=None,
     replay=None,
@@ -362,10 +363,8 @@ def compile(
         benchmark_fusion: Search and price every merge grouping tries;
             off, a merge stands when it is legal and fits a tiling
             (``fuse_kernels``).
-        check_sync: Voyager's output: run the race check when no tensor
-            dump runs the program.  It runs every step of the program in
-            the FX interpreter, so a compile too large to run that way,
-            such as a full-size model at a long context, turns it off.
+        check_sync: Verify Voyager counter waits and memory hazards.
+        report: Optional native schedule report settings.
         check_kernels: Grade each value fusion made and each kernel's
             results against the values they replace (``NumericsCheck``).
             A result beyond its limit is printed; any other error raises.
@@ -466,4 +465,5 @@ def compile(
             stored=stored,
             dump_tensors=dump_tensors,
             check_sync=check_sync,
+            report=report,
         )

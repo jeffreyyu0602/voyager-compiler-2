@@ -4,9 +4,9 @@ Bufferized FX lowering.
 Rewrites tiled FX nodes into an explicit, executable *bufferized FX graph* that
 contains tile loops (``torch.ops.higher_order.while_loop``) and explicit memory
 primitives in the ``voyager`` torch.library namespace (``voyager.alloc``,
-``voyager.async_load``, ``voyager.insert``).  Memory planning, the sync pass
-and emission then run on that graph (``codegen/memory_planning.py``,
-``codegen/sync.py``, ``codegen/emit.py``).
+``voyager.async_load``, ``voyager.insert``).  Each target consumes this graph in its own
+backend. Voyager plans memory, inserts synchronization and emits the program
+through the Rust entry point in ``backend/voyager/lib.rs``.
 
 Modules: ``ops`` (voyager.* primitives), ``utils`` (the helpers builders
 share), ``pipeline`` (the unified Pallas-style software-pipelining
@@ -63,7 +63,6 @@ from voyager_compiler.codegen.bufferize.utils import (
     BuildContext,
     DispatchStamp,
     computes_into_borrowed_storage,
-    is_dispatch,
 )
 
 # Mark the in-place / DMA primitives side-effecting so DCE never drops them.
@@ -91,7 +90,6 @@ __all__ = [
     "DISPATCH_META",
     "DispatchStamp",
     "computes_into_borrowed_storage",
-    "is_dispatch",
     "KernelExtension",
     "build_kernel",
     "get_slot",

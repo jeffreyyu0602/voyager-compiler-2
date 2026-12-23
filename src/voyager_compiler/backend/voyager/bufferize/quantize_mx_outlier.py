@@ -60,7 +60,7 @@ from voyager_compiler.codegen.csr import (
 from voyager_compiler.codegen.node_info import csr_quantize_node, is_nop
 from voyager_compiler.codegen.tiling import kernel_buffers
 
-from ..plan.outlier import DATA, INDICES, INDPTR
+DATA, INDICES, INDPTR = range(3)
 
 _SRAM = int(MemoryLevel.SRAM)
 

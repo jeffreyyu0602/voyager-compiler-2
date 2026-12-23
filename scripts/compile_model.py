@@ -37,12 +37,6 @@ from voyager_compiler.driver import (
     accelerator_config,
     compile_model,
 )
-from voyager_compiler.estimator import (
-    coverage,
-    kernel_rows,
-    load_calibration,
-    report,
-)
 from voyager_compiler.host_matmul import host_matmuls
 from voyager_compiler.timing import timed
 
@@ -250,18 +244,12 @@ def parse_args(argv):
 
 
 def print_reports(compiled, args, config):
-    """Estimate each compiled program's schedule (``--report``) and print
-    its ``[report]`` line, the first program's first."""
-    # Estimate the schedule of the graph the compile just produced, so
-    # the workbook, its Calibration sheet and the emitted model all
-    # describe one tiling -- which the sheet's frozen "Analytic
-    # cyc/iter" requires.
+    """Print the summaries returned by the native backend."""
     out_dir = args.report_output_dir
-    calibration = load_calibration(args.calib_in) if args.calib_in else None
-    if calibration is not None:
+    if args.calib_in:
+        result = next(iter(compiled.graphs.values())).meta["schedule"]
         print(
-            f"[report] {len(calibration.measurements)} measured groups "
-            f"from {args.calib_in}"
+            f"[report] {result.measurements} measured groups from {args.calib_in}"
         )
     for name, program in compiled.graphs.items():
         program_dir = compiled.output_dirs[name]
@@ -269,26 +257,16 @@ def print_reports(compiled, args, config):
             relative = os.path.relpath(program_dir, args.model_output_dir)
             program_dir = os.path.join(out_dir, relative)
         print(f"[report] {args.model} {name} -> {program_dir}", flush=True)
-        result = report(
-            program,
-            config,
-            output_dir=program_dir,
-            basename=args.report_basename,
-            calibration=calibration,
-        )
-        rows = kernel_rows(result)
-        # Compute kernels only: the DMA-only ones carry a key too, but
-        # they are not things the RTL measures.
-        groups = len({r.group for r in rows if r.group and r.ops_per_period})
+        result = program.meta["schedule"]
         print(
             f"[report] total_latency={result.total_latency} "
             f"dram_read={result.dram_read_bytes} "
             f"dram_write={result.dram_write_bytes} "
             f"cpu_latency={result.cpu_latency} "
             f"accelerator_latency={result.accelerator_latency} "
-            f"kernels={len(rows)} groups={groups} "
-            f"calibrated={sum(1 for r in rows if r.calibration)} "
-            f"coverage={coverage(rows, result.total_latency):.3f}",
+            f"kernels={len(result.rows)} groups={result.groups} "
+            f"calibrated={result.calibrated} "
+            f"coverage={result.coverage:.3f}",
             flush=True,
         )
 

@@ -46,6 +46,7 @@ from collections import ChainMap
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable, Optional
 from unittest import mock
 
@@ -87,7 +88,6 @@ from voyager_compiler.codegen.tiling import (
     Window,
     search_tiling,
 )
-from voyager_compiler.estimator import estimate_schedule, kernel_rows
 from voyager_compiler.hardware_config import (
     AcceleratorConfig,
     integer_accumulation,
@@ -1357,12 +1357,13 @@ def compile_pattern(
             program.compile(
                 {stage: str(output_dir)},
                 dump_tensors=False,
+                report=SimpleNamespace(path=None, record_events=True),
                 **compile_options,
             )
         values, compiled_inputs, compiled_state = _run_on_copies(
             graph_module, inputs
         )
-        schedule = estimate_schedule(graph_module, config)
+        schedule = graph_module.meta["schedule"]
     reference += tuple(reference_inputs[i] for i in written_inputs)
     reference += tuple(reference_state[name] for name in written_buffers)
     values += tuple(compiled_inputs[i] for i in written_inputs)
@@ -1382,7 +1383,7 @@ def compile_pattern(
         kernels=kernels["kernels"],
         traffic={
             row.kernel: (row.read_bytes, row.write_bytes)
-            for row in kernel_rows(schedule)
+            for row in schedule.rows
         },
         schedule=schedule,
         reference=reference,

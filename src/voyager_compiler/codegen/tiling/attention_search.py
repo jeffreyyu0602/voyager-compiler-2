@@ -6,8 +6,7 @@ and causal-mask dtypes, and has ``attention_op_tiling`` search it -- that
 enumerates the query / key tile lengths, keeps those the backend's model
 fits on chip, maps each one's products -- bare 2-D GEMMs of the tile shapes
 -- through the GEMM search (``get_tiling``) and prices every candidate over
-its products' results.  ``attention_operand_shapes`` gives each operand's
-on-chip tile under a candidate.
+its products' results.
 """
 
 import logging
@@ -347,6 +346,9 @@ def attention_op_tiling(node, op, tiler, *, sq_eff, kv_batch, head_rows):
         RuntimeError: when no tiling of the operands fits the scratchpad, or
             no tiling's products map on chip.
     """
+    if solve := getattr(op, "solve_attention", None):
+        return solve(tiler, sq_eff, kv_batch, head_rows)
+
     query, key, _ = attention_shapes(node)
     sq, head_dim = query[-2:]
     skv = key[-2]
@@ -610,44 +612,3 @@ def tile_attention(node, tiler):
     )
     tiling = replace(result.tiling, acc_dtype=acc_dtype, mask_dtype=mask_dtype)
     return replace(result, tiling=tiling, grid=tuple(tiling.grid))
-
-
-def attention_operand_shapes(node, tiling):
-    """Each operand of a flash-attention ``node`` -> its FA3 SRAM tile under
-    ``tiling``, an ``AttentionTiling`` of query / key tile lengths ``(tq,
-    tkv)``, by the role the operand plays (the op's argument name, and
-    ``"output"`` for ``node``'s result): the query, the (transposed) key,
-    the value, the output, the mask when there is one, under MX each
-    operand's block scales, and a split cache's residual operands.  A
-    role, not the operand's node, names a tile: one node may be both the
-    key and the value, each read as a tile of its own."""
-    tq, tkv = tiling.tile_sizes
-    query = node.args[0]
-    head_dim = query.value.shape[-1]
-    tiles = {
-        "query": (tq, head_dim),
-        "key": (head_dim, tkv),
-        "value": (tkv, head_dim),
-        "output": (tq, head_dim),
-    }
-    mask = get_arg_value(node, 3, "attn_mask", None)
-    if isinstance(mask, Node):
-        tiles["attn_mask"] = (tq, tkv)
-    block_size = node.kwargs.get("block_size")
-    if block_size is not None:
-        # A block wider than the head is one truncated block; along the
-        # keys the tile is a whole number of blocks.
-        head_blocks = math.ceil(head_dim / block_size)
-        tiles["query_scale"] = (tq, head_blocks)
-        tiles["key_scale"] = (head_blocks, tkv)
-        tiles["value_scale"] = (tkv // block_size, head_dim)
-    residual = get_arg_value(node, 7, "key_residual", None)
-    if residual is not None:
-        # The split cache's residual (``bufferize/attention.py``): its R
-        # positions whole, K transposed like the main key's.
-        length = residual.value.shape[-2]
-        tiles["query_residual"] = (tq, head_dim)
-        tiles["key_residual"] = (head_dim, length)
-        tiles["value_residual"] = (length, head_dim)
-        tiles["residual_mask"] = (tq, length)
-    return tiles
