@@ -27,7 +27,6 @@ from voyager_compiler import (
     export_model,
     get_default_quantizer,
     prepare_pt2e,
-    with_execution_context,
 )
 from voyager_compiler.hardware_config import accumulation_dtype
 
@@ -176,8 +175,13 @@ def transcribe(encoder, decoder, features, generation_config):
     return tokens
 
 
-@with_execution_context
 def main(args):
+    logging.basicConfig(
+        filename=args.log_file,
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+        datefmt="%m/%d/%Y %H:%M:%S",
+        level=args.log_level,
+    )
     if torch.cuda.is_available():
         device = torch.device(
             f"cuda:{args.gpu}" if args.gpu is not None else "cuda"

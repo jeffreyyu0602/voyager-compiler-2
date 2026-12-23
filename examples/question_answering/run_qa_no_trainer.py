@@ -55,7 +55,6 @@ from transformers import (
 from transformers.utils import check_min_version
 from transformers.utils.versions import require_version
 
-import wandb
 from peft import LoraConfig, TaskType, get_peft_model
 
 from voyager_compiler import (
@@ -63,7 +62,6 @@ from voyager_compiler import (
     disable_observers,
     get_default_quantizer,
     prepare_training,
-    with_execution_context,
 )
 from voyager_compiler.hardware_config import accumulation_dtype
 
@@ -350,7 +348,6 @@ def parse_args():
     return args
 
 
-@with_execution_context
 def main(args):
     # args = parse_args()
 
@@ -367,11 +364,12 @@ def main(args):
     # accelerator = Accelerator(gradient_accumulation_steps=args.gradient_accumulation_steps, **accelerator_log_kwargs)
 
     # Make one log on every process with the configuration for debugging.
-    # logging.basicConfig(
-    #     format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
-    #     datefmt="%m/%d/%Y %H:%M:%S",
-    #     level=logging.INFO,
-    # )
+    logging.basicConfig(
+        filename=args.log_file,
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+        datefmt="%m/%d/%Y %H:%M:%S",
+        level=args.log_level,
+    )
     # logger.info(accelerator.state, main_process_only=False)
     # if accelerator.is_local_main_process:
     #     datasets.utils.logging.set_verbosity_warning()
@@ -958,10 +956,6 @@ def main(args):
                 torch.save(model.state_dict(), path)
                 tokenizer.save_pretrained(args.output_dir)
 
-        if wandb.run is not None:
-            wandb.log({'loss': train_loss, **eval_metric})
-            wandb.run.summary["f1"] = best_metric["f1"]
-
         if args.output_dir is not None:
             os.makedirs(output_dir, exist_ok=True)
             torch.save({
@@ -969,7 +963,6 @@ def main(args):
                 'optimizer_state_dict': optimizer.state_dict(),
                 'scheduler_state_dict': lr_scheduler.state_dict(),
                 'best_metric': best_metric,
-                'run_id': wandb.run.id if wandb.run is not None else None,
             }, os.path.join(output_dir, "checkpoint.tar"))
 
         return best_metric
@@ -987,9 +980,7 @@ def main(args):
 
     # Evaluation
     if not args.do_train:
-        eval_metric = run_eval()
-        if wandb.run is not None:
-            wandb.log(eval_metric)
+        run_eval()
         return
 
     # Train!

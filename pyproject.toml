@@ -41,7 +41,6 @@ dependencies = [
     "torchao==0.17.0",
     "torchvision==0.28.0",
     "transformers==5.22.2",
-    "wandb"
 ]
 
 [project.optional-dependencies]
