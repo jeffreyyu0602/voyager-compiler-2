@@ -156,7 +156,7 @@ The driver's first argument picks the model:
 | `vit` | ViT-B/16 (`google/vit-base-patch16-224`) |
 | `clm` | A causal LM (default Llama-3.1-8B), the stage `--stage` names: `prefill`, `decode` or `training` |
 | `kernels` | A prior-work benchmark kernel (`--kernel`), compiled unquantized |
-| a model under `test/models/configs` (`whisper-large-v3`, `smolvla`, `qwen3.5-9b`, …) | Built from its committed config with random weights (`--random_weights`) and cut to a few layers of each kind; `test/models/voyager.py` compiles each in BF16, FP8 and MXINT8 (and the `nanowhale-100m` and `nemotron-3-nano-4b` training steps in BF16, FP8 and MXFP4), and its `--list` names them all |
+| a model under `scripts/models/configs` (`whisper-large-v3`, `smolvla`, `qwen3.5-9b`, …) | Built from its committed config with random weights (`--random_weights`) and cut to a few layers of each kind; `test/models/voyager.py` compiles each in BF16, FP8 and MXINT8 (and the `nanowhale-100m` and `nemotron-3-nano-4b` training steps in BF16, FP8 and MXFP4), and its `--list` names them all |
 | `sam3.1` | transformers' default `Sam3Config` standing in for SAM 3.1, with random weights (`--random_weights`) and cut to a few layers of each kind; it has no committed config and no CI entry |
 
 `--model_name_or_path` loads a different checkpoint; with `--random_weights`

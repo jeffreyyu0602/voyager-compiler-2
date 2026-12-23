@@ -29,10 +29,11 @@ python scripts/compile_model.py <model> <quant+compile flags> --model_output_dir
 ```
 `<model>` names a family in `scripts/models/` (registry in its `__init__.py`): a
 `torchvision.models` name, `bert`, `vit`, `clm` for a causal LM
-(`--stage prefill|decode|training`), or a model built from `test/models/configs`
-with `--random_weights`. `driver.py` calibrates, converts, runs `transform()`
-then `compile()` on each program and writes the backend's output; `--debug`
-compares the compiled programs' outputs with the converted graphs'.
+(`--stage prefill|decode|training`), or a model built from
+`scripts/models/configs` with `--random_weights`. `driver.py` calibrates,
+converts, runs `transform()` then `compile()` on each program and writes the
+backend's output; `--debug` compares the compiled programs' outputs with the
+converted graphs'.
 `--target trn2|trn3` compiles for a Trainium core. Known-good flags per scheme
 are in `test/models/voyager.py` (`SCHEME_ARGS` / `COMMANDS`).
 

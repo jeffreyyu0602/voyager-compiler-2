@@ -18,7 +18,7 @@ backend is called from Python (see "How to run").
 
 | Stage | GPU | Note |
 |---|---|---|
-| Model loading, export and quantization (`clm.load_model` and the `CausalLM` family's `program` and `calibration` from `scripts/models/clm.py`) | shared as is | run under `with torch.device(gpu):`, so the inputs it builds land on the GPU |
+| Model loading, export and quantization (`clm.load_model` and the `CausalLM` family's `program` and `calibration` from `scripts/models/clm/clm.py`) | shared as is | run under `with torch.device(gpu):`, so the inputs it builds land on the GPU |
 | Quantization specs, quantizer, `prepare_pt2e`, `convert_pt2e` | shared as is | |
 | `transform()`, `compile()` | not used | cuBLAS tiles each GEMM; PyTorch's allocator places memory |
 | FP8 GEMMs (`fp8.py`, `lower()`) | custom | |
@@ -138,7 +138,7 @@ Pick a GPU with no other job on it. The repository has no driver script
 for the GPU backend; a run is three steps in Python:
 
 1. Build, calibrate and convert the model as `driver.py` does for Voyager
-   (for a causal LM, the `clm` family in `scripts/models/clm.py`), under
+   (for a causal LM, the `clm` family in `scripts/models/clm/clm.py`), under
    `with torch.device(gpu):`, and stop before `transform()`.
 2. Call `check_sites(model, args)` on the converted graph: per GEMM, how
    many FP8 or NVFP4 codes differ from the fake-quant graph's and the

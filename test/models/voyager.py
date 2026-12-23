@@ -420,7 +420,7 @@ _PROBE_TRAINING = ("nanowhale-100m", "nemotron-3-nano-4b")
 
 def _probe(model, scheme, stage, extra):
     """The command of end-to-end ``model`` in ``scheme``: built from
-    test/models/configs with random weights, each cut to a few layers of
+    scripts/models/configs with random weights, each cut to a few layers of
     every kind (scripts/models), compiling ``stage`` ("" for every stage)
     with ``extra``, and sdpa attention for an inference stage of a model
     of ``_SDPA_MODELS``."""
@@ -549,7 +549,7 @@ CI_CONFIGS = {
     "vit": "vit-base-patch16-224",
     "clm": "llama-3.1-8b",
 }
-CONFIGS = REPO_ROOT / "test" / "models" / "configs"
+CONFIGS = REPO_ROOT / "scripts" / "models" / "configs"
 # The predicted cost ``compile_model.py --report`` prints.
 REPORT_LINE = re.compile(
     r"\[report\] total_latency=(?P<total_latency>\S+) "

@@ -32,7 +32,7 @@ class BuiltFamily(Family):
     ``stages`` lists them.  The stages compile in that order too.
     """
 
-    # The model's folder under ``test/models/configs``.
+    # The model's folder under ``scripts/models/configs``.
     CONFIG = None
 
     @classmethod

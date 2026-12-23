@@ -16,16 +16,23 @@ requires-python = ">=3.10"
 dependencies = [
     "accelerate==1.14.0",
     "datasets==4.8.5",
+    # Model families: GR00T's action head (scripts/models/vla), whose own
+    # lerobot extra pins diffusers below 0.40.
+    "decord>=0.6.0,<1.0.0; platform_machine == 'x86_64'",
     # Model families: the diffusion denoisers (scripts/models).
     "diffusers==0.42.1",
+    # Model families: GR00T (scripts/models/vla).
+    "dm-tree>=0.1.8,<1.0.0",
     "evaluate",
     "fuzzywuzzy",
     "graphviz",
     # datasets 4.8.5 takes a hub below 2.0.
     "huggingface-hub==1.33.0",
     "jiwer",
-    # Model families: SmolVLA (scripts/models); its policies import PyAV.
-    "lerobot[smolvla,av-dep]==0.7.0",
+    # Model families: SmolVLA (scripts/models), pi0, pi0.5, MolmoAct2 and
+    # GR00T (scripts/models/vla); its policies import PyAV.  GR00T takes its
+    # extra's dependencies by name: the extra pins diffusers below 0.40.
+    "lerobot[smolvla,pi,molmoact2,av-dep,dataset,timm-dep,peft-dep]==0.7.0",
     "librosa",
     "matplotlib",
     "peft==0.18.1",
@@ -48,6 +55,18 @@ dev = ["black", "ruff"]
 # Nemotron-3-Nano's own model code (scripts/models).  It builds CUDA kernels:
 # install with --no-build-isolation, with an nvcc of torch's CUDA version.
 mamba = ["mamba-ssm==2.3.2.post1"]
+# Alpamayo's own model code (scripts/models/vla).  Its package pins torch 2.8
+# and transformers 5.17: install alpamayo2-edge with --no-deps, then the rest.
+alpamayo = [
+    "alpamayo2-edge @ git+https://github.com/NVlabs/alpamayo2-edge@02f55a7aeabc1a2b9f7a80445c08e40bddc89f5e",
+    "colorlog==6.12.0",
+    "hydra-core==1.3.8",
+]
+# Octo's PyTorch port (scripts/models/vla), which imports jax and flax.  Its
+# setup.py names only the top-level package: install it editable,
+#   pip install --no-deps -e "git+https://github.com/emb-ai/octo-pytorch@5ee3e87f1b16e281015aee8fd9074f11bd0d2f1e#egg=octo"
+# and flax with --no-deps: its dependencies take an fsspec datasets refuses.
+octo = ["jax[cpu]==0.12.1", "flax==0.12.12"]
 
 [[tool.setuptools-rust.ext-modules]]
 target = "voyager_compiler._native"
