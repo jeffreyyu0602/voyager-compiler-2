@@ -6,7 +6,7 @@ heavy lifting -- loading a model, exporting a prefill *or* decode graph,
 quantizing, tiling, bufferizing, planning memory, and estimating the schedule
 -- lives here so the driver stays short.
 
-The estimate is *ideal*: no accelerator is ever run; ``estimate_schedule`` walks
+The estimate is *ideal*: no accelerator is ever run; the native estimator walks
 the bufferized graph and returns latency (cycles) and DRAM traffic, now split
 into weight / activation / KV-cache bytes.
 
@@ -40,8 +40,6 @@ persistent cache, so ``kv_bits`` does not apply to it.
 """
 
 import argparse
-import json
-import functools
 import multiprocessing
 import operator
 import os
@@ -53,7 +51,8 @@ import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields, replace
+from types import SimpleNamespace
 from typing import (
     Optional,
     Tuple,
@@ -92,18 +91,11 @@ from voyager_compiler import (
 )
 from voyager_compiler.codegen import main_cache_reads
 from voyager_compiler.codegen.aten_classifier import is_compute_op
-from voyager_compiler.estimator import (
-    estimate_schedule,
-    kernel_rows,
-    load_calibration,
-    write_excel_report,
-    write_perfetto,
-)
-from voyager_compiler.codegen.emit import print_bufferized_graph
 from voyager_compiler.codegen.tiling import (
     DEFAULT_RUNTIME_TOLERANCE,
     build_tiler,
 )
+from voyager_compiler.codegen.visualize import print_bufferized_graph
 from voyager_compiler.hardware_config import AcceleratorConfig
 from voyager_compiler.ops import is_gemm_op
 from voyager_compiler.quantization.fake_quantize import (
@@ -844,9 +836,7 @@ def _frontend(cfg: SweepConfig):
 
 def _compile_options(cfg: SweepConfig) -> dict:
     """The ``compile()`` arguments every compile of ``cfg`` takes beside its
-    config.  It dumps no tensors and skips the race check: both run every
-    step of the program in the interpreter, which a sweep's long contexts
-    and full models cannot afford, and the estimate reads neither."""
+    config. Sweep points skip tensor dumps and synchronization checks."""
     return {
         "dump_tensors": False,
         "runtime_tolerance": cfg.runtime_tolerance,
@@ -869,17 +859,26 @@ def _output_dir(dump_dir, name):
 
 
 def _compile(cfg: SweepConfig):
-    """Front end + ``compile()`` for ``cfg``.  Returns ``(gm, model,
-    plan)`` ready for ``estimate_schedule``: the bufferized, synchronized
-    graph, the eager model and the memory plan.  With ``dump_dir`` set,
-    the compile's files (the compute graph, ``kernels.txt``, ``model.txt``
-    and the rest) go to ``<dump_dir>/<stem>/``, beside
-    ``<stem>.bufferized.txt``, the bufferized graph -- the emitted program,
-    nests and fused passes annotated with their memory spaces."""
+    """Compile a point and collect its native estimate in the same call."""
     program, name, model = _frontend(cfg)
     stem = _cfg_stem(cfg)
     with _output_dir(cfg.dump_dir, stem) as out:
-        program.compile({name: out}, output_file=stem, **_compile_options(cfg))
+        program.compile(
+            {name: out},
+            output_file=stem,
+            report=SimpleNamespace(
+                path=None,
+                calibration=cfg.calibration,
+                full_walk=cfg.full_walk,
+                compare_analytic=cfg.dram_sim is not None,
+                kernel_rows=(
+                    _kernel_rows_file(cfg)
+                    if cfg.calibration_rows_dir is not None
+                    else None
+                ),
+            ),
+            **_compile_options(cfg),
+        )
         gm = program.graphs[name]
         if cfg.dump_dir is not None:
             path = os.path.join(out, stem + ".bufferized.txt")
@@ -892,12 +891,6 @@ def _num_params(model) -> int:
     return sum(p.numel() for p in model.parameters())
 
 
-@functools.lru_cache(maxsize=None)
-def _calibration(path):
-    """The RTL calibration at ``path``, loaded once per process."""
-    return load_calibration(path) if path else None
-
-
 def point_label(cfg: SweepConfig) -> str:
     """The design point a config describes, without its layer count, so a
     ``--fast`` run's two probes name the same point."""
@@ -905,50 +898,22 @@ def point_label(cfg: SweepConfig) -> str:
     return f"{cfg.mode} {length}"
 
 
-def _dump_kernel_rows(cfg: SweepConfig, result) -> None:
-    """Write the point's kernel rows (the calibration form's input) as JSON
-    under ``cfg.calibration_rows_dir``."""
+def _kernel_rows_file(cfg):
     os.makedirs(cfg.calibration_rows_dir, exist_ok=True)
     label = point_label(cfg)
     stem = re.sub(r"[^\w.-]+", "_", label) + f"_L{cfg.num_layers_override}"
     path = os.path.join(cfg.calibration_rows_dir, f"{stem}.json")
-    with open(path, "w") as f:
-        json.dump(
-            {"point": label, "rows": [asdict(r) for r in kernel_rows(result)]},
-            f,
-        )
-
-
-def _dram_energy_pj(result) -> float:
-    """A schedule's DRAMSim3 DRAM energy, 0 without ``--dram-sim``."""
-    if result.dram is None:
-        return 0.0
-    return sum(result.dram_run_energy_pj().values())
+    return path, label
 
 
 def run_design_point(cfg: SweepConfig) -> Metrics:
     """Compile ``cfg`` and return its ideal latency + DRAM traffic, priced by
     ``cfg.calibration`` when one is given."""
     gm, model, plan = _compile(cfg)
-    r = estimate_schedule(
-        gm,
-        cfg.acc_config,
-        full_walk=cfg.full_walk,
-        calibration=_calibration(cfg.calibration),
-    )
-    if cfg.calibration_rows_dir is not None:
-        _dump_kernel_rows(cfg, r)
-    analytic = 0
-    if cfg.dram_sim is not None:
-        analytic = estimate_schedule(
-            gm,
-            replace(cfg.acc_config, dram_sim=None),
-            full_walk=cfg.full_walk,
-            calibration=_calibration(cfg.calibration),
-        ).total_latency
+    r = gm.meta["schedule"]
     return Metrics(
-        dram_energy_pj=_dram_energy_pj(r),
-        analytic_latency=analytic,
+        dram_energy_pj=r.dram_total_pj,
+        analytic_latency=r.analytic_latency,
         total_latency=r.total_latency,
         cpu_latency=r.cpu_latency,
         dram_read_bytes=r.dram_read_bytes,
@@ -1420,7 +1385,7 @@ def _block_counts(gm, layer, num_layers):
 
 def _estimate_block(cfg, model, gm, node, dump_dir):
     """Compile + estimate one block standalone -> a ``Metrics`` (count 1),
-    through the *same* ``compile()`` and ``estimate_schedule`` the
+    through the *same* ``compile()`` and the native estimator the
     whole-graph path uses -- the only addition is ``_time_split`` for the
     runtime breakdown, which this path can compute because it still holds
     the ``ScheduleResult``.  The block is grouped already, so the compile
@@ -1438,18 +1403,19 @@ def _estimate_block(cfg, model, gm, node, dump_dir):
             inputs,
             output_dir=out,
             output_file=node.name,
+            report=SimpleNamespace(
+                path=os.path.join(dump_dir, node.name) if dump_dir else None,
+                full_walk=cfg.full_walk,
+                perfetto=True,
+            ),
             config=cfg.acc_config,
             **_compile_options(cfg),
         )
     plan = sub.meta["memory_plan"]
-    r = estimate_schedule(sub, cfg.acc_config, full_walk=cfg.full_walk)
+    r = sub.meta["schedule"]
     compute, memory, overlap, stall = _time_split(r)
-    if dump_dir is not None:
-        os.makedirs(dump_dir, exist_ok=True)
-        write_excel_report(r, os.path.join(dump_dir, f"{node.name}.xlsx"))
-        write_perfetto(r, os.path.join(dump_dir, f"{node.name}.perfetto.json"))
     return Metrics(
-        dram_energy_pj=_dram_energy_pj(r),
+        dram_energy_pj=r.dram_total_pj,
         total_latency=r.total_latency,
         cpu_latency=r.cpu_latency,
         dram_read_bytes=r.dram_read_bytes,

@@ -44,12 +44,7 @@ from voyager_compiler.codegen import (
     store_prompt_chunks,
 )
 from voyager_compiler.codegen.bufferize import bufferize_graph
-from voyager_compiler.codegen.emit import (
-    flush_tensor_files,
-    gen_code_bufferized,
-    print_bufferized_graph,
-    print_layer_table,
-)
+from voyager_compiler.codegen.visualize import print_bufferized_graph
 from voyager_compiler.codegen.fusion.kernel_fusion import (
     DEFAULT_BENCHMARK_FUSION,
     groups_text,
@@ -59,8 +54,6 @@ from voyager_compiler.codegen.fusion.kernel_table import (
     kernel_table,
     kernel_table_text,
 )
-from voyager_compiler.codegen.memory_planning import plan_memory
-from voyager_compiler.codegen.sync import check_synchronization, synchronize
 from voyager_compiler.codegen.tiling import build_tiler
 from voyager_compiler.export_utils import (
     export_model,
@@ -162,7 +155,6 @@ __all__ = [
     "build_tiler",
     "capture_training",
     "causal_lm_stages",
-    "check_synchronization",
     "constant_value",
     "convert_pt2e",
     "deduplicate_nodes",
@@ -174,12 +166,10 @@ __all__ = [
     "extract_input_preprocessor",
     "fake_like",
     "fetch_attr",
-    "flush_tensor_files",
     "fold_constant_generators",
     "fold_conv_bn_qat",
     "fuse_kernels",
     "fuse_quantize_dequantize_with_producer",
-    "gen_code_bufferized",
     "gen_compute_graph",
     "get_aten_graph_module",
     "get_conv_bn_layers",
@@ -198,13 +188,11 @@ __all__ = [
     "pad_matrix_op_dimensions",
     "pad_vector_op_dimensions",
     "passes_text",
-    "plan_memory",
     "prepare_for_qat",
     "prepare_pt2e",
     "prepare_qat_pt2e",
     "prepare_training",
     "print_bufferized_graph",
-    "print_layer_table",
     "print_node_scope_tabular",
     "propagate_shape",
     "quantize_to_nf",
@@ -224,7 +212,6 @@ __all__ = [
     "split_kv_cache",
     "split_token_blocked_caches",
     "store_prompt_chunks",
-    "synchronize",
     "update_program",
     "with_execution_context",
 ]

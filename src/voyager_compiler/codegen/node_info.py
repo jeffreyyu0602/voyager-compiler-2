@@ -327,23 +327,6 @@ def result_dtypes(node: Node, count: int) -> list:
     return [dtypes] * count
 
 
-def conv_reduction_dims(conv: Node) -> tuple:
-    """What does one output element of ``conv`` reduce over?
-
-    Returns:
-        ``(channels, kernel height, kernel width)``: the input channels of
-        one group and the kernel window.  A depthwise conv's weight stays
-        ``[K, C, kh, kw]`` under the ``nhwc`` layout; any other conv's is
-        ``[kh, kw, C, K]`` there.
-    """
-    weight = conv.args[1].shape
-    if is_channels_last(conv) and not is_depthwise_conv(conv):
-        kernel_h, kernel_w, channels = weight[0], weight[1], weight[2]
-    else:
-        channels, kernel_h, kernel_w = weight[1], weight[2], weight[3]
-    return channels, kernel_h, kernel_w
-
-
 def gemm_layout(node: Node) -> GemmLayout:
     """How GEMM ``node`` stores its operands and result: its ``layout``
     argument, or, for an aten op, which takes none, the layout it computes
@@ -398,12 +381,6 @@ def gemm_input_shape(node: Node) -> tuple:
     """GEMM ``node``'s activation shape in logical ``[..., M, K]`` order,
     however it is stored (``reads_kmajor``)."""
     return _logical(node.args[0].shape, reads_kmajor(node))
-
-
-def gemm_output_shape(node: Node) -> tuple:
-    """GEMM ``node``'s output shape in logical ``[..., M, N]`` order,
-    however it is stored (``writes_transposed``)."""
-    return _logical(node.shape, writes_transposed(node))
 
 
 def attention_shapes(node: Node) -> Tuple[tuple, tuple, tuple]:
@@ -1790,85 +1767,6 @@ def reshape_preserves_full_blocks(
         and input_shape[input_axis] % group_size == 0
         and output_shape[output_axis] % group_size == 0
     )
-
-
-def tensor_alloc_bytes(numel, dtype, bank_width, vector_lanes=None):
-    """Bytes one on-chip tensor of ``numel`` ``dtype`` elements occupies.
-
-    The store path writes whole beats of ``vector_lanes`` values as whole
-    ``bank_width``-byte words, and masks neither end: a tensor is charged the
-    beats it takes to cover ``numel``, not the bytes its elements occupy, and
-    a beat whose payload is not a whole number of words (a sub-byte dtype)
-    also writes past its own end.  Both overshoots are reserved here --
-    otherwise they land on the next buffer -- and the total is aligned to
-    ``bank_width``.
-
-    Charging beats rather than elements only matters when ``numel`` is not a
-    whole number of them: a tile always is, but a CSR row-pointer or nonzero
-    capacity need not be, and one of those is charged a whole beat for its
-    handful of entries.  The tile search and the memory planner both size
-    through here, so a tile the search accepts is a tile the planner can
-    place.
-
-    Args:
-        numel: Element count of the tensor (or of one bank of a banked one).
-        dtype: Its logical dtype (``meta['dtype']`` when quantized).
-        bank_width: Allocation alignment and store-word width, bytes;
-            ``None`` disables the alignment and the tail slack.
-        vector_lanes: Store-beat width, elements; ``None`` charges the
-            payload alone (a DRAM tensor, written byte-exact by the DMA).
-    """
-
-    def _align_size(size):
-        if bank_width is None:
-            return size
-        return (size + bank_width - 1) // bank_width * bank_width
-
-    size = math.ceil(numel * dtype_byte_size(dtype))
-    if vector_lanes is not None and bank_width is not None:
-        beat = math.ceil(vector_lanes * dtype_byte_size(dtype))
-        beats = math.ceil(numel / vector_lanes)
-        size = (beats - 1) * beat + _align_size(beat)
-    return int(_align_size(size))
-
-
-def window_read_tail(
-    shape, strides, first, dtype, allocated, bank_width, vector_lanes
-):
-    """Bytes a vector fetch of a strided window of an on-chip buffer reads
-    past the buffer's ``allocated`` bytes (``tensor_alloc_bytes``).
-
-    The fetch reads each run of consecutive elements as whole vectors of
-    ``vector_lanes`` from the run's first element, so a run that starts
-    inside a vector or is no whole number of them is read up to
-    ``vector_lanes - 1`` elements past its end (half of each row of a
-    rotary, read as padded rows); the read ends on a whole word.  The tile
-    search and the memory planner both count it through here, so a tiling
-    the search fits leaves room for every such read below the scratchpad's
-    top.
-
-    Args:
-        shape: The window's shape.
-        strides: Its strides, in elements of the buffer.
-        first: Its first element's position in the buffer.
-        dtype: The buffer's logical dtype (``meta['dtype']`` when
-            quantized).
-        allocated: The buffer's bytes.
-        bank_width: Store-word width, bytes.
-        vector_lanes: Elements in a vector.
-    """
-    run = 1
-    outer = len(shape)
-    for dim in reversed(range(len(shape))):
-        if shape[dim] != 1 and strides[dim] != run:
-            break
-        run *= shape[dim]
-        outer = dim
-    last_run = first + sum(
-        (shape[dim] - 1) * strides[dim] for dim in range(outer)
-    )
-    end = last_run + math.ceil(run / vector_lanes) * vector_lanes
-    return max(0, tensor_alloc_bytes(end, dtype, bank_width) - allocated)
 
 
 # --- outlier CSR producers and consumers -------------------------------------

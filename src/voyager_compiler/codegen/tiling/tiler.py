@@ -8,7 +8,6 @@ space selects; ``price_tiling`` prices one tiling given to it instead.
 
 from dataclasses import dataclass, field, replace
 
-from voyager_compiler.timing import tallied
 from voyager_compiler.codegen.tiling.grid_search import (
     grid_lists,
     search_grid_kernel,
@@ -25,6 +24,7 @@ from voyager_compiler.codegen.tiling.runtime_model import (
     RuntimeModel,
     TileResult,
 )
+from voyager_compiler.timing import tallied
 
 
 @dataclass
@@ -112,6 +112,9 @@ def search_tiling(node, tiler, op=None):
     """
     if op is None:
         op = tiler.model.prepare(node)
+    if op.solve is not None:
+        with tallied("tile search", node.name):
+            return op.solve(tiler)
     if isinstance(op.space, MatrixSpace):
         with tallied("tile search", f"matrix {node.name}"):
             result = matrix_op_tiling(node, op, tiler)
@@ -145,6 +148,8 @@ def price_tiling(node, tiler, tiling):
             gives it none.
     """
     op = tiler.model.prepare(node)
+    if op.solve is not None:
+        return op.solve(tiler, tiling)
     listed = (
         matrix_lists(node, op, tiler, tiling)
         if isinstance(op.space, MatrixSpace)

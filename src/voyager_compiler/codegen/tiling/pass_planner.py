@@ -42,7 +42,6 @@ from voyager_compiler.codegen.tiling.loop_space import (
     digit_tile,
     entry_axis,
     tile_shape,
-    view_axes,
 )
 from voyager_compiler.codegen.tiling.pass_list import (
     InputSpec,

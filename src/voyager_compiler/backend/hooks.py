@@ -39,43 +39,6 @@ def no_kernel_moves(op: Node) -> bool:
 
 
 @dataclass(frozen=True)
-class SyncUnits:
-    """The units and counters the sync pass synchronizes a target with.
-
-    A dispatch's waits fall in two groups, the IR's ``UNITS``: its
-    matrix-class pass (on any unit but the vector unit and the CPU) and its
-    vector pass.  Each group posts on a counter of its own.
-
-    Attributes:
-        matrix_counter: The IR name of the matrix-class passes' counter.
-        vector_counter: The IR name of the vector passes' counter.
-        vector_unit: The unit (``Backend.unit_of``) whose passes form the
-            vector group.
-        spmm_unit: The unit an SpMM (an ``spmm_csr``, or a GEMM fusing one
-            through its CSR operands) runs on, whose result the vector unit
-            stores.
-        num_counters: The hardware counters, ids ``0 .. num_counters - 1``.
-        reserved_counter: The id the compiler never hands out, or ``None``.
-        waits_per_unit: The waits one unit's pass can queue.
-    """
-
-    matrix_counter: str
-    vector_counter: str
-    vector_unit: str
-    spmm_unit: str
-    num_counters: int
-    reserved_counter: Optional[int]
-    waits_per_unit: int
-
-    @property
-    def counter_ids(self) -> list:
-        """The ids the compiler hands out, lowest first."""
-        return [
-            i for i in range(self.num_counters) if i != self.reserved_counter
-        ]
-
-
-@dataclass(frozen=True)
 class Backend:
     """A target's hooks into ``compile()``.
 
@@ -87,7 +50,7 @@ class Backend:
             (``install_constants``, ``planned``, ``stored``,
             ``dump_tensors``, ``check_sync``); returns what ``compile()``
             returns.  Voyager's plans memory, synchronizes and writes the
-            ``voyager`` IR (``backend/voyager/emit.py``); Trainium's writes
+            ``voyager`` IR (``backend/voyager/adapter.py``); Trainium's writes
             NKI (``backend/trainium/emit.py``).
         builders: The rules that pick each compute node's builder, tried in
             order; a rule ahead of ``SHARED_BUILDERS`` replaces the shared
@@ -127,10 +90,6 @@ class Backend:
             kernel of its own, beside the compute ops (``is_kernel_node``):
             op fusion tiles it and the target's builders build it; no op
             by default, the host program moving each.
-        sync_units: The units and counters of Voyager's sync pass, which
-            wraps every dispatch in a ``commit`` and derives the
-            unit-counter waits; ``None`` for a target whose own toolchain
-            orders the work.
         store_lag: Steps a pipelined GEMM / conv nest's stores trail its
             compute (``PipelinedKernel``'s ``lag``).  At 1 a tile's store
             overlaps the next tile's compute, and a split reduction with a
@@ -168,7 +127,6 @@ class Backend:
     reduction_width: Callable[[Node], int] = no_reduction_width
     pads_matrix_op: Callable[[Node], bool] = pads_every_matrix_op
     is_kernel_move: Callable[[Node], bool] = no_kernel_moves
-    sync_units: Optional[SyncUnits] = None
     store_lag: int = 1
     transform: Optional[Callable[[GraphModule], None]] = None
     reads_stepped_last_dim: bool = True

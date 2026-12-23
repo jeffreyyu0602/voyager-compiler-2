@@ -1,0 +1,29 @@
+[package]
+name = "voyager-backend"
+version = "0.2.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "_native"
+path = "lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.29", features = ["indexmap"] }
+libloading = "0.8"
+tempfile = "3"
+prost = { version = "0.14", features = ["no-recursion-limit"] }
+prost-reflect = "0.16"
+rust_xlsxwriter = "0.92"
+calamine = { version = "0.32", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+indexmap = "2"
+
+[build-dependencies]
+prost-build = "0.14"
+protox = "0.9"
+
+[profile.release]
+overflow-checks = true

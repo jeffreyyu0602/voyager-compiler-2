@@ -9,19 +9,18 @@ every layer.
 Physical units: ``dram_bandwidth`` is GB/s, ``dram_access_latency`` ns,
 ``frequency`` GHz, so bytes/cycle is ``dram_bandwidth / frequency`` and
 per-transfer latency in cycles is ``dram_access_latency * frequency``.
-``dram_energy_per_bit`` is pJ/bit, which ``dram_energy_per_byte`` turns into
-J/B for the reporting energy columns.  ``dram_sim`` names a DRAMSim3
-``.ini``; when set, the reporting estimator prices every DMA with DRAMSim3
-and ignores the three DRAM figures above (the tile search still reads them).
+``dram_energy_per_bit`` is pJ/bit.  ``dram_sim`` names a DRAMSim3 ``.ini``;
+when set, the reporting estimator prices every DMA with DRAMSim3 and ignores
+the three DRAM figures above (the tile search still reads them).
 The reporting model reads this object directly as its cost knobs.
 """
 
-import math
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import torch
 
+from voyager_compiler import _native
 from voyager_compiler.quantization import IntegerDtype, parse_dtype
 
 DEFAULT_PE_ARRAY_SIZE = (32, 32)
@@ -158,28 +157,6 @@ class AcceleratorConfig:
             )
 
     @property
-    def dram_energy_per_byte(self) -> float:
-        """DRAM access energy in joules per byte, from the pJ/bit figure."""
-        return self.dram_energy_per_bit * 8 * 1e-12
-
-    @property
-    def dram_bytes_per_cycle(self) -> float:
-        return self.dram_bandwidth / self.frequency
-
-    @property
-    def dram_latency_cycles(self) -> float:
-        return self.dram_access_latency * self.frequency
-
-    @property
-    def scratchpad_bytes_per_cycle(self) -> float:
-        """Bytes one scratchpad bank port moves per cycle: one
-        ``scratchpad_word_bytes`` word, or the DRAM rate for a config without
-        a word size."""
-        if self.scratchpad_word_bytes:
-            return self.scratchpad_word_bytes
-        return self.dram_bytes_per_cycle
-
-    @property
     def scratchpad_bank_bytes(self) -> Optional[int]:
         if self.scratchpad_banks is None:
             return None
@@ -270,5 +247,9 @@ def dram_cycles(n_bytes, config):
     estimator times it: the access latency plus the bytes at the DRAM rate,
     rounded up.  GB/s is bytes/ns, so ``n_bytes / dram_bandwidth`` is the
     transfer time in ns, converted to cycles with the frequency (GHz)."""
-    time_ns = config.dram_access_latency + n_bytes / config.dram_bandwidth
-    return math.ceil(time_ns * config.frequency)
+    return _native.dram_cycles(
+        n_bytes,
+        config.dram_access_latency,
+        config.dram_bandwidth,
+        config.frequency,
+    )

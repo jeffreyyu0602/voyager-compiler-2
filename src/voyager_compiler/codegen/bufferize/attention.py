@@ -112,8 +112,8 @@ from torch._higher_order_ops.while_loop import while_loop
 from voyager_compiler.codegen.bufferize.ops import MemoryLevel, oracle_disabled
 from voyager_compiler.codegen.bufferize.pipeline import (
     bank_group_of,
-    stamp_bank_groups,
     get_slot,
+    stamp_bank_groups,
 )
 from voyager_compiler.codegen.bufferize.utils import (
     DISPATCH_META,
@@ -752,7 +752,7 @@ class FA3Pipeline(torch.nn.Module):
         """Product ``name``, ``a @ b``, as the vector unit runs it: a dot
         product per output, one dispatch per row of ``a``, so a loop over
         its rows.  Its operands are floats: the vector unit takes no MX
-        codes (``attention_step_refusal``).  Each row's result goes to
+        codes.  Each row's result goes to
         ``epilogue(result, rows, tiles)``: ``rows`` is that row of each tile
         of ``viewed``, ``tiles`` the ``whole`` ones.  The loop takes every
         tile it reads as an input, its shape read before it: a tile the step

@@ -1578,7 +1578,8 @@ def _streams(
             )
         if (windows and node is not anchor) or per_block:
             reduced.add(node)
-            starts.append(node.args[0].args[0] if per_block else node.args[0])
+            source = get_arg_value(node, 0, "self", node.kwargs.get("input"))
+            starts.append(source.args[0] if per_block else source)
             continue
         inputs = node.all_input_nodes
         widest = max(
@@ -2010,7 +2011,9 @@ def _move_cat_out(
         if r not in moved:
             continue
         parts = [share[result] for share in shares]
-        joined.append(side.call_function(_CAT, (parts, dim)))
+        cat_result = side.call_function(_CAT, (parts, dim))
+        cat_result.meta["dtype"] = result.meta.get("dtype")
+        joined.append(cat_result)
     side.output(tuple(joined))
 
     # The child keeps the anchor's piece: the ops behind read the runs of

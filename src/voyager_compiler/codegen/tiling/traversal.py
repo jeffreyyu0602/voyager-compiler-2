@@ -72,42 +72,6 @@ def total_extent(mapping, loop, level):
     return math.prod(blockings) * math.prod(partitionings)
 
 
-def l3_steps(mapping):
-    """Total L3 (DRAM) grid steps, the IC reduction included: with IC
-    innermost at L3 the grid is ``(output tiles) x num_k``, one input and
-    weight load each.  Stores are ``num_k`` times fewer.
-    """
-    blockings = mapping.loop_blockings
-    steps = 1
-    for i in range(len(Loop)):
-        steps *= blockings[i][3]
-    return steps
-
-
-def l3_loads(mapping, dims):
-    """How many times an operand spanning ``dims`` is fetched over the
-    sweep.
-
-    Order the nest outermost to innermost and let ``p`` be the position of
-    the innermost loop the operand spans.  Every loop inside ``p`` re-reads
-    the tile that is already there, so the operand is fetched once per
-    iteration of the loops at or outside ``p``.  Ranks come off the mapping
-    (``loop_orders[d][3]``, 0 = innermost), the same order the builders
-    emit, so the two cannot disagree.
-
-    A loop that is empty at L3 carries the sentinel rank and a blocking of
-    1, so it can only ever multiply in as 1 -- including the case where the
-    operand spans nothing tiled, which correctly gives a single fetch.
-    """
-    orders, blockings = mapping.loop_orders, mapping.loop_blockings
-    innermost = min(orders[d][3] for d in dims)
-    steps = 1
-    for d in range(len(Loop)):
-        if orders[d][3] >= innermost:
-            steps *= blockings[d][3]
-    return steps
-
-
 def l3_order(mapping, conv):
     """The non-reduction grid dims of a GEMM, or of a conv when ``conv``,
     in the L3 loop order ``mapping`` chose, outermost first.
@@ -603,56 +567,6 @@ def step_classes(dmas, steps):
         inner = steps // periods[j + 1] if j + 1 < len(periods) else 0
         classes.append((owed, steps // period - inner))
     return classes
-
-
-def sweep_cycles(dmas, steps, compute):
-    """Cycles a double-buffered sweep of ``steps`` grid steps takes.
-
-    A guarded load makes the DRAM stream uneven, so ``step_classes`` sorts the
-    steps by what reloads on each.  The two engines run concurrently, so a step
-    costs whichever of them is busier.  Comparing the *totals* instead would
-    let the DRAM idle of a cheap step pay for the load of an expensive one, and
-    no amount of buffering can move time backwards like that.
-
-    A tile is loaded while its predecessor computes, so the two engines are
-    offset by a step and the ends do not line up: the first load overlaps
-    nothing, the step computing tile 0 has no store to make yet, the one
-    computing the last tile has no load left to issue, and the last store
-    waits on it.  Those four are priced on their own, in place of the two
-    steps the per-step charge would have spent on them.
-
-    Args:
-        dmas: ``(cycles, transfers)`` per operand over the whole grid, the
-            output store first.
-        steps: Grid steps the sweep runs.
-        compute: Cycles one tile costs the compute engine.
-
-    Returns:
-        Cycles the sweep takes, the exposed ends included.
-    """
-    store = dmas[0][0]
-    prologue = sum(cycles for cycles, _ in dmas[1:])
-    if steps == 1:
-        return prologue + compute + store
-
-    total = sum(
-        count * max(owed, compute) for owed, count in step_classes(dmas, steps)
-    )
-
-    # ``recur`` is what a step past the first reloads, ``held`` the same without
-    # the store; the test is the period ``step_classes`` bucketed them under,
-    # so the slots it priced and the ones unbooked below cancel exactly.
-    recur = sum(c for c, t in dmas if steps // t == 1)
-    held = sum(c for c, t in dmas[1:] if steps // t == 1)
-    return (
-        total
-        - max(prologue + store, compute)  # step 0 is the prologue: no compute
-        - max(recur, compute)  # step 1 has no prior tile to store
-        + prologue  # prologue fetch, overlapping nothing
-        + max(held, compute)  # compute tile 0 while tile 1 loads; no store
-        + max(store, compute)  # compute the last tile; no load left to issue
-        + store  # the last store, once that compute ends
-    )
 
 
 def attention_kv_last(q_block, tq, tkv, sq):

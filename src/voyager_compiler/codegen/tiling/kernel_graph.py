@@ -445,7 +445,6 @@ class LoadMove:
 
 
 _PERMUTE = torch.ops.aten.permute.default
-_RESHAPE = torch.ops.aten.reshape.default
 _REPEAT = torch.ops.aten.repeat.default
 _VIEW = torch.ops.aten.view.default
 
@@ -1993,131 +1992,6 @@ def _permute_ahead_of_view(kernel, view, permute):
             facts.pop(node, None)
         graph.erase_node(node)
     return ahead
-
-
-_QUANTIZE_MX = torch.ops.quantized_ops.quantize_mx.default
-
-
-def quantize_after_loaded_transposes(kernel):
-    """Have each MX quantize in ``kernel`` that blocks a loaded input along
-    its second-to-last dim, and whose scales and codes each reach the
-    kernel only through a swap of their last two dims, quantize the input
-    swapped along its last dim instead: the same blocks, so the same scales
-    and codes, already in the swapped layout.  The swap is then a move of
-    the input's load (``load_moves``), and no pass permutes the scales.
-    Views that regroup only the leading dims may stand before each swap
-    (``_swapped_reader``); the new results are viewed as the swaps' were.
-    A quantize that rounds stochastically (a ``seed``) is left as it is, as
-    its random bits are laid out by element.
-
-    Returns:
-        ``kernel``.
-    """
-    graph = kernel.graph
-    for quantize in [op for op in kernel.ops if op.target is _QUANTIZE_MX]:
-        source = quantize.args[0]
-        rank = len(kernel.shapes[source])
-        axes = get_arg_value(quantize, 2, "axes")
-        if (
-            rank < 2
-            or [axis % rank for axis in axes] != [rank - 2]
-            or get_arg_value(quantize, 8, "seed") is not None
-            or not _is_loaded(kernel, source)
-        ):
-            continue
-        items = {
-            user.args[1]: user
-            for user in quantize.users
-            if user.target is operator.getitem
-        }
-        if len(quantize.users) != 2 or set(items) != {0, 1}:
-            continue
-        chains = [_swapped_reader(kernel, items[index]) for index in (0, 1)]
-        if None in chains:
-            continue
-        swap = list(range(rank - 2)) + [rank - 1, rank - 2]
-        args = list(quantize.args)
-        kwargs = dict(quantize.kwargs)
-        if len(args) > 2:
-            args[2] = [rank - 1]
-        else:
-            kwargs["axes"] = [rank - 1]
-        with graph.inserting_before(quantize):
-            swapped = graph.call_function(_PERMUTE, (source, swap))
-            _record(
-                kernel,
-                swapped,
-                source.value.permute(swap),
-                source.meta.get("dtype"),
-            )
-            args[0] = swapped
-            requantized = graph.call_function(
-                quantize.target, tuple(args), kwargs
-            )
-        _record(
-            kernel,
-            requantized,
-            quantize.target(
-                *[getattr(a, "value", a) for a in args],
-                **{k: getattr(v, "value", v) for k, v in kwargs.items()},
-            ),
-            quantize.meta.get("dtype"),
-        )
-        results = {
-            user.args[1]: user
-            for user in requantized.users
-            if user.target is operator.getitem
-        }
-        for index, chain in enumerate(chains):
-            swap_node, result = chain[-1], results[index]
-            shape = list(kernel.shapes[swap_node])
-            if list(kernel.shapes[result]) != shape:
-                with graph.inserting_after(result):
-                    viewed = graph.call_function(_RESHAPE, (result, shape))
-                _record(
-                    kernel,
-                    viewed,
-                    result.value.reshape(shape),
-                    result.meta.get("dtype"),
-                )
-                result = viewed
-            _stand_in(kernel, swap_node, result)
-        for node in [
-            *(node for chain in chains for node in reversed(chain)),
-            items[0],
-            items[1],
-            quantize,
-        ]:
-            for facts in (kernel.shapes, kernel.dtypes, kernel.logical):
-                facts.pop(node, None)
-            graph.erase_node(node)
-    return kernel
-
-
-def _swapped_reader(kernel, value):
-    """The nodes from ``value`` to the swap of its last two dims that alone
-    reads it, through views each read alone that keep the last two dims,
-    the swap last; ``None`` when ``value`` is not read so or the swap is a
-    kernel result."""
-    chain, node = [], value
-    while len(node.users) == 1:
-        user = next(iter(node.users))
-        if user.op != "call_function" or user in kernel.results:
-            return None
-        shape = kernel.shapes[user]
-        rank = len(shape)
-        if op_name(user) in (*PERMUTE_OP_NAMES, "transpose"):
-            swap = list(range(rank - 2)) + [rank - 1, rank - 2]
-            if rank < 2 or list(permutation(user, rank)) != swap:
-                return None
-            return chain + [user]
-        if not is_view(user) or tuple(shape[-2:]) != tuple(
-            kernel.shapes[node][-2:]
-        ):
-            return None
-        chain.append(user)
-        node = user
-    return None
 
 
 def _copied_piece(kernel, piece):

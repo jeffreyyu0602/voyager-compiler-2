@@ -531,11 +531,15 @@ src/voyager_compiler/
     fusion/          kernel fusion (grouping kernels)
     tiling/          backend-neutral tile search
     bufferize/       loop-nest builders
-    memory_planning.py, sync.py, emit.py
+    visualize.py     FX graph rendering and diagnostic printing
     voyager_ir.proto
-  estimator/         latency and DRAM estimator
   backend/
-    voyager/         Voyager hooks, planners, cost models and CSR builders
+    voyager/         FX adapter and Rust crate for the Voyager backend
+      planner/       fusion candidate and tiling search
+      cost/          placement, timing and traffic
+      memory.rs, sync.rs, verify.rs, codegen.rs
+      estimator/     schedule simulation
+      report/        Excel, Perfetto and calibration
     trainium/        Trainium hooks, planners, cost models, builders and NKI writer
     gpu/             real FP8 / NVFP4 GEMMs for a quantized graph
   hardware_config.py AcceleratorConfig

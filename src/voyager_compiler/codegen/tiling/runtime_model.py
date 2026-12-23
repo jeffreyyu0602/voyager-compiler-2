@@ -412,6 +412,9 @@ class OpModel(ABC):
 
     space: object
     key: object
+    # A complete native solver owns placement and rejection as well as
+    # enumeration. A supplied mapping pins the loops and still selects slots.
+    solve = None
     make_passes: object = None
     limits: object = None
     constraint: object = None
@@ -653,6 +656,9 @@ class RuntimeModel(ABC):
             in execution order.  The call reads no graph
             and dispatches no torch op, so a forked search worker may call
             it, and raises ``CannotFuse`` for a tiling with no list.
+            A backend that selects instructions and prices the kernel in
+            one search returns ``None``. Its search reports whether any
+            instruction sequence exists as well as whether a tile fits.
 
         Raises:
             CannotFuse: The kernel has no pass list on any tiling.

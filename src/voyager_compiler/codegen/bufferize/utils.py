@@ -211,12 +211,6 @@ def dispatch_units(node: Node, owner: GraphModule, unit_of) -> tuple:
     return tuple(dict.fromkeys(u for u in units if u != HOST_UNIT))
 
 
-def is_dispatch(node: Node) -> bool:
-    """Is ``node`` a dispatch its builder stamped (``DISPATCH_META``): one
-    the sync pass wraps in a commit and the estimator times?"""
-    return DISPATCH_META in node.meta
-
-
 def effect_cond(
     pred: torch.Tensor | torch.SymBool | bool,
     action: Callable[[], None],

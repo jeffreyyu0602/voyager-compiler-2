@@ -82,10 +82,3 @@ def gather_step(index, grid, grid_m, grid_k, slots):
         first = index[d] == 0
         gathers = first if gathers is True else gathers & first
     return gathers, slot
-
-
-def gathering_steps(grid, grid_m, grid_k):
-    """How many steps of a sweep over ``grid`` gather a row tile's blocks
-    (``gather_step``)?"""
-    reused_over, _ = _gather_dims(grid, grid_m, grid_k)
-    return math.prod(grid) // math.prod([grid[d] for d in reused_over])

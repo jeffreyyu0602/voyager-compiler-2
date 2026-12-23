@@ -1,8 +1,8 @@
 # The Voyager backend
 
-This folder tells the shared lowering (`codegen/`) what a Voyager accelerator
-can do: which unit runs each op, which ops share one pass, which kernels share
-one tile loop, and what each tiling costs.
+The Voyager backend tells the shared lowering (`codegen/`) which unit runs
+each op, which ops share a dispatch, which kernels share a tile loop and
+what each tiling costs.
 
 Paths are relative to this folder, except those starting with `codegen/`,
 `quantization/` or naming a top-level module (`hardware_config.py`,
@@ -18,35 +18,194 @@ https://github.com/jeffreyyu0602/sphinx (its `sims/vcs/run_soc.py`).
 
 | Term | Meaning |
 |---|---|
-| pass | one launch of a hardware unit over one tile |
 | kernel | the ops that share one tile loop |
-| pass list | the passes a kernel runs on each grid step |
+| dispatch | one scheduled launch over a tile, possibly using both the matrix and vector units |
+| dispatch sequence | the ordered dispatches of a kernel, each guarded by the grid steps on which it runs |
+| plan | a tiling, buffer placement and dispatch sequence for one kernel |
 | prologue | the ops of a kernel that compute its matrix op's operands |
 | tail | the ops of a kernel behind its matrix op |
 | beside | the ops of a kernel on its matrix op's input tiles that feed it nothing (fusion README) |
 | host | the control CPU (`HOST_UNIT`) |
 | dot product | an unquantized GEMV, run on the vector unit |
 
-## Files
+For example, a matrix multiply and a ReLU can share one dispatch when
+the vector unit consumes the matrix result directly. If the ReLU must
+read the result from a buffer, it runs in a separate dispatch.
 
-| File | Holds |
+The planner calls a dispatch a pass (`Pass`, `Plan.passes`), as the shared FX
+API does (`TileResult.passes`).
+
+## Native planning
+
+The [planner](planner/mod.rs) takes one kernel, a few ops of the
+[program](program.rs), and returns its best [plan](plan.rs): the tile, the loop
+order, the buffers, the copies between DRAM and the chip, and the passes on the
+units. It never calls back into Python and has no fallback there.
+
+Example: one attention output projection of smolvla FP8.
+`x [1,15,50,64] -> permute, reshape to [1,50,960] -> linear with 768 features
+-> dequantize -> slice 0:720 -> clone`.
+
+| Step | What it does | On the example |
+|---|---|---|
+| 1. [Rewrite](planner/rewrites.rs) | a short fixed list of rewrites on a private copy, such as storing the pieces of a cat apart | nothing applies |
+| 2. [Moves](planner/moves.rs) | a chain of moves behind an input becomes its load; one in front of a result becomes its store | the load of `x` permutes and reshapes, the store takes the slice; the linear and the dequantize are left to compute |
+| 3. [Loops](planner/loops.rs) | gives each dim of each value its loop, and each loop what its tile must be a multiple of, or that it stays whole | rows 50, features 768 in multiples of 64, reduction 960 |
+| 4. Tiles | lists the tiles that keep those limits | one of them: rows 50, features 128, reduction 960, so 6 steps |
+| 5. [Passes](planner/passes.rs) | each op joins the open pass if a [stage](planner/units.rs) is free for it, else it opens the next | one pass: the linear on the array, the dequantize behind it, into a tile `[1,50,128]` |
+| 6. [Buffers](planner/buffers.rs) | gives each tile its slots and banks, and drops a tile that does not fit | `x` 1 slot, the weight 2, the result 2; the store writes 128 columns on steps 0 to 4 and the last 80 on step 5 |
+| 7. [Price](cost/mod.rs) and [pick](planner/search.rs) | within the tolerance of the fastest plan, the fewest DRAM bytes win | 16,727 cycles, 857,280 bytes |
+
+- Steps 1 to 3 run once per kernel, 5 to 7 once per tile. A tile whose cheap
+  lower bound cannot win is not priced.
+- A kernel can be planned in up to three ways, for example with a cat stored in
+  pieces or built on chip. Every way tries every tile.
+- A [matrix op](planner/matrix.rs) adds the array's own loops: the blocks its
+  buffers hold at once and the order of its steps
+  ([mapping](planner/mapping.rs)). When a loop cuts the reduction, each
+  [round](planner/rounds.rs) adds to a partial sum on chip.
+- [Flash attention](planner/attention.rs) has a fixed list of passes and
+  buffers. Only its tile, the plans of its products and the banks are searched.
+- A [sparse kernel](planner/sparse.rs) has a tile list of its own.
+- A kernel without a plan gets a refusal: the rule that failed, in words.
+
+### One vector pipeline
+
+A pass goes once through the vector pipeline: an input scale, four stages, then
+the output, the reducer or the accumulator. The same table places an op in a
+pass of its own or behind a product.
+
+| Chain | Stages behind a product or a loaded input |
 |---|---|
-| `config.py` | the hooks: `runtime_model` and `backend` |
-| `model.py` | `VoyagerModel`: `select_instructions`, `can_fuse`, `prepare` |
-| `units.py` | `unit_of`, the dtype checks, the sync counters |
-| `stages.py` | the vector stage rule (`classify`, `Pipeline.take`) |
-| `decompositions.py` | ops rewritten into vector ops; the softmax split |
-| `banks.py` | bank streams, the phase price, the bank grouping |
-| `plan/vector.py` | a vector or pool kernel's pass list; reductions |
-| `plan/matrix.py` | the pass list around a GEMM, GEMV or conv |
-| `plan/outlier.py` | the pass list ending in `quantize_mx_outlier` |
-| `cost/gemm.py` | fit and price of a GEMM or conv on the array |
-| `cost/grid.py` | fit and price of every other kernel |
-| `cost/attention.py` | fit and price of a flash attention |
-| `cost/choice.py` | a kernel planned two ways, each tiling priced under both |
-| `cost/pricing.py` | the per-pass prices the models share |
-| `cost/step_program.py` | a kernel's program, timed by the estimator's rules |
-| `bufferize/` | the SpMM unit's two CSR builders |
+| multiply, ReLU | multiply at 0, ReLU at 1 |
+| ReLU, add | ReLU at 1, add at 2 |
+| ReLU, add of a tensor, multiply by a tensor | the add takes fetch 2; the multiply needs the same fetch and opens another pass |
+
+### Boundary and shared plan
+
+- [The adapter](adapter.py) hands each candidate kernel over as a small program
+  and calls `VoyagerBackend.plan(kernel, options)`. The options carry the
+  tolerance and, to replay a decision, the one tile to plan.
+- The cost model and the loop builder read the same plan, so what both must know
+  is decided once: on which steps a copy or a pass runs, how far a store trails
+  its pass, and in which order the buffers are allocated.
+- The answer holds the winning plan with its cycles and DRAM bytes, and each
+  refusal with the number of tiles it was met on.
+
+### After bufferization
+
+The [FX adapter](adapter.py) extracts the bufferized graph once. It passes
+regions, operands, tensor views, shared allocations, hardware settings and
+output options to `_native.compile_program`. The [entry point](lib.rs)
+releases the GIL for the entire native call.
+
+1. [Memory planning](memory.rs) assigns DRAM addresses and scratchpad slots.
+   Inputs and weights shared across programs keep their addresses.
+2. [Synchronization](sync.rs) inserts counter posts and waits. Transfers
+   through shared DRAM views use the overlapping address ranges to decide
+   which additional waits are needed.
+3. [Code generation](codegen.rs) builds the in-memory Voyager protobuf.
+   [The verifier](verify.rs) follows scalar control flow, checks counter
+   thresholds and tests overlapping reads and writes. A tensor predicate
+   keeps both paths live through the rest of the loop.
+4. With `--report`, the [estimator](estimator/mod.rs) schedules that same
+   program. It uses the winning dispatch costs and optional measurements
+   from `--calib_in`. [Reporting](report/mod.rs) writes the Excel workbook
+   and Perfetto trace directly from the schedule.
+5. Rust writes `model.txt` and `layers.txt` and returns the serialized model,
+   allocation metadata and optional schedule summary.
+
+FX construction, diagnostic graph printing and optional numerical evaluation
+remain in Python. Tensor dumps use the materialized FX values. Schedule
+verification needs only scalar values and addresses.
+
+### Files
+
+Cargo builds `voyager_compiler._native` from this directory.
+
+```text
+backend/voyager/
+├── Cargo.toml
+├── Cargo.lock
+├── build.rs            # Generate Rust bindings from voyager_ir.proto
+├── config.py           # Hooks into the shared FX driver
+├── adapter.py          # Extract FX inputs and apply the winning plan
+├── decompositions.py   # Rewrite FX operations before fusion
+├── bufferize/          # Build sparse kernels on FX
+├── lib.rs              # PyO3 entry points
+├── program.rs          # Ops, values and kernels
+├── hardware.rs         # What the build can do: capacities, dtypes, rates
+├── plan.rs             # Plan, Buffer, DmaCopy and Pass
+├── planner/
+│   ├── mod.rs          # Plan one tile of a kernel
+│   ├── search.rs       # Try the tiles, price them and pick
+│   ├── rewrites.rs     # Put moves where a copy can do them
+│   ├── moves.rs        # Turn a chain of moves into one copy
+│   ├── loops.rs        # The loops of a kernel and its tiles
+│   ├── units.rs        # Which stage runs an op, what a fetch can read
+│   ├── passes.rs       # Group the ops of a tile into passes
+│   ├── spelling.rs     # Write the passes out on their buffers
+│   ├── buffers.rs      # Slots, loads and stores of a tile
+│   ├── matrix.rs       # Operands of a product and the ops around it
+│   ├── mapping.rs      # The array's own loops
+│   ├── rounds.rs       # Partial sums of a cut reduction
+│   ├── sparse.rs       # Packed outliers and their products
+│   ├── attention.rs    # Flash attention
+│   └── answer.rs       # The plan as the adapter takes it
+├── cost/
+│   ├── mod.rs          # Price a placed plan
+│   ├── placement.rs    # Group buffers into banks
+│   ├── product.rs      # Requests of a matrix product
+│   ├── vector.rs       # Requests of a vector pass
+│   ├── bandwidth.rs    # Count SRAM requests and bank switches
+│   ├── overlap.rs      # Units that share a bank
+│   ├── traffic.rs      # DMA transfers and bytes
+│   ├── timing.rs       # The timeline of copies and passes
+│   └── attention.rs    # Price flash attention
+├── memory.rs           # Assign storage
+├── sync.rs             # Insert waits and posts
+├── verify.rs           # Verify waits and memory hazards
+├── codegen.rs          # Build the Voyager protobuf and layer table
+├── estimator/
+│   ├── mod.rs          # Replay the bufferized program
+│   ├── dispatch.rs     # Compute ideal throughput for reports
+│   ├── folding.rs      # Skip verified repetitions of a loop
+│   ├── dram.rs         # DMA addresses and optional DRAMSim3 pricing
+│   ├── resources.rs    # Track clocks, queues and dependencies
+│   └── scalar.rs       # Evaluate scalar control flow
+└── report/
+    ├── mod.rs          # Summarize kernels and resource usage
+    ├── calibration.rs  # Read measured timings and power
+    ├── excel.rs        # Write the workbook
+    └── perfetto.rs     # Write the event trace
+```
+
+The report writer and optional DRAM simulator run after bufferization.
+Neither participates in the search.
+
+## Hardware assumptions
+
+The compiler plans and prices the features below as if the hardware had them.
+Today's hardware does not; it is to be updated. None of them is a reason to
+refuse a plan, pad a tile or charge more for it.
+
+| The compiler assumes | Today's hardware |
+|---|---|
+| **Broadcast along the last dim.** A vector fetch spreads one element per row over consecutive lanes: a `[rows, 1]` value is read as `[rows, width]`, of any width, with no expanded copy loaded. | A fetch fills the lanes from consecutive elements. |
+| **Any number of reduction results.** `amax` over the rows of a `[547, 448]` tile gives 547 results, with no row added. A row itself must still be whole vectors of `reducer_lanes`. | The reducer writes only full vectors of results: at 64 lanes it waits for 29 more rows and stalls. |
+| **A dot product of any length.** One pass multiplies and sums a row of any number of vectors, such as 129,280 elements (2,020 vectors of 64). | The reducer counts at most 1,023 vectors; a longer pass never ends. |
+| **The vector unit fetches every dtype of `--vector_input_dtype`,** for a permute as for any other op. | An MX build's `VU_INPUT_TYPES` holds by default only the vector and the scale dtype, not the matrix unit's input dtypes (int8, FP4). MXNF4's own list lacks int4 and int6. |
+| **The vector unit reads and writes `--accumulation_dtype`,** so every cast between it and `--vector_unit_dtype` runs there. | `VU_INPUT_TYPES` and `OUTPUT_DATATYPES` do not hold it when it is not the vector dtype, such as INT8's int24. |
+| **`DTYPE_INDEX_WIDTH=2` on the FP8 64x64 build,** so its vector unit reads E4M3 (index 0), E5M2 (1) and BF16 (2). | The width defaults to 1 bit, which cuts BF16's index to 0 and decodes it as E4M3. |
+| **A DMA copy transposes elements of any dtype,** such as the 2-bit KIVI cache or int6 codes. | The DMA's transposers hold 4-, 8- and 16-bit elements (`soc/src/main/scala/VoyagerDMA.scala`). |
+| **A conversion to E4M3 saturates** at the largest finite value (240 for `fp8_e4m3_ieee`). | The vector unit's conversion does not saturate, so the chip differs on values out of range. |
+| **A grouped or depthwise conv runs on the matrix unit.** | Only the depthwise-conv unit maps it, and the SoC is built without that unit. |
+
+## Hardware notes from the reference compiler
+
+> The remaining sections describe the hardware and the reference compiler
+> at `31ee95e`. Paths such as `plan/matrix.py` and `cost/gemm.py` refer to
+> that revision. The file list above maps these roles to the current code.
 
 ## The dtype and placement rules
 
@@ -71,13 +230,23 @@ https://github.com/jeffreyyu0602/sphinx (its `sims/vcs/run_soc.py`).
 - **Matrix unit:** accumulates and outputs in `--accumulation_dtype`, through
   its own ports. We assume this for now.
 - **Vector unit:** runs, accumulates and outputs in `--vector_unit_dtype`.
-- **Vector unit:** can also read and write `--accumulation_dtype` (assumed for
-  now), so every cast between the two runs on the vector unit.
-- **Vector unit:** a fetch reads a value broadcast along the last dim, one
-  element per row spread over consecutive lanes (a `[rows, 1]` value read as
-  `[rows, width]`, of any width), with no expanded copy loaded (the owner's
-  assumption, 2026-11-29 and 2026-12-15; today's RTL does not do it).
+- **Vector unit:** can also read and write `--accumulation_dtype`, so every cast
+  between the two runs on the vector unit.
+- **Vector unit:** `--vector_input_dtype` lists every dtype it can fetch. It
+  fetches a value in one of them, casts it to `--vector_unit_dtype`, runs the
+  dispatch's ops and writes the result in the output's dtype. So a `permute` of
+  int4 codes fetches int4, moves the elements and writes int4 back to the
+  scratchpad. A dtype the list lacks cannot be fetched, for a permute or any
+  other op. Without the flag, fetches are not checked.
+  - The list names the matrix unit's input dtypes (a lookup table's by its
+    indices: `int4` for `lut4_to_int6`), an MX scheme's block scale dtype and
+    the vector unit's own dtype. The CI lists them for every entry
+    (`test/models/voyager.py`), plus what else an entry's model holds: MXNF4's
+    FP8 residual and 1-bit mask, a BF16 model on an FP32 vector unit.
 - BF16 and FP16 can run on FP32 hardware, not the reverse.
+
+What the compiler assumes beyond today's hardware is listed under
+[Hardware assumptions](#hardware-assumptions).
 
 ### 3. Placement
 
@@ -111,7 +280,7 @@ the vector unit.
     decode, and on the host where a quantize reads it (the prefill's stored
     prompt, decode's cache fold).
 - **Flash attention.** No special handling.
-  - It is built only when the user passes `--attn_implementation sdpa`, which
+  - It is built only when the user selects `--attn_implementation sdpa`, which
     the user does only when all of it can run on the accelerator.
   - Each of its steps is placed by these rules. A step no unit runs is not
     built: the compiler raises `NotImplementedError`, as it does for an
@@ -200,25 +369,25 @@ Replication supports per-tensor only, and an MX convolution must be padded.
   today's SoC runs it: only the depthwise-conv unit maps it, and that unit is
   not in the SoC (`units.unit_of`).
 - The host runs scalar work (an op whose result and tensor operands each hold
-  one element), a clone between DRAM buffers, and any op no vector pass computes
+  one element), a clone between DRAM buffers, and any op no vector dispatch computes
   (`units.unit_of`, `units._cpu_reason`).
 - Scalar work stays the tensor op it is. The host holds its result in a local
   variable with no buffer (`Backend.cpu_holds_scalars`, set in
   `config.backend`); a vector op reads it as an immediate.
 - Flash attention, the outlier quantize and the SpMM each have a planner of
-  their own, never a vector pass (`units._OWN_PLANNER_OPS`).
+  their own, never a vector dispatch (`units._OWN_PLANNER_OPS`).
 
 ### Sync counters
 
 - The SoC has 32 counters (`units.NUM_COUNTERS`;
   `soc/src/main/scala/Voyager.scala`, `numCounters`).
-- Counter 31 is kept for the SoC emitter, which orders the passes inside one op
+- Counter 31 is kept for the SoC emitter, which orders the dispatches inside one op
   on it (`units.INTRA_OP_COUNTER`).
 - A kernel needs one counter per DMA stream, one for the vector unit and one
-  shared by the matrix-class units; more than 31 has no pass list
+  shared by the matrix-class units; more than 31 has no dispatch sequence
   (`VoyagerModel._check_counters`).
-- A unit's passes start in dispatch order once their counter waits hold; a unit
-  queues at most 16 waits (`units.WAITS_PER_UNIT`).
+- Each unit starts dispatches in order once their counter waits are satisfied.
+  It queues at most 16 waits (`units.WAITS_PER_UNIT`).
 
 ## The vector pipeline
 
@@ -229,7 +398,7 @@ this order only (`stages.py` module docstring; RTL `src/Params.h`,
 
 - Stage 3 runs only on the way to the output: a value bound for the reducer or
   the accumulator leaves after stage 2.
-- Every vector pass pays 64 launch cycles (`KERNEL_LAUNCH_OVERHEAD`,
+- Every vector dispatch pays 64 launch cycles (`KERNEL_LAUNCH_OVERHEAD`,
   `cost/pricing.py`), a half riding the systolic array included: its pipeline
   still fills before its first store and drains after its last.
 
@@ -237,7 +406,7 @@ this order only (`stages.py` module docstring; RTL `src/Params.h`,
 
 `stages.classify` names each op's rule. `stages.Pipeline.take` puts the op on
 the first stage in the table that takes it and lies after every stage already
-used. An op with no such stage opens the next pass.
+used. An op with no such stage opens the next dispatch.
 
 - `x` is the value going down the pipeline; `y` is the op's other operand.
 - A constant `y` (a number or a one-element tensor) is an immediate of the
@@ -248,16 +417,16 @@ used. An op with no such stage opens the next pass.
 
 | Stage | Hardware ops | Tensor `y` | Ops it takes |
 |---|---|---|---|
-| input scale | multiply the input by one constant | none | `dequantize` with a constant scale, as the pass's first op<br>its nonzero zero point is a subtract at stage 0 or 2: the input scale only multiplies |
+| input scale | multiply the input by one constant | none | `dequantize` with a constant scale, as the dispatch's first op<br>its nonzero zero point is a subtract at stage 0 or 2: the input scale only multiplies |
 | 0 | add, mul, sub, poly, mac | fetch 1 | `add`, `mul`, `x - y`<br>`y - x`: stage 0 only<br>`neg` (`x * -1`), `div` by a constant (`x * (1 / y)`)<br>`dequantize` after the first op: its zero point or its scale |
 | 1 | exp, abs, relu | none | `exp`, `abs`, `relu` |
 | 2 | add, mul, square, poly, mac | fetch 2 | `add`, `mul`, `x - y`, `neg`, `div` by a constant<br>`x * x`, `pow(x, 2)`: stage 2 only<br>`dequantize` after the first op: its zero point or its scale |
-| 3 | mul, div, `quantize_mx`, `quantize_mx_outlier` | fetch 2 | `mul`, `neg`, `div` by a constant<br>`x / y` with a tensor `y`: stage 3 only<br>`dequantize` after the first op: its scale<br>`quantize`, with a constant or a tensor scale<br>`quantize_mx`, with no tensor operand; when its scales group along another axis than the last, it opens a pass that reads a buffer |
-| 0 to 2 at once | | none | an activation (`gelu`, `silu`, ...; `stages.ACTIVATION_OPS`): a polynomial over stages 0 to 2; only the input scale may come before it<br>a softmax, log-softmax, layer norm or RMS norm (`stages.EXPANDED_OPS`): opens a pass that reads a buffer, run as several launches (see "Ops the toolchain expands") |
+| 3 | mul, div, `quantize_mx`, `quantize_mx_outlier` | fetch 2 | `mul`, `neg`, `div` by a constant<br>`x / y` with a tensor `y`: stage 3 only<br>`dequantize` after the first op: its scale<br>`quantize`, with a constant or a tensor scale<br>`quantize_mx`, with no tensor operand; when its scales group along another axis than the last, it opens a dispatch that reads a buffer |
+| 0 to 2 at once | | none | an activation (`gelu`, `silu`, ...; `stages.ACTIVATION_OPS`): a polynomial over stages 0 to 2; only the input scale may come before it<br>a softmax, log-softmax, layer norm or RMS norm (`stages.EXPANDED_OPS`): reads a buffer and expands into several dispatches (see "Ops the toolchain expands") |
 | reducer | sum or max of the last dims | none | `sum`, `mean`, `amax` over the last dims; post-ops in "The reducer and the accumulator" |
 | accumulator | sum or max of the other dims | none | `sum`, `mean`, `amax` over the other dims; post-ops in "The reducer and the accumulator" |
-| no stage | | | casts, views, `clone`, `expand`<br>a slice, `permute` or constant pad of a kernel input: its DMA load (see Loads)<br>`permute`, `transpose` of a computed value: fetch 0 reads `x` permuted, only ahead of the first op; a permute that moves only dims of size one is a view<br>a `permute` behind a kernel's result: its DMA store (see The store)<br>a slice of a kernel input the kernel also reads whole: fetch 0 reads the window, as the pass's first operand |
-| a pass of its own | every stage; reads `x` from a buffer | up to two | `dequantize` with a tensor scale or zero point<br>`y / x`<br>`reciprocal` not right after a reduction<br>a pool |
+| no stage | | | casts, views, `clone`, `expand`<br>a slice, `permute` or constant pad of a kernel input: its DMA load (see Loads)<br>`permute`, `transpose` of a computed value: fetch 0 reads `x` permuted, only ahead of the first op; a permute that moves only dims of size one is a view<br>a `permute` behind a kernel's result: its DMA store (see The store)<br>a slice of a kernel input the kernel also reads whole: fetch 0 reads the window, as the dispatch's first operand |
+| a dispatch of its own | every stage; reads `x` from a buffer | up to two | `dequantize` with a tensor scale or zero point<br>`y / x`<br>`reciprocal` not right after a reduction<br>a pool |
 | host | | | `div` with a rounding mode<br>`min` over dims<br>any op not listed above (`cos`, `where`, `le`, ...)<br>an op rewritten first, such as `amin`, never reaches this rule: see "Ops no unit computes" |
 
 - `mac` is `src0 + immediate * src1`. `poly` is an activation's polynomial.
@@ -266,7 +435,7 @@ used. An op with no such stage opens the next pass.
 
 **Tensor operands beside `x`**
 
-- At most two per pass, and one per op outside a pass of its own.
+- At most two per dispatch, and one per op outside a dispatch of its own.
 - Fetch 2 feeds stage 2 or stage 3, not both.
 - None at stage 3 behind an activation: the polynomial writes its constant term
   over stage 3's fetched operand.
@@ -277,7 +446,7 @@ used. An op with no such stage opens the next pass.
 
 - **A kernel input's DMA load does the data moves on it.** A chain of permutes,
   slices (a step per dim), constant pads and the views between them lands as
-  one tile of the moved value, which a pass reads like any input tile.
+  one tile of the moved value, which a dispatch reads like any input tile.
   `voyager.async_load` reads a window of the input, viewed with a dim a view
   splits cut in its parts (a step per dim is the window's stride,
   `voyager.subview`), permutes it by `permutation` and pads it by `padding` and
@@ -289,7 +458,7 @@ used. An op with no such stage opens the next pass.
 
 **Fetches**
 
-- Fetch 0 carries the pass's input. Only fetch 0 slices or permutes, and only
+- Fetch 0 carries the dispatch's input. Only fetch 0 slices or permutes, and only
   one of the two on a read.
 - A slice steps along the last dim only by 1.
 - A slice of a kernel input the kernel also reads whole is a window of that
@@ -299,18 +468,18 @@ used. An op with no such stage opens the next pass.
   rows padded to whole vectors (below) excepted:
   fetches 1 and 2 have no slice fields and step their rows by the run, so they
   skip part of a row only when the run is one vector (RTL), and the toolchain
-  refuses even that. An op that would move the window off fetch 0 opens a pass
-  of its own and reads what the window's pass writes: `gelu(a) * g` over the
-  two halves of one GEMM's tile reads `g`'s dequantize, written by a pass that
+  refuses even that. An op that would move the window off fetch 0 opens a dispatch
+  of its own and reads what the window's dispatch writes: `gelu(a) * g` over the
+  two halves of one GEMM's tile reads `g`'s dequantize, written by a dispatch that
   streams `g`'s window. A norm, a softmax and a reduction read a pitched
   window through fetch 0 as an elementwise op does; a pool does not.
 - Fetch 0 reads each run of a window from its first element, so a run may
   start inside a vector and be other than whole vectors; the lanes past it hold
   the elements behind it (RTL runs). The output writes whole vectors only, so a
-  pass reading such a run computes on rows padded to whole vectors: every
+  dispatch reading such a run computes on rows padded to whole vectors: every
   buffer it reads or writes whole holds its rows padded (a loaded tile filled
   by its load, a result stored back cropped), every fetch reads the padded rows
-  as dense rows, and the pass must be elementwise on rows of one length. The
+  as dense rows, and the dispatch must be elementwise on rows of one length. The
   rotary by halves on a 64-wide head reads each 32-element half of the
   projection's tile so, and writes `[.., 32]` results into `[.., 64]` rows. It
   is priced as the whole vectors it walks.
@@ -319,8 +488,8 @@ used. An op with no such stage opens the next pass.
   An op over them is written with adjacent dims folded where every operand is
   whole or one element along both, only the folds needed, the last dim last:
   `[16, 2, 32, 64]` beside `[32, 64]` on fetch 2 is walked as `[32, 32, 64]`.
-  When that op streams fetch 0, its pass writes its result folded alike. An op
-  no fold fits does not join the pass; opening one, it has no pass list on that
+  When that op streams fetch 0, its dispatch writes its result folded alike. An op
+  no fold fits does not join the dispatch; opening one, it has no dispatch sequence on that
   tiling.
 - A fetch spreads one element over consecutive lanes (a value per row
   broadcast along the last dim, section 2), so an elementwise op reads such an
@@ -331,7 +500,7 @@ used. An op with no such stage opens the next pass.
   beside `x` viewed `[2, 2, 32]`; when no split does, the whole broadcast dim
   is stored. The store is a host copy, priced as one; ops reading one value
   repeated alike read one stored repeat. A kernel reading such an expand has
-  no pass list. An op reading a whole short row broadcast across rows runs on
+  no dispatch sequence. An op reading a whole short row broadcast across rows runs on
   rows padded to whole vectors, where a fetch repeats the broadcast row as a
   whole vector: a tile cutting the stored run, and a group where the op's
   other operand is a window of a value the group computes (a rotary's half of
@@ -347,26 +516,26 @@ Fetch 0 reads a permuted value in flat or tiled mode. `C` is the build's
 `OC_DIMENSION` (`pe_array_size[1]`): the elements of the last dim one fetch
 request walks.
 
-- **The permute is the pass's first op**, with no cast ahead of it, on a dense
+- **The permute is the dispatch's first op**, with no cast ahead of it, on a dense
   buffer. Only stage ops follow it: no reduction, no op the table runs alone, no
   expanded op. A `quantize_mx` whose blocks run along another axis follows it
-  too: its scale pass reads the buffer through the same permute.
-- **Its dtype is one the build uses**: the vector unit's (`vector_unit_dtype`),
-  a matrix input dtype (`matrix_input_dtypes`; a lookup table's by its stored
-  indices), or the block scale dtype of an MX quantize in the kernel whose codes
-  are of a matrix input dtype (MXFP4's `fp8_e8m0`). Inside a merged kernel, a
-  permute of any other dtype refuses the merge; a permute of a kernel input, of
-  any dtype, is done by the load.
+  too: its scale dispatch reads the buffer through the same permute.
+- **The vector unit fetches its dtype**, as for every other op: the stored dtype
+  is in `vector_input_dtypes` or is the accumulation dtype. The unit casts what
+  it fetches to `vector_unit_dtype` and writes the output's dtype, so a permute
+  of int4 codes reads and writes int4. A build that names no
+  `vector_input_dtypes` is not checked. A permute of a kernel input is done by
+  the load, in any dtype.
 - **Every dim of the source is at most 2047** (the toolchain's loop limit, the
   same for every build).
-- **Dims of 1 are dropped before the permute.** The pass writes the permute as a
+- **Dims of 1 are dropped before the permute.** The dispatch writes the permute as a
   view to the dims longer than 1, the permute of those, and a view back to the
   result tile; the emitter folds both views away.
 - **Flat mode** keeps the last dim last, a multiple of `C`, rank at most 6. It
   costs a plain read's.
 - **Tiled mode** is exactly a swap of the last two dims, both multiples of `C`,
   rank at most 3. It reads the source in blocks of `C` rows, so its vectors come
-  in tile order while fetches 1 and 2 deliver row-major: the pass reads no
+  in tile order while fetches 1 and 2 deliver row-major: the dispatch reads no
   tensor operand beside it unless the source has `C` rows (read from the RTL,
   not simulated).
 - **Tiled mode's cost**: it fills a transpose buffer of
@@ -376,14 +545,14 @@ request walks.
   lanes, bf16, a 32-byte port) that is 64 reads and 16 drain cycles per 16
   vectors: 5 cycles a vector.
 - **A permute fetch 0 cannot read on any tile refuses the merge** (legal
-  passes): every tile holds the dims a permute moves whole.
+  dispatches): every tile holds the dims a permute moves whole.
 
 **The store**
 
-- A pass writes one output, densely: a window of a buffer only when the window
+- A dispatch writes one output, densely: a window of a buffer only when the window
   is one contiguous run of it.
 - The DMA store writes a tile through any permutation of its block, so a
-  permute behind a result costs no pass (fusion README, Stores). It also
+  permute behind a result costs no dispatch (fusion README, Stores). It also
   reads a window of the tile (a slice behind the result): one descriptor
   repeats a contiguous run along at most 3 strided dims, each with its own
   source and destination stride (`soc/src/main/scala/VoyagerDMA.scala`).
@@ -399,15 +568,15 @@ request walks.
   two slots as an output does: the next step writes one while the store
   reads the other.
 - The output controller writes a head split (`[0, 2, 1, 3]` on a 4-D value,
-  the head a power of two and a multiple of `C`): a matrix op's pass the
-  split behind it, a result or a value a later pass reads (What rides a
-  matrix op), and a pass reading a buffer the split of a result the store does
+  the head a power of two and a multiple of `C`): a matrix op's dispatch the
+  split behind it, a result or a value a later dispatch reads (What rides a
+  matrix op), and a dispatch reading a buffer the split of a result the store does
   not take (a stacked linear's part, a slice of its tile), as its first op.
-  Another permute is a later pass's permuted read.
+  Another permute is a later dispatch's permuted read.
 - A microscaling quantize blocks exactly `C` elements, one scale per matrix-unit
   output row (`src/vector_unit/VectorPipeline.h`); another block size raises
   `NotImplementedError`.
-- A value and its quantized copy are two passes; `quantize_mx`'s codes and
+- A value and its quantized copy are two dispatches; `quantize_mx`'s codes and
   scales are one op's two results.
 
 ### The reducer and the accumulator
@@ -417,27 +586,27 @@ request walks.
 - Behind the reducer, in this order: `sqrt`, `reciprocal`, one constant `mul` or
   `div`.
 - `rsqrt` is `sqrt` then `reciprocal`; `mean` is `sum` then a scale.
-- The reducer has no add: a constant `add` behind it is a later pass.
+- The reducer has no add: a constant `add` behind it is a later dispatch.
 - The accumulator has no post-op of its own; its result re-enters the pipeline,
   so a constant `add` or `sub`, then one constant `mul` or `div`, may follow it
   (`stages.Pipeline._place_after_reducer`). It has no square root and no
   reciprocal.
 - A row reduction the kernel only divides by is stored as its reciprocal,
-  decided as soon as a pass computes it, so a divide placed on another pass
-  while that pass is still open is a multiply stage too (`plan/vector.py`
+  decided as soon as a dispatch computes it, so a divide placed on another dispatch
+  while that dispatch is still open is a multiply stage too (`plan/vector.py`
   `Planner._keep_reciprocal`).
 
 **The reduce limit**
 
-- One reduce pass folds at most 1023 vectors (`REDUCE_LIMIT`, `stages.py`; RTL
+- One reduction dispatch folds at most 1023 vectors (`REDUCE_LIMIT`, `stages.py`; RTL
   `reduce_count` is 10 bits).
 - The reducer counts vectors of `reducer_lanes` elements; the accumulator counts
   one vector per reduced element.
-- Trailing dims merge into one reduce pass while the row stays within the limit;
-  otherwise each group of dims is a pass reading the row values the one before
+- Trailing dims merge into one reduction dispatch while the row stays within the limit;
+  otherwise each group of dims is a dispatch reading the row values the one before
   wrote.
 - A tile's reduced dim over the limit is cut into digits that fit, a view of the
-  tile: a row of 65536 at 64 lanes is read as 2 rows of 32768, and a second pass
+  tile: a row of 65536 at 64 lanes is read as 2 rows of 32768, and a second dispatch
   folds the 2. A row behind a permuted load, which no tiling cuts, folds so.
 - A tiling whose accumulated dims exceed the limit, or whose grid splits a
   reduction one of whose dims needs cutting, is skipped.
@@ -458,61 +627,61 @@ request walks.
   than one launch past 1023 reducer vectors. Slots beside kept elements fold in
   the accumulator first: a tiling with more than 1023 rounds of them is skipped.
 
-### How passes form
+### How dispatches form
 
-`Planner.schedule` (`plan/vector.py`) splits a kernel's ops into passes.
+`Planner.schedule` (`plan/vector.py`) splits a kernel's ops into dispatches.
 
-- A pass stays open while its result is on the pipeline.
-- An op joins the newest open pass that holds its operand and has a stage for
+- A dispatch stays open while its result is on the pipeline.
+- An op joins the newest open dispatch that holds its operand and has a stage for
   it, when the value needs no buffer: the op is its only reader and the kernel
-  does not return it. An op that fits no open pass starts the next one.
+  does not return it. An op that fits no open dispatch starts the next one.
 - An op that reads the pipeline's value broadcast, each element at several
-  positions (`post[..., 4, 1] * out[..., 1, n]`), joins no pass: each pipeline
+  positions (`post[..., 4, 1] * out[..., 1, n]`), joins no dispatch: each pipeline
   step pops one input vector for one output vector. The value is written and
-  the op's pass reads it through a fetch that repeats its vectors. The
-  exception is a vector-only pass that reads a buffer as is (no permute, slice
+  the op's dispatch reads it through a fetch that repeats its vectors. The
+  exception is a vector-only dispatch that reads a buffer as is (no permute, slice
   or reduction) and has so far written nothing and computed only elementwise
   ops with no tensor operand beside the pipeline's value: it runs whole at the
   op's larger tile, its first fetch repeating each element along the broadcast
-  dims, and reads no more than the op's own pass would.
-- A pass ends when an op reads its result from a buffer, or at once when the
+  dims, and reads no more than the op's own dispatch would.
+- A dispatch ends when an op reads its result from a buffer, or at once when the
   result needs one.
 - A value with several readers takes no buffer when its ops fit the pipeline of
-  every reader's pass: each reader's pass computes it again at its head. If one
+  every reader's dispatch: each reader's dispatch computes it again at its head. If one
   reader does not fit, the value is stored once and every reader reads the
-  buffer. It is also stored when its pass runs on some steps only, takes its
+  buffer. It is also stored when its dispatch runs on some steps only, takes its
   operand from another unit, or holds an op the planner added (a round's
   accumulate, a cast, a combine), and when a reader is a cat or reads a slice.
-- No pass is a view alone: a relayout goes with the pass that writes its
-  operand, or opens its reader's pass. A view that only regroups a value already
+- No dispatch is a view alone: a relayout goes with the dispatch that writes its
+  operand, or opens its reader's dispatch. A view that only regroups a value already
   in a buffer (a reshape, a squeeze, a permute of dims of one element) is read
   where the value is kept: each reader, a matrix op included, reads that buffer
   in the view's shape. It holds the same bytes in the same order, and every unit
   reads a dense tile from one base address (RTL
   `src/matrix_unit/InputController.h`, `src/vector_unit/VectorFetch.h`).
-- A merge with no pass list is refused.
+- A merge with no dispatch sequence is refused.
 - A value no fetch or store can read where it is kept makes the merge illegal;
-  no pass copies it (`plan/vector.py` `refuse_read_through_copy`).
-- A vector pass never writes the tile it reads: an in-place chain alternates
+  no dispatch copies it (`plan/vector.py` `refuse_read_through_copy`).
+- A vector dispatch never writes the tile it reads: an in-place chain alternates
   between the buffer and a staging twin (`Planner.stages_in_place`,
   `plan/vector.py`; `PassPlanner._stage_in_place`,
   `codegen/tiling/pass_planner.py`).
-- A matrix pass never writes over the matrix op's operands (`Draft.rereads`):
+- A matrix dispatch never writes over the matrix op's operands (`Draft.rereads`):
   each output element reads a whole input row, and the matrix unit fetches its
   input again for each outer step over output channels while the previous step's
   output is written, so in place a later step reads outputs. An op riding the
-  pass (a split K's running sum) may write in place: it reads each element
+  dispatch (a split K's running sum) may write in place: it reads each element
   before the write that lands on it (`MatrixPlanner.drafts`, `plan/matrix.py`;
   RTL `src/matrix_unit/InputController.h`).
-- Scalar ops inside a pass are split into passes of their own that the host runs
+- Scalar ops inside a dispatch are split into dispatches of their own that the host runs
   (`plan/vector.py` `Planner._split_scalar_work`).
 
 ### Ops the toolchain expands
 
-The toolchain runs some ops as several launches, each paying the launch cycles
+The toolchain expands some ops into several dispatches. Each incurs a launch cost
 (`cost/pricing.py` `internal_passes`):
 
-| Op | Launches |
+| Op | Dispatches |
 |---|---|
 | softmax, log-softmax | max, sum, output (3) |
 | layer norm | mean, variance, normalized, output (4) |
@@ -520,7 +689,7 @@ The toolchain runs some ops as several launches, each paying the launch cycles
 | `quantize_mx` with scales off the last axis | scale, output (2) |
 
 - The softmax and layer norm mappers recompute `sub` (and `exp`) in their later
-  launches instead of storing it.
+  dispatches instead of storing it.
 - A softmax or norm holds its reduced dims whole in a tile.
 - A softmax or log-softmax over a dim other than the last, or one no tile holds
   a row of, is rewritten before tiling as `amax`, `sum(exp(x - max))` and the
@@ -530,7 +699,7 @@ The toolchain runs some ops as several launches, each paying the launch cycles
   (`decompositions.split_unfoldable_row_reductions`).
 - A `sum`, `mean` or `amax` over one dim that no tiling cuts (a last dim not
   whole lane groups too long to hold whole, or a prime count of rounds or
-  vectors over what one pass folds) is rewritten as the same reduction of two
+  vectors over what one dispatch folds) is rewritten as the same reduction of two
   pieces of the dim, then of the two partials. The first piece is the longest
   run of lanes times a power of two, whose rounds always fold; the rest is
   judged again. Example: a row of 32992 = 1031 x 32 is 32768 + 224.
@@ -541,7 +710,7 @@ The toolchain runs some ops as several launches, each paying the launch cycles
 
 ### Ops no unit computes
 
-An op no vector pass computes even alone goes elsewhere, in this order:
+An op no vector dispatch computes even alone goes elsewhere, in this order:
 
 1. **Rewritten into vector ops** when `DECOMPOSITIONS` (`decompositions.py`)
    lists it: `rsub`, `addcmul`, `addcdiv`, `lerp` with a scalar weight, a clamp
@@ -595,8 +764,9 @@ An op no vector pass computes even alone goes elsewhere, in this order:
 ## What rides a matrix op
 
 `MatrixPlanner` (`plan/matrix.py`) plans a kernel around one GEMM, GEMV or conv.
-The matrix op's pass is the unit that produces its values; tail ops ride it
-through the vector stages the unit leaves free (`MatrixPlanner.producer`).
+The matrix dispatch runs on the unit that produces the matrix result. Tail ops
+can share that dispatch when they fit the remaining vector stages
+(`MatrixPlanner.producer`).
 
 | Matrix op | Units | Left to the tail |
 |---|---|---|
@@ -606,13 +776,13 @@ through the vector stages the unit leaves free (`MatrixPlanner.producer`).
 | dot product, no bias | vector | every stage; no tensor at 0 |
 | dot product, with bias | vector | stage 3; no tensor operand |
 
-- A tail op that does not fit starts a later vector pass on the output tile.
-- A reduction never rides: it is a vector pass of its own in the same kernel.
+- A tail op that does not fit starts a later vector dispatch on the output tile.
+- A reduction never rides: it is a vector dispatch of its own in the same kernel.
 - Nor does an op that reads the result broadcast along a dim the matrix op
-  does not have (How passes form): the matrix pass writes its tile and a
-  vector pass reads it repeated along that dim, which no grid axis cuts.
+  does not have (How dispatches form): the matrix dispatch writes its tile and a
+  vector dispatch reads it repeated along that dim, which no grid axis cuts.
 - With nothing riding, the matrix unit writes memory and the vector unit stays
-  free. Any op but a renaming view adds the vector unit to the pass
+  free. Any op but a renaming view adds the vector unit to the dispatch
   (`MatrixPlanner._rides`).
 - A GEMM with outliers never runs on a one-row tile: the mapper runs it as a
   GEMV, where no SpMM output is added (`MatrixPlanner._unit_pipeline`).
@@ -620,24 +790,24 @@ through the vector stages the unit leaves free (`MatrixPlanner.producer`).
 ### A head split behind the matrix op
 
 The output controller addresses each beat of `C` outputs from its loop
-counters alone, so it can write the matrix pass's value split into heads,
+counters alone, so it can write the matrix dispatch's value split into heads,
 whatever the stages did to it (`transpose_for_scores`,
 `src/vector_unit/OutputController.h`). A head split behind the matrix op then
 has two homes:
 
-- **The writer**: the split rides the matrix pass and takes no stage
+- **The writer**: the split rides the matrix dispatch and takes no stage
   (`MatrixPlanner.permute_kind`). The tile holds one element of every dim ahead
   of the swapped pair, and a head's rows times the head fit the controller's
   16-bit offset. Behind it ride only ops making one element per element and
   reading no tensor operand: fetches 1 and 2 read an operand in the stream's
   order, not the split one, a reduction's output runs other loops, and a
   microscaling quantize's scales are written unsplit (`stages.Pipeline`). An op
-  that cannot ride reads the split tile in a later pass.
-- **A vector pass**: the matrix pass writes its value unsplit and fetch 0 reads
+  that cannot ride reads the split tile in a later dispatch.
+- **A vector dispatch**: the matrix dispatch writes its value unsplit and fetch 0 reads
   it permuted (Permuted reads).
 
-Neither wins on every tiling: the writer saves a pass but puts the vector unit
-on the matrix pass, which a vector pass of the step before could run beside.
+Neither wins on every tiling: the writer saves a dispatch but puts the vector unit
+on the matrix dispatch, which a vector dispatch of the step before could run beside.
 Both move the same DRAM bytes, so latency decides: the kernel's model is a
 `PassListChoice` (`cost/choice.py`) of two planners, one per home, and the
 search prices each tiling under both and keeps the faster.
@@ -648,7 +818,7 @@ search prices each tiling under both and keeps the faster.
 - On a dot product, or with a product scale, the bias is added at stage 2
   through fetch 2.
 - A `linear_mx`'s product scale `alpha` is a one-element multiply at stage 0,
-  ahead of the bias; the vector unit then joins the matrix pass
+  ahead of the bias; the vector unit then joins the matrix dispatch
   (`MatrixPlanner.producer`).
 - A sparse GEMM's stage 0 adds the sparse correction, so `alpha` is built on
   dense GEMMs only.
@@ -663,17 +833,17 @@ search prices each tiling under both and keeps the faster.
   (`MatrixPlanner._input_load_moves`). A data move on an input of the prologue
   or of the ops behind or beside the matrix op is that input's load.
 - A permute behind the result is its DMA store's.
-- Prologue ops are vector passes ahead of the matrix pass, split by the stage
+- Prologue ops are vector dispatches ahead of the matrix dispatch, split by the stage
   rule.
-- Each chain of ops beside the matrix op is vector passes after the prologue's,
+- Each chain of ops beside the matrix op is vector dispatches after the prologue's,
   on the last step along each grid dim its values do not follow; its results are
   stored on those steps only.
 - A prologue value the kernel returns is written to its output tile, which the
-  matrix pass reads, and stored on the last visit of each tile only.
+  matrix dispatch reads, and stored on the last visit of each tile only.
 - A kernel input read with two tile shapes gets one buffer per shape.
-- A weight dequantize rides the matrix pass only on an MVM GEMV, on the weight,
+- A weight dequantize rides the matrix dispatch only on an MVM GEMV, on the weight,
   with its scale grouping a block of output features per reduction position
-  (`MatrixPlanner._dequantize_rides`). Otherwise it is a vector pass that writes
+  (`MatrixPlanner._dequantize_rides`). Otherwise it is a vector dispatch that writes
   the decoded weight tile.
 - A riding dequantize whose block is not the vector lanes is logged as a
   warning.
@@ -685,7 +855,7 @@ search prices each tiling under both and keeps the faster.
 
 ### Split K
 
-A tiling that cuts the reduction runs one matrix pass per round, guarded on the
+A tiling that cuts the reduction runs one matrix dispatch per round, guarded on the
 K grid index (`MatrixPlanner.drafts`):
 
 | Round | Steps | Writes |
@@ -697,11 +867,11 @@ K grid index (`MatrixPlanner.drafts`):
 - "Scale" is a constant `dequantize`, or a renaming view, directly behind the
   matrix op. It runs on every round's partial, ahead of the add.
 - The running sum keeps the partial's dtype.
-- The add takes a vector stage and a tensor stream. When the matrix pass has
+- The add takes a vector stage and a tensor stream. When the matrix dispatch has
   none left, or the vector unit does not take the dtype, the partial goes to a
-  scratch tile and the add is a pass of its own: the vector unit's, else the
+  scratch tile and the add is a dispatch of its own: the vector unit's, else the
   host's.
-- The tail rides the last round only. With no tail, the last round's passes
+- The tail rides the last round only. With no tail, the last round's dispatches
   serve every round after the first.
 - An add of an operand to the sum that no stage of the last round is left for
   (the sum's add holds it: an SpMM correction, a vector GEMV) rides round 1
@@ -742,10 +912,10 @@ Where each kernel lists its phases:
 | Kernel | Phases |
 |---|---|
 | GEMM, conv on the array | `RuntimeCalculator.streams` (`cost/gemm.py`) |
-| vector pass | one per launch (`vector_pass_phases`, `cost/pricing.py`) |
+| vector dispatch | one per launch (`vector_pass_phases`, `cost/pricing.py`) |
 | GEMV | `gemv_pass_streams` (`cost/pricing.py`) |
 | pool | `pool_pass_streams` (`cost/pricing.py`) |
-| array pass no mapping tiled | `array_pass_streams` (`cost/pricing.py`) |
+| array dispatch no mapping tiled | `array_pass_streams` (`cost/pricing.py`) |
 | flash attention | one interior step (`interior_phase`, `cost/attention.py`) |
 
 ### Bank grouping
@@ -761,16 +931,15 @@ One rule for every kernel (`banks.group_buffers`):
   buffer's last slot such a read lands on the next bytes, and past the
   scratchpad's top it hangs on an SoC with nothing mapped there (SoC RTL). The
   fit counts those bytes (`pricing.window_read_tails`, for the windows of the
-  pass list; flash attention's builder windows are not listed): a group takes
+  dispatch sequence; flash attention's builder windows are not listed): a group takes
   the banks they reach, and without banks they add to the sum. The memory
-  planner counts them by the same rule (`node_info.window_read_tail`) and keeps
-  every such read below the top.
+  planner counts them by the same rule and keeps every such read below the top.
 - Buffers whose slot bytes overflow the banks do not fit.
 - A kernel input or output takes two slots, so its copy overlaps the compute
   on the other, or one when its sweep moves a single tile. When the buffers do
   not fit so, the fewest inputs and outputs take one slot instead, each such
   placement priced (`grid.one_slot_placements`): the next tile's load waits for
-  the passes reading the current one, and the next tile's writer for the
+  the dispatches reading the current one, and the next tile's writer for the
   current one's store. An output of a kernel whose stores trail its compute
   keeps two slots, since its store follows the next step's writer.
 - While the groups need more banks than exist, two merge: of the merges that
@@ -779,15 +948,14 @@ One rule for every kernel (`banks.group_buffers`):
 - When that order ends above the banks, it runs again with a group joining a
   deeper one only into its spare bytes, then once more by bank count alone.
 
-### Charges beyond one pass
+### Costs across dispatches
 
-- A vector pass or a riding half running beside a matrix-class pass loses the
-  beats on their busiest shared bank beyond their overlap, and so does the
-  matrix-class pass (`cost/pricing.py` `beside_lost`). Each lays its buffers in
-  the slots its own dispatch names (`dispatch_shares`), so a riding half meets
-  the next step's input only when that input's slot shares its banks. A pass's
-  own price carries its riding ops' traffic, so a riding half does not meet its
-  own pass, and meets another only on buffers it does not stream itself.
+- When vector and matrix dispatches overlap, both pay for excess beats on
+  their busiest shared bank (`cost/pricing.py` `beside_lost`). Each dispatch
+  uses its assigned buffer slots (`dispatch_shares`). A vector op riding a
+  matrix dispatch competes with the next step's input only when the slots
+  share banks. Its own dispatch already accounts for its traffic. Only
+  buffers outside its own streams can add contention with another dispatch.
 - A finished GEMM block's output burst can delay the next block's operand fetch
   on a shared bank (`RuntimeCalculator._tail_stall`).
 - The SpMM unit's CSR reads cost the array a cycle each while its input or input
@@ -799,16 +967,16 @@ One rule for every kernel (`banks.group_buffers`):
   (`hardware_config.dram_cycles`).
 - A GEMV takes its reduction in chunks of the MVM width (`cost/pricing.py`
   `gemv_cycles`).
-- A vector pass ending in the reducer writes one value per row; one ending in
+- A vector dispatch ending in the reducer writes one value per row; one ending in
   the accumulator writes its result in whole lane groups.
-- Each pass's price is stamped on its dispatch for the estimator;
-  `cost/step_program.py` times a kernel's program by the estimator's rules.
+- Each dispatch carries its estimated cost. The reference compiler uses
+  `cost/step_program.py` to time the kernel with the estimator's rules.
 
 ## Grouping
 
 `fuse_kernels` (`codegen/fusion/kernel_fusion.py`) knows no target. A merge
-passes these checks in order: no cycle, membership (`can_fuse`), one iteration
-space, a pass list (`select_instructions`), a fit, and the merge rule. Voyager
+must satisfy these checks in order: no cycle, membership (`can_fuse`), one iteration
+space, a dispatch sequence (`select_instructions`), a fit, and the merge rule. Voyager
 adds:
 
 | Kernel | Rule | Code |
@@ -818,8 +986,8 @@ adds:
 | softmax or norm | never a matrix op's prologue | `VoyagerModel.can_fuse` |
 | conv wider than one tap | takes no prologue | `VoyagerModel.can_fuse` |
 | `cat` beside an outlier quantize | not built | `VoyagerModel.select_instructions` |
-| expand repeating a run that is not whole vectors | no pass list | `model._check_short_row_repeats` |
-| more than 31 counters | no pass list | `VoyagerModel._check_counters` |
+| expand repeating a run that is not whole vectors | no dispatch sequence | `model._check_short_row_repeats` |
+| more than 31 counters | no dispatch sequence | `VoyagerModel._check_counters` |
 | softmax off the last dim + outlier quantize | apart | `OutlierPlanner.__init__` (`plan/outlier.py`) |
 | data move on an input of an outlier quantize's kernel | not built | `OutlierPlanner.__init__` (`plan/outlier.py`) |
 
@@ -837,4 +1005,4 @@ adds:
 
 ## Open hardware questions
 
-- `toolchain/LayerNorm.h` never adds eps in its variance pass.
+- `toolchain/LayerNorm.h` never adds eps in its variance dispatch.

@@ -408,13 +408,11 @@ class _BufferedRef:
 
     def _counts_tile(self, ctx):
         """Whether the store counter advances after step ``ctx.cur``: the
-        tile finishes (``_finishes``); for an output stored from a scratch
-        tile whose slots its store turns through (``stored_from``), the
-        tile ends, its ``guards`` aside.  Every output stored from that
-        tile then counts its blocks alike, and each store reads the slot
-        its block was computed in (``PipelinedKernel._scratch_slot``), also
-        when the outputs store on different steps."""
-        if self.stored_from is None or self.num_slots == 1:
+        tile finishes (``_finishes``). For a scratch tile or a shared output,
+        every store follows the same slots even when its guards skip some
+        blocks. Check the spec because renaming a whole tile clears
+        ``self.stored_from`` without giving the store its own slots."""
+        if self.spec.stored_from is None or self.num_slots == 1:
             return self._finishes(ctx)
         return self._indices_differ(ctx.cur, ctx.next) | ctx.last
 
