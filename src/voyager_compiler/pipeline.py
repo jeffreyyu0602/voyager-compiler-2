@@ -273,6 +273,10 @@ def transform(
         drop_contiguous_clones(model)
         fold_constant_selects(model)
         if backend.transform is not None:
+            cond = torch.ops.higher_order.cond
+            if any(node.target is cond for node in model.graph.nodes):
+                # The rewrite judges the ops of a branch by their shapes too.
+                ShapeProp(model, recurse=True).propagate(*fake_args)
             backend.transform(model)
 
     return model
@@ -281,14 +285,17 @@ def transform(
 def finish_transform(model: GraphModule, config=None) -> None:
     """Run the passes that follow the layout decision on ``model``, a graph
     ``transform`` lowered, in place: the vector ops padded to the vector
-    lanes, then the nodes named after the parameters and deduplicated.
+    lanes, also in the branches of a ``cond``, then the nodes named after the
+    parameters and deduplicated.
 
     Args:
         model: The graph, rewritten in place.
         config: As ``transform`` takes it.
     """
     if config is not None and config.pe_array_size is not None:
-        pad_vector_op_dimensions(model, config.vector_lanes)
+        for module in list(model.modules()):
+            if isinstance(module, GraphModule):
+                pad_vector_op_dimensions(module, config.vector_lanes)
     rename_nodes_with_param_names(model)
     deduplicate_nodes(model)
 

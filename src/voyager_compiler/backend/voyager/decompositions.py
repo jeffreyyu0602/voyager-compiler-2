@@ -53,6 +53,8 @@ from voyager_compiler.codegen.node_info import is_view, is_window
 from voyager_compiler.codegen.tiling import build_tiler, search_tiling
 from voyager_compiler.codegen.transform import (
     decompose_unsupported_ops,
+    pad_reduction_rows,
+    pad_rms_norm_row,
     pad_softmax_lanes,
 )
 from voyager_compiler.export_utils import create_getattr_from_value
@@ -379,18 +381,29 @@ def _softmax_sweeps(node, emit):
     return emit(aten.div.Tensor, exponentials, total)
 
 
-def _layer_norm_sweeps(node, emit, ones_weights):
+def _layer_norm_sweeps(node, emit, ones_weights, lanes):
     """A layer norm as its mean, the mean square of the centered row and
     the map that normalizes (``_layer_norm_chain``), each reduction an op
     of its own so it may be split across tiles.  A weight of
     ``ones_weights`` (``supply_layer_norm_weights``) is left out: its
-    product is exact."""
+    product is exact.  Over a row of other than whole ``lanes`` it is the RMS
+    norm of the centered row, which ``pad_rms_norm_row`` pads."""
     source, normalized_shape = node.args[:2]
     weight = get_arg_value(node, 2, "weight")
     if weight in ones_weights:
         weight = None
     bias = get_arg_value(node, 3, "bias")
     eps = get_arg_value(node, 4, "eps", _LAYER_NORM_EPS)
+    if math.prod(normalized_shape) % lanes:
+        rank = source.value.dim()
+        dims = list(range(rank - len(normalized_shape), rank))
+        centered, _ = _centered(source, dims, emit)
+        result = emit(
+            aten.rms_norm.default, centered, normalized_shape, weight, eps
+        )
+        if bias is None:
+            return result
+        return emit(aten.add.Tensor, result, bias)
     result, _, _ = _layer_norm_chain(
         source, normalized_shape, weight, bias, eps, emit
     )
@@ -462,7 +475,11 @@ def _reduction_pieces(node, emit, lanes):
     return result
 
 
-_SOFTMAXES = (aten.softmax.int, aten._log_softmax.default)
+_SOFTMAXES = (
+    aten.softmax.int,
+    aten._softmax.default,
+    aten._log_softmax.default,
+)
 # The reductions the vector unit folds a row with, which a softmax or norm
 # is split into; one no tile holds is cut into pieces of its dim.
 _REDUCTIONS = (aten.sum.dim_IntList, aten.mean.dim, aten.amax.default)
@@ -476,6 +493,31 @@ def _over_last_dim(row_op):
         return True
     rank = len(row_op.args[0].shape)
     return row_op.args[1] % rank == rank - 1
+
+
+def _folds_nothing(reduction):
+    """Whether ``reduction`` folds only dims of one element."""
+    shape = reduction.args[0].shape
+    dims = _reduced_dims(get_arg_value(reduction, 1, "dim"), len(shape))
+    return all(shape[dim] == 1 for dim in dims)
+
+
+def _view_as_folded(model, reduction):
+    """Put a view in place of ``reduction``, which folds nothing."""
+    with model.graph.inserting_before(reduction):
+        view = model.graph.call_function(
+            aten.reshape.default, (reduction.args[0], list(reduction.shape))
+        )
+    propagate_shape(view)
+    view.meta["dtype"] = reduction.meta.get("dtype")
+    reduction.replace_all_uses_with(view)
+    model.graph.erase_node(reduction)
+
+
+def _graph_modules(model):
+    """``model`` and the graphs of the branches it holds."""
+    modules = list(model.modules())
+    return [m for m in modules if isinstance(m, torch.fx.GraphModule)]
 
 
 def split_unfoldable_row_reductions(model, config, ones_weights):
@@ -495,7 +537,9 @@ def split_unfoldable_row_reductions(model, config, ones_weights):
     mean and variance, an RMS norm's mean square), which the search splits
     across tiles, and the elementwise map that normalizes.  Each softmax's
     last-dim row is first padded to whole lane groups
-    (``pad_softmax_lanes``), the shape the search must hold.
+    (``pad_softmax_lanes``), and each reduction's (``pad_reduction_rows``), the
+    shape the search must hold.  An op the CPU runs, such as one in a dtype the
+    vector unit does not take, stays as it is.
 
     A reduction over one dim the search cuts into no tiles (a last dim not
     whole lane groups that no tile holds whole, a count of rounds or of
@@ -511,12 +555,22 @@ def split_unfoldable_row_reductions(model, config, ones_weights):
             the toolchain runs it; a split norm leaves its weight out, and
             the weight is dropped.
     """
-    for node in list(model.graph.nodes):
-        if node.target in _SOFTMAXES and _over_last_dim(node):
-            pad_softmax_lanes(model, node, config.vector_lanes)
+
+    def on_vector_unit(node):
+        return unit_of(node, config).unit == VECTOR_UNIT
+
+    for module in _graph_modules(model):
+        for node in list(module.graph.nodes):
+            if node.target in _SOFTMAXES and _over_last_dim(node):
+                if on_vector_unit(node):
+                    pad_softmax_lanes(module, node, config.vector_lanes)
+            elif node.target in _REDUCTIONS and _folds_nothing(node):
+                _view_as_folded(module, node)
     sweeps = dict.fromkeys(_SOFTMAXES, _softmax_sweeps)
     sweeps[aten.layer_norm.default] = functools.partial(
-        _layer_norm_sweeps, ones_weights=ones_weights
+        _layer_norm_sweeps,
+        ones_weights=ones_weights,
+        lanes=config.reducer_lanes,
     )
     sweeps[aten.rms_norm.default] = _rms_norm_sweeps
     pieces = functools.partial(_reduction_pieces, lanes=config.vector_lanes)
@@ -528,13 +582,22 @@ def split_unfoldable_row_reductions(model, config, ones_weights):
         if node in judged:
             return False
         judged.add(node)
-        # A reduction the CPU runs is no tile's.
-        if (
-            node.target in _REDUCTIONS
-            and unit_of(node, config).unit != VECTOR_UNIT
-        ):
+        module = node.graph.owning_module
+        if _over_last_dim(node) and not on_vector_unit(node):
             return False
-        return not _over_last_dim(node) or search_tiling(node, tiler) is None
+        if node.target in _REDUCTIONS:
+            pad_reduction_rows(
+                module,
+                node,
+                config.vector_lanes,
+                config.reducer_lanes,
+                on_vector_unit,
+            )
+        elif node.target is aten.rms_norm.default:
+            pad_rms_norm_row(module, node, config.reducer_lanes, on_vector_unit)
+        if not _over_last_dim(node):
+            return True
+        return search_tiling(node, tiler) is None
 
     # A walk that rewrites nothing judges no new op.
     while True:
@@ -898,7 +961,8 @@ def rewrite_for_vector_unit(model, config):
     vector unit cannot run as one op split into sweeps
     (``split_unfoldable_row_reductions``), and each broadcast operand no
     fetch repeats read stored repeated to whole vectors
-    (``store_short_row_repeats``).
+    (``store_short_row_repeats``). The branches of a ``cond`` are rewritten
+    alike.
 
     Args:
         model: The graph module, rewritten in place.
@@ -907,4 +971,6 @@ def rewrite_for_vector_unit(model, config):
     refuse_lone_spmm(model)
     ones_weights = supply_layer_norm_weights(model)
     split_unfoldable_row_reductions(model, config, ones_weights)
-    store_short_row_repeats(model, config)
+    for module in _graph_modules(model):
+        store_short_row_repeats(module, config)
+        module.recompile()

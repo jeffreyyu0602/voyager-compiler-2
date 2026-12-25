@@ -268,15 +268,15 @@ impl Draft {
         self.add(place, kind, "aten.slice.Tensor", args, shape, value)
     }
 
-    /// A pad like the op `like` by other lengths, of which `given` are written
-    /// out, those of the last dim first.
+    /// A pad with a fill, also as an argument names it, of whose lengths `given`
+    /// are written out, those of the last dim first.
     fn pad(
         &mut self,
         place: usize,
         value: ValueId,
         before: Vec<i64>,
         after: Vec<i64>,
-        like: OpId,
+        (fill, written): (f64, Arg),
         given: usize,
     ) -> ValueId {
         let sides = before.iter().zip(&after);
@@ -285,14 +285,10 @@ impl Draft {
         let shape = shape.collect();
         let pads = sides.rev().flat_map(|(&b, &a)| [b, a]).take(given);
         let pads: Vec<i64> = pads.collect();
-        let fill = match self.program[like].kind {
-            OpKind::Pad { fill, .. } => fill,
-            _ => 0.,
-        };
         let args = [
             ("self", Arg::Value(value)),
             ("pad", Arg::ints(&pads)),
-            ("value", self.program[like].args.get("value").clone()),
+            ("value", written),
         ];
         let kind = OpKind::Pad {
             before,
@@ -301,6 +297,15 @@ impl Draft {
         };
         let target = "aten.constant_pad_nd.default";
         self.add(place, kind, target, args, shape, value)
+    }
+
+    /// What a pad fills with, and how its argument names it.
+    fn fill_of(&self, pad: OpId) -> (f64, Arg) {
+        let fill = match self.program[pad].kind {
+            OpKind::Pad { fill, .. } => fill,
+            _ => 0.,
+        };
+        (fill, self.program[pad].args.get("value").clone())
     }
 
     /// A copy of an op, under a name like `name`, that reads `operands` in
@@ -680,7 +685,7 @@ impl Draft {
                         }
                         // The dims in front that stay were left out.
                         let given = self.program[op].args.get("pad").items().len();
-                        self.pad(place, *piece, before, after, op, given)
+                        self.pad(place, *piece, before, after, self.fill_of(op), given)
                     }
                     _ => self.redo(place, op, *piece, shape),
                 };
@@ -748,6 +753,172 @@ impl Draft {
         }
     }
 
+    /// Loads rows that are padded for a reduction once for the ops, too, that
+    /// read nothing or one value per row beside them: they read the front of the
+    /// padded rows. Where another op still needs the rows dense they all do,
+    /// since a padded row takes more vectors.
+    pub fn share_padded_rows(&mut self) {
+        for pad in self.program.order.clone() {
+            self.share_padded(pad);
+        }
+    }
+
+    fn share_padded(&mut self, pad: OpId) -> Option<()> {
+        let OpKind::Pad { before, after, .. } = &self.program[pad].kind else {
+            return None;
+        };
+        let value = self.program.source(pad)?;
+        let shape = self.program.shape(value);
+        let (row, length) = (shape.len() - 1, *shape.last()?);
+        let sides = before.iter().chain(&after[..row]);
+        if length == 1 || after[row] <= 0 || sides.into_iter().any(|&n| n != 0) {
+            return None;
+        }
+        if !self.is_moved(value, |_| true) {
+            return None;
+        }
+        let place = self.program.place(pad) + 1;
+        // A single loaded element goes with any rows.
+        let per_row = |v: ValueId| {
+            self.program.shape(v).last() == Some(&1)
+                && (self.is_computed(v) || self.program.values[v].elements() > 1)
+        };
+        let by_row = |&op: &OpId| {
+            let operands = || self.program[op].operands();
+            self.program.place(op) >= place
+                && self.elementwise(op)
+                && (operands().count() == 1 || operands().any(per_row))
+        };
+        let readers = Vec::from_iter(self.program.readers(value).filter(by_row));
+        if readers.is_empty() || self.is_read_dense(value, &readers) {
+            return None;
+        }
+        let padded = self.program[pad].results[0];
+        let front = self.slice(place, padded, row, 0, length);
+        for reader in readers {
+            let new = |v| if v == value { front } else { v };
+            self.program[reader].args.rename(new);
+        }
+        Some(())
+    }
+
+    /// Whether an op but these reads the input that `value` views, not padded.
+    fn is_read_dense(&self, value: ValueId, but: &[OpId]) -> bool {
+        let mut input = value;
+        while let Some(view) = self
+            .program
+            .maker(input)
+            .filter(|&op| self.program.is_view(op))
+        {
+            let Some(source) = self.program.source(view) else {
+                break;
+            };
+            input = source;
+        }
+        let mut views = vec![input];
+        while let Some(view) = views.pop() {
+            for op in self.program.readers(view) {
+                match self.program[op].kind {
+                    OpKind::Pad { .. } => {}
+                    _ if self.program.is_view(op) => views.push(self.program[op].results[0]),
+                    _ if but.contains(&op) => {}
+                    _ => return true,
+                }
+            }
+        }
+        false
+    }
+
+    /// Gives an op on the front of computed rows a padded load of its own of the
+    /// inputs that others read in other rows: it finds each row at the start of
+    /// a vector, and they find the rows one behind the other.
+    pub fn load_fronts_apart(&mut self, lanes: i64) {
+        for op in self.program.order.clone() {
+            let row = self.row(self.program[op].results[0]);
+            let operands: Vec<ValueId> = self.program[op].operands().collect();
+            let on_front = operands.iter().any(|&v| self.is_front(v));
+            if row % lanes == 0 || !on_front || !self.elementwise(op) {
+                continue;
+            }
+            for value in operands {
+                if self.row(value) != row || !self.is_read_in_other_rows(value, op) {
+                    continue;
+                }
+                let last = self.program.shape(value).len() - 1;
+                let (before, mut after) = (vec![0; last + 1], vec![0; last + 1]);
+                after[last] = lanes - row % lanes;
+                let place = self.program.place(op);
+                let zero = (0., Arg::Float(0.));
+                let padded = self.pad(place, value, before, after, zero, 2);
+                let front = self.slice(place + 1, padded, last, 0, row);
+                let new = |v| if v == value { front } else { v };
+                self.program[op].args.rename(new);
+            }
+        }
+    }
+
+    /// Whether an input that `reader` takes as `value`, itself or a view of it,
+    /// has a reader that sees other rows.
+    fn is_read_in_other_rows(&self, value: ValueId, reader: OpId) -> bool {
+        let (mut input, mut through) = (value, reader);
+        while let Some(view) = self.program.maker(input) {
+            match self.program.source(view) {
+                Some(source) if self.program.is_view(view) => (input, through) = (source, view),
+                _ => return false,
+            }
+        }
+        let sees = |op: OpId| match self.program.is_view(op) {
+            true => self.row(self.program[op].results[0]),
+            false => self.row(input),
+        };
+        let mut others = self.program.readers(input).filter(|&op| op != through);
+        !self.is_whole(input) && others.any(|op| sees(op) != self.row(value))
+    }
+
+    fn row(&self, value: ValueId) -> i64 {
+        self.program.shape(value).last().copied().unwrap_or(1)
+    }
+
+    /// Whether a value is the front of the rows of one that an op computes.
+    fn is_front(&self, value: ValueId) -> bool {
+        let Some(op) = self.program.maker(value) else {
+            return false;
+        };
+        let OpKind::Slice {
+            dim,
+            start: 0,
+            step: 1,
+        } = self.program[op].kind
+        else {
+            return false;
+        };
+        let source = self.program.source(op);
+        dim + 1 == self.program.shape(value).len() && source.is_some_and(|v| self.is_computed(v))
+    }
+
+    /// Gives a pad of a viewed input that other ops read too views of its own,
+    /// so that one load views and pads.
+    pub fn pad_own_views(&mut self) {
+        for pad in self.program.order.clone() {
+            let padded = matches!(self.program[pad].kind, OpKind::Pad { .. });
+            let Some(value) = self.program.source(pad).filter(|_| padded) else {
+                continue;
+            };
+            let view = self.program.maker(value);
+            if view.is_none_or(|op| !self.program.is_view(op))
+                || self.read_once(value) && !self.returns(value)
+                || !self.is_moved(value, |_| true)
+            {
+                continue;
+            }
+            // Only a product cannot be made again, and a view is none.
+            if let Ok(own) = self.make_again(value, false, &mut HashMap::new()) {
+                let new = |v| if v == value { own } else { v };
+                self.program[pad].args.rename(new);
+            }
+        }
+    }
+
     /// Moves a pad in front of the views and permutes between it and a loaded
     /// value, so that one load pads and the views regroup the padded tile.
     pub fn pad_before_views(&mut self) {
@@ -798,7 +969,8 @@ impl Draft {
             (before[dim], after[dim]) = side;
         }
         let place = self.program.place(first);
-        let mut padded = self.pad(place, value, before, after, pad, 2 * rank);
+        let fill = self.fill_of(pad);
+        let mut padded = self.pad(place, value, before, after, fill, 2 * rank);
         for (&op, dims) in passed.iter().zip(&dims).rev() {
             let mut shape = self.program.shape(self.program[op].results[0]).to_vec();
             for &(dim, (before, after)) in dims {
@@ -989,6 +1161,58 @@ impl Draft {
                     self.results[at].value = self.permute(place, value, order);
                 }
             }
+        }
+        Some(())
+    }
+
+    /// Permutes the operand of each reduction that folds the lanes of a vector
+    /// and other dims with a kept one between them, so that all it folds lies
+    /// behind what it keeps: the reducer folds only vectors that follow each
+    /// other, and the accumulator never folds lanes.
+    pub fn gather_reduced_dims(&mut self) {
+        for op in self.program.order.clone() {
+            self.gather_reduced(op);
+        }
+    }
+
+    fn gather_reduced(&mut self, op: OpId) -> Option<()> {
+        let OpKind::Reduce { how, dims, keep } = self.program[op].kind.clone() else {
+            return None;
+        };
+        let source = self.program.source(op)?;
+        let shape = self.program.shape(source);
+        let (rank, count) = (shape.len(), dims.len());
+        let lanes = shape.iter().rposition(|&n| n > 1)?;
+        let trailing = dims.iter().copied().eq(rank - count..rank);
+        if how == Reduction::Other || trailing || !dims.contains(&lanes) {
+            return None;
+        }
+        let kept = (0..rank).filter(|dim| !dims.contains(dim));
+        let order: Vec<usize> = kept.chain(dims.iter().copied()).collect();
+        let place = self.program.place(op);
+        let gathered = self.permute(place, source, &order);
+        let last: Vec<i64> = (rank - count..rank).map(|dim| dim as i64).collect();
+        let reduce = &mut self.program[op];
+        reduce
+            .args
+            .rename(|v| if v == source { gathered } else { v });
+        reduce.args.set("dim", Arg::ints(&last));
+        reduce.args.set("keepdim", Arg::Bool(false));
+        reduce.kind = OpKind::Reduce {
+            how,
+            dims: (rank - count..rank).collect(),
+            keep: false,
+        };
+        let result = reduce.results[0];
+        if keep {
+            let shape = self.program.shape(result).to_vec();
+            let folded = order[..rank - count].iter().map(|&dim| shape[dim]);
+            self.program.values[result].shape = folded.collect();
+            let viewed = self.view(place + 2, result, shape);
+            self.replace(result, viewed);
+            // `replace` names the view in its own operand too.
+            let view = self.program.maker(viewed)?;
+            self.program[view].args.set("self", Arg::Value(result));
         }
         Some(())
     }

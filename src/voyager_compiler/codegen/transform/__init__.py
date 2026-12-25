@@ -22,6 +22,8 @@ from voyager_compiler.codegen.transform.dim_order import (
 )
 from voyager_compiler.codegen.transform.padding import (
     pad_matrix_op_dimensions,
+    pad_reduction_rows,
+    pad_rms_norm_row,
     pad_softmax_lanes,
     pad_vector_op_dimensions,
 )
@@ -91,6 +93,8 @@ __all__ = [
     "normalize_conv2d_layout",
     "normalize_gemm_weight_layout",
     "pad_matrix_op_dimensions",
+    "pad_reduction_rows",
+    "pad_rms_norm_row",
     "pad_softmax_lanes",
     "pad_vector_op_dimensions",
     "quantizes_kv_cache",

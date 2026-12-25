@@ -1100,7 +1100,15 @@ impl Limits {
                 multiples[axis] = lcm(multiples[axis], vector);
             }
         }
-        let held = |op| {
+        let carried = |op: OpId| matches!(program[op].kind, OpKind::Reduce { how, .. } if how != Reduction::Other);
+        let held = |op: OpId| {
+            // Each step folds what it permutes for a reduction, and the partial
+            // results carry over the steps.
+            let result = program[op].results[0];
+            let permutes = matches!(program[op].kind, OpKind::Permute { .. });
+            if permutes && !draft.returns(result) && program.readers(result).all(carried) {
+                return None;
+            }
             let source = program[op].operands().find(|&v| !draft.is_whole(v))?;
             let entries = space.of(source)?;
             let axes = held_dims(program, op, program.shape(source)).into_iter();

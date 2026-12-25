@@ -199,6 +199,7 @@ refuse a plan, pad a tile or charge more for it.
 | **The vector unit reads and writes `--accumulation_dtype`,** so every cast between it and `--vector_unit_dtype` runs there. | `VU_INPUT_TYPES` and `OUTPUT_DATATYPES` do not hold it when it is not the vector dtype, such as INT8's int24. |
 | **`DTYPE_INDEX_WIDTH=2` on the FP8 64x64 build,** so its vector unit reads E4M3 (index 0), E5M2 (1) and BF16 (2). | The width defaults to 1 bit, which cuts BF16's index to 0 and decodes it as E4M3. |
 | **A DMA copy transposes elements of any dtype,** such as the 2-bit KIVI cache or int6 codes. | The DMA's transposers hold 4-, 8- and 16-bit elements (`soc/src/main/scala/VoyagerDMA.scala`). |
+| **A load pads with any value,** such as `-inf` for a max pool. | The DMA's fill writes only zeros (`soc/src/main/scala/VoyagerDMA.scala`), and the toolchain refuses any other value. |
 | **A conversion to E4M3 saturates** at the largest finite value (240 for `fp8_e4m3_ieee`). | The vector unit's conversion does not saturate, so the chip differs on values out of range. |
 | **A grouped or depthwise conv runs on the matrix unit.** | Only the depthwise-conv unit maps it, and the SoC is built without that unit. |
 
@@ -310,7 +311,7 @@ already used. If there is none, it opens the next pass.
 | 3 | `x * y`, `-x`, `x / constant`, `dequantize`, `quantize`, `quantize_mx`<br>`x / y` by a tensor: only here | fetch 2 |
 | 0 to 2 at once | an activation (`gelu`, `silu`, `tanh`, ...), a polynomial over three stages | none |
 | reducer | `sum`, `mean`, `amax` over the last dims | none |
-| accumulator | `sum`, `mean`, `amax` over other dims | none |
+| accumulator | `sum`, `mean`, `amax` over dims ahead of the last | none |
 | none needed | casts and views | |
 | a pass of its own, reading a buffer | softmax, layer norm, RMS norm, pool, `y / x`, `1 / x`, `dequantize` with a tensor scale or zero point | |
 | host | a division that rounds, `min` over dims, any op not listed | |
@@ -369,8 +370,8 @@ limit.
 - The transpose buffer holds `min(lanes, 1024 / C, C)` rows. With `C` = 64
   lanes that is 16: 64 reads and 16 drain cycles for 16 vectors, so 5 cycles a
   vector.
-- Every tile holds the permuted dims whole. If no tile can be read, the ops are
-  not merged.
+- Every tile holds the permuted dims whole, unless a reduction folds what is
+  permuted. If no tile can be read, the ops are not merged.
 
 **Loads.** The moves on a kernel's input cost no pass: its DMA load does them.
 
@@ -410,10 +411,45 @@ limit.
 - A longer row is folded in several passes. At 64 lanes a row of 65,536 is read
   as 2 rows of 32,768, and a second pass folds the 2.
 
+**Whole rows.** The reducer, a softmax and a norm fold whole vectors, the
+accumulator folds vector on vector, and a block quantize makes one scale per
+vector. A row that ended inside a vector would be mixed with what lies behind
+it, so it is refused, and `transform` pads such rows of the model, also in the
+branches of a `cond` (`codegen/transform/padding.py`).
+
+- A sum gets zeros. A maximum gets `-inf`, or zeros if no value is negative. A
+  mean becomes the sum times one over the row's length.
+- An RMS norm takes the padding into its weight and its eps. A layer norm
+  becomes the RMS norm of the centered row. A block quantize gets zeros, and its
+  codes are cropped back.
+- Rows shorter than a vector are not padded if the batch ahead of them holds
+  whole vectors: they lie side by side. `(v[..., None] * b).sum(-2)` over 512
+  matrices of 5 x 5 loads `b` as `[5, 5, 512]`, and the accumulator adds 5
+  vectors for each column. The elementwise ops, views and reductions next to the
+  reduction turn with it; if one that computes cannot, all are padded.
+- Several last dims of a loaded value fold as one row: the mean over 14 x 14
+  pixels takes four vectors a channel, not 14.
+- The pad of a reduction or a norm moves above the elementwise ops that keep it,
+  other pads and the views that keep the rows, into the loads: `(a * b).sum(-1)`
+  over rows of 96 loads `a` and `b` in rows of 128. What cannot keep it, or the
+  CPU computes, is stored, and loaded padded. An op that reads the same cast
+  dense keeps its own.
+- The pad of a block quantize stays right ahead of it, so the ops that compute
+  the row share a kernel, which stores it.
+- An op that reads these rows alone, or one value per row with them, reads the
+  front of the padded rows, so `x / amax(x)` loads `x` once. A tensor that
+  another op still needs dense is loaded twice, as `v` in
+  `(a * v[..., None]).sum(-2) + v` over rows of 2.
+
+**A kept dim between the folded ones.** Neither unit folds around it. The tile
+is permuted first, by its load or in a pass ahead: `sum(x [4, 64, 64], [0, 2])`
+folds `[64, 4, 64]`. Each step permutes and folds its own part.
+
 **Across tiles.** Both units start again for every value, so a sum over several
 tiles goes through a table on chip:
 
-1. Each step folds its tile and writes the part into a slot of the table.
+1. Each step folds its tile and writes the part into a slot of the table. Each
+   row of a slot starts a vector.
 2. The last step folds the slots.
 
 Example: `(x * y).sum(0)` over `[4096, 1024]` runs 16 steps, 8 along the rows
@@ -452,7 +488,8 @@ opens the next pass.
   instead.
 - **Views** need no pass. Every reader reads the tile in the view's shape.
 - **Joining on chip.** Each piece of a cat is written into its place in one
-  tile, or loaded there.
+  tile, or loaded there. A pass writes whole vectors, so a piece it writes ahead
+  of another is whole vectors.
 - **Reading and writing one tile.** Where a pass would overwrite the tile it
   reads, the older value moves to a second tile. The kernel is also priced
   without that second tile. A matrix op never overwrites its operands: it reads
@@ -474,7 +511,7 @@ These are one op of a pass, and several launches on the vector unit:
   that fits no tile, the op is first rewritten into reductions and a normalize,
   which can be split.
 - A `sum`, `mean` or `amax` that no tile can cut is rewritten as two pieces:
-  32,992 elements are 32,768 and 224.
+  65,984 elements in a 64 KiB scratchpad are 65,536 and 448.
 - A layer norm without a weight gets one of ones, since the toolchain always
   multiplies by it.
 

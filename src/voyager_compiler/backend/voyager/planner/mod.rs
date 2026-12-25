@@ -86,6 +86,7 @@ impl Way {
         if split {
             draft.swap_block_quantizes();
         }
+        draft.gather_reduced_dims();
         units::check_repeats(&draft, hardware.lanes)?;
         let mut cut = false;
         let mut lengths = None;
@@ -104,6 +105,9 @@ impl Way {
         }
         draft.permute_results();
         draft.store_permutes();
+        draft.share_padded_rows();
+        draft.load_fronts_apart(hardware.lanes);
+        draft.pad_own_views();
         draft.pad_before_views();
         draft.slice_shared_inputs();
         let mut loads = draft.loads()?;

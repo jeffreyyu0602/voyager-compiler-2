@@ -1,3 +1,4 @@
+import itertools
 import logging
 import math
 import operator
@@ -16,6 +17,8 @@ from voyager_compiler.codegen.node_info import (
     is_computed_from_no_input,
     is_depthwise_conv,
     is_elementwise_node,
+    is_float_cast,
+    is_view,
     operand_kwargs,
     written_back,
     written_buffer,
@@ -40,6 +43,8 @@ _SDPA_MX = torch.ops.quantized_ops.sdpa_mx.default
 
 __all__ = [
     "pad_matrix_op_dimensions",
+    "pad_reduction_rows",
+    "pad_rms_norm_row",
     "pad_softmax_lanes",
     "pad_vector_op_dimensions",
 ]
@@ -1018,13 +1023,7 @@ def pad_softmax_lanes(model, node, vector_lanes):
         crossed.insert(0, input)
         reader, input = input, data
 
-    with model.graph.inserting_after(input):
-        new_input = model.graph.call_function(
-            torch.ops.aten.constant_pad_nd.default,
-            (input, [0, pad_k], fill),
-        )
-    propagate_shape(new_input)
-    new_input.meta["dtype"] = input.meta.get("dtype")
+    new_input = _insert_pad(model, input, [0, pad_k], fill)
     reader.replace_input_with(input, new_input)
     for op in [*crossed, node]:
         propagate_shape(op)
@@ -1155,6 +1154,568 @@ def _computed_from_dropped(model, op, crop):
     return result.item()
 
 
+# Stand-ins for an operand whose values are not known: a fill holds for every
+# finite value when it holds for these, in the ops of ``_LINEAR_OPS``.
+_ANY_FINITE = (1.0, -3.0, 0.5, 1e4)
+_LINEAR_OPS = (
+    torch.ops.aten.mul.Tensor,
+    torch.ops.aten.div.Tensor,
+    torch.ops.aten.add.Tensor,
+    torch.ops.aten.sub.Tensor,
+)
+# The ops an infinite element may go through: the unit computes an activation
+# as a polynomial, which none leaves finite.
+_TAKES_INFINITY = (
+    *_LINEAR_OPS,
+    torch.ops.aten.exp.default,
+    torch.ops.aten._to_copy.default,
+)
+
+
+# The ops no element of whose result is negative.
+_NON_NEGATIVE_OPS = (
+    torch.ops.aten.abs.default,
+    torch.ops.aten.relu.default,
+    torch.ops.aten.exp.default,
+    torch.ops.aten.sigmoid.default,
+)
+
+
+def _is_non_negative(value):
+    """Whether no element of ``value`` can be negative."""
+    while value.target in _PAD_IMMUNE_OPS:
+        value = value.args[0]
+    if value.target is torch.ops.aten.pow.Tensor_Scalar:
+        return value.args[1] == 2
+    return value.target in _NON_NEGATIVE_OPS
+
+
+def _is_wide(operand, dim, size):
+    """Whether ``operand`` follows a row of ``size`` elements along ``dim``,
+    counted from the last, rather than broadcasts one element of it."""
+    shape = operand.shape
+    return len(shape) >= -dim and shape[dim] == size and size > 1
+
+
+def _computed_fill(model, op, dim, fills):
+    """What elementwise ``op`` computes from the elements ``fills`` of its
+    operands that follow the row along ``dim``, whatever finite value the
+    others hold; ``None`` when that is not one value.
+
+    A constant of ``model`` is taken as it is. Another operand's value is not
+    known, so ``op`` must be linear in it (``_LINEAR_OPS``)."""
+    constants, unknown = {}, []
+    for operand in op.all_input_nodes:
+        rank = len(operand.shape)
+        dtype = operand.value.dtype
+        if operand in fills:
+            constants[operand] = torch.full(
+                (1,) * rank, fills[operand], dtype=dtype
+            )
+        elif operand.op != "get_attr" or operand.target in state_buffers(model):
+            unknown.append(operand)
+        else:
+            constants[operand] = fetch_attr(model, operand.target)
+            # A stand-in for a constant computed later holds no values yet.
+            if isinstance(constants[operand], FakeTensor):
+                return None
+    if unknown and op.target not in _LINEAR_OPS:
+        return None
+    found = set()
+    for value in _ANY_FINITE if unknown else (0.0,):
+        for operand in unknown:
+            constants[operand] = torch.full(
+                (1,) * len(operand.shape), value, dtype=operand.value.dtype
+            )
+        args, kwargs = map_arg((op.args, op.kwargs), constants.__getitem__)
+        found.update(op.target(*args, **kwargs).unique().tolist())
+    if len(found) != 1 or any(math.isnan(value) for value in found):
+        return None
+    return found.pop()
+
+
+def _elementwise_operands(op):
+    """The operands of ``op`` without its tables, each once; ``None`` unless it
+    computes every element from those at the same place in them."""
+    if op.op != "call_function" or not is_elementwise_node(op):
+        return None
+    tables = ()
+    if op.target in _PER_TENSOR_CODECS:
+        named = dict(
+            zip((a.name for a in op.target._schema.arguments), op.args)
+        )
+        named.update(op.kwargs)
+        if any(
+            named.get(n) is not None for n in ("axes", "block_size", "seed")
+        ):
+            return None
+        tables = [named.get(name) for name in _QUANTIZE_TABLES]
+    return [n for n in op.all_input_nodes if n not in tables]
+
+
+def _row_operands(op, dim, size):
+    """The operands of ``op`` that follow its row of ``size`` elements along
+    ``dim`` (``_is_wide``), each once; ``None`` when ``op`` computes an element
+    of the row from others of it, or reads one otherwise than by position."""
+    operands = _elementwise_operands(op)
+    if operands is None or len(op.shape) < -dim or op.shape[dim] != size:
+        return None
+    return [n for n in operands if _is_wide(n, dim, size)]
+
+
+def _fill_behind(model, value, dim, pad):
+    """What the elements behind the row of ``value`` hold in the padded value
+    it was cropped from, or is computed from; ``None`` when there is none."""
+    size = value.shape[dim]
+    if value.target is torch.ops.aten.slice.Tensor:
+        source, at, start, end = value.args[:4]
+        whole = (at % len(value.shape) - len(value.shape), start, end)
+        if whole == (dim, 0, size) and source.shape[dim] == size + pad:
+            return value.meta.get(DROPPED_VALUE)
+        return None
+    operands = _row_operands(value, dim, size)
+    if not operands:
+        return None
+    fills = {n: _fill_behind(model, n, dim, pad) for n in operands}
+    if None in fills.values():
+        return None
+    return _computed_fill(model, value, dim, fills)
+
+
+def _operand_fills(model, op, dim, pad, fill, on_unit):
+    """The fill of each operand of ``op`` that follows its row along ``dim``
+    from which ``op`` computes ``fill``; ``None`` when no pad may be taken
+    above ``op``: the CPU, unlike a unit (``on_unit``), would work on the pad
+    too."""
+    operands = _row_operands(op, dim, op.shape[dim])
+    if not operands or not on_unit(op):
+        return None
+    added = [-a for a in op.args if isinstance(a, (int, float))]
+    choices = []
+    for operand in operands:
+        # First what lies behind it already, which costs no pad.
+        known = _fill_behind(model, operand, dim, pad)
+        tried = [*([] if known is None else [known]), fill, 0.0, 1.0, *added]
+        if op.target in _TAKES_INFINITY:
+            tried.append(float("-inf"))
+        finite = op.target in _TAKES_INFINITY or not math.isinf(fill)
+        choices.append([f for f in tried if finite or not math.isinf(f)])
+    for fills in itertools.product(*choices):
+        fills = dict(zip(operands, fills))
+        if _computed_fill(model, op, dim, fills) == fill:
+            return fills
+    return None
+
+
+def _keeps_rows(value):
+    """Whether ``value`` is a view that only regroups the rows of its
+    source."""
+    if value.op != "call_function" or not is_view(value):
+        return False
+    before = value.args[0].shape
+    return len(before) > 0 and before[-1] == value.shape[-1] > 1
+
+
+def _pads_with(value, fill):
+    """Whether ``value`` is a pad that adds nothing but ``fill``."""
+    return (
+        value.target is torch.ops.aten.constant_pad_nd.default
+        and get_arg_value(value, 2, "value", 0) == fill
+        and min(value.args[1]) >= 0
+    )
+
+
+def _move(model, target, value, arg):
+    """``value`` behind ``target``, a reshape or permute to ``arg``."""
+    moved = model.graph.call_function(target, (value, arg))
+    propagate_shape(moved)
+    moved.meta["dtype"] = value.meta.get("dtype")
+    return moved
+
+
+def _pad_row(model, value, reader, dim, pad, fill, on_unit):
+    """``value`` with ``pad`` elements of ``fill`` behind its row along
+    ``dim``, for ``reader``.
+
+    The pad goes above the elementwise ops that compute ``fill`` from fills of
+    their operands (``_operand_fills``), so that it is done where the operands
+    are read, or cancels a crop. Another reader of such an op reads its row
+    cropped back, or its own cast of a loaded one. The pad goes above a view
+    that keeps the rows too, so that all who read them padded read one pad, and
+    above another pad with ``fill``."""
+    if dim == -1 and _keeps_rows(value):
+        padded = _pad_row(model, value.args[0], None, dim, pad, fill, on_unit)
+        shape = [*value.shape[:-1], value.shape[-1] + pad]
+        with model.graph.inserting_after(value):
+            return _move(model, torch.ops.aten.reshape.default, padded, shape)
+    if _pads_with(value, fill):
+        source, pads = value.args[:2]
+        rows = _pad_row(model, source, value, dim, pad, fill, on_unit)
+        with model.graph.inserting_after(value):
+            padded = model.graph.call_function(value.target, (rows, pads, fill))
+        propagate_shape(padded)
+        padded.meta["dtype"] = value.meta.get("dtype")
+        return padded
+    fills = _operand_fills(model, value, dim, pad, fill, on_unit)
+    if fills is None:
+        rank = len(value.shape)
+        return _insert_pad(model, value, _end_padding(rank, {dim: pad}), fill)
+    size = value.shape[dim]
+    others = [user for user in value.users if user is not reader]
+    if (
+        others
+        and is_float_cast(value)
+        and not is_elementwise_node(value.args[0])
+    ):
+        # The pass that reads a loaded value casts it, so the others keep
+        # theirs. A computed value would take a second pass.
+        with model.graph.inserting_before(value):
+            value = model.graph.node_copy(value)
+        others = []
+    for operand, operand_fill in fills.items():
+        padded = _pad_row(
+            model, operand, value, dim, pad, operand_fill, on_unit
+        )
+        value.replace_input_with(operand, padded)
+    propagate_shape(value)
+    if others:
+        with model.graph.inserting_after(value):
+            crop = model.graph.call_function(
+                torch.ops.aten.slice.Tensor,
+                (value, len(value.shape) + dim, 0, size),
+            )
+        propagate_shape(crop)
+        crop.meta["dtype"] = value.meta.get("dtype")
+        crop.meta[DROPPED_VALUE] = fill
+        for user in others:
+            user.replace_input_with(value, crop)
+    return value
+
+
+_FOLDS = (
+    torch.ops.aten.sum.dim_IntList,
+    torch.ops.aten.mean.dim,
+    torch.ops.aten.amax.default,
+)
+
+
+def _folded_dims(fold):
+    """The dims of its operand that reduction ``fold`` folds, from the front."""
+    rank = len(fold.args[0].shape)
+    dims = get_arg_value(fold, 1, "dim") or range(rank)
+    return sorted(dim % rank for dim in dims)
+
+
+def _full_shape(value, rank):
+    """The shape of ``value`` as an operand of an op of ``rank`` dims."""
+    return (1,) * (rank - len(value.shape)) + tuple(value.shape)
+
+
+def _join_folded_dims(model, node, first):
+    """Have reduction ``node`` fold its operand's dims from ``first`` on, all of
+    which it reduces, as one."""
+    source, dims = node.args[:2]
+    shape, result = list(source.shape), list(node.shape)
+    reshape = torch.ops.aten.reshape.default
+    count, order = len(shape) - first, []
+    if source.target is torch.ops.aten.permute.default:
+        order = [d % len(shape) for d in source.args[1]]
+    if order and order[first:] == [order[first] + i for i in range(count)]:
+        # The view goes above the permute, which a load does with the pad.
+        start = order[first]
+        before = list(source.args[0].shape)
+        before[start : start + count] = [math.prod(shape[first:])]
+        kept = [d if d < start else d - count + 1 for d in order[:first]]
+        moves = [(reshape, before), (source.target, [*kept, start])]
+        source = source.args[0]
+    else:
+        moves = [(reshape, [*shape[:first], math.prod(shape[first:])])]
+    with model.graph.inserting_before(node):
+        for target, arg in moves:
+            source = _move(model, target, source, arg)
+    ahead = [d % len(shape) for d in dims if d % len(shape) < first]
+    node.args = (source, [*ahead, first], *node.args[2:])
+    propagate_shape(node)
+    if list(node.shape) == result:
+        return
+    with model.graph.inserting_after(node):
+        viewed = _move(model, reshape, node, result)
+    node.replace_all_uses_with(
+        viewed, delete_user_cb=lambda user: user is not viewed
+    )
+
+
+def _operands_along(op, batch):
+    """The tensors ``op`` reads, when it computes what lies at each place of
+    ``batch``, its first dims, from the same place of theirs or from values
+    that serve every place; else ``None``."""
+    count = len(batch)
+    if op.op != "call_function" or op.shape[:count] != batch:
+        return None
+    if op.target in _FOLDS or is_view(op):
+        source = op.args[0]
+        folds_batch = op.target in _FOLDS and _folded_dims(op)[0] < count
+        alike = source.shape[:count] == batch and not folds_batch
+        return [source] if alike else None
+    operands = _elementwise_operands(op)
+    if operands is None:
+        return None
+    for operand in operands:
+        ahead = _full_shape(operand, len(op.shape))[:count]
+        serves_all = math.prod(ahead) == 1 and operand.shape[:count] != batch
+        if ahead != batch and not serves_all:
+            return None
+    return [n for n in operands if math.prod(n.shape) > 1]
+
+
+def _short_row_ops(fold, count, lanes, on_unit):
+    """The ops around reduction ``fold`` that compute on short rows behind its
+    operand's first ``count`` dims; ``None`` when one of them cannot be turned
+    with it, or reads the rows padded, and would leave its kernel or load an
+    operand again."""
+    batch = fold.args[0].shape[:count]
+
+    def computes(op):
+        folds_or_maps = op.target in _FOLDS or is_elementwise_node(op)
+        return folds_or_maps and on_unit(op)
+
+    def is_short(op):
+        if not (computes(op) or is_view(op)):
+            return False
+        return math.prod(op.shape[-1:]) % lanes != 0
+
+    def is_padded(op):
+        # Another reduction may have had the rows padded.
+        crops_pad = DROPPED_VALUE in op.meta and computes(op.args[0])
+        return crops_pad or op.target is torch.ops.aten.constant_pad_nd.default
+
+    found, left = {fold}, [fold]
+    while left:
+        op = left.pop()
+        operands = _operands_along(op, batch)
+        # Those that read the same operand share its load.
+        beside = {user for operand in operands for user in operand.users}
+        for near in {*operands, *op.users, *beside} - found:
+            if is_padded(near):
+                return None
+            if not is_short(near):
+                continue
+            if _operands_along(near, batch) is not None:
+                found.add(near)
+                left.append(near)
+            elif computes(near):
+                return None
+    # A load does the view of what it brings, ahead of its permute.
+    while loaded := {
+        op for op in found if is_view(op) and op.args[0] not in found
+    }:
+        found -= loaded
+    return found
+
+
+def _turn_short_rows(model, fold, lanes, on_unit):
+    """Put the batch dims behind the dims of the short rows that reduction
+    ``fold`` folds, so that vectors run along the batch.
+
+    The elementwise ops, views and reductions next to ``fold`` turn with it, and
+    each reduction then folds vector on vector. Loads and stores do the permutes
+    around them.
+
+    Args:
+        model: The graph module, rewritten in place.
+        fold: The reduction.
+        lanes: Lanes the vector unit computes at once.
+        on_unit: Whether a unit of the target, not the CPU, computes an op.
+
+    Returns:
+        Whether it was done: the batch must hold whole vectors.
+    """
+    shape = fold.args[0].shape
+    ops = None
+    # Another reduction next to it may fold a dim further ahead.
+    for count in range(_folded_dims(fold)[0], 0, -1):
+        batch = shape[:count]
+        if math.prod(batch) % lanes == 0:
+            ops = _short_row_ops(fold, count, lanes, on_unit)
+        if ops is not None:
+            break
+    if ops is None:
+        return False
+    ops = [op for op in model.graph.nodes if op in ops]
+    size = math.prod(batch)
+    reshape = torch.ops.aten.reshape.default
+    permute = torch.ops.aten.permute.default
+
+    turned = {}
+    for op in ops:
+        operands = _operands_along(op, batch)
+        # An operand of fewer dims lines up with the last ones of the op.
+        rank = len((op if is_elementwise_node(op) else op.args[0]).shape)
+        if op.target in _FOLDS:
+            op.update_arg(1, [dim - count for dim in _folded_dims(op)])
+        elif is_view(op):
+            op.target, op.kwargs = reshape, {}
+            op.args = (op.args[0], [*op.shape[count:], size])
+        for operand in operands:
+            if operand in ops:
+                continue
+            if (operand, rank) not in turned:
+                full = _full_shape(operand, rank)
+                joined = [math.prod(full[:count]), *full[count:]]
+                order = [*range(1, len(joined)), 0]
+                with model.graph.inserting_before(op):
+                    value = _move(model, reshape, operand, joined)
+                    value = _move(model, permute, value, order)
+                turned[operand, rank] = value
+            op.replace_input_with(operand, turned[operand, rank])
+
+    for op in ops:
+        shape = list(op.shape)
+        propagate_shape(op)
+        others = [user for user in op.users if user not in ops]
+        if not others:
+            continue
+        last = len(op.shape) - 1
+        with model.graph.inserting_before(op.next):
+            value = _move(model, permute, op, [last, *range(last)])
+            value = _move(model, reshape, value, shape)
+        for user in others:
+            user.replace_input_with(op, value)
+    return True
+
+
+def pad_reduction_rows(model, node, vector_lanes, reducer_lanes, on_unit):
+    """Have ``node``, a sum, mean or maximum, fold whole vectors.
+
+    Rows shorter than a vector are laid side by side if they can be
+    (``_turn_short_rows``), others are padded. The reducer folds the lanes of a
+    vector and the vectors behind it, so what lies behind a row that ends inside
+    a vector would be folded too: such a row is padded with what adds nothing, 0
+    for a sum or a maximum of elements none of which is negative, else ``-inf``
+    for a maximum, and a mean becomes the sum scaled by one over the row's
+    length. The accumulator folds vector on vector, so each row a fold over
+    outer dims keeps starts a vector: it is padded, and the result cropped back.
+
+    Args:
+        model: The graph module, rewritten in place.
+        node: The reduction, an ``aten`` ``sum``, ``mean`` or ``amax`` over
+            dims.
+        vector_lanes: Lanes the vector unit computes at once.
+        reducer_lanes: Lanes the reducer folds at once.
+        on_unit: Whether a unit of the target, not the CPU, computes an op.
+    """
+    source = node.args[0]
+    shape = tuple(source.shape)
+    rank = len(shape)
+    reduced = set(_folded_dims(node))
+    long = [dim for dim in range(rank) if shape[dim] > 1]
+    if not reduced.intersection(long):
+        return
+    last = long[-1]
+    folds_lanes = last in reduced
+    alike = itertools.takewhile(
+        lambda dim: (dim in reduced) == folds_lanes, reversed(long)
+    )
+    row = list(alike)
+    width = reducer_lanes if folds_lanes else vector_lanes
+    # A fetch that walks a kept dim outside the summed ones reads whole rows.
+    if folds_lanes and len(row) < len(reduced.intersection(long)):
+        row, width = [last], vector_lanes
+    lanes = math.prod(shape[dim] for dim in row)
+    if lanes % width == 0:
+        return
+    if lanes < width and _turn_short_rows(model, node, vector_lanes, on_unit):
+        return
+
+    dim = last - rank
+    pad = -shape[last] % math.lcm(vector_lanes, reducer_lanes)
+    lowest = node.target is torch.ops.aten.amax.default and folds_lanes
+    fill = 0.0
+    if lowest and not _is_non_negative(source):
+        fill = float("-inf")
+    if len(row) > 1 and folds_lanes:
+        if _operand_fills(model, source, dim, pad, fill, on_unit) is None:
+            # Of a value that is loaded one row is padded, not each of several.
+            _join_folded_dims(model, node, min(row))
+            pad_reduction_rows(
+                model, node, vector_lanes, reducer_lanes, on_unit
+            )
+            return
+    logger.info(f"Padding the rows of {node} with {pad}")
+    length = math.prod(shape[d] for d in reduced)
+    padded = _pad_row(model, source, node, dim, pad, fill, on_unit)
+    node.replace_input_with(source, padded)
+    propagate_shape(node)
+    if not folds_lanes:
+        keeps = get_arg_value(node, 2, "keepdim", False)
+        ahead = 0 if keeps else sum(d < last for d in reduced)
+        # Rows of zeros fold to zero.
+        slice_output(model, node, (last - ahead, 0, shape[last]), 0)
+    elif node.target is torch.ops.aten.mean.dim:
+        node.target = torch.ops.aten.sum.dim_IntList
+        propagate_shape(node)
+        with model.graph.inserting_after(node):
+            mean = model.graph.call_function(
+                torch.ops.aten.mul.Tensor, (node, 1 / length)
+            )
+        node.replace_all_uses_with(
+            mean, delete_user_cb=lambda user: user is not mean
+        )
+        propagate_shape(mean)
+        mean.meta["dtype"] = node.meta.get("dtype")
+
+
+def pad_rms_norm_row(model, node, lanes, on_unit):
+    """Pad the row RMS norm ``node`` normalizes to whole vectors of ``lanes``.
+
+    Zeros behind a row of ``n`` elements scale its mean square by ``n / N``,
+    ``N`` the padded length, so the norm of the padded row under
+    ``eps * n / N`` is the row's norm times ``sqrt(N / n)``: the weight takes
+    that factor back. ``on_unit`` is that of ``pad_reduction_rows``.
+    """
+    source, normalized_shape = node.args[:2]
+    size = source.shape[-1]
+    if math.prod(normalized_shape) % lanes == 0:
+        return
+    pad = -size % lanes
+    share = size / (size + pad)
+    weight = get_arg_value(node, 2, "weight")
+    eps = get_arg_value(node, 3, "eps")
+    if eps is None:
+        # ATen's: the epsilon of the type it computes a 16-bit input in.
+        eps = torch.finfo(torch.float32).eps
+    factor = math.sqrt(share)
+    graph, dtype = model.graph, source.value.dtype
+    with graph.inserting_before(node):
+        if weight is None:
+            ones = torch.ones(normalized_shape, dtype=dtype)
+            weight = create_getattr_from_value(
+                model, graph, f"{node.name}_weight", ones * factor
+            )
+        elif weight.op == "get_attr" and weight.target not in state_buffers(
+            model
+        ):
+            weight = create_getattr_from_value(
+                model,
+                graph,
+                f"{weight.target}_scaled",
+                fetch_attr(model, weight.target) * factor,
+                derived_producer(weight, torch.mul, factor),
+            )
+        else:
+            weight = graph.call_function(
+                torch.ops.aten.mul.Tensor, (weight, factor)
+            )
+        propagate_shape(weight, model)
+    weight = _insert_pad(model, weight, [0, pad], 0)
+    padded = _pad_row(model, source, node, -1, pad, 0.0, on_unit)
+    shape = [*normalized_shape[:-1], size + pad]
+    node.args = (padded, shape, weight, eps * share)
+    node.kwargs = {}
+    propagate_shape(node)
+    slice_output(model, node, (len(source.shape) - 1, 0, size), 0)
+
+
 def pad_vector_op_dimensions(
     model: GraphModule,
     vector_lanes,
@@ -1183,25 +1744,23 @@ def pad_vector_op_dimensions(
             torch.ops.quantized_ops.quantize_affine.default,
         ):
             _pad_quantize_mx(model, node, vector_lanes, fold_cache)
+        elif node.target is torch.ops.aten.constant_pad_nd.default:
+            pad = get_arg_value(node, 1, "pad")
+            pad_value = get_arg_value(node, 2, "value") or 0
+            cancel, chain, dims = _find_cancelling_slice(
+                node.args[0], pad, pad_value
+            )
+            if cancel is None:
+                continue
 
-    for node in list(model.graph.nodes):
-        if node.target is not torch.ops.aten.constant_pad_nd.default:
-            continue
-
-        pad = get_arg_value(node, 1, "pad")
-        pad_value = get_arg_value(node, 2, "value") or 0
-        cancel, chain, dims = _find_cancelling_slice(
-            node.args[0], pad, pad_value
-        )
-        if cancel is None:
-            continue
-
-        logger.info(f"Eliminating slice / pad round-trip: {cancel} and {node}")
-        if chain:
-            _drop_slice_through_chain(cancel, chain, dims)
-            node.replace_all_uses_with(node.args[0])
-        else:
-            node.replace_all_uses_with(cancel.args[0])
+            logger.info(
+                f"Eliminating slice / pad round-trip: {cancel} and {node}"
+            )
+            if chain:
+                _drop_slice_through_chain(cancel, chain, dims)
+                node.replace_all_uses_with(node.args[0])
+            else:
+                node.replace_all_uses_with(cancel.args[0])
 
     model.graph.lint()
     model.graph.eliminate_dead_code()

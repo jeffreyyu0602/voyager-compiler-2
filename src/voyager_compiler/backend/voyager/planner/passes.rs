@@ -1102,8 +1102,14 @@ impl<'a> Assembler<'a> {
         item.placed = fit.placed;
         item.streams = fit.streams;
         item.groups = fit.groups;
-        if fit.kind == Kind::Expanded {
-            self.keep_statistics(id, op)?;
+        match fit.kind {
+            Kind::Expanded => self.keep_statistics(id, op)?,
+            Kind::BlockQuantize { .. } => {
+                let row = self.sizes(draft.program.source(op).unwrap_or_default());
+                let row = row.last().copied().unwrap_or(1);
+                self.check_whole(draft.program[op].symbol(), row, self.hardware.array[1])?;
+            }
+            _ => {}
         }
         let run = &mut self.at.runs[id];
         run.items.push(item);
@@ -1404,7 +1410,17 @@ impl<'a> Assembler<'a> {
         let start = pieces
             .find(|&(piece, _)| piece == value)
             .map_or(0, |(_, start)| start);
-        Ok((cat, Some(Window::along(dim, start, &self.sizes(value)))))
+        let sizes = self.sizes(value);
+        let lanes = self.hardware.array[1];
+        let ends = start + sizes[dim] == length;
+        if !ends && sizes.iter().product::<i64>() % lanes != 0 {
+            return Err(Refusal::limit(format!(
+                "a pass writes {}, a cat's piece of {}, over the piece behind it: it writes whole vectors of {lanes} elements (RTL src/vector_unit/OutputController.h, OutputController::write_vector_address)",
+                self.name(value),
+                units::tuple(&sizes)
+            )));
+        }
+        Ok((cat, Some(Window::along(dim, start, &sizes))))
     }
 
     /// Checks the pieces a cat joins on chip, each written by a run or loaded.
@@ -1603,6 +1619,18 @@ impl<'a> Assembler<'a> {
         self.at.inverted[value] = true;
     }
 
+    /// Refuses rows that end inside a vector: the reducer folds what lies behind
+    /// such a row too, the accumulator mixes rows that share a vector, and a
+    /// block quantize makes one scale per vector.
+    fn check_whole(&self, name: &str, row: i64, lanes: i64) -> Result<(), Refusal> {
+        match row % lanes {
+            0 => Ok(()),
+            _ => Err(Refusal::limit(format!(
+                "{name} works on rows of {row} elements, no whole vectors of {lanes} (RTL src/vector_unit/Reducer.h, Accumulator.h; VectorPipeline.h, run_stage_3)"
+            ))),
+        }
+    }
+
     pub fn part(&mut self, name: Stem, tile: Tile, like: ValueId) -> Kept {
         self.at.parts.push(Part { name, tile, like });
         self.tiles.len() + self.at.parts.len() - 1
@@ -1640,6 +1668,7 @@ impl<'a> Assembler<'a> {
         let sizes = self.sizes(source);
         let row: i64 = sizes[reduced.clone()].iter().product();
         let lanes = self.hardware.reducer_lanes;
+        self.check_whole(name, row, lanes)?;
         if ceil(row, lanes) > MAX_FOLD {
             return Err(Refusal::limit(format!(
                 "a row of {row} elements {name} reduces is over the {MAX_FOLD} vectors of {lanes} one reduce pass folds {FOLD}"
@@ -1711,6 +1740,14 @@ impl Assembler<'_> {
         let last = placed == Placed::Reducer;
         let lanes = self.hardware.reducer_lanes;
         let mut sizes = sizes_of(tile);
+        let behind = dims.last().map_or(0, |&dim| dim + 1);
+        match last {
+            true => self.check_whole(name, row.iter().product(), lanes)?,
+            false => {
+                let kept = sizes[behind..].iter().product();
+                self.check_whole(name, kept, self.hardware.array[1])?;
+            }
+        }
         let mut left = row.len();
         let mut cut = false;
         if last {
@@ -1843,7 +1880,9 @@ impl Assembler<'_> {
     }
 
     /// Leaves the part of each step in a slot of a table, and folds the slots
-    /// on the last step, then the `left` last dims of a part.
+    /// on the last step, then the `left` last dims of a part. The rows of a part
+    /// that is no whole vectors each start one, so the accumulator folds them
+    /// lane by lane.
     fn fold_slots(
         &mut self,
         fold: &mut Fold,
@@ -1868,16 +1907,6 @@ impl Assembler<'_> {
         self.at.ready[value] = run.on;
         fold.id = id;
         fold.takes = Takes::Kept(table);
-        if self.elements(value) == 1 {
-            let lanes = self.hardware.reducer_lanes;
-            fold.sizes = slots.read.count;
-            if let Some(length) = fold.sizes.iter().find(|&&n| ceil(n, lanes) > MAX_FOLD) {
-                return Err(Refusal::limit(format!(
-                    "a row of {length} elements is over the {MAX_FOLD} vectors of {lanes} one reduce pass folds {FOLD}; folding it over several reduce passes is not built"
-                )));
-            }
-            return self.fold_rows(fold, fold.sizes.len());
-        }
         let mut sizes = Dims::default();
         let mut rounds = 0;
         for (dim, &length) in slots.read.count.iter().enumerate() {
@@ -1972,6 +2001,14 @@ impl Assembler<'_> {
             };
             let blocks = self.plan.loops[position].steps;
             push(Dim::whole(dim.size * blocks), (at, 0), dim.size)?;
+        }
+        if partial.is_empty() {
+            push(Dim::whole(1), (Start::default(), 0), 1)?;
+        }
+        let lanes = self.hardware.array[1];
+        let part = slots.written.count.iter().product::<i64>();
+        if let Some(row) = slots.table.last_mut().filter(|_| part % lanes != 0) {
+            row.size = ceil(row.size, lanes) * lanes;
         }
         Ok(slots)
     }

@@ -656,9 +656,13 @@ impl Keeper<'_> {
                 if !walks[id] {
                     continue;
                 }
+                let made = self.at.sizes[id].0.iter();
+                let longest = made.filter_map(|sizes| sizes.last()).max();
                 for (buffer, part) in tiles(pass) {
                     let sizes = sizes_of(&self.plan.buffers[buffer].tile);
-                    if part.is_none() && short(&sizes) && !padded[buffer] {
+                    // A fetch spreads the one value of a row over the lanes.
+                    let spread = sizes.last() == Some(&1) && longest > Some(&1);
+                    if part.is_none() && short(&sizes) && !spread && !padded[buffer] {
                         padded[buffer] = true;
                         grown = true;
                     }
@@ -715,6 +719,11 @@ impl Keeper<'_> {
             let gaps = gaps(&sizes_of(&self.plan.buffers[buffer].tile), window);
             gaps.is_some_and(|(_, run)| run == row) && row % hardware.array[1] != 0
         };
+        // The accumulator folds lane by lane, whatever lies in the others.
+        let folds = |op: &PassOp| op.placed == Placed::Accumulator;
+        if pass.ops.iter().any(folds) {
+            return false;
+        }
         let repeats = |(at, op): (usize, &PassOp)| {
             let TileOp::Op(id) = op.what else {
                 return false;
@@ -785,6 +794,10 @@ impl Keeper<'_> {
                     "{name} computes on rows of other than whole vectors, not elementwise; {ROWS}"
                 )));
             }
+        }
+        if rows.iter().any(|&row| row > 1) {
+            // One value per row is spread over the lanes.
+            rows.retain(|&row| row > 1);
         }
         if rows.len() > 1 {
             rows.sort();

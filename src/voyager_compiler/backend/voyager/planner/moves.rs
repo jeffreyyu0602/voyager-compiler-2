@@ -135,10 +135,16 @@ impl Draft {
             } else if let Some(run) = self.repeat_run(op) {
                 chain.push(run);
             } else {
-                // Views stand between two moves, not in front of the first.
-                let views = self.follow(op, |view| self.program.is_unit_view(view));
-                let last = views.last().filter(|_| !chain.is_empty());
-                let Some(behind) = last.and_then(|&view| self.only_reader(view)) else {
+                // Of the views in front of the first move only a pad needs those
+                // that regroup: other moves are lined up with their input.
+                let first = chain.is_empty();
+                let views = self.follow(op, |view| match first {
+                    true => self.program.is_view(view),
+                    false => self.program.is_unit_view(view),
+                });
+                let behind = views.last().and_then(|&view| self.only_reader(view));
+                let pads = |op: &OpId| matches!(self.program[*op].kind, OpKind::Pad { .. });
+                let Some(behind) = behind.filter(|op| !first || pads(op)) else {
                     break;
                 };
                 if !self.program.moves_data(behind) && self.repeat_run(behind).is_none() {
