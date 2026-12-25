@@ -1126,6 +1126,8 @@ def tabulate_unsupported_ops(model: GraphModule, unit_of):
 # The largest table made for one op; an op whose table would be larger is
 # left to the CPU.
 MAX_TABLE_BYTES = 1 << 20
+# How many rows of a table one run computes.
+ROWS_AT_ONCE = 2048
 # Ops whose result holds values of their first operand, rearranged or a
 # subset of them: when every element of the operand equals one value, so
 # does every element of the result.
@@ -1256,10 +1258,11 @@ class _FreeInteger:
             table_bytes = (high - low) * result.numel() * result.element_size()
             if table_bytes > MAX_TABLE_BYTES:
                 continue
-            rows = [self.value_at(op, v, {}) for v in range(low, high)]
+            batches = torch.arange(low, high).split(ROWS_AT_ONCE)
+            rows = torch.cat([self.rows_at(op, batch) for batch in batches])
             with graph.inserting_before(op):
                 attr = create_getattr_from_value(
-                    self.model, graph, f"{op.name}_table", torch.stack(rows)
+                    self.model, graph, f"{op.name}_table", rows
                 )
             attr.meta["dtype"] = op.meta.get("dtype")
             propagate_shape(attr, self.model)
@@ -1298,6 +1301,31 @@ class _FreeInteger:
                         "built"
                     )
 
+    def rows_at(self, node, values):
+        """What ``node`` holds when its root holds each of ``values``,
+        stacked: in one batched run, or one by one when an op on the way
+        takes the value as a number, which a batch has none of."""
+        if self.takes_number(node):
+            rows = [self.value_at(node, v, {}) for v in values.tolist()]
+            return torch.stack(rows)
+        return torch.func.vmap(lambda v: self.value_at(node, v, {}))(values)
+
+    def takes_number(self, node):
+        """Whether an op between ``node`` and its root reads the root's value
+        as a Python number, such as a slice's start."""
+        pending, seen = [node], set()
+        while pending:
+            node = pending.pop()
+            if node in self.carried:
+                if not isinstance(node.value, torch.Tensor):
+                    return True
+            elif not (
+                node in seen or node in self.constants or node in self.tables
+            ):
+                seen.add(node)
+                pending += node.all_input_nodes
+        return False
+
     def value_at(self, node, value, computed):
         """What ``node`` holds when its root holds ``value``, each op run as
         the fold runs it (``run_op``) on real tensors.
@@ -1305,7 +1333,7 @@ class _FreeInteger:
         Args:
             node: A node ``track`` found a function of one root, or a
                 constant.
-            value: The root's value.
+            value: The root's value, a number or a one-element tensor.
             computed: The nodes already computed at ``value`` -> what they
                 hold; filled in.
         """
@@ -1543,7 +1571,8 @@ def _filled(leaf, value):
     example = leaf.value
     if not isinstance(example, torch.Tensor):
         return value
-    return torch.full(example.shape, value, dtype=example.dtype)
+    value = torch.as_tensor(value, dtype=example.dtype)
+    return value.expand(example.shape)
 
 
 def _read_row(model, op, table, root, low):
