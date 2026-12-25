@@ -5533,6 +5533,13 @@ class _Grouping:
                 chains = pending[0]
                 tried.update(_chain_key(chain) for chain in chains)
                 ends = [i for i, n in enumerate(chains[0]) if is_data_move(n)]
+                # What other loads move alike is stored once for all: a longer
+                # part of this chain alone would be a second store.
+                ends.sort(
+                    key=lambda i: bool(
+                        self._shared_loads(kernel, chains[0][: i + 1])
+                    )
+                )
                 for end in reversed(ends):
                     if any(self._read_by_unoffered_cat(c[end]) for c in chains):
                         continue

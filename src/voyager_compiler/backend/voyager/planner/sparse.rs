@@ -2,7 +2,6 @@
 //! quantize packs its outliers so, a product gathers the blocks of its tile
 //! and the sparse unit adds them.
 use super::loops::{Limits, Space};
-use super::moves::Load;
 use super::passes::{sizes_of, Assembler, Item, Kept, Takes};
 use super::rewrites::Draft;
 use crate::plan::*;
@@ -130,7 +129,7 @@ pub struct SparseTiles {
 const ARRAYS: usize = 3;
 
 impl Packer {
-    pub fn new(draft: &Draft, loads: &[Load], kernel: &Kernel) -> Result<Option<Self>, Refusal> {
+    pub fn new(draft: &Draft, kernel: &Kernel) -> Result<Option<Self>, Refusal> {
         let program = &draft.program;
         let packs = |op: &OpId| {
             let OpKind::BlockQuantize {
@@ -146,11 +145,6 @@ impl Packer {
         let Some((op, source, share, block)) = program.order.iter().find_map(packs) else {
             return Ok(None);
         };
-        if !loads.is_empty() {
-            return Err(Refusal::unbuilt(
-                "a data move on an input of an outlier quantize's kernel; its load is not built",
-            ));
-        }
         let &[.., rows, reduction] = program.shape(source) else {
             return Err(Refusal::invalid(format!(
                 "{}: a {}-D activation has no rows to sweep",

@@ -1,4 +1,4 @@
-//! The ways to plan a kernel, up to three: what they have in common is worked
+//! The ways to plan a kernel, up to five: what they have in common is worked
 //! out once, and each then plans any tile of the kernel.
 pub mod answer;
 pub mod attention;
@@ -54,6 +54,11 @@ pub struct Way {
     pub pool: Option<Pool>,
     pub matrix: Option<Matrix>,
     pub packer: Option<Packer>,
+    /// An op that multiplies by a constant takes no stage from others: it goes
+    /// into the input scale or behind an activation.
+    pub spares_stages: bool,
+    /// What a fold leaves goes on through the stages in the same pass.
+    pub goes_round: bool,
 }
 
 /// The working lists of one tile's plan, kept from tile to tile.
@@ -125,7 +130,7 @@ impl Way {
             loads.retain(|load| !matrix.reads_alone(&draft, load));
             matrix.check_loads(&draft, &loads)?;
         }
-        let packer = Packer::new(&draft, &loads, kernel)?;
+        let packer = Packer::new(&draft, kernel)?;
         if let Some(packer) = &packer {
             draft.anchors = vec![packer.source];
         }
@@ -192,6 +197,8 @@ impl Way {
             pool,
             matrix,
             packer,
+            spares_stages: false,
+            goes_round: false,
         };
         Ok((way, cut))
     }
@@ -378,7 +385,9 @@ impl Way {
 
 /// The ways one kernel is planned: a cat cut into its pieces, and the same cat
 /// joined on chip; or heads that the output writer splits behind a product,
-/// and the same left to a run of its own.
+/// and the same left to a run of its own. Where a constant can spare a stage, or
+/// a reduction hand its results on in the same pass, also the first way without
+/// that.
 pub fn ways(program: &Program, kernel: &Kernel, hardware: &Hardware) -> Result<Vec<Way>, Refusal> {
     let never = |op: &&OpId| {
         matches!(
@@ -405,6 +414,18 @@ pub fn ways(program: &Program, kernel: &Kernel, hardware: &Hardware) -> Result<V
         if let Some(matrix) = &mut ways[0].matrix {
             matrix.stores_split = true;
         }
+    }
+    // Each may take an op into a pass that then starts later or takes longer,
+    // and save no other pass.
+    if ways[0].draft.goes_on_behind_reduction() {
+        ways.push(ways[0].clone());
+        ways[0].goes_round = true;
+    }
+    if ways[0].draft.scales_by_constant() {
+        let mut plain = ways[0].clone();
+        plain.goes_round = false;
+        ways.iter_mut().for_each(|way| way.spares_stages = true);
+        ways.push(plain);
     }
     Ok(ways)
 }

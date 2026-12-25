@@ -2,7 +2,7 @@
 //! launch.
 use super::bandwidth::pool_switches;
 use super::{reads_beside, record_writes, Layout, Phase, Product};
-use crate::hardware::{ceil, Hardware};
+use crate::hardware::{ceil, Hardware, VECTOR_LAUNCH_CYCLES};
 use crate::plan::*;
 use crate::program::{OpKind, Program, Window as Taps};
 
@@ -153,6 +153,15 @@ fn last_reduction(pass: &Pass) -> Option<Placed> {
     (reduces && !to_slot).then_some(last.placed)
 }
 
+/// The place of a fold whose results the stages compute on in the same pass.
+fn fold_ahead(pass: &Pass) -> Option<usize> {
+    let folds = |op: &PassOp| matches!(op.placed, Placed::Reducer | Placed::Accumulator);
+    let fold = pass.ops.iter().rposition(folds)?;
+    let mut behind = pass.ops[fold + 1..].iter();
+    let computes = |op: &PassOp| matches!(op.placed, Placed::Stage { .. });
+    behind.any(computes).then_some(fold)
+}
+
 /// The stream of a matrix-vector product's results through the pipeline.
 pub fn stream(
     plan: &Plan,
@@ -246,6 +255,24 @@ pub fn vector_phases(
     let widest = parts().min_by_key(|part| -part.elements());
     let long_rows = widest.is_some_and(|part| part.width > 1);
     let launches = work.launch.count();
+    // Behind a fold each vector of results drains the pipeline once more.
+    let fold = fold_ahead(run);
+    let results = writes
+        .first()
+        .map_or(0, |part| ceil(part.elements(), h.lanes));
+    let is_ahead = |buffer: BufferId| {
+        let ops = run
+            .ops
+            .iter()
+            .take(fold.map_or(run.ops.len(), |fold| fold + 1));
+        let mut operands = ops.flat_map(|op| op.operands.iter());
+        operands.any(|operand| match operand {
+            Operand::Read(read) => {
+                matches!(run.reads[usize::from(*read)].held, Held::Tile(id, _) if id == buffer)
+            }
+            _ => false,
+        })
+    };
     for step in 0..launches {
         let last = step + 1 == launches;
         let mut words = vec![0.; plan.buffers.len()];
@@ -263,6 +290,8 @@ pub fn vector_phases(
             }
             words[i] += if long_rows && part.width == 1 {
                 part.elements()
+            } else if fold.is_some() && !is_ahead(i) {
+                results * beats(i)
             } else {
                 groups * beats(i)
             } as f64;
@@ -295,13 +324,17 @@ pub fn vector_phases(
             } else {
                 ceil(size, h.lanes) as f64 * record(dst)
             };
+        } else if fold.is_some() {
+            words[dst] += results as f64 * record(dst);
+            floor += (results * VECTOR_LAUNCH_CYCLES) as f64;
         } else if last {
             words[dst] += groups as f64 * record(dst);
         }
         // Every launch that writes a tile, also the one a layer norm keeps,
         // takes the cycles of the pass's own results.
         let kept = run.scratch.get(step).map(|&(table, _)| table);
-        if kept == Some(Table::Normalized) || last && last_reduction(run).is_none() {
+        let writes_all = fold.is_none() && last_reduction(run).is_none();
+        if kept == Some(Table::Normalized) || last && writes_all {
             let scales = f64::from(u8::from(work.scale.is_some()));
             floor = floor.max(groups as f64 * (record(dst) + scales));
         }

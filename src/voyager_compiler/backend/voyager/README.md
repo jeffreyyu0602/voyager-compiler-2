@@ -298,9 +298,10 @@ and the whole reduction wins. It takes 6 steps, one per 128 features.
 
 ## The vector pipeline
 
-A value goes once through a fixed pipeline: the input scale, stages 0 to 3, then
-the output. A value bound for the reducer or the accumulator leaves after stage
-2. Each stage is on or off, and the order never changes.
+A value goes through a fixed pipeline: the input scale, stages 0 to 3, then the
+output. A value bound for the reducer or the accumulator leaves after stage 2,
+and only its result can return to stage 0. Each stage is on or off, and the
+order never changes.
 
 ### Which stage an op takes
 
@@ -313,8 +314,8 @@ already used. If there is none, it opens the next pass.
 
 | Stage | Ops | Tensor `y` |
 |---|---|---|
-| input scale | `dequantize` with a constant scale and no zero point, as the first op | none |
-| 0 | `x + y`, `x - y`, `x * y`, `-x`, `x / constant`, `dequantize`<br>`y - x`: only here | fetch 1 |
+| input scale | `x * constant`, `-x`, `x / constant` or the scale of a `dequantize`, as the first op | none |
+| 0 | `x + y`, `x - y`, `x * y`, `-x`, `x / constant`, `dequantize`<br>`y - x`: here, or, where an input `y` ends the kernel, as `x - y` at 2 and a sign at 3 | fetch 1 |
 | 1 | `exp`, `abs`, `relu` | none |
 | 2 | `x + y`, `x - y`, `x * y`, `-x`, `x / constant`, `dequantize`<br>`x * x`: only here | fetch 2 |
 | 3 | `x * y`, `-x`, `x / constant`, `dequantize`, `quantize`, `quantize_mx`<br>`x / y` by a tensor: only here | fetch 2 |
@@ -334,15 +335,20 @@ already used. If there is none, it opens the next pass.
 - **`quantize_mx`** makes one scale per block, which has as many elements as the
   array has columns. If the blocks do not run along the last dim, it must open
   its pass.
-- **Behind an activation, a softmax or a norm** only a quantize without a tensor
-  operand fits. Ahead of an activation only the input scale does.
+- **Behind a softmax or a norm** only a quantize without a tensor operand fits.
+- **An activation** takes the input scale ahead of it, and behind it a constant
+  multiply or divide or a quantize at stage 3, or a reduction.
+- **A pool** takes a ReLU ahead of it, or an `exp` for a maximum: they keep the
+  fill around its windows as it is.
 
 ### Operands, fetches and the store
 
 **The main fetch (fetch 0)** streams the pass's input.
 
-- Only this fetch slices or permutes, and one read does one of the two.
+- Only this fetch permutes, and it reads any window of a tile, permuted or not.
 - A slice along the last dim has step 1.
+- Behind a swap, a window of columns needs one 8-bit stride from the last block
+  of a row to the next row.
 - It can read a window whose rows lie apart in the tile, such as half of each
   row, if the rows start a whole number of vectors apart. A pool cannot read
   such a window.
@@ -351,6 +357,9 @@ already used. If there is none, it opens the next pass.
 takes at most one.
 
 - They repeat whole vectors, or spread one element per row over the row.
+- They have no slice, but their one 8-bit stride skips the gaps of a window
+  whose rows are one vector, at most 255 elements apart: `k[:, :64] * k[:, 64:]`
+  over rows of 128 is one pass.
 - They walk the result in at most 6 dims (fetch 1) or 3 (fetch 2), and their own
   operand in at most 3. Neighbouring dims are taken as one where that helps:
   `[16, 2, 32, 64] + [32, 64]` on fetch 2 is walked as `[32, 32, 64]`.
@@ -372,12 +381,12 @@ counter holds (Hardware assumptions).
 | Mode | Order | Sizes | Cost |
 |---|---|---|---|
 | flat | the last dim stays last | last dim a multiple of `C`, at most 6 dims | that of a plain read |
-| tiled | the last two dims swap | both multiples of `C`, at most 3 dims | fills, then drains a transpose buffer |
+| tiled | the last two dims swap | at most 3 dims; the first a multiple of `C`, the second too, or whole strips of the transpose buffer: 16, 32, 48, 144 or 160 at `C` = 64 | fills, then drains a transpose buffer |
 
 - A permute comes first in its pass. No softmax, norm or pool can follow it
   there. A reduction and `1 / x` follow a flat one only.
-- Tiled vectors arrive in another order than the side fetches deliver, so no
-  tensor `y` goes with them, unless the read has a single row of tiles.
+- Tiled vectors arrive block by block. The side fetches follow on a tensor `y`
+  of the swapped shape, or on one that repeats whole rows of it.
 - The transpose buffer holds `min(lanes, 1024 / C, C)` rows. With `C` = 64
   lanes that is 16: 64 reads and 16 drain cycles for 16 vectors, so 5 cycles a
   vector.
@@ -413,6 +422,11 @@ counter holds (Hardware assumptions).
   divide. `rsqrt` is the first two. An add opens the next pass.
 - Behind the accumulator: constant adds, then one constant multiply or divide.
 - `mean` is a sum and a scale, and what is listed above can still follow it.
+- **A second trip.** Other elementwise ops can follow in the same pass too: the
+  result returns to stage 0, with every stage free and the fetches the first
+  trip leaves. The results are whole vectors, and each drains the pipeline once,
+  at the price of a launch. The search prices this beside a pass of its own:
+  `sum(x, -1) + w` is one pass over 64 rows and two over many.
 - A row result the kernel only divides by is stored as its reciprocal, so the
   divides become multiplies, which more stages can do. `x / amax(abs(x))` is
   two passes: `abs`, `amax`, `1 / x`; then the multiply.
@@ -658,6 +672,10 @@ which needs features in blocks of 32. Such an image lands packed:
   whose zeros the array supplies.
 - An image under a 7x7 window is held whole.
 
+**A window too large for the weight buffer,** 5x5 on 64 rows, steps its rows in
+the scratchpad, inside every other loop. The features then step inside the
+outputs, and with a stride above 1 a block holds one output row.
+
 ## Outlier GEMMs
 
 An outlier quantize moves the few large values of an activation into a sparse
@@ -674,8 +692,9 @@ product at stage 0.
 - **Cut once.** The sparse matrix is cut to the tiles of the first GEMM that
   reads it. Any other GEMM that reads it is held to that cut.
 - **Limits.** The weight scales of a tile fit the SpMM unit's 32-row buffer. A
-  one-row tile is refused, since it would run on the matrix-vector unit, which
-  adds no sparse product. A row takes at least 9 cycles to leave the SpMM unit.
+  row takes at least 9 cycles to leave the SpMM unit.
+- **One row** runs on the array too, the only unit the sparse product is added
+  behind. The weight keeps the array's layout.
 - **Partial sums.** The array may read a partial sum again before a late one is
   written, and nothing holds it back. So a tile steps at least 16 blocks of rows
   and features between two blocks of the reduction, or holds one such block.
@@ -767,7 +786,6 @@ merged kernel and keeps the merge if that pays. The backend adds these rules:
 | more than 31 counters | no plan |
 | a cat beside an outlier quantize | not built |
 | a softmax off the last dim ahead of an outlier quantize | not built |
-| a data move on an input of an outlier quantize's kernel | not built |
 
 - **A cat** without a matrix op is planned two ways, and the faster wins: each
   piece computed and stored apart, or all joined on chip.

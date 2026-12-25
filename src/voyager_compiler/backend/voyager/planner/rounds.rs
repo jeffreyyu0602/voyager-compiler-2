@@ -354,9 +354,6 @@ impl<'a> Assembler<'a> {
         let biased = with_bias && matrix.operand(Role::Bias).is_some();
         let scaled = *draft.program[op].args.get("alpha") != Arg::None;
         let table = self.at.sparse.map(|sparse| sparse.table);
-        if table.is_some() && unit != Some(ProductUnit::Array) {
-            return Err(Refusal::limit("a sparse GEMM tile of one row runs as a GEMV, and the SpMM unit corrects only the systolic array's GEMM (toolchain: is_fc_layer, runtime/GraphUtils.h; map_matrix_operation, toolchain/MatrixOps.h, connects the SpMM output only there)"));
-        }
         let run = &mut self.at.runs[id];
         run.multiplies = true;
         run.units = Units {

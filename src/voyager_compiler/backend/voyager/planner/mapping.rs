@@ -35,6 +35,8 @@ pub struct Split {
     places: [i64; LOOPS],
     /// The orders of X, Y, N and K in the scratchpad.
     pub orders: &'static [[i64; 4]],
+    /// The window's rows step in the scratchpad, inside all other loops.
+    rows_apart: bool,
 }
 impl Split {
     /// The only one of a tile without a mapping.
@@ -42,6 +44,7 @@ impl Split {
         inner: [1; 4],
         places: [NO_PLACE; LOOPS],
         orders: &[[NO_PLACE; 4]],
+        rows_apart: false,
     };
     /// This split with one of its orders alone.
     pub fn one_by_one(&self) -> impl Iterator<Item = Self> + '_ {
@@ -69,35 +72,32 @@ static SCRATCHPAD_ORDERS: LazyLock<[Vec<[i64; 4]>; 16]> = LazyLock::new(|| {
     })
 });
 
-/// The places of the loops the array's buffers step: the controllers walk X,
-/// Y and the window from the inside in this order, with the reduction around
-/// them; the features take the place that is left. The rows of a tile one
-/// column wide step innermost: with the features inside them the array keeps
-/// the weights of the wrong features. None when these leave a gap or meet.
-fn buffer_places(steps: [i64; LOOPS], one_column: bool) -> Option<[i64; LOOPS]> {
-    const FIXED: [usize; 4] = [X, Y, WINDOW[0], WINDOW[1]];
-    let count = steps.iter().filter(|&&steps| steps > 1).count();
+/// Those of `SCRATCHPAD_ORDERS` with the rows of a window inside all four, one
+/// place further out each. The features step inside X and Y: the weights of a
+/// window row are brought again for every X and Y step.
+static ORDERS_AROUND_ROWS: LazyLock<[Vec<[i64; 4]>; 16]> = LazyLock::new(|| {
+    std::array::from_fn(|stepping| {
+        let orders = SCRATCHPAD_ORDERS[stepping].iter();
+        let inside = |[x, y, n, _]: &&[i64; 4]| *n == NO_PLACE || n < x && n < y;
+        let around = |place: i64| if place < NO_PLACE { place + 1 } else { place };
+        orders
+            .filter(inside)
+            .map(|order| order.map(around))
+            .collect()
+    })
+});
+
+/// The places of the loops the array's buffers step, from the inside: X, Y, the
+/// window's columns and rows, the features and the reduction. A loop of one
+/// step takes none.
+fn buffer_places(steps: [i64; LOOPS]) -> [i64; LOOPS] {
+    const INSIDE_OUT: [usize; 6] = [X, Y, WINDOW[0], WINDOW[1], N, K];
     let mut places = [NO_PLACE; LOOPS];
-    let mut free: u32 = (1 << count) - 1;
-    let mut take = |axis: usize, place: usize| {
-        let left = free >> place & 1 == 1;
-        free &= !(1 << place);
+    let stepping = INSIDE_OUT.into_iter().filter(|&axis| steps[axis] > 1);
+    for (place, axis) in stepping.enumerate() {
         places[axis] = place as i64;
-        left
-    };
-    for (place, axis) in FIXED.into_iter().enumerate() {
-        let place = if one_column && axis == Y { 0 } else { place };
-        if steps[axis] > 1 && !take(axis, place) {
-            return None;
-        }
     }
-    if steps[K] > 1 && !take(K, count - 1) {
-        return None;
-    }
-    if steps[N] > 1 {
-        places[N] = i64::from(free.trailing_zeros());
-    }
-    Some(places)
+    places
 }
 
 fn divisors(length: i64) -> impl Iterator<Item = i64> + Clone {
@@ -142,19 +142,31 @@ impl Matrix {
             let sizes = sizes.flat_map(move |[x, y]| ns.clone().map(move |n| [x, y, n]));
             sizes.flat_map(move |[x, y, n]| ks.clone().map(move |k| (whole, [x, y, n, k])))
         });
-        let [window, stride] = self.window(draft);
+        let [mut window, stride] = self.window(draft);
+        let rows_apart = !hardware.holds_window(window);
+        if rows_apart {
+            window[1] = 1;
+        }
         sizes.filter_map(move |(whole, inner)| {
-            if !hardware.holds(inner, window, stride) {
+            let [x, y, n, k] = inner;
+            // The rows of the image that a block reads for one row of the window
+            // lie next to each other, whatever the stride.
+            let strided = rows_apart && stride[1] > 1 && y > 1;
+            if strided || !hardware.holds(inner, window, stride) {
                 return None;
             }
-            let [x, y, n, k] = inner;
-            let places = buffer_places([window[0], window[1], x, y, n, k, 1], whole[0] == 1)?;
+            let places = buffer_places([window[0], window[1], x, y, n, k, 1]);
             let steps = |at: usize| usize::from(whole[at] > inner[at]) << at;
             let stepping = (0..4).map(steps).sum::<usize>();
+            let orders = match rows_apart {
+                true => &ORDERS_AROUND_ROWS[stepping],
+                false => &SCRATCHPAD_ORDERS[stepping],
+            };
             Some(Split {
                 inner,
                 places,
-                orders: &SCRATCHPAD_ORDERS[stepping],
+                orders,
+                rows_apart,
             })
         })
     }
@@ -230,11 +242,21 @@ impl Mapping {
         for (places, place) in self.orders.iter_mut().zip(split.places) {
             places[BUFFERS] = place;
         }
+        if split.rows_apart {
+            let rows = &mut self.blocks[WINDOW[1]];
+            rows.swap(BUFFERS, SCRATCHPAD);
+            self.orders[WINDOW[1]][SCRATCHPAD] = 0;
+        }
         self
     }
 }
 
 impl Hardware {
+    /// Whether the weights of one array for a whole window fit the buffer.
+    fn holds_window(&self, window: [i64; 2]) -> bool {
+        window[0] * window[1] * self.array[0] <= self.weight_rows
+    }
+
     /// Whether the array's buffers have room for a block of a matmul or conv:
     /// the inputs its windows reach, the weights and the running sums.
     fn holds(&self, [x, y, n, k]: [i64; 4], window: [i64; 2], stride: [i64; 2]) -> bool {

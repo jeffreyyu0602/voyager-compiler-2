@@ -404,6 +404,11 @@ def is_bmm(node: Node) -> bool:
 
 
 def is_fully_connected(node: Node) -> bool:
+    """Whether matrix op ``node`` multiplies one row.  A GEMM that reads its
+    activation's outliers as a CSR (``A_data``) is none: it runs as a GEMM
+    whatever its rows, as only that corrects its sums by the outliers."""
+    if node.kwargs.get("A_data") is not None:
+        return False
     if is_linear(node):
         input_shape = gemm_input_shape(node)
         return all(s == 1 for s in input_shape[:-1])

@@ -6,7 +6,7 @@ use super::buffers::Keeper;
 use super::passes::{
     gaps, main_stream, repeats_padded, sizes_of, Item, Kept, Role, RunId, Source, Step, Takes,
 };
-use super::units::{tuple, Groups};
+use super::units::{strides_over, tuple, Groups};
 use crate::hardware::{ceil, Hardware};
 use crate::plan::*;
 use crate::program::{reorders, Arg, OpId, OpKind, Program, ValueId};
@@ -1015,11 +1015,9 @@ impl Keeper<'_> {
     }
 
     /// Refuses a pass that reads a window with gaps between its rows in a way
-    /// that only the main fetch can, or it neither.
+    /// that no fetch can.
     fn check_gaps(&self, hardware: &Hardware) -> Result<(), Refusal> {
-        const UNITS: &str = "only fetch 0 of a vector pass that pools nothing reads a pitched window. Hardware limit: fetches 1 and 2 have no slice fields and walk dense rows whose strides are running products of one 8-bit vector_fetch_1/2_stride, so they skip part of a row only when its run is one vector (RTL src/vector_unit/VectorFetch.h:170-171, 256-266, 480-516; src/Params.h vector_fetch_1/2_stride); the toolchain refuses even that one (toolchain/VectorOps.h:52-56, 99-103). Toolchain limit: a pool reads its input as dense rows (toolchain/Pooling.h sets no fetch 0 window), and fetch 0 streams the first op's first operand, or an add's or a mul's second when only that one is pitched (toolchain/Common.h:972-990)";
-        const PITCH: &str = "hardware limit: fetch 0 steps its rows in whole vectors of OC_DIMENSION lanes, so a pitched window's pitch is whole vectors (RTL src/vector_unit/VectorFetch.h:170-171, 256-266)";
-        const RUN: &str = "toolchain limit: fetch 0 reads a pitched window as a run within each of its rows (toolchain/Common.h, set_fetch_0_window)";
+        const UNITS: &str = "fetch 0 reads any window, once a pass and behind no product, fetches 1 and 2 only runs of one vector that one 8-bit stride leads to (RTL src/vector_unit/VectorFetch.h, send_request_0 to _2; src/Params.h, vector_fetch_1/2_stride)";
         let program = &self.way.draft.program;
         for &id in self.plan.order.iter() {
             let pass = &self.plan.passes[id];
@@ -1035,8 +1033,7 @@ impl Keeper<'_> {
                 }
                 let tile = sizes_of(&self.plan.buffers[*buffer].tile);
                 let found = gaps(&tile, window);
-                let Some((pitch, run)) = found.filter(|_| !fills_rows(&tile, window, hardware))
-                else {
+                let Some(found) = found.filter(|_| !fills_rows(&tile, window, hardware)) else {
                     continue;
                 };
                 let steps = steps(program, pass);
@@ -1062,17 +1059,10 @@ impl Keeper<'_> {
                     Some(op) => self.way.matrix.as_ref().is_some_and(|m| m.op == op),
                     None => false,
                 });
-                if !once
-                    || product
-                    || main_stream(&steps, |read| self.has_gaps(pass, read)) != Some(at)
-                {
+                let main = main_stream(&steps, |read| self.has_gaps(pass, read)) == Some(at);
+                let strided = !main && strides_over(found, hardware.array[1]);
+                if product || !strided && !(main && once) {
                     return refuse(UNITS);
-                }
-                if pitch % hardware.array[1] != 0 {
-                    return refuse(PITCH);
-                }
-                if Some(&run) != window.count.last() {
-                    return refuse(RUN);
                 }
             }
         }

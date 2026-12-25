@@ -1760,8 +1760,8 @@ def _matrix_shape(node: Node, position: int, shape) -> Optional[List[int]]:
     ``[1, K]`` as the activation and one column ``[K, 1]`` as a matmul's
     second operand.  An activation of a GEMM whose second operand is 2-D,
     which no batch dim pairs with, holds rows along all its leading dims:
-    when more than one of them holds more than one element, it is read
-    ``[rows, K]``."""
+    when one ahead of the last of them holds more than one element, it is
+    read ``[rows, K]``."""
     shape = list(shape)
     if len(shape) == 1:
         return [1, shape[0]] if position == 0 else [shape[0], 1]
@@ -1769,7 +1769,7 @@ def _matrix_shape(node: Node, position: int, shape) -> Optional[List[int]]:
     if (
         position == 0
         and node.args[1].value.dim() == 2
-        and sum(size > 1 for size in leading) > 1
+        and math.prod(leading[:-1]) > 1
     ):
         return [math.prod(leading), shape[-1]]
     return None

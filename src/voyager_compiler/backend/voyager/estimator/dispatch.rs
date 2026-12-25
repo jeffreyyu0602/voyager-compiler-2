@@ -2,7 +2,7 @@
 //! stamped (or measured) pass price, regardless of the ideal cycles here.
 
 // Image stems use the input controller's replication mode. The ResNet
-// stem takes whole 16x16 tiles. The ViT stem holds two rows per tile.
+// stem takes whole 16x16 tiles, the ViT stem any number of patches.
 fn replicated(
     ic: i64,
     oc: i64,
@@ -33,7 +33,7 @@ fn replicated(
         let row = if ic >= 16 { 18 } else { 16 };
         (w / 16) * (h / 16) * 7 * column_passes * 16 * row
     } else {
-        (h / 2) * 16 * (16 / unroll) * 2 * w
+        h * 16 * (16 / unroll) * w
     };
     // Column expansion first shortens K1, then K0. Keep the same
     // refusal when either loop cannot spread its features any further.

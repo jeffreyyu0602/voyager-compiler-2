@@ -315,9 +315,9 @@ impl Search<'_> {
     }
 
     /// The fastest plan of a tile over every way and these splits, the first
-    /// of equals; None when none takes `limit` cycles or fewer. The plan of
-    /// the first way is also tried with runs that write the tile they read,
-    /// where it keeps such tiles apart; its refusals count nowhere.
+    /// of equals; None when none takes `limit` cycles or fewer. A way that
+    /// keeps the tile a run reads apart from the one it writes is also tried
+    /// with one tile for both; its refusals count nowhere.
     fn plan(&mut self, tiling: &Tiling, splits: &[Split], limit: i64) -> Option<Choice> {
         let (mut fitting, mut unfit) = (vec![], vec![]);
         let mut splits = splits;
@@ -333,15 +333,16 @@ impl Search<'_> {
             splits = &fitting;
         }
         let mut best = Best::below(limit);
-        let mut kept_apart = false;
-        let every = (0..self.ways.len()).map(|way| (way, true));
-        for (way, staging) in every.chain([(0, false)]) {
-            if !staging && !kept_apart {
-                break;
+        let mut kept_apart = vec![false; self.ways.len()];
+        let every = [true, false].into_iter();
+        let every = every.flat_map(|staging| (0..self.ways.len()).map(move |way| (way, staging)));
+        for (way, staging) in every {
+            if !staging && !kept_apart[way] {
+                continue;
             }
             let planned = self.trial(way, tiling, staging).and_then(|mut trial| {
                 let mut twins = trial.plan.buffers.iter().filter(|b| b.twin_of.is_some());
-                kept_apart |= way == 0 && twins.next().is_some();
+                kept_apart[way] |= twins.next().is_some();
                 trial.place(splits, &mut best)
             });
             if !staging {

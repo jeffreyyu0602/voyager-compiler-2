@@ -1,8 +1,8 @@
 """Pattern tests, category 6 of README.md: special groups.
 
-An outlier quantize ends its group and never joins a matrix op, and a data
-move on its kernel's inputs is not built (R6.1); its CSR is cut once for
-every consumer (R6.2); a cache write joins no group (R6.3); each top-level
+An outlier quantize ends its group and never joins a matrix op, and its
+kernel's loads do the data moves on its inputs (R6.1); its CSR is cut once
+for every consumer (R6.2); a cache write joins no group (R6.3); each top-level
 ``cond`` branch is grouped as a module of its own (R6.4).
 Each test compiles end to end with ``benchmark_fusion`` off (merges
 decided by legality and DRAM saving, no pricing) and checks numerics, the
@@ -86,11 +86,10 @@ class SharedCsr(torch.nn.Module):
         )
 
 
-def test_a_move_on_an_outlier_kernel_input_is_not_built(tmp_path):
-    """R6.1a: an outlier quantize's kernel loads its inputs as they are
-    stored: ``rms_norm(x.t())`` ahead of it reads ``x`` through a
-    transpose, a load that is not built (Voyager README, Grouping), so the
-    norm stays a kernel of its own and the values are right."""
+def test_an_outlier_kernel_loads_its_input_transposed(tmp_path):
+    """R6.1a: ``rms_norm(x.t())`` ahead of an outlier quantize reads ``x``
+    through a transpose, which the kernel's load does: the norm joins the
+    quantize, as over a plain input, and the values are right."""
     case = Case(
         "R6.1a: a transpose on an outlier kernel's input",
         lambda: TransposedNormedSparseGemm(WIDTH, 64, BLOCK),
@@ -98,15 +97,7 @@ def test_a_move_on_an_outlier_kernel_input_is_not_built(tmp_path):
         "SPMM",
         {"meta": OUTLIER_META},
     )
-    assert_pattern(
-        case.run(tmp_path),
-        merged=None,
-        refused=(
-            "legal passes",
-            "a data move on an input of an outlier quantize's kernel",
-            "not_built",
-        ),
-    )
+    _outlier_quantize_ends_its_group(case.run(tmp_path))
 
 
 def _outlier_quantize_ends_its_group(run):

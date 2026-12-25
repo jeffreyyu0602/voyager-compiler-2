@@ -189,6 +189,13 @@ impl Matrix {
         let program = &draft.program;
         let op = draft.product()?;
         let codes = draft.multiplies_codes(op);
+        let sparse = SparseInput::new(draft, op, kernel);
+        // The sparse unit corrects what the array sums, whatever the rows.
+        let one_row = match sparse {
+            Some(_) => Some(ProductUnit::Array),
+            None => codes.then_some(ProductUnit::MatrixVector),
+        };
+        let by_rows = sparse.is_none() && is_row(draft, op);
         let mut matrix = Self {
             op,
             operands: vec![],
@@ -197,10 +204,10 @@ impl Matrix {
             beside: vec![],
             behind: vec![],
             split_batch: None,
-            one_row: codes.then_some(ProductUnit::MatrixVector),
-            by_rows: is_row(draft, op) || draft.multiplies_by_dots(op, hardware),
+            one_row,
+            by_rows: by_rows || draft.multiplies_by_dots(op, hardware),
             stores_split: false,
-            sparse: SparseInput::new(draft, op, kernel),
+            sparse,
             pixels: shared_pixels(program, op, hardware),
         };
         for (place, (name, value)) in program[op].args.values().enumerate() {
@@ -1346,10 +1353,9 @@ pub fn unrepeated(program: &Program, op: OpId, hardware: &Hardware) -> Option<St
             lcm(32, columns)
         ));
     }
-    let multiples = if stem { [16, 16] } else { [2, 1] };
-    if outputs.iter().zip(multiples).any(|(n, of)| n % of != 0) {
+    if stem && outputs.iter().any(|n| n % 16 != 0) {
         return Some(format!(
-            "{filter} for {outputs:?} outputs, and the toolchain's tiling takes multiples of {multiples:?} {TILING}"
+            "{filter} for {outputs:?} outputs, and the toolchain's tiling takes multiples of 16 {TILING}"
         ));
     }
     if !stem && (hardware.input_rows == 0 || hardware.accum_rows == 0) {
@@ -1377,9 +1383,14 @@ fn replicate(
         }
         return;
     }
-    multiples[ROWS] = lcm(multiples[ROWS], 2);
+    // The array's buffers hold two rows of outputs, or halves of them.
     let line = 2 * conv.window.stride[1] / pixels;
-    largest[COLUMNS] = (hardware.input_rows / line)
-        .min(hardware.accum_rows / 4)
-        .min(lengths[COLUMNS]);
+    let held = (hardware.input_rows / line).min(hardware.accum_rows / 4);
+    let mut columns = lengths[COLUMNS];
+    while columns > held && columns % 2 == 0 {
+        columns /= 2;
+    }
+    if columns > held {
+        largest[COLUMNS] = held;
+    }
 }

@@ -253,7 +253,9 @@ impl Hardware {
     pub fn direct_stall(rows: i64, burst: i64, beats: i64) -> i64 {
         ((rows - DIRECT_PATH_BUFFER_ROWS) * beats - burst).max(0)
     }
-    fn transpose_rows(&self) -> i64 {
+    /// The columns of the strips in which the main fetch swaps a tile, each a
+    /// vector long.
+    pub fn transpose_rows(&self) -> i64 {
         let pack = self.array[1];
         self.lanes.min(TRANSPOSE_ELEMENTS / pack).min(pack)
     }

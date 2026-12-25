@@ -15,6 +15,17 @@ use pyo3::prelude::*;
 /// with 16 bits (README, Hardware assumptions).
 pub const MAX_FOLD: i64 = (1 << 16) - 1;
 
+/// The longest stride of a fetch, in elements: it has 8 bits (RTL
+/// src/Params.h, vector_fetch_1/2_stride).
+const MAX_STRIDE: i64 = (1 << 8) - 1;
+
+/// Whether a side fetch skips the gaps of a window: its runs are one vector
+/// each, and one stride leads from run to run.
+pub fn strides_over(gaps: (i64, i64), lanes: i64) -> bool {
+    let (pitch, run) = gaps;
+    run == lanes && pitch <= MAX_STRIDE
+}
+
 /// What an op asks of the pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -133,6 +144,30 @@ impl Draft {
         )
     }
 
+    /// Whether an op computes on what a reduction leaves.
+    pub fn goes_on_behind_reduction(&self) -> bool {
+        let program = &self.program;
+        let computes = |v: ValueId| {
+            let mut readers = program.readers(v);
+            readers.any(|op| program[op].kind.elementwise() || program.is_view(op))
+        };
+        program.order.iter().any(|&op| {
+            matches!(program[op].kind, OpKind::Reduce { .. }) && computes(program[op].results[0])
+        })
+    }
+
+    /// Whether an op multiplies by a constant.
+    pub fn scales_by_constant(&self) -> bool {
+        self.program.order.iter().any(|&op| {
+            let value = self.program.source(op);
+            let scales = matches!(
+                self.kind(op, value),
+                Some(Kind::Neg | Kind::Mul | Kind::Div)
+            );
+            scales && self.streams(op, value) == 0
+        })
+    }
+
     fn squares(&self, op: OpId) -> bool {
         let mut operands = self.program[op].operands();
         operands.next() == operands.next()
@@ -164,7 +199,8 @@ pub enum Permuted {
     /// It swaps the last two dims of one row of blocks: vectors come in the
     /// order the other fetches walk, though none of these swaps.
     Block,
-    /// It swaps block by block, which no other fetch can follow.
+    /// It swaps block by block. Another fetch follows on a tile of the swapped
+    /// shape, or one that repeats whole rows of it.
     Blocks,
 }
 
@@ -184,6 +220,10 @@ pub struct Pipeline {
     /// The output writer permutes, which only works behind ops that take one
     /// value and give one.
     stores_permuted: bool,
+    /// An activation filled the one table of a pass.
+    activated: bool,
+    /// How often a fold sent its value back to the first stage.
+    rounds: u8,
     ends: Ends,
 }
 
@@ -192,6 +232,9 @@ pub struct Pipeline {
 enum Ends {
     #[default]
     Open,
+    /// Behind an activation: stage 3, times a constant or a quantize, or a
+    /// reduction.
+    Activation,
     /// A quantize alone.
     Quantize,
     Closed,
@@ -235,6 +278,14 @@ impl Pipeline {
     pub fn is_permuted(&self) -> bool {
         self.permuted.is_some() || self.stores_permuted
     }
+    /// Whether the main fetch swaps block by block.
+    pub fn swaps_blocks(&self) -> bool {
+        self.permuted == Some(Permuted::Blocks)
+    }
+    /// Whether nothing stands behind an activation yet.
+    pub fn is_activated(&self) -> bool {
+        self.ends == Ends::Activation
+    }
     /// Whether the reducer can still give its reciprocal.
     pub fn takes_reciprocal(&self) -> bool {
         matches!(self.ends, Ends::Reducer(0 | 1))
@@ -270,11 +321,21 @@ impl Pipeline {
             }
             _ => {}
         }
-        if streams > 0 && (self.permuted == Some(Permuted::Blocks) || self.stores_permuted) {
+        if streams > 0 && self.stores_permuted {
             return None;
         }
         let placed = match self.ends {
             Ends::Open => self.take_stage(kind, streams)?,
+            Ends::Activation => match kind {
+                Neg | Mul | Div | Dequantize | Quantize | BlockQuantize { along_lanes: true }
+                    if streams == 0 =>
+                {
+                    self.ends = Ends::Closed;
+                    Placed::Stage { fetch: None }
+                }
+                Reduce | Accumulate => self.fold(kind, streams)?,
+                _ => return None,
+            },
             Ends::Quantize => match kind {
                 Quantize | BlockQuantize { along_lanes: true } if streams == 0 => {
                     self.ends = Ends::Closed;
@@ -311,9 +372,15 @@ impl Pipeline {
         use Kind::*;
         let empty = !self.placed;
         let alone = empty && !self.fed;
+        let untouched = empty && self.next == 0;
         let stages: &[u8] = match kind {
             BlockQuantize { .. } if self.stores_permuted => return None,
             Dequantize if empty && streams == 0 => return Some(Placed::InputScale),
+            // Scaled by the input scale, the zero point is an add.
+            Shifted if untouched && streams == 0 => {
+                self.stage(&[0], 0)?;
+                return Some(Placed::InputScale);
+            }
             Shifted if streams == 0 => {
                 self.stage(&[0, 2], 0)?;
                 &[2, 3]
@@ -327,9 +394,10 @@ impl Pipeline {
                 self.stage(&[2], 0)?;
                 &[3]
             }
-            Activation if self.next == 0 && streams == 0 => {
+            Activation if self.next == 0 && streams == 0 && !self.activated => {
+                self.activated = true;
                 self.next = 3;
-                self.ends = Ends::Quantize;
+                self.ends = Ends::Activation;
                 return Some(Placed::Stage { fetch: None });
             }
             Expanded | Alone | Reciprocal
@@ -342,24 +410,7 @@ impl Pipeline {
                 };
                 return Some(Placed::Whole);
             }
-            Reduce | Accumulate
-                if self.next < STAGES
-                    && streams == 0
-                    && !self.fed
-                    && !self.stores_permuted
-                    && matches!(self.permuted, None | Some(Permuted::Rows)) =>
-            {
-                self.next = STAGES;
-                let reduces = kind == Reduce;
-                self.ends = match reduces {
-                    true => Ends::Reducer(0),
-                    false => Ends::Accumulator(false),
-                };
-                return Some(match reduces {
-                    true => Placed::Reducer,
-                    false => Placed::Accumulator,
-                });
-            }
+            Reduce | Accumulate => return self.fold(kind, streams),
             Add | Sub => &[0, 2],
             Rsub => &[0],
             Neg | Mul | Dequantize => &[0, 2, 3],
@@ -372,6 +423,71 @@ impl Pipeline {
             _ => return None,
         };
         self.stage(stages, streams)
+    }
+
+    /// The input scale: it multiplies by one constant whatever comes in, ahead
+    /// of the stages.
+    pub fn scale_input(&mut self, streams: usize) -> Option<Placed> {
+        let open = matches!(self.ends, Ends::Open) && self.next == 0;
+        if !open || self.placed || streams > 0 {
+            return None;
+        }
+        self.placed = true;
+        Some(Placed::InputScale)
+    }
+
+    /// A pool behind an op of stage 1, which works ahead of the accumulator
+    /// that folds the windows.
+    pub fn pool_behind_unary(&mut self) -> Option<Placed> {
+        let plain = !self.fed && !self.cast && !self.is_permuted();
+        if !plain || !matches!(self.ends, Ends::Open) || self.next != 2 {
+            return self.take(Kind::Alone, 0);
+        }
+        self.placed = true;
+        self.ends = Ends::Closed;
+        Some(Placed::Whole)
+    }
+
+    /// The value on the pipeline taken from the other operand behind stage 0,
+    /// the only one that does it: stage 2 subtracts that operand and stage 3
+    /// turns the sign.
+    pub fn subtract_turned(&mut self, streams: usize) -> Option<Placed> {
+        if !matches!(self.ends, Ends::Open) {
+            return None;
+        }
+        let placed = self.stage(&[2], streams)?;
+        self.stage(&[3], 0)?;
+        Some(placed)
+    }
+
+    /// Sends the value of a fold back to the first stage. The stages are free
+    /// again; the fetches go on with what they stream, and the main one has
+    /// nothing more to bring. False when the pass has no instruction left.
+    pub fn go_round(&mut self) -> bool {
+        // One to fold, one to go on, eight in a pass (RTL src/Params.h).
+        const MOST: u8 = 3;
+        if !self.is_reduced() || self.stores_permuted || self.rounds == MOST {
+            return false;
+        }
+        (self.next, self.ends) = (0, Ends::Open);
+        (self.fed, self.placed) = (true, true);
+        self.rounds += 1;
+        true
+    }
+
+    /// The fold behind the stages, which end at stage 2 ahead of it.
+    fn fold(&mut self, kind: Kind, streams: usize) -> Option<Placed> {
+        let rows = matches!(self.permuted, None | Some(Permuted::Rows));
+        if self.next == STAGES || streams > 0 || self.fed || self.stores_permuted || !rows {
+            return None;
+        }
+        self.next = STAGES;
+        let (ends, placed) = match kind {
+            Kind::Reduce => (Ends::Reducer(0), Placed::Reducer),
+            _ => (Ends::Accumulator(false), Placed::Accumulator),
+        };
+        self.ends = ends;
+        Some(placed)
     }
 
     /// Whether an op that takes a pass of its own can follow the reads. A
@@ -428,8 +544,25 @@ pub fn permuted_read(order: &[usize], sizes: &[i64], hardware: &Hardware) -> Opt
     }
     let kept = moved[..rank - 2].iter().copied().eq(0..rank - 2);
     let swaps = kept && moved[rank - 2..] == [rank - 1, rank - 2];
-    let packed = long[rank - 2..].iter().all(|&n| vector(n));
+    let packed = vector(long[rank - 2]) && swaps_width(long[rank - 1], hardware);
     (rank <= TILED_RANK && swaps && packed).then_some(true)
+}
+
+/// Whether the main fetch swaps rows of this width: it takes them in whole
+/// strips, and in blocks of one vector that lie one stride apart, the last of
+/// which ends the row.
+fn swaps_width(width: i64, hardware: &Hardware) -> bool {
+    let lanes = hardware.array[1];
+    let strips = width % hardware.transpose_rows() == 0;
+    width % lanes == 0 || strips && (width < lanes || strides_to(width, width, lanes))
+}
+
+/// Whether one stride of a fetch leads from block to block of a row of `width`
+/// elements so that the last block ends a row of `pitch`.
+pub fn strides_to(width: i64, pitch: i64, lanes: i64) -> bool {
+    let between = width / lanes - 1;
+    let reach = pitch - lanes;
+    between > 0 && reach % between == 0 && reach / between <= MAX_STRIDE
 }
 
 /// Whether a fetch cannot repeat a value: it repeats whole vectors, or each
@@ -636,10 +769,9 @@ pub fn check_repeats(draft: &Draft, lanes: i64) -> Result<(), Refusal> {
     Ok(())
 }
 
-const ONE_SLICE: &str = "only fetch stream 0 slices, it slices or permutes a read, not both, and it slices one dim (RTL src/vector_unit/VectorFetch.h, VectorFetch::send_request_0: has_permute or else has_slicing, one vector_fetch_0_slice_dim)";
 const SLICE_STEPS: &str = "fetch 0 steps a slice in whole vectors along the last dim (RTL src/vector_unit/VectorFetch.h, VectorFetch::send_request_0: the slice's start and step scale the loop index; toolchain/VectorOps.h counts the last dim in vectors of OC_DIMENSION)";
 pub fn permuted_reads() -> String {
-    format!("fetch 0 reads a permuted tile whose dims are at most {MAX_FETCH_LOOP} and, with its dims of one element dropped, keeps the last dim (a multiple of the PE array's columns, OC_DIMENSION, rank at most 6) or swaps the last two (both multiples of OC_DIMENSION, rank at most 3) (RTL src/vector_unit/VectorFetch.h, VectorFetch::send_request_0; toolchain/VectorOps.h, map_vector_operations)")
+    format!("fetch 0 reads a permuted tile whose dims are at most {MAX_FETCH_LOOP} and, with its dims of one element dropped, keeps the last dim (a multiple of the PE array's columns, OC_DIMENSION, rank at most 6) or swaps the last two (the first a multiple of OC_DIMENSION; the second too, or whole strips of the transposer, below OC_DIMENSION or cut by one stride of 8 bits; rank at most 3) (RTL src/vector_unit/VectorFetch.h, VectorFetch::send_request_0; toolchain/VectorOps.h, map_vector_operations)")
 }
 
 /// The ops the passes compute, without those a load does.
@@ -648,8 +780,8 @@ fn computed<'a>(draft: &'a Draft, loaded: &'a [OpId]) -> impl Iterator<Item = Op
     order.filter(move |op| !loaded.contains(op))
 }
 
-/// Refuses a kernel with a read no fetch does: two slices in one op, a slice
-/// that steps along the lanes, or a permute of a slice or of unread codes.
+/// Refuses a kernel with a read no fetch does: a slice that steps along the
+/// lanes, or a permute of unread codes.
 pub fn check_reads(draft: &Draft, loaded: &[OpId], hardware: &Hardware) -> Result<(), Refusal> {
     let program = &draft.program;
     let name = |v: ValueId| &program.values[v].name;
@@ -662,41 +794,23 @@ pub fn check_reads(draft: &Draft, loaded: &[OpId], hardware: &Hardware) -> Resul
     };
     let product = |op: &OpId| matches!(program[*op].kind, OpKind::Gemm(_) | OpKind::Conv(_));
     for op in computed(draft, loaded).filter(|op| !product(op)) {
-        let mut slices: Vec<OpId> = vec![];
         for slice in program[op].operands().filter_map(|v| program.maker(v)) {
-            if is_slice(&slice) && !slices.contains(&slice) {
-                slices.push(slice);
-            }
-        }
-        let sliced = |at: usize| name(program[slices[at]].results[0]);
-        if slices.len() > 1 {
-            let what = format!(
-                "reads two slices, {} and {}; {ONE_SLICE}",
-                sliced(0),
-                sliced(1)
-            );
-            return refuse(op, what);
-        }
-        for &slice in &slices {
-            let rank = program.shape(program[slice].results[0]).len();
-            match program[slice].kind {
-                OpKind::Slice { dim, step, .. } if step != 1 && dim + 1 == rank => {
-                    let slice = sliced(0);
-                    let what = format!(
-                        "reads {slice}, a slice of step {step} along the last dim; {SLICE_STEPS}"
-                    );
-                    return refuse(op, what);
-                }
-                _ => {}
+            let OpKind::Slice { dim, step, .. } = program[slice].kind else {
+                continue;
+            };
+            let result = program[slice].results[0];
+            if is_slice(&slice) && step != 1 && dim + 1 == program.shape(result).len() {
+                let what = format!(
+                    "reads {}, a slice of step {step} along the last dim; {SLICE_STEPS}",
+                    name(result)
+                );
+                return refuse(op, what);
             }
         }
         let permutes = matches!(program[op].kind, OpKind::Permute { .. }) && program.moves_data(op);
         let Some(source) = program.source(op).filter(|_| permutes) else {
             continue;
         };
-        if !slices.is_empty() {
-            return refuse(op, format!("permutes the slice {}; {ONE_SLICE}", sliced(0)));
-        }
         let dtype = program.values[source].stored_as.name();
         hardware.check_fetch(&program[op].name, name(source), dtype)?;
     }

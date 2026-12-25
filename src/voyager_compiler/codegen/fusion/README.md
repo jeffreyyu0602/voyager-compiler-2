@@ -251,8 +251,9 @@ may stack; any other dequantize stays whole.
   moves on the same value (their own copies of the chain, a cache write and
   `P @ V` both reading V's head split), they read the stored moved value as it
   is instead, the moves after the shared ones staying in their loads, so the
-  producer stores no unmoved copy for them. The take rule judges the producer
-  and those readers together, against them with the chain on the host.
+  producer stores no unmoved copy for them. Such a part is offered ahead of a
+  longer one that no load shares. The take rule judges the producer and those
+  readers together, against them with the chain on the host.
 - **A value stored more than once is one tile with several stores.** When
   something also reads the value unmoved (another kernel's load with other
   moves, the program's output), each result has its own output

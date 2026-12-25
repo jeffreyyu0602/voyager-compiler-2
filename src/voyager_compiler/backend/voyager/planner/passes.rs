@@ -830,7 +830,7 @@ impl<'a> Assembler<'a> {
         let kind = self.kind(op, value).ok_or(Misfit::Kind)?;
         let streams = self.draft().streams(op, value);
         let mut pipeline = run.pipeline;
-        let sliced = |&(read, _): &(Kept, _)| self.cut(read).is_some();
+        let sliced = |(read, _): (Kept, _)| self.cut(read).is_some();
         let placed = match (kind, &program[op].kind, program.source(op)) {
             (Kind::Permute, OpKind::Permute { order }, Some(source))
                 if run.multiplies || self.stores_first(run, op, order, source) =>
@@ -839,7 +839,6 @@ impl<'a> Assembler<'a> {
                 let splits = stores && self.stores_split(order, &self.sizes(source));
                 pipeline.permute_stored().filter(|_| splits)
             }
-            // The fetch that permutes a tile reads no window of it.
             (Kind::Permute, OpKind::Permute { order }, Some(source)) => {
                 let sizes = self.sizes(source);
                 let tiled = permuted_read(order, &sizes, self.hardware).ok_or(Misfit::Order)?;
@@ -849,14 +848,35 @@ impl<'a> Assembler<'a> {
                     true if rows == Some(&self.hardware.array[1]) => Permuted::Block,
                     true => Permuted::Blocks,
                 };
-                match self.reads_slice(op) || run.reads.iter().any(sliced) {
+                let others = run.reads.iter().filter(|&&(read, _)| read != source);
+                match others.copied().any(sliced) || !self.permutes_window(source, tiled) {
                     true => None,
                     false => pipeline.permute(how),
                 }
             }
+            (Kind::Neg | Kind::Mul | Kind::Div, ..) if self.way.spares_stages => pipeline
+                .scale_input(streams)
+                .or_else(|| pipeline.take(kind, streams)),
+            (Kind::Neg | Kind::Mul | Kind::Div, ..) if pipeline.is_activated() => None,
+            (Kind::Alone, OpKind::Pool(pool), _) if self.keeps_fill(run, pool) => {
+                pipeline.pool_behind_unary()
+            }
+            (Kind::Rsub, ..) if self.ends_on_input(op, value) => pipeline
+                .take(kind, streams)
+                .or_else(|| pipeline.subtract_turned(streams)),
             _ => pipeline.take(kind, streams),
         };
+        let placed = placed.or_else(|| {
+            let mut round = run.pipeline;
+            let goes = self.way.goes_round && self.fits_round(op, value) && round.go_round();
+            let placed = goes.then(|| round.take(kind, streams)).flatten()?;
+            pipeline = round;
+            Some(placed)
+        });
         let placed = placed.ok_or(Misfit::Stage(streams))?;
+        if run.pipeline.swaps_blocks() && !self.follows_blocks(op, value) {
+            return Err(Misfit::Walk);
+        }
         let groups = match (kind, placed) {
             (
                 Kind::Add | Kind::Sub | Kind::Rsub | Kind::Mul | Kind::Div,
@@ -871,6 +891,75 @@ impl<'a> Assembler<'a> {
             streams,
             groups,
         })
+    }
+
+    /// Whether a run computes only what leaves the fill around a pool's windows
+    /// as it is: the lowest number for a maximum, 0 for a mean.
+    fn keeps_fill(&self, run: &Run, pool: &Pool) -> bool {
+        let program = &self.draft().program;
+        let keeps = |item: &Item| match item.what {
+            TileOp::Op(op) if program[op].kind == OpKind::Unary => {
+                let name = program[op].symbol();
+                name.starts_with("relu") || pool.max && name == "exp"
+            }
+            TileOp::Resize(..) | TileOp::View(_) => true,
+            _ => false,
+        };
+        !run.items.is_empty() && run.items.iter().all(keeps)
+    }
+
+    /// Whether an op ends the kernel and reads only inputs beside `value`. Else
+    /// a pass that starts with it has more stages left for what follows.
+    fn ends_on_input(&self, op: OpId, value: Option<ValueId>) -> bool {
+        let program = &self.draft().program;
+        let mut others = program[op].operands().filter(|&v| Some(v) != value);
+        others.all(|v| !self.draft().is_computed(v))
+            && program.readers(self.results(op)[0]).next().is_none()
+    }
+
+    /// Whether an op can compute on the results of a fold in the same pass: one
+    /// whole vector after another, with tiles of their size beside them.
+    fn fits_round(&self, op: OpId, value: Option<ValueId>) -> bool {
+        let Some(value) = value else {
+            return false;
+        };
+        let results = self.elements(value);
+        let same = |v: ValueId| self.elements(v) == results && self.cut(v).is_none();
+        let mut beside = self.operands(op).filter(|&v| self.draft().is_stream(v));
+        self.is_elementwise(op)
+            && results % self.hardware.lanes == 0
+            && same(self.results(op)[0])
+            && beside.all(same)
+    }
+
+    /// Whether the side fetches read what `op` takes beside `value` block by
+    /// block, as a swap brings it: tiles of the result's rows, whole or
+    /// repeated.
+    fn follows_blocks(&self, op: OpId, value: Option<ValueId>) -> bool {
+        let result = self.sizes(self.results(op)[0]);
+        let beside = |&v: &ValueId| Some(v) != value && self.draft().is_stream(v);
+        self.operands(op).filter(beside).all(|v| {
+            let sizes = self.sizes(v);
+            self.cut(v).is_none() && sizes.last() == result.last()
+        })
+    }
+
+    /// Whether the main fetch permutes what it reads of a tile: all of it, or a
+    /// window of whole vectors. It swaps a window of columns only where its
+    /// stride leads from the last block of a row to the next row.
+    fn permutes_window(&self, value: ValueId, swaps: bool) -> bool {
+        let Some(cut) = self.cut(value) else {
+            return true;
+        };
+        let (sizes, lanes) = (self.sizes(value), self.hardware.array[1]);
+        if cut.step != 1 || cut.dim + 1 != sizes.len() {
+            return cut.step == 1;
+        }
+        let pitch = self.sizes(self.links.sources[value])[cut.dim];
+        let width = sizes[cut.dim];
+        cut.start % lanes == 0
+            && width % lanes == 0
+            && (!swaps || units::strides_to(width, pitch, lanes))
     }
 
     /// Whether this way of planning lets the writer behind the product permute.
@@ -915,10 +1004,14 @@ impl<'a> Assembler<'a> {
         let mut operands: Few<Dims> = Few::default();
         let mut beside = 0;
         for operand in self.operands(op) {
+            let sizes = self.sizes(operand);
             if Some(operand) != value && self.draft().is_stream(operand) {
                 beside = operands.len();
+                // The one stride that skips the gaps repeats nothing.
+                if self.gaps_of(operand).is_some() && sizes != result {
+                    return Err(Misfit::Walk);
+                }
             }
-            let sizes = self.sizes(operand);
             operands.push(sizes).map_err(|_| Misfit::Walk)?;
         }
         let ends_short = |v: ValueId| {
@@ -987,8 +1080,8 @@ impl<'a> Assembler<'a> {
             .any(|v| repeats_padded(&self.sizes(v), &result, self.hardware))
     }
 
-    /// Whether the main fetch still streams the window with gaps that a run
-    /// reads once `op` stands behind it.
+    /// Whether the fetches still stream the windows with gaps that a run reads
+    /// once `op` stands behind it: the main fetch any, the others by a stride.
     fn streams_gaps(&self, run: &Run, op: OpId) -> bool {
         let program = &self.draft().program;
         if run.multiplies {
@@ -1000,22 +1093,22 @@ impl<'a> Assembler<'a> {
             return beside.all(|kept| self.gaps_of(kept).is_none());
         }
         let mut known: Vec<(Kept, Source)> = vec![];
-        let mut gapped: Vec<bool> = vec![];
+        let mut gapped: Vec<Option<(i64, i64)>> = vec![];
         for &(kept, window) in &run.reads {
             known.push((kept, Source::Read(gapped.len())));
             gapped.push(match window {
-                Some(window) => gaps(&self.sizes(kept), &window).is_some(),
-                None => self.gaps_of(kept).is_some(),
+                Some(window) => gaps(&self.sizes(kept), &window),
+                None => self.gaps_of(kept),
             });
-        }
-        if !gapped.contains(&true) {
-            return true;
         }
         for value in self.operands(op).filter(|&v| self.draft().is_stream(v)) {
             if known.iter().all(|&(of, _)| of != value) && !self.makes(run, value) {
                 known.push((value, Source::Read(gapped.len())));
-                gapped.push(self.gaps_of(value).is_some());
+                gapped.push(self.gaps_of(value));
             }
+        }
+        if gapped.iter().all(Option::is_none) {
+            return true;
         }
         let find = |known: &[(Kept, Source)], kept: Kept| {
             let found = known.iter().rev().find(|(of, _)| *of == kept);
@@ -1050,7 +1143,11 @@ impl<'a> Assembler<'a> {
             };
             known.extend(item.gives.map(|kept| (kept, last)));
         }
-        main_stream(&steps, |read| gapped[read]).is_some_and(|read| gapped[read])
+        let main = main_stream(&steps, |read| gapped[read].is_some());
+        let lanes = self.hardware.array[1];
+        gapped.iter().enumerate().all(|(read, gaps)| {
+            Some(read) == main || gaps.is_none_or(|gaps| units::strides_over(gaps, lanes))
+        })
     }
 
     fn rename(&self, op: OpId) -> Item {

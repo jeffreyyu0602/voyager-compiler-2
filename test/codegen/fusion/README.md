@@ -306,7 +306,7 @@ space.
 | Rule and test | Example | Expected | Why |
 |---|---|---|---|
 | R6.1 (with R6.2) | Llama's input norm into its outlier quantize, `linear_mx(qmx_outlier(rms_norm(x)))` (SPMM) | the norm and the outlier quantize one kernel, holding no GEMM; R membership ("an outlier quantize never joins a matrix op") | The outlier quantize ends its group (fusion README, Special rules; Voyager README, Grouping); the norm's merge is legal and fits, so unpriced it stands |
-| R6.1a | `qmx_outlier(rms_norm(x.t()))` into its GEMM (SPMM) | NOT BUILT, legal passes ("a data move on an input of an outlier quantize's kernel") | A data move on an input of an outlier quantize's kernel is not built (Voyager README, Grouping) |
+| R6.1a | `qmx_outlier(rms_norm(x.t()))` into its GEMM (SPMM) | `rms_norm -> qmx_outlier` one kernel, apart from the GEMM | The load of an outlier quantize's kernel does the transpose, as any kernel's does |
 | R6.2 | one CSR read by two GEMMs (SPMM) | no grouping claimed | The CSR is cut once; the second consumer is pinned to its tiles (Voyager README, Outlier GEMMs) |
 | R6.3 | `relu(x)*0.5` written into a cache by `index_copy_` | the write joins no group | A cache write is a host store (fusion README, Special rules: Cache writes) |
 | R6.4 | `cond(sum(x) > 0, softmax(x)*2, exp(x)+1)` | each branch is one kernel of its own; the estimator prices the cond at its slower branch, the softmax's | Each top-level branch is grouped alone (fusion README, Candidates). A predicate on tensor data has no value before the run, so the slower branch is charged; a scalar predicate (a position, a loop index) picks its branch. Numerics and no cost refusal checked |

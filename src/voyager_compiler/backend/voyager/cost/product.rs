@@ -21,6 +21,7 @@ pub enum Unit {
 
 /// The loops of a [`Mapping`] a product moves its blocks by: output columns
 /// and rows (a matmul's rows), output channels and reduction.
+const WINDOW_ROWS: usize = 1;
 const BLOCK_LOOPS: [usize; 4] = [2, 3, 4, 5];
 const L1: usize = 1;
 const SCRATCHPAD: usize = 2;
@@ -72,6 +73,9 @@ pub struct Product {
     /// The places in the array's own buffers of the window's columns and rows,
     /// then of `BLOCK_LOOPS`.
     places: [i64; 6],
+    /// The rows of the window that step in the scratchpad: each brings a block's
+    /// inputs again and weights of its own.
+    window_steps: i64,
 }
 
 /// The op of a pass that is a matmul or conv.
@@ -184,6 +188,7 @@ impl Product {
             inner: [NO_PLACE; 4],
             outer: [NO_PLACE; 4],
             places: [NO_PLACE; 6],
+            window_steps: 1,
         };
         if let Some(mapping) = &plan.mapping {
             product.map(mapping);
@@ -198,6 +203,7 @@ impl Product {
         self.inner = BLOCK_LOOPS.map(|l| mapping.orders[l][SCRATCHPAD]);
         self.outer = BLOCK_LOOPS.map(|l| mapping.orders[l][DRAM]);
         self.places = std::array::from_fn(|l| mapping.orders[l][L1]);
+        self.window_steps = mapping.blocks[WINDOW_ROWS][SCRATCHPAD];
         self.block != before
     }
 
@@ -233,7 +239,7 @@ impl Product {
     /// reuse the weight, when the reduction fits.
     fn blocks_held(&self, h: &Hardware) -> i64 {
         let ([_, cols, depth], [_, c, k]) = (self.tile(h.array), self.blocked());
-        if depth > k {
+        if depth > k || self.window_steps > 1 {
             return 1;
         }
         let (counts, _) = self.block_order(cols / c);
@@ -245,8 +251,8 @@ impl Product {
     fn requests(&self, plan: &Plan, h: &Hardware, held: i64) -> [[f64; 2]; 2] {
         let ([_, cols, depth], [x, c, k]) = (self.tile(h.array), self.blocked());
         let [ic, oc] = h.array;
-        let nk = depth / k;
-        let taps = self.taps();
+        let steps = depth / k * self.window_steps;
+        let taps = self.taps() / self.window_steps;
         let bits = |i: BufferId| i64::from(plan.buffers[i].stored_as.bits);
         let (ib, wb) = (bits(self.activation), bits(self.weight));
         let port = h.port(ib);
@@ -263,7 +269,7 @@ impl Product {
             cols * oc * wb / 8,
             port,
         );
-        let block = [inputs * nk as f64, weights * nk as f64 / held as f64];
+        let block = [inputs * steps as f64, weights * steps as f64 / held as f64];
         [[inputs, weights], block]
     }
     /// The rows of a block that the loops of its columns and rows inside this
@@ -283,7 +289,7 @@ impl Product {
         let [fx, fy, _, _, features, _] = self.places;
         let around = |place| place > features && place < NO_PLACE;
         let [_, _, depth] = self.tile(h.array);
-        if depth > 1 || around(fx) || around(fy) {
+        if depth > 1 || self.window_steps > 1 || around(fx) || around(fy) {
             let [x, c, _] = self.blocked();
             return x * c;
         }
