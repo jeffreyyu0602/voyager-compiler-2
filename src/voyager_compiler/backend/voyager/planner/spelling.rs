@@ -65,22 +65,10 @@ impl Draft<'_> {
             result: 0,
         }
     }
-    /// Where the last op of the pass runs. The transpose buffer is priced only
-    /// behind views, though the fetch fills it behind other renames all the
-    /// same.
+    /// Where the last op of the pass runs.
     fn place(&mut self, placed: Placed) {
-        let program = self.program;
-        let viewed = |op: &PassOp| match op.what {
-            TileOp::View(_) => true,
-            TileOp::Op(op) => matches!(program[op].symbol(), "view" | "reshape"),
-            TileOp::Resize(op, _) => {
-                matches!(program[op].symbol(), "view" | "reshape" | "permute")
-            }
-            _ => false,
-        };
-        if let Some((last, before)) = self.pass.ops.split_last_mut() {
-            let priced = placed != Placed::Transpose || before.iter().all(viewed);
-            last.placed = if priced { placed } else { Placed::None };
+        if let Some(last) = self.pass.ops.last_mut() {
+            last.placed = placed;
         }
     }
 }
@@ -766,15 +754,13 @@ impl Keeper<'_> {
             if !note(&made[at]) {
                 continue;
             }
-            let in_pass = matches!(op.operands.first(), Some(Operand::Made { .. }));
             let walks = match op.what {
                 TileOp::Op(op) => match &program[op].kind {
                     OpKind::Clone { .. } => {
                         let format = program[op].args.get("memory_format");
                         matches!(format, Arg::Torch { name, .. } if name.ends_with("contiguous_format"))
                     }
-                    OpKind::Cast => in_pass && program[op].float_cast,
-                    kind => kind.elementwise(),
+                    kind => kind.elementwise() || *kind == OpKind::Cast,
                 },
                 TileOp::Resize(op, _) => program[op].kind != OpKind::Expand,
                 TileOp::View(_)

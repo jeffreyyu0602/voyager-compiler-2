@@ -495,9 +495,7 @@ impl<'a> Keeper<'a> {
             let alike = |load: DmaCopy| {
                 (load.tensor, load.moves, load.on) == (copy.tensor, copy.moves, copy.on)
             };
-            // What lands in another shape is loaded for each read of it.
-            copy.moves.landed.is_none()
-                && buffer.load.is_some_and(alike)
+            buffer.load.is_some_and(alike)
                 && types == (typed.computed_as, typed.stored_as)
                 && (buffer.tile == tile && (!whole || first == Some(id))
                     || first == Some(id) && self.moves_alike(&buffer.tile, &tile))
@@ -607,8 +605,7 @@ impl<'a> Keeper<'a> {
         for place in 0..self.runs.done.len() {
             for &(read, _) in &self.run(place).reads {
                 let holder = self.holder(read);
-                // A read through a third slice does not count.
-                if is_kept(holder) && self.taken_from(read).1 <= 2 {
+                if is_kept(holder) {
                     self.at.lives[holder].stop = run_time(place);
                 }
             }
@@ -665,9 +662,8 @@ impl<'a> Keeper<'a> {
         let Some(run) = self.run_at(time) else {
             return false;
         };
-        // A slice of a slice counts as no part.
         let part = |&(read, window): &(Kept, Option<Window>)| {
-            window.is_some() && self.holder(read) == old || self.taken_from(read) == (old, 1)
+            self.holder(read) == old && (window.is_some() || self.is_sliced(read))
         };
         // A product reads its operands again after its first results.
         let again = |&read: &Kept| self.holder(read) == old;
@@ -681,19 +677,15 @@ impl<'a> Keeper<'a> {
     fn replaces(&self, time: usize, old: Kept) -> bool {
         self.at.lives[old].filled.is_none() && self.writes_over(time, old)
     }
-    /// The value something kept is taken from by renames and slices, and by how
-    /// many slices.
-    fn taken_from(&self, mut kept: Kept) -> (Kept, usize) {
-        let mut slices = 0;
-        while kept < self.tiles.len() {
-            if self.links.cuts[kept].is_some() {
-                slices += 1;
-            } else if self.runs.renames[kept].is_none() {
-                break;
+    /// Whether a slice stands between something kept and the tile it lies in.
+    fn is_sliced(&self, mut kept: Kept) -> bool {
+        while kept < self.tiles.len() && self.links.cuts[kept].is_none() {
+            if self.runs.renames[kept].is_none() {
+                return false;
             }
             kept = self.source(kept);
         }
-        (kept, slices)
+        kept < self.tiles.len()
     }
     /// Whether a run streams a tile, which it then may not write as well.
     fn streams(&self, time: usize) -> bool {

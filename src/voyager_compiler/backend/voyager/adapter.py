@@ -522,9 +522,6 @@ def extract_kernel(graph):
             positional=len(named),
             results=[ids.get(picks.get(i)) for i in range(len(schema.returns))],
             outlier_rate=n.meta.get("outlier_rate", 0.0),
-            float_cast=(
-                is_float_cast(n) and "val" in n.meta and "val" in n.args[0].meta
-            ),
         )
 
     return Record(

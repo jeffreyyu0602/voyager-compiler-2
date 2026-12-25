@@ -1583,7 +1583,8 @@ class _Grouping:
         """Have ``kernel`` read the host views, moves and broadcasts of one
         value alike (``_host_view_key``) through one node, as its trial
         does: siblings reading one constant each through its own broadcast
-        read it once."""
+        read it once.  One left without a reader is erased: it would keep
+        alive what it reads, such as a kernel's result."""
         seen = {}
         for node in list(kernel.nodes):
             for operand in node.all_input_nodes:
@@ -1591,8 +1592,17 @@ class _Grouping:
                 if key is None:
                     continue
                 first = seen.setdefault(key, operand)
-                if first is not operand:
-                    node.replace_input_with(operand, first)
+                if first is operand:
+                    continue
+                node.replace_input_with(operand, first)
+                unread = [operand]
+                while unread:
+                    view = unread.pop()
+                    if view.users or self._host_view_key(view) is None:
+                        continue
+                    unread += view.all_input_nodes
+                    self._erase(view)
+                    _replace_in_merge_tree(kernel, view, None)
 
     def _host_original(self, node):
         """The node ``node`` stands for when it is a copy of a move or view
@@ -3750,7 +3760,9 @@ class _Grouping:
         place of their copies of the move: each copy's readers read a
         contiguous view of ``move`` (a ``clone`` to the contiguous format,
         which names the stored bytes, ``node_info.is_nop``), and the copy
-        leaves its kernel, if one holds it.
+        leaves its kernel, if one holds it. The views behind it up to the next
+        move of its chain leave too, as a load takes a move from the value it
+        reads (``_take_starts``).
 
         Returns:
             ``(stored, undo)``: the view, and per reader ``(kernel, copy,
@@ -3775,6 +3787,7 @@ class _Grouping:
         self.order[stored] = (self.order[move] + self.order[stored.next]) / 2
         undo = []
         for kernel, copy in readers:
+            chain = [] if kernel is None else self._held_chain(kernel, copy)
             users = list(copy.users)
             for user in users:
                 user.replace_input_with(copy, stored)
@@ -3782,8 +3795,10 @@ class _Grouping:
                 undo.append((kernel, copy, users, None))
                 continue
             undo.append((kernel, copy, users, list(kernel.nodes)))
-            kernel.nodes = [node for node in kernel.nodes if node is not copy]
-            self.kernel_of.pop(copy, None)
+            left = chain[: next(iter(_take_starts(chain[1:])), 0) + 1]
+            kernel.nodes = [node for node in kernel.nodes if node not in left]
+            for node in left:
+                self.kernel_of.pop(node, None)
         return stored, undo
 
     def _shared_move_trial(self, nodes, stack, move, readers):
@@ -3806,7 +3821,7 @@ class _Grouping:
                     user.replace_input_with(stored, copy)
                 if kernel is not None:
                     kernel.nodes = before
-                    self.kernel_of[copy] = kernel
+                    self.kernel_of.update(dict.fromkeys(before, kernel))
             self.order.pop(stored, None)
             self.model.graph.erase_node(stored)
         return trial if failure is None else None
@@ -3837,8 +3852,15 @@ class _Grouping:
         for part in parts:
             if part.result in copies:
                 part.result = move
-        for kernel, copy, _, _ in undo:
+        for kernel, copy, _, before in undo:
             self.load_moves_taken.discard(copy)
+            if kernel is not None:
+                left = set(before) - set(kernel.nodes)
+                self.load_moves_taken.update(
+                    node
+                    for node in kernel.nodes
+                    if _is_load_chain_node(node) and node.args[0] in left
+                )
             self._erase(copy)
         for kernel in dict.fromkeys(kernel for kernel, *_ in undo):
             if kernel is None:
@@ -5904,16 +5926,17 @@ class _Grouping:
     def _recreate(self, record, remap):
         """Make the node ``record`` (``_erased_record``) describes again,
         its operands read through ``remap`` (the nodes made again so far),
-        right behind the latest of its operands, and restore the grouping's
-        records of it.  Returns the new node."""
+        at its place in the program order, and restore the grouping's records
+        of it.  Returns the new node."""
         args, kwargs = torch.fx.map_arg(
             (record["args"], record["kwargs"]), lambda a: remap.get(a, a)
         )
-        operands = []
-        torch.fx.map_arg((args, kwargs), operands.append)
-        position = {n: i for i, n in enumerate(self.model.graph.nodes)}
-        latest = max(operands, key=position.__getitem__)
-        with self.model.graph.inserting_after(latest):
+        numbered = [n for n in self.model.graph.nodes if n in self.order]
+        ahead = max(
+            (n for n in numbered if self.order[n] < record["order"]),
+            key=self.order.__getitem__,
+        )
+        with self.model.graph.inserting_after(ahead):
             node = self.model.graph.call_function(
                 record["target"], args, kwargs
             )

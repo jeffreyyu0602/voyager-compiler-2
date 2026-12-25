@@ -41,9 +41,6 @@ pub struct Op {
     pub of: Option<OpId>,
     /// The share of a sparse operand's elements that are not zero.
     pub outlier_rate: f64,
-    /// Whether the graph's metadata tells that this is a cast between floats.
-    /// Of the casts only these compute on padded rows.
-    pub float_cast: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -474,7 +471,6 @@ impl Program {
             name: fx.name,
             of: Some(id),
             outlier_rate: fx.outlier_rate,
-            float_cast: fx.float_cast,
         });
         self.order.push(id);
         Ok(())
@@ -1262,7 +1258,6 @@ struct FxOp {
     /// None for a result nothing reads.
     results: Vec<Option<ValueId>>,
     outlier_rate: f64,
-    float_cast: bool,
 }
 
 impl From<FxValue> for Value {

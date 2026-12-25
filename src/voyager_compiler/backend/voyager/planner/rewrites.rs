@@ -217,7 +217,6 @@ impl Draft {
             name,
             of: None,
             outlier_rate: 0.,
-            float_cast: false,
         };
         let op = self.program.insert(place, op, vec![value]);
         self.program[op].results[0]
