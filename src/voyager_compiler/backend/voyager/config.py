@@ -22,6 +22,7 @@ from voyager_compiler.codegen.node_info import (
     is_view,
     op_name,
     stored_bytes,
+    stored_pieces,
 )
 from voyager_compiler.codegen.tiling import Cost, RuntimeModel, matrix_layer
 from voyager_compiler.ops import is_conv2d, is_gemm_op
@@ -118,7 +119,19 @@ class VoyagerModel(RuntimeModel):
     def select_instructions(self, node):
         return None
 
-    def host_copy_cost(self, node):
+    def host_copy_cost(self, node, kernel_result):
+        placed = None
+        if op_name(node) == "cat":
+            placed = stored_pieces(node, kernel_result)
+        # Without a piece in its place the CPU joins them in one op.
+        if placed is not None and any(storage for _, storage in placed):
+            sizes = [
+                stored_bytes(piece)
+                for piece, (_, storage) in zip(node.args[0], placed)
+                if storage is None
+            ]
+            costs = [self.backend.host_copy(size, [size]) for size in sizes]
+            return Cost(sum(t for t, _ in costs), sum(b for _, b in costs))
         if is_nop(node) or is_read_in_place(node):
             return Cost(0, 0)
         sizes = (stored_bytes(v) for v in node.all_input_nodes)

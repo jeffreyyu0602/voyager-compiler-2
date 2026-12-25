@@ -26,16 +26,19 @@ the view's dims.  Emit then writes each window of a graph as it is given,
 and composes only a region operand's window it binds
 (``emit._compose_window``).
 
-``aten.cat`` (write side): when every dim before the join dim has extent
-1, each source occupies one contiguous window of the result.  Allocate the
-result once,
-then point each source's storage at its window: a source produced by a
-nest has its output alloc *replaced* by the window, so the nest stores
-straight into the join buffer -- zero copies.  A nest whose output reaches
-the join through a reshape keeps storing at its own shape, so it takes the
-window reshaped back to it; a source with no alloc to redirect (a
-parameter) is host-copied into its window with ``insert(clone(src),
-window)``, the sanctioned buffer-to-buffer move.
+``aten.cat`` (write side): each source occupies one window of the result:
+one run of it when every dim before the join dim has extent 1, else rows a
+pitch apart, folded only for a target that stores so
+(``Backend.pitched_stores``).  Allocate the result once, then point each
+source's storage at its window: a source produced by a nest has its output
+alloc *replaced* by the window, so the nest stores straight into the join
+buffer -- zero copies.  A nest whose output reaches the join through a
+reshape keeps storing at its own shape, so it takes the window reshaped back
+to it.  Any other source (a parameter, a CPU op's result, a storage one of
+whose views would no longer be one window of a buffer: ``stored_pieces``) is
+host-copied into its window with ``insert(clone(src), window)``, the
+sanctioned buffer-to-buffer move.  For a target with pitched stores a ``cat``
+of such sources only stays one host op.
 
 ``aten.copy_`` (write side): a training program ends by writing each
 result into a buffer that outlives it -- a gradient, a parameter, an
@@ -71,6 +74,7 @@ from voyager_compiler.codegen.node_info import (
     presented_window,
     reads_before_write,
     store_destination,
+    stored_pieces,
     viewed_buffer,
 )
 from voyager_compiler.shape_prop import (
@@ -100,7 +104,7 @@ _SUBVIEW = torch.ops.voyager.subview.default
 _WHILE_LOOP = torch.ops.higher_order.while_loop
 
 
-def lower_views(model: GraphModule) -> GraphModule:
+def lower_views(model: GraphModule, pitched_stores: bool) -> GraphModule:
     """Rewrite foldable ``select`` / ``slice`` / ``cat`` / ``copy_``
     nodes, and every graph's foldable ``index_put_``, into subview windows,
     once the functional writes are stores (``_store_writes``,
@@ -109,6 +113,11 @@ def lower_views(model: GraphModule) -> GraphModule:
     that does not fold stays a host op writing its destination in place.  A
     window over a view of another window is restated over that window's
     buffer (``_restate_windows``).
+
+    Args:
+        model: The bufferized graph, rewritten in place.
+        pitched_stores: Whether a ``cat`` along any dim is folded, not only
+            one whose pieces are runs of it (``Backend.pitched_stores``).
 
     Raises:
         NotImplementedError: A write names no buffer (``_written_root``),
@@ -127,7 +136,17 @@ def lower_views(model: GraphModule) -> GraphModule:
         elif node.target is _SLICE:
             _fold_slice(model, node)
         elif node.target is _CAT:
-            _fold_join(model, node)
+            dim = get_arg_value(node, 1, "dim", 0) % len(node.value.shape)
+            placed = stored_pieces(node, _storage_of)
+            if placed is None:
+                continue
+            if pitched_stores:
+                # Without a kernel's piece the CPU joins them in one op.
+                folds = any(storage is not None for _, storage in placed)
+            else:
+                folds = _leading_unit_dims(node.value.shape, dim)
+            if folds:
+                _fold_join(model, node, placed)
         elif node.target is _COPY:
             _fold_copy(model, node)
     for gm in model.modules():
@@ -425,34 +444,13 @@ def _storage_of(node):
     return None
 
 
-def _fold_join(model: GraphModule, node: Node) -> None:
+def _fold_join(model: GraphModule, node: Node, placed: list) -> None:
+    """Make ``cat`` ``node`` a buffer of its own: a kernel that computes a
+    piece stores it straight into the piece's window (``_redirect``), and the
+    CPU copies each other piece in (``placed``, of ``stored_pieces``)."""
     sources = list(node.args[0])
-    dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
-    value = getattr(node, "value", None)
-    if not isinstance(value, torch.Tensor):
-        return
-    out_shape = list(value.shape)
-    rank = len(out_shape)
-    dim = dim + rank if dim < 0 else dim
-    if not _leading_unit_dims(out_shape, dim):
-        return
-    values = [getattr(s, "value", None) for s in sources]
-    if any(
-        not isinstance(v, torch.Tensor)
-        or len(v.shape) != rank
-        or v.dtype != value.dtype
-        for v in values
-    ):
-        return
-    dtypes = {s.meta.get("dtype") for s in sources}
-    if len(dtypes) != 1:
-        return
-    dtype = dtypes.pop()
-    # A shared producer cannot land in two windows at once.
-    targets = [_storage_of(s) for s in sources]
-    redirected = [t for t in targets if t is not None]
-    if len(set(redirected)) != len(redirected):
-        return
+    targets = [storage for _, storage in placed]
+    value, dtype = node.value, sources[0].meta.get("dtype")
 
     graph = model.graph
     ordered = list(graph.nodes)
@@ -464,25 +462,20 @@ def _fold_join(model: GraphModule, node: Node) -> None:
     # Space rides positionally: ``annotate_tensor_spaces`` reads ``args[2]``.
     with graph.inserting_before(first):
         buf = graph.call_function(
-            _ALLOC, (out_shape, value.dtype, int(MemoryLevel.DRAM), 0)
+            _ALLOC, (list(value.shape), value.dtype, int(MemoryLevel.DRAM), 0)
         )
     set_node_value(buf, value)
     buf.meta["dtype"] = dtype
     if (scope := first.meta.get("scope")) is not None:
         buf.meta["scope"] = scope
 
-    offset = 0
     last = buf
-    for s, t, v in zip(sources, targets, values):
-        offsets = [0] * rank
-        offsets[dim] = offset
-        sizes = list(v.shape)
-        offset += v.shape[dim]
+    for index, (place, t) in enumerate(placed):
+        # Read here: an earlier piece's redirect may have replaced it.
+        s = node.args[0][index]
         with graph.inserting_after(last):
-            window = graph.call_function(
-                _SUBVIEW, (buf, offsets, sizes, [1] * rank)
-            )
-        set_node_value(window, v)
+            window = graph.call_function(_SUBVIEW, (buf, *place))
+        set_node_value(window, s.value)
         window.meta["dtype"] = dtype
         last = window
         if t is not None:
@@ -491,7 +484,7 @@ def _fold_join(model: GraphModule, node: Node) -> None:
             with graph.inserting_before(node):
                 clone = graph.call_function(_CLONE, (s,))
                 graph.call_function(_INSERT, (clone, window))
-            set_node_value(clone, v)
+            set_node_value(clone, s.value)
             clone.meta["dtype"] = dtype
 
     node.replace_all_uses_with(buf)

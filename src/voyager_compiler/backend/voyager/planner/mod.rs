@@ -123,9 +123,14 @@ impl Way {
         if let Some(packer) = &packer {
             draft.anchors = vec![packer.source];
         }
-        units::check_reads(&draft, &loaded, hardware)?;
         let pool = opening_pool(program, kernel);
         let pool = pool.filter(|_| matrix.is_none() && packer.is_none());
+        if pool.is_some() && !loads.is_empty() {
+            return Err(Refusal::unbuilt(
+                "a data move on an input of a kernel a pool opens; its load is not built",
+            ));
+        }
+        units::check_reads(&draft, &loaded, hardware)?;
         let start = match (pool, &matrix) {
             (Some(pool), _) => pool_loops(&draft, &pool)?,
             (None, Some(matrix)) => matrix.loops(&draft, &loads),

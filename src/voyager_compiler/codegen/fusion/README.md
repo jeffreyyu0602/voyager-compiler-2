@@ -355,7 +355,11 @@ may stack; any other dequantize stays whole.
 - A cat stays out of the kernel when a tile cuts the joined dim, a piece is a
   slice inside the kernel, the reader is a k×k conv or an attention, or no
   tiling fits.
-- Any view or cat no kernel takes stays a host op on DRAM.
+- Any view no kernel takes stays a host op on DRAM. A cat no kernel takes is one
+  DRAM buffer: on Voyager each kernel computing a piece stores it straight into
+  its place, and the CPU copies in only the other pieces (a stored KV cache), so
+  only those are charged. On Trainium only a piece that is one run of the cat is
+  stored so, and the whole cat is charged.
 
 ## Special rules
 

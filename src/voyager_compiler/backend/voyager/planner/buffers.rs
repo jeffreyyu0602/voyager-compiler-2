@@ -349,7 +349,9 @@ impl<'a> Keeper<'a> {
     /// The copy of one tile of an input, or of what a load makes of one.
     fn copy(&self, value: ValueId) -> Result<(Moves, Tile), Refusal> {
         let tile = self.tile(value)?;
-        if let Some(pool) = self.way.pool.filter(|_| self.links.loaded[value]) {
+        let program = &self.way.draft.program;
+        let pooled = |_: &_| program.source(program.order[0]) == Some(value);
+        if let Some(pool) = self.way.pool.filter(pooled) {
             return self.way.pool_copy(&pool, value, tile);
         }
         match self.way.load(value) {

@@ -552,13 +552,6 @@ def _chain_key(chain):
     )
 
 
-def _host_copy_cost(nodes, model):
-    """What do the host ops among ``nodes`` cost, as a ``Cost``: what each
-    costs the target when it stays outside every kernel
-    (``RuntimeModel.host_copy_cost``), summed."""
-    return _summed_cost([model.host_copy_cost(node) for node in nodes])
-
-
 def _loaded_bytes(node, paths):
     """How many bytes of ``node``'s tensors does a kernel reading it along
     ``paths`` (each the connectors from ``node`` to one of its readers)
@@ -3414,10 +3407,28 @@ class _Grouping:
         for node in host_ops:
             if node in taken:
                 continue
-            cost = self.tiler.model.host_copy_cost(node)
+            cost = self._host_copy_cost([node])
             if cost.latency or cost.dram_bytes:
                 parts[self._host_original(node)] = cost
         return parts
+
+    def _host_copy_cost(self, nodes):
+        """What do the host ops among ``nodes`` cost, as a ``Cost``: what each
+        costs the target when it stays outside every kernel
+        (``RuntimeModel.host_copy_cost``), summed."""
+        price = self.tiler.model.host_copy_cost
+        return _summed_cost(
+            [price(node, self._kernel_result) for node in nodes]
+        )
+
+    def _kernel_result(self, value):
+        """The node whose result, seen through views, ``value`` is, when a
+        kernel computes it; else ``None``."""
+        while value not in self.kernel_of:
+            if not is_nop(value):
+                return None
+            value = value.args[0]
+        return value
 
     def _pieces_moves(self, cat, host_ops):
         """The data moves and views of ``host_ops`` under the pieces of
@@ -3494,7 +3505,7 @@ class _Grouping:
                     left = chain[:start]
                     break
             for node in left:
-                moved = self.tiler.model.host_copy_cost(node)
+                moved = self._host_copy_cost([node])
                 if moved.latency or moved.dram_bytes:
                     host[self._host_original(node)] = moved
         return cost, host
@@ -4041,7 +4052,7 @@ class _Grouping:
         ]
         apart = _summed_cost(
             [apart.result.cost for apart in before]
-            + [_host_copy_cost(charged, self.tiler.model)]
+            + [self._host_copy_cost(charged)]
         )
         if self.benchmark:
             return self._merge_rule(kernel.result.cost, apart, None)
@@ -4190,7 +4201,7 @@ class _Grouping:
         (``_host_copy_cost``)."""
         added = self._kept_take_cost(kernel, part)
         if added is None:
-            return _host_copy_cost(part, self.tiler.model)
+            return self._host_copy_cost(part)
         return added
 
     def _kept_take_cost(self, kernel, part):
@@ -4225,7 +4236,7 @@ class _Grouping:
             for node in kernel.given_back
             if node not in self.copied or self.copied[node] in self.kernel_of
         ]
-        return _summed_cost([cost, _host_copy_cost(added, self.tiler.model)])
+        return _summed_cost([cost, self._host_copy_cost(added)])
 
     def _cost_apart(self, kernels, merged):
         """What do ``kernels`` cost in place of ``merged``, run one after
@@ -4567,7 +4578,7 @@ class _Grouping:
                 ],
             )
         ]
-        built.host = _host_copy_cost(unloaded, self.tiler.model)
+        built.host = self._host_copy_cost(unloaded)
         return built, None
 
     def _drop_copies(self, built):
@@ -5932,7 +5943,7 @@ class _Grouping:
         taken = _summed_cost([kernel.result.cost for kernel in after])
         apart = _summed_cost(
             [kernel.result.cost for kernel in before]
-            + [_host_copy_cost(part, self.tiler.model)]
+            + [self._host_copy_cost(part)]
         )
         if self.benchmark:
             return self._merge_rule(taken, apart, None)
@@ -6073,7 +6084,7 @@ class _Grouping:
         merged = _summed_cost([kernel.result.cost for kernel in taken])
         apart = _summed_cost(
             [reader.result.cost for reader in readers]
-            + [_host_copy_cost(host, self.tiler.model)]
+            + [self._host_copy_cost(host)]
         )
         if self.benchmark:
             refusal = self._merge_rule(merged, apart, None)

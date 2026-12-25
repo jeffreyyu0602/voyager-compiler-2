@@ -812,6 +812,11 @@ impl Way {
         tiles[source] = Ok(tile);
     }
 
+    /// Whether this op is the pool that opens the kernel.
+    pub fn opens(&self, op: OpId) -> bool {
+        self.pool.is_some() && self.draft.program.order[0] == op
+    }
+
     /// The copy of a pool's tile, which steps by the windows of one tile and
     /// starts in the pool's padding.
     pub fn pool_copy(

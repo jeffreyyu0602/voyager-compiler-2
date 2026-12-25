@@ -1071,7 +1071,7 @@ impl<'a> Assembler<'a> {
             item.what = match &draft.program[op].kind {
                 OpKind::Div { .. } if self.divides_by_reciprocal(op) => TileOp::Multiply,
                 // The load of the pool that opens a kernel pads its tile.
-                OpKind::Pool(_) if self.way.pool.is_some() => TileOp::Unpadded(op),
+                OpKind::Pool(_) if self.way.opens(op) => TileOp::Unpadded(op),
                 _ => TileOp::Op(op),
             };
         }
@@ -1096,7 +1096,7 @@ impl<'a> Assembler<'a> {
     /// Refuses a pool whose windows read past the tile of another op.
     fn check_halo(&self, op: OpId, pool: &Pool) -> Result<(), Refusal> {
         let program = &self.draft().program;
-        let Some(source) = program.source(op).filter(|_| self.way.pool.is_none()) else {
+        let Some(source) = program.source(op).filter(|_| !self.way.opens(op)) else {
             return Ok(());
         };
         let window = &pool.window;

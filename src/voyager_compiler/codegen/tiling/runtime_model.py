@@ -587,11 +587,19 @@ class RuntimeModel(ABC):
         """
 
     @abstractmethod
-    def host_copy_cost(self, node):
+    def host_copy_cost(self, node, kernel_result):
         """What host op ``node`` costs when it stays outside every kernel,
         as a ``Cost``: the time and DRAM bytes the target's host program
         takes to make its value, as the backend's report prices it.  An op
-        that moves no data (a view) costs nothing."""
+        that moves no data (a view) costs nothing.
+
+        Args:
+            node: The host op.
+            kernel_result: ``(value) -> node``, the kernel op whose result
+                ``value`` is, seen through views, else ``None``: a target
+                that joins a ``cat`` in place prices only the pieces no
+                kernel stores (``stored_pieces``).
+        """
 
     def internal_passes(self, kernel_pass):
         """How many hardware passes the target's toolchain runs for

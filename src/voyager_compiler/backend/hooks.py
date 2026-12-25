@@ -95,6 +95,11 @@ class Backend:
             overlaps the next tile's compute, and a split reduction with a
             tail may rotate its partial sum over two scratch slots; at 0
             each step stores its own tile from one scratch slot.
+        pitched_stores: Whether a kernel stores into a window whose rows
+            lie apart in the buffer, so that it stores a piece of a ``cat``
+            along any dim straight into the joined buffer
+            (``lower_views``); False for a target that does so only when
+            the piece is one run of it, its host joining the others.
         transform: The target's own rewrite of the graph, which
             ``transform()`` runs in place once every GEMM's weight is in
             its layout, before the vector ops are padded; ``None`` for
@@ -128,6 +133,7 @@ class Backend:
     pads_matrix_op: Callable[[Node], bool] = pads_every_matrix_op
     is_kernel_move: Callable[[Node], bool] = no_kernel_moves
     store_lag: int = 1
+    pitched_stores: bool = True
     transform: Optional[Callable[[GraphModule], None]] = None
     reads_stepped_last_dim: bool = True
     transposing_weight_loads: bool = True

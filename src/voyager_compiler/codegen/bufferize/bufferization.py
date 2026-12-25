@@ -1238,7 +1238,7 @@ def bufferize_graph(
         gm.graph.lint()
     # The passes below only edit graphs; rename_nest_nodes recompiles the
     # whole module tree once at the end.
-    lower_views(model)
+    lower_views(model, backend.pitched_stores)
     _dedup_regions(model)
     annotate_tensor_spaces(model, backend)
     rename_nest_nodes(model)

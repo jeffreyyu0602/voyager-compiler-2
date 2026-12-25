@@ -254,6 +254,9 @@ class TrainiumConfig(AcceleratorConfig):
             pads_matrix_op=pads_matrix_op,
             is_kernel_move=is_kernel_move,
             store_lag=0,
+            # The program copies in what a kernel stored into a window: with
+            # rows apart that is no less than the host's own join.
+            pitched_stores=False,
             transform=functools.partial(
                 transform_layouts,
                 kmajor=self.kmajor_activations,

@@ -7,7 +7,7 @@ use crate::plan::{
     BufferId, Dims, DmaCopy, Held, Mapping, Moves, Operand, PartCopy, Pass, PassOp, Placed, Plan,
     Price, ProductUnit, Refusal, Steps, Tile, TileOp, Window,
 };
-use crate::program::{Arg, Args, Dtype, OpId, OpKind, Program, Reduction, ValueId};
+use crate::program::{Arg, Args, Dtype, OpId, OpKind, Pool, Program, Reduction, ValueId};
 use pyo3::prelude::*;
 
 /// The answer to a search: its best plan, or why the kernel or its tiles have
@@ -443,7 +443,24 @@ fn arguments(program: &Program, op: &PassOp, number: impl Fn(&Operand) -> Arg) -
                     ("groups", Arg::Int(conv.groups)),
                 ]);
             }
-            args.set("padding", pair([0; 2]));
+            if let OpKind::Pool(Pool {
+                window,
+                adaptive: false,
+                ..
+            }) = &program[*id].kind
+            {
+                let stated = [
+                    ("kernel_size", window.size),
+                    ("stride", window.stride),
+                    ("padding", [0; 2]),
+                ];
+                for (name, sizes) in stated {
+                    match args.get(name) {
+                        Arg::None => args.push(name, pair(sizes)),
+                        _ => args.set(name, pair(sizes)),
+                    }
+                }
+            }
             args
         }
         TileOp::View(sizes) => Args::positional([("self", next()), ("size", ints(sizes))]),

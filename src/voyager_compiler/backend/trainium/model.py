@@ -492,10 +492,12 @@ class TrainiumModel(RuntimeModel):
         both on the same partitions."""
         return self.config.partitions
 
-    def host_copy_cost(self, node):
+    def host_copy_cost(self, node, kernel_result):
         """What host op ``node`` costs as the host program's moves are
         priced in ``predicted.json`` (``cost.host``, ``host_copy_moves``):
-        their time at TensorE's clock, and the bytes they move."""
+        their time at TensorE's clock, and the bytes they move.
+        ``kernel_result`` is not read: every piece of a cat is copied, a
+        kernel's too."""
         moves = host_copy_moves(self, node)
         seconds = sum(move["s"] for move in moves)
         return Cost(

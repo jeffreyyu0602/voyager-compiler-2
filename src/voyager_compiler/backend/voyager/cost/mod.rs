@@ -335,8 +335,11 @@ fn peaks(phase: &Phase, plan: &Plan, layout: &Layout, bank: i64) -> [f64; 2] {
     // when their double-buffered neighbours advance to the second region.
     let mut first = phase.floor;
     let mut second = phase.floor;
-    // The array and the sparse unit both read the weight.
-    let shared = |group: &&Vec<BufferId>| group.len() > 1 || phase.sparse_drain > 0.;
+    // The array and the sparse unit both read the weight, and a pool may write
+    // the tile it reads.
+    let shared = |group: &&Vec<BufferId>| {
+        group.len() > 1 || phase.sparse_drain > 0. || phase.words[group[0]] > phase.floor
+    };
     for group in layout.groups.iter().filter(shared) {
         let mut offset = 0;
         let mut loads = [0.; 2];

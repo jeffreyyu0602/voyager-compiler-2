@@ -217,11 +217,16 @@ pub fn vector_phases(
         let elements = elements.unwrap_or(0);
         let input = reads.first().map_or(dst, |&(i, _)| i);
         let fetch = ceil(elements * taps.size.iter().product::<i64>(), h.lanes) * beats(input);
+        let written = ceil(elements, h.lanes) as f64 * record(dst);
         let mut words = vec![0.; plan.buffers.len()];
         words[input] = fetch as f64;
-        words[dst] += ceil(elements, h.lanes) as f64 * record(dst);
-        let switches = pool_switches(&sizes, bits(input), &taps, channels_last, h);
-        phases.push(Phase::new(fetch + switches, runs, words));
+        words[dst] += written;
+        let own = fetch + pool_switches(&sizes, bits(input), &taps, channels_last, h);
+        // The fetch and the write have ports of their own, also on one buffer.
+        phases.push(Phase {
+            floor: written.max(own as f64),
+            ..Phase::new(own, runs, words)
+        });
         return;
     }
     let parts = || reads.iter().map(|(_, part)| part).chain(&writes);

@@ -1242,6 +1242,80 @@ def presented_window(extents, window, squeezed, shape) -> Optional[list]:
     return dims
 
 
+def stored_pieces(cat: Node, storage_of) -> Optional[list]:
+    """Where can each piece of ``cat`` be computed straight into the joined
+    value's buffer?
+
+    Args:
+        cat: The ``cat``.
+        storage_of: The node whose storage a piece names when a kernel
+            computes it, else ``None``.
+
+    Returns:
+        ``(window, storage)`` per piece: its ``(offsets, sizes, strides)`` in
+        the joined value, and the storage that can be that window, ``None``
+        for a piece the CPU copies in.  ``None`` for a cat the CPU joins
+        whole: its pieces are of several dtypes or ranks.
+    """
+    pieces = cat.args[0]
+    shape = list(cat.value.shape)
+    dim = get_arg_value(cat, 1, "dim", 0) % len(shape)
+    if (
+        any(piece.value.dim() != len(shape) for piece in pieces)
+        or any(piece.value.dtype != cat.value.dtype for piece in pieces)
+        or len({piece.meta.get("dtype") for piece in pieces}) != 1
+    ):
+        return None
+    placed, start = [], 0
+    for piece in pieces:
+        sizes = list(piece.value.shape)
+        offsets = [0] * len(shape)
+        offsets[dim] = start
+        start += sizes[dim]
+        window = (offsets, sizes, [1] * len(shape))
+        storage = storage_of(piece)
+        # A storage is one window: a second piece of it is a copy.
+        if any(storage is other for _, other in placed) or (
+            storage is not None
+            and not _fits_window(storage, cat, shape, window)
+        ):
+            storage = None
+        placed.append((window, storage))
+    return placed
+
+
+def _fits_window(storage: Node, cat: Node, extents, window) -> bool:
+    """Whether ``storage`` and each view of it still name one window of a
+    buffer of ``extents`` when ``storage`` is its ``window``
+    (``presented_window``).  A view of a slice of it must keep the slice's
+    dims, but for those of one element.  A store into ``storage`` behind
+    ``cat`` would change the joined value too, so it does not fit."""
+
+    def long_dims(node):
+        return [size for size in node.value.shape if size > 1]
+
+    whole = storage.value.numel()
+    names = [storage]
+    for name in names:
+        if name.value.numel() == whole:
+            shape = list(name.value.shape)
+            if presented_window(extents, window, (), shape) is None:
+                return False
+        elif is_nop(name) and long_dims(name) != long_dims(name.args[0]):
+            return False
+        for user in name.users:
+            in_loop = user.target is _WHILE_LOOP
+            stores = in_loop or store_destination(user) is name
+            for result in user.users if in_loop else (user,):
+                if viewed_buffer(result) is name:
+                    if stores and user > cat:
+                        return False
+                elif not (is_window(result) and result.args[0] is name):
+                    continue
+                names.append(result)
+    return True
+
+
 def window_step(node):
     """How many elements apart along its dim does the window ``node``
     (``is_window``) read?  1 for a contiguous run."""

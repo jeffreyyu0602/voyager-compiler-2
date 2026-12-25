@@ -28,6 +28,7 @@ from fusion_record import (
     MATRIX_OPS,
     TAIL,
     assert_pattern,
+    grouping,
     kernel_of,
     ops_of_kind,
 )
@@ -38,6 +39,7 @@ from pattern_templates import (
     Case,
     Conv,
     Gemm,
+    Linears,
     Pointwise,
     accelerator,
     bf16,
@@ -96,6 +98,8 @@ CACHE_SLOTS = 4
 WRITTEN_SLOT = 1
 SECOND_SCALE = 4.0
 KEPT_ROWS = slice(16, 48)
+# The pieces of a cat several kernels read, each [1, TOKENS, PIECE_WIDTH].
+PIECES, PIECE_WIDTH = 4, 960
 
 
 def rotary(q, x, cos, sin):
@@ -230,6 +234,36 @@ def test_layout_op(case, tmp_path):
     store, or are windows and pieces of dense buffers; what the iteration
     space cannot represent is refused."""
     assert_pattern(case.run(tmp_path), **case.expect)
+
+
+def joined_and_normed(q, linears, *pieces):
+    """Scaled pieces joined for three readers: the norm's statistic, the
+    normed value and the residual."""
+    joined = torch.cat([piece * 30.98 for piece in pieces], 1)
+    scale = torch.rsqrt(joined.pow(2).mean(-1, keepdim=True) + 1e-5)
+    normed = joined * scale
+    return joined + linears[0](normed)
+
+
+def test_a_cats_reader_merges_with_the_kernels_of_its_pieces(tmp_path):
+    """R5.5: two kernels: the statistic with the cat and all four pieces, and
+    the linear with the normed value and the residual. With one piece alone
+    the statistic's kernel moves more DRAM than apart, as it stores the whole
+    cat for the other readers; with two it moves no more, and each further
+    one saves DRAM."""
+    case = Case(
+        "R5.5: a cat's reader and the kernels of its pieces",
+        lambda: Linears([(PIECE_WIDTH, PIECE_WIDTH)], joined_and_normed),
+        lambda: tuple(bf16(1, TOKENS, PIECE_WIDTH) for _ in range(PIECES)),
+    )
+    run = case.run(tmp_path)
+    assert_pattern(run, merged=None)
+    assert grouping(run) == [
+        # The pieces and the statistic, joined by the cat.
+        ["mul", "mul_1", "mul_2", "mul_3", "pow_1", "mean", "add"],
+        # The normed value, the linear and the residual.
+        ["mul_4", "linears_0", "add_1"],
+    ]
 
 
 def test_head_split_on_a_projection_cut_along_heads_and_k(tmp_path):
