@@ -56,12 +56,17 @@ impl Classes {
             .collect();
         for (&arg, &out) in l.args.iter().zip(&l.block.yields) {
             let constant = |s: &Slot| !l.args.contains(s) && !defs.contains_key(s);
-            let increments = |s| matches!(defs.get(&s),Some(Expr::Binary(0,a,b)) if (*a==arg && constant(b)) || (*b==arg && constant(a)));
+            let increments = |s| match defs.get(&s) {
+                Some(Expr::Of(Arithmetic::Add, [a, b, _])) => {
+                    (*a == arg && constant(b)) || (*b == arg && constant(a))
+                }
+                _ => false,
+            };
             if arg == out || increments(out) {
                 continue;
             }
             match defs.get(&out) {
-                Some(Expr::Select(_, x, y))
+                Some(Expr::Of(Arithmetic::Select, [_, x, y]))
                     if (*y == arg && increments(*x)) || (*x == arg && increments(*y)) => {}
                 _ => return None,
             }

@@ -120,11 +120,15 @@ impl Space {
     /// last op, up to the value which that op reads.
     pub fn keep_rows_whole(&mut self, draft: &Draft, value: ValueId) {
         let program = &draft.program;
-        if program.inputs.contains(&value) {
+        if program.main().inputs.contains(&value) {
             return;
         }
         let last = self.lengths.len() - 1;
-        let made = program.order.last().map(|&op| &program[op].results[..]);
+        let made = program
+            .main()
+            .order
+            .last()
+            .map(|&op| &program[op].results[..]);
         for (value, entries) in self.follows.iter_mut().enumerate() {
             if made.is_some_and(|made| made.contains(&value)) {
                 continue;
@@ -336,7 +340,7 @@ impl<'a> Follower<'a> {
     /// The ops without loops, first those a product is computed from.
     fn left(&self) -> Vec<OpId> {
         let program = &self.draft.program;
-        let ops = program.order.iter().copied();
+        let ops = program.main().order.iter().copied();
         let mut left: Vec<OpId> = ops.filter(|op| !self.done.contains(op)).collect();
         if let Some(product) = self.product {
             let front = self.draft.made_from(program[product].operands().collect());
@@ -706,7 +710,7 @@ impl<'a> Follower<'a> {
     fn hold_reductions(&mut self) {
         let program = &self.draft.program;
         let mut held = vec![];
-        for (at, &op) in program.order.iter().enumerate() {
+        for (at, &op) in program.main().order.iter().enumerate() {
             let Some((dims, _)) = program.reduces(op) else {
                 continue;
             };
@@ -726,7 +730,7 @@ impl<'a> Follower<'a> {
             };
             let mut reduced = program[op].results.clone();
             let mut meets = false;
-            for &reader in &program.order[at + 1..] {
+            for &reader in &program.main().order[at + 1..] {
                 if program[reader].operands().any(|v| reduced.contains(&v)) {
                     let mut beside = program[reader].operands().filter(|v| !reduced.contains(v));
                     meets |= beside.any(steps);
@@ -764,7 +768,7 @@ impl<'a> Follower<'a> {
                 }
             }
         }
-        for &op in &program.order {
+        for &op in &program.main().order {
             if program.is_view(op) {
                 continue;
             }
@@ -789,7 +793,7 @@ impl<'a> Follower<'a> {
                 }
             }
         }
-        for &op in &program.order {
+        for &op in &program.main().order {
             let OpKind::Cat { dim } = program[op].kind else {
                 continue;
             };
@@ -870,14 +874,19 @@ pub fn anchor(draft: &Draft) -> Result<ValueId, Refusal> {
     let program = &draft.program;
     let product = |op: &OpId| matches!(program[*op].kind, OpKind::Gemm(_) | OpKind::Conv(_));
     let dequantize = |op: &OpId| matches!(program[*op].kind, OpKind::Dequantize(_));
-    let first = program.order.iter().copied().find(|op| !dequantize(op));
+    let first = program
+        .main()
+        .order
+        .iter()
+        .copied()
+        .find(|op| !dequantize(op));
     let first = first.filter(|&op| {
         matches!(
             program[op].kind,
             OpKind::Norm { .. } | OpKind::Softmax { .. } | OpKind::Pool(_)
         )
     });
-    let strong = program.order.iter().copied().find(product).or(first);
+    let strong = program.main().order.iter().copied().find(product).or(first);
     let ends = ends(draft, strong);
     let size = |v: ValueId| (program.values[v].elements(), program.shape(v).len());
     if let Some(strong) = strong {
@@ -908,7 +917,7 @@ fn ends(draft: &Draft, strong: Option<OpId>) -> Vec<ValueId> {
     let elements = |v: ValueId| program.values[v].elements();
     let mut reduced: Vec<ValueId> = vec![];
     let mut ends: Vec<ValueId> = vec![];
-    for &op in &program.order {
+    for &op in &program.main().order {
         let results = &program[op].results;
         let reduces = matches!(program[op].kind, OpKind::Reduce { .. } | OpKind::Pool(_));
         if reduces && Some(op) != strong {
@@ -1014,12 +1023,12 @@ fn in_front_of_moves(draft: &Draft, end: ValueId) -> ValueId {
 fn spreads(program: &Program, value: ValueId, end: ValueId) -> bool {
     let mut parts: Vec<Option<Parts>> = vec![None; program.values.len()];
     parts[value] = Some(parts_of(program.shape(value)));
-    for &op in &program.order {
+    for &op in &program.main().order {
         let kind = &program[op].kind;
         // Of these only the input goes on: a scale or bias is read by dims of
         // its own.
         let carriers = match kind {
-            OpKind::Norm { .. } | OpKind::Quantize | OpKind::Dequantize(_) => 1,
+            OpKind::Norm { .. } | OpKind::Quantize(_) | OpKind::Dequantize(_) => 1,
             _ => usize::MAX,
         };
         let Some((source, held)) = program[op]
@@ -1085,7 +1094,7 @@ impl Limits {
     pub fn of_vector(draft: &Draft, space: &Space, loads: &[Load], lanes: i64) -> Self {
         let program = &draft.program;
         let moved = |op: &OpId| loads.iter().any(|load| load.ops.contains(op));
-        let ops = || program.order.iter().copied().filter(|op| !moved(op));
+        let ops = || program.main().order.iter().copied().filter(|op| !moved(op));
         let mut multiples = space.multiples(draft, loads);
         for op in ops() {
             let results = program[op].results.iter().copied();
@@ -1372,11 +1381,11 @@ impl Space {
             OpKind::Pool(_) => place == 0,
             _ => matches!(program[op].kind, OpKind::Conv(_)),
         };
-        let mut ops = program.order.iter().copied().enumerate();
+        let mut ops = program.main().order.iter().copied().enumerate();
         let window = ops.find(|&(place, op)| slides(place, op));
         let slid = window.and_then(|(_, op)| program.source(op));
         let mut slid: Vec<ValueId> = slid.into_iter().collect();
-        for &op in program.order.iter().rev() {
+        for &op in program.main().order.iter().rev() {
             // An op with several results is not looked through.
             if matches!(program[op].results[..], [one] if slid.contains(&one)) {
                 slid.extend(program[op].operands());

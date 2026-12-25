@@ -12,7 +12,6 @@ import torch
 
 from voyager_compiler import _native
 from voyager_compiler.backend.hooks import Backend
-from voyager_compiler.codegen.bufferize import SHARED_BUILDERS, BuilderRule
 from voyager_compiler.codegen.node_info import (
     csr_quantize_node,
     is_data_move,
@@ -37,7 +36,6 @@ from .adapter import (
     reduction_width,
     unit_of,
 )
-from .bufferize import build_quantize_mx_outlier, build_sparse_gemm
 from .decompositions import (
     DECOMPOSITIONS,
     read_repeats_on_padded_rows,
@@ -174,22 +172,6 @@ class VoyagerModel(RuntimeModel):
         return Attention(self.backend, node, acc_dtype, bool_mask, read_extents)
 
 
-# A GEMM whose activation carries an outlier CSR: its pass list on the
-# shared loop, plus the per-step gather of the row tile's blocks.
-SPARSE_GEMM_RULE = BuilderRule(
-    "sparse_gemm",
-    lambda node, anchor: anchor.kwargs.get("A_indptr") is not None,
-    build_sparse_gemm,
-)
-# An outlier quantize: its pass list on the shared loop, plus the packed CSR
-# store.
-QUANTIZE_MX_OUTLIER_RULE = BuilderRule(
-    "quantize_mx_outlier",
-    lambda node, anchor: csr_quantize_node(node) is not None,
-    build_quantize_mx_outlier,
-)
-
-
 def runtime_model(config):
     """The runtime model the tile search fits and prices a Voyager
     accelerator's tilings with: a ``VoyagerModel``.
@@ -202,9 +184,7 @@ def runtime_model(config):
 
 def backend(config):
     """The FX hooks for this accelerator."""
-    *leading, catch_all = SHARED_BUILDERS
     return Backend(
-        (SPARSE_GEMM_RULE, *leading, QUANTIZE_MX_OUTLIER_RULE, catch_all),
         functools.partial(unit_of, config=config),
         emit,
         fusion_groups=functools.partial(fusion_groups, config=config),

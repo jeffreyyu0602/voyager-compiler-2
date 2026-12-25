@@ -73,7 +73,7 @@ impl Part {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Buffer {
     pub part: Part,
     pub bytes: i64,
@@ -104,7 +104,7 @@ pub struct Step<'a> {
 }
 
 /// What a tile of an attention costs. Half cycles count.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Cost {
     pub cycles: f64,
     pub dram_bytes: i64,

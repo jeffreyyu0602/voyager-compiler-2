@@ -61,7 +61,7 @@ impl Links {
         let program = &draft.program;
         let count = program.values.len();
         let by_load = |op: &OpId| loads.iter().any(|load| load.ops.contains(op));
-        let order = program.order.iter().copied();
+        let order = program.main().order.iter().copied();
         let computed: Vec<OpId> = match matrix {
             Some(matrix) => matrix.computed(),
             None => order.filter(|op| !by_load(op)).collect(),
@@ -76,7 +76,7 @@ impl Links {
             computed,
         };
         let computed = |op: &&OpId| links.computed.contains(op);
-        for &op in program.order.iter().filter(computed) {
+        for &op in program.main().order.iter().filter(computed) {
             let product = matrix.filter(|matrix| matrix.op == op);
             let taken = product.iter().flat_map(|matrix| &matrix.operands);
             let taken = taken.map(|operand| operand.value);
@@ -92,7 +92,7 @@ impl Links {
             }
         }
         let landed = loads.iter().map(|load| load.value);
-        for value in program.inputs.iter().copied().chain(landed) {
+        for value in program.main().inputs.iter().copied().chain(landed) {
             links.loaded[value] = true;
         }
         links
@@ -1573,7 +1573,7 @@ impl<'a> Assembler<'a> {
         if slice.is_some() {
             holder = self.links.sources[holder];
         }
-        if program.inputs.contains(&holder) {
+        if program.main().inputs.contains(&holder) {
             return Err(Refusal::unbuilt(format!(
                 "{} renames the tile of kernel input {}; storing a result from an input's tile is not built",
                 self.name(value),

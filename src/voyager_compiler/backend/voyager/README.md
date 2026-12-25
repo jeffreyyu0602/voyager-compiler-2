@@ -92,32 +92,44 @@ pass of its own or behind a product.
 - The answer holds the winning plan with its cycles and DRAM bytes, and each
   refusal with the number of tiles it was met on.
 
-### After bufferization
+### After fusion
 
-The [FX adapter](adapter.py) extracts the bufferized graph once. It passes
-regions, operands, tensor views, shared allocations, hardware settings and
-output options to `_native.compile_program`. The [entry point](lib.rs)
-releases the GIL for the entire native call.
+The [adapter](adapter.py) hands the grouped graph over once, to
+`_native.compile_program`. It is read into the same [`Program`](program.rs)
+that the search reads a kernel into: ops and values, and bodies, which are the
+steps of a loop, the sides of a branch or the ops of a pass. A kernel brings
+the plan its search picked. The [entry point](lib.rs) releases the GIL for all
+steps below. From step 3 on, a step reads the program and keeps what it adds,
+such as addresses or waits, to itself.
 
-1. [Memory planning](memory.rs) assigns DRAM addresses and scratchpad slots.
+1. [Bufferization](bufferize/mod.rs) turns every kernel into the
+   [loop nest](bufferize/kernel.rs) its plan asks for: buffers, copies and
+   passes. [Flash attention](bufferize/attention.rs) has a nest of its own.
+   Then each result is written
+   [where the program keeps it](bufferize/in_place.rs), so a view is an address
+   and no copy.
+2. [The printer](print.rs) writes the program to `bufferized_pre_sync.log`.
+3. [Memory planning](memory.rs) assigns DRAM addresses and scratchpad slots.
    Inputs and weights shared across programs keep their addresses.
-2. [Synchronization](sync.rs) inserts counter posts and waits. Transfers
+4. [Synchronization](sync.rs) inserts counter posts and waits. Transfers
    through shared DRAM views use the overlapping address ranges to decide
    which additional waits are needed.
-3. [Code generation](codegen.rs) builds the in-memory Voyager protobuf.
+5. [Code generation](codegen.rs) builds the in-memory Voyager protobuf.
    [The verifier](verify.rs) follows scalar control flow, checks counter
    thresholds and tests overlapping reads and writes. A tensor predicate
    keeps both paths live through the rest of the loop.
-4. With `--report`, the [estimator](estimator/mod.rs) schedules that same
+6. With `--report`, the [estimator](estimator/mod.rs) schedules that same
    program. It uses the winning dispatch costs and optional measurements
    from `--calib_in`. [Reporting](report/mod.rs) writes the Excel workbook
    and Perfetto trace directly from the schedule.
-5. Rust writes `model.txt` and `layers.txt` and returns the serialized model,
+7. Rust writes `model.txt` and `layers.txt` and returns the serialized model,
    allocation metadata and optional schedule summary.
 
-FX construction, diagnostic graph printing and optional numerical evaluation
-remain in Python. Tensor dumps use the materialized FX values. Schedule
-verification needs only scalar values and addresses.
+**Numerics.** The compiled program runs on real tensors for `--debug`, for a
+call of the compiled module and for the tensor dumps. [Rust](run.rs) walks the
+loops and copies the tiles, and [PyTorch](interpreter.py) computes each pass.
+`--debug` runs each kernel alone on its reference operands, then the whole
+program.
 
 ### Files
 
@@ -129,11 +141,11 @@ backend/voyager/
 ├── Cargo.lock
 ├── build.rs            # Generate Rust bindings from voyager_ir.proto
 ├── config.py           # Hooks into the shared FX driver
-├── adapter.py          # Extract FX inputs and apply the winning plan
+├── adapter.py          # Hand kernels and the grouped graph to Rust
+├── interpreter.py      # Compute the passes of a program that runs
 ├── decompositions.py   # Rewrite FX operations before fusion
-├── bufferize/          # Build sparse kernels on FX
 ├── lib.rs              # PyO3 entry points
-├── program.rs          # Ops, values and kernels
+├── program.rs          # Ops, values and bodies of a kernel or a model
 ├── hardware.rs         # What the build can do: capacities, dtypes, rates
 ├── plan.rs             # Plan, Buffer, DmaCopy and Pass
 ├── refusal.rs          # Why a kernel or a tile has no plan
@@ -163,6 +175,16 @@ backend/voyager/
 │   ├── traffic.rs      # DMA transfers and bytes
 │   ├── timing.rs       # The timeline of copies and passes
 │   └── attention.rs    # Price flash attention
+├── bufferize/
+│   ├── mod.rs          # Turn every kernel into its loop nest
+│   ├── kernel.rs       # The nest of a kernel: buffers, loop, copies
+│   ├── attention.rs    # The nest of a flash attention
+│   ├── sparse.rs       # Pack a sparse matrix, look its blocks up
+│   ├── index.rs        # The arithmetic on a loop's indices
+│   ├── in_place.rs     # Write a result where the program keeps it
+│   └── names.rs        # Name the ops
+├── run.rs              # Run a program on tensors
+├── print.rs            # Print a program with its loop nests
 ├── memory.rs           # Assign storage
 ├── sync.rs             # Insert waits and posts
 ├── verify.rs           # Verify waits and memory hazards

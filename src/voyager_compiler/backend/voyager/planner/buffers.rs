@@ -5,7 +5,6 @@ use super::matrix::Role;
 use super::passes::{sizes_of, Assembly, Kept, Links, Run, RunId};
 use super::rewrites::Stored;
 use super::sparse::Packer;
-use super::spelling::Sizes;
 use super::units::tuple;
 use super::Way;
 use crate::plan::*;
@@ -61,8 +60,6 @@ pub struct Storage {
     /// The output tiles, in the order of the results, then the scratch tiles.
     outputs: Vec<BufferId>,
     pub scratch: Vec<BufferId>,
-    /// By pass.
-    pub sizes: Recycled<Sizes>,
 }
 
 pub struct Keeper<'a> {
@@ -164,6 +161,7 @@ impl<'a> Keeper<'a> {
             self.buffer_of(kept).ok_or_else(missing)
         };
         self.plan.sparse = Some(Sparse {
+            rows_per_block: tiles.blocks.rows,
             entries_per_block: tiles.blocks.entries,
             blocks_per_tile: tiles.blocks.count,
             fill: tiles.fill,
@@ -298,20 +296,27 @@ impl<'a> Keeper<'a> {
         for piece in self.way.draft.program[cat].operands() {
             let (moves, tile) = self.copy(piece)?;
             for dim in moves.landed.unwrap_or(tile).iter() {
-                let mut inwards = dim.loops.iter().rev();
-                let inner = inwards.find(|&p| steps(p) > 1);
-                let Some(inner) = inner.filter(|_| !dim.stretched) else {
+                let mut outwards = dim.loops.iter().rev().filter(|&p| steps(p) > 1);
+                let Some(inner) = outwards.next().filter(|_| !dim.stretched) else {
                     continue;
                 };
                 if dim.wrap.is_some() || steps(inner) % dim.hold != 0 {
                     return Ok(None);
                 }
+                // A block that stays for a whole loop is moved by the next one.
+                let moved_by = match steps(inner) == dim.hold {
+                    true => outwards.next().map(|outer| (outer, 1)),
+                    false => Some((inner, dim.hold)),
+                };
+                let Some((inner, own)) = moved_by else {
+                    continue;
+                };
                 block = match block {
                     Some((position, hold)) if position > inner => Some((position, hold)),
                     Some((position, hold)) if position == inner => {
-                        Some((position, crate::hardware::gcd(hold, dim.hold)))
+                        Some((position, crate::hardware::gcd(hold, own)))
                     }
-                    _ => Some((inner, dim.hold)),
+                    _ => Some((inner, own)),
                 };
             }
         }
@@ -336,7 +341,7 @@ impl<'a> Keeper<'a> {
     fn copy(&self, value: ValueId) -> Result<(Moves, Tile), Refusal> {
         let tile = self.tile(value)?;
         let program = &self.way.draft.program;
-        let pooled = |_: &_| program.source(program.order[0]) == Some(value);
+        let pooled = |_: &_| program.source(program.main().order[0]) == Some(value);
         if let Some(pool) = self.way.pool.filter(pooled) {
             return self.way.pool_copy(&pool, value, tile);
         }
@@ -355,7 +360,12 @@ impl<'a> Keeper<'a> {
         let draft = &self.way.draft;
         let first = draft.first_read(input);
         let tensor = draft.piece(first).map_or(first, |piece| piece.of);
-        let place = draft.program.inputs.iter().position(|&v| v == tensor);
+        let place = draft
+            .program
+            .main()
+            .inputs
+            .iter()
+            .position(|&v| v == tensor);
         let stem = match input == value {
             true => Stem::Value(value),
             false => Stem::For(first, value),
@@ -380,7 +390,7 @@ impl<'a> Keeper<'a> {
         let draft = &self.way.draft;
         // The first tile that cannot be made tells the refusal: an input's, a
         // result's, then that of what a load lands.
-        for &input in &draft.program.inputs {
+        for &input in &draft.program.main().inputs {
             if self.at.lives[input].stop > 0 {
                 self.tile(input)?;
             }
@@ -390,7 +400,7 @@ impl<'a> Keeper<'a> {
                 self.tile(result.value)?;
             }
         }
-        for &input in &draft.program.inputs {
+        for &input in &draft.program.main().inputs {
             let loads = self.way.loads.iter().filter(|load| load.input == input);
             for value in std::iter::once(input).chain(loads.map(|load| load.value)) {
                 self.keep_operands(value)?;
@@ -487,7 +497,7 @@ impl<'a> Keeper<'a> {
             .way
             .draft
             .program
-            .shape(self.way.draft.program.inputs[copy.tensor]);
+            .shape(self.way.draft.program.main().inputs[copy.tensor]);
         let sizes = tile.iter().map(|dim| dim.size);
         let whole = copy.moves == Moves::default() && sizes.eq(shape.iter().copied());
         let same = |(id, buffer): (BufferId, &Buffer)| {
@@ -523,7 +533,7 @@ impl<'a> Keeper<'a> {
         for whole in 0..self.plan.buffers.len() {
             let buffer = &self.plan.buffers[whole];
             let Some(load) = buffer.load else { continue };
-            let shape = program.shape(program.inputs[load.tensor]);
+            let shape = program.shape(program.main().inputs[load.tensor]);
             let sizes = buffer.tile.iter().map(|dim| dim.size);
             let read = |life: &Life| life.buffer == Some(whole);
             if load.moves != Moves::default()
@@ -763,6 +773,7 @@ impl<'a> Keeper<'a> {
     pub fn is_free_name(&self, name: &Name) -> bool {
         let program = &self.way.draft.program;
         let mut inputs = program
+            .main()
             .inputs
             .iter()
             .map(|&input| &program.values[input].name);

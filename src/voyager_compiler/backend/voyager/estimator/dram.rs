@@ -8,66 +8,24 @@ use std::{
 };
 use tempfile::TempDir;
 
-fn strides(shape: &[i64]) -> Vec<i64> {
-    let mut s = vec![1; shape.len()];
-    for i in (1..s.len()).rev() {
-        s[i - 1] = s[i] * shape[i]
-    }
-    s
-}
+/// How a tile lies in its tensor (`program::View`), its starts as slots.
 #[derive(Default)]
 pub struct View {
     offsets: Vec<(Slot, i64)>,
     strides: Vec<i64>,
 }
 impl Link<'_> {
-    pub(super) fn view(&mut self, id: Id) -> Result<View, String> {
-        let i = self.g.origin(id);
-        let n = &self.g.nodes[i];
-        let Some(source) = self.g.alias(i) else {
-            return Ok(View {
-                offsets: vec![],
-                strides: strides(n.dims()),
-            });
-        };
-        let mut v = self.view(source)?;
-        if n.target == "voyager::subview" {
-            let mut out = Vec::new();
-            for (j, &stride) in v.strides.iter().enumerate() {
-                let offset = self.value(&self.g.scalar(&n.arg(1).items()[j])?)?;
-                v.offsets.push((offset, stride));
-                if !n.arg(4).items().iter().any(|s| s.int() == Some(j as i64)) {
-                    out.push(stride * n.arg(3).items()[j].int().ok_or("nonconstant view stride")?);
-                }
-            }
-            v.strides = out;
-        } else if self.g.nodes[source].dims() != n.dims() {
-            let src = self.g.nodes[source].dims();
-            let large = |s: &&i64| **s != 1;
-            if src.iter().filter(large).eq(n.dims().iter().filter(large)) {
-                let mut seq = v
-                    .strides
-                    .iter()
-                    .zip(src)
-                    .filter_map(|(&s, &d)| (d != 1).then_some(s));
-                v.strides = n
-                    .dims()
-                    .iter()
-                    .map(|&d| if d == 1 { 0 } else { seq.next().unwrap() })
-                    .collect()
-            } else {
-                if src
-                    .iter()
-                    .zip(&v.strides)
-                    .zip(strides(src))
-                    .any(|((&d, &s), r)| d != 1 && r != s)
-                {
-                    return Err(format!("{} reshapes a non-contiguous DRAM view", n.name));
-                }
-                v.strides = strides(n.dims())
-            }
-        }
-        Ok(v)
+    pub(super) fn view(&mut self, value: ValueId) -> Result<View, String> {
+        let view = self.program.view(value)?;
+        let starts = view.starts.iter();
+        let offsets = starts.map(|(start, stride)| {
+            let start = self.value(&self.program.scalar(start)?)?;
+            Ok((start, *stride))
+        });
+        Ok(View {
+            offsets: offsets.collect::<Result<_, String>>()?,
+            strides: view.strides,
+        })
     }
 }
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -223,17 +181,11 @@ impl Dram {
     }
     pub fn price(
         &mut self,
-        g: &Graph,
+        address: i64,
         t: &Transfer,
         v: &[Scalar],
         freq: f64,
     ) -> Result<Price, String> {
-        let root = t.root;
-        let address = match g.memory[root] {
-            Some(m) => m.start,
-            None if g.nodes[root].elements() == 1 => 0,
-            None => return Err(format!("{} has no DRAM address", g.nodes[root].name)),
-        };
         let mut runs = t.runs(v)?;
         let bits = t.bits;
         let period = 8 * self.config[0] as i64;

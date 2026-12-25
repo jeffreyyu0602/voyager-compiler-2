@@ -1,268 +1,19 @@
-//! The bufferized FX input is immutable. All five stages use the same node IDs.
-//! The only executable representation emitted by the backend is voyager_ir.proto.
-use crate::memory::Allocation;
-use crate::program::{Arg, ValueId as Id};
-use pyo3::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+//! Writes a program with loop nests as the messages of voyager_ir.proto, the
+//! only form that runs, and as `model.txt`.
+use crate::memory::{Allocation, MemoryPlan};
+use crate::program::{Arg, BodyId, Cut, Dtype, Memory, Op, OpId, OpKind};
+use crate::program::{Pass, Program, Source, ValueId, CODE_TABLES};
+use crate::sync::Schedule;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub mod pb {
     include!(concat!(env!("OUT_DIR"), "/voyager.rs"));
 }
 
-#[derive(FromPyObject)]
-pub enum Mapping {
-    Matrix {
-        order: Vec<Vec<i64>>,
-        blocks: Vec<Vec<i64>>,
-    },
-    Vector {
-        tile: Vec<i64>,
-        grid: Vec<i64>,
-    },
-}
-
-#[derive(FromPyObject)]
-pub struct Node {
-    pub name: String,
-    pub target: String,
-    pub inputs: Vec<Id>,
-    pub args: Vec<Arg>,
-    pub kwargs: BTreeMap<String, Arg>,
-    pub children: Vec<usize>,
-    pub scratch: indexmap::IndexMap<String, Id>,
-    pub scope: Option<String>,
-    pub scope_key: String,
-    pub group: Option<usize>,
-    pub key: String,
-    pub anchor: String,
-    pub kv: bool,
-    pub arithmetic: bool,
-    pub kernel: bool,
-    pub bank: Option<i64>,
-    pub position: i64,
-    pub held: Option<(i64, i64)>,
-    pub shape: Option<Vec<i64>>,
-    pub dtype: String,
-    #[pyo3(default)]
-    pub logical: String,
-    #[pyo3(default)]
-    pub outputs: Vec<Vec<i64>>,
-    pub bits: i64,
-    pub space: String,
-    pub scalar: Arg,
-    pub scalar_type: i32,
-    pub storage: u64,
-    pub offset: i64,
-    pub stride: Vec<i64>,
-    pub result: String,
-    pub components: Vec<i32>,
-    pub whole: bool,
-    pub nop: bool,
-    pub view: bool,
-    pub store: Option<Id>,
-    pub compute: bool,
-    pub cpu_scalar: bool,
-    pub operator: bool,
-    pub product: bool,
-    pub extents: Vec<[i64; 3]>,
-    pub units: Vec<String>,
-    pub price: Option<crate::plan::Price>,
-    pub slots: i64,
-    pub mapping: Option<Mapping>,
-    pub fill: Option<f64>,
-}
-impl Arg {
-    fn valid_before(&self, id: Id) -> bool {
-        match self {
-            Self::Value(i) => *i < id,
-            Self::List(args) => args.iter().all(|a| a.valid_before(id)),
-            _ => true,
-        }
-    }
-}
-impl Node {
-    pub fn arg(&self, i: usize) -> &Arg {
-        self.args.get(i).unwrap_or(&Arg::None)
-    }
-    pub fn kw(&self, k: &str) -> &Arg {
-        self.kwargs.get(k).unwrap_or(&Arg::None)
-    }
-    pub fn tensor(&self) -> bool {
-        self.result == "tensor"
-    }
-    pub fn dims(&self) -> &[i64] {
-        self.shape.as_deref().unwrap_or_default()
-    }
-    pub fn elements(&self) -> i64 {
-        self.dims().iter().product()
-    }
-    pub fn depth(&self) -> i64 {
-        if self.target == "voyager::alloc" {
-            self.kw("num_slots").int().unwrap_or(0)
-        } else {
-            0
-        }
-    }
-    /// How many tiles the buffer holds: one, or one per slot.
-    pub fn tiles(&self) -> i64 {
-        self.depth().max(1)
-    }
-    pub fn dma(&self) -> bool {
-        matches!(
-            &*self.target,
-            "voyager::async_load" | "voyager::async_store"
-        )
-    }
-    pub fn bindings(&self) -> impl Iterator<Item = &Arg> {
-        let (first, second) = match self.target.as_str() {
-            "loop" => (self.arg(0).items(), self.arg(1).items()),
-            "cond" => (self.arg(1).items(), &[][..]),
-            _ => (self.args.as_slice(), &[][..]),
-        };
-        first.iter().chain(second)
-    }
-}
-#[derive(FromPyObject)]
-pub struct Input {
-    pub nodes: Vec<Node>,
-    pub regions: Vec<Vec<Id>>,
-    pub used: HashSet<String>,
-    pub top: i64,
-}
-
-pub struct Graph {
-    pub input: Input,
-    pub root: Vec<Id>,
-    pub users: Vec<Vec<Id>>,
-    pub binding: Vec<Option<Arg>>,
-    pub memory: Vec<Option<Allocation>>,
-}
-impl std::ops::Deref for Graph {
-    type Target = Input;
-    fn deref(&self) -> &Input {
-        &self.input
-    }
-}
-impl Graph {
-    pub fn new(input: Input) -> Result<Self, String> {
-        let len = input.nodes.len();
-        if input.regions.is_empty() {
-            return Err("missing program region".into());
-        }
-        for (r, body) in input.regions.iter().enumerate() {
-            if body.is_empty() || body.iter().any(|&id| id >= len) {
-                return Err(format!("invalid nodes in program region {r}"));
-            }
-        }
-        let mut g = Self {
-            input,
-            root: (0..len).collect(),
-            users: vec![vec![]; len],
-            binding: vec![None; len],
-            memory: vec![None; len],
-        };
-        // IDs are assigned in execution order, including both branches.
-        for i in 0..len {
-            let n = &g.input.nodes[i];
-            let children = match n.target.as_str() {
-                "cond" => 2,
-                "loop" | "fused" | "with_scratch" => 1,
-                _ => 0,
-            };
-            if n.children.len() != children
-                || n.children
-                    .iter()
-                    .any(|&r| r >= g.regions.len() || g.regions[r][0] <= i)
-            {
-                return Err(format!("{} has invalid child regions", n.name));
-            }
-            if n.inputs.iter().chain(n.scratch.values()).any(|&j| j >= i)
-                || n.store.is_some_and(|j| j >= len)
-                || n.args
-                    .iter()
-                    .chain(n.kwargs.values())
-                    .any(|a| !a.valid_before(i))
-            {
-                return Err(format!("{} has an invalid node reference", n.name));
-            }
-            for &j in &n.inputs {
-                g.users[j].push(i)
-            }
-            if let Some(src) = g.alias(i) {
-                if g.nodes[src].tensor() {
-                    g.bind(i, src)?;
-                }
-            }
-            let n = &g.input.nodes[i];
-            for &r in &n.children {
-                let phs = g.input.regions[r]
-                    .iter()
-                    .filter(|&&i| g.input.nodes[i].target == "placeholder");
-                for (idx, (&ph, a)) in phs.zip(n.bindings()).enumerate() {
-                    if n.target != "loop" || idx >= n.arg(0).items().len() {
-                        g.binding[ph] = Some(a.clone());
-                    }
-                    if let Some(j) = a.id().filter(|&j| g.input.nodes[j].tensor()) {
-                        g.root[ph] = g.root[j];
-                    }
-                }
-                if n.target == "loop" {
-                    let out = &g.input.nodes[*g.input.regions[r].last().unwrap()];
-                    for (arg, y) in n.arg(0).items().iter().zip(out.arg(0).items()) {
-                        if let (Some(a), Some(b)) = (arg.id(), y.id()) {
-                            if g.input.nodes[a].tensor() {
-                                g.root[b] = g.root[a]
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(g)
-    }
-    fn bind(&mut self, id: Id, src: Id) -> Result<(), String> {
-        if self.root[id] != id && self.root[id] != self.root[src] {
-            return Err(format!(
-                "{} names two different buffers",
-                self.nodes[id].name
-            ));
-        }
-        self.root[id] = self.root[src];
-        Ok(())
-    }
-    pub fn alias(&self, i: Id) -> Option<Id> {
-        let n = &self.nodes[i];
-        if n.nop || n.target == "voyager::subview" {
-            return n.arg(0).id();
-        }
-        if n.target == "getitem" {
-            let src = n.arg(0).id()?;
-            return match self.nodes[src].target.as_str() {
-                "loop" => self.nodes[src]
-                    .arg(0)
-                    .items()
-                    .get(n.arg(1).int()? as usize)?
-                    .id(),
-                "cond" => Some(src),
-                _ => None,
-            };
-        }
-        n.store
-    }
-    pub fn results(&self, r: usize) -> &[Arg] {
-        let out = self.nodes[*self.regions[r].last().unwrap()].arg(0);
-        match out {
-            Arg::List(items) => items,
-            _ => std::slice::from_ref(out),
-        }
-    }
-}
-
 use pb::{
-    argument::ArgType as A, operation::OpType as Op, output::ResultType as Out,
-    scalar_value::Value as V, *,
+    argument::ArgType as A, operation::OpType, output::ResultType as Out, scalar_value::Value as V,
+    Memory as Place, *,
 };
-use std::collections::HashMap;
 
 impl ScalarValue {
     pub fn index(value: i64) -> Self {
@@ -305,7 +56,7 @@ impl From<TensorBoxRef> for Argument {
     }
 }
 impl Operation {
-    pub fn new(name: &str, op: Op) -> Self {
+    pub fn new(name: &str, op: OpType) -> Self {
         Self {
             name: name.into(),
             op_type: Some(op),
@@ -315,7 +66,7 @@ impl Operation {
     pub fn cpu(name: &str, target: &str, args: &[(&str, Argument)]) -> Self {
         Self::new(
             name,
-            Op::Prim(PrimOp {
+            OpType::Prim(PrimOp {
                 name: name.into(),
                 op: "cpu".into(),
                 target: target.into(),
@@ -335,302 +86,257 @@ impl Operation {
     }
 }
 
-impl Graph {
-    pub fn origin(&self, mut i: Id) -> Id {
-        while let Some(Arg::Value(j)) = &self.binding[i] {
-            i = *j
-        }
-        i
+/// The type a scalar has in the IR.
+fn scalar_type(dtype: &Dtype) -> i32 {
+    match dtype.name() {
+        "bool" => 1,
+        _ if dtype.is_float() => 5,
+        _ => 4,
     }
-    pub fn scalar(&self, a: &Arg) -> Result<ScalarValue, String> {
-        let value = match a {
-            Arg::Value(i) => {
-                let n = &self.nodes[*i];
-                if let Some(b) = &self.binding[*i] {
-                    return self.scalar(b);
+}
+
+impl Program {
+    /// The operand an alias renames, through any number of them.
+    fn behind_aliases(&self, mut value: ValueId) -> ValueId {
+        while let Some(maker) = self.maker(value).filter(|&op| self.is_alias(op)) {
+            match self[maker].operands().next() {
+                Some(source) => value = source,
+                None => break,
+            }
+        }
+        value
+    }
+
+    /// A number as the IR names it. One read from a tensor that the CPU keeps
+    /// has the tensor's name.
+    pub fn scalar(&self, arg: &Arg) -> Result<ScalarValue, String> {
+        let value = match arg {
+            Arg::Value(v) => {
+                let v = self.behind_aliases(*v);
+                if let Some(op) = self.maker(v).map(|op| &self[op]) {
+                    let source = op.operands().next();
+                    let kept = |&v: &ValueId| {
+                        let maker = self.maker(v);
+                        maker.is_some_and(|op| self.is_scalar_work(op))
+                    };
+                    if let (OpKind::ReadNumber, Some(tensor)) = (&op.kind, source.filter(kept)) {
+                        return self.scalar(&Arg::Value(tensor));
+                    }
                 }
-                if n.nop
-                    || (n.target == "aten::_local_scalar_dense"
-                        && n.arg(0)
-                            .id()
-                            .is_some_and(|j| self.nodes[self.origin(j)].cpu_scalar))
-                {
-                    return self.scalar(n.arg(0));
-                }
-                return Ok(ScalarValue::named(&n.name, n.scalar_type));
+                let value = &self.values[v];
+                let kind = scalar_type(&value.computed_as);
+                return Ok(ScalarValue::named(&value.name, kind));
             }
             Arg::Bool(x) => V::BoolValue(*x),
             Arg::Int(x) => V::IntValue(*x),
             Arg::Float(x) => V::FloatValue(*x),
             Arg::None => return Ok(ScalarValue::default()),
-            _ => return Err(format!("expected a scalar operand, got {a:?}")),
+            _ => return Err(format!("expected a scalar operand, got {arg:?}")),
         };
         Ok(ScalarValue {
             value: Some(value),
             r#type: 0,
         })
     }
-    fn tensor_box(&self, i: Id) -> TensorBox {
-        let n = &self.nodes[i];
-        let depth = n.depth();
-        let mem = self.memory[i];
-        TensorBox {
-            node: n.name.clone(),
-            dtype: n.dtype.clone(),
-            shape: n.dims()[usize::from(depth > 0)..].to_vec(),
-            memory: Some(Memory {
-                level: match &*n.space {
-                    "DRAM" => 4,
-                    "Scratchpad" => 3,
-                    "Local" => 2,
-                    "Register" => 1,
-                    _ => 0,
-                },
-                partition: 0,
-                address: mem.map_or(0, |m| m.start as u64),
-            }),
-            bank_count: (depth > 0).then_some(depth as u32),
-            bank_stride_bytes: (depth > 0).then(|| mem.map_or(0, |m| m.stride as u64)),
+}
+
+impl MemoryPlan {
+    /// Whether a value has memory that its op does not get from outside: an
+    /// input, a weight, a buffer, or a result in DRAM.
+    pub fn owns(&self, program: &Program, value: ValueId) -> bool {
+        let Some(maker) = program.maker(value) else {
+            return true;
+        };
+        let placed = self.at[value].is_some() && program.values[value].memory == Memory::Dram;
+        placed || matches!(program[maker].kind, OpKind::Buffer { .. })
+    }
+
+    /// Whether the CPU keeps the one element in a local variable. One the
+    /// program returns has a buffer instead.
+    pub fn held_by_cpu(&self, program: &Program, value: ValueId) -> bool {
+        let maker = program.maker(value);
+        maker.is_some_and(|op| program.is_scalar_work(op)) && !self.owns(program, value)
+    }
+
+    /// Whether an op's results have memory of their own, as far as something
+    /// reads them.
+    pub fn owns_results(&self, program: &Program, op: &Op, readers: &[usize]) -> bool {
+        let mut read = op.results.iter().filter(|&&v| readers[v] > 0).peekable();
+        match op.results[..] {
+            [] => false,
+            [result] => self.owns(program, result),
+            _ => read.peek().is_some() && read.all(|&v| self.owns(program, v)),
         }
-    }
-    fn owns(&self, i: Id) -> bool {
-        matches!(
-            self.nodes[i].target.as_str(),
-            "get_attr" | "placeholder" | "voyager::alloc"
-        ) || self.memory[i].is_some_and(|_| self.nodes[i].space == "DRAM")
-    }
-    /// Does the CPU keep the one-element result `i` in a local variable? One
-    /// the program returns has a buffer instead.
-    pub fn held_by_cpu(&self, i: Id) -> bool {
-        let n = &self.nodes[i];
-        n.cpu_scalar && n.tensor() && !self.owns(i)
-    }
-    fn pick(&self, i: Id, j: usize) -> Option<Id> {
-        self.users[i].iter().copied().find(|&k| {
-            self.nodes[k].target == "getitem" && self.nodes[k].arg(1).int() == Some(j as i64)
-        })
-    }
-    pub fn multi(&self, i: Id) -> bool {
-        matches!(&*self.nodes[i].result, "tuple" | "indices")
-            && !self.users[i].is_empty()
-            && self.users[i]
-                .iter()
-                .all(|&u| self.nodes[u].target == "getitem" && self.owns(u))
-    }
-    pub fn stores(&self, id: Id) -> Vec<Id> {
-        let mut stack = vec![id];
-        let mut found = Vec::new();
-        while let Some(i) = stack.pop() {
-            for &u in &self.users[i] {
-                let n = &self.nodes[u];
-                if n.target == "voyager::insert" && n.arg(0).id() == Some(i) {
-                    found.push(u)
-                } else if n.nop || n.target == "getitem" {
-                    stack.push(u)
-                }
-            }
-        }
-        found.sort_unstable();
-        found
     }
 }
 
 struct Emitter<'a> {
-    graph: &'a Graph,
-    dest: HashMap<Id, BTreeMap<Option<usize>, Id>>,
-    sync: &'a crate::sync::Schedule,
+    program: &'a Program,
+    memory: &'a MemoryPlan,
+    sync: &'a Schedule,
+    readers: Vec<usize>,
+    /// By op: the body it is in.
+    body: Vec<BodyId>,
 }
-impl std::ops::Deref for Emitter<'_> {
-    type Target = Graph;
-    fn deref(&self) -> &Graph {
-        self.graph
-    }
+
+/// Where an op names a tensor.
+#[derive(Clone, Copy)]
+struct Scope {
+    body: BodyId,
+    /// The body is a group of ops that one pass runs.
+    grouped: bool,
 }
 
 impl Emitter<'_> {
-    fn store(&mut self, i: Id, slot: Option<usize>, dst: Id) -> Result<(), String> {
-        let n = &self.graph.nodes[i];
-        if n.nop {
-            return self.store(n.inputs[0], slot, dst);
-        }
-        if n.target == "getitem" {
-            let src = n.inputs[0];
-            let j = n.arg(1).int().ok_or("invalid result index")? as usize;
-            if self.nodes[src].target == "cond" {
-                for &branch in &self.graph.nodes[src].children {
-                    self.store(
-                        self.results(branch)
-                            .get(j)
-                            .ok_or("invalid conditional result index")?
-                            .id()
-                            .ok_or("conditional returned a literal")?,
-                        slot,
-                        dst,
-                    )?;
-                }
-                return Ok(());
-            }
-            return self.store(src, Some(j), dst);
-        }
-        if n.target == "with_scratch" {
-            return self.store(
-                self.results(n.children[0])
-                    .get(slot.unwrap_or(0))
-                    .ok_or("invalid scratch result index")?
-                    .id()
-                    .ok_or("missing scratch result")?,
-                None,
-                dst,
-            );
-        }
-        if matches!(
-            &*n.target,
-            "get_attr" | "placeholder" | "voyager::subview" | "voyager::alloc"
-        ) {
-            return Err(format!("{} cannot be stored without a copy", n.name));
-        }
-        if self.dest.entry(i).or_default().insert(slot, dst).is_some() {
-            return Err(format!("{} has multiple destinations", n.name));
-        }
-        Ok(())
+    fn is_tensor(&self, value: ValueId) -> bool {
+        self.program.values[value].memory != Memory::Number
     }
-    fn reference(&self, i: Id, internal: &[Id]) -> Result<TensorBoxRef, String> {
-        let n = &self.nodes[i];
-        let mut t = if internal.contains(&i) {
-            TensorBoxRef {
-                r#box: Some(TensorBox {
-                    node: n.name.clone(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }
-        } else if let Some(Arg::Value(j)) = &self.binding[i] {
-            let mut t = self.reference(*j, internal)?;
-            if t.output_shape.is_empty() {
-                t.output_shape = t.r#box.as_ref().unwrap().shape.clone();
-            }
-            return Ok(t);
-        } else if self.owns(i) {
-            let b = self.tensor_box(i);
-            return Ok(TensorBoxRef {
-                output_shape: b.shape.clone(),
-                r#box: Some(b),
-                ..Default::default()
-            });
-        } else if n.target == "voyager::subview" {
-            let src = n.inputs[0];
-            let mut t = self.reference(src, internal)?;
-            let shape = self.nodes[src].dims();
-            let offsets = n
-                .arg(1)
-                .items()
-                .iter()
-                .map(|a| self.scalar(a))
-                .collect::<Result<Vec<_>, _>>()?;
-            let numbers = |pos| {
-                n.arg(pos)
-                    .items()
-                    .iter()
-                    .map(|v| {
-                        v.int()
-                            .ok_or_else(|| format!("{} has a nonconstant extent", n.name))
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            };
-            let sizes = numbers(2)?;
-            let strides = numbers(3)?;
-            if sizes != shape
-                || offsets.iter().any(|x| x.number() != Some(0))
-                || strides.iter().any(|&s| s != 1)
-            {
-                if t.offsets.is_empty() {
-                    let b = t.r#box.as_mut().unwrap();
-                    let slots = b.bank_count.unwrap_or(0) as i64;
-                    let bank = slots > 0
-                        && shape.first() == Some(&slots)
-                        && (slots > 1 || shape.len() == b.shape.len() + 1);
-                    b.shape = shape[usize::from(bank)..].to_vec();
-                    let skip = usize::from(bank && slots == 1);
-                    t.offsets = offsets[skip..].to_vec();
-                    t.sizes = sizes[skip..].to_vec();
-                    t.strides = strides[skip..].to_vec();
-                } else {
-                    compose(&mut t, shape, &offsets, &sizes, &strides)
-                        .map_err(|reason| format!("{}: {reason}", n.name))?;
-                }
-            }
-            t
-        } else if n.nop {
-            self.reference(n.inputs[0], internal)?
-        } else if let Some(dst) = n.store {
-            self.reference(dst, internal)?
-        } else {
-            let (src, idx) = if n.target == "getitem" {
-                (n.inputs[0], n.arg(1).int().map(|j| j as usize))
-            } else {
-                (i, None)
-            };
-            let dst = self
-                .dest
-                .get(&src)
-                .and_then(|d| d.get(&idx))
-                .ok_or_else(|| format!("{} has no storage", n.name))?;
-            self.reference(*dst, internal)?
+    fn owns(&self, value: ValueId) -> bool {
+        self.memory.owns(self.program, value)
+    }
+
+    /// The whole tensor.
+    fn tensor_box(&self, id: ValueId) -> TensorBox {
+        let value = &self.program.values[id];
+        let slots = match self.program.maker(id).map(|op| &self.program[op].kind) {
+            Some(OpKind::Buffer { slots, .. }) => *slots,
+            _ => 0,
         };
-        t.output_shape = n.dims().to_vec();
-        t.r#box.as_mut().unwrap().dtype = n.dtype.clone();
-        Ok(t)
-    }
-    fn cpu(&self, i: Id) -> bool {
-        let id = self.origin(i);
-        let n = &self.nodes[id];
-        if n.nop {
-            return self.cpu(n.inputs[0]);
+        let at = |part: fn(&Allocation) -> i64| self.memory.at[id].as_ref().map_or(0, part) as u64;
+        TensorBox {
+            node: value.name.clone(),
+            dtype: value.stored_as.name().into(),
+            shape: value.shape[usize::from(slots > 0)..].to_vec(),
+            memory: Some(Place {
+                level: match value.memory {
+                    Memory::Dram => 4,
+                    Memory::Chip => 3,
+                    _ => 0,
+                },
+                partition: 0,
+                address: at(|a| a.start),
+            }),
+            bank_count: (slots > 0).then_some(slots as u32),
+            bank_stride_bytes: (slots > 0).then(|| at(|a| a.stride)),
         }
-        self.held_by_cpu(id) && !self.dest.contains_key(&id)
     }
-    fn argument(&self, arg: &Arg, internal: &[Id]) -> Result<Argument, String> {
-        let tensor = |i: Id| self.nodes[i].tensor() && !self.cpu(i);
-        let value = match arg {
-            Arg::Value(i) if tensor(*i) => A::TensorBox(self.reference(*i, internal)?),
-            Arg::Value(i) if self.nodes[*i].result == "indices" => {
-                let values = self.nodes[*i]
-                    .components
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &kind)| ScalarValue::named(&self.result_name(*i, j), kind))
-                    .collect();
-                A::ScalarList(ScalarValueList { values })
+
+    /// A tensor as an op names it: the buffer it lies in and which part it is.
+    /// What another op of the same pass makes has only a name.
+    fn reference(&self, id: ValueId, scope: Scope) -> Result<TensorBoxRef, String> {
+        let program = self.program;
+        let value = &program.values[id];
+        let maker = program.maker(id).map(|op| (op, &program[op]));
+        let in_scope = |op: OpId| self.body[op.index()] == scope.body;
+        let beside = |op| scope.grouped && in_scope(op);
+        let mut part = match maker {
+            _ if self.owns(id) => {
+                let whole = self.tensor_box(id);
+                return Ok(TensorBoxRef {
+                    output_shape: whole.shape.clone(),
+                    r#box: Some(whole),
+                    ..Default::default()
+                });
             }
-            Arg::Text(s) => A::StrValue(s.clone()),
-            Arg::List(v) if v.iter().any(|a| a.id().is_some_and(tensor)) => {
-                let values = v
-                    .iter()
-                    .map(|a| {
-                        a.id().map_or_else(
-                            || Ok(TensorBoxRef::default()),
-                            |i| self.reference(i, internal),
-                        )
-                    })
-                    .collect::<Result<_, _>>()?;
+            Some((_, op)) if matches!(op.kind, OpKind::Window { .. }) => self
+                .window(op, scope)
+                .map_err(|e| format!("{}: {e}", op.name))?,
+            Some((op, made)) if beside(op) && !program.is_alias(op) && made.results.len() == 1 => {
+                TensorBoxRef {
+                    r#box: Some(TensorBox {
+                        node: made.name.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+            }
+            _ => {
+                let stored = || self.memory.stores[id].map(|(_, window)| window);
+                let part = program.lies_in(id).or_else(stored);
+                let part = part.ok_or_else(|| format!("{} has no storage", value.name))?;
+                self.reference(part, scope)?
+            }
+        };
+        part.output_shape = value.shape.clone();
+        if let Some(whole) = &mut part.r#box {
+            whole.dtype = value.stored_as.name().into();
+            // One element without dims, read from around the body.
+            if value.shape.is_empty() && !maker.is_some_and(|(op, _)| in_scope(op)) {
+                part.output_shape = whole.shape.clone();
+            }
+        }
+        Ok(part)
+    }
+
+    fn window(&self, op: &Op, scope: Scope) -> Result<TensorBoxRef, String> {
+        let source = op.operands().next();
+        let (Some(source), OpKind::Window { sizes, steps, .. }) = (source, &op.kind) else {
+            return Err("a window of nothing".into());
+        };
+        let mut part = self.reference(source, scope)?;
+        let shape = self.program.shape(source);
+        let starts = op.args.get("offsets").items().iter();
+        let starts = starts
+            .map(|start| self.program.scalar(start))
+            .collect::<Result<Vec<_>, _>>()?;
+        let whole = sizes == shape
+            && starts.iter().all(|start| start.number() == Some(0))
+            && steps.iter().all(|&step| step == 1);
+        if whole {
+            return Ok(part);
+        }
+        if !part.offsets.is_empty() {
+            compose(&mut part, shape, &starts, sizes, steps)?;
+            return Ok(part);
+        }
+        let from = part.r#box.get_or_insert_default();
+        let slots = from.bank_count.unwrap_or(0) as i64;
+        let banked = slots > 0
+            && shape.first() == Some(&slots)
+            && (slots > 1 || shape.len() == from.shape.len() + 1);
+        from.shape = shape[usize::from(banked)..].to_vec();
+        let skip = usize::from(banked && slots == 1);
+        part.offsets = starts[skip..].to_vec();
+        part.sizes = sizes[skip..].to_vec();
+        part.strides = steps[skip..].to_vec();
+        Ok(part)
+    }
+
+    /// Whether the CPU keeps a tensor's one element as a scalar.
+    fn kept(&self, value: ValueId) -> bool {
+        let value = self.program.behind_aliases(value);
+        self.memory.held_by_cpu(self.program, value) && self.memory.stores[value].is_none()
+    }
+
+    fn argument(&self, arg: &Arg, scope: Scope) -> Result<Argument, String> {
+        let tensor = |v: ValueId| self.is_tensor(v) && !self.kept(v);
+        let value = match arg {
+            Arg::Value(v) if tensor(*v) => A::TensorBox(self.reference(*v, scope)?),
+            Arg::Text(text) => A::StrValue(text.clone()),
+            Arg::Dtype(dtype) => A::StrValue(dtype.name().into()),
+            Arg::Torch { name, .. } => A::StrValue(name.clone()),
+            Arg::List(items) if items.iter().any(|a| a.id().is_some_and(tensor)) => {
+                let part = |item: &Arg| {
+                    let id = item.id();
+                    id.map_or(Ok(TensorBoxRef::default()), |v| self.reference(v, scope))
+                };
+                let values = items.iter().map(part).collect::<Result<_, _>>()?;
                 A::TensorBoxList(TensorBoxRefList { values })
             }
-            Arg::List(v) => A::ScalarList(ScalarValueList {
-                values: v.iter().map(|x| self.scalar(x)).collect::<Result<_, _>>()?,
-            }),
-            _ => A::Scalar(self.scalar(arg)?),
+            Arg::List(items) => {
+                let values = items.iter().map(|item| self.program.scalar(item));
+                let values = values.collect::<Result<_, _>>()?;
+                A::ScalarList(ScalarValueList { values })
+            }
+            _ => A::Scalar(self.program.scalar(arg)?),
         };
         Ok(Argument {
             arg_type: Some(value),
         })
     }
-    fn result_name(&self, i: Id, j: usize) -> String {
-        self.pick(i, j)
-            .map(|p| self.nodes[p].name.clone())
-            .unwrap_or_else(|| format!("{}_{j}", self.nodes[i].name))
-    }
 }
 
+/// Makes a part of `t`, which has `shape`, from a part of it.
 fn compose(
     t: &mut TensorBoxRef,
     shape: &[i64],
@@ -728,369 +434,358 @@ fn compose(
 }
 
 impl Emitter<'_> {
-    fn call(&self, i: Id, internal: &[Id]) -> Result<PrimOp, String> {
-        let n = &self.nodes[i];
-        let device = matches!(n.result.as_str(), "tensor" | "tuple")
-            && !self.owns(i)
-            && !self.multi(i)
-            && !n.cpu_scalar
-            && n.store.is_none();
+    fn call(&self, id: OpId, scope: Scope) -> Result<PrimOp, String> {
+        let op = &self.program[id];
+        let gives_tensors = op.results.first().is_some_and(|&v| self.is_tensor(v));
+        let on_device = gives_tensors
+            && !self.memory.owns_results(self.program, op, &self.readers)
+            && !self.program.is_scalar_work(id)
+            && op.written_in_place().is_none();
         let mut kwargs = BTreeMap::new();
-        for (k, v) in &n.kwargs {
-            let a = if !device
-                && v.id().is_some_and(|j| {
-                    self.nodes[j].target == "get_attr"
-                        && self.memory[j].is_none()
-                        && !matches!(self.nodes[j].scalar, Arg::None)
-                }) {
-                self.scalar(&self.nodes[v.id().unwrap()].scalar)?.into()
-            } else {
-                self.argument(v, internal)?
-            };
-            kwargs.insert(k.clone(), a);
+        for (name, arg) in op.args.all() {
+            let table = arg.id().is_some() && CODE_TABLES.contains(&name.as_str());
+            if *arg == Arg::None || table {
+                continue;
+            }
+            // The CPU takes a weight of one element as the number it is, but not
+            // in a loop.
+            let element = arg.id().and_then(|v| match &self.program.values[v].source {
+                Source::Weight { element, .. } if self.memory.at[v].is_none() => Some(element),
+                _ => None,
+            });
+            let argument =
+                match element.filter(|e| scope.body == 0 && !on_device && **e != Arg::None) {
+                    Some(element) => self.program.scalar(element)?.into(),
+                    None => self.argument(arg, scope)?,
+                };
+            // The runtime reads the name PyTorch's functions give `self`.
+            let name = if name == "self" { "input" } else { name };
+            kwargs.insert(name.into(), argument);
         }
-        if let Some(c) = self.sync.counters.get(&i) {
-            kwargs.insert("counter".into(), c.clone().into());
+        if let Some(counter) = self.sync.counters.get(&id) {
+            kwargs.insert("counter".into(), counter.clone().into());
         }
         Ok(PrimOp {
-            name: n.name.clone(),
-            target: n.target.clone(),
-            op: if device { "call_function" } else { "cpu" }.into(),
+            name: op.name.clone(),
+            target: op.schema_name(),
+            op: if on_device { "call_function" } else { "cpu" }.into(),
             args: Vec::new(),
             kwargs,
         })
     }
-    fn outputs(&self, i: Id, op: &mut Operation) -> Result<(), String> {
-        let n = &self.nodes[i];
-        if self.owns(i) {
-            op.output(&n.name, Out::TensorBox(self.tensor_box(i)))
-        } else if self.multi(i) {
-            let count = self.users[i]
-                .iter()
-                .filter_map(|&j| self.nodes[j].arg(1).int())
-                .max()
-                .unwrap_or(-1);
-            for k in 0..=count {
-                if let Some(j) = self.pick(i, k as usize) {
-                    op.output(&self.nodes[j].name, Out::TensorBox(self.tensor_box(j)))
-                } else {
-                    op.outputs.push(Output {
-                        name: format!("{}_{k}", n.name),
-                        result_type: None,
-                    })
-                }
-            }
-        } else if n.result == "indices" {
-            for (j, &kind) in n.components.iter().enumerate() {
-                op.output(&self.result_name(i, j), Out::Scalar(kind))
-            }
-        } else if n.result == "none" {
-        } else if let Some(dst) = n.store {
-            op.output(&n.name, Out::Destination(self.reference(dst, &[])?))
-        } else if self.cpu(i) || n.result == "scalar" {
-            op.output(&n.name, Out::Scalar(n.scalar_type))
-        } else {
-            let dest = self
-                .dest
-                .get(&i)
-                .ok_or_else(|| format!("{}: missing destination", n.name))?;
-            if let Some(&dst) = dest.get(&None) {
-                op.output(&n.name, Out::Destination(self.reference(dst, &[])?))
-            } else {
-                let last = dest.keys().last().unwrap().unwrap();
-                for k in 0..=last {
-                    let result_type = dest
-                        .get(&Some(k))
-                        .map(|&dst| self.reference(dst, &[]).map(Out::Destination))
-                        .transpose()?;
-                    if result_type.is_none() && !n.cpu_scalar {
-                        return Err(format!("{}: result {k} is never stored", n.name));
-                    }
-                    op.outputs.push(Output {
-                        name: format!("{}_{k}", n.name),
-                        result_type,
+
+    /// Tells `to`, the IR of `op`, where its results go.
+    fn outputs(&self, op: &Op, scope: Scope, to: &mut Operation) -> Result<(), String> {
+        let name = to.name.clone();
+        let several = op.results.len() > 1;
+        if self.memory.owns_results(self.program, op, &self.readers) {
+            let read = op.results.iter().rposition(|&v| self.readers[v] > 0);
+            for (k, &v) in op.results.iter().enumerate() {
+                let is_read = !several || self.readers[v] > 0;
+                if is_read || Some(k) < read {
+                    let whole = is_read.then(|| Out::TensorBox(self.tensor_box(v)));
+                    to.outputs.push(Output {
+                        name: self.program.values[v].name.clone(),
+                        result_type: whole,
                     });
                 }
             }
+            return Ok(());
+        }
+        if op.results.iter().all(|&v| !self.is_tensor(v)) {
+            for value in op.results.iter().map(|&v| &self.program.values[v]) {
+                to.output(&value.name, Out::Scalar(scalar_type(&value.computed_as)));
+            }
+            return Ok(());
+        }
+        let window = |v: ValueId| self.memory.stores[v].map(|(_, window)| window);
+        let destination = |v| self.reference(v, scope).map(Out::Destination);
+        if let [result] = op.results[..] {
+            let value = &self.program.values[result];
+            let out = if let Some(source) = op.written_in_place() {
+                destination(source)?
+            } else if self.kept(result) {
+                Out::Scalar(scalar_type(&value.computed_as))
+            } else {
+                let window = window(result);
+                destination(window.ok_or_else(|| format!("{}: missing destination", op.name))?)?
+            };
+            to.output(&name, out);
+            return Ok(());
+        }
+        let stored = op.results.iter().rposition(|&v| window(v).is_some());
+        let stored = stored.ok_or_else(|| format!("{}: missing destination", op.name))?;
+        for (k, &v) in op.results[..=stored].iter().enumerate() {
+            let window =
+                window(v).ok_or_else(|| format!("{}: result {k} is never stored", op.name))?;
+            to.output(&format!("{name}_{k}"), destination(window)?);
         }
         Ok(())
     }
-    fn compute(&self, i: Id) -> Result<Operation, String> {
-        let n = &self.nodes[i];
-        let mut op = if n.target == "with_scratch" {
-            let inner = self.regions[n.children[0]]
-                .iter()
-                .copied()
-                .find(|&j| {
-                    !matches!(
-                        self.nodes[j].target.as_str(),
-                        "output" | "placeholder" | "get_attr" | "getitem" | "voyager::insert"
-                    ) && !self.nodes[j].nop
-                })
-                .ok_or_else(|| format!("{}: empty scratch region", n.name))?;
-            let mut op = self.compute(inner)?;
-            let prim = match op.op_type.as_mut().unwrap() {
-                Op::Prim(p) => p,
-                Op::Fused(group) => {
-                    let pos = self
-                        .primitives(i)
-                        .iter()
-                        .position(|&id| self.nodes[id].product)
-                        .unwrap_or(0);
-                    &mut group.op_list[pos]
-                }
-                _ => return Err(format!("{}: expected a compute operation", n.name)),
-            };
-            for (k, &id) in &n.scratch {
-                prim.kwargs
-                    .insert(k.clone(), self.argument(&Arg::Value(id), &[])?);
-            }
-            op
-        } else {
-            let kind = if n.target == "fused" {
-                let chain = self.primitives(i);
-                let op_list = chain
-                    .iter()
-                    .map(|&id| self.call(id, &chain))
-                    .collect::<Result<_, _>>()?;
-                Op::Fused(PrimOpList { op_list })
-            } else {
-                Op::Prim(self.call(i, &[])?)
-            };
-            let mut op = Operation::new(&n.name, kind);
-            self.outputs(i, &mut op)?;
-            op
+
+    fn compute(&self, id: OpId) -> Result<Operation, String> {
+        let op = &self.program[id];
+        let scope = Scope {
+            body: self.body[id.index()],
+            grouped: false,
         };
-        if let Some(Mapping::Matrix { order, blocks }) = &n.mapping {
-            let mut tiling = Tiling {
-                name: op.name.clone(),
-                ..Default::default()
-            };
-            for level in [1, 2] {
-                let mut bounds = Vec::new();
-                for pos in 0..order.len() {
-                    let Some(index) = order.iter().position(|o| o[level] == pos as i64) else {
-                        break;
-                    };
-                    bounds.push(LoopBound {
-                        r#loop: index as i32,
-                        bound: blocks[index][level] as i32,
-                    });
-                }
-                if order
-                    .iter()
-                    .enumerate()
-                    .any(|(j, o)| blocks[j][level] > 1 && o[level] >= bounds.len() as i64)
-                {
-                    return Err(format!("{}: invalid loop order", n.name));
-                }
-                tiling.level_tilings.push(LevelTiling {
-                    loop_bounds: bounds,
-                });
-            }
-            op.tiling = Some(tiling);
-        }
-        Ok(op)
+        let mut to = match &op.kind {
+            OpKind::Pass(pass) => self.pass(pass, scope)?,
+            _ => Operation::new(&op.name, OpType::Prim(self.call(id, scope)?)),
+        };
+        self.outputs(op, scope, &mut to)?;
+        Ok(to)
     }
 
-    fn counted(&self, i: Id) -> Result<Operation, String> {
-        let n = &self.nodes[i];
-        let r = n.children[0];
-        let ph: Vec<_> = self.regions[r]
-            .iter()
-            .copied()
-            .filter(|&j| self.nodes[j].target == "placeholder")
-            .collect();
-        let args = n.arg(0).items();
-        let &[start, end, step] = n
-            .extents
-            .first()
-            .ok_or_else(|| format!("{} has no loop extent", n.name))?;
-        if n.extents.len() != 1 || step <= 0 || ph.is_empty() {
-            return Err(format!("{} has invalid bounds", n.name));
+    fn pass(&self, pass: &Pass, around: Scope) -> Result<Operation, String> {
+        let prims: Vec<_> = self.program.prims(pass.body).collect();
+        let scope = match prims[..] {
+            [_] if pass.scratch.is_empty() => around,
+            _ => Scope {
+                body: pass.body,
+                grouped: true,
+            },
+        };
+        let calls = prims.iter().map(|&prim| self.call(prim, scope));
+        let mut calls = calls.collect::<Result<Vec<_>, _>>()?;
+        if !pass.scratch.is_empty() {
+            let product = |&prim: &OpId| self.program[prim].kind.is_product();
+            let place = prims.iter().position(product).unwrap_or(0);
+            let call = calls.get_mut(place);
+            let call = call.ok_or_else(|| format!("{}: empty scratch region", pass.name))?;
+            for (name, buffer) in &pass.scratch {
+                let argument = self.argument(&Arg::Value(*buffer), around)?;
+                call.kwargs.insert(name.clone(), argument);
+            }
         }
-        let mut body = Region {
-            ops: self.region(r)?,
+        let kind = match <[PrimOp; 1]>::try_from(calls) {
+            Ok([call]) => OpType::Prim(call),
+            Err(op_list) => OpType::Fused(PrimOpList { op_list }),
+        };
+        let mut to = Operation::new(&pass.name, kind);
+        if let Some(Cut::Mapped { orders, blocks }) = &pass.cut {
+            to.tiling = Some(tiling(&pass.name, orders, blocks)?);
+        }
+        Ok(to)
+    }
+
+    fn counted(&self, id: OpId, op: &Op) -> Result<Operation, String> {
+        let OpKind::Loop {
+            body,
+            start,
+            end,
+            step,
+        } = op.kind
+        else {
+            return Err(format!("{} is no loop", op.name));
+        };
+        let inner = &self.program.bodies[body];
+        let carried = op.args.get("carried").items();
+        let (Some(&index), Some(&last_index)) = (inner.inputs.first(), op.results.first()) else {
+            return Err(format!("{} has no index", op.name));
+        };
+        if step <= 0
+            || [&inner.inputs, &op.results]
+                .iter()
+                .any(|v| v.len() != carried.len())
+        {
+            return Err(format!("{} has invalid bounds", op.name));
+        }
+        let mut region = Region {
+            ops: self.region(body)?,
             yields: vec![],
         };
         let mut iter_args = Vec::new();
         let mut outputs = Vec::new();
-        let control = self.sync.control.get(&i);
-        let extra = control.map_or(0, |v| v.results.len());
-        for j in (1..args.len() + extra).chain(self.pick(i, 0).map(|_| 0)) {
-            let (arg, output, y) = if j < args.len() {
-                let p = &self.nodes[ph[j]];
-                let name = if j == 0 {
-                    format!("{}_steps", n.name)
-                } else {
-                    p.name.clone()
-                };
-                let a = LoopIterArg {
-                    name,
-                    r#type: p.scalar_type,
-                    initial: Some(self.scalar(&args[j])?),
-                };
-                (a, self.result_name(i, j), self.scalar(&self.results(r)[j])?)
-            } else {
-                let c = control.unwrap();
-                let k = j - args.len();
-                (
-                    c.initial[k].clone(),
-                    c.results[k].clone(),
-                    c.yields[0][k].clone(),
-                )
-            };
+        let mut carry = |arg: LoopIterArg, output: &str, next: ScalarValue| {
             outputs.push(Output {
-                name: output,
+                name: output.into(),
                 result_type: Some(Out::Scalar(arg.r#type)),
             });
             iter_args.push(arg);
-            body.yields.push(y);
+            region.yields.push(next);
+        };
+        let own = |j: usize, name: &str| -> Result<_, String> {
+            let input = &self.program.values[inner.inputs[j]];
+            let arg = LoopIterArg {
+                name: name.into(),
+                r#type: scalar_type(&input.computed_as),
+                initial: Some(self.program.scalar(&carried[j])?),
+            };
+            let next = self.program.scalar(&inner.results[j])?;
+            Ok((arg, &self.program.values[op.results[j]].name, next))
+        };
+        for (j, &input) in inner.inputs.iter().enumerate().skip(1) {
+            let (arg, output, next) = own(j, &self.program.values[input].name)?;
+            carry(arg, output, next);
         }
-        let f = ForLoop {
-            iv: self.nodes[ph[0]].name.clone(),
+        if let Some(control) = self.sync.control.get(&id) {
+            for (k, result) in control.results.iter().enumerate() {
+                let next = control.yields[0][k].clone();
+                carry(control.initial[k].clone(), result, next);
+            }
+        }
+        if self.readers[last_index] > 0 {
+            let (arg, output, next) = own(0, &format!("{}_steps", op.name))?;
+            carry(arg, output, next);
+        }
+        let for_loop = ForLoop {
+            iv: self.program.values[index].name.clone(),
             start: Some(ScalarValue::index(start)),
             end: Some(ScalarValue::index(end)),
             step: Some(ScalarValue::index(step)),
             iter_args,
-            body: Some(body),
+            body: Some(region),
         };
-        let mut op = Operation::new(
-            &n.name,
-            Op::Loop(LoopOp {
-                loop_type: Some(loop_op::LoopType::ForLoop(f)),
+        let mut to = Operation::new(
+            &op.name,
+            OpType::Loop(LoopOp {
+                loop_type: Some(loop_op::LoopType::ForLoop(for_loop)),
             }),
         );
-        op.outputs = outputs;
-        Ok(op)
+        to.outputs = outputs;
+        Ok(to)
     }
 
-    fn conditional(&self, i: Id) -> Result<Operation, String> {
-        let n = &self.nodes[i];
-        let mut outputs = Vec::new();
-        let mut branches = Vec::new();
-        for (b, &r) in n.children.iter().enumerate() {
-            let mut yields = vec![];
-            for (j, v) in self.results(r).iter().enumerate() {
-                if self
-                    .pick(i, j)
-                    .is_some_and(|x| !self.nodes[x].tensor() && !self.users[x].is_empty())
-                {
-                    yields.push(self.scalar(v)?);
-                    if b == 0 {
-                        outputs.push(Output {
-                            name: self.result_name(i, j),
-                            result_type: Some(Out::Scalar(
-                                v.id().map_or(4, |k| self.nodes[k].scalar_type),
-                            )),
-                        })
-                    }
-                }
-            }
-            if let Some(control) = self.sync.control.get(&i) {
-                yields.extend(control.yields[b].iter().cloned());
-                if b == 0 {
-                    outputs.extend(control.results.iter().map(|name| Output {
-                        name: name.clone(),
-                        result_type: Some(Out::Scalar(4)),
-                    }))
-                }
-            }
-            branches.push(Region {
-                ops: self.region(r)?,
-                yields,
+    fn conditional(&self, id: OpId, op: &Op) -> Result<Operation, String> {
+        // Its sides write what they give into buffers around it.
+        if let Some(&left) = op.results.first() {
+            let name = &self.program.values[left].name;
+            return Err(format!("{name} has no storage"));
+        }
+        let control = self.sync.control.get(&id);
+        let mut regions = vec![];
+        for (side, body) in op.bodies().enumerate() {
+            regions.push(Region {
+                ops: self.region(body)?,
+                yields: control.map_or(vec![], |control| control.yields[side].clone()),
             });
         }
-        let mut op = Operation::new(
-            &n.name,
-            Op::Cond(CondOp {
-                predicate: Some(self.scalar(n.arg(0))?),
-                false_region: branches.pop(),
-                true_region: branches.pop(),
+        let mut to = Operation::new(
+            &op.name,
+            OpType::Cond(CondOp {
+                predicate: Some(self.program.scalar(op.args.get("predicate"))?),
+                false_region: regions.pop(),
+                true_region: regions.pop(),
             }),
         );
-        op.outputs = outputs;
-        Ok(op)
+        for name in control.iter().flat_map(|control| &control.results) {
+            to.output(name, Out::Scalar(4));
+        }
+        Ok(to)
     }
 
-    fn region(&self, r: usize) -> Result<Vec<Operation>, String> {
+    fn region(&self, body: BodyId) -> Result<Vec<Operation>, String> {
         let mut ops = vec![];
         let mut commits = HashMap::new();
-        for &i in &self.regions[r] {
-            let n = &self.nodes[i];
-            if let Some(ops_before) = self.sync.before.get(&i) {
-                ops.extend(ops_before.iter().cloned())
+        for &id in &self.program.bodies[body].order {
+            let op = &self.program[id];
+            if let Some(before) = self.sync.before.get(&id) {
+                ops.extend(before.iter().cloned())
             }
-            if let Some((name, dispatch)) = self.sync.commits.get(&i) {
-                let mut d = dispatch.clone();
-                d.body = Some(Region {
-                    ops: vec![self.compute(i)?],
+            if let Some((name, dispatch)) = self.sync.commits.get(&id) {
+                let mut dispatch = dispatch.clone();
+                dispatch.body = Some(Region {
+                    ops: vec![self.compute(id)?],
                     yields: vec![],
                 });
-                let end = self.stores(i).last().copied().unwrap_or(i);
-                commits.insert(end, Operation::new(name, Op::Async(d)));
+                // It names its windows, so it stands behind the last one.
+                let stores = op.results.iter().filter_map(|&v| self.memory.stores[v]);
+                let end = stores.map(|(store, _)| store).max().unwrap_or(id);
+                commits.insert(end, Operation::new(name, OpType::Async(dispatch)));
             } else {
-                match n.target.as_str() {
-                    "placeholder" | "get_attr" | "output" | "voyager::insert" | "getitem"
-                    | "voyager::subview" => {}
-                    "loop" => ops.push(self.counted(i)?),
-                    "cond" => ops.push(self.conditional(i)?),
-                    "aten::_local_scalar_dense" if self.cpu(n.inputs[0]) => {}
-                    _ if !n.nop => ops.push(self.compute(i)?),
-                    _ => {}
+                match op.kind {
+                    OpKind::Insert | OpKind::Window { .. } => {}
+                    OpKind::Loop { .. } => ops.push(self.counted(id, op)?),
+                    OpKind::Branch { .. } => ops.push(self.conditional(id, op)?),
+                    OpKind::ReadNumber if op.operands().all(|v| self.kept(v)) => {}
+                    _ if self.program.is_alias(id) => {}
+                    _ => ops.push(self.compute(id)?),
                 }
             }
-            if let Some(op) = commits.remove(&i) {
-                ops.push(op)
-            }
-            if let Some(ops_after) = self.sync.after.get(&i) {
-                ops.extend(ops_after.iter().cloned())
+            ops.extend(commits.remove(&id));
+            if let Some(after) = self.sync.after.get(&id) {
+                ops.extend(after.iter().cloned())
             }
         }
         Ok(ops)
     }
+
+    /// The value with memory of its own that a tensor lies in or is stored to.
+    fn owner(&self, mut value: ValueId) -> Result<ValueId, String> {
+        while !self.owns(value) {
+            let stored = || self.memory.stores[value].map(|(_, window)| window);
+            let next = self.program.lies_in(value).or_else(stored);
+            let name = &self.program.values[value].name;
+            value = next.ok_or_else(|| format!("{name} has no storage"))?;
+        }
+        Ok(value)
+    }
 }
 
-impl Graph {
-    pub fn emit(&self, sync: &crate::sync::Schedule) -> Result<Model, String> {
-        let mut e = Emitter {
-            graph: self,
-            sync,
-            dest: HashMap::new(),
-        };
-        for n in &self.nodes {
-            if n.target == "voyager::insert" {
-                e.store(n.inputs[0], None, n.inputs[1])?
-            }
+/// The loops of the array's two memory levels, inner first.
+fn tiling(name: &str, orders: &[[i64; 4]], blocks: &[[i64; 4]]) -> Result<Tiling, String> {
+    let mut tiling = Tiling {
+        name: name.into(),
+        ..Default::default()
+    };
+    for level in [1, 2] {
+        let loops = || orders.iter().zip(blocks);
+        let at = |place| loops().position(|(order, _)| order[level] == place);
+        let loop_bounds: Vec<_> = (0..)
+            .map_while(at)
+            .map(|index| LoopBound {
+                r#loop: index as i32,
+                bound: blocks[index][level] as i32,
+            })
+            .collect();
+        let placed = |order: &[i64; 4]| order[level] < loop_bounds.len() as i64;
+        if loops().any(|(order, block)| block[level] > 1 && !placed(order)) {
+            return Err(format!("{name}: invalid loop order"));
         }
-        let mut model = Model::default();
-        for &id in &self.regions[0] {
-            let n = &self.nodes[id];
-            if n.tensor() {
-                if n.target == "placeholder" {
-                    model.inputs.push(self.tensor_box(id))
-                }
-                if n.target == "get_attr" && self.memory[id].is_some() {
-                    model.parameters.push(self.tensor_box(id))
-                }
-            }
-        }
-        model.ops = e.region(0)?;
-        let mut used = HashSet::new();
-        prune(&mut model.ops, &mut used, &self.used);
-        for res in self.results(0) {
-            if let Some(i) = res.id().filter(|&i| self.nodes[i].tensor()) {
-                let name = e.reference(i, &[])?.r#box.unwrap().node;
-                if let Some(&j) = self.regions[0]
-                    .iter()
-                    .find(|&&j| self.nodes[j].name == name && self.owns(j))
-                {
-                    model.outputs.push(self.tensor_box(j))
-                }
-            }
-        }
-        Ok(model)
+        tiling.level_tilings.push(LevelTiling { loop_bounds });
     }
+    Ok(tiling)
+}
+
+/// The program as the IR.
+pub fn emit(program: &Program, memory: &MemoryPlan, sync: &Schedule) -> Result<Model, String> {
+    let mut body = vec![0; program.run_order().len()];
+    for (inner, op) in program.run_order() {
+        body[op.index()] = inner;
+    }
+    let emitter = Emitter {
+        body,
+        program,
+        memory,
+        sync,
+        readers: program.reader_counts(),
+    };
+    let mut model = Model {
+        ops: emitter.region(0)?,
+        ..Default::default()
+    };
+    for &input in &program.main().inputs {
+        if emitter.is_tensor(input) {
+            model.inputs.push(emitter.tensor_box(input));
+        }
+    }
+    for (id, value) in program.values.iter().enumerate() {
+        if matches!(value.source, Source::Weight { .. }) && memory.at[id].is_some() {
+            model.parameters.push(emitter.tensor_box(id));
+        }
+    }
+    // A scalar the program has itself stays, though nothing reads it.
+    let run = program.run_order().into_iter();
+    let own = run.map(|(_, op)| &*program[op].name).collect();
+    prune(&mut model.ops, &mut HashSet::new(), &own);
+    for result in program.main().results.iter().filter_map(Arg::id) {
+        if emitter.is_tensor(result) {
+            let owner = emitter.owner(result)?;
+            model.outputs.push(emitter.tensor_box(owner));
+        }
+    }
+    Ok(model)
 }
 
 // Remove unused scalar calculations and give unused loop results their
@@ -1115,10 +810,10 @@ fn read_args(p: &PrimOp, used: &mut HashSet<String>) {
         }
     }
 }
-fn prune(ops: &mut Vec<Operation>, used: &mut HashSet<String>, original: &HashSet<String>) {
+fn prune(ops: &mut Vec<Operation>, used: &mut HashSet<String>, original: &HashSet<&str>) {
     for op in ops.iter_mut().rev() {
         match op.op_type.as_mut().unwrap() {
-            Op::Loop(l) => {
+            OpType::Loop(l) => {
                 let Some(loop_op::LoopType::ForLoop(f)) = &mut l.loop_type else {
                     continue;
                 };
@@ -1141,7 +836,7 @@ fn prune(ops: &mut Vec<Operation>, used: &mut HashSet<String>, original: &HashSe
                     used.remove(&out.name);
                 }
             }
-            Op::Cond(c) => {
+            OpType::Cond(c) => {
                 collect(c.predicate.as_ref().unwrap(), used);
                 let take: Vec<_> = op.outputs.iter().map(|o| used.contains(&o.name)).collect();
                 let mut it = take.iter();
@@ -1171,15 +866,15 @@ fn prune(ops: &mut Vec<Operation>, used: &mut HashSet<String>, original: &HashSe
                     used.remove(&out.name);
                 }
             }
-            Op::Async(d) => {
+            OpType::Async(d) => {
                 for w in &d.waits {
                     collect(w.threshold.as_ref().unwrap(), used)
                 }
                 prune(&mut d.body.as_mut().unwrap().ops, used, original);
             }
-            Op::Prim(p) => {
+            OpType::Prim(p) => {
                 if !p.target.contains("::")
-                    && !original.contains(&p.name)
+                    && !original.contains(&*p.name)
                     && op.outputs.iter().all(|x| !used.contains(&x.name))
                 {
                     op.op_type = None;
@@ -1190,7 +885,7 @@ fn prune(ops: &mut Vec<Operation>, used: &mut HashSet<String>, original: &HashSe
                     read_args(p, used)
                 }
             }
-            Op::Fused(f) => {
+            OpType::Fused(f) => {
                 for p in &f.op_list {
                     for output in &op.outputs {
                         used.remove(&output.name);
@@ -1303,62 +998,46 @@ pub struct Layer {
     pub last: usize,
     pub trips: i64,
 }
-impl Graph {
-    pub fn origins(&self, r: usize, sync: &crate::sync::Schedule) -> HashMap<String, Id> {
-        let mut origins = HashMap::new();
-        for &i in &self.regions[r] {
-            origins.insert(self.nodes[i].name.clone(), i);
-            for seq in [sync.before.get(&i), sync.after.get(&i)]
-                .into_iter()
-                .flatten()
-            {
-                for op in seq {
-                    origins.insert(op.name.clone(), i);
-                }
-            }
-            if let Some((name, _)) = sync.commits.get(&i) {
-                origins.insert(name.clone(), i);
-            }
-        }
-        origins
-    }
-    pub fn layers(&self, m: &Model, sync: &crate::sync::Schedule) -> Result<Vec<Layer>, String> {
-        let origins = self.origins(0, sync);
+impl Layer {
+    /// The ops of `model` that each kernel became, in order.
+    pub fn all(program: &Program, model: &Model, sync: &Schedule) -> Result<Vec<Self>, String> {
+        let origins = sync.origins(program, 0);
         let mut groups = HashMap::new();
         let mut seen = HashSet::new();
-        let mut rows: Vec<Layer> = Vec::new();
-        for (i, op) in m.ops.iter().enumerate() {
-            let n = &self.nodes[origins[&op.name]];
-            if n.scope.is_none() && !n.compute {
+        let mut rows: Vec<Self> = Vec::new();
+        for (i, op) in model.ops.iter().enumerate() {
+            let from = &program[origins[&*op.name]];
+            let Some(layer) = from.layer.map(|id| &program.layers[id]) else {
                 continue;
-            }
-            let name = n.scope.as_ref().unwrap_or(&n.name);
-            let trip = if op.name == n.name && n.target == "loop" {
-                n.extents
-                    .iter()
-                    .map(|&[s, e, d]| crate::hardware::ceil(e - s, d).max(1))
-                    .product()
-            } else {
-                1
             };
-            if let Some(row) = rows.last_mut().filter(|x| x.name == *name) {
-                row.last = i;
-                row.trips = row.trips.max(trip);
+            // An op of the model that is no kernel has a row when it computes.
+            let computes = matches!(from.kind, OpKind::Host { computes: true });
+            if !computes && layer.group.is_none() && layer.main_op.is_some() {
                 continue;
             }
-            if !seen.insert(name) {
+            let trips = match from.kind {
+                OpKind::Loop {
+                    start, end, step, ..
+                } if op.name == from.name => crate::hardware::ceil(end - start, step).max(1),
+                _ => 1,
+            };
+            if let Some(row) = rows.last_mut().filter(|row| row.name == layer.name) {
+                row.last = i;
+                row.trips = row.trips.max(trips);
+                continue;
+            }
+            if !seen.insert(&layer.name) {
+                let name = &layer.name;
                 return Err(format!("layer {name} has split instruction ranges"));
             }
-            let j = groups.len();
-            let group = *groups
-                .entry((n.group, n.group.is_none().then_some(name)))
-                .or_insert(j);
-            rows.push(Layer {
-                name: name.clone(),
+            let next = groups.len();
+            let alone = layer.group.is_none().then_some(&layer.name);
+            rows.push(Self {
+                name: layer.name.clone(),
                 first: i,
                 last: i,
-                group,
-                trips: trip,
+                group: *groups.entry((layer.group, alone)).or_insert(next),
+                trips,
             });
         }
         Ok(rows)

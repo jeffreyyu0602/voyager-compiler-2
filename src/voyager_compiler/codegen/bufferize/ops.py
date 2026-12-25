@@ -427,22 +427,6 @@ COPY_OPS = (
 )
 
 
-def copy_args(node) -> dict:
-    """What are copy node ``node``'s arguments (``async_load`` /
-    ``async_store``), by name?  Each argument it leaves unset takes its
-    default; ``padding`` and ``value``, which only a load has, read as
-    unset on a store."""
-    arguments = node.target._schema.arguments
-    named = {"padding": None, "value": None}
-    named.update(
-        (a.name, a.default_value if a.has_default_value() else None)
-        for a in arguments
-    )
-    named.update(zip((a.name for a in arguments), node.args))
-    named.update(node.kwargs)
-    return named
-
-
 voyager_lib.define("async_wait(Tensor(a!) counter, SymInt threshold) -> ()")
 
 

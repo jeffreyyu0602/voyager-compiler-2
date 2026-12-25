@@ -4,15 +4,14 @@ Bufferized FX lowering.
 Rewrites tiled FX nodes into an explicit, executable *bufferized FX graph* that
 contains tile loops (``torch.ops.higher_order.while_loop``) and explicit memory
 primitives in the ``voyager`` torch.library namespace (``voyager.alloc``,
-``voyager.async_load``, ``voyager.insert``).  Each target consumes this graph in its own
-backend. Voyager plans memory, inserts synchronization and emits the program
-through the Rust entry point in ``backend/voyager/lib.rs``.
+``voyager.async_load``, ``voyager.insert``).  Trainium writes its NKI from
+this graph; Voyager builds its nests in Rust (``backend/voyager/bufferize``).
 
 Modules: ``ops`` (voyager.* primitives), ``utils`` (the helpers builders
 share), ``pipeline`` (the unified Pallas-style software-pipelining
 scheduler and ``build_kernel``, which builds any kernel from its pass
-list), ``attention`` (the FA3 flash attention), ``builders`` (which builder
-lowers each node), ``bufferization`` (the rewrite pass).
+list), ``builders`` (which builder lowers each node), ``bufferization``
+(the rewrite pass).
 """
 
 import torch
@@ -26,6 +25,7 @@ from voyager_compiler.codegen.bufferize.bufferization import (
     annotate_tensor_spaces,
     bufferize_graph,
     kernel_key,
+    nest_key,
 )
 from voyager_compiler.codegen.bufferize.rounded_once import (
     ROUNDED_ONCE,
@@ -46,7 +46,6 @@ from voyager_compiler.codegen.bufferize.kernel_check import (
     output_grading,
 )
 from voyager_compiler.codegen.bufferize.builders import (
-    SHARED_BUILDERS,
     BuilderRule,
 )
 from voyager_compiler.codegen.bufferize.pipeline import (
@@ -59,10 +58,7 @@ from voyager_compiler.codegen.bufferize.pipeline import (
     run_steps,
 )
 from voyager_compiler.codegen.bufferize.utils import (
-    DISPATCH_META,
     BuildContext,
-    DispatchStamp,
-    computes_into_borrowed_storage,
 )
 
 # Mark the in-place / DMA primitives side-effecting so DCE never drops them.
@@ -84,16 +80,13 @@ __all__ = [
     "annotate_tensor_spaces",
     "BuildContext",
     "BuilderRule",
-    "SHARED_BUILDERS",
     "MemoryLevel",
     "block_extent",
-    "DISPATCH_META",
-    "DispatchStamp",
-    "computes_into_borrowed_storage",
     "KernelExtension",
     "build_kernel",
     "get_slot",
     "kernel_key",
+    "nest_key",
     "OUTLIER_MATRIX",
     "ROUNDED_LIMIT",
     "Grade",

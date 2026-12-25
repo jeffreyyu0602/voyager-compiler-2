@@ -56,57 +56,64 @@ fn replicated(
     Ok(cycles * outer * inner)
 }
 
-use crate::codegen::{Graph, Mapping, Node};
 use crate::hardware::Hardware;
-use crate::plan::{Engine, Price};
-use crate::program::{Arg, ValueId};
+use crate::plan::Engine;
+use crate::program::{Arg, Cut, Op, OpKind, Pass, Program, Value, ValueId};
 
 pub fn dims(s: &[i64]) -> String {
     s.iter().map(i64::to_string).collect::<Vec<_>>().join("x")
 }
-fn tiling(n: &Node) -> String {
-    let Some(m) = &n.mapping else {
+fn tiling(pass: &Pass) -> String {
+    let Some(cut) = &pass.cut else {
         return String::new();
     };
-    let mut s = format!("slots {}", n.slots);
-    match m {
-        Mapping::Vector { tile, grid } => {
-            s += &format!("; tile {} grid {}", dims(tile), dims(grid))
-        }
-        Mapping::Matrix { order, blocks } => {
+    let mut s = format!("slots {}", pass.slots);
+    match cut {
+        Cut::Grid { tile, grid } => s += &format!("; tile {} grid {}", dims(tile), dims(grid)),
+        Cut::Mapped { orders, blocks } => {
             let names = ["FX", "FY", "OX", "OY", "OC", "IC", "ON"];
             for l in 1..=2 {
                 s += &format!("; L{l}");
-                let mut loops: Vec<_> = (0..order.len()).filter(|&i| blocks[i][l] > 1).collect();
-                loops.sort_by_key(|&i| order[i][l]);
-                for i in loops {
-                    s += &format!(" {}{}", names[i], blocks[i][l]);
+                let loops = names.iter().zip(orders.iter().zip(blocks));
+                let mut loops: Vec<_> = loops.filter(|(_, (_, block))| block[l] > 1).collect();
+                loops.sort_by_key(|(_, (order, _))| order[l]);
+                for (name, (_, block)) in loops {
+                    s += &format!(" {name}{}", block[l]);
                 }
             }
         }
     }
     s
 }
-impl Node {
-    pub(super) fn largest(&self) -> &[i64] {
-        self.outputs
-            .iter()
-            .max_by_key(|v| v.iter().product::<i64>())
-            .map_or(self.dims(), Vec::as_slice)
+/// A dtype as PyTorch prints it: its own ones with their module.
+fn dtype(value: &Value) -> String {
+    let name = value.stored_as.name();
+    if value.stored_as == value.computed_as {
+        format!("torch.{name}")
+    } else {
+        name.into()
     }
-    fn logical_dtype(&self) -> String {
-        if !self.logical.is_empty() {
-            return self.logical.clone();
-        }
-        if matches!(
-            self.dtype.as_str(),
-            "float32" | "bfloat16" | "float16" | "bool"
-        ) {
-            format!("torch.{}", self.dtype)
-        } else {
-            self.dtype.clone()
-        }
+}
+/// The dtypes of these values, of several as Python prints them together.
+fn dtypes(program: &Program, values: &[ValueId]) -> String {
+    if let [value] = values {
+        return dtype(&program.values[*value]);
     }
+    let names = values.iter().map(|&v| {
+        let value = &program.values[v];
+        match value.stored_as == value.computed_as {
+            true => "None".into(),
+            false => format!("'{}'", value.stored_as.name()),
+        }
+    });
+    format!("({})", names.collect::<Vec<String>>().join(", "))
+}
+
+/// The shape of the value with the most elements.
+fn largest<'a>(program: &'a Program, values: &[ValueId]) -> &'a [i64] {
+    let shapes = values.iter().map(|&v| program.shape(v));
+    let largest = shapes.max_by_key(|shape| shape.iter().product::<i64>());
+    largest.unwrap_or_default()
 }
 
 pub struct Detail {
@@ -125,28 +132,39 @@ pub struct Detail {
     pub calibration: &'static str,
 }
 impl Detail {
-    pub fn new(g: &Graph, id: ValueId, hw: &Hardware, price: &Price) -> Result<Self, String> {
-        let n = &g.nodes[id];
-        let anchor = anchor(g, id);
-        let a = &g.nodes[anchor];
-        let out = a.largest();
+    pub fn new(program: &Program, pass: &Pass, hw: &Hardware) -> Result<Self, String> {
+        let price = &pass.price;
+        let a = anchor(program, pass).ok_or("a dispatch without an op")?;
+        let body = &program.bodies[pass.body];
+        let results: Vec<_> = body.results.iter().filter_map(Arg::id).collect();
+        let mut operands = a.operands();
+        let first: Vec<_> = operands.next().into_iter().collect();
+        let (read, made) = match results[..] {
+            // Python reports such a pass by the pick of its last result.
+            [.., last] if results.len() > 1 && !pass.scratch.is_empty() && !a.kind.is_product() => {
+                (results, vec![last])
+            }
+            _ => (first, a.results.clone()),
+        };
+        let out = largest(program, &made);
         let output = dims(out);
         let count: i64 = out.iter().product();
-        let x = a.inputs.first().map(|&j| &g.nodes[j]);
-        let input = x.map_or(&[][..], Node::largest);
+        let input = largest(program, &read);
         let size = input.iter().product();
-        let mut types = x.into_iter().map(Node::logical_dtype).collect::<Vec<_>>();
+        let mut types = dtypes(program, &read);
         let mut weight = String::new();
         let [ic, oc] = hw.array;
         let peak = |work: i64, lanes: i64| (work as u64).div_ceil(lanes.max(1) as u64) as i64;
-        let (kind, work, ideal) = if a.product {
-            let w = &g.nodes[a.inputs[1]];
-            types.push(w.logical_dtype());
-            let wd = w.largest();
+        let (kind, work, ideal) = if a.kind.is_product() {
+            let w = operands
+                .next()
+                .ok_or_else(|| format!("{} has no weight", a.name))?;
+            types += &format!(",{}", dtype(&program.values[w]));
+            let wd = program.shape(w);
             weight = dims(wd);
-            if a.target.contains("conv") && wd.len() == 4 && out.len() == 4 {
-                let nhwc = matches!(a.kw("layout"),Arg::Text(layout) if layout=="nhwc");
-                let groups = a.kw("groups").int().unwrap_or(1);
+            if matches!(a.kind, OpKind::Conv(_)) && wd.len() == 4 && out.len() == 4 {
+                let nhwc = matches!(a.args.get("layout"), Arg::Text(layout) if layout == "nhwc");
+                let groups = a.args.get("groups").int().unwrap_or(1);
                 let (c, kh, kw) = if nhwc && groups == 1 {
                     (wd[2], wd[0], wd[1])
                 } else {
@@ -183,7 +201,7 @@ impl Detail {
         } else {
             // A pool fetches one lane group per tap per output group. A
             // reduction reads its full input.
-            let kernel = a.kw("kernel_size");
+            let kernel = a.args.get("kernel_size");
             let work = match kernel.items() {
                 _ if !a.target.contains("pool") => count.max(size),
                 [h, w] => count * h.int().unwrap_or(1) * w.int().unwrap_or(1),
@@ -208,8 +226,8 @@ impl Detail {
             input: dims(input),
             weight,
             output,
-            dtypes: format!("{}->{}", types.join(","), a.logical_dtype()),
-            tiling: tiling(n),
+            dtypes: format!("{types}->{}", dtypes(program, &made)),
+            tiling: tiling(pass),
             work,
             ideal,
             analytic: price.span,
@@ -219,30 +237,25 @@ impl Detail {
     }
 }
 
-// The report identifies the original FX anchor, including view-only
-// operations that do not appear among the emitted instructions.
-fn anchor(g: &Graph, id: ValueId) -> ValueId {
-    let n = &g.nodes[id];
-    if !matches!(n.target.as_str(), "with_scratch" | "fused") {
-        return id;
-    }
-    let mut picked = None;
-    for &j in &g.regions[n.children[0]] {
-        if matches!(
-            g.nodes[j].target.as_str(),
-            "get_attr" | "placeholder" | "output"
-        ) {
-            continue;
-        }
-        let k = anchor(g, j);
-        if g.nodes[k].product {
-            return k;
-        }
-        if n.target == "with_scratch"
-            || picked.is_none_or(|i: usize| g.nodes[i].target == "quantized_ops::dequantize")
-        {
-            picked = Some(k)
-        }
-    }
-    picked.unwrap_or(id)
+/// The op a dispatch is reported as: its product, or else the first op that is
+/// more than the decoding of an operand, though it may only rename one. One
+/// with scratch memory for a single op is reported as its last.
+fn anchor<'a>(program: &'a Program, pass: &Pass) -> Option<&'a Op> {
+    let ops = || {
+        program.bodies[pass.body]
+            .order
+            .iter()
+            .map(|&op| &program[op])
+    };
+    let one = program.prims(pass.body).count() == 1;
+    let whole = || {
+        ops()
+            .next_back()
+            .filter(|_| one && !pass.scratch.is_empty())
+    };
+    ops()
+        .find(|op| op.kind.is_product())
+        .or_else(whole)
+        .or_else(|| ops().find(|op| op.symbol() != "dequantize"))
+        .or_else(|| ops().next_back())
 }

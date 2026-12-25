@@ -144,6 +144,11 @@ impl<T> Default for Recycled<T> {
         }
     }
 }
+impl<T: PartialEq> PartialEq for Recycled<T> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
 impl<T> Deref for Recycled<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
@@ -158,7 +163,7 @@ impl<T> DerefMut for Recycled<T> {
 
 /// One plan of a vector, matrix or sparse kernel. Its ids point into the
 /// kernel's rewritten program.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
     /// Elements per axis of the kernel's iteration space.
     pub tile: Dims,
@@ -535,6 +540,15 @@ pub struct Pass {
     pub stores: Vec<PartCopy>,
     pub price: Price,
 }
+impl Pass {
+    /// The tiles its unit is handed. The tables of a sparse matrix are the
+    /// loop nest's own.
+    pub fn regions(&self) -> impl Iterator<Item = (Table, BufferId)> + '_ {
+        let own = |table| matches!(table, Table::Blocks | Table::Position);
+        let scratch = self.scratch.iter().copied();
+        scratch.filter(move |&(table, _)| !own(table))
+    }
+}
 impl Reset for Pass {
     fn reset(&mut self) {
         self.units = Units::default();
@@ -607,6 +621,8 @@ pub struct PassOp {
     /// The value of the program it makes. An op that makes a part of one has
     /// none.
     pub makes: Option<ValueId>,
+    /// Of what it makes; of what it reads, for an op with several results.
+    pub sizes: Dims,
     pub placed: Placed,
 }
 
@@ -706,6 +722,7 @@ impl Table {
 /// arrays are buffers, whose tiles tell their sizes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sparse {
+    pub rows_per_block: i64,
     /// The entries one block has room for.
     pub entries_per_block: i64,
     pub blocks_per_tile: i64,
@@ -899,6 +916,15 @@ impl Plan {
         self.index(dim.loops, position) / dim.hold % self.blocks(dim)
     }
 
+    /// How many elements behind its own a unit writes into a buffer. The
+    /// outlier filter ends with a vector of its own, also behind whole ones
+    /// that fill its tile (OutlierFilter.h).
+    pub fn spare(&self, id: BufferId) -> i64 {
+        let packed = self.sparse.filter(|sparse| sparse.counts.is_some());
+        let filtered = packed.is_some_and(|sparse| [sparse.data, sparse.indices].contains(&id));
+        i64::from(filtered)
+    }
+
     /// How many blocks ahead of its pass an input is loaded: one slot holds
     /// the block in use, and one more the block of a pass still running.
     pub fn loads_ahead(&self, buffer: &Buffer) -> i64 {
@@ -957,11 +983,15 @@ impl Plan {
     /// holds another block; None when it keeps its block all along.
     pub fn advance(&self, tile: &Tile, position: usize) -> Option<i64> {
         let moves = |dim: &&Dim| dim.loops.contains(position) && !dim.stretched;
-        tile.iter()
-            .filter(moves)
-            .map(|dim| (dim.hold / self.count(dim.loops.inside(position))).max(1))
+        let dims = tile.iter().filter(moves);
+        dims.map(|dim| self.stays(dim, position))
             .filter(|&every| every < self.loops[position].steps)
             .min()
+    }
+    /// For how many steps of one of its loops, all others standing still, a dim
+    /// keeps its block.
+    pub fn stays(&self, dim: &Dim, position: usize) -> i64 {
+        (dim.hold / self.count(dim.loops.inside(position))).max(1)
     }
 
     /// The steps on which a load brings a block: those its values ask for,

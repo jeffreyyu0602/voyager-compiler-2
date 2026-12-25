@@ -33,11 +33,11 @@ from torch.fx import GraphModule, Interpreter, Node
 from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
 
 from voyager_compiler.codegen.bufferize.ops import oracle_disabled
-from voyager_compiler.codegen.csr import BASE_TABLE_TAG
-from voyager_compiler.codegen.node_info import is_kernel_node
+from voyager_compiler.codegen.node_info import is_kernel_node, kernel_inputs
 from voyager_compiler.codegen.bufferize.rounded_once import (
     rounded_once_kernels,
 )
+from voyager_compiler.codegen.bufferize.utils import graph_sites
 from voyager_compiler.codegen.subgraph import placeholder_operands
 from voyager_compiler.codegen.tiling import read_kernel
 from voyager_compiler.ops import repeat_per_block
@@ -47,6 +47,7 @@ from voyager_compiler.shape_prop import (
     written_buffers,
     written_operands,
 )
+from voyager_compiler.timing import tallied
 
 _COND = torch.ops.higher_order.cond
 # The score (``grade``) a result may reach: ``FLOAT32_LIMIT`` for a kernel
@@ -399,12 +400,9 @@ class KernelValues:
             (``grade_stand_ins``).
         mx_scales: Each MX quantize's codes ``getitem`` -> ``(its scales
             getitem, block size)``, among the recorded nodes.
-        kernel_csrs: Each outlier quantize kernel's own CSR results, by
-            result index, as its nest stored them: what a later kernel
-            reading them runs on (``name_results``).
         block_tables: Each outlier quantize's block table, by the
-            producer's name, as its nest filled it: where each (K slice,
-            row block) block of its CSR starts.
+            producer's layer name, as its nest filled it: where each (K
+            slice, row block) block of its CSR starts.
     """
 
     values: Dict[Node, object]
@@ -416,9 +414,6 @@ class KernelValues:
         default_factory=list
     )
     mx_scales: Dict[Node, Tuple[Node, int]] = field(default_factory=dict)
-    kernel_csrs: Dict[Node, Dict[int, torch.Tensor]] = field(
-        default_factory=dict
-    )
     block_tables: Dict[str, torch.Tensor] = field(default_factory=dict)
 
 
@@ -791,17 +786,11 @@ def _placeholder_values(module, unfused):
 def name_results(recorded: KernelValues, node: Node, results) -> None:
     """Record that the buffers ``results`` now stand for kernel ``node``'s
     results in the graph, so a later kernel reading one is run on the
-    value ``node`` computed.  An outlier quantize's CSR buffers stand for
-    what its nest stored in them (``KernelValues.kernel_csrs``).  Any other
-    buffer of another shape than its result (a result stored padded or in
-    another order) gets no value: the check raises at a kernel reading it
-    (``_result_grades``)."""
+    value ``node`` computed.  A buffer of another shape than its result (a
+    result stored padded or in another order) gets no value: the check
+    raises at a kernel reading it (``_operand_values``)."""
     wanted, _ = tree_flatten(recorded.values[node])
-    stored = recorded.kernel_csrs.get(node, {})
-    for index, (result, want) in enumerate(zip(results, wanted)):
-        if index in stored:
-            recorded.values[result] = stored[index]
-            continue
+    for result, want in zip(results, wanted):
         shape = getattr(result, "shape", None)
         if isinstance(want, torch.Tensor) and shape is not None:
             if tuple(shape) == tuple(want.shape):
@@ -909,72 +898,21 @@ def _csr_results(kernel) -> Tuple[Dict[int, int], Optional[int]]:
     return parts, columns
 
 
-class _NestRun(Interpreter):
-    """Runs a nest with the outlier block tables it shares: a table the
-    run of an earlier nest filled (``KernelValues.block_tables``) is handed
-    to the alloc that stands for it, and a table this nest allocates is
-    recorded there once the run fills it.
-
-    Args:
-        nest: The bufferized kernel.
-        recorded: The recorded run.
-        producers: The producer each base-table tag of ``nest`` stands for
-            here (a cached build carries the tags of the layer it was built
-            for).
-    """
-
-    def __init__(self, nest, recorded, producers):
-        super().__init__(nest)
-        self.recorded = recorded
-        self.producers = producers
-
-    def run_node(self, node):
-        tag = node.meta.get(BASE_TABLE_TAG)
-        if tag is None:
-            return super().run_node(node)
-        producer = self.producers.get(tag, tag)
-        table = self.recorded.block_tables.get(producer)
-        if table is not None:
-            return table.clone()
-        table = super().run_node(node)
-        self.recorded.block_tables[producer] = table
-        return table
-
-
-def _result_grades(
-    node: Node, nest: GraphModule, recorded: KernelValues, producers
-) -> List[Tuple[int, Grade]]:
-    """``(result index, Grade)`` of each tensor result of kernel ``node``
-    against the same result of ``nest``, its bufferized form, run on the
-    values ``node``'s operands held in the recorded run, graded as the
-    result's logical dtype.  An outlier quantize's CSR is one grade, at its
-    data result's index: the outlier matrix the nest's CSR and block table
-    encode against the graph's (``outlier_matrix``); the nest's CSR is kept
-    for the kernels reading it (``KernelValues.kernel_csrs``).
-
-    The nest runs on copies of the activations and of the buffers the
-    graph writes, so a nest that stores into an operand changes no
+def _operand_values(name: str, operands, recorded: KernelValues) -> list:
+    """The values the ``operands`` of kernel ``name`` held in the recorded
+    run, None for one the kernel leaves out.  Activations and the buffers the
+    graph writes are copies, so a nest that stores into an operand changes no
     recorded value.
-
-    Args:
-        node: The kernel.
-        nest: Its bufferized form.
-        recorded: The recorded run.
-        producers: The producer each of the nest's base-table tags stands
-            for (``_NestRun``).
 
     Raises:
         NotImplementedError: An operand has no recorded value (an earlier
             kernel's result stored in another size).
-        RuntimeError: The nest returns no tensor for a result.
-        ValueError: A result's dtype is unknown.
     """
-    operands = list(placeholder_operands(nest, node).values())
     known = recorded.values.keys() | recorded.before_writes.keys()
     unknown = [o.name for o in operands if o is not None and o not in known]
     if unknown:
         raise NotImplementedError(
-            f"kernel {node.name}: the check runs no nest reading a buffer "
+            f"kernel {name}: the check runs no nest reading a buffer "
             f"stored in another shape than its value ({', '.join(unknown)})"
         )
     inputs = []
@@ -992,12 +930,31 @@ def _result_grades(
             ]
             value = tree_unflatten(value, spec)
         inputs.append(value)
-    with torch.no_grad(), oracle_disabled(), rounded_once_kernels():
-        results, _ = tree_flatten(
-            _NestRun(nest, recorded, producers).run(*inputs)
-        )
+    return inputs
+
+
+def _result_grades(
+    node: Node, kernel, results, recorded: KernelValues, table=None
+) -> List[Tuple[int, Grade]]:
+    """``(result index, Grade)`` of each tensor result of kernel ``node``
+    against the same one of ``results``, what its nest computed from the
+    values ``node``'s operands held in the recorded run, graded as the
+    result's logical dtype.  An outlier quantize's CSR is one grade, at its
+    data result's index: the outlier matrix the nest's CSR and block table
+    encode against the graph's (``outlier_matrix``).
+
+    Args:
+        node: The kernel.
+        kernel: Its ``KernelGraph``.
+        results: The flat results of its nest.
+        recorded: The recorded run.
+        table: The block table an outlier quantize's nest filled.
+
+    Raises:
+        RuntimeError: The nest returns no tensor for a result.
+        ValueError: A result's dtype is unknown.
+    """
     wanted, _ = tree_flatten(recorded.values[node])
-    kernel = read_kernel(node)
     dtypes = _result_dtypes(kernel)
     limit = _kernel_limit(kernel)
     scales = _mx_scales(kernel)
@@ -1005,10 +962,8 @@ def _result_grades(
     grades = []
     if parts:
         by_part = {part: index for index, part in parts.items()}
-        stored = {index: results[index] for index in parts}
-        recorded.kernel_csrs[node] = stored
         want_csr = [wanted[by_part[part]] for part in _CSR_RESULTS]
-        got_csr = [stored[by_part[part]] for part in _CSR_RESULTS]
+        got_csr = [results[by_part[part]] for part in _CSR_RESULTS]
         batch = want_csr[0].shape[:-1]
         graph_table = torch.zeros(*batch, 1, 1, dtype=torch.int64)
         want_csr[2] = want_csr[2].unsqueeze(-2)
@@ -1017,9 +972,7 @@ def _result_grades(
                 by_part[0],
                 grade(
                     outlier_matrix(*want_csr, graph_table, columns),
-                    outlier_matrix(
-                        *got_csr, recorded.block_tables[node.name], columns
-                    ),
+                    outlier_matrix(*got_csr, table, columns),
                     OUTLIER_MATRIX,
                     limit,
                 ),
@@ -1046,7 +999,7 @@ def _result_grades(
 
 
 def kernel_grades(
-    node: Node, nest: GraphModule, recorded: KernelValues, producers
+    node: Node, nest: GraphModule, recorded: KernelValues
 ) -> None:
     """Grade ``nest``, the bufferized form of kernel ``node``: append the
     grade of each of its results, run on the values ``node``'s operands
@@ -1057,11 +1010,48 @@ def kernel_grades(
         node: The kernel.
         nest: Its bufferized form.
         recorded: The recorded run.
-        producers: The outlier producer each base-table tag of ``nest``
-            stands for at ``node``.
     """
-    grades = _result_grades(node, nest, recorded, producers)
+    operands = placeholder_operands(nest, node).values()
+    inputs = _operand_values(node.name, list(operands), recorded)
+    with torch.no_grad(), oracle_disabled(), rounded_once_kernels():
+        results, _ = tree_flatten(Interpreter(nest).run(*inputs))
+    grades = _result_grades(node, read_kernel(node), results, recorded)
     recorded.grades.extend((node.name, index, value) for index, value in grades)
+
+
+@dataclass
+class _GroupedKernel:
+    """A kernel of the grouped graph as ``NumericsCheck.nests`` reads it.
+
+    Attributes:
+        node: Its node.
+        graph: Its ``KernelGraph``.
+        operands: The nodes it reads, each once (``kernel_inputs``).
+        picks: By result index, the ``getitem`` that picks the result.
+    """
+
+    node: Node
+    graph: object
+    operands: List[Node]
+    picks: Dict[int, Node]
+
+
+def _grouped_kernels(model: GraphModule) -> Dict[str, _GroupedKernel]:
+    """The kernels of grouped ``model`` by layer name, in program order."""
+    return {
+        layer: _GroupedKernel(
+            node,
+            read_kernel(node),
+            list(dict.fromkeys(kernel_inputs(node))),
+            {
+                user.args[1]: user
+                for user in node.users
+                if user.target is operator.getitem
+            },
+        )
+        for _, node, layer in graph_sites(model)
+        if "tile_result" in node.meta
+    }
 
 
 class NumericsCheck:
@@ -1085,6 +1075,7 @@ class NumericsCheck:
         self._unfused = None
         self._outputs_before = None
         self._grading = None
+        self._kernels = {}
 
     def before_fusion(self, model: GraphModule) -> None:
         """Run ``model`` before ``fuse_kernels``, its constants installed,
@@ -1111,10 +1102,53 @@ class NumericsCheck:
         grade_grouped_outputs(recorded, self._outputs_before, self._grading)
         recorded.group_grades = self.values.group_grades
         self.values = recorded
+        self._kernels = _grouped_kernels(model)
 
-    def kernel(self, node: Node, nest: GraphModule, producers) -> None:
+    def nests(self, compiled) -> None:
+        """Grade every kernel of ``compiled``, a backend's compiled program,
+        run alone on the values its operands held in the grouped run
+        (``_result_grades``).
+
+        Args:
+            compiled: Runs a kernel by its layer name: ``run(inputs,
+                kernel)``.  Behind a kernel's operands it takes the block
+                tables of the producers ``tables(kernel)`` names; an outlier
+                quantize gives its own behind its results.
+
+        Raises:
+            RuntimeError: ``compiled`` has a kernel the grouped graph lacks.
+        """
+        if unknown := compiled.kernels - self._kernels.keys():
+            raise RuntimeError(
+                f"the check knows no kernel {', '.join(sorted(unknown))}"
+            )
+        for layer, kernel in self._kernels.items():
+            if layer not in compiled.kernels:
+                continue
+            with tallied("debug: kernel check", kernel.node.name):
+                self._grade_nest(compiled, layer, kernel)
+
+    def _grade_nest(self, compiled, layer, kernel) -> None:
+        recorded, name = self.values, kernel.node.name
+        inputs = _operand_values(name, kernel.operands, recorded)
+        inputs += [recorded.block_tables[p] for p in compiled.tables(layer)]
+        with torch.no_grad(), rounded_once_kernels():
+            results = compiled.run(inputs, layer)
+        table = None
+        if len(results) > len(kernel.graph.results):
+            table = recorded.block_tables[layer] = results.pop()
+        grades = _result_grades(
+            kernel.node, kernel.graph, results, recorded, table
+        )
+        recorded.grades.extend((name, index, grade) for index, grade in grades)
+        # A later kernel reads this one's own CSR.
+        parts, _ = _csr_results(kernel.graph)
+        for index in parts.keys() & kernel.picks.keys():
+            recorded.values[kernel.picks[index]] = results[index]
+
+    def kernel(self, node: Node, nest: GraphModule) -> None:
         """``kernel_grades`` of kernel ``node``'s nest."""
-        kernel_grades(node, nest, self.values, producers)
+        kernel_grades(node, nest, self.values)
 
     def kernel_results(self, node: Node, results) -> None:
         """``name_results`` of kernel ``node``'s spliced ``results``."""
@@ -1123,6 +1157,7 @@ class NumericsCheck:
     def release(self) -> None:
         """Drop the node values, which bufferization has made stale: the
         grades and the outputs are kept."""
+        self._kernels.clear()
         self.values.values.clear()
         self.values.before_writes.clear()
 

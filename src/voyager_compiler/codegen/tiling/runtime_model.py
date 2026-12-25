@@ -266,6 +266,8 @@ class TileResult:
             grid dim, which the guards and index maps of ``passes`` refer
             to (``OpModel.grid``); a flash attention's is its tiling's
             grid, which its builder sweeps.
+        plan: The same plan as the backend's own code keeps it to build the
+            nest from; None for a backend whose builders read ``passes``.
     """
 
     tiling: object
@@ -273,6 +275,7 @@ class TileResult:
     cost: Cost
     passes: tuple = ()
     grid: tuple | None = None
+    plan: object = field(default=None, compare=False, repr=False)
 
 
 # Op fusion's channel between two kernels whose tilings must agree, on a

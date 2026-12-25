@@ -12,22 +12,12 @@ use crate::plan::*;
 use crate::program::{reorders, Arg, OpId, OpKind, Program, ValueId};
 use crate::refusal::Refusal;
 
-/// The sizes of what each op of a pass makes.
-#[derive(Clone, Debug, Default)]
-pub struct Sizes(Vec<Dims>);
-impl Reset for Sizes {
-    fn reset(&mut self) {
-        self.0.clear();
-    }
-}
-
 const ROWS: &str = "a vector pass walks a row of other than whole vectors of OC_DIMENSION lanes as whole vectors: the lanes past the row hold the elements behind it, and the output writes whole vectors (Voyager runs half_probe2 and half_rotary_padded, compiler-hw-ws/README.md), so such a pass computes elementwise on rows of one length and writes rows padded to whole vectors";
 
 /// A pass on its way to the plan.
 struct Draft<'a> {
     program: &'a Program,
     pass: &'a mut Pass,
-    sizes: &'a mut Vec<Dims>,
     /// What the pass has so far, the newest last.
     known: Vec<(Kept, Operand)>,
 }
@@ -54,9 +44,9 @@ impl Draft<'_> {
             what,
             operands: Few::collect(operands)?,
             makes,
+            sizes,
             placed: Placed::None,
         });
-        self.sizes.push(sizes);
         Ok(self.last())
     }
     fn last(&self) -> Operand {
@@ -87,7 +77,6 @@ fn joined(sizes: &Dims, groups: &Groups, rank: usize) -> Result<Dims, Refusal> {
 impl Keeper<'_> {
     /// Writes the runs into the plan.
     pub fn write_passes(&mut self, hardware: &Hardware) -> Result<(), Refusal> {
-        self.at.sizes.clear();
         for place in 0..self.runs.done.len() {
             self.write_pass(place, self.runs.done[place])?;
         }
@@ -155,7 +144,7 @@ impl Keeper<'_> {
         if padded || moves.window.is_some() || moves.landed.is_some() || moves.order.is_some() {
             return Err(unbuilt("moving"));
         }
-        let shape = program.shape(program.inputs[load.tensor]);
+        let shape = program.shape(program.main().inputs[load.tensor]);
         let seen = packed(&Few::collect(shape.iter().copied())?);
         moves.seen_as = Some(seen);
         moves.pitch = moves.pitch.map(|pitch| packed(&pitch));
@@ -187,12 +176,9 @@ impl Keeper<'_> {
         let run = &self.runs.runs[id];
         let program = &self.way.draft.program;
         let mut pass = std::mem::take(&mut self.plan.passes[pass_id]);
-        let (_, sizes) = self.at.sizes.add();
-        let mut sizes = std::mem::take(sizes);
         let mut draft = Draft {
             program,
             pass: &mut pass,
-            sizes: &mut sizes.0,
             known: vec![],
         };
         self.write_reads(&mut draft, id)?;
@@ -204,7 +190,6 @@ impl Keeper<'_> {
             }
         }
         self.plan.passes[pass_id] = pass;
-        self.at.sizes[pass_id] = sizes;
         Ok(())
     }
 
@@ -271,7 +256,7 @@ impl Keeper<'_> {
             let Takes::Op(op) = item.takes else { continue };
             for value in program[op].operands() {
                 if self.way.draft.is_whole(value) && draft.find(value) == Operand::None {
-                    let place = program.inputs.iter().position(|&v| v == value);
+                    let place = program.main().inputs.iter().position(|&v| v == value);
                     let read = Operand::Read(draft.pass.reads.len() as u8);
                     draft.pass.reads.push(Read {
                         value: Some(value),
@@ -301,7 +286,7 @@ impl Keeper<'_> {
                         Takes::Sum(sum) => Some(draft.read(sum)),
                         _ => None,
                     };
-                    let from = self.sizes_in(draft, source);
+                    let from = self.sizes_at(draft.pass, source);
                     let sizes = made_by(&item.what, &from)?;
                     let operands = std::iter::once(source).chain(sum);
                     let made = draft.push(item.what, operands, None, sizes)?;
@@ -452,7 +437,7 @@ impl Keeper<'_> {
         let whole = match draft.pass.writes[..] {
             [Write {
                 what, part: None, ..
-            }] => self.sizes_in(draft, what) == result,
+            }] => self.sizes_at(draft.pass, what) == result,
             _ => false,
         };
         if !whole {
@@ -469,18 +454,15 @@ impl Keeper<'_> {
         Ok(())
     }
 
-    fn sizes_in(&self, draft: &Draft, operand: Operand) -> Dims {
-        self.sizes_at(draft.pass, draft.sizes, operand)
-    }
-    fn sizes_at(&self, pass: &Pass, made: &[Dims], operand: Operand) -> Dims {
+    fn sizes_at(&self, pass: &Pass, operand: Operand) -> Dims {
         match operand {
-            Operand::Made { op, .. } => made[usize::from(op)],
+            Operand::Made { op, .. } => pass.ops[usize::from(op)].sizes,
             Operand::Read(read) => match pass.reads[usize::from(read)].held {
                 Held::Tile(_, Some(window)) => window.count,
                 Held::Tile(buffer, None) => sizes_of(&self.plan.buffers[buffer].tile),
                 Held::Input(input) => {
                     let program = &self.way.draft.program;
-                    let shape = program.shape(program.inputs[input]);
+                    let shape = program.shape(program.main().inputs[input]);
                     Few::collect(shape.iter().copied()).unwrap_or_default()
                 }
             },
@@ -516,11 +498,9 @@ impl Keeper<'_> {
     /// what it views, one of a read with the op that reads it.
     fn host_ops(&self, id: PassId) -> Vec<bool> {
         let pass = &self.plan.passes[id];
-        let made = &self.at.sizes[id].0;
-        let one =
-            |operand: &Operand| self.sizes_at(pass, made, *operand).iter().product::<i64>() == 1;
+        let one = |operand: &Operand| self.sizes_at(pass, *operand).iter().product::<i64>() == 1;
         let mut hosts: Vec<Option<bool>> = vec![];
-        for (at, op) in pass.ops.iter().enumerate() {
+        for op in &pass.ops {
             // An expand that repeats is work of its own, whatever its tile.
             let views = match op.what {
                 TileOp::Resize(id, _) => !self.way.draft.program.is_broadcast(id),
@@ -535,7 +515,7 @@ impl Keeper<'_> {
             hosts.push(match (views, op.operands.first()) {
                 (true, Some(&Operand::Made { op, .. })) => hosts[usize::from(op)],
                 (true, _) => None,
-                _ => Some(op.operands.iter().all(one) && made_one(&made[at])),
+                _ => Some(op.operands.iter().all(one) && made_one(&op.sizes)),
             });
         }
         for at in (0..hosts.len()).rev() {
@@ -555,7 +535,6 @@ impl Keeper<'_> {
     /// keeps its loads, the last its stores.
     fn cut_pass(&mut self, id: PassId, hosts: &[bool]) -> Result<(), Refusal> {
         let whole = std::mem::take(&mut self.plan.passes[id]);
-        let made = std::mem::take(&mut self.at.sizes[id].0);
         // By op: the pass it goes to and its place there, and the tile in
         // which it hands its value to a later one.
         let mut homes: Vec<(PassId, u8)> = vec![];
@@ -566,10 +545,7 @@ impl Keeper<'_> {
             start = ops.end;
             let id = match ops.start {
                 0 => id,
-                _ => {
-                    self.at.sizes.add();
-                    self.plan.passes.add().0
-                }
+                _ => self.plan.passes.add().0,
             };
             self.plan.order.push(id);
             homes.extend((0..ops.len()).map(|at| (id, at as u8)));
@@ -599,7 +575,7 @@ impl Keeper<'_> {
                         let at = usize::from(op);
                         let tile = match handed[at] {
                             Some(tile) => tile,
-                            None => self.hand_over(&whole, at, &made[at], homes[at])?,
+                            None => self.hand_over(&whole, at, homes[at])?,
                         };
                         handed[at] = Some(tile);
                         Read {
@@ -636,7 +612,6 @@ impl Keeper<'_> {
                 pass.scratch.extend_from_slice(&whole.scratch);
             }
             self.plan.passes[id] = pass;
-            self.at.sizes[id].0.extend_from_slice(&made[ops]);
         }
         let last = self.plan.order[self.plan.order.len() - 1];
         self.plan.passes[id].loads = whole.loads;
@@ -650,7 +625,6 @@ impl Keeper<'_> {
         &mut self,
         whole: &Pass,
         at: usize,
-        sizes: &Dims,
         (pass, op): (PassId, u8),
     ) -> Result<BufferId, Refusal> {
         let program = &self.way.draft.program;
@@ -671,7 +645,7 @@ impl Keeper<'_> {
                     (from.computed_as, from.stored_as)
                 }
                 Held::Input(input) => {
-                    let typed = &program.values[program.inputs[input]];
+                    let typed = &program.values[program.main().inputs[input]];
                     (typed.computed_as, typed.stored_as)
                 }
             },
@@ -695,7 +669,7 @@ impl Keeper<'_> {
         self.at.scratch.push(id);
         buffer.name = name;
         (buffer.computed_as, buffer.stored_as) = types;
-        buffer.tile = Few::collect(sizes.iter().map(|&size| Dim::whole(size)))?;
+        buffer.tile = Few::collect(whole.ops[at].sizes.iter().map(|&size| Dim::whole(size)))?;
         if let Some(first) = buffer.tile.first_mut() {
             first.loops = every;
         }
@@ -741,8 +715,8 @@ impl Keeper<'_> {
                 if !walks[id] {
                     continue;
                 }
-                let made = self.at.sizes[id].0.iter();
-                let longest = made.filter_map(|sizes| sizes.last()).max();
+                let made = pass.ops.iter();
+                let longest = made.filter_map(|op| op.sizes.last()).max();
                 for (buffer, part) in tiles(pass) {
                     let sizes = sizes_of(&self.plan.buffers[buffer].tile);
                     // A fetch spreads the one value of a row over the lanes.
@@ -795,7 +769,6 @@ impl Keeper<'_> {
     /// repeats such rows.
     fn starts_short_rows(&self, id: PassId, hardware: &Hardware) -> bool {
         let pass = &self.plan.passes[id];
-        let made = &self.at.sizes[id].0;
         let cut = |(buffer, window): (BufferId, Option<Window>)| {
             let Some(window) = &window else {
                 return false;
@@ -809,19 +782,19 @@ impl Keeper<'_> {
         if pass.ops.iter().any(folds) {
             return false;
         }
-        let repeats = |(at, op): (usize, &PassOp)| {
+        let repeats = |op: &PassOp| {
             let TileOp::Op(id) = op.what else {
                 return false;
             };
             let kind = &self.way.draft.program[id].kind;
             let short = |&operand: &Operand| {
-                repeats_padded(&self.sizes_at(pass, made, operand), &made[at], hardware)
+                repeats_padded(&self.sizes_at(pass, operand), &op.sizes, hardware)
             };
             kind.elementwise() && op.operands.iter().any(short)
         };
         pass.units.vector
             && pass.units.product.is_none()
-            && (tiles(pass).any(cut) || pass.ops.iter().enumerate().any(repeats))
+            && (tiles(pass).any(cut) || pass.ops.iter().any(repeats))
     }
 
     /// Refuses a pass on padded rows that does more than compute elementwise on
@@ -829,7 +802,6 @@ impl Keeper<'_> {
     fn check_rows(&self, id: PassId, padded: &[bool]) -> Result<(), Refusal> {
         let program = &self.way.draft.program;
         let pass = &self.plan.passes[id];
-        let made = &self.at.sizes[id].0;
         let mut rows: Vec<i64> = vec![];
         let mut note = |sizes: &Dims| {
             let row = sizes.last().copied().unwrap_or(1);
@@ -841,11 +813,11 @@ impl Keeper<'_> {
         };
         for (at, read) in pass.reads.iter().enumerate() {
             if matches!(read.held, Held::Tile(..)) {
-                note(&self.sizes_at(pass, made, Operand::Read(at as u8)));
+                note(&self.sizes_at(pass, Operand::Read(at as u8)));
             }
         }
         for (at, op) in pass.ops.iter().enumerate() {
-            if !note(&made[at]) {
+            if !note(&op.sizes) {
                 continue;
             }
             let walks = match op.what {
@@ -981,7 +953,7 @@ impl Keeper<'_> {
             ))
         };
         let moves = &load.moves;
-        let shape = program.shape(program.inputs[load.tensor]);
+        let shape = program.shape(program.main().inputs[load.tensor]);
         let shape: Dims = Few::collect(shape.iter().copied())?;
         let seen = moves
             .window

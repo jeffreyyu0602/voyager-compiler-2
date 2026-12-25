@@ -7,10 +7,11 @@ mod folding;
 pub mod resources;
 pub mod scalar;
 use crate::{
-    codegen::{pb::*, Graph},
+    codegen::pb::*,
     hardware::{self, Hardware},
+    memory::MemoryPlan,
     plan::Engine,
-    program::{Arg, ValueId as Id},
+    program::{self, Arithmetic, BodyId, Memory, OpId, OpKind, Source, ValueId},
     sync::Schedule,
 };
 use pb_types::*;
@@ -24,9 +25,12 @@ use resources::{Resources, Terms};
 use scalar::{Calc, Expr, Scalar, Slot};
 use std::collections::HashMap;
 
+/// The place of an entry among `Program::nodes`.
+pub type Id = usize;
+
 pub struct Transfer {
     pub node: Id,
-    pub root: Id,
+    pub root: ValueId,
     pub view: dram::View,
     pub shared: bool,
     pub read: bool,
@@ -89,7 +93,8 @@ pub enum Cmd {
 pub struct Entry {
     pub name: String,
     pub kernel: String,
-    pub fx: Id,
+    /// The op of the program it comes from.
+    pub from: OpId,
     pub loop_id: Option<Id>,
 }
 pub struct Program {
@@ -99,8 +104,11 @@ pub struct Program {
     pub access: HashMap<Id, Vec<crate::verify::Span>>,
 }
 struct Link<'a> {
-    g: &'a Graph,
+    program: &'a program::Program,
+    memory: &'a MemoryPlan,
     s: &'a Schedule,
+    /// By value: how many ops and bodies name it.
+    readers: Vec<usize>,
     simulate_dram: bool,
     p: Program,
     vars: Vec<HashMap<String, Slot>>,
@@ -109,18 +117,22 @@ struct Link<'a> {
     parent: Option<Id>,
     kernel: String,
 }
-impl Graph {
-    pub fn program(
-        &self,
+impl Program {
+    /// Links the ops of `model` with the program they come from.
+    pub fn new(
+        program: &program::Program,
+        memory: &MemoryPlan,
         model: &Model,
         s: &Schedule,
         simulate_dram: bool,
-    ) -> Result<Program, String> {
+    ) -> Result<Self, String> {
         let mut link = Link {
-            g: self,
+            program,
+            memory,
             s,
+            readers: program.reader_counts(),
             simulate_dram,
-            p: Program {
+            p: Self {
                 nodes: Vec::new(),
                 code: Vec::new(),
                 initial: vec![],
@@ -135,34 +147,47 @@ impl Graph {
         link.p.code = link.region(0, &model.ops, vec![], &[])?.body;
         Ok(link.p)
     }
-    fn category(&self, i: Id) -> i64 {
-        let mut id = i;
-        for _ in 0..self.nodes.len() {
-            let n = &self.nodes[id];
-            if n.kv {
-                return 3;
-            }
-            if n.target == "get_attr" {
-                return 1;
-            }
-            if let Some(Arg::Value(j)) = &self.binding[id] {
-                id = *j;
-                continue;
-            }
-            if n.arithmetic || n.inputs.is_empty() || n.target == "placeholder" {
-                break;
-            }
-            id = n.inputs[0];
-        }
-        2
-    }
 }
+
+/// What a tensor in DRAM counts as in the report.
+const WEIGHT: i64 = 1;
+const ACTIVATION: i64 = 2;
+const CACHE: i64 = 3;
+
+/// The ops that change a tensor's encoding and not what it stands for.
+const QUANTIZES: [&str; 5] = [
+    "quantize",
+    "dequantize",
+    "quantize_mx",
+    "quantize_mx_outlier",
+    "quantize_affine",
+];
+
+/// What a tensor holds, told by where its elements come from: ops that only
+/// move or quantize them are looked through.
+fn category(program: &program::Program, value: ValueId) -> i64 {
+    let mut source = Some(value);
+    while let Some(value) = source {
+        let maker = match program.values[value].source {
+            Source::Weight { cache, .. } => return if cache { CACHE } else { WEIGHT },
+            Source::Op(maker) => &program[maker],
+            _ => break,
+        };
+        let computes = matches!(maker.kind, OpKind::Host { computes: true });
+        if computes && !QUANTIZES.contains(&maker.symbol()) {
+            break;
+        }
+        source = maker.operands().next();
+    }
+    ACTIVATION
+}
+
 impl Link<'_> {
-    fn entry(&mut self, name: &str, fx: Id) -> Id {
+    fn entry(&mut self, name: &str, from: OpId) -> Id {
         let i = self.p.nodes.len();
         self.p.nodes.push(Entry {
             name: name.into(),
-            fx,
+            from,
             loop_id: self.parent,
             kernel: self.kernel.clone(),
         });
@@ -209,91 +234,84 @@ impl Link<'_> {
             .or_insert(next)
     }
     fn expr(&mut self, op: &Operation, p: &PrimOp, body: &mut Vec<Cmd>) -> Result<(), String> {
-        let target = p.target.as_str();
-        let mut args = vec![];
-        for &k in if target == "sym_ite" {
-            &["b", "t", "f"][..]
-        } else {
-            &["input", "other", "arg2"][..]
-        } {
-            if let Some(A::Scalar(s)) = p.kwargs.get(k).and_then(|x| x.arg_type.as_ref()) {
-                args.push(self.value(s)?)
-            }
-        }
-        let input = match target {
-            "sym_ite" => Expr::Select(args[0], args[1], args[2]),
-            "not_" | "sym_not" => Expr::Binary(5, args[0], self.literal(0)),
-            "invert" => Expr::Binary(13, args[0], self.literal(-1)),
-            "index" | "pos" => {
-                self.vars
-                    .last_mut()
-                    .unwrap()
-                    .insert(op.name.clone(), args[0]);
-                return Ok(());
-            }
-            _ => scalar::operator(target, &args)?,
+        let operator = Arithmetic::named(&p.target)
+            .ok_or_else(|| format!("{}: arithmetic by {}", op.name, p.target))?;
+        let names = match operator {
+            Arithmetic::Select => ["b", "t", "f"],
+            _ => ["input", "other", "other"],
         };
+        let mut operands = [0; 3];
+        for (operand, name) in operands.iter_mut().zip(names) {
+            *operand = self.value(scalar_arg(p, name)?)?;
+        }
+        let input = Expr::Of(operator, operands);
         body.push(Cmd::Calc(Calc {
             dst: self.assign(&op.name),
             input,
         }));
         Ok(())
     }
-    fn copy(&mut self, i: Id, id: Id, p: &PrimOp, body: &mut Vec<Cmd>) -> Result<(), String> {
-        let n = &self.g.nodes[i];
-        let read = n.target == "voyager::async_load";
-        let tile = &self.g.nodes[n.inputs[read as usize]];
-        let root = self.g.root[n.inputs[(!read) as usize]];
-        let mut extents = tile.dims().to_vec();
-        for (j, a) in n.kw("permutation").items().iter().enumerate() {
-            extents[a.int().ok_or("dynamic DMA permutation")? as usize] = tile.dims()[j]
+    /// The buffer, input or weight a value lies in, when that is in DRAM.
+    fn dram_root(&self, value: ValueId) -> Option<ValueId> {
+        let root = self.memory.buffer[value];
+        (self.program.values[root].memory == Memory::Dram).then_some(root)
+    }
+    fn copy(&mut self, from: OpId, id: Id, p: &PrimOp, body: &mut Vec<Cmd>) -> Result<(), String> {
+        let program = self.program;
+        let op = &program[from];
+        let (read, copy) = match &op.kind {
+            OpKind::Load(copy) => (true, copy),
+            OpKind::Store(copy) => (false, copy),
+            _ => return Err(format!("{} is no copy", op.name)),
+        };
+        let side = |name| {
+            let value = op.args.get(name).id();
+            value.ok_or_else(|| format!("{}: missing tensor {name}", op.name))
+        };
+        let (source, target) = (side("src")?, side("dst")?);
+        let (outside, tile) = if read {
+            (source, target)
+        } else {
+            (target, source)
+        };
+        let tile = program.shape(tile);
+        let root = self.memory.buffer[outside];
+        let mut extents = tile.to_vec();
+        for (&dim, &extent) in copy.order.iter().zip(tile) {
+            extents[dim] = extent
         }
         let mut sizes: Vec<_> = extents.iter().map(|&v| self.literal(v)).collect();
-        let offsets = n
-            .kw("offsets")
-            .items()
-            .iter()
-            .map(|a| self.value(&self.g.scalar(a)?))
+        let offsets = op.args.get("offsets").items().iter();
+        let offsets = offsets
+            .map(|a| self.value(&program.scalar(a)?))
             .collect::<Result<Vec<_>, String>>()?;
-        let mut pads = Vec::new();
-        for (j, x) in n
-            .kw("padding")
-            .items()
-            .iter()
-            .take(extents.len())
-            .enumerate()
-        {
-            let pad = x.int().ok_or("dynamic DMA padding")?;
-            pads.push(pad);
+        let pads: Vec<_> = copy.pad.iter().copied().take(extents.len()).collect();
+        for (j, &pad) in pads.iter().enumerate() {
             let dst = self.slot(Scalar::Int(0));
+            let bound = program.shape(source)[j];
             body.push(Cmd::Calc(Calc {
                 dst,
-                input: Expr::Clip(
-                    offsets[j],
-                    pad,
-                    extents[j],
-                    self.g.nodes[n.inputs[0]].dims()[j],
-                ),
+                input: Expr::Clip(offsets[j], pad, extents[j], bound),
             }));
             sizes[j] = dst;
         }
-        if n.fill.is_none() && pads.is_empty() {
-            for (j, x) in n.kw("count").items().iter().enumerate() {
-                let amount = self.value(&self.g.scalar(x)?)?;
+        if copy.filled.is_none() && pads.is_empty() {
+            for (size, count) in sizes.iter_mut().zip(&copy.count) {
+                let amount = self.value(&program.scalar(count)?)?;
                 let dst = self.slot(Scalar::Int(0));
                 body.push(Cmd::Calc(Calc {
                     dst,
-                    input: Expr::Binary(14, sizes[j], amount),
+                    input: Expr::Least(*size, amount),
                 }));
-                sizes[j] = dst;
+                *size = dst;
             }
         }
         let post = Some(self.counter(tensor(p, "counter")?));
         // Only overlapping DRAM transfers and DRAMSim3 need exact addresses.
         // The analytic scheduler works directly from the transfer size.
-        let shared = self.s.shared.contains(&i);
-        let view = if shared || (self.simulate_dram && self.g.nodes[root].space == "DRAM") {
-            self.view(n.inputs[(!read) as usize])?
+        let shared = self.s.shared.contains(&from);
+        let view = if shared || (self.simulate_dram && self.dram_root(outside).is_some()) {
+            self.view(outside)?
         } else {
             dram::View::default()
         };
@@ -303,96 +321,99 @@ impl Link<'_> {
             node: id,
             root,
             read,
-            category: self.g.category(root),
+            category: category(program, root),
             post,
-            bits: self.g.nodes[root].bits,
+            bits: i64::from(program.values[root].stored_as.bits),
             sizes,
             offsets,
             pads,
-            fill: n.fill,
+            fill: copy.filled,
         }));
         Ok(())
     }
-    fn cpu(&mut self, i: Id, id: Id, body: &mut Vec<Cmd>) -> Result<(), String> {
-        let g = self.g;
-        let n = &g.nodes[i];
-        let dest = n.store.or_else(|| {
-            g.users[i].iter().find_map(|&u| {
-                let node = &g.nodes[u];
-                (node.target == "voyager::insert" && node.inputs.first() == Some(&i))
-                    .then(|| node.inputs[1])
-            })
-        });
-        let dst = dest.map(|k| g.root[k]).unwrap_or(i);
-        let held = g.held_by_cpu(i);
-        if !held
-            && g.nodes[dst].space == "DRAM"
-            && (g.alias(i).is_none() || n.store.is_some())
-            && n.target != "voyager::alloc"
-        {
-            let bytes = |j: Id| hardware::ceil(g.nodes[j].elements() * g.nodes[j].bits, 8);
-            let writes: Vec<_> = if g.multi(i) {
-                g.users[i]
-                    .iter()
-                    .map(|&j| (j, bytes(j), g.category(j)))
-                    .collect()
-            } else {
-                vec![(
-                    dst,
-                    bytes(if n.target == "aten::index_put_" {
-                        n.arg(2).id().ok_or("missing index_put source")?
-                    } else if n.target == "aten::copy_" {
-                        n.inputs[0]
-                    } else {
-                        i
-                    }),
-                    g.category(i),
-                )]
+
+    /// An op the CPU runs: the tensors it reads from and writes to DRAM, and the
+    /// time it computes.
+    fn cpu(&mut self, from: OpId, id: Id, body: &mut Vec<Cmd>) -> Result<(), String> {
+        let program = self.program;
+        let op = &program[from];
+        let memory = self.memory;
+        let bytes = |v: ValueId| {
+            let value = &program.values[v];
+            hardware::ceil(value.elements() * i64::from(value.stored_as.bits), 8)
+        };
+        let first = op.results.first().copied();
+        // Of several results the first may be one nothing reads.
+        let held = matches!(op.results[..], [only] if memory.held_by_cpu(program, only));
+        let in_place = op.written_in_place();
+        let stored = |v: ValueId| memory.stores[v].map(|(_, window)| window);
+        let target = in_place.or_else(|| first.and_then(stored));
+        let writes: Vec<_> = if held {
+            vec![]
+        } else if memory.owns_results(program, op, &self.readers) && op.results.len() > 1 {
+            let read = op.results.iter().filter(|&&v| self.readers[v] > 0);
+            read.map(|&v| (v, bytes(v), category(program, v))).collect()
+        } else {
+            let written = target.or(first).and_then(|v| self.dram_root(v));
+            // An op in place writes what it is given, not all it writes into.
+            let part = match op.symbol() {
+                "index_put_" => op.args.get("values").id(),
+                _ => in_place.or(first),
             };
-            let out: i64 = writes.iter().map(|x| x.1).sum();
-            let mut copy = |root, len, category, read| {
-                body.push(Cmd::Dma(Transfer {
-                    node: id,
-                    root,
-                    read,
-                    category,
-                    post: None,
-                    bits: 8,
-                    sizes: vec![self.literal(len)],
-                    view: dram::View::default(),
-                    shared: false,
-                    offsets: vec![],
-                    pads: vec![],
-                    fill: None,
-                }));
-            };
-            for &a in &n.inputs {
-                let r = g.root[a];
-                if Some(a) != dest
-                    && g.nodes[a].tensor()
-                    && g.nodes[r].space == "DRAM"
-                    && !g.held_by_cpu(r)
-                {
-                    copy(r, bytes(a).min(out), g.category(a), true);
-                }
-            }
-            for (r, b, c) in writes {
-                copy(r, b, c, false)
+            let part = part.ok_or_else(|| format!("{} writes nothing", op.name));
+            let written = written.map(|root| {
+                let kind = first.map_or(ACTIVATION, |v| category(program, v));
+                part.map(|part| (root, bytes(part), kind))
+            });
+            written.into_iter().collect::<Result<_, _>>()?
+        };
+        let total: i64 = writes.iter().map(|(_, bytes, _)| bytes).sum();
+        let mut copy = |root, len, category, read| {
+            body.push(Cmd::Dma(Transfer {
+                node: id,
+                root,
+                read,
+                category,
+                post: None,
+                bits: 8,
+                sizes: vec![self.literal(len)],
+                view: dram::View::default(),
+                shared: false,
+                offsets: vec![],
+                pads: vec![],
+                fill: None,
+            }));
+        };
+        let operands: indexmap::IndexSet<_> = match writes[..] {
+            [] => Default::default(),
+            _ => op.operands().filter(|&v| Some(v) != target).collect(),
+        };
+        for v in operands {
+            let root = memory.buffer[v];
+            let in_dram = program.values[root].memory == Memory::Dram;
+            if in_dram && !memory.held_by_cpu(program, root) {
+                copy(root, bytes(v).min(total), category(program, v), true);
             }
         }
-        if held || (n.kernel && !n.nop && n.store.is_none()) {
+        for (root, bytes, category) in writes {
+            copy(root, bytes, category, false)
+        }
+        let computes = matches!(op.kind, OpKind::Host { computes: true }) || op.float_cast;
+        if held || (computes && in_place.is_none()) {
             // Multi-output ops can return a small scale before the data tile.
-            let count = if held {
-                1
-            } else {
-                n.largest().iter().product::<i64>()
-            };
-            let name = n.target.split("::").last().unwrap();
-            body.push(Cmd::Cpu(id, count * hardware::host_rate(name)))
+            let sizes = op.results.iter().map(|&v| program.values[v].elements());
+            let count = sizes.max().filter(|_| !held).unwrap_or(1);
+            body.push(Cmd::Cpu(id, count * hardware::host_rate(op.symbol())))
         }
         Ok(())
     }
-    fn commit(&mut self, i: Id, node: Id, d: &AsyncOp, body: &mut Vec<Cmd>) -> Result<(), String> {
+    fn commit(
+        &mut self,
+        from: OpId,
+        node: Id,
+        d: &AsyncOp,
+        body: &mut Vec<Cmd>,
+    ) -> Result<(), String> {
         let mut waits = vec![];
         for w in &d.waits {
             let key = self.counter(w.counter.as_ref().unwrap());
@@ -400,8 +421,7 @@ impl Link<'_> {
             waits.push((usize::from(w.unit == "vector"), key, slot))
         }
         let post = self.counter(d.post.as_ref().unwrap());
-        let n = &self.g.nodes[i];
-        let op = self.entry(&n.name, i);
+        let op = self.entry(&self.program[from].name, from);
         body.push(Cmd::Commit(Launch {
             node,
             op,
@@ -412,7 +432,7 @@ impl Link<'_> {
     }
     fn loop_body(
         &mut self,
-        i: Id,
+        from: OpId,
         node: Id,
         op: &Operation,
         l: &LoopOp,
@@ -420,8 +440,15 @@ impl Link<'_> {
         let Some(loop_op::LoopType::ForLoop(f)) = &l.loop_type else {
             return Err("expected counted loop".into());
         };
-        let n = &self.g.nodes[i];
-        let [start, end, step] = n.extents[0];
+        let OpKind::Loop {
+            body: inner,
+            start,
+            end,
+            step,
+        } = self.program[from].kind
+        else {
+            return Err(format!("{} is no loop", op.name));
+        };
         let trips = hardware::ceil(end - start, step).max(0) as usize;
         let mut initial = vec![self.literal(start)];
         let mut args = vec![self.slot(Scalar::Int(0))];
@@ -433,14 +460,14 @@ impl Link<'_> {
             vars.push((a.name.clone(), slot))
         }
         let old = self.parent.replace(node);
-        let r = n.children[0];
-        let inner = f.body.as_ref().unwrap();
-        let mut block = self.region(r, &inner.ops, vars, &inner.yields)?;
+        let region = f.body.as_ref().unwrap();
+        let mut block = self.region(inner, &region.ops, vars, &region.yields)?;
         self.parent = old;
         let iv = self.slot(Scalar::Int(0));
+        let step = self.literal(step);
         block.body.push(Cmd::Calc(Calc {
             dst: iv,
-            input: Expr::Binary(0, args[0], self.literal(step)),
+            input: Expr::Of(Arithmetic::Add, [args[0], step, step]),
         }));
         block.yields.insert(0, iv);
         let mut results = vec![iv];
@@ -456,19 +483,20 @@ impl Link<'_> {
     }
     fn region(
         &mut self,
-        r: usize,
+        body_id: BodyId,
         ops: &[Operation],
         vars: Vec<(String, Slot)>,
         returned: &[ScalarValue],
     ) -> Result<Block, String> {
-        let origins = self.g.origins(r, self.s);
+        let program = self.program;
+        let origins = self.s.origins(program, body_id);
         self.vars.push(vars.into_iter().collect());
         let mut body = vec![];
         for op in ops {
-            let i = origins[&op.name];
-            let n = &self.g.nodes[i];
-            if r == 0 {
-                let name = n.scope.as_ref().unwrap_or(&n.name);
+            let i = origins[&*op.name];
+            let n = &program[i];
+            if body_id == 0 {
+                let name = n.layer.map_or(&n.name, |layer| &program.layers[layer].name);
                 if &self.kernel != name {
                     self.kernel = name.clone();
                     body.push(Cmd::Scope(self.entry(name, i)));
@@ -483,16 +511,17 @@ impl Link<'_> {
                 continue;
             }
             if let Op::Cond(c) = kind {
-                let pred = if n.arg(0).id().is_some_and(|p| self.g.nodes[p].tensor()) {
+                let tensor = |v: ValueId| program.values[v].memory != Memory::Number;
+                let pred = if n.args.get("predicate").id().is_some_and(tensor) {
                     None
                 } else {
                     Some(self.value(c.predicate.as_ref().unwrap())?)
                 };
                 let mut arms = [Block::default(), Block::default()];
-                for (k, b) in [&c.true_region, &c.false_region].iter().enumerate() {
-                    if let Some(branch) = b {
-                        arms[k] =
-                            self.region(n.children[k], &branch.ops, vec![], &branch.yields)?;
+                let sides = [&c.true_region, &c.false_region];
+                for ((arm, side), inner) in arms.iter_mut().zip(sides).zip(n.bodies()) {
+                    if let Some(side) = side {
+                        *arm = self.region(inner, &side.ops, vec![], &side.yields)?;
                     }
                 }
                 let outputs = op.outputs.iter().map(|o| self.assign(&o.name)).collect();
@@ -520,8 +549,11 @@ impl Link<'_> {
                     "voyager::delinearize_index" => {
                         let linear = self.value(scalar_arg(p, "linear")?)?;
                         let mut stride = 1;
-                        for (o, d) in op.outputs.iter().zip(n.arg(1).items()).rev() {
-                            let dim = d.int().ok_or("runtime delinearize dimension")?;
+                        let lengths = match &n.kind {
+                            OpKind::Unravel { lengths } => &lengths[..],
+                            _ => &[],
+                        };
+                        for (o, &dim) in op.outputs.iter().zip(lengths).rev() {
                             if dim <= 0 {
                                 return Err(format!("{} has an invalid index basis", n.name));
                             }
@@ -538,7 +570,7 @@ impl Link<'_> {
                     }
                     _ if !p.target.contains("::") => self.expr(op, p, &mut body)?,
                     _ => {
-                        if n.cpu_scalar {
+                        if program.is_scalar_work(i) {
                             self.assign(&op.name);
                         }
                         self.cpu(i, id, &mut body)?
@@ -553,7 +585,7 @@ impl Link<'_> {
                             let slot = a.slot.as_ref().map(|x| self.value(x)).transpose()?;
                             access.push(crate::verify::Span {
                                 root: a.root,
-                                depth: self.g.nodes[a.root].tiles(),
+                                depth: a.slots,
                                 slot,
                                 write,
                                 agent: p.agent,
@@ -651,7 +683,8 @@ pub struct Walk<'a> {
     pub details: IndexMap<Id, dispatch::Detail>,
     pub groups: HashMap<String, Group>,
     pub calibration: Calibration,
-    graph: &'a Graph,
+    program: &'a program::Program,
+    memory: &'a MemoryPlan,
     prices: HashMap<Id, Terms>,
     ordinals: HashMap<String, usize>,
 }
@@ -659,7 +692,8 @@ impl<'a> Walk<'a> {
     pub fn run(
         p: &'a Program,
         hw: &'a Hardware,
-        graph: &'a Graph,
+        program: &'a program::Program,
+        memory: &'a MemoryPlan,
         settings: &report::Options,
     ) -> Result<Self, String> {
         let mut v = Self {
@@ -679,8 +713,9 @@ impl<'a> Walk<'a> {
             hw,
             full: settings.full_walk,
             details: IndexMap::new(),
-            groups: report::groups(graph),
-            graph,
+            groups: report::groups(program),
+            program,
+            memory,
             prices: HashMap::new(),
             calibration: Calibration::read(settings.calibration.as_deref())?,
             ordinals: HashMap::new(),
@@ -732,7 +767,15 @@ impl<'a> Walk<'a> {
                     let bytes = t.bytes(&self.slots)?;
                     let hw = self.hw;
                     let price = match &mut self.dram {
-                        Some(sim) => Some(sim.price(self.graph, t, &self.slots, hw.frequency)?),
+                        Some(sim) => Some({
+                            let root = &self.program.values[t.root];
+                            let address = match self.memory.at[t.root] {
+                                Some(at) => at.start,
+                                None if root.elements() == 1 => 0,
+                                None => return Err(format!("{} has no DRAM address", root.name)),
+                            };
+                            sim.price(address, t, &self.slots, hw.frequency)?
+                        }),
                         None => None,
                     };
                     let cycles = price.map_or_else(
@@ -771,11 +814,11 @@ impl<'a> Walk<'a> {
                             .entry(self.p.nodes[d.op].kernel.clone())
                             .or_default();
                         let n = &self.p.nodes[d.op];
-                        let price = self.graph.nodes[n.fx]
-                            .price
-                            .as_ref()
-                            .ok_or_else(|| format!("{} has no dispatch price", n.name))?;
-                        let mut detail = dispatch::Detail::new(self.graph, n.fx, self.hw, price)?;
+                        let OpKind::Pass(pass) = &self.program[n.from].kind else {
+                            return Err(format!("{} has no dispatch price", n.name));
+                        };
+                        let price = &pass.price;
+                        let mut detail = dispatch::Detail::new(self.program, pass, self.hw)?;
                         detail.slot = *slot;
                         let measurement = self
                             .calibration

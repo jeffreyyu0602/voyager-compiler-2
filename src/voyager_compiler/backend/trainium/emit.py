@@ -29,6 +29,9 @@ import os
 import torch
 from torch.fx import Node
 
+from voyager_compiler.codegen.bufferize import bufferize_graph
+from voyager_compiler.timing import print_tally, timed
+
 from .bufferize.layouts import instruction_of
 from .cost.host import HostMoves
 from .hardware import SELECTS
@@ -656,12 +659,14 @@ def write_predicted(out_dir, host_moves):
     return total * MS_PER_S
 
 
-def emit(model, config, flat_args, output_dir, *, install_constants, **_):
+def emit(
+    model, config, flat_args, output_dir, *, install_constants, check, **_
+):
     """Write ``model``'s NKI program into ``output_dir`` (module
     docstring).
 
     Args:
-        model: The bufferized graph ``compile()`` built.
+        model: The grouped graph, bufferized in place.
         config: The ``TrainiumConfig`` it was compiled for: the kernels
             are cut by its PSUM banks.
         flat_args: The flat inputs ``model`` runs on, which the references
@@ -669,12 +674,17 @@ def emit(model, config, flat_args, output_dir, *, install_constants, **_):
         output_dir: The directory the files are written to.
         install_constants: Computes and installs ``model``'s deferred
             constants (``pipeline.install_constants``).
+        check: Grades each kernel's nest as it is built
+            (``NumericsCheck``); None builds without running.
         **_: ``compile()``'s options of Voyager's output, which Trainium's
             reads none of.
 
     Returns:
         The manifest written to ``manifest.json``.
     """
+    with timed("bufferize"):
+        bufferize_graph(model, config, check)
+    print_tally("build")
     install_constants(model)
     drop_host_clones(model)
     sources, steps, lines = {}, [], []

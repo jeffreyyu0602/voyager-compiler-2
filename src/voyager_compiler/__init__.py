@@ -44,7 +44,6 @@ from voyager_compiler.codegen import (
     store_prompt_chunks,
 )
 from voyager_compiler.codegen.bufferize import bufferize_graph
-from voyager_compiler.codegen.visualize import print_bufferized_graph
 from voyager_compiler.codegen.fusion.kernel_fusion import (
     DEFAULT_BENCHMARK_FUSION,
     groups_text,
@@ -191,7 +190,6 @@ __all__ = [
     "prepare_pt2e",
     "prepare_qat_pt2e",
     "prepare_training",
-    "print_bufferized_graph",
     "print_node_scope_tabular",
     "propagate_shape",
     "quantize_to_nf",

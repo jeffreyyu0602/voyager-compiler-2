@@ -72,7 +72,7 @@ pub struct Bench {
 
 /// The pool that opens a kernel, which then loops over the pool's result.
 fn opening_pool(program: &Program, kernel: &Kernel) -> Option<Pool> {
-    match program[*kernel.ops.first()?].kind {
+    match program[*kernel.body.order.first()?].kind {
         OpKind::Pool(pool) => Some(pool),
         _ => None,
     }
@@ -87,7 +87,7 @@ impl Way {
         hardware: &Hardware,
         split: bool,
     ) -> Result<(Self, bool), Refusal> {
-        let mut draft = rewrites::Draft::new(program, kernel);
+        let mut draft = rewrites::Draft::new(program, kernel)?;
         if split {
             draft.swap_block_quantizes();
         }
@@ -395,10 +395,11 @@ pub fn ways(program: &Program, kernel: &Kernel, hardware: &Hardware) -> Result<V
             OpKind::GroupNorm | OpKind::BatchNorm | OpKind::OtherWindow
         )
     };
-    if let Some(&op) = kernel.ops.iter().find(never) {
+    if let Some(&op) = kernel.body.order.iter().find(never) {
         return Err(units::no_stage(&program[op]));
     }
-    let has = |test: fn(&OpKind) -> bool| kernel.ops.iter().any(|&op| test(&program[op].kind));
+    let has =
+        |test: fn(&OpKind) -> bool| kernel.body.order.iter().any(|&op| test(&program[op].kind));
     if has(OpKind::packs_outliers) && has(|kind| matches!(kind, OpKind::Cat { .. })) {
         return Err(Refusal::unbuilt("a cat beside an outlier quantize"));
     }
@@ -457,7 +458,11 @@ fn check_counters(
         own.len() + usize::from(!others.is_empty())
     };
     let operands = matrix.map_or(0, |matrix| matrix.loaded(draft).count());
-    let inputs = program.inputs.iter().filter(|&&v| !draft.is_whole(v));
+    let inputs = program
+        .main()
+        .inputs
+        .iter()
+        .filter(|&&v| !draft.is_whole(v));
     let inputs = inputs.map(|&v| copies(v)).sum::<usize>();
     let needed = units + draft.results.len() + operands + inputs;
     if needed > COUNTERS {
@@ -471,7 +476,7 @@ fn check_counters(
 /// A pool loops over the batch, rows, columns and channels of its result.
 fn pool_loops(draft: &rewrites::Draft, pool: &Pool) -> Start {
     let program = &draft.program;
-    let op = program.order[0];
+    let op = program.main().order[0];
     let axes = if pool.channels_last {
         [0, 1, 2, 3]
     } else {

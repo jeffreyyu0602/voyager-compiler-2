@@ -27,13 +27,9 @@ from voyager_compiler.codegen.bufferize.ops import (
     with_scratch,
 )
 from voyager_compiler.codegen.bufferize.utils import (
-    DISPATCH_META,
-    DispatchStamp,
     _finalize_exported_gm,
     _lenient_verifier,
     _tag_loop_extents,
-    dispatch_nodes,
-    dispatch_units,
     effect_cond,
     nest_operands,
     outline_dps_ops,
@@ -41,10 +37,8 @@ from voyager_compiler.codegen.bufferize.utils import (
 )
 from voyager_compiler.codegen.node_info import (
     inverse_permutation,
-    is_kernel_node,
     kernel_inputs,
     is_nop,
-    subgraph_module,
 )
 from voyager_compiler.codegen.tiling import (
     InputSpec,
@@ -66,7 +60,6 @@ from voyager_compiler.codegen.tiling import (
     window_stored_outputs,
 )
 from voyager_compiler.export_utils import export_model
-from voyager_compiler.ops import is_gemm_op
 from voyager_compiler.shape_prop import ShapeProp
 
 _SRAM = int(MemoryLevel.SRAM)
@@ -1291,11 +1284,6 @@ def build_pipelined_buffers(
 _PASS_INDEX = "pass_index"
 _PASS_OP = "pass_op"
 _STORED_DTYPE = "stored_dtype"
-# Stamped while a nest is built on every node an op of a pass traced to,
-# and on the module the ops of one pass are outlined into: the ``Pass``, from
-# which the nest's dispatches are stamped (``DISPATCH_META``).  It does not
-# outlive the build.
-_PASS_META = "pass"
 # Stamped on each scratchpad alloc whose spec names the dtype its elements
 # are stored in: that dtype, which no copy into the buffer may change
 # (``propagate_logical_dtypes``).
@@ -1418,12 +1406,11 @@ def run_steps(steps, results, operands):
 def _stamp_pass_meta(gm, passes, grid):
     """Turn what the trace recorded on the nest's nodes into their meta,
     keeping in ``meta["custom"]`` any key the trace recorded beside its own
-    (a backend's instruction record):
-    ``meta[_PASS_META]``, the ``Pass`` that ran the op, and
-    ``meta["dtype"]``, the dtype the op's result is stored in, read from
-    the kernel op it was built from.  A ``getitem`` takes its element of a
-    multi-output op's dtypes.  A DRAM result buffer records no pass, only
-    the dtype its elements are stored in (``PipelinedKernel._allocate``).
+    (a backend's instruction record): ``meta["dtype"]``, the dtype the op's
+    result is stored in, read from the kernel op it was built from.  A
+    ``getitem`` takes its element of a multi-output op's dtypes.  A DRAM
+    result buffer records no pass, only the dtype its elements are stored in
+    (``PipelinedKernel._allocate``).
 
     Raises:
         ValueError: An op of a pass that runs on some grid step left no
@@ -1451,8 +1438,6 @@ def _stamp_pass_meta(gm, passes, grid):
                 if record.get(_STORED_DTYPE) is not None:
                     node.meta["dtype"] = record[_STORED_DTYPE]
                 continue
-            kernel_pass = passes[record[_PASS_INDEX]]
-            node.meta[_PASS_META] = kernel_pass
             found.add((record[_PASS_INDEX], record[_PASS_OP]))
             dtype = record[_STORED_DTYPE]
             if node.target is operator.getitem and isinstance(dtype, tuple):
@@ -1545,9 +1530,8 @@ def _tile_of(entry, tiles, grid_index):
 
 @dataclass
 class KernelExtension:
-    """What an op-specific builder adds to the shared loop: the sparse
-    gather ahead of a step's passes, the packed CSR store behind them, a
-    backend's own instructions for one pass.
+    """What an op-specific builder adds to the shared loop: buffers of its
+    own, a backend's own instructions for a tile's copy or for one pass.
 
     Attributes:
         buffers: The scratchpad buffers of the kernel's pass list that the
@@ -1555,11 +1539,6 @@ class KernelExtension:
             that no op of a pass is handed.
         wrapper: ``PipelinedKernel -> Module``: the module that allocates
             ``buffers`` around the loop; ``None`` without any.
-        before: ``(grid_index, tiles) -> None``, run ahead of a step's
-            passes; it may add the tiles its own buffers hold to
-            ``tiles``, by name.  ``None`` for none.
-        after: ``(grid_index, tiles) -> None``, run behind a step's
-            passes.  ``None`` for none.
         loads: ``{input buffer name: (load, buffers)}``: how the backend
             copies that input's tile in place of ``voyager.async_load``.
             ``buffers`` is called once before the loop with the kernel's
@@ -1579,8 +1558,6 @@ class KernelExtension:
 
     buffers: tuple = ()
     wrapper: Optional[Callable] = None
-    before: Optional[Callable] = None
-    after: Optional[Callable] = None
     loads: dict = field(default_factory=dict)
     stores: dict = field(default_factory=dict)
     runs: dict = field(default_factory=dict)
@@ -1727,8 +1704,6 @@ def _kernel_function(
 
     def kernel(grid_index, *slots):
         tiles = named(slots)
-        if extension is not None and extension.before is not None:
-            extension.before(grid_index, tiles)
         for index, (kernel_pass, replay) in enumerate(zip(passes, replays)):
             on_steps_of(
                 kernel_pass.guards,
@@ -1737,8 +1712,6 @@ def _kernel_function(
                     run, index, kernel_pass, replay, tiles, grid_index
                 ),
             )
-        if extension is not None and extension.after is not None:
-            extension.after(grid_index, tiles)
 
     return kernel, window_loads
 
@@ -1901,110 +1874,4 @@ def build_kernel(node, ctx, extension=None):
     _stamp_pass_meta(gm, passes, grid)
     _stamp_scratchpad_allocs(gm, declared)
     outline_dps_ops(gm)
-    _stamp_outlined_passes(gm)
-    _stamp_dispatches(gm, result, ctx.unit_of)
     return gm
-
-
-def _stamp_outlined_passes(gm) -> None:
-    """Give each module the ops of one pass were outlined into the
-    ``Pass`` its ops carry (``_PASS_META``).
-
-    Raises:
-        ValueError: A module's ops carry more than one pass.
-    """
-    for module in gm.modules():
-        if not isinstance(module, torch.fx.GraphModule):
-            continue
-        named = dict(module.named_modules())
-        for node in module.graph.nodes:
-            if node.op != "call_module":
-                continue
-            inner = named.get(node.target)
-            if not isinstance(inner, torch.fx.GraphModule):
-                continue
-            stamped = {
-                id(n.meta[_PASS_META]): n.meta[_PASS_META]
-                for n in inner.graph.nodes
-                if _PASS_META in n.meta
-            }
-            if len(stamped) > 1:
-                raise ValueError(
-                    f"{node.target}: the outliner put the ops of "
-                    f"{len(stamped)} passes in one module"
-                )
-            if stamped:
-                (node.meta[_PASS_META],) = stamped.values()
-
-
-def _stamp_dispatches(gm, result, unit_of) -> None:
-    """Stamp each dispatch of the nest just built (``dispatch_nodes``) with
-    its ``DispatchStamp``, read off the pass it runs (``_PASS_META``, on a
-    ``with_scratch`` region's ops) and the kernel's search ``result``: the
-    pass's units and its price (``Cost.passes``), and on a dispatch running
-    a GEMM the kernel's tiling; then drop every ``_PASS_META``, which no
-    pass after bufferization reads.
-
-    A dispatch the builder writes beside the passes (a backend's load
-    through a transpose) takes its ops' units (``dispatch_units``) and no
-    price; only a kernel whose search priced no pass may have one.
-
-    Raises:
-        ValueError: A dispatch runs no pass of the list of a kernel whose
-            passes the search priced, or the search priced the kernel's
-            passes but not the one it runs.
-    """
-    index_of = {id(p): i for i, p in enumerate(result.passes)}
-    prices = dict(result.cost.passes) if result.cost is not None else {}
-    slots = max(result.placement.slots.values(), default=1)
-    # An op the planner computes in a pass on a unit is a dispatch of it:
-    # the planner placed each pass by the dtype rules; a pass the CPU runs
-    # records no units.
-    dispatches = list(
-        dispatch_nodes(
-            gm,
-            unit_of,
-            lambda node: is_kernel_node(node)
-            and bool(getattr(node.meta.get(_PASS_META), "units", ())),
-        )
-    )
-    for node, owner in dispatches:
-        kernel_pass = node.meta.get(_PASS_META)
-        if node.target is _WITH_SCRATCH:
-            region = subgraph_module(owner, node.args[0].target)
-            kernel_pass = next(
-                (
-                    n.meta[_PASS_META]
-                    for n in region.graph.nodes
-                    if _PASS_META in n.meta
-                ),
-                None,
-            )
-        if id(kernel_pass) not in index_of:
-            # A dispatch the builder writes beside the passes, such as a
-            # load through a transpose: its ops' units, no price.
-            if prices:
-                raise ValueError(
-                    f"{node.name}: a dispatch of the nest runs no pass of "
-                    "its kernel's list, which the search priced"
-                )
-            units = dispatch_units(node, owner, unit_of)
-            node.meta[DISPATCH_META] = DispatchStamp(units, None)
-            continue
-        index = index_of[id(kernel_pass)]
-        if prices and index not in prices:
-            raise ValueError(
-                f"{node.name}: the search priced its kernel's passes but "
-                f"not pass {index}, which it runs"
-            )
-        # A dispatch running the kernel's GEMM carries its tiling.
-        tiling = ()
-        if any(is_gemm_op(n) for n in kernel_pass.graph.nodes):
-            tiling = (result.tiling, slots)
-        node.meta[DISPATCH_META] = DispatchStamp(
-            kernel_pass.units, prices.get(index), *tiling
-        )
-    for module in gm.modules():
-        if isinstance(module, torch.fx.GraphModule):
-            for node in module.graph.nodes:
-                node.meta.pop(_PASS_META, None)

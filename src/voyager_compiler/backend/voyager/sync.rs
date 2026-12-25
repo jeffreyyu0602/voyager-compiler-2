@@ -1,9 +1,10 @@
-//! Derive counter dependencies on the bufferized graph. A slot remembers both
-//! its last write (for readers) and its last access (for the next writer).
-use crate::codegen::pb::{argument::ArgType as A, output::ResultType as Out};
-use crate::codegen::{pb::*, Graph};
+//! Derive counter dependencies on a program with loop nests. A slot remembers
+//! both its last write (for readers) and its last access (for the next writer).
+use crate::codegen::pb::{argument::ArgType as A, output::ResultType as Out, Memory as Place, *};
 use crate::hardware::INTRA_OP_COUNTER;
-use crate::program::{Arg, ValueId as Id};
+use crate::memory::MemoryPlan;
+use crate::plan::Units;
+use crate::program::{Arg, BodyId, Memory, OpId, OpKind, Program, ValueId};
 use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet};
 type S = ScalarValue;
@@ -17,20 +18,21 @@ pub struct Control {
 }
 #[derive(Default)]
 pub struct Schedule {
-    pub before: HashMap<Id, Vec<Operation>>,
-    pub after: HashMap<Id, Vec<Operation>>,
-    pub counters: HashMap<Id, TensorBoxRef>,
-    pub commits: HashMap<Id, (String, AsyncOp)>,
-    pub control: HashMap<Id, Control>,
-    pub sites: HashMap<Id, Site>,
-    pub shared: HashSet<Id>,
+    pub before: HashMap<OpId, Vec<Operation>>,
+    pub after: HashMap<OpId, Vec<Operation>>,
+    pub counters: HashMap<OpId, TensorBoxRef>,
+    pub commits: HashMap<OpId, (String, AsyncOp)>,
+    pub control: HashMap<OpId, Control>,
+    pub sites: HashMap<OpId, Site>,
+    pub shared: HashSet<OpId>,
 }
 
 #[derive(Clone, Copy, Hash, Eq, PartialEq, Debug)]
 pub enum Agent {
     Matrix,
     Vector,
-    Dma(Id, bool),
+    /// The copies of a buffer: into it, or out of it.
+    Dma(ValueId, bool),
     Cpu,
 }
 use Agent::*;
@@ -53,11 +55,11 @@ impl Agent {
             Cpu => "cpu",
         }
     }
-    fn order(self, g: &Graph) -> String {
+    fn order(self, program: &Program) -> String {
         match self {
             Dma(i, load) => format!(
                 "_Stream(buffer={}, load={})",
-                g.nodes[i].name,
+                program.values[i].name,
                 if load { "True" } else { "False" }
             ),
             _ => format!("'{}'", self.unit()),
@@ -66,7 +68,9 @@ impl Agent {
 }
 #[derive(Clone, Debug)]
 pub struct Access {
-    pub root: Id,
+    pub root: ValueId,
+    /// How many slots the buffer has.
+    pub slots: i64,
     pub slot: Option<S>,
     index: Option<Count>,
 }
@@ -100,153 +104,204 @@ impl Access {
         self.root == b.root && self.index == b.index
     }
 }
-impl Graph {
-    fn access(&self, mut i: Id) -> Result<Option<Access>, String> {
-        let root = self.root[i];
-        if self.nodes[root].space != "Scratchpad" {
+/// A program whose tensors have their places.
+#[derive(Clone, Copy)]
+struct Placed<'a> {
+    program: &'a Program,
+    memory: &'a MemoryPlan,
+}
+impl Placed<'_> {
+    /// How many tiles a buffer holds in turn.
+    fn slots(&self, buffer: ValueId) -> i64 {
+        let maker = self.program.maker(buffer).map(|op| &self.program[op].kind);
+        match maker {
+            Some(OpKind::Buffer { slots, .. }) => (*slots).max(1),
+            _ => 1,
+        }
+    }
+
+    /// The buffer in the scratchpad a value lies in, and the slot when it lies
+    /// in one.
+    fn access(&self, value: ValueId) -> Result<Option<Access>, String> {
+        let root = self.memory.buffer[value];
+        if self.program.values[root].memory != Memory::Chip {
             return Ok(None);
         }
-        let (mut slot, mut index) = (None, None);
-        if self.nodes[root].tiles() == 1 {
-            slot = Some(S::index(0));
-            index = Some(Number(0));
-        } else {
-            loop {
-                i = self.origin(i);
-                let n = &self.nodes[i];
-                if n.target == "voyager::subview"
-                    && n.arg(1).items().len() == self.nodes[root].dims().len()
-                    && matches!(n.arg(4).items(), [Arg::Int(0)])
+        let slots = self.slots(root);
+        if slots == 1 {
+            return Ok(Some(Access {
+                root,
+                slots,
+                slot: Some(S::index(0)),
+                index: Some(Number(0)),
+            }));
+        }
+        let rank = self.program.shape(root).len();
+        let mut part = Some(value);
+        while let Some(value) = part {
+            let maker = self.program.maker(value).map(|op| &self.program[op]);
+            if let Some(OpKind::Window { sizes, dropped, .. }) = maker.map(|op| &op.kind) {
+                let starts = maker.map_or(&[][..], |op| op.args.get("offsets").items());
+                if let (true, [0], Some(pick)) = (sizes.len() == rank, &dropped[..], starts.first())
                 {
-                    let pick = &n.arg(1).items()[0];
-                    slot = Some(self.scalar(pick)?);
-                    index = pick.id().map(Scalar).or(pick.int().map(Number));
-                    break;
-                }
-                if let Some(other) = self.alias(i) {
-                    i = other
-                } else {
-                    break;
+                    return Ok(Some(Access {
+                        root,
+                        slots,
+                        slot: Some(self.program.scalar(pick)?),
+                        index: pick.id().map(Scalar).or(pick.int().map(Number)),
+                    }));
                 }
             }
+            part = self.program.lies_in(value);
         }
-        Ok(Some(Access { root, slot, index }))
+        Ok(Some(Access {
+            root,
+            slots,
+            slot: None,
+            index: None,
+        }))
     }
-    fn ops(&self, i: Id, v: &mut Vec<Id>) {
-        let n = &self.nodes[i];
-        if matches!(n.target.as_str(), "fused" | "with_scratch") {
-            for &j in &self.regions[n.children[0]] {
-                let op = &self.nodes[j];
-                if !matches!(op.target.as_str(), "get_attr" | "placeholder" | "output") && !op.nop {
-                    self.ops(j, v)
-                }
-            }
-        } else {
-            v.push(i)
-        }
+
+    /// The windows an op's results are stored in, in the order of the stores.
+    fn windows(&self, results: &[ValueId]) -> Vec<ValueId> {
+        let mut stores: Vec<_> = results
+            .iter()
+            .filter_map(|&v| self.memory.stores[v])
+            .collect();
+        stores.sort_unstable();
+        stores.into_iter().map(|(_, window)| window).collect()
     }
-    pub fn primitives(&self, i: Id) -> Vec<Id> {
-        let mut v = Vec::new();
-        self.ops(i, &mut v);
-        v
-    }
-    fn site(&self, i: Id) -> Result<Site, String> {
-        let n = &self.nodes[i];
-        if n.dma() {
-            let load = n.target == "voyager::async_load";
-            let src = self.access(n.inputs[0])?;
-            let dst = self.access(n.inputs[1])?;
-            let tile = if load { &dst } else { &src };
-            let post = Dma(
-                tile.as_ref()
-                    .ok_or_else(|| format!("{} has no scratchpad operand", n.name))?
-                    .root,
-                load,
-            );
-            return Ok(Site {
-                post,
-                accesses: vec![Accesses {
-                    agent: post,
-                    reads: src.into_iter().collect(),
-                    writes: dst.into_iter().collect(),
-                }],
-            });
-        }
-        let ops = self.primitives(i);
-        let matrix = if n.units.iter().any(|u| u != "vector") {
-            Some(
-                ops.iter()
-                    .copied()
-                    .find(|&op| {
-                        self.nodes[op].product || self.nodes[op].target == "quantized_ops::spmm_csr"
-                    })
-                    .ok_or_else(|| format!("{} has no matrix operation", n.name))?,
-            )
+
+    /// What a copy or a dispatch reads and writes, by unit; None for any other
+    /// op.
+    fn site(&self, id: OpId) -> Result<Option<Site>, String> {
+        let op = &self.program[id];
+        let pass = match &op.kind {
+            OpKind::Load(_) | OpKind::Store(_) => return self.copy_site(id).map(Some),
+            OpKind::Pass(pass) if pass.units != Units::default() => pass,
+            _ => return Ok(None),
+        };
+        let prims: Vec<_> = self.program.prims(pass.body).collect();
+        let matrix = if pass.units.product.is_some() || pass.units.sparse {
+            let product = |&op: &OpId| {
+                let kind = &self.program[op].kind;
+                kind.is_product() || matches!(kind, OpKind::SparseProduct)
+            };
+            let matrix = prims.iter().copied().find(product);
+            Some(matrix.ok_or_else(|| format!("{} has no matrix operation", op.name))?)
         } else {
             None
         };
-        let direct = matrix.is_some()
-            && matrix == ops.last().copied()
-            && !n.units.iter().any(|x| x == "spmm");
+        let direct = matrix.is_some() && matrix == prims.last().copied() && !pass.units.sparse;
         let post = if direct { Matrix } else { Vector };
         let mut classes = [None, None];
-        for id in ops {
-            let k = usize::from(matrix != Some(id));
-            let p = classes[k].get_or_insert_with(|| Accesses::new(UNITS[k]));
-            for &input in &self.nodes[id].inputs {
+        for prim in prims {
+            let k = usize::from(matrix != Some(prim));
+            let accesses = classes[k].get_or_insert_with(|| Accesses::new(UNITS[k]));
+            for input in self.program[prim].operands() {
                 if let Some(a) = self.access(input)? {
-                    p.read(a)
+                    accesses.read(a)
                 }
             }
         }
         let writer = classes[usize::from(!direct)].get_or_insert_with(|| Accesses::new(post));
-        for &id in n.scratch.values() {
-            let a = self.access(id)?.ok_or("scratch buffer must be on chip")?;
+        for &(_, scratch) in &pass.scratch {
+            let a = self
+                .access(scratch)?
+                .ok_or("scratch buffer must be on chip")?;
             writer.read(a.clone());
             writer.writes.push(a);
         }
-        for store in self.stores(i) {
+        for window in self.windows(&op.results) {
             let a = self
-                .access(self.nodes[store].inputs[1])?
-                .ok_or_else(|| format!("{} writes outside the scratchpad", n.name))?;
+                .access(window)?
+                .ok_or_else(|| format!("{} writes outside the scratchpad", op.name))?;
             if !writer.writes.iter().any(|b| b.same(&a)) {
                 writer.writes.push(a)
             }
         }
-        Ok(Site {
+        Ok(Some(Site {
             accesses: classes.into_iter().flatten().collect(),
             post,
+        }))
+    }
+
+    fn copy_site(&self, id: OpId) -> Result<Site, String> {
+        let op = &self.program[id];
+        let load = matches!(op.kind, OpKind::Load(_));
+        let side = |name| match op.args.get(name).id() {
+            Some(v) => self.access(v),
+            None => Ok(None),
+        };
+        let (source, target) = (side("src")?, side("dst")?);
+        let tile = if load { &target } else { &source };
+        let tile = tile
+            .as_ref()
+            .ok_or_else(|| format!("{} has no scratchpad operand", op.name))?;
+        let post = Dma(tile.root, load);
+        Ok(Site {
+            post,
+            accesses: vec![Accesses {
+                agent: post,
+                reads: source.into_iter().collect(),
+                writes: target.into_iter().collect(),
+            }],
         })
+    }
+
+    /// What an op the CPU runs reads and writes in the scratchpad; None for one
+    /// that computes nothing.
+    fn cpu_site(&self, id: OpId) -> Result<Option<Accesses>, String> {
+        let op = &self.program[id];
+        let runs = matches!(
+            op.kind,
+            OpKind::ReadNumber | OpKind::Host { computes: true } | OpKind::Pass(_)
+        );
+        if !runs && !self.program.is_scalar_work(id) {
+            return Ok(None);
+        }
+        let mut accesses = Accesses::new(Cpu);
+        for v in self.program.reads(id) {
+            if let Some(a) = self.access(v)? {
+                accesses.read(a)
+            }
+        }
+        for v in op.results.iter().copied().chain(self.windows(&op.results)) {
+            if let Some(a) = self.access(v)? {
+                accesses.writes.push(a)
+            }
+        }
+        Ok(Some(accesses))
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
     Posts(Agent),
-    Slot(bool, Agent, Id, i64, Agent),
+    Slot(bool, Agent, ValueId, i64, Agent),
 }
 use Key::*;
 impl Key {
-    fn order(self, g: &Graph) -> String {
+    fn order(self, program: &Program) -> String {
         match self {
-            Posts(a) => format!("posts, {}", a.order(g)),
+            Posts(a) => format!("posts, {}", a.order(program)),
             Slot(w, a, i, j, p) => format!(
                 "{}, {}, {}, {}, {}",
                 if w { "write" } else { "touch" },
-                a.order(g),
-                g.nodes[i].name,
+                a.order(program),
+                program.values[i].name,
                 j,
-                p.order(g)
+                p.order(program)
             ),
         }
     }
 }
 /// A count of posts or the slot a step picks: a constant, or a scalar of the
-/// program. The pass numbers the scalars it makes after the graph's nodes.
+/// program. The scalars this pass makes are numbered after the program's values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Count {
     Number(i64),
-    Scalar(Id),
+    Scalar(ValueId),
 }
 use Count::*;
 type State = HashMap<Key, Count>;
@@ -261,27 +316,38 @@ fn touches(p: &Accesses) -> impl Iterator<Item = (bool, &Access)> {
         .map(|a| (false, a))
         .chain(p.writes.iter().map(|a| (true, a)))
 }
-/// Names what the pass adds: `commit_0`, `commit_1` and so on, without those the
-/// graphs use.
+/// The names and the scalars this pass gives.
 struct Names {
-    /// The nodes of the graph, whose ids come before those of the scalars.
-    nodes: usize,
+    /// The number of values the program has.
+    given: usize,
     made: Vec<S>,
     used: HashSet<String>,
     next: HashMap<&'static str, usize>,
 }
 impl Names {
-    /// A scalar `name` that the pass computes.
+    fn new(program: &Program) -> Self {
+        let run = program.run_order();
+        let ops = run.iter().map(|&(_, op)| &program[op].name);
+        let values = program.values.iter().map(|value| &value.name);
+        Self {
+            given: program.values.len(),
+            made: vec![],
+            used: ops.chain(values).cloned().collect(),
+            next: HashMap::new(),
+        }
+    }
+
+    /// The scalar `name` that the CPU computes.
     fn make(&mut self, name: &str, kind: i32) -> Count {
         self.made.push(S::named(name, kind));
-        Scalar(self.nodes + self.made.len() - 1)
+        Scalar(self.given + self.made.len() - 1)
     }
 
     fn fresh(&mut self, prefix: &'static str) -> String {
-        let number = self.next.entry(prefix).or_default();
+        let idx = self.next.entry(prefix).or_default();
         loop {
-            let name = format!("{prefix}_{number}");
-            *number += 1;
+            let name = format!("{prefix}_{idx}");
+            *idx += 1;
             if self.used.insert(name.clone()) {
                 return name;
             }
@@ -289,66 +355,73 @@ impl Names {
     }
 }
 struct Layer<'a> {
-    g: &'a Graph,
+    program: &'a Program,
+    placed: Placed<'a>,
     s: &'a mut Schedule,
     names: &'a mut Names,
-    first: Id,
-    streams: HashMap<Id, Vec<Agent>>,
-    copies: HashMap<Id, (Vec<Id>, bool, bool)>,
-    extra: &'a [(Id, Id)],
-    written: HashSet<Id>,
-    changed: HashMap<Id, HashSet<Key>>,
+    first: OpId,
+    streams: HashMap<ValueId, Vec<Agent>>,
+    /// The copies of each DRAM tensor, whether one loads and whether one stores.
+    copies: HashMap<ValueId, (Vec<OpId>, bool, bool)>,
+    extra: &'a [(OpId, OpId)],
+    written: HashSet<ValueId>,
+    changed: HashMap<OpId, HashSet<Key>>,
     counters: IndexMap<Agent, TensorBoxRef>,
     waited: Vec<Vec<Wait>>,
     memo: Vec<HashMap<(&'static str, [Count; 3]), Count>>,
-    late: HashMap<(Id, Agent), Count>,
+    late: HashMap<(OpId, Agent), Count>,
 }
 impl Layer<'_> {
-    fn explore(&mut self, order: &[Id], outer: bool) -> Result<HashSet<Key>, String> {
+    fn explore(&mut self, order: &[OpId], outer: bool) -> Result<HashSet<Key>, String> {
         let mut changed = HashSet::new();
         for &i in order {
-            let n = &self.g.nodes[i];
-            if n.target == "loop" || (!outer && n.target == "cond") {
-                for &child in &n.children {
-                    let changes = self.explore(&self.g.regions[child], false)?;
+            let op = &self.program[i];
+            let looped = matches!(op.kind, OpKind::Loop { .. });
+            if looped || (!outer && matches!(op.kind, OpKind::Branch { .. })) {
+                for body in op.bodies() {
+                    let changes = self.explore(&self.program.bodies[body].order, false)?;
                     changed.extend(&changes);
-                    if n.target == "loop" {
+                    if looped {
                         self.changed.insert(i, changes);
                     }
                 }
-            } else if n.dma() || !n.units.is_empty() {
-                let site = self.g.site(i)?;
-                let post = site.post;
-                if let Dma(root, load) = post {
-                    let buffer = self.g.root[n.inputs[usize::from(!load)]];
-                    if self.g.nodes[buffer].space == "DRAM" {
-                        let shared = self.copies.entry(buffer).or_default();
-                        shared.0.push(i);
-                        shared.1 |= load;
-                        shared.2 |= !load;
-                    }
-                    let v = self.streams.entry(root).or_default();
-                    if !v.contains(&post) {
-                        v.push(post)
-                    }
-                }
-                changed.insert(Posts(post));
-                for p in &site.accesses {
-                    for (w, a) in touches(p) {
-                        if w {
-                            self.written.insert(a.root);
-                        }
-                        for j in 0..self.g.nodes[a.root].tiles() {
-                            if a.index
-                                .is_none_or(|x| matches!(x, Scalar(_)) || x == Number(j))
-                            {
-                                changed.insert(Slot(w, p.agent, a.root, j, post));
-                            }
-                        }
-                    }
-                }
-                self.s.sites.insert(i, site);
+                continue;
             }
+            let Some(site) = self.placed.site(i)? else {
+                continue;
+            };
+            let post = site.post;
+            if let Dma(root, load) = post {
+                let outside = op.args.get(if load { "src" } else { "dst" }).id();
+                let outside = outside.map(|v| self.placed.memory.buffer[v]);
+                let in_dram = |&v: &ValueId| self.program.values[v].memory == Memory::Dram;
+                if let Some(tensor) = outside.filter(in_dram) {
+                    let shared = self.copies.entry(tensor).or_default();
+                    shared.0.push(i);
+                    shared.1 |= load;
+                    shared.2 |= !load;
+                }
+                let v = self.streams.entry(root).or_default();
+                if !v.contains(&post) {
+                    v.push(post)
+                }
+            }
+            changed.insert(Posts(post));
+            for p in &site.accesses {
+                for (w, a) in touches(p) {
+                    if w {
+                        self.written.insert(a.root);
+                    }
+                    for j in 0..a.slots {
+                        if a.index
+                            .is_none_or(|x| matches!(x, Scalar(_)) || x == Number(j))
+                        {
+                            changed.insert(Slot(w, p.agent, a.root, j, post));
+                        }
+                    }
+                }
+            }
+            self.s.sites.insert(i, site);
         }
         Ok(changed)
     }
@@ -361,14 +434,14 @@ impl Layer<'_> {
         if slot >= INTRA_OP_COUNTER {
             return Err(format!(
                 "counter limit exceeded at {}",
-                self.g.nodes[self.first].name
+                self.program[self.first].name
             ));
         }
         let name = self.names.fresh(a.prefix());
         let b = TensorBox {
             node: name.clone(),
             dtype: "int64".into(),
-            memory: Some(Memory {
+            memory: Some(Place {
                 level: 1,
                 address: slot as u64,
                 partition: 0,
@@ -417,8 +490,10 @@ impl Layer<'_> {
     fn text(&self, c: Count) -> Result<S, String> {
         match c {
             Number(v) => Ok(S::index(v)),
-            Scalar(id) if id < self.g.nodes.len() => self.g.scalar(&Arg::Value(id)),
-            Scalar(id) => Ok(self.names.made[id - self.names.nodes].clone()),
+            Scalar(id) => match id.checked_sub(self.names.given) {
+                Some(made) => Ok(self.names.made[made].clone()),
+                None => self.program.scalar(&Arg::Value(id)),
+            },
         }
     }
     fn wait_op(&mut self, (agent, count): Wait) -> Result<Operation, String> {
@@ -433,7 +508,7 @@ impl Layer<'_> {
     fn waited(&self, w: &Wait) -> bool {
         self.waited.iter().any(|seq| seq.contains(w))
     }
-    fn cpu_wait(&mut self, at: Id, w: Wait) -> Result<(), String> {
+    fn cpu_wait(&mut self, at: OpId, w: Wait) -> Result<(), String> {
         if !self.waited(&w) {
             let op = self.wait_op(w)?;
             self.s.before.entry(at).or_default().push(op);
@@ -442,7 +517,7 @@ impl Layer<'_> {
         Ok(())
     }
     /// `target` on `args`, computed before `at`; each region computes one once.
-    fn scalar(&mut self, at: Id, target: &'static str, args: &[Count]) -> Result<Count, String> {
+    fn scalar(&mut self, at: OpId, target: &'static str, args: &[Count]) -> Result<Count, String> {
         let mut key = (target, [Number(0); 3]);
         key.1[..args.len()].copy_from_slice(args);
         if let Some(&c) = self.memo.last().unwrap().get(&key) {
@@ -468,7 +543,7 @@ impl Layer<'_> {
     }
     fn select(
         &mut self,
-        i: Id,
+        i: OpId,
         slot: Count,
         j: i64,
         v: Count,
@@ -481,7 +556,7 @@ impl Layer<'_> {
             self.scalar(i, "sym_ite", &[eq, v, prev])
         }
     }
-    fn producers(&mut self, i: Id, p: &Accesses, state: &State) -> Result<Vec<Wait>, String> {
+    fn producers(&mut self, i: OpId, p: &Accesses, state: &State) -> Result<Vec<Wait>, String> {
         let reads = p
             .reads
             .iter()
@@ -511,7 +586,7 @@ impl Layer<'_> {
                 &UNITS[..]
             } {
                 let get = |j| value(state, Slot(w, u, a.root, j, post));
-                let count = self.g.nodes[a.root].tiles();
+                let count = a.slots;
                 let mut add = |v| {
                     if v != Number(0) && !found.contains(&(post, v)) {
                         found.push((post, v))
@@ -536,7 +611,7 @@ impl Layer<'_> {
         }
         Ok(found)
     }
-    fn post(&mut self, i: Id, site: &Site, state: &mut State) -> Result<(), String> {
+    fn post(&mut self, i: OpId, site: &Site, state: &mut State) -> Result<(), String> {
         let post = site.post;
         let old = value(state, Posts(post));
         let next = match old {
@@ -546,12 +621,13 @@ impl Layer<'_> {
         state.insert(Posts(post), next);
         for p in &site.accesses {
             for (w, a) in touches(p) {
-                for j in 0..self.g.nodes[a.root].tiles() {
+                for j in 0..a.slots {
                     let key = Slot(w, p.agent, a.root, j, post);
                     let v = match a.index {
                         Some(Number(k)) if k != j => continue,
                         Some(slot @ Scalar(_)) => {
-                            self.select(i, slot, j, next, value(state, key))?
+                            let old = value(state, key);
+                            self.select(i, slot, j, next, old)?
                         }
                         _ => next,
                     };
@@ -562,7 +638,7 @@ impl Layer<'_> {
         Ok(())
     }
 
-    fn apply(&mut self, i: Id, state: &mut State) -> Result<(), String> {
+    fn apply(&mut self, i: OpId, state: &mut State) -> Result<(), String> {
         let site = self.s.sites[&i].clone();
         let mut waits = vec![];
         for p in &site.accesses {
@@ -583,7 +659,7 @@ impl Layer<'_> {
             if queued > WAITS_PER_UNIT {
                 return Err(format!(
                     "{}: more than {WAITS_PER_UNIT} waits on {}",
-                    self.g.nodes[i].name,
+                    self.program[i].name,
                     p.agent.unit()
                 ));
             }
@@ -597,7 +673,7 @@ impl Layer<'_> {
             if threshold == Number(0) {
                 return Err(format!(
                     "{} waits for a DMA stream before its first post",
-                    self.g.nodes[i].name
+                    self.program[i].name
                 ));
             }
             if !self.waited(&(stream, threshold)) {
@@ -624,88 +700,62 @@ impl Layer<'_> {
         }
         Ok(())
     }
-    fn walk(&mut self, order: &[Id], state: &mut State, outer: bool) -> Result<(), String> {
+    fn walk(&mut self, order: &[OpId], state: &mut State, outer: bool) -> Result<(), String> {
         self.waited.push(vec![]);
         self.memo.push(HashMap::new());
+        let program = self.program;
         for &i in order {
-            let n = &self.g.nodes[i];
-            if n.target == "loop" {
-                let mut keys: Vec<_> = self
-                    .changed
-                    .remove(&i)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-                keys.sort_by_cached_key(|k| k.order(self.g));
-                let mut control = Control::default();
-                let mut body = state.clone();
-                let child = n.children[0];
-                for &k in &keys {
-                    let name = self.names.fresh("ordinal");
-                    let initial = self.text(value(state, k))?;
-                    body.insert(k, self.names.make(&name, 4));
-                    control.initial.push(LoopIterArg {
-                        name,
-                        r#type: 4,
-                        initial: Some(initial),
-                    });
-                }
-                self.walk(&self.g.regions[child], &mut body, false)?;
-                self.leave(i, &[body], &keys, state, control)?;
-            } else if n.target == "cond" && !outer {
-                let mut branches = [state.clone(), state.clone()];
-                for (&r, sub) in n.children.iter().zip(&mut branches) {
-                    self.walk(&self.g.regions[r], sub, false)?
-                }
-                let mut keys: Vec<_> = branches
-                    .iter()
-                    .flat_map(|b| {
-                        b.iter()
-                            .filter(|(k, v)| **v != value(state, **k))
-                            .map(|(k, _)| *k)
-                    })
-                    .collect::<HashSet<_>>()
-                    .into_iter()
-                    .collect();
-                keys.sort_by_cached_key(|k| k.order(self.g));
-                self.leave(i, &branches, &keys, state, Control::default())?;
-            } else if self.s.sites.contains_key(&i) {
-                self.apply(i, state)?;
-            } else if n.target == "aten::_local_scalar_dense"
-                || n.target == "voyager::zeros"
-                || n.cpu_scalar
-                || (n.compute && !n.nop && !n.operator && n.target != "voyager::insert")
-            {
-                let mut p = Accesses::new(Cpu);
-                if n.target == "voyager::zeros" {
-                    if let Some(a) = self.g.access(n.inputs[0])? {
-                        p.writes.push(a)
+            match program[i].kind {
+                OpKind::Loop { body: child, .. } => {
+                    let changed = self.changed.remove(&i).unwrap_or_default();
+                    let mut keys: Vec<_> = changed.into_iter().collect();
+                    keys.sort_by_cached_key(|k| k.order(program));
+                    let mut control = Control::default();
+                    let mut body = state.clone();
+                    for &k in &keys {
+                        let name = self.names.fresh("ordinal");
+                        let initial = self.text(value(state, k))?;
+                        body.insert(k, self.names.make(&name, 4));
+                        control.initial.push(LoopIterArg {
+                            name,
+                            r#type: 4,
+                            initial: Some(initial),
+                        });
                     }
-                } else {
-                    for &j in &n.inputs {
-                        if let Some(a) = self.g.access(j)? {
-                            p.read(a)
-                        }
-                    }
-                    for id in std::iter::once(i)
-                        .chain(self.g.stores(i).iter().map(|&j| self.g.nodes[j].inputs[1]))
-                    {
-                        if let Some(a) = self.g.access(id)? {
-                            p.writes.push(a)
-                        }
-                    }
+                    self.walk(&program.bodies[child].order, &mut body, false)?;
+                    self.leave(i, &[body], &keys, state, control)?;
                 }
-                for w in self.producers(i, &p, state)? {
-                    self.cpu_wait(i, w)?
+                OpKind::Branch { yes, no } if !outer => {
+                    let mut branches = [state.clone(), state.clone()];
+                    for (body, state) in [yes, no].into_iter().zip(&mut branches) {
+                        self.walk(&program.bodies[body].order, state, false)?
+                    }
+                    let mut keys: Vec<_> = branches
+                        .iter()
+                        .flat_map(|b| {
+                            b.iter()
+                                .filter(|(k, v)| **v != value(state, **k))
+                                .map(|(k, _)| *k)
+                        })
+                        .collect::<HashSet<_>>()
+                        .into_iter()
+                        .collect();
+                    keys.sort_by_cached_key(|k| k.order(program));
+                    self.leave(i, &branches, &keys, state, Control::default())?;
                 }
-                if !p.reads.is_empty() || !p.writes.is_empty() {
-                    self.s.sites.insert(
-                        i,
-                        Site {
-                            accesses: vec![p],
-                            post: Cpu,
-                        },
-                    );
+                _ if self.s.sites.contains_key(&i) => self.apply(i, state)?,
+                _ => {
+                    let Some(accesses) = self.placed.cpu_site(i)? else {
+                        continue;
+                    };
+                    for w in self.producers(i, &accesses, state)? {
+                        self.cpu_wait(i, w)?
+                    }
+                    if !accesses.reads.is_empty() || !accesses.writes.is_empty() {
+                        let accesses = vec![accesses];
+                        let post = Cpu;
+                        self.s.sites.insert(i, Site { accesses, post });
+                    }
                 }
             }
         }
@@ -713,33 +763,31 @@ impl Layer<'_> {
         self.memo.pop();
         Ok(())
     }
-    /// The regions of `i` yield the counts `keys`, and what follows `i` reads
+    /// The bodies of `i` yield the counts `keys`, and what follows `i` reads
     /// them off its results.
     fn leave(
         &mut self,
-        i: Id,
+        i: OpId,
         bodies: &[State],
         keys: &[Key],
         state: &mut State,
         mut control: Control,
     ) -> Result<(), String> {
         for body in bodies {
-            let mut yields = Vec::with_capacity(keys.len());
-            for &k in keys {
-                yields.push(self.text(value(body, k))?)
-            }
-            control.yields.push(yields)
+            let yields = keys.iter().map(|&k| self.text(value(body, k)));
+            control.yields.push(yields.collect::<Result<_, _>>()?);
         }
         for &k in keys {
             let name = self.names.fresh("getitem");
-            state.insert(k, self.names.make(&name, 4));
+            let made = self.names.make(&name, 4);
+            state.insert(k, made);
             control.results.push(name)
         }
         self.s.control.insert(i, control);
         Ok(())
     }
     /// The waits the replay asked for, then every counter at its total.
-    fn finish(&mut self, last: Id, state: &State) -> Result<(), String> {
+    fn finish(&mut self, last: OpId, state: &State) -> Result<(), String> {
         for &(i, prior) in self.extra {
             let Some(stream) = self.s.sites.get(&prior).map(|site| site.post) else {
                 continue;
@@ -761,34 +809,38 @@ impl Layer<'_> {
         Ok(())
     }
 }
-impl Graph {
-    pub fn synchronize(&self, extra: &[(Id, Id)]) -> Result<Schedule, String> {
-        let mut s = Schedule::default();
-        let mut names = Names {
-            nodes: self.nodes.len(),
-            made: vec![],
-            used: self.used.clone(),
-            next: HashMap::new(),
-        };
-        let mut regions = vec![0];
-        for &i in &self.regions[0] {
-            if self.nodes[i].target == "cond" {
-                regions.extend(&self.nodes[i].children)
-            }
-        }
-        for r in regions {
-            let order = &self.regions[r];
-            for seq in order.chunk_by(|&a, &b| self.nodes[a].scope == self.nodes[b].scope) {
-                if self.nodes[seq[0]].scope.is_none()
-                    || !seq.iter().any(|&i| {
-                        let n = &self.nodes[i];
-                        n.dma() || n.target == "loop" || !n.units.is_empty()
-                    })
-                {
+impl Schedule {
+    /// Adds the counters, waits and posts of every layer. Each copy of `extra`
+    /// also waits for all posts so far of the stream of the copy next to it.
+    pub fn new(
+        program: &Program,
+        memory: &MemoryPlan,
+        extra: &[(OpId, OpId)],
+    ) -> Result<Self, String> {
+        let mut s = Self::default();
+        let mut names = Names::new(program);
+        // A branch of the model has the layers of its sides in it.
+        let sides = program.main().order.iter().flat_map(|&op| {
+            let op = &program[op];
+            let sides = matches!(op.kind, OpKind::Branch { .. }).then(|| op.bodies());
+            sides.into_iter().flatten()
+        });
+        for body in std::iter::once(0).chain(sides) {
+            let order = &program.bodies[body].order;
+            for seq in order.chunk_by(|&a, &b| program[a].layer == program[b].layer) {
+                let on_chip = seq.iter().any(|&op| {
+                    matches!(
+                        program[op].kind,
+                        OpKind::Load(_) | OpKind::Store(_) | OpKind::Loop { .. } | OpKind::Pass(_)
+                    )
+                });
+                let (Some(_), Some(&last), true) = (program[seq[0]].layer, seq.last(), on_chip)
+                else {
                     continue;
-                }
+                };
                 let mut layer = Layer {
-                    g: self,
+                    program,
+                    placed: Placed { program, memory },
                     s: &mut s,
                     names: &mut names,
                     first: seq[0],
@@ -810,14 +862,33 @@ impl Graph {
                     }
                 }
                 layer.walk(seq, &mut state, true)?;
-                layer.finish(*seq.last().unwrap(), &state)?;
+                layer.finish(last, &state)?;
             }
         }
-        for (i, n) in self.nodes.iter().enumerate() {
-            if n.dma() && !s.counters.contains_key(&i) {
-                return Err(format!("{} has no counter", n.name));
+        for (_, id) in program.run_order() {
+            let op = &program[id];
+            let copy = matches!(op.kind, OpKind::Load(_) | OpKind::Store(_));
+            if copy && !s.counters.contains_key(&id) {
+                return Err(format!("{} has no counter", op.name));
             }
         }
         Ok(s)
+    }
+
+    /// The op of the program that each op the IR has for a body comes from, by
+    /// name.
+    pub fn origins<'a>(&'a self, program: &'a Program, body: BodyId) -> HashMap<&'a str, OpId> {
+        let mut origins = HashMap::new();
+        for &id in &program.bodies[body].order {
+            origins.insert(&*program[id].name, id);
+            let around = [self.before.get(&id), self.after.get(&id)];
+            for op in around.into_iter().flatten().flatten() {
+                origins.insert(&op.name, id);
+            }
+            if let Some((name, _)) = self.commits.get(&id) {
+                origins.insert(name, id);
+            }
+        }
+        origins
     }
 }

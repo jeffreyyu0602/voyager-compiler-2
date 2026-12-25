@@ -13,8 +13,6 @@ Runs after operator fusion and before memory allocation.
 
 import dataclasses
 import functools
-import hashlib
-import itertools
 import logging
 import operator
 import re
@@ -29,7 +27,6 @@ from voyager_compiler.timing import tallied
 from voyager_compiler.codegen.node_info import (
     CAST_OPS,
     bound_operands,
-    csr_quantize_node,
     get_anchor_node,
     held_by_cpu,
     is_aliasing_op,
@@ -44,7 +41,6 @@ from voyager_compiler.codegen.node_info import (
     subgraph_module,
     viewed_buffer,
 )
-from voyager_compiler.codegen.csr import BASE_TABLE_TAG, PRODUCER_META
 from voyager_compiler.codegen.subgraph import (
     placeholder_operands,
     replace_node_with_graph_module,
@@ -65,6 +61,7 @@ from voyager_compiler.codegen.bufferize.view_lowering import (
 from voyager_compiler.codegen.bufferize.utils import (
     BuildContext,
     collect_codebook_nodes,
+    graph_sites,
 )
 from voyager_compiler.codegen.tiling import (
     kernel_buffers,
@@ -656,25 +653,6 @@ def _nest_output_values(sub_gm) -> list:
     ]
 
 
-def _key_digest(key) -> Optional[str]:
-    """A stable short digest of a ``kernel_key``, or ``None`` when the
-    key cannot be serialised deterministically.
-
-    ``build_group`` is a per-run counter, so it cannot carry a measurement
-    from one compile to another; this digest can, because the key is content
-    addressed -- two nodes that build the same nest produce the same key in
-    any compile.  ``repr`` is used rather than ``hash``, whose string salt
-    differs per process.  A literal whose repr embeds its address would not
-    be stable, so such a key gets no digest at all.
-    """
-    if key is None:
-        return None
-    text = repr(key)
-    if " at 0x" in text or " object at " in text:
-        return None
-    return hashlib.sha1(text.encode()).hexdigest()[:12]
-
-
 def kernel_key(node):
     """A structural + shape/dtype signature for ``node``'s bufferized nest:
     two nodes with the same key build to the same nest (only the operand
@@ -798,10 +776,11 @@ def _contract_key(result, lag):
             )
         raise TypeError(f"no canonical form for {type(x).__name__}")
 
-    return canonical(result), lag
+    # The backend's own copy of the plan tells nothing that the rest does not.
+    return canonical(dataclasses.replace(result, plan=None)), lag
 
 
-def _cache_key(key, node, config):
+def nest_key(key, node, config):
     """The build-cache key of kernel ``node``, whose structure is ``key``
     (``kernel_key``): two kernels share one built nest only when their
     structures and their whole contracts (``_contract_key``) agree.
@@ -816,38 +795,6 @@ def _cache_key(key, node, config):
     except TypeError:
         return None
     return key, contract
-
-
-def _stamp_unbuilt_keys(model: GraphModule) -> None:
-    """Give a ``build_key`` to the nodes bufferization never built.
-
-    A DMA-only node is spliced from no nest, so the splice loop never stamps
-    it and reporting can group it only by byte counts, which collide between
-    unrelated operations.  ``kernel_key`` signs it structurally instead;
-    it raises on some non-build-candidates, and those simply get no key.
-    """
-    for node in model.graph.nodes:
-        if node.op == "placeholder" or node.meta.get("build_key") is not None:
-            continue
-        try:
-            key = kernel_key(node)
-        except (AttributeError, TypeError, ValueError):
-            key = None
-        node.meta["build_key"] = _key_digest(key)
-
-
-def _producer_names(node):
-    """The outlier-producer names a nest built at ``node`` bakes into its
-    base-table tags: the node's own name (its produced table) and each
-    operand's ``PRODUCER_META`` (a consumed table), read through the nop
-    views a CSR may arrive behind (see ``_retarget_csr_views``)."""
-    names = [node.name]
-    for operand in node.all_input_nodes:
-        src = operand
-        while is_nop(src) and src.all_input_nodes:
-            src = src.all_input_nodes[0]
-        names.append(src.meta.get(PRODUCER_META))
-    return names
 
 
 # ---------------------------------------------------------------------------
@@ -990,60 +937,10 @@ def rename_nest_nodes(model: GraphModule) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _sites(model: GraphModule):
-    """Every node the bufferizer visits, as ``(graph module, node, scope)``:
-    the top-level nodes, scoped by their own name, and, for a ``cond``
-    among them, both branches' nodes ahead of it, scoped under the cond's
-    scope (its own name when it has none, as a model's own ``cond``) so a
-    nest in a branch never shares a name with one outside.  A
-    split KV cache's fold quantizes the completing chunk in its ``true``
-    branch, so the nests for that live in the branch and take its
-    placeholders -- the cache buffers -- as their operands."""
-    for node in list(model.graph.nodes):
-        if node.op == "call_function" and node.target is _COND:
-            prefix = node.meta.get("scope", (node.name,))[0]
-            for handle in node.args[1:3]:
-                branch = getattr(model, handle.target)
-                for inner in list(branch.graph.nodes):
-                    yield branch, inner, f"{prefix}_{inner.name}"
-        yield model, node, node.name
-
-
-def merge_base_tables(model) -> None:
-    """Collapse each producer's DRAM base-table allocs into one buffer.
-
-    A producer writes every block's position in its packed CSR stream into a
-    table its consumers read from DRAM; neither can see the other's graph, so
-    each nest allocates the table itself and tags it with the producer's name
-    (``tag_base_table``). Once every nest is spliced, the group is one
-    buffer: keep the first alloc, repoint the rest at it and erase them.
-    """
-    groups = {}
-    for node in model.graph.nodes:
-        tag = node.meta.get(BASE_TABLE_TAG)
-        if tag is not None:
-            groups.setdefault(tag, []).append(node)
-
-    for tag, allocs in groups.items():
-        keep, rest = allocs[0], allocs[1:]
-        for other in rest:
-            if list(other.args[0]) != list(keep.args[0]):
-                raise ValueError(
-                    f"base table '{tag}': allocs disagree on shape "
-                    f"({list(keep.args[0])} vs {list(other.args[0])})"
-                )
-            other.replace_all_uses_with(keep)
-            model.graph.erase_node(other)
-        if rest:
-            logger.debug(
-                "[bufferize] merged %d base-table allocs for %s",
-                len(allocs),
-                tag,
-            )
-
-
 def bufferize_graph(
-    model: GraphModule, config, check: Optional[NumericsCheck] = None
+    model: GraphModule,
+    config,
+    check: Optional[NumericsCheck] = None,
 ) -> GraphModule:
     """Rewrite tiled GEMM / pointwise nodes into bufferized while_loop nests.
 
@@ -1075,10 +972,9 @@ def bufferize_graph(
         decompositions=backend.decompositions,
     )
     build_cache = {}
-    group_ids = itertools.count()
 
     modules = {model}
-    for gm, node, scope in _sites(model):
+    for gm, node, scope in graph_sites(model):
         modules.add(gm)
         graph = gm.graph
         if node.op not in ("call_module", "call_function"):
@@ -1114,7 +1010,7 @@ def bufferize_graph(
         anchor = get_anchor_node(node)
 
         key = kernel_key(node)
-        cache_key = None if key is None else _cache_key(key, node, config)
+        cache_key = None if key is None else nest_key(key, node, config)
         cached = build_cache.get(cache_key) if cache_key is not None else None
         logger.debug(
             "[bufferize] %s anchor=%s %s",
@@ -1123,7 +1019,7 @@ def bufferize_graph(
             "HIT" if cached is not None else "MISS",
         )
         if cached is not None:
-            sub_gm, n_out, group, tag_sources = cached
+            sub_gm, n_out = cached
         else:
             rule = next((r for r in builders if r.matches(node, anchor)), None)
             if rule is None:
@@ -1135,18 +1031,12 @@ def bufferize_graph(
                 sub_gm = rule.build(node, ctx)
             val = node.value
             n_out = len(val) if isinstance(val, (list, tuple)) else 1
-
-            # A nest built afresh starts an equivalence group; an uncacheable
-            # key never reaches the cache, so its group stays a singleton.
-            group = next(group_ids)
-            tag_sources = _producer_names(node)
             if cache_key is not None:
-                build_cache[cache_key] = (sub_gm, n_out, group, tag_sources)
+                build_cache[cache_key] = (sub_gm, n_out)
 
         if check is not None:
-            producers = dict(zip(tag_sources, _producer_names(node)))
             with tallied("debug: kernel check", node.name):
-                check.kernel(node, sub_gm, producers)
+                check.kernel(node, sub_gm)
 
         # Stamp logical (quantized) dtypes on the nest
         ph_seed = {
@@ -1162,30 +1052,11 @@ def bufferize_graph(
             )
         logger.debug("[bufferize] %s spliced (n_out=%d)", node.name, n_out)
 
-        # Scope the nest by the name of the op it replaces, and record which
-        # build it came from — the scope says which layer a node belongs to,
-        # the group says which other layers were built the same way.
-        # ``node_copy`` carries the cached build's base-table tags; retag
-        # them to this splice's own producers so ``merge_base_tables``
-        # groups every nest with its own layer's tables.
-        retag = {
-            old: new
-            for old, new in zip(tag_sources, _producer_names(node))
-            if old is not None and new is not None and old != new
-        }
-        digest = _key_digest(key)
+        # Scope the nest by the name of the op it replaces, which says which
+        # layer a node belongs to.
         for src, new in value_remap.items():
             if src.op != "placeholder" and isinstance(new, Node):
                 new.meta["scope"] = (scope, anchor.target)
-                new.meta["build_group"] = group
-                # The group says which layers of THIS compile were built
-                # alike; the key says the same across compiles, which is what
-                # carries an RTL measurement from a two-layer compile to the
-                # full model.
-                new.meta["build_key"] = digest
-                tag = new.meta.get(BASE_TABLE_TAG)
-                if tag in retag:
-                    new.meta[BASE_TABLE_TAG] = retag[tag]
                 # ``node_copy`` carries meta but not the propagated example
                 # value; top-level consumers (the reporting interpreter's
                 # scalar evaluation) read it off the spliced node.
@@ -1194,12 +1065,6 @@ def bufferize_graph(
 
         out_vals = node.value if n_out > 1 else [node.value]
         out_shapes = node.shape if n_out > 1 else [node.shape]
-        # An outlier producer's results carry its name, which its sparse
-        # consumers tag the DRAM base table they share with it by.
-        if csr_quantize_node(node) is not None:
-            for r in results:
-                r.meta[PRODUCER_META] = node.name
-
         for r, nest, v, s in zip(
             results, _nest_output_values(sub_gm), out_vals, out_shapes
         ):
@@ -1233,7 +1098,6 @@ def bufferize_graph(
         graph.erase_node(node)
 
     _store_cond_results_in_parent(model)
-    merge_base_tables(model)
     for gm in modules:
         gm.graph.lint()
     # The passes below only edit graphs; rename_nest_nodes recompiles the
@@ -1242,7 +1106,6 @@ def bufferize_graph(
     _dedup_regions(model)
     annotate_tensor_spaces(model, backend)
     rename_nest_nodes(model)
-    _stamp_unbuilt_keys(model)
     return model
 
 

@@ -40,10 +40,10 @@ free.
 """
 
 import functools
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from voyager_compiler.backend.hooks import Backend
-from voyager_compiler.codegen.bufferize import SHARED_BUILDERS, BuilderRule
+from voyager_compiler.codegen.bufferize import BuilderRule
 from voyager_compiler.hardware_config import AcceleratorConfig
 from voyager_compiler.ops import is_conv2d, is_linear, is_matmul
 
@@ -80,7 +80,7 @@ BLOCK_GEMM_RULE = BuilderRule(
 )
 # A dense GEMM -- ``linear``, ``matmul`` and their MX forms -- a dense conv
 # and a K-major flash attention lower by Trainium's own builders; a
-# depthwise conv is a kernel of vector ops (``VECTOR_RULES``).
+# depthwise conv is a kernel of vector ops (``VECTOR_RULE``).
 GEMM_RULE = BuilderRule(
     "trainium_gemm",
     lambda node, anchor: (
@@ -95,12 +95,14 @@ ATTENTION_RULE = BuilderRule(
     lambda node, anchor: anchor.target is SDPA_KMAJOR,
     build_attention,
 )
-# A kernel of vector ops and one a pool opens are the shared builders'
-# kernels, a transpose in one written as TensorE runs it.
-VECTOR_RULES = tuple(
-    replace(rule, build=build_vector)
-    for rule in SHARED_BUILDERS
-    if rule.name in ("pool", "pointwise")
+# Any other kernel with a pass list, of vector ops or opened by a pool, is the
+# shared builder's kernel, a transpose in it written as TensorE runs it.
+VECTOR_RULE = BuilderRule(
+    "trainium_vector",
+    lambda node, anchor: (
+        "tile_result" in node.meta and bool(node.meta["tile_result"].passes)
+    ),
+    build_vector,
 )
 
 
@@ -225,8 +227,7 @@ class TrainiumConfig(AcceleratorConfig):
 
     def backend(self):
         """Trainium's hooks into ``compile()``: its gather, ``block_gemm``,
-        GEMM, attention and vector builders (``bufferize/``) ahead of the
-        shared builders, its engines (``hardware.unit_of``), its rewrites of
+        GEMM, attention and vector builders (``bufferize/``), its engines (``hardware.unit_of``), its rewrites of
         the ops no engine computes (``decompositions.py``), its gathers run
         as kernels (``is_kernel_move``), a host program whose every value is
         an HBM tensor (no scalar held by the CPU), no reduction width beyond
@@ -240,19 +241,18 @@ class TrainiumConfig(AcceleratorConfig):
         elements), and its output: NKI written from the bufferized graph,
         with its references (``emit.py``)."""
         return Backend(
-            (
-                GATHER_RULE,
-                BLOCK_GEMM_RULE,
-                GEMM_RULE,
-                ATTENTION_RULE,
-                *VECTOR_RULES,
-                *SHARED_BUILDERS,
-            ),
             unit_of,
             emit,
             decompositions=DECOMPOSITIONS,
             pads_matrix_op=pads_matrix_op,
             is_kernel_move=is_kernel_move,
+            builders=(
+                GATHER_RULE,
+                BLOCK_GEMM_RULE,
+                GEMM_RULE,
+                ATTENTION_RULE,
+                VECTOR_RULE,
+            ),
             store_lag=0,
             # The program copies in what a kernel stored into a window: with
             # rows apart that is no less than the host's own join.

@@ -375,13 +375,8 @@ fn busiest(plan: &Plan, works: &[Work], prices: &[Price]) -> i64 {
 
 impl Layout {
     pub fn new(plan: &Plan, program: &Program, h: &Hardware) -> Self {
-        // The outlier filter ends with a vector of its own, also behind whole
-        // ones that fill its tile (OutlierFilter.h).
-        let packed = plan.sparse.filter(|sparse| sparse.counts.is_some());
-        let filtered =
-            |id| packed.is_some_and(|sparse| [sparse.data, sparse.indices].contains(&id));
         let size = |(id, buffer): (BufferId, &Buffer)| {
-            let elements = buffer.elements() + i64::from(filtered(id));
+            let elements = buffer.elements() + plan.spare(id);
             h.allocation(elements, i64::from(buffer.stored_as.bits))
         };
         let sizes: Vec<_> = plan.buffers.iter().enumerate().map(size).collect();

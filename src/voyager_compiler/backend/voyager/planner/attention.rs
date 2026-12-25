@@ -9,6 +9,7 @@ use crate::plan::Plan;
 use crate::program::{Attention, Dtype, Kernel, Program};
 use crate::refusal::Refusal;
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct AttentionPlan {
     /// Rows of the query and of the key.
     pub tile: [i64; 2],
@@ -20,6 +21,8 @@ pub struct AttentionPlan {
     /// The scores and the context, then the same two of a split cache's
     /// residual.
     pub products: Vec<Answer>,
+    /// Whether the array also takes the floats the operands' codes stand for.
+    pub array_takes_floats: bool,
     pub cost: Cost,
 }
 
@@ -30,6 +33,11 @@ pub fn plan(
     products: &[(Program, Kernel)],
     hardware: &Hardware,
 ) -> Result<AttentionPlan, Refusal> {
+    let array_takes_floats = products.iter().all(|(program, _)| {
+        let product = &program[program.main().order[0]];
+        let mut operands = product.operands().take(2);
+        operands.all(|v| hardware.matrix_takes(program.values[v].computed_as.name(), false))
+    });
     let mut fits = false;
     let mut plans = vec![];
     for step in steps(kernel, hardware) {
@@ -49,6 +57,7 @@ pub fn plan(
             cost: step.price(&buffers, &costs),
             buffers,
             products: answers,
+            array_takes_floats,
         });
     }
     let fastest = plans.iter().map(|plan| plan.cost.cycles);
@@ -203,7 +212,7 @@ fn plan_products(
 fn resized(program: &Program, [rows, reduction, columns]: [i64; 3], block: i64) -> Program {
     let mut program = program.clone();
     let blocks = ceil(reduction, block);
-    let op = &program[program.order[0]];
+    let op = &program[program.main().order[0]];
     let mut shapes: Vec<_> = op
         .args
         .values()
@@ -225,7 +234,7 @@ fn resized(program: &Program, [rows, reduction, columns]: [i64; 3], block: i64) 
 }
 
 /// What the matmul of a step costs, None when its plan cuts more than rows.
-fn cost_of(answer: &Answer) -> Option<Product> {
+pub fn cost_of(answer: &Answer) -> Option<Product> {
     let (_, plan): &(Program, Plan) = answer.winner.as_ref()?;
     let steps = |axis| plan.count(plan.loops_of(axis));
     let rows = plan.tile.len() - 3;

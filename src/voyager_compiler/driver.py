@@ -504,18 +504,19 @@ def compile_model(family: Family, quantizer) -> Compiled:
 def _run_training(program: Program):
     """What each stage of a training step writes and returns, run in order
     on copies of the inputs, the copies of one input one tensor: the
-    floating-point inputs after the run, then its outputs."""
+    floating-point inputs after the run, then its outputs.  The buffers a
+    stage writes are put back."""
     copies = {}
     outputs = {}
     for name in (GRADIENT, UPDATE):
         inputs = program.stages[name].args
         args = [copies.setdefault(id(a), a.clone()) for a in inputs]
-        with rounded_once_kernels():
-            result = ShapeProp(program.graphs[name]).propagate(*args)
+        state = preserved(program.state(name).values())
+        with state, torch.no_grad(), rounded_once_kernels():
+            result = program.run(name, *args)
+            result = [t.clone() for t in result or ()]
         # The masks and token ids are only read.
-        outputs[name] = [
-            t for t in [*args, *(result or ())] if t.is_floating_point()
-        ]
+        outputs[name] = [t for t in [*args, *result] if t.is_floating_point()]
     return outputs
 
 

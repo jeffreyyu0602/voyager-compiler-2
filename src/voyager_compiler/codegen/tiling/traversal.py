@@ -9,11 +9,7 @@ once per run of steps that address one tile of it (``buffer_transfers``),
 or, an input holding the blocks its sweep comes back to, once per sweep
 (``held_blocks``); ``slotted_transfers`` counts either, for every model
 and the builder alike.  A pass runs on the steps its guards hold
-(``guarded_steps``).  The flash-attention builder ends a causal query
-block's key loop at ``attention_kv_last``, adds the causal mask where
-``attention_crosses`` says and loads an explicit mask's tile along
-``attention_mask_dyn``, so a model counts its steps, masked steps and mask
-loads by them too.
+(``guarded_steps``).
 """
 
 import itertools
@@ -560,52 +556,3 @@ def step_classes(dmas, steps):
         inner = steps // periods[j + 1] if j + 1 < len(periods) else 0
         classes.append((owed, steps // period - inner))
     return classes
-
-
-def attention_kv_last(q_block, tq, tkv, sq):
-    """The last key block a causal query block attends: the one holding
-    the key of its last row.  The rows of query block ``q_block`` sit at
-    ``(q_block * tq) % sq`` within their head of ``sq`` rows (the GQA fold
-    stacks heads along the rows, a block never straddling one).
-    ``q_block`` may be a loop's SymInt."""
-    return ((q_block * tq) % sq + tq - 1) // tkv
-
-
-def attention_crosses(q_block, kv_block, tq, tkv, sq):
-    """Whether the causal mask can drop a key of the pair of query block
-    ``q_block`` and key block ``kv_block``: the block's last key lies past
-    the query block's first row, placed as in ``attention_kv_last``.
-    Either block may be a loop's SymInt."""
-    return (q_block * tq) % sq < (kv_block + 1) * tkv - 1
-
-
-def attention_mask_dyn(mask_batch, grid):
-    """The dims along which the flash-attention walk moves through a mask.
-
-    A batch dim of more than one block the explicit mask does not broadcast
-    along (aligned from the right), then the query and key dims when cut into
-    more than one block.  With none, every step reads the same mask tile,
-    which the kernel loads once into one slot.
-
-    Args:
-        mask_batch: The mask's batch dims.  Under the GQA fold the builder
-            passes the folded mask's, which it addresses; the unfolded
-            mask's give the same dims along the grid.
-        grid: The walk's grid: the key / value batch dims, then the query
-            and key block counts.
-
-    Returns:
-        The dims as ``(mask dim, grid dim)`` pairs.
-    """
-    nb = len(grid) - 2
-    off = nb - len(mask_batch)
-    dyn = [
-        (j, off + j)
-        for j, size in enumerate(mask_batch)
-        if size != 1 and grid[off + j] > 1
-    ]
-    if grid[-2] > 1:
-        dyn.append((len(mask_batch), nb))
-    if grid[-1] > 1:
-        dyn.append((len(mask_batch) + 1, nb + 1))
-    return dyn

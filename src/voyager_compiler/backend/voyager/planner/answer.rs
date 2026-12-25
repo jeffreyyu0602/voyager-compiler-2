@@ -7,7 +7,10 @@ use crate::plan::{
     BufferId, Dims, DmaCopy, Held, Mapping, Moves, Operand, PartCopy, Pass, PassOp, Placed, Plan,
     Price, ProductUnit, Steps, Tile, TileOp, Window,
 };
-use crate::program::{Arg, Args, Dtype, OpId, OpKind, Pool, Program, Reduction, ValueId};
+use crate::program::{
+    Arg, Args, Attention, Dtype, OpId, OpKind, Planned, PlannedAttention, Pool, Program, Reduction,
+    ValueId,
+};
 use crate::refusal::Refusal;
 use pyo3::prelude::*;
 
@@ -16,6 +19,8 @@ use pyo3::prelude::*;
 #[derive(IntoPyObject)]
 pub struct Found {
     winner: Option<Handover>,
+    /// The same plan for the builder of its nest.
+    plan: Option<Planned>,
     /// Whether the kernel was refused before any tile was planned.
     never_planned: bool,
     /// The kind and the text of each reason, and how often it was met.
@@ -30,7 +35,14 @@ impl Found {
                 axes,
                 refused,
             }) => Self {
-                winner: winner.map(|(program, plan)| Handover::new(&program, &plan, &axes)),
+                winner: winner
+                    .as_ref()
+                    .map(|(program, plan)| Handover::new(program, plan, &axes)),
+                plan: winner.map(|(program, plan)| Planned {
+                    program,
+                    plan,
+                    axes,
+                }),
                 never_planned: false,
                 refused: refused
                     .into_iter()
@@ -39,6 +51,7 @@ impl Found {
             },
             Err(refusal) => Self {
                 winner: None,
+                plan: None,
                 never_planned: true,
                 refused: vec![told(refusal, 1)],
             },
@@ -59,25 +72,28 @@ pub struct AttentionData {
     prices: Vec<((i64, bool), Price)>,
     cycles: f64,
     dram_bytes: i64,
+    /// The same plan for the builder of its nest.
+    plan: PlannedAttention,
 }
-impl From<AttentionPlan> for AttentionData {
-    fn from(plan: AttentionPlan) -> Self {
+impl AttentionData {
+    pub fn new(request: Attention, plan: AttentionPlan) -> Self {
         let buffers = plan.buffers.iter();
-        let products = plan.products.into_iter().filter_map(|answer| {
-            let (program, plan) = answer.winner?;
-            Some(Handover::new(&program, &plan, &answer.axes))
+        let products = plan.products.iter().filter_map(|answer| {
+            let (program, plan) = answer.winner.as_ref()?;
+            Some(Handover::new(program, plan, &answer.axes))
         });
         Self {
             tile: plan.tile,
-            grid: plan.grid,
+            grid: plan.grid.clone(),
             head: plan.head,
             buffers: buffers
                 .map(|buffer| (buffer.part.name(), buffer.slots, buffer.bank_group))
                 .collect(),
             products: products.collect(),
-            prices: plan.cost.prices,
+            prices: plan.cost.prices.clone(),
             cycles: plan.cost.cycles,
             dram_bytes: plan.cost.dram_bytes,
+            plan: PlannedAttention { request, plan },
         }
     }
 }
@@ -271,7 +287,7 @@ pub struct Call<'a> {
 }
 
 /// The PyTorch op that computes what an op of a pass does.
-fn target<'a>(program: &'a Program, op: &PassOp) -> &'a str {
+pub fn target<'a>(program: &'a Program, op: &PassOp) -> &'a str {
     match &op.what {
         TileOp::Resize(id, _) if matches!(program[*id].kind, OpKind::Permute { .. }) => {
             "aten.view.default"
@@ -307,7 +323,7 @@ pub fn built(what: &TileOp) -> Option<(&'static str, &'static str)> {
 }
 
 /// The op of the program whose results an op of a pass makes, if it makes one's.
-fn computed(program: &Program, op: &PassOp) -> Option<OpId> {
+pub fn computed(program: &Program, op: &PassOp) -> Option<OpId> {
     match op.makes {
         Some(value) => program.maker(value),
         None => op.what.op().filter(|&id| program[id].results.len() > 1),
@@ -329,7 +345,7 @@ impl PassNames {
         let own = |v: ValueId| &*program.values[v].name;
         let reads = pass.reads.iter().map(|read| match read.held {
             Held::Tile(buffer, _) => names.take(&buffers(buffer)),
-            Held::Input(input) => names.take(own(program.inputs[input])),
+            Held::Input(input) => names.take(own(program.main().inputs[input])),
         });
         let reads = reads.collect();
         let (mut ops, mut parts) = (vec![], vec![]);
@@ -387,7 +403,7 @@ pub fn calls<'a>(
     (names.reads, ops.collect(), writes.collect())
 }
 
-fn arguments(program: &Program, op: &PassOp, number: impl Fn(&Operand) -> Arg) -> Args {
+pub fn arguments(program: &Program, op: &PassOp, number: impl Fn(&Operand) -> Arg) -> Args {
     let ints = |sizes: &Dims| Arg::List(sizes.iter().map(|&n| Arg::Int(n)).collect());
     let mut operands = op.operands.iter().map(number);
     let mut next = || operands.next().unwrap_or(Arg::None);
@@ -399,7 +415,7 @@ fn arguments(program: &Program, op: &PassOp, number: impl Fn(&Operand) -> Arg) -
         TileOp::Op(id) => {
             let mut args = own(*id);
             args.replace_values(next);
-            args
+            args.without_defaults()
         }
         TileOp::Pack(id) => {
             let mut args = own(*id);
@@ -416,7 +432,7 @@ fn arguments(program: &Program, op: &PassOp, number: impl Fn(&Operand) -> Arg) -
             for name in ["size", "shape"] {
                 args.set(name, ints(sizes));
             }
-            args
+            args.without_defaults()
         }
         TileOp::Unpadded(id) => {
             let mut args = own(*id);
@@ -425,7 +441,7 @@ fn arguments(program: &Program, op: &PassOp, number: impl Fn(&Operand) -> Arg) -
             if let OpKind::Conv(conv) = &program[*id].kind {
                 let [input, weight, bias] =
                     ["input", "weight", "bias"].map(|name| (name, args.get(name).clone()));
-                return args.led_by([
+                let args = args.led_by([
                     input,
                     weight,
                     bias,
@@ -434,6 +450,7 @@ fn arguments(program: &Program, op: &PassOp, number: impl Fn(&Operand) -> Arg) -
                     ("dilation", pair(conv.window.dilation)),
                     ("groups", Arg::Int(conv.groups)),
                 ]);
+                return args.without_defaults();
             }
             if let OpKind::Pool(Pool {
                 window,
@@ -453,7 +470,7 @@ fn arguments(program: &Program, op: &PassOp, number: impl Fn(&Operand) -> Arg) -
                     }
                 }
             }
-            args
+            args.without_defaults()
         }
         TileOp::View(sizes) => Args::positional([("self", next()), ("size", ints(sizes))]),
         TileOp::Dense(sizes) => {
@@ -472,7 +489,7 @@ fn arguments(program: &Program, op: &PassOp, number: impl Fn(&Operand) -> Arg) -
             let order = order.iter().map(|&dim| Arg::Int(dim as i64)).collect();
             Args::positional([("self", next()), ("dims", Arg::List(order))])
         }
-        TileOp::Reduce { dims, keep, .. } => {
+        TileOp::Reduce { how, dims, keep } => {
             // The reducer folds the last dims, which are counted from the end.
             let back = match op.placed {
                 Placed::Reducer => dims.iter().max().map_or(0, |last| last + 1),
@@ -480,13 +497,22 @@ fn arguments(program: &Program, op: &PassOp, number: impl Fn(&Operand) -> Arg) -
             };
             let dims = dims.iter().map(|&dim| Arg::Int(dim as i64 - back as i64));
             let dims = dims.collect();
-            Args::positional([
+            let mut args = Args::positional([
                 ("self", next()),
                 ("dim", Arg::List(dims)),
                 ("keepdim", Arg::Bool(*keep)),
-            ])
+            ]);
+            // `sum` has none for its dims.
+            if *how == Reduction::Max {
+                args = args.or_default("dim", Arg::List(vec![]));
+            }
+            args.or_default("keepdim", Arg::Bool(false))
+                .without_defaults()
         }
-        TileOp::Add | TileOp::Multiply => Args::positional([("self", next()), ("other", next())]),
+        TileOp::Add => {
+            Args::positional([("self", next()), ("other", next())]).or_default("alpha", Arg::Int(1))
+        }
+        TileOp::Multiply => Args::positional([("self", next()), ("other", next())]),
         TileOp::Scale(by) => Args::positional([("self", next()), ("other", Arg::Float(*by))]),
         TileOp::Reciprocal | TileOp::Scalar | TileOp::Clone => Args::positional([("self", next())]),
     }

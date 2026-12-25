@@ -410,7 +410,7 @@ impl Matrix {
     /// Gives every operand, and all ops behind the product, a read of its own.
     /// Whether any was added.
     pub fn read_apart(&self, draft: &mut Draft) -> Result<bool, Refusal> {
-        let before = draft.program.inputs.len();
+        let before = draft.program.main().inputs.len();
         for (place, operand) in self.operands.iter().enumerate() {
             let mut others = self.operands[..place].iter();
             if !others.any(|other| other.source() == operand.source()) {
@@ -442,7 +442,7 @@ impl Matrix {
                 }
             }
         }
-        Ok(draft.program.inputs.len() > before)
+        Ok(draft.program.main().inputs.len() > before)
     }
 
     /// The part of an operand that one step holds.
@@ -697,11 +697,8 @@ impl Matrix {
         let made = |op: &OpId| program[*op].results.iter().any(|v| front.contains(v));
         let linked = linked(draft, self.op, &front);
         let ops = || {
-            program
-                .order
-                .iter()
-                .copied()
-                .filter(|&op| op != self.op && computed(&op))
+            let order = program.main().order.iter().copied();
+            order.filter(|&op| op != self.op && computed(&op))
         };
         let before: Vec<OpId> = ops().filter(made).collect();
         let (mut behind, others): (Vec<OpId>, Vec<OpId>) = ops()
@@ -868,7 +865,7 @@ impl Matrix {
             dims.any(|(entry, &length)| length > 1 && entry.axis() == Some(axis))
         };
         let shared = |axis: usize| {
-            let mut inputs = program.inputs.iter().filter(|&&v| {
+            let mut inputs = program.main().inputs.iter().filter(|&&v| {
                 !self.operands.iter().any(|operand| operand.source() == v) && follows(v, rows)
             });
             inputs.any(|&v| !follows(v, axis))
@@ -1070,7 +1067,7 @@ impl Draft {
     fn product(&self) -> Option<OpId> {
         let product =
             |op: &OpId| matches!(self.program[*op].kind, OpKind::Gemm(_) | OpKind::Conv(_));
-        self.program.order.iter().copied().find(product)
+        self.program.main().order.iter().copied().find(product)
     }
     /// Whether a product reads an operand as codes.
     fn multiplies_codes(&self, op: OpId) -> bool {
@@ -1228,7 +1225,7 @@ fn linked(draft: &Draft, op: OpId, front: &[ValueId]) -> Vec<OpId> {
     let mut linked = vec![];
     loop {
         let before = linked.len();
-        for &other in &program.order {
+        for &other in &program.main().order {
             let fresh = other != op && !linked.contains(&other);
             if fresh && touched(draft, other).any(|v| values.contains(&v)) {
                 linked.push(other);
@@ -1246,8 +1243,12 @@ fn linked(draft: &Draft, op: OpId, front: &[ValueId]) -> Vec<OpId> {
 /// Values in the order the kernel takes and makes them.
 fn in_order(draft: &Draft, values: &[ValueId]) -> Vec<ValueId> {
     let program = &draft.program;
-    let made = program.order.iter().flat_map(|&op| &program[op].results);
-    let all = program.inputs.iter().chain(made).copied();
+    let made = program
+        .main()
+        .order
+        .iter()
+        .flat_map(|&op| &program[op].results);
+    let all = program.main().inputs.iter().chain(made).copied();
     all.filter(|&v| values.contains(&v) && !draft.is_whole(v))
         .collect()
 }

@@ -51,7 +51,7 @@ from voyager_compiler.codegen import (
     store_prompt_chunks,
     tabulate_unsupported_ops,
 )
-from voyager_compiler.codegen.bufferize import NumericsCheck, bufferize_graph
+from voyager_compiler.codegen.bufferize import NumericsCheck
 from voyager_compiler.codegen.fusion.kernel_fusion import (
     DEFAULT_BENCHMARK_FUSION,
     groups_text,
@@ -331,9 +331,9 @@ def compile(
 ):
     """Compile ``model`` for ``config``'s target.
 
-    Groups its kernels and bufferizes them, then hands the bufferized graph
-    to the target's output (``Backend.emit``): Voyager's memory plan, sync
-    pass and IR, or Trainium's NKI.
+    Groups its kernels, then hands the grouped graph to the target's output
+    (``Backend.emit``), which builds the loop nest of each: Voyager's memory
+    plan, sync pass and IR, or Trainium's NKI.
 
     Writes ``<output_file>.svg`` (the compute graph), ``kernels.txt`` and
     ``kernels.json`` (each kernel op fusion and tiling decided, in program
@@ -345,7 +345,7 @@ def compile(
     (``KernelValues``).
 
     Args:
-        model: A graph ``transform`` lowered, bufferized in place.
+        model: A graph ``transform`` lowered, changed in place.
         example_args: The inputs ``model`` runs on. With ``dump_tensors``,
             one it writes, such as a gradient buffer, is overwritten;
             otherwise the race check runs the program on them and puts
@@ -453,17 +453,10 @@ def compile(
     if check is not None:
         with timed("debug: kernel check after tiling"):
             check.after_tiling(model)
-    with timed("bufferize"):
-        bufferize_graph(model, config, check)
-    print_tally("build")
-    print_tally("debug: kernel check")
-    if check is not None:
-        check.release()
-        model.meta["kernel_values"] = check.values
-    # What follows is the target's own: Voyager's memory plan, sync and IR,
-    # or Trainium's NKI.
+    # What follows is the target's own: the loop nest of each kernel, then
+    # Voyager's memory plan, sync and IR, or Trainium's NKI.
     with timed("emit"):
-        return backend.emit(
+        output = backend.emit(
             model,
             config,
             flatten_args,
@@ -474,4 +467,10 @@ def compile(
             dump_tensors=dump_tensors,
             check_sync=check_sync,
             report=report,
+            check=check,
         )
+    print_tally("debug: kernel check")
+    if check is not None:
+        check.release()
+        model.meta["kernel_values"] = check.values
+    return output

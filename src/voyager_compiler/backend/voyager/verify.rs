@@ -2,15 +2,15 @@
 //! The verifier executes scalar control flow. No tensor data is needed.
 use crate::estimator::{
     scalar::{Scalar, Slot},
-    Cmd, Program, Transfer,
+    Cmd, Id, Program, Transfer,
 };
-use crate::program::ValueId as Id;
+use crate::program::{OpId, ValueId};
 use crate::sync::Agent;
 use std::collections::{BTreeMap, HashMap};
 type Clock = Vec<(i64, i64)>;
 
 pub struct Span {
-    pub root: Id,
+    pub root: ValueId,
     pub slot: Option<Slot>,
     pub depth: i64,
     pub write: bool,
@@ -101,7 +101,7 @@ struct Counter {
 struct State {
     v: Vec<Scalar>,
     counters: HashMap<i64, Counter>,
-    storage: HashMap<Id, Storage>,
+    storage: HashMap<ValueId, Storage>,
 }
 impl State {
     fn merge(&self, clock: &mut Clock, key: i64, count: i64) {
@@ -227,7 +227,7 @@ impl State {
             self.dispatch(p, t.node, t.post, true, &[], audit.check)?;
             return Ok(());
         }
-        let copy = p.nodes[t.node].fx;
+        let copy = p.nodes[t.node].from;
         for i in 0..audit.waits.get(&copy).map_or(0, Vec::len) {
             let key = audit.waits[&copy][i];
             let posted = self.counters.get(&key).map_or(0, |c| c.posted);
@@ -257,7 +257,7 @@ impl State {
                     p.nodes[t.node].name, p.nodes[old.node].name
                 ));
             }
-            audit.order.push((copy, p.nodes[old.node].fx));
+            audit.order.push((copy, p.nodes[old.node].from));
             audit.waits.entry(copy).or_default().push(old.counter);
             self.wait(old.counter, self.counters[&old.counter].posted);
         }
@@ -285,9 +285,9 @@ impl Interval {
 struct Audit {
     check: bool,
     /// Each copy that needs a wait, with a copy of the stream it waits for.
-    order: Vec<(Id, Id)>,
+    order: Vec<(OpId, OpId)>,
     /// The counters each such copy waits on from then on.
-    waits: HashMap<Id, Vec<i64>>,
+    waits: HashMap<OpId, Vec<i64>>,
 }
 impl Audit {
     // Only unresolved tensor predicates fork the state. Keep every alternative
@@ -371,7 +371,7 @@ impl Audit {
         Ok(())
     }
 }
-fn audit(p: &Program, check: bool) -> Result<Vec<(Id, Id)>, String> {
+fn audit(p: &Program, check: bool) -> Result<Vec<(OpId, OpId)>, String> {
     let mut a = Audit {
         check,
         order: vec![],
@@ -396,7 +396,7 @@ fn audit(p: &Program, check: bool) -> Result<Vec<(Id, Id)>, String> {
     }
     Ok(a.order)
 }
-pub fn dram_waits(p: &Program) -> Result<Vec<(Id, Id)>, String> {
+pub fn dram_waits(p: &Program) -> Result<Vec<(OpId, OpId)>, String> {
     audit(p, false)
 }
 pub fn check(p: &Program) -> Result<(), String> {

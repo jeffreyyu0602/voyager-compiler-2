@@ -360,7 +360,7 @@ def attention_op_tiling(node, op, tiler, *, sq_eff, kv_batch, head_rows):
     unit = op.space.unit
     head_pad = pad_head(head_dim, op.space)
     # Under the GQA fold a query tile must not straddle a head when it is
-    # causal (``attention_kv_last``) or K-major over its tokens.
+    # causal, its keys ending with its last row, or K-major over its tokens.
     per_head = get_arg_value(node, 5, "is_causal", False) or query_kmajor(node)
     candidates = []  # (tiling, placement)
     for tq in _divisors_descending(sq_eff):

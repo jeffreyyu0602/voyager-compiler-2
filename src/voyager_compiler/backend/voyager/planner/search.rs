@@ -31,6 +31,7 @@ pub enum Pin {
 }
 
 /// The best plan of a kernel, and why tiles have none.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Answer {
     /// None when no tile has a plan. The plan points into the program.
     pub winner: Option<(Program, Plan)>,

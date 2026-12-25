@@ -185,7 +185,7 @@ impl Draft {
         let mut loads = vec![];
         let mut at = 0;
         // A chain read by several moves adds inputs behind the last one.
-        while let Some(&input) = self.program.inputs.get(at) {
+        while let Some(&input) = self.program.main().inputs.get(at) {
             at += 1;
             if self.is_whole(input) {
                 continue;
@@ -274,7 +274,7 @@ impl Draft {
     /// than through a move.
     fn read_unmoved(&self, input: ValueId, first: OpId) -> bool {
         let again = |&&other: &&ValueId| self.first_read(other) == self.first_read(input);
-        let reads = self.program.inputs.iter().filter(again);
+        let reads = self.program.main().inputs.iter().filter(again);
         reads
             .flat_map(|&input| self.program.readers(input))
             .any(|op| op != first && !self.program.moves_data(op))
@@ -729,7 +729,7 @@ impl Way {
     /// that the windows of the result's tile read.
     pub fn widen_pool_tile(&self, pool: &Pool, tiles: &mut [Result<Tile, Refusal>]) {
         let program = &self.draft.program;
-        let op = program.order[0];
+        let op = program.main().order[0];
         let result = &tiles[program[op].results[0]];
         let (Ok(result), Some(source)) = (result.clone(), program.source(op)) else {
             return;
@@ -745,7 +745,7 @@ impl Way {
 
     /// Whether this op is the pool that opens the kernel.
     pub fn opens(&self, op: OpId) -> bool {
-        self.pool.is_some() && self.draft.program.order[0] == op
+        self.pool.is_some() && self.draft.program.main().order[0] == op
     }
 
     /// The copy of a pool's tile, which steps by the windows of one tile and

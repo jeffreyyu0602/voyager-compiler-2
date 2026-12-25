@@ -142,7 +142,7 @@ impl Packer {
             };
             Some((*op, program.source(*op)?, *share, blocks.size))
         };
-        let Some((op, source, share, block)) = program.order.iter().find_map(packs) else {
+        let Some((op, source, share, block)) = program.main().order.iter().find_map(packs) else {
             return Ok(None);
         };
         let &[.., rows, reduction] = program.shape(source) else {
@@ -152,7 +152,7 @@ impl Packer {
                 program.shape(source).len()
             )));
         };
-        for &op in &program.order {
+        for &op in &program.main().order {
             let OpKind::Softmax { dim, .. } = program[op].kind else {
                 continue;
             };

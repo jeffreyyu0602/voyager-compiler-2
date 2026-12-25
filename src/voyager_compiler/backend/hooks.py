@@ -1,7 +1,7 @@
 """What a target adds to the shared ``compile()``: a ``Backend``.
 
-A config's ``backend()`` returns it.  ``compile()`` bufferizes with its
-builders and hands the result to its ``emit``.
+A config's ``backend()`` returns it.  ``compile()`` hands the grouped graph to
+its ``emit``.
 """
 
 from dataclasses import dataclass, field
@@ -44,17 +44,16 @@ class Backend:
 
     Attributes:
         emit: The target's output of a compiled program, everything
-            ``compile()`` does after bufferization: called with the
-            bufferized graph, the config, the flat inputs, the output
-            directory and ``compile()``'s output options as keywords
+            ``compile()`` does once kernels are grouped and tiled: called
+            with the grouped graph, the config, the flat inputs, the output
+            directory, ``compile()``'s output options as keywords
             (``install_constants``, ``planned``, ``stored``,
-            ``dump_tensors``, ``check_sync``); returns what ``compile()``
-            returns.  Voyager's plans memory, synchronizes and writes the
-            ``voyager`` IR (``backend/voyager/adapter.py``); Trainium's writes
-            NKI (``backend/trainium/emit.py``).
-        builders: The rules that pick each compute node's builder, tried in
-            order; a rule ahead of ``SHARED_BUILDERS`` replaces the shared
-            builder for the nodes it matches.
+            ``dump_tensors``, ``check_sync``, ``report``) and ``check``, the
+            numerics check that grades each kernel's nest or None; returns
+            what ``compile()`` returns.  Voyager's builds the nests, plans
+            memory, synchronizes and writes the ``voyager`` IR
+            (``backend/voyager/adapter.py``); Trainium's bufferizes the graph
+            and writes NKI (``backend/trainium/emit.py``).
         unit_of: Which unit runs an op, as the op stands in its graph
             (``OpUnit``): a name the target's planners record in
             ``Pass.units``, or ``HOST_UNIT`` for the control CPU, with why
@@ -90,6 +89,9 @@ class Backend:
             kernel of its own, beside the compute ops (``is_kernel_node``):
             op fusion tiles it and the target's builders build it; no op
             by default, the host program moving each.
+        builders: The rules that pick each compute node's builder in
+            ``bufferize_graph``, tried in order.  Empty for a target that
+            builds its nests itself.
         store_lag: Steps a pipelined GEMM / conv nest's stores trail its
             compute (``PipelinedKernel``'s ``lag``).  At 1 a tile's store
             overlaps the next tile's compute, and a split reduction with a
@@ -123,7 +125,6 @@ class Backend:
             with no such op.
     """
 
-    builders: tuple[BuilderRule, ...]
     unit_of: Callable[[Node], OpUnit]
     emit: Callable[..., object]
     fusion_groups: Callable[[Graph], Tuple[FusionGroup, ...]] = no_fusion_groups
@@ -132,6 +133,7 @@ class Backend:
     reduction_width: Callable[[Node], int] = no_reduction_width
     pads_matrix_op: Callable[[Node], bool] = pads_every_matrix_op
     is_kernel_move: Callable[[Node], bool] = no_kernel_moves
+    builders: tuple[BuilderRule, ...] = ()
     store_lag: int = 1
     pitched_stores: bool = True
     transform: Optional[Callable[[GraphModule], None]] = None

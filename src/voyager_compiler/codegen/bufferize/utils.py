@@ -5,12 +5,10 @@ Helpers every bufferization builder shares, the shared ones and a backend's.
 side effect), ``collect_codebook_nodes`` (the codebooks a graph threads
 through its loops), the export of a builder's nest (the lenient verifier
 and the cleanup of the exported graph), outlining a kernel's datapath ops
-into fused ops (``outline_dps_ops``), tagging each ``while_loop`` with its
-per-dimension tile-grid extents (consumed by the loop-aware code
-generator), and stamping a CSR block copy with the occupancy the estimator
-prices it at (``stamp_csr_fill``).  Tile DMA goes through
-``voyager.async_load`` / ``async_store`` and in-kernel writes through
-``voyager.insert``.
+into fused ops (``outline_dps_ops``), and tagging each ``while_loop`` with
+its per-dimension tile-grid extents (consumed by the loop-aware code
+generator).  Tile DMA goes through ``voyager.async_load`` / ``async_store``
+and in-kernel writes through ``voyager.insert``.
 """
 
 import contextlib
@@ -22,23 +20,18 @@ import torch
 import torch._export.verifier as _verifier
 from torch.fx import GraphModule, Node
 
-from voyager_compiler.codegen.bufferize.ops import COPY_OPS, copy_args
 from voyager_compiler.codegen.node_info import (
     CAST_OPS,
     is_scalar_work,
     is_nop,
-    owns_storage,
-    produces_tensor,
     quant_param_arg_nodes,
-    results_own_storage,
-    store_destination,
     subgraph_module,
 )
 from voyager_compiler.codegen.subgraph import (
     KERNEL_INPUT,
     create_and_insert_subgraph,
 )
-from voyager_compiler.codegen.tiling import HOST_UNIT, OpUnit
+from voyager_compiler.codegen.tiling import OpUnit
 from voyager_compiler.codegen.transform.core_aten import lower_to_core_aten
 
 voyager = torch.ops.voyager
@@ -46,14 +39,6 @@ _WHILE_LOOP = torch.ops.higher_order.while_loop
 _COND = torch.ops.higher_order.cond
 _COMMIT = torch.ops.higher_order.commit
 _WITH_SCRATCH = torch.ops.higher_order.with_scratch
-# Stamped on a CSR block's copy -- sized at the block's budget but
-# moving ``count`` entries at run time -- as the budget's mean occupancy over
-# the example input, so the reporting model prices the bytes actually moved.
-CSR_FILL_META = "csr_fill"
-# Stamped by the builders on each dispatch node (``dispatch_nodes``), its
-# ``DispatchStamp``: what the passes after bufferization read of the pass it
-# runs, in place of the kernel's pass list.
-DISPATCH_META = "dispatch"
 
 
 @dataclass(frozen=True)
@@ -73,142 +58,6 @@ class BuildContext:
     config: object
     unit_of: Callable[[Node], OpUnit]
     decompositions: Mapping[object, Callable]
-
-
-@dataclass(frozen=True)
-class DispatchStamp:
-    """What one dispatch of a built kernel runs, as its builder stamps it
-    on the dispatch node (``DISPATCH_META``).  The sync pass, emit and the
-    reporting estimator read it and never the kernel's pass list.
-
-    Attributes:
-        units: The units its pass runs on (``Pass.units``), each a name
-            the backend's ``unit_of`` gives.
-        price: What the kernel's search priced the pass at, in the
-            backend's terms (an entry of ``Cost.passes``: Voyager's
-            ``Price``), the cycles it loses to the banks it shares
-            with a pass beside it included; ``None`` for a backend whose
-            search prices no pass.
-        tiling: On a dispatch running the kernel's matrix op (a GEMM), the
-            tiling the search picked for it (``TileResult.tiling``), which
-            emit writes as the op's ``Tiling`` and the estimator reports;
-            ``None`` on any other.
-        slots: The most slots any buffer of that tiling takes, which the
-            estimator reports beside it; 1 without a tiling.
-    """
-
-    units: tuple
-    price: object
-    tiling: object = None
-    slots: int = 1
-
-
-def computes_into_borrowed_storage(node: Node) -> bool:
-    """Does ``node`` compute a tensor into storage it does not own, so the
-    emitter tags it ``call_function``: the datapath runs it, or the
-    target's runtime picks it out by target and runs it on the CPU?
-
-    True for a fused ``call_module``, a ``with_scratch`` region, and every
-    other op that computes a tensor into storage it does not own --
-    arithmetic or a relayout of one tile into another alike.  False for what
-    is free -- a view the emitter folds into a buffer reference (``is_nop``,
-    ``subview``, a result ``getitem``), a buffer itself (``owns_storage``),
-    an op of several results each a buffer of its own
-    (``results_own_storage``), the loop / cond / commit structure, and every
-    op yielding no tensor (the ``insert`` store, ``zeros``, the DMA and its
-    ``async_wait``, index arithmetic) -- and for a scalar compute op
-    (``is_scalar_work``), which the CPU runs and no buffer holds, and a
-    host store (``store_destination``: a ``copy_`` / ``index_put_`` the
-    CPU runs into the buffer it names).
-    """
-    if node.op not in ("call_module", "call_function"):
-        return False
-    if node.target is _WITH_SCRATCH:
-        return True
-    if node.target in (_WHILE_LOOP, _COND, _COMMIT):
-        return False
-    if (
-        is_nop(node)
-        or node.target is voyager.subview.default
-        or node.target is operator.getitem
-        or not produces_tensor(node)
-    ):
-        return False
-    if node.op == "call_module":
-        return True
-    return not (
-        owns_storage(node)
-        or is_scalar_work(node)
-        or results_own_storage(node)
-        or store_destination(node) is not None
-    )
-
-
-def is_datapath_op(node: Node, unit_of) -> bool:
-    """Does the accelerator's datapath run ``node``, so its builder stamps
-    it as a dispatch and the sync pass gives it a commit?  An op that
-    computes into storage it does not own
-    (``computes_into_borrowed_storage``), unless the target runs it on the
-    CPU (``unit_of`` names ``HOST_UNIT``).
-
-    Args:
-        node: The node.
-        unit_of: The target's ``Backend.unit_of``.
-    """
-    if not computes_into_borrowed_storage(node):
-        return False
-    if node.op == "call_module" or node.target is _WITH_SCRATCH:
-        return True
-    return unit_of(node).unit != HOST_UNIT
-
-
-def dispatch_nodes(gm: GraphModule, unit_of, placed=None):
-    """The dispatches of a nest a builder wrote: ``(node, owner)`` of each
-    node of ``gm`` and of its loop bodies and cond branches the datapath
-    runs, ``owner`` the graph module holding it.  A fused module or a
-    ``with_scratch`` region is one dispatch, whose own ops are none.
-
-    Args:
-        gm: The nest.
-        unit_of: The target's ``Backend.unit_of``, which decides an op the
-            builder placed in no pass (``is_datapath_op``).
-        placed: Whether the builder placed a node in a pass of its
-            kernel's list, which the planner already put on its units:
-            such a node is a dispatch.  None for a builder with no pass
-            list.
-    """
-    for node in gm.graph.nodes:
-        if node.op == "call_function" and node.target is _WHILE_LOOP:
-            body = subgraph_module(gm, node.args[1].target)
-            yield from dispatch_nodes(body, unit_of, placed)
-        elif node.op == "call_function" and node.target is _COND:
-            for handle in node.args[1:3]:
-                branch = subgraph_module(gm, handle.target)
-                yield from dispatch_nodes(branch, unit_of, placed)
-        elif (placed is not None and placed(node)) or is_datapath_op(
-            node, unit_of
-        ):
-            yield node, gm
-
-
-def dispatch_ops(node: Node, owner: GraphModule) -> list:
-    """The ops dispatch ``node`` of ``owner`` runs: its fused module's,
-    views left out, or ``node`` itself."""
-    if node.op != "call_module":
-        return [node]
-    sub = owner.get_submodule(node.target)
-    return [
-        n for n in sub.graph.nodes if n.op == "call_function" and not is_nop(n)
-    ]
-
-
-def dispatch_units(node: Node, owner: GraphModule, unit_of) -> tuple:
-    """The units dispatch ``node`` of ``owner`` runs on, read off its ops
-    (``dispatch_ops``) by the target's ``unit_of``: for a dispatch a
-    builder writes with no pass of the list (a flash attention's, a
-    staging transpose's)."""
-    units = (unit_of(op).unit for op in dispatch_ops(node, owner))
-    return tuple(dict.fromkeys(u for u in units if u != HOST_UNIT))
 
 
 def effect_cond(
@@ -605,6 +454,38 @@ def nest_operands(gm: torch.fx.GraphModule, inputs) -> list:
     ]
 
 
+def free_name(name, taken) -> str:
+    """``name``, with the first number behind it that makes it none of
+    ``taken``, which then has it too."""
+    free, number = name, 0
+    while free in taken:
+        number += 1
+        free = f"{name}_{number}"
+    taken.add(free)
+    return free
+
+
+def graph_sites(model: GraphModule):
+    """Every node the bufferizer visits, as ``(graph module, node, scope)``:
+    the top-level nodes, scoped by their own name, and, for a ``cond``
+    among them, both branches' nodes ahead of it, scoped under the cond's
+    scope (its own name when it has none, as a model's own ``cond``) and
+    numbered when both branches have one, so no two nests share a name.  A
+    split KV cache's fold quantizes the completing chunk in its ``true``
+    branch, so the nests for that live in the branch and take its
+    placeholders -- the cache buffers -- as their operands."""
+    taken = {node.name for node in model.graph.nodes}
+    for node in list(model.graph.nodes):
+        if node.target is torch.ops.higher_order.cond:
+            prefix = node.meta.get("scope", (node.name,))[0]
+            for handle in node.args[1:3]:
+                branch = getattr(model, handle.target)
+                for inner in list(branch.graph.nodes):
+                    scope = free_name(f"{prefix}_{inner.name}", taken)
+                    yield branch, inner, scope
+        yield model, node, node.name
+
+
 def _tag_loop_extents(gm, extents_per_level, depth=0) -> bool:
     """Tag the nested ``while_loop`` chain with the per-dimension tile-grid
     extents.
@@ -639,17 +520,3 @@ def _tag_loop_extents(gm, extents_per_level, depth=0) -> bool:
                 if _tag_loop_extents(sub, extents_per_level, depth):
                     return True
     return False
-
-
-def stamp_csr_fill(gm, fill: float) -> None:
-    """Stamp ``CSR_FILL_META`` on every counted copy in ``gm``."""
-    for m in gm.modules():
-        if not isinstance(m, torch.fx.GraphModule):
-            continue
-        for n in m.graph.nodes:
-            if (
-                n.op == "call_function"
-                and n.target in COPY_OPS
-                and copy_args(n)["count"] is not None
-            ):
-                n.meta[CSR_FILL_META] = fill

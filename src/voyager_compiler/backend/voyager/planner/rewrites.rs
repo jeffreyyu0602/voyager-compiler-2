@@ -97,31 +97,33 @@ pub fn name_of(target: &str) -> String {
 }
 
 impl Draft {
-    pub fn new(program: &Program, kernel: &Kernel) -> Self {
+    pub fn new(program: &Program, kernel: &Kernel) -> Result<Self, Refusal> {
+        let program = program.alone(&kernel.body)?;
         let mut names = Names::default();
         for value in &program.values {
             names.take(&value.name);
         }
-        let mut whole = vec![false; program.values.len()];
-        for (&input, read_whole) in kernel.inputs.iter().zip(kernel.read_whole(program)) {
-            whole[input] = read_whole;
+        let mut whole = program.read_whole();
+        for (value, whole) in whole.iter_mut().enumerate() {
+            *whole &= program.maker(value).is_none();
         }
-        let stored = |(result, &value)| Stored {
+        let results = program.main().results.iter().filter_map(Arg::id);
+        let stored = |(result, value)| Stored {
             value,
             result,
             part: None,
             order: None,
         };
-        Self {
+        Ok(Self {
             name: kernel.name.clone(),
-            program: program.clone(),
             whole,
             pieces: vec![],
-            results: kernel.results.iter().enumerate().map(stored).collect(),
+            results: results.enumerate().map(stored).collect(),
             anchors: vec![],
             names,
             first_new: program.next_op(),
-        }
+            program,
+        })
     }
 
     pub fn is_whole(&self, value: ValueId) -> bool {
@@ -139,7 +141,7 @@ impl Draft {
     }
     /// These values and all they are made from.
     pub fn made_from(&self, mut values: Vec<ValueId>) -> Vec<ValueId> {
-        for &op in self.program.order.iter().rev() {
+        for &op in self.program.main().order.iter().rev() {
             let op = &self.program[op];
             if op.results.iter().any(|v| values.contains(v)) {
                 values.extend(op.operands());
@@ -217,6 +219,8 @@ impl Draft {
             name,
             of: None,
             outlier_rate: 0.,
+            float_cast: false,
+            layer: None,
         };
         let op = self.program.insert(place, op, vec![value]);
         self.program[op].results[0]
@@ -443,7 +447,7 @@ impl Draft {
     fn second_read(&mut self, input: ValueId) -> ValueId {
         let first = self.first_read(input);
         let same = |&&v: &&ValueId| self.first_read(v) == first;
-        let reads = self.program.inputs.iter().filter(same).count();
+        let reads = self.program.main().inputs.iter().filter(same).count();
         let mut name = format!("{}_read{reads}", self.program.values[first].name);
         while self.names.used.contains(&name) {
             name.push('_');
@@ -469,15 +473,19 @@ impl Draft {
         for result in self.results.iter_mut().filter(|r| r.value == old) {
             result.value = new;
         }
+        let results = &mut self.program.main_mut().results;
+        for result in results.iter_mut().filter(|r| r.id() == Some(old)) {
+            *result = Arg::Value(new);
+        }
     }
 
     /// Takes out the ops whose results nothing reads any more.
     fn remove_unread(&mut self) {
-        for at in (0..self.program.order.len()).rev() {
-            let op = self.program.order[at];
+        for at in (0..self.program.main().order.len()).rev() {
+            let op = self.program.main().order[at];
             let read = |&v: &ValueId| self.returns(v) || self.program.readers(v).next().is_some();
             if !self.program[op].results.iter().any(read) {
-                self.program.order.remove(at);
+                self.program.main_mut().order.remove(at);
             }
         }
     }
@@ -485,7 +493,7 @@ impl Draft {
     /// Quantizes a loaded value swapped, when a swap of the last two dims is
     /// all that reads its codes and its scales: the load then does the swap.
     pub fn swap_block_quantizes(&mut self) {
-        for op in self.program.order.clone() {
+        for op in self.program.main().order.clone() {
             self.swap_block_quantize(op);
         }
         self.remove_unread();
@@ -576,7 +584,7 @@ impl Draft {
     /// Does the moves behind a cat of loaded pieces on each of the pieces, so
     /// that each lands in its run of the cat with one copy.
     pub fn move_before_cats(&mut self) {
-        for cat in self.program.order.clone() {
+        for cat in self.program.main().order.clone() {
             let OpKind::Cat { dim } = self.program[cat].kind else {
                 continue;
             };
@@ -702,9 +710,9 @@ impl Draft {
     /// permutes made since the kernel was read, so that these stand right
     /// behind what a load brings.
     pub fn permute_before_views(&mut self) {
-        for view in self.program.order.clone() {
+        for view in self.program.main().order.clone() {
             let permute = self.only_reader(view).filter(|&op| self.is_new(op));
-            if permute.is_some() && self.program.order.contains(&view) {
+            if permute.is_some() && self.program.main().order.contains(&view) {
                 self.permute_before_view(view);
             }
         }
@@ -771,7 +779,7 @@ impl Draft {
     /// padded rows. Where another op still needs the rows dense they all do,
     /// since a padded row takes more vectors.
     pub fn share_padded_rows(&mut self) {
-        for pad in self.program.order.clone() {
+        for pad in self.program.main().order.clone() {
             self.share_padded(pad);
         }
     }
@@ -846,7 +854,7 @@ impl Draft {
     /// inputs that others read in other rows: it finds each row at the start of
     /// a vector, and they find the rows one behind the other.
     pub fn load_fronts_apart(&mut self, lanes: i64) {
-        for op in self.program.order.clone() {
+        for op in self.program.main().order.clone() {
             let row = self.row(self.program[op].results[0]);
             let operands: Vec<ValueId> = self.program[op].operands().collect();
             let on_front = operands.iter().any(|&v| self.is_front(v));
@@ -912,7 +920,7 @@ impl Draft {
     /// Gives a pad of a viewed input that other ops read too views of its own,
     /// so that one load views and pads.
     pub fn pad_own_views(&mut self) {
-        for pad in self.program.order.clone() {
+        for pad in self.program.main().order.clone() {
             let padded = matches!(self.program[pad].kind, OpKind::Pad { .. });
             let Some(value) = self.program.source(pad).filter(|_| padded) else {
                 continue;
@@ -935,7 +943,7 @@ impl Draft {
     /// Moves a pad in front of the views and permutes between it and a loaded
     /// value, so that one load pads and the views regroup the padded tile.
     pub fn pad_before_views(&mut self) {
-        for pad in self.program.order.clone() {
+        for pad in self.program.main().order.clone() {
             self.pad_before(pad);
         }
         self.remove_unread();
@@ -1013,7 +1021,10 @@ impl Draft {
             if self.slice_shared_input(piece).is_some() {
                 self.remove_unread();
                 self.pieces.retain(|other| other.value != piece.value);
-                self.program.inputs.retain(|&input| input != piece.value);
+                self.program
+                    .main_mut()
+                    .inputs
+                    .retain(|&input| input != piece.value);
             }
         }
     }
@@ -1076,7 +1087,7 @@ impl Draft {
     /// to the results, whose stores can then take them.
     pub fn permute_results(&mut self) {
         let mut orders: Vec<(Vec<usize>, Vec<OpId>)> = vec![];
-        for &op in &self.program.order {
+        for &op in &self.program.main().order {
             let OpKind::Permute { order } = &self.program[op].kind else {
                 continue;
             };
@@ -1108,7 +1119,7 @@ impl Draft {
         permuted.extend(permutes.iter().map(|&op| program[op].results[0]));
         let mut cone = vec![];
         let mut inputs = vec![];
-        for &op in &program.order {
+        for &op in &program.main().order {
             if !program[op].operands().any(|v| permuted.contains(&v)) {
                 continue;
             }
@@ -1183,7 +1194,7 @@ impl Draft {
     /// behind what it keeps: the reducer folds only vectors that follow each
     /// other, and the accumulator never folds lanes.
     pub fn gather_reduced_dims(&mut self) {
-        for op in self.program.order.clone() {
+        for op in self.program.main().order.clone() {
             self.gather_reduced(op);
         }
     }
@@ -1378,7 +1389,7 @@ impl Draft {
 
     pub fn cats(&self) -> usize {
         let cat = |&&op: &&OpId| matches!(self.program[op].kind, OpKind::Cat { .. });
-        self.program.order.iter().filter(cat).count()
+        self.program.main().order.iter().filter(cat).count()
     }
 
     /// The kernel with each result behind its one cat computed and stored
@@ -1386,6 +1397,7 @@ impl Draft {
     pub fn cut_at_cat(&self) -> Result<Option<Self>, Refusal> {
         let cat = self
             .program
+            .main()
             .order
             .iter()
             .find_map(|&op| match self.program[op].kind {
@@ -1435,8 +1447,8 @@ impl<'a> Cutter<'a> {
             results: vec![],
             ..old.clone()
         };
-        new.program.order.clear();
-        for &input in &program.inputs {
+        new.program.main_mut().order.clear();
+        for &input in &program.main().inputs {
             new.names.take(&program.values[input].name);
         }
         let mut cutter = Self {
@@ -1450,7 +1462,7 @@ impl<'a> Cutter<'a> {
             whole: HashSet::new(),
             parts: HashMap::new(),
         };
-        for &op in &program.order {
+        for &op in &program.main().order {
             if program[op].operands().any(|v| cutter.reached.contains(&v)) {
                 if !cutter.works_by_piece(op) {
                     return None;
@@ -1495,7 +1507,7 @@ impl<'a> Cutter<'a> {
                 }
                 if self.new.returns(value) {
                     let shape = self.new.program.shape(value).to_vec();
-                    let end = self.new.program.order.len();
+                    let end = self.new.program.main().order.len();
                     value = self.new.view(end, value, shape);
                 }
                 let shape = self.old.program.shape(result.value).to_vec();
@@ -1557,7 +1569,7 @@ impl<'a> Cutter<'a> {
                 self.new.program.values[result].name = name;
             }
             self.new.program[op].name = name;
-            self.new.program.order.push(op);
+            self.new.program.main_mut().order.push(op);
         }
         value
     }
@@ -1625,7 +1637,7 @@ impl<'a> Cutter<'a> {
         let dim = self.cut_dim(value)?;
         let (start, length) = self.run(value, dim, j);
         let whole = self.copy_whole(value);
-        let end = self.new.program.order.len();
+        let end = self.new.program.main().order.len();
         Some(self.new.slice(end, whole, dim, start, length))
     }
 
@@ -1649,7 +1661,7 @@ impl<'a> Cutter<'a> {
             of: value,
             dim,
             start,
-            behind: self.new.program.order.last().copied(),
+            behind: self.new.program.main().order.last().copied(),
         });
         Some(part)
     }
@@ -1664,7 +1676,7 @@ impl<'a> Cutter<'a> {
                 for operand in self.operands(op) {
                     parts.insert(operand, self.part(operand, j)?);
                 }
-                let end = self.new.program.order.len();
+                let end = self.new.program.main().order.len();
                 let new = |v| parts.get(&v).copied().unwrap_or(v);
                 let (length, depth, piece) = (self.length, self.depth, self.pieces[j].2);
                 let shape = |old: &[i64]| {

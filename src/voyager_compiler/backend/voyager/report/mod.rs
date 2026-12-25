@@ -4,17 +4,18 @@ pub mod calibration;
 mod excel;
 mod perfetto;
 use crate::{
-    codegen::Graph,
     estimator::{
         resources::{Event, Kind},
         Skip, Walk,
     },
     hardware::Hardware,
+    program::{Op, Program},
 };
 use indexmap::IndexMap;
 use pyo3::prelude::*;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
 };
 
@@ -54,41 +55,49 @@ pub struct Group {
     id: Option<usize>,
     instances: usize,
 }
-pub fn groups(g: &Graph) -> HashMap<String, Group> {
+/// The kernels by name, each with what it shares with its equals.
+pub fn groups(program: &Program) -> HashMap<String, Group> {
     let mut kernels = HashMap::new();
     let mut groups = HashMap::new();
-    for &i in &g.regions[0] {
-        let n = &g.nodes[i];
-        if n.scope.is_none() && (n.target == "placeholder" || n.key.is_empty()) {
+    let ops = program.main().order.iter().map(|&op| &program[op]);
+    for (op, layer) in ops.filter_map(|op| Some((op, &program.layers[op.layer?]))) {
+        if kernels.contains_key(&layer.name) {
             continue;
         }
-        let name = n.scope.as_ref().unwrap_or(&n.name);
-        let label = n.group.map(|j| format!("g{j}")).unwrap_or_default();
-        let key = if !n.key.is_empty() {
-            n.key.clone()
-        } else if n.group.is_some() {
-            label.clone()
-        } else {
-            format!("k:{name}")
+        let key = match layer.group {
+            _ if !layer.key.is_empty() => layer.key.clone(),
+            Some(group) => format!("g{group}"),
+            None => key_of(program, op),
         };
-        if kernels.contains_key(name) {
-            continue;
-        }
-        kernels.insert(name.clone(), key.clone());
-        groups
-            .entry(key.clone())
-            .or_insert(Group {
-                key,
-                id: n.group,
-                anchor: n.anchor.clone(),
-                instances: 0,
-            })
-            .instances += 1;
+        kernels.insert(layer.name.clone(), key.clone());
+        let group = groups.entry(key.clone()).or_insert(Group {
+            key,
+            id: layer.group,
+            anchor: layer.main_op.clone().unwrap_or_else(|| "None".into()),
+            instances: 0,
+        });
+        group.instances += 1;
     }
     kernels
         .into_iter()
         .map(|(name, k)| (name, groups[&k].clone()))
         .collect()
+}
+
+/// Twelve digits for an op that a rewrite made, the same for each that does the
+/// same on operands of these shapes and dtypes.
+fn key_of(program: &Program, op: &Op) -> String {
+    let operands: Vec<_> = op.operands().collect();
+    let mut args = op.args.clone();
+    args.rename(|v| operands.iter().position(|&o| o == v).unwrap_or(v));
+    let values = operands.iter().chain(&op.results);
+    let forms = values.map(|&v| {
+        let value = &program.values[v];
+        (&value.shape, value.computed_as, value.stored_as)
+    });
+    let mut digits = DefaultHasher::new();
+    format!("{} {args:?} {:?}", op.target, forms.collect::<Vec<_>>()).hash(&mut digits);
+    format!("{:012x}", digits.finish() >> 16)
 }
 
 #[derive(Default, Clone, serde::Serialize)]

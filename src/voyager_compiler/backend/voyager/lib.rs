@@ -1,13 +1,14 @@
-//! What Python calls of the Voyager backend: it hands over each kernel and
-//! later the bufferized program, and keeps the FX graphs. The search, the
-//! prices, and all that is written of a program are made here.
+//! What Python calls of the Voyager backend: it hands over each kernel, and
+//! later the graph with the plan of each. The search, the prices, the loop
+//! nests, and all that is written of a program are made here.
 use crate::planner::units::{
     attention_refusal, matrix_unit, vector_unit, MatrixOp, MatrixOperand, Unit, VectorOp,
 };
-use crate::program::{Attention, Program};
+use crate::program::{Attention, Kernel, OpId, Program};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+mod bufferize;
 mod codegen;
 mod cost;
 mod estimator;
@@ -15,9 +16,11 @@ mod hardware;
 mod memory;
 mod plan;
 mod planner;
+mod print;
 mod program;
 mod refusal;
 mod report;
+mod run;
 mod sync;
 mod verify;
 
@@ -30,6 +33,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("EXPANDED_OPS", planner::EXPANDED_OPS)?;
     m.add("REDUCER_OPS", planner::REDUCER_OPS)?;
     m.add_class::<VoyagerBackend>()?;
+    m.add_class::<run::Compiled>()?;
     Ok(())
 }
 
@@ -75,12 +79,12 @@ impl VoyagerBackend {
         kernel: Attention,
         products: Vec<Bound<'_, PyAny>>,
     ) -> PyResult<planner::answer::AttentionData> {
-        let programs: Result<Vec<_>, _> = products.iter().map(Program::from_fx).collect();
+        let programs: Result<Vec<_>, _> = products.iter().map(Kernel::from_fx).collect();
         let planned = programs.and_then(|products| {
             py.detach(|| planner::attention::plan(&kernel, &products, &self.hardware))
         });
         let plan = planned.map_err(|refusal| PyValueError::new_err(refusal.reason))?;
-        Ok(plan.into())
+        Ok(planner::answer::AttentionData::new(kernel, plan))
     }
 
     fn host_copy(&self, output: i64, inputs: Vec<i64>) -> (i64, i64) {
@@ -100,7 +104,7 @@ impl VoyagerBackend {
         kernel: &Bound<'_, PyAny>,
         options: planner::Options,
     ) -> planner::answer::Found {
-        let planned = Program::from_fx(kernel).and_then(|(program, kernel)| {
+        let planned = Kernel::from_fx(kernel).and_then(|(program, kernel)| {
             py.detach(|| planner::search(&program, &kernel, &self.hardware, &options))
         });
         planner::answer::Found::new(planned)
@@ -114,59 +118,73 @@ struct Artifacts {
     /// Of the units and copies, and the hardware counters that order them.
     dispatches: usize,
     counters: usize,
-    /// Where the tensors of the program lie in DRAM: first byte and end.
+    /// Where its inputs and weights lie in DRAM: first byte and end.
     allocations: std::collections::BTreeMap<String, (i64, i64)>,
     model: Vec<u8>,
     schedule: Option<report::Summary>,
 }
 
-#[pyfunction(signature=(program,config,directory,check_sync=true,options=None))]
+/// Builds the loop nests of a program and compiles it to the files of
+/// `directory`. Gives the program back to run.
+#[pyfunction(signature=(graph,earlier,config,directory,check_sync=true,options=None))]
 fn compile_program(
     py: Python<'_>,
-    program: codegen::Input,
+    graph: &Bound<'_, PyAny>,
+    earlier: memory::Shared,
     config: hardware::Hardware,
     directory: std::path::PathBuf,
     check_sync: bool,
     options: Option<report::Options>,
-) -> PyResult<Artifacts> {
-    py.detach(move || compile(program, &config, directory, check_sync, options))
-        .map_err(PyValueError::new_err)
+) -> PyResult<(Artifacts, run::Compiled)> {
+    let program = Program::from_fx(graph);
+    let compiled = py.detach(|| {
+        let mut program = program.map_err(|e| e.reason)?;
+        let nests = bufferize::build_nests(&mut program).map_err(|e| e.reason)?;
+        let built = program.clone();
+        bufferize::finish(&mut program).map_err(|e| e.reason)?;
+        let artifacts = compile(&program, &earlier, &config, directory, check_sync, options)?;
+        Ok((artifacts, run::Compiled::new(program, built, nests)))
+    });
+    compiled.map_err(PyValueError::new_err::<String>)
 }
 fn compile(
-    program: codegen::Input,
+    program: &Program,
+    earlier: &memory::Shared,
     config: &hardware::Hardware,
     directory: std::path::PathBuf,
     check_sync: bool,
     options: Option<report::Options>,
 ) -> Result<Artifacts, String> {
     config.validate().map_err(|e| e.reason)?;
-    let mut graph = codegen::Graph::new(program)?;
-    let (dram_bytes, scratchpad_bytes) = graph.allocate(config)?;
-    let simulate_dram = options.as_ref().is_some_and(|o| o.dram_library.is_some());
-    let lower = |extra: &[(usize, usize)]| -> Result<_, String> {
-        let schedule = graph.synchronize(extra)?;
-        let model = graph.emit(&schedule)?;
-        let program = graph.program(&model, &schedule, simulate_dram)?;
-        Ok((schedule, model, program))
+    let write = |name: &str, text: String| {
+        let path = directory.join(name);
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
     };
-    let (mut schedule, mut model, mut program) = lower(&[])?;
+    write("bufferized_pre_sync.log", print::text(program))?;
+    let memory = memory::MemoryPlan::new(program, earlier, config)?;
+    let simulate_dram = options.as_ref().is_some_and(|o| o.dram_library.is_some());
+    let lower = |extra: &[(OpId, OpId)]| -> Result<_, String> {
+        let schedule = sync::Schedule::new(program, &memory, extra)?;
+        let model = codegen::emit(program, &memory, &schedule)?;
+        let linked = estimator::Program::new(program, &memory, &model, &schedule, simulate_dram)?;
+        Ok((schedule, model, linked))
+    };
+    let (mut schedule, mut model, mut linked) = lower(&[])?;
     if !schedule.shared.is_empty() {
-        let extra = verify::dram_waits(&program)?;
+        let extra = verify::dram_waits(&linked)?;
         if !extra.is_empty() {
-            (schedule, model, program) = lower(&extra)?;
+            (schedule, model, linked) = lower(&extra)?;
         }
     }
     if check_sync {
-        verify::check(&program)?;
+        verify::check(&linked)?;
     }
     // Written first: the report can fail on the files it is given.
-    let rows = graph.layers(&model, &schedule)?;
-    std::fs::write(directory.join("layers.txt"), codegen::table(&model, &rows))
-        .map_err(|e| e.to_string())?;
-    std::fs::write(directory.join("model.txt"), codegen::text(&model)?)
-        .map_err(|e| e.to_string())?;
+    let rows = codegen::Layer::all(program, &model, &schedule)?;
+    write("layers.txt", codegen::table(&model, &rows))?;
+    write("model.txt", codegen::text(&model)?)?;
     let result = if let Some(settings) = options {
-        let walk = estimator::Walk::run(&program, config, &graph, &settings)?;
+        let walk = estimator::Walk::run(&linked, config, program, &memory, &settings)?;
         let mut summary = report::finish(&walk, &settings)?;
         if walk.dram.is_some() && settings.compare_analytic {
             drop(walk);
@@ -175,26 +193,25 @@ fn compile(
                 calibration: settings.calibration,
                 ..Default::default()
             };
-            summary.analytic_latency = estimator::Walk::run(&program, config, &graph, &analytic)?
-                .state
-                .clocks[0];
+            let walk = estimator::Walk::run(&linked, config, program, &memory, &analytic)?;
+            summary.analytic_latency = walk.state.clocks[0];
         }
         Some(summary)
     } else {
         None
     };
-    let allocations = graph.regions[0]
-        .iter()
-        .filter(|&&i| graph.nodes[i].space != "Scratchpad")
-        .filter_map(|&i| graph.memory[i].map(|m| (graph.nodes[i].name.clone(), (m.start, m.end))))
-        .collect();
+    let given = (0..program.values.len()).filter(|&v| program.maker(v).is_none());
+    let allocations = given.filter_map(|v| {
+        let at = memory.at[v]?;
+        Some((program.values[v].name.clone(), (at.start, at.end)))
+    });
     Ok(Artifacts {
         schedule: result,
-        dram_bytes,
-        scratchpad_bytes,
+        dram_bytes: memory.dram_bytes,
+        scratchpad_bytes: memory.chip_bytes,
         dispatches: schedule.commits.len(),
         counters: schedule.counters.len(),
-        allocations,
+        allocations: allocations.collect(),
         model: prost::Message::encode_to_vec(&model),
     })
 }

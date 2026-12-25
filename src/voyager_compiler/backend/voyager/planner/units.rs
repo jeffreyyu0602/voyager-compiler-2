@@ -7,7 +7,7 @@ use super::moves::{parts_of, spread, stretched, Part, Parts};
 use super::rewrites::Draft;
 use crate::hardware::{ceil, Hardware, FLAT_RANK, MAX_FETCH_LOOP, SIDE_FETCH_RANK, TILED_RANK};
 use crate::plan::{Dims, Few, Placed, Units};
-use crate::program::{Arg, Op, OpId, OpKind, Program, Reduction, ValueId, Window};
+use crate::program::{Arg, Kernel, Op, OpId, OpKind, Reduction, ValueId, Window};
 use crate::refusal::Refusal;
 use pyo3::prelude::*;
 
@@ -122,8 +122,8 @@ impl Draft {
                     Kind::Dequantize
                 }
             }
-            OpKind::Quantize if self.is_shifted(op) => Kind::ShiftedQuantize,
-            OpKind::Quantize => Kind::Quantize,
+            OpKind::Quantize(_) if self.is_shifted(op) => Kind::ShiftedQuantize,
+            OpKind::Quantize(_) => Kind::Quantize,
             // Its scales come without zero points.
             OpKind::BlockQuantize { affine: true, .. } => return None,
             OpKind::BlockQuantize { blocks, .. } => {
@@ -151,14 +151,14 @@ impl Draft {
             let mut readers = program.readers(v);
             readers.any(|op| program[op].kind.elementwise() || program.is_view(op))
         };
-        program.order.iter().any(|&op| {
+        program.main().order.iter().any(|&op| {
             matches!(program[op].kind, OpKind::Reduce { .. }) && computes(program[op].results[0])
         })
     }
 
     /// Whether an op multiplies by a constant.
     pub fn scales_by_constant(&self) -> bool {
-        self.program.order.iter().any(|&op| {
+        self.program.main().order.iter().any(|&op| {
             let value = self.program.source(op);
             let scales = matches!(
                 self.kind(op, value),
@@ -711,7 +711,7 @@ pub fn check_repeats(draft: &Draft, lanes: i64) -> Result<(), Refusal> {
         }
         matches!(program[op].kind, OpKind::Gemm(_) | OpKind::Conv(_))
     };
-    for &expand in program.order.iter() {
+    for &expand in program.main().order.iter() {
         if program[expand].kind != OpKind::Expand || program.is_view(expand) {
             continue;
         }
@@ -750,7 +750,7 @@ pub fn check_repeats(draft: &Draft, lanes: i64) -> Result<(), Refusal> {
             }
         }
     }
-    for &op in program.order.iter() {
+    for &op in program.main().order.iter() {
         let kind = &program[op].kind;
         if *kind == OpKind::Expand || ends_in_product(op) {
             continue;
@@ -776,7 +776,7 @@ pub fn permuted_reads() -> String {
 
 /// The ops the passes compute, without those a load does.
 fn computed<'a>(draft: &'a Draft, loaded: &'a [OpId]) -> impl Iterator<Item = OpId> + 'a {
-    let order = draft.program.order.iter().copied();
+    let order = draft.program.main().order.iter().copied();
     order.filter(move |op| !loaded.contains(op))
 }
 
@@ -867,7 +867,13 @@ pub fn no_stage(op: &Op) -> Refusal {
 /// The unit makes one scale per vector.
 pub fn check_blocks(draft: &Draft, hardware: &Hardware) -> Result<(), Refusal> {
     let width = hardware.array[1];
-    for op in draft.program.order.iter().map(|&op| &draft.program[op]) {
+    for op in draft
+        .program
+        .main()
+        .order
+        .iter()
+        .map(|&op| &draft.program[op])
+    {
         let OpKind::BlockQuantize { blocks, .. } = &op.kind else {
             continue;
         };
@@ -948,12 +954,13 @@ pub fn vector_unit(op: &VectorOp, hardware: &Hardware) -> Unit {
     let Some(kernel) = &op.kernel else {
         return Unit::on("vector");
     };
-    let (program, kernel) = match Program::from_fx(kernel) {
-        Ok(read) => read,
+    let read = Kernel::from_fx(kernel);
+    let draft = match read.and_then(|(program, kernel)| Draft::new(&program, &kernel)) {
+        Ok(draft) => draft,
         Err(why) => return Unit::host(why.reason),
     };
-    let draft = Draft::new(&program, &kernel);
-    let id = program.order[0];
+    let program = &draft.program;
+    let id = program.main().order[0];
     let source = program.source(id);
     let Some(kind) = source.and_then(|_| draft.kind(id, source)) else {
         return Unit::host(no_stage(&program[id]).reason);
@@ -1032,9 +1039,6 @@ pub struct MatrixOperand {
     stored: Option<String>,
     /// A dequantize the unit does itself makes it.
     decoded: bool,
-    /// It is a tile on chip: the op is part of a built kernel, whose dtypes
-    /// were checked.
-    scratch: bool,
 }
 
 impl MatrixOperand {
@@ -1107,9 +1111,8 @@ pub fn matrix_unit(op: &MatrixOp, hardware: &Hardware) -> Unit {
     }
     let quantized = op.operands.iter().any(|operand| operand.stored.is_some());
     let untaken = op.operands.iter().find(|o| !o.is_taken(hardware));
-    let built = op.operands.iter().any(|operand| operand.scratch);
     let one_row = op.one_row && !op.conv;
-    if (untaken.is_none() || built) && !one_row {
+    if untaken.is_none() && !one_row {
         return Unit::on("matrix");
     }
     if untaken.is_none() && quantized {
@@ -1141,8 +1144,8 @@ pub fn matrix_unit(op: &MatrixOp, hardware: &Hardware) -> Unit {
 
 /// Why the array does not compute the windows of a conv.
 fn untaken_window(kernel: &Bound<'_, PyAny>, hardware: &Hardware) -> Option<String> {
-    let (program, _) = Program::from_fx(kernel).ok()?;
-    let op = program.order[0];
+    let (program, _) = Kernel::from_fx(kernel).ok()?;
+    let op = program.main().order[0];
     let OpKind::Conv(conv) = program[op].kind else {
         return None;
     };

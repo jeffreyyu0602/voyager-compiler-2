@@ -718,16 +718,12 @@ def is_kernel_node(node: Node) -> bool:
 
 def owns_storage(node: Node) -> bool:
     """Is ``node`` a buffer rather than a name for one: a model input, a
-    weight, an explicit ``voyager.alloc``, or a tensor the host materializes
-    outside the accelerator (a ``pad`` to the hardware unrolling, a slice, a
-    cast), which the memory plan gives an address like any other DRAM
-    buffer?"""
+    weight or an explicit ``voyager.alloc``?"""
     if node.op in ("placeholder", "get_attr"):
         return True
-    if node.op != "call_function":
-        return False
     return (
-        node.target is torch.ops.voyager.alloc.default or "memory" in node.meta
+        node.op == "call_function"
+        and node.target is torch.ops.voyager.alloc.default
     )
 
 
@@ -874,22 +870,6 @@ def store_destination(node: Node) -> Optional[Node]:
     if node.op == "call_function" and node.target in STORE_OPS:
         return node.args[0]
     return None
-
-
-def results_own_storage(node: Node) -> bool:
-    """Does ``node``, an op of several results, write each into a buffer of
-    its own: is every reader of it the pick of one result (``getitem``)
-    that owns its storage (``owns_storage``)?  Such is an op the CPU
-    computes on DRAM; ``False`` for an op of one result."""
-    value = getattr(node, "value", None)
-    return (
-        isinstance(value, (tuple, list))
-        and bool(node.users)
-        and all(
-            user.target is operator.getitem and owns_storage(user)
-            for user in node.users
-        )
-    )
 
 
 def viewed_buffer(node: Node) -> Optional[Node]:

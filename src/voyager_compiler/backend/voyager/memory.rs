@@ -1,364 +1,563 @@
-//! Address allocation for one program, including live tensors from earlier programs.
-use crate::codegen::Graph;
+//! Where every tensor of a program lies: a buffer in the scratchpad, or DRAM,
+//! where a program's inputs and weights stay for the programs behind it.
+use crate::estimator::scalar::{digit, Scalar};
 use crate::hardware::{ceil, tensor_alloc_bytes, Hardware};
-use crate::program::ValueId as Id;
+use crate::program::{Arg, BodyId, LayerId, Memory, OpId, OpKind, Program, Source, Value, ValueId};
 use indexmap::IndexMap;
-use std::collections::HashSet;
+use pyo3::prelude::*;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Allocation {
     pub start: i64,
     pub end: i64,
+    /// From one tile of a buffer with slots to the next.
     pub stride: i64,
 }
-#[derive(Default)]
-struct Block {
-    bytes: i64,
-    birth: Id,
-    death: Id,
-    align: i64,
-    at: i64,
-    padded: i64,
-}
-fn align(x: i64, a: i64) -> i64 {
-    ceil(x, a) * a
-}
-/// The bytes of a tensor stored in whole memory words.
-fn stored(h: &Hardware, elements: i64, bits: i64) -> i64 {
-    let word = (h.word_bytes > 0).then_some(h.word_bytes);
-    tensor_alloc_bytes(elements, bits, word, None)
+
+/// What the programs compiled before this one took of DRAM.
+#[derive(Default, FromPyObject)]
+pub struct Shared {
+    /// By the name of an input or a weight they share with it: its first byte
+    /// and the one behind.
+    pub held: HashMap<String, (i64, i64)>,
+    /// The first byte they leave free.
+    pub top: i64,
 }
 
-// Stable ties matter. Two lifetimes that meet at an instruction overlap.
-fn pack(blocks: &mut [Block], allow_tail: bool) -> i64 {
-    let mut order: Vec<_> = (0..blocks.len()).collect();
-    order.sort_by_key(|&i| {
-        let b = &blocks[i];
-        (if allow_tail { -b.padded } else { -b.bytes }, b.birth)
-    });
-    let mut placed: Vec<(i64, i64, Id, Id)> = Vec::new();
-    for i in order {
-        let b = &mut blocks[i];
-        let size = if allow_tail { b.padded } else { b.bytes };
-        let mut at = 0;
-        for &(start, end, birth, death) in &placed {
-            if birth > b.death || death < b.birth {
+pub struct MemoryPlan {
+    /// By value: the one whose memory it lies in, itself when it has its own or
+    /// none.
+    pub buffer: Vec<ValueId>,
+    /// By value: the op that stores it, for one that does not have memory from
+    /// the start, and the window it writes.
+    pub stores: Vec<Option<(OpId, ValueId)>>,
+    /// By value: its memory, for one that has its own.
+    pub at: Vec<Option<Allocation>>,
+    pub dram_bytes: i64,
+    pub chip_bytes: i64,
+}
+
+impl MemoryPlan {
+    pub fn new(program: &Program, shared: &Shared, hardware: &Hardware) -> Result<Self, String> {
+        let mut plan = Self {
+            buffer: (0..program.values.len()).collect(),
+            stores: vec![None; program.values.len()],
+            at: vec![None; program.values.len()],
+            dram_bytes: 0,
+            chip_bytes: 0,
+        };
+        let order = program.run_order();
+        plan.bind(program, &order)?;
+        plan.dram_bytes = plan.place_in_dram(program, &order, shared, hardware)?;
+        if let Some(limit) = hardware.scratchpad_size {
+            let buffers = plan.buffers(program, &order, hardware)?;
+            plan.chip_bytes = plan.place_on_chip(program, &buffers, limit, hardware)?;
+        }
+        Ok(plan)
+    }
+
+    /// Finds the buffer each value lies in, or the window it is stored in.
+    fn bind(&mut self, program: &Program, order: &[(BodyId, OpId)]) -> Result<(), String> {
+        for &(_, id) in order {
+            let op = &program[id];
+            for &result in &op.results {
+                if let Some(source) = program.lies_in(result) {
+                    self.buffer[result] = self.buffer[source];
+                }
+                let number = program.values[result].memory == Memory::Number;
+                if matches!(op.kind, OpKind::Loop { .. }) && !number {
+                    return Err(format!("{}: a loop that carries a tensor", op.name));
+                }
+            }
+            let operands = (op.args.get("src").id(), op.args.get("dst").id());
+            let (OpKind::Insert, (Some(source), Some(window))) = (&op.kind, operands) else {
+                continue;
+            };
+            let made = self.buffer[source];
+            let name = &program.values[made].name;
+            let maker = program.maker(made).map(|maker| &program[maker].kind);
+            if maker.is_none_or(|kind| matches!(kind, OpKind::Buffer { .. })) {
+                return Err(format!("{name} cannot be stored without a copy"));
+            }
+            if self.stores[made].replace((id, window)).is_some() {
+                return Err(format!("{name} has multiple destinations"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Places the inputs and weights one after the other, and behind them what
+    /// the program needs for a time.
+    fn place_in_dram(
+        &mut self,
+        program: &Program,
+        order: &[(BodyId, OpId)],
+        shared: &Shared,
+        hardware: &Hardware,
+    ) -> Result<i64, String> {
+        let size = |v: ValueId| {
+            let value = &program.values[v];
+            stored(hardware, value.elements(), i64::from(value.stored_as.bits))
+        };
+        let mut written = HashSet::new();
+        for &(_, id) in order {
+            let op = &program[id];
+            let into = match op.kind {
+                OpKind::Insert | OpKind::Load(_) | OpKind::Store(_) => op.args.get("dst").id(),
+                _ => op.written_in_place(),
+            };
+            written.extend(into.map(|v| self.buffer[v]));
+        }
+        let read_whole = program.read_whole();
+        let mut top = shared.top;
+        for (id, value) in program.values.iter().enumerate() {
+            let placed = match value.source {
+                Source::Weight { .. } => !read_whole[id] || written.contains(&id),
+                Source::Input => program.main().inputs.contains(&id),
+                _ => false,
+            };
+            if !placed || value.memory == Memory::Number {
                 continue;
             }
-            if at + size <= start {
-                break;
+            let bytes = size(id);
+            let held = shared.held.get(&value.name);
+            let (start, end) = held.copied().unwrap_or((top, top + bytes));
+            if end - start != bytes {
+                return Err(format!(
+                    "{}: shared tensor sizes differ ({} and {bytes})",
+                    value.name,
+                    end - start
+                ));
             }
-            at = at.max(align(end, b.align));
+            if held.is_none() {
+                top = end;
+            }
+            self.at[id] = Some(Allocation {
+                start,
+                end,
+                stride: 0,
+            });
         }
-        b.at = at;
-        let pos = placed.partition_point(|p| p.0 <= at);
-        placed.insert(pos, (at, at + size, b.birth, b.death));
-    }
-    placed.iter().map(|x| x.1).max().unwrap_or(0)
-}
 
-/// How many of the buffers alive at the peak a capacity error lists.
-const SHOWN_BUFFERS: usize = 12;
-
-struct Buffer {
-    tiles: Vec<Id>,
-    largest: Id,
-    birth: Id,
-    death: Id,
-    group: Option<(String, i64)>,
-    position: i64,
-    bytes: i64,
-    tail: i64,
-}
-
-impl Graph {
-    fn dram(&mut self, h: &Hardware) -> Result<i64, String> {
-        let written: HashSet<_> = self
-            .nodes
-            .iter()
-            .filter_map(|n| {
-                if n.target == "voyager::insert" || n.dma() {
-                    n.arg(1).id()
-                } else {
-                    n.store
+        let mut blocks: IndexMap<ValueId, Block> = IndexMap::new();
+        let mut step = 0;
+        let add = |blocks: &mut IndexMap<_, _>, v: ValueId, step| {
+            if program.values[v].memory == Memory::Dram && self.buffer[v] == v {
+                blocks.insert(v, Block::new(size(v), step));
+            }
+        };
+        for &id in &program.main().order {
+            let op = &program[id];
+            for v in program.reads(id) {
+                if let Some(block) = blocks.get_mut(&self.buffer[v]) {
+                    block.death = step;
                 }
-            })
-            .map(|i| self.root[i])
-            .collect();
-        let mut top = self.top;
-        let mut temp = IndexMap::<Id, Block>::new();
-        for (step, &id) in self.input.regions[0].iter().enumerate() {
-            let n = &self.input.nodes[id];
-            let size = |i: Id| stored(h, self.nodes[i].elements(), self.nodes[i].bits);
-            if matches!(n.target.as_str(), "placeholder" | "get_attr") {
-                if !n.tensor() || n.target == "get_attr" && n.whole && !written.contains(&id) {
-                    continue;
-                }
-                let bytes = size(id);
-                let (start, end) = if let Some((s, e)) = n.held {
-                    if e - s != bytes {
-                        return Err(format!(
-                            "{}: shared tensor sizes differ ({} and {bytes})",
-                            n.name,
-                            e - s
-                        ));
-                    }
-                    (s, e)
-                } else {
-                    top += bytes;
-                    (top - bytes, top)
-                };
-                self.memory[id] = Some(Allocation {
-                    start,
-                    end,
-                    stride: 0,
-                });
-            } else {
-                let mut add = |i: Id| {
-                    let t = &self.nodes[i];
-                    if t.space == "DRAM"
-                        && t.tensor()
-                        && !matches!(t.target.as_str(), "placeholder" | "get_attr" | "output")
-                        && self.alias(i).is_none()
-                    {
-                        temp.insert(
-                            i,
-                            Block {
-                                bytes: size(i),
-                                birth: step,
-                                death: step,
-                                align: 1,
-                                ..Block::default()
-                            },
-                        );
-                    }
-                };
-                add(id);
-                if n.target == "cond" {
-                    for &r in &n.children {
-                        for &i in &self.regions[r] {
-                            add(i)
-                        }
+            }
+            for &result in &op.results {
+                // Each of several results counts as made after the op.
+                step += usize::from(op.results.len() > 1);
+                add(&mut blocks, result, step);
+            }
+            if let OpKind::Branch { yes, no } = op.kind {
+                for &inner in [yes, no].iter().flat_map(|&b| &program.bodies[b].order) {
+                    for &result in &program[inner].results {
+                        add(&mut blocks, result, step);
                     }
                 }
             }
-            for &i in &n.inputs {
-                if let Some(b) = temp.get_mut(&self.root[i]) {
-                    b.death = step
-                }
+            step += 1;
+        }
+        for v in program.main().results.iter().filter_map(Arg::id) {
+            if let Some(block) = blocks.get_mut(&self.buffer[v]) {
+                block.death = step;
             }
         }
-        let (ids, mut blocks): (Vec<_>, Vec<_>) = temp.into_iter().unzip();
+        let (ids, mut blocks): (Vec<_>, Vec<_>) = blocks.into_iter().unzip();
         let total = pack(&mut blocks, false);
-        for (i, b) in ids.into_iter().zip(blocks) {
-            self.memory[i] = Some(Allocation {
-                start: top + b.at,
-                end: top + b.at + b.bytes,
+        for (id, block) in ids.into_iter().zip(blocks) {
+            self.at[id] = Some(Allocation {
+                start: top + block.at,
+                end: top + block.at + block.bytes,
                 stride: 0,
             });
         }
         Ok(top + total)
     }
 
-    fn buffers(&self, h: &Hardware) -> IndexMap<Id, Buffer> {
-        let mut bufs = IndexMap::<Id, Buffer>::new();
-        let mut last = vec![0; self.nodes.len()];
-        let mut only_dma = vec![true; self.nodes.len()];
-        for (id, n) in self.nodes.iter().enumerate().rev() {
-            only_dma[id] = self.users[id].iter().all(|&u| {
-                if self.nodes[u].view {
-                    only_dma[u]
-                } else {
-                    self.nodes[u].dma()
-                }
-            });
-            for &i in &n.inputs {
-                let j = self.root[i];
-                last[j] = last[j].max(id)
-            }
-        }
-        for (id, n) in self.nodes.iter().enumerate() {
-            if n.space != "Scratchpad" || self.alias(id).is_some() || !n.tensor() {
-                continue;
-            }
-            let root = self.root[id];
-            let slots = n.tiles();
-            let bytes = h.allocation(n.elements() / slots, n.bits) * slots;
-            let b = bufs.entry(root).or_insert_with(|| Buffer {
-                tiles: vec![],
-                largest: id,
-                birth: id,
-                death: last[root].max(id),
-                group: None,
-                position: 0,
-                bytes,
-                tail: 0,
-            });
-            b.tiles.push(id);
-            if bytes > b.bytes {
-                b.bytes = bytes;
-                b.largest = id
-            }
-            if b.group.is_none() && h.bank_bytes > 0 {
-                b.group = n.bank.map(|k| (n.scope_key.clone(), k));
-                b.position = n.position;
-            }
-        }
-        for (id, n) in self.nodes.iter().enumerate() {
-            if n.target != "voyager::subview" || only_dma[id] {
-                continue;
-            }
-            let Some(b) = bufs.get_mut(&self.root[id]) else {
-                continue;
+    /// The buffers in the scratchpad, in the order the program makes them.
+    fn buffers(
+        &self,
+        program: &Program,
+        order: &[(BodyId, OpId)],
+        hardware: &Hardware,
+    ) -> Result<IndexMap<ValueId, Buffer>, String> {
+        let mut buffers = IndexMap::new();
+        for (place, &(_, id)) in order.iter().enumerate() {
+            let op = &program[id];
+            let scratch = match &op.kind {
+                OpKind::Pass(pass) => &pass.scratch[..],
+                _ => &[],
             };
-            let root = &self.nodes[self.root[id]];
-            if n.storage != root.storage {
-                continue;
-            }
-            let first = n.offset - root.offset;
-            let last = first
-                + n.dims()
-                    .iter()
-                    .zip(&n.stride)
-                    .map(|(d, s)| (d - 1) * s)
-                    .sum::<i64>();
-            let largest = &self.nodes[b.largest];
-            let slots = largest.tiles();
-            if first < 0
-                || last >= root.elements()
-                || last < root.elements() - root.elements() / slots
-            {
-                continue;
-            }
-            let mut run = 1;
-            for (&d, &s) in n.dims().iter().zip(&n.stride).rev() {
-                if d != 1 && s != run {
-                    break;
+            for v in op.operands().chain(scratch.iter().map(|(_, v)| *v)) {
+                if let Some(buffer) = buffers.get_mut(&self.buffer[v]) {
+                    let buffer: &mut Buffer = buffer;
+                    buffer.death = place;
                 }
-                run *= d;
             }
-            let end =
-                last + 1 - run + align(run, h.lanes) - (slots - 1) * (root.elements() / slots);
-            let bytes = stored(h, end, largest.bits);
-            b.tail = b.tail.max(bytes - b.bytes / slots);
+            for &result in &op.results {
+                let value = &program.values[result];
+                if value.memory != Memory::Chip || self.buffer[result] != result {
+                    continue;
+                }
+                let (slots, bank, spare) = match op.kind {
+                    OpKind::Buffer { slots, bank, spare } => (slots.max(1), bank, spare),
+                    _ => (1, None, 0),
+                };
+                let bits = i64::from(value.stored_as.bits);
+                let bank = bank.filter(|_| hardware.bank_bytes > 0);
+                buffers.insert(
+                    result,
+                    Buffer {
+                        birth: place,
+                        death: place,
+                        group: bank.map(|bank| (op.layer, bank.group)),
+                        place: bank.map_or(0, |bank| bank.place),
+                        slots,
+                        tile_bytes: hardware.allocation(value.elements() / slots + spare, bits),
+                        tail: 0,
+                    },
+                );
+            }
         }
-        bufs
+        self.measure_tails(program, order, hardware, &mut buffers)?;
+        Ok(buffers)
     }
 
-    pub fn allocate(&mut self, h: &Hardware) -> Result<(i64, i64), String> {
-        let dram = self.dram(h)?;
-        let reserved = h.scratchpad_offset;
-        let Some(limit) = h.scratchpad_size else {
-            return Ok((dram, 0));
-        };
-        let bufs = self.buffers(h);
-        let mut blocks = vec![];
-        let mut groups = IndexMap::new();
-        let mut layout = Vec::new();
-        // The bytes of one tile of a buffer, and how many it holds.
-        let tile = |b: &Buffer| {
-            let depth = self.nodes[b.largest].tiles();
-            (b.bytes / depth, depth)
-        };
-        for (id, b) in &bufs {
-            if let Some(group) = &b.group {
-                groups.entry(group).or_insert_with(Vec::new).push(*id);
-            } else {
-                layout.push((*id, blocks.len(), 0, b.bytes, tile(b).0));
-                blocks.push(Block {
-                    bytes: b.bytes,
-                    padded: b.bytes + b.tail,
-                    birth: b.birth,
-                    death: b.death,
-                    align: 1,
-                    at: 0,
-                });
+    /// Finds how far units write behind the end of each buffer: they store
+    /// whole vectors, so a last row that is no multiple of one runs over.
+    fn measure_tails(
+        &self,
+        program: &Program,
+        order: &[(BodyId, OpId)],
+        hardware: &Hardware,
+        buffers: &mut IndexMap<ValueId, Buffer>,
+    ) -> Result<(), String> {
+        let copied = only_copied(program, order);
+        let numbers = first_step(program)?;
+        for &(_, id) in order {
+            let op = &program[id];
+            let (OpKind::Window { .. }, &[window]) = (&op.kind, &op.results[..]) else {
+                continue;
+            };
+            let root = self.buffer[window];
+            let Some(buffer) = buffers.get_mut(&root).filter(|_| !copied[window]) else {
+                continue;
+            };
+            let view = program.view(window)?;
+            let mut first = 0;
+            for (start, stride) in &view.starts {
+                let start = number(start, &numbers).integer();
+                first += start.map_err(|_| format!("{}: a start is no index", op.name))? * stride;
             }
+            let shape = program.shape(window);
+            let dims = || shape.iter().zip(&view.strides);
+            let last = first + dims().map(|(n, stride)| (n - 1) * stride).sum::<i64>();
+            let elements = program.values[root].elements();
+            let tile = elements / buffer.slots;
+            if first < 0 || !(elements - tile..elements).contains(&last) {
+                continue;
+            }
+            // The row of elements that lie next to each other.
+            let mut run = 1;
+            for (&n, &stride) in dims().rev() {
+                if n != 1 && stride != run {
+                    break;
+                }
+                run *= n;
+            }
+            let end = last + 1 - run + align(run, hardware.lanes) - (elements - tile);
+            let bits = i64::from(program.values[root].stored_as.bits);
+            let tail = stored(hardware, end, bits) - buffer.tile_bytes;
+            buffer.tail = buffer.tail.max(tail);
+        }
+        Ok(())
+    }
+
+    fn place_on_chip(
+        &mut self,
+        program: &Program,
+        buffers: &IndexMap<ValueId, Buffer>,
+        limit: i64,
+        hardware: &Hardware,
+    ) -> Result<i64, String> {
+        let mut blocks = vec![];
+        let mut groups: IndexMap<_, Vec<(ValueId, &Buffer)>> = IndexMap::new();
+        // Of each buffer: its block, where it starts there, its bytes, and those
+        // from one tile to the next.
+        let mut layout = vec![];
+        for (&id, buffer) in buffers {
+            if let Some(group) = buffer.group {
+                groups.entry(group).or_default().push((id, buffer));
+                continue;
+            }
+            let bytes = buffer.slots * buffer.tile_bytes;
+            layout.push((id, blocks.len(), 0, bytes, buffer.tile_bytes));
+            blocks.push(Block {
+                padded: bytes + buffer.tail,
+                death: buffer.death,
+                ..Block::new(bytes, buffer.birth)
+            });
         }
         for mut group in groups.into_values() {
-            group.sort_by_key(|id| bufs[id].position);
+            group.sort_by_key(|(_, buffer)| buffer.place);
+            let tiles = group.iter().map(|(_, buffer)| buffer.tile_bytes).sum();
+            let pitch = align(tiles, hardware.bank_bytes);
             let mut block = Block {
-                align: h.bank_bytes,
-                birth: usize::MAX,
-                ..Block::default()
+                align: hardware.bank_bytes,
+                ..Block::new(0, usize::MAX)
             };
-            let pitch = align(group.iter().map(|id| tile(&bufs[id]).0).sum(), h.bank_bytes);
+            block.death = 0;
             let mut offset = 0;
-            for id in group {
-                let b = &bufs[&id];
-                let (payload, depth) = tile(b);
-                let bytes = payload + (depth - 1) * pitch;
-                block.birth = block.birth.min(b.birth);
-                block.death = block.death.max(b.death);
-                block.bytes = block.bytes.max(depth * pitch);
-                block.padded = block.padded.max(block.bytes).max(offset + bytes + b.tail);
+            for (id, buffer) in group {
+                let bytes = buffer.tile_bytes + (buffer.slots - 1) * pitch;
+                block.birth = block.birth.min(buffer.birth);
+                block.death = block.death.max(buffer.death);
+                block.bytes = block.bytes.max(buffer.slots * pitch);
+                let end = offset + bytes + buffer.tail;
+                block.padded = block.padded.max(block.bytes).max(end);
                 layout.push((id, blocks.len(), offset, bytes, pitch));
-                offset += payload;
+                offset += buffer.tile_bytes;
             }
             blocks.push(block);
         }
+        let reserved = hardware.scratchpad_offset;
         let mut used = reserved + pack(&mut blocks, false);
         if blocks.iter().any(|b| reserved + b.at + b.padded > limit) {
             used = reserved + pack(&mut blocks, true);
             if used > limit {
-                return Err(self.over_capacity(&bufs, used, limit, reserved));
+                return Err(over_capacity(program, buffers, used, limit, reserved));
             }
         }
-        for (id, index, offset, len, stride) in layout {
-            let start = reserved + blocks[index].at + offset;
-            for &tile in &bufs[&id].tiles {
-                self.memory[tile] = Some(Allocation {
-                    start,
-                    end: start + len,
-                    stride,
-                });
-            }
+        for (id, block, offset, bytes, stride) in layout {
+            let start = reserved + blocks[block].at + offset;
+            self.at[id] = Some(Allocation {
+                start,
+                end: start + bytes,
+                stride,
+            });
         }
-        Ok((dram, used))
+        Ok(used)
     }
+}
 
-    /// Says what the buffers need, with the largest of those alive where they
-    /// hold most.
-    fn over_capacity(
-        &self,
-        bufs: &IndexMap<Id, Buffer>,
-        used: i64,
-        limit: i64,
-        reserved: i64,
-    ) -> String {
-        let alive_with = |new: &Buffer| -> Vec<&Buffer> {
-            let alive = |b: &&Buffer| b.birth <= new.birth && new.birth <= b.death;
-            bufs.values().filter(alive).collect()
-        };
-        let held = |alive: &Vec<&Buffer>| alive.iter().map(|b| b.bytes).sum::<i64>();
-        // From the last on, so that of equal peaks the first is taken.
-        let peaks = bufs.values().rev().map(alive_with);
-        let mut alive = peaks.max_by_key(held).unwrap_or_default();
-        alive.sort_by_key(|b| -b.bytes);
-        let mut text = format!(
-            "the scratchpad plan needs {used} bytes, {reserved} of them reserved by scratchpad_offset; scratchpad_size is {limit}. At the peak {} buffers hold {} bytes:",
-            alive.len(),
-            held(&alive)
+/// A buffer in the scratchpad.
+struct Buffer {
+    /// The places in the run order of the op that makes it and the last one that
+    /// names it.
+    birth: usize,
+    death: usize,
+    /// The buffers that share banks with it, and its place among them.
+    group: Option<(Option<LayerId>, i64)>,
+    place: i64,
+    slots: i64,
+    tile_bytes: i64,
+    /// The bytes a unit writes behind the last tile.
+    tail: i64,
+}
+
+/// How many of the buffers alive at the peak a capacity error lists.
+const SHOWN_BUFFERS: usize = 12;
+
+/// Says what the buffers need, with the largest of those alive where they hold
+/// most.
+fn over_capacity(
+    program: &Program,
+    buffers: &IndexMap<ValueId, Buffer>,
+    used: i64,
+    limit: i64,
+    reserved: i64,
+) -> String {
+    let bytes = |buffer: &Buffer| buffer.slots * buffer.tile_bytes;
+    let alive_with = |new: &Buffer| -> Vec<(ValueId, i64)> {
+        let alive = |b: &Buffer| b.birth <= new.birth && new.birth <= b.death;
+        let alive = buffers.iter().filter(|(_, b)| alive(b));
+        alive.map(|(&v, b)| (v, bytes(b))).collect()
+    };
+    let held = |alive: &Vec<(ValueId, i64)>| alive.iter().map(|b| b.1).sum::<i64>();
+    // From the last on, so that of equal peaks the first is taken.
+    let peaks = buffers.values().rev().map(alive_with);
+    let mut alive = peaks.max_by_key(held).unwrap_or_default();
+    alive.sort_by_key(|&(_, bytes)| -bytes);
+    let mut text = format!(
+        "the scratchpad plan needs {used} bytes, {reserved} of them reserved by \
+         scratchpad_offset; scratchpad_size is {limit}. At the peak {} buffers hold {} bytes:",
+        alive.len(),
+        held(&alive)
+    );
+    for &(v, bytes) in alive.iter().take(SHOWN_BUFFERS) {
+        let Value {
+            name, stored_as, ..
+        } = &program.values[v];
+        let shape: Vec<_> = program.shape(v).iter().map(i64::to_string).collect();
+        text += &format!(
+            "\n    {name}<{}x{}>  {bytes} B",
+            shape.join("x"),
+            stored_as.name()
         );
-        for b in alive.iter().take(SHOWN_BUFFERS) {
-            let n = &self.nodes[b.largest];
-            let shape: Vec<_> = n.dims().iter().map(i64::to_string).collect();
-            let dtype = if n.logical.is_empty() {
-                &n.dtype
-            } else {
-                &n.logical
-            };
-            text += &format!(
-                "\n    {}<{}x{}>  {} B",
-                n.name,
-                shape.join("x"),
-                dtype,
-                b.bytes
-            );
-        }
-        if alive.len() > SHOWN_BUFFERS {
-            text += &format!("\n    ... (+{} more)", alive.len() - SHOWN_BUFFERS);
-        }
-        text
     }
+    if alive.len() > SHOWN_BUFFERS {
+        text += &format!("\n    ... (+{} more)", alive.len() - SHOWN_BUFFERS);
+    }
+    text
+}
+
+/// By value: nothing but copies read it, by its own name or another.
+fn only_copied(program: &Program, order: &[(BodyId, OpId)]) -> Vec<bool> {
+    let mut body_of = vec![0; program.values.len()];
+    for &(body, id) in order {
+        for &result in &program[id].results {
+            body_of[result] = body;
+        }
+    }
+    let mut copied = vec![true; program.values.len()];
+    let returned = program.bodies.iter().flat_map(|body| &body.results);
+    for v in returned.filter_map(Arg::id) {
+        copied[v] = false;
+    }
+    for &(body, id) in order.iter().rev() {
+        let op = &program[id];
+        let copies = match op.kind {
+            OpKind::Load(_) | OpKind::Store(_) => true,
+            OpKind::AsStrided => false,
+            _ => program.is_alias(id) && copied[op.results[0]],
+        };
+        for v in op.operands() {
+            copied[v] &= copies && body_of[v] == body;
+        }
+        if let OpKind::Pass(pass) = &op.kind {
+            pass.scratch.iter().for_each(|&(_, v)| copied[v] = false);
+        }
+    }
+    copied
+}
+
+/// By value: the number it is when each loop runs its first step.
+fn first_step(program: &Program) -> Result<Vec<Scalar>, String> {
+    let mut numbers = vec![Scalar::Int(0); program.values.len()];
+    run_once(program, 0, &mut numbers)?;
+    Ok(numbers)
+}
+
+fn run_once(program: &Program, body: BodyId, numbers: &mut Vec<Scalar>) -> Result<(), String> {
+    for &id in &program.bodies[body].order {
+        let op = &program[id];
+        let operands = |numbers: &[Scalar]| {
+            let args = op.args.given().iter();
+            args.map(|(_, arg)| number(arg, numbers))
+                .collect::<Vec<_>>()
+        };
+        let invalid = |()| format!("{}: arithmetic that has no result", op.name);
+        match &op.kind {
+            OpKind::Number(operator) => {
+                let operands = operands(numbers);
+                let last = operands[operands.len() - 1];
+                let operand = |i: usize| operands.get(i).copied().unwrap_or(last);
+                let result = operator.of([operand(0), operand(1), operand(2)]);
+                numbers[op.results[0]] = result.map_err(invalid)?;
+            }
+            OpKind::Unravel { lengths } => {
+                let step = operands(numbers)[0].integer().map_err(invalid)?;
+                let mut inner = 1;
+                for (&result, &length) in op.results.iter().zip(lengths).rev() {
+                    numbers[result] = Scalar::Int(digit(step, inner, length));
+                    inner *= length;
+                }
+            }
+            OpKind::Loop { body, .. } => {
+                let inner = &program.bodies[*body];
+                let carried = op.args.get("carried").items();
+                for (&input, arg) in inner.inputs.iter().zip(carried) {
+                    numbers[input] = number(arg, numbers);
+                }
+                run_once(program, *body, numbers)?;
+                for (&result, arg) in op.results.iter().zip(&inner.results) {
+                    numbers[result] = number(arg, numbers);
+                }
+            }
+            OpKind::Branch { yes, no } => {
+                run_once(program, *yes, numbers)?;
+                run_once(program, *no, numbers)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn number(arg: &Arg, numbers: &[Scalar]) -> Scalar {
+    match arg {
+        Arg::Value(v) => numbers[*v],
+        Arg::Float(x) => Scalar::Float(*x),
+        other => Scalar::Int(other.int().unwrap_or(0)),
+    }
+}
+
+/// Memory taken for a time, counted in steps.
+struct Block {
+    bytes: i64,
+    birth: usize,
+    death: usize,
+    align: i64,
+    at: i64,
+    /// The bytes with what units write behind the end.
+    padded: i64,
+}
+
+impl Block {
+    fn new(bytes: i64, birth: usize) -> Self {
+        Self {
+            bytes,
+            birth,
+            death: birth,
+            align: 1,
+            at: 0,
+            padded: bytes,
+        }
+    }
+}
+
+fn align(x: i64, to: i64) -> i64 {
+    ceil(x, to) * to
+}
+
+/// The bytes of a tensor stored in whole memory words.
+fn stored(hardware: &Hardware, elements: i64, bits: i64) -> i64 {
+    let word = (hardware.word_bytes > 0).then_some(hardware.word_bytes);
+    tensor_alloc_bytes(elements, bits, word, None)
+}
+
+/// Gives each block the lowest place free during its life, the largest first,
+/// and returns the bytes used. Two lifetimes that meet at a step overlap.
+fn pack(blocks: &mut [Block], allow_tail: bool) -> i64 {
+    let size = |b: &Block| if allow_tail { b.padded } else { b.bytes };
+    let mut order: Vec<_> = (0..blocks.len()).collect();
+    order.sort_by_key(|&i| (-size(&blocks[i]), blocks[i].birth));
+    let mut placed: Vec<(i64, i64, usize, usize)> = Vec::new();
+    for i in order {
+        let size = size(&blocks[i]);
+        let b = &mut blocks[i];
+        for &(start, end, birth, death) in &placed {
+            if birth > b.death || death < b.birth {
+                continue;
+            }
+            if b.at + size <= start {
+                break;
+            }
+            b.at = b.at.max(align(end, b.align));
+        }
+        let place = placed.partition_point(|p| p.0 <= b.at);
+        placed.insert(place, (b.at, b.at + size, b.birth, b.death));
+    }
+    placed.iter().map(|p| p.1).max().unwrap_or(0)
 }
