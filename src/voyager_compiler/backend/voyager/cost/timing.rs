@@ -68,6 +68,8 @@ fn made((slot, agent, write): Touch) -> impl Iterator<Item = usize> {
 struct Access {
     slot: usize,
     vector: bool,
+    /// The commands it adds to its dispatch.
+    commands: usize,
     waits: Few<usize, COUNTERS>,
     sets: Few<usize, 2>,
 }
@@ -120,9 +122,14 @@ impl Clock {
         let touch = (slot, if loads { LOAD } else { STORE }, loads);
         match &self.places {
             Some(places) => copy(&mut self.times, &access(touch, places), cycles),
-            None => self
-                .noted
-                .push((Action::Copy { cycles, moves: 0 }, [touch])),
+            None => self.noted.push((
+                Action::Copy {
+                    cycles,
+                    moves: 0,
+                    every_step: false,
+                },
+                [touch],
+            )),
         }
     }
 
@@ -203,7 +210,7 @@ fn issue(times: &mut [i64], units: Units, t: &Price, accesses: &[Access]) -> i64
     let mut vector = NEVER;
     let mut commands = 1;
     for access in accesses {
-        commands += access.waits.len() as i64;
+        commands += access.commands as i64;
         let ready = if access.vector {
             &mut vector
         } else {
@@ -263,11 +270,9 @@ fn issue(times: &mut [i64], units: Units, t: &Price, accesses: &[Access]) -> i64
 pub(super) fn touches(pass: &Pass, work: &Work) -> Vec<Touch> {
     let product = pass.units.product.is_some();
     let writer = if work.ends_on_matrix { MATRIX } else { VEC };
-    // The gather fills the sparse arrays. The pass that uses them does not.
-    let scratch = pass.scratch.iter().filter(|_| !pass.units.sparse);
     let writes = pass.writes.iter().map(|write| write.into);
     let mut touched: Vec<_> = writes
-        .chain(scratch.map(|&(_, buffer)| buffer))
+        .chain(pass.regions().map(|(_, buffer)| buffer))
         .map(|buffer| (buffer, writer, true))
         .collect();
     let written = touched.len();
@@ -299,11 +304,21 @@ const SHORT_RUNS: usize = 4;
 // What a step does, in program order.
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
-    // `moves` tells apart two copies of a slot that take equally long.
-    Copy { cycles: i64, moves: i64 },
+    // The CPU waits for the tile, then issues the copy. `moves` tells apart two
+    // copies of a slot that take equally long.
+    Copy {
+        cycles: i64,
+        moves: i64,
+        every_step: bool,
+    },
     // The CPU waits for the tiles it reads and writes, then works.
-    Host { cycles: i64 },
-    Issue { pass: PassId },
+    Host {
+        cycles: i64,
+        every_step: bool,
+    },
+    Issue {
+        pass: PassId,
+    },
 }
 
 // Each action comes with the number of accesses it makes.
@@ -509,14 +524,30 @@ impl Schedule {
         let slot = |buffer, at: &Position| 2 * buffer + traffic.slot(plan, buffer, at);
         let copy = |agent, slot: usize, cycles, moves| {
             let touch = (slot, agent, agent == LOAD);
-            (Action::Copy { cycles, moves }, [touch])
+            let action = Action::Copy {
+                cycles,
+                moves,
+                every_step: false,
+            };
+            (action, [touch])
         };
-        let load = |load: &Load, at: &Position| {
-            let (bytes, cycles) = load.moved(plan, at);
-            copy(LOAD, slot(load.buffer, at), cycles, bytes)
+        let always = |on: &Steps| plan.times(on) == plan.steps();
+        let every_step: Vec<_> = plan.passes.iter().map(|pass| always(&pass.on)).collect();
+        let loads = traffic.loads.iter();
+        let loaded: Vec<_> = loads.map(|load| !load.ahead && always(&load.on)).collect();
+        let load = |number: usize, at: &Position| {
+            let load = &traffic.loads[number];
+            let (moves, cycles) = load.moved(plan, at);
+            let action = Action::Copy {
+                cycles,
+                moves,
+                every_step: loaded[number],
+            };
+            (action, [(slot(load.buffer, at), LOAD, true)])
         };
         let packed = &traffic.packed;
         let gather = plan.sparse.filter(|sparse| sparse.counts.is_none());
+        let gathers = gather.is_some_and(|sparse| always(&sparse.on));
         let pack = plan.sparse.filter(|sparse| sparse.counts.is_some());
         let mut position = Position::default();
         // The table of a sparse matrix loads before the tiles. The addresses
@@ -526,9 +557,9 @@ impl Schedule {
         if let Some(sparse) = &gather {
             prologue.push(copy(LOAD, slot(sparse.table, &position), packed.table, 0));
         }
-        for entry in &traffic.loads {
+        for (number, entry) in traffic.loads.iter().enumerate() {
             if entry.once || entry.ahead && plan.runs(&entry.on, &position) {
-                prologue.push(load(entry, &position));
+                prologue.push(load(number, &position));
             }
         }
         let touched: Vec<_> = plan
@@ -548,16 +579,21 @@ impl Schedule {
             step.actions.clear();
             step.touches.clear();
             let next = plan.next(position);
-            for entry in traffic.loads.iter().filter(|entry| !entry.once) {
+            let loads = traffic.loads.iter().enumerate();
+            for (number, entry) in loads.filter(|(_, entry)| !entry.once) {
                 let reader = if entry.ahead { next } else { Some(position) };
                 if let Some(at) = reader.filter(|at| plan.runs(&entry.on, at)) {
-                    step.push(load(entry, &at));
+                    step.push(load(number, &at));
                 }
             }
             if let Some(sparse) = gather.filter(|sparse| plan.runs(&sparse.on, &position)) {
                 let addresses = [sparse.pointers, sparse.table];
                 let read = addresses.map(|buffer| (slot(buffer, &position), VEC, false));
-                step.push((Action::Host { cycles: 0 }, read));
+                let wait = Action::Host {
+                    cycles: 0,
+                    every_step: gathers,
+                };
+                step.push((wait, read));
                 for _ in 0..sparse.blocks_per_tile {
                     for (buffer, cycles) in
                         [(sparse.data, packed.data), (sparse.indices, packed.indices)]
@@ -571,7 +607,10 @@ impl Schedule {
                     continue;
                 }
                 let action = match works[pass].host_cycles {
-                    Some(cycles) => Action::Host { cycles },
+                    Some(cycles) => Action::Host {
+                        cycles,
+                        every_step: every_step[pass],
+                    },
                     None => Action::Issue { pass },
                 };
                 let touched = touched[pass].iter();
@@ -587,6 +626,7 @@ impl Schedule {
                 step.push((
                     Action::Host {
                         cycles: HOST_ELEMENT,
+                        every_step: true,
                     },
                     Some((pointers, VEC, false)),
                 ));
@@ -601,6 +641,7 @@ impl Schedule {
                 step.push((
                     Action::Host {
                         cycles: 2 * HOST_ELEMENT,
+                        every_step: true,
                     },
                     None,
                 ));
@@ -661,10 +702,11 @@ impl Schedule {
         }
         let all = steps.iter().chain([&prologue, &epilogue]);
         let (places, times) = places(all, plan.buffers.len());
+        let placed = |step| placed(step, &places, plan, &every_step);
         Self {
-            steps: steps.iter().map(|step| placed(step, &places)).collect(),
-            prologue: placed(&prologue, &places),
-            epilogue: placed(&epilogue, &places),
+            steps: steps.iter().map(placed).collect(),
+            prologue: placed(&prologue),
+            epilogue: placed(&epilogue),
             times,
             runs: tree.runs,
             root: kinds[0],
@@ -699,18 +741,78 @@ fn places<'a>(
 fn access(touch: Touch, places: &[Option<usize>]) -> Access {
     let place = |at: usize| places[at];
     // There are no more than counters, and two kinds.
+    let waits = Few::collect(awaited(touch).filter_map(place)).unwrap_or_default();
     Access {
         slot: touch.0,
         vector: touch.1 == VEC,
-        waits: Few::collect(awaited(touch).filter_map(place)).unwrap_or_default(),
+        commands: waits.len(),
+        waits,
         sets: Few::collect(made(touch).filter_map(place)).unwrap_or_default(),
     }
 }
-fn placed(step: &Step, places: &[Option<usize>]) -> Step<Access> {
-    let touches = step.touches.iter();
+
+/// What a dispatch of the program waits for.
+#[derive(Clone, Copy, PartialEq)]
+enum Awaited {
+    /// All that a pass posted earlier in the step.
+    Pass(PassId),
+    /// The time at a place, and which of the step's accesses set it last. The
+    /// program counts per buffer and slot what is from another step, a branch,
+    /// or one of two slots.
+    Time(usize, Option<usize>),
+}
+
+// Counts the commands of each dispatch as the sync pass makes them: one for each
+// thing it waits for, and none for what the CPU has waited for on its way.
+fn placed(step: &Step, places: &[Option<usize>], plan: &Plan, every_step: &[bool]) -> Step<Access> {
+    let one_slot = |slot: usize| plan.buffers[slot / 2].slots == 1;
+    let mut touches: Vec<Access> = Vec::with_capacity(step.touches.len());
+    // By action: the places of the times it set, and the pass when it posts once.
+    let mut posted: Vec<(usize, Option<PassId>)> = vec![];
+    let mut passed: Vec<Awaited> = vec![];
+    for (action, touched) in step.iter() {
+        let first = touches.len();
+        // A branch tells anew which of two slots it is.
+        let in_branch = matches!(action, Action::Issue { pass } if !every_step[pass]);
+        let mut known: Vec<(bool, Awaited)> = vec![];
+        for &touch in touched {
+            let mut access = access(touch, places);
+            // Which of two slots it is the program tells while it runs, so it
+            // waits for what is done to either.
+            let (slot, agent, write) = touch;
+            let either = awaited(touch).zip(awaited((slot ^ 1, agent, write)));
+            let waits = either.filter_map(|(this, other)| places[this].or(places[other]));
+            let new = |&at: &usize| {
+                let last = posted.iter().rposition(|&(place, _)| place == at);
+                let post = match last.and_then(|last| posted[last].1) {
+                    Some(pass) => Awaited::Pass(pass),
+                    None => Awaited::Time(at, last),
+                };
+                let passed = passed.contains(&post) && (one_slot(slot) || !in_branch);
+                let new = !passed && !known.contains(&(access.vector, post));
+                known.push((access.vector, post));
+                new
+            };
+            access.commands = waits.filter(new).count();
+            touches.push(access);
+        }
+        let (pass, waited) = match action {
+            Action::Issue { pass } => (Some(pass).filter(|_| !in_branch), false),
+            Action::Copy { every_step, .. } | Action::Host { every_step, .. } => (None, every_step),
+        };
+        if waited {
+            passed.extend(known.into_iter().map(|(_, post)| post));
+        }
+        if !matches!(action, Action::Host { .. }) {
+            for access in &touches[first..] {
+                let pass = pass.filter(|_| one_slot(access.slot));
+                posted.extend(access.sets.iter().map(|&at| (at, pass)));
+            }
+        }
+    }
     Step {
         actions: step.actions.clone(),
-        touches: touches.map(|&touch| access(touch, places)).collect(),
+        touches,
     }
 }
 
@@ -772,7 +874,7 @@ impl Timer<'_> {
                     self.left.dma -= cycles;
                     copy(times, &accesses[0], cycles)
                 }
-                Action::Host { cycles } => {
+                Action::Host { cycles, .. } => {
                     let ready = accesses.iter().map(|access| access.ready(times));
                     times[CPU] = ready.fold(times[CPU], i64::max) + cycles;
                 }

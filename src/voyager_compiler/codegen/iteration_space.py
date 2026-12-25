@@ -1107,6 +1107,7 @@ def _read_at_traced_shapes(
         with child.graph.inserting_before(node):
             reshape = child.graph.call_function(_RESHAPE, (arg, list(traced)))
         propagate_shape(reshape, child)
+        reshape.meta["dtype"] = arg.meta.get("dtype")
         return reshape
 
     node.args = fx.map_arg(node.args, as_traced)
@@ -1199,6 +1200,7 @@ def _rewrite_child(
                     (source, list(arg_shapes[0])),
                 )
             propagate_shape(view, child)
+            view.meta["dtype"] = source.meta.get("dtype")
             node.replace_input_with(source, view)
         elif not _restate(node, arg_shapes, shape):
             _read_at_traced_shapes(child, node, arg_shapes)

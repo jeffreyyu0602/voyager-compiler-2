@@ -784,6 +784,9 @@ read hangs.
 - The host issues in order. The DMA, the array and the vector unit each do one
   thing at a time.
 - A pass waits for its loads. A write waits until nothing else uses its slot.
+- The host pays a sync command for each count a pass waits for: one for all
+  tiles that a pass of the same step wrote or read, one a buffer for what an
+  earlier step did. What the host has waited for itself is free.
 - When the array and the vector unit use one bank at the same time, both take
   longer by what the bank cannot serve. On the array, results that leave can
   also hold up the inputs of the next block.
