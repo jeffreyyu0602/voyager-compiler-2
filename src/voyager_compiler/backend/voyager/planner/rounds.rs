@@ -1,7 +1,7 @@
 //! The runs that compute a product: one or, where the loops cut the reduction,
 //! one on each round, which adds to a sum on chip.
 use super::matrix::{Matrix, Role};
-use super::passes::{Assembler, Fit, Item, Kept, RunId, Takes};
+use super::passes::{sizes_of, Assembler, Fit, Item, Kept, RunId, Takes};
 use super::sparse::{self, SparseTiles};
 use super::units::{Kind, Pipeline};
 use crate::plan::*;
@@ -383,7 +383,14 @@ impl<'a> Assembler<'a> {
             run.items
                 .push(item(TileOp::Op(decode), Takes::Op(decode), value));
         }
-        if let OpKind::Conv(_) = draft.program[op].kind {
+        if matrix.pixels.is_some() {
+            // The unit reads the packed rows of the image and pads it itself.
+            let image = &matrix.operands[0];
+            let view = TileOp::View(sizes_of(&matrix.tile(draft, image, self.plan)?));
+            let kept = self.at.operands[0];
+            run.items.push(item(view, Takes::Kept(kept), image.value));
+            run.items.push(item(TileOp::Op(op), Takes::Op(op), product));
+        } else if let OpKind::Conv(_) = draft.program[op].kind {
             run.items
                 .push(item(TileOp::Unpadded(op), Takes::Op(op), product));
             let sizes = self.sizes(product);

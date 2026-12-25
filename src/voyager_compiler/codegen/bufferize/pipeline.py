@@ -1204,6 +1204,18 @@ def stamp_bank_groups(gm, bank_groups):
             alloc.meta["bank_group_position"] = position
 
 
+def _regroup_strided_values(gm):
+    """Turns the views of a nest into reshapes, which take a strided tensor
+    too."""
+    for module in gm.modules():
+        if not isinstance(module, torch.fx.GraphModule):
+            continue
+        for node in module.graph.nodes:
+            if node.target is torch.ops.aten.view.default:
+                node.target = torch.ops.aten.reshape.default
+        module.recompile()
+
+
 def build_pipelined_buffers(
     kernel: Callable,
     grid: Tuple[int, ...],
@@ -1241,9 +1253,16 @@ def build_pipelined_buffers(
     num_steps = pattern.num_steps
     if wrapper is not None:
         pattern = wrapper(pattern)
+    # DRAM holds every input dense, also one that is a strided view here.
+    dense = tuple(
+        value.contiguous() if isinstance(value, torch.Tensor) else value
+        for value in inputs
+    )
     with _lenient_verifier():
-        gm = export_model(pattern, inputs, kwargs=kwargs)
+        gm = export_model(pattern, dense, kwargs=kwargs)
     gm = _finalize_exported_gm(gm)
+    if any(value is not given for value, given in zip(dense, inputs)):
+        _regroup_strided_values(gm)
     if bank_groups is not None:
         stamp_bank_groups(gm, bank_groups)
     _tag_loop_extents(gm, [[(0, num_steps, 1)]])

@@ -95,7 +95,10 @@ residual's Q and V) is zero-filled by its own DMA (``async_load``'s
 ``pad``, the read clipped at the source's edge); a transposed tile (Kᵀ, its
 scales, the residual's Kᵀ) is row-padded, so its DMA lands the block in the
 slot's top rows and the pad rows are zeroed once, before the first load.
-P@V's pad columns come out zero and are never read: the accumulate, rescale
+A product the vector unit computes (``dot_products``) reads its second
+operand turned, dense along the reduction: K then lands as it lies in DRAM,
+column-padded, and V transposed, its pad rows left as they are.
+P@V's pad columns are never read: the accumulate, rescale
 and finalize run on the product's real columns, so ``o`` and the output
 tile keep the real head.
 """
@@ -145,13 +148,14 @@ from voyager_compiler.codegen.tiling import (
 )
 from voyager_compiler.codegen.transform import decompose_unsupported_ops
 from voyager_compiler.export_utils import export_model
-from voyager_compiler.ops import is_gemm_op
+from voyager_compiler.ops import DEFAULT_GEMM_LAYOUT, is_gemm_op
 from voyager_compiler.shape_prop import ShapeProp, get_arg_value
 
 _SRAM = int(MemoryLevel.SRAM)
 _QUANTIZE_MX = torch.ops.quantized_ops.quantize_mx.default
 _PRODUCT_OPS = (
     torch.ops.aten.matmul.default,
+    torch.ops.quantized_ops.matmul.default,
     torch.ops.quantized_ops.matmul_mx.default,
 )
 # What the trace records on each product (``node.meta["custom"]``): its
@@ -307,12 +311,16 @@ class FA3Pipeline(torch.nn.Module):
         block_size,
         probs_quant_max,
         force_scale_power_of_two,
+        dot_products,
         row_products,
         moves,
     ):
         super().__init__()
-        # The products the vector unit runs, one row of the tile per
-        # dispatch (``_row_by_row``), by name (``_PRODUCT``).
+        # The products the vector unit computes as dot products, by name
+        # (``_PRODUCT``): their second operand is stored ``[columns,
+        # reduction]``, one dense vector after another per output.
+        self.dot_products = dot_products
+        # Those run one row of the tile per dispatch (``_row_by_row``).
         self.row_products = row_products
         # Each scratchpad buffer's name, in the order ``forward`` allocates
         # them (``_sram``).
@@ -401,6 +409,12 @@ class FA3Pipeline(torch.nn.Module):
             torch.full((1,) * self.nb + (tq, 1), fill, dtype=acc_dtype),
         )
 
+    def _tile_of(self, product, reduction, columns):
+        """The tile of the second operand of ``product``."""
+        if product in self.dot_products:
+            return (columns, reduction)
+        return (reduction, columns)
+
     def register_pad_rows(self, operands):
         """Register the zero tiles that clear the pad rows of the row-padded
         Kᵀ slots (a head narrower than the products, module docstring), one
@@ -411,10 +425,11 @@ class FA3Pipeline(torch.nn.Module):
         unit = (1,) * self.nb
         index = self.operand_index
         key = operands[index["key"]]
-        self.register_buffer(
-            "key_pad_rows",
-            torch.zeros(unit + (self.d_pad, self.tkv), dtype=key.dtype),
-        )
+        if "scores" not in self.dot_products:
+            self.register_buffer(
+                "key_pad_rows",
+                torch.zeros(unit + (self.d_pad, self.tkv), dtype=key.dtype),
+            )
         bs = self.block_size
         if bs is not None and math.ceil(self.d_pad / bs) != math.ceil(
             self.d / bs
@@ -425,7 +440,10 @@ class FA3Pipeline(torch.nn.Module):
                 "key_scale_pad_rows",
                 torch.zeros(unit + (rows, self.tkv), dtype=scale.dtype),
             )
-        if "key_residual" in index:
+        if (
+            "key_residual" in index
+            and "residual_scores" not in self.dot_products
+        ):
             residual = operands[index["key_residual"]]
             length = residual.shape[-2]
             self.register_buffer(
@@ -671,25 +689,34 @@ class FA3Pipeline(torch.nn.Module):
             tile, [0] * len(shape), shape[:-1] + [cols], [1] * len(shape)
         )
 
-    def _matmul(self, *tiles):
-        """The matrix unit's product of two tiles, ``a @ b``: ``(a, b)``, or
+    def _plain_matmul(self, product, a, b):
+        """``product`` of the float tiles ``a`` and ``b`` (``_tile_of``)."""
+        with fx_traceback.annotate({_PRODUCT: product}):
+            if product in self.dot_products:
+                return torch.ops.quantized_ops.matmul(
+                    a, b, layout=DEFAULT_GEMM_LAYOUT
+                )
+            return torch.matmul(a, b)
+
+    def _matmul(self, product, *tiles):
+        """The unit's product of two tiles, ``a @ b``: ``(a, b)``, or
         under MX ``(a, a_scale, b, b_scale, a_code, b_code)`` -- each
         operand's codes, then its block scales, then the codebooks, which
         a format without one (``fp4``) leaves out."""
         if self.block_size is None:
-            a, b = tiles
-            return torch.matmul(a, b)
+            return self._plain_matmul(product, *tiles)
         a, a_scale, b, b_scale, *codes = tiles
         a_code, b_code = codes or (None, None)
-        return torch.ops.quantized_ops.matmul_mx(
-            a,
-            b,
-            input_scale=a_scale,
-            weight_scale=b_scale,
-            block_size=self.block_size,
-            input_code=a_code,
-            weight_code=b_code,
-        )
+        with fx_traceback.annotate({_PRODUCT: product}):
+            return torch.ops.quantized_ops.matmul_mx(
+                a,
+                b,
+                input_scale=a_scale,
+                weight_scale=b_scale,
+                block_size=self.block_size,
+                input_code=a_code,
+                weight_code=b_code,
+            )
 
     def _matmul_qk(self, b, operands, slot, masked=True):
         """[A]: S = (Q @ Kᵀ)·scale (+ mask) -> the scores slot ``slot``.
@@ -712,8 +739,7 @@ class FA3Pipeline(torch.nn.Module):
                 mask = torch.ops.quantized_ops.dequantize(mask, mask_scale)
         elif self.has_mask:
             *tiles, mask = tiles
-        with fx_traceback.annotate({_PRODUCT: "scores"}):
-            out = self._matmul(*tiles)
+        out = self._matmul("scores", *tiles)
         out = out * self.scale
         if self.has_mask and masked:
             out = out + mask
@@ -768,8 +794,7 @@ class FA3Pipeline(torch.nn.Module):
                 self._rows(tile, 1, row, shape)
                 for tile, shape in zip((a, *tiles), shapes)
             ]
-            with fx_traceback.annotate({_PRODUCT: name}):
-                out = torch.matmul(rows[0], b)
+            out = self._plain_matmul(name, rows[0], b)
             epilogue(out, rows[1:], list(tiles[len(viewed) :]))
             return (row + 1,)
 
@@ -801,8 +826,7 @@ class FA3Pipeline(torch.nn.Module):
                 [get_slot(b.opv, 1)],
             )
             return
-        with fx_traceback.annotate({_PRODUCT: "context"}):
-            out = self._matmul(*operands)
+        out = self._matmul("context", *operands)
         voyager.insert(out, get_slot(b.opv, 1))
 
     def _softmax(
@@ -988,8 +1012,10 @@ class FA3Pipeline(torch.nn.Module):
         bs = self.block_size
         b.out = voyager.alloc(self.out_shape, self.out_dtype)
         b.q_slots = self._stream(QUERY, b.q, self.q_tile)
-        b.k_slots = self._stream(KEY, b.k, (d_pad, tkv))
-        b.v_slots = self._stream(VALUE, b.v, (tkv, d_pad))
+        k_tile = self._tile_of("scores", d_pad, tkv)
+        b.k_slots = self._stream(KEY, b.k, k_tile)
+        v_tile = self._tile_of("context", tkv, d_pad)
+        b.v_slots = self._stream(VALUE, b.v, v_tile)
         if bs is not None:
             # A block wider than the head is one truncated block.
             d_blocks_pad = math.ceil(d_pad / bs)
@@ -1079,20 +1105,25 @@ class FA3Pipeline(torch.nn.Module):
             )
 
     def _load_key(self, b, slot, coords):
-        """DMA the key block at ``coords`` into Kᵀ slot ``slot``, transposed
-        by the DMA (``_load_step``); a row-padded head's lands in the
-        slot's top rows.  ``b`` holds the buffers (``_alloc``)."""
-        d = self.d
+        """DMA the key block at ``coords`` into slot ``slot`` (``_load_step``)
+        as the scores read it.  ``b`` holds the buffers (``_alloc``)."""
         self._load_step(
             "key",
             b.k,
             b.k_slots,
             slot,
             coords,
-            (self.tkv, d),
-            True,
-            rows=d if self.d_pad != d else None,
+            *self._block_of("scores" not in self.dot_products),
         )
+
+    def _block_of(self, transposed):
+        """What ``_load_step`` takes for a key or value block: transposed, a
+        padded head's lands in the slot's top rows; as it lies, the DMA
+        zero-fills its pad columns."""
+        padded = self.d_pad != self.d
+        if transposed:
+            return (self.tkv, self.d), True, False, self.d if padded else None
+        return (self.tkv, self.d_pad), False, padded
 
     def _residual_setup(self, operands, acc, q):
         """The residual's operands and on-chip state, or ``None`` without
@@ -1120,8 +1151,10 @@ class FA3Pipeline(torch.nn.Module):
         tq, d_pad = self.tq, self.d_pad
 
         q_slots = self._stream(RESIDUAL_QUERY, q, (tq, d_pad))
-        k_slots = self._stream(RESIDUAL_KEY, k, (d_pad, length))
-        v_slots = self._stream(RESIDUAL_VALUE, v, (length, d_pad))
+        k_tile = self._tile_of("residual_scores", d_pad, length)
+        k_slots = self._stream(RESIDUAL_KEY, k, k_tile)
+        v_tile = self._tile_of("residual_context", length, d_pad)
+        v_slots = self._stream(RESIDUAL_VALUE, v, v_tile)
         munit = (1,) * (mask.ndim - 2)
         m_slots = self._sram(RESIDUAL_MASK, [*munit, tq, length], mask.dtype, 2)
         s = self._sram(RESIDUAL_SCORES, [*unit, tq, length], acc)
@@ -1160,15 +1193,21 @@ class FA3Pipeline(torch.nn.Module):
         )
         # K and V are loaded whole along the keys.
         whole = self._block_address(coords, self.gkv, 1, length)
-        k_tile = get_slot(res.k_slots, slot)
-        if d_pad != d:
-            k_tile = self._rows(k_tile, d)
-        voyager.async_load(
-            res.k, k_tile, whole, permutation=last_two_swapped(len(whole))
-        )
-        voyager.async_load(
-            res.v, get_slot(res.v_slots, slot), whole, padding=pad
-        )
+        for src, slots, transposed in (
+            (res.k, res.k_slots, "residual_scores" not in self.dot_products),
+            (res.v, res.v_slots, "residual_context" in self.dot_products),
+        ):
+            tile, order = get_slot(slots, slot), None
+            if transposed:
+                order = last_two_swapped(len(whole))
+                tile = self._rows(tile, d) if d_pad != d else tile
+            voyager.async_load(
+                src,
+                tile,
+                whole,
+                permutation=order,
+                padding=None if transposed else pad,
+            )
         dyn = [(j, g) for j, g in self.mask_dyn if g != self.gkv]
         self._load_mask_block(
             res.mask, get_slot(res.m_slots, slot), dyn, coords, length
@@ -1207,8 +1246,7 @@ class FA3Pipeline(torch.nn.Module):
                 [] if by_row else [mask],
             )
         else:
-            with fx_traceback.annotate({_PRODUCT: "residual_scores"}):
-                scores = torch.matmul(q, k)
+            scores = self._plain_matmul("residual_scores", q, k)
             voyager.insert(scores * self.scale + mask, res.s)
         row_tmp, alpha = b.row_tmp, b.alpha
         self._softmax(
@@ -1223,8 +1261,7 @@ class FA3Pipeline(torch.nn.Module):
                 [res.pv],
             )
         else:
-            with fx_traceback.annotate({_PRODUCT: "residual_context"}):
-                context = torch.matmul(res.p, v)
+            context = self._plain_matmul("residual_context", res.p, v)
             voyager.insert(context, res.pv)
         pv = self._cols(res.pv, self.d) if self.d_pad != self.d else res.pv
         voyager.insert(alpha * o + pv, self._o(b))
@@ -1314,9 +1351,7 @@ class FA3Pipeline(torch.nn.Module):
                 b.v_slots,
                 slot,
                 coords,
-                (tkv, d_pad),
-                False,
-                pad=padded,
+                *self._block_of("context" in self.dot_products),
             )
             if mx:
                 self._load_step(
@@ -1375,10 +1410,16 @@ class FA3Pipeline(torch.nn.Module):
         c1 = (*_unravel(sweep1, basis), 1 - sweep1)
         # The row-padded Kᵀ tiles' pad rows, zeroed once before any load
         # lands in the slots (module docstring), by a copy of a zero tile.
-        row_padded = [(b.k_slots, "key_pad_rows")] if padded else []
+        row_padded = []
+        if padded and "scores" not in self.dot_products:
+            row_padded.append((b.k_slots, "key_pad_rows"))
         if blocks_padded:
             row_padded.append((b.k_scale_slots, "key_scale_pad_rows"))
-        if padded and res is not None:
+        if (
+            padded
+            and res is not None
+            and "residual_scores" not in self.dot_products
+        ):
             row_padded.append((res.k_slots, "residual_key_pad_rows"))
         for slots, name in row_padded:
             zeros = getattr(self, name)
@@ -1703,6 +1744,15 @@ def _stamp_dispatches(gm, unit_of, result):
         )
 
 
+def _by_vector_unit(product):
+    """Whether the vector unit computes ``product``, a ``TileResult``."""
+    return any(
+        kernel_pass.units == ("vector",)
+        for kernel_pass in product.passes or ()
+        if any(is_gemm_op(node) for node in kernel_pass.graph.nodes)
+    )
+
+
 def build_attention_fa3(
     node: torch.fx.Node,
     ctx: BuildContext,
@@ -1834,6 +1884,11 @@ def build_attention_fa3(
         probs_quant_max=attention.kwargs.get("probs_quant_max"),
         force_scale_power_of_two=attention.kwargs.get(
             "force_scale_power_of_two", False
+        ),
+        dot_products=frozenset(
+            name
+            for name, product in (tiling.products or {}).items()
+            if _by_vector_unit(product)
         ),
         row_products=frozenset(
             name

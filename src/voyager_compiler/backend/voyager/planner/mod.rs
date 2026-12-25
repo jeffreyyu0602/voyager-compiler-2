@@ -110,6 +110,7 @@ impl Way {
         draft.pad_own_views();
         draft.pad_before_views();
         draft.slice_shared_inputs();
+        draft.turn_weight(hardware);
         let mut loads = draft.loads()?;
         let mut matrix = Matrix::new(&draft, &loads, kernel, hardware);
         if let Some(first) = &matrix {

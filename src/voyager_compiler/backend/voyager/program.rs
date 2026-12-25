@@ -674,6 +674,13 @@ impl Args {
         self.positional += usize::from(self.positional == self.given.len());
         self.given.push((name.to_owned(), arg));
     }
+    /// Gives an argument by name.
+    pub fn name(&mut self, name: &str, arg: Arg) {
+        self.set(name, arg.clone());
+        if !self.given.iter().any(|(n, _)| n == name) {
+            self.given.push((name.to_owned(), arg));
+        }
+    }
     /// These arguments by position, and the others behind them by name.
     pub fn led_by<const N: usize>(self, first: [(&str, Arg); N]) -> Self {
         let mut args = Self::positional(first);

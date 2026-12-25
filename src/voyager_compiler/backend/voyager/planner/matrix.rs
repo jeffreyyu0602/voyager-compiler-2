@@ -8,7 +8,7 @@ use super::sparse::{Blocks, SparseInput};
 use super::Way;
 use crate::hardware::{ceil, lcm, Hardware, SPMM_SCALE_ROWS};
 use crate::plan::{Dim, Few, Loop, Moves, Pad, Plan, ProductUnit, Tile};
-use crate::program::{Arg, Conv, Gemm, Kernel, OpId, OpKind, Source, ValueId};
+use crate::program::{Arg, Conv, Gemm, Kernel, OpId, OpKind, Program, Source, ValueId};
 use crate::refusal::Refusal;
 
 /// What an operand is to the product.
@@ -112,6 +112,9 @@ pub struct Matrix {
     /// The output writer stores the heads a permute behind the product splits.
     pub stores_split: bool,
     pub sparse: Option<SparseInput>,
+    /// How many neighbouring pixels of an image of three channels share a row
+    /// of the tile, for a conv whose filter the array repeats over them.
+    pub pixels: Option<i64>,
 }
 
 /// The loops of a conv.
@@ -184,16 +187,8 @@ impl Matrix {
         hardware: &Hardware,
     ) -> Option<Self> {
         let program = &draft.program;
-        let product = |op: &OpId| matches!(program[*op].kind, OpKind::Gemm(_) | OpKind::Conv(_));
-        let op = program.order.iter().copied().find(product)?;
-        let quantized = |v: ValueId| {
-            let value = &program.values[v];
-            value.stored_as.name() != value.computed_as.name()
-        };
-        let factors: Vec<ValueId> = program[op].operands().take(2).collect();
-        let codes = factors.iter().any(|&v| quantized(v));
-        let taken =
-            |&v: &ValueId| hardware.matrix_takes(program.values[v].computed_as.name(), false);
+        let op = draft.product()?;
+        let codes = draft.multiplies_codes(op);
         let mut matrix = Self {
             op,
             operands: vec![],
@@ -203,9 +198,10 @@ impl Matrix {
             behind: vec![],
             split_batch: None,
             one_row: codes.then_some(ProductUnit::MatrixVector),
-            by_rows: is_row(draft, op) || !codes && !factors.iter().all(taken),
+            by_rows: is_row(draft, op) || draft.multiplies_by_dots(op, hardware),
             stores_split: false,
             sparse: SparseInput::new(draft, op, kernel),
+            pixels: shared_pixels(program, op, hardware),
         };
         for (place, (name, value)) in program[op].args.values().enumerate() {
             let role = match (place, name) {
@@ -274,6 +270,10 @@ impl Matrix {
                     [BATCH, FEATURES, CHANNELS].map(|axis| Along::new(Some(axis)));
                 let whole = Along::new(None);
                 match role {
+                    // The array adds the padding around a packed image itself.
+                    Role::Input if self.pixels.is_some() && conv.window.size == STEM => {
+                        vec![batch, whole, whole, channels]
+                    }
                     Role::Input | Role::InputScale if conv.channels_last => {
                         vec![batch, rows, columns, channels]
                     }
@@ -987,7 +987,9 @@ impl Matrix {
             let mut whole_from = vec![Some(0), Some(2)];
             if conv.groups == 1 {
                 whole_from.push(Some(3));
-                replicate(&conv, space, hardware, &mut multiples, &mut largest)?;
+                let image = self.operands[0].value;
+                let image = draft.program.shape(image);
+                replicate(&conv, image, space, hardware, &mut multiples, &mut largest)?;
             }
             return Ok(Limits {
                 axes: vec![ROWS, COLUMNS, FEATURES, CHANNELS],
@@ -1028,6 +1030,61 @@ impl Matrix {
             largest,
             whole_from: vec![None],
         })
+    }
+}
+
+impl Draft {
+    /// The matmul or conv of the kernel, if it has one.
+    fn product(&self) -> Option<OpId> {
+        let product =
+            |op: &OpId| matches!(self.program[*op].kind, OpKind::Gemm(_) | OpKind::Conv(_));
+        self.program.order.iter().copied().find(product)
+    }
+    /// Whether a product reads an operand as codes.
+    fn multiplies_codes(&self, op: OpId) -> bool {
+        let mut factors = self.program[op].operands().take(2);
+        factors.any(|v| {
+            let value = &self.program.values[v];
+            value.stored_as.name() != value.computed_as.name()
+        })
+    }
+    /// Whether the vector unit computes a product, as dot products: the array
+    /// does not take its floats.
+    fn multiplies_by_dots(&self, op: OpId, hardware: &Hardware) -> bool {
+        let mut factors = self.program[op].operands().take(2);
+        let taken =
+            |v: ValueId| hardware.matrix_takes(self.program.values[v].computed_as.name(), false);
+        !self.multiplies_codes(op) && !factors.all(taken)
+    }
+
+    /// Swaps the weight of a matmul that the vector unit computes: a dot
+    /// product fetches dense vectors, so the elements a feature sums lie next
+    /// to each other.
+    pub fn turn_weight(&mut self, hardware: &Hardware) {
+        let Some(op) = self.product() else { return };
+        let OpKind::Gemm(gemm) = self.program[op].kind else {
+            return;
+        };
+        if gemm.weight_swapped || !self.multiplies_by_dots(op, hardware) {
+            return;
+        }
+        let (weight, target) = match gemm.linear {
+            true => ("weight", "quantized_ops.linear.default"),
+            false => ("other", "quantized_ops.matmul.default"),
+        };
+        let Some(value) = self.program[op].args.get(weight).id() else {
+            return;
+        };
+        let turned = self.swapped(value, op);
+        let product = &mut self.program[op];
+        product.target = target.into();
+        product.args.set(weight, Arg::Value(turned));
+        product.args.name("layout", Arg::Text("xc,kc->xk".into()));
+        product.kind = OpKind::Gemm(Gemm {
+            weight_swapped: true,
+            ..gemm
+        });
+        self.permute_before_views();
     }
 }
 
@@ -1195,19 +1252,45 @@ fn gap(conv: &Conv, input: &[i64], space: &Space) -> Option<String> {
         })
 }
 
+/// The windows of the convs on three channels whose filter the array repeats.
+const STEM: [i64; 2] = [7, 7];
+const PATCH: [i64; 2] = [16, 16];
+
+/// How many pixels share a row of the image's tile, for a conv on three
+/// channels whose filter the array repeats.
+fn shared_pixels(program: &Program, op: OpId, hardware: &Hardware) -> Option<i64> {
+    let OpKind::Conv(conv) = &program[op].kind else {
+        return None;
+    };
+    let image = program.shape(program[op].operands().next()?);
+    let repeats = conv.channels_last
+        && conv.groups == 1
+        && image[3] == 3
+        && matches!(conv.window.size, STEM | PATCH);
+    repeats.then(|| (hardware.array[0] / 4).clamp(1, 8))
+}
+
 /// The tiles of a conv on three channels whose filter the array repeats.
 fn replicate(
     conv: &Conv,
+    image: &[i64],
     space: &Space,
     hardware: &Hardware,
     multiples: &mut [i64],
     largest: &mut [i64],
 ) -> Result<(), Refusal> {
     let stem = match conv.window.size {
-        [7, 7] => true,
-        [16, 16] => false,
+        STEM => true,
+        PATCH => false,
         _ => return Ok(()),
     };
+    let (stride, padding) = (conv.window.stride, conv.window.padding);
+    if stem && padding != [3; 2] || !stem && (stride, padding) != (PATCH, [0; 2]) {
+        return Err(Refusal::limit(format!(
+            "a window of {:?} on three channels with stride {stride:?} and padding {padding:?}: the array repeats a 7x7 filter with a padding of 3, and a 16x16 one on patches (RTL src/matrix_unit/InputController.h)",
+            conv.window.size
+        )));
+    }
     let [array_rows, array_columns] = hardware.array;
     let (features, sides) = (space.lengths[FEATURES], &space.lengths[ROWS..=COLUMNS]);
     let [height, width] = [sides[0], sides[1]];
@@ -1246,8 +1329,16 @@ fn replicate(
                 "a replicated resnet stem of ({height}, {width}) outputs: the toolchain's replication tiling covers whole 16x16 tiles (toolchain/Tiling.cc get_conv2d_tiling)"
             )));
         }
-        for side in [ROWS, COLUMNS] {
-            multiples[side] = lcm(multiples[side], 16);
+    }
+    if image[2] % fetches != 0 {
+        return Err(Refusal::unbuilt(format!(
+            "an image {} pixels wide, whose tile holds {fetches} pixels to a row; filling the last row up is not built",
+            image[2]
+        )));
+    }
+    if stem {
+        for (side, length) in [(ROWS, height), (COLUMNS, width)] {
+            multiples[side] = lcm(multiples[side], length);
         }
         return Ok(());
     }

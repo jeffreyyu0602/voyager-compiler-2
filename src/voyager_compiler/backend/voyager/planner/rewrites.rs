@@ -698,6 +698,19 @@ impl Draft {
         self.replace(old, cat);
     }
 
+    /// Exchanges the views that only add or drop dims of one element with the
+    /// permutes made since the kernel was read, so that these stand right
+    /// behind what a load brings.
+    pub fn permute_before_views(&mut self) {
+        for view in self.program.order.clone() {
+            let permute = self.only_reader(view).filter(|&op| self.is_new(op));
+            if permute.is_some() && self.program.order.contains(&view) {
+                self.permute_before_view(view);
+            }
+        }
+        self.remove_unread();
+    }
+
     /// Exchanges a view that only adds or drops dims of one element with the
     /// permute that alone reads it; the permute that stands first now.
     fn permute_before_view(&mut self, view: OpId) -> Option<OpId> {
@@ -1215,6 +1228,66 @@ impl Draft {
             self.program[view].args.set("self", Arg::Value(result));
         }
         Some(())
+    }
+
+    /// `value`, which `reader` reads, with its last two dims swapped: ahead of
+    /// the elementwise ops that make it for this reader alone, so that the
+    /// loads of what they read do the swap.
+    pub fn swapped(&mut self, value: ValueId, reader: OpId) -> ValueId {
+        let rank = self.program.shape(value).len();
+        if let Some(maker) = self.swaps_ahead(value, Some(reader)) {
+            for operand in self.program[maker].operands().collect::<Vec<_>>() {
+                if !self.is_constant(operand) {
+                    let swapped = self.swapped(operand, maker);
+                    let new = |v| if v == operand { swapped } else { v };
+                    self.program[maker].args.rename(new);
+                }
+            }
+            self.program.values[value].shape.swap(rank - 2, rank - 1);
+            return value;
+        }
+        let maker = self.program.maker(value);
+        let place = maker.map_or(0, |op| self.program.place(op) + 1);
+        let mut order: Vec<usize> = (0..rank).collect();
+        order.swap(rank - 2, rank - 1);
+        if let Some(OpKind::Permute { order: first }) = maker.map(|op| &self.program[op].kind) {
+            let both: Vec<usize> = order.iter().map(|&dim| first[dim]).collect();
+            if let Some(source) = maker.and_then(|op| self.program.source(op)) {
+                return match both.is_sorted() {
+                    true => source,
+                    false => self.permute(place, source, &both),
+                };
+            }
+        }
+        self.permute(place, value, &order)
+    }
+    /// The elementwise op that makes `value` for `reader` alone, if a swap
+    /// passes it: at most one of its operands is no load's, which a pass then
+    /// reads swapped.
+    fn swaps_ahead(&self, value: ValueId, reader: Option<OpId>) -> Option<OpId> {
+        let maker = self.program.maker(value)?;
+        let op = &self.program[maker];
+        let rank = self.program.shape(value).len();
+        let alone = self.program.readers(value).all(|op| Some(op) == reader);
+        if !alone || self.returns(value) || !self.elementwise(maker) || op.results.len() > 1 {
+            return None;
+        }
+        let moving = || op.operands().filter(|&v| !self.is_constant(v));
+        let ranked = moving().all(|v| self.program.shape(v).len() == rank);
+        let computed = moving().filter(|&v| !self.swaps_in_loads(v, maker));
+        (ranked && computed.count() < 2).then_some(maker)
+    }
+    /// Whether loads alone can bring a value swapped.
+    fn swaps_in_loads(&self, value: ValueId, reader: OpId) -> bool {
+        self.is_moved(value, |_| true)
+            || self.swaps_ahead(value, Some(reader)).is_some_and(|maker| {
+                let mut operands = self.program[maker].operands();
+                operands.all(|v| self.is_constant(v) || self.swaps_in_loads(v, maker))
+            })
+    }
+    /// Whether every tile reads the same of a value: a table or one element.
+    fn is_constant(&self, value: ValueId) -> bool {
+        self.is_whole(value) || self.program.values[value].elements() == 1
     }
 
     /// Gives the permutes in front of a result to its store.

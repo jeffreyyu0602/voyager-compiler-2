@@ -570,6 +570,10 @@ pass.
 - **Activation and weight** load every move. A swap of the last two dims and a
   repeat, such as the shared key heads of grouped-query attention, only change
   the addresses.
+- **Dot products** read their second operand as dense vectors, one output
+  feature after another. Its load swaps each tile into that order,
+  `[features, reduction]`, whatever the layout of the model's GEMMs. DRAM keeps
+  its own. In a flash attention K lands as it lies and V swapped.
 - **A conv's input** loads a permute, a repeat and a pad with the conv's own
   fill. **Block scales** load a permute, a repeat and a pad.
 - **A bias and the arrays of a sparse operand** load only a swap of their last
@@ -628,7 +632,13 @@ blocks of the reduction for the first 64 features, then for the other 64.
 channels have no such split. They are tried whole first, then with rows and
 columns cut. An ungrouped one is then tried with its features cut too. For a 7x7
 or 16x16 window over an image the array holds several copies of the filter,
-which needs features in blocks of 32.
+which needs features in blocks of 32. Such an image lands packed:
+
+- A row of the tile holds the three values of a few neighbouring pixels (8 on 32
+  or more array rows, 4 on 16, 2 on 8), and zeros behind them.
+- The load lays the dense image of DRAM out so. The conv keeps its own padding,
+  whose zeros the array supplies.
+- An image under a 7x7 window is held whole.
 
 ## Outlier GEMMs
 

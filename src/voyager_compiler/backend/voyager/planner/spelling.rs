@@ -95,7 +95,92 @@ impl Keeper<'_> {
         self.plan.number_buffers();
         self.check_fetches(hardware)?;
         self.pad_rows(hardware)?;
-        self.check_gaps(hardware)
+        self.check_gaps(hardware)?;
+        self.pack_image(hardware)
+    }
+
+    /// Lays the image of three channels that the array reads packed into rows
+    /// of a few neighbouring pixels each, with zeros behind them.
+    fn pack_image(&mut self, hardware: &Hardware) -> Result<(), Refusal> {
+        let Some(matrix) = self.way.matrix.as_ref() else {
+            return Ok(());
+        };
+        let Some(pixels) = matrix.pixels else {
+            return Ok(());
+        };
+        let unbuilt = |why: &str| {
+            Refusal::unbuilt(format!(
+                "{}: {why} the image the array reads packed is not built",
+                self.way.draft.name
+            ))
+        };
+        // The conv reads a view of the tile.
+        let read = |pass: &Pass| {
+            let conv = pass
+                .ops
+                .iter()
+                .find(|op| op.what == TileOp::Op(matrix.op))?;
+            let Operand::Made { op: view, .. } = conv.operands[0] else {
+                return None;
+            };
+            let Operand::Read(read) = pass.ops[usize::from(view)].operands[0] else {
+                return None;
+            };
+            match pass.reads[usize::from(read)].held {
+                Held::Tile(buffer, None) => Some(buffer),
+                _ => None,
+            }
+        };
+        let Some(image) = self.plan.passes.iter().find_map(read) else {
+            return Err(unbuilt("reading a part of"));
+        };
+        let packed = |sizes: &Dims| {
+            let mut sizes = *sizes;
+            sizes[2] /= pixels;
+            sizes[3] *= pixels;
+            sizes
+        };
+        let program = &self.way.draft.program;
+        let buffer = &mut self.plan.buffers[image];
+        let count = packed(&sizes_of(&buffer.tile));
+        buffer.tile[2].size = count[2];
+        buffer.tile[3].size = hardware.array[0];
+        let Some(load) = &mut buffer.load else {
+            return Err(unbuilt("computing"));
+        };
+        let moves = &mut load.moves;
+        let padded = moves
+            .pad
+            .is_some_and(|pad| pad.before.iter().any(|&n| n != 0));
+        if padded || moves.window.is_some() || moves.landed.is_some() || moves.order.is_some() {
+            return Err(unbuilt("moving"));
+        }
+        let shape = program.shape(program.inputs[load.tensor]);
+        let seen = packed(&Few::collect(shape.iter().copied())?);
+        moves.seen_as = Some(seen);
+        moves.pitch = moves.pitch.map(|pitch| packed(&pitch));
+        moves.pad = Some(Pad {
+            before: Few::collect((0..seen.len()).map(|_| 0))?,
+            bounds: seen,
+            fill: 0.,
+        });
+        for pass in self.plan.passes.iter_mut() {
+            for (at, read) in pass.reads.iter_mut().enumerate() {
+                let Held::Tile(buffer, part) = &mut read.held else {
+                    continue;
+                };
+                if *buffer != image {
+                    continue;
+                }
+                let reads = |op: &&PassOp| op.operands.contains(&Operand::Read(at as u8));
+                let views = |op: &PassOp| matches!(op.what, TileOp::View(_));
+                if !pass.ops.iter().filter(reads).all(views) {
+                    return Err(unbuilt("another op on"));
+                }
+                *part = Some(Window::along(0, 0, &count));
+            }
+        }
+        Ok(())
     }
 
     fn write_pass(&mut self, pass_id: PassId, id: RunId) -> Result<(), Refusal> {
