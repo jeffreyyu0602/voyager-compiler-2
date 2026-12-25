@@ -1,8 +1,11 @@
 //! What a tile of a flash attention costs. Its loop nest walks blocks of query
-//! rows and, inside, blocks of key rows. In each step the array runs a matmul
-//! of this step and one of the next while the vector unit takes the softmax of
-//! the scores; the first step of a query block also finishes the block before.
+//! rows and, inside, blocks of key rows. A step computes the scores of its own
+//! block on the array, then the context of the block before beside the softmax
+//! of the scores on the vector unit. The first step of a query block also ends
+//! the block before. The price issues these passes and copies one by one on the
+//! timeline of the other kernels.
 use super::placement;
+use super::timing::Clock;
 use super::{record_writes, Phase};
 use crate::hardware::{ceil, Hardware, VECTOR_LAUNCH_CYCLES};
 use crate::plan::Price;
@@ -80,12 +83,13 @@ pub struct Buffer {
 }
 
 /// A matmul of a step.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Product {
     /// Of all its rows, without copies.
     pub cycles: i64,
     /// Each row is a dot product of its own.
     pub by_rows: bool,
+    pub price: Price,
 }
 
 /// One size of tile of an attention.
@@ -137,6 +141,7 @@ struct VectorPasses {
 
 /// The tiles a copy moves in one step, and how often it does.
 struct Copies {
+    part: Part,
     bytes: i64,
     cycles: i64,
     times: i64,
@@ -177,7 +182,7 @@ impl Step<'_> {
             ]
             .map(|cycles| Product {
                 cycles,
-                by_rows: false,
+                ..Product::default()
             }),
         );
         let words = |buffer: &Buffer| {
@@ -189,7 +194,6 @@ impl Step<'_> {
             floor: middle.alone(),
             runs: self.grid().iter().product(),
             words: buffers.iter().map(words).collect(),
-            sparse_drain: 0.,
         };
         let sizes: Vec<i64> = buffers.iter().map(|buffer| buffer.bytes).collect();
         let slots = buffers.iter().map(|buffer| buffer.slots);
@@ -209,15 +213,8 @@ impl Step<'_> {
     /// Prices the tile: `products` are those of the scores and the context,
     /// then the same two of a split cache's residual.
     pub fn price(&self, buffers: &[Buffer], products: &[Product]) -> Cost {
-        let (scores, context) = (products[0], products[1]);
         let counts = self.counts();
-        let Counts {
-            steps,
-            query_blocks,
-            single,
-        } = counts;
-        let passes = self.vector_passes();
-        let middle = self.middle([scores, context]);
+        let middle = self.middle([products[0], products[1]]);
         let alone = middle.alone();
         let shared = match self.hardware.bank_bytes {
             0 => alone,
@@ -226,36 +223,17 @@ impl Step<'_> {
                 (on(0) + on(1)) / 2.
             }
         };
-
-        // The first step of a query block runs no pass of the running sum. It
-        // finishes the block before with its products done.
-        let first = passes.softmax() - passes.column;
-        let mut finish = 2 * passes.output;
-        if self.kernel.residual_rows() > 0 {
-            let residual: i64 = products[2..].iter().map(|product| product.cycles).sum();
-            finish += 3 * (passes.residual + passes.column) + passes.output + residual;
-        }
-        let beside = if self.rows == 1 || context.by_rows {
-            context.cycles + first
-        } else {
-            context.cycles.max(first)
-        };
-        let boundary = (scores.cycles + beside + finish) as f64;
-        let compute = if steps == query_blocks {
-            boundary
-        } else {
-            shared
-        };
-
+        let lost = (counts.steps - counts.query_blocks) as f64 * (shared - alone);
+        let prices = self.prices(&self.vector_passes(), &counts, lost);
         let copies = self.copies(&counts);
-        let sweep = sweep(&copies, compute, &counts);
-        let cycles =
-            sweep + query_blocks as f64 * (boundary - compute) - (single * passes.output) as f64;
-        let lost = (steps - query_blocks) as f64 * (shared - alone);
+        let mut nest = Nest::new(self, products, &prices, &copies);
+        nest.walk();
+        nest.clock.start();
+        nest.walk();
         Cost {
-            cycles,
+            cycles: nest.clock.end() as f64,
             dram_bytes: copies.iter().map(|copy| copy.times * copy.bytes).sum(),
-            prices: self.prices(&passes, &counts, lost),
+            prices,
         }
     }
 
@@ -296,21 +274,18 @@ impl Step<'_> {
         }
     }
 
-    fn middle(&self, products: [Product; 2]) -> MiddleStep {
+    fn middle(&self, [scores, context]: [Product; 2]) -> MiddleStep {
         let passes = self.vector_passes();
-        let (mut array, mut vector) = (0, passes.softmax() + passes.output);
-        for product in products {
-            *(if product.by_rows && self.rows > 1 {
-                &mut vector
-            } else {
-                &mut array
-            }) += product.cycles;
-        }
+        let in_turn = |product: Product| product.by_rows || self.rows == 1;
+        let cycles = if in_turn(scores) || in_turn(context) {
+            scores.cycles + passes.softmax() + context.cycles + passes.output
+        } else {
+            // The softmax waits for the scores, and the output of the step
+            // before runs beside them.
+            scores.cycles.max(passes.output) + passes.softmax().max(context.cycles)
+        };
         MiddleStep {
-            cycles: match self.rows {
-                1 => array + vector,
-                _ => array.max(vector),
-            } as f64,
+            cycles: cycles as f64,
             streams: self.streams(),
         }
     }
@@ -419,15 +394,21 @@ impl Step<'_> {
         most
     }
 
+    /// The last block of keys that a block of query rows sees: those of a causal
+    /// attention see no key behind their own place.
+    fn last_seen(&self, block: i64) -> i64 {
+        let kernel = self.kernel;
+        match kernel.causal_mask {
+            Some(_) => (block * self.rows % kernel.query_rows + self.rows - 1) / self.keys,
+            None => kernel.key_rows / self.keys - 1,
+        }
+    }
+
     fn counts(&self) -> Counts {
         let kernel = self.kernel;
         let batch: i64 = kernel.batch.iter().product();
         let query_blocks = kernel.rows / self.rows;
-        // Rows of a causal attention see no key behind their own place.
-        let last = |block: i64| match kernel.causal_mask {
-            Some(_) => (block * self.rows % kernel.query_rows + self.rows - 1) / self.keys,
-            None => kernel.key_rows / self.keys - 1,
-        };
+        let last = |block| self.last_seen(block);
         let blocks = || (0..query_blocks).map(last);
         let single = batch * blocks().filter(|&last| last == 0).count() as i64;
         Counts {
@@ -445,7 +426,7 @@ impl Step<'_> {
         let residual = kernel.residual_rows();
         let blocks = |elements| kernel.block.map_or(0, |block| ceil(elements, block));
         let (steps, starts) = (counts.steps, counts.query_blocks);
-        let copy = |elements: i64, bits: i64, tensor: Option<&Tensor>, times: i64| {
+        let copy = |part, elements: i64, bits: i64, tensor: Option<&Tensor>, times: i64| {
             let bytes = ceil(elements * bits, 8);
             // Of a padded operand only its own elements are read.
             let bytes = match tensor.and_then(|tensor| Some((tensor.unpadded?, tensor))) {
@@ -456,13 +437,14 @@ impl Step<'_> {
                 None => bytes,
             };
             Copies {
+                part,
                 bytes,
                 cycles: h.transfer(bytes),
                 times,
             }
         };
         // One mask for all heads of a group is read again for the rows of each.
-        let mask = |tensor: &Tensor, columns: i64, times: i64| {
+        let mask = |part, tensor: &Tensor, columns: i64, times: i64| {
             let heads = tensor.shape.iter().rev().nth(2).copied().unwrap_or(1);
             let repeats = heads == 1 && kernel.rows > kernel.query_rows;
             let held = match repeats {
@@ -470,7 +452,7 @@ impl Step<'_> {
                 false => rows,
             };
             let bits = i64::from(tensor.stored_as.bits);
-            let one = copy(held * columns, bits, Some(tensor), times);
+            let one = copy(part, held * columns, bits, Some(tensor), times);
             let pieces = rows / held;
             Copies {
                 bytes: pieces * one.bytes,
@@ -479,38 +461,69 @@ impl Step<'_> {
             }
         };
         let mut copies = vec![copy(
+            Part::Output,
             rows * head,
             i64::from(kernel.output.bits),
             None,
             starts,
         )];
         let plain = [
-            (Some(&operands.query), rows * head, starts),
-            (Some(&operands.key), head * keys, steps),
-            (Some(&operands.value), keys * head, steps),
-            (operands.query_scale.as_ref(), rows * blocks(head), starts),
-            (operands.key_scale.as_ref(), blocks(head) * keys, steps),
-            (operands.value_scale.as_ref(), blocks(keys) * head, steps),
-            (operands.query_residual.as_ref(), rows * head, starts),
-            (operands.key_residual.as_ref(), head * residual, starts),
-            (operands.value_residual.as_ref(), residual * head, starts),
+            (Part::Query, Some(&operands.query), rows * head, starts),
+            (Part::Key, Some(&operands.key), head * keys, steps),
+            (Part::Value, Some(&operands.value), keys * head, steps),
+            (
+                Part::QueryScale,
+                operands.query_scale.as_ref(),
+                rows * blocks(head),
+                starts,
+            ),
+            (
+                Part::KeyScale,
+                operands.key_scale.as_ref(),
+                blocks(head) * keys,
+                steps,
+            ),
+            (
+                Part::ValueScale,
+                operands.value_scale.as_ref(),
+                blocks(keys) * head,
+                steps,
+            ),
+            (
+                Part::ResidualQuery,
+                operands.query_residual.as_ref(),
+                rows * head,
+                starts,
+            ),
+            (
+                Part::ResidualKey,
+                operands.key_residual.as_ref(),
+                head * residual,
+                starts,
+            ),
+            (
+                Part::ResidualValue,
+                operands.value_residual.as_ref(),
+                residual * head,
+                starts,
+            ),
         ];
-        for (tensor, elements, times) in plain {
+        for (part, tensor, elements, times) in plain {
             let Some(tensor) = tensor else { continue };
             let bits = i64::from(tensor.stored_as.bits);
-            copies.push(copy(elements, bits, Some(tensor), times));
+            copies.push(copy(part, elements, bits, Some(tensor), times));
         }
         if let Some(tensor) = &operands.attn_mask {
             let times = if self.moves_mask(tensor) { steps } else { 1 };
-            copies.push(mask(tensor, keys, times));
+            copies.push(mask(Part::Mask, tensor, keys, times));
         }
         if let Some(tensor) = &operands.residual_mask {
-            copies.push(mask(tensor, residual, starts));
+            copies.push(mask(Part::ResidualMask, tensor, residual, starts));
         }
         if let Some(mask) = kernel.causal_mask {
             // Its table has the output's dtype unless it holds bits.
             let bits = mask.bits.min(kernel.output.bits);
-            copies.push(copy(rows * keys, bits.into(), None, steps));
+            copies.push(copy(Part::Mask, rows * keys, bits.into(), None, steps));
         }
         copies
     }
@@ -593,28 +606,307 @@ impl MiddleStep {
     }
 }
 
-/// The cycles of all steps with their copies, when each computes so long. A
-/// copy runs beside the step before the one it is for.
-fn sweep(copies: &[Copies], compute: f64, counts: &Counts) -> f64 {
-    let steps = counts.steps;
-    let store = copies[0].cycles as f64;
-    let loads = copies[1..].iter().map(|copy| copy.cycles).sum::<i64>() as f64;
-    if steps == 1 {
-        return loads + compute + store;
+/// A slot of a tile.
+type Tile = (Part, usize);
+
+/// The tiles a softmax reads and writes.
+struct Softmax {
+    elements: i64,
+    scores: Tile,
+    /// The running maximum before the block, None ahead of the first one.
+    before: Option<Tile>,
+    after: Tile,
+    sum: Tile,
+    /// It starts the running sum and does not add to it.
+    starts: bool,
+}
+
+/// The loop nest of a tile, issued on a clock in the order the builder has.
+struct Nest<'a> {
+    step: &'a Step<'a>,
+    products: &'a [Product],
+    prices: &'a [((i64, bool), Price)],
+    copies: &'a [Copies],
+    clock: Clock,
+    /// The slots that belong to the step and to its block of query rows.
+    slot: usize,
+    sweep: usize,
+    /// The blocks of keys the query rows before saw, 0 ahead of the first.
+    before: i64,
+}
+
+/// The two slots of the running output: itself, and the last context.
+const OUTPUT: Tile = (Part::Context, 0);
+const PRODUCT: Tile = (Part::Context, 1);
+const ROW: Tile = (Part::RowTemporary, 0);
+const ALPHA: Tile = (Part::Alpha, 0);
+
+impl<'a> Nest<'a> {
+    fn new(
+        step: &'a Step<'a>,
+        products: &'a [Product],
+        prices: &'a [((i64, bool), Price)],
+        copies: &'a [Copies],
+    ) -> Self {
+        Self {
+            step,
+            products,
+            prices,
+            copies,
+            clock: Clock::new(Part::ResidualMax as usize + 1),
+            slot: 0,
+            sweep: 0,
+            before: 0,
+        }
     }
-    let period = steps / counts.query_blocks;
-    let every = copies[1..].iter().filter(|copy| steps / copy.times == 1);
-    let every = every.map(|copy| copy.cycles).sum::<i64>() as f64;
-    let each = every + if period == 1 { store } else { 0. };
-    let rest = loads + store - each;
-    // The steps that also make the copies which not every step makes.
-    let full = if period > 1 {
-        steps / period
-    } else {
-        i64::from(rest > 0.)
-    };
-    let first_two = (loads + store).max(compute) + each.max(compute);
-    let ends = loads + every.max(compute) + store.max(compute) + store;
-    (steps - full) as f64 * each.max(compute) + full as f64 * (each + rest).max(compute) - first_two
-        + ends
+
+    fn walk(&mut self) {
+        (self.slot, self.sweep, self.before) = (0, 0, 0);
+        self.load(&[Part::Query, Part::QueryScale], 0);
+        if !self.moves_mask() {
+            self.load(&[Part::Mask], 0);
+        }
+        self.load_key(0);
+        let heads: i64 = self.step.kernel.batch.iter().product();
+        // Every slot is back in its place after two.
+        self.repeat((heads - 1) / 2, |nest| {
+            nest.head(false);
+            nest.head(false);
+        });
+        if heads % 2 == 0 {
+            self.head(false);
+        }
+        self.head(true);
+        self.attend();
+        self.end_sweep(true);
+    }
+
+    /// Does one thing so many times. Once two repeats in a row move every time
+    /// they move by the same amount, each further one does.
+    fn repeat(&mut self, count: i64, once: impl Fn(&mut Self)) {
+        let mut last = None;
+        for left in (0..count).rev() {
+            let before = self.clock.times();
+            once(self);
+            if self.clock.is_noting() {
+                break;
+            }
+            let advance = self.clock.advance(&before);
+            if let Some(cycles) = advance.filter(|_| advance == last) {
+                self.clock.skip(&before, left * cycles);
+                break;
+            }
+            last = advance;
+        }
+    }
+
+    fn moves_mask(&self) -> bool {
+        let kernel = self.step.kernel;
+        let given = kernel.operands.attn_mask.as_ref();
+        kernel.causal_mask.is_some() || given.is_some_and(|mask| self.step.moves_mask(mask))
+    }
+
+    /// The blocks of query rows of a head.
+    fn head(&mut self, is_last: bool) {
+        let blocks = self.step.kernel.rows / self.step.rows;
+        let step = self.step;
+        let further = blocks - i64::from(is_last);
+        if step.kernel.causal_mask.is_some() {
+            (0..further).for_each(|block| self.sweep(step.last_seen(block), false));
+        } else {
+            let pair = |nest: &mut Self| {
+                nest.sweep(step.last_seen(0), false);
+                nest.sweep(step.last_seen(0), false);
+            };
+            self.repeat(further / 2, pair);
+            if further % 2 == 1 {
+                self.sweep(step.last_seen(0), false);
+            }
+        }
+        if is_last {
+            self.sweep(step.last_seen(blocks - 1), true);
+        }
+    }
+
+    /// The blocks of keys that a block of query rows sees.
+    fn sweep(&mut self, last: i64, ends_all: bool) {
+        let ahead = last.min(2);
+        (0..ahead).for_each(|block| self.step(block, last, false));
+        let middle = last - ahead;
+        self.repeat(middle / 2, |nest| {
+            nest.step(2, last, false);
+            nest.step(2, last, false);
+        });
+        if middle % 2 == 1 {
+            self.step(2, last, false);
+        }
+        self.step(last, last, ends_all);
+    }
+
+    fn step(&mut self, block: i64, last: i64, ends_all: bool) {
+        let (slot, next) = (self.slot, 1 - self.slot);
+        let ends = block == last;
+        if !ends_all {
+            self.load_key(next);
+        }
+        self.load(&[Part::Value, Part::ValueScale], next);
+        if ends && !ends_all {
+            self.load(&[Part::Query, Part::QueryScale], 1 - self.sweep);
+        }
+        if ends {
+            let residual = [
+                Part::ResidualQuery,
+                Part::ResidualKey,
+                Part::ResidualValue,
+                Part::ResidualMask,
+            ];
+            self.load(&residual, self.sweep);
+        }
+
+        let sweep = self.sweep;
+        let mask = if self.moves_mask() { slot } else { 0 };
+        let factors = [
+            (Part::Query, sweep),
+            (Part::QueryScale, sweep),
+            (Part::Key, slot),
+            (Part::KeyScale, slot),
+        ];
+        self.multiply(0, &factors, &[(Part::Mask, mask)], (Part::Scores, slot));
+        if self.before > 0 || block > 0 {
+            self.attend();
+        }
+        let scores = self.step.rows * self.step.keys;
+        self.softmax(&Softmax {
+            elements: scores,
+            scores: (Part::Scores, slot),
+            before: (block > 0).then_some((Part::RunningMax, slot)),
+            after: (Part::RunningMax, next),
+            sum: (Part::RunningSum, sweep),
+            starts: block == 0,
+        });
+        if self.step.kernel.block.is_some() {
+            let made = [(Part::Probabilities, slot), (Part::ProbabilityScale, slot)];
+            self.pass((scores, true), &[(Part::Scores, slot)], &made);
+        }
+        match block {
+            0 if self.before > 0 => self.end_sweep(self.before > 1),
+            0 => {}
+            1 => self.pass(self.output(), &[ALPHA, PRODUCT], &[OUTPUT]),
+            _ => self.pass(self.output(), &[OUTPUT, PRODUCT, ALPHA], &[OUTPUT]),
+        }
+        if ends {
+            (self.sweep, self.before) = (1 - sweep, last + 1);
+        }
+        self.slot = next;
+    }
+
+    /// The context of the block of keys of the step before.
+    fn attend(&mut self) {
+        let before = 1 - self.slot;
+        let probabilities = match self.step.kernel.block {
+            Some(_) => Part::Probabilities,
+            None => Part::Scores,
+        };
+        let factors = [
+            (probabilities, before),
+            (Part::ProbabilityScale, before),
+            (Part::Value, self.slot),
+            (Part::ValueScale, self.slot),
+        ];
+        self.multiply(1, &factors, &[], PRODUCT);
+    }
+
+    fn softmax(&mut self, tiles: &Softmax) {
+        let rows = (self.step.rows, false);
+        let all = (tiles.elements, false);
+        let before: Vec<_> = tiles.before.into_iter().collect();
+        self.pass(all, &[tiles.scores], &[ROW]);
+        self.pass(rows, &[&before[..], &[ROW]].concat(), &[tiles.after]);
+        self.pass(rows, &[&before[..], &[tiles.after]].concat(), &[ALPHA]);
+        self.pass(all, &[tiles.scores, tiles.after], &[tiles.scores]);
+        if tiles.starts {
+            self.pass(all, &[tiles.scores], &[tiles.sum]);
+        } else {
+            self.pass(all, &[tiles.scores], &[ROW]);
+            self.pass(rows, &[ALPHA, tiles.sum, ROW], &[tiles.sum]);
+        }
+    }
+
+    /// Finishes the output of the query rows before and stores it.
+    fn end_sweep(&mut self, adds: bool) {
+        let sweep = 1 - self.sweep;
+        let sum = (Part::RunningSum, sweep);
+        if adds {
+            self.pass(self.output(), &[OUTPUT, PRODUCT], &[OUTPUT]);
+        }
+        let residual = self.step.kernel.residual_rows();
+        if residual > 0 {
+            let scores = (Part::ResidualScores, 0);
+            let factors = [(Part::ResidualQuery, sweep), (Part::ResidualKey, sweep)];
+            self.multiply(2, &factors, &[(Part::ResidualMask, sweep)], scores);
+            self.softmax(&Softmax {
+                elements: self.step.rows * residual,
+                scores,
+                before: Some((Part::RunningMax, self.slot)),
+                after: (Part::ResidualMax, 0),
+                sum,
+                starts: false,
+            });
+            let context = (Part::ResidualContext, 0);
+            self.multiply(3, &[scores, (Part::ResidualValue, sweep)], &[], context);
+            self.pass(self.output(), &[ALPHA, OUTPUT, context], &[OUTPUT]);
+        }
+        let from = if adds || residual > 0 {
+            OUTPUT
+        } else {
+            PRODUCT
+        };
+        self.pass(self.output(), &[from, sum], &[(Part::Output, 0)]);
+        self.clock
+            .copy(place((Part::Output, 0)), false, self.copies[0].cycles);
+    }
+
+    fn output(&self) -> (i64, bool) {
+        (self.step.rows * self.step.kernel.head, false)
+    }
+
+    /// A pass of the vector unit, by its elements and whether it quantizes.
+    fn pass(&mut self, size: (i64, bool), read: &[Tile], written: &[Tile]) {
+        let found = self.prices.iter().find(|(priced, _)| *priced == size);
+        let price = found.map_or_else(Price::default, |&(_, price)| price);
+        self.clock
+            .issue(&price, &[], &places(read), &places(written));
+    }
+
+    /// A product, with what the vector unit reads beside it.
+    fn multiply(&mut self, nth: usize, factors: &[Tile], beside: &[Tile], into: Tile) {
+        let product = self.products[nth];
+        let rows = if product.by_rows { self.step.rows } else { 1 };
+        let (factors, beside) = (places(factors), places(beside));
+        self.repeat(rows, |nest| {
+            nest.clock
+                .issue(&product.price, &factors, &beside, &places(&[into]))
+        });
+    }
+
+    fn load_key(&mut self, slot: usize) {
+        self.load(&[Part::Key, Part::KeyScale], slot);
+        if self.moves_mask() {
+            self.load(&[Part::Mask], slot);
+        }
+    }
+
+    fn load(&mut self, parts: &[Part], slot: usize) {
+        for copy in self.copies.iter().filter(|copy| parts.contains(&copy.part)) {
+            self.clock.copy(place((copy.part, slot)), true, copy.cycles);
+        }
+    }
+}
+
+/// The number the clock has for a slot.
+fn place((part, slot): Tile) -> usize {
+    2 * part as usize + slot
+}
+fn places(tiles: &[Tile]) -> Vec<usize> {
+    tiles.iter().map(|&tile| place(tile)).collect()
 }

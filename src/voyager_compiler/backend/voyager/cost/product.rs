@@ -857,7 +857,6 @@ pub fn matrix_phases(
     if !placing {
         body.floor = body.floor.max(c as f64 * drain);
     }
-    body.sparse_drain = drain;
     let stream = if !finish.units.vector {
         0
     } else if staged {

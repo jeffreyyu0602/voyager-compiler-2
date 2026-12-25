@@ -21,15 +21,17 @@ pub const CPU_SYNC_COMMAND_CYCLES: i64 = 32;
 // MatrixVectorUnit.h can hold one output at run_accumulation
 // and two more at unpack_outputs before matrix_out blocks.
 pub const MVM_BUFFERED_BLOCKS: i64 = 3;
-// SpMMUnit.h weight_scale_buffer has 32 rows. The row input floor is an
-// estimate of its backpressure.
+// SpMMUnit.h weight_scale_buffer has 32 rows.
 pub const SPMM_SCALE_ROWS: i64 = 32;
 // MatrixProcessor.h reads a partial sum in process_accumulation and writes it
 // in write_back, with no check that the last write landed. A result that waits
 // for the SpMM unit holds the writes up, so the reads of one sum stay this many
 // steps apart, more than the 12 cycles from a read to its write.
 pub const SPMM_SUM_STEPS: i64 = 16;
-pub const SPMM_ROW_INPUT_FLOOR: f64 = 9.;
+// SpMMUnit.h takes a cycle per outlier and one per row. A row with few of them
+// waits for the CSR and the gathered weights: 12.1 cycles on the SoC RTL of
+// Sphinx, 3,105 from tile to tile of 128 x 256 -> 128 with 1 % outliers.
+pub const SPMM_ROW_INPUT_FLOOR: f64 = 12.;
 pub const MATRIX_DEPTH: usize = 2;
 pub const VECTOR_DEPTH: usize = 1;
 const fn record(cycles: i64, params: i64, instructions: i64) -> (i64, i64) {
@@ -70,6 +72,9 @@ const PE_ROW_CYCLES: i64 = 2;
 // MatrixUnitOutputController.h and Skewer.h buffer direct writes alongside
 // the vector pipeline. The combined capacity depends on the HLS schedule.
 pub const VECTOR_LAUNCH_CYCLES: i64 = 64;
+// A result that goes on in its pass drains the pipeline once, with no memory in
+// between: 27 to 39 cycles on the RTL for each vector of results.
+pub const VECTOR_ROUND_CYCLES: i64 = 32;
 const DIRECT_PATH_BUFFER_ROWS: i64 = 64;
 
 #[pyo3::pyfunction]

@@ -236,5 +236,6 @@ fn cost_of(answer: &Answer) -> Option<Product> {
     Some(Product {
         cycles: steps(rows) * (price.fill + price.span + price.tail),
         by_rows: steps(rows) > 1,
+        price: *price,
     })
 }

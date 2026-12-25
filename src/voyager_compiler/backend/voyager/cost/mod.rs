@@ -10,7 +10,9 @@ mod timing;
 mod traffic;
 mod vector;
 
-use crate::hardware::{ceil, gcd, host_rate, Hardware, MVM_BUFFERED_BLOCKS, VECTOR_LAUNCH_CYCLES};
+use crate::hardware::{
+    ceil, gcd, host_rate, Hardware, MVM_BUFFERED_BLOCKS, VECTOR_LAUNCH_CYCLES, VECTOR_ROUND_CYCLES,
+};
 use crate::plan::*;
 use crate::program::{OpKind, Program};
 use placement::Room;
@@ -70,7 +72,6 @@ pub struct Phase {
     runs: i64,
     /// Requests to each buffer.
     words: Vec<f64>,
-    sparse_drain: f64,
 }
 
 /// What the prices of a plan share while its slots stay the same.
@@ -273,7 +274,6 @@ fn record_writes(bits: i64, word: i64) -> f64 {
 impl Phase {
     fn new(base: i64, runs: i64, words: Vec<f64>) -> Self {
         Self {
-            sparse_drain: 0.,
             base: base as f64,
             floor: words.iter().copied().fold(base as f64, f64::max),
             runs,
@@ -334,11 +334,7 @@ fn peaks(phase: &Phase, plan: &Plan, layout: &Layout, bank: i64) -> [f64; 2] {
     // when their double-buffered neighbours advance to the second region.
     let mut first = phase.floor;
     let mut second = phase.floor;
-    // The array and the sparse unit both read the weight, and a pool may write
-    // the tile it reads.
-    let shared = |group: &&Vec<BufferId>| {
-        group.len() > 1 || phase.sparse_drain > 0. || phase.words[group[0]] > phase.floor
-    };
+    let shared = |group: &&Vec<BufferId>| group.len() > 1 || phase.words[group[0]] > phase.floor;
     for group in layout.groups.iter().filter(shared) {
         let mut offset = 0;
         let mut loads = [0.; 2];
@@ -613,7 +609,6 @@ impl Layout {
         } else {
             0.
         };
-        let drain = drain.max(body.sparse_drain);
         let block_rows = product.rows_held(h);
         let k = k * product.taps();
         let price = Price {
@@ -715,7 +710,7 @@ impl Layout {
         if let Some(product) = self.product.as_ref().filter(|_| self.works[pass].product) {
             if product.biased || self.works[pass].follows {
                 let groups = ceil(product.columns, h.lanes);
-                elapsed += ((groups - 1) * VECTOR_LAUNCH_CYCLES) as f64;
+                elapsed += ((groups - 1) * VECTOR_ROUND_CYCLES) as f64;
             }
         }
         for start in starts.iter_mut() {

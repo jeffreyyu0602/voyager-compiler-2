@@ -2,7 +2,7 @@
 //! launch.
 use super::bandwidth::pool_switches;
 use super::{reads_beside, record_writes, Layout, Phase, Product};
-use crate::hardware::{ceil, Hardware, VECTOR_LAUNCH_CYCLES};
+use crate::hardware::{ceil, Hardware, VECTOR_ROUND_CYCLES};
 use crate::plan::*;
 use crate::program::{OpKind, Program, Window as Taps};
 
@@ -326,7 +326,7 @@ pub fn vector_phases(
             };
         } else if fold.is_some() {
             words[dst] += results as f64 * record(dst);
-            floor += (results * VECTOR_LAUNCH_CYCLES) as f64;
+            floor += (results * VECTOR_ROUND_CYCLES) as f64;
         } else if last {
             words[dst] += groups as f64 * record(dst);
         }

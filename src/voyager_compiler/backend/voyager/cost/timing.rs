@@ -84,6 +84,97 @@ impl Access {
     }
 }
 
+/// The clocks of a nest without a plan, which its price issues step by step. It
+/// is told twice: `start` parts the first time, which only notes the accesses
+/// that wait for each other, from the second, which times them.
+#[derive(Default)]
+pub(super) struct Clock {
+    buffers: usize,
+    noted: Step,
+    /// By access, once they are noted.
+    places: Option<Vec<Option<usize>>>,
+    times: Vec<i64>,
+}
+
+impl Clock {
+    pub fn new(buffers: usize) -> Self {
+        Self {
+            buffers,
+            ..Self::default()
+        }
+    }
+
+    pub fn start(&mut self) {
+        let (places, times) = places(std::iter::once(&self.noted), self.buffers);
+        self.places = Some(places);
+        self.times = vec![0; ACCESSES];
+        self.times.resize(times, NEVER);
+    }
+
+    pub fn end(&self) -> i64 {
+        self.times[END]
+    }
+
+    /// A copy into a slot, or out of it.
+    pub fn copy(&mut self, slot: usize, loads: bool, cycles: i64) {
+        let touch = (slot, if loads { LOAD } else { STORE }, loads);
+        match &self.places {
+            Some(places) => copy(&mut self.times, &access(touch, places), cycles),
+            None => self
+                .noted
+                .push((Action::Copy { cycles, moves: 0 }, [touch])),
+        }
+    }
+
+    /// A pass that reads and writes these slots. What the array reads is waited
+    /// for on its own.
+    pub fn issue(&mut self, price: &Price, array: &[usize], read: &[usize], written: &[usize]) {
+        let units = Units {
+            product: (price.engine != Engine::None).then_some(ProductUnit::Array),
+            vector: price.vector,
+            ..Units::default()
+        };
+        let (writer, reader) = match (units.product, units.vector) {
+            (Some(_), false) => (MATRIX, MATRIX),
+            _ => (VEC, RIDING),
+        };
+        let reader = if units.product.is_some() { reader } else { VEC };
+        let touches = array.iter().map(|&slot| (slot, reader, false));
+        let touches = touches.chain(read.iter().map(|&slot| (slot, VEC, false)));
+        let touches = touches.chain(written.iter().map(|&slot| (slot, writer, true)));
+        match &self.places {
+            Some(places) => {
+                let accesses: Vec<_> = touches.map(|touch| access(touch, places)).collect();
+                issue(&mut self.times, units, price, &accesses);
+            }
+            None => self.noted.push((Action::Issue { pass: 0 }, touches)),
+        }
+    }
+
+    pub fn is_noting(&self) -> bool {
+        self.places.is_none()
+    }
+
+    pub fn times(&self) -> Vec<i64> {
+        self.times.clone()
+    }
+
+    /// By how much every time that moved since then did, if by one amount.
+    pub fn advance(&self, since: &[i64]) -> Option<i64> {
+        let gaps = self.times.iter().zip(since).map(|(now, old)| now - old);
+        let mut moved = gaps.filter(|&gap| gap != 0);
+        let advance = moved.next()?;
+        moved.all(|gap| gap == advance).then_some(advance)
+    }
+
+    /// Moves on each time that moved since then.
+    pub fn skip(&mut self, since: &[i64], cycles: i64) {
+        for (now, old) in self.times.iter_mut().zip(since) {
+            *now += if now == old { 0 } else { cycles };
+        }
+    }
+}
+
 /// When a pass kept its units busy.
 pub(super) struct Busy {
     pub pass: PassId,
@@ -605,18 +696,21 @@ fn places<'a>(
     };
     (known.into_iter().map(place).collect(), times)
 }
-fn placed(step: &Step, places: &[Option<usize>]) -> Step<Access> {
+fn access(touch: Touch, places: &[Option<usize>]) -> Access {
     let place = |at: usize| places[at];
     // There are no more than counters, and two kinds.
-    let access = |&touch: &Touch| Access {
+    Access {
         slot: touch.0,
         vector: touch.1 == VEC,
         waits: Few::collect(awaited(touch).filter_map(place)).unwrap_or_default(),
         sets: Few::collect(made(touch).filter_map(place)).unwrap_or_default(),
-    };
+    }
+}
+fn placed(step: &Step, places: &[Option<usize>]) -> Step<Access> {
+    let touches = step.touches.iter();
     Step {
         actions: step.actions.clone(),
-        touches: step.touches.iter().map(access).collect(),
+        touches: touches.map(|&touch| access(touch, places)).collect(),
     }
 }
 

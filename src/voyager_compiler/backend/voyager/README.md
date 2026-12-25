@@ -425,7 +425,7 @@ counter holds (Hardware assumptions).
 - **A second trip.** Other elementwise ops can follow in the same pass too: the
   result returns to stage 0, with every stage free and the fetches the first
   trip leaves. The results are whole vectors, and each drains the pipeline once,
-  at the price of a launch. The search prices this beside a pass of its own:
+  about 32 cycles. The search prices this beside a pass of its own:
   `sum(x, -1) + w` is one pass over 64 rows and two over many.
 - A row result the kernel only divides by is stored as its reciprocal, so the
   divides become multiplies, which more stages can do. `x / amax(abs(x))` is
@@ -692,7 +692,8 @@ product at stage 0.
 - **Cut once.** The sparse matrix is cut to the tiles of the first GEMM that
   reads it. Any other GEMM that reads it is held to that cut.
 - **Limits.** The weight scales of a tile fit the SpMM unit's 32-row buffer. A
-  row takes at least 9 cycles to leave the SpMM unit.
+  row takes at least 12 cycles to leave the SpMM unit, as measured on the
+  Sphinx SoC.
 - **One row** runs on the array too, the only unit the sparse product is added
   behind. The weight keeps the array's layout.
 - **Partial sums.** The array may read a partial sum again before a late one is
@@ -711,8 +712,10 @@ and buffers are fixed. Searched are:
 - the plan of its two matmuls, each found as a kernel of its own;
 - the banks.
 
-The pick follows the same rule as for any kernel. A step in a dtype no unit
-takes is not built: the compile ends and names it.
+The pick follows the same rule as for any kernel, and so does the price: the
+copies and passes of its nest are timed on the same timeline. The softmax of a
+step waits for the scores of that step. A step in a dtype no unit takes is not
+built: the compile ends and names it.
 
 ## Buffers, slots and banks
 
