@@ -1300,6 +1300,8 @@ class _Grouping:
             reason = unit_of(node).cpu_reason
             if reason is not None:
                 record.on_cpu.append((node.name, reason))
+                if is_gemm_op(node):
+                    logger.warning("runs on the CPU: %s", reason)
                 continue
             # A flash attention is a kernel that joins no group.  On a
             # target whose loads move data it takes the moves on its

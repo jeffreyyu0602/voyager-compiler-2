@@ -288,6 +288,23 @@ impl<'a> Assembler<'a> {
         let rows = matrix.reduction(self.draft()).saturating_sub(2);
         matrix.unit(self.draft(), self.plan.tile[rows])
     }
+    /// Refuses a tile whose rows lie too far apart for the output writer; one
+    /// it stores split into heads steps from head to head instead.
+    pub fn check_rows_apart(&self, matrix: &Matrix) -> Result<(), Refusal> {
+        const MOST: i64 = (1 << 16) - 1;
+        let product = self.results(matrix.op)[0];
+        let features = self.sizes(product)[matrix.features(self.draft())];
+        let rows = self.elements(product) / features;
+        let mut runs = self.at.done.iter().map(|&id| &self.at.runs[id]);
+        let plain = runs.any(|run| run.multiplies && !run.pipeline.stores_split());
+        if plain && rows > 1 && features > MOST {
+            return Err(Refusal::limit(format!(
+                "a tile of {rows} rows of {features} features: the output writer counts from row to row with 16 bits (RTL src/vector_unit/OutputController.h)"
+            )));
+        }
+        Ok(())
+    }
+
     /// Tells which runs of the product keep the vector unit busy too: those
     /// with an op that is more than a view.
     pub fn count_units(&mut self, matrix: &Matrix) {

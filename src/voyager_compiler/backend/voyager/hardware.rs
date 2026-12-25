@@ -6,9 +6,9 @@
 pub const NUM_COUNTERS: usize = 32;
 pub const INTRA_OP_COUNTER: usize = NUM_COUNTERS - 1;
 
-/// The most steps a loop of a vector fetch may take. The counters have 16
-/// bits; the plans this planner is compared with were made with 11.
-pub const MAX_FETCH_LOOP: i64 = (1 << 11) - 1;
+/// The most steps a loop of a vector fetch may take: its counters have 16 bits
+/// (README, Hardware assumptions).
+pub const MAX_FETCH_LOOP: i64 = (1 << 16) - 1;
 pub const SIDE_FETCH_RANK: usize = 3;
 // VectorFetch::feed_data_0 fills the transpose buffer, then drains it.
 const TRANSPOSE_ELEMENTS: i64 = 1024;
@@ -24,6 +24,11 @@ pub const MVM_BUFFERED_BLOCKS: i64 = 3;
 // SpMMUnit.h weight_scale_buffer has 32 rows. The row input floor is an
 // estimate of its backpressure.
 pub const SPMM_SCALE_ROWS: i64 = 32;
+// MatrixProcessor.h reads a partial sum in process_accumulation and writes it
+// in write_back, with no check that the last write landed. A result that waits
+// for the SpMM unit holds the writes up, so the reads of one sum stay this many
+// steps apart, more than the 12 cycles from a read to its write.
+pub const SPMM_SUM_STEPS: i64 = 16;
 pub const SPMM_ROW_INPUT_FLOOR: f64 = 9.;
 pub const MATRIX_DEPTH: usize = 2;
 pub const VECTOR_DEPTH: usize = 1;

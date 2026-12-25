@@ -2,16 +2,18 @@
 //!
 //! A pass is one trip through an input scale, four stages and then the output,
 //! the reducer or the accumulator. Every stage is used once and in order.
+use super::matrix::unrepeated;
 use super::moves::{parts_of, spread, stretched, Part, Parts};
 use super::rewrites::Draft;
 use crate::hardware::{ceil, Hardware, FLAT_RANK, MAX_FETCH_LOOP, SIDE_FETCH_RANK, TILED_RANK};
 use crate::plan::{Dims, Few, Placed, Units};
-use crate::program::{Arg, Op, OpId, OpKind, Program, Reduction, ValueId};
+use crate::program::{Arg, Op, OpId, OpKind, Program, Reduction, ValueId, Window};
 use crate::refusal::Refusal;
 use pyo3::prelude::*;
 
-/// The most vectors one run of the reducer or the accumulator folds.
-pub const MAX_FOLD: i64 = 1023;
+/// The most vectors one run of the reducer or the accumulator folds: they count
+/// with 16 bits (README, Hardware assumptions).
+pub const MAX_FOLD: i64 = (1 << 16) - 1;
 
 /// What an op asks of the pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +45,8 @@ pub enum Kind {
     /// A dequantize with a zero point.
     Shifted,
     Quantize,
+    /// A quantize with a zero point.
+    ShiftedQuantize,
     BlockQuantize {
         along_lanes: bool,
     },
@@ -97,17 +101,17 @@ impl Draft {
             OpKind::Div { .. } if first => Kind::Div,
             OpKind::Div { .. } | OpKind::Pool(_) => Kind::Alone,
             OpKind::Dequantize(_) => {
-                let arg = |name| program[op].args.get(name);
-                let tensor = |name| arg(name).id().is_some_and(|v| self.is_stream(v));
-                let unshifted = matches!(arg("zero_point"), Arg::None | Arg::Int(0));
+                let tensor =
+                    |name| (program[op].args.get(name).id()).is_some_and(|v| self.is_stream(v));
                 if tensor("scale") || tensor("zero_point") {
                     Kind::Alone
-                } else if unshifted || *arg("zero_point") == Arg::Float(0.) {
-                    Kind::Dequantize
-                } else {
+                } else if self.is_shifted(op) {
                     Kind::Shifted
+                } else {
+                    Kind::Dequantize
                 }
             }
+            OpKind::Quantize if self.is_shifted(op) => Kind::ShiftedQuantize,
             OpKind::Quantize => Kind::Quantize,
             // Its scales come without zero points.
             OpKind::BlockQuantize { affine: true, .. } => return None,
@@ -119,6 +123,14 @@ impl Draft {
             }
             _ => return None,
         })
+    }
+
+    /// Whether a quantize or dequantize has a zero point.
+    fn is_shifted(&self, op: OpId) -> bool {
+        !matches!(
+            self.program[op].args.get("zero_point"),
+            Arg::None | Arg::Int(0) | Arg::Float(0.)
+        )
     }
 
     fn squares(&self, op: OpId) -> bool {
@@ -144,6 +156,18 @@ impl Draft {
     }
 }
 
+/// How the main fetch permutes a tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Permuted {
+    /// It keeps whole rows, in any order. The other fetches can walk alike.
+    Rows,
+    /// It swaps the last two dims of one row of blocks: vectors come in the
+    /// order the other fetches walk, though none of these swaps.
+    Block,
+    /// It swaps block by block, which no other fetch can follow.
+    Blocks,
+}
+
 /// What of the pipeline a pass has used.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Pipeline {
@@ -154,9 +178,7 @@ pub struct Pipeline {
     /// Some op holds a place; renames and casts hold none.
     placed: bool,
     cast: bool,
-    /// The first fetch permutes; whether tile by tile, which no other fetch
-    /// can follow.
-    permuted: Option<bool>,
+    permuted: Option<Permuted>,
     /// A product feeds it, not a fetch.
     fed: bool,
     /// The output writer permutes, which only works behind ops that take one
@@ -207,6 +229,9 @@ impl Pipeline {
     pub fn is_reduced(&self) -> bool {
         matches!(self.ends, Ends::Reducer(_) | Ends::Accumulator(_))
     }
+    pub fn stores_split(&self) -> bool {
+        self.stores_permuted
+    }
     pub fn is_permuted(&self) -> bool {
         self.permuted.is_some() || self.stores_permuted
     }
@@ -215,16 +240,15 @@ impl Pipeline {
         matches!(self.ends, Ends::Reducer(0 | 1))
     }
 
-    /// Lets the main fetch permute, tile by tile or not. `streams` tells that
-    /// the other fetches can walk in the same order.
-    pub fn permute(&mut self, tiled: bool, streams: bool) -> Option<Placed> {
+    /// Lets the main fetch permute.
+    pub fn permute(&mut self, how: Permuted) -> Option<Placed> {
         if self.placed || self.cast || self.fed || self.permuted.is_some() {
             return None;
         }
-        self.permuted = Some(!streams);
-        Some(match tiled {
-            true => Placed::Transpose,
-            false => Placed::None,
+        self.permuted = Some(how);
+        Some(match how {
+            Permuted::Rows => Placed::None,
+            Permuted::Block | Permuted::Blocks => Placed::Transpose,
         })
     }
 
@@ -246,7 +270,7 @@ impl Pipeline {
             }
             _ => {}
         }
-        if streams > 0 && (self.permuted == Some(true) || self.stores_permuted) {
+        if streams > 0 && (self.permuted == Some(Permuted::Blocks) || self.stores_permuted) {
             return None;
         }
         let placed = match self.ends {
@@ -294,6 +318,15 @@ impl Pipeline {
                 self.stage(&[0, 2], 0)?;
                 &[2, 3]
             }
+            // Stage 3 only multiplies, so the scale and the zero point come
+            // ahead of it.
+            ShiftedQuantize if streams == 0 => {
+                if !(empty && !self.fed) {
+                    self.stage(&[0], 0)?;
+                }
+                self.stage(&[2], 0)?;
+                &[3]
+            }
             Activation if self.next == 0 && streams == 0 => {
                 self.next = 3;
                 self.ends = Ends::Quantize;
@@ -310,7 +343,11 @@ impl Pipeline {
                 return Some(Placed::Whole);
             }
             Reduce | Accumulate
-                if self.next < STAGES && streams == 0 && !self.fed && !self.is_permuted() =>
+                if self.next < STAGES
+                    && streams == 0
+                    && !self.fed
+                    && !self.stores_permuted
+                    && matches!(self.permuted, None | Some(Permuted::Rows)) =>
             {
                 self.next = STAGES;
                 let reduces = kind == Reduce;
@@ -337,9 +374,14 @@ impl Pipeline {
         self.stage(stages, streams)
     }
 
-    /// Only a reciprocal can follow a fetch that permutes.
+    /// Whether an op that takes a pass of its own can follow the reads. A
+    /// reciprocal's divisor comes through fetch 2, which walks whole rows in
+    /// any order but swaps none.
     fn is_plain(&self, kind: Kind) -> bool {
-        kind == Kind::Reciprocal || !self.is_permuted()
+        match kind {
+            Kind::Reciprocal => matches!(self.permuted, None | Some(Permuted::Rows)),
+            _ => !self.is_permuted(),
+        }
     }
 
     /// The first of these stages that is free, with the fetch its second
@@ -853,7 +895,7 @@ fn names(dtypes: &[String]) -> String {
 
 /// A linear, matmul or conv, as `adapter.py` tells it.
 #[derive(FromPyObject)]
-pub struct MatrixOp {
+pub struct MatrixOp<'py> {
     name: String,
     /// The dtype of its result, and how many bytes one takes when it is a
     /// float.
@@ -864,6 +906,8 @@ pub struct MatrixOp {
     accumulator_bytes: i64,
     operands: Vec<MatrixOperand>,
     conv: bool,
+    /// A conv as a kernel, for its window.
+    kernel: Option<Bound<'py, PyAny>>,
     one_row: bool,
 }
 #[derive(FromPyObject)]
@@ -943,6 +987,10 @@ pub fn matrix_unit(op: &MatrixOp, hardware: &Hardware) -> Unit {
             op.result, op.accumulator
         ));
     }
+    let window = |kernel| untaken_window(kernel, hardware);
+    if let Some(why) = op.kernel.as_ref().and_then(window) {
+        return Unit::host(format!("{name} {why}"));
+    }
     let quantized = op.operands.iter().any(|operand| operand.stored.is_some());
     let untaken = op.operands.iter().find(|o| !o.is_taken(hardware));
     let built = op.operands.iter().any(|operand| operand.scratch);
@@ -975,6 +1023,34 @@ pub fn matrix_unit(op: &MatrixOp, hardware: &Hardware) -> Unit {
         None => return Unit::on("vector"),
     };
     Unit::unsupported(format!("{name}: {why}, and {but}"))
+}
+
+/// Why the array does not compute the windows of a conv.
+fn untaken_window(kernel: &Bound<'_, PyAny>, hardware: &Hardware) -> Option<String> {
+    let (program, _) = Program::from_fx(kernel).ok()?;
+    let op = program.order[0];
+    let OpKind::Conv(conv) = program[op].kind else {
+        return None;
+    };
+    let Window {
+        size: [height, width],
+        stride: [down, across],
+        dilation,
+        ..
+    } = conv.window;
+    let one_side = (height == 1) != (width == 1);
+    let why = if conv.groups > 1 {
+        return None;
+    } else if dilation != [1, 1] {
+        format!("dilates its window by {dilation:?}, and the matrix unit has no dilation (RTL src/Params.h)")
+    } else if down != across {
+        format!("steps ({down}, {across}), and the matrix unit has one stride for both sides (RTL src/Params.h)")
+    } else if one_side && down > 1 {
+        format!("steps a {height}x{width} window by {down}, and the matrix unit's input buffer drops the stride of a side of 1 when it is filled but not when it is read (RTL src/matrix_unit/InputController.h)")
+    } else {
+        return unrepeated(&program, op, hardware);
+    };
+    Some(why)
 }
 
 /// How an operand that no fetch can repeat is stored repeated instead: the

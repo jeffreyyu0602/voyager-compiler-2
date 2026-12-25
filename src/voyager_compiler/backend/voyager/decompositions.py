@@ -49,7 +49,12 @@ from dataclasses import dataclass
 import torch
 
 from voyager_compiler._native import stored_repeat
-from voyager_compiler.codegen.node_info import is_view, is_window
+from voyager_compiler.codegen.node_info import (
+    is_elementwise_node,
+    is_view,
+    is_window,
+    node_dtype_bits,
+)
 from voyager_compiler.codegen.tiling import build_tiler, search_tiling
 from voyager_compiler.codegen.transform import (
     decompose_unsupported_ops,
@@ -58,6 +63,7 @@ from voyager_compiler.codegen.transform import (
     pad_softmax_lanes,
 )
 from voyager_compiler.export_utils import create_getattr_from_value
+from voyager_compiler.ops import is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value, propagate_shape
 
 from .adapter import VECTOR_UNIT, unit_of
@@ -480,6 +486,10 @@ _SOFTMAXES = (
     aten._softmax.default,
     aten._log_softmax.default,
 )
+_QUANTIZES = (
+    torch.ops.quantized_ops.quantize.default,
+    torch.ops.quantized_ops.quantize_mx.default,
+)
 # The reductions the vector unit folds a row with, which a softmax or norm
 # is split into; one no tile holds is cut into pieces of its dim.
 _REDUCTIONS = (aten.sum.dim_IntList, aten.mean.dim, aten.amax.default)
@@ -514,6 +524,68 @@ def _view_as_folded(model, reduction):
     model.graph.erase_node(reduction)
 
 
+def _waits_for_stores(node, found):
+    """Whether each step of softmax ``node``, tiled as ``found``, waits until
+    the row before it is stored.
+
+    A softmax holds the tile it writes for all of its launches, so it does
+    when the scratchpad has room for one tile of the result alone; split into
+    sweeps, only the last one waits. A tile of several rows would be a smaller
+    one instead, and a quantize behind the softmax leaves a smaller result.
+    """
+    if node.target not in _SOFTMAXES or math.prod(found.grid) == 1:
+        return False
+    (result,) = found.passes[-1].out_specs
+    one_row = math.prod(result.tile_sizes[:-1]) == 1
+    quantized = all(user.target in _QUANTIZES for user in node.users)
+    return one_row and found.placement.slots[result.name] == 1 and not quantized
+
+
+def _readers_through(value, passes):
+    """Every op that reads ``value``, itself or through ops ``passes``
+    accepts."""
+    left, readers = [value], {}
+    while left:
+        for user in left.pop().users:
+            if user not in readers:
+                readers[user] = None
+                if passes(user):
+                    left.append(user)
+    return readers
+
+
+def _moves(op):
+    return is_view(op) or op.target is aten.permute.default
+
+
+def _is_read_in_pieces(node, config):
+    """Whether softmax ``node``'s result runs elementwise into a microscaling
+    quantize of a GEMM that no tile computes on whole rows of it.
+
+    Split into sweeps, the last one joins that GEMM's kernel and is computed
+    piece by piece of the row; whole, the result is stored and loaded again.
+    """
+    if node.target not in _SOFTMAXES:
+        return False
+    # With whole rows the GEMM holds the other factor of one array of them, in
+    # two slots.
+    beside = 2 * node.shape[-1] * config.pe_array_size[1]
+    pointwise = _readers_through(
+        node, lambda op: _moves(op) or is_elementwise_node(op)
+    )
+    for quantize in pointwise:
+        if quantize.target is not torch.ops.quantized_ops.quantize_mx.default:
+            continue
+        # Its results are the scales and the codes.
+        for codes in [user for user in quantize.users if user.args[1] == 1]:
+            fits = beside * node_dtype_bits(codes) / 8 <= config.scratchpad_size
+            if not fits and any(
+                map(is_gemm_op, _readers_through(codes, _moves))
+            ):
+                return True
+    return False
+
+
 def _graph_modules(model):
     """``model`` and the graphs of the branches it holds."""
     modules = list(model.modules())
@@ -528,7 +600,10 @@ def split_unfoldable_row_reductions(model, config, ones_weights):
 
     The vector unit computes each as passes over a last-dim row held whole
     in the scratchpad, each folding the row in one reduce pass
-    (``toolchain/Softmax.h``, ``LayerNorm.h``, ``RMSNorm.h``).  The tile
+    (``toolchain/Softmax.h``, ``LayerNorm.h``, ``RMSNorm.h``).  A softmax
+    whose steps would wait for each other's stores is split too
+    (``_waits_for_stores``), and one that a GEMM reads in pieces of its row
+    (``_is_read_in_pieces``).  The tile
     search of the op as a kernel of its own decides whether a row fits: a
     row the scratchpad cannot hold, or one over the vectors a reduce pass
     folds (``Planner.regions``, from the build's ``reduce_count`` and
@@ -597,7 +672,12 @@ def split_unfoldable_row_reductions(model, config, ones_weights):
             pad_rms_norm_row(module, node, config.reducer_lanes, on_vector_unit)
         if not _over_last_dim(node):
             return True
-        return search_tiling(node, tiler) is None
+        found = search_tiling(node, tiler)
+        return (
+            found is None
+            or _waits_for_stores(node, found)
+            or _is_read_in_pieces(node, config)
+        )
 
     # A walk that rewrites nothing judges no new op.
     while True:

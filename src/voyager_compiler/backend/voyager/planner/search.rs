@@ -134,6 +134,7 @@ struct Bound {
     searched: bool,
 }
 
+const SUM_STEPS: &str = "the array reads a partial sum again before it is written while the SpMM unit holds its results up: fewer than 16 steps inside the reduction (RTL src/matrix_unit/MatrixProcessor.h, process_accumulation and write_back)";
 const SCALE_ROWS: &str = "the SpMM unit's 32-row weight-scale buffer (RTL src/spmm_unit/SpMMUnit.h, SpMMUnit's weight_scale_buffer)";
 
 /// One search over the tiles of a kernel.
@@ -318,13 +319,17 @@ impl Search<'_> {
     /// the first way is also tried with runs that write the tile they read,
     /// where it keeps such tiles apart; its refusals count nowhere.
     fn plan(&mut self, tiling: &Tiling, splits: &[Split], limit: i64) -> Option<Choice> {
-        let (mut fitting, mut overfull) = (vec![], 0);
+        let (mut fitting, mut unfit) = (vec![], vec![]);
         let mut splits = splits;
         if let Some(matrix) = self.ways[0].matrix.as_ref().filter(|m| m.sparse.is_some()) {
-            let overfills =
-                |split: &&Split| matrix.overfills_sparse_unit(split, &tiling.tile, self.hardware);
-            fitting.extend(splits.iter().filter(|split| !overfills(split)).copied());
-            overfull = splits.len() - fitting.len();
+            let (tile, hardware) = (&tiling.tile, self.hardware);
+            let why = |split: &Split| match split {
+                _ if matrix.overfills_sparse_unit(split, tile, hardware) => Some(SCALE_ROWS),
+                _ if matrix.rereads_sums(split, tile, hardware) => Some(SUM_STEPS),
+                _ => None,
+            };
+            unfit.extend(splits.iter().filter_map(why));
+            fitting.extend(splits.iter().filter(|split| why(split).is_none()).copied());
             splits = &fitting;
         }
         let mut best = Best::below(limit);
@@ -342,7 +347,9 @@ impl Search<'_> {
             if !staging {
                 continue;
             }
-            self.count(Refusal::limit(SCALE_ROWS), overfull);
+            for &why in &unfit {
+                self.count(Refusal::limit(why), 1);
+            }
             match planned {
                 Ok(cramped) => self.count(Refusal::limit("the scratchpad's banks"), cramped),
                 Err(refusal) => self.count(refusal, splits.len()),

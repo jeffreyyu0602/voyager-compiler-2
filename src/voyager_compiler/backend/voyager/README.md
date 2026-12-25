@@ -195,6 +195,8 @@ refuse a plan, pad a tile or charge more for it.
 | **Broadcast along the last dim.** A vector fetch spreads one element per row over consecutive lanes: a `[rows, 1]` value is read as `[rows, width]`, of any width, with no expanded copy loaded. | A fetch fills the lanes from consecutive elements. |
 | **Any number of reduction results.** `amax` over the rows of a `[547, 448]` tile gives 547 results, with no row added. A row itself must still be whole vectors of `reducer_lanes`. | The reducer writes only full vectors of results: at 64 lanes it waits for 29 more rows and stalls. |
 | **A dot product of any length.** One pass multiplies and sums a row of any number of vectors, such as 129,280 elements (2,020 vectors of 64). | The reducer counts at most 1,023 vectors; a longer pass never ends. |
+| **Every loop counter has 16 bits,** so a loop takes up to 65,535 steps, such as a permuted tile of 4,096 rows. | Older RTLs count the loops of a vector fetch with 11 bits: at most 2,047 steps. |
+| **One pass of the reducer or the accumulator folds up to 65,535 vectors.** | Their counter, `reduce_count`, has 10 bits: at most 1,023 vectors. |
 | **The vector unit fetches every dtype of `--vector_input_dtype`,** for a permute as for any other op. | An MX build's `VU_INPUT_TYPES` holds by default only the vector and the scale dtype, not the matrix unit's input dtypes (int8, FP4). MXNF4's own list lacks int4 and int6. |
 | **The vector unit reads and writes `--accumulation_dtype`,** so every cast between it and `--vector_unit_dtype` runs there. | `VU_INPUT_TYPES` and `OUTPUT_DATATYPES` do not hold it when it is not the vector dtype, such as INT8's int24. |
 | **`DTYPE_INDEX_WIDTH=2` on the FP8 64x64 build,** so its vector unit reads E4M3 (index 0), E5M2 (1) and BF16 (2). | The width defaults to 1 bit, which cuts BF16's index to 0 and decodes it as E4M3. |
@@ -250,6 +252,13 @@ An op runs on its unit if the unit takes its dtypes, else on the host.
 - **Convs.** An MX conv is padded to whole MX blocks and tiled like any other.
   The quantization scheme is never changed to make a conv fit. With
   `--conv2d_im2col` a stem is an ordinary GEMM.
+- **Convs the array cannot run** run on the host, and the compile warns:
+  - The array has one stride for both sides of a window, no dilation, and cannot
+    step a 1xN window. So: a dilated conv, one of two strides, a 1xN or Nx1 conv
+    of a stride above 1.
+  - An image conv the toolchain has no layout for, such as a 7x7 window with
+    another padding than 3, a 16x16 one off its own patches, a width that is no
+    multiple of the pixels in a packed row, or features not in blocks of 32.
 
 ### Sync counters
 
@@ -317,7 +326,9 @@ already used. If there is none, it opens the next pass.
 | host | a division that rounds, `min` over dims, any op not listed | |
 
 - **Zero points.** A `dequantize` with a constant zero point takes two stages:
-  the subtract at 0 or 2, the scale at 2 or 3.
+  the subtract at 0 or 2, the scale at 2 or 3. A `quantize` with one scales at
+  stage 0 or with the input scale and adds the zero point at stage 2, since
+  stage 3 only multiplies.
 - **Scale and add in one stage.** An add or subtract of a scaled tensor,
   `x - dequantize(r)`, is one multiply-add at stage 0 or 2.
 - **`quantize_mx`** makes one scale per block, which has as many elements as the
@@ -355,16 +366,16 @@ padding and the store leaves it out.
   `[2, 2, 32]`.
 
 **Permuted reads.** `C` is the number of array columns. Dims of one element are
-dropped first, and each dim left has at most 2,047 elements, the toolchain's loop
-limit.
+dropped first, and each dim left has at most 65,535 elements, what a 16-bit loop
+counter holds (Hardware assumptions).
 
 | Mode | Order | Sizes | Cost |
 |---|---|---|---|
 | flat | the last dim stays last | last dim a multiple of `C`, at most 6 dims | that of a plain read |
 | tiled | the last two dims swap | both multiples of `C`, at most 3 dims | fills, then drains a transpose buffer |
 
-- A permute comes first in its pass. No reduction, softmax, norm or pool can
-  follow it there.
+- A permute comes first in its pass. No softmax, norm or pool can follow it
+  there. A reduction and `1 / x` follow a flat one only.
 - Tiled vectors arrive in another order than the side fetches deliver, so no
   tensor `y` goes with them, unless the read has a single row of tiles.
 - The transpose buffer holds `min(lanes, 1024 / C, C)` rows. With `C` = 64
@@ -390,7 +401,9 @@ limit.
   input's own tile.
 - The pass itself writes one dense output. Its output writer can also split
   heads, `[.., R, H, D]` into `[.., H, R, D]`, if `D` is a power of two and a
-  multiple of `C`, and `R * D` is at most 65,536.
+  multiple of `C`, and `R * D` and `H * D` are at most 65,536.
+- The writer counts from row to row with 16 bits: a matrix op's tile of several
+  rows has at most 65,535 features, unless it splits heads.
 
 ### The reducer and the accumulator
 
@@ -406,10 +419,10 @@ limit.
 
 **How much one pass folds**
 
-- At most 1,023 vectors: of `reducer_lanes` elements in the reducer, one per
-  reduced element in the accumulator.
-- A longer row is folded in several passes. At 64 lanes a row of 65,536 is read
-  as 2 rows of 32,768, and a second pass folds the 2.
+- At most 65,535 vectors (Hardware assumptions): of `reducer_lanes` elements in
+  the reducer, one per reduced element in the accumulator.
+- A longer row is folded in several passes: it is read as shorter rows, whose
+  results a second pass folds.
 
 **Whole rows.** The reducer, a softmax and a norm fold whole vectors, the
 accumulator folds vector on vector, and a block quantize makes one scale per
@@ -442,8 +455,8 @@ branches of a `cond` (`codegen/transform/padding.py`).
   `(a * v[..., None]).sum(-2) + v` over rows of 2.
 
 **A kept dim between the folded ones.** Neither unit folds around it. The tile
-is permuted first, by its load or in a pass ahead: `sum(x [4, 64, 64], [0, 2])`
-folds `[64, 4, 64]`. Each step permutes and folds its own part.
+is read permuted, by its load or by the fetch of the pass that folds it:
+`sum(x [4, 64, 64], [0, 2])` folds `[64, 4, 64]`. Each step folds its own part.
 
 **Across tiles.** Both units start again for every value, so a sum over several
 tiles goes through a table on chip:
@@ -510,6 +523,11 @@ These are one op of a pass, and several launches on the vector unit:
 - A tile holds a softmax's or norm's row whole. Along another dim, or for a row
   that fits no tile, the op is first rewritten into reductions and a normalize,
   which can be split.
+- A softmax that fits is rewritten too in two cases:
+  - The scratchpad has no room for two results. The op claims its result for all
+    three launches, so each step would wait for the store of the last one.
+  - A microscaling GEMM takes the result in pieces. The normalize then joins
+    that GEMM's kernel, and the result is never stored.
 - A `sum`, `mean` or `amax` that no tile can cut is rewritten as two pieces:
   65,984 elements in a 64 KiB scratchpad are 65,536 and 448.
 - A layer norm without a weight gets one of ones, since the toolchain always
@@ -658,6 +676,9 @@ product at stage 0.
 - **Limits.** The weight scales of a tile fit the SpMM unit's 32-row buffer. A
   one-row tile is refused, since it would run on the matrix-vector unit, which
   adds no sparse product. A row takes at least 9 cycles to leave the SpMM unit.
+- **Partial sums.** The array may read a partial sum again before a late one is
+  written, and nothing holds it back. So a tile steps at least 16 blocks of rows
+  and features between two blocks of the reduction, or holds one such block.
 - **Inside the program only.** The sparse matrix is stored in blocks, not as one
   matrix, so a program can neither return it nor take it as an input.
 

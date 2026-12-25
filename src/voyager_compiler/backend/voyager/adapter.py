@@ -329,14 +329,18 @@ def _matrix_facts(op, config, rows):
     accumulator = (
         float_accumulator(config.accumulation_dtype) or config.vector_unit_dtype
     )
+    operands = [_operand_facts(op, i, config) for i in (0, 1)]
+    # A conv of a built kernel was asked about before it was built.
+    asked = is_conv2d(op) and not any(operand.scratch for operand in operands)
     return Record(
         name=op.name,
         result=_dtype(dtype),
         result_bytes=dtype.itemsize if dtype.is_floating_point else 0,
         accumulator=_dtype(accumulator),
         accumulator_bytes=accumulator.itemsize,
-        operands=[_operand_facts(op, i, config) for i in (0, 1)],
+        operands=operands,
         conv=is_conv2d(op),
+        kernel=extract_kernel(read_kernel(op)) if asked else None,
         one_row=is_fully_connected(op) if rows is None else rows == 1,
     )
 

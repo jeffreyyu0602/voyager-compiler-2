@@ -8,7 +8,9 @@ use super::moves::Load;
 use super::rewrites::Draft;
 use super::rounds::Rounds;
 use super::sparse::SparseTiles;
-use super::units::{self, broadcasts_short, permuted_read, Groups, Kind, Pipeline, MAX_FOLD};
+use super::units::{
+    self, broadcasts_short, permuted_read, Groups, Kind, Permuted, Pipeline, MAX_FOLD,
+};
 use super::Way;
 use crate::hardware::{ceil, Hardware};
 use crate::plan::*;
@@ -387,6 +389,7 @@ impl<'a> Assembler<'a> {
                 let behind = self.multiply(matrix);
                 let behind = self.check_asked(behind)?;
                 self.take(behind)?;
+                self.check_rows_apart(matrix)?;
                 self.count_units(matrix);
             }
         }
@@ -840,12 +843,15 @@ impl<'a> Assembler<'a> {
             (Kind::Permute, OpKind::Permute { order }, Some(source)) => {
                 let sizes = self.sizes(source);
                 let tiled = permuted_read(order, &sizes, self.hardware).ok_or(Misfit::Order)?;
-                // Tile by tile is row by row where there is one row of tiles.
                 let rows = sizes.iter().rev().filter(|&&n| n > 1).nth(1);
-                let by_row = !tiled || rows == Some(&self.hardware.array[1]);
+                let how = match tiled {
+                    false => Permuted::Rows,
+                    true if rows == Some(&self.hardware.array[1]) => Permuted::Block,
+                    true => Permuted::Blocks,
+                };
                 match self.reads_slice(op) || run.reads.iter().any(sliced) {
                     true => None,
-                    false => pipeline.permute(tiled, by_row),
+                    false => pipeline.permute(how),
                 }
             }
             _ => pipeline.take(kind, streams),
@@ -882,15 +888,18 @@ impl<'a> Assembler<'a> {
     }
 
     /// Whether the output writer stores what this permute makes of a tile. It
-    /// counts the elements of one matrix with 16 bits.
+    /// counts the elements of one head's rows, and those of one row's heads,
+    /// with 16 bits.
     fn stores_split(&self, order: &[usize], sizes: &Dims) -> bool {
         const ELEMENTS: i64 = 1 << 16;
         let Some(first) = sizes.len().checked_sub(3) else {
             return false;
         };
+        let depth = sizes[first + 2];
         swaps_heads(order, sizes, self.hardware)
             && sizes[..first].iter().all(|&n| n == 1)
-            && sizes[first] * sizes[first + 2] <= ELEMENTS
+            && sizes[first] * depth <= ELEMENTS
+            && sizes[first + 1] * depth <= ELEMENTS
     }
 
     /// How a side fetch walks the operand of `op` beside `value`.

@@ -6,7 +6,7 @@ use super::moves::{Combined, Load};
 use super::rewrites::Draft;
 use super::sparse::{Blocks, SparseInput};
 use super::Way;
-use crate::hardware::{ceil, lcm, Hardware, SPMM_SCALE_ROWS};
+use crate::hardware::{ceil, lcm, Hardware, SPMM_SCALE_ROWS, SPMM_SUM_STEPS};
 use crate::plan::{Dim, Few, Loop, Moves, Pad, Plan, ProductUnit, Tile};
 use crate::program::{Arg, Conv, Gemm, Kernel, OpId, OpKind, Program, Source, ValueId};
 use crate::refusal::Refusal;
@@ -325,6 +325,16 @@ impl Matrix {
         }
     }
 
+    /// The dim of the result that holds the features.
+    pub fn features(&self, draft: &Draft) -> usize {
+        let last = draft.program.shape(draft.program[self.op].results[0]).len() - 1;
+        match draft.program[self.op].kind {
+            OpKind::Conv(conv) if !conv.channels_last => 1,
+            OpKind::Gemm(gemm) if gemm.result_swapped => last - 1,
+            _ => last,
+        }
+    }
+
     /// The operand of this role.
     pub fn operand(&self, role: Role) -> Option<&Operand> {
         self.operands.iter().find(|operand| operand.role == role)
@@ -373,6 +383,13 @@ impl Matrix {
         let [_, _, features, _] = split.inner;
         let reduction = tile[tile.len() - 1] / h.array[0];
         self.sparse.is_some() && reduction * features > SPMM_SCALE_ROWS
+    }
+    /// Whether the array reads a partial sum again before it is written, while
+    /// the sparse unit holds the results up.
+    pub fn rereads_sums(&self, split: &Split, tile: &[i64], h: &Hardware) -> bool {
+        let [x, y, features, _] = split.inner;
+        let sums_again = tile[tile.len() - 1] > h.array[0];
+        self.sparse.is_some() && sums_again && x * y * features < SPMM_SUM_STEPS
     }
     /// The unit that computes a tile of so many rows, None for dot products of
     /// the vector unit.
@@ -987,9 +1004,17 @@ impl Matrix {
             let mut whole_from = vec![Some(0), Some(2)];
             if conv.groups == 1 {
                 whole_from.push(Some(3));
-                let image = self.operands[0].value;
-                let image = draft.program.shape(image);
-                replicate(&conv, image, space, hardware, &mut multiples, &mut largest)?;
+                if let Some(pixels) = self.pixels {
+                    let lengths = &space.lengths;
+                    replicate(
+                        &conv,
+                        pixels,
+                        lengths,
+                        hardware,
+                        &mut multiples,
+                        &mut largest,
+                    );
+                }
             }
             return Ok(Limits {
                 axes: vec![ROWS, COLUMNS, FEATURES, CHANNELS],
@@ -1270,91 +1295,91 @@ fn shared_pixels(program: &Program, op: OpId, hardware: &Hardware) -> Option<i64
     repeats.then(|| (hardware.array[0] / 4).clamp(1, 8))
 }
 
+/// Why the array does not repeat the filter of a stem or patch conv on three
+/// channels, for one it does not.
+pub fn unrepeated(program: &Program, op: OpId, hardware: &Hardware) -> Option<String> {
+    const BUFFER: &str = "(RTL src/matrix_unit/InputController.h)";
+    const TILING: &str = "(toolchain/Tiling.cc get_conv2d_tiling)";
+    let OpKind::Conv(conv) = &program[op].kind else {
+        return None;
+    };
+    let image = program.shape(program[op].operands().next()?);
+    let window = &conv.window;
+    let channels = image[if conv.channels_last { 3 } else { 1 }];
+    if channels != 3 || conv.groups > 1 || !matches!(window.size, STEM | PATCH) {
+        return None;
+    }
+    let ([height, width], [rows, columns]) = (window.size, hardware.array);
+    let filter = format!("repeats a {height}x{width} filter on three channels");
+    let Some(pixels) = shared_pixels(program, op, hardware) else {
+        return Some(format!(
+            "{filter} over an image that has its channels first {BUFFER}"
+        ));
+    };
+    let result = program.shape(program[op].results[0]);
+    let (outputs, features) = (&result[1..3], result[3]);
+    let stem = window.size == STEM;
+    let proven = match stem {
+        true => window.padding == [3; 2],
+        false => (window.stride, window.padding) == (PATCH, [0; 2]),
+    };
+    if !proven {
+        return Some(format!(
+            "{filter} with stride {:?} and padding {:?}, and the matrix unit repeats a 7x7 one with a padding of 3 and a 16x16 one on patches {BUFFER}",
+            window.stride, window.padding
+        ));
+    }
+    if image[2] % pixels != 0 {
+        return Some(format!(
+            "{filter} over rows of {} pixels, no multiple of the {pixels} that share a buffer row {BUFFER}",
+            image[2]
+        ));
+    }
+    if ![4, 8, 16, 32, 64].contains(&rows) || columns.count_ones() != 1 {
+        return Some(format!(
+            "{filter} on an array of {rows}x{columns}, for which the toolchain has no tiling {TILING}"
+        ));
+    }
+    if features % lcm(32, columns) != 0 {
+        return Some(format!(
+            "{filter} for {features} features, and the toolchain's tiling takes whole blocks of {} {TILING}",
+            lcm(32, columns)
+        ));
+    }
+    let multiples = if stem { [16, 16] } else { [2, 1] };
+    if outputs.iter().zip(multiples).any(|(n, of)| n % of != 0) {
+        return Some(format!(
+            "{filter} for {outputs:?} outputs, and the toolchain's tiling takes multiples of {multiples:?} {TILING}"
+        ));
+    }
+    if !stem && (hardware.input_rows == 0 || hardware.accum_rows == 0) {
+        return Some(format!(
+            "{filter}, whose tiles the matrix unit's input and accumulation buffers bound, and the config gives input_buffer_size={}, accum_buffer_size={}",
+            hardware.input_rows, hardware.accum_rows
+        ));
+    }
+    None
+}
+
 /// The tiles of a conv on three channels whose filter the array repeats.
 fn replicate(
     conv: &Conv,
-    image: &[i64],
-    space: &Space,
+    pixels: i64,
+    lengths: &[i64],
     hardware: &Hardware,
     multiples: &mut [i64],
     largest: &mut [i64],
-) -> Result<(), Refusal> {
-    let stem = match conv.window.size {
-        STEM => true,
-        PATCH => false,
-        _ => return Ok(()),
-    };
-    let (stride, padding) = (conv.window.stride, conv.window.padding);
-    if stem && padding != [3; 2] || !stem && (stride, padding) != (PATCH, [0; 2]) {
-        return Err(Refusal::limit(format!(
-            "a window of {:?} on three channels with stride {stride:?} and padding {padding:?}: the array repeats a 7x7 filter with a padding of 3, and a 16x16 one on patches (RTL src/matrix_unit/InputController.h)",
-            conv.window.size
-        )));
-    }
-    let [array_rows, array_columns] = hardware.array;
-    let (features, sides) = (space.lengths[FEATURES], &space.lengths[ROWS..=COLUMNS]);
-    let [height, width] = [sides[0], sides[1]];
-    let fetches = match array_rows {
-        4 => 1,
-        8 => 2,
-        16 => 4,
-        32 | 64 => 8,
-        _ => {
-            return Err(Refusal::invalid(format!(
-                "the toolchain has no replication tiling for {array_rows} array rows (toolchain/Tiling.cc get_conv2d_tiling)"
-            )))
+) {
+    multiples[FEATURES] = lcm(multiples[FEATURES], lcm(32, hardware.array[1]));
+    if conv.window.size == STEM {
+        for side in [ROWS, COLUMNS] {
+            multiples[side] = lcm(multiples[side], lengths[side]);
         }
-    };
-    if features % 32 != 0 {
-        return Err(Refusal::invalid(format!(
-            "a replicated conv of {features} output features: the toolchain's replication tiling covers whole blocks of 32 (toolchain/Tiling.cc get_conv2d_tiling)"
-        )));
-    }
-    let (mut blocks, mut halves, mut spread) = (features / 32, 2, (array_columns / 16).max(1));
-    while spread % 2 == 0 && blocks % 2 == 0 {
-        (blocks, spread) = (blocks / 2, spread / 2);
-    }
-    while spread % 2 == 0 && halves % 2 == 0 {
-        (halves, spread) = (halves / 2, spread / 2);
-    }
-    if spread > 1 {
-        return Err(Refusal::invalid(format!(
-            "{features} features on {array_columns} array columns: the toolchain's replication tiling cannot spread them (toolchain/Tiling.cc: OC_DIMENSION is not a multiple of 16)"
-        )));
-    }
-    multiples[FEATURES] = lcm(multiples[FEATURES], lcm(32, array_columns));
-    if stem {
-        if height % 16 != 0 || width % 16 != 0 {
-            return Err(Refusal::invalid(format!(
-                "a replicated resnet stem of ({height}, {width}) outputs: the toolchain's replication tiling covers whole 16x16 tiles (toolchain/Tiling.cc get_conv2d_tiling)"
-            )));
-        }
-    }
-    if image[2] % fetches != 0 {
-        return Err(Refusal::unbuilt(format!(
-            "an image {} pixels wide, whose tile holds {fetches} pixels to a row; filling the last row up is not built",
-            image[2]
-        )));
-    }
-    if stem {
-        for (side, length) in [(ROWS, height), (COLUMNS, width)] {
-            multiples[side] = lcm(multiples[side], length);
-        }
-        return Ok(());
-    }
-    if height % 2 != 0 {
-        return Err(Refusal::invalid(format!(
-            "a replicated vit patch conv of ({height}, {width}) outputs: its replication tiling holds output rows in pairs (2 at its inner level, toolchain/Tiling.cc get_conv2d_tiling)"
-        )));
-    }
-    let (input, sums) = (hardware.input_rows, hardware.accum_rows);
-    if input == 0 || sums == 0 {
-        return Err(Refusal::invalid(format!(
-            "a replicated vit patch conv's tile is bounded by the matrix unit's input and accumulation buffers, but the config gives input_buffer_size={input}, accum_buffer_size={sums}"
-        )));
+        return;
     }
     multiples[ROWS] = lcm(multiples[ROWS], 2);
-    let line = 2 * conv.window.stride[1] / fetches;
-    largest[COLUMNS] = (input / line.max(1)).min(sums / 4).min(width);
-    Ok(())
+    let line = 2 * conv.window.stride[1] / pixels;
+    largest[COLUMNS] = (hardware.input_rows / line)
+        .min(hardware.accum_rows / 4)
+        .min(lengths[COLUMNS]);
 }
