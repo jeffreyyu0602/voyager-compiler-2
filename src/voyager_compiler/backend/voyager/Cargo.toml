@@ -7,7 +7,7 @@ publish = false
 [lib]
 name = "_native"
 path = "lib.rs"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = { version = "0.29", features = ["indexmap"] }

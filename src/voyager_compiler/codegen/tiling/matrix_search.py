@@ -11,8 +11,7 @@ A tiling splits each loop of the anchor's ``MatrixLayer``
 scratchpad (L2) and DRAM (L3), and orders the loops of each level.  The
 search lists the *pairs* -- a scratchpad tile and a DRAM loop order -- and
 asks the model what no tiling of a pair can beat (``OpModel.bound``); the
-L1 splits and the L1 / L2 loop orders of a pair are fit and priced only
-when one of them could win.
+L1 / L2 loop orders of a pair are priced only when one of them could win.
 """
 
 import functools
@@ -27,7 +26,6 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 
-from torch.nn.modules.utils import _pair
 
 from voyager_compiler.codegen.node_info import (
     get_anchor_node,
@@ -40,7 +38,6 @@ from voyager_compiler.codegen.tiling.runtime_model import (
     Loop,
     MappingPoint,
     MatrixSpace,
-    Placement,
     TileConstraint,
     TileResult,
     pick,
@@ -52,7 +49,6 @@ from voyager_compiler.ops.layout import (
     OIHW_TO_HWIO,
     unproject,
 )
-from voyager_compiler.shape_prop import get_arg_value
 
 logger = logging.getLogger(__name__)
 
@@ -72,8 +68,6 @@ class MatrixLayer:
         hofm: Output height.
         wfil: Filter width.
         hfil: Filter height.
-        wstd: Stride along the width.
-        hstd: Stride along the height.
     """
 
     nifm: int
@@ -82,8 +76,6 @@ class MatrixLayer:
     hofm: int
     wfil: int
     hfil: int
-    wstd: int
-    hstd: int
 
     @property
     def sizes(self):
@@ -111,7 +103,6 @@ def matrix_layer(anchor):
         in_dims = NCHW_TO_NHWC if transposed else None
         out_channels, in_channels, kH, kW = unproject(weight_shape, w_dims)
         _, _, height, width = unproject(anchor.shape, in_dims)
-        stride_h, stride_w = _pair(get_arg_value(anchor, 3, "stride", 1))
     else:
         # The rows alone: the dims ahead of them are the batch the builder
         # loops the mapping over.
@@ -122,7 +113,7 @@ def matrix_layer(anchor):
         else:
             out_channels, in_channels = weight_shape[-2:]
 
-        kH = kW = height = stride_h = stride_w = 1
+        kH = kW = height = 1
 
     return MatrixLayer(
         nifm=in_channels,
@@ -131,8 +122,6 @@ def matrix_layer(anchor):
         hofm=height,
         wfil=kW,
         hfil=kH,
-        wstd=stride_w,
-        hstd=stride_h,
     )
 
 
@@ -209,39 +198,27 @@ class NoTilingFitsError(RuntimeError):
     """The search found no tiling that fits on chip."""
 
 
-class _TileBlockings:
-    """The legal blockings and lower orders shared by a tile's DRAM orders.
+@dataclass(frozen=True)
+class _TileMappings:
+    """What the mappings of one scratchpad tile share.
 
-    Bounds need just the first blocking that admits an order. Only a pair
-    that reaches fitting requests the rest. Keep the order choices per
-    level, leaving their Cartesian product lazy.
+    Attributes:
+        blockings: The tile's steps, ``[loop][level]`` (``_blockings``).
+        partitionings: The array's, ``[loop][level]`` (``_partitionings``).
+        lower_orders: The orders the loops of each level below DRAM may
+            take.
     """
 
-    def __init__(self, space, layer, tile, grid, partitionings):
-        self.space = space
-        self.partitionings = partitionings
-        self.remaining = _pair_blockings(space, layer, tile, grid)
-        self.known = []
+    blockings: list
+    partitionings: list
+    lower_orders: tuple
 
-    def __iter__(self):
-        yield from self.known
-        for blockings in self.remaining:
-            orders = tuple(
-                _orders_of(self.space, blockings, self.partitionings, level)
-                for level in range(_LEVELS - 1)
-            )
-            if all(orders):
-                choice = (blockings, orders)
-                self.known.append(choice)
-                yield choice
-
-    def tilings(self, choice, l3_order, split_batch):
-        """Yield fresh mappings in the original lower-level loop order."""
-        blockings, lower_orders = choice
-        for orders in itertools.product(*lower_orders):
+    def tilings(self, l3_order, split_batch):
+        """Yield the mapping of each choice of lower orders."""
+        for orders in itertools.product(*self.lower_orders):
             yield MappingPoint(
                 list(zip(*orders, l3_order)),
-                list(blockings),
+                list(self.blockings),
                 list(self.partitionings),
                 split_batch,
             )
@@ -250,11 +227,10 @@ class _TileBlockings:
 @dataclass(frozen=True)
 class _Pair:
     """One scratchpad tile and DRAM loop order of a search.  Its tilings
-    differ in how the tile splits between L1 and the scratchpad and in the
-    L1 / L2 loop orders.
+    differ in the L1 / L2 loop orders.
 
     Attributes:
-        choices: The scratchpad tile's blockings and lower loop orders.
+        mappings: The scratchpad tile's ``_TileMappings``.
         l3_order: The DRAM level's loop order (``_level_orders``).
         split_batch: Its tilings' ``MappingPoint.split_batch``.
         floor: A latency none of its tilings beats (``OpModel.bound``).
@@ -262,11 +238,14 @@ class _Pair:
             ``None`` when the model does not say.
     """
 
-    choices: _TileBlockings
+    mappings: _TileMappings
     l3_order: tuple
     split_batch: bool
     floor: float
     dram_bytes: float | None
+
+    def tilings(self):
+        return self.mappings.tilings(self.l3_order, self.split_batch)
 
 
 @functools.lru_cache(maxsize=None)
@@ -322,57 +301,16 @@ def _partitionings(space):
     ]
 
 
-def _input_buffer_side(outputs, window, stride):
-    """How many input positions along one side does the array's input
-    buffer hold for ``outputs`` output positions of a ``window``-wide,
-    ``stride``-strided conv?  The buffer holds ``outputs * stride + window -
-    1`` positions, or the ``outputs`` positions alone for a window of 1,
-    which reads only the strided ones (``InputController``'s window writer,
-    ``src/matrix_unit/InputController.h``)."""
-    if window == 1:
-        return outputs
-    return outputs * stride + window - 1
-
-
-def _l1_tile_fits(space, layer, l1_tile):
-    """Do the operands of ``l1_tile`` -- its steps above the PE array, per
-    ``_CUT_LOOPS`` -- fit the array's buffers (``space.l1_capacity``)?  The
-    input is the window the input buffer holds for the tile's outputs
-    (``_input_buffer_side``)."""
-    ic_dim, oc_dim = space.array
-    columns, rows, features, reduction, batch = l1_tile
-    features *= oc_dim
-    reduction *= ic_dim
-    width = _input_buffer_side(columns, layer.wfil, layer.wstd)
-    height = _input_buffer_side(rows, layer.hfil, layer.hstd)
-    sizes = (
-        width * height * reduction * batch,
-        columns * rows * features * batch,
-        layer.wfil * layer.hfil * reduction * features,
-    )
-    return all(
-        size <= capacity for size, capacity in zip(sizes, space.l1_capacity)
-    )
-
-
-def _pair_blockings(space, layer, tile, grid):
-    """Yield the blockings, ``[loop][level]``, of each way the scratchpad
-    tile ``tile`` over DRAM grid ``grid`` splits between L1 and the
-    scratchpad, the largest L1 tile first.  No loop steps on the PE array."""
-    # Without an L1 tile every loop steps once at L1.
-    no_l1_tile = dict.fromkeys(range(len(_CUT_LOOPS)), 1)
-    held = None if space.l1_capacity is not None else no_l1_tile
-    for l1_tile, l2_steps in get_valid_tiling(
-        tile, pinned=held, exhaustive=True
-    ):
-        if held is None and not _l1_tile_fits(space, layer, l1_tile):
-            continue
-        blockings = [None] * len(Loop)
-        blockings[Loop.FX] = (1, layer.wfil, 1, 1)
-        blockings[Loop.FY] = (1, layer.hfil, 1, 1)
-        for index, loop in enumerate(_CUT_LOOPS):
-            blockings[loop] = (1, l1_tile[index], l2_steps[index], grid[index])
-        yield blockings
+def _blockings(layer, tile, grid):
+    """The blockings, ``[loop][level]``, of the scratchpad tile ``tile``
+    over DRAM grid ``grid``.  The kernel window steps at L1, any other loop
+    at the scratchpad and DRAM; no loop steps on the PE array."""
+    blockings = [None] * len(Loop)
+    blockings[Loop.FX] = (1, layer.wfil, 1, 1)
+    blockings[Loop.FY] = (1, layer.hfil, 1, 1)
+    for loop, l2_steps, l3_steps in zip(_CUT_LOOPS, tile, grid):
+        blockings[loop] = (1, 1, l2_steps, l3_steps)
+    return blockings
 
 
 def _pairs(search):
@@ -381,11 +319,9 @@ def _pairs(search):
     loop order is listed once per batch split the op takes
     (``OpModel.batch_splits``).
 
-    A pair none of whose blockings takes a loop order, or that has no pass
-    list (``OpModel.bound``), is left out; so is every pair when the PE
-    array's width does not divide a loop it unrolls.  On a space with no L1
-    tile (``MatrixSpace.l1_capacity`` ``None``) a conv's window is whole at
-    L1, as on any other, its taps the builder's.
+    A pair whose blockings take no loop order, or that has no pass list
+    (``OpModel.bound``), is left out; so is every pair when the PE array's
+    width does not divide a loop it unrolls.
     """
     op, layer, constraint = search.op, search.layer, search.constraint
     space = op.space
@@ -405,25 +341,26 @@ def _pairs(search):
         return tile[_CUT_LOOPS.index(loop)] * unrolled.get(loop, 1)
 
     pairs = []
-    for tile, grid in get_valid_tiling(above_array, exhaustive=True):
+    for tile, grid in get_valid_tiling(above_array):
         if constraint is not None and not constraint.allows(
             functools.partial(tile_extent, tile)
         ):
             continue
-        choices = _TileBlockings(space, layer, tile, grid, partitionings)
-        first = next(iter(choices), None)
-        if first is None:
+        blockings = _blockings(layer, tile, grid)
+        *lower_orders, l3_orders = (
+            _orders_of(space, blockings, partitionings, level)
+            for level in range(_LEVELS)
+        )
+        if not all(lower_orders):
             continue
-        # Every blocking has the same L3 grid.
-        l3_orders = _orders_of(space, first[0], partitionings, _LEVELS - 1)
+        mappings = _TileMappings(blockings, partitionings, tuple(lower_orders))
         for l3_order, split in itertools.product(l3_orders, op.batch_splits):
-            tiling = next(choices.tilings(first, l3_order, split))
-            bound = op.bound(tiling)
+            bound = op.bound(next(mappings.tilings(l3_order, split)))
             if bound is None:
                 continue
             pairs.append(
                 _Pair(
-                    choices,
+                    mappings,
                     l3_order,
                     split,
                     bound.latency,
@@ -437,11 +374,9 @@ def _pairs(search):
 def _search_pair(search, pair, threshold):
     """What is the fastest tiling of ``pair``?
 
-    Fit a blocking once, on its first order that survives the model's
-    optional ``prefit_pruner``. Price each surviving order at its cheapest
-    placement, leaving out tilings the model cannot price (``OpModel.price``).
-    Pricing can stop as soon as the order is known to exceed ``threshold``
-    or the pair's fastest so far.
+    Its tilings share one fit.  One the model cannot price is left out
+    (``OpModel.price``), and pricing can stop as soon as a tiling is known to
+    exceed ``threshold`` or the pair's fastest so far.
 
     Returns:
         ``(result, priced)``: the fastest as a ``TileResult``, the first
@@ -455,49 +390,33 @@ def _search_pair(search, pair, threshold):
             rules out.
     """
     op = search.op
-    fastest, priced = None, 0
-    prepare = op.prefit_pruner
-    prune = None
-    for choice in pair.choices:
-        fitted = None
-        for tiling in pair.choices.tilings(
-            choice, pair.l3_order, pair.split_batch
-        ):
-            bound = threshold
-            if fastest is not None:
-                bound = min(bound, fastest.cost.latency)
-            if fitted is None:
-                if prepare is not None and bound < math.inf:
-                    prune = prepare(tiling)
-                    prepare = None
-                # A later order can still win. Defer the shared fit until
-                # the first order the model cannot rule out.
-                if prune is not None and prune(tiling, bound):
-                    priced += 1
-                    continue
-                fitted = op.fit(tiling)
-                if not fitted:
-                    break
-            cheapest = _cheapest(op, tiling, fitted, bound)
-            if cheapest is None:
-                continue
-            placement, cost = cheapest
-            priced += 1
-            moves_fewer_bytes = (
-                pair.dram_bytes is not None
-                and cost.dram_bytes < pair.dram_bytes
+    fastest, placement, priced = None, None, 0
+    for tiling in pair.tilings():
+        if placement is None:
+            placement = op.fit(tiling)
+        if placement is None:
+            break
+        bound = threshold
+        if fastest is not None:
+            bound = min(bound, fastest.cost.latency)
+        cost = op.price(tiling, placement, bound)
+        if cost is None:
+            continue
+        priced += 1
+        moves_fewer_bytes = (
+            pair.dram_bytes is not None and cost.dram_bytes < pair.dram_bytes
+        )
+        if cost.latency < pair.floor or moves_fewer_bytes:
+            raise RuntimeError(
+                f"{search.name}: a tiling prices {cost.latency} cycles "
+                f"and {cost.dram_bytes} DRAM bytes, outside its pair's "
+                f"bound of {pair.floor} and {pair.dram_bytes}"
             )
-            if cost.latency < pair.floor or moves_fewer_bytes:
-                raise RuntimeError(
-                    f"{search.name}: a tiling prices {cost.latency} cycles "
-                    f"and {cost.dram_bytes} DRAM bytes, outside its pair's "
-                    f"bound of {pair.floor} and {pair.dram_bytes}"
-                )
-            # A price above the bound is not exact.
-            if cost.latency > bound:
-                continue
-            if fastest is None or cost.latency < fastest.cost.latency:
-                fastest = TileResult(tiling, placement, cost)
+        # A price above the bound is not exact.
+        if cost.latency > bound:
+            continue
+        if fastest is None or cost.latency < fastest.cost.latency:
+            fastest = TileResult(tiling, placement, cost)
     return fastest, priced
 
 
@@ -597,33 +516,12 @@ def _run_search(search):
     return chosen.tiling
 
 
-def _cheapest(op, mapping, fitted, bound=math.inf):
-    """``(placement, cost)``: of the placements ``fitted`` (``op.fit``'s
-    answer: one ``Placement`` or a tuple of them) holds, the one ``op``
-    prices fastest under ``mapping``, the earliest on a tie, with that
-    price; ``bound`` as ``OpModel.cost`` takes it; ``None`` when ``op``
-    can price none of them (``OpModel.price``).  A placement slower than
-    the fastest so far can neither win nor tie, so it is priced only up to
-    that."""
-    placements = (fitted,) if isinstance(fitted, Placement) else fitted
-    best = None
-    for placement in placements:
-        if best is not None:
-            bound = min(bound, best[1].latency)
-        cost = op.price(mapping, placement, bound)
-        if cost is None:
-            continue
-        if best is None or cost.latency < best[1].latency:
-            best = placement, cost
-    return best
-
-
 def _finish_search(search, mapping):
     """``search``'s winning ``mapping`` as a ``TileResult``, finished in the
-    parent: the mapping, the cheapest placement its blocking offers and its
-    cost."""
+    parent: the mapping, its placement and its cost."""
     op = search.op
-    placement, cost = _cheapest(op, mapping, op.fit(mapping))
+    placement = op.fit(mapping)
+    cost = op.cost(mapping, placement)
 
     blockings = mapping.loop_blockings
     for level in (1, 2, 3):

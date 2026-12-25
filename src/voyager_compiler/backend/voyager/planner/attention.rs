@@ -5,8 +5,9 @@ use super::search::{solve, Answer, Options};
 use super::ways;
 use crate::cost::attention::{Buffer, Cost, Part, Product, Step};
 use crate::hardware::{ceil, lcm, Hardware};
-use crate::plan::{Plan, Refusal};
+use crate::plan::Plan;
 use crate::program::{Attention, Dtype, Kernel, Program};
+use crate::refusal::Refusal;
 
 pub struct AttentionPlan {
     /// Rows of the query and of the key.

@@ -6754,7 +6754,7 @@ def groups_text(record):
     return "\n".join(lines) + "\n"
 
 
-def passes_text(model, internal_passes=None):
+def passes_text(model):
     """The pass log: under each kernel of grouped ``model``, the ops it
     holds, one line per hardware pass (its units, the steps it runs on, its
     ops and the results stored from a window of what it writes), and its
@@ -6762,9 +6762,6 @@ def passes_text(model, internal_passes=None):
 
     Args:
         model: A graph ``fuse_kernels`` grouped.
-        internal_passes: ``Pass -> int``, the hardware passes the target's
-            toolchain runs for one pass of the list, printed when over
-            one; ``None`` prints none.
     """
     lines = []
     modules = [model]
@@ -6799,9 +6796,7 @@ def passes_text(model, internal_passes=None):
                     f"{index}: {units}  {guard_text(kernel_pass.guards)}  "
                     f"[{', '.join(ops)}]"
                 )
-                count = internal_passes(kernel_pass) if internal_passes else 1
-                if count > 1:
-                    line += f" ({count} internal)"
+
                 for spec in kernel_pass.stores:
                     window = spec.stored_from
                     line += (

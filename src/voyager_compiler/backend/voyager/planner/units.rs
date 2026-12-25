@@ -5,8 +5,9 @@
 use super::moves::{parts_of, spread, stretched, Part, Parts};
 use super::rewrites::Draft;
 use crate::hardware::{ceil, Hardware, FLAT_RANK, MAX_FETCH_LOOP, SIDE_FETCH_RANK, TILED_RANK};
-use crate::plan::{Dims, Few, Placed, Refusal, Units};
+use crate::plan::{Dims, Few, Placed, Units};
 use crate::program::{Arg, Op, OpId, OpKind, Program, Reduction, ValueId};
+use crate::refusal::Refusal;
 use pyo3::prelude::*;
 
 /// The most vectors one run of the reducer or the accumulator folds.
@@ -107,7 +108,7 @@ impl Draft {
                     Kind::Shifted
                 }
             }
-            OpKind::Quantize(_) => Kind::Quantize,
+            OpKind::Quantize => Kind::Quantize,
             // Its scales come without zero points.
             OpKind::BlockQuantize { affine: true, .. } => return None,
             OpKind::BlockQuantize { blocks, .. } => {
@@ -248,7 +249,7 @@ impl Pipeline {
             Ends::Quantize => match kind {
                 Quantize | BlockQuantize { along_lanes: true } if streams == 0 => {
                     self.ends = Ends::Closed;
-                    stage(3, None)
+                    Placed::Stage { fetch: None }
                 }
                 _ => return None,
             },
@@ -291,7 +292,7 @@ impl Pipeline {
             Activation if self.next == 0 && streams == 0 => {
                 self.next = 3;
                 self.ends = Ends::Quantize;
-                return Some(stage(0, None));
+                return Some(Placed::Stage { fetch: None });
             }
             Expanded | Alone | Reciprocal
                 if alone && self.is_plain(kind) && streams <= self.fetches.len() =>
@@ -350,15 +351,10 @@ impl Pipeline {
         self.placed = true;
         let streamed = streams > 0;
         self.fetches[fetch(number)] |= streamed;
-        Some(stage(
-            number,
-            streamed.then_some(if number > 0 { 2 } else { 1 }),
-        ))
+        Some(Placed::Stage {
+            fetch: streamed.then_some(if number > 0 { 2 } else { 1 }),
+        })
     }
-}
-
-fn stage(stage: u8, fetch: Option<u8>) -> Placed {
-    Placed::Stage { stage, fetch }
 }
 
 /// Whether the main fetch reads a tile of these sizes permuted: row by row
@@ -801,7 +797,7 @@ pub fn vector_unit(op: &VectorOp, hardware: &Hardware) -> Unit {
     let Some(kind) = source.and_then(|_| draft.kind(id, source)) else {
         return Unit::host(no_stage(&program[id]).reason);
     };
-    let folds = |row| vectors(row, hardware.reducer_lanes) <= MAX_FOLD;
+    let folds = |row| ceil(row, hardware.reducer_lanes) <= MAX_FOLD;
     let streams = draft.streams(id, source);
     let root = matches!(kind, Kind::Sqrt | Kind::Rsqrt) && op.reduced.is_some_and(folds);
     match root || Pipeline::default().take(kind, streams).is_some() {
@@ -990,9 +986,4 @@ pub fn tuple(sizes: &[i64]) -> String {
             format!("({})", sizes.join(", "))
         }
     }
-}
-
-/// How many vectors of so many lanes a run takes.
-pub fn vectors(elements: i64, lanes: i64) -> i64 {
-    ceil(elements, lanes)
 }

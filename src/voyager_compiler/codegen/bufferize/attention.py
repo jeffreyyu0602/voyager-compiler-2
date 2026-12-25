@@ -159,7 +159,7 @@ _PRODUCT_OPS = (
 _PRODUCT = "attention_product"
 
 # The names the kernel's scratchpad buffers go by, as the tile search's
-# fit groups them into banks (``backend/voyager/cost/attention.py``): the
+# fit groups them into banks (``backend/voyager/cost/attention.rs``): the
 # operand slots the DMAs fill, the output slot, the running softmax state,
 # the scores and probabilities, P@V's result and the per-row temporaries,
 # then a split cache's residual's own.

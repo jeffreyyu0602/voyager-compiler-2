@@ -453,13 +453,6 @@ impl Layout {
         Room::of(slots, &self.sizes, &self.tails, h) != Room::None
     }
 
-    /// Whether they fit under every mapping. Some that do not still fit under
-    /// one.
-    pub fn always_fits(&self, plan: &Plan, h: &Hardware) -> bool {
-        let slots = plan.buffers.iter().map(|buffer| buffer.slots);
-        placement::fits(slots, &self.sizes, &self.tails, h)
-    }
-
     /// Gives every buffer its banks, for the slots it has now; false when they
     /// do not fit.
     pub fn place(&mut self, plan: &mut Plan, h: &Hardware) -> bool {

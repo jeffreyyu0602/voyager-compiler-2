@@ -4,6 +4,7 @@
 use crate::hardware::{ceil, lcm, Hardware};
 use crate::plan::*;
 use crate::program::Dtype;
+use crate::refusal::Refusal;
 
 /// The loads of a buffer that happen together: that of its whole tile, or
 /// those of its parts that go with one pass.

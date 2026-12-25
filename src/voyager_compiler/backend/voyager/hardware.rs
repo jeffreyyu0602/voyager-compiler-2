@@ -72,7 +72,6 @@ pub fn dram_cycles(bytes: i64, latency: f64, bandwidth: f64, frequency: f64) -> 
     ((latency + bytes as f64 / bandwidth) * frequency).ceil() as i64
 }
 
-#[pyo3::pyfunction]
 pub fn tensor_alloc_bytes(elements: i64, bits: i64, word: Option<i64>, lanes: Option<i64>) -> i64 {
     let payload = ceil(elements * bits, 8);
     let Some(word) = word else { return payload };
@@ -85,7 +84,7 @@ pub fn tensor_alloc_bytes(elements: i64, bits: i64, word: Option<i64>, lanes: Op
     align((ceil(elements, lanes) - 1) * beat + align(beat))
 }
 
-use crate::plan::Refusal;
+use crate::refusal::Refusal;
 use pyo3::prelude::*;
 fn size(value: &Bound<'_, PyAny>) -> PyResult<i64> {
     Ok(value.extract::<Option<i64>>()?.unwrap_or_default())

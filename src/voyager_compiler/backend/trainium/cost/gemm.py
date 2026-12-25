@@ -22,7 +22,6 @@ from collections import Counter
 from dataclasses import replace
 
 import torch
-from torch.nn.modules.utils import _pair
 
 from voyager_compiler.codegen.node_info import (
     attention_shapes,
@@ -48,7 +47,6 @@ from voyager_compiler.codegen.tiling import (
 )
 from voyager_compiler.codegen.aten_classifier import is_elementwise_op
 from voyager_compiler.ops import is_conv2d, is_gemm_op
-from voyager_compiler.shape_prop import get_arg_value
 
 from ..hardware import (
     MX_GEMMS,
@@ -652,7 +650,6 @@ class TrainiumGemm(TrainiumMatmul):
             return matrix_layer(self.make_passes.anchor)
         in_channels, kernel_h, kernel_w, out_channels = anchor.args[1].shape
         _, _, height, width = anchor.shape
-        stride_h, stride_w = _pair(get_arg_value(anchor, 3, "stride", 1))
         return MatrixLayer(
             nifm=in_channels,
             nofm=out_channels,
@@ -660,8 +657,6 @@ class TrainiumGemm(TrainiumMatmul):
             hofm=height,
             wfil=kernel_w,
             hfil=kernel_h,
-            wstd=stride_w,
-            hstd=stride_h,
         )
 
     def cost(self, mapping, placement, bound=math.inf):

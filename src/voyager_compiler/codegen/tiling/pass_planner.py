@@ -515,13 +515,6 @@ class PassPlanner:
             backend's planner has its loads do the moves.
     """
 
-    # Whether the backend's builder runs a pass reading a slice of a
-    # computed value that the tile cuts on the grid steps whose tile lies
-    # inside the slice alone, each such step reading the tile whole, and
-    # loads a kernel input those passes alone read on those steps alone
-    # (``moving_guards``).
-    reads_moving_windows = False
-
     def __init__(self, kernel, config):
         self.kernel = kernel
         self.config = config
@@ -544,7 +537,7 @@ class PassPlanner:
                 tile = self.tile(tiling)
                 self._check_whole_axes(tile)
                 drafts = self.drafts(tile)
-                self._guard_moving_reads(drafts, tile)
+
                 passes = self._passes(drafts, tile)
                 self._check_results_are_written(passes, tile)
                 self._lists[key] = self.finish(drafts, passes, tile)
@@ -736,7 +729,7 @@ class PassPlanner:
         (``_runs``) holds a run of the joined dim: the whole run when the
         tile holds the joined dim whole, else one tile of it; a digit of
         the run takes its tile within that (``_run_digit_tile``)."""
-        axis, length, _ = self._run_entries().get(value, (None, None, None))
+        axis, length = self._run_entries().get(value, (None, None))
         what = getattr(value, "name", "a value")
         if axis is None:
             return tile_shape(
@@ -803,28 +796,20 @@ class PassPlanner:
     def _runs(self):
         """Each value holding a run of a loop axis (``_run_entries``) ->
         that axis."""
-        return {
-            value: axis for value, (axis, _, _) in self._run_entries().items()
-        }
+        return {value: axis for value, (axis, _) in self._run_entries().items()}
 
     def _run_entries(self):
-        """Each value holding a run of a loop axis -> ``(axis, length,
-        slice)``.
+        """Each value holding a run of a loop axis -> ``(axis, length)``.
 
         A run is held by each cat's piece, and the input its load moves
-        into it (``load_moves``); by each kernel result that is a unit-step
-        slice or a view of one (a store of a window, ``moving_window``),
-        with the views between; and, when the backend reads them
-        (``reads_moving_windows``), by each unit-step slice of a computed
-        value shorter than it, and each value an op links to such a run
-        along a dim of the run's axis and length (the ops on the slice, an
-        input they read alongside it).  Its dim holds a run of the axis, or
-        a digit of one (``AxisDigit``), not one element per block of it.
-        ``length`` is the length of the dim a slice cuts the run from, whose
-        elements may each be several of the axis (a head's features);
-        ``None`` for a cat's piece, whose dim counts the axis's elements.
-        ``slice`` is the slice the run is cut by, ``None`` for a cat's
-        piece."""
+        into it (``load_moves``), and by each kernel result that is a
+        unit-step slice or a view of one (a store of a window,
+        ``moving_window``), with the views between.  Its dim holds a run of
+        the axis, or a digit of one (``AxisDigit``), not one element per
+        block of it.  ``length`` is the length of the dim a slice cuts the
+        run from, whose elements may each be several of the axis (a head's
+        features); ``None`` for a cat's piece, whose dim counts the axis's
+        elements."""
         if getattr(self, "_run_cache", None) is not None:
             return self._run_cache
         kernel = self.kernel
@@ -850,22 +835,7 @@ class PassPlanner:
                 chain.append(chain[-1].args[0])
             found = sliced(chain[-1])
             if found is not None:
-                runs.update((value, (*found, chain[-1])) for value in chain)
-        if self.reads_moving_windows:
-            for op in kernel.ops:
-                found = sliced(op)
-                source = op.args[0] if is_window(op) else None
-                if (
-                    found is None
-                    or not isinstance(source, Node)
-                    or source.op == "placeholder"
-                    or source in self.load_moves
-                    or not isinstance(found[0], int)
-                ):
-                    continue
-                dim = get_arg_value(op, 1, "dim", 0) % len(kernel.shapes[op])
-                if kernel.shapes[op][dim] < found[1]:
-                    self._link_run(op, dim, (*found, op), runs)
+                runs.update(dict.fromkeys(chain, found))
         for op in kernel.ops:
             if op_name(op) != "cat" or op not in self.axes:
                 continue
@@ -875,34 +845,11 @@ class PassPlanner:
                 continue
             for piece in op.args[0]:
                 while isinstance(piece, Node) and piece not in runs:
-                    runs[piece] = (axis, None, None)
+                    runs[piece] = (axis, None)
                     move = self.load_moves.get(piece)
                     piece = None if move is None else move.source
         self._run_cache = runs
         return runs
-
-    def _link_run(self, window, dim, entry, runs):
-        """Add to ``runs`` the ``entry`` of the run slice ``window`` cuts
-        along ``dim``, for it and every value an op links to it: an operand
-        or a reader of a value of the run, holding the run's axis along a
-        dim of the run's length."""
-        kernel = self.kernel
-        axis = entry[0]
-        size = kernel.shapes[window][dim]
-        pending = [window]
-        runs[window] = entry
-        while pending:
-            value = pending.pop()
-            for other in (*value.all_input_nodes, *value.users):
-                if other in runs or other not in self.axes:
-                    continue
-                shape = kernel.shapes.get(other)
-                axes = self.axes[other] or ()
-                if shape is not None and any(
-                    a == axis and n == size for a, n in zip(axes, shape)
-                ):
-                    runs[other] = entry
-                    pending.append(other)
 
     def window_is_run(self, window):
         """Whether ``window``, a unit-step slice a kernel result is or views,
@@ -1088,11 +1035,7 @@ class PassPlanner:
             spec = self.spec_of_input(placeholder, tile)
             if spec is None:
                 continue
-            if self.reads_moving_windows:
-                # An input of a run is loaded on the steps that hold it.
-                guards = self.moving_guards(placeholder, tile)
-                if guards:
-                    spec = replace(spec, guards=guards)
+
             source = kernel.input_reads.get(placeholder)
             if source is not None:
                 # A second read of an input is loaded from the input.
@@ -1287,9 +1230,6 @@ class PassPlanner:
                 return False
             return True
 
-        # The values whose buffer is fixed before any is chosen: the kernel
-        # inputs, the results and what the kernel's rule fixes.
-        fixed = set(buffers)
         scratch = []
         for index, draft in enumerate(drafts):
             loaded = [kept for _, kept, _ in draft.loads]
@@ -1313,23 +1253,7 @@ class PassPlanner:
                 if kept in holders:
                     # A result is stored from a window of it.
                     outputs = []
-                # A value later steps read never moves to a stage twin
-                # (``movable``): when a staged pass writes a result over it,
-                # it takes a twin of the result's tile from the start, so
-                # that pass reads the twin and writes the result.
-                staged_over = []
-                if (
-                    persists(kept)
-                    and stop < end
-                    and self.stages_in_place(drafts[stop])
-                    and overwrites(stop, kept)
-                ):
-                    staged_over = [
-                        s
-                        for s in outputs
-                        if any(first == stop for first, _, _ in held[s.name])
-                    ]
-                    outputs = [s for s in outputs if s not in staged_over]
+
                 chosen = next((s for s in outputs + scratch if fits(s)), None)
                 if chosen is None:
                     name = getattr(kept, "name", None)
@@ -1340,27 +1264,10 @@ class PassPlanner:
                         dtype,
                         name=self.made_name(name, scratch),
                         logical_dtype=logical,
-                        staging_of=(
-                            staged_over[0].name if staged_over else None
-                        ),
                     )
                     scratch.append(chosen)
                 buffers[kept] = chosen
                 occupy(chosen, kept)
-
-        def movable(value):
-            """Whether ``value`` may move to another tile than the one it
-            was given: its buffer is not fixed, and it is written and read
-            within one grid step, no result being stored from it."""
-            return (
-                value not in fixed
-                and value not in holders
-                and value not in block_loads
-            )
-
-        self._stage_in_place(
-            drafts, held, buffers, scratch, overwrites, movable
-        )
 
         def written_each_step_before_read(value):
             """Whether every step writes ``value`` before any pass reads
@@ -1725,67 +1632,6 @@ class PassPlanner:
                 if value in windows:
                     draft.windows[value] = windows[value]
 
-    def stages_in_place(self, draft):
-        """Does pass ``draft`` write a value over the one it reads in
-        another tile than the one it reads (``_stage_in_place``)?  A
-        backend says so for a unit that reads and writes the scratchpad
-        through one port per bank; none does by default."""
-        return False
-
-    def _stage_in_place(
-        self, drafts, held, buffers, scratch, overwrites, movable
-    ):
-        """Have each pass the backend stages (``stages_in_place``) write
-        another tile than the one it reads.
-
-        A run of values in one buffer, each written over the one before by
-        the pass that last reads it, alternates between the buffer and a
-        twin scratch tile of its shape (ping-pong staging), the run's last
-        value keeping the buffer.  The twin names the buffer it alternates
-        with (``ScratchSpec.staging_of``), so a placement may keep the two
-        in separate banks.  A value that may not move (``movable``) keeps
-        its buffer, the pass writing it over its operand in place, and the
-        alternation restarts from it.
-
-        Args:
-            drafts: The kernel's passes.
-            held: Each buffer's ``(first write, last read, value)`` entries.
-            buffers: Each value's buffer, updated in place.
-            scratch: The scratch tiles, the twins appended.
-            overwrites: ``overwrites(index, value)``: whether pass ``index``
-                may write over ``value``'s buffer.
-            movable: ``movable(value)``: whether ``value`` may change tile.
-        """
-        specs = {spec.name: spec for spec in buffers.values()}
-        for name, entries in held.items():
-            ordered = sorted(entries, key=lambda entry: entry[0])
-            twin = None
-            # Whether the value after the one looked at went to the twin.
-            later_on_twin = False
-            for position in range(len(ordered) - 2, -1, -1):
-                _, stop, value = ordered[position]
-                writer = ordered[position + 1][0]
-                written_over = (
-                    stop == writer
-                    and overwrites(writer, value)
-                    and self.stages_in_place(drafts[writer])
-                )
-                if not written_over or later_on_twin or not movable(value):
-                    later_on_twin = False
-                    continue
-                if twin is None:
-                    spec = specs[name]
-                    twin = ScratchSpec(
-                        tuple(spec.tile_sizes),
-                        spec.dtype,
-                        name=self.made_name(f"{name}_stage", scratch),
-                        logical_dtype=spec.logical_dtype,
-                        staging_of=name,
-                    )
-                    scratch.append(twin)
-                buffers[value] = twin
-                later_on_twin = True
-
     def kept_index_map(self, value, tile):
         """The ``index_map`` of the tile a pass keeps ``value`` in for a
         later step: a kernel value's (``index_map``), a token's from the
@@ -1985,16 +1831,10 @@ class PassPlanner:
             ``(offsets, sizes, steps)``: the slice's start in the tile, its
             tile and the elements between two it reads, per dim.
 
-        A tile cutting the sliced dim of a computed value holds a run of a
-        slice its tiles start and end on (``moving_guards``) on the steps
-        whose tile lies inside it, where the window is the whole tile along
-        that dim, when the backend reads such windows
-        (``reads_moving_windows``).
-
         Raises:
-            CannotFuse: The tile cuts the sliced dim otherwise: a window
-                that moves with the grid, which is not built; the search
-                takes another tiling.
+            CannotFuse: The tile cuts the sliced dim: a window that moves
+                with the grid, which is not built; the search takes another
+                tiling.
         """
         rank = len(self.kernel.shapes[source])
         dim = get_arg_value(window, 1, "dim", 0) % rank
@@ -2002,109 +1842,14 @@ class PassPlanner:
         offsets, steps = [0] * rank, [1] * rank
         steps[dim] = window_step(window)
         if axis is not None and tile.count(axis) > 1:
-            if not self.reads_moving_windows or window not in self._runs():
-                raise CannotFuse(
-                    f"a tile of {tile.sizes[axis]} cuts the dim "
-                    f"{getattr(source, 'name', source)} is sliced along; a "
-                    "window that moves with the grid is not built",
-                    not_built=True,
-                )
-            # Raises unless the slice starts and ends on the tiles.
-            self.moving_guards(window, tile)
-            return tuple(offsets), self.tile_of(window, tile), tuple(steps)
+            raise CannotFuse(
+                f"a tile of {tile.sizes[axis]} cuts the dim "
+                f"{getattr(source, 'name', source)} is sliced along; a "
+                "window that moves with the grid is not built",
+                not_built=True,
+            )
         offsets[dim] = window_start(window, self.kernel.shapes[source][dim])
         return tuple(offsets), self.tile_of(window, tile), tuple(steps)
-
-    def moving_guards(self, value, tile):
-        """On which grid steps is ``value``, a value of the run a slice of
-        a computed value cuts (``_run_entries``), held in a tile?  On
-        those whose tile lies inside the slice when the tile cuts the
-        sliced dim (``moving_window``); ``()`` when it holds the dim whole
-        or ``value`` is no such run.
-
-        Raises:
-            CannotFuse: The tile cuts the sliced dim and the slice does not
-                start and end on its tiles: a step whose tile holds a part
-                of the slice reads no whole tile, which is not built.
-        """
-        axis, _, window = self._run_entries().get(value, (None, None, None))
-        if window is None or tile.count(entry_axis(axis)) == 1:
-            return ()
-        source = window.args[0]
-        moving = self.moving_window(window, source, tile)
-        if moving is None or moving[2] is None or moving[3] is not None:
-            raise CannotFuse(
-                f"a tile of {tile.sizes[entry_axis(axis)]} cuts the dim "
-                f"{source.name} is sliced along, and {window.name} does not "
-                "start and end on its tiles; reading a window that moves "
-                "with the grid from a part of a tile is not built",
-                not_built=True,
-            )
-        if moving[1]:
-            # The run's values would take their tiles from the slice's
-            # start on, a grid index shifted back by it.
-            raise CannotFuse(
-                f"{window.name} starts {moving[1]} into {source.name}; "
-                "reading a window that moves with the grid from past its "
-                "first tile is not built",
-                not_built=True,
-            )
-        return moving[2]
-
-    def _guard_moving_reads(self, drafts, tile):
-        """Have each of ``drafts`` that computes on a run a slice of a
-        computed value cuts, which the tile cuts (``moving_guards``), run
-        on the steps whose tile lies inside the slice alone: it reads,
-        computes or writes a value of the run.
-
-        Raises:
-            CannotFuse: A pass touches values of runs held on different
-                steps, or a value of the run's axis that is no run, which
-                every step holds: such a pass is not built.
-        """
-        if not self.reads_moving_windows:
-            return
-        runs = self._run_entries()
-        for draft in drafts:
-            touched = [
-                step.source if isinstance(step, Call) else step
-                for step in draft.steps
-            ]
-            touched += draft.reads
-            touched += [value for pair in draft.writes for value in pair]
-            touched = [
-                value
-                for value in dict.fromkeys(touched)
-                if isinstance(value, Node) and value in self.axes
-            ]
-            found = {self.moving_guards(value, tile) for value in touched}
-            found.discard(())
-            if not found:
-                continue
-            if len(found) > 1:
-                raise CannotFuse(
-                    "a pass reads runs that move with the grid on different "
-                    "steps; such a pass is not built",
-                    not_built=True,
-                )
-            (guards,) = found
-            moving = {entry_axis(runs[v][0]) for v in touched if v in runs}
-            for value in touched:
-                if value in runs:
-                    continue
-                if any(
-                    entry is not None and entry_axis(entry) in moving
-                    for entry in self.axes[value] or ()
-                ):
-                    raise CannotFuse(
-                        f"a pass computes on a run that moves with the grid "
-                        f"and on {value.name}, which every step holds; such a "
-                        "pass is not built",
-                        not_built=True,
-                    )
-            draft.guards = tuple(draft.guards) + tuple(
-                guard for guard in guards if guard not in draft.guards
-            )
 
     def _kept_tile(self, value, tile):
         """``(shape, dtype, stored dtype)`` of the tile a kept ``value``
@@ -2663,8 +2408,8 @@ class PoolPassPlanner(PassPlanner):
         )
 
     def pool_limits(self, multiples):
-        """A windowed pool is cut along every dim, channels first; an
-        adaptive one along batch and channels; any other is one tile.
+        """A windowed pool is cut along every dim, an adaptive one along
+        batch and channels; any other is one tile.
 
         Args:
             multiples: Per dim of ``extents``, the multiple a tile holds.
@@ -2672,16 +2417,9 @@ class PoolPassPlanner(PassPlanner):
         batch, out_h, out_w, channels = self.extents
         name = op_name(self.pool)
         if name in _WINDOWED_POOLS:
-            return GridLimits(
-                self.extents, tuple(multiples), (None,), (3, 0, 1, 2)
-            )
+            return GridLimits(self.extents, tuple(multiples))
         if "adaptive" in name:
-            return GridLimits(
-                (batch, channels),
-                (multiples[0], multiples[3]),
-                (None,),
-                (1, 0),
-            )
+            return GridLimits((batch, channels), (multiples[0], multiples[3]))
         return GridLimits(self.extents, tuple(multiples), (0,))
 
     def tile(self, tiling):

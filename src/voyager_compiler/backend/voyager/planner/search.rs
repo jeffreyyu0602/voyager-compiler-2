@@ -7,10 +7,10 @@ use super::{ways, Bench, Way};
 use crate::cost::{Layout, Phase, Timed, Traffic};
 use crate::hardware::Hardware;
 use crate::plan::{
-    BufferId, Condition, Cost, Few, Held, Loops, Mapping, Pass, Plan, Refusal, Steps, Test, Tile,
-    Units,
+    BufferId, Condition, Cost, Few, Held, Loops, Mapping, Pass, Plan, Steps, Test, Tile, Units,
 };
 use crate::program::{Kernel, Program};
+use crate::refusal::Refusal;
 use pyo3::prelude::*;
 
 /// What a caller asks for beside the kernel.
@@ -75,12 +75,8 @@ pub fn solve(
         None if ways[0].is_mapped() => search.array_tiles()?,
         None => search.grid_tiles(None)?,
     };
-    let best = found.map(|(tiling, choice)| (choice.way, search.build(&tiling, &choice)));
     let refused = search.refused;
-    let winner = match best {
-        Some((way, plan)) => Some((ways.swap_remove(way).draft.program, plan?)),
-        None => None,
-    };
+    let winner = found.map(|choice| (ways.swap_remove(choice.way).draft.program, choice.plan));
     Ok(Answer {
         winner,
         axes,
@@ -92,16 +88,11 @@ pub fn solve(
 /// computed while a pass works on this one.
 type Doubled = u64;
 
-/// How the plan of a tile is made again.
-#[derive(Clone, Copy, Debug)]
+/// A priced plan.
 struct Choice {
     way: usize,
-    /// No run writes the tile it reads.
-    staging: bool,
-    /// With one order.
-    split: Split,
     doubled: Doubled,
-    cost: Cost,
+    plan: Plan,
 }
 
 /// The fastest plan of a tile so far.
@@ -124,11 +115,11 @@ impl Best {
     fn limit(&self, rank: (usize, usize)) -> i64 {
         match &self.choice {
             None => self.limit,
-            Some(choice) => choice.cost.cycles - i64::from(rank >= self.rank),
+            Some(choice) => choice.plan.cost.cycles - i64::from(rank >= self.rank),
         }
     }
     fn take(&mut self, choice: Choice, rank: (usize, usize)) {
-        if choice.cost.cycles <= self.limit(rank) {
+        if choice.plan.cost.cycles <= self.limit(rank) {
             (self.rank, self.choice) = (rank, Some(choice));
         }
     }
@@ -168,22 +159,20 @@ impl Search<'_> {
     /// The best of some plans: of those that take little more than the fastest
     /// the one that moves the fewest bytes, of these the fastest, then the
     /// first.
-    fn best<'a, T>(&self, found: &'a [(T, Choice)]) -> Option<&'a (T, Choice)> {
-        let fastest = found.iter().map(|(_, choice)| choice.cost.cycles).min()?;
-        let limit = self.slowest(fastest);
-        let close = found.iter().filter(|(_, c)| c.cost.cycles <= limit);
-        close.min_by_key(|(_, choice)| match self.tolerance {
-            Some(_) => (choice.cost.dram_bytes, choice.cost.cycles),
-            None => (choice.cost.cycles, 0),
-        })
+    fn best(&self, found: &[Choice]) -> Option<usize> {
+        let costs = || found.iter().map(|choice| choice.plan.cost).enumerate();
+        let limit = self.slowest(costs().map(|(_, cost)| cost.cycles).min()?);
+        let close = costs().filter(|(_, cost)| cost.cycles <= limit);
+        let best = close.min_by_key(|(_, cost)| match self.tolerance {
+            Some(_) => (cost.dram_bytes, cost.cycles),
+            None => (cost.cycles, 0),
+        });
+        best.map(|(at, _)| at)
     }
 
     /// The best plan of the first try that has any. Of the tiles listed only
     /// the `pinned` one, if a caller asks for it.
-    fn grid_tiles(
-        &mut self,
-        pinned: Option<&Vec<i64>>,
-    ) -> Result<Option<(Tiling, Choice)>, Refusal> {
+    fn grid_tiles(&mut self, pinned: Option<&Vec<i64>>) -> Result<Option<Choice>, Refusal> {
         let way = &self.ways[0];
         let axes = &way.limits.axes;
         let asked = |tile: &[i64]| {
@@ -199,20 +188,20 @@ impl Search<'_> {
                 for tiling in way.tilings_of(&sizes)? {
                     let limit = self.slowest(fastest);
                     if let Some(choice) = self.plan(&tiling, &[Split::WHOLE], limit) {
-                        fastest = fastest.min(choice.cost.cycles);
-                        found.push((tiling, choice));
+                        fastest = fastest.min(choice.plan.cost.cycles);
+                        found.push(choice);
                     }
                 }
             }
             if let Some(best) = self.best(&found) {
-                return Ok(Some(*best));
+                return Ok(Some(found.swap_remove(best)));
             }
         }
         Ok(None)
     }
 
     /// The plan of the one mapping a caller asks for.
-    fn mapped(&mut self, mapping: Mapping) -> Result<Option<(Tiling, Choice)>, Refusal> {
+    fn mapped(&mut self, mapping: Mapping) -> Result<Option<Choice>, Refusal> {
         let way = &self.ways[0];
         let Some(matrix) = &way.matrix else {
             return Err(Refusal::invalid("a mapping of a kernel without a product"));
@@ -225,8 +214,7 @@ impl Search<'_> {
             let is_own = |split: &Split| whole.map(|whole| whole.split(split)) == Some(mapping);
             let mut one_by_one = splits.iter().flat_map(Split::one_by_one);
             if let Some(split) = one_by_one.find(is_own) {
-                let choice = self.plan(&tiling, &[split], i64::MAX);
-                return Ok(choice.map(|choice| (tiling, choice)));
+                return Ok(self.plan(&tiling, &[split], i64::MAX));
             }
         }
         Err(Refusal::invalid("a mapping no tile of the kernel has"))
@@ -234,7 +222,7 @@ impl Search<'_> {
 
     /// The best plan of the tiles the array runs. Splits are tried only of a
     /// tile that may still win, those with the lowest bounds first.
-    fn array_tiles(&mut self) -> Result<Option<(Tiling, Choice)>, Refusal> {
+    fn array_tiles(&mut self) -> Result<Option<Choice>, Refusal> {
         let ways = self.ways;
         let way = &ways[0];
         let Some(matrix) = &way.matrix else {
@@ -243,10 +231,10 @@ impl Search<'_> {
         let mut bounds = self.bounds(way, matrix)?;
         bounds.sort_by_key(|bound| (bound.cycles, bound.dram_bytes));
         let within = 1. + self.tolerance.unwrap_or(0.);
-        let mut found: Vec<(Tiling, Choice)> = vec![];
+        let mut found: Vec<Choice> = vec![];
         let mut fastest = i64::MAX;
         loop {
-            let chosen = self.best(&found).map(|(_, choice)| choice.cost);
+            let chosen = self.best(&found).map(|best| found[best].plan.cost);
             let may_win = |bound: &Bound| {
                 let Some(chosen) = chosen else { return true };
                 let cycles = bound.cycles as f64;
@@ -263,11 +251,11 @@ impl Search<'_> {
             let splits = matrix.splits(&way.draft, &next.tiling.tile, self.hardware);
             let splits: Vec<_> = splits.collect();
             if let Some(choice) = self.plan(&next.tiling, &splits, limit) {
-                fastest = fastest.min(choice.cost.cycles);
-                found.push((next.tiling, choice));
+                fastest = fastest.min(choice.plan.cost.cycles);
+                found.push(choice);
             }
         }
-        Ok(self.best(&found).copied())
+        Ok(self.best(&found).map(|best| found.swap_remove(best)))
     }
 
     /// The tiles of a product the array may run, each with its bound.
@@ -389,31 +377,16 @@ impl Search<'_> {
         };
         Ok(Trial {
             way,
-            staging,
             whole: plan.mapping,
             tried: vec![(slots.copied, traffic, Timed::default())],
             slots,
             layout,
             copies,
             orders: vec![],
-            always_fits: None,
             fewer: vec![],
             plan,
             hardware,
         })
-    }
-
-    /// Makes a plan again.
-    fn build(&mut self, tiling: &Tiling, choice: &Choice) -> Result<Plan, Refusal> {
-        if self.ways[0].is_mapped() {
-            // A way that has no room for this split is counted once more.
-            self.plan(tiling, &[choice.split], 0);
-        }
-        let mut trial = self.trial(choice.way, tiling, choice.staging)?;
-        let mut best = Best::below(i64::MAX);
-        trial.map(0, &choice.split, &best);
-        trial.price(choice.doubled, 0, &mut best)?;
-        Ok(std::mem::take(&mut self.trial))
     }
 }
 
@@ -486,9 +459,7 @@ impl Slots {
         }
         Ok(slots)
     }
-}
 
-impl Slots {
     /// With one for each tile that can do with one.
     fn least(&self) -> Doubled {
         let spare = self.spare.iter();
@@ -572,7 +543,6 @@ fn next_choice(chosen: &mut [usize], count: usize) -> bool {
 struct Order {
     /// Its place among the orders of the split.
     at: usize,
-    split: Split,
     mapping: Option<Mapping>,
     /// The fewest cycles the array or the DMA works.
     least: i64,
@@ -589,7 +559,6 @@ impl Order {
 /// The plan of a tile in one way, with what all its placements share.
 struct Trial<'a> {
     way: usize,
-    staging: bool,
     slots: Slots,
     layout: Layout,
     /// The least its copies cost: with fewer slots some tiles load again.
@@ -600,8 +569,6 @@ struct Trial<'a> {
     whole: Option<Mapping>,
     /// Those of the split at hand that may win.
     orders: Vec<Order>,
-    /// Whether the tiles fit with the fewest slots under every split.
-    always_fits: Option<bool>,
     /// The slots that may fit, by how many tiles gave one up.
     fewer: Vec<Vec<Doubled>>,
     plan: &'a mut Plan,
@@ -620,7 +587,8 @@ impl Trial<'_> {
 
     fn place_split(&mut self, at: usize, split: &Split, best: &mut Best) -> Result<bool, Refusal> {
         self.map(at, split, best);
-        if !self.may_win(at, best) && self.always_fits() {
+        // Who asks for the refusals has no plan.
+        if !self.may_win(at, best) {
             return Ok(true);
         }
         let (copied, handed) = (self.slots.copied, self.slots.handed);
@@ -633,11 +601,9 @@ impl Trial<'_> {
             return Ok(fits);
         }
         // The fewest tiles that make room give up their second slot.
-        if !self.always_fits() {
-            set_slots(self.plan, self.slots.least());
-            if !self.layout.place(self.plan, self.hardware) {
-                return Ok(false);
-            }
+        set_slots(self.plan, self.slots.least());
+        if !self.layout.place(self.plan, self.hardware) {
+            return Ok(false);
         }
         // A tile of the grid then tries the other slots on top of the fastest.
         let handed = if self.whole.is_some() { 0 } else { handed };
@@ -656,8 +622,9 @@ impl Trial<'_> {
             }
         }
         if let Some(choice) = single.choice {
+            let doubled = choice.doubled | handed;
             best.take(choice, (at, 0));
-            self.price(choice.doubled | handed, at, best)?;
+            self.price(doubled, at, best)?;
         }
         Ok(true)
     }
@@ -665,13 +632,6 @@ impl Trial<'_> {
     /// Whether an order of the split at hand may be faster than the best.
     fn may_win(&self, at: usize, best: &Best) -> bool {
         self.orders.iter().any(|order| order.may_win(at, best))
-    }
-
-    fn always_fits(&mut self) -> bool {
-        *self.always_fits.get_or_insert_with(|| {
-            set_slots(self.plan, self.slots.least());
-            self.layout.always_fits(self.plan, self.hardware)
-        })
     }
 
     /// The slots that may fit when so many tiles give up their second one.
@@ -706,7 +666,6 @@ impl Trial<'_> {
             }
             let order = Order {
                 at: order,
-                split,
                 mapping,
                 least: self
                     .layout
@@ -743,10 +702,9 @@ impl Trial<'_> {
             return Ok(false);
         }
         self.count_phases();
-        if !self.may_win(at, best) && self.always_fits() {
+        if !self.may_win(at, best) {
             return Ok(true);
         }
-        set_slots(self.plan, doubled);
         if !self.layout.place(self.plan, self.hardware) {
             return Ok(false);
         }
@@ -775,10 +733,8 @@ impl Trial<'_> {
             if layout.price(plan, self.hardware, traffic, timed, array, limit) {
                 let choice = Choice {
                     way: self.way,
-                    staging: self.staging,
-                    split: order.split,
                     doubled,
-                    cost: self.plan.cost,
+                    plan: self.plan.clone(),
                 };
                 best.take(choice, rank);
             }

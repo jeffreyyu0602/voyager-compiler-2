@@ -5,8 +5,8 @@ The vector pipeline has an add, a subtract, a multiply, a divide, a negate,
 ``exp``, ``abs``, ``relu``, a square, the quantizes, the polynomial
 activations (``toolchain/Common.h``'s ``vector_unit_ops`` and ``poly_ops``),
 and a reducer with a sum and a maximum followed by a square root, a
-reciprocal and a scale; ``stages.py`` places them.  Each entry rewrites one
-op the stage table does not list into those ops, with the arithmetic of
+reciprocal and a scale; ``planner/units.rs`` places them.  Each entry
+rewrites one op it has no stage for into those ops, with the arithmetic of
 ATen's own CPU kernel in the same order, so the result is the op's within
 rounding of the intermediates, for every input, infinities included.  An
 entry returns ``None`` for an instance it cannot rewrite so (a nonzero

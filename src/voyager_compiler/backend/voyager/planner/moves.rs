@@ -5,8 +5,9 @@
 use super::rewrites::{Draft, Piece};
 use super::units::tuple;
 use super::Way;
-use crate::plan::{Dim, Dims, Few, Moves, Order, Pad, Plan, Refusal, Start, Tile, Window};
+use crate::plan::{Dim, Dims, Few, Moves, Order, Pad, Plan, Start, Tile, Window};
 use crate::program::{OpId, OpKind, Pool, Program, ValueId};
+use crate::refusal::Refusal;
 
 /// Elements of one dim of a source: `length` of them, `step` apart. A step of
 /// 0 repeats one element.
@@ -81,83 +82,6 @@ pub fn regroup(parts: &Parts, shape: &[i64]) -> Option<Parts> {
     Some(dims)
 }
 
-/// What an op that computes nothing does. Zero pads and slices of everything
-/// are moves here and views too.
-impl Program {
-    pub fn shape(&self, value: ValueId) -> &[i64] {
-        &self.values[value].shape
-    }
-    /// The operand an op works on, which its first argument names.
-    pub fn source(&self, op: OpId) -> Option<ValueId> {
-        self[op].operands().next()
-    }
-    fn resized(&self, op: OpId) -> bool {
-        let shape = |v| self.shape(v);
-        self.source(op).map(shape) != self[op].results.first().map(|&v| shape(v))
-    }
-    pub fn moves_data(&self, op: OpId) -> bool {
-        match &self[op].kind {
-            OpKind::Slice { .. } | OpKind::Pad { .. } => true,
-            OpKind::Permute { order } => self
-                .source(op)
-                .is_some_and(|source| reorders(order, self.shape(source))),
-            _ => false,
-        }
-    }
-    pub fn is_view(&self, op: OpId) -> bool {
-        match &self[op].kind {
-            OpKind::View => true,
-            OpKind::Clone { contiguous } => *contiguous,
-            OpKind::Permute { .. } => !self.moves_data(op),
-            OpKind::Select { dim } => self
-                .source(op)
-                .is_some_and(|source| self.shape(source)[*dim] == 1),
-            OpKind::Slice { .. } | OpKind::Expand => !self.resized(op),
-            OpKind::Pad { before, after, .. } => before.iter().chain(after).all(|&n| n == 0),
-            OpKind::Cast => self.source(op).is_some_and(|source| {
-                let result = &self.values[self[op].results[0]];
-                self.values[source].computed_as == result.computed_as
-            }),
-            _ => false,
-        }
-    }
-    pub fn is_broadcast(&self, op: OpId) -> bool {
-        matches!(self[op].kind, OpKind::Expand | OpKind::Repeat) && !self.is_view(op)
-    }
-    /// The dims a reduction reduces, and whether it keeps them with one
-    /// element. An average pool to one element is one too, but for the pool
-    /// that opens a kernel.
-    pub fn reduces(&self, op: OpId) -> Option<(Vec<usize>, bool)> {
-        match &self[op].kind {
-            OpKind::Reduce { dims, keep, .. } => Some((dims.clone(), *keep)),
-            OpKind::Pool(pool) if pool.adaptive && !pool.max && self.order.first() != Some(&op) => {
-                let rows = if pool.channels_last { 1 } else { 2 };
-                let shape = self.shape(self[op].results[0]);
-                let one = shape[rows..rows + 2] == [1, 1];
-                one.then(|| (vec![rows, rows + 1], true))
-            }
-            _ => None,
-        }
-    }
-    fn is_permute(&self, op: OpId) -> bool {
-        matches!(self[op].kind, OpKind::Permute { .. })
-    }
-    /// A view that only adds or drops dims of one element.
-    pub fn is_unit_view(&self, op: OpId) -> bool {
-        let long = |v| self.shape(v).iter().filter(|&&n| n > 1);
-        self.is_view(op)
-            && self
-                .source(op)
-                .is_some_and(|source| long(source).eq(long(self[op].results[0])))
-    }
-}
-
-/// Whether a permute changes the order of the dims longer than one.
-pub fn reorders(order: &[usize], shape: &[i64]) -> bool {
-    let long = order.iter().filter(|&&dim| shape[dim] > 1);
-    !long.is_sorted()
-}
-
 /// One step of a chain: an op, or the ops that repeat each element of a dim.
 #[derive(Clone, Debug)]
 pub struct Step {
@@ -189,17 +113,12 @@ pub struct Load {
     pub moves: Combined,
 }
 
-/// Several moves as one copy: it views the input, takes a window of it,
-/// permutes, repeats, pads, and names the result regrouped.
+/// Several moves as one copy, and what it lands beside that.
 #[derive(Clone, Debug, Default)]
 pub struct Combined {
-    /// The input with the dims cut that a view splits, when one does.
-    pub seen_as: Option<Dims>,
-    /// Per dim of the input as seen: start, count and step.
-    pub window: Option<Few<(i64, i64, i64)>>,
+    pub copy: Moves,
     pub order: Order,
     pub repeat: Dims,
-    pub pad: Option<Pad>,
     /// The landed dims each dim of the value is made of, when it is another
     /// shape.
     pub pieces: Option<Parts>,
@@ -750,25 +669,31 @@ impl Composer {
             };
             dim.iter().filter_map(piece).collect()
         });
-        let window = input()
-            .any(windowed)
-            .then(|| Few::collect(input().map(|dim| (dim.start, dim.count, dim.step))));
+        let mut copy = Moves::default();
+        if self.cut {
+            copy.seen_as = Some(Dims::collect(input().map(|dim| dim.length))?);
+        }
+        if input().any(windowed) {
+            copy.window = Some(Window {
+                start: Few::collect(input().map(|dim| Start {
+                    at: dim.start,
+                    moves: None,
+                }))?,
+                count: Few::collect(input().map(|dim| dim.count))?,
+                step: Few::collect(input().map(|dim| dim.step))?,
+            });
+        }
+        if let Some(fill) = self.fill {
+            copy.pad = Some(Pad {
+                before: Dims::collect(lands().map(|dim| dim.before))?,
+                bounds: Dims::collect(lands().map(|dim| dim.count))?,
+                fill,
+            });
+        }
         Ok(Combined {
-            seen_as: match self.cut {
-                true => Some(Dims::collect(input().map(|dim| dim.length))?),
-                false => None,
-            },
-            window: window.transpose()?,
+            copy,
             order: Order::collect(landed.iter().filter_map(|&dim| seen(dim)))?,
             repeat: Dims::collect(lands().map(|dim| dim.repeat))?,
-            pad: match self.fill {
-                Some(fill) => Some(Pad {
-                    before: Dims::collect(lands().map(|dim| dim.before))?,
-                    bounds: Dims::collect(lands().map(|dim| dim.count))?,
-                    fill,
-                }),
-                None => None,
-            },
             pieces: (!straight).then(|| pieces.collect()),
         })
     }
@@ -876,7 +801,7 @@ impl Load {
     }
     /// Whether a tile holds a part of a dim that the copy pads.
     pub fn cuts_padding(&self, program: &Program, tile: &Tile) -> bool {
-        let Some(pad) = &self.moves.pad else {
+        let Some(pad) = &self.moves.copy.pad else {
             return false;
         };
         let padded = |dim: usize| {
@@ -899,22 +824,7 @@ impl Load {
         };
         let shape = way.draft.program.shape(self.value);
         let combined = &self.moves;
-        let mut moves = Moves {
-            seen_as: combined.seen_as,
-            window: match &combined.window {
-                Some(window) => Some(Window {
-                    start: Few::collect(window.iter().map(|w| Start {
-                        at: w.0,
-                        moves: None,
-                    }))?,
-                    count: Few::collect(window.iter().map(|w| w.1))?,
-                    step: Few::collect(window.iter().map(|w| w.2))?,
-                }),
-                None => None,
-            },
-            pad: combined.pad,
-            ..Moves::default()
-        };
+        let mut moves = combined.copy;
         let mut order = combined.order;
         let mut landed = *tile;
         let mut places = None;

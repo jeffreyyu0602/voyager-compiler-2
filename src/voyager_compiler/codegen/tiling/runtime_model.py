@@ -58,8 +58,6 @@ class Placement:
             sharing its banks, in the order the planner lays them out;
             ``None`` when the model imposes no grouping.
         slots: Each buffer's slot count, by its name in the pass list.
-        tier: How much extra bank sharing the tiling needed to fit, 0 for
-            none; the grid search keeps the lowest.
 
     A backend whose memory has levels the shared code does not know
     subclasses it to place buffers there too.
@@ -67,37 +65,6 @@ class Placement:
 
     groups: tuple | None = None
     slots: dict = field(default_factory=dict)
-    tier: int = 0
-
-
-@dataclass(frozen=True)
-class PassTiming:
-    """The terms of one grid step of a matrix-class op, as its cost model
-    prices them, which attention's products read: a cold pass
-    computes ``buffer_fill`` after it may start, the array then computes for
-    ``steady``, and the pass is done ``skew + drain`` after its last row
-    went in.
-
-    Attributes:
-        buffer_fill: Cycles the first L1 tile's operands take to land.
-        steady: The array's compute span of the step.
-        skew: The systolic skew after the last row into the array.
-        drain: The parked finished tile's drain after the skew; 0 when the
-            tile rides the pass.
-        parked: The finished tile is parked in an accumulator bank for the
-            vector unit to read out; else its rows leave the array on the
-            direct path, each at its last reduction step.
-        riding: The vector unit's cycles for the ops riding the step's
-            finishing pass, which the program holds the matrix pass
-            against; ``None`` when no op rides it.
-    """
-
-    buffer_fill: float
-    steady: float
-    skew: float
-    drain: float
-    parked: bool
-    riding: float | None = None
 
 
 @dataclass(frozen=True)
@@ -108,12 +75,8 @@ class Cost:
         latency: The whole op.
         dram_bytes: Its DRAM traffic, which breaks near-ties in latency;
             ``None`` when the model does not count it.
-        compute: One step of its grid, which attention charges a product
-            by: a :class:`PassTiming` when the backend models the step's
-            terms (a matrix GEMM on the array), else the step's cycles as
-            one float (a GEMV, Trainium); ``None`` when nothing reads it.
         passes: What each pass of the kernel costs in the backend's terms
-            (Voyager's ``PassTerms``), the cycles it loses to the banks it
+            (Voyager's ``Price``), the cycles it loses to the banks it
             shares with a pass beside it included; bufferization stamps
             each on the dispatch the pass becomes (``DispatchStamp``),
             whose price the reporting estimator times.  ``(key, price)``
@@ -127,7 +90,6 @@ class Cost:
 
     latency: float
     dram_bytes: float | None = None
-    compute: PassTiming | float | None = None
     passes: tuple = ()
 
 
@@ -135,18 +97,14 @@ class Cost:
 class MatrixSpace:
     """The GEMM / conv tilings the matrix search lists: each loop's extent
     split over the PE array (L0), the array's buffers (L1), the scratchpad
-    (L2) and DRAM (L3), with a loop order per level.  Its candidates are
+    (L2) and DRAM (L3), with a loop order per level.  L1 holds the kernel
+    window alone: no other loop steps there.  Its candidates are
     ``MappingPoint``s.
 
     Attributes:
         array: ``(ic_dim, oc_dim)``: how many steps of the reduction and
             of the output features the PE array unrolls.  No loop steps in
             time at L0.
-        l1_capacity: ``(input, output, weight)``: the elements of each
-            operand the array's L1 buffers hold.  An L1 tile is the kernel
-            window whole and any divisor of the scratchpad tile's other
-            loops whose operands fit them.  ``None`` when L1 holds no tile
-            of its own: every L1 blocking is then 1.
         pinned_orders: ``((loop, level, rank), ...)``: the rank a loop
             holds at a level that blocks or unrolls it, 0 the innermost, a
             negative rank counted from the outermost (-1).  The other loops
@@ -154,7 +112,6 @@ class MatrixSpace:
     """
 
     array: tuple
-    l1_capacity: tuple | None
     pinned_orders: tuple
 
 
@@ -164,12 +121,9 @@ class GridSpace:
 
     Attributes:
         lanes: The multiple a tile's innermost dim takes.
-        ranked: Price every tiling that fits; else the first that fits, in
-            the enumeration's order, wins unpriced.
     """
 
     lanes: int
-    ranked: bool
 
 
 @dataclass(frozen=True)
@@ -182,8 +136,6 @@ class GridLimits:
         whole_from: The choices of the dim from which every dim stays
             whole, tried in order until one admits a tiling; ``None``
             leaves every dim free.
-        order: The dims in the order the enumeration reduces them;
-            ``None`` for left to right.
         pinned: ``{dim: size}`` tiles held at one size, as a CSR cut for
             another kernel fixes them; ``None`` pins none.
         largest: ``{dim: size}`` the most a tile may hold along a dim, as a
@@ -193,7 +145,6 @@ class GridLimits:
     shape: tuple
     multiple_of: tuple
     whole_from: tuple = (None,)
-    order: tuple | None = None
     pinned: dict | None = None
     largest: dict | None = None
 
@@ -307,7 +258,7 @@ class TileResult:
         tiling: The winning tiling: a :class:`MappingPoint` for a GEMM /
             conv, else a :class:`GridTiling` or :class:`AttentionTiling`.
         placement: Its :class:`Placement`.
-        cost: Its :class:`Cost`; ``None`` from an unranked grid search.
+        cost: Its :class:`Cost`.
         passes: The kernel's pass list under ``tiling``, the tuple of
             ``Pass`` its ``make_passes`` gave; the builder, the memory
             planner and the reports read it from here.
@@ -319,7 +270,7 @@ class TileResult:
 
     tiling: object
     placement: Placement
-    cost: Cost | None
+    cost: Cost
     passes: tuple = ()
     grid: tuple | None = None
 
@@ -394,9 +345,8 @@ class OpModel(ABC):
             (``RuntimeModel.select_instructions``): called on a tiling, the
             kernel's pass list under it, and read for the tile it plans
             (``.tile``) and the kernel it plans for; ``fit`` and ``cost``
-            read it, and the search stamps the list the winner's placement
-            lays out (``passes``) as ``TileResult.passes``.  A flash
-            attention has none.
+            read it, and the search stamps the winner's list as
+            ``TileResult.passes``.  A flash attention has none.
         limits: The :class:`GridLimits` of an op whose space is a
             :class:`GridSpace`.
         constraint: The ``TileConstraint`` the search of an op whose space
@@ -442,13 +392,6 @@ class OpModel(ABC):
         dim: the one its planner's pass list is written against."""
         return self.make_passes.tile(tiling).grid
 
-    def passes(self, tiling, placement):
-        """The pass list ``placement``, one of ``fit``'s answers, lays out
-        under ``tiling``: the planner's (``make_passes``).  A model whose
-        ``fit`` offers placements of several pass lists of one tiling
-        answers the one each lays out."""
-        return self.make_passes(tiling)
-
     def layer(self, anchor):
         """Which matrix problem (``MatrixLayer``) does the matrix search map
         for GEMM / conv ``anchor``, when the model's own reading of it
@@ -460,10 +403,9 @@ class OpModel(ABC):
         """What can no tiling of matrix ``tiling``'s pair do better than?
 
         A pair is one scratchpad tile and DRAM loop order; its tilings
-        differ in how the tile splits between L1 and the scratchpad and in
-        the L1 / L2 loop orders.  The matrix search asks once per pair, on
-        any of its tilings, and searches the pair only when the answer
-        says one of its tilings could win.
+        differ in the L1 / L2 loop orders.  The matrix search asks once per
+        pair, on any of its tilings, and searches the pair only when the
+        answer says one of its tilings could win.
 
         Returns:
             A :class:`Cost` whose ``latency`` no tiling of the pair beats
@@ -474,36 +416,22 @@ class OpModel(ABC):
         """
         return Cost(0.0)
 
-    def prefit_pruner(self, tiling):
-        """An optional shortcut for the matrix search, prepared once for
-        the pair containing ``tiling``.
-
-        Return a predicate of (mapping, latency limit) for that pair or
-        ``None`` to fit normally. True guarantees the mapping would fit,
-        price strictly above the limit and record no refusals. The search
-        counts it as priced and may still try other orders of its blocking.
-        """
-        return None
-
     @abstractmethod
     def fit(self, tiling):
         """The :class:`Placement` ``tiling`` takes on chip, or ``None`` when
-        it does not fit.  A matrix op may answer a tuple of the placements
-        the tiling can take instead; the matrix search prices each and keeps
-        the cheapest, the earliest on a tie.
+        it does not fit.
 
-        The search asks for a matrix op's fit at most once per blocking.
-        It shares that answer across L1 and L2 loop orders, starting with
-        the first order that survives ``prefit_pruner``. The fit may read
-        the blockings and DRAM loop order only.
+        The search asks for a matrix op's fit once per scratchpad tile and
+        DRAM loop order and shares that answer across L1 and L2 loop orders:
+        the fit may read the blockings and DRAM loop order only.
         """
 
     @abstractmethod
     def cost(self, tiling, placement, bound=math.inf):
-        """The :class:`Cost` of ``tiling`` laid out as ``placement``, one of
-        the placements ``fit`` gave.  ``bound`` is a latency above which the
-        caller needs no exact price: a model may then return any latency
-        above ``bound`` that is no more than the exact one.
+        """The :class:`Cost` of ``tiling`` laid out as ``placement``,
+        ``fit``'s answer.  ``bound`` is a latency above which the caller
+        needs no exact price: a model may then return any latency above
+        ``bound`` that is no more than the exact one.
 
         Raises:
             CannotFuse: The model cannot price this tiling (not built): a
@@ -600,12 +528,6 @@ class RuntimeModel(ABC):
                 that joins a ``cat`` in place prices only the pieces no
                 kernel stores (``stored_pieces``).
         """
-
-    def internal_passes(self, kernel_pass):
-        """How many hardware passes the target's toolchain runs for
-        ``kernel_pass``, one pass of a kernel's list: 1 unless the backend
-        expands an op of it (a softmax, a norm) into several."""
-        return 1
 
     def stores_permutation(self, permutation):
         """Whether this target's DMA store writes a computed tile through

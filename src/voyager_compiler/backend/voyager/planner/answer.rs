@@ -5,9 +5,10 @@ use super::rewrites::{name_of, Names};
 use super::Answer;
 use crate::plan::{
     BufferId, Dims, DmaCopy, Held, Mapping, Moves, Operand, PartCopy, Pass, PassOp, Placed, Plan,
-    Price, ProductUnit, Refusal, Steps, Tile, TileOp, Window,
+    Price, ProductUnit, Steps, Tile, TileOp, Window,
 };
 use crate::program::{Arg, Args, Dtype, OpId, OpKind, Pool, Program, Reduction, ValueId};
+use crate::refusal::Refusal;
 use pyo3::prelude::*;
 
 /// The answer to a search: its best plan, or why the kernel or its tiles have
@@ -107,7 +108,6 @@ struct BufferData {
     tile: Tile,
     slots: i64,
     group: usize,
-    twin_of: Option<String>,
     load: Option<CopyData>,
     store: Option<CopyData>,
 }
@@ -176,14 +176,6 @@ impl Handover {
             tile: buffer.tile,
             slots: buffer.slots,
             group: buffer.bank_group,
-            // Its name before its rows were lengthened, which its store keeps.
-            twin_of: buffer.twin_of.map(|id| {
-                let mut name = plan.buffers[id].name;
-                if name.suffix == Some("rows") {
-                    name.suffix = None;
-                }
-                name.text(program)
-            }),
             load: buffer.load.as_ref().map(copied),
             store: buffer.store.as_ref().map(copied),
         });

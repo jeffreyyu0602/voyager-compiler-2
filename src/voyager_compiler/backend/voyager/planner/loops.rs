@@ -3,8 +3,9 @@
 use super::moves::{parts_of, regroup, spread, stretched, Load, Part, Parts};
 use super::rewrites::Draft;
 use crate::hardware::{gcd, lcm};
-use crate::plan::{Condition, Dim, Dims, Few, Loop, Loops, Plan, Refusal, Steps, Test, Tile};
+use crate::plan::{Condition, Dim, Dims, Few, Loop, Loops, Plan, Steps, Test, Tile};
 use crate::program::{OpId, OpKind, Pool, Program, Reduction, ValueId};
+use crate::refusal::Refusal;
 
 /// What one dim of a value follows.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1134,26 +1135,20 @@ impl Limits {
         for (place, &axis) in self.axes.iter().enumerate() {
             let length = lengths[axis];
             let whole = whole_from.is_some_and(|first| place >= first);
-            let mut sizes: Vec<i64> = match whole {
-                true => vec![],
-                false => (1..=length)
-                    .rev()
-                    .filter(|size| length % size == 0 && size % self.multiples[axis] == 0)
-                    .collect(),
-            };
-            if sizes.is_empty() {
-                sizes.push(length);
+            let fits = |size: &i64| length % size == 0 && size % self.multiples[axis] == 0;
+            let mut sizes: Vec<i64> = vec![length];
+            if !whole && (1..=length).any(|size| fits(&size)) {
+                sizes = (1..=length).rev().filter(fits).collect();
             }
             sizes.retain(|&size| size <= self.largest[axis]);
-            let cut = |tile: Vec<i64>| {
-                let sized = move |&size: &i64| {
-                    let mut tile = tile.clone();
-                    tile[axis] = size;
-                    tile
-                };
-                sizes.iter().map(sized).collect::<Vec<_>>()
+            let cut = |tile: &Vec<i64>| {
+                let mut cuts = vec![tile.clone(); sizes.len()];
+                for (cut, &size) in cuts.iter_mut().zip(&sizes) {
+                    cut[axis] = size;
+                }
+                cuts
             };
-            tiles = tiles.into_iter().flat_map(cut).collect();
+            tiles = tiles.iter().flat_map(cut).collect();
         }
         tiles
     }
@@ -1354,7 +1349,7 @@ impl Space {
         let mut multiples: Vec<i64> = whole.collect();
         let padded = |value| {
             let mut loads = loads.iter().filter(|load| load.input == value);
-            loads.any(|load| load.moves.pad.is_some())
+            loads.any(|load| load.moves.copy.pad.is_some())
         };
         // What a window slides over is longer than the loop.
         let slides = |place: usize, op: OpId| match program[op].kind {
@@ -1366,7 +1361,7 @@ impl Space {
         let slid = window.and_then(|(_, op)| program.source(op));
         let mut slid: Vec<ValueId> = slid.into_iter().collect();
         for &op in program.order.iter().rev() {
-            // Python does not look through an op with several results.
+            // An op with several results is not looked through.
             if matches!(program[op].results[..], [one] if slid.contains(&one)) {
                 slid.extend(program[op].operands());
             }

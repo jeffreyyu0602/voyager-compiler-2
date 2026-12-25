@@ -34,12 +34,6 @@ from voyager_compiler.codegen.tiling.runtime_model import (
 )
 from voyager_compiler.ops import is_conv2d
 
-# The L3 loops each operand's tile spans.  A tile advances only when one of
-# them turns, so an operand whose every entry is a single L3 step reads one
-# tile for the whole sweep.
-INPUT_DIMS = (Loop.OX, Loop.OY, Loop.IC, Loop.ON)
-WEIGHT_DIMS = (Loop.OC, Loop.IC, Loop.FX, Loop.FY)
-
 # The non-reduction L3 loops a builder's grid may permute, outermost to
 # innermost, in the order it emits when nothing says otherwise.  The reduction
 # is always innermost (the kernels accumulate in place) and the gemm batch dims
@@ -188,9 +182,8 @@ def store_guards(spec, guards, grid):
     """
     stepped = _stepped_dims(spec, grid)
     # A guard on a grid dim each of whose steps the tile takes a block of
-    # its own along (a pass reading a slice the tile cuts,
-    # ``PassPlanner.moving_window``): each such step writes its tile whole,
-    # and the store holds to the guard's steps.
+    # its own along: each such step writes its tile whole, and the store
+    # holds to the guard's steps.
     each_step = _one_block_per_step_dims(spec, grid)
     own = tuple(
         guard

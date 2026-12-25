@@ -1,8 +1,7 @@
 //! Step 1: a kernel on a private copy of its program, with its moves put where
 //! the copies between DRAM and the chip can do them.
-use super::moves::reorders;
-use crate::plan::Refusal;
 use crate::program::*;
+use crate::refusal::Refusal;
 use std::collections::{HashMap, HashSet};
 
 /// A kernel as one way of planning it sees it.
@@ -1039,7 +1038,7 @@ impl Draft {
             let behind = self.program.maker(value);
             let place = behind.map_or(0, |op| self.program.place(op) + 1);
             value = self.view(place, value, shape);
-            // Python stores through such a view in the dtype it computes in.
+            // A store through such a view takes the dtype it computes in.
             let made = &mut self.program.values[value];
             made.stored_as = made.computed_as;
         }

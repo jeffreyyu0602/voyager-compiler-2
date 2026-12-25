@@ -442,10 +442,7 @@ def compile(
     # Building the text walks every kernel, so skip it unless it is logged.
     if logger.isEnabledFor(logging.DEBUG):
         logger.debug("Kernel groups:\n%s", groups_text(fusion))
-        logger.debug(
-            "Kernel passes:\n%s",
-            passes_text(model, tiler.model.internal_passes),
-        )
+        logger.debug("Kernel passes:\n%s", passes_text(model))
     if check is not None:
         with timed("debug: kernel check after tiling"):
             check.after_tiling(model)

@@ -6,6 +6,7 @@ use super::sparse::{self, SparseTiles};
 use super::units::{Kind, Pipeline};
 use crate::plan::*;
 use crate::program::{OpId, OpKind, ValueId};
+use crate::refusal::Refusal;
 
 /// The runs of the rounds behind the first.
 #[derive(Clone, Copy, Debug)]

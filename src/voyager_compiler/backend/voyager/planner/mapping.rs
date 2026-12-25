@@ -4,8 +4,9 @@ use super::loops::Tiling;
 use super::matrix::{permutations, Matrix, CHANNELS, COLUMNS, FEATURES, ROWS};
 use super::rewrites::Draft;
 use crate::hardware::Hardware;
-use crate::plan::{Dims, Loop, Mapping, Refusal};
+use crate::plan::{Dims, Loop, Mapping};
 use crate::program::OpKind;
+use crate::refusal::Refusal;
 use std::sync::LazyLock;
 
 /// The loops of a mapping: the window's columns and rows, those of the result

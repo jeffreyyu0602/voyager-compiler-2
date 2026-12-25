@@ -1,4 +1,6 @@
-//! Python owns the FX graphs. The native code owns search, timing and audit state.
+//! What Python calls of the Voyager backend: it hands over each kernel and
+//! later the bufferized program, and keeps the FX graphs. The search, the
+//! prices, and all that is written of a program are made here.
 use crate::planner::units::{matrix_unit, vector_unit, MatrixOp, Unit, VectorOp};
 use crate::program::{Attention, Program};
 use pyo3::exceptions::PyValueError;
@@ -12,6 +14,7 @@ mod memory;
 mod plan;
 mod planner;
 mod program;
+mod refusal;
 mod report;
 mod sync;
 mod verify;
@@ -94,7 +97,8 @@ impl VoyagerBackend {
 struct Artifacts {
     dram_bytes: i64,
     scratchpad_bytes: i64,
-    allocations: std::collections::BTreeMap<String, (i64, i64, Option<i64>)>,
+    /// Where the tensors of the program lie in DRAM: first byte and end.
+    allocations: std::collections::BTreeMap<String, (i64, i64)>,
     model: Vec<u8>,
     schedule: Option<report::Summary>,
 }
@@ -163,15 +167,8 @@ fn compile(
         .map_err(|e| e.to_string())?;
     let allocations = graph.regions[0]
         .iter()
-        .filter_map(|&i| {
-            let n = &graph.nodes[i];
-            graph.memory[i].map(|m| {
-                (
-                    n.name.clone(),
-                    (m.start, m.end, (n.depth() > 0).then_some(m.stride)),
-                )
-            })
-        })
+        .filter(|&&i| graph.nodes[i].space != "Scratchpad")
+        .filter_map(|&i| graph.memory[i].map(|m| (graph.nodes[i].name.clone(), (m.start, m.end))))
         .collect();
     Ok(Artifacts {
         schedule: result,

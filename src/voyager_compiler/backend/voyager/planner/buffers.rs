@@ -10,6 +10,7 @@ use super::units::tuple;
 use super::Way;
 use crate::plan::*;
 use crate::program::{OpId, OpKind, Source, ValueId};
+use crate::refusal::Refusal;
 
 /// When a value needs its tile: from a run, or from the copies in front of
 /// them all, to a run.
@@ -99,18 +100,10 @@ impl<'a> Keeper<'a> {
         &self.runs.runs[self.runs.done[place]]
     }
     fn source(&self, value: ValueId) -> ValueId {
-        let program = &self.way.draft.program;
-        let source = program.maker(value).and_then(|op| program.source(op));
-        source.unwrap_or(value)
+        self.links.sources[value]
     }
-    /// The value whose tile holds another, below its views and slices.
-    fn holder(&self, mut kept: Kept) -> Kept {
-        while kept < self.tiles.len()
-            && (self.runs.renames[kept].is_some() || self.links.cuts[kept].is_some())
-        {
-            kept = self.source(kept);
-        }
-        kept
+    fn holder(&self, kept: Kept) -> Kept {
+        self.runs.holder(self.links, kept)
     }
 
     /// Gives every value a tile, and the tiles their copies.
@@ -132,7 +125,7 @@ impl<'a> Keeper<'a> {
         self.keep_inputs()?;
         self.check_windows()?;
         self.keep_results()?;
-        self.find_lives()?;
+        self.find_lives();
         for place in 0..self.runs.done.len() {
             for at in 0..self.at.pieces.len() {
                 let Pieces { op, carrier, .. } = self.at.pieces[at];
@@ -171,7 +164,6 @@ impl<'a> Keeper<'a> {
             self.buffer_of(kept).ok_or_else(missing)
         };
         self.plan.sparse = Some(Sparse {
-            rows_per_block: tiles.blocks.rows,
             entries_per_block: tiles.blocks.entries,
             blocks_per_tile: tiles.blocks.count,
             fill: tiles.fill,
@@ -257,7 +249,7 @@ impl<'a> Keeper<'a> {
             let cat = program[op].results[0];
             let first = self.at.pieces.len();
             for (place, &run) in self.runs.done.iter().enumerate() {
-                if !self.uses(run, cat) {
+                if !self.runs.uses(self.links, run, cat) {
                     continue;
                 }
                 let on = self.run(place).on;
@@ -297,12 +289,6 @@ impl<'a> Keeper<'a> {
         }
         Ok(())
     }
-    fn uses(&self, run: RunId, cat: ValueId) -> bool {
-        let run = &self.runs.runs[run];
-        run.writes.iter().any(|w| w.1 == cat)
-            || run.reads.iter().any(|&(read, _)| self.holder(read) == cat)
-    }
-
     /// The first steps of each block of a cat's pieces, and the loop that
     /// brings the next one; None when every step brings one.
     #[allow(clippy::type_complexity)]
@@ -392,7 +378,8 @@ impl<'a> Keeper<'a> {
             }
         }
         let draft = &self.way.draft;
-        // The Python planner looks at what a load lands behind the results.
+        // The first tile that cannot be made tells the refusal: an input's, a
+        // result's, then that of what a load lands.
         for &input in &draft.program.inputs {
             if self.at.lives[input].stop > 0 {
                 self.tile(input)?;
@@ -412,7 +399,8 @@ impl<'a> Keeper<'a> {
                 }
             }
         }
-        self.read_whole_inputs()
+        self.read_whole_inputs();
+        Ok(())
     }
     /// The tiles of the product's operands that are copied from this value.
     fn keep_operands(&mut self, value: ValueId) -> Result<(), Refusal> {
@@ -507,7 +495,7 @@ impl<'a> Keeper<'a> {
             let alike = |load: DmaCopy| {
                 (load.tensor, load.moves, load.on) == (copy.tensor, copy.moves, copy.on)
             };
-            // The Python planner loads twice what lands in another shape.
+            // What lands in another shape is loaded for each read of it.
             copy.moves.landed.is_none()
                 && buffer.load.is_some_and(alike)
                 && types == (typed.computed_as, typed.stored_as)
@@ -532,7 +520,7 @@ impl<'a> Keeper<'a> {
     }
 
     /// Lets the reads of an input that one tile holds whole read parts of it.
-    fn read_whole_inputs(&mut self) -> Result<(), Refusal> {
+    fn read_whole_inputs(&mut self) {
         let program = &self.way.draft.program;
         for whole in 0..self.plan.buffers.len() {
             let buffer = &self.plan.buffers[whole];
@@ -570,19 +558,13 @@ impl<'a> Keeper<'a> {
                 }
             }
         }
-        Ok(())
     }
 
     /// Whether a run or a load of a piece writes a value into its tile.
     fn is_written(&self, value: ValueId) -> bool {
         let program = &self.way.draft.program;
-        let mut writes = self
-            .runs
-            .done
-            .iter()
-            .flat_map(|&run| &self.runs.runs[run].writes);
         let mut filled = self.at.pieces.iter().map(|p| program[p.op].results[0]);
-        filled.any(|cat| cat == value) || writes.any(|w| w.1 == value)
+        filled.any(|cat| cat == value) || self.runs.is_written(value)
     }
     /// An output tile for each result that a run writes.
     fn keep_results(&mut self) -> Result<(), Refusal> {
@@ -604,7 +586,7 @@ impl<'a> Keeper<'a> {
     }
 
     /// Finds when each value that no copy brings whole needs its tile.
-    fn find_lives(&mut self) -> Result<(), Refusal> {
+    fn find_lives(&mut self) {
         let end = run_time(self.runs.done.len());
         let is_kept = |kept: Kept| self.links.loaded.get(kept) != Some(&true);
         let mut written = |kept: Kept, time: usize| {
@@ -625,7 +607,7 @@ impl<'a> Keeper<'a> {
         for place in 0..self.runs.done.len() {
             for &(read, _) in &self.run(place).reads {
                 let holder = self.holder(read);
-                // As in Python, which counts no read through a third slice.
+                // A read through a third slice does not count.
                 if is_kept(holder) && self.taken_from(read).1 <= 2 {
                     self.at.lives[holder].stop = run_time(place);
                 }
@@ -653,7 +635,6 @@ impl<'a> Keeper<'a> {
             }
             self.at.lives[kept].lives_on = self.lives_on(kept);
         }
-        Ok(())
     }
 
     /// Whether some step reads what an earlier one wrote.
@@ -676,17 +657,15 @@ impl<'a> Keeper<'a> {
 
     /// The run at a time, None for copies and at the end.
     fn run_at(&self, time: usize) -> Option<&'a Run> {
-        let mut places = 0..self.runs.done.len();
-        places
-            .find(|&place| run_time(place) == time)
-            .map(|place| self.run(place))
+        let place = time.checked_sub(run_time(0))?;
+        (place < self.runs.done.len()).then(|| self.run(place))
     }
     /// Whether a run may put what it writes over a value it reads.
     fn writes_over(&self, time: usize, old: Kept) -> bool {
         let Some(run) = self.run_at(time) else {
             return false;
         };
-        // As in Python, which does not find a slice of a slice.
+        // A slice of a slice counts as no part.
         let part = |&(read, window): &(Kept, Option<Window>)| {
             window.is_some() && self.holder(read) == old || self.taken_from(read) == (old, 1)
         };
@@ -1313,8 +1292,8 @@ impl<'a> Keeper<'a> {
                 )));
             }
             let Some(below) = self.links.cuts[source] else {
-                // The Python planner reads no second read of an input cut along
-                // two dims.
+                // A second read of an input that is cut along two dims is not
+                // built.
                 let kind = &self.way.draft.program.values[source].source;
                 if two_dims && matches!(kind, Source::SecondRead(_)) {
                     return Err(not_held());

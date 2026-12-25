@@ -86,7 +86,7 @@ class DispatchStamp:
             the backend's ``unit_of`` gives.
         price: What the kernel's search priced the pass at, in the
             backend's terms (an entry of ``Cost.passes``: Voyager's
-            ``PassTerms``), the cycles it loses to the banks it shares
+            ``Price``), the cycles it loses to the banks it shares
             with a pass beside it included; ``None`` for a backend whose
             search prices no pass.
         tiling: On a dispatch running the kernel's matrix op (a GEMM), the

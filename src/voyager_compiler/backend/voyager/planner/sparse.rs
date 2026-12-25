@@ -7,6 +7,7 @@ use super::passes::{sizes_of, Assembler, Item, Kept, Takes};
 use super::rewrites::Draft;
 use crate::plan::*;
 use crate::program::{Arg, Kernel, OpId, OpKind, SparseReader, SparseSource, ValueId};
+use crate::refusal::Refusal;
 
 /// The sparse matrix a product adds to its input.
 #[derive(Clone, Copy, Debug)]

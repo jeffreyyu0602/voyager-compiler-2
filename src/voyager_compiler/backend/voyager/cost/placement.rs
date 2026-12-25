@@ -1,6 +1,7 @@
-//! Greedy scratchpad placement, with the ordering of banks._merged.
-//! Candidate endpoints are the first buffer indices. A merge retires one
-//! index and changes only edges incident to the survivor.
+//! Greedy scratchpad placement: the two groups of buffers that share banks at
+//! the least cost are merged until all fit. A group goes by the index of its
+//! first buffer, so a merge retires one index and changes only the edges of
+//! the group that stays.
 
 use super::{Hardware, Phase};
 use crate::hardware::{ceil, tensor_alloc_bytes};
@@ -67,8 +68,9 @@ fn last_run(plan: &Plan, tile: &Tile, window: &Window) -> (i64, i64) {
     (last, run)
 }
 
-// Compare exactly like round(cycles, 6). Scaling a binary float by 1e6
-// before rounding can move it onto a tie. Integer prices dominate here.
+// Prices that agree to six decimals tie, whatever order their terms were added
+// in. Scaling a binary float by 1e6 before rounding can move it onto a tie, so
+// the integers are scaled. Integer prices dominate here.
 fn price_key(value: f64) -> u64 {
     if value.fract() == 0.0 || value >= 8589934592.0 {
         return value.to_bits();
@@ -254,23 +256,6 @@ impl Room {
             Self::Apart
         } else {
             Self::Shared
-        }
-    }
-}
-
-/// Whether the buffers fit even if what sharing costs decides nothing.
-pub(super) fn fits(
-    slots: impl Iterator<Item = i64> + Clone,
-    sizes: &[i64],
-    tails: &[i64],
-    h: &Hardware,
-) -> bool {
-    match Room::of(slots.clone(), sizes, tails, h) {
-        Room::None => false,
-        Room::Apart => true,
-        Room::Shared => {
-            let buffers = groups(slots, sizes, tails, &[], h);
-            merged(&buffers, tails, &[], false, h).is_some()
         }
     }
 }

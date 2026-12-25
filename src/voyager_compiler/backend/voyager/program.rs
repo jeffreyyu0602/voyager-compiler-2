@@ -1,10 +1,10 @@
-//! The program every step of the compiler reads: ops in order, the values
+//! The program the planner and the cost model read: ops in order, the values
 //! they make, and the kernels cut out of them.
 //!
 //! An op keeps its target and all its arguments, so a program can be printed
 //! and run without PyTorch's graph. What the planner needs of the arguments is
 //! read once, into [`OpKind`].
-use crate::plan::Refusal;
+use crate::refusal::Refusal;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PySlice, PyString};
@@ -42,8 +42,7 @@ pub struct Op {
     /// The share of a sparse operand's elements that are not zero.
     pub outlier_rate: f64,
     /// Whether the graph's metadata tells that this is a cast between floats.
-    /// The Python planner computes one on padded rows only then, and behind
-    /// another op of its pass; any may once the plans match.
+    /// Of the casts only these compute on padded rows.
     pub float_cast: bool,
 }
 
@@ -165,31 +164,23 @@ pub enum OpKind {
     Elementwise,
     Softmax {
         dim: usize,
-        log: bool,
     },
     /// Layer or RMS norm over the last `dims` dims.
     Norm {
         rms: bool,
         dims: usize,
     },
-    GroupNorm {
-        groups: i64,
-    },
-    BatchNorm {
-        training: bool,
-    },
+    GroupNorm,
+    BatchNorm,
     Reduce {
         how: Reduction,
         dims: Vec<usize>,
         keep: bool,
     },
     Pool(Pool),
-    /// A conv or pool that slides over other than two dims. Only its first
-    /// `free` dims may be cut.
-    OtherWindow {
-        free: usize,
-    },
-    Quantize(Blocks),
+    /// A conv or pool that slides over other than two dims.
+    OtherWindow,
+    Quantize,
     Dequantize(Blocks),
     BlockQuantize {
         blocks: Blocks,
@@ -542,6 +533,83 @@ impl Program {
     }
 }
 
+/// What an op that computes nothing does. Zero pads and slices of everything
+/// are moves here and views too.
+impl Program {
+    pub fn shape(&self, value: ValueId) -> &[i64] {
+        &self.values[value].shape
+    }
+    /// The operand an op works on, which its first argument names.
+    pub fn source(&self, op: OpId) -> Option<ValueId> {
+        self[op].operands().next()
+    }
+    fn resized(&self, op: OpId) -> bool {
+        let shape = |v| self.shape(v);
+        self.source(op).map(shape) != self[op].results.first().map(|&v| shape(v))
+    }
+    pub fn moves_data(&self, op: OpId) -> bool {
+        match &self[op].kind {
+            OpKind::Slice { .. } | OpKind::Pad { .. } => true,
+            OpKind::Permute { order } => self
+                .source(op)
+                .is_some_and(|source| reorders(order, self.shape(source))),
+            _ => false,
+        }
+    }
+    pub fn is_view(&self, op: OpId) -> bool {
+        match &self[op].kind {
+            OpKind::View => true,
+            OpKind::Clone { contiguous } => *contiguous,
+            OpKind::Permute { .. } => !self.moves_data(op),
+            OpKind::Select { dim } => self
+                .source(op)
+                .is_some_and(|source| self.shape(source)[*dim] == 1),
+            OpKind::Slice { .. } | OpKind::Expand => !self.resized(op),
+            OpKind::Pad { before, after, .. } => before.iter().chain(after).all(|&n| n == 0),
+            OpKind::Cast => self.source(op).is_some_and(|source| {
+                let result = &self.values[self[op].results[0]];
+                self.values[source].computed_as == result.computed_as
+            }),
+            _ => false,
+        }
+    }
+    pub fn is_broadcast(&self, op: OpId) -> bool {
+        matches!(self[op].kind, OpKind::Expand | OpKind::Repeat) && !self.is_view(op)
+    }
+    /// The dims a reduction reduces, and whether it keeps them with one
+    /// element. An average pool to one element is one too, but for the pool
+    /// that opens a kernel.
+    pub fn reduces(&self, op: OpId) -> Option<(Vec<usize>, bool)> {
+        match &self[op].kind {
+            OpKind::Reduce { dims, keep, .. } => Some((dims.clone(), *keep)),
+            OpKind::Pool(pool) if pool.adaptive && !pool.max && self.order.first() != Some(&op) => {
+                let rows = if pool.channels_last { 1 } else { 2 };
+                let shape = self.shape(self[op].results[0]);
+                let one = shape[rows..rows + 2] == [1, 1];
+                one.then(|| (vec![rows, rows + 1], true))
+            }
+            _ => None,
+        }
+    }
+    pub fn is_permute(&self, op: OpId) -> bool {
+        matches!(self[op].kind, OpKind::Permute { .. })
+    }
+    /// A view that only adds or drops dims of one element.
+    pub fn is_unit_view(&self, op: OpId) -> bool {
+        let long = |v| self.shape(v).iter().filter(|&&n| n > 1);
+        self.is_view(op)
+            && self
+                .source(op)
+                .is_some_and(|source| long(source).eq(long(self[op].results[0])))
+    }
+}
+
+/// Whether a permute changes the order of the dims longer than one.
+pub fn reorders(order: &[usize], shape: &[i64]) -> bool {
+    let long = order.iter().filter(|&&dim| shape[dim] > 1);
+    !long.is_sorted()
+}
+
 impl Index<OpId> for Program {
     type Output = Op;
     fn index(&self, id: OpId) -> &Op {
@@ -693,7 +761,7 @@ impl OpKind {
                 | Self::Sub
                 | Self::Mul
                 | Self::Div { .. }
-                | Self::Quantize(_)
+                | Self::Quantize
                 | Self::Dequantize(_)
                 | Self::Elementwise
         )
@@ -821,18 +889,13 @@ impl ArgumentReader<'_> {
             },
             "softmax" | "_softmax" | "log_softmax" | "_log_softmax" => OpKind::Softmax {
                 dim: self.dim(0, rank)?,
-                log: name.contains("log"),
             },
             "layer_norm" | "rms_norm" => OpKind::Norm {
                 rms: name == "rms_norm",
                 dims: self.args.get("normalized_shape").items().len(),
             },
-            "group_norm" => OpKind::GroupNorm {
-                groups: self.int("num_groups", 1)?,
-            },
-            "batch_norm" => OpKind::BatchNorm {
-                training: self.flag("training", false)?,
-            },
+            "group_norm" => OpKind::GroupNorm,
+            "batch_norm" => OpKind::BatchNorm,
             "sum" | "mean" | "amax" | "amin" | "any" | "prod" | "std" | "var" | "topk" => {
                 self.reduce(name, rank)?
             }
@@ -856,15 +919,11 @@ impl ArgumentReader<'_> {
                 size.iter_mut().zip(sizes).for_each(|(to, size)| *to = size);
                 self.pool(space, name, self.window(size, size)?)
             }
-            "avg_pool1d" | "adaptive_avg_pool1d" => OpKind::OtherWindow {
-                free: rank.saturating_sub(1),
-            },
-            "avg_pool3d" => OpKind::OtherWindow {
-                free: rank.saturating_sub(3),
-            },
-            "conv1d" | "convolution" => self.other_conv(rank)?,
+            "avg_pool1d" | "adaptive_avg_pool1d" | "avg_pool3d" | "conv1d" | "convolution" => {
+                OpKind::OtherWindow
+            }
             "conv2d" | "conv2d_mx" if overload == "default" => self.conv(rank)?,
-            "quantize" => OpKind::Quantize(self.blocks(rank)?),
+            "quantize" => OpKind::Quantize,
             "dequantize" => OpKind::Dequantize(self.blocks(rank)?),
             "quantize_mx" | "quantize_affine" => OpKind::BlockQuantize {
                 blocks: self.blocks(rank)?,
@@ -982,18 +1041,6 @@ impl ArgumentReader<'_> {
             channels_last,
             block: self.args.get("block_size").int(),
         }))
-    }
-
-    /// Its batch may be cut when the input has one, and the channels too when
-    /// each has a window of its own.
-    fn other_conv(&self, rank: usize) -> Result<OpKind, Refusal> {
-        let weight = self.shape("weight")?;
-        let batched = usize::from(rank == weight.len());
-        let channels = self.first_shape().get(batched).copied().unwrap_or(0);
-        let depthwise = self.int("groups", 1)? == channels && weight.first() == Some(&channels);
-        Ok(OpKind::OtherWindow {
-            free: batched + usize::from(depthwise),
-        })
     }
 
     /// The layout reads `input,weight->result`, with `x` the rows, `c` the

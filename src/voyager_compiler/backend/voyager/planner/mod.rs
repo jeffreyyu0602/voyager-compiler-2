@@ -1,5 +1,5 @@
-//! The search for a kernel's best plan: every tile worth trying is planned in
-//! up to three ways, placed on chip and priced.
+//! The ways to plan a kernel, up to three: what they have in common is worked
+//! out once, and each then plans any tile of the kernel.
 pub mod answer;
 pub mod attention;
 pub mod buffers;
@@ -15,9 +15,10 @@ pub mod sparse;
 pub mod spelling;
 pub mod units;
 use crate::hardware::{ceil, Hardware, NUM_COUNTERS};
-use crate::plan::{Dim, Few, Loop, Name, Plan, Refusal, Stem};
+use crate::plan::{Dim, Few, Loop, Name, Plan, Stem};
 use crate::plan::{Steps, Tile};
 use crate::program::{Kernel, OpId, OpKind, Pool, Program, ValueId};
+use crate::refusal::Refusal;
 use buffers::{Keeper, Storage};
 use loops::{anchor, Entry, Follower, Inside, Limits, Space, Start, Tiling};
 use matrix::Matrix;
@@ -132,7 +133,7 @@ impl Way {
         }
         units::check_reads(&draft, &loaded, hardware)?;
         let start = match (pool, &matrix) {
-            (Some(pool), _) => pool_loops(&draft, &pool)?,
+            (Some(pool), _) => pool_loops(&draft, &pool),
             (None, Some(matrix)) => matrix.loops(&draft, &loads),
             (None, None) => {
                 if draft.anchors.is_empty() {
@@ -337,8 +338,7 @@ impl Way {
         if tile.size == length {
             return Ok(None);
         }
-        // A value joined twice counts as its last piece, as in Python
-        // (`inbox/rules.md` 108).
+        // A value joined twice counts as its last piece.
         let places = program.pieces(cat, dim).filter(|p| p.0 == piece);
         let start = places.last().map_or(0, |(_, start)| start);
         let inside = Inside::new(&tile, start, program.shape(piece)[dim], plan)?;
@@ -378,7 +378,7 @@ pub fn ways(program: &Program, kernel: &Kernel, hardware: &Hardware) -> Result<V
     let never = |op: &&OpId| {
         matches!(
             program[**op].kind,
-            OpKind::GroupNorm { .. } | OpKind::BatchNorm { .. } | OpKind::OtherWindow { .. }
+            OpKind::GroupNorm | OpKind::BatchNorm | OpKind::OtherWindow
         )
     };
     if let Some(&op) = kernel.ops.iter().find(never) {
@@ -443,7 +443,7 @@ fn check_counters(
 }
 
 /// A pool loops over the batch, rows, columns and channels of its result.
-fn pool_loops(draft: &rewrites::Draft, pool: &Pool) -> Result<Start, Refusal> {
+fn pool_loops(draft: &rewrites::Draft, pool: &Pool) -> Start {
     let program = &draft.program;
     let op = program.order[0];
     let axes = if pool.channels_last {
@@ -458,12 +458,12 @@ fn pool_loops(draft: &rewrites::Draft, pool: &Pool) -> Result<Start, Refusal> {
         lengths[axis] = length;
     }
     let entries = axes.map(Entry::Loop).to_vec();
-    Ok(Start {
+    Start {
         lengths,
         known: vec![(source, entries.clone()), (result, entries)],
         done: vec![op],
         product: None,
-    })
+    }
 }
 
 /// Why two groups may not fuse, whatever a plan of them would cost.

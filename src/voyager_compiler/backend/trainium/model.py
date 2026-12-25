@@ -292,10 +292,9 @@ class TrainiumModel(RuntimeModel):
         super().__init__(config)
         self.matrix_space = MatrixSpace(
             array=config.pe_array_size,
-            l1_capacity=None,
             pinned_orders=((Loop.OC, 0, 0), (Loop.IC, 0, 1), (Loop.IC, 3, 0)),
         )
-        self.grid_space = GridSpace(lanes=1, ranked=True)
+        self.grid_space = GridSpace(lanes=1)
         # The attention kernel holds the head as it is and never reads the
         # padded head (``AttentionTiling.head_pad``): only the products the
         # shared search maps take it, and a product maps only when the

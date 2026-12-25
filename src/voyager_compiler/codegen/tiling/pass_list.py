@@ -165,9 +165,8 @@ class InputSpec:
                        is loaded on the steps whose tile lies in it.  Empty
                        => every step its pass's loads run on.  For a tile
                        of a pass's ``in_specs``, the steps its blocks are
-                       loaded and read on: an input of a run read on the
-                       steps whose tile lies inside a slice
-                       (``PassPlanner.moving_guards``).
+                       loaded and read on: an input read on the steps whose
+                       tile lies inside a slice.
       ``source_shape`` the shape the load views the kernel input as, whose
                        dims ``region`` and ``permutation`` name: each input
                        dim a view splits cut in its parts
@@ -305,11 +304,6 @@ class ScratchSpec:
     ``repeat`` is, per dim, the grid steps its block holds still for, as
     an input's (``InputSpec.repeat``): a cat's buffer its pieces' window
     loads fill once per block (``window_block``).  ``None`` => all ones.
-
-    ``staging_of`` names the buffer the tile alternates with along a chain
-    of passes that each write the value they read (ping-pong staging,
-    ``PassPlanner._stage_in_place``), so a placement may keep the two in
-    separate banks; ``None`` for any other scratch tile.
     """
 
     shape: Tuple[int, ...]
@@ -320,7 +314,6 @@ class ScratchSpec:
     logical_dtype: Optional[str] = None
     index_map: Optional[tuple] = None
     repeat: Optional[tuple] = None
-    staging_of: Optional[str] = None
 
     @property
     def tile_sizes(self):

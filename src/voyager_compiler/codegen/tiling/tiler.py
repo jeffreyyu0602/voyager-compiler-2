@@ -20,7 +20,6 @@ from voyager_compiler.codegen.tiling.runtime_model import (
     DEFAULT_RUNTIME_TOLERANCE,
     GridSpace,
     MatrixSpace,
-    Placement,
     RuntimeModel,
     TileResult,
 )
@@ -90,9 +89,8 @@ def search_tiling(node, tiler, op=None):
 
     Has the backend prepare the kernel and runs the search its space
     selects: the matrix search for a ``MatrixSpace``, the grid enumeration
-    for a ``GridSpace``.  The winner carries the pass list its placement
-    lays out, the one the search priced (``OpModel.passes``).  Nothing is
-    stamped on ``node``.
+    for a ``GridSpace``.  The winner carries the pass list the search priced.
+    Nothing is stamped on ``node``.
 
     Args:
         node: A kernel: a bare compute op, or a merged group's
@@ -125,23 +123,20 @@ def search_tiling(node, tiler, op=None):
         raise TypeError(f"{node.name}: no search for space {op.space}")
     if result is None:
         return None
-    if result.cost is None:
-        # An unranked search prices only its winner.
-        result = replace(result, cost=op.cost(result.tiling, result.placement))
     return replace(
         result,
-        passes=op.passes(result.tiling, result.placement),
+        passes=op.make_passes(result.tiling),
         grid=tuple(op.grid(result.tiling)),
     )
 
 
 def price_tiling(node, tiler, tiling):
     """What ``TileResult`` would kernel ``node`` take had its search picked
-    ``tiling``?  The tiling laid out as the cheapest placement the
-    backend's ``fit`` gives it, priced exactly, with its pass list and
-    grid; ``None`` when it does not fit: the kernel's search does not list
-    it (``matrix_lists``, ``grid_lists``: its tiles do not cover the
-    kernel, say), or ``fit`` places it nowhere.
+    ``tiling``?  The tiling laid out as the placement the backend's ``fit``
+    gives it, priced exactly, with its pass list and grid; ``None`` when it
+    does not fit: the kernel's search does not list it (``matrix_lists``,
+    ``grid_lists``: its tiles do not cover the kernel, say), or ``fit``
+    places it nowhere.
 
     Raises:
         CannotFuse: ``node`` is a group with no pass list, or ``tiling``
@@ -157,20 +152,13 @@ def price_tiling(node, tiler, tiling):
     )
     if not listed:
         return None
-    fitted = op.fit(tiling)
-    if fitted is None:
+    placement = op.fit(tiling)
+    if placement is None:
         return None
-    placements = (fitted,) if isinstance(fitted, Placement) else fitted
-    if not placements:
-        return None
-    cost, placement = min(
-        ((op.cost(tiling, p), p) for p in placements),
-        key=lambda pair: pair[0].latency,
-    )
     return TileResult(
         tiling,
         placement,
-        cost,
-        passes=op.passes(tiling, placement),
+        op.cost(tiling, placement),
+        passes=op.make_passes(tiling),
         grid=tuple(op.grid(tiling)),
     )

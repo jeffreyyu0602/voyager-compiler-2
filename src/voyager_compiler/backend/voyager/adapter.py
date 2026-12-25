@@ -669,7 +669,6 @@ def _buffer_spec(buffer, sources, shapes):
     return ScratchSpec(
         _sizes(tile),
         name=buffer["name"],
-        staging_of=buffer["twin_of"],
         **_types(buffer),
         **blocks,
     )
@@ -822,7 +821,6 @@ def apply_plan(graph, plan):
     cost = Cost(
         float(plan["cycles"]),
         plan["dram_bytes"],
-        None,
         tuple(
             (i, p["price"])
             for i, p in enumerate(plan["passes"])
@@ -1320,15 +1318,8 @@ def emit(
     allocated = result.allocations
     for n in model.graph.nodes:
         if n.name in allocated:
-            start, end, stride = allocated[n.name]
-            key = (
-                "scratchpad"
-                if n.meta.get("space") == "Scratchpad"
-                else "memory"
-            )
-            n.meta[key] = Record(start=start, end=end)
-            if stride is not None:
-                n.meta["slot_stride"] = stride
+            start, end = allocated[n.name]
+            n.meta["memory"] = Record(start=start, end=end)
     (directory / "bufferized_pre_sync.log").write_text(
         print_bufferized_graph(model, to_string=True)
     )

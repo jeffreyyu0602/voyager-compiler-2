@@ -21,7 +21,6 @@ logger = logging.getLogger(__name__)
 WHILE_LOOP = torch.ops.higher_order.while_loop
 COND = torch.ops.higher_order.cond
 _INSERT = torch.ops.voyager.insert.default
-_SCALAR_READ = torch.ops.aten._local_scalar_dense.default
 _ALLOC = torch.ops.voyager.alloc.default
 _SUBVIEW = torch.ops.voyager.subview.default
 

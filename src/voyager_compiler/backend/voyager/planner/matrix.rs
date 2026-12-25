@@ -7,8 +7,9 @@ use super::rewrites::Draft;
 use super::sparse::{Blocks, SparseInput};
 use super::Way;
 use crate::hardware::{ceil, lcm, Hardware, SPMM_SCALE_ROWS};
-use crate::plan::{Dim, Few, Loop, Moves, Pad, Plan, ProductUnit, Refusal, Tile};
+use crate::plan::{Dim, Few, Loop, Moves, Pad, Plan, ProductUnit, Tile};
 use crate::program::{Arg, Conv, Gemm, Kernel, OpId, OpKind, Source, ValueId};
+use crate::refusal::Refusal;
 
 /// What an operand is to the product.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,14 +164,12 @@ impl Load {
     /// Whether it only repeats dims, and swaps the last two at most.
     fn repeats(&self) -> bool {
         let Combined {
-            seen_as,
-            window,
+            copy,
             order,
             repeat,
-            pad,
             pieces,
         } = &self.moves;
-        let plain = seen_as.is_none() && window.is_none() && pad.is_none() && pieces.is_none();
+        let plain = *copy == Moves::default() && pieces.is_none();
         let ordered = order.is_sorted() || order.iter().copied().eq(swap(order.len()));
         plain && ordered && repeat.iter().any(|&times| times > 1)
     }
@@ -554,13 +553,14 @@ impl Matrix {
                 continue;
             };
             let moves = &load.moves;
-            let straight =
-                moves.seen_as.is_none() && moves.window.is_none() && moves.pieces.is_none();
+            let straight = moves.copy.seen_as.is_none()
+                && moves.copy.window.is_none()
+                && moves.pieces.is_none();
             let (ok, built) = match operand.role {
                 Role::Input | Role::Weight if !conv => (true, ""),
                 Role::Input | Role::InputScale if conv => {
                     let own = self.fill(draft, operand.role);
-                    let filled = moves.pad.is_none_or(|pad| pad.fill == own);
+                    let filled = moves.copy.pad.is_none_or(|pad| pad.fill == own);
                     (
                         straight && filled,
                         "a permute, a repeat or a pad of the conv's own fill",
@@ -901,56 +901,43 @@ impl Matrix {
             .filter(|&axis| steps(axis) > 1)
             .collect();
         let mapped = self.is_mapped(draft, lengths);
-        let orders = match mapped {
-            true => permutations(stepping.len()),
-            false => vec![],
+        let outer_first: Vec<Vec<usize>> = match mapped {
+            true => {
+                let ordered = |places: Vec<usize>| {
+                    let mut axes = stepping.clone();
+                    for (&axis, place) in stepping.iter().zip(places) {
+                        axes[stepping.len() - 1 - place] = axis;
+                    }
+                    axes
+                };
+                let orders = permutations(stepping.len()).into_iter();
+                orders.map(ordered).collect()
+            }
+            false => {
+                let moving = slots.iter().copied().filter(|&axis| steps(axis) > 1);
+                vec![moving.collect()]
+            }
         };
-        let mut outer_first: Vec<Vec<usize>> = orders
-            .iter()
-            .map(|places| {
-                let mut axes = stepping.clone();
-                axes.sort_by_key(|axis| {
-                    let at = stepping.iter().position(|other| other == axis);
-                    std::cmp::Reverse(at.map(|at| places[at]))
-                });
-                axes
-            })
-            .collect();
-        if orders.is_empty() {
-            let moving = slots.iter().copied().filter(|&axis| steps(axis) > 1);
-            outer_first.push(moving.collect());
-        }
         let mut nests = vec![];
         for order in outer_first {
             let mut order = order.into_iter();
-            let mut place = |&axis: &usize| match steps(axis) {
+            let cut = slots.iter().map(|&axis| match steps(axis) {
                 1 => axis,
                 _ => order.next().unwrap_or(axis),
-            };
-            let cut: Vec<usize> = slots.iter().map(&mut place).collect();
-            let outer = (0..batch).chain(cut);
-            let nest = |(split, inner): (usize, i64)| {
-                let loops = outer.clone().map(|axis| Loop {
-                    axis,
-                    steps: if axis == split {
-                        steps(axis) / inner
-                    } else {
-                        steps(axis)
-                    },
-                });
-                let inside = (inner > 1).then_some(Loop {
-                    axis: split,
-                    steps: inner,
-                });
-                let last = Loop {
-                    axis: reduction,
-                    steps: steps(reduction),
-                };
-                Few::collect(loops.chain(inside).chain([last]))
-            };
-            nests.push(nest((0, 1))?);
-            if let Some(split) = self.split_batch.filter(|_| mapped) {
-                nests.push(nest(split)?);
+            });
+            let axes = (0..batch).chain(cut).chain([reduction]);
+            let nest: Nest = Few::collect(axes.map(|axis| Loop {
+                axis,
+                steps: steps(axis),
+            }))?;
+            nests.push(nest);
+            if let Some((axis, inner)) = self.split_batch.filter(|_| mapped) {
+                let mut nest = nest;
+                nest[axis].steps /= inner;
+                let last = nest.len() - 1;
+                nest.push(nest[last])?;
+                nest[last] = Loop { axis, steps: inner };
+                nests.push(nest);
             }
         }
         Ok(nests)

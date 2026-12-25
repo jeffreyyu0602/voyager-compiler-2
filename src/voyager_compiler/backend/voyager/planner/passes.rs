@@ -4,7 +4,7 @@
 //! it. Otherwise that value goes to a tile on chip, and the op opens a run
 //! that reads it from there.
 use super::matrix::{swaps_heads, Matrix};
-use super::moves::{reorders, Load};
+use super::moves::Load;
 use super::rewrites::Draft;
 use super::rounds::Rounds;
 use super::sparse::SparseTiles;
@@ -12,7 +12,8 @@ use super::units::{self, broadcasts_short, permuted_read, Groups, Kind, Pipeline
 use super::Way;
 use crate::hardware::{ceil, Hardware};
 use crate::plan::*;
-use crate::program::{OpId, OpKind, Pool, Reduction, ValueId};
+use crate::program::{reorders, OpId, OpKind, Pool, Reduction, ValueId};
+use crate::refusal::Refusal;
 use std::cell::Cell;
 
 /// What a tile on chip holds: a value of the program or, numbered behind
@@ -47,6 +48,8 @@ pub struct Links {
     pub readers: Vec<Vec<OpId>>,
     pub returned: Vec<bool>,
     pub cuts: Vec<Option<Cut>>,
+    /// What the op that makes a value works on, or the value itself.
+    pub sources: Vec<ValueId>,
     /// The values a copy brings: inputs, and what loads make of them.
     pub loaded: Vec<bool>,
 }
@@ -61,7 +64,9 @@ impl Links {
             Some(matrix) => matrix.computed(),
             None => order.filter(|op| !by_load(op)).collect(),
         };
+        let source = |v| program.maker(v).and_then(|op| program.source(op));
         let mut links = Self {
+            sources: (0..count).map(|v| source(v).unwrap_or(v)).collect(),
             readers: vec![vec![]; count],
             returned: (0..count).map(|v| draft.returns(v)).collect(),
             cuts: vec![None; count],
@@ -227,6 +232,29 @@ pub struct Assembly {
     pub rounds: Option<Rounds>,
     /// The steps on which an op runs whatever it reads.
     pub on: Steps,
+}
+
+impl Assembly {
+    /// The value whose tile a read comes from, below its views and slices.
+    pub fn holder(&self, links: &Links, mut kept: Kept) -> Kept {
+        while kept < self.renames.len()
+            && (self.renames[kept].is_some() || links.cuts[kept].is_some())
+        {
+            kept = links.sources[kept];
+        }
+        kept
+    }
+    /// Whether a run reads or writes the tile that holds a value.
+    pub fn uses(&self, links: &Links, id: RunId, kept: Kept) -> bool {
+        let run = &self.runs[id];
+        run.writes.iter().any(|w| w.1 == kept)
+            || (run.reads.iter()).any(|&(read, _)| self.holder(links, read) == kept)
+    }
+    /// Whether a run writes all of a value into a tile of its own.
+    pub fn is_written(&self, value: ValueId) -> bool {
+        let written = |&id: &RunId| self.runs[id].writes.iter().any(|w| w.1 == value);
+        self.done.iter().any(written)
+    }
 }
 
 /// The place of an op in a pipeline.
@@ -498,17 +526,10 @@ impl<'a> Assembler<'a> {
     /// The value whose tile holds a slice, or the value itself.
     fn below(&self, mut value: ValueId) -> ValueId {
         while self.links.cuts[value].is_some() {
-            value = self.source_of(value);
+            value = self.links.sources[value];
         }
         value
     }
-    /// What the op that makes a value works on.
-    fn source_of(&self, value: ValueId) -> ValueId {
-        let program = &self.draft().program;
-        let source = program.maker(value).and_then(|op| program.source(op));
-        source.unwrap_or(value)
-    }
-
     /// Whether a run does nothing but repeat a tile.
     fn only_repeats(&self, run: &Run) -> bool {
         let program = &self.draft().program;
@@ -745,7 +766,7 @@ impl<'a> Assembler<'a> {
         Ok(self.streams_gaps(run, op).then_some(fit))
     }
     fn is_loaded(&self, slice: Kept) -> bool {
-        self.cut(slice).is_some() && self.links.loaded[self.source_of(slice)]
+        self.cut(slice).is_some() && self.links.loaded[self.links.sources[slice]]
     }
     /// Refuses a slice along a dim the tile cuts, where `moves` says that no
     /// steps can stand for its window.
@@ -753,7 +774,7 @@ impl<'a> Assembler<'a> {
         let Some(cut) = self.cut(slice).filter(|_| moves) else {
             return Ok(());
         };
-        let source = self.source_of(slice);
+        let source = self.links.sources[slice];
         let axis = self
             .way
             .space
@@ -832,9 +853,7 @@ impl<'a> Assembler<'a> {
         let groups = match (kind, placed) {
             (
                 Kind::Add | Kind::Sub | Kind::Rsub | Kind::Mul | Kind::Div,
-                Placed::Stage {
-                    fetch: Some(fetch), ..
-                },
+                Placed::Stage { fetch: Some(fetch) },
             ) => self.walk(run, op, value, fetch)?,
             _ => None,
         };
@@ -944,7 +963,7 @@ impl<'a> Assembler<'a> {
         let cut = self.cut(value)?;
         let mut window = Window::along(cut.dim, cut.start, &self.sizes(value));
         window.step[cut.dim] = cut.step;
-        gaps(&self.sizes(self.source_of(value)), &window)
+        gaps(&self.sizes(self.links.sources[value]), &window)
     }
 
     /// Whether an op repeats a row that only whole vectors of padding let a
@@ -1329,7 +1348,7 @@ impl<'a> Assembler<'a> {
         };
         let mut kept = source;
         while self.at.renames.get(kept).copied().flatten().is_some() {
-            kept = self.source_of(kept);
+            kept = self.links.sources[kept];
         }
         if self.way.matrix.as_ref().is_some_and(|m| m.op == reader) {
             return Err(Refusal::unbuilt(format!(
@@ -1420,12 +1439,12 @@ impl<'a> Assembler<'a> {
         self.tile(value)?;
         let mut holder = value;
         while self.at.renames[holder].is_some() {
-            holder = self.source_of(holder);
+            holder = self.links.sources[holder];
         }
         let maker = program.maker(holder).map(|op| &program[op].kind);
         let slice = matches!(maker, Some(OpKind::Slice { .. })).then_some(holder);
         if slice.is_some() {
-            holder = self.source_of(holder);
+            holder = self.links.sources[holder];
         }
         if program.inputs.contains(&holder) {
             return Err(Refusal::unbuilt(format!(
@@ -1445,8 +1464,8 @@ impl<'a> Assembler<'a> {
             if self.links.cuts[value].is_none() || !self.returned(value) {
                 continue;
             }
-            let source = self.source_of(value);
-            if !self.is_written(source) {
+            let source = self.links.sources[value];
+            if !self.at.is_written(source) {
                 return Err(Refusal::unbuilt(format!(
                     "{} returns a slice of {}, which no pass keeps in a tile; storing it from the pipeline is not built",
                     self.name(value),
@@ -1467,7 +1486,7 @@ impl<'a> Assembler<'a> {
             return Ok(());
         };
         let count = sizes_of(self.tile(slice)?);
-        let sizes = self.sizes(self.source_of(slice));
+        let sizes = self.sizes(self.links.sources[slice]);
         if cut.start % sizes[cut.dim] != 0 {
             self.way.slice_steps(slice, self.tiles, self.plan)?;
         }
@@ -1477,7 +1496,7 @@ impl<'a> Assembler<'a> {
             return Ok(());
         }
         let (what, below) = match value == slice {
-            true => ("slice", self.source_of(slice)),
+            true => ("slice", self.links.sources[slice]),
             false => ("view", slice),
         };
         Err(Refusal::limit(format!(
@@ -1486,12 +1505,6 @@ impl<'a> Assembler<'a> {
             self.name(below)
         )))
     }
-    /// Whether a run writes all of a value into a tile of its own.
-    pub fn is_written(&self, value: ValueId) -> bool {
-        let written = |&id: &RunId| self.at.runs[id].writes.iter().any(|w| w.1 == value);
-        self.at.done.iter().any(written)
-    }
-
     /// Some run must use a cat's tile, to load the pieces no run writes.
     fn check_cats(&self) -> Result<(), Refusal> {
         let program = &self.draft().program;
@@ -1501,7 +1514,13 @@ impl<'a> Assembler<'a> {
             };
             let cat = self.results(op)[0];
             let loads = program[op].operands().any(|v| self.links.loaded[v]);
-            if loads && !self.at.done.iter().any(|&id| self.uses(id, cat)) {
+            if loads
+                && !self
+                    .at
+                    .done
+                    .iter()
+                    .any(|&id| self.at.uses(self.links, id, cat))
+            {
                 return Err(Refusal::unbuilt(format!(
                     "no pass reads or writes the buffer of {}, so none carries the load of its pieces from outside the kernel; a kernel of loads only is not built",
                     self.name(cat)
@@ -1523,7 +1542,12 @@ impl<'a> Assembler<'a> {
             return Ok(());
         }
         let name = self.name(piece);
-        if self.at.done.iter().any(|&id| self.uses(id, piece)) {
+        if self
+            .at
+            .done
+            .iter()
+            .any(|&id| self.at.uses(self.links, id, piece))
+        {
             return Err(Refusal::unbuilt(format!(
                 "a pass reads {name}, a piece of {} the grid steps along the joined dim: a tile of it in the pass's own tile map and its run of the cat differ; reading both is not built",
                 self.name(self.results(cat)[0])
@@ -1537,22 +1561,6 @@ impl<'a> Assembler<'a> {
         }
         Ok(())
     }
-    /// Whether a run reads or writes the tile that holds a value.
-    pub fn uses(&self, id: RunId, kept: Kept) -> bool {
-        let run = &self.at.runs[id];
-        run.writes.iter().any(|w| w.1 == kept)
-            || run.reads.iter().any(|&(read, _)| self.holder(read) == kept)
-    }
-    /// The value whose tile a read comes from, below its views and slices.
-    pub fn holder(&self, mut kept: Kept) -> Kept {
-        while kept < self.tiles.len()
-            && (self.at.renames[kept].is_some() || self.links.cuts[kept].is_some())
-        {
-            kept = self.source_of(kept);
-        }
-        kept
-    }
-
     /// Lets the reducer give the reciprocal of a value that only divides.
     fn keep_reciprocal(&mut self, id: RunId) {
         let run = &self.at.runs[id];
@@ -1838,7 +1846,7 @@ impl Assembler<'_> {
         value: ValueId,
         partial: &Tile,
         split: Loops,
-        mut left: usize,
+        left: usize,
     ) -> Result<(), Refusal> {
         let slots = self.slots(partial, split)?;
         self.push(fold, TileOp::View(slots.written.count), Placed::None);
@@ -1908,7 +1916,7 @@ impl Assembler<'_> {
             }
         }
         if left > 0 {
-            self.fold_rows(fold, std::mem::take(&mut left))?;
+            self.fold_rows(fold, left)?;
         }
         Ok(())
     }

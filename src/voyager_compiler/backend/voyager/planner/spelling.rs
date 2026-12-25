@@ -3,14 +3,14 @@
 //! vectors; and which of a pass's reads the main fetch streams.
 use super::answer::{built, op_names};
 use super::buffers::Keeper;
-use super::moves::reorders;
 use super::passes::{
     gaps, main_stream, repeats_padded, sizes_of, Item, Kept, Role, RunId, Source, Step, Takes,
 };
 use super::units::{tuple, Groups};
 use crate::hardware::{ceil, Hardware};
 use crate::plan::*;
-use crate::program::{Arg, OpId, OpKind, Program, ValueId};
+use crate::program::{reorders, Arg, OpId, OpKind, Program, ValueId};
+use crate::refusal::Refusal;
 
 /// The sizes of what each op of a pass makes.
 #[derive(Clone, Debug, Default)]
@@ -65,9 +65,9 @@ impl Draft<'_> {
             result: 0,
         }
     }
-    /// Where the last op of the pass runs. Python prices the transpose buffer
-    /// behind views alone, though the fetch fills it behind other renames all
-    /// the same.
+    /// Where the last op of the pass runs. The transpose buffer is priced only
+    /// behind views, though the fetch fills it behind other renames all the
+    /// same.
     fn place(&mut self, placed: Placed) {
         let program = self.program;
         let viewed = |op: &PassOp| match op.what {
@@ -348,7 +348,7 @@ impl Keeper<'_> {
         }
         // The fetch of an op that heads the pass sets how all of it is walked.
         let program = draft.program;
-        let head = run.items.iter().enumerate().find(|(_, item)| {
+        let head = run.items.iter().find(|item| {
             let renames = match item.what {
                 TileOp::Resize(op, _) => program[op].kind != OpKind::Expand,
                 TileOp::Op(op) => {
@@ -361,14 +361,11 @@ impl Keeper<'_> {
             };
             !renames
         });
-        let Some((
-            _,
-            Item {
-                takes: Takes::Op(op),
-                groups: Some(groups),
-                ..
-            },
-        )) = head
+        let Some(Item {
+            takes: Takes::Op(op),
+            groups: Some(groups),
+            ..
+        }) = head
         else {
             return Ok(());
         };
@@ -1039,7 +1036,7 @@ fn made_by(what: &TileOp, from: &Dims) -> Result<Dims, Refusal> {
     }
 }
 
-/// The units of a pass on a product as Python lists them.
+/// The units of a pass on a product, as a refusal lists them.
 fn unit_names(product: ProductUnit, vector: bool) -> String {
     let product = match product {
         ProductUnit::Array => "matrix",
