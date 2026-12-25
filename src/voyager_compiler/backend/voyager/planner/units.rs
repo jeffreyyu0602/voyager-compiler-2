@@ -184,9 +184,11 @@ const STAGES: u8 = 4;
 
 impl Pipeline {
     /// What the product of a run leaves. Dot products hold the main fetch and
-    /// fetch 1, and their bias a stage; None when no stage is left for it. The
-    /// sparse unit adds its product in the first stage, over fetch 1.
-    pub fn behind_product(units: &Units, biased: bool) -> Option<Self> {
+    /// fetch 1. The sparse unit adds its product in the first stage, over
+    /// fetch 1. A one-element scale of the product is the input scale, and the
+    /// bias takes a stage behind it, as that of dot products does; None when no
+    /// stage is left for the bias.
+    pub fn behind_product(units: &Units, scaled: bool, biased: bool) -> Option<Self> {
         let dots = units.product.is_none();
         let mut pipeline = Self {
             fed: true,
@@ -194,9 +196,12 @@ impl Pipeline {
             next: u8::from(units.sparse),
             ..Self::default()
         };
-        if dots && biased {
-            pipeline.stage(&[2], 1)?;
+        if biased && (dots || scaled) {
+            pipeline.stage(&[0, 2], 1)?;
         }
+        // The stages of the product itself place no op, but its scale takes that
+        // of the input.
+        pipeline.placed = scaled;
         Some(pipeline)
     }
     pub fn is_reduced(&self) -> bool {
@@ -862,7 +867,7 @@ pub struct MatrixOp {
     one_row: bool,
 }
 #[derive(FromPyObject)]
-struct MatrixOperand {
+pub struct MatrixOperand {
     name: String,
     dtype: String,
     /// The dtype of its codes.
@@ -872,6 +877,60 @@ struct MatrixOperand {
     /// It is a tile on chip: the op is part of a built kernel, whose dtypes
     /// were checked.
     scratch: bool,
+}
+
+impl MatrixOperand {
+    /// The dtype it is read in.
+    fn read(&self) -> &str {
+        self.stored.as_ref().unwrap_or(&self.dtype)
+    }
+    fn is_taken(&self, hardware: &Hardware) -> bool {
+        self.decoded || hardware.matrix_takes(self.read(), self.stored.is_some())
+    }
+}
+
+/// Why no unit computes some step of a flash attention: its softmax runs on
+/// the vector unit, and each product on the array or, for floats of its dtype,
+/// row by row on the vector unit. `operands` are the query, key and value, then
+/// those of a split cache's residual; `scaled` ones come with block scales.
+pub fn attention_refusal(
+    name: &str,
+    scores: &str,
+    operands: &[Option<MatrixOperand>; 6],
+    scaled: bool,
+    hardware: &Hardware,
+) -> Option<String> {
+    const STEPS: [&str; 6] = [
+        "Q·K^T",
+        "Q·K^T",
+        "P·V",
+        "residual Q·K^T",
+        "residual Q·K^T",
+        "residual P·V",
+    ];
+    let own = &hardware.vector_dtype;
+    if !hardware.vector_takes(scores) {
+        return Some(format!("{name}: its softmax computes in torch.{scores}, which the vector unit's torch.{own} does not take: a host step inside a flash attention is not built"));
+    }
+    for (operand, step) in operands.iter().zip(STEPS) {
+        let Some(operand) = operand else { continue };
+        let by_rows = operand.stored.is_none() && hardware.vector_takes(&operand.dtype);
+        if !operand.is_taken(hardware) && !by_rows {
+            return Some(format!(
+                "{name}: {step} reads {} in {}, which neither the matrix unit's inputs {} nor the vector unit's torch.{own} take: a host step inside a flash attention is not built",
+                operand.name,
+                operand.read(),
+                names(hardware.matrix_inputs.as_deref().unwrap_or_default())
+            ));
+        }
+    }
+    let value = operands[2].as_ref().filter(|_| !scaled)?;
+    (value.dtype != scores).then(|| {
+        format!(
+            "{name}: a flash attention multiplying torch.{scores} probabilities by a torch.{} value",
+            value.dtype
+        )
+    })
 }
 
 /// The unit of a product: the array, the matrix-vector unit for one row, the
@@ -885,11 +944,7 @@ pub fn matrix_unit(op: &MatrixOp, hardware: &Hardware) -> Unit {
         ));
     }
     let quantized = op.operands.iter().any(|operand| operand.stored.is_some());
-    let takes = |operand: &MatrixOperand| {
-        let read = operand.stored.as_ref().unwrap_or(&operand.dtype);
-        operand.decoded || hardware.matrix_takes(read, operand.stored.is_some())
-    };
-    let untaken = op.operands.iter().find(|operand| !takes(operand));
+    let untaken = op.operands.iter().find(|o| !o.is_taken(hardware));
     let built = op.operands.iter().any(|operand| operand.scratch);
     let one_row = op.one_row && !op.conv;
     if (untaken.is_none() || built) && !one_row {
@@ -902,7 +957,7 @@ pub fn matrix_unit(op: &MatrixOp, hardware: &Hardware) -> Unit {
         Some(operand) => format!(
             "it reads {} in {}, not a matrix-unit input {}",
             operand.name,
-            operand.stored.as_ref().unwrap_or(&operand.dtype),
+            operand.read(),
             names(hardware.matrix_inputs.as_deref().unwrap_or_default())
         ),
         None => "it is an unquantized GEMV".into(),

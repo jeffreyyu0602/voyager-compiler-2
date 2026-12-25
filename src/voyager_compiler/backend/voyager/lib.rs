@@ -1,7 +1,9 @@
 //! What Python calls of the Voyager backend: it hands over each kernel and
 //! later the bufferized program, and keeps the FX graphs. The search, the
 //! prices, and all that is written of a program are made here.
-use crate::planner::units::{matrix_unit, vector_unit, MatrixOp, Unit, VectorOp};
+use crate::planner::units::{
+    attention_refusal, matrix_unit, vector_unit, MatrixOp, MatrixOperand, Unit, VectorOp,
+};
 use crate::program::{Attention, Program};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -39,8 +41,10 @@ struct VoyagerBackend {
 #[pymethods]
 impl VoyagerBackend {
     #[new]
-    fn new(config: hardware::Hardware) -> Self {
-        Self { hardware: config }
+    fn new(config: hardware::Hardware) -> PyResult<Self> {
+        let checked = config.validate();
+        checked.map_err(|refusal| PyValueError::new_err(refusal.reason))?;
+        Ok(Self { hardware: config })
     }
 
     fn fetches(&self, stored: &str) -> bool {
@@ -52,6 +56,16 @@ impl VoyagerBackend {
     }
     fn vector_unit(&self, op: VectorOp) -> Unit {
         vector_unit(&op, &self.hardware)
+    }
+    /// Why no unit computes a step of a flash attention.
+    fn attention_refusal(
+        &self,
+        name: &str,
+        scores: &str,
+        operands: [Option<MatrixOperand>; 6],
+        scaled: bool,
+    ) -> Option<String> {
+        attention_refusal(name, scores, &operands, scaled, &self.hardware)
     }
     /// The plan of a flash attention. `products` are the matmuls of a step,
     /// of any size.
@@ -97,6 +111,9 @@ impl VoyagerBackend {
 struct Artifacts {
     dram_bytes: i64,
     scratchpad_bytes: i64,
+    /// Of the units and copies, and the hardware counters that order them.
+    dispatches: usize,
+    counters: usize,
     /// Where the tensors of the program lie in DRAM: first byte and end.
     allocations: std::collections::BTreeMap<String, (i64, i64)>,
     model: Vec<u8>,
@@ -122,7 +139,7 @@ fn compile(
     check_sync: bool,
     options: Option<report::Options>,
 ) -> Result<Artifacts, String> {
-    config.validate_program().map_err(|e| e.reason)?;
+    config.validate().map_err(|e| e.reason)?;
     let mut graph = codegen::Graph::new(program)?;
     let (dram_bytes, scratchpad_bytes) = graph.allocate(config)?;
     let simulate_dram = options.as_ref().is_some_and(|o| o.dram_library.is_some());
@@ -142,6 +159,12 @@ fn compile(
     if check_sync {
         verify::check(&program)?;
     }
+    // Written first: the report can fail on the files it is given.
+    let rows = graph.layers(&model, &schedule)?;
+    std::fs::write(directory.join("layers.txt"), codegen::table(&model, &rows))
+        .map_err(|e| e.to_string())?;
+    std::fs::write(directory.join("model.txt"), codegen::text(&model)?)
+        .map_err(|e| e.to_string())?;
     let result = if let Some(settings) = options {
         let walk = estimator::Walk::run(&program, config, &graph, &settings)?;
         let mut summary = report::finish(&walk, &settings)?;
@@ -160,11 +183,6 @@ fn compile(
     } else {
         None
     };
-    let rows = graph.layers(&model, &schedule)?;
-    std::fs::write(directory.join("layers.txt"), codegen::table(&model, &rows))
-        .map_err(|e| e.to_string())?;
-    std::fs::write(directory.join("model.txt"), codegen::text(&model)?)
-        .map_err(|e| e.to_string())?;
     let allocations = graph.regions[0]
         .iter()
         .filter(|&&i| graph.nodes[i].space != "Scratchpad")
@@ -174,6 +192,8 @@ fn compile(
         schedule: result,
         dram_bytes,
         scratchpad_bytes,
+        dispatches: schedule.commits.len(),
+        counters: schedule.counters.len(),
         allocations,
         model: prost::Message::encode_to_vec(&model),
     })

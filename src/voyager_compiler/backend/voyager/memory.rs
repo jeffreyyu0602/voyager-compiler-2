@@ -57,6 +57,9 @@ fn pack(blocks: &mut [Block], allow_tail: bool) -> i64 {
     placed.iter().map(|x| x.1).max().unwrap_or(0)
 }
 
+/// How many of the buffers alive at the peak a capacity error lists.
+const SHOWN_BUFFERS: usize = 12;
+
 struct Buffer {
     tiles: Vec<Id>,
     largest: Id,
@@ -298,7 +301,7 @@ impl Graph {
         if blocks.iter().any(|b| reserved + b.at + b.padded > limit) {
             used = reserved + pack(&mut blocks, true);
             if used > limit {
-                return Err(format!("scratchpad capacity exceeded, need {used} bytes, have {limit} including {reserved} reserved"));
+                return Err(self.over_capacity(&bufs, used, limit, reserved));
             }
         }
         for (id, index, offset, len, stride) in layout {
@@ -312,5 +315,50 @@ impl Graph {
             }
         }
         Ok((dram, used))
+    }
+
+    /// Says what the buffers need, with the largest of those alive where they
+    /// hold most.
+    fn over_capacity(
+        &self,
+        bufs: &IndexMap<Id, Buffer>,
+        used: i64,
+        limit: i64,
+        reserved: i64,
+    ) -> String {
+        let alive_with = |new: &Buffer| -> Vec<&Buffer> {
+            let alive = |b: &&Buffer| b.birth <= new.birth && new.birth <= b.death;
+            bufs.values().filter(alive).collect()
+        };
+        let held = |alive: &Vec<&Buffer>| alive.iter().map(|b| b.bytes).sum::<i64>();
+        // From the last on, so that of equal peaks the first is taken.
+        let peaks = bufs.values().rev().map(alive_with);
+        let mut alive = peaks.max_by_key(held).unwrap_or_default();
+        alive.sort_by_key(|b| -b.bytes);
+        let mut text = format!(
+            "the scratchpad plan needs {used} bytes, {reserved} of them reserved by scratchpad_offset; scratchpad_size is {limit}. At the peak {} buffers hold {} bytes:",
+            alive.len(),
+            held(&alive)
+        );
+        for b in alive.iter().take(SHOWN_BUFFERS) {
+            let n = &self.nodes[b.largest];
+            let shape: Vec<_> = n.dims().iter().map(i64::to_string).collect();
+            let dtype = if n.logical.is_empty() {
+                &n.dtype
+            } else {
+                &n.logical
+            };
+            text += &format!(
+                "\n    {}<{}x{}>  {} B",
+                n.name,
+                shape.join("x"),
+                dtype,
+                b.bytes
+            );
+        }
+        if alive.len() > SHOWN_BUFFERS {
+            text += &format!("\n    ... (+{} more)", alive.len() - SHOWN_BUFFERS);
+        }
+        text
     }
 }

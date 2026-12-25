@@ -71,9 +71,10 @@ static SCRATCHPAD_ORDERS: LazyLock<[Vec<[i64; 4]>; 16]> = LazyLock::new(|| {
 
 /// The places of the loops the array's buffers step: the controllers walk X,
 /// Y and the window from the inside in this order, with the reduction around
-/// them; the features take the place that is left. None when these leave a
-/// gap or meet.
-fn buffer_places(steps: [i64; LOOPS]) -> Option<[i64; LOOPS]> {
+/// them; the features take the place that is left. The rows of a tile one
+/// column wide step innermost: with the features inside them the array keeps
+/// the weights of the wrong features. None when these leave a gap or meet.
+fn buffer_places(steps: [i64; LOOPS], one_column: bool) -> Option<[i64; LOOPS]> {
     const FIXED: [usize; 4] = [X, Y, WINDOW[0], WINDOW[1]];
     let count = steps.iter().filter(|&&steps| steps > 1).count();
     let mut places = [NO_PLACE; LOOPS];
@@ -85,6 +86,7 @@ fn buffer_places(steps: [i64; LOOPS]) -> Option<[i64; LOOPS]> {
         left
     };
     for (place, axis) in FIXED.into_iter().enumerate() {
+        let place = if one_column && axis == Y { 0 } else { place };
         if steps[axis] > 1 && !take(axis, place) {
             return None;
         }
@@ -146,7 +148,7 @@ impl Matrix {
                 return None;
             }
             let [x, y, n, k] = inner;
-            let places = buffer_places([window[0], window[1], x, y, n, k, 1])?;
+            let places = buffer_places([window[0], window[1], x, y, n, k, 1], whole[0] == 1)?;
             let steps = |at: usize| usize::from(whole[at] > inner[at]) << at;
             let stepping = (0..4).map(steps).sum::<usize>();
             Some(Split {

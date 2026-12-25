@@ -744,7 +744,7 @@ impl Matrix {
             for &op in group {
                 for value in program[op].operands() {
                     for operand in &self.operands {
-                        if !draft.made_from(vec![operand.value]).contains(&value) {
+                        if !draft.made_from(vec![operand.source()]).contains(&value) {
                             continue;
                         }
                         let how = match (&operand.load, &program[self.op].kind) {

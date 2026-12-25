@@ -198,7 +198,7 @@ impl Hardware {
         unit_takes(&self.vector_dtype, dtype)
     }
     // Untiled programs can be emitted without a scratchpad budget.
-    pub fn validate_program(&self) -> Result<(), Refusal> {
+    pub fn validate(&self) -> Result<(), Refusal> {
         for (field, value) in [
             ("array rows", self.array[0]),
             ("array columns", self.array[1]),

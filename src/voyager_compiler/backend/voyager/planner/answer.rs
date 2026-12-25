@@ -53,7 +53,7 @@ pub struct AttentionData {
     grid: Vec<i64>,
     head: i64,
     /// By name: the slots of a buffer and its bank group.
-    buffers: Vec<(&'static str, i64, usize)>,
+    buffers: Vec<(&'static str, i64, Option<usize>)>,
     products: Vec<Handover>,
     /// By the elements of a pass and whether it quantizes.
     prices: Vec<((i64, bool), Price)>,
@@ -107,7 +107,7 @@ struct BufferData {
     logical_dtype: Option<String>,
     tile: Tile,
     slots: i64,
-    group: usize,
+    group: Option<usize>,
     load: Option<CopyData>,
     store: Option<CopyData>,
 }

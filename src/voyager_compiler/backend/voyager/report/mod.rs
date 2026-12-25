@@ -166,6 +166,8 @@ pub struct Summary {
     calibrated: usize,
     coverage: f64,
     measurements: usize,
+    /// A warning for each calibration row whose op has changed since.
+    mismatches: Vec<String>,
     rows: Vec<Row>,
     dram_energy_pj: f64,
     dram_standby_pj: f64,
@@ -208,6 +210,7 @@ impl Table {
             dram_activation_bytes: activation,
             dram_kv_bytes: kv,
             measurements: w.calibration.groups.len(),
+            mismatches: w.calibration.mismatches.values().cloned().collect(),
             dram_energy_pj: state.totals.energy,
             dram_standby_pj: state.totals.standby,
             dram_requests: state.totals.requests,

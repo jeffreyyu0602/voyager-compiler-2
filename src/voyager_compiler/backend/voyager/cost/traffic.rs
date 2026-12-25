@@ -182,15 +182,25 @@ fn input_turns(plan: &Plan, load: &DmaCopy, on: &Steps) -> Result<Few<Turn>, Ref
 
 /// The slots of a tile the kernel makes turn whenever it is finished, also
 /// when an outer loop comes back to it. One that is stored on some steps only
-/// turns only there.
+/// turns only there. One that copies fill for several steps turns with its
+/// block, even if that stays for all steps of its loop.
 fn made_turns(plan: &Plan, buffer: &Buffer) -> Result<Few<Turn>, Refusal> {
+    let mut held = buffer.tile.iter().filter(|dim| dim.hold > 1);
+    let block = held.next().filter(|_| buffer.store.is_none());
+    let block = block.and_then(|dim| Some((dim.loops.iter().next()?, dim.hold)));
     let moves = |&position: &usize| plan.advance(&buffer.tile, position).is_some();
-    let end = (0..plan.loops.len()).rev().find(moves);
+    let end = match block {
+        Some((position, _)) => Some(position),
+        None => (0..plan.loops.len()).rev().find(moves),
+    };
     let loops = plan.loops[..end.map_or(0, |innermost| innermost + 1)].iter();
     Few::collect(loops.enumerate().map(|(position, l)| {
         let mut turn = Turn {
             position,
-            every: 1,
+            every: match block {
+                Some((held, steps)) if held == position => steps,
+                _ => 1,
+            },
             from: 0,
             to: l.steps,
         };

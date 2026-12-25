@@ -278,14 +278,12 @@ pub fn vector_phases(
                 };
             }
         }
-        let mut scales = 0;
         if let Some(i) = work.scale.filter(|_| last || work.launch == Launch::Scale) {
             words[i] += if work.launch == Launch::Scale && last {
                 groups * beats(i)
             } else {
                 plan.buffers[i].elements()
             } as f64;
-            scales = 1;
         }
         for &i in work.entries.iter() {
             words[i] += ceil(plan.buffers[i].elements() * bits(i), port) as f64;
@@ -299,7 +297,13 @@ pub fn vector_phases(
             };
         } else if last {
             words[dst] += groups as f64 * record(dst);
-            floor = floor.max(groups as f64 * (record(dst) + f64::from(scales)));
+        }
+        // Every launch that writes a tile, also the one a layer norm keeps,
+        // takes the cycles of the pass's own results.
+        let kept = run.scratch.get(step).map(|&(table, _)| table);
+        if kept == Some(Table::Normalized) || last && last_reduction(run).is_none() {
+            let scales = f64::from(u8::from(work.scale.is_some()));
+            floor = floor.max(groups as f64 * (record(dst) + scales));
         }
         let mut phase = Phase::new(0, runs, words);
         phase.floor = phase.floor.max(floor);

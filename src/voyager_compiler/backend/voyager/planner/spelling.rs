@@ -220,6 +220,8 @@ impl Keeper<'_> {
                 (takes, _) => {
                     let source = match takes {
                         Takes::Kept(kept) => draft.find(kept),
+                        // A run that only adds its product reads it first.
+                        _ if draft.pass.ops.is_empty() => Operand::Read(0),
                         _ => draft.last(),
                     };
                     let sum = match takes {
@@ -421,7 +423,8 @@ impl Keeper<'_> {
     fn split_host_work(&mut self) -> Result<(), Refusal> {
         let passes = std::mem::take(&mut self.plan.order);
         for id in passes {
-            if self.runs.runs[self.runs.done[id]].multiplies {
+            let run = &self.runs.runs[self.runs.done[id]];
+            if run.multiplies || run.units == Units::default() {
                 self.plan.order.push(id);
                 continue;
             }

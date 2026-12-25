@@ -1,11 +1,11 @@
 //! The runs that compute a product: one or, where the loops cut the reduction,
 //! one on each round, which adds to a sum on chip.
 use super::matrix::{Matrix, Role};
-use super::passes::{Assembler, Fit, Item, RunId, Takes};
+use super::passes::{Assembler, Fit, Item, Kept, RunId, Takes};
 use super::sparse::{self, SparseTiles};
 use super::units::{Kind, Pipeline};
 use crate::plan::*;
-use crate::program::{OpId, OpKind, ValueId};
+use crate::program::{Arg, OpId, OpKind, ValueId};
 use crate::refusal::Refusal;
 
 /// The runs of the rounds behind the first.
@@ -17,6 +17,9 @@ pub struct Rounds {
     /// The same on the last round alone, whose pipeline takes the ops behind
     /// the product.
     pub last: RunId,
+    /// Where these two only add: the runs right in front of them, which leave
+    /// the product in a tile.
+    products: Option<[RunId; 2]>,
     /// How many ops both have.
     items: usize,
     count: i64,
@@ -55,11 +58,8 @@ impl<'a> Assembler<'a> {
             loops: reduction,
             test,
         };
-        let (first, rest, last) = (
-            self.at.runs.add().0,
-            self.at.runs.add().0,
-            self.at.runs.add().0,
-        );
+        let first = self.at.runs.add().0;
+        let mut rest = self.at.runs.add().0;
         self.start(first, matrix, true)?;
         self.start(rest, matrix, false)?;
         let mut behind = &matrix.behind[..];
@@ -88,12 +88,25 @@ impl<'a> Assembler<'a> {
                 item.named = false;
             }
         }
-        let Some(placed) = self.at.runs[rest].pipeline.take(Kind::Add, 1) else {
-            return Err(Refusal::unbuilt(format!(
-                "{}: no stage is left to add its product to the sum of the rounds before; a pass that adds it by itself is not built",
-                draft.program[matrix.op].name
-            )));
-        };
+        let dtype = draft.program.values[sum].computed_as;
+        let on_unit = self.hardware.vector_takes(dtype.name());
+        let run = &mut self.at.runs[rest];
+        let mut placed = on_unit.then(|| run.pipeline.take(Kind::Add, 1)).flatten();
+        let mut products = None;
+        let mut parts = [sum; 2];
+        if placed.is_none() {
+            // A run of its own adds the product from a tile: on the host where
+            // the vector unit does not take the dtype.
+            let made = [rest, self.copy_run(rest)];
+            for (id, part) in made.into_iter().zip(&mut parts) {
+                *part = self.leave_product(id, sum)?;
+            }
+            let (id, run) = self.at.runs.add();
+            run.units.vector = on_unit;
+            run.read(parts[0]);
+            placed = run.pipeline.take(Kind::Add, 1);
+            (rest, products) = (id, Some(made));
+        }
         if let Some((&op, left)) = behind.split_first() {
             if let Some(fit) = self.fits_first(first, rest, op, sum) {
                 self.add(first, op, fit)?;
@@ -109,7 +122,7 @@ impl<'a> Assembler<'a> {
             what: TileOp::Add,
             takes: Takes::Sum(sum),
             gives: Some(sum),
-            placed,
+            placed: placed.unwrap_or_default(),
             streams: 1,
             groups: None,
             named: false,
@@ -117,27 +130,55 @@ impl<'a> Assembler<'a> {
         run.end_with(sum);
         let items = run.items.len();
         self.at.runs[first].end_with(sum);
-        let (before, after) = self.at.runs.split_at_mut(last);
-        after[0].copy(&before[rest]);
-        for (id, test) in [
-            (first, Test::Is(0)),
-            (rest, Test::Above(0)),
-            (last, Test::Is(rounds - 1)),
-        ] {
-            self.at.runs[id].on.push(on(test))?;
+        let last = self.copy_run(rest);
+        if products.is_some() {
+            self.at.runs[last].reads[0].0 = parts[1];
+        }
+        self.at.runs[first].on.push(on(Test::Is(0)))?;
+        for [rest, last] in products.into_iter().chain([[rest, last]]) {
+            self.at.runs[rest].on.push(on(Test::Above(0)))?;
+            self.at.runs[last].on.push(on(Test::Is(rounds - 1)))?;
         }
         self.at.on = self.at.runs[last].on;
-        self.at.rounds = Some(Rounds {
+        let sums = Rounds {
             first,
             rest,
             last,
+            products,
             items,
             count: rounds,
-        });
-        self.write(first)?;
+        };
+        self.write(first, true)?;
+        if !on_unit {
+            // No op joins what the host runs.
+            self.end_rounds(sums)?;
+            return Ok(behind);
+        }
+        self.at.rounds = Some(sums);
         self.at.open.push(last);
         self.end_returned(last)?;
         Ok(behind)
+    }
+
+    fn copy_run(&mut self, from: RunId) -> RunId {
+        let to = self.at.runs.add().0;
+        let (before, after) = self.at.runs.split_at_mut(to);
+        after[0].copy(&before[from]);
+        to
+    }
+
+    /// Lets a run leave what it adds to `sum` in a tile, new on every step.
+    fn leave_product(&mut self, id: RunId, sum: ValueId) -> Result<Kept, Refusal> {
+        let mut tile: Tile = Few::collect(self.sizes(sum).iter().map(|&n| Dim::whole(n)))?;
+        if let Some(first) = tile.first_mut() {
+            let all = (0..self.plan.loops.len()).map(Loops::one);
+            first.loops = all.fold(Loops::default(), Loops::with);
+        }
+        let part = self.part(Stem::Word("partial"), tile, sum);
+        let run = &mut self.at.runs[id];
+        run.end_with(part);
+        run.writes.push((part, part, None));
+        Ok(part)
     }
 
     /// Finds the blocks of the product's sparse input.
@@ -176,34 +217,45 @@ impl<'a> Assembler<'a> {
         Ok(())
     }
 
-    /// Lets the last round, which ends, run by itself if ops joined it. False
-    /// when it does no more than the others.
+    /// Lets the last round, which ends, run by itself if ops joined it or it
+    /// alone writes the sum where it goes. False when it does no more than the
+    /// others.
     pub fn end_rounds(&mut self, rounds: Rounds) -> Result<bool, Refusal> {
         let Rounds {
             first,
             rest,
             last,
+            products,
             items,
             count,
         } = rounds;
-        let joined = self.at.runs[last].items.len() > items;
-        if joined && count == 2 {
-            return Ok(true);
+        // Each round but the last also keeps the sum in a tile of its own where
+        // the last one writes it elsewhere, into its run of a cat.
+        let sum = self.at.runs[rest].gives[0];
+        let moves = count > 2 && self.goes_to(sum)?.0 != sum;
+        let joined = moves || self.at.runs[last].items.len() > items;
+        let ended = self.at.done.len();
+        if !joined || count > 2 {
+            self.at.done.extend(products.map(|made| made[0]));
+            self.write(rest, joined)?;
         }
-        self.write(rest)?;
         if !joined {
             return Ok(false);
         }
-        // It comes right behind the first round, whatever has ended since.
+        self.at.done.extend(products.map(|made| made[1]));
+        // They come right behind the first round, whatever has ended since.
         let done = &mut self.at.done;
+        let added = done.len() - ended;
         let place = done.iter().position(|&id| id == first);
-        done[place.map_or(0, |place| place + 1)..].rotate_right(1);
-        let on = &mut self.at.runs[rest].on;
-        let loops = on[0].loops;
-        on.push(Condition {
-            loops,
-            test: Test::Below(count - 1),
-        })?;
+        done[place.map_or(0, |place| place + 1)..].rotate_right(added);
+        for id in products.map(|made| made[0]).into_iter().chain([rest]) {
+            let on = &mut self.at.runs[id].on;
+            let loops = on[0].loops;
+            on.push(Condition {
+                loops,
+                test: Test::Below(count - 1),
+            })?;
+        }
         Ok(true)
     }
 
@@ -283,6 +335,7 @@ impl<'a> Assembler<'a> {
         let product = self.results(op)[0];
         let unit = self.unit(matrix);
         let biased = with_bias && matrix.operand(Role::Bias).is_some();
+        let scaled = *draft.program[op].args.get("alpha") != Arg::None;
         let table = self.at.sparse.map(|sparse| sparse.table);
         if table.is_some() && unit != Some(ProductUnit::Array) {
             return Err(Refusal::limit("a sparse GEMM tile of one row runs as a GEMV, and the SpMM unit corrects only the systolic array's GEMM (toolchain: is_fc_layer, runtime/GraphUtils.h; map_matrix_operation, toolchain/MatrixOps.h, connects the SpMM output only there)"));
@@ -292,10 +345,10 @@ impl<'a> Assembler<'a> {
         run.units = Units {
             product: unit,
             sparse: table.is_some(),
-            vector: unit != Some(ProductUnit::Array) || table.is_some(),
+            vector: unit != Some(ProductUnit::Array) || table.is_some() || scaled,
         };
         run.tables.extend(table.map(|kept| (Table::Blocks, kept)));
-        run.pipeline = Pipeline::behind_product(&run.units, biased).ok_or_else(|| {
+        run.pipeline = Pipeline::behind_product(&run.units, scaled, biased).ok_or_else(|| {
             Refusal::invalid(format!(
                 "{}: no vector stage is left for the bias",
                 draft.program[op].name

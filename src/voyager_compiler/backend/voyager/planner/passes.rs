@@ -106,7 +106,8 @@ pub enum Takes {
     Kept(Kept),
     /// What the item before makes.
     Last,
-    /// What the item before makes, and the sum of the rounds before this one.
+    /// What the item before makes or, in front of all, the run reads first, and
+    /// the sum of the rounds before this one.
     Sum(Kept),
 }
 
@@ -1012,7 +1013,7 @@ impl<'a> Assembler<'a> {
             found.map_or(Source::None, |&(_, source)| source)
         };
         let mut steps: Vec<Step> = vec![];
-        let mut last = Source::None;
+        let mut last = Source::Read(0);
         for (place, item) in run.items.iter().chain([&self.rename(op)]).enumerate() {
             let (role, operands): (_, Vec<Source>) = match item.takes {
                 Takes::Op(op) => {
@@ -1316,15 +1317,19 @@ impl<'a> Assembler<'a> {
                 false => Ok(()),
             };
         }
-        self.write(id)
+        self.write(id, false)
     }
 
-    /// Finds the tiles for what a run ends with.
-    pub fn write(&mut self, id: RunId) -> Result<(), Refusal> {
+    /// Finds the tiles for what a run ends with. What a later round adds to
+    /// stays in a tile of its own, also when a cat reads the sum.
+    pub fn write(&mut self, id: RunId, adds_more: bool) -> Result<(), Refusal> {
         let short = self.is_short_run(&self.at.runs[id]);
         for give in 0..self.at.runs[id].gives.len() {
             let value = self.at.runs[id].gives[give];
-            let (into, window) = self.goes_to(value)?;
+            let (into, window) = match adds_more {
+                true => (value, None),
+                false => self.goes_to(value)?,
+            };
             self.at.runs[id].writes.push((value, into, window));
             self.at.short[value] = short;
         }
@@ -1338,12 +1343,12 @@ impl<'a> Assembler<'a> {
         let run = &self.at.runs[id];
         let (value, source) = (run.gives[0], run.reads[0].0);
         let program = &self.draft().program;
-        let expands = |item: &Item| match item.takes {
-            Takes::Op(op) => program[op].kind == OpKind::Expand,
+        let repeats = |item: &Item| match item.takes {
+            Takes::Op(op) => program.is_broadcast(op),
             _ => false,
         };
         let reader = self.links.readers[value].first();
-        let Some(&reader) = reader.filter(|_| run.items.iter().any(expands)) else {
+        let Some(&reader) = reader.filter(|_| run.items.iter().any(repeats)) else {
             return Ok(());
         };
         let mut kept = source;
@@ -1368,7 +1373,7 @@ impl<'a> Assembler<'a> {
 
     /// The tile a value goes to: its own, or that of the cat which alone reads
     /// it, where it is one run.
-    fn goes_to(&self, value: ValueId) -> Result<(Kept, Option<Window>), Refusal> {
+    pub fn goes_to(&self, value: ValueId) -> Result<(Kept, Option<Window>), Refusal> {
         let program = &self.draft().program;
         let own = Ok((value, None));
         let &[reader] = &self.links.readers[value][..] else {

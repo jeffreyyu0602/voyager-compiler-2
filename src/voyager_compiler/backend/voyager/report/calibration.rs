@@ -41,6 +41,17 @@ pub const PASS: &[&str] = &[
     "Shapes",
     "Tiling",
 ];
+/// The columns of both that hold numbers, besides the slot. A row with text in
+/// one is skipped.
+const NUMBERS: &[&str] = &[
+    "Passes",
+    "Measured cycles",
+    "Samples",
+    "Launch cycles",
+    "Compute span",
+    "Cold fill",
+    "Tail",
+];
 type Rows = IndexMap<(String, usize), Vec<Data>>;
 #[derive(Default)]
 pub struct Calibration {
@@ -48,13 +59,15 @@ pub struct Calibration {
     pub ops: Rows,
     pub passes: Rows,
     launches: HashMap<String, i64>,
+    /// The rows that priced no op of this program, each with a warning.
+    pub mismatches: IndexMap<(String, usize), String>,
 }
 
 impl Calibration {
     pub fn read(path: Option<&Path>) -> Result<Self, String> {
         let mut c = Self::default();
         let Some(path) = path else { return Ok(c) };
-        let mut wb = open_workbook_auto(path).map_err(|e| e.to_string())?;
+        let mut wb = open_workbook_auto(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut found = false;
         for name in ["Calibration", "Op calibration", "Pass calibration"] {
             if !wb.sheet_names().iter().any(|s| s == name) {
@@ -72,8 +85,13 @@ impl Calibration {
                         .and_then(|i| row.get(i))
                         .unwrap_or(&Data::Empty)
                 };
-                let num = |k: &str| get(k).as_f64().unwrap_or(0.);
                 let key = get("Key").to_string();
+                let read = |header: &str| match get(header) {
+                    Data::Empty => Ok(0.),
+                    cell => cell
+                        .as_f64()
+                        .ok_or_else(|| format!("{name}: {header} of {key} is no number: {cell}")),
+                };
                 if key.is_empty() {
                     continue;
                 }
@@ -81,7 +99,8 @@ impl Calibration {
                     if get("T1").is_empty() && get("Power (W)").is_empty() {
                         continue;
                     }
-                    let (n1, t1, n2, t2) = (num("N1"), num("T1"), num("N2"), num("T2"));
+                    let (n1, t1) = (read("N1")?, read("T1")?);
+                    let (n2, t2) = (read("N2")?, read("T2")?);
                     let launch = if n1 != 0.
                         && !get("T1").is_empty()
                         && !get("T2").is_empty()
@@ -95,14 +114,14 @@ impl Calibration {
                         0
                     };
                     c.groups.insert(
-                        key,
+                        key.clone(),
                         Measured {
                             n1,
                             t1,
                             n2,
                             t2,
                             launch,
-                            power: num("Power (W)"),
+                            power: read("Power (W)")?,
                         },
                     );
                     continue;
@@ -112,6 +131,10 @@ impl Calibration {
                 };
                 let pass = name == "Pass calibration";
                 let headers = if pass { PASS } else { OP };
+                if NUMBERS.iter().any(|header| read(header).is_err()) {
+                    continue;
+                }
+                let num = |header: &str| read(header).unwrap_or(0.);
                 let mut values: Vec<_> = headers.iter().map(|h| get(h).clone()).collect();
                 if pass {
                     for i in 4..=6 {
@@ -120,10 +143,10 @@ impl Calibration {
                     if values[4].as_i64() == Some(0) {
                         continue;
                     }
-                    c.passes.insert((key, slot), values);
+                    c.passes.insert((key.clone(), slot), values);
                 } else if num("Measured cycles") > 0. {
                     values[12] = Data::Int(num("Launch cycles").round_ties_even().max(0.) as i64);
-                    c.ops.insert((key, slot), values);
+                    c.ops.insert((key.clone(), slot), values);
                 }
             }
         }
@@ -145,7 +168,7 @@ impl Calibration {
             .or_else(|| self.groups.get(key).map(|m| m.launch))
             .unwrap_or(0)
     }
-    pub fn apply(&self, detail: &mut Detail, group: Option<&Group>) -> Option<[i64; 3]> {
+    pub fn apply(&mut self, detail: &mut Detail, group: Option<&Group>) -> Option<[i64; 3]> {
         if self.passes.is_empty() && self.ops.is_empty() {
             return None;
         }
@@ -157,10 +180,11 @@ impl Calibration {
             if (!r[shape].is_empty() && r[shape].to_string() != shapes)
                 || r[shape + 1].to_string() != detail.tiling
             {
-                eprintln!(
-                    "Ignoring calibration row {} slot {slot} with different shape or tiling",
-                    key.0
+                let warning = format!(
+                    "Calibration row {} slot {slot} ({}) was measured at {} [{}]; this compile has {shapes} [{}], so the row does not price the op",
+                    key.0, r[3], r[shape], r[shape + 1], detail.tiling
                 );
+                self.mismatches.entry(key.clone()).or_insert(warning);
                 continue;
             }
             if shape == 9 {

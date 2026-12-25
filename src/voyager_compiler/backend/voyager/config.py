@@ -30,6 +30,7 @@ from voyager_compiler.ops import is_conv2d, is_gemm_op
 from .adapter import (
     Attention,
     Candidate,
+    attention_refusal,
     emit,
     fusion_groups,
     native_backend,
@@ -167,6 +168,9 @@ class VoyagerModel(RuntimeModel):
         return why is None, why or ""
 
     def prepare_attention(self, node, acc_dtype, bool_mask, read_extents):
+        refusal = attention_refusal(node, acc_dtype, self.config)
+        if refusal is not None:
+            raise NotImplementedError(refusal)
         return Attention(self.backend, node, acc_dtype, bool_mask, read_extents)
 
 

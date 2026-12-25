@@ -821,7 +821,8 @@ impl<'a> Follower<'a> {
     }
 
     /// The run a slice of step 1 is of its source's loop. A slice of an input
-    /// or, in a run, of what a load makes is none.
+    /// or, in a run, of what a load makes is none, nor is one as long as the
+    /// loop.
     fn run_of_slice(&self, op: OpId, loaded: &[OpId]) -> Option<Run> {
         let program = &self.draft.program;
         let OpKind::Slice { dim, step: 1, .. } = program[op].kind else {
@@ -832,7 +833,7 @@ impl<'a> Follower<'a> {
         let axis = self.space.of(source)?[dim].axis()?;
         let slice = program[op].results[0];
         let own = program.shape(slice)[dim];
-        if made != loaded.contains(&op) {
+        if made != loaded.contains(&op) || own == self.space.lengths[axis] {
             return None;
         }
         // The loop counts the elements in front of the first cut.
@@ -1014,14 +1015,21 @@ fn spreads(program: &Program, value: ValueId, end: ValueId) -> bool {
     let mut parts: Vec<Option<Parts>> = vec![None; program.values.len()];
     parts[value] = Some(parts_of(program.shape(value)));
     for &op in &program.order {
+        let kind = &program[op].kind;
+        // Of these only the input goes on: a scale or bias is read by dims of
+        // its own.
+        let carriers = match kind {
+            OpKind::Norm { .. } | OpKind::Quantize | OpKind::Dequantize(_) => 1,
+            _ => usize::MAX,
+        };
         let Some((source, held)) = program[op]
             .operands()
+            .take(carriers)
             .find_map(|v| Some((v, parts[v].clone()?)))
         else {
             continue;
         };
         let result = program[op].results[0];
-        let kind = &program[op].kind;
         let after = match kind {
             OpKind::Permute { .. } | OpKind::View | OpKind::Expand => spread(program, op, &held),
             OpKind::Softmax { .. } | OpKind::Norm { .. } | OpKind::Cast => Some(held),

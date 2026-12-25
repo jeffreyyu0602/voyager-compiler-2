@@ -546,6 +546,8 @@ pass.
   scale covers a block of output features. Otherwise it is a vector pass ahead.
 - **The bias** is added in the first round only. On dot products it takes stage
   2 and fetch 2.
+- **A product scale** (`alpha` of a `linear_mx`) is the input scale. The bias
+  then takes stage 0, and a dequantize behind it a stage of its own.
 - **Padding.** The reduction is padded to whole array rows and MX blocks, the
   features to whole array columns.
 
@@ -568,7 +570,9 @@ takes 16 rounds:
   the add.
 - The add needs a stage and a side fetch. If a kernel adds another tensor and
   the last round has no stage left for it, the first round adds it.
-- A tile where the add finds no stage is refused.
+- Where the add finds no stage, or the vector unit does not take the sum's
+  dtype, a pass of its own adds the product: on the vector unit when it can,
+  else on the host.
 
 ### The array's own loops
 
@@ -620,7 +624,8 @@ and buffers are fixed. Searched are:
 - the plan of its two matmuls, each found as a kernel of its own;
 - the banks.
 
-The pick follows the same rule as for any kernel.
+The pick follows the same rule as for any kernel. A step in a dtype no unit
+takes is not built: the compile ends and names it.
 
 ## Buffers, slots and banks
 

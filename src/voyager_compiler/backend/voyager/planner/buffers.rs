@@ -1011,8 +1011,16 @@ impl<'a> Keeper<'a> {
                 moves: self.stored(result)?,
                 ..DmaCopy::default()
             };
-            let writes = |&place: &usize| self.run(place).writes.iter().any(|w| w.1 == holder);
-            let writer = (0..self.runs.done.len()).rfind(writes);
+            let [writer, adder] = [holder, value].map(|kept| {
+                let writes = |&place: &usize| self.run(place).writes.iter().any(|w| w.1 == kept);
+                (0..self.runs.done.len()).rfind(writes)
+            });
+            // The tile that the rounds of a sum in a cat add to is stored too.
+            let sum = self.at.lives[value].buffer.filter(|_| piece.is_some());
+            if let (Some(id), Some(adder)) = (sum, adder) {
+                let on = self.store_steps(name, &tile, &self.run(adder).on)?;
+                self.plan.buffers[id].store = Some(DmaCopy { on, ..store });
+            }
             if let Some(writer) = writer {
                 store.on = self.store_steps(name, &tile, &self.run(writer).on)?;
             }
@@ -1401,5 +1409,11 @@ fn run_time(place: usize) -> usize {
 
 /// Whether every step that meets some conditions meets the others too.
 fn implies(on: &Steps, others: &Steps) -> bool {
-    others.iter().all(|other| on.contains(other))
+    let meets = |one: &Condition, other: &Condition| {
+        one == other
+            || matches!(one.test, Test::Is(n) if one.loops == other.loops && other.test.holds(n))
+    };
+    others
+        .iter()
+        .all(|other| on.iter().any(|one| meets(one, other)))
 }

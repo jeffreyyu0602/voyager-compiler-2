@@ -1038,9 +1038,6 @@ impl Draft {
             let behind = self.program.maker(value);
             let place = behind.map_or(0, |op| self.program.place(op) + 1);
             value = self.view(place, value, shape);
-            // A store through such a view takes the dtype it computes in.
-            let made = &mut self.program.values[value];
-            made.stored_as = made.computed_as;
         }
         let mut to = vec![0; order.len()];
         order.iter().enumerate().for_each(|(i, &dim)| to[dim] = i);

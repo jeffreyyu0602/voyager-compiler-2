@@ -75,7 +75,8 @@ pub struct Buffer {
     pub part: Part,
     pub bytes: i64,
     pub slots: i64,
-    pub bank_group: usize,
+    /// None in a build without banks.
+    pub bank_group: Option<usize>,
 }
 
 /// A matmul of a step.
@@ -199,7 +200,7 @@ impl Step<'_> {
         };
         for (id, group) in groups.iter().enumerate() {
             for &member in group {
-                buffers[member].bank_group = id;
+                buffers[member].bank_group = Some(id);
             }
         }
         true
@@ -391,10 +392,10 @@ impl Step<'_> {
     /// number leaves this remainder by two.
     fn busiest_bank(&self, buffers: &[Buffer], streams: &[Stream], step: i64) -> f64 {
         let bank = self.hardware.bank_bytes;
-        let groups = buffers.iter().map(|buffer| buffer.bank_group + 1).max();
+        let groups = buffers.iter().filter_map(|b| b.bank_group).max();
         let mut most: f64 = 0.;
-        for group in 0..groups.unwrap_or(0) {
-            let members = || buffers.iter().filter(move |b| b.bank_group == group);
+        for group in 0..groups.map_or(0, |last| last + 1) {
+            let members = || buffers.iter().filter(move |b| b.bank_group == Some(group));
             let region = ceil(members().map(|b| b.bytes).sum(), bank);
             let slots = members().map(|b| b.slots).max().unwrap_or(1);
             let mut words = vec![0.; (slots * region) as usize];

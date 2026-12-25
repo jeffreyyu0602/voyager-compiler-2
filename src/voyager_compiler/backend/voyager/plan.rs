@@ -424,8 +424,9 @@ pub struct Buffer {
     pub stored_as: Dtype,
     pub tile: Tile,
     pub slots: i64,
-    /// Buffers of one group share banks, in the order of the buffers.
-    pub bank_group: usize,
+    /// Buffers of one group share banks, in the order of the buffers. None in a
+    /// build without banks.
+    pub bank_group: Option<usize>,
     /// The tile a running value alternates with.
     pub twin_of: Option<BufferId>,
     /// The copies of all of it.
@@ -440,7 +441,7 @@ impl Default for Buffer {
             stored_as: Dtype::default(),
             tile: Tile::default(),
             slots: 1,
-            bank_group: 0,
+            bank_group: None,
             twin_of: None,
             load: None,
             store: None,
@@ -452,7 +453,7 @@ impl Reset for Buffer {
         // Not the whole of it, which is mostly room for copies.
         self.tile.truncate(0);
         self.slots = 1;
-        self.bank_group = 0;
+        self.bank_group = None;
         self.twin_of = None;
         self.load = None;
         self.store = None;

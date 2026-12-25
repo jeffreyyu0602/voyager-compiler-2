@@ -69,6 +69,9 @@ pub struct Product {
     block: [i64; 4],
     inner: [i64; 4],
     outer: [i64; 4],
+    /// The places in the array's own buffers of the window's columns and rows,
+    /// then of `BLOCK_LOOPS`.
+    places: [i64; 6],
 }
 
 /// The op of a pass that is a matmul or conv.
@@ -180,6 +183,7 @@ impl Product {
             block: [1; 4],
             inner: [NO_PLACE; 4],
             outer: [NO_PLACE; 4],
+            places: [NO_PLACE; 6],
         };
         if let Some(mapping) = &plan.mapping {
             product.map(mapping);
@@ -193,6 +197,7 @@ impl Product {
         self.block = BLOCK_LOOPS.map(|l| mapping.blocks[l][L1]);
         self.inner = BLOCK_LOOPS.map(|l| mapping.orders[l][SCRATCHPAD]);
         self.outer = BLOCK_LOOPS.map(|l| mapping.orders[l][DRAM]);
+        self.places = std::array::from_fn(|l| mapping.orders[l][L1]);
         self.block != before
     }
 
@@ -261,17 +266,42 @@ impl Product {
         let block = [inputs * nk as f64, weights * nk as f64 / held as f64];
         [[inputs, weights], block]
     }
-    /// The cycles the array computes a block, without a wait.
-    fn block_cycles(&self, h: &Hardware) -> i64 {
+    /// The rows of a block that the loops of its columns and rows inside this
+    /// place bring.
+    fn rows_inside(&self, place: i64) -> i64 {
+        let inside = (0..2).filter(|&i| self.places[2 + i] < place);
+        inside.map(|i| self.block[i]).product()
+    }
+    /// The rows the array feeds before it loads other weights.
+    fn rows_per_load(&self) -> i64 {
+        let [fx, fy, _, _, c, k] = self.places;
+        self.rows_inside(fx.min(fy).min(c).min(k))
+    }
+    /// The output rows a bank of the accumulator holds until they are final:
+    /// all of a block when a part of the sum is a loop around the features.
+    pub fn rows_held(&self, h: &Hardware) -> i64 {
+        let [fx, fy, _, _, features, _] = self.places;
+        let around = |place| place > features && place < NO_PLACE;
+        let [_, _, depth] = self.tile(h.array);
+        if depth > 1 || around(fx) || around(fy) {
+            let [x, c, _] = self.blocked();
+            return x * c;
+        }
+        self.rows_inside(features)
+    }
+    /// The cycles the array computes a block without a wait, when it feeds so
+    /// many rows before it loads other weights.
+    fn block_cycles(&self, h: &Hardware, rows: i64) -> i64 {
         let [x, c, _] = self.blocked();
         let [_, _, depth] = self.tile(h.array);
-        x.max(h.array[0]) * c * depth * self.taps()
+        rows.max(h.array[0]) * (x / rows) * c * depth * self.taps()
     }
     /// The fewest cycles the array works on all its tiles, before the switches
     /// of its banks are counted.
     pub fn least(&self, plan: &Plan, h: &Hardware) -> i64 {
         let [fill, block] = self.requests(plan, h, self.blocks_held(h));
-        let block = block[0].max(block[1]).max(self.block_cycles(h) as f64);
+        let cycles = self.block_cycles(h, self.rows_per_load());
+        let block = block[0].max(block[1]).max(cycles as f64);
         self.array_works(fill[0].max(fill[1]), block, h)
     }
 
@@ -382,16 +412,17 @@ pub fn dot(plan: &Plan, layout: &Layout, pass: PassId, product: &Product, h: &Ha
     let bits = |i: BufferId| i64::from(plan.buffers[i].stored_as.bits);
     let run = &plan.passes[pass];
     let mut words = vec![0.; plan.buffers.len()];
-    for (at, read) in run.reads.iter().enumerate() {
+    for read in &run.reads {
         let Held::Tile(i, part) = &read.held else {
             continue;
         };
         let i = *i;
-        let same = |other: &Read| matches!(other.held, Held::Tile(j, _) if j == i);
-        if run.reads[..at].iter().any(same) {
+        // An op behind the product that reads one of its operands too streams
+        // it once, beside the many times the product does.
+        if words[i] > 0. {
             continue;
         }
-        words[i] += if i == product.weight || (vector && i == product.activation) {
+        words[i] = if i == product.weight || (vector && i == product.activation) {
             count * ceil(lanes * bits(i), port)
         } else if !vector && product.scales[1] == Some(i) {
             count * ceil(ceil(lanes, product.scale_block) * bits(i), port)
@@ -405,10 +436,11 @@ pub fn dot(plan: &Plan, layout: &Layout, pass: PassId, product: &Product, h: &Ha
         words[output] += (ceil(n, h.lanes) * ceil(h.lanes * bits(output), port)) as f64;
     }
     let mut cycles = count * ceil(lanes * weight, port);
-    if h.bank_bytes > 0 && n * k * weight > 8 * h.bank_bytes {
+    let (row, chunk) = (k * weight / 8, lanes * weight / 8);
+    // The last chunk is read whole, also where the row ends inside it.
+    let reach = (n - 1) * row + chunks * chunk;
+    if h.bank_bytes > 0 && reach > h.bank_bytes {
         let block = h.array[0].min(n);
-        let row = k * weight / 8;
-        let chunk = lanes * weight / 8;
         let mut previous = None;
         for start in (0..n).step_by(block as usize) {
             let (crossings, first, last) = walk(
@@ -429,6 +461,8 @@ pub fn dot(plan: &Plan, layout: &Layout, pass: PassId, product: &Product, h: &Ha
 // of each input-channel sweep lands on a shared bank.
 struct OperandWalk {
     nest: [(i64, i64); 7],
+    /// The last three loops of the nest, the outermost first.
+    order: [usize; 3],
     width: i64,
     halo: [(usize, i64); 3],
     unit: i64,
@@ -454,14 +488,17 @@ impl OperandWalk {
 
     fn switches(&self, bank: i64) -> i64 {
         let bank = bank * self.unit;
+        let [i, j, k, sweeps, a, b, c] = self.nest;
         if self.halo.iter().all(|v| v.1 == 0) {
-            return walk(&self.nest, self.width, bank, 0).0;
+            let [a, b, c] = self.order.map(|at| [a, b, c][at]);
+            return walk(&[i, j, k, sweeps, a, b, c], self.width, bank, 0).0;
         }
         let mut total = 0;
         let mut last = 0;
-        for index in 0..self.nest[..3].iter().map(|v| v.0).product::<i64>() {
-            let (offset, [a, b, c]) = self.block(index);
-            let (n, start, end) = walk(&[self.nest[3], a, b, c], self.width, bank, offset);
+        for index in 0..i.0 * j.0 * k.0 {
+            let (offset, scans) = self.block(index);
+            let [a, b, c] = self.order.map(|at| scans[at]);
+            let (n, start, end) = walk(&[sweeps, a, b, c], self.width, bank, offset);
             total += n + i64::from(start != last);
             last = end;
         }
@@ -559,6 +596,7 @@ fn operand_walk(
         ];
         return OperandWalk {
             nest,
+            order: [0, 1, 2],
             width,
             halo: [(0, 0); 3],
             input,
@@ -602,8 +640,13 @@ fn operand_walk(
         (sy, dy),
         (sx, dx),
     ];
+    // A loop that takes no step in the buffers may still read a window's reach.
+    let mut order = [0, 1, 2];
+    let [_, _, px, py, _, pk] = product.places;
+    order.sort_by_key(|&at| -[pk, py, px][at]);
     OperandWalk {
         nest,
+        order,
         width,
         halo,
         input,
@@ -611,9 +654,14 @@ fn operand_walk(
     }
 }
 
-/// The load swaps the operand, whose rows then no longer pack a request.
+/// The load swaps the last two dims of the operand, whose rows then no longer
+/// pack a request.
 fn transposed(buffer: &Buffer) -> bool {
-    buffer.load.is_some_and(|load| load.moves.order.is_some())
+    let order = buffer.load.and_then(|load| load.moves.order);
+    order.is_some_and(|order| match &order[..] {
+        [kept @ .., last, above] => last > above && kept.iter().copied().eq(0..kept.len()),
+        _ => false,
+    })
 }
 
 /// The fill of the array's buffers, the steady state of its blocks and the
@@ -738,8 +786,11 @@ pub fn matrix_phases(
                 } else {
                     let stride = [bx * sx, by * sy, c * sc];
                     let [u, v, w] = order.map(|a| (counts[a], stride[a]));
-                    let nest = [u, v, w, (c, sc), (by, sy), (bx, sx)];
-                    walk(&nest, row, bank * 8, 0).0
+                    let [_, _, px, py, pc, _] = product.places;
+                    let mut inner = [(pc, (c, sc)), (py, (by, sy)), (px, (bx, sx))];
+                    inner.sort_by_key(|&(place, _)| -place);
+                    let [d, e, f] = inner.map(|(_, scan)| scan);
+                    walk(&[u, v, w, d, e, f], row, bank * 8, 0).0
                 };
                 switches = (crossings * (BANK_SWITCH_CYCLES + 1 - ceil(row, port)).max(1)) as f64;
             }
@@ -782,15 +833,17 @@ pub fn matrix_phases(
         }
         drain = x as f64 * (mean * (gathers + switch) + 1.).max(SPMM_ROW_INPUT_FLOOR);
     }
-    let burst = x.max(ic) * c;
+    // What shares banks is weighed on the usual order of the buffers' loops.
+    let fed = if placing { x } else { product.rows_per_load() };
+    let burst = fed.max(ic) * c;
     let parts = if taps > 1 { c } else { 1 };
     let (beats, parked) = tail_beats(plan, layout, first, Some(product), h, port);
     let stall = if parked {
         0
     } else {
-        parts * Hardware::direct_stall(x * c / parts, burst / parts, beats)
+        parts * Hardware::direct_stall(fed * c / parts, burst / parts, beats)
     };
-    let cycles = product.block_cycles(h) + stall;
+    let cycles = product.block_cycles(h, fed) + stall;
     let mut body = Phase::new(cycles, product.runs * nx * nc, block);
     // Each unit fetches on its own; which buffers share banks is weighed
     // without the sparse unit's pace.

@@ -109,7 +109,7 @@ fn buffers(step: &Step) -> Vec<Buffer> {
             part,
             bytes: step.hardware.allocation(elements, dtype.bits.into()),
             slots,
-            bank_group: 0,
+            bank_group: None,
         })
     };
     add(Part::Query, rows * head, operands.query.stored_as, 2);

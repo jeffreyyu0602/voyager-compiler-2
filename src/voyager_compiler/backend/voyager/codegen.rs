@@ -1215,6 +1215,9 @@ use std::fmt::Write;
 
 /// A float as Python prints it, with a sign and two digits in the exponent.
 pub fn float_text(v: f64) -> String {
+    if v.is_nan() {
+        return "nan".to_owned();
+    }
     let text = format!("{v:?}");
     match text.split_once('e') {
         Some((digits, exponent)) => {

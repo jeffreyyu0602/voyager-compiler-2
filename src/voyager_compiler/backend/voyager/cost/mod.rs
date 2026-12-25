@@ -132,7 +132,7 @@ impl Work {
             product_reads,
             viewed_reads,
             follows: false,
-            ends_on_matrix: !pass.units.vector,
+            ends_on_matrix: false,
             host_cycles: None,
             output: pass.writes.first().map_or(0, |write| write.into),
             scale: None,
@@ -142,9 +142,8 @@ impl Work {
         let last = works.rfind(|(_, op)| !renames(program, &op.what));
         let last = last.map(|(at, _)| at);
         work.follows = product.is_some() && last != product;
-        if pass.units.product == Some(ProductUnit::MatrixVector) {
-            work.ends_on_matrix = last == product;
-        }
+        // The vector unit always finishes what the sparse unit adds to.
+        work.ends_on_matrix = pass.units.product.is_some() && !pass.units.sparse && last == product;
 
         for write in &pass.writes {
             match quantized_part(program, pass, write.what) {
@@ -471,7 +470,7 @@ impl Layout {
         let Some(groups) = groups else { return false };
         for (id, group) in groups.iter().enumerate() {
             for &buffer in group {
-                plan.buffers[buffer].bank_group = id;
+                plan.buffers[buffer].bank_group = Some(id);
             }
         }
         self.groups = groups;
@@ -615,7 +614,7 @@ impl Layout {
             0.
         };
         let drain = drain.max(body.sparse_drain);
-        let block_rows = if k == 1 { x } else { x * c };
+        let block_rows = product.rows_held(h);
         let k = k * product.taps();
         let price = Price {
             spmm: plan.sparse.is_some(),

@@ -2,6 +2,7 @@
 
 import functools
 import itertools
+import logging
 import math
 import operator
 from collections import Counter
@@ -89,6 +90,8 @@ from voyager_compiler.shape_prop import (
     materialized_values,
 )
 
+logger = logging.getLogger(__name__)
+
 _SPMM_CSR = torch.ops.quantized_ops.spmm_csr.default
 
 _DEQUANTIZES = (
@@ -100,6 +103,9 @@ _FLASH_ATTENTIONS = (
     torch.ops.aten.scaled_dot_product_attention.default,
     torch.ops.quantized_ops.sdpa_mx.default,
 )
+
+# The operands of a split cache's residual, by their place.
+_RESIDUALS = {6: "query_residual", 7: "key_residual", 8: "value_residual"}
 
 _OWN_PLANNER_OPS = (
     *_FLASH_ATTENTIONS,
@@ -186,7 +192,7 @@ def _computed_dtypes(op: Node) -> list:
 
 
 def _matrix_input_name(op: Node, position: int) -> str:
-    operand = op.args[position]
+    operand = get_arg_value(op, position, _RESIDUALS.get(position))
     code = op.kwargs.get(operand_kwargs(op, position)[1])
     stored = operand.meta.get("dtype")
     if code is None or not isinstance(stored, str):
@@ -284,25 +290,41 @@ def _dtype(dtype):
     return str(dtype).removeprefix("torch.")
 
 
+def _operand_facts(op, position, config):
+    """An operand of a product or of a flash attention, as
+    ``MatrixOperand`` (``units.rs``) reads it; ``None`` when ``op`` has
+    none there."""
+    n = get_arg_value(op, position, _RESIDUALS.get(position))
+    if not isinstance(n, Node):
+        return None
+    if _value(n) is None:
+        raise ValueError(f"{op.name} input {n.name} holds no tensor")
+    return Record(
+        name=n.name,
+        dtype=_dtype(_value(n).dtype),
+        stored=(
+            _matrix_input_name(op, position)
+            if isinstance(n.meta.get("dtype"), str)
+            else None
+        ),
+        decoded=n.target in _DEQUANTIZES and _reads_codes(n, config),
+        scratch=_is_nest_buffer(n),
+    )
+
+
+def attention_refusal(node, scores_dtype, config):
+    """Why no unit computes some step of flash attention ``node``, whose
+    scores are kept in ``scores_dtype``; ``None`` when one does each."""
+    operands = [_operand_facts(node, p, config) for p in (0, 1, 2, *_RESIDUALS)]
+    return native_backend(config).attention_refusal(
+        node.name,
+        _dtype(scores_dtype),
+        operands,
+        node.target is torch.ops.quantized_ops.sdpa_mx.default,
+    )
+
+
 def _matrix_facts(op, config, rows):
-    operands = []
-    for i in (0, 1):
-        n = op.args[i]
-        if _value(n) is None:
-            raise ValueError(f"{op.name} input {n.name} holds no tensor")
-        operands.append(
-            Record(
-                name=n.name,
-                dtype=_dtype(_value(n).dtype),
-                stored=(
-                    _matrix_input_name(op, i)
-                    if isinstance(n.meta.get("dtype"), str)
-                    else None
-                ),
-                decoded=n.target in _DEQUANTIZES and _reads_codes(n, config),
-                scratch=_is_nest_buffer(n),
-            )
-        )
     dtype = _value(op).dtype
     accumulator = (
         float_accumulator(config.accumulation_dtype) or config.vector_unit_dtype
@@ -313,7 +335,7 @@ def _matrix_facts(op, config, rows):
         result_bytes=dtype.itemsize if dtype.is_floating_point else 0,
         accumulator=_dtype(accumulator),
         accumulator_bytes=accumulator.itemsize,
-        operands=operands,
+        operands=[_operand_facts(op, i, config) for i in (0, 1)],
         conv=is_conv2d(op),
         one_row=is_fully_connected(op) if rows is None else rows == 1,
     )
@@ -785,6 +807,17 @@ def _build_pass(planned, buffers, copies, ops):
     )
 
 
+def _bank_groups(buffers):
+    """The bank groups of ``(name, group)`` pairs, in order; ``None`` in a
+    build without banks."""
+    groups = {}
+    for name, group in buffers:
+        groups.setdefault(group, []).append(name)
+    if None in groups:
+        return None
+    return tuple(tuple(groups[group]) for group in sorted(groups)) or None
+
+
 def apply_plan(graph, plan):
     """The ``TileResult`` of a plan the native planner handed over.
 
@@ -811,11 +844,8 @@ def apply_plan(graph, plan):
         )
         for planned in plan["passes"]
     )
-    groups = {}
-    for buffer in plan["buffers"]:
-        groups.setdefault(buffer["group"], []).append(buffer["name"])
     placement = Placement(
-        tuple(tuple(groups[group]) for group in sorted(groups)) or None,
+        _bank_groups((b["name"], b["group"]) for b in plan["buffers"]),
         {buffer["name"]: buffer["slots"] for buffer in plan["buffers"]},
     )
     cost = Cost(
@@ -959,11 +989,8 @@ class Attention:
                 )
             },
         )
-        groups = {}
-        for name, _, group in plan["buffers"]:
-            groups.setdefault(group, []).append(name)
         placement = Placement(
-            tuple(tuple(groups[group]) for group in sorted(groups)) or None,
+            _bank_groups((name, group) for name, _, group in plan["buffers"]),
             {name: slots for name, slots, _ in plan["buffers"]},
         )
         cost = Cost(
@@ -1313,8 +1340,19 @@ def emit(
     model.meta["memory_plan"] = Record(
         dram_bytes=result.dram_bytes, scratchpad_bytes=result.scratchpad_bytes
     )
+    logger.info(
+        "Memory plan: DRAM=%d bytes, Scratchpad=%d/%s bytes; %d dispatch "
+        "sites, %d counters",
+        result.dram_bytes,
+        result.scratchpad_bytes,
+        config.scratchpad_size,
+        result.dispatches,
+        result.counters,
+    )
     if report is not None:
         model.meta["schedule"] = result.schedule
+        for mismatch in result.schedule.mismatches:
+            logger.warning(mismatch)
     allocated = result.allocations
     for n in model.graph.nodes:
         if n.name in allocated:
