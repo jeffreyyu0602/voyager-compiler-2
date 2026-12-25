@@ -91,6 +91,7 @@ def compile_options(args):
     but the output directory."""
     return {
         "output_file": args.model,
+        "draw_graph": args.draw_graph,
         "dump_tensors": args.dump_tensors,
         "runtime_tolerance": args.runtime_tolerance,
         "bool_mask": args.bool_mask,

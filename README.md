@@ -95,7 +95,7 @@ It writes:
 |---|---|
 | `model.txt` | The compiled program: the `voyager` IR as a text-format protobuf |
 | `layers.txt` | A table of the compiled layers |
-| `resnet18.svg` | The compute graph |
+| `resnet18.svg` | The compute graph (not with `--no-draw_graph`) |
 | `tensor_files/` | Every tensor's values (only with `--dump_tensors`) |
 
 ### Host BF16 matrix products and convolutions
@@ -363,8 +363,8 @@ all read; without one it models no hardware.
   directory: `model.txt`, `layers.txt`, `kernels.txt` and `kernels.json`
   (each kernel's fusion and tiling), `bufferized_pre_sync.log` (the
   bufferized graph before the sync pass) and `compute_graph.svg` (renamed
-  with `output_file`). It also dumps every tensor to `tensor_files/` unless
-  you pass `dump_tensors=False`.
+  with `output_file`, left out with `draw_graph=False`). It also dumps every
+  tensor to `tensor_files/` unless you pass `dump_tensors=False`.
 - **`run()`** runs a stage in the form it is in; a lowered stage with
   dynamic shapes is lowered again for each new input shape, with the
   decisions the program already holds.

@@ -496,6 +496,12 @@ def add_compile_args(parser=None):
 
     # -- tiling / lowering --------------------------------------------------
     parser.add_argument(
+        "--draw_graph",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Whether to draw the compute graph as an SVG.",
+    )
+    parser.add_argument(
         "--benchmark_fusion",
         action=argparse.BooleanOptionalAction,
         default=DEFAULT_BENCHMARK_FUSION,

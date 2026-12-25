@@ -646,17 +646,19 @@ def _build(command, run_dir):
     """Expand a Command into ``(label, dest, argv)`` for this run.
 
     The argv runs this repo's compile_model.py with --model_output_dir pointed
-    into the run folder; --dump_tensors is never added. ``--debug`` is always
-    added: without it compile_model never evaluates the lowered graph, so the
-    run checks codegen only and no numeric comparison happens at all.  The
-    matrix unit takes the scheme's ``SCHEME_MATRIX_INPUTS`` unless the
-    command names its own, and the vector unit fetches ``_vector_inputs``.
+    into the run folder; --dump_tensors is never added, and the compute graph
+    is not drawn. ``--debug`` is always added: without it compile_model never
+    evaluates the lowered graph, so the run checks codegen only and no numeric
+    comparison happens at all.  The matrix unit takes the scheme's
+    ``SCHEME_MATRIX_INPUTS`` unless the command names its own, and the vector
+    unit fetches ``_vector_inputs``.
     """
     label = _label(command)
     dest = run_dir / label
 
     cols = int(command.unrolling.split(",")[1])
-    argv = [sys.executable, str(COMPILE_MODEL), command.model, "--debug"]
+    argv = [sys.executable, str(COMPILE_MODEL), command.model]
+    argv += ["--debug", "--no-draw_graph"]
     argv += shlex.split(SCHEME_ARGS[command.scheme].format(block=cols))
     argv += ["--pe_array_size", command.unrolling]
     argv += shlex.split(command.extra)

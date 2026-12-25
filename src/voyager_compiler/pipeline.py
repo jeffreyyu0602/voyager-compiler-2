@@ -309,6 +309,7 @@ def compile(
     config=None,
     output_dir=None,
     output_file="compute_graph",
+    draw_graph=True,
     dump_tensors=True,
     runtime_tolerance=None,
     planned=(),
@@ -347,6 +348,8 @@ def compile(
             hardware.
         output_dir: The directory the files are written to.
         output_file: The compute-graph drawing's basename.
+        draw_graph: Draw the compute graph, which takes minutes on a large
+            one.
         dump_tensors: Voyager's output: also write every tensor's values
             under ``output_dir/tensor_files``.
         runtime_tolerance: How much longer than the fastest modeled tiling
@@ -392,7 +395,8 @@ def compile(
     # Into each ``cond`` branch too: fusion groups a branch's ops.
     ShapeProp(model, recurse=True).propagate(*map(fake_like, flatten_args))
 
-    gen_compute_graph(model, os.path.join(output_dir, output_file))
+    if draw_graph:
+        gen_compute_graph(model, os.path.join(output_dir, output_file))
 
     tiler = build_tiler(
         config,

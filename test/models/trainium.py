@@ -204,7 +204,7 @@ def _build(command, run_dir):
     label = _label(command)
     dest = run_dir / label
     argv = [sys.executable, str(voyager_ci.COMPILE_MODEL), command.model]
-    argv += ["--debug", "--target", TARGET]
+    argv += ["--debug", "--no-draw_graph", "--target", TARGET]
     argv += shlex.split(_SCHEME_ARGS[command.scheme])
     argv += shlex.split(command.extra)
     return label, dest, argv + ["--model_output_dir", str(dest)]
