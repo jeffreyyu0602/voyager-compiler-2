@@ -1028,7 +1028,6 @@ def extract_program(model, inputs, planned, stored):
     codebooks = collect_codebook_nodes(model)
     nodes = []
     regions = []
-    namespaces = []
     used = {
         n.name
         for m in model.modules()
@@ -1038,10 +1037,6 @@ def extract_program(model, inputs, planned, stored):
 
     def region(gm):
         rid = len(regions)
-        ns = gm.graph._graph_namespace
-        namespaces.append(
-            Record(used=set(ns._used_names), counts=dict(ns._base_count))
-        )
         order = []
         regions.append(order)
         ids = {}
@@ -1251,9 +1246,7 @@ def extract_program(model, inputs, planned, stored):
         return rid
 
     region(model)
-    return Record(
-        nodes=nodes, regions=regions, used=used, top=top, namespaces=namespaces
-    )
+    return Record(nodes=nodes, regions=regions, used=used, top=top)
 
 
 def _dump_tensors(model, args, directory):

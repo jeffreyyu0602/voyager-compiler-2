@@ -122,14 +122,8 @@ impl Node {
         first.iter().chain(second)
     }
 }
-#[derive(FromPyObject, Clone)]
-pub struct Namespace {
-    pub used: HashSet<String>,
-    pub counts: HashMap<String, usize>,
-}
 #[derive(FromPyObject)]
 pub struct Input {
-    pub namespaces: Vec<Namespace>,
     pub nodes: Vec<Node>,
     pub regions: Vec<Vec<Id>>,
     pub used: HashSet<String>,
@@ -152,8 +146,8 @@ impl std::ops::Deref for Graph {
 impl Graph {
     pub fn new(input: Input) -> Result<Self, String> {
         let len = input.nodes.len();
-        if input.regions.is_empty() || input.regions.len() != input.namespaces.len() {
-            return Err("missing program region or namespace".into());
+        if input.regions.is_empty() {
+            return Err("missing program region".into());
         }
         for (r, body) in input.regions.iter().enumerate() {
             if body.is_empty() || body.iter().any(|&id| id >= len) {

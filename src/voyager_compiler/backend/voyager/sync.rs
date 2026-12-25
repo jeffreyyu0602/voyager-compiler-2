@@ -261,76 +261,27 @@ fn touches(p: &Accesses) -> impl Iterator<Item = (bool, &Access)> {
         .map(|a| (false, a))
         .chain(p.writes.iter().map(|a| (true, a)))
 }
+/// Names what the pass adds: `commit_0`, `commit_1` and so on, without those the
+/// graphs use.
 struct Names {
-    /// The region of each node, then of each scalar the pass made.
-    region: Vec<usize>,
-    /// The loop or cond running each region.
-    caller: Vec<Option<Id>>,
-    /// The outer scalars each region already receives.
-    received: Vec<HashSet<Id>>,
+    /// The nodes of the graph, whose ids come before those of the scalars.
+    nodes: usize,
     made: Vec<S>,
-    local: Vec<crate::codegen::Namespace>,
     used: HashSet<String>,
     next: HashMap<&'static str, usize>,
 }
 impl Names {
-    /// The scalar `name` that region `r` computes.
-    fn make(&mut self, r: usize, name: &str, kind: i32) -> Count {
-        self.region.push(r);
+    /// A scalar `name` that the pass computes.
+    fn make(&mut self, name: &str, kind: i32) -> Count {
         self.made.push(S::named(name, kind));
-        Scalar(self.region.len() - 1)
-    }
-
-    /// Hand `c` to region `r` through every region between its own and `r`.
-    /// Both branches of a cond receive it, and each region that does reserves
-    /// its name.
-    fn receive(&mut self, g: &Graph, c: Count, r: usize) {
-        let Scalar(id) = c else { return };
-        if self.region[id] == r || self.received[r].contains(&id) {
-            return;
-        }
-        let Some(caller) = self.caller[r] else { return };
-        self.receive(g, c, self.region[caller]);
-        let name = match g.nodes.get(id) {
-            Some(n) => n.name.clone(),
-            None => self.made[id - g.nodes.len()].symbol().unwrap().to_owned(),
-        };
-        for &r in &g.nodes[caller].children {
-            self.claim(r, name.clone());
-            self.received[r].insert(id);
-        }
-    }
-
-    // FX retains names from erased nodes, including erased slot arithmetic.
-    fn claim(&mut self, r: usize, mut name: String) -> String {
-        let ns = &mut self.local[r];
-        if let Some((prefix, suffix)) = name.rsplit_once('_') {
-            if let Ok(v) = suffix.parse::<usize>() {
-                let base = prefix.to_owned();
-                let tally = ns.counts.entry(base.clone()).or_default();
-                if ns.used.contains(&name) {
-                    while ns.used.contains(&name) {
-                        *tally += 1;
-                        name = format!("{base}_{tally}")
-                    }
-                } else {
-                    *tally = v
-                }
-            }
-        }
-        ns.used.insert(name.clone());
-        name
-    }
-    fn at(&mut self, id: Id, base: &'static str) -> String {
-        let name = self.fresh(base);
-        self.claim(self.region[id], name)
+        Scalar(self.nodes + self.made.len() - 1)
     }
 
     fn fresh(&mut self, prefix: &'static str) -> String {
-        let idx = self.next.entry(prefix).or_default();
+        let number = self.next.entry(prefix).or_default();
         loop {
-            let name = format!("{prefix}_{idx}");
-            *idx += 1;
+            let name = format!("{prefix}_{number}");
+            *number += 1;
             if self.used.insert(name.clone()) {
                 return name;
             }
@@ -413,7 +364,7 @@ impl Layer<'_> {
                 self.g.nodes[self.first].name
             ));
         }
-        let name = self.names.at(self.first, a.prefix());
+        let name = self.names.fresh(a.prefix());
         let b = TensorBox {
             node: name.clone(),
             dtype: "int64".into(),
@@ -450,7 +401,7 @@ impl Layer<'_> {
         );
         alloc.output(&name, Out::TensorBox(b));
         let reset = Operation::cpu(
-            &self.names.at(self.first, "zeros"),
+            &self.names.fresh("zeros"),
             "voyager::zeros",
             &[("input", c.clone().into())],
         );
@@ -467,14 +418,14 @@ impl Layer<'_> {
         match c {
             Number(v) => Ok(S::index(v)),
             Scalar(id) if id < self.g.nodes.len() => self.g.scalar(&Arg::Value(id)),
-            Scalar(id) => Ok(self.names.made[id - self.g.nodes.len()].clone()),
+            Scalar(id) => Ok(self.names.made[id - self.names.nodes].clone()),
         }
     }
-    fn wait_op(&mut self, at: Id, (agent, count): Wait) -> Result<Operation, String> {
+    fn wait_op(&mut self, (agent, count): Wait) -> Result<Operation, String> {
         let counter = self.counter(agent)?;
         let threshold = self.text(count)?;
         Ok(Operation::cpu(
-            &self.names.at(at, "async_wait"),
+            &self.names.fresh("async_wait"),
             "voyager::async_wait",
             &[("counter", counter.into()), ("threshold", threshold.into())],
         ))
@@ -484,7 +435,7 @@ impl Layer<'_> {
     }
     fn cpu_wait(&mut self, at: Id, w: Wait) -> Result<(), String> {
         if !self.waited(&w) {
-            let op = self.wait_op(at, w)?;
+            let op = self.wait_op(w)?;
             self.s.before.entry(at).or_default().push(op);
             self.waited.last_mut().unwrap().push(w);
         }
@@ -506,12 +457,12 @@ impl Layer<'_> {
         for (&k, &c) in keys.iter().zip(args) {
             operands.push((k, self.text(c)?.into()));
         }
-        let name = self.names.at(at, target);
+        let name = self.names.fresh(target);
         let mut op = Operation::cpu(&name, target, &operands);
         let kind = if target == "eq" { 1 } else { 4 };
         op.output(&name, Out::Scalar(kind));
         self.s.before.entry(at).or_default().push(op);
-        let made = self.names.make(self.names.region[at], &name, kind);
+        let made = self.names.make(&name, kind);
         self.memo.last_mut().unwrap().insert(key, made);
         Ok(made)
     }
@@ -529,9 +480,6 @@ impl Layer<'_> {
         } else {
             self.scalar(i, "sym_ite", &[eq, v, prev])
         }
-    }
-    fn receive(&mut self, i: Id, c: Count) {
-        self.names.receive(self.g, c, self.names.region[i])
     }
     fn producers(&mut self, i: Id, p: &Accesses, state: &State) -> Result<Vec<Wait>, String> {
         let reads = p
@@ -564,9 +512,6 @@ impl Layer<'_> {
             } {
                 let get = |j| value(state, Slot(w, u, a.root, j, post));
                 let count = self.g.nodes[a.root].tiles();
-                for j in 0..count {
-                    self.receive(i, get(j))
-                }
                 let mut add = |v| {
                     if v != Number(0) && !found.contains(&(post, v)) {
                         found.push((post, v))
@@ -580,7 +525,6 @@ impl Layer<'_> {
                     }
                     Some(Number(j)) => add(get(j)),
                     Some(slot) => {
-                        self.receive(i, slot);
                         let mut v = get(count - 1);
                         for j in (0..count - 1).rev() {
                             v = self.select(i, slot, j, get(j), v)?
@@ -595,7 +539,6 @@ impl Layer<'_> {
     fn post(&mut self, i: Id, site: &Site, state: &mut State) -> Result<(), String> {
         let post = site.post;
         let old = value(state, Posts(post));
-        self.receive(i, old);
         let next = match old {
             Number(v) => Number(v + 1),
             _ => self.scalar(i, "add", &[old, Number(1)])?,
@@ -603,17 +546,12 @@ impl Layer<'_> {
         state.insert(Posts(post), next);
         for p in &site.accesses {
             for (w, a) in touches(p) {
-                if let Some(slot) = a.index {
-                    self.receive(i, slot);
-                }
                 for j in 0..self.g.nodes[a.root].tiles() {
                     let key = Slot(w, p.agent, a.root, j, post);
                     let v = match a.index {
                         Some(Number(k)) if k != j => continue,
                         Some(slot @ Scalar(_)) => {
-                            let old = value(state, key);
-                            self.receive(i, old);
-                            self.select(i, slot, j, next, old)?
+                            self.select(i, slot, j, next, value(state, key))?
                         }
                         _ => next,
                     };
@@ -671,8 +609,7 @@ impl Layer<'_> {
         if matches!(site.post, Dma(..)) {
             self.s.counters.insert(i, post);
         } else {
-            self.names.fresh("commit_body");
-            let name = self.names.at(i, "commit");
+            let name = self.names.fresh("commit");
             self.s.commits.insert(
                 i,
                 (
@@ -702,17 +639,11 @@ impl Layer<'_> {
                 keys.sort_by_cached_key(|k| k.order(self.g));
                 let mut control = Control::default();
                 let mut body = state.clone();
-                // Both FX loop regions reserve parameter names, even though
-                // the counted loop emits only its body.
-                for &k in &keys {
-                    self.receive(i, value(state, k));
-                    self.names.fresh("ordinal");
-                }
                 let child = n.children[0];
                 for &k in &keys {
                     let name = self.names.fresh("ordinal");
                     let initial = self.text(value(state, k))?;
-                    body.insert(k, self.names.make(child, &name, 4));
+                    body.insert(k, self.names.make(&name, 4));
                     control.initial.push(LoopIterArg {
                         name,
                         r#type: 4,
@@ -720,7 +651,7 @@ impl Layer<'_> {
                     });
                 }
                 self.walk(&self.g.regions[child], &mut body, false)?;
-                self.leave(i, &[(child, body)], &keys, state, control)?;
+                self.leave(i, &[body], &keys, state, control)?;
             } else if n.target == "cond" && !outer {
                 let mut branches = [state.clone(), state.clone()];
                 for (&r, sub) in n.children.iter().zip(&mut branches) {
@@ -737,9 +668,7 @@ impl Layer<'_> {
                     .into_iter()
                     .collect();
                 keys.sort_by_cached_key(|k| k.order(self.g));
-                let [yes, no] = branches;
-                let bodies = [(n.children[0], yes), (n.children[1], no)];
-                self.leave(i, &bodies, &keys, state, Control::default())?;
+                self.leave(i, &branches, &keys, state, Control::default())?;
             } else if self.s.sites.contains_key(&i) {
                 self.apply(i, state)?;
             } else if n.target == "aten::_local_scalar_dense"
@@ -789,23 +718,21 @@ impl Layer<'_> {
     fn leave(
         &mut self,
         i: Id,
-        bodies: &[(usize, State)],
+        bodies: &[State],
         keys: &[Key],
         state: &mut State,
         mut control: Control,
     ) -> Result<(), String> {
-        for (r, body) in bodies {
+        for body in bodies {
             let mut yields = Vec::with_capacity(keys.len());
             for &k in keys {
-                let c = value(body, k);
-                self.names.receive(self.g, c, *r);
-                yields.push(self.text(c)?)
+                yields.push(self.text(value(body, k))?)
             }
             control.yields.push(yields)
         }
         for &k in keys {
-            let name = self.names.at(i, "getitem");
-            state.insert(k, self.names.make(self.names.region[i], &name, 4));
+            let name = self.names.fresh("getitem");
+            state.insert(k, self.names.make(&name, 4));
             control.results.push(name)
         }
         self.s.control.insert(i, control);
@@ -818,7 +745,7 @@ impl Layer<'_> {
                 continue;
             };
             if let Some(threshold) = self.late.remove(&(i, stream)) {
-                let op = self.wait_op(i, (stream, threshold))?;
+                let op = self.wait_op((stream, threshold))?;
                 self.s.before.entry(i).or_default().push(op);
             }
         }
@@ -827,7 +754,7 @@ impl Layer<'_> {
         for a in agents {
             let total = value(state, Posts(a));
             if total != Number(0) {
-                let op = self.wait_op(last, (a, total))?;
+                let op = self.wait_op((a, total))?;
                 self.s.after.entry(last).or_default().push(op);
             }
         }
@@ -837,22 +764,9 @@ impl Layer<'_> {
 impl Graph {
     pub fn synchronize(&self, extra: &[(Id, Id)]) -> Result<Schedule, String> {
         let mut s = Schedule::default();
-        let mut region = vec![0; self.nodes.len()];
-        let mut caller = vec![None; self.regions.len()];
-        for (r, nodes) in self.regions.iter().enumerate() {
-            for &i in nodes {
-                region[i] = r;
-                for &child in &self.nodes[i].children {
-                    caller[child] = Some(i)
-                }
-            }
-        }
         let mut names = Names {
-            region,
-            caller,
-            received: vec![HashSet::new(); self.regions.len()],
+            nodes: self.nodes.len(),
             made: vec![],
-            local: self.namespaces.clone(),
             used: self.used.clone(),
             next: HashMap::new(),
         };
