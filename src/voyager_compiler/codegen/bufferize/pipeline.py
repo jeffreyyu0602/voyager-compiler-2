@@ -23,7 +23,7 @@ from torch.fx import traceback as fx_traceback
 
 from voyager_compiler.codegen.bufferize.ops import (
     MemoryLevel,
-    oracle_disabled,
+    one_iteration_alone,
     with_scratch,
 )
 from voyager_compiler.codegen.bufferize.utils import (
@@ -226,8 +226,7 @@ class _BufferedRef:
     Owns one tiled input's or one output's *window* — its ``num_slots``-deep
     SRAM ``slots`` — plus the state machine that drives it: slot selection,
     copy predicates, prologue priming, and producer / consumer / store
-    cursor advancement.  It emits no synchronization: the sync pass derives
-    every wait on the copies it issues.
+    cursor advancement.  It emits no synchronization.
 
     It holds **no mutable runtime state**: each method takes the loop-carried
     counter as a plain argument and returns the updated SymInt (the live cursors
@@ -682,8 +681,7 @@ class PipelinedKernel(torch.nn.Module):
     (``KernelExtension.loads``), by the input buffer's name, and ``stores``
     an output's tile store (``KernelExtension.stores``), by the output
     buffer's name.
-    Every compute op is emitted inline and every copy bare; the sync pass
-    dispatches the ops and derives every wait.
+    Every compute op is emitted inline and every copy bare.
 
     This class owns orchestration only — buffer allocation, the FX
     ``while_loop`` construction, the compute-kernel invocation, and global grid
@@ -1262,7 +1260,7 @@ def build_pipelined_buffers(
     # Stamp a concrete-offset ``.value`` on every node (incl. loop / cond
     # bodies) so the tail re-fusion's ShapeProp never sees export's symbolic
     # ``step % num_slots`` tile offset.
-    with oracle_disabled():
+    with one_iteration_alone():
         ShapeProp(gm, recurse=True).propagate(*nest_operands(gm, inputs))
     return gm
 

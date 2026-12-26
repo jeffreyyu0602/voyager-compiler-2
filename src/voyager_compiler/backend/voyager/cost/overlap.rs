@@ -3,8 +3,8 @@
 use super::product::Unit;
 use super::timing::Busy;
 use super::{ArrayPrice, Layout, Phase, Phases};
-use crate::hardware::{ceil, VECTOR_LAUNCH_CYCLES};
-use crate::plan::*;
+use crate::backend::voyager::hardware::{ceil, VECTOR_LAUNCH_CYCLES};
+use crate::codegen::plan::*;
 
 /// Whether two units can come to one bank at a time.
 pub(super) fn possible(plan: &Plan, layout: &Layout, phases: Phases) -> bool {
@@ -128,11 +128,19 @@ pub(super) fn charge(
         while first < matrix.len() && matrix[first].end <= start {
             first += 1
         }
-        let bounds = &prices[i].internal_starts;
-        let at = |f: f64| start as f64 + f * (end - start) as f64;
+        let runs = &prices[i].runs;
+        // When so many of its runs are over.
+        let at = |count: usize| match count {
+            0 => start as f64,
+            count if count >= runs.len() => end as f64,
+            count => {
+                let cycles = |runs: &[i64]| runs.iter().sum::<i64>() as f64;
+                start as f64 + cycles(&runs[..count]) / cycles(runs) * (end - start) as f64
+            }
+        };
         for (index, phase) in ph.iter().enumerate() {
-            let low = at(*bounds.get(index).unwrap_or(&0.));
-            let high = at(*bounds.get(index + 1).unwrap_or(&1.));
+            let low = at(index);
+            let high = at(index + 1);
             if high <= low {
                 continue;
             }
@@ -163,7 +171,11 @@ pub(super) fn charge(
     }
     for &i in &plan.order {
         if (array.is_none() || !produces(i)) && lost[i][0] > 0. {
-            prices[i].span += (lost[i][0] / count[i][0]).ceil() as i64;
+            let lost = (lost[i][0] / count[i][0]).ceil() as i64;
+            prices[i].span += lost;
+            if let Some(last) = prices[i].runs.last_mut() {
+                *last += lost;
+            }
         }
     }
     let Some(array) = array else { return true };

@@ -2,35 +2,21 @@
 ``voyager`` torch.library namespace: explicit bufferization / memory primitives.
 
 These are intentionally distinct from ``quantized_ops`` so that compiler memory
-semantics (logical storage objects, DMA tile loads/stores, accumulator init,
-counters) are not confused with model tensor semantics.  They are emitted by
-the bufferization lowering pass and consumed by the loop-aware code generator.
+semantics (logical storage objects, DMA tile loads/stores) are not confused
+with model tensor semantics.  They are emitted by the bufferization lowering
+pass and consumed by the loop-aware code generator.
 
 Primitives
 ----------
 ``voyager.alloc(size, dtype)``       the one op that declares storage: a DRAM
-                                     buffer, an on-chip tile, or (0-d int64
-                                     at the register level) a counter.
-``voyager.zeros(t)``                 zero-fill an existing tensor in place;
-                                     on a counter, it is the reset.
+                                     buffer or an on-chip tile.
 ``voyager.subview(src, o, s, st)``   strided window onto a buffer (a slot).
 ``voyager.insert(src, dst)``         destination-passing compute-result write.
-``voyager.async_load(..., c)``       async tile DMA from DRAM at element
-``voyager.async_store(..., c)``      offsets, or to it; adds 1 to counter
-                                     ``c`` when the tile has landed (the
-                                     sync pass assigns ``c``).
-``voyager.async_wait(c, thr)``       the CPU blocks until ``c >= thr``.
-``voyager.increment_indices(...)``   multi-dim tile-index counter (carry).
+``voyager.async_load(...)``          tile DMA from DRAM at element offsets, or
+``voyager.async_store(...)``         to it.
 ``voyager.delinearize_index(...)``   linear loop counter -> multi-dim index.
-``commit(subgraph, operands, ...)``  one asynchronous dispatch (a higher-order
-                                     op): each unit starts its pass once the
-                                     waits listed for it hold, and the last
-                                     pass adds 1 to ``post``.
 ``with_scratch(subgraph, ...)``      an op beside the on-chip regions its
                                      kernel keeps (a higher-order op).
-
-Counters only count up.  A wait holds once the counter has reached its
-threshold, so a wait is idempotent and never consumes anything.
 """
 
 from contextlib import contextmanager
@@ -48,10 +34,6 @@ from voyager_compiler.codegen.tiling import MemoryLevel
 
 # "DEF" creates/owns the namespace.  Keep a module-level handle alive.
 voyager_lib = Library("voyager", "DEF")
-
-# The units a dispatch's waits are grouped by: the matrix-class unit of the
-# dispatch (systolic array or MVM) and the vector unit.
-UNITS = ("matrix", "vector")
 
 
 # ---------------------------------------------------------------------------
@@ -75,14 +57,12 @@ def _pipelined_size(size, num_slots: int):
 
 
 # ---------------------------------------------------------------------------
-# voyager.alloc — logical storage object (output / staging buffer, on-chip
-# tile, or counter).  ``space`` is a ``MemoryLevel`` (int): which level of
-# the hierarchy it lives in — ``DRAM`` (default: output / staging), ``SRAM``
-# (an on-chip scratchpad tile, e.g. a software-pipeline ping-pong slot the
-# DMA fills) or ``REGISTER`` (a hardware counter: ``alloc([], torch.int64,
-# MemoryLevel.REGISTER)``, reset by ``voyager.zeros``).  Eager allocation is
-# space-agnostic (a plain tensor); the level is metadata the planner /
-# codegen read.
+# voyager.alloc — logical storage object (output / staging buffer or on-chip
+# tile).  ``space`` is a ``MemoryLevel`` (int): which level of the hierarchy it
+# lives in — ``DRAM`` (default: output / staging) or ``SRAM`` (an on-chip
+# scratchpad tile, e.g. a software-pipeline ping-pong slot the DMA fills).
+# Eager allocation is space-agnostic (a plain tensor); the level is metadata
+# the planner / codegen read.
 # ---------------------------------------------------------------------------
 # ``space`` default 3 == ``MemoryLevel.DRAM``.
 voyager_lib.define(
@@ -112,27 +92,6 @@ def _alloc_fake(
     num_slots: int = UNPIPELINED,
 ) -> torch.Tensor:
     return torch.empty(_pipelined_size(size, num_slots), dtype=dtype)
-
-
-# ---------------------------------------------------------------------------
-# voyager.zeros — zero-fill an existing tensor in place.  It does not
-# allocate: the tensor is an ``alloc`` (or a view of one).  ``zeros`` on an
-# on-chip tile is a zero fill (a reduction accumulator's init); on a counter
-# (a 0-d int64 ``alloc`` at ``MemoryLevel.REGISTER``) it is the reset to 0.
-# It is a ``voyager`` op (not ``aten.zero_``) so the bufferizer can tell a
-# buffer fill from a genuine compute op.
-# ---------------------------------------------------------------------------
-voyager_lib.define("zeros(Tensor(a!) self) -> ()")
-
-
-@impl(voyager_lib, "zeros", "CompositeExplicitAutograd")
-def zeros(self: torch.Tensor) -> None:
-    self.zero_()
-
-
-@torch.library.register_fake("voyager::zeros")
-def _zeros_fake(self: torch.Tensor) -> None:
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -195,22 +154,16 @@ def _insert_fake(src: torch.Tensor, dst: torch.Tensor) -> None:
 
 
 # ---------------------------------------------------------------------------
-# voyager.async_load / voyager.async_store / voyager.async_wait — the
-# asynchronous DMAs and the CPU's waits, after MLIR's vector.transfer_read /
-# transfer_write.
+# voyager.async_load / voyager.async_store — the asynchronous DMAs, after
+# MLIR's vector.transfer_read / transfer_write.
 #
-# ``async_load(src, dst, offsets, counter)`` copies the block of DRAM buffer
-# ``src`` starting at element ``offsets`` (one per dim of ``src``, 0 along a
-# dim no loop walks) into on-chip tile ``dst``; ``async_store(src, dst,
-# offsets, counter)`` copies tile ``src`` into the block of ``dst`` at
-# ``offsets``.  The block is the tile's shape, read back through the copy's
-# ``permutation`` (below).  Each adds 1 to ``counter`` once the tile has landed;
-# the copies on one counter land in issue order.  The builders issue every
-# copy with no counter; the sync pass gives each its stream's.
-# ``async_wait(counter, threshold)`` blocks the CPU until ``counter >=
-# threshold``.  All take a 0-d int64 ``counter`` (``None`` for a copy no pass
-# has synchronized), **return nothing**, and declare it **mutable**
-# (``Tensor(a!)`` / ``Tensor(b!)``) so the graph keeps their order.
+# ``async_load(src, dst, offsets)`` copies the block of DRAM buffer ``src``
+# starting at element ``offsets`` (one per dim of ``src``, 0 along a dim no
+# loop walks) into on-chip tile ``dst``; ``async_store(src, dst, offsets)``
+# copies tile ``src`` into the block of ``dst`` at ``offsets``.  The block is
+# the tile's shape, read back through the copy's ``permutation`` (below).  Both
+# **return nothing** and declare ``dst`` **mutable** (``Tensor(a!)``) so the
+# graph keeps their order.
 #
 # A copy may move its block as it copies it, every list one entry per dim of
 # its DRAM buffer:
@@ -230,20 +183,15 @@ def _insert_fake(src: torch.Tensor, dst: torch.Tensor) -> None:
 # ``count`` (default: the whole tile) is how much of the block actually moves,
 # a leading region of both the block and the tile, and may be a runtime
 # scalar: a variable-length payload keeps a fixed, statically-sized home.
-#
-# The eager impls are the counter oracle: a copy adds its 1 at once and
-# ``async_wait`` asserts the threshold is already met, so running the
-# bufferized graph in program order proves every wait holds when it runs.
 # ---------------------------------------------------------------------------
 voyager_lib.define(
     "async_load(Tensor src, Tensor(a!) dst, SymInt[] offsets, "
-    "Tensor(b!)? counter=None, int[]? permutation=None, "
-    "SymInt[]? padding=None, float? value=None, SymInt[]? count=None) -> ()"
+    "int[]? permutation=None, SymInt[]? padding=None, float? value=None, "
+    "SymInt[]? count=None) -> ()"
 )
 voyager_lib.define(
     "async_store(Tensor src, Tensor(a!) dst, SymInt[] offsets, "
-    "Tensor(b!)? counter=None, SymInt[]? count=None, "
-    "int[]? permutation=None) -> ()"
+    "SymInt[]? count=None, int[]? permutation=None) -> ()"
 )
 
 
@@ -345,17 +293,30 @@ def copy_block(
     return block[payload], tile[payload]
 
 
+# Whether a loop body runs once by itself (``one_iteration_alone``).
+_iteration_is_alone = False
+
+
+@contextmanager
+def one_iteration_alone():
+    """In this scope a loop body may run for one step out of context, as
+    ShapeProp runs it for the shapes: a copy whose block then lies outside its
+    DRAM buffer moves nothing."""
+    global _iteration_is_alone
+    before = _iteration_is_alone
+    _iteration_is_alone = True
+    try:
+        yield
+    finally:
+        _iteration_is_alone = before
+
+
 def _outside_buffer(block, landing):
     """Whether a copy moves nothing because its block lies outside its DRAM
-    buffer, which only the codegen's walk of one loop iteration out of
-    context makes (``oracle_disabled``): a copy a guard leaves off that
-    step, or a lagged kernel's last store at the walk's step count."""
-    return not _oracle_enabled and block.shape != landing.shape
-
-
-def _post_copy(counter):
-    if counter is not None:
-        counter.add_(1)
+    buffer, which only a loop body run for one step alone makes
+    (``one_iteration_alone``): a copy a guard leaves off that step, or a lagged
+    kernel's last store at the walk's step count."""
+    return _iteration_is_alone and block.shape != landing.shape
 
 
 @impl(voyager_lib, "async_load", "CompositeExplicitAutograd")
@@ -363,7 +324,6 @@ def async_load(
     src: torch.Tensor,
     dst: torch.Tensor,
     offsets: Tuple[int, ...],
-    counter: Optional[torch.Tensor] = None,
     permutation: Optional[Tuple[int, ...]] = None,
     padding: Optional[Tuple[int, ...]] = None,
     value: Optional[float] = None,
@@ -375,7 +335,6 @@ def async_load(
     if padding is not None:
         dst.fill_(0 if value is None else value)
     landing.copy_(block)
-    _post_copy(counter)
 
 
 @torch.library.register_fake("voyager::async_load")
@@ -383,7 +342,6 @@ def _async_load_fake(
     src: torch.Tensor,
     dst: torch.Tensor,
     offsets: Tuple[int, ...],
-    counter: Optional[torch.Tensor] = None,
     permutation: Optional[Tuple[int, ...]] = None,
     padding: Optional[Tuple[int, ...]] = None,
     value: Optional[float] = None,
@@ -397,7 +355,6 @@ def async_store(
     src: torch.Tensor,
     dst: torch.Tensor,
     offsets: Tuple[int, ...],
-    counter: Optional[torch.Tensor] = None,
     count: Optional[Tuple[int, ...]] = None,
     permutation: Optional[Tuple[int, ...]] = None,
 ) -> None:
@@ -405,7 +362,6 @@ def async_store(
     if _outside_buffer(block, landing):
         return
     block.copy_(landing)
-    _post_copy(counter)
 
 
 @torch.library.register_fake("voyager::async_store")
@@ -413,7 +369,6 @@ def _async_store_fake(
     src: torch.Tensor,
     dst: torch.Tensor,
     offsets: Tuple[int, ...],
-    counter: Optional[torch.Tensor] = None,
     count: Optional[Tuple[int, ...]] = None,
     permutation: Optional[Tuple[int, ...]] = None,
 ) -> None:
@@ -425,98 +380,6 @@ COPY_OPS = (
     torch.ops.voyager.async_load.default,
     torch.ops.voyager.async_store.default,
 )
-
-
-voyager_lib.define("async_wait(Tensor(a!) counter, SymInt threshold) -> ()")
-
-
-# The counter check in ``async_wait`` and ``commit`` is a runtime *oracle*: it
-# verifies that a real run of the pipeline meets every wait by the time the
-# program reaches it.  It is only meaningful when the whole loop executes in
-# sequence.  Codegen's ShapeProp re-runs a single loop-body iteration in
-# isolation — where a wait legitimately precedes the copies and dispatches of
-# earlier iterations — so it disables the oracle via ``oracle_disabled()``
-# (it needs only shapes/values, not the counts).
-_oracle_enabled = True
-
-
-@contextmanager
-def oracle_disabled():
-    """Suspend the counter oracle of ``async_wait`` / ``commit`` in this
-    scope."""
-    global _oracle_enabled
-    prev = _oracle_enabled
-    _oracle_enabled = False
-    try:
-        yield
-    finally:
-        _oracle_enabled = prev
-
-
-def _check_wait(counter: torch.Tensor, threshold, what: str) -> None:
-    """The oracle of one wait: ``counter`` has reached ``threshold``."""
-    if not _oracle_enabled:
-        return
-    reached = int(counter.item())
-    if reached < int(threshold):
-        raise AssertionError(
-            f"{what} waits for a counter at {reached} to reach {threshold}"
-        )
-
-
-@impl(voyager_lib, "async_wait", "CompositeExplicitAutograd")
-def async_wait(counter: torch.Tensor, threshold: int) -> None:
-    _check_wait(counter, threshold, "async_wait")
-    return None
-
-
-@torch.library.register_fake("voyager::async_wait")
-def _async_wait_fake(counter: torch.Tensor, threshold: int) -> None:
-    return None
-
-
-# ---------------------------------------------------------------------------
-# voyager.increment_indices — advance a nested tile-index counter by one step.
-#
-# Plain integer counters with innermost-first carry: the last index is bumped,
-# and each overflow (``index[d] >= ends[d]``) carries +1 into ``index[d-1]``
-# and wraps ``index[d]``.  The outermost index (d=0) is never wrapped — the
-# enclosing ``while_loop``'s bound on it terminates the loop.  This folds the
-# per-dimension ``add / floordiv / mod`` carry arithmetic into a single node so
-# the bufferized graph stays readable instead of sprouting many scalar ops per
-# loop step.
-# ---------------------------------------------------------------------------
-voyager_lib.define(
-    "increment_indices(SymInt[] indices, SymInt[] ends) -> SymInt[]"
-)
-
-
-def _advance_indices(
-    indices: Tuple[int, ...],
-    ends: Tuple[int, ...],
-) -> Tuple[int, ...]:
-    out = list(indices)
-    out[-1] = out[-1] + 1
-    for d in range(len(out) - 1, 0, -1):
-        out[d - 1] = out[d - 1] + out[d] // ends[d]
-        out[d] = out[d] % ends[d]
-    return tuple(out)
-
-
-@impl(voyager_lib, "increment_indices", "CompositeExplicitAutograd")
-def increment_indices(
-    indices: Tuple[int, ...],
-    ends: Tuple[int, ...],
-) -> Tuple[int, ...]:
-    return _advance_indices(indices, ends)
-
-
-@torch.library.register_fake("voyager::increment_indices")
-def _increment_indices_fake(
-    indices: Tuple[int, ...],
-    ends: Tuple[int, ...],
-) -> Tuple[int, ...]:
-    return _advance_indices(indices, ends)
 
 
 # ---------------------------------------------------------------------------
@@ -554,99 +417,20 @@ def _delinearize_index_fake(
 
 
 # ---------------------------------------------------------------------------
-# voyager.commit — one asynchronous dispatch (a higher-order op).
-#
-# Unlike the primitives above, ``commit`` takes a *subgraph* (a traceable
-# callable / ``GraphModule``), so it is a ``HigherOrderOperator`` (via
-# ``BaseHOP``), not a schema-based ``torch.library`` op — exactly like
-# ``torch.cond`` / ``torch.while_loop``.  It survives tracing as one
-# ``call_function`` node whose first argument is the traced ``GraphModule`` it
-# calls; it therefore lives in the ``higher_order`` namespace
-# (``torch.ops.higher_order.commit``), not the ``voyager`` one.
-#
-# ``dependencies`` maps a unit (``UNITS``) to the ``(counter, threshold)``
-# waits that unit's pass of the region checks before it starts; passes of one
-# unit start in dispatch order, so a wait names only a cross-unit or copy
-# dependency.  ``post`` is the counter the region's last pass adds 1 to.  The
-# eager implementation runs the region at once: it asserts every wait holds
-# (the ``async_wait`` oracle, which ShapeProp can disable), runs the
-# subgraph, then adds the post.
-#
-# Public entry is the ``commit(subgraph, operands, dependencies, post)``
-# wrapper below: ``operands`` is an explicit list (like ``torch.cond`` /
-# ``while_loop``), so ``dependencies`` / ``post`` may be passed positionally.
-# The HOP's own ``__call__`` must stay variadic — HOP dispatch re-enters it
-# with the operands already flattened, so a list parameter there would break
-# re-dispatch — hence the wrapper splats the list into it.
-# ---------------------------------------------------------------------------
-class AsyncOp(BaseHOP):
-    def __init__(self) -> None:
-        super().__init__("commit")
-
-    def __call__(self, subgraph, *operands, dependencies=None, post=None):
-        if not isinstance(
-            subgraph, (torch.fx.GraphModule, FunctionWithNoFreeVars)
-        ):
-            subgraph = FunctionWithNoFreeVars(subgraph)
-        return super().__call__(
-            subgraph, *operands, dependencies=dependencies, post=post
-        )
-
-    def _call_CompositeExplicitAutograd(
-        self, subgraph, *operands, dependencies=None, post=None
-    ):
-        # Eager / ShapeProp execution: check every wait, run the region,
-        # then post.  Tracing (Fake / Proxy modes) runs the subgraph for
-        # shapes only and leaves the counters untouched — BaseHOP's mode
-        # impls ignore these kwargs.
-        for unit, waits in (dependencies or {}).items():
-            for counter, threshold in waits:
-                _check_wait(counter, threshold, f"the {unit} pass")
-        out = subgraph(*operands)
-        if post is not None:
-            post.add_(1)
-        return out
-
-
-commit_hop = AsyncOp()
-
-
-def commit(subgraph, operands, dependencies=None, post=None):
-    """Dispatch ``subgraph(*operands)`` as one asynchronous region.
-
-    Args:
-        subgraph: The region's computation, a callable or ``GraphModule``.
-        operands: Its tensor operands, an explicit list, splatted into the
-            underlying ``commit_hop`` HOP (which survives tracing as a
-            single ``call_function`` node over the traced subgraph).
-        dependencies: ``{unit: [(counter, threshold), ...]}`` over
-            ``UNITS``; a unit absent or empty waits nothing.
-        post: The counter the region's last pass adds 1 to, or ``None``.
-
-    Returns:
-        ``subgraph(*operands)``.
-
-    Raises:
-        ValueError: ``dependencies`` names a unit outside ``UNITS``.
-    """
-    dependencies = {
-        unit: list(waits) for unit, waits in (dependencies or {}).items()
-    }
-    unknown = set(dependencies) - set(UNITS)
-    if unknown:
-        raise ValueError(f"commit waits on unknown units {sorted(unknown)}")
-    return commit_hop(subgraph, *operands, dependencies=dependencies, post=post)
-
-
-# ---------------------------------------------------------------------------
 # with_scratch — an op's computation beside the on-chip regions its backend
-# kernel keeps that no FX node names (a higher-order op, like ``commit``).
+# kernel keeps that no FX node names.
 #
 # ``subgraph(*operands)`` is the op, bare or a fused group; ``scratch`` maps
 # each region's name to its buffer.  Nothing reads or writes the regions in
 # FX, so eager and ShapeProp run the subgraph alone; the node naming them is
 # what tells memory planning to keep them live across the op and the emitter
 # to hand them to it.
+#
+# It takes a *subgraph* (a traceable callable / ``GraphModule``), so it is a
+# ``HigherOrderOperator`` (via ``BaseHOP``), not a schema-based
+# ``torch.library`` op, exactly like ``torch.cond``.  It survives tracing as one
+# ``call_function`` node whose first argument is the traced ``GraphModule`` it
+# calls, and lives in the ``higher_order`` namespace.
 # ---------------------------------------------------------------------------
 class ScratchOp(BaseHOP):
     def __init__(self) -> None:

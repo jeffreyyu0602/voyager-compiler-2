@@ -31,13 +31,11 @@ from voyager_compiler.codegen.subgraph import (
     KERNEL_INPUT,
     create_and_insert_subgraph,
 )
-from voyager_compiler.codegen.tiling import OpUnit
 from voyager_compiler.codegen.transform.core_aten import lower_to_core_aten
 
 voyager = torch.ops.voyager
 _WHILE_LOOP = torch.ops.higher_order.while_loop
 _COND = torch.ops.higher_order.cond
-_COMMIT = torch.ops.higher_order.commit
 _WITH_SCRATCH = torch.ops.higher_order.with_scratch
 
 
@@ -47,16 +45,12 @@ class BuildContext:
 
     Attributes:
         config: The ``AcceleratorConfig`` the model is compiled for.
-        unit_of: Which unit runs an op (``Backend.unit_of``), by which a
-            builder finds the dispatches of the nest it builds
-            (``dispatch_nodes``).
         decompositions: How the target's units compute an op they lack
             (``Backend.decompositions``), by which a builder writing ops
             of its own rewrites them (``decompose_unsupported_ops``).
     """
 
     config: object
-    unit_of: Callable[[Node], OpUnit]
     decompositions: Mapping[object, Callable]
 
 
@@ -71,10 +65,10 @@ def effect_cond(
 
     Returning different ints from the branches (the ``do`` returns 1 / ``skip``
     returns 0 idiom) makes ``torch.cond`` mint an unbacked symint for the
-    discarded result; inside a ``()``-returning ``voyager.commit`` that dangling
-    symbol trips export's ``PendingUnbackedSymbolNotFound``.  Matched constants
-    mint none.  The branches' own returns are ignored; ``has_side_effect(cond)``
-    keeps the guard.
+    discarded result; dangling, that symbol trips export's
+    ``PendingUnbackedSymbolNotFound``.  Matched constants mint none.  The
+    branches' own returns are ignored; ``has_side_effect(cond)`` keeps the
+    guard.
     """
 
     def true_branch():
@@ -128,7 +122,7 @@ def collect_codebook_nodes(gm: GraphModule) -> set:
                 operands = list(n.args[3]) if len(n.args) > 3 else []
                 _thread(operands, subgraph_module(gm, n.args[1].target))
                 _thread(operands, subgraph_module(gm, n.args[2].target))
-            elif n.target in (_COMMIT, _WITH_SCRATCH):
+            elif n.target is _WITH_SCRATCH:
                 _thread(list(n.args[1:]), subgraph_module(gm, n.args[0].target))
         elif n.op == "call_module":
             _thread(list(n.args), subgraph_module(gm, n.target))
@@ -230,7 +224,7 @@ def _dps_op_nodes(seed: Node) -> set:
 def outline_dps_ops(gm: GraphModule) -> None:
     """Outline each cluster of compute ending at a store into its own nested
     ``call_module`` -- one destination-passing op apiece -- recursing through
-    the loop / cond / commit bodies.
+    the loop / cond bodies.
 
     A bufferized kernel is a set of such ops -- a GEMM tile, a fused tail, a
     reduction's per-round accumulate -- each ending in one ``voyager.insert``.

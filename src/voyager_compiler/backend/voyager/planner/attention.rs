@@ -3,11 +3,13 @@
 //! the matmuls of a step as kernels of their own.
 use super::search::{solve, Answer, Options};
 use super::ways;
-use crate::cost::attention::{Buffer, Cost, Part, Product, Step};
-use crate::hardware::{ceil, lcm, Hardware};
-use crate::plan::Plan;
-use crate::program::{Attention, Dtype, Kernel, Program};
-use crate::refusal::Refusal;
+use crate::backend::voyager::cost::attention::{Buffer, Cost, Product, Step};
+use crate::backend::voyager::hardware::{ceil, lcm, Hardware};
+use crate::backend::voyager::program::{
+    Arg, Args, Attention, Dtype, Kernel, Op, Program, Source, Tensor, Value,
+};
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::{Part, Plan};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AttentionPlan {
@@ -30,10 +32,10 @@ pub struct AttentionPlan {
 /// the fastest.
 pub fn plan(
     kernel: &Attention,
-    products: &[(Program, Kernel)],
+    products: &[Kernel],
     hardware: &Hardware,
 ) -> Result<AttentionPlan, Refusal> {
-    let array_takes_floats = products.iter().all(|(program, _)| {
+    let array_takes_floats = products.iter().all(|Kernel { program, .. }| {
         let product = &program[program.main().order[0]];
         let mut operands = product.operands().take(2);
         operands.all(|v| hardware.matrix_takes(program.values[v].computed_as.name(), false))
@@ -179,38 +181,52 @@ fn buffers(step: &Step) -> Vec<Buffer> {
 
 /// The plans of the matmuls of a step; None when one of them does not run in
 /// one step or row by row.
-fn plan_products(
-    step: &Step,
-    products: &[(Program, Kernel)],
-) -> Result<Option<Vec<Answer>>, Refusal> {
-    let residual = step.kernel.residual_rows();
-    let sizes = [step.keys, residual]
-        .into_iter()
-        .flat_map(|keys| [(step.head, keys), (keys, step.head)]);
+fn plan_products(step: &Step, products: &[Kernel]) -> Result<Option<Vec<Answer>>, Refusal> {
+    let request = step.kernel;
+    let operands = &request.operands;
+    let stored = |mask: &Option<Tensor>| mask.as_ref().map(|mask| mask.stored_as);
+    // Of the blocks of keys, and of the residual of a split cache.
+    let keys = [
+        (
+            step.keys,
+            stored(&operands.attn_mask).or(request.causal_mask),
+        ),
+        (request.residual_rows(), stored(&operands.residual_mask)),
+    ];
     let options = Options {
-        tolerance: step.kernel.tolerance,
+        tolerance: request.tolerance,
         pinned: None,
     };
+    let block = request.block.unwrap_or(1);
     let mut answers = vec![];
-    for ((program, kernel), (reduction, columns)) in products.iter().zip(sizes) {
-        let block = step.kernel.block.unwrap_or(1);
-        let program = resized(program, [step.rows, reduction, columns], block);
-        let mut ways = ways(&program, kernel, step.hardware)?;
-        for way in ways.iter_mut().filter(|way| way.is_mapped()) {
-            way.limits.multiples = way.space.lengths.clone();
+    for (pair, (keys, mask)) in products.chunks(2).zip(keys) {
+        for (nth, kernel) in pair.iter().enumerate() {
+            let is_scores = nth == 0;
+            let [reduction, columns] = match is_scores {
+                true => [step.head, keys],
+                false => [keys, step.head],
+            };
+            let mut kernel = kernel.clone();
+            resize(&mut kernel.program, [step.rows, reduction, columns], block);
+            if is_scores {
+                scale_and_mask(&mut kernel.program, request, mask)?;
+            }
+            let mut ways = ways(&kernel, step.hardware)?;
+            for way in ways.iter_mut().filter(|way| way.is_mapped()) {
+                way.limits.multiples = way.space.lengths.clone();
+            }
+            let answer = solve(ways, step.hardware, &options)?;
+            if cost_of(&answer).is_none() {
+                return Ok(None);
+            }
+            answers.push(answer);
         }
-        let answer = solve(ways, step.hardware, &options)?;
-        if cost_of(&answer).is_none() {
-            return Ok(None);
-        }
-        answers.push(answer);
     }
     Ok(Some(answers))
 }
 
-/// The matmul of `[rows, reduction]` and `[reduction, columns]` elements.
-fn resized(program: &Program, [rows, reduction, columns]: [i64; 3], block: i64) -> Program {
-    let mut program = program.clone();
+/// Makes it the matmul of `[rows, reduction]` and `[reduction, columns]` elements.
+fn resize(program: &mut Program, [rows, reduction, columns]: [i64; 3], block: i64) {
     let blocks = ceil(reduction, block);
     let op = &program[program.main().order[0]];
     let mut shapes: Vec<_> = op
@@ -230,18 +246,67 @@ fn resized(program: &Program, [rows, reduction, columns]: [i64; 3], block: i64) 
     for (value, shape) in shapes {
         program.values[value].shape = shape.to_vec();
     }
-    program
 }
 
-/// What the matmul of a step costs, None when its plan cuts more than rows.
+/// Adds to the matmul of scores what its pass does to them, as the nest has it: it
+/// scales them and adds the mask, which a scale of its own decodes if it holds bits.
+fn scale_and_mask(
+    program: &mut Program,
+    request: &Attention,
+    mask: Option<Dtype>,
+) -> Result<(), Refusal> {
+    let product = program[program.main().order[0]].results[0];
+    let shape = program.shape(product).to_vec();
+    let value = |name: &str, computed_as, stored_as| Value {
+        name: name.to_owned(),
+        shape: shape.clone(),
+        computed_as,
+        stored_as,
+        source: Source::Input,
+    };
+    let scores = request.scores;
+    let add = |program: &mut Program, name: &str, target: &str, args| {
+        let op = Op {
+            name: name.to_owned(),
+            ..Op::new(program.read_kind(target, &args)?, target, args)
+        };
+        let place = program.main().order.len();
+        let op = program.insert(place, op, vec![value(name, scores, scores)]);
+        Ok::<_, Refusal>(Arg::Value(program[op].results[0]))
+    };
+    // What it scales with costs nothing, whatever it is.
+    let scale = Arg::Float(0.5);
+    let args = [("self", Arg::Value(product)), ("other", scale.clone())];
+    let mut made = add(program, "scaled", "aten.mul.Tensor", Args::positional(args))?;
+    if let Some(stored_as) = mask {
+        let holds_bits = request.causal_mask.is_some_and(|dtype| dtype != scores);
+        let computed_as = if holds_bits { scores } else { stored_as };
+        let mut mask = Arg::Value(program.add_input(value("mask", computed_as, stored_as)));
+        if holds_bits {
+            let args = Args::positional([("input", mask), ("scale", scale)]);
+            mask = add(program, "decoded", "quantized_ops.dequantize.default", args)?;
+        }
+        let args = Args::positional([("self", made), ("other", mask)]);
+        let args = args.or_default("alpha", Arg::Int(1));
+        made = add(program, "masked", "aten.add.Tensor", args)?;
+    }
+    program.main_mut().results = vec![made];
+    Ok(())
+}
+
+/// What the matmul of a step costs, None when its plan cuts more than rows or takes
+/// more than the one pass that the nest has for it.
 pub fn cost_of(answer: &Answer) -> Option<Product> {
     let (_, plan): &(Program, Plan) = answer.winner.as_ref()?;
     let steps = |axis| plan.count(plan.loops_of(axis));
     let rows = plan.tile.len() - 3;
+    let [pass] = plan.order[..] else {
+        return None;
+    };
     if steps(rows + 1) > 1 || steps(rows + 2) > 1 || steps(rows) > 1 && plan.tile[rows] > 1 {
         return None;
     }
-    let price = &plan.passes[*plan.order.first()?].price;
+    let price = &plan.passes[pass].price;
     Some(Product {
         cycles: steps(rows) * (price.fill + price.span + price.tail),
         by_rows: steps(rows) > 1,

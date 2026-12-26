@@ -384,6 +384,16 @@ def is_voyager_op(target) -> bool:
     return target in _OP_SET
 
 
+def accepted_ops() -> frozenset:
+    """Every op the backends take (the IR's op list, ``codegen/ir``): Voyager's
+    op set, what ``scalarize_single_elements`` writes, and our
+    ``quantized_ops``."""
+    names = (*_QUANTIZED_COMPUTE_OPS, *_QUANTIZED_ELEMENTWISE_OPS)
+    # Of two scalars, which no kernel takes.
+    scalars = {torch.ops.aten.where.Scalar}
+    return _OP_SET | _SCALAR_WHERE | scalars | _quantized(names)
+
+
 def is_compute_op(node: Node) -> bool:
     """Whether ``node`` performs arithmetic -- a kernel, not data movement."""
     target = node.target

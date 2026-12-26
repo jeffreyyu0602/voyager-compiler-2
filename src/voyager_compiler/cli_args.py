@@ -11,6 +11,7 @@ from voyager_compiler.hardware_config import (
     DEFAULT_FREQUENCY_GHZ,
     DEFAULT_INPUT_BUFFER_SIZE,
     DEFAULT_PE_ARRAY_SIZE,
+    DEFAULT_PE_LATENCY,
     DEFAULT_SCRATCHPAD_OFFSET,
     DEFAULT_WEIGHT_BUFFER_SIZE,
 )
@@ -445,6 +446,14 @@ def add_compile_args(parser=None):
         help="Systolic PE array size (rows,cols), e.g. 16,16.",
     )
     parser.add_argument(
+        "--pe_latency",
+        type=int,
+        default=DEFAULT_PE_LATENCY,
+        help="Cycles a partial sum takes from one row of the PE array to the "
+        "next. The dtype of the PEs decides it: 2 for integers, 3 for "
+        "fp8_e4m3 and posit8.",
+    )
+    parser.add_argument(
         "--matrix_input_dtype",
         nargs="+",
         type=_dtype_name,
@@ -589,10 +598,18 @@ def add_compile_args(parser=None):
         help="Base filename for the reporting outputs.",
     )
     parser.add_argument(
-        "--calib_in",
+        "--measurements",
         default=None,
-        help="A filled-in calibration sheet (a standalone form or a previous "
-        "<basename>.xlsx): price compute ops by its RTL measurements and "
-        "carry its power numbers into the Operation Table.",
+        help="A workbook with a filled-in Calibration sheet (a previous "
+        "<basename>.xlsx): carry the measured steady state and power of each "
+        "kernel into the report. Changes no latency.",
+    )
+    parser.add_argument(
+        "--rtl_recording",
+        default=None,
+        help="A JSON file with the critical times of kernels in an RTL "
+        "simulation, in the form of the report's <basename>.recording.json: "
+        "check the estimator's timing rules against them, and report the "
+        "latency with the recorded work beside the estimate.",
     )
     return parser

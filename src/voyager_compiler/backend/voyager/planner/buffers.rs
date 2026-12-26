@@ -7,9 +7,9 @@ use super::rewrites::Stored;
 use super::sparse::Packer;
 use super::units::tuple;
 use super::Way;
-use crate::plan::*;
-use crate::program::{OpId, OpKind, Source, ValueId};
-use crate::refusal::Refusal;
+use crate::backend::voyager::program::{OpId, OpKind, Source, ValueId};
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::*;
 
 /// When a value needs its tile: from a run, or from the copies in front of
 /// them all, to a run.
@@ -314,7 +314,7 @@ impl<'a> Keeper<'a> {
                 block = match block {
                     Some((position, hold)) if position > inner => Some((position, hold)),
                     Some((position, hold)) if position == inner => {
-                        Some((position, crate::hardware::gcd(hold, own)))
+                        Some((position, crate::backend::voyager::hardware::gcd(hold, own)))
                     }
                     _ => Some((inner, own)),
                 };

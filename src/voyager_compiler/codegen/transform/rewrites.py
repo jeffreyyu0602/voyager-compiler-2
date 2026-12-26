@@ -806,6 +806,36 @@ def _cat_dim(node: Node) -> int:
     return get_arg_value(node, 1, "dim", 0) % len(node.shape)
 
 
+def cast_cat_pieces(model: GraphModule) -> None:
+    """Cast each piece of a ``cat`` that has another dtype than the ``cat`` to
+    that dtype, as the ``cat`` does without saying so.  A kernel then runs the
+    cast like any other, and no copy of a piece has to change its dtype.
+
+    Args:
+        model: The graph, shape-propagated; rewritten in place.
+    """
+    graph = model.graph
+    for node in graph.find_nodes(
+        op="call_function", target=torch.ops.aten.cat.default
+    ):
+        dtype = node.value.dtype
+        pieces = []
+        for piece in node.args[0]:
+            if piece.value.dtype != dtype:
+                with graph.inserting_before(node):
+                    piece = graph.call_function(
+                        torch.ops.aten._to_copy.default,
+                        (piece,),
+                        {"dtype": dtype},
+                    )
+                propagate_shape(piece, model)
+            pieces.append(piece)
+        if pieces != list(node.args[0]):
+            node.update_arg(0, pieces)
+    graph.lint()
+    model.recompile()
+
+
 def flatten_nested_cats(model: GraphModule) -> None:
     """Join the pieces of each ``cat`` that is a piece of another ``cat``
     along the same dim straight into the outer one.

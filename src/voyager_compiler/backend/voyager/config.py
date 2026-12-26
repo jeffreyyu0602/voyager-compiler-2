@@ -30,7 +30,6 @@ from .adapter import (
     Attention,
     Candidate,
     attention_refusal,
-    emit,
     fusion_groups,
     native_backend,
     reduction_width,
@@ -41,6 +40,7 @@ from .decompositions import (
     read_repeats_on_padded_rows,
     rewrite_for_vector_unit,
 )
+from .emit import emit
 
 
 def _ops_of(kernel):
@@ -129,12 +129,18 @@ class VoyagerModel(RuntimeModel):
                 for piece, (_, storage) in zip(node.args[0], placed)
                 if storage is None
             ]
-            costs = [self.backend.host_copy(size, [size]) for size in sizes]
-            return Cost(sum(t for t, _ in costs), sum(b for _, b in costs))
+            costs = [self.dram_copy_cost(size) for size in sizes]
+            return Cost(
+                sum(cost.latency for cost in costs),
+                sum(cost.dram_bytes for cost in costs),
+            )
         if is_nop(node) or is_read_in_place(node):
             return Cost(0, 0)
         sizes = (stored_bytes(v) for v in node.all_input_nodes)
         return Cost(*self.backend.host_copy(stored_bytes(node), list(sizes)))
+
+    def dram_copy_cost(self, n_bytes):
+        return Cost(*self.backend.host_copy(n_bytes, [n_bytes]))
 
     def can_fuse(self, producer, consumer):
         left, right = _ops_of(producer), _ops_of(consumer)

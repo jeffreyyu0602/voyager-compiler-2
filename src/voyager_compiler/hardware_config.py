@@ -24,6 +24,7 @@ from voyager_compiler import _native
 from voyager_compiler.quantization import IntegerDtype, parse_dtype
 
 DEFAULT_PE_ARRAY_SIZE = (32, 32)
+DEFAULT_PE_LATENCY = 2
 DEFAULT_FREQUENCY_GHZ = 1.0
 DEFAULT_INPUT_BUFFER_SIZE = 1024
 DEFAULT_WEIGHT_BUFFER_SIZE = 1024
@@ -89,6 +90,7 @@ class AcceleratorConfig:
     vector_input_dtypes: Optional[Tuple[str, ...]] = None
     # Compute
     pe_array_size: Tuple[int, int] = DEFAULT_PE_ARRAY_SIZE
+    pe_latency: int = DEFAULT_PE_LATENCY  # cycles a sum takes from row to row
     vector_lanes: Optional[int] = None  # None -> pe_array_size[1]
     matrix_vector_lanes: Optional[int] = None  # None -> pe_array_size[1]
     reducer_lanes: Optional[int] = None  # None -> vector_lanes
@@ -221,6 +223,7 @@ class AcceleratorConfig:
                 else None
             ),
             pe_array_size=args.pe_array_size,
+            pe_latency=args.pe_latency,
             vector_lanes=args.vector_unit_width,
             matrix_vector_lanes=args.matrix_vector_unit_width,
             reducer_lanes=args.reducer_width,

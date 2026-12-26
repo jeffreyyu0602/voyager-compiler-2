@@ -17,6 +17,7 @@ from torch.fx import GraphModule
 from torch.utils._pytree import tree_flatten
 
 from voyager_compiler.codegen import (
+    cast_cat_pieces,
     clamp_slice_ends,
     decompose_unsupported_ops,
     deduplicate_nodes,
@@ -211,6 +212,7 @@ def transform(
     # A permute the model undoes, around an op that moves no element or
     # computes each element alone, is a copy no unit needs.
     eliminate_reshape_with_no_effect(model)
+    cast_cat_pieces(model)
     flatten_nested_cats(model)
     normalize_attention_operands(model)
     reshape_vector_activations(model)
@@ -332,8 +334,8 @@ def compile(
     """Compile ``model`` for ``config``'s target.
 
     Groups its kernels, then hands the grouped graph to the target's output
-    (``Backend.emit``), which builds the loop nest of each: Voyager's memory
-    plan, sync pass and IR, or Trainium's NKI.
+    (``Backend.emit``), which builds the loop nest of each: Voyager's sync,
+    memory plan and ``model.txt``, or Trainium's NKI.
 
     Writes ``<output_file>.svg`` (the compute graph), ``kernels.txt`` and
     ``kernels.json`` (each kernel op fusion and tiling decided, in program
@@ -454,7 +456,7 @@ def compile(
         with timed("debug: kernel check after tiling"):
             check.after_tiling(model)
     # What follows is the target's own: the loop nest of each kernel, then
-    # Voyager's memory plan, sync and IR, or Trainium's NKI.
+    # Voyager's sync, memory plan and model.txt, or Trainium's NKI.
     with timed("emit"):
         output = backend.emit(
             model,

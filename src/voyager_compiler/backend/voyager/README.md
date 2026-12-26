@@ -38,9 +38,9 @@ API does (`TileResult.passes`).
 ## Native planning
 
 The [planner](planner/mod.rs) takes one kernel, a few ops of the
-[program](program.rs), and returns its best [plan](plan.rs): the tile, the loop
-order, the buffers, the copies between DRAM and the chip, and the passes on the
-units. It never calls back into Python and has no fallback there.
+[program](program.rs), and returns its best [plan](../../codegen/plan.rs): the
+tile, the loop order, the buffers, the copies between DRAM and the chip, and the
+passes on the units. It never calls back into Python and has no fallback there.
 
 Example: one attention output projection of smolvla FP8.
 `x [1,15,50,64] -> permute, reshape to [1,50,960] -> linear with 768 features
@@ -94,60 +94,53 @@ pass of its own or behind a product.
 
 ### After fusion
 
-The [adapter](adapter.py) hands the grouped graph over once, to
-`_native.compile_program`. It is read into the same [`Program`](program.rs)
-that the search reads a kernel into: ops and values, and bodies, which are the
-steps of a loop, the sides of a branch or the ops of a pass. A kernel brings
-the plan its search picked. The [entry point](lib.rs) releases the GIL for all
-steps below. From step 3 on, a step reads the program and keeps what it adds,
-such as addresses or waits, to itself.
+[`emit`](emit.py) reads the grouped graph into the compiler's IR
+([`codegen/ir/`](../../codegen/ir/README.md)): operations with PyTorch's schemas,
+in regions, as MLIR has them. Every step below takes one module of it and gives
+the next. Their texts are written beside the outputs: `fused.txt`,
+`bufferized.txt` and `synchronized.txt`.
 
-1. [Bufferization](bufferize/mod.rs) turns every kernel into the
-   [loop nest](bufferize/kernel.rs) its plan asks for: buffers, copies and
-   passes. [Flash attention](bufferize/attention.rs) has a nest of its own.
-   Then each result is written
-   [where the program keeps it](bufferize/in_place.rs), so a view is an address
-   and no copy.
-2. [The printer](print.rs) writes the program to `bufferized_pre_sync.log`.
-3. [Memory planning](memory.rs) assigns DRAM addresses and scratchpad slots.
-   Inputs and weights shared across programs keep their addresses.
-4. [Synchronization](sync.rs) inserts counter posts and waits. Transfers
-   through shared DRAM views use the overlapping address ranges to decide
-   which additional waits are needed.
-5. [Code generation](codegen.rs) builds the in-memory Voyager protobuf.
-   [The verifier](verify.rs) follows scalar control flow, checks counter
-   thresholds and tests overlapping reads and writes. A tensor predicate
-   keeps both paths live through the rest of the loop.
-6. With `--report`, the [estimator](estimator/mod.rs) schedules that same
-   program. It uses the winning dispatch costs and optional measurements
-   from `--calib_in`. [Reporting](report/mod.rs) writes the Excel workbook
-   and Perfetto trace directly from the schedule.
-7. Rust writes `model.txt` and `layers.txt` and returns the serialized model,
-   allocation metadata and optional schedule summary.
+1. **Import.** A kernel becomes a `voyager.kernel`, whose region has its ops.
+   The planner has planned a rewritten copy of the kernel, which takes their
+   place there ([`planned_region.rs`](planned_region.rs)).
+2. **[Bufferization](../../codegen/bufferize/mod.rs)** turns every kernel into
+   the loop nest its plan asks for: buffers, copies and dispatches. Each other
+   tensor gets a place too, its own or a part of another one's, so a view is an
+   address and no copy. How the array loops over a tile is
+   [Voyager's part](buffers.rs) of it.
+3. **[Synchronization](synchronize.rs)** adds the [counters](#sync-counters) and
+   the waits. Two copies of a kernel can meet in DRAM, for example in a cache
+   that is read and written: the module is run without its tensors to find them.
+   [A check](waits.rs) runs the result the same way. It refuses a program in
+   which an access does not wait for what it needs.
+4. **[Memory planning](addresses.rs)** gives each buffer its place in DRAM and
+   in the scratchpad. Inputs and weights shared across programs keep theirs.
+5. **[Emission](emit.rs)** writes the module as `model.txt`, and
+   [`layers.txt`](layers.rs).
+6. With `--report`, the [estimator](estimate/mod.rs) follows the same module on
+   the prices of the plans. [Reports](report/mod.rs) are the workbook and the
+   Perfetto trace.
 
-**Numerics.** The compiled program runs on real tensors for `--debug`, for a
-call of the compiled module and for the tensor dumps. [Rust](run.rs) walks the
-loops and copies the tiles, and [PyTorch](interpreter.py) computes each pass.
-`--debug` runs each kernel alone on its reference operands, then the whole
-program.
+**Numerics.** A module runs on tensors after every step: for `--debug`, for a
+call of the compiled model and for the tensor dumps.
+[Rust](../../codegen/ir/interpret.rs) walks the loops and copies the tiles, and
+[PyTorch](../../codegen/ir/interpreter.py) computes the ops. `--debug` runs each
+kernel alone on its reference operands, then the whole program.
 
 ### Files
 
-Cargo builds `voyager_compiler._native` from this directory.
+Cargo builds `voyager_compiler._native` from `src/voyager_compiler/`.
 
 ```text
 backend/voyager/
-├── Cargo.toml
-├── Cargo.lock
-├── build.rs            # Generate Rust bindings from voyager_ir.proto
 ├── config.py           # Hooks into the shared FX driver
-├── adapter.py          # Hand kernels and the grouped graph to Rust
-├── interpreter.py      # Compute the passes of a program that runs
+├── adapter.py          # Hand kernels to the planner, and its plans back
+├── emit.py             # Compile a grouped graph
 ├── decompositions.py   # Rewrite FX operations before fusion
-├── lib.rs              # PyO3 entry points
-├── program.rs          # Ops, values and bodies of a kernel or a model
+├── mod.rs              # What Python calls
+├── program.rs          # A kernel as the planner reads it
 ├── hardware.rs         # What the build can do: capacities, dtypes, rates
-├── plan.rs             # Plan, Buffer, DmaCopy and Pass
+├── clock.rs            # When each unit is free: the rules of time
 ├── refusal.rs          # Why a kernel or a tile has no plan
 ├── planner/
 │   ├── mod.rs          # Plan one tile of a kernel
@@ -173,34 +166,39 @@ backend/voyager/
 │   ├── bandwidth.rs    # Count SRAM requests and bank switches
 │   ├── overlap.rs      # Units that share a bank
 │   ├── traffic.rs      # DMA transfers and bytes
-│   ├── timing.rs       # The timeline of copies and passes
+│   ├── timing.rs       # Time the steps of a plan
+│   ├── waits.rs        # How many waits a pass gets
 │   └── attention.rs    # Price flash attention
-├── bufferize/
-│   ├── mod.rs          # Turn every kernel into its loop nest
-│   ├── kernel.rs       # The nest of a kernel: buffers, loop, copies
-│   ├── attention.rs    # The nest of a flash attention
-│   ├── sparse.rs       # Pack a sparse matrix, look its blocks up
-│   ├── index.rs        # The arithmetic on a loop's indices
-│   ├── in_place.rs     # Write a result where the program keeps it
-│   └── names.rs        # Name the ops
-├── run.rs              # Run a program on tensors
-├── print.rs            # Print a program with its loop nests
-├── memory.rs           # Assign storage
-├── sync.rs             # Insert waits and posts
-├── verify.rs           # Verify waits and memory hazards
-├── codegen.rs          # Build the Voyager protobuf and layer table
-├── estimator/
-│   ├── mod.rs          # Replay the bufferized program
-│   ├── dispatch.rs     # Compute ideal throughput for reports
-│   ├── folding.rs      # Skip verified repetitions of a loop
-│   ├── dram.rs         # DMA addresses and optional DRAMSim3 pricing
-│   ├── resources.rs    # Track clocks, queues and dependencies
-│   └── scalar.rs       # Evaluate scalar control flow
+├── planned_region.rs   # Put a kernel into the IR as its plan has it
+├── buffers.rs          # The units and the array's loops of a nest
+├── accesses.rs         # What an operation touches on chip, and on which unit
+├── copies.rs           # What a copy moves in DRAM
+├── synchronize.rs      # Add counters and waits
+├── waits.rs            # Check that all work waits for what it needs
+├── addresses.rs        # Where each buffer lies
+├── emit.rs             # Write a module as protobuf messages
+├── protobuf.rs         # The messages and their text
+├── layers.rs           # Which messages each kernel became
+├── estimate/
+│   ├── mod.rs          # Follow a module on the prices of its plans
+│   ├── folding.rs      # Walk repeated steps of a loop once
+│   ├── dispatch.rs     # What the reports say of a dispatch
+│   ├── dram.rs         # Price a copy by DRAMSim3
+│   ├── resources.rs    # When each counter was raised, and the events
+│   ├── recording.rs    # Read and write the times of a kernel
+│   └── replay.rs       # Walk a kernel on its recorded times
 └── report/
     ├── mod.rs          # Summarize kernels and resource usage
-    ├── calibration.rs  # Read measured timings and power
+    ├── measurements.rs # Read the measured steady state and power
+    ├── compare.rs      # A walk on recorded times beside the own one
     ├── excel.rs        # Write the workbook
     └── perfetto.rs     # Write the event trace
+codegen/                # The Rust that every backend shares
+├── plan.rs             # Plan, Buffer, DmaCopy and Pass
+├── ir/                 # The IR: its ops, checker, text, import and interpreter
+├── bufferize/          # The loop nests, and where each tensor lies
+├── simplify.rs         # Compute what loops carry from their steps
+└── memory.rs           # Pack buffers that live at different times
 ```
 
 The report writer and optional DRAM simulator run after bufferization.
@@ -292,6 +290,13 @@ An op runs on its unit if the unit takes its dtypes, else on the host.
 - A kernel that needs more has no plan: 31 adds over 32 inputs take two kernels.
 - A unit starts its passes in order, each once its waits are met. It can queue
   16 waits.
+- **One wait for each counter.** Each unit of a pass waits once for each counter
+  that is raised by work on a buffer it touches, if one of the two writes that
+  buffer: work ahead of the pass, or anywhere in the same loop. A counter only
+  rises, so of two numbers of one counter the larger is enough.
+- Sync makes these waits, and the price counts them by the same rule before
+  there is a program. So a pass keeps a wait that is always met, such as one for
+  a slot that no step uses twice.
 
 ## Loops and tiles
 
@@ -731,12 +736,13 @@ and buffers are fixed. Searched are:
 
 - the rows of the query and of the key in a tile, in whole arrays and MX blocks,
   and whole heads where a causal mask must know a row's place;
-- the plan of its two matmuls, each found as a kernel of its own;
+- the plan of its two matmuls, each found as a kernel of its own; that of the
+  scores holds the scale and the mask, which run in the same pass;
 - the banks.
 
-The pick follows the same rule as for any kernel, and so does the price: the
-copies and passes of its nest are timed on the same timeline. The softmax of a
-step waits for the scores of that step. A step in a dtype no unit takes is not
+The pick follows the same rule as for any kernel. The copies and passes of its
+nest are timed by the same rules too. The softmax of a step waits for the scores
+of that step. A step in a dtype no unit takes is not
 built: the compile ends and names it.
 
 ## Buffers, slots and banks
@@ -772,21 +778,40 @@ read hangs.
   read moves to another bank;
 - the requests of its busiest bank.
 
-| Work | Price |
-|---|---|
-| launch on the vector unit | 64 cycles |
-| DMA copy | the DRAM latency, plus the bytes over the bandwidth |
-| host op | 10 cycles per result element, 100 for a function such as `sin` |
-| sync command of the host | 32 cycles |
+**A kernel** is timed by the rules below (`clock.rs`). The estimator follows a
+program with the same ones.
 
-**A kernel** is timed on one timeline:
+- **CPU**
+  - It waits until a tile is free before it copies into it.
+  - It takes 260 cycles to start a copy.
+  - It takes 32 cycles for each wait of a pass, and then sends the pass its
+    settings.
+  - It stands still while the queue of a unit is full.
+  - An op it computes takes 10 cycles per result element, 100 for a function
+    such as `sin`.
+- **DMA**
+  - Loads and stores have a queue each and share the DRAM. Loads go first: a
+    store stands still while the data of a load move, and what waits for the
+    store waits longer.
+  - The data of a copy come the DRAM latency after its start, or right behind
+    those of the copy before it in the queue.
+- **Array**
+  - It starts a pass when it is free, the tiles are there and it is filled.
+  - It runs ahead of the vector unit until its two buffers are full, and the rows
+    inside it: `pe_latency * rows + columns`. It goes on when the vector unit has
+    read one of the buffers.
+- **Vector unit**
+  - It starts a pass when it is free and the tiles are there. In a pass on both
+    units it computes from the first finished row of the array on.
+  - It takes the settings of the next pass once the current one has started.
+  - Some passes run several times, such as a softmax: its maximum, its sum and
+    its results. Each further run also waits for its own settings from the CPU.
+  - A pass has a fixed cost of 32 cycles.
 
-- The host issues in order. The DMA, the array and the vector unit each do one
-  thing at a time.
-- A pass waits for its loads. A write waits until nothing else uses its slot.
-- The host pays a sync command for each count a pass waits for: one for all
-  tiles that a pass of the same step wrote or read, one a buffer for what an
-  earlier step did. What the host has waited for itself is free.
+**Beside these rules:**
+
+- A pass has [one wait for each counter](#sync-counters) it depends on. The CPU's
+  own waits are free.
 - When the array and the vector unit use one bank at the same time, both take
   longer by what the bank cannot serve. On the array, results that leave can
   also hold up the inputs of the next block.
@@ -797,6 +822,44 @@ one that moves the fewest DRAM bytes wins, then the faster one. Without a
 tolerance the fastest wins. On the array a tile gets a lower bound first, the
 larger of the array's work and the DMA's. Its splits are tried only while that
 bound can win.
+
+## Calibration against the RTL
+
+The rules say what waits for what. How long each piece of work takes on the
+hardware can come from an RTL simulation of a kernel's first steps:
+
+1. **Compile** with `--report`. Beside the workbook lies
+   `schedule.recording.json`: for each kernel the times of its first steps, as the
+   estimator has them.
+2. **Simulate** the kernel in the RTL and put its times in their place: when the
+   CPU starts and ends each copy, wait and pass; when each copy runs; when the
+   array and the vector unit take, start and end each pass; while the array stands
+   still. All are absolute cycles. The file does not say what waits for what.
+3. **Compile again** with `--rtl_recording recording.json`.
+4. **The rules are checked.** The estimator walks the recorded steps on the
+   recorded times. For each event the rules say when it may start. It must start at
+   most 32 cycles later: sooner, the hardware does not wait for something the
+   rules have; later, it waits for something they do not know.
+5. **The work** of each operation lies between its times:
+   - A pass of the array from 3,604 to 5,151 that stood still for 523 cycles has
+     1,024 cycles of work.
+   - A store has the time from its first data to its end, less that of the loads
+     beside it, which go first.
+   - How far the array gets ahead of the vector unit is recorded too.
+6. **The other steps** run by the rules, on the average work of each operation. An
+   operation that no recorded step shows takes its estimate, put right by how far
+   off its like were in this kernel. If there is none, the estimate stays and a
+   warning names it.
+7. **The report** has the estimate, the recorded number and the error in percent
+   side by side, for the latency and for each kernel, operation and event. The
+   estimate stays as it is. The `Recording` sheet lists every checked event.
+
+**To test the prediction,** `given: 4` in the file gives the walk only the first 4
+steps. The `Prediction` sheet has the end of each other step beside the recorded
+one.
+
+`--measurements workbook.xlsx` carries the steady state and the power measured of
+whole kernels, from the `Calibration` sheet, into the report. It changes no latency.
 
 ## Grouping
 
@@ -813,6 +876,7 @@ merged kernel and keeps the merge if that pays. The backend adds these rules:
 | codes the vector unit cannot decode, and the GEMM that does | always share a kernel |
 | more than 31 counters | no plan |
 | a cat beside an outlier quantize | not built |
+| a cat of pieces in another dtype than its own, such as bfloat16 into float32 | a copy moves bytes; a pass that casts a piece is not built |
 | a softmax off the last dim ahead of an outlier quantize | not built |
 
 - **A cat** without a matrix op is planned two ways, and the faster wins: each

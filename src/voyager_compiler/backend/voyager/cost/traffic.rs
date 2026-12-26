@@ -1,13 +1,12 @@
 //! The copies a plan makes between DRAM and its buffers: on which steps, of
 //! how many bytes and in how many cycles. The DRAM traffic and the timeline
 //! both come from this list.
-use crate::hardware::{ceil, lcm, Hardware};
-use crate::plan::*;
-use crate::program::Dtype;
-use crate::refusal::Refusal;
+use crate::backend::voyager::hardware::{ceil, lcm, Hardware};
+use crate::backend::voyager::program::Dtype;
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::*;
 
-/// The loads of a buffer that happen together: that of its whole tile, or
-/// those of its parts that go with one pass.
+/// The load of a buffer's whole tile, or of a part of it that goes with a pass.
 pub struct Load {
     pub buffer: BufferId,
     /// The steps that read a tile it has to bring.
@@ -66,8 +65,10 @@ pub struct Traffic {
     pub stores: Vec<Store>,
     pub packed: Packed,
     pub bytes: i64,
-    /// The cycles of all copies together.
+    /// The cycles in which the data of all copies come, one copy behind the other.
     pub cycles: i64,
+    /// The cycles until the first data of a copy come.
+    pub latency: i64,
     /// Per buffer the loops that turn its slots.
     turns: Vec<Few<Turn>>,
 }
@@ -122,7 +123,7 @@ impl Clipped {
             .map(|&(elements, tiles)| {
                 let bytes = ceil(elements * bits, 8);
                 // A tile of padding alone still costs its copy.
-                let cycles = hardware.transfer(bytes);
+                let cycles = hardware.stream_cycles(bytes);
                 total.0 += bytes * tiles;
                 total.1 += cycles * tiles;
                 (bytes, cycles)
@@ -225,6 +226,7 @@ impl Traffic {
             packed: Packed::default(),
             bytes: 0,
             cycles: 0,
+            latency: hardware.latency_cycles(),
             turns: Vec::with_capacity(plan.buffers.len()),
         };
         let mut inputs = vec![];
@@ -271,7 +273,7 @@ impl Traffic {
         self.moves(bytes, times, hardware)
     }
     fn moves(&mut self, bytes: i64, times: i64, hardware: &Hardware) -> i64 {
-        let cycles = hardware.transfer(bytes);
+        let cycles = hardware.stream_cycles(bytes);
         self.bytes += bytes * times;
         self.cycles += cycles * times;
         cycles
@@ -340,8 +342,7 @@ impl Traffic {
     }
 
     /// Copies into parts of buffers go in front of the first load of a tile
-    /// that no pass before theirs reads. Those of one buffer on the same steps
-    /// run back to back.
+    /// that no pass before theirs reads.
     fn load_parts(&mut self, plan: &Plan, hardware: &Hardware) {
         let mut whole = std::mem::take(&mut self.loads).into_iter().peekable();
         for (at, &pass) in plan.order.iter().enumerate() {
@@ -358,24 +359,15 @@ impl Traffic {
             while let Some(load) = whole.next_if(|load| read_before(load.buffer)) {
                 self.loads.push(load);
             }
-            for (i, first) in parts.iter().enumerate() {
-                let together = |other: &PartCopy| {
-                    other.buffer == first.buffer && other.copy.on == first.copy.on
-                };
-                if parts[..i].iter().any(together) {
-                    continue;
-                }
-                let times = plan.times(&first.copy.on);
-                let buffer = &plan.buffers[first.buffer];
-                let mut cycles = 0;
-                for part in parts[i..].iter().filter(|&part| together(part)) {
-                    let types = part.copy.other_types;
-                    let stored = types.map_or(buffer.stored_as, |types| types.1);
-                    cycles += self.copy(stored, part_elements(buffer, part), times, hardware);
-                }
+            for part in parts {
+                let buffer = &plan.buffers[part.buffer];
+                let types = part.copy.other_types;
+                let stored = types.map_or(buffer.stored_as, |types| types.1);
+                let times = plan.times(&part.copy.on);
+                let cycles = self.copy(stored, part_elements(buffer, part), times, hardware);
                 self.loads.push(Load {
-                    buffer: first.buffer,
-                    on: first.copy.on,
+                    buffer: part.buffer,
+                    on: part.copy.on,
                     once: false,
                     ahead: false,
                     cycles,

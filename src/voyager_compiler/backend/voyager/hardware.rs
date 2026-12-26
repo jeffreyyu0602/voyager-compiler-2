@@ -15,6 +15,9 @@ const TRANSPOSE_ELEMENTS: i64 = 1024;
 pub const FLAT_RANK: usize = 6;
 pub const TILED_RANK: usize = 3;
 pub const CPU_SYNC_COMMAND_CYCLES: i64 = 32;
+// A copy has 14 registers of the DMA to write (soc/src/main/scala/VoyagerDMA.scala),
+// which takes the CPU this long on the SoC RTL.
+pub const CPU_COPY_CYCLES: i64 = 260;
 // Sphinx: firmware/common/{voyager_params.h,run_voyager_operation.c}.
 // Each MMIO record starts with a dispatch. The wrapper queue and retired
 // store accept two further words when ParamsDeserializer blocks.
@@ -34,14 +37,14 @@ pub const SPMM_SUM_STEPS: i64 = 16;
 pub const SPMM_ROW_INPUT_FLOOR: f64 = 12.;
 pub const MATRIX_DEPTH: usize = 2;
 pub const VECTOR_DEPTH: usize = 1;
-const fn record(cycles: i64, params: i64, instructions: i64) -> (i64, i64) {
+const fn record(cycles: i64, params: i64, instructions: i64) -> [i64; 2] {
     let words = (params + 63) / 64;
     let taken = if instructions > 0 { words } else { 0 };
     let free = cycles * (1 + taken + 2) / (1 + words + (instructions + 63) / 64);
-    (free, cycles - free)
+    [free, cycles - free]
 }
-pub const VECTOR_WRITE_CYCLES: (i64, i64) = record(1099, 925, 1887);
-pub const MATRIX_WRITE_CYCLES: (i64, i64) = record(420, 1080, 0);
+pub const VECTOR_WRITE_CYCLES: [i64; 2] = record(1099, 925, 1887);
+pub const MATRIX_WRITE_CYCLES: [i64; 2] = record(420, 1080, 0);
 
 // Documented Voyager convention: 16-bit floats can compute on FP32.
 fn unit_takes(unit: &str, value: &str) -> bool {
@@ -62,16 +65,14 @@ pub fn host_rate(name: &str) -> i64 {
 }
 
 // Sphinx SoC measurements. In-order read masters drain the outstanding
-// beats on a bank change (one measured round trip). In the systolic array
-// a partial sum crosses rows 0..63 in 126 cycles (matrix_unit/systolic_array).
+// beats on a bank change (one measured round trip).
 pub const BANK_SWITCH_CYCLES: i64 = 8;
-const PE_ROW_CYCLES: i64 = 2;
 
 // Model estimates, not fixed RTL depths. VectorPipeline.h has four
 // handshaking stages. Issue, fill and drain are charged once per dispatch.
 // MatrixUnitOutputController.h and Skewer.h buffer direct writes alongside
 // the vector pipeline. The combined capacity depends on the HLS schedule.
-pub const VECTOR_LAUNCH_CYCLES: i64 = 64;
+pub const VECTOR_LAUNCH_CYCLES: i64 = 32;
 // A result that goes on in its pass drains the pipeline once, with no memory in
 // between: 27 to 39 cycles on the RTL for each vector of results.
 pub const VECTOR_ROUND_CYCLES: i64 = 32;
@@ -94,7 +95,7 @@ pub fn tensor_alloc_bytes(elements: i64, bits: i64, word: Option<i64>, lanes: Op
     align((ceil(elements, lanes) - 1) * beat + align(beat))
 }
 
-use crate::refusal::Refusal;
+use crate::backend::voyager::refusal::Refusal;
 use pyo3::prelude::*;
 fn size(value: &Bound<'_, PyAny>) -> PyResult<i64> {
     Ok(value.extract::<Option<i64>>()?.unwrap_or_default())
@@ -126,6 +127,8 @@ pub struct Hardware {
     pub dram_sim: Option<String>,
     #[pyo3(attribute("pe_array_size"))]
     pub array: [i64; 2],
+    /// The cycles a sum takes from one row of the array to the next.
+    pub pe_latency: i64,
     #[pyo3(attribute("vector_lanes"), from_py_with = size)]
     pub lanes: i64,
     #[pyo3(from_py_with = size)]
@@ -212,6 +215,7 @@ impl Hardware {
         for (field, value) in [
             ("array rows", self.array[0]),
             ("array columns", self.array[1]),
+            ("PE latency", self.pe_latency),
             ("vector lanes", self.lanes),
             ("reducer lanes", self.reducer_lanes),
             ("matrix-vector lanes", self.matrix_vector_lanes),
@@ -246,11 +250,21 @@ impl Hardware {
             Some(self.lanes),
         )
     }
-    pub fn transfer(&self, bytes: i64) -> i64 {
-        dram_cycles(bytes, self.latency, self.bandwidth, self.frequency)
+    /// The bytes of a tensor stored in whole memory words.
+    pub fn stored(&self, elements: i64, bits: i64) -> i64 {
+        let word = (self.word_bytes > 0).then_some(self.word_bytes);
+        tensor_alloc_bytes(elements, bits, word, None)
+    }
+    /// The cycles until the first byte of a copy comes.
+    pub fn latency_cycles(&self) -> i64 {
+        dram_cycles(0, self.latency, self.bandwidth, self.frequency)
+    }
+    /// The cycles in which all bytes of a copy come.
+    pub fn stream_cycles(&self, bytes: i64) -> i64 {
+        dram_cycles(bytes, 0., self.bandwidth, self.frequency)
     }
     pub fn skew(&self) -> i64 {
-        PE_ROW_CYCLES * self.array[0] + self.array[1]
+        self.pe_latency * self.array[0] + self.array[1]
     }
     pub fn parks(&self, beats: i64) -> bool {
         self.double_buffered && beats > 1

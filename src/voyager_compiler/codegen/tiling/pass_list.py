@@ -83,7 +83,6 @@ class MemoryLevel(IntEnum):
     software-pipeline slot vs the ``DRAM`` output buffer); shared wherever a
     buffer's level is needed."""
 
-    REGISTER = 0  # PE register file
     LOCAL = 1  # local buffers (input and weight buffers)
     SRAM = 2  # on-chip scratchpad / SRAM
     DRAM = 3  # main system memory (e.g., DDR)

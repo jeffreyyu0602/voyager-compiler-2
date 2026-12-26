@@ -3,15 +3,15 @@
 use super::attention::AttentionPlan;
 use super::rewrites::{name_of, Names};
 use super::Answer;
-use crate::plan::{
-    BufferId, Dims, DmaCopy, Held, Mapping, Moves, Operand, PartCopy, Pass, PassOp, Placed, Plan,
-    Price, ProductUnit, Steps, Tile, TileOp, Window,
-};
-use crate::program::{
+use crate::backend::voyager::program::{
     Arg, Args, Attention, Dtype, OpId, OpKind, Planned, PlannedAttention, Pool, Program, Reduction,
     ValueId,
 };
-use crate::refusal::Refusal;
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::{
+    BufferId, Dims, DmaCopy, Held, Mapping, Moves, Operand, PartCopy, Pass, PassOp, Placed, Plan,
+    Price, ProductUnit, Steps, Tile, TileOp, Window,
+};
 use pyo3::prelude::*;
 
 /// The answer to a search: its best plan, or why the kernel or its tiles have
@@ -67,7 +67,6 @@ pub struct AttentionData {
     head: i64,
     /// By name: the slots of a buffer and its bank group.
     buffers: Vec<(&'static str, i64, Option<usize>)>,
-    products: Vec<Handover>,
     /// By the elements of a pass and whether it quantizes.
     prices: Vec<((i64, bool), Price)>,
     cycles: f64,
@@ -78,10 +77,6 @@ pub struct AttentionData {
 impl AttentionData {
     pub fn new(request: Attention, plan: AttentionPlan) -> Self {
         let buffers = plan.buffers.iter();
-        let products = plan.products.iter().filter_map(|answer| {
-            let (program, plan) = answer.winner.as_ref()?;
-            Some(Handover::new(program, plan, &answer.axes))
-        });
         Self {
             tile: plan.tile,
             grid: plan.grid.clone(),
@@ -89,7 +84,6 @@ impl AttentionData {
             buffers: buffers
                 .map(|buffer| (buffer.part.name(), buffer.slots, buffer.bank_group))
                 .collect(),
-            products: products.collect(),
             prices: plan.cost.prices.clone(),
             cycles: plan.cost.cycles,
             dram_bytes: plan.cost.dram_bytes,
@@ -408,7 +402,7 @@ pub fn arguments(program: &Program, op: &PassOp, number: impl Fn(&Operand) -> Ar
     let mut operands = op.operands.iter().map(number);
     let mut next = || operands.next().unwrap_or(Arg::None);
     let own = |id| {
-        let op: &crate::program::Op = &program[id];
+        let op: &crate::backend::voyager::program::Op = &program[id];
         op.args.clone()
     };
     match &op.what {

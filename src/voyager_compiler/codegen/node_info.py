@@ -682,12 +682,10 @@ def is_compute_node(node: Node) -> bool:
     ``call_module`` is one compute op.
 
     ``is_compute_op`` is an allowlist of ATen and quantized ops, so the
-    memory, control-flow and counter primitives around a kernel -- the
-    buffer producer ``alloc``, the ``zeros`` / ``ones`` fills, the
-    ``insert`` store, the async DMA and its ``async_wait``, the index
-    arithmetic (``increment_indices`` / ``delinearize_index``), the slot-read
-    ``select`` and the multi-output ``getitem`` -- are all excluded by not
-    being in it.
+    memory and control-flow primitives around a kernel -- the buffer producer
+    ``alloc``, the ``zeros`` / ``ones`` fills, the ``insert`` store, the async
+    DMA, the index arithmetic (``delinearize_index``), the slot-read ``select``
+    and the multi-output ``getitem`` -- are all excluded by not being in it.
     """
     if not produces_tensor(node):
         return False

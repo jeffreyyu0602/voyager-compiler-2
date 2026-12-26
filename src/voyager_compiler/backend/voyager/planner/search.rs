@@ -4,13 +4,13 @@ use super::loops::Tiling;
 use super::mapping::Split;
 use super::matrix::Matrix;
 use super::{ways, Bench, Way};
-use crate::cost::{Layout, Phase, Timed, Traffic};
-use crate::hardware::Hardware;
-use crate::plan::{
+use crate::backend::voyager::cost::{Layout, Phase, Timed, Traffic};
+use crate::backend::voyager::hardware::Hardware;
+use crate::backend::voyager::program::{Kernel, Program};
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::{
     BufferId, Condition, Cost, Few, Held, Loops, Mapping, Pass, Plan, Steps, Test, Tile, Units,
 };
-use crate::program::{Kernel, Program};
-use crate::refusal::Refusal;
 use pyo3::prelude::*;
 
 /// What a caller asks for beside the kernel.
@@ -41,13 +41,8 @@ pub struct Answer {
     pub refused: Vec<(Refusal, usize)>,
 }
 
-pub fn search(
-    program: &Program,
-    kernel: &Kernel,
-    hardware: &Hardware,
-    options: &Options,
-) -> Result<Answer, Refusal> {
-    solve(ways(program, kernel, hardware)?, hardware, options)
+pub fn search(kernel: &Kernel, hardware: &Hardware, options: &Options) -> Result<Answer, Refusal> {
+    solve(ways(kernel, hardware)?, hardware, options)
 }
 
 /// The best plan of a kernel over its ways.

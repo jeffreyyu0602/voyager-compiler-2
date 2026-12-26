@@ -1,7 +1,7 @@
 """A DRAMSim3 configuration's peak bandwidth.
 
 ``DramSystem`` reads one DRAMSim3 ``.ini`` (see ``configs/``) through the C
-shim ``build.sh`` compiles.  The estimator (``backend/voyager/estimator``)
+shim ``build.sh`` compiles.  The estimator (``backend/voyager/estimate``)
 runs the DMAs through the same shim.
 """
 

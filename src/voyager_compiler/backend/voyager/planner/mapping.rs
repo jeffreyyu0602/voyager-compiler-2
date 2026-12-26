@@ -3,10 +3,10 @@
 use super::loops::Tiling;
 use super::matrix::{permutations, Matrix, CHANNELS, COLUMNS, FEATURES, ROWS};
 use super::rewrites::Draft;
-use crate::hardware::Hardware;
-use crate::plan::{Dims, Loop, Mapping};
-use crate::program::OpKind;
-use crate::refusal::Refusal;
+use crate::backend::voyager::hardware::Hardware;
+use crate::backend::voyager::program::OpKind;
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::{Dims, Loop, Mapping};
 use std::sync::LazyLock;
 
 /// The loops of a mapping: the window's columns and rows, those of the result

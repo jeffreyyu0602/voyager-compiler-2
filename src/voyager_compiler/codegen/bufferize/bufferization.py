@@ -51,7 +51,7 @@ from voyager_compiler.codegen.bufferize.kernel_check import (
 from voyager_compiler.codegen.bufferize.ops import (
     COPY_OPS,
     MemoryLevel,
-    oracle_disabled,
+    one_iteration_alone,
 )
 from voyager_compiler.codegen.bufferize.pipeline import SPEC_DTYPE_META
 from voyager_compiler.codegen.bufferize.view_lowering import (
@@ -88,21 +88,18 @@ _KEYED_TENSOR_ELEMENTS = 64
 _VOYAGER_ALLOC = torch.ops.voyager.alloc.default  # DRAM output buffer
 _WHILE_LOOP = torch.ops.higher_order.while_loop
 _COND = torch.ops.higher_order.cond
-_COMMIT = torch.ops.higher_order.commit
 _WITH_SCRATCH = torch.ops.higher_order.with_scratch
 
 
 _VOYAGER_INSERT = torch.ops.voyager.insert.default
 _ATEN_CLONE = torch.ops.aten.clone.default
-_VOYAGER_ZEROS = torch.ops.voyager.zeros.default
 _SUBVIEW = torch.ops.voyager.subview.default
 
 # The space a ``voyager.alloc`` at each level lives in; an alloc at any other
-# level is in DRAM.  A Register alloc is a hardware counter.
+# level is in DRAM.
 _ALLOC_SPACE = {
     int(MemoryLevel.SRAM): "Scratchpad",
     int(MemoryLevel.LOCAL): "Local",
-    int(MemoryLevel.REGISTER): "Register",
 }
 # The spaces the datapath reads its tiles from and stores its results to.
 _ON_CHIP = ("Scratchpad", "Local")
@@ -113,10 +110,9 @@ def annotate_tensor_spaces(gm: GraphModule, backend) -> None:
     computation lands in one.
 
       * **Buffers** carry ``node.meta['space']``: a ``voyager.alloc`` is
-        Scratchpad (``MemoryLevel.SRAM``), Local (``MemoryLevel.LOCAL``),
-        Register (``MemoryLevel.REGISTER``, a counter) or DRAM (any other
-        level arg), and a top-level input placeholder or weight ``get_attr``
-        is DRAM.  A *view* of
+        Scratchpad (``MemoryLevel.SRAM``), Local (``MemoryLevel.LOCAL``)
+        or DRAM (any other level arg), and a top-level input placeholder or
+        weight ``get_attr`` is DRAM.  A *view* of
         a buffer — a slot-slot ``select``, a reshape, a loop result — takes the
         space of what it views, threading through the loop / cond boundary.
         Codebooks / qmaps are *params* (passed to the accelerator, not memory) —
@@ -125,8 +121,8 @@ def annotate_tensor_spaces(gm: GraphModule, backend) -> None:
         ops read it and the target's CPU holds scalars
         (``Backend.cpu_holds_scalars``): that is a local variable of the
         CPU's program, with no buffer and no space.  Everything
-        else (DMA, counter waits and resets, index arithmetic) names no
-        memory and so carries no space.
+        else (DMA, index arithmetic) names no memory and so carries no
+        space.
       * **Compute** is *not* given a space; it is *validated*.  The array only
         reaches on-chip memory (Scratchpad or Local), so every tile a compute
         op reads must be there (bar codebooks and scalars, which it reads
@@ -292,7 +288,7 @@ def _annotate_and_validate(
             _walk_region(
                 gm, node, operands, node.args[1:3], codebooks, ctx, backend
             )
-        elif node.target in (_COMMIT, _WITH_SCRATCH):
+        elif node.target is _WITH_SCRATCH:
             _walk_region(
                 gm,
                 node,
@@ -336,8 +332,8 @@ def _annotate_and_validate(
             )
             if not local:
                 node.meta["space"] = "DRAM"
-        # Anything else — a DMA, a counter wait or reset, a fill, index
-        # arithmetic — names no memory, so it carries no space.
+        # Anything else — a DMA, a fill, index arithmetic — names no memory,
+        # so it carries no space.
 
 
 # ---------------------------------------------------------------------------
@@ -478,7 +474,7 @@ def propagate_logical_dtypes(
     bound to them.  Then, in def-before-use order: a pass-through (copy /
     select / getitem / NOP) inherits its input's dtype -- but a buffer
     whose spec names its dtype (``SPEC_DTYPE_META``) keeps it -- and a
-    region (a ``while_loop``, ``cond``, ``commit``, ``with_scratch``, fused
+    region (a ``while_loop``, ``cond``, ``with_scratch``, fused
     ``call_module``) recurses inline.  Inputs always precede their uses, so
     a single pass settles the whole graph — no fixpoint or backward flow.
 
@@ -502,8 +498,6 @@ def propagate_logical_dtypes(
         elif t is _COND:
             operands = list(node.args[3]) if len(node.args) > 3 else []
             _thread_hop(gm, node, operands, (node.args[1], node.args[2]))
-        elif t is _COMMIT:
-            _thread_hop(gm, node, list(node.args[1:]), (node.args[0],))
         elif t is _WITH_SCRATCH:
             _thread_region(gm, node, node.args[0].target, node.args[1:])
         elif t in COPY_OPS or t is _VOYAGER_INSERT:
@@ -831,8 +825,8 @@ def rename_nest_nodes(model: GraphModule) -> None:
     the op bufferization erased (``meta['scope']``, stamped at the splice): the
     anchor takes it bare, ``_fused`` when fused with its tail as in the legacy
     path, the rest take ``<scope>_<local>``.  The machinery around them (DMA,
-    semaphores, index arithmetic) carries no layer identity worth the length, so
-    it is just renumbered model-wide: ``select_137``, ``async_load_402``.
+    index arithmetic) carries no layer identity worth the length, so it is just
+    renumbered model-wide: ``select_137``, ``async_load_402``.
     """
     used = {n.name for n in model.graph.nodes}
     next_suffix = {}
@@ -894,9 +888,6 @@ def rename_nest_nodes(model: GraphModule) -> None:
             for branch in (n.args[1], n.args[2]):
                 if (br := subgraph_module(gm, branch.target)) is not None:
                     rename_graph(br, scope, anchor_target)
-        elif n.op == "call_function" and n.target is _COMMIT:
-            if (body := subgraph_module(gm, n.args[0].target)) is not None:
-                rename_graph(body, scope, anchor_target)
         elif n.op == "call_function" and n.target is _WITH_SCRATCH:
             if (body := subgraph_module(gm, n.args[0].target)) is not None:
                 # Its placeholders are the operands, as a fused group's are.
@@ -968,7 +959,6 @@ def bufferize_graph(
     builders = backend.builders
     ctx = BuildContext(
         config=config,
-        unit_of=backend.unit_of,
         decompositions=backend.decompositions,
     )
     build_cache = {}
@@ -1046,7 +1036,7 @@ def bufferize_graph(
         propagate_logical_dtypes(sub_gm, ph_seed)
 
         value_remap = {}
-        with oracle_disabled():
+        with one_iteration_alone():
             results = replace_node_with_graph_module(
                 gm, node, sub_gm, propagate=False, value_remap=value_remap
             )
@@ -1190,18 +1180,15 @@ def _write_branch_result(
 
 
 # Never CSE these: an ``alloc`` is a *distinct* allocation even when
-# byte-identical (a separate buffer / counter), and the side-effecting ops /
-# HOP regions carry effects a merge would drop.
+# byte-identical (a separate buffer), and the side-effecting ops / HOP regions
+# carry effects a merge would drop.
 _DEDUP_SKIP = frozenset(
     {
         _VOYAGER_ALLOC,
-        _VOYAGER_ZEROS,
         _VOYAGER_INSERT,
         *COPY_OPS,
-        torch.ops.voyager.async_wait.default,
         _WHILE_LOOP,
         _COND,
-        _COMMIT,
         _WITH_SCRATCH,
     }
 )
@@ -1221,11 +1208,10 @@ def _buffer_root(node: Node) -> Node:
 
 def _dedup_regions(gm: GraphModule) -> None:
     """CSE identical *pure* nodes in ``gm`` and every nested region (while_loop
-    / cond / commit / with_scratch bodies, fused submodules), skipping
-    ``_DEDUP_SKIP``.  A D==0 prefetch loads into the same slot the read
-    consumes, so the fetch and read ``subview``s (slot + semaphore) are
-    identical -- this folds them, and any other repeated index math, to one
-    node per region.
+    / cond / with_scratch bodies, fused submodules), skipping ``_DEDUP_SKIP``.
+    A D==0 prefetch loads into the same slot the read consumes, so the fetch
+    and read ``subview``s are identical -- this folds them, and any other
+    repeated index math, to one node per region.
 
     Merging is valid only within a write-free interval of the bytes read: a
     non-view node (a scalar read, a ``clone``, arithmetic on a tile)
@@ -1255,11 +1241,9 @@ def _dedup_regions(gm: GraphModule) -> None:
             *COPY_OPS,
         ):
             evict(_buffer_root(node.args[1]))
-        elif node.op == "call_function" and node.target is _VOYAGER_ZEROS:
-            evict(_buffer_root(node.args[0]))
         elif node.op == "call_module" or (
             node.op == "call_function"
-            and node.target in (_WHILE_LOOP, _COND, _COMMIT, _WITH_SCRATCH)
+            and node.target in (_WHILE_LOOP, _COND, _WITH_SCRATCH)
         ):
             for arg in node.all_input_nodes:
                 root = _buffer_root(arg)

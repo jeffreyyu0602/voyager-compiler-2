@@ -5,9 +5,9 @@
 use super::rewrites::{Draft, Piece};
 use super::units::tuple;
 use super::Way;
-use crate::plan::{Dim, Dims, Few, Moves, Order, Pad, Plan, Start, Tile, Window};
-use crate::program::{OpId, OpKind, Pool, Program, ValueId};
-use crate::refusal::Refusal;
+use crate::backend::voyager::program::{OpId, OpKind, Pool, Program, ValueId};
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::{Dim, Dims, Few, Moves, Order, Pad, Plan, Start, Tile, Window};
 
 /// Elements of one dim of a source: `length` of them, `step` apart. A step of
 /// 0 repeats one element.

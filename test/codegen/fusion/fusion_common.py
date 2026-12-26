@@ -9,6 +9,7 @@ back.
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 from google.protobuf import text_format
@@ -31,6 +32,8 @@ from voyager_compiler.hardware_config import (
     AcceleratorConfig,
     integer_accumulation,
 )
+
+from kernel_costs import KERNEL_ROWS, cost_mismatches
 
 PE_ARRAY_SIDE = 16
 
@@ -423,6 +426,9 @@ def compile_lowered_and_read(
             {STAGE: str(output_dir)},
             dump_tensors=False,
             benchmark_fusion=benchmark_fusion,
+            report=SimpleNamespace(
+                path=None, kernel_rows=(str(output_dir / KERNEL_ROWS), STAGE)
+            ),
             **compile_options,
         )
         compiled_inputs = _cloned(inputs)
@@ -437,6 +443,7 @@ def compile_lowered_and_read(
         layers=(output_dir / "layers.txt").read_text().splitlines(),
         output_dir=output_dir,
     )
+    assert_costs_agree(output_dir)
     assert_graded_outputs(grading, reference, values)
     if check_writes:
         assert_same_writes(
@@ -450,6 +457,13 @@ def compile_lowered_and_read(
     if expected is not None:
         assert_graded_outputs(grading, expected, values)
     return compiled
+
+
+def assert_costs_agree(output_dir):
+    """Each kernel of the program compiled into ``output_dir`` is priced at
+    what the estimator counts for it (``cost_mismatches``)."""
+    mismatches = cost_mismatches(output_dir)
+    assert not mismatches, "\n".join(mismatches)
 
 
 def assert_graded_outputs(grading, expected, built):

@@ -7,71 +7,10 @@
 use super::placement;
 use super::timing::Clock;
 use super::{record_writes, Phase};
-use crate::hardware::{ceil, Hardware, VECTOR_LAUNCH_CYCLES};
-use crate::plan::Price;
-use crate::program::{Attention, Tensor};
+use crate::backend::voyager::hardware::{ceil, Hardware, VECTOR_LAUNCH_CYCLES};
+use crate::backend::voyager::program::{Attention, Tensor};
+use crate::codegen::plan::{Part, Price};
 use std::collections::BTreeMap;
-
-/// The tiles a step keeps on chip.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Part {
-    Query,
-    Key,
-    Value,
-    QueryScale,
-    KeyScale,
-    ValueScale,
-    Mask,
-    Output,
-    RunningMax,
-    RunningSum,
-    Context,
-    Scores,
-    Probabilities,
-    ProbabilityScale,
-    RowTemporary,
-    Alpha,
-    ResidualQuery,
-    ResidualKey,
-    ResidualValue,
-    ResidualMask,
-    ResidualScores,
-    ResidualProbabilities,
-    ResidualContext,
-    ResidualMax,
-}
-
-impl Part {
-    /// Its name in the loop nest.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Query => "q",
-            Self::Key => "k",
-            Self::Value => "v",
-            Self::QueryScale => "q_scale",
-            Self::KeyScale => "k_scale",
-            Self::ValueScale => "v_scale",
-            Self::Mask => "mask",
-            Self::Output => "out",
-            Self::RunningMax => "m",
-            Self::RunningSum => "l",
-            Self::Context => "opv",
-            Self::Scores => "s",
-            Self::Probabilities => "p",
-            Self::ProbabilityScale => "p_scale",
-            Self::RowTemporary => "row_tmp",
-            Self::Alpha => "alpha",
-            Self::ResidualQuery => "res_q",
-            Self::ResidualKey => "res_k",
-            Self::ResidualValue => "res_v",
-            Self::ResidualMask => "res_mask",
-            Self::ResidualScores => "res_s",
-            Self::ResidualProbabilities => "res_p",
-            Self::ResidualContext => "res_pv",
-            Self::ResidualMax => "res_m",
-        }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Buffer {
@@ -139,11 +78,14 @@ struct VectorPasses {
     residual: i64,
 }
 
-/// The tiles a copy moves in one step, and how often it does.
+/// The copies that fill a tile, or empty it, and how often they do.
 struct Copies {
     part: Part,
+    /// Of one copy.
     bytes: i64,
     cycles: i64,
+    /// How many there are for a tile.
+    pieces: i64,
     times: i64,
 }
 
@@ -228,11 +170,14 @@ impl Step<'_> {
         let copies = self.copies(&counts);
         let mut nest = Nest::new(self, products, &prices, &copies);
         nest.walk();
-        nest.clock.start();
+        nest.clock.start(counts.steps > 1);
         nest.walk();
         Cost {
             cycles: nest.clock.end() as f64,
-            dram_bytes: copies.iter().map(|copy| copy.times * copy.bytes).sum(),
+            dram_bytes: copies
+                .iter()
+                .map(|copy| copy.times * copy.pieces * copy.bytes)
+                .sum(),
             prices,
         }
     }
@@ -439,7 +384,8 @@ impl Step<'_> {
             Copies {
                 part,
                 bytes,
-                cycles: h.transfer(bytes),
+                cycles: h.stream_cycles(bytes),
+                pieces: 1,
                 times,
             }
         };
@@ -452,12 +398,9 @@ impl Step<'_> {
                 false => rows,
             };
             let bits = i64::from(tensor.stored_as.bits);
-            let one = copy(part, held * columns, bits, Some(tensor), times);
-            let pieces = rows / held;
             Copies {
-                bytes: pieces * one.bytes,
-                cycles: pieces * one.cycles,
-                ..one
+                pieces: rows / held,
+                ..copy(part, held * columns, bits, Some(tensor), times)
             }
         };
         let mut copies = vec![copy(
@@ -653,7 +596,10 @@ impl<'a> Nest<'a> {
             products,
             prices,
             copies,
-            clock: Clock::new(Part::ResidualMax as usize + 1),
+            clock: Clock::new(
+                Part::ResidualMax as usize + 1,
+                step.hardware.latency_cycles(),
+            ),
             slot: 0,
             sweep: 0,
             before: 0,
@@ -686,14 +632,14 @@ impl<'a> Nest<'a> {
     fn repeat(&mut self, count: i64, once: impl Fn(&mut Self)) {
         let mut last = None;
         for left in (0..count).rev() {
-            let before = self.clock.times();
+            let before = self.clock.state.clone();
             once(self);
             if self.clock.is_noting() {
                 break;
             }
-            let advance = self.clock.advance(&before);
+            let advance = self.clock.state.advance(&before);
             if let Some(cycles) = advance.filter(|_| advance == last) {
-                self.clock.skip(&before, left * cycles);
+                self.clock.state.skip(&before, left * cycles);
                 break;
             }
             last = advance;
@@ -898,7 +844,9 @@ impl<'a> Nest<'a> {
 
     fn load(&mut self, parts: &[Part], slot: usize) {
         for copy in self.copies.iter().filter(|copy| parts.contains(&copy.part)) {
-            self.clock.copy(place((copy.part, slot)), true, copy.cycles);
+            for _ in 0..copy.pieces {
+                self.clock.copy(place((copy.part, slot)), true, copy.cycles);
+            }
         }
     }
 }

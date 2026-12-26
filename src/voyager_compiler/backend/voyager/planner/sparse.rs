@@ -4,9 +4,11 @@
 use super::loops::{Limits, Space};
 use super::passes::{sizes_of, Assembler, Item, Kept, Takes};
 use super::rewrites::Draft;
-use crate::plan::*;
-use crate::program::{Arg, Kernel, OpId, OpKind, SparseReader, SparseSource, ValueId};
-use crate::refusal::Refusal;
+use crate::backend::voyager::program::{
+    Arg, Kernel, OpId, OpKind, SparseReader, SparseSource, ValueId,
+};
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::*;
 
 /// The sparse matrix a product adds to its input.
 #[derive(Clone, Copy, Debug)]
@@ -257,12 +259,17 @@ impl Assembler<'_> {
             let sizes = batch.iter().map(|_| 1).chain([size]);
             Few::collect(sizes.map(Dim::whole))
         };
+        // The outlier filter ends with a vector of its own, also behind whole
+        // ones that hold all entries (OutlierFilter.h).
+        let lanes = self.hardware.lanes;
+        let room = one((blocks.entries / lanes + 1) * lanes)?;
+        let entries = Window::along(0, 0, &sizes_of(&one(blocks.entries)?));
         let tiles = SparseTiles {
             blocks,
             fill: packer.rate * (rows * packer.slice) as f64 / blocks.entries as f64,
             on: Steps::default(),
-            data: self.part(Stem::Word("data"), one(blocks.entries)?, data),
-            indices: self.part(Stem::Word("indices"), one(blocks.entries)?, indices),
+            data: self.part(Stem::Word("data"), room, data),
+            indices: self.part(Stem::Word("indices"), room, indices),
             pointers: self.part(Stem::Word("indptr"), one(rows + 1)?, pointers),
             table: {
                 let sizes = all(&[slices, plan.count(plan.loops_of(last - 1))])?;
@@ -302,8 +309,8 @@ impl Assembler<'_> {
         let quantizes = item(TileOp::Pack(packer.op), Takes::Op(packer.op), Placed::Whole);
         run.items.extend([asks, quantizes]);
         run.writes.extend([
-            (data, tiles.data, None),
-            (indices, tiles.indices, None),
+            (data, tiles.data, Some(entries)),
+            (indices, tiles.indices, Some(entries)),
             (pointers, tiles.pointers, None),
             (scale, scale, None),
             (codes, codes, None),

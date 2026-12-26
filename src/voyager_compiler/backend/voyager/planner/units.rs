@@ -5,10 +5,12 @@
 use super::matrix::unrepeated;
 use super::moves::{parts_of, spread, stretched, Part, Parts};
 use super::rewrites::Draft;
-use crate::hardware::{ceil, Hardware, FLAT_RANK, MAX_FETCH_LOOP, SIDE_FETCH_RANK, TILED_RANK};
-use crate::plan::{Dims, Few, Placed, Units};
-use crate::program::{Arg, Kernel, Op, OpId, OpKind, Reduction, ValueId, Window};
-use crate::refusal::Refusal;
+use crate::backend::voyager::hardware::{
+    ceil, Hardware, FLAT_RANK, MAX_FETCH_LOOP, SIDE_FETCH_RANK, TILED_RANK,
+};
+use crate::backend::voyager::program::{Arg, Kernel, Op, OpId, OpKind, Reduction, ValueId, Window};
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::{Dims, Few, Placed, Units};
 use pyo3::prelude::*;
 
 /// The most vectors one run of the reducer or the accumulator folds: they count
@@ -954,9 +956,8 @@ pub fn vector_unit(op: &VectorOp, hardware: &Hardware) -> Unit {
     let Some(kernel) = &op.kernel else {
         return Unit::on("vector");
     };
-    let read = Kernel::from_fx(kernel);
-    let draft = match read.and_then(|(program, kernel)| Draft::new(&program, &kernel)) {
-        Ok(draft) => draft,
+    let draft = match Kernel::from_fx(kernel) {
+        Ok(kernel) => Draft::new(&kernel),
         Err(why) => return Unit::host(why.reason),
     };
     let program = &draft.program;
@@ -1144,7 +1145,7 @@ pub fn matrix_unit(op: &MatrixOp, hardware: &Hardware) -> Unit {
 
 /// Why the array does not compute the windows of a conv.
 fn untaken_window(kernel: &Bound<'_, PyAny>, hardware: &Hardware) -> Option<String> {
-    let (program, _) = Kernel::from_fx(kernel).ok()?;
+    let Kernel { program, .. } = Kernel::from_fx(kernel).ok()?;
     let op = program.main().order[0];
     let OpKind::Conv(conv) = program[op].kind else {
         return None;

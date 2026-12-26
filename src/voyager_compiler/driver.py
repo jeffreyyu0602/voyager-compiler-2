@@ -279,8 +279,14 @@ def compile_stages(program: Program, names, dirs, args) -> Dict[str, object]:
                 )
             report = SimpleNamespace(
                 path=os.path.join(out, args.report_basename),
-                calibration=args.calib_in,
+                measurements=args.measurements,
+                recording=args.rtl_recording,
                 perfetto=True,
+                # Beside ``kernels.json``, whose prices it is checked against.
+                kernel_rows=(
+                    os.path.join(dirs[name], "kernel_rows.json"),
+                    name,
+                ),
             )
         with timed(f"compile {name}"):
             result = program.compile(

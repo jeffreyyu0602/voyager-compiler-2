@@ -70,7 +70,7 @@ octo = ["jax[cpu]==0.12.1", "flax==0.12.12"]
 
 [[tool.setuptools-rust.ext-modules]]
 target = "voyager_compiler._native"
-path = "src/voyager_compiler/backend/voyager/Cargo.toml"
+path = "src/voyager_compiler/Cargo.toml"
 binding = "PyO3"
 debug = false
 cargo-manifest-args = ["--locked"]
@@ -79,16 +79,20 @@ cargo-manifest-args = ["--locked"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-"voyager_compiler.backend.voyager" = ["Cargo.toml", "Cargo.lock", "*.rs", "*/*.rs"]
+"voyager_compiler" = ["Cargo.toml", "Cargo.lock", "*.rs"]
+"voyager_compiler.backend.voyager" = ["*.rs", "*/*.rs"]
+"voyager_compiler.codegen" = ["*.rs", "*/*.rs"]
 # Package data for voyager_compiler and all subpackages.
 "*" = ["*.txt", "*.json", "*.proto", "*.ini"]
 
 [tool.pytest.ini_options]
 # The test directories are not packages: the end-to-end fusion tests in
-# test/codegen import the shared helpers and models from the first, and a
-# KIVI decode's quantizer settings from the second.
+# test/codegen import the shared helpers and models from the first, a check
+# they share with the model checks from the second, and a KIVI decode's
+# quantizer settings from the third.
 pythonpath = [
     "test/codegen/fusion",
+    "test/models",
     "examples/language_modeling",
 ]
 

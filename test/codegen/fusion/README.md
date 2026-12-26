@@ -64,7 +64,11 @@ A row with no scheme runs BF.
 
 ## The three checks
 
-Every pattern test checks three things.
+Every pattern test checks three things. The helper it compiles through checks a
+fourth in every test: the estimator counts the cycles and DRAM bytes that the
+cost model priced each kernel at, to the last one (not for kernels in a `cond`
+branch, which the estimator counts for the `cond`, nor yet for attentions,
+`test/models/kernel_costs.py`).
 
 ### 1. Numerics
 
@@ -186,10 +190,10 @@ space.
 | R2.5 | NF4 basic, downsample and identity blocks with the fp8 residual | no grouping claimed; numerics and DRAM checked | — |
 | R2.5 | NF4 basic block into the next conv, fp8 residual: the sum has one output | the second conv, the residual's dequantize, the add, the relu and the next conv's qmx are one kernel | The fp8 dequantize and add ride the matrix pass when the sum has one output (Voyager README, Placement: dequantize on the input side) |
 | R2.6 | eager scores `softmax(q@kᵀ*s + mask)` (BF) | one kernel | The scale and mask ride; the softmax follows |
-| R2.11, 2 cases | `y = x*2; return l(y), y*3`, K = 512, N = 512 and 1024 (BF) | one kernel; the search cuts N; passes `V[mul]` every step → `V[mul]` (`y*3`) on the last N step only → `M[linear]` every step; `y*3` written once | `y*3` reads `y` along K and nothing the result reaches, so it runs beside the GEMM on the input's tiles, once per tile: on the last N step, where its tile is stored (fusion README, Fusion Pattern: Ops beside a matrix op; Voyager README, What rides a matrix op: Operands) |
+| R2.11, 2 cases | `y = x*2; return l(y), y*3`, K = 512, N = 512 and 1024 (BF) | one kernel; the search cuts N and K; passes `V[mul]` every step → `V[mul]` (`y*3`) on the last N step only → `M[linear]` on the first K step → `M[linear] + V[add]` on the other; `y*3` written once | `y*3` reads `y` along K and nothing the result reaches, so it runs beside the GEMM on the input's tiles, once per tile: on the last N step, where its tile is stored (fusion README, Fusion Pattern: Ops beside a matrix op; Voyager README, What rides a matrix op: Operands) |
 | R2.11 | `matmul(x*2, w), w*3`, x `[128, 512]`, w `[512, 256]` (BF) | one kernel; `w*3` written once | The layout here stores the weight `[K, N]` as `w` is: the matmul loads plain tiles of `w`, which a pass beside it reads (fusion README, Ops beside a matrix op) |
 | R2.11 | `matmul(x*2, w.t()), w*3`, x `[128, 512]`, w `[256, 512]` (BF) | two kernels; `w*3` NOT BUILT, legal passes ("its weight, loaded transposed") | The layout here stores the weight `[K, N]`, so the matmul's load transposes `w`: `w*3` would read a transposed tile, not a plain tile of `w`. A chain on a weight loaded as stored (`matmul(x*2, w), w*3` here) merges (fusion README, Ops beside a matrix op) |
-| R2.11 | `y = x*2; return l(y), amax(abs(y))`, 256 rows, K = N = 512 (BF, 256 KiB: at 128 KiB the amax stays apart) | the GEMM's kernel holds the amax; the search cuts M and N; `mul` R DRAM (merged moves more DRAM than apart) | A full reduction beside the GEMM writes its partials on the last N step of each of its tiles and folds them on the last step (Voyager README, The reducer and the accumulator: Across tiles) |
+| R2.11 | `y = x*2; return l(y), amax(abs(y))`, 256 rows, K = N = 512 (BF, 192 KiB: at 128 KiB the amax stays apart, at 256 KiB the search leaves N whole) | the GEMM's kernel holds the amax; the search cuts M and N; `mul` R DRAM (merged moves more DRAM than apart) | A full reduction beside the GEMM writes its partials on the last N step of each of its tiles and folds them on the last step (Voyager README, The reducer and the accumulator: Across tiles) |
 | R2.11 (with R2.4a and R3.2b) | `r = mean(x*x, -1, keepdim); return l(x*r), exp(r)*3`, K = 256, N = 512 (BF) | one kernel; passes `V[mul, mean]` → `V[mul]` → `M[linear]` → `V[exp, mul]`, every step | The exp chain reads no value along K, so it runs with the epilogue on the result's tiles and reads `r` as the prologue made it: the mean is computed once |
 | Split K, 9 cases (scratchpad 64 KiB, K = 2048) | relu; residual (I8); qmx (NF4); fp32 accumulate; bias; tensor add + relu; silu; double-buffered accumulator (NF4); residual add + layer_norm, bert's output block (NF4) | one kernel, input quantize included; the search must split K. bert's output block: the add and the norm R DRAM (merged moves more DRAM than apart) | The quantize is a prologue, so each K slice is quantized once; the tail rides the last round (Voyager README, What rides a matrix op: Split K) |
 
@@ -344,6 +348,6 @@ wins (`pick`).
 | R2.3 at Sphinx | `s = x*0.5` read by two NF4 linears sharing one qmx | the mul and the qmx one kernel | The mul inside the qmx pass costs nothing (7303 either way); stored apart it takes a pass of 4456 |
 | R7.2 at Sphinx | `l0(a) + l1(b)`, a `[256, 256]` and a one-row product (NF4) | the add joins `l0` | Riding the big GEMM 16195, apart 17243 |
 | Split-K prologue | the input qmx of an NF4 GEMM with K = 2048 | the qmx and the GEMM one kernel | Fused 10136, apart 8888 + 3267: each K slice's quantize overlaps the matrix passes |
-| Conv kernel prediction | two NF4 identity blocks with the fp8 residual, 64 channels on 8x8, DRAM free | `b2` runs M[conv] then two vector passes; its prediction is at most the fixed latencies the model leaves out below the SoC | SoC 2346; the matrix pass ends the array skew (192) plus its 256-beat store after its last row |
-| Riding half | the same blocks: the dequantize and add riding `c1`'s conv | the riding pass takes its 256-beat store plus the 64-cycle launch from its first row | The SoC's riding pass filled and drained the vector pipeline (55 + 4) |
+| Conv kernel prediction | two NF4 identity blocks with the fp8 residual, 64 channels on 8x8, DRAM free | `b2` runs M[conv] then two vector passes; its prediction is at most the fixed latencies the model leaves out below the SoC | SoC 5455 without the CPU's work the model does not price; the matrix pass ends the array skew (192) plus its 256-beat store after its last row |
+| Riding half | the same blocks: the dequantize and add riding `c1`'s conv | the riding pass takes its 256-beat store plus the 32-cycle launch from its first row | The SoC's riding pass filled and drained the vector pipeline (55 + 4) |
 | Priced record | `l1(relu(l0(x)))` (BF, at its default geometry, not the SoC's) | the record lists the option the relu did not take as a cost refusal, with its price | Every merge is priced as it is tried |

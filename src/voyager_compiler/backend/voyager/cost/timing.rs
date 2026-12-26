@@ -1,35 +1,30 @@
 //! Walks the copies and passes of a plan in the order the nest issues them.
 //! For each buffer slot the last touch and the last write on each hardware
-//! counter are known. The steps of a nest repeat, so each distinct step is built once,
-//! and a run of steps ends as soon as every clock advances by one amount.
+//! counter are known. A load puts the stores under way off, so the passes that wait
+//! for one run once more. The steps of a nest repeat, so each distinct step is built
+//! once, and a run of steps ends as soon as every clock advances by one amount.
 use super::traffic::{Load, Traffic};
+use super::waits::{waits_by_pass, Raised};
 use super::Work;
-use crate::hardware::{
-    ceil, lcm, CPU_CYCLES_PER_ARITHMETIC_ELEMENT as HOST_ELEMENT, CPU_SYNC_COMMAND_CYCLES as SYNC,
-    MATRIX_DEPTH, MATRIX_WRITE_CYCLES as MMA, VECTOR_DEPTH, VECTOR_WRITE_CYCLES as VECTOR,
+use crate::backend::voyager::clock::{self, Ran, Sends, CLOCKS};
+use crate::backend::voyager::hardware::{
+    lcm, CPU_COPY_CYCLES, CPU_CYCLES_PER_ARITHMETIC_ELEMENT as HOST_ELEMENT,
 };
-use crate::plan::*;
+use crate::codegen::plan::*;
 use std::collections::HashMap;
 
 // The hardware counters.
-const LOAD: usize = 0;
-const STORE: usize = 1;
-const MATRIX: usize = 2;
-const RIDING: usize = 3;
-const VEC: usize = 4;
-const COUNTERS: usize = 5;
+pub(super) const LOAD: usize = 0;
+pub(super) const STORE: usize = 1;
+pub(super) const MATRIX: usize = 2;
+pub(super) const RIDING: usize = 3;
+pub(super) const VEC: usize = 4;
+pub(super) const COUNTERS: usize = 5;
 
-// Every time a later step can depend on has a place: first when the CPU, the
-// DMA and the units are free and what waits in their queues, then the accesses.
-const CPU: usize = 0;
-const DMA: usize = 1;
-const ARRAY_START: usize = 2;
-const ARRAY: usize = 3;
-const VECTOR_UNIT: usize = 4;
-const END: usize = 5;
-const ARRAY_QUEUE: usize = 6;
-const VECTOR_QUEUE: usize = ARRAY_QUEUE + MATRIX_DEPTH;
-const ACCESSES: usize = VECTOR_QUEUE + VECTOR_DEPTH;
+// Every time a later step can depend on has a place: first those of the clock,
+// then when the last copy or dispatch is done, then the accesses.
+const END: usize = CLOCKS;
+const ACCESSES: usize = END + 1;
 
 // The time of an access nothing has made yet. Adding cycles to it leaves
 // it far below every reachable time.
@@ -43,7 +38,7 @@ pub(super) type Slots = u128;
 
 // The slot (or, before a step is known, the buffer) an access is in, the
 // counter it posts on, whether it writes.
-type Touch = (usize, usize, bool);
+pub(super) type Touch = (usize, usize, bool);
 
 // The number of the last touch or the last write of a slot on a counter.
 fn last(slot: usize, write: bool, counter: usize) -> usize {
@@ -63,14 +58,15 @@ fn made((slot, agent, write): Touch) -> impl Iterator<Item = usize> {
 }
 
 // A touch with the places of the times it waits for and of those it sets. Only
-// an access that something makes and something else waits for has a time. It
-// costs the waiting dispatch a command even before it is made.
+// an access that something makes and something else waits for has a time.
+#[derive(Clone, PartialEq)]
 struct Access {
     slot: usize,
+    loads: bool,
     vector: bool,
-    /// The commands it adds to its dispatch.
-    commands: usize,
     waits: Few<usize, COUNTERS>,
+    /// Of those, the one a store sets.
+    store: Option<usize>,
     sets: Few<usize, 2>,
 }
 impl Access {
@@ -86,100 +82,291 @@ impl Access {
     }
 }
 
+/// What the times of a walk stand for.
+#[derive(Default)]
+struct Layout {
+    /// By access. Only one that something makes and something else waits for has a
+    /// time.
+    places: Vec<Option<usize>>,
+    /// How many times there are.
+    times: usize,
+    /// Those that stores set, and those that passes set.
+    stores: Vec<usize>,
+    passes: Vec<usize>,
+    /// The cycles until the first data of a copy come.
+    latency: i64,
+}
+
+impl Layout {
+    fn new<'a>(steps: impl Iterator<Item = &'a Step>, buffers: usize, latency: i64) -> Self {
+        let mut known = vec![[false; 2]; last(2 * buffers, false, 0)];
+        for (action, touches) in steps.flat_map(Step::iter) {
+            for &touch in touches {
+                awaited(touch).for_each(|at| known[at][0] = true);
+                // The CPU works in program order and posts nothing.
+                if !matches!(action, Action::Host { .. }) {
+                    made(touch).for_each(|at| known[at][1] = true);
+                }
+            }
+        }
+        let mut layout = Self {
+            times: ACCESSES,
+            latency,
+            ..Self::default()
+        };
+        for (at, known) in known.into_iter().enumerate() {
+            let place = (known == [true; 2]).then_some(layout.times);
+            layout.times += usize::from(place.is_some());
+            layout.places.push(place);
+            match at % COUNTERS {
+                LOAD => {}
+                STORE => layout.stores.extend(place),
+                _ => layout.passes.extend(place),
+            }
+        }
+        layout
+    }
+}
+
+/// A pass that may still start later: it waits for a store under way, or was sent behind
+/// such a one.
+#[derive(Clone, PartialEq)]
+struct Sent {
+    pass: PassId,
+    price: Price,
+    waits: i64,
+    accesses: Vec<Access>,
+}
+/// When the CPU began to send it, when what its product and its vector unit wait for is
+/// there, and when it is done.
+const SENT_TIMES: usize = 4;
+
+/// The state of a walk.
+#[derive(Clone, Default)]
+pub(super) struct State {
+    /// Those of the layout. If passes may still start later, the times ahead of the first
+    /// of them follow, then those of each.
+    times: Vec<i64>,
+    sent: Vec<Sent>,
+}
+
+impl State {
+    fn new(layout: &Layout) -> Self {
+        let mut times = vec![0; ACCESSES];
+        times.resize(layout.times, NEVER);
+        Self {
+            times,
+            sent: vec![],
+        }
+    }
+
+    /// The CPU waits for a tile, and starts a copy of it whose data come in `cycles`.
+    fn copy(
+        &mut self,
+        layout: &Layout,
+        access: &Access,
+        cycles: i64,
+        tell: &mut impl FnMut(PassId, &[Access], &Ran),
+    ) {
+        let ready = access.ready(&self.times);
+        clock::wait(clock_of(&mut self.times), ready);
+        self.settle(layout, tell);
+        let Self { times, sent } = self;
+        let clock = clock_of(times);
+        let ran = clock::copy(clock, access.loads, CPU_COPY_CYCLES, layout.latency, cycles);
+        times[END] = times[END].max(ran.end).max(times[clock::STORES]);
+        if let Some(delay) = ran.delay {
+            for &at in &layout.stores {
+                times[at] = delay.of(times[at]);
+            }
+        }
+        access.set(times, ran.end);
+        if ran.delay.is_some() && !sent.is_empty() {
+            self.run_again(layout);
+        }
+    }
+
+    /// The CPU sends a pass, and its units run it.
+    fn issue(
+        &mut self,
+        layout: &Layout,
+        pass: PassId,
+        price: &Price,
+        waits: i64,
+        accesses: &[Access],
+        tell: &mut impl FnMut(PassId, &[Access], &Ran),
+    ) {
+        self.settle(layout, tell);
+        let Self { times, sent } = self;
+        let ready = ready(times, accesses);
+        if sent.is_empty() && !waits_for_store(times, accesses) {
+            tell(pass, accesses, &issue(times, price, waits, accesses, ready));
+            return;
+        }
+        if sent.is_empty() {
+            times.extend_from_within(..);
+        }
+        let start = times[clock::CPU];
+        let ran = issue(times, price, waits, accesses, ready);
+        times.extend([start, ready[0], ready[1], ran.done]);
+        sent.push(Sent {
+            pass,
+            price: *price,
+            waits,
+            accesses: accesses.to_vec(),
+        });
+    }
+
+    /// Runs the passes once more that wait for a store, as its end has moved.
+    fn run_again(&mut self, layout: &Layout) {
+        let (times, rest) = self.times.split_at_mut(layout.times);
+        let (before, told) = rest.split_at_mut(layout.times);
+        let cpu = times[clock::CPU];
+        for at in (clock::PRODUCT..CLOCKS).chain(layout.passes.iter().copied()) {
+            times[at] = before[at];
+        }
+        for (sent, told) in self.sent.iter().zip(told.chunks_exact_mut(SENT_TIMES)) {
+            let [start, product, vector, done] = told else {
+                unreachable!("a pass has so many times")
+            };
+            // The tiles of one that is done may be used again.
+            if *done > cpu {
+                [*product, *vector] = ready(times, &sent.accesses);
+            }
+            times[clock::CPU] = *start;
+            let ready = [*product, *vector];
+            *done = issue(times, &sent.price, sent.waits, &sent.accesses, ready).done;
+        }
+        times[clock::CPU] = cpu;
+    }
+
+    /// Lets go of the passes that no load puts off any more.
+    fn settle(&mut self, layout: &Layout, tell: &mut impl FnMut(PassId, &[Access], &Ran)) {
+        let count = layout.times;
+        while let Some(first) = self.sent.first() {
+            let (times, rest) = self.times.split_at_mut(count);
+            let (before, told) = rest.split_at_mut(count);
+            if told[3] > times[clock::CPU] && waits_for_store(times, &first.accesses) {
+                break;
+            }
+            before[clock::CPU] = told[0];
+            let ready = [told[1], told[2]];
+            let ran = issue(before, &first.price, first.waits, &first.accesses, ready);
+            tell(first.pass, &first.accesses, &ran);
+            self.sent.remove(0);
+            self.times.drain(2 * count..2 * count + SENT_TIMES);
+        }
+        if self.sent.is_empty() {
+            self.times.truncate(count);
+        }
+    }
+
+    /// By how much every time that moved since then did, if by one amount.
+    pub fn advance(&self, since: &Self) -> Option<i64> {
+        let gaps = self.times.iter().zip(&since.times);
+        let mut moved = gaps.map(|(now, old)| now - old).filter(|&gap| gap != 0);
+        let advance = moved.next().filter(|_| self.sent == since.sent)?;
+        moved.all(|gap| gap == advance).then_some(advance)
+    }
+
+    /// Moves on each time that moved since then.
+    pub fn skip(&mut self, since: &Self, cycles: i64) {
+        for (now, old) in self.times.iter_mut().zip(&since.times) {
+            *now += if now == old { 0 } else { cycles };
+        }
+    }
+}
+
 /// The clocks of a nest without a plan, which its price issues step by step. It
 /// is told twice: `start` parts the first time, which only notes the accesses
 /// that wait for each other, from the second, which times them.
 #[derive(Default)]
 pub(super) struct Clock {
     buffers: usize,
+    latency: i64,
     noted: Step,
-    /// By access, once they are noted.
-    places: Option<Vec<Option<usize>>>,
-    times: Vec<i64>,
+    /// Once they are noted.
+    layout: Option<Layout>,
+    raised: Raised,
+    pub state: State,
 }
 
 impl Clock {
-    pub fn new(buffers: usize) -> Self {
+    pub fn new(buffers: usize, latency: i64) -> Self {
         Self {
             buffers,
+            latency,
+            raised: Raised::new(buffers),
             ..Self::default()
         }
     }
 
-    pub fn start(&mut self) {
-        let (places, times) = places(std::iter::once(&self.noted), self.buffers);
-        self.places = Some(places);
-        self.times = vec![0; ACCESSES];
-        self.times.resize(times, NEVER);
+    /// `loops` tells whether the nest has a loop, where all stands ahead of each
+    /// pass.
+    pub fn start(&mut self, loops: bool) {
+        let layout = Layout::new(std::iter::once(&self.noted), self.buffers, self.latency);
+        self.state = State::new(&layout);
+        self.layout = Some(layout);
+        if loops {
+            self.raised.note(&on_buffers(&self.noted.touches));
+        }
     }
 
     pub fn end(&self) -> i64 {
-        self.times[END]
+        self.state.times[END]
     }
 
     /// A copy into a slot, or out of it.
     pub fn copy(&mut self, slot: usize, loads: bool, cycles: i64) {
         let touch = (slot, if loads { LOAD } else { STORE }, loads);
-        match &self.places {
-            Some(places) => copy(&mut self.times, &access(touch, places), cycles),
-            None => self.noted.push((
-                Action::Copy {
-                    cycles,
-                    moves: 0,
-                    every_step: false,
-                },
-                [touch],
-            )),
+        match &self.layout {
+            Some(layout) => {
+                let access = access(touch, &layout.places);
+                self.state.copy(layout, &access, cycles, &mut |_, _, _| {});
+                self.raised.note(&on_buffers(&[touch]));
+            }
+            None => self
+                .noted
+                .push((Action::Copy { cycles, moves: 0 }, [touch])),
         }
     }
 
     /// A pass that reads and writes these slots. What the array reads is waited
     /// for on its own.
     pub fn issue(&mut self, price: &Price, array: &[usize], read: &[usize], written: &[usize]) {
-        let units = Units {
-            product: (price.engine != Engine::None).then_some(ProductUnit::Array),
-            vector: price.vector,
-            ..Units::default()
+        let (writer, reader) = match (price.engine, price.vector) {
+            (Engine::None, _) => (VEC, VEC),
+            (_, false) => (MATRIX, MATRIX),
+            (_, true) => (VEC, RIDING),
         };
-        let (writer, reader) = match (units.product, units.vector) {
-            (Some(_), false) => (MATRIX, MATRIX),
-            _ => (VEC, RIDING),
-        };
-        let reader = if units.product.is_some() { reader } else { VEC };
         let touches = array.iter().map(|&slot| (slot, reader, false));
         let touches = touches.chain(read.iter().map(|&slot| (slot, VEC, false)));
         let touches = touches.chain(written.iter().map(|&slot| (slot, writer, true)));
-        match &self.places {
-            Some(places) => {
-                let accesses: Vec<_> = touches.map(|touch| access(touch, places)).collect();
-                issue(&mut self.times, units, price, &accesses);
+        match &self.layout {
+            Some(layout) => {
+                let touches: Vec<Touch> = touches.collect();
+                let accesses = touches.iter().map(|&touch| access(touch, &layout.places));
+                let accesses: Vec<_> = accesses.collect();
+                let touches = on_buffers(&touches);
+                let waits = self.raised.waits(&touches);
+                self.state
+                    .issue(layout, 0, price, waits, &accesses, &mut |_, _, _| {});
+                self.raised.note(&touches);
             }
             None => self.noted.push((Action::Issue { pass: 0 }, touches)),
         }
     }
 
     pub fn is_noting(&self) -> bool {
-        self.places.is_none()
+        self.layout.is_none()
     }
+}
 
-    pub fn times(&self) -> Vec<i64> {
-        self.times.clone()
-    }
-
-    /// By how much every time that moved since then did, if by one amount.
-    pub fn advance(&self, since: &[i64]) -> Option<i64> {
-        let gaps = self.times.iter().zip(since).map(|(now, old)| now - old);
-        let mut moved = gaps.filter(|&gap| gap != 0);
-        let advance = moved.next()?;
-        moved.all(|gap| gap == advance).then_some(advance)
-    }
-
-    /// Moves on each time that moved since then.
-    pub fn skip(&mut self, since: &[i64], cycles: i64) {
-        for (now, old) in self.times.iter_mut().zip(since) {
-            *now += if now == old { 0 } else { cycles };
-        }
-    }
+/// Touches of slots, as those of their buffers.
+fn on_buffers(touches: &[Touch]) -> Vec<Touch> {
+    let touches = touches.iter();
+    let touches = touches.map(|&(slot, agent, write)| (slot / 2, agent, write));
+    touches.collect()
 }
 
 /// When a pass kept its units busy.
@@ -191,79 +378,42 @@ pub(super) struct Busy {
     pub riding: Option<(i64, i64)>,
 }
 
-// Takes the first of a queue out and puts another one in.
-fn queue(times: &mut [i64], time: i64) {
-    times.rotate_left(1);
-    times[times.len() - 1] = time;
+fn clock_of(times: &mut [i64]) -> &mut clock::Clock {
+    times.first_chunk_mut().expect("the clock comes first")
 }
 
-fn copy(times: &mut [i64], access: &Access, cycles: i64) {
-    times[CPU] = times[CPU].max(access.ready(times));
-    times[DMA] = times[DMA].max(times[CPU]) + cycles;
-    times[END] = times[END].max(times[DMA]);
-    access.set(times, times[DMA]);
-}
-
-// Returns when the vector unit starts.
-fn issue(times: &mut [i64], units: Units, t: &Price, accesses: &[Access]) -> i64 {
-    let mut matrix = NEVER;
-    let mut vector = NEVER;
-    let mut commands = 1;
+/// When what the product and the vector unit of a pass wait for is there.
+fn ready(times: &[i64], accesses: &[Access]) -> [i64; 2] {
+    let mut ready = [NEVER; 2];
     for access in accesses {
-        commands += access.commands as i64;
-        let ready = if access.vector {
-            &mut vector
-        } else {
-            &mut matrix
-        };
+        let ready = &mut ready[usize::from(access.vector)];
         *ready = access.ready(times).max(*ready);
     }
-    let mut cpu = times[CPU] + commands * SYNC;
-    let mut vector_start = 0;
-    let mut post = 0;
-    if units.product.is_some() {
-        cpu = (cpu + MMA.0).max(times[ARRAY_QUEUE]) + MMA.1;
-        if t.spmm {
-            cpu += MMA.0 + MMA.1
-        }
-        let ready = cpu.max(matrix);
-        let taken = ready.max(times[ARRAY_START]);
-        queue(&mut times[ARRAY_QUEUE..VECTOR_QUEUE], taken);
-        times[ARRAY_START] = times[ARRAY].max(ready + t.fill);
-        times[ARRAY] = times[ARRAY_START] + t.span;
-        post = times[ARRAY] + t.tail;
-    }
-    if units.vector {
-        cpu = (cpu + VECTOR.0).max(times[VECTOR_QUEUE]) + VECTOR.1;
-        let take = cpu.max(vector).max(times[VECTOR_UNIT]);
-        let mut taken = take;
-        if units.product.is_none() {
-            vector_start = take;
-            post = take + t.span;
-            // The first record starts the dispatch. Each additional
-            // internal operation needs another record and two syncs.
-            if let [.., previous, last] = t.internal_starts[..] {
-                let start = |offset: f64| take + (offset * t.span as f64).floor() as i64;
-                cpu += (t.internal_starts.len() - 1) as i64 * (2 * SYNC + VECTOR.0 + VECTOR.1);
-                cpu = cpu.max(start(previous) + VECTOR.1);
-                taken = start(last);
-            }
-        } else {
-            let lead = ceil(t.lead_steps * t.span, t.steps).min(t.span);
-            times[ARRAY] = times[ARRAY].max(take + t.span - lead);
-            let first = times[ARRAY_START] + t.skew + ceil(t.first_row_steps * t.span, t.steps);
-            vector_start = take.max(first);
-            post = (times[ARRAY] + t.tail).max(vector_start + t.riding);
-        }
-        queue(&mut times[VECTOR_QUEUE..ACCESSES], taken);
-        times[VECTOR_UNIT] = post;
-    }
-    times[CPU] = cpu;
-    times[END] = times[END].max(post);
+    ready
+}
+
+/// Whether a pass waits for a store that is not done.
+fn waits_for_store(times: &[i64], accesses: &[Access]) -> bool {
+    let mut stores = accesses.iter().filter_map(|access| access.store);
+    stores.any(|at| times[at] > times[clock::CPU])
+}
+
+fn issue(
+    times: &mut [i64],
+    price: &Price,
+    waits: i64,
+    accesses: &[Access],
+    ready: [i64; 2],
+) -> Ran {
+    let sends = Sends::new(price, waits);
+    let [product, vector] = ready;
+    let clock = clock_of(times);
+    let ran = clock::dispatch(clock, price, &sends, product, vector, |_, _, _| {});
+    times[END] = times[END].max(ran.done);
     for access in accesses {
-        access.set(times, post);
+        access.set(times, ran.done);
     }
-    vector_start
+    ran
 }
 
 /// The buffers a pass touches: on which counter, and whether it writes.
@@ -306,19 +456,10 @@ const SHORT_RUNS: usize = 4;
 enum Action {
     // The CPU waits for the tile, then issues the copy. `moves` tells apart two
     // copies of a slot that take equally long.
-    Copy {
-        cycles: i64,
-        moves: i64,
-        every_step: bool,
-    },
+    Copy { cycles: i64, moves: i64 },
     // The CPU waits for the tiles it reads and writes, then works.
-    Host {
-        cycles: i64,
-        every_step: bool,
-    },
-    Issue {
-        pass: PassId,
-    },
+    Host { cycles: i64 },
+    Issue { pass: PassId },
 }
 
 // Each action comes with the number of accesses it makes.
@@ -361,8 +502,9 @@ pub struct Schedule {
     steps: Vec<Step<Access>>,
     prologue: Step<Access>,
     epilogue: Step<Access>,
-    /// How many times there are.
-    times: usize,
+    /// By pass, how many waits it has.
+    waits: Vec<i64>,
+    layout: Layout,
     runs: Vec<Runs>,
     root: Node,
 }
@@ -524,30 +666,14 @@ impl Schedule {
         let slot = |buffer, at: &Position| 2 * buffer + traffic.slot(plan, buffer, at);
         let copy = |agent, slot: usize, cycles, moves| {
             let touch = (slot, agent, agent == LOAD);
-            let action = Action::Copy {
-                cycles,
-                moves,
-                every_step: false,
-            };
-            (action, [touch])
+            (Action::Copy { cycles, moves }, [touch])
         };
-        let always = |on: &Steps| plan.times(on) == plan.steps();
-        let every_step: Vec<_> = plan.passes.iter().map(|pass| always(&pass.on)).collect();
-        let loads = traffic.loads.iter();
-        let loaded: Vec<_> = loads.map(|load| !load.ahead && always(&load.on)).collect();
-        let load = |number: usize, at: &Position| {
-            let load = &traffic.loads[number];
-            let (moves, cycles) = load.moved(plan, at);
-            let action = Action::Copy {
-                cycles,
-                moves,
-                every_step: loaded[number],
-            };
-            (action, [(slot(load.buffer, at), LOAD, true)])
+        let load = |load: &Load, at: &Position| {
+            let (bytes, cycles) = load.moved(plan, at);
+            copy(LOAD, slot(load.buffer, at), cycles, bytes)
         };
         let packed = &traffic.packed;
         let gather = plan.sparse.filter(|sparse| sparse.counts.is_none());
-        let gathers = gather.is_some_and(|sparse| always(&sparse.on));
         let pack = plan.sparse.filter(|sparse| sparse.counts.is_some());
         let mut position = Position::default();
         // The table of a sparse matrix loads before the tiles. The addresses
@@ -557,9 +683,9 @@ impl Schedule {
         if let Some(sparse) = &gather {
             prologue.push(copy(LOAD, slot(sparse.table, &position), packed.table, 0));
         }
-        for (number, entry) in traffic.loads.iter().enumerate() {
+        for entry in &traffic.loads {
             if entry.once || entry.ahead && plan.runs(&entry.on, &position) {
-                prologue.push(load(number, &position));
+                prologue.push(load(entry, &position));
             }
         }
         let touched: Vec<_> = plan
@@ -579,21 +705,16 @@ impl Schedule {
             step.actions.clear();
             step.touches.clear();
             let next = plan.next(position);
-            let loads = traffic.loads.iter().enumerate();
-            for (number, entry) in loads.filter(|(_, entry)| !entry.once) {
+            for entry in traffic.loads.iter().filter(|entry| !entry.once) {
                 let reader = if entry.ahead { next } else { Some(position) };
                 if let Some(at) = reader.filter(|at| plan.runs(&entry.on, at)) {
-                    step.push(load(number, &at));
+                    step.push(load(entry, &at));
                 }
             }
             if let Some(sparse) = gather.filter(|sparse| plan.runs(&sparse.on, &position)) {
                 let addresses = [sparse.pointers, sparse.table];
                 let read = addresses.map(|buffer| (slot(buffer, &position), VEC, false));
-                let wait = Action::Host {
-                    cycles: 0,
-                    every_step: gathers,
-                };
-                step.push((wait, read));
+                step.push((Action::Host { cycles: 0 }, read));
                 for _ in 0..sparse.blocks_per_tile {
                     for (buffer, cycles) in
                         [(sparse.data, packed.data), (sparse.indices, packed.indices)]
@@ -607,10 +728,7 @@ impl Schedule {
                     continue;
                 }
                 let action = match works[pass].host_cycles {
-                    Some(cycles) => Action::Host {
-                        cycles,
-                        every_step: every_step[pass],
-                    },
+                    Some(cycles) => Action::Host { cycles },
                     None => Action::Issue { pass },
                 };
                 let touched = touched[pass].iter();
@@ -626,7 +744,6 @@ impl Schedule {
                 step.push((
                     Action::Host {
                         cycles: HOST_ELEMENT,
-                        every_step: true,
                     },
                     Some((pointers, VEC, false)),
                 ));
@@ -641,7 +758,6 @@ impl Schedule {
                 step.push((
                     Action::Host {
                         cycles: 2 * HOST_ELEMENT,
-                        every_step: true,
                     },
                     None,
                 ));
@@ -701,118 +817,40 @@ impl Schedule {
                 .collect();
         }
         let all = steps.iter().chain([&prologue, &epilogue]);
-        let (places, times) = places(all, plan.buffers.len());
-        let placed = |step| placed(step, &places, plan, &every_step);
+        let layout = Layout::new(all, plan.buffers.len(), traffic.latency);
         Self {
-            steps: steps.iter().map(placed).collect(),
-            prologue: placed(&prologue),
-            epilogue: placed(&epilogue),
-            times,
+            steps: steps
+                .iter()
+                .map(|step| placed(step, &layout.places))
+                .collect(),
+            prologue: placed(&prologue, &layout.places),
+            epilogue: placed(&epilogue, &layout.places),
+            waits: waits_by_pass(plan, traffic, works, &touched),
+            layout,
             runs: tree.runs,
             root: kinds[0],
         }
     }
 }
 
-// The place of every access that some action makes and another awaits, and how
-// many times there are with them.
-fn places<'a>(
-    steps: impl Iterator<Item = &'a Step>,
-    buffers: usize,
-) -> (Vec<Option<usize>>, usize) {
-    let mut known = vec![[false; 2]; last(2 * buffers, false, 0)];
-    for (action, touches) in steps.flat_map(Step::iter) {
-        for &touch in touches {
-            awaited(touch).for_each(|at| known[at][0] = true);
-            // The CPU works in program order and posts nothing.
-            if !matches!(action, Action::Host { .. }) {
-                made(touch).for_each(|at| known[at][1] = true);
-            }
-        }
-    }
-    let mut times = ACCESSES;
-    let place = |known: [bool; 2]| {
-        let place = (known == [true; 2]).then_some(times);
-        times += usize::from(place.is_some());
-        place
-    };
-    (known.into_iter().map(place).collect(), times)
-}
 fn access(touch: Touch, places: &[Option<usize>]) -> Access {
     let place = |at: usize| places[at];
     // There are no more than counters, and two kinds.
-    let waits = Few::collect(awaited(touch).filter_map(place)).unwrap_or_default();
+    let store = awaited(touch).find(|at| at % COUNTERS == STORE);
     Access {
         slot: touch.0,
+        loads: touch.1 == LOAD,
         vector: touch.1 == VEC,
-        commands: waits.len(),
-        waits,
+        waits: Few::collect(awaited(touch).filter_map(place)).unwrap_or_default(),
+        store: store.and_then(place),
         sets: Few::collect(made(touch).filter_map(place)).unwrap_or_default(),
     }
 }
-
-/// What a dispatch of the program waits for.
-#[derive(Clone, Copy, PartialEq)]
-enum Awaited {
-    /// All that a pass posted earlier in the step.
-    Pass(PassId),
-    /// The time at a place, and which of the step's accesses set it last. The
-    /// program counts per buffer and slot what is from another step, a branch,
-    /// or one of two slots.
-    Time(usize, Option<usize>),
-}
-
-// Counts the commands of each dispatch as the sync pass makes them: one for each
-// thing it waits for, and none for what the CPU has waited for on its way.
-fn placed(step: &Step, places: &[Option<usize>], plan: &Plan, every_step: &[bool]) -> Step<Access> {
-    let one_slot = |slot: usize| plan.buffers[slot / 2].slots == 1;
-    let mut touches: Vec<Access> = Vec::with_capacity(step.touches.len());
-    // By action: the places of the times it set, and the pass when it posts once.
-    let mut posted: Vec<(usize, Option<PassId>)> = vec![];
-    let mut passed: Vec<Awaited> = vec![];
-    for (action, touched) in step.iter() {
-        let first = touches.len();
-        // A branch tells anew which of two slots it is.
-        let in_branch = matches!(action, Action::Issue { pass } if !every_step[pass]);
-        let mut known: Vec<(bool, Awaited)> = vec![];
-        for &touch in touched {
-            let mut access = access(touch, places);
-            // Which of two slots it is the program tells while it runs, so it
-            // waits for what is done to either.
-            let (slot, agent, write) = touch;
-            let either = awaited(touch).zip(awaited((slot ^ 1, agent, write)));
-            let waits = either.filter_map(|(this, other)| places[this].or(places[other]));
-            let new = |&at: &usize| {
-                let last = posted.iter().rposition(|&(place, _)| place == at);
-                let post = match last.and_then(|last| posted[last].1) {
-                    Some(pass) => Awaited::Pass(pass),
-                    None => Awaited::Time(at, last),
-                };
-                let passed = passed.contains(&post) && (one_slot(slot) || !in_branch);
-                let new = !passed && !known.contains(&(access.vector, post));
-                known.push((access.vector, post));
-                new
-            };
-            access.commands = waits.filter(new).count();
-            touches.push(access);
-        }
-        let (pass, waited) = match action {
-            Action::Issue { pass } => (Some(pass).filter(|_| !in_branch), false),
-            Action::Copy { every_step, .. } | Action::Host { every_step, .. } => (None, every_step),
-        };
-        if waited {
-            passed.extend(known.into_iter().map(|(_, post)| post));
-        }
-        if !matches!(action, Action::Host { .. }) {
-            for access in &touches[first..] {
-                let pass = pass.filter(|_| one_slot(access.slot));
-                posted.extend(access.sets.iter().map(|&at| (at, pass)));
-            }
-        }
-    }
+fn placed(step: &Step, places: &[Option<usize>]) -> Step<Access> {
+    let touches = step.touches.iter();
     Step {
         actions: step.actions.clone(),
-        touches,
+        touches: touches.map(|&touch| access(touch, places)).collect(),
     }
 }
 
@@ -856,7 +894,7 @@ struct Timer<'a> {
     schedule: &'a Schedule,
     /// By pass.
     prices: &'a [Price],
-    times: Vec<i64>,
+    state: State,
     saved: Vec<i64>,
     unsteady: Vec<(Node, i64)>,
     left: Left,
@@ -867,39 +905,52 @@ struct Timer<'a> {
 impl Timer<'_> {
     // None once the program is known to end after the limit.
     fn step(&mut self, step: &Step<Access>, walk: Walk) -> Option<()> {
-        let times = &mut self.times[..];
+        let Self {
+            plan,
+            schedule,
+            prices,
+            state,
+            left,
+            trace,
+            ..
+        } = self;
+        let layout = &schedule.layout;
+        let mut tell = |pass: PassId, accesses: &[Access], ran: &Ran| {
+            let Some(windows) = trace.as_mut().filter(|_| walk == Walk::Traced) else {
+                return;
+            };
+            let units = plan.passes[pass].units;
+            let matrix = units.product.is_some();
+            let [_, computes, end] = ran.vector;
+            let vector = (computes, end);
+            let (start, end) = if matrix { ran.product.into() } else { vector };
+            windows.push(Busy {
+                pass,
+                start,
+                end,
+                slots: accesses.iter().fold(0, |slots, access| {
+                    slots | ((access.slot & 1) as Slots) << (access.slot / 2)
+                }),
+                riding: (matrix && units.vector).then_some(vector),
+            });
+        };
         for (action, accesses) in step.iter() {
             match action {
                 Action::Copy { cycles, .. } => {
-                    self.left.dma -= cycles;
-                    copy(times, &accesses[0], cycles)
+                    left.dma -= cycles;
+                    state.copy(layout, &accesses[0], cycles, &mut tell);
                 }
-                Action::Host { cycles, .. } => {
-                    let ready = accesses.iter().map(|access| access.ready(times));
-                    times[CPU] = ready.fold(times[CPU], i64::max) + cycles;
+                Action::Host { cycles } => {
+                    let ready = accesses.iter().map(|access| access.ready(&state.times));
+                    let ready = ready.fold(NEVER, i64::max);
+                    let clock = clock_of(&mut state.times);
+                    clock::wait(clock, ready);
+                    clock::work(clock, cycles);
                 }
                 Action::Issue { pass } => {
-                    let units = self.plan.passes[pass].units;
-                    self.left.passes(units, self.prices[pass].span, -1);
-                    let vector_start = issue(times, units, &self.prices[pass], accesses);
-                    if let Some(windows) = self.trace.as_mut().filter(|_| walk == Walk::Traced) {
-                        let matrix = units.product.is_some();
-                        let (start, end) = if matrix {
-                            (times[ARRAY_START], times[ARRAY])
-                        } else {
-                            (vector_start, times[VECTOR_UNIT])
-                        };
-                        windows.push(Busy {
-                            pass,
-                            start,
-                            end,
-                            slots: accesses.iter().fold(0, |slots, access| {
-                                slots | ((access.slot & 1) as Slots) << (access.slot / 2)
-                            }),
-                            riding: (matrix && units.vector)
-                                .then_some((vector_start, times[VECTOR_UNIT])),
-                        });
-                    }
+                    let (price, waits) = (&prices[pass], schedule.waits[pass]);
+                    left.passes(plan.passes[pass].units, price.span, -1);
+                    state.issue(layout, pass, price, waits, accesses, &mut tell);
                 }
             }
         }
@@ -908,10 +959,13 @@ impl Timer<'_> {
 
     /// Whether the program may still end in time.
     fn in_time(&self) -> bool {
-        let Self { times, left, .. } = self;
-        let end = (times[DMA] + left.dma)
-            .max(times[ARRAY] + left.matrix)
-            .max(times[VECTOR_UNIT] + left.vector);
+        let Self { state, left, .. } = self;
+        let times = &state.times;
+        // The DRAM moves the data of one copy at a time.
+        let copied = times[clock::LOADS].max(times[clock::STORES]);
+        let end = (copied + left.dma)
+            .max(times[clock::PRODUCT] + left.matrix)
+            .max(times[clock::VECTOR] + left.vector);
         times[END].max(end) <= self.limit
     }
 
@@ -940,16 +994,19 @@ impl Timer<'_> {
         let base = self.saved.len();
         for done in 1..=count {
             self.saved.truncate(base);
-            self.saved.extend_from_slice(&self.times);
+            self.saved.extend_from_slice(&self.state.times);
+            let sent = self.state.sent.clone();
             let left = self.left;
             self.node(node, walk)?;
             if done == count {
                 break;
             }
-            if let Some(advance) = self.steady(node, base, left, walk) {
+            let is_alike = sent == self.state.sent;
+            let steady = is_alike.then(|| self.steady(node, base, left, walk));
+            if let Some(advance) = steady.flatten() {
                 self.left.repeat(left, count - done);
                 let before = &self.saved[base..];
-                for (now, &old) in self.times.iter_mut().zip(before) {
+                for (now, &old) in self.state.times.iter_mut().zip(before) {
                     if reachable(*now) && *now != old {
                         *now += (count - done) * advance
                     }
@@ -971,7 +1028,7 @@ impl Timer<'_> {
     fn steady(&mut self, node: Node, base: usize, before: Left, walk: Walk) -> Option<i64> {
         let mut advance = 0;
         let mut fixed = false;
-        let mut both = self.saved[base..].iter().zip(&self.times);
+        let mut both = self.saved[base..].iter().zip(&self.state.times);
         let together = both.all(|(&old, &now)| {
             if !reachable(old) || !reachable(now) {
                 return reachable(old) == reachable(now);
@@ -993,8 +1050,8 @@ impl Timer<'_> {
             return (advance > 0).then_some(advance);
         }
         let middle = self.saved.len();
-        self.saved.extend_from_slice(&self.times);
-        for (now, &old) in self.times.iter_mut().zip(&self.saved[base..]) {
+        let ends = self.state.clone();
+        for (now, &old) in self.state.times.iter_mut().zip(&self.saved[base..]) {
             *now = if *now == old { NEVER } else { old }
         }
         let proof = if walk == Walk::Traced {
@@ -1005,9 +1062,10 @@ impl Timer<'_> {
         let left = std::mem::replace(&mut self.left, before);
         let ended = self.node(node, proof);
         self.left = left;
-        let (before, after) = self.saved[base..].split_at(middle - base);
-        let mut again = self.times.iter().zip(before.iter().zip(after));
+        let before = self.saved[base..middle].iter();
+        let mut again = self.state.times.iter().zip(before.zip(&ends.times));
         let same = ended.is_some()
+            && self.state.sent == ends.sent
             && again.all(|(again, (old, now))| {
                 if old == now || !reachable(*now) {
                     !reachable(*again)
@@ -1015,8 +1073,7 @@ impl Timer<'_> {
                     again == now
                 }
             });
-        self.times.copy_from_slice(after);
-        self.saved.truncate(middle);
+        self.state = ends;
         same.then_some(advance)
     }
 }
@@ -1040,13 +1097,11 @@ pub(super) fn latency(
             left.passes(pass.units, price.span, plan.times(&pass.on));
         }
     }
-    let mut times = vec![0; ACCESSES];
-    times.resize(schedule.times, NEVER);
     let mut timer = Timer {
         plan,
         schedule,
         prices,
-        times,
+        state: State::new(&schedule.layout),
         saved: vec![],
         unsteady: vec![],
         left,
@@ -1057,5 +1112,5 @@ pub(super) fn latency(
         .step(&schedule.prologue, Walk::Traced)
         .and_then(|()| timer.node(schedule.root, Walk::Traced))
         .and_then(|()| timer.step(&schedule.epilogue, Walk::Traced));
-    ended.map_or(i64::MAX, |()| timer.times[END])
+    ended.map_or(i64::MAX, |()| timer.state.times[END])
 }

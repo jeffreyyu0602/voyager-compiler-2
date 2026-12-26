@@ -1,7 +1,7 @@
 //! Step 1: a kernel on a private copy of its program, with its moves put where
 //! the copies between DRAM and the chip can do them.
-use crate::program::*;
-use crate::refusal::Refusal;
+use crate::backend::voyager::program::*;
+use crate::backend::voyager::refusal::Refusal;
 use std::collections::{HashMap, HashSet};
 
 /// A kernel as one way of planning it sees it.
@@ -97,8 +97,8 @@ pub fn name_of(target: &str) -> String {
 }
 
 impl Draft {
-    pub fn new(program: &Program, kernel: &Kernel) -> Result<Self, Refusal> {
-        let program = program.alone(&kernel.body)?;
+    pub fn new(kernel: &Kernel) -> Self {
+        let program = kernel.program.clone();
         let mut names = Names::default();
         for value in &program.values {
             names.take(&value.name);
@@ -114,7 +114,7 @@ impl Draft {
             part: None,
             order: None,
         };
-        Ok(Self {
+        Self {
             name: kernel.name.clone(),
             whole,
             pieces: vec![],
@@ -123,7 +123,7 @@ impl Draft {
             names,
             first_new: program.next_op(),
             program,
-        })
+        }
     }
 
     pub fn is_whole(&self, value: ValueId) -> bool {
@@ -219,8 +219,6 @@ impl Draft {
             name,
             of: None,
             outlier_rate: 0.,
-            float_cast: false,
-            layer: None,
         };
         let op = self.program.insert(place, op, vec![value]);
         self.program[op].results[0]
@@ -1651,7 +1649,11 @@ impl<'a> Cutter<'a> {
         }
         let mut part = Value {
             name: self.new.names.take(&name),
-            source: Source::Input,
+            source: Source::Run {
+                of: value,
+                dim,
+                start,
+            },
             ..input.clone()
         };
         part.shape[dim] = length;

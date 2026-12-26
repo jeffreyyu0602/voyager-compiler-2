@@ -336,8 +336,7 @@ def _restate(graph, node: Node) -> bool:
             source = graph.call_function(_RESHAPE, (buffer, presented))
         set_node_value(source, buffer.value.reshape(presented))
         source.meta["dtype"] = buffer.meta.get("dtype")
-    # ``squeeze_dim`` positional, as the builders' slot picks have it, so
-    # the sync pass reads a window that picks one slot as that slot.
+    # ``squeeze_dim`` positional, as the builders' slot picks have it.
     node.args = (
         source,
         [w[0] for w in window],

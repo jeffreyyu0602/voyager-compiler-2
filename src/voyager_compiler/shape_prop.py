@@ -249,7 +249,7 @@ def buffers_written_by(node) -> set:
     if node.op != "call_function":
         return set()
     target = node.target
-    if target in _HOPS or target in _region_ops():
+    if target in _HOPS or target is _with_scratch():
         operands = node.all_input_nodes
     elif written_operands(node):
         operands = [viewed_root(n) for n in written_operands(node)]
@@ -607,14 +607,10 @@ def propagate_shape(node: Node, model: GraphModule = None):
     set_node_value(node, result)
 
 
-def _region_ops():
-    """The ``voyager`` HOPs over ``(subgraph, *operands)`` -- ``commit`` and
-    ``with_scratch`` -- resolved lazily: they are registered by ``ops.py``,
-    which imports after this low-level module."""
-    return tuple(
-        getattr(torch.ops.higher_order, name, None)
-        for name in ("commit", "with_scratch")
-    )
+def _with_scratch():
+    """The HOP ``with_scratch(subgraph, *operands)``, resolved lazily: it is
+    registered by ``ops.py``, which imports after this low-level module."""
+    return getattr(torch.ops.higher_order, "with_scratch", None)
 
 
 class ShapeProp:
@@ -767,12 +763,10 @@ class ShapeProp:
                     result = other
                 else:
                     result = taken
-            elif self._recurse and node.target in _region_ops():
-                # ``commit`` / ``with_scratch(subgraph, *operands, ...)``: stamp
-                # the region (and run its kernel, mutating the destination
-                # buffer) with operand values.  A commit's semaphores are side
-                # effects the oracle-disabled ShapeProp ignores, and the scratch
-                # regions nothing reads.
+            elif self._recurse and node.target is _with_scratch():
+                # Stamp the region (and run its kernel, mutating the
+                # destination buffer) with operand values.  Nothing reads the
+                # scratch regions.
                 sub_g, *operands = node.args
                 result = self._subprop(sub_g.target, load_arg(list(operands)))
             elif node.op == "call_function":

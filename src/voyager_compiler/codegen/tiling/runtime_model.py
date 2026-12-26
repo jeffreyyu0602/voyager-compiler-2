@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Tuple
 
+from voyager_compiler.hardware_config import dram_cycles
 from voyager_compiler.ops import is_gemm_op
 
 # How much longer than the best modeled runtime a tiling may take and still be
@@ -531,6 +532,11 @@ class RuntimeModel(ABC):
                 that joins a ``cat`` in place prices only the pieces no
                 kernel stores (``stored_pieces``).
         """
+
+    def dram_copy_cost(self, n_bytes):
+        """What a copy of ``n_bytes`` from DRAM to DRAM costs, as a ``Cost``:
+        one DMA out of DRAM and one in."""
+        return Cost(2 * dram_cycles(n_bytes, self.config), 2 * n_bytes)
 
     def stores_permutation(self, permutation):
         """Whether this target's DMA store writes a computed tile through

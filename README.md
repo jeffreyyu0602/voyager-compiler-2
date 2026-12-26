@@ -356,13 +356,13 @@ all read; without one it models no hardware.
   as one connected program: it groups the ops into kernels (`fuse_kernels`:
   which ops share a tile loop, by the backend's rules and prices, each
   kernel with the list of hardware passes it runs), tiles each kernel,
-  rewrites it into explicit loop nests, plans memory (a tensor several
-  stages hold sits at one DRAM address), synchronizes the dispatches and
-  emits the IR. At debug log level it logs the groups and each kernel's
-  passes. It returns each stage's IR `Model` proto and writes to its
-  directory: `model.txt`, `layers.txt`, `kernels.txt` and `kernels.json`
-  (each kernel's fusion and tiling), `bufferized_pre_sync.log` (the
-  bufferized graph before the sync pass) and `compute_graph.svg` (renamed
+  rewrites it into explicit loop nests, synchronizes the dispatches, plans
+  memory (a tensor several stages hold sits at one DRAM address) and emits
+  the IR. At debug log level it logs the groups and each kernel's passes. It
+  returns each stage's IR `Model` proto and writes to its directory:
+  `model.txt`, `layers.txt`, `kernels.txt` and `kernels.json` (each kernel's
+  fusion and tiling), the program's text after three stages (`fused.txt`,
+  `bufferized.txt`, `synchronized.txt`) and `compute_graph.svg` (renamed
   with `output_file`, left out with `draw_graph=False`). It also dumps every
   tensor to `tensor_files/` unless you pass `dump_tensors=False`.
 - **`run()`** runs a stage in the form it is in; a lowered stage with
@@ -375,9 +375,12 @@ in place.
 `AcceleratorConfig` describes the target: a weight-stationary systolic array
 plus a vector unit, input, weight and accumulation buffers, a banked
 scratchpad, and DRAM. On the command line the same fields are flags:
-`--pe_array_size`, `--vector_unit_width`, `--scratchpad_size`,
-`--scratchpad_banks`, `--scratchpad_word_bytes`, `--dram_bandwidth`,
-`--frequency`, and so on (see `python scripts/compile_model.py --help`).
+`--pe_array_size`, `--pe_latency`, `--vector_unit_width`,
+`--scratchpad_size`, `--scratchpad_banks`, `--scratchpad_word_bytes`,
+`--dram_bandwidth`, `--frequency`, and so on (see
+`python scripts/compile_model.py --help`). `pe_latency` is the cycles a sum
+takes from one row of the array to the next: 2 for integer PEs, 3 for
+`fp8_e4m3` and posit8.
 The tile search needs `scratchpad_size` and `scratchpad_banks`. Every
 scratchpad buffer the sweep moves is double-buffered: it takes two slots.
 
@@ -461,8 +464,9 @@ weights from its committed config, and makes the checks `--check` names on
 each build:
 
 - `numerics` (the default) passes an entry when it compiles, its `--debug`
-  check holds and its programs, when there are several, form one connected
-  program (`test/models/connected.py`).
+  check holds, its programs, when there are several, form one connected
+  program (`test/models/connected.py`), and the estimator counts the cycles and
+  DRAM bytes the cost model priced each kernel at (`test/models/kernel_costs.py`).
 - `baseline` compiles each entry that has decisions recorded in
   `--decisions <dir>` once more with them replayed, and compares the two
   builds: whether `model.txt` changed (after `test/models/canon_model.py` renames
@@ -530,15 +534,16 @@ src/voyager_compiler/
     transform/       rewrites, quant folding, padding, layout
     fusion/          kernel fusion (grouping kernels)
     tiling/          backend-neutral tile search
-    bufferize/       loop-nest builders
+    ir/              the IR of the Rust backend: ops, checker, text, interpreter
+    bufferize/       loop nests: in Rust for Voyager, in Python for Trainium
     visualize.py     FX graph rendering and diagnostic printing
     voyager_ir.proto
   backend/
-    voyager/         FX adapter and Rust crate for the Voyager backend
+    voyager/         the Voyager backend, in Rust behind an FX adapter
       planner/       fusion candidate and tiling search
       cost/          placement, timing and traffic
-      memory.rs, sync.rs, verify.rs, codegen.rs
-      estimator/     schedule simulation
+      synchronize.rs, waits.rs, addresses.rs, emit.rs
+      estimate/      schedule simulation
       report/        Excel, Perfetto and calibration
     trainium/        Trainium hooks, planners, cost models, builders and NKI writer
     gpu/             real FP8 / NVFP4 GEMMs for a quantized graph

@@ -12,10 +12,10 @@ use super::units::{
     self, broadcasts_short, permuted_read, Groups, Kind, Permuted, Pipeline, MAX_FOLD,
 };
 use super::Way;
-use crate::hardware::{ceil, Hardware};
-use crate::plan::*;
-use crate::program::{reorders, OpId, OpKind, Pool, Reduction, ValueId};
-use crate::refusal::Refusal;
+use crate::backend::voyager::hardware::{ceil, Hardware};
+use crate::backend::voyager::program::{reorders, OpId, OpKind, Pool, Reduction, ValueId};
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::*;
 use std::cell::Cell;
 
 /// What a tile on chip holds: a value of the program or, numbered behind
@@ -1935,7 +1935,9 @@ impl Assembler<'_> {
                 }
             }
             left = if last { left - group } else { 0 };
-            self.fold_slots(&mut fold, name, value, &partial, split, left)?;
+            let on = self.way.slice_steps(source, self.tiles, self.plan)?;
+            let slots = self.slots(&partial, split, &on)?;
+            self.fold_slots(&mut fold, name, value, slots, left)?;
         } else {
             if cut {
                 self.push(&mut fold, TileOp::View(sizes), Placed::None);
@@ -1994,11 +1996,9 @@ impl Assembler<'_> {
         fold: &mut Fold,
         name: &str,
         value: ValueId,
-        partial: &Tile,
-        split: Loops,
+        slots: Slots,
         left: usize,
     ) -> Result<(), Refusal> {
-        let slots = self.slots(partial, split)?;
         self.push(fold, TileOp::View(slots.written.count), Placed::None);
         fold.hands = ("fold", 0, value);
         let table = self.part(Stem::Word("partials"), slots.table, value);
@@ -2016,7 +2016,7 @@ impl Assembler<'_> {
         let mut sizes = Dims::default();
         let mut rounds = 0;
         for (dim, &length) in slots.read.count.iter().enumerate() {
-            if dim >= split.iter().count() {
+            if dim >= slots.loops.iter().count() {
                 sizes.push(length)?;
                 continue;
             }
@@ -2062,9 +2062,10 @@ impl Assembler<'_> {
     }
 
     /// The table that holds this part of each step of the loops that `split` a
-    /// reduction. A loop inside those that moves the part has all its blocks
-    /// in the table, since each is folded on its own last step.
-    fn slots(&self, partial: &Tile, split: Loops) -> Result<Slots, Refusal> {
+    /// reduction, of those steps that are `on`. A loop inside those that moves the
+    /// part has all its blocks in the table, since each is folded on its own last
+    /// step.
+    fn slots(&self, partial: &Tile, split: Loops, on: &Steps) -> Result<Slots, Refusal> {
         let mut slots = Slots {
             loops: split,
             table: Tile::default(),
@@ -2082,7 +2083,13 @@ impl Assembler<'_> {
             slots.read.step.push(1)
         };
         for position in split.iter() {
-            let rounds = self.plan.loops[position].steps;
+            let own = Loops::one(position);
+            if on.iter().any(|c| c.loops != own && c.loops.meets(own)) {
+                return Err(Refusal::unbuilt(
+                    "a split reduction of a slice that ends inside two loops is not built",
+                ));
+            }
+            let rounds = self.plan.times_of(own, on);
             let at = Start {
                 at: 0,
                 moves: Some((position, 1)),

@@ -57,7 +57,7 @@ import torch
 from torch._higher_order_ops.while_loop import while_loop
 from torch.fx import traceback as fx_traceback
 
-from voyager_compiler.codegen.bufferize.ops import oracle_disabled
+from voyager_compiler.codegen.bufferize.ops import one_iteration_alone
 from voyager_compiler.codegen.bufferize.pipeline import get_slot
 from voyager_compiler.codegen.bufferize.utils import (
     BuildContext,
@@ -747,7 +747,7 @@ def build_attention(
     for loop in gm.graph.nodes:
         if loop.target is torch.ops.higher_order.while_loop:
             loop.meta["loop_extents"] = [(0, pattern.walk.iterations, 1)]
-    with oracle_disabled():
+    with one_iteration_alone():
         ShapeProp(gm, recurse=True).propagate(*nest_operands(gm, inputs))
     # Each instruction of several ops becomes one op storing its result.
     outline_dps_ops(gm)

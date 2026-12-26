@@ -101,11 +101,13 @@ from fusion_common import (
     CALIBRATION_RUNS,
     STAGE,
     as_tuple,
+    assert_costs_agree,
     held_values,
     identical,
     install_deferred_constants,
     read_program,
 )
+from kernel_costs import KERNEL_ROWS
 
 BF16 = torch.bfloat16
 _COND = torch.ops.higher_order.cond
@@ -1240,7 +1242,8 @@ def compile_pattern(
     The uncompiled and the compiled graph each run from the same buffer
     values on copies of ``inputs``.  Their results are compared together
     with every input and buffer the uncompiled run writes in place (a
-    training step's gradients, a delayed scaling's amax history).
+    training step's gradients, a delayed scaling's amax history).  Each
+    kernel's price must be what the estimator counts (``assert_costs_agree``).
 
     Args:
         program: The ``Program``, its stage compiled in place.
@@ -1357,7 +1360,11 @@ def compile_pattern(
             program.compile(
                 {stage: str(output_dir)},
                 dump_tensors=False,
-                report=SimpleNamespace(path=None, record_events=True),
+                report=SimpleNamespace(
+                    path=None,
+                    record_events=True,
+                    kernel_rows=(str(output_dir / KERNEL_ROWS), stage),
+                ),
                 **compile_options,
             )
         values, compiled_inputs, compiled_state = _run_on_copies(
@@ -1391,6 +1398,7 @@ def compile_pattern(
         output_dir=output_dir,
         grading=grading,
     )
+    assert_costs_agree(output_dir)
     if check_emitted_dma:
         assert_emitted_dma(run)
     return run
@@ -1943,6 +1951,7 @@ MXNF4_WEIGHT = parse_dtype("lut4_to_int6")
 # decide whether the matrix unit takes them.
 OUTLIER_META = (
     ("quantize_mx_outlier", "outlier_rate", OUTLIER_RATE),
+    ("quantize_mx_outlier", "dtype", (None, None, None, None, "int6")),
     ("linear_mx", "outlier_rate", OUTLIER_RATE),
     ("linear_mx", "dtype", "int6", 0),
     ("linear_mx", "dtype", f"int{MXNF4_WEIGHT.index_bits}", 1),

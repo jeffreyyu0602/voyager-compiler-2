@@ -5,7 +5,7 @@ Rewrites tiled FX nodes into an explicit, executable *bufferized FX graph* that
 contains tile loops (``torch.ops.higher_order.while_loop``) and explicit memory
 primitives in the ``voyager`` torch.library namespace (``voyager.alloc``,
 ``voyager.async_load``, ``voyager.insert``).  Trainium writes its NKI from
-this graph; Voyager builds its nests in Rust (``backend/voyager/bufferize``).
+this graph.  Voyager builds its nests in Rust, in the ``.rs`` files here.
 
 Modules: ``ops`` (voyager.* primitives), ``utils`` (the helpers builders
 share), ``pipeline`` (the unified Pallas-style software-pipelining
@@ -67,9 +67,6 @@ has_side_effect(torch.ops.higher_order.while_loop)
 has_side_effect(torch.ops.voyager.insert.default)
 has_side_effect(torch.ops.voyager.async_load.default)
 has_side_effect(torch.ops.voyager.async_store.default)
-has_side_effect(torch.ops.voyager.async_wait.default)
-has_side_effect(torch.ops.voyager.zeros.default)
-has_side_effect(torch.ops.higher_order.commit)
 has_side_effect(torch.ops.higher_order.with_scratch)
 
 __all__ = [

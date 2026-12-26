@@ -1,13 +1,14 @@
 //! Stream Perfetto slices in event order, with separate tracks for overlapping matrix fills and tails.
 use super::*;
-use crate::estimator::Entry;
 use std::{
     fs::File,
     io::{self, BufWriter, Write},
 };
 const TRACK: [usize; 6] = [0, 4, 5, 1, 2, 3];
+/// Stores lie beside loads.
+const STORES: usize = 6;
 
-pub(super) fn write(w: &Walk, path: &Path) -> io::Result<()> {
+pub(super) fn write(w: &Schedule, path: &Path) -> io::Result<()> {
     let mut file = BufWriter::new(File::create(path)?);
     file.write_all(br#"{"traceEvents": ["#)?;
     let mut sep = "";
@@ -17,9 +18,17 @@ pub(super) fn write(w: &Walk, path: &Path) -> io::Result<()> {
         sep = ", ";
         Ok(())
     };
-    let mut tracks = ["Matrix", "Vector", "DRAM", "Control", "MVM", "SpMM"]
-        .map(String::from)
-        .to_vec();
+    let mut tracks = [
+        "Matrix",
+        "Vector",
+        "DRAM loads",
+        "Control",
+        "MVM",
+        "SpMM",
+        "DRAM stores",
+    ]
+    .map(String::from)
+    .to_vec();
     let mut stacked = Vec::new();
     let events = &w.state.events;
     for (lane, &tid) in TRACK[..3].iter().enumerate() {
@@ -79,7 +88,7 @@ pub(super) fn write(w: &Walk, path: &Path) -> io::Result<()> {
     }
     let mut slice = |eid: usize, tid: usize, part: &str, ts: i64, end: i64| {
         let r = &events[eid];
-        let Entry { name, kernel, .. } = &w.p.nodes[r.node as usize];
+        let Entry { name, kernel, .. } = &w.nodes[&(r.node as usize)];
         let kind = r.label();
         let hold = if r.stalled.0 >= 0 {
             let (from, to) = r.stalled;
@@ -103,8 +112,12 @@ pub(super) fn write(w: &Walk, path: &Path) -> io::Result<()> {
         } else {
             String::new()
         };
+        let reason = r.reason.map_or_else(
+            || "null".into(),
+            |reason| format!(r#""{}""#, w.name_of(reason)),
+        );
         emit(format_args!(
-            r#""name": "{name} {} {part}", "cat": "{kind}", "ph": "X", "ts": {ts}, "dur": {}, "pid": 0, "tid": {tid}, "args": {{"eid": {eid}, "kind": "{kind}", "kernel": "{kernel}", "bytes": {}, "is_read": {}, "iteration": {:?}, "ready": {}, "start": {}, "end": {}, "done": {}, "rides": {}, "compute_start": {}, "fill": {}, "skew": {}, {hold}, "phase": "{part}"{matrix}}}"#,
+            r#""name": "{name} {} {part}", "cat": "{kind}", "ph": "X", "ts": {ts}, "dur": {}, "pid": 0, "tid": {tid}, "args": {{"eid": {eid}, "kind": "{kind}", "kernel": "{kernel}", "bytes": {}, "is_read": {}, "iteration": {:?}, "ready": {}, "start": {}, "end": {}, "done": {}, "rides": {}, "compute_start": {}, "fill": {}, "skew": {}, "waited_for": {reason}, {hold}, "phase": "{part}"{matrix}}}"#,
             r.iteration(),
             (end - ts).max(0),
             r.bytes,
@@ -121,7 +134,10 @@ pub(super) fn write(w: &Walk, path: &Path) -> io::Result<()> {
         ))
     };
     for (id, e) in events.iter().enumerate() {
-        let tid = TRACK[e.lane];
+        let tid = match e.kind {
+            Kind::Store => STORES,
+            _ => TRACK[e.lane],
+        };
         if e.kind == Kind::Riding {
             if e.compute_start > e.start {
                 slice(id, tid, "riding wait", e.start, e.compute_start)?
@@ -145,7 +161,7 @@ pub(super) fn write(w: &Walk, path: &Path) -> io::Result<()> {
         slice(id, tid, part, start, end)?
     }
     for s in &w.state.skips {
-        let kernel = &w.p.nodes[s.node].kernel;
+        let kernel = &w.nodes[&s.node].kernel;
         emit(format_args!(
             r#""name": "{kernel} x{} periods folded", "cat": "fold", "ph": "X", "ts": {}, "dur": {}, "pid": 0, "tid": 3, "args": {{"kernel": "{kernel}", "first_step": {}, "iterations": {}, "period": {}, "repeats": {}, "cycles_per_period": {}}}"#,
             s.repeats,

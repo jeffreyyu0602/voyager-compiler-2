@@ -5,9 +5,9 @@ use super::traffic::elements;
 use super::{
     follows, is_result, peaks, reads_beside, record_writes, streams_beside, Layout, Phase,
 };
-use crate::hardware::{ceil, Hardware, BANK_SWITCH_CYCLES, SPMM_ROW_INPUT_FLOOR};
-use crate::plan::*;
-use crate::program::{self, OpKind, Program};
+use crate::backend::voyager::hardware::{ceil, Hardware, BANK_SWITCH_CYCLES, SPMM_ROW_INPUT_FLOOR};
+use crate::backend::voyager::program::{self, OpKind, Program};
+use crate::codegen::plan::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Unit {
@@ -570,7 +570,7 @@ fn operand_walk(
     let channels = k * ic;
     let nk = depth / k;
     let pack = |lanes: i64, bound| {
-        let n = port / crate::hardware::gcd(lanes * bits, port);
+        let n = port / crate::backend::voyager::hardware::gcd(lanes * bits, port);
         if !scale && bound % n == 0 {
             n
         } else {

@@ -14,11 +14,11 @@ pub mod search;
 pub mod sparse;
 pub mod spelling;
 pub mod units;
-use crate::hardware::{ceil, Hardware, NUM_COUNTERS};
-use crate::plan::{Dim, Few, Loop, Name, Plan, Stem};
-use crate::plan::{Steps, Tile};
-use crate::program::{Kernel, OpId, OpKind, Pool, Program, ValueId};
-use crate::refusal::Refusal;
+use crate::backend::voyager::hardware::{ceil, Hardware, NUM_COUNTERS};
+use crate::backend::voyager::program::{Kernel, OpId, OpKind, Pool, Program, ValueId};
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::{Dim, Few, Loop, Name, Plan, Stem};
+use crate::codegen::plan::{Steps, Tile};
 use buffers::{Keeper, Storage};
 use loops::{anchor, Entry, Follower, Inside, Limits, Space, Start, Tiling};
 use matrix::Matrix;
@@ -71,8 +71,8 @@ pub struct Bench {
 }
 
 /// The pool that opens a kernel, which then loops over the pool's result.
-fn opening_pool(program: &Program, kernel: &Kernel) -> Option<Pool> {
-    match program[*kernel.body.order.first()?].kind {
+fn opening_pool(program: &Program) -> Option<Pool> {
+    match program[*program.main().order.first()?].kind {
         OpKind::Pool(pool) => Some(pool),
         _ => None,
     }
@@ -81,13 +81,8 @@ fn opening_pool(program: &Program, kernel: &Kernel) -> Option<Pool> {
 impl Way {
     /// With `split`, a cat in front of the results is not built: its pieces
     /// are computed and stored one by one. Whether that was done is returned.
-    pub fn new(
-        program: &Program,
-        kernel: &Kernel,
-        hardware: &Hardware,
-        split: bool,
-    ) -> Result<(Self, bool), Refusal> {
-        let mut draft = rewrites::Draft::new(program, kernel)?;
+    pub fn new(kernel: &Kernel, hardware: &Hardware, split: bool) -> Result<(Self, bool), Refusal> {
+        let mut draft = rewrites::Draft::new(kernel);
         if split {
             draft.swap_block_quantizes();
         }
@@ -134,7 +129,7 @@ impl Way {
         if let Some(packer) = &packer {
             draft.anchors = vec![packer.source];
         }
-        let pool = opening_pool(program, kernel);
+        let pool = opening_pool(&kernel.program);
         let pool = pool.filter(|_| matrix.is_none() && packer.is_none());
         if pool.is_some() && !loads.is_empty() {
             return Err(Refusal::unbuilt(
@@ -388,25 +383,27 @@ impl Way {
 /// and the same left to a run of its own. Where a constant can spare a stage, or
 /// a reduction hand its results on in the same pass, also the first way without
 /// that.
-pub fn ways(program: &Program, kernel: &Kernel, hardware: &Hardware) -> Result<Vec<Way>, Refusal> {
+pub fn ways(kernel: &Kernel, hardware: &Hardware) -> Result<Vec<Way>, Refusal> {
+    let program = &kernel.program;
+    let order = &program.main().order;
     let never = |op: &&OpId| {
         matches!(
             program[**op].kind,
             OpKind::GroupNorm | OpKind::BatchNorm | OpKind::OtherWindow
         )
     };
-    if let Some(&op) = kernel.body.order.iter().find(never) {
+    if let Some(&op) = order.iter().find(never) {
         return Err(units::no_stage(&program[op]));
     }
-    let has =
-        |test: fn(&OpKind) -> bool| kernel.body.order.iter().any(|&op| test(&program[op].kind));
+    let has = |test: fn(&OpKind) -> bool| order.iter().any(|&op| test(&program[op].kind));
     if has(OpKind::packs_outliers) && has(|kind| matches!(kind, OpKind::Cat { .. })) {
         return Err(Refusal::unbuilt("a cat beside an outlier quantize"));
     }
-    let (first, cut) = Way::new(program, kernel, hardware, true)?;
+    check_cat_dtypes(program)?;
+    let (first, cut) = Way::new(kernel, hardware, true)?;
     let mut ways = vec![first];
     if cut && ways[0].matrix.is_none() {
-        let joined = Way::new(program, kernel, hardware, false);
+        let joined = Way::new(kernel, hardware, false);
         ways.extend(joined.map(|(way, _)| way));
     }
     let splits = |matrix: &Matrix| matrix.splits_heads(&ways[0].draft, hardware);
@@ -429,6 +426,31 @@ pub fn ways(program: &Program, kernel: &Kernel, hardware: &Hardware) -> Result<V
         ways.push(plain);
     }
     Ok(ways)
+}
+
+/// Refuses a cat of pieces that are stored in another dtype than the cat. The
+/// copies that bring a piece or store it move bytes, and what reads the cat would
+/// read the piece in the wrong one.
+fn check_cat_dtypes(program: &Program) -> Result<(), Refusal> {
+    for &op in &program.main().order {
+        let cat = &program[op];
+        if !matches!(cat.kind, OpKind::Cat { .. }) {
+            continue;
+        }
+        let whole = &program.values[cat.results[0]].stored_as;
+        for piece in cat.operands().map(|piece| &program.values[piece]) {
+            if piece.elements() > 0 && piece.stored_as != *whole {
+                return Err(Refusal::unbuilt(format!(
+                    "{} joins {} in {}, which is stored in {}; a pass that casts a piece of a cat is not built",
+                    cat.name,
+                    piece.name,
+                    whole.name(),
+                    piece.stored_as.name()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a kernel with more copies than the sync pass has counters: one per

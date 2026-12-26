@@ -13,13 +13,13 @@ information.  A result is scored by its worst ``TILE_SIDE`` square tile,
 the tile's RMS error over its RMS value or the whole result's, whichever
 is larger (``grade``): rounding stays near the format's precision, a
 misplaced or missing tile, row or scale does not.  An outlier quantize's
-CSR is stored in another layout by its kernel
-(``backend/voyager/bufferize``'s packed blocks), so its data, indices and
-row pointers are graded together as the outlier matrix each side encodes
-(``outlier_matrix``), exactly; the kernel's own CSR buffers, with its block
-table, are what a sparse GEMM reading them runs on.  The check runs beside
-the compile in steps (``NumericsCheck``); a result beyond its limit is a
-finding (``findings``), printed, and any other error raises.
+CSR is stored in another layout by its kernel (the packed blocks of
+``sparse.rs``), so its data, indices and row pointers are graded together
+as the outlier matrix each side encodes (``outlier_matrix``), exactly; the
+kernel's own CSR buffers, with its block table, are what a sparse GEMM
+reading them runs on.  The check runs beside the compile in steps
+(``NumericsCheck``); a result beyond its limit is a finding (``findings``),
+printed, and any other error raises.
 """
 
 import itertools
@@ -32,7 +32,7 @@ import torch
 from torch.fx import GraphModule, Interpreter, Node
 from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
 
-from voyager_compiler.codegen.bufferize.ops import oracle_disabled
+from voyager_compiler.codegen.bufferize.ops import one_iteration_alone
 from voyager_compiler.codegen.node_info import is_kernel_node, kernel_inputs
 from voyager_compiler.codegen.bufferize.rounded_once import (
     rounded_once_kernels,
@@ -1013,7 +1013,7 @@ def kernel_grades(
     """
     operands = placeholder_operands(nest, node).values()
     inputs = _operand_values(node.name, list(operands), recorded)
-    with torch.no_grad(), oracle_disabled(), rounded_once_kernels():
+    with torch.no_grad(), one_iteration_alone(), rounded_once_kernels():
         results, _ = tree_flatten(Interpreter(nest).run(*inputs))
     grades = _result_grades(node, read_kernel(node), results, recorded)
     recorded.grades.extend((node.name, index, value) for index, value in grades)

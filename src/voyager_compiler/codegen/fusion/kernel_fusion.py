@@ -96,7 +96,6 @@ from voyager_compiler.codegen.tiling import (
     within_tolerance,
 )
 from voyager_compiler.export_utils import create_getattr_from_value
-from voyager_compiler.hardware_config import dram_cycles
 from voyager_compiler.ops import is_gemm_op, is_linear
 from voyager_compiler.shape_prop import (
     FUNCTIONAL_WRITES,
@@ -4163,13 +4162,9 @@ class _Grouping:
         kernel.apart = min(cost.latency for cost in apart)
         settled, host = self._settled(kernel)
         host = self._charged_host(host, [kernel])
-        settled = _summed_cost([settled, *host.values()])
-        latency, dram_bytes = settled.latency, settled.dram_bytes
-        for size in kernel.copies:
-            # Each copy a stack causes is one DMA out of DRAM and one in.
-            latency += 2 * dram_cycles(size, self.tiler.config)
-            dram_bytes += 2 * size
-        cost = self._with_given_back(Cost(latency, dram_bytes), kernel)
+        copies = map(self.tiler.model.dram_copy_cost, kernel.copies)
+        settled = _summed_cost([settled, *host.values(), *copies])
+        cost = self._with_given_back(settled, kernel)
         if kernel.stack is not None:
             cost = _summed_cost([cost, self._stacked_store_charge(kernel)])
         return self._merge_rule(cost, sides, originals)

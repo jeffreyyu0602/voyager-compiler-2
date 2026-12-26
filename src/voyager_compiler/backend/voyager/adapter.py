@@ -1,15 +1,12 @@
-"""Between the FX graph and the Rust module: a candidate kernel and its plan,
-then the grouped graph and the compiled program."""
+"""Between the FX graph and the planner in Rust: a candidate kernel, and the
+plan it gets."""
 
 import functools
-import hashlib
 import itertools
-import logging
 import math
 import operator
 from collections import Counter
 from dataclasses import dataclass
-from pathlib import Path
 from types import SimpleNamespace as Record
 from typing import Optional, Tuple
 
@@ -21,23 +18,10 @@ from torch._prims_common import (
 from torch.fx import Graph, Node
 
 from voyager_compiler import _native
-from voyager_compiler.backend.voyager.interpreter import (
-    Compiled,
-    torch_argument,
-)
-from voyager_compiler.codegen.bufferize import kernel_key, nest_key
-from voyager_compiler.codegen.bufferize.utils import (
-    collect_codebook_nodes,
-    free_name,
-    graph_sites,
-)
 from voyager_compiler.codegen.node_info import (
     CAST_OPS,
     PERMUTE_OP_NAMES,
-    get_anchor_node,
     get_dtype_width,
-    is_aliasing_op,
-    is_compute_op,
     is_data_move,
     is_float_cast,
     is_fully_connected,
@@ -46,7 +30,6 @@ from voyager_compiler.codegen.node_info import (
     is_pooling,
     is_relayout_op,
     is_scalar_work,
-    kernel_inputs,
     op_name,
     operand_kwargs,
     produces_tensor,
@@ -73,16 +56,13 @@ from voyager_compiler.codegen.tiling.runtime_model import (
     MappingPoint,
     TileResult,
 )
-from voyager_compiler.codegen.voyager_ir_pb2 import Model
 from voyager_compiler.hardware_config import (
     float_accumulator,
     integer_accumulation,
 )
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.quantization import parse_dtype
-from voyager_compiler.shape_prop import constant_value, get_arg_value
-
-logger = logging.getLogger(__name__)
+from voyager_compiler.shape_prop import get_arg_value
 
 _SPMM_CSR = torch.ops.quantized_ops.spmm_csr.default
 
@@ -106,10 +86,6 @@ _OWN_PLANNER_OPS = (
 )
 
 _CLONE = torch.ops.aten.clone.default
-
-_ARANGE = torch.ops.aten.arange.start_step
-
-_FULL = torch.ops.aten.full.default
 
 _MODEL_OP_NAMESPACES = ("aten", "quantized_ops")
 
@@ -527,7 +503,18 @@ def extract_kernel(graph):
             outlier_rate=n.meta.get("outlier_rate", 0.0),
         )
 
-    body = Record(
+    entries = None
+    if producer:
+        # The tile has room for more than the entries of a block.
+        writes = (w for p in producer.passes for w in p.out_specs)
+        entries = next(
+            w.sizes[-1]
+            for w in writes
+            if isinstance(w, Window) and w.spec.name == "data"
+        )
+
+    program = Record(
+        values=[value(n) for n in values],
         ops=[
             op(n)
             for n in graph.graph.nodes
@@ -538,14 +525,9 @@ def extract_kernel(graph):
     )
     return Record(
         name=graph.node.name,
-        program=Record(values=[value(n) for n in values], bodies=[body]),
+        program=program,
         producer=(
-            (
-                *producer.tiling.tile_sizes[-2:],
-                buffer_shape(producer, "data")[-1],
-            )
-            if producer
-            else None
+            (*producer.tiling.tile_sizes[-2:], entries) if producer else None
         ),
         consumer=buffer_shape(consumer, "table")[-2:] if consumer else None,
     )
@@ -743,6 +725,25 @@ def _part_copies(planned, buffers, specs, sources, shapes):
         load_guards=load_guards if told else None,
         stores=stores,
     )
+
+
+def torch_argument(value, values):
+    """An argument of an op as PyTorch takes it.
+
+    Args:
+        value: The argument as ``Arg`` (``program.rs``) hands it over.
+        values: What stands for each value, by its number.
+    """
+    if isinstance(value, list):
+        return [torch_argument(v, values) for v in value]
+    if not isinstance(value, tuple):
+        return value
+    kind, what = value
+    if kind == "value":
+        return values[what]
+    if kind == "device":
+        return torch.device(what)
+    return getattr(torch, what)
 
 
 def _build_pass(planned, buffers, copies, ops):
@@ -975,17 +976,10 @@ class Attention:
             )
         except ValueError as e:
             raise RuntimeError(f"{node}: {e}") from e
-        products = shared._attention_products(node, *plan["tile"], plan["head"])
         tiling = shared.AttentionTiling(
             tile_sizes=tuple(plan["tile"]),
             grid=tuple(plan["grid"]),
             head_pad=plan["head"],
-            products={
-                name: apply_plan(read_kernel(product), planned)
-                for (name, product), planned in zip(
-                    products.items(), plan["products"], strict=True
-                )
-            },
         )
         placement = Placement(
             _bank_groups((name, group) for name, _, group in plan["buffers"]),
@@ -995,375 +989,3 @@ class Attention:
             plan["cycles"], plan["dram_bytes"], passes=tuple(plan["prices"])
         )
         return TileResult(tiling, placement, cost, plan=plan["plan"])
-
-
-@functools.lru_cache(maxsize=None)
-def _first_position(node):
-    """The first of the consecutive positions a folded constant holds, None
-    for any other: the op it is computed with tells, never its contents."""
-    producer = node.meta.get("producer")
-    if producer is None:
-        return None
-    call = producer.graph.output_node().args[0]
-    if not isinstance(call, Node) or call.all_input_nodes:
-        return None
-    first = None
-    if call.target is _FULL and node.value.numel() == 1:
-        first = call.args[1]
-    elif call.target is _ARANGE and get_arg_value(call, 2, "step", 1) == 1:
-        first = call.args[0]
-    return first if isinstance(first, int) else None
-
-
-class ProgramReader:
-    """Reads a graph with its kernels planned as plain data for
-    ``Program::from_fx`` (``program.rs``).
-
-    A branch names the values it reads from around it anew; here it reads the
-    outer values themselves.
-
-    Attributes:
-        values: A record per value, in program order.
-        bodies: A record per graph that runs on its own: the program's first,
-            then the branches of each condition.
-        layers: The kernels, and the other ops of the program's own graph.
-        known: Of each node read, how an argument names it; of one with several
-            results, how it names each.
-    """
-
-    def __init__(self, model, config):
-        self._config = config
-        self._codebooks = collect_codebook_nodes(model)
-        self._caches = model.meta.get("kv_cache_buffers", ())
-        self._layer_names = {node: name for _, node, name in graph_sites(model)}
-        self._taken_names = {node.name for node in model.graph.nodes}
-        self._groups = {}
-        self.values = []
-        self.bodies = []
-        self.layers = []
-        self.known = {}
-
-    def read_body(self, gm, path="", results_read=True):
-        """Reads the graph ``gm``, whose parameters are new values where they
-        are not ``known``.
-
-        Args:
-            gm: The graph.
-            path: Where the model has ``gm``, with a dot behind it, when it is
-                a branch of a condition and not the program's own graph.
-            results_read: Whether anything reads what ``gm`` gives.
-
-        Returns:
-            Its place among ``bodies``.
-        """
-        place = len(self.bodies)
-        self.bodies.append(None)
-        ops, inputs, results = [], [], []
-        for node in gm.graph.nodes:
-            if node.op == "placeholder":
-                if node not in self.known:
-                    self._add_value(node)
-                    inputs.append(self.known[node].node_id)
-            elif node.op == "get_attr":
-                if isinstance(getattr(node, "value", None), torch.Tensor):
-                    name = node.name
-                    if path:
-                        # A branch names its weights by itself.
-                        name = free_name(name, self._taken_names)
-                    weight = self._weight(gm, node, path)
-                    self._add_value(node, name, weight)
-            elif node.op == "output":
-                if results_read:
-                    results = list(_argument(node.args[0], self.known))
-            elif node.target is operator.getitem:
-                continue
-            elif (
-                is_nop(node)
-                and not is_aliasing_op(node)
-                and node.target is not _CLONE
-            ):
-                # Another name for the same elements in the same shape.
-                self.known[node] = self.known[node.all_input_nodes[0]]
-            else:
-                ops.append(self._read_op(gm, node, path))
-        self.bodies[place] = Record(ops=ops, inputs=inputs, results=results)
-        return place
-
-    def _add_value(self, node, name=None, weight=None):
-        """Adds what ``node`` holds, as ``name`` or by its own."""
-        self.known[node] = self._add(
-            name or node.name, node.value, node.meta.get("dtype"), weight
-        )
-        return self.known[node]
-
-    def _add(self, name, value, stored, weight=None):
-        """Adds a value; returns how an argument names it."""
-        is_number = not isinstance(value, torch.Tensor)
-        if is_number:
-            kinds = {bool: torch.bool, int: torch.int64, float: torch.float64}
-            shape, computed = [], kinds[type(value)]
-        else:
-            shape, computed = list(value.shape), value.dtype
-        named = Record(node_id=len(self.values))
-        self.values.append(
-            Record(
-                name=name,
-                shape=shape,
-                computed_as=_typed(computed),
-                stored_as=_typed(stored or computed),
-                weight=weight,
-                is_number=is_number,
-            )
-        )
-        return named
-
-    def _weight(self, gm, node, path):
-        element = None
-        if node.value.numel() == 1 and node not in self._codebooks:
-            element = constant_value(gm, node).item()
-        cache = node.target in self._caches
-        return path + str(node.target), cache, element, _first_position(node)
-
-    def _add_results(self, node):
-        """Adds the values ``node`` gives; returns their places."""
-        value = getattr(node, "value", None)
-        if value is None:
-            return []
-        if not isinstance(value, (tuple, list)):
-            return [self._add_value(node).node_id]
-        picks = _picks(node)
-        stored = node.meta.get("dtype") or [None] * len(value)
-        results = [
-            (
-                self._add_value(picks[i])
-                if i in picks
-                else self._add(f"{node.name}_{i}", v, stored[i])
-            )
-            for i, v in enumerate(value)
-        ]
-        self.known[node] = results
-        return [result.node_id for result in results]
-
-    def _add_layer(self, name, main_op, group, key):
-        """Adds a layer; returns its place."""
-        self.layers.append(
-            Record(
-                name=name,
-                main_op=None if main_op is None else str(main_op),
-                group=group,
-                key=key or "",
-            )
-        )
-        return len(self.layers) - 1
-
-    def _read_op(self, gm, node, path):
-        if "tile_result" in node.meta:
-            return self._read_kernel(node)
-        if node.op != "call_function" or (
-            is_kernel_node(node)
-            and unit_of(node, self._config).cpu_reason is None
-        ):
-            raise NotImplementedError(f"{node.name}: a kernel without a plan")
-        if node.target is torch.ops.higher_order.cond:
-            op = self._read_branch(gm, node, path)
-        else:
-            op = self._read_call(node)
-        # An op of a branch is told apart by its condition alone.
-        if path:
-            return op
-        # A cache's fold brings the name of its layer.
-        if (scope := node.meta.get("scope")) is not None:
-            op.layer = self._add_layer(*scope, None, None)
-        elif (key := _digest_of(node)) is not None:
-            op.layer = self._add_layer(node.name, node.target, None, key)
-        return op
-
-    def _read_kernel(self, node):
-        """A kernel, whose nest takes its place."""
-        anchor = get_anchor_node(node)
-        plan = node.meta["tile_result"].plan
-        if anchor.target in _FLASH_ATTENTIONS:
-            plan = plan, extract_kernel(read_kernel(node))
-        key = kernel_key(node)
-        alike = None if key is None else nest_key(key, node, self._config)
-        # One that cannot be compared is like no other.
-        alike = node if alike is None else alike
-        operands = dict.fromkeys(kernel_inputs(node))
-        return Record(
-            name=node.name,
-            target="kernel",
-            args=[("", self.known[operand]) for operand in operands],
-            positional=len(operands),
-            plan=plan,
-            layer=self._add_layer(
-                self._layer_names[node],
-                anchor.target,
-                self._groups.setdefault(alike, len(self._groups)),
-                _digest(key),
-            ),
-            results=self._add_results(node),
-        )
-
-    def _read_call(self, node):
-        """An op of PyTorch, or arithmetic on numbers, that the CPU runs."""
-        target = node.target
-        op = Record(name=node.name, positional=len(node.args))
-        if isinstance(target, torch._ops.OpOverload):
-            op.target = str(target)
-            op.args, _, op.defaults = _named_arguments(node, self.known)
-            op.float_cast = is_float_cast(node)
-            if target.namespace in _MODEL_OP_NAMESPACES:
-                op.computes = is_compute_op(node)
-        else:
-            op.target = target.__name__
-            names = "btf" if target is torch.sym_ite else ("input", "other")
-            args = _argument(node.args, self.known)
-            op.args = list(zip(names, args, strict=True))
-        op.results = self._add_results(node)
-        return op
-
-    def _read_branch(self, gm, node, path):
-        predicate, *branches, operands = node.args
-        gives = any(pick.users for pick in _picks(node).values())
-        bodies = []
-        for branch in branches:
-            body = gm.get_submodule(branch.target)
-            parameters = [n for n in body.graph.nodes if n.op == "placeholder"]
-            for parameter, value in zip(parameters, operands):
-                self.known[parameter] = _argument(value, self.known)
-            inside = f"{path}{branch.target}."
-            bodies.append(self.read_body(body, inside, results_read=gives))
-        return Record(
-            name=node.name,
-            target="cond",
-            args=[("predicate", _argument(predicate, self.known))],
-            positional=1,
-            bodies=bodies,
-            results=self._add_results(node) if gives else [],
-        )
-
-
-def _digest(key):
-    """A short name of a ``kernel_key``, the same in every compile: a time
-    measured on the hardware is looked up by it.  None for a key that has no
-    such name, as one that shows an address."""
-    if key is None:
-        return None
-    text = repr(key)
-    if " at 0x" in text or " object at " in text:
-        return None
-    return hashlib.sha1(text.encode()).hexdigest()[:12]
-
-
-def _digest_of(node):
-    """``_digest`` of ``node``, which is no kernel, None where it has no
-    key."""
-    try:
-        return _digest(kernel_key(node))
-    except (AttributeError, TypeError, ValueError):
-        return None
-
-
-def _shared_places(model, inputs, planned, stored):
-    """Where the tensors lie that ``model`` shares with earlier programs, as
-    ``Shared`` (``memory.rs``) reads it.
-
-    Args:
-        model: The graph.
-        inputs: What it is called with.
-        planned: The programs compiled before it, with their inputs; what they
-            share with it keeps its address.
-        stored: Tells which weights the programs share.
-    """
-    if planned and stored is None:
-        raise ValueError("joint memory planning needs the shared tensor record")
-
-    def shared(graph, args):
-        values = iter(args)
-        for node in graph.graph.nodes:
-            if node.op == "placeholder":
-                yield node.name, ("input", id(next(values, None)))
-            elif (
-                node.op == "get_attr"
-                and stored is not None
-                and stored.is_member(graph, node)
-            ):
-                yield node.name, ("weight", node.name)
-
-    places, top = {}, 0
-    for graph, args in planned:
-        memory = graph.meta["memory_plan"]
-        top = max(top, memory.dram_bytes)
-        for name, key in shared(graph, args):
-            if name in memory.allocations:
-                places.setdefault(key, memory.allocations[name])
-    held = {
-        name: places[key]
-        for name, key in shared(model, inputs)
-        if key in places
-    }
-    return Record(held=held, top=top)
-
-
-def emit(
-    model,
-    config,
-    flat_args,
-    output_dir,
-    *,
-    install_constants,
-    planned,
-    stored,
-    dump_tensors,
-    check_sync,
-    report=None,
-    check=None,
-):
-    """Builds the loop nest of every kernel, plans memory, synchronizes and
-    writes the ``voyager`` IR, in one native call.
-
-    From then on a call of ``model`` runs the compiled program, in which
-    ``check`` grades each kernel (``NumericsCheck.nests``).
-    """
-    directory = Path(output_dir)
-    install_constants(model)
-    if report is not None and config.dram_sim:
-        report = Record(
-            **vars(report),
-            dram_library=Path(__file__).resolve().parents[2]
-            / "dram/build/libvoyager_dramsim3.so",
-        )
-    reader = ProgramReader(model, config)
-    reader.read_body(model)
-    result, program = _native.compile_program(
-        reader,
-        _shared_places(model, flat_args, planned, stored),
-        config,
-        directory,
-        check_sync or dump_tensors,
-        report,
-    )
-    # The next program in a training or KV-cache pipeline reuses these addresses.
-    model.meta["memory_plan"] = Record(
-        dram_bytes=result.dram_bytes, allocations=result.allocations
-    )
-    logger.info(
-        "Memory plan: DRAM=%d bytes, Scratchpad=%d/%s bytes; %d dispatch "
-        "sites, %d counters",
-        result.dram_bytes,
-        result.scratchpad_bytes,
-        config.scratchpad_size,
-        result.dispatches,
-        result.counters,
-    )
-    if report is not None:
-        model.meta["schedule"] = result.schedule
-        for mismatch in result.schedule.mismatches:
-            logger.warning(mismatch)
-    compiled = Compiled(program, model)
-    if check is not None:
-        check.nests(compiled)
-    model.forward = compiled.as_module().forward
-    if dump_tensors:
-        compiled.dump_tensors(flat_args, directory / "tensor_files")
-    return Model.FromString(bytes(result.model))

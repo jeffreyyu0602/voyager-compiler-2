@@ -246,10 +246,11 @@ def parse_args(argv):
 def print_reports(compiled, args, config):
     """Print the summaries returned by the native backend."""
     out_dir = args.report_output_dir
-    if args.calib_in:
+    if args.measurements:
         result = next(iter(compiled.graphs.values())).meta["schedule"]
         print(
-            f"[report] {result.measurements} measured groups from {args.calib_in}"
+            f"[report] {result.measurements} measured groups from "
+            f"{args.measurements}"
         )
     for name, program in compiled.graphs.items():
         program_dir = compiled.output_dirs[name]
@@ -264,9 +265,7 @@ def print_reports(compiled, args, config):
             f"dram_write={result.dram_write_bytes} "
             f"cpu_latency={result.cpu_latency} "
             f"accelerator_latency={result.accelerator_latency} "
-            f"kernels={len(result.rows)} groups={result.groups} "
-            f"calibrated={result.calibrated} "
-            f"coverage={result.coverage:.3f}",
+            f"kernels={len(result.rows)} groups={result.groups}",
             flush=True,
         )
 

@@ -4,8 +4,8 @@
 //! the group that stays.
 
 use super::{Hardware, Phase};
-use crate::hardware::{ceil, tensor_alloc_bytes};
-use crate::plan::{BufferId, Held, Plan, Tile, Window};
+use crate::backend::voyager::hardware::{ceil, tensor_alloc_bytes};
+use crate::codegen::plan::{BufferId, Held, Plan, Tile, Window};
 type Placement = Vec<Vec<BufferId>>;
 
 #[derive(Clone)]

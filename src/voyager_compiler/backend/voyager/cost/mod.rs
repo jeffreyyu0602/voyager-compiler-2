@@ -9,12 +9,13 @@ mod product;
 mod timing;
 mod traffic;
 mod vector;
+mod waits;
 
-use crate::hardware::{
+use crate::backend::voyager::hardware::{
     ceil, gcd, host_rate, Hardware, MVM_BUFFERED_BLOCKS, VECTOR_LAUNCH_CYCLES, VECTOR_ROUND_CYCLES,
 };
-use crate::plan::*;
-use crate::program::{OpKind, Program};
+use crate::backend::voyager::program::{OpKind, Program};
+use crate::codegen::plan::*;
 use placement::Room;
 use product::{Product, Unit};
 use std::cell::OnceCell;
@@ -375,11 +376,9 @@ fn busiest(plan: &Plan, works: &[Work], prices: &[Price]) -> i64 {
 
 impl Layout {
     pub fn new(plan: &Plan, program: &Program, h: &Hardware) -> Self {
-        let size = |(id, buffer): (BufferId, &Buffer)| {
-            let elements = buffer.elements() + plan.spare(id);
-            h.allocation(elements, i64::from(buffer.stored_as.bits))
-        };
-        let sizes: Vec<_> = plan.buffers.iter().enumerate().map(size).collect();
+        let size =
+            |buffer: &Buffer| h.allocation(buffer.elements(), i64::from(buffer.stored_as.bits));
+        let sizes: Vec<_> = plan.buffers.iter().map(size).collect();
         let works: Vec<_> = plan
             .passes
             .iter()
@@ -613,9 +612,10 @@ impl Layout {
             tail: skew + drain.ceil() as i64,
             skew,
             riding: ride.ceil() as i64,
-            lead_steps: block_rows * k * (1 + i64::from(h.double_buffered)),
+            lead_steps: ahead(block_rows * k, h),
             first_row_steps: block_rows * (k - i64::from(!parked)),
             steps: m * n * k,
+            resume: resume(ride, block_rows * k, m * n * k),
             ..Price::default()
         };
         let array = ArrayPrice {
@@ -651,8 +651,9 @@ impl Layout {
         let mut price = Price {
             span: cycles.ceil() as i64,
             steps: iterations * rows,
-            lead_steps: block * iterations * (1 + i64::from(h.double_buffered)),
+            lead_steps: ahead(block * iterations, h),
             first_row_steps: block * (iterations - 1),
+            resume: resume(riding as f64, block, rows),
             riding: riding + i64::from(vector) * VECTOR_LAUNCH_CYCLES,
             ..Price::default()
         };
@@ -690,15 +691,16 @@ impl Layout {
         h: &Hardware,
     ) -> Price {
         let mut elapsed = 0.;
-        let mut starts = Few::default();
+        let mut runs = Runs::default();
         for cycles in launches {
+            let cycles = cycles + VECTOR_LAUNCH_CYCLES as f64;
+            elapsed += cycles;
             // It has room for the longest op, a layer norm.
-            let _ = starts.push(elapsed);
-            elapsed += cycles + VECTOR_LAUNCH_CYCLES as f64;
+            let _ = runs.push(cycles.ceil() as i64);
         }
-        // Beside a product it is one launch, which starts with the product.
-        if self.works[pass].product {
-            starts.truncate(1);
+        // Beside a product it is one run, which starts with the product.
+        if self.works[pass].product || runs.len() == 1 {
+            runs = Runs::default();
         }
         // A bias, like a fused epilogue, sends the reduced outputs back
         // through the vector pipeline once per lane group.
@@ -708,13 +710,24 @@ impl Layout {
                 elapsed += ((groups - 1) * VECTOR_ROUND_CYCLES) as f64;
             }
         }
-        for start in starts.iter_mut() {
-            *start /= elapsed;
-        }
         Price {
-            span: elapsed.ceil() as i64,
-            internal_starts: starts,
+            span: match runs[..] {
+                [] => elapsed.ceil() as i64,
+                _ => runs.iter().sum(),
+            },
+            runs,
             ..Price::default()
         }
     }
+}
+
+/// How many steps the array is ahead when it stops: the buffers behind it are full then,
+/// and there are rows on their way to them.
+fn ahead(buffer: i64, h: &Hardware) -> i64 {
+    buffer * (1 + i64::from(h.double_buffered)) + h.skew()
+}
+
+/// The cycles in which the vector unit reads one of these buffers.
+fn resume(riding: f64, buffer: i64, steps: i64) -> i64 {
+    (riding * buffer as f64 / steps.max(1) as f64).ceil() as i64
 }

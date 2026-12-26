@@ -1,7 +1,7 @@
 //! SRAM request packing and bank switches for a strided address walk.
-use crate::hardware::{ceil, gcd, Hardware, BANK_SWITCH_CYCLES};
-use crate::plan::Dims;
-use crate::program::Window as Taps;
+use crate::backend::voyager::hardware::{ceil, gcd, Hardware, BANK_SWITCH_CYCLES};
+use crate::backend::voyager::program::Window as Taps;
+use crate::codegen::plan::Dims;
 
 // Requests pack within a loop only if every request ends on a row
 // boundary. Misaligned pitches periodically cost a flush cycle.

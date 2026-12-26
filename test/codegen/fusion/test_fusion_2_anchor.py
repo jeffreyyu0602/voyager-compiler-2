@@ -96,11 +96,11 @@ UNEVEN_CONV_INPUT = (
     "legal passes",
     "whose tiles do not cover each element once",
 )
-# A full amax beside that GEMM over twice the rows, on the smallest
-# scratchpad that cuts both M and N and keeps the GEMM and the amax in one
-# kernel (at 128 KiB they split).
+# A full amax beside that GEMM over twice the rows, on a scratchpad that cuts
+# both M and N and keeps the GEMM and the amax in one kernel (at 128 KiB they
+# split, at 256 KiB N stays whole).
 FULL_AMAX_ROWS = 256
-FULL_AMAX_SCRATCHPAD = 256 * 1024
+FULL_AMAX_SCRATCHPAD = 192 * 1024
 # A row statistic scaling a GEMM's activation: rows, K and N.
 ROW_STAT_SHAPE = (128, 256, 512)
 # A scratchpad on which the search cuts a 3x3 conv over a 32x32 image into
@@ -747,9 +747,10 @@ def test_a_sibling_runs_beside_the_gemm_on_the_last_n_step(features, tmp_path):
     ``y*3`` reads a value along K and nothing the GEMM's result reaches,
     so it runs beside the GEMM on its input's tiles, once per tile: on the
     last step along N (the search cuts N), where its tile is stored, for
-    N equal to K or not.  One kernel, three passes: ``V[mul]`` every
-    step, ``V[mul]`` on the last N step only, ``M[linear]`` every step;
-    ``y*3`` written once."""
+    N equal to K or not.  The search cuts K too, so the GEMM sums in two
+    rounds.  One kernel, four passes: ``V[mul]`` every step, ``V[mul]`` on
+    the last N step only, ``M[linear]`` on the first K step, ``M[linear]
+    + V[add]`` on the other; ``y*3`` written once."""
 
     def body(q, linears, x):
         y = x * 2
@@ -764,10 +765,15 @@ def test_a_sibling_runs_beside_the_gemm_on_the_last_n_step(features, tmp_path):
         ("vector", ["mul"]),
         ("vector", ["mul_1"]),
         ("matrix", ["linear_default"]),
+        ("matrix+vector", ["linear_default", "add_tensor"]),
     ]
-    prologue, beside, matrix = passes
-    assert prologue["runs_when"] == matrix["runs_when"] == "every step"
+    prologue, beside, *rounds = passes
+    assert prologue["runs_when"] == "every step"
     assert "last" in beside["runs_when"], beside["runs_when"]
+    assert [p["runs_when"] for p in rounds] == [
+        "first K step of each tile",
+        "every K step but the first of each tile",
+    ]
     assert beside["count"] == kernel["steps"] // n_tiles
     assert_pattern(run, merged=ALL)
 

@@ -7,10 +7,10 @@ use super::passes::{
     gaps, main_stream, repeats_padded, sizes_of, Item, Kept, Role, RunId, Source, Step, Takes,
 };
 use super::units::{strides_over, tuple, Groups};
-use crate::hardware::{ceil, Hardware};
-use crate::plan::*;
-use crate::program::{reorders, Arg, OpId, OpKind, Program, ValueId};
-use crate::refusal::Refusal;
+use crate::backend::voyager::hardware::{ceil, Hardware};
+use crate::backend::voyager::program::{reorders, Arg, OpId, OpKind, Program, ValueId};
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::*;
 
 const ROWS: &str = "a vector pass walks a row of other than whole vectors of OC_DIMENSION lanes as whole vectors: the lanes past the row hold the elements behind it, and the output writes whole vectors (Voyager runs half_probe2 and half_rotary_padded, compiler-hw-ws/README.md), so such a pass computes elementwise on rows of one length and writes rows padded to whole vectors";
 

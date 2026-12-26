@@ -6,8 +6,9 @@ compiles under ``--debug``, with ``--report`` unless it is a training step,
 and its build serves the checks ``--check`` names:
 
 - ``numerics`` (the default): the build compiles, its ``--debug`` check
-  holds and its programs, when there are several, form one connected
-  program (``connected.py``).
+  holds, its programs, when there are several, form one connected
+  program (``connected.py``), and the estimator counts what the cost
+  model priced each kernel at (``kernel_costs.py``).
 - ``baseline``: the entry is compiled again with the fusion and tiling
   decisions recorded for it in ``--decisions`` replayed
   (``compile_model.py --replay_decisions``), and the two builds of this
@@ -60,6 +61,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 import canon_model  # noqa: E402
+import kernel_costs  # noqa: E402
 
 # test/models/voyager.py -> the repo root.
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -899,6 +901,18 @@ def connected_violations(dest):
     return connected.check(programs, connected.STATE).violations
 
 
+def cost_mismatches(dest):
+    """The kernels priced otherwise than the estimator counts them
+    (``kernel_costs.cost_mismatches``) in each program a build wrote, each
+    behind the folder of its program when there are several."""
+    folders = [p.parent for p in outputs(dest, (kernel_costs.KERNEL_ROWS,))]
+    return [
+        line if len(folders) == 1 else f"{folder}: {line}"
+        for folder in folders
+        for line in kernel_costs.cost_mismatches(dest / folder)
+    ]
+
+
 def numeric_findings(build, expected_failure=""):
     """What the numeric check found on a build.
 
@@ -916,10 +930,11 @@ def numeric_findings(build, expected_failure=""):
         results), ``findings`` (each result beyond its limit), ``outputs``
         (``[within, total]``: the transformed programs' outputs within the
         limit, information only), ``lost_writes`` (each state a
-        transformed program no longer writes) and ``connected`` (the
-        connected check's violations); and its ``verdict``: PASS when it
-        compiled, verified with no finding and connected, WARN (passed
-        with warnings) when only findings stand against it, else FAILED,
+        transformed program no longer writes), ``connected`` (the
+        connected check's violations) and ``cost_mismatches``; and its
+        ``verdict``: PASS when it compiled, verified with no finding,
+        connected and its costs agree, WARN (passed with warnings) when
+        only findings stand against it, else FAILED,
         or XFAIL / XPASS against ``expected_failure`` (a FAILED build
         stays FAILED).
     """
@@ -938,7 +953,9 @@ def numeric_findings(build, expected_failure=""):
     found["outputs"] = [grades.count("within"), len(grades)]
     found["lost_writes"] = LOST_WRITE_LINE.findall(build.log)
     found["connected"] = connected_violations(build.dest)
-    if not found["verified"] or found["connected"]:
+    found["cost_mismatches"] = cost_mismatches(build.dest)
+    broken = found["connected"] or found["cost_mismatches"]
+    if not found["verified"] or broken:
         found["verdict"] = "FAILED"
     else:
         found["verdict"] = "WARN" if build.status == "warnings" else "PASS"
@@ -1031,7 +1048,8 @@ def check_entry(command, run_dir, args):
 def report_lines(results):
     """The report: one line per entry with its build, numeric verdict,
     kernels and outputs passing, connected-check violations and replay
-    comparison, and under an entry passed with warnings each finding."""
+    comparison, and under it each finding and each kernel whose price is
+    not what the estimator counts."""
     lines = []
     for label, entry in results.items():
         found = entry.get("numerics", {"verdict": entry["status"]})
@@ -1047,6 +1065,7 @@ def report_lines(results):
             line += f" does not compile: {error}"
         lines.append(line)
         lines += [f"    finding: {f}" for f in found.get("findings", [])]
+        lines += [f"    cost: {c}" for c in found.get("cost_mismatches", [])]
         replay = entry.get("baseline")
         if isinstance(replay, dict) and replay["compiled"]:
             cost = replay["cost"]

@@ -189,18 +189,19 @@ def compute_records(run, kernel):
 def test_conv_kernel_prediction_matches_the_soc(identity_blocks_free_dram):
     """The identity blocks' conv kernel ``b2``, M[conv] then two vector passes,
     against the SoC RTL run of that mapping with DRAM free and the done
-    interrupt off (6544 cycles).  The reference, 4607, leaves out the CPU's
+    interrupt off (6544 cycles).  The reference, 5455, leaves out the CPU's
     work the model does not price: its 12 counter resets and 4 buffer zeroes
-    before the kernel (950), the 6 load requests (848; the 3 store requests
-    are hidden under the last vector pass and the testbench's settle window)
-    and the 4 satisfied waits after its last held one (139).  The waveform
+    before the kernel (950) and the 4 satisfied waits after its last held one
+    (139).  It holds the 6 load requests, 848 cycles there; the model prices
+    each copy at 260 (the 3 store requests are hidden under the last vector
+    pass and the testbench's settle window).  The waveform
     shows a partial sum taking two cycles per row down the 64 x 64 array and
     an input a cycle per column across it, so the matrix pass is done the
     skew, 2 x 64 + 64 = 192, plus its 256-beat store after its last row
     enters the array.  The prediction stays below the reference by no more
     than what the model leaves out: the testbench's 1000-cycle settle after
     the last vector pass's done before it serves the stores, the 23-cycle
-    poll that sees them, that pass's 22 cycles beyond its priced 320 and
+    poll that sees them, that pass's 54 cycles beyond its priced 288 and
     the 2 it starts after its record."""
     run = identity_blocks_free_dram
     kernel = next(k for k in run.kernels if k["name"].startswith("b2"))
@@ -209,19 +210,19 @@ def test_conv_kernel_prediction_matches_the_soc(identity_blocks_free_dram):
     matrix = compute_records(run, "b2")["mma"]
     assert matrix.done - matrix.end == 192 + 256
     predicted = round(kernel["pred_ms"] * 1e6)
-    assert 0 <= 4607 - predicted <= 1000 + 23 + 22 + 2, predicted
+    assert 0 <= 5455 - predicted <= 1000 + 23 + 54 + 2, predicted
 
 
 def test_riding_half_pays_the_launch(identity_blocks_free_dram):
     """The vector half riding c1's conv (dequantize, add) fills the vector
     pipeline before its first store and drains it after its last, as the
     riding pass did in the SoC RTL run of these blocks (55 + 4 cycles):
-    from its first row it takes its 256-beat store plus the 64-cycle
+    from its first row it takes its 256-beat store plus the 32-cycle
     launch."""
     run = identity_blocks_free_dram
     riding = compute_records(run, "c1_fused")["vector"]
     assert riding.rides
-    assert riding.done - riding.compute_start == 256 + 64
+    assert riding.done - riding.compute_start == 256 + 32
     assert_numerics(run)
 
 

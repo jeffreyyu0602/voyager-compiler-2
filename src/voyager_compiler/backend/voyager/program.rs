@@ -1,66 +1,38 @@
-//! The program the planner and the cost model read: ops in order, the values
-//! they make, and the kernels cut out of them.
+//! A kernel as the planner and the cost model read it: ops in order and the
+//! values they make.
 //!
-//! An op keeps its target and all its arguments, so a program can be printed
-//! and run without PyTorch's graph. What the planner needs of the arguments is
-//! read once, into [`OpKind`].
-use crate::plan::{Plan, Price, Units};
-use crate::planner::attention::AttentionPlan;
-use crate::refusal::Refusal;
-use indexmap::IndexSet;
+//! An op keeps its target and all its arguments, for the plan names the ops of
+//! each pass as they run. What the planner needs of the arguments is read once,
+//! into [`OpKind`].
+use crate::backend::voyager::planner::attention::AttentionPlan;
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::Plan;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PySlice, PyString};
 use pyo3::IntoPyObjectExt;
-use std::collections::HashSet;
 use std::fmt;
 use std::ops::{Index, IndexMut};
 
 pub type ValueId = usize;
-pub type BodyId = usize;
-pub type LayerId = usize;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OpId(u32);
-
-impl OpId {
-    pub fn index(self) -> usize {
-        self.0 as usize
-    }
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
     ops: Vec<Op>,
     pub values: Vec<Value>,
-    /// The first is the program's own. Each other one is run by an op, such as
-    /// a loop.
-    pub bodies: Vec<Body>,
-    pub layers: Vec<Layer>,
+    body: Body,
 }
 
-/// Ops that run one after the other. They may read any value of the bodies
-/// around theirs.
+/// Ops that run one after the other.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Body {
     /// First to last.
     pub order: Vec<OpId>,
-    /// What it is given each time it runs.
     pub inputs: Vec<ValueId>,
     pub results: Vec<Arg>,
-}
-
-/// The kernel that a loop nest came from, or an op of the model that is none.
-#[derive(Clone, Debug, Default, PartialEq, FromPyObject)]
-pub struct Layer {
-    pub name: String,
-    /// The PyTorch op the kernel is built around. None for the fold of a cache,
-    /// several ops under a name of its own.
-    pub main_op: Option<String>,
-    /// Kernels with one nest have the same number.
-    pub group: Option<usize>,
-    /// Tells equal kernels of all programs, as twelve digits.
-    pub key: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,10 +48,6 @@ pub struct Op {
     pub of: Option<OpId>,
     /// The share of a sparse operand's elements that are not zero.
     pub outlier_rate: f64,
-    /// Whether the graph's metadata tells that this is a cast between floats.
-    pub float_cast: bool,
-    /// None in a loop, a pass or a nest's branch: the op around it tells.
-    pub layer: Option<LayerId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,20 +59,6 @@ pub struct Value {
     /// The dtype it has in memory: another one when the value is quantized.
     pub stored_as: Dtype,
     pub source: Source,
-    pub memory: Memory,
-}
-
-/// Where a value lies once the program has loop nests.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Memory {
-    Dram,
-    Chip,
-    /// An index or a condition the CPU computes; it has no shape.
-    Number,
-    /// Without an address: a table a unit is set up with, what one op of a pass
-    /// gives another, a tensor of one element that the CPU keeps.
-    #[default]
-    Unplaced,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,35 +67,18 @@ pub enum Source {
     Input,
     /// Another read of an earlier input, with a tile of its own.
     SecondRead(ValueId),
+    /// So many elements of an earlier input along a dim, from `start` on. Its load
+    /// names the whole input.
+    Run {
+        of: ValueId,
+        dim: usize,
+        start: i64,
+    },
     /// Computed from no input. `entries` holds the contents of a code table
     /// the planner looks into, and is empty for every other constant.
     Constant {
         entries: Vec<f64>,
     },
-    /// A tensor the module stores.
-    Weight {
-        path: String,
-        /// It is a buffer of the KV cache.
-        cache: bool,
-        /// The element of one that holds one and is no table, else None.
-        element: Arg,
-        /// The number its elements count up from one by one, when the op that
-        /// made it says so.
-        counts_from: Option<i64>,
-        /// What one holds that a nest brings along, which the module does not
-        /// store.
-        brought: Option<Contents>,
-    },
-}
-
-/// Every element is `fill`, but in the tiles of a causal mask those of the keys
-/// a row sees are zero.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Contents {
-    pub fill: f64,
-    /// Of a causal mask: how many more keys each tile sees than the one before.
-    /// The last row of the first one sees that many.
-    pub more_keys: Option<i64>,
 }
 
 /// A dtype's name and width. Held inline: values are compared by dtype in the
@@ -270,57 +207,6 @@ pub enum OpKind {
     Conv(Conv),
     SparseProduct,
     Attention,
-    /// A group of ops with its plan, until its loop nest stands in its place.
-    /// Its arguments are what it reads, in the order of the kernel's inputs.
-    Kernel(Box<Planned>),
-    /// The same for a flash attention: the kernel, which has the moves of its
-    /// operands too, and the plan.
-    AttentionKernel(Box<Program>, Box<PlannedAttention>),
-    /// Memory for a tensor: with slots, for that many tiles in turn.
-    Buffer {
-        slots: i64,
-        bank: Option<Bank>,
-        /// Elements behind each tile that a unit writes over.
-        spare: i64,
-    },
-    /// A part of a buffer. Its starts are arguments, constant or computed;
-    /// `dropped` are the dims of one element it leaves out.
-    Window {
-        sizes: Vec<i64>,
-        steps: Vec<i64>,
-        dropped: Vec<usize>,
-    },
-    /// Copies a block of DRAM into a tile.
-    Load(Copy),
-    /// Copies a tile into a block of DRAM.
-    Store(Copy),
-    /// Has the op that computes its first argument write it into the second.
-    Insert,
-    Pass(Box<Pass>),
-    /// Its arguments are what it carries from step to step, the index first.
-    Loop {
-        body: BodyId,
-        start: i64,
-        end: i64,
-        step: i64,
-    },
-    Branch {
-        yes: BodyId,
-        no: BodyId,
-    },
-    /// Arithmetic of the CPU on numbers.
-    Number(Arithmetic),
-    /// A step number into one index per loop, the last one fastest.
-    Unravel {
-        lengths: Vec<i64>,
-    },
-    /// The one element of a tensor as a number.
-    ReadNumber,
-    /// The CPU runs it on whole tensors.
-    Host {
-        /// It does arithmetic, and not only moves elements.
-        computes: bool,
-    },
     /// No rule plans it.
     Other,
 }
@@ -343,79 +229,6 @@ pub struct Planned {
 pub struct PlannedAttention {
     pub request: Attention,
     pub plan: AttentionPlan,
-}
-
-/// The buffers of one layer that share a bank group, each at its place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Bank {
-    pub group: i64,
-    pub place: i64,
-}
-
-/// What a copy does besides moving a block.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Copy {
-    /// The dim of the DRAM tensor that each dim of the tile is; empty when
-    /// they are the same.
-    pub order: Vec<usize>,
-    /// How far the tile starts ahead of the tensor along each dim, and what
-    /// fills it there.
-    pub pad: Vec<i64>,
-    pub fill: f64,
-    /// The elements moved along each dim, when they can be fewer than the
-    /// tile's.
-    pub count: Vec<Arg>,
-    /// The share of a sparse tensor's entries that are there.
-    pub filled: Option<f64>,
-}
-
-/// One dispatch: the ops its units run on a tile. The results of its body are
-/// its own.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Pass {
-    /// What it is called in the IR.
-    pub name: String,
-    pub body: BodyId,
-    pub units: Units,
-    pub price: Price,
-    pub cut: Option<Cut>,
-    /// The most slots a buffer of the kernel has.
-    pub slots: i64,
-    /// The memory its units use for themselves, by the name of its argument.
-    pub scratch: Vec<(String, ValueId)>,
-}
-
-/// How a unit runs its tile, for the runtime.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Cut {
-    /// The place in the order and the blocks of each loop of the array (FX, FY,
-    /// OX, OY, OC, IC, ON), at each level (`plan::Mapping`).
-    Mapped {
-        orders: Vec<[i64; 4]>,
-        blocks: Vec<[i64; 4]>,
-    },
-    /// The elements of a tile and the steps, by loop.
-    Grid { tile: Vec<i64>, grid: Vec<i64> },
-}
-
-/// An operator on numbers, as Python computes it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Arithmetic {
-    Add,
-    Sub,
-    Mul,
-    FloorDiv,
-    Mod,
-    Equal,
-    NotEqual,
-    Less,
-    LessOrEqual,
-    Greater,
-    GreaterOrEqual,
-    And,
-    Or,
-    /// The second argument if the first holds, else the third.
-    Select,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -479,33 +292,29 @@ pub struct Window {
 #[derive(Clone, Debug)]
 pub struct Kernel {
     pub name: String,
-    /// Its inputs are all it reads, in the order the kernel takes them.
-    pub body: Body,
+    pub program: Program,
     pub sparse_source: Option<SparseSource>,
     pub sparse_reader: Option<SparseReader>,
 }
 
 impl Kernel {
-    /// Reads the kernel `extract_kernel` (`adapter.py`) took from a graph, as
-    /// all of a program of its own.
-    pub fn from_fx(kernel: &Bound<'_, PyAny>) -> Result<(Program, Self), Refusal> {
+    /// Reads the kernel `extract_kernel` (`adapter.py`) took from a graph.
+    pub fn from_fx(kernel: &Bound<'_, PyAny>) -> Result<Self, Refusal> {
         let fx: FxKernel = kernel
             .extract()
             .map_err(|e| Refusal::invalid(format!("kernel: {e}")))?;
-        let program = Program::from_fx(&fx.program)?;
         let source = |(rows, reduction, entries)| SparseSource {
             rows,
             reduction,
             entries,
         };
         let reader = |(slices, row_blocks)| SparseReader { slices, row_blocks };
-        let kernel = Self {
+        Ok(Self {
             name: fx.name,
-            body: program.main().clone(),
+            program: Program::read(fx.program)?,
             sparse_source: fx.producer.map(source),
             sparse_reader: fx.consumer.map(reader),
-        };
-        Ok((program, kernel))
+        })
     }
 }
 
@@ -541,9 +350,6 @@ pub const TABLE_ARGUMENTS: [&str; 8] = [
 /// The arguments of `quantize_mx` whose None PyTorch does not take for the
 /// schema's: it keeps them.
 const WITHOUT_DEFAULT: [&str; 2] = ["scale_qmap", "output_code"];
-
-/// The arguments that name a table of another dtype's codes.
-pub const CODE_TABLES: [&str; 4] = ["qmap", "input_qmap", "output_qmap", "scale_qmap"];
 
 const ACTIVATIONS: [&str; 17] = [
     "gelu",
@@ -631,23 +437,30 @@ const ELEMENTWISE: [&str; 51] = [
 ];
 
 impl Program {
-    /// Reads a graph with its kernels planned (`extract_program`), or the graph
-    /// of one kernel (`extract_kernel`, `adapter.py`).
-    pub fn from_fx(graph: &Bound<'_, PyAny>) -> Result<Self, Refusal> {
-        let fx: FxProgram = graph
-            .extract()
-            .map_err(|e| Refusal::invalid(format!("graph: {e}")))?;
+    fn read(fx: FxProgram) -> Result<Self, Refusal> {
         let mut program = Self {
             ops: vec![],
             values: fx.values.into_iter().map(Value::from).collect(),
-            bodies: vec![Body::default(); fx.bodies.len()],
-            layers: fx.layers,
+            body: Body {
+                order: vec![],
+                inputs: fx.inputs,
+                results: fx.results,
+            },
         };
-        let mut bodies: Vec<_> = fx.bodies.into_iter().map(Some).collect();
-        // By value: it stands for itself, or its op has been read.
-        let stored = |value: &Value| matches!(value.source, Source::Weight { .. });
-        let mut made: Vec<_> = program.values.iter().map(stored).collect();
-        program.read_body(0, &mut bodies, &mut made)?;
+        // By value: it is given, or its op has been read.
+        let mut made = vec![false; program.values.len()];
+        for &input in &program.body.inputs {
+            *made.get_mut(input).ok_or_else(|| unknown(input))? = true;
+        }
+        for op in fx.ops {
+            for v in program.append(op, &made)? {
+                made[v] = true;
+            }
+        }
+        let mut results = program.body.results.iter().filter_map(Arg::id);
+        if let Some(v) = results.find(|&v| made.get(v) != Some(&true)) {
+            return Err(unknown(v));
+        }
         if let Some(v) = made.iter().position(|&made| !made) {
             return Err(Refusal::invalid(format!(
                 "no op makes {}",
@@ -657,51 +470,9 @@ impl Program {
         Ok(program)
     }
 
-    /// Reads the ops of a body and, behind each op, those of the bodies it
-    /// runs, so that ops are numbered in the order they run.
-    fn read_body(
-        &mut self,
-        id: BodyId,
-        bodies: &mut Vec<Option<FxBody<'_>>>,
-        made: &mut Vec<bool>,
-    ) -> Result<(), Refusal> {
-        let fx = bodies.get_mut(id).and_then(Option::take);
-        let fx = fx.ok_or_else(|| Refusal::invalid(format!("no op runs body {id} alone")))?;
-        for &input in &fx.inputs {
-            *made.get_mut(input).ok_or_else(|| unknown(input))? = true;
-        }
-        self.bodies[id].inputs = fx.inputs;
-        for op in fx.ops {
-            let runs = op.bodies.clone();
-            let name = op.name.clone();
-            let results = self.append(id, op, made)?;
-            for body in runs {
-                self.read_body(body, bodies, made)
-                    .map_err(|e| e.under(&name))?;
-            }
-            for v in results {
-                made[v] = true;
-            }
-        }
-        let results = fx.results.iter().flat_map(|arg| {
-            let one = std::iter::once(arg).chain(arg.items());
-            one.filter_map(Arg::id)
-        });
-        if let Some(v) = results.into_iter().find(|&v| made.get(v) != Some(&true)) {
-            return Err(unknown(v));
-        }
-        self.bodies[id].results = fx.results;
-        Ok(())
-    }
-
-    /// Adds an op behind the last one of a body, once everything it reads is
-    /// `made`. Returns its results.
-    fn append(
-        &mut self,
-        body: BodyId,
-        fx: FxOp<'_>,
-        made: &[bool],
-    ) -> Result<Vec<ValueId>, Refusal> {
+    /// Adds an op behind the last one, once everything it reads is `made`.
+    /// Returns its results.
+    fn append(&mut self, fx: FxOp, made: &[bool]) -> Result<Vec<ValueId>, Refusal> {
         let args = Args {
             positional: fx.positional.min(fx.args.len()),
             given: fx.args,
@@ -721,27 +492,13 @@ impl Program {
                 fx.name
             ))
         })?;
-        let kind = match (fx.plan, &*fx.bodies) {
-            (Some(FxPlan::Kernel(plan)), []) => OpKind::Kernel(Box::new(plan)),
-            (Some(FxPlan::Attention(plan, kernel)), []) => {
-                let (kernel, _) = Kernel::from_fx(&kernel)?;
-                OpKind::AttentionKernel(Box::new(kernel), Box::new(plan))
-            }
-            (None, &[yes, no]) => OpKind::Branch { yes, no },
-            (None, []) => ArgumentReader {
-                op: &fx.name,
-                target: &fx.target,
-                args: &args,
-                values: &self.values,
-            }
-            .kind()?,
-            _ => {
-                return Err(Refusal::invalid(format!(
-                    "{} has no bodies that fit it",
-                    fx.name
-                )))
-            }
-        };
+        let kind = ArgumentReader {
+            op: &fx.name,
+            target: &fx.target,
+            args: &args,
+            values: &self.values,
+        }
+        .kind()?;
         let id = self.next_op();
         for &v in &results {
             if made.get(v) != Some(&false) || self.maker(v).is_some() {
@@ -760,398 +517,29 @@ impl Program {
             name: fx.name,
             of: Some(id),
             outlier_rate: fx.outlier_rate,
-            float_cast: fx.float_cast,
-            layer: fx.layer,
         });
-        let on_host = fx.computes.filter(|_| !self.is_alias(id));
-        let kind = &mut self[id].kind;
-        if let (Some(computes), true) = (on_host, *kind != OpKind::ReadNumber) {
-            *kind = OpKind::Host { computes };
-        }
-        self.bodies[body].order.push(id);
+        self.body.order.push(id);
         Ok(results)
     }
-}
 
-impl Program {
     pub fn main(&self) -> &Body {
-        &self.bodies[0]
+        &self.body
     }
     pub fn main_mut(&mut self) -> &mut Body {
-        &mut self.bodies[0]
-    }
-
-    /// A copy of a body without the rest of the program, its ops numbered from
-    /// the first.
-    pub fn alone(&self, body: &Body) -> Result<Self, Refusal> {
-        let made = body.order.iter().flat_map(|&op| &self[op].results);
-        let mut kept: Vec<ValueId> = body.inputs.iter().chain(made).copied().collect();
-        kept.sort_unstable();
-        let read = body.order.iter().flat_map(|&op| self[op].operands());
-        let mut named = read.chain(body.results.iter().filter_map(Arg::id));
-        if let Some(v) = named.find(|v| kept.binary_search(v).is_err()) {
-            return Err(unknown(v));
-        }
-        let new = |v: ValueId| kept.partition_point(|&other| other < v);
-        let all = |ids: &[ValueId]| ids.iter().map(|&v| new(v)).collect::<Vec<_>>();
-        let mut values: Vec<_> = kept.iter().map(|&v| self.values[v].clone()).collect();
-        for &input in &body.inputs {
-            let source = &mut values[new(input)].source;
-            *source = match std::mem::replace(source, Source::Input) {
-                Source::Op(_) => Source::Input,
-                Source::SecondRead(first) => Source::SecondRead(new(first)),
-                other => other,
-            };
-        }
-        let ops = body.order.iter().zip(0..).map(|(&old, place)| {
-            let mut op = self[old].clone();
-            op.results = all(&op.results);
-            op.args.rename(new);
-            op.of = Some(OpId(place));
-            op
-        });
-        let ops: Vec<_> = ops.collect();
-        let order: Vec<_> = (0..ops.len() as u32).map(OpId).collect();
-        for (&id, op) in order.iter().zip(&ops) {
-            for &result in &op.results {
-                values[result].source = Source::Op(id);
-            }
-        }
-        let mut results = body.results.clone();
-        for result in &mut results {
-            if let Arg::Value(v) = result {
-                *v = new(*v);
-            }
-        }
-        let inputs = all(&body.inputs);
-        Ok(Self {
-            ops,
-            values,
-            bodies: vec![Body {
-                order,
-                inputs,
-                results,
-            }],
-            layers: vec![],
-        })
-    }
-
-    /// Every op with the body it is in, in the order they run.
-    pub fn run_order(&self) -> Vec<(BodyId, OpId)> {
-        let mut order = Vec::with_capacity(self.ops.len());
-        self.add_run_order(0, &mut order);
-        order
-    }
-    fn add_run_order(&self, body: BodyId, order: &mut Vec<(BodyId, OpId)>) {
-        for &op in &self.bodies[body].order {
-            order.push((body, op));
-            for inner in self[op].bodies() {
-                self.add_run_order(inner, order);
-            }
-        }
-    }
-
-    /// The program's own ops with its inputs and weights where the model has
-    /// them: ahead of the first reader and of every value behind.
-    pub fn steps(&self) -> Vec<Step> {
-        let inner: HashSet<_> = self.bodies[1..].iter().flat_map(|b| &b.inputs).collect();
-        let given = |v: &ValueId| self.maker(*v).is_none() && !inner.contains(v);
-        let mut given = (0..self.values.len()).filter(given).peekable();
-        let mut steps = vec![];
-        for &op in &self.main().order {
-            let last = self.reads(op).into_iter().chain(self.last_made(op)).max();
-            while let Some(v) = given.next_if(|&v| Some(v) <= last) {
-                steps.push(Step::Given(v));
-            }
-            steps.push(Step::Op(op));
-        }
-        steps.extend(given.map(Step::Given));
-        steps
-    }
-
-    /// The last value an op makes, in the bodies it runs too.
-    fn last_made(&self, op: OpId) -> Option<ValueId> {
-        let op = &self[op];
-        let inner = op.bodies().map(|body| &self.bodies[body]).flat_map(|body| {
-            let made = body.order.iter().filter_map(|&op| self.last_made(op));
-            made.chain(body.inputs.iter().copied())
-        });
-        inner.chain(op.results.iter().copied()).max()
-    }
-
-    /// Numbers ops and values anew, in the order of these steps, and drops
-    /// those the program has no more. A body that no op runs may list ops of
-    /// the others.
-    pub fn renumber(&mut self, steps: &[Step]) {
-        let mut run = Numbering::default();
-        for step in steps {
-            match *step {
-                Step::Given(v) => run.values.push(v),
-                Step::Op(op) => {
-                    run.main.push(op);
-                    run.add(self, op);
-                }
-            }
-        }
-        let mut new = vec![ValueId::MAX; self.values.len()];
-        for (id, &v) in run.values.iter().enumerate() {
-            new[v] = id;
-        }
-        let new = |v: ValueId| new[v];
-        let mut ops: Vec<_> = std::mem::take(&mut self.ops)
-            .into_iter()
-            .map(Some)
-            .collect();
-        let mut values: Vec<_> = std::mem::take(&mut self.values)
-            .into_iter()
-            .map(Some)
-            .collect();
-        self.values = run
-            .values
-            .iter()
-            .filter_map(|&v| values[v].take())
-            .collect();
-        self.bodies[0].order = run.main;
-        let mut places = vec![None; ops.len()];
-        for old in run.ops {
-            let Some(mut op) = ops[old.index()].take() else {
-                continue;
-            };
-            let id = self.next_op();
-            places[old.index()] = Some(id);
-            op.rename(new);
-            op.of = Some(id);
-            for result in &mut op.results {
-                *result = new(*result);
-                self.values[*result].source = Source::Op(id);
-            }
-            self.ops.push(op);
-        }
-        for body in &mut self.bodies {
-            let order = body.order.iter();
-            body.order = order.filter_map(|op| places[op.index()]).collect();
-            body.inputs.iter_mut().for_each(|v| *v = new(*v));
-            body.results.iter_mut().for_each(|arg| arg.rename(&new));
-        }
-    }
-
-    /// By value: how many ops and bodies name it.
-    pub fn reader_counts(&self) -> Vec<usize> {
-        let mut counts = vec![0; self.values.len()];
-        let mut count = |read: IndexSet<ValueId>| read.into_iter().for_each(|v| counts[v] += 1);
-        for body in &self.bodies {
-            for &op in &body.order {
-                count(self[op].operands().collect());
-            }
-            count(body.results.iter().filter_map(Arg::id).collect());
-        }
-        counts
+        &mut self.body
     }
 
     /// By value: every step reads it whole, a table of a unit or a value of one
     /// element. It is configured, not copied.
     pub fn read_whole(&self) -> Vec<bool> {
         let mut whole: Vec<_> = self.values.iter().map(|v| v.elements() == 1).collect();
-        for &op in self.bodies.iter().flat_map(|body| &body.order) {
+        for &op in &self.body.order {
             for (name, value) in self[op].args.values() {
                 whole[value] |= TABLE_ARGUMENTS.contains(&name);
             }
         }
         whole
     }
-
-    /// The values an op reads from around it, in the order it first reads them:
-    /// its arguments, a pass's own memory, and what the bodies it runs read.
-    pub fn reads(&self, op: OpId) -> IndexSet<ValueId> {
-        let mut reads = IndexSet::new();
-        self.add_reads(op, &mut HashSet::new(), &mut reads);
-        reads
-    }
-    fn add_reads(&self, id: OpId, made: &mut HashSet<ValueId>, reads: &mut IndexSet<ValueId>) {
-        let op = &self[id];
-        reads.extend(op.reads().filter(|v| !made.contains(v)));
-        for body in op.bodies().map(|body| &self.bodies[body]) {
-            made.extend(&body.inputs);
-            for &inner in &body.order {
-                self.add_reads(inner, made, reads);
-            }
-            let results = body.results.iter().filter_map(Arg::id);
-            reads.extend(results.filter(|v| !made.contains(v)));
-        }
-        made.extend(&op.results);
-    }
-
-    /// The value whose memory this one lies in: what a window or an alias is made
-    /// from, or what an op writes in place.
-    pub fn lies_in(&self, value: ValueId) -> Option<ValueId> {
-        let maker = self.maker(value)?;
-        let op = &self[maker];
-        let window = matches!(op.kind, OpKind::Window { .. });
-        if window || self.is_alias(maker) {
-            return op.operands().next();
-        }
-        op.written_in_place()
-    }
-
-    /// How a value lies in the buffer, input or weight it is a part of.
-    pub fn view(&self, value: ValueId) -> Result<View, String> {
-        let shape = self.shape(value);
-        let Some(source) = self.lies_in(value) else {
-            return Ok(View {
-                starts: vec![],
-                strides: strides(shape),
-            });
-        };
-        let mut view = self.view(source)?;
-        let from = self.shape(source);
-        let op = self.maker(value).map(|op| &self[op]);
-        if let Some(OpKind::Window { steps, dropped, .. }) = op.map(|op| &op.kind) {
-            let starts = op.map_or(&[][..], |op| op.args.get("offsets").items());
-            let strides = std::mem::take(&mut view.strides);
-            view.starts
-                .extend(starts.iter().cloned().zip(strides.iter().copied()));
-            let kept = (0..strides.len()).filter(|dim| !dropped.contains(dim));
-            view.strides = kept.map(|dim| strides[dim] * steps[dim]).collect();
-        } else if from != shape {
-            let long = |n: &&i64| **n != 1;
-            if from.iter().filter(long).eq(shape.iter().filter(long)) {
-                // Dims of one element come and go.
-                let old = std::mem::take(&mut view.strides);
-                let mut kept = old.iter().zip(from).filter(|(_, &n)| n != 1);
-                let stride = |&n: &i64| match n {
-                    1 => 0,
-                    _ => kept.next().map_or(0, |(&stride, _)| stride),
-                };
-                view.strides = shape.iter().map(stride).collect();
-            } else {
-                let dense = strides(from);
-                let mut dims = from.iter().zip(&view.strides).zip(dense);
-                if dims.any(|((&n, &stride), dense)| n != 1 && stride != dense) {
-                    let name = &self.values[value].name;
-                    return Err(format!("{name} reshapes a non-contiguous view"));
-                }
-                view.strides = strides(shape);
-            }
-        }
-        Ok(view)
-    }
-
-    /// The ops of a pass that a unit runs.
-    pub fn prims(&self, body: BodyId) -> impl Iterator<Item = OpId> + '_ {
-        let order = self.bodies[body].order.iter().copied();
-        order.filter(|&op| !self.is_alias(op))
-    }
-
-    /// The kernel whose nest an op is in; None for an op of the model, which is
-    /// a layer by itself.
-    pub fn nest_of(&self, op: OpId) -> Option<LayerId> {
-        let layer = self[op].layer;
-        layer.filter(|&layer| self.layers[layer].group.is_some())
-    }
-
-    /// The op that gives a dispatch its name; none for a group of ops without
-    /// memory of its own.
-    pub fn dispatched(&self, pass: &Pass) -> Option<OpId> {
-        let mut ops = self.prims(pass.body);
-        let first = ops.next()?;
-        (ops.next().is_none() || !pass.scratch.is_empty()).then_some(first)
-    }
-
-    /// Whether a pass runs several ops as one.
-    pub fn is_group(&self, pass: &Pass) -> bool {
-        self.bodies[pass.body].order.len() > 1
-    }
-
-    /// Whether the CPU computes the op's one element from tensors of one element.
-    pub fn is_scalar_work(&self, id: OpId) -> bool {
-        let op = &self[id];
-        let of_model = matches!(op.target.split('.').next(), Some("aten" | "quantized_ops"));
-        let one = |v: ValueId| {
-            let value = &self.values[v];
-            value.memory == Memory::Number || value.elements() == 1
-        };
-        let mut results = op.results.iter();
-        of_model
-            && !op.results.is_empty()
-            && results.all(|&v| self.values[v].memory != Memory::Number && one(v))
-            && op.operands().all(one)
-            && !self.is_alias(id)
-            && op.written_in_place().is_none()
-    }
-
-    /// Whether an op only gives its operand another name or shape: its result
-    /// lies where the operand does.
-    pub fn is_alias(&self, op: OpId) -> bool {
-        let op = &self[op];
-        let (Some(source), Some(&result)) = (op.operands().next(), op.results.first()) else {
-            return false;
-        };
-        let (source, result) = (&self.values[source], &self.values[result]);
-        match &op.kind {
-            OpKind::View | OpKind::AsStrided => true,
-            OpKind::Clone { contiguous } => *contiguous,
-            OpKind::Select { dim } => source.shape[*dim] == 1,
-            OpKind::Permute { order } => {
-                let moved = order.iter().filter(|&&dim| source.shape[dim] != 1);
-                moved.is_sorted()
-            }
-            OpKind::Slice { start, step, .. } => {
-                (*start, *step) == (0, 1) && result.shape == source.shape
-            }
-            OpKind::Expand => result.shape == source.shape,
-            OpKind::Pad { before, after, .. } => before.iter().chain(after).all(|&n| n == 0),
-            OpKind::Cat { .. } => op.operands().count() == 1,
-            OpKind::Cast => result.computed_as == source.computed_as,
-            _ => false,
-        }
-    }
-}
-
-/// An op of the program's own body, or an input or a weight between them.
-#[derive(Clone, Copy, Debug)]
-pub enum Step {
-    Given(ValueId),
-    Op(OpId),
-}
-
-/// The ops, each with its body, and the values of a program in the order they
-/// get their numbers.
-#[derive(Default)]
-struct Numbering {
-    /// The ops of the program's own body.
-    main: Vec<OpId>,
-    ops: Vec<OpId>,
-    values: Vec<ValueId>,
-}
-impl Numbering {
-    fn add(&mut self, program: &Program, op: OpId) {
-        self.ops.push(op);
-        for inner in program[op].bodies() {
-            self.values.extend(&program.bodies[inner].inputs);
-            for &op in &program.bodies[inner].order {
-                self.add(program, op);
-            }
-        }
-        self.values.extend(&program[op].results);
-    }
-}
-
-/// How a part of a buffer lies in it, counted in elements.
-#[derive(Clone, Debug, Default)]
-pub struct View {
-    /// The starts of the windows, each with what one of it moves by.
-    pub starts: Vec<(Arg, i64)>,
-    /// How far apart neighbors along each dim are.
-    pub strides: Vec<i64>,
-}
-
-/// The strides of a dense tensor.
-fn strides(shape: &[i64]) -> Vec<i64> {
-    let mut strides = vec![1; shape.len()];
-    for dim in (1..shape.len()).rev() {
-        strides[dim - 1] = strides[dim] * shape[dim];
-    }
-    strides
 }
 
 /// How the planner changes a private copy of a kernel. Ids stay; an op that
@@ -1186,17 +574,6 @@ impl Program {
     /// The id of the next op put in.
     pub fn next_op(&self) -> OpId {
         OpId(self.ops.len() as u32)
-    }
-    /// What an op does to the tensors it reads, also when the CPU runs it.
-    pub fn kind(&self, op: OpId) -> Result<OpKind, Refusal> {
-        let op = &self[op];
-        ArgumentReader {
-            op: &op.name,
-            target: &op.target,
-            args: &op.args,
-            values: &self.values,
-        }
-        .kind()
     }
     /// Puts an op that makes `made` at this place of the order.
     pub fn insert(&mut self, place: usize, op: Op, made: Vec<Value>) -> OpId {
@@ -1333,7 +710,7 @@ impl Value {
 }
 
 impl Op {
-    /// An op that no layer has yet and nothing names.
+    /// An op that nothing names yet.
     pub fn new(kind: OpKind, target: &str, args: Args) -> Self {
         Self {
             kind,
@@ -1343,55 +720,10 @@ impl Op {
             name: String::new(),
             of: None,
             outlier_rate: 0.,
-            float_cast: false,
-            layer: None,
-        }
-    }
-    /// What it reads itself: its arguments, and a pass its own memory.
-    pub fn reads(&self) -> impl Iterator<Item = ValueId> + '_ {
-        let scratch = match &self.kind {
-            OpKind::Pass(pass) => &pass.scratch[..],
-            _ => &[],
-        };
-        self.operands().chain(scratch.iter().map(|(_, v)| *v))
-    }
-    /// Names other values in place of those it reads.
-    pub fn rename(&mut self, new: impl Fn(ValueId) -> ValueId) {
-        self.args.rename(&new);
-        match &mut self.kind {
-            OpKind::Load(copy) | OpKind::Store(copy) => {
-                copy.count.iter_mut().for_each(|arg| arg.rename(&new));
-            }
-            OpKind::Pass(pass) => pass.scratch.iter_mut().for_each(|(_, v)| *v = new(*v)),
-            _ => {}
         }
     }
     pub fn operands(&self) -> impl Iterator<Item = ValueId> + '_ {
         self.args.values().map(|(_, value)| value)
-    }
-    /// The bodies it runs.
-    pub fn bodies(&self) -> impl Iterator<Item = BodyId> {
-        let bodies = match &self.kind {
-            OpKind::Loop { body, .. } => [Some(*body), None],
-            OpKind::Pass(pass) => [Some(pass.body), None],
-            OpKind::Branch { yes, no } => [Some(*yes), Some(*no)],
-            _ => [None, None],
-        };
-        bodies.into_iter().flatten()
-    }
-    /// The value it writes into and gives back, for one that has no memory of
-    /// its own.
-    pub fn written_in_place(&self) -> Option<ValueId> {
-        let writes = matches!(self.symbol(), "copy_" | "index_put_");
-        self.operands().next().filter(|_| writes)
-    }
-    /// Its name without the overload, as `aten::linear`.
-    pub fn schema_name(&self) -> String {
-        let mut parts = self.target.split('.');
-        match (parts.next(), parts.next()) {
-            (Some(space), Some(name)) => format!("{space}::{name}"),
-            _ => self.target.clone(),
-        }
     }
     /// Its name without namespace and overload, as the refusals write it.
     pub fn symbol(&self) -> &str {
@@ -1445,20 +777,12 @@ impl Args {
         }
         args
     }
-    /// Adds an argument by name.
-    pub fn push_named(&mut self, name: &str, arg: Arg) {
-        self.given.push((name.to_owned(), arg));
-    }
     /// Takes an argument out.
     pub fn remove(&mut self, name: &str) {
         if let Some(place) = self.given.iter().position(|(n, _)| n == name) {
             self.given.remove(place);
             self.positional -= usize::from(place < self.positional);
         }
-    }
-    /// Tells what the schema has for an argument that is not given.
-    pub fn push_default(&mut self, name: &str, arg: Arg) {
-        self.defaults.push((name.to_owned(), arg));
     }
     /// Puts an argument in place of every value the op reads, in order.
     pub fn replace_values(&mut self, mut next: impl FnMut() -> Arg) {
@@ -1502,20 +826,16 @@ impl Args {
             .find(|(n, _)| n == name)
             .map_or(&Arg::None, |(_, arg)| arg)
     }
+    /// What the schema has for an argument.
+    pub fn schema_default(&self, name: &str) -> &Arg {
+        let own = self.defaults.iter().find(|(n, _)| n == name);
+        own.map_or(&Arg::None, |(_, arg)| arg)
+    }
     pub fn by_place(&self) -> &[(String, Arg)] {
         &self.given[..self.positional]
     }
     pub fn by_name(&self) -> &[(String, Arg)] {
         &self.given[self.positional..]
-    }
-    pub fn given(&self) -> &[(String, Arg)] {
-        &self.given
-    }
-    /// All arguments, those not given with the schema's default.
-    pub fn all(&self) -> impl Iterator<Item = &(String, Arg)> {
-        let is_given = |name: &String| self.given.iter().any(|(n, _)| n == name);
-        let left_out = self.defaults.iter().filter(move |(n, _)| !is_given(n));
-        self.given.iter().chain(left_out)
     }
     /// Every value named, in order, with the argument that names it.
     pub fn values(&self) -> impl Iterator<Item = (&str, ValueId)> {
@@ -1528,9 +848,6 @@ impl Args {
 }
 
 impl OpKind {
-    pub fn is_product(&self) -> bool {
-        matches!(self, Self::Gemm(_) | Self::Conv(_))
-    }
     /// It does arithmetic, and not only moves elements.
     pub fn computes(&self) -> bool {
         !matches!(
@@ -1655,44 +972,6 @@ fn from_front(dim: i64, rank: usize) -> Option<usize> {
     usize::try_from(dim).ok().filter(|&d| d < rank)
 }
 
-/// The units of a dispatch, as its builder names them.
-impl Arithmetic {
-    /// The function of Python or PyTorch that computes each.
-    const FUNCTIONS: [(&str, Self); 14] = [
-        ("add", Self::Add),
-        ("sub", Self::Sub),
-        ("mul", Self::Mul),
-        ("floordiv", Self::FloorDiv),
-        ("mod", Self::Mod),
-        ("eq", Self::Equal),
-        ("ne", Self::NotEqual),
-        ("lt", Self::Less),
-        ("le", Self::LessOrEqual),
-        ("gt", Self::Greater),
-        ("ge", Self::GreaterOrEqual),
-        ("and_", Self::And),
-        ("or_", Self::Or),
-        ("sym_ite", Self::Select),
-    ];
-
-    pub fn named(function: &str) -> Option<Self> {
-        let mut all = Self::FUNCTIONS.iter();
-        all.find(|(name, _)| *name == function).map(|(_, how)| *how)
-    }
-    pub fn function(self) -> &'static str {
-        let mut all = Self::FUNCTIONS.iter();
-        all.find(|(_, how)| *how == self)
-            .map_or("", |(name, _)| name)
-    }
-    /// Whether it gives true or false.
-    pub fn is_condition(self) -> bool {
-        !matches!(
-            self,
-            Self::Add | Self::Sub | Self::Mul | Self::FloorDiv | Self::Mod | Self::Select
-        )
-    }
-}
-
 /// An op's arguments with the schema's defaults, read into its kind.
 struct ArgumentReader<'a> {
     op: &'a str,
@@ -1708,11 +987,6 @@ impl ArgumentReader<'_> {
         let first = self.first_shape();
         let rank = first.len();
         Ok(match name {
-            _ if space == "voyager" => self.memory_op(name)?,
-            "" => OpKind::Number(Arithmetic::named(self.target).ok_or_else(|| {
-                Refusal::unbuilt(format!("{}: arithmetic by {}", self.op, self.target))
-            })?),
-            "_local_scalar_dense" => OpKind::ReadNumber,
             "view" | "reshape" | "squeeze" | "unsqueeze" | "alias" | "lift_fresh_copy" => {
                 OpKind::View
             }
@@ -1809,44 +1083,6 @@ impl ArgumentReader<'_> {
             },
             _ if ELEMENTWISE.contains(&name) => OpKind::Elementwise,
             _ => OpKind::Other,
-        })
-    }
-
-    /// The ops of a loop nest that hold, name and move tiles.
-    fn memory_op(&self, name: &str) -> Result<OpKind, Refusal> {
-        let copy = || {
-            let order = self.ints("permutation")?;
-            Ok(Copy {
-                order: order.into_iter().map(|dim| dim as usize).collect(),
-                pad: self.ints("padding")?,
-                fill: self.number("value", 0.)?,
-                count: self.args.get("count").items().to_vec(),
-                filled: None,
-            })
-        };
-        Ok(match name {
-            "alloc" => OpKind::Buffer {
-                slots: self.int("num_slots", 0)?,
-                bank: None,
-                spare: 0,
-            },
-            "subview" => OpKind::Window {
-                sizes: self.ints("sizes")?,
-                steps: self.ints("strides")?,
-                dropped: self.dims("squeeze_dim", self.first_shape().len())?,
-            },
-            "async_load" => OpKind::Load(copy()?),
-            "async_store" => OpKind::Store(copy()?),
-            "insert" => OpKind::Insert,
-            "delinearize_index" => OpKind::Unravel {
-                lengths: self.ints("basis")?,
-            },
-            _ => {
-                return Err(Refusal::unbuilt(format!(
-                    "{}: {} in a loop nest",
-                    self.op, self.target
-                )))
-            }
         })
     }
 
@@ -2135,27 +1371,19 @@ impl Attention {
     }
 }
 
-/// A graph as `extract_program` (`adapter.py`) hands it over.
-#[derive(FromPyObject)]
-struct FxProgram<'py> {
-    values: Vec<FxValue>,
-    bodies: Vec<FxBody<'py>>,
-    #[pyo3(default)]
-    layers: Vec<Layer>,
-}
-
 /// A kernel as `extract_kernel` (`adapter.py`) hands it over.
 #[derive(FromPyObject)]
-struct FxKernel<'py> {
+struct FxKernel {
     name: String,
-    program: Bound<'py, PyAny>,
+    program: FxProgram,
     producer: Option<(i64, i64, i64)>,
     consumer: Option<(i64, i64)>,
 }
 
 #[derive(FromPyObject)]
-struct FxBody<'py> {
-    ops: Vec<FxOp<'py>>,
+struct FxProgram {
+    values: Vec<FxValue>,
+    ops: Vec<FxOp>,
     inputs: Vec<ValueId>,
     results: Vec<Arg>,
 }
@@ -2167,68 +1395,29 @@ struct FxValue {
     computed_as: Dtype,
     stored_as: Dtype,
     /// The earlier input this one reads again.
-    #[pyo3(default)]
     reads_again: Option<ValueId>,
     /// The table entries of a constant, None for any other value.
-    #[pyo3(default)]
     constant: Option<Vec<f64>>,
-    /// Where the module stores it, whether it is a cache buffer, its element,
-    /// and the number it counts up from (`Source::Weight`).
-    #[pyo3(default)]
-    weight: Option<(String, bool, Arg, Option<i64>)>,
-    /// It is no tensor.
-    #[pyo3(default)]
-    is_number: bool,
 }
 
 #[derive(FromPyObject)]
-struct FxOp<'py> {
+struct FxOp {
     name: String,
     target: String,
     args: Vec<(String, Arg)>,
     positional: usize,
+    defaults: Vec<(String, Arg)>,
     /// None for a result nothing reads.
     results: Vec<Option<ValueId>>,
-    #[pyo3(default)]
     outlier_rate: f64,
-    #[pyo3(default)]
-    float_cast: bool,
-    #[pyo3(default)]
-    defaults: Vec<(String, Arg)>,
-    /// For an op the CPU runs unless it only renames its operand: whether it
-    /// does arithmetic.
-    #[pyo3(default)]
-    computes: Option<bool>,
-    #[pyo3(default)]
-    layer: Option<LayerId>,
-    /// The two sides of a condition.
-    #[pyo3(default)]
-    bodies: Vec<BodyId>,
-    #[pyo3(default)]
-    plan: Option<FxPlan<'py>>,
-}
-
-/// The plan of a kernel; an attention comes with its kernel as
-/// `extract_kernel` gives it.
-#[derive(FromPyObject)]
-enum FxPlan<'py> {
-    Kernel(Planned),
-    Attention(PlannedAttention, Bound<'py, PyAny>),
 }
 
 impl From<FxValue> for Value {
     fn from(fx: FxValue) -> Self {
-        let source = match (fx.reads_again, fx.constant, fx.weight) {
-            (Some(input), ..) => Source::SecondRead(input),
-            (None, Some(entries), _) => Source::Constant { entries },
-            (None, None, Some((path, cache, element, counts_from))) => Source::Weight {
-                path,
-                cache,
-                element,
-                counts_from,
-                brought: None,
-            },
-            (None, None, None) => Source::Input,
+        let source = match (fx.reads_again, fx.constant) {
+            (Some(input), _) => Source::SecondRead(input),
+            (None, Some(entries)) => Source::Constant { entries },
+            (None, None) => Source::Input,
         };
         Self {
             name: fx.name,
@@ -2236,11 +1425,6 @@ impl From<FxValue> for Value {
             computed_as: fx.computed_as,
             stored_as: fx.stored_as,
             source,
-            memory: if fx.is_number {
-                Memory::Number
-            } else {
-                Memory::Unplaced
-            },
         }
     }
 }

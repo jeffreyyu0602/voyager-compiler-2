@@ -2575,14 +2575,14 @@ class KernelWriter:
         replicated tile's one row read onto every partition, a tile cut
         across the partitions moved as it is cut."""
         load = node.target is voyager.async_load.default
-        order = get_arg_value(node, 4 if load else 5, "permutation", None)
+        order = get_arg_value(node, 3 if load else 4, "permutation", None)
         src, dst, offsets = node.args[:3]
         offsets = [self._arg(o, env) for o in offsets]
         hbm, view = (env[src], env[dst]) if load else (env[dst], env[src])
         hbm = self._retarget(hbm, not load)
         if not load:
             self._stored(hbm)
-        padding = get_arg_value(node, 5, "padding", None) if load else None
+        padding = get_arg_value(node, 4, "padding", None) if load else None
         if isinstance(hbm, HbmWindow) and hbm.dims is not None:
             view, offsets, order, padding = self._rooted(
                 hbm, view, offsets, order, padding
@@ -2593,10 +2593,10 @@ class KernelWriter:
             hbm = hbm.tensor
         hbm, offsets = self._register_offset(hbm, offsets, node)
         if padding:
-            value = get_arg_value(node, 6, "value", None)
+            value = get_arg_value(node, 5, "value", None)
             self._padded_load(hbm, view, offsets, padding, value or 0.0, order)
             return
-        count = None if load else get_arg_value(node, 4, "count", None)
+        count = None if load else get_arg_value(node, 3, "count", None)
         if count is not None:
             if order:
                 raise NotImplementedError(

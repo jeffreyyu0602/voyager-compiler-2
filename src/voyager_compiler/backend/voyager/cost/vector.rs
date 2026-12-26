@@ -2,9 +2,9 @@
 //! launch.
 use super::bandwidth::pool_switches;
 use super::{reads_beside, record_writes, Layout, Phase, Product};
-use crate::hardware::{ceil, Hardware, VECTOR_ROUND_CYCLES};
-use crate::plan::*;
-use crate::program::{OpKind, Program, Window as Taps};
+use crate::backend::voyager::hardware::{ceil, Hardware, VECTOR_ROUND_CYCLES};
+use crate::backend::voyager::program::{OpKind, Program, Window as Taps};
+use crate::codegen::plan::*;
 
 /// How a pass uses the pipeline.
 #[derive(Clone, Copy, Debug, PartialEq)]

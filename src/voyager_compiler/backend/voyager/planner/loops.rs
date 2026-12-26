@@ -2,10 +2,10 @@
 //! value, and the tiles worth trying.
 use super::moves::{parts_of, regroup, spread, stretched, Load, Part, Parts};
 use super::rewrites::Draft;
-use crate::hardware::{gcd, lcm};
-use crate::plan::{Condition, Dim, Dims, Few, Loop, Loops, Plan, Steps, Test, Tile};
-use crate::program::{OpId, OpKind, Pool, Program, Reduction, ValueId};
-use crate::refusal::Refusal;
+use crate::backend::voyager::hardware::{gcd, lcm};
+use crate::backend::voyager::program::{OpId, OpKind, Pool, Program, Reduction, ValueId};
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::{Condition, Dim, Dims, Few, Loop, Loops, Plan, Steps, Test, Tile};
 
 /// What one dim of a value follows.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1309,8 +1309,12 @@ impl Space {
             ..whole
         };
         let Entry::Digit { step, of, .. } = entry else {
-            if tile == length || size == 1 && run.is_none() {
+            if tile == length {
                 return Ok(along);
+            }
+            // One element for all of the axis is there on every step.
+            if size == 1 && run.is_none() {
+                return Ok(whole);
             }
             // A run takes what the loop does of the dim it is cut from.
             let counted = run.map_or(size, |run| {

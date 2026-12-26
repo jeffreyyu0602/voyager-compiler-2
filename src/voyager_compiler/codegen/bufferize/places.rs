@@ -1,0 +1,582 @@
+//! Decides where each tensor of the function lies: in a buffer of its own, or
+//! in that of another one. MLIR's one-shot bufferization.
+//!
+//! A place is tried, and kept if every op then still finds in memory what it
+//! reads (`walk`). So there is one rule for what is allowed,
+//! and none for each kind of op.
+use super::kernel::{block_seen_as, sizes};
+use super::parts::{given_by, place_of, reads_of, replaced, shown, Replaced};
+use super::walk::stores_of;
+use super::{Dtypes, Kernel, Kernels, TAKE_ANY_ORDER};
+use crate::codegen::ir::module::{
+    Arg, Module, OpId, Operation, RegionId, Result, Source, Type, ValueId,
+};
+use crate::codegen::ir::ops;
+use std::collections::{HashMap, HashSet};
+
+/// A value that has no buffer of its own.
+#[derive(Clone, PartialEq)]
+pub struct Place {
+    /// It lies in the memory of this value.
+    pub of: ValueId,
+    /// The part of it: a dim, and where the part starts along it. None for all.
+    pub part: Option<(usize, Arg)>,
+    /// The shape of the part, which the value can see in another one.
+    pub shape: Vec<i64>,
+    /// The dims of the part in the order the value has them, if that is
+    /// another.
+    pub order: Option<Vec<i64>>,
+}
+
+impl Place {
+    /// All of `of`, or a part of it, in this shape.
+    pub fn new(of: ValueId, part: Option<(usize, Arg)>, shape: Vec<i64>) -> Self {
+        Self {
+            of,
+            part,
+            shape,
+            order: None,
+        }
+    }
+}
+
+pub struct Places<'a> {
+    pub(super) module: &'a Module,
+    dtypes: &'a Dtypes,
+    pub(super) kernels: &'a Kernels,
+    pub(super) function: RegionId,
+    pub(super) places: HashMap<ValueId, Place>,
+    /// The values that views give, which hold nothing themselves.
+    pub(super) views: HashSet<ValueId>,
+    /// The values that an op writes where a view of them lies: the view makes
+    /// nothing more.
+    pub(super) given: HashSet<ValueId>,
+    /// The results that a kernel stores in the shape of their place, not in their
+    /// own.
+    regrouped: HashSet<ValueId>,
+    /// By value, those that lie in it or in a part of it.
+    inside: HashMap<ValueId, Vec<ValueId>>,
+    /// The inputs and parameters, which hold something before the first op.
+    pub(super) state: HashSet<ValueId>,
+    /// By value, the ops that read or make it, and the branches around them.
+    pub(super) touching: HashMap<ValueId, Vec<OpId>>,
+    /// By the op, the tensors it reads.
+    pub(super) reads: HashMap<OpId, Vec<ValueId>>,
+    /// By the update, the part it replaces.
+    pub(super) replaced: HashMap<OpId, Replaced>,
+}
+
+impl<'a> Places<'a> {
+    pub fn decide(
+        module: &'a Module,
+        dtypes: &'a Dtypes,
+        kernels: &'a Kernels,
+        function: RegionId,
+    ) -> Result<Self> {
+        let mut places = Self {
+            module,
+            dtypes,
+            kernels,
+            function,
+            places: HashMap::new(),
+            views: HashSet::new(),
+            given: HashSet::new(),
+            regrouped: HashSet::new(),
+            inside: HashMap::new(),
+            state: module[function].arguments.iter().copied().collect(),
+            touching: HashMap::new(),
+            reads: HashMap::new(),
+            replaced: HashMap::new(),
+        };
+        let all = places.operations(function);
+        for &op in &all {
+            places.note(op)?;
+        }
+        for &op in &all {
+            if places.renames(&module[op])? {
+                places.see(op, None);
+            } else if module[op].target == ops::PERMUTE {
+                places.see_in_order(op)?;
+            }
+        }
+        // An update that copies a whole cache costs more than a slice that is
+        // copied, so updates come first.
+        for &op in &all {
+            if module[op].is_update() {
+                places.update(op);
+            }
+        }
+        for &op in &all {
+            let is_view = module[op].results.iter().any(|&v| places.is_view(v));
+            if let Some(part) = shown(module, &module[op])?.filter(|_| !is_view) {
+                places.see(op, Some(part));
+            }
+        }
+        for &op in &all {
+            match module[op].target {
+                ops::CAT => places.join(op)?,
+                ops::COPY_ => places.keep(op)?,
+                ops::IF => places.give(op)?,
+                _ => places.keep_part(op)?,
+            }
+        }
+        places.repeat(function, &HashMap::new(), &mut HashMap::new());
+        Ok(places)
+    }
+
+    /// Notes what an op reads, makes and replaces.
+    fn note(&mut self, op: OpId) -> Result<()> {
+        let operation = &self.module[op];
+        let reads = reads_of(self.module, op);
+        let around = |op: &OpId| self.module[self.module[*op].parent].parent;
+        let around: Vec<_> = std::iter::successors(Some(op), around).collect();
+        for &value in reads.iter().chain(&operation.results) {
+            self.touching.entry(value).or_default().extend(&around);
+        }
+        if operation.target == ops::GET_ATTR {
+            self.state.insert(operation.results[0]);
+        }
+        let part = replaced(self.module, operation)?;
+        self.replaced.extend(part.map(|part| (op, part)));
+        self.reads.insert(op, reads);
+        Ok(())
+    }
+
+    pub fn replaced(&self, op: OpId) -> Option<&Replaced> {
+        self.replaced.get(&op)
+    }
+    pub fn get(&self, value: ValueId) -> Option<&Place> {
+        self.places.get(&value)
+    }
+    /// Whether a value is a view, which holds nothing itself.
+    pub fn is_view(&self, value: ValueId) -> bool {
+        self.views.contains(&value)
+    }
+    /// Whether a value is a view of what lies in it already.
+    pub fn is_given(&self, value: ValueId) -> bool {
+        self.given.contains(&value)
+    }
+    /// Whether a kernel stores a result in the shape of its place.
+    pub fn is_regrouped(&self, value: ValueId) -> bool {
+        self.regrouped.contains(&value)
+    }
+    /// Whether the pieces of a cat are written into its buffer one by one: one lies
+    /// there already, or the cat lies in another tensor.
+    pub fn is_joined_in_place(&self, whole: ValueId) -> bool {
+        let mut places = self.places.iter();
+        let has_piece =
+            places.any(|(v, p)| p.of == whole && p.part.is_some() && !self.views.contains(v));
+        has_piece || self.places.contains_key(&whole)
+    }
+    /// Whether `piece` lies in the buffer of the cat `whole`, `start` elements
+    /// behind its first.
+    pub fn is_piece(&self, piece: ValueId, whole: ValueId, start: i64) -> bool {
+        self.places.get(&self.held_by(piece)).is_some_and(|place| {
+            let at = place.part.as_ref().map(|(_, at)| at);
+            place.of == whole && at == Some(&Arg::Int(start))
+        })
+    }
+
+    /// The operations of the function and of the branches in it, but for those
+    /// inside kernels.
+    pub fn operations(&self, region: RegionId) -> Vec<OpId> {
+        let mut found = vec![];
+        for &op in &self.module[region].operations {
+            found.push(op);
+            if self.module[op].target == ops::IF {
+                let sides = self.module[op].regions.iter();
+                found.extend(sides.flat_map(|&side| self.operations(side)));
+            }
+        }
+        found
+    }
+}
+
+/// What is tried.
+impl Places<'_> {
+    /// Puts a value there, if every op still reads what it should.
+    fn put(&mut self, value: ValueId, place: Place) -> bool {
+        let of = place.of;
+        self.lay(value, place);
+        let fits = self.views_fit(value) && self.reads_right(self.buffer_of(value));
+        if !fits {
+            self.places.remove(&value);
+            self.inside.get_mut(&of).and_then(Vec::pop);
+        }
+        fits
+    }
+
+    fn lay(&mut self, value: ValueId, place: Place) {
+        self.inside.entry(place.of).or_default().push(value);
+        self.places.insert(value, place);
+    }
+    /// A value and all that lie in it.
+    pub fn all_in(&self, value: ValueId) -> Vec<ValueId> {
+        let mut all = vec![value];
+        let mut next = 0;
+        while next < all.len() {
+            all.extend(self.inside.get(&all[next]).into_iter().flatten());
+            next += 1;
+        }
+        all
+    }
+
+    /// Has the result of a view lie in its operand.
+    fn see(&mut self, op: OpId, part: Option<(usize, Arg)>) {
+        let operation = &self.module[op];
+        let result = operation.results[0];
+        let mut shape = self.shape(result).to_vec();
+        let mut of = operation.all_input_values()[0];
+        while let Some(place) = self.places.get(&of) {
+            // A view of a view can lie where the one between cannot.
+            if part.is_some() || !self.views.contains(&of) || place.part.is_some() {
+                break;
+            }
+            of = place.of;
+        }
+        if part.is_some() && shape.len() < self.shape(of).len() {
+            // A `select` leaves out its dim.
+            shape.insert(part.as_ref().map_or(0, |part| part.0), 1);
+        }
+        self.views.insert(result);
+        if !self.put(result, Place::new(of, part, shape)) {
+            self.views.remove(&result);
+        }
+    }
+
+    /// Has a value be a view of all of another one with the same elements.
+    fn see_all(&mut self, value: ValueId, of: ValueId) {
+        let shape = self.shape(value).to_vec();
+        self.views.insert(value);
+        if !self.put(value, Place::new(of, None, shape)) {
+            self.views.remove(&value);
+        }
+    }
+
+    /// Has the operands and the result of an op of the CPU that takes any order
+    /// of dims lie as they are stored. Any other op reads the elements moved.
+    fn see_in_order(&mut self, op: OpId) -> Result<()> {
+        let operation = &self.module[op];
+        let (from, result) = (operation.all_input_values()[0], operation.results[0]);
+        let order: Vec<i64> = operation.arg("dims")?;
+        let rank = order.len();
+        let order: Vec<_> = order.into_iter().map(|dim| place_of(dim, rank)).collect();
+        let takes_any = |op: OpId| TAKE_ANY_ORDER.contains(&self.module[op].target);
+        let users = &self.module[result].users;
+        if !users.is_empty() && users.iter().all(|&user| takes_any(user)) {
+            let shape = self.shape(from).to_vec();
+            self.views.insert(result);
+            let place = Place {
+                order: Some(order.iter().map(|&dim| dim as i64).collect()),
+                ..Place::new(from, None, shape)
+            };
+            if !self.put(result, place) {
+                self.views.remove(&result);
+            }
+            return Ok(());
+        }
+        let is_made = matches!(self.module[from].source, Source::Result(maker) if takes_any(maker));
+        if is_made && self.module[from].users == [op] {
+            let mut back = vec![0; order.len()];
+            for (place, &dim) in order.iter().enumerate() {
+                back[dim] = place as i64;
+            }
+            let shape = self.shape(result).to_vec();
+            let place = Place {
+                order: Some(back),
+                ..Place::new(result, None, shape)
+            };
+            self.lay(from, place);
+            self.given.insert(result);
+        }
+        Ok(())
+    }
+
+    /// Has a tensor with a part of it replaced lie where the tensor does.
+    fn update(&mut self, op: OpId) {
+        let operation = &self.module[op];
+        let (result, of) = (operation.results[0], operation.all_input_values()[0]);
+        let shape = self.shape(result).to_vec();
+        self.put(result, Place::new(of, None, shape));
+    }
+
+    /// Has the pieces of a cat that kernels or other cats make lie in it.
+    fn join(&mut self, op: OpId) -> Result<()> {
+        let operation = &self.module[op];
+        let whole = operation.results[0];
+        let pieces: Vec<ValueId> = operation.arg("tensors")?;
+        let dim = place_of(operation.arg("dim")?, self.shape(whole).len());
+        let alike = self.is_uniform(op)?;
+        let mut start = 0;
+        for piece in pieces {
+            let shape = self.shape(piece).to_vec();
+            let part = Some((dim, Arg::Int(start)));
+            start += shape[dim];
+            if let Some(made) = self.movable(piece)?.filter(|_| alike) {
+                let place = Place::new(whole, part, shape);
+                if !self.put(made, place.clone()) && self.can_store_as(made, piece) {
+                    self.regrouped.insert(made);
+                    if !self.put(made, place) {
+                        self.regrouped.remove(&made);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the pieces of a cat are stored alike, and held as it is.
+    fn is_uniform(&self, cat: OpId) -> Result<bool> {
+        let whole = self.module[cat].results[0];
+        let pieces: Vec<ValueId> = self.module[cat].arg("tensors")?;
+        Ok(pieces.iter().all(|&piece| {
+            self.dtype(piece) == self.dtype(pieces[0])
+                && self.held(piece) == self.held(whole)
+                && self.shape(piece).len() == self.shape(whole).len()
+        }))
+    }
+
+    /// Has what a kernel or a cat makes for the model's state lie there.
+    fn keep(&mut self, op: OpId) -> Result<()> {
+        let operation = &self.module[op];
+        let (into, value) = (operation.arg("self")?, operation.arg("src")?);
+        let alike = self.shape(into) == self.shape(value) && self.held(into) == self.held(value);
+        if let Some(made) = self.movable(value)?.filter(|_| alike) {
+            let shape = self.shape(value).to_vec();
+            self.put(made, Place::new(into, None, shape));
+        }
+        Ok(())
+    }
+
+    /// Has what a kernel or a cat makes for a part of a tensor that is updated in
+    /// place lie there.
+    fn keep_part(&mut self, op: OpId) -> Result<()> {
+        let Some(part) = self.replaced.get(&op) else {
+            return Ok(());
+        };
+        let in_place = self.places.contains_key(&self.module[op].results[0]);
+        if !in_place || self.held(part.of) != self.held(part.by) {
+            return Ok(());
+        }
+        // Rows that a kernel makes in another shape are copied there by the CPU.
+        let made = self.movable(part.by)?;
+        let made = made.filter(|&made| self.shape(made) == self.shape(part.by));
+        if let Some(made) = made {
+            let place = part.place();
+            self.put(made, place);
+        }
+        Ok(())
+    }
+
+    /// Has a result of a `scf.if` lie in the state that both branches give a
+    /// new version of; else what a kernel in a branch makes for it lie in its
+    /// buffer.
+    fn give(&mut self, op: OpId) -> Result<()> {
+        let operation = &self.module[op];
+        for (nth, &result) in operation.results.iter().enumerate() {
+            let mut given = vec![];
+            for &side in &operation.regions {
+                given.extend(given_by(self.module, side, nth)?.map(|value| (side, value)));
+            }
+            let shape = self.shape(result).to_vec();
+            let states = given
+                .iter()
+                .map(|&(side, value)| self.versions(value, side));
+            let states: Vec<_> = states.collect();
+            if let [one, other] = &states[..] {
+                if one.last() == other.last() {
+                    let copies = one.iter().chain(other).filter_map(|&v| self.copies(v));
+                    for copy in copies.collect::<Vec<_>>() {
+                        self.see(copy, None);
+                    }
+                    let of = one[one.len() - 1];
+                    if self.put(result, Place::new(of, None, shape.clone())) {
+                        continue;
+                    }
+                }
+            }
+            for (side, value) in given {
+                let made = self.movable(value)?;
+                if let Some(made) = made.filter(|_| self.is_inside(value, side)) {
+                    self.put(made, Place::new(result, None, shape.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Has what an op computes again lie where an equal op before it has put
+    /// it. `known` has the first of equal ops by their text, and `first` its
+    /// value by each value that is equal to it.
+    fn repeat(
+        &mut self,
+        region: RegionId,
+        known: &HashMap<String, ValueId>,
+        first: &mut HashMap<ValueId, ValueId>,
+    ) {
+        let mut known = known.clone();
+        for &op in &self.module[region].operations {
+            let operation = &self.module[op];
+            if operation.target == ops::COPY_ {
+                // An op that reads this state gives something else from here on.
+                let state = self.held_by(operation.all_input_values()[0]);
+                known.retain(|_, before| match self.module[*before].source {
+                    Source::Result(op) => {
+                        let mut reads = self.reads[&op].iter();
+                        reads.all(|&v| self.held_by(v) != state)
+                    }
+                    Source::Argument(_) => true,
+                });
+            }
+            if operation.target == ops::IF {
+                for &side in &operation.regions {
+                    self.repeat(side, &known, first);
+                }
+            }
+            let is_empty = [ops::EMPTY, ops::EMPTY_LIKE].contains(&operation.target);
+            let &[result] = &operation.results[..] else {
+                continue;
+            };
+            if is_empty || !operation.regions.is_empty() {
+                continue;
+            }
+            let (mut args, mut kwargs) = (operation.args.clone(), operation.kwargs.clone());
+            for value in operation.all_input_values() {
+                if let Some(&equal) = first.get(&value) {
+                    let given = args.iter_mut().chain(kwargs.values_mut());
+                    given.for_each(|arg| arg.replace(value, &Arg::Value(equal)));
+                }
+            }
+            let text = format!("{} {args:?} {kwargs:?}", operation.target);
+            let Some(&before) = known.get(&text) else {
+                known.insert(text, result);
+                continue;
+            };
+            first.insert(result, before);
+            let is_tensor = matches!(self.module[result].typ, Type::Tensor { .. });
+            let is_kept = operation.target == ops::GET_ATTR || self.places.contains_key(&result);
+            if is_tensor && !is_kept {
+                self.see_all(result, before);
+            }
+        }
+    }
+
+    /// `value`, then each value it is a copy or a newer version of, up to one
+    /// from outside `side`.
+    fn versions(&self, value: ValueId, side: RegionId) -> Vec<ValueId> {
+        let older = |&value: &ValueId| {
+            let Source::Result(op) = self.module[value].source else {
+                return None;
+            };
+            let op = &self.module[op];
+            let is_version = op.is_update() || op.target == ops::CLONE;
+            (is_version && self.is_inside(value, side)).then(|| op.all_input_values()[0])
+        };
+        std::iter::successors(Some(value), older).collect()
+    }
+    /// The `clone` that makes a value.
+    fn copies(&self, value: ValueId) -> Option<OpId> {
+        match self.module[value].source {
+            Source::Result(op) if self.module[op].target == ops::CLONE => Some(op),
+            _ => None,
+        }
+    }
+    fn is_inside(&self, value: ValueId, side: RegionId) -> bool {
+        match self.module[value].source {
+            Source::Result(op) => self.module[op].parent == side,
+            Source::Argument(region) => region == side,
+        }
+    }
+
+    /// Whether a kernel can store its result in the shape of `view`: that is all
+    /// that reads the result, and each tile is a block in this shape too.
+    fn can_store_as(&self, made: ValueId, view: ValueId) -> bool {
+        let Source::Result(op) = self.module[made].source else {
+            return false;
+        };
+        let Some(Kernel::Nest(planned)) = self.kernels.get(&op) else {
+            return false;
+        };
+        let is_viewer = |&user: &OpId| {
+            let user = &self.module[user];
+            user.results == [view] && matches!(self.renames(user), Ok(true))
+        };
+        if !self.module[made].users.iter().all(is_viewer) {
+            return false;
+        }
+        let result = self.module[op].results.iter().position(|&v| v == made);
+        let (whole, seen) = (self.shape(made), self.shape(view));
+        stores_of(&planned.plan).all(|(buffer, copy)| {
+            let is_plain = copy.moves.order.is_none() && copy.moves.place.is_none();
+            let tile = sizes(copy.tile(buffer));
+            Some(copy.tensor) != result || is_plain && block_seen_as(&tile, whole, seen).is_some()
+        })
+    }
+
+    /// The result of a kernel or of a cat that `value` is all of: they can be
+    /// written into any buffer. None if it has been given a place.
+    fn movable(&self, value: ValueId) -> Result<Option<ValueId>> {
+        let mut made = value;
+        while self.views.contains(&made) {
+            made = self.places[&made].of;
+        }
+        let elements = |v: ValueId| self.shape(v).iter().product::<i64>();
+        let Source::Result(op) = self.module[made].source else {
+            return Ok(None);
+        };
+        let is_movable = match self.module[op].target {
+            ops::KERNEL => true,
+            ops::CAT => self.is_uniform(op)?,
+            _ => false,
+        };
+        let is_free = !self.places.contains_key(&made);
+        Ok((is_movable && is_free && elements(made) == elements(value)).then_some(made))
+    }
+}
+
+/// What the module says of a value or an op.
+impl Places<'_> {
+    pub fn shape(&self, value: ValueId) -> &[i64] {
+        self.module[value].typ.shape()
+    }
+    fn dtype(&self, value: ValueId) -> &str {
+        match &self.module[value].typ {
+            Type::Tensor { dtype, .. } | Type::Memref { dtype, .. } => &dtype.0,
+            Type::Index | Type::Bool => "",
+        }
+    }
+    /// The dtype PyTorch holds a value in.
+    fn held(&self, value: ValueId) -> &str {
+        let told = self.dtypes.get(&self.module[value].name);
+        told.map_or(self.dtype(value), |dtype| dtype)
+    }
+
+    /// Whether an op only names its first operand anew: the result has the same
+    /// elements in the same order.
+    fn renames(&self, op: &Operation) -> Result<bool> {
+        let (Some(&source), &[result]) = (op.all_input_values().first(), &op.results[..]) else {
+            return Ok(false);
+        };
+        let (from, to) = (self.shape(source), self.shape(result));
+        Ok(match op.target {
+            ops::VIEW | ops::RESHAPE | ops::UNSQUEEZE | ops::SQUEEZE_DIM | ops::SQUEEZE_DIMS => {
+                true
+            }
+            ops::ALIAS | ops::LIFT_FRESH_COPY => true,
+            ops::PERMUTE => {
+                let dims: Vec<i64> = op.arg("dims")?;
+                let dims = dims.into_iter().map(|dim| place_of(dim, from.len()));
+                dims.filter(|&dim| from[dim] != 1).is_sorted()
+            }
+            ops::SELECT_INT => from[place_of(op.arg("dim")?, from.len())] == 1,
+            ops::SLICE | ops::EXPAND | ops::PAD => from == to,
+            ops::CLONE => matches!(
+                op.kwargs.get("memory_format"),
+                Some(Arg::Str(format)) if format == "contiguous_format"
+            ),
+            ops::CAST => self.held(source) == self.held(result),
+            ops::CAT => op.all_input_values().len() == 1,
+            _ => false,
+        })
+    }
+}

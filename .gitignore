@@ -7,4 +7,4 @@ CLAUDE.local.md
 
 # In-place and editable builds of the Rust libraries.
 _native*.so
-src/voyager_compiler/backend/voyager/target/
+src/voyager_compiler/target/

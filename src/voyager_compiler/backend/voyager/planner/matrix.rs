@@ -6,10 +6,12 @@ use super::moves::{Combined, Load};
 use super::rewrites::Draft;
 use super::sparse::{Blocks, SparseInput};
 use super::Way;
-use crate::hardware::{ceil, lcm, Hardware, SPMM_SCALE_ROWS, SPMM_SUM_STEPS};
-use crate::plan::{Dim, Few, Loop, Moves, Pad, Plan, ProductUnit, Tile};
-use crate::program::{Arg, Conv, Gemm, Kernel, OpId, OpKind, Program, Source, ValueId};
-use crate::refusal::Refusal;
+use crate::backend::voyager::hardware::{ceil, lcm, Hardware, SPMM_SCALE_ROWS, SPMM_SUM_STEPS};
+use crate::backend::voyager::program::{
+    Arg, Conv, Gemm, Kernel, OpId, OpKind, Program, Source, ValueId,
+};
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::{Dim, Few, Loop, Moves, Pad, Plan, ProductUnit, Tile};
 
 /// What an operand is to the product.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

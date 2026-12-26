@@ -1,16 +1,19 @@
 //! The workbook and Perfetto trace consume the same schedule. Python
 //! receives only the summary and per-kernel traffic used by the driver.
-pub mod calibration;
+mod compare;
 mod excel;
+pub mod measurements;
 mod perfetto;
-use crate::{
-    estimator::{
-        resources::{Event, Kind},
-        Skip, Walk,
-    },
+use crate::backend::voyager::estimate::{does_work, Label};
+use crate::backend::voyager::{
+    clock::CPU,
+    estimate::dram::Dram,
+    estimate::replay::Prediction,
+    estimate::resources::{Event, Kind, Resources, Skip},
     hardware::Hardware,
-    program::{Op, Program},
 };
+use crate::codegen::ir::module::{Arg, Module, Operation};
+use crate::codegen::ir::ops;
 use indexmap::IndexMap;
 use pyo3::prelude::*;
 use std::{
@@ -18,6 +21,47 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
 };
+
+/// A program as it was scheduled: all that the reports read.
+pub struct Schedule<'a> {
+    pub state: Resources,
+    pub dram: Option<Dram>,
+    pub hw: &'a Hardware,
+    /// By the number an event has for it: what it is of.
+    pub nodes: HashMap<usize, Entry>,
+    /// Of each dispatch.
+    pub details: IndexMap<usize, Detail>,
+    /// By kernel, the ends of the steps whose recorded times were not given.
+    pub predictions: Vec<(String, Prediction)>,
+    /// By kernel.
+    pub groups: HashMap<String, Group>,
+    pub measurements: measurements::Measurements,
+    /// Of dispatches whose price does not fit the program.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct Entry {
+    pub name: String,
+    pub kernel: String,
+    /// Whether it runs at each step of a kernel's loop.
+    pub in_loop: bool,
+}
+
+/// What the Operations sheet says of a dispatch. It runs at its price, whatever
+/// the ideal cycles are here.
+pub struct Detail {
+    pub kind: &'static str,
+    pub units: String,
+    pub input: String,
+    pub weight: String,
+    pub output: String,
+    pub dtypes: String,
+    pub tiling: String,
+    pub work: i64,
+    pub ideal: i64,
+    pub analytic: i64,
+}
 
 const LANES: [&str; 6] = ["mma", "mvm", "spmm", "vector", "dram", "control"];
 impl Event {
@@ -30,7 +74,6 @@ impl Event {
             Kind::Cpu => "cpu_op",
             Kind::Configure => "configure",
             Kind::ParamsWait => "params_wait",
-            Kind::Launch => "launch",
         }
     }
     fn category(&self) -> &'static str {
@@ -55,48 +98,56 @@ pub struct Group {
     id: Option<usize>,
     instances: usize,
 }
-/// The kernels by name, each with what it shares with its equals.
-pub fn groups(program: &Program) -> HashMap<String, Group> {
-    let mut kernels = HashMap::new();
-    let mut groups = HashMap::new();
-    let ops = program.main().order.iter().map(|&op| &program[op]);
-    for (op, layer) in ops.filter_map(|op| Some((op, &program.layers[op.layer?]))) {
-        if kernels.contains_key(&layer.name) {
-            continue;
-        }
-        let key = match layer.group {
-            _ if !layer.key.is_empty() => layer.key.clone(),
-            Some(group) => format!("g{group}"),
-            None => key_of(program, op),
+/// By name the kernels of a module, and the ops of its function that are none, each
+/// with what it shares with its equals.
+pub fn groups(module: &Module, labels: &HashMap<String, Label>) -> HashMap<String, Group> {
+    let mut keys = vec![];
+    let function = module[module.body].operations.iter();
+    let regions = function.flat_map(|&op| &module[op].regions);
+    let operations = regions.flat_map(|&region| &module[region].operations);
+    let is_one = |op: &&Operation| does_work(op) && op.target != ops::IF;
+    for operation in operations.map(|&op| &module[op]).filter(is_one) {
+        let label = labels.get(&operation.name).cloned().unwrap_or(Label {
+            name: operation.name.clone(),
+            key: Some(String::new()),
+            ..Label::default()
+        });
+        let key = match (label.key.clone(), label.group) {
+            (None, _) => continue,
+            (Some(key), _) if !key.is_empty() => key,
+            (_, Some(group)) => format!("g{group}"),
+            (_, None) => own_key(module, operation),
         };
-        kernels.insert(layer.name.clone(), key.clone());
-        let group = groups.entry(key.clone()).or_insert(Group {
-            key,
-            id: layer.group,
-            anchor: layer.main_op.clone().unwrap_or_else(|| "None".into()),
+        keys.push((label, key));
+    }
+    let mut groups = HashMap::new();
+    for (label, key) in &keys {
+        let group = groups.entry(key.clone()).or_insert_with(|| Group {
+            key: key.clone(),
+            id: label.group,
+            anchor: label.anchor.clone().unwrap_or_else(|| "None".into()),
             instances: 0,
         });
         group.instances += 1;
     }
-    kernels
-        .into_iter()
-        .map(|(name, k)| (name, groups[&k].clone()))
-        .collect()
+    let groups = keys
+        .iter()
+        .map(|(label, key)| (label.name.clone(), groups[key].clone()));
+    groups.collect()
 }
 
-/// Twelve digits for an op that a rewrite made, the same for each that does the
-/// same on operands of these shapes and dtypes.
-fn key_of(program: &Program, op: &Op) -> String {
-    let operands: Vec<_> = op.operands().collect();
+/// Twelve digits for an op that a pass made, the same for each that does the same
+/// on operands of these types.
+fn own_key(module: &Module, op: &Operation) -> String {
+    let operands = op.all_input_values();
+    let types: Vec<_> = operands.iter().map(|&v| &module[v].typ).collect();
     let mut args = op.args.clone();
-    args.rename(|v| operands.iter().position(|&o| o == v).unwrap_or(v));
-    let values = operands.iter().chain(&op.results);
-    let forms = values.map(|&v| {
-        let value = &program.values[v];
-        (&value.shape, value.computed_as, value.stored_as)
-    });
+    for (i, &operand) in operands.iter().enumerate() {
+        let place = Arg::Int(i as i64);
+        args.iter_mut().for_each(|arg| arg.replace(operand, &place));
+    }
     let mut digits = DefaultHasher::new();
-    format!("{} {args:?} {:?}", op.target, forms.collect::<Vec<_>>()).hash(&mut digits);
+    format!("{} {args:?} {types:?}", op.target).hash(&mut digits);
     format!("{:012x}", digits.finish() >> 16)
 }
 
@@ -131,8 +182,6 @@ pub struct Row {
     #[serde(skip)]
     ops_text: String,
     analytic_per_iteration: f64,
-    calibration: String,
-    measured_per_iteration: Option<f64>,
     dram_energy_pj: f64,
     dram_requests: i64,
     dram_row_hits: i64,
@@ -172,11 +221,9 @@ pub struct Summary {
     busy_dram: i64,
     busy_any: i64,
     groups: usize,
-    calibrated: usize,
-    coverage: f64,
     measurements: usize,
-    /// A warning for each calibration row whose op has changed since.
-    mismatches: Vec<String>,
+    /// Of what the clock does not follow, and of recordings that do not fit.
+    pub warnings: Vec<String>,
     rows: Vec<Row>,
     dram_energy_pj: f64,
     dram_standby_pj: f64,
@@ -207,10 +254,14 @@ struct Table {
     forms: IndexMap<String, usize>,
 }
 impl Table {
-    fn build(w: &Walk) -> Self {
+    fn build(w: &Schedule) -> Self {
         let state = &w.state;
         let [rd, wr, weight, activation, kv] = state.totals.bytes;
-        let total = state.clocks[0];
+        let total = state.clock[CPU];
+        let warning = state.behind_other_unit.map(|node| {
+            let name = &w.nodes[&(node as usize)].name;
+            format!("{name}: the array and the matrix-vector unit could work at the same time; the report has one behind the other")
+        });
         let mut summary = Summary {
             total_latency: total,
             dram_read_bytes: rd,
@@ -218,8 +269,11 @@ impl Table {
             dram_weight_bytes: weight,
             dram_activation_bytes: activation,
             dram_kv_bytes: kv,
-            measurements: w.calibration.groups.len(),
-            mismatches: w.calibration.mismatches.values().cloned().collect(),
+            measurements: w.measurements.len(),
+            warnings: warning
+                .into_iter()
+                .chain(w.warnings.iter().cloned())
+                .collect(),
             dram_energy_pj: state.totals.energy,
             dram_standby_pj: state.totals.standby,
             dram_requests: state.totals.requests,
@@ -234,7 +288,7 @@ impl Table {
         let mut dram = Vec::new();
         let mut multiplier = vec![1; state.events.len()];
         for (&i, l) in &state.loops {
-            let name = w.p.nodes[i].kernel.as_str();
+            let name = w.nodes[&i].kernel.as_str();
             let main = loops.entry(name).or_insert(l);
             if main.trips < l.trips {
                 *main = l
@@ -251,7 +305,7 @@ impl Table {
             }
         };
         for s in &state.skips {
-            skips.entry(&w.p.nodes[s.node].kernel).or_default().push(s);
+            skips.entry(&w.nodes[&s.node].kernel).or_default().push(s);
             for eid in s.template.clone() {
                 multiplier[eid] += s.repeats as i64;
                 for i in 1..=s.repeats {
@@ -260,7 +314,7 @@ impl Table {
             }
         }
         for (eid, e) in state.events.iter().enumerate() {
-            let n = &w.p.nodes[e.node as usize];
+            let n = &w.nodes[&(e.node as usize)];
             kernels.entry(&n.kernel).or_default().push(eid);
             interval(e, 0);
             if e.kind == Kind::Riding {
@@ -328,7 +382,7 @@ impl Table {
                     r.dram_requests += p.requests;
                     r.dram_row_hits += p.hits
                 }
-                if e.kind == Kind::Compute && w.p.nodes[e.node as usize].loop_id.is_some() {
+                if e.kind == Kind::Compute && w.nodes[&(e.node as usize)].in_loop {
                     chosen.push(e)
                 }
             }
@@ -379,19 +433,12 @@ impl Table {
             r.span = r.end - r.start;
             let occupied = busy(chosen.iter().map(|e| (e.start, e.end)).collect()) as f64;
             let mut counts = BTreeMap::new();
-            let (mut analytic, mut effective) = (0, 0);
-            let mut sources = HashSet::new();
+            let mut analytic = 0;
             for e in chosen {
                 let i = e.node as usize;
                 let d = &w.details[&i];
-                *counts.entry(&w.p.nodes[i].name).or_insert(0usize) += 1;
+                *counts.entry(&w.nodes[&i].name).or_insert(0usize) += 1;
                 analytic += d.analytic;
-                effective += d.measured.unwrap_or(d.analytic);
-                sources.insert(if d.calibration.is_empty() {
-                    "analytic"
-                } else {
-                    d.calibration
-                });
             }
             r.ops_per_period = counts
                 .into_iter()
@@ -409,19 +456,8 @@ impl Table {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            if effective > 0 {
-                r.analytic_per_iteration =
-                    occupied * analytic as f64 / effective as f64 / steps as f64
-            }
-            if sources.contains("per-pass") || sources.contains("per-op") {
-                r.calibration = ["per-pass", "per-op", "analytic"]
-                    .into_iter()
-                    .filter(|k| sources.contains(*k))
-                    .collect::<Vec<_>>()
-                    .join("+");
-                r.measured_per_iteration = Some(occupied / steps as f64);
-                summary.calibrated += 1;
-                summary.coverage += r.span as f64;
+            if analytic > 0 {
+                r.analytic_per_iteration = occupied / steps as f64
             }
             summary.rows.push(r);
         }
@@ -432,11 +468,6 @@ impl Table {
                 forms.entry(r.group.clone()).or_insert(i);
             }
         }
-        summary.coverage = if total == 0 {
-            0.
-        } else {
-            (summary.coverage / total as f64).min(1.)
-        };
         summary.groups = forms.len();
         Self {
             summary,
@@ -456,7 +487,10 @@ pub struct Options {
     #[pyo3(default)]
     pub compare_analytic: bool,
     #[pyo3(default)]
-    pub calibration: Option<PathBuf>,
+    pub measurements: Option<PathBuf>,
+    /// The times of kernels in the RTL.
+    #[pyo3(default)]
+    pub recording: Option<PathBuf>,
     #[pyo3(default)]
     pub full_walk: bool,
     #[pyo3(default)]
@@ -464,11 +498,21 @@ pub struct Options {
     #[pyo3(default)]
     pub record_events: bool,
 }
-pub fn finish(w: &Walk, options: &Options) -> Result<Summary, String> {
-    let table = Table::build(w);
+/// Writes the reports of a walk. `replay` is the same on recorded times.
+pub fn finish(
+    w: &Schedule,
+    replay: Option<&Schedule>,
+    options: &Options,
+) -> Result<Summary, String> {
+    let mut table = Table::build(w);
+    let recorded = replay.map(|replay| compare::Recorded::new(w, replay));
+    if let Some(recorded) = &recorded {
+        table.summary.warnings.extend(recorded.warnings());
+    }
     if let Some((path, point)) = &options.kernel_rows {
         let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-        let data = serde_json::json!({"point":point, "rows": table.summary.rows});
+        let rows = &table.summary.rows;
+        let data = serde_json::json!({"point": point, "frequency": w.hw.frequency, "rows": rows});
         serde_json::to_writer(std::io::BufWriter::new(file), &data).map_err(|e| e.to_string())?;
     }
     if let Some(base) = &options.path {
@@ -480,9 +524,18 @@ pub fn finish(w: &Walk, options: &Options) -> Result<Summary, String> {
         if let Some(dir) = base.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        excel::write(w, &table, &output(".xlsx")).map_err(|e| e.to_string())?;
+        excel::write(w, &table, recorded.as_ref(), &output(".xlsx")).map_err(|e| e.to_string())?;
         if options.perfetto {
-            perfetto::write(w, &output(".perfetto.json")).map_err(|e| e.to_string())?
+            perfetto::write(w, &output(".perfetto.json")).map_err(|e| e.to_string())?;
+            if let Some(replay) = replay {
+                let path = output(".recorded.perfetto.json");
+                perfetto::write(replay, &path).map_err(|e| e.to_string())?;
+            }
+        }
+        let recordings = &w.state.recorder.recordings;
+        if !recordings.kernels.is_empty() {
+            let text = serde_json::to_string(recordings).map_err(|e| e.to_string())?;
+            std::fs::write(output(".recording.json"), text).map_err(|e| e.to_string())?;
         }
     }
     let mut summary = table.summary;
@@ -492,7 +545,7 @@ pub fn finish(w: &Walk, options: &Options) -> Result<Summary, String> {
             .events
             .iter()
             .map(|e| {
-                let n = &w.p.nodes[e.node as usize];
+                let n = &w.nodes[&(e.node as usize)];
                 Record {
                     node_name: n.name.clone(),
                     kernel: n.kernel.clone(),

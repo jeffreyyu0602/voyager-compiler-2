@@ -1,9 +1,11 @@
 //! Workbook tables, in the order the measurement scripts consume them.
+use super::compare::{error, Recorded};
 use super::*;
-use crate::codegen::float_text;
-use calamine::Data;
+use crate::backend::voyager::protobuf::float_text;
 use rust_xlsxwriter::{Format, FormatAlign, FormatBorder, Formula, Workbook, Worksheet, XlsxError};
 type Result<T> = std::result::Result<T, XlsxError>;
+/// Of a sheet.
+const MOST_ROWS: usize = 1 << 20;
 macro_rules! row {
     ($ws:expr,$r:expr,$($cell:expr),* $(,)?) => {{
         let mut c=0u16;
@@ -27,7 +29,7 @@ fn sheet<'a>(
     }
     Ok(ws)
 }
-fn summary(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
+fn summary(wb: &mut Workbook, w: &Schedule, t: &Table, recorded: Option<&Recorded>) -> Result<()> {
     let r = &t.summary;
     let state = &w.state;
     let overlap = r.busy_compute + r.busy_dram - r.busy_any;
@@ -35,7 +37,21 @@ fn summary(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
     for a in t.ops.values() {
         cycles[state.events[a.eid].lane.saturating_sub(3)] += a.cycles
     }
-    let ws = sheet(wb, "Summary", &["Metric", "Value"], &[(0, 24), (1, 16)])?;
+    let ws = sheet(
+        wb,
+        "Summary",
+        &["Metric", "Value", "Recorded", "Error (%)"],
+        &[(0, 24), (1, 16), (2, 16)],
+    )?;
+    if let Some(recorded) = recorded {
+        let latency = recorded.latency() as f64;
+        ws.write(1, 2, latency)?;
+        ws.write(1, 3, error(r.total_latency as f64, latency))?;
+        // The others count with their estimate.
+        row!(ws, 20, "kernels_recorded", recorded.kernels().len() as f64);
+        let cycles: i64 = recorded.kernels().values().sum();
+        row!(ws, 21, "recorded_share", cycles as f64 / latency.max(1.));
+    }
     for (i, (k, v)) in [
         ("total_latency", r.total_latency),
         ("cpu_latency", r.cpu_latency),
@@ -62,21 +78,12 @@ fn summary(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
         ("operations_dram_cycles", cycles[1]),
         ("operations_wait_cycles", cycles[2]),
         ("kernels", r.rows.len() as i64),
-        ("kernels_calibrated", r.calibrated as i64),
-        (
-            "kernels_calibrated_per_op",
-            r.rows
-                .iter()
-                .filter(|x| x.calibration.contains("per-op"))
-                .count() as i64,
-        ),
     ]
     .into_iter()
     .enumerate()
     {
         row!(ws, i as u32 + 1, k, v as f64)
     }
-    row!(ws, 22, "calibration_coverage", r.coverage);
     if let Some(d) = &w.dram {
         let f = w.hw.frequency;
         let ns = r.total_latency as f64 / f;
@@ -172,7 +179,7 @@ fn architecture(wb: &mut Workbook, h: &Hardware) -> Result<()> {
     Ok(())
 }
 
-fn kernels(wb: &mut Workbook, t: &Table) -> Result<()> {
+fn kernels(wb: &mut Workbook, t: &Table, recorded: Option<&Recorded>) -> Result<()> {
     let ws = sheet(
         wb,
         "Kernels",
@@ -197,8 +204,8 @@ fn kernels(wb: &mut Workbook, t: &Table) -> Result<()> {
             "Bound",
             "Ops/iteration",
             "Analytic cyc/iter",
-            "Calibration",
-            "Measured cyc/iter",
+            "Recorded span",
+            "Error (%)",
         ],
         &[(0, 40), (1, 28), (2, 14), (18, 40)],
     )?;
@@ -225,22 +232,29 @@ fn kernels(wb: &mut Workbook, t: &Table) -> Result<()> {
             r.dram_per_period as f64,
             r.bound.as_str(),
             r.ops_text.as_str(),
-            r.analytic_per_iteration,
-            r.calibration.as_str(),
-            r.measured_per_iteration
+            r.analytic_per_iteration
         );
+        let span = recorded.and_then(|recorded| recorded.kernels().get(&r.kernel));
+        if let Some(&span) = span {
+            ws.write(i as u32 + 1, 20, span as f64)?;
+            ws.write(i as u32 + 1, 21, error(r.span as f64, span as f64))?;
+        }
     }
     Ok(())
 }
 
-fn operations(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
+fn operations(
+    wb: &mut Workbook,
+    w: &Schedule,
+    t: &Table,
+    recorded: Option<&Recorded>,
+) -> Result<()> {
     let ws = sheet(
         wb,
         "Operations",
         &[
             "Node",
             "Kernel",
-            "Slot",
             "Op type",
             "Units",
             "Input",
@@ -253,14 +267,16 @@ fn operations(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
             "Ideal cycles",
             "Utilization",
             "Analytic cycles",
-            "Effective cycles",
-            "Calibration",
             "Invocations",
             "Total cycles",
             "Read B",
             "Write B",
             "Kernel read B",
             "Kernel write B",
+            "Recorded cycles",
+            "Error (%)",
+            "Least recorded",
+            "Most recorded",
         ],
         &[(0, 32), (1, 40), (5, 16), (6, 16)],
     )?;
@@ -269,7 +285,7 @@ fn operations(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
     let mut order = Vec::new();
     let unused = Aggregate::default();
     for (&id, d) in &w.details {
-        let a = t.ops.get(&w.p.nodes[id].name).unwrap_or(&unused);
+        let a = t.ops.get(&w.nodes[&id].name).unwrap_or(&unused);
         order.push((a, id, Some(d)));
     }
     for a in t
@@ -282,9 +298,11 @@ fn operations(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
     order.sort_by_key(|(a, _, _)| a.first);
     for (i, (a, id, d)) in order.iter().enumerate() {
         let index = i as u32 + 1;
-        let n = &w.p.nodes[*id];
+        let n = &w.nodes[id];
         let k = lookup[&n.kernel];
+        let estimated;
         if let Some(d) = d {
+            estimated = d.analytic as f64;
             let util = if d.analytic != 0 {
                 d.ideal as f64 / d.analytic as f64
             } else {
@@ -295,7 +313,6 @@ fn operations(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
                 index,
                 n.name.as_str(),
                 n.kernel.as_str(),
-                d.slot as f64,
                 d.kind,
                 d.units.as_str(),
                 d.input.as_str(),
@@ -307,9 +324,7 @@ fn operations(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
                 d.work as f64,
                 d.ideal as f64,
                 util,
-                d.analytic as f64,
-                d.measured.unwrap_or(d.analytic) as f64,
-                d.calibration
+                d.analytic as f64
             );
         } else {
             let e = &events[a.eid];
@@ -326,13 +341,13 @@ fn operations(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
             };
             let ideal = ((a.read + a.write) as f64 / (w.hw.bandwidth / w.hw.frequency)).ceil();
             let value = (a.cycles as f64 / a.count as f64).round_ties_even();
+            estimated = a.cycles as f64 / a.count as f64;
             let util = (a.cycles != 0 && ideal != 0.).then(|| ideal / a.cycles as f64);
             row!(
                 ws,
                 index,
                 n.name.as_str(),
                 n.kernel.as_str(),
-                "",
                 label,
                 LANES[e.lane],
                 "",
@@ -344,7 +359,6 @@ fn operations(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
                 "",
                 ideal,
                 util,
-                value,
                 value
             );
         }
@@ -359,12 +373,20 @@ fn operations(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
         .into_iter()
         .enumerate()
         {
-            ws.write(index, 17 + j as u16, v as f64)?;
+            ws.write(index, 14 + j as u16, v as f64)?;
+        }
+        let kind = d.map_or_else(|| events[a.eid].kind, |_| Kind::Compute);
+        let work = recorded.and_then(|recorded| recorded.work(*id, kind));
+        if let Some([average, least, most]) = work {
+            ws.write(index, 20, average)?;
+            ws.write(index, 21, error(estimated, average))?;
+            ws.write(index, 22, least)?;
+            ws.write(index, 23, most)?;
         }
     }
     Ok(())
 }
-fn events(wb: &mut Workbook, w: &Walk) -> Result<()> {
+fn events(wb: &mut Workbook, w: &Schedule, recorded: Option<&Recorded>) -> Result<()> {
     let cpu = sheet(wb, "CPU Ops", &["Node", "Start", "Cycles"], &[])?;
     for (i, e) in w
         .state
@@ -376,7 +398,7 @@ fn events(wb: &mut Workbook, w: &Walk) -> Result<()> {
         row!(
             cpu,
             i as u32 + 1,
-            w.p.nodes[e.node as usize].name.as_str(),
+            w.nodes[&(e.node as usize)].name.as_str(),
             e.start as f64,
             (e.end - e.start) as f64
         );
@@ -385,18 +407,38 @@ fn events(wb: &mut Workbook, w: &Walk) -> Result<()> {
         wb,
         "Events",
         &[
-            "EID", "Node", "Kernel", "Kind", "Resource", "Iter", "Bytes", "Category", "Ready",
-            "Start", "Latency", "End", "Done",
+            "EID",
+            "Node",
+            "Kernel",
+            "Kind",
+            "Resource",
+            "Iter",
+            "Bytes",
+            "Category",
+            "Ready",
+            "Start",
+            "Latency",
+            "End",
+            "Done",
+            "Stall",
+            "Work",
+            "Recorded start",
+            "Recorded latency",
+            "Recorded end",
+            "Recorded stall",
+            "Recorded work",
+            "Latency error (%)",
+            "Work error (%)",
         ],
         &[(1, 28), (2, 40), (5, 24)],
     )?;
     let mut idx = 1;
     let mut folds = w.state.skips.iter().peekable();
     for (id, e) in w.state.events.iter().enumerate() {
-        if idx >= 1_048_576 {
+        if idx as usize >= MOST_ROWS {
             break;
         }
-        let n = &w.p.nodes[e.node as usize];
+        let n = &w.nodes[&(e.node as usize)];
         row!(
             ws,
             idx,
@@ -412,11 +454,30 @@ fn events(wb: &mut Workbook, w: &Walk) -> Result<()> {
             e.start as f64,
             (e.end - e.start) as f64,
             e.end as f64,
-            e.done as f64
+            e.done as f64,
+            e.stall() as f64,
+            e.work() as f64
         );
+        if let Some(other) = recorded.and_then(|recorded| recorded.event(id)) {
+            let latency = (other.end - other.start) as f64;
+            let numbers = [
+                other.start as f64,
+                latency,
+                other.end as f64,
+                other.stall() as f64,
+                other.work() as f64,
+            ];
+            for (i, number) in numbers.into_iter().enumerate() {
+                ws.write(idx, 15 + i as u16, number)?;
+            }
+            ws.write(idx, 20, error((e.end - e.start) as f64, latency))?;
+            ws.write(idx, 21, error(e.work() as f64, other.work() as f64))?;
+        }
         idx += 1;
-        while let Some(s) = folds.next_if(|s| s.template.end == id + 1 && idx < 1_048_576) {
-            let k = w.p.nodes[s.node].kernel.as_str();
+        while let Some(s) =
+            folds.next_if(|s| s.template.end == id + 1 && (idx as usize) < MOST_ROWS)
+        {
+            let k = w.nodes[&s.node].kernel.as_str();
             let label = format!(
                 "{}..{} ({} x {} iters)",
                 s.first,
@@ -450,7 +511,7 @@ fn events(wb: &mut Workbook, w: &Walk) -> Result<()> {
     Ok(())
 }
 
-fn calibration(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
+fn calibration(wb: &mut Workbook, w: &Schedule, t: &Table) -> Result<()> {
     let ws = sheet(
         wb,
         "Calibration",
@@ -498,7 +559,7 @@ fn calibration(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
             r.ops_text.as_str(),
             r.analytic_per_iteration
         );
-        let m = w.calibration.groups.get(key);
+        let m = w.measurements.get(key);
         if let Some(v) = m.filter(|x| x.n1 != 0.) {
             ws.write_with_format(k, 9, v.n1, &edit)?
                 .write_with_format(k, 10, v.t1, &edit)?;
@@ -534,43 +595,6 @@ fn calibration(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
             Formula::new(format!(r#"=IFERROR(MAX(0,K{j}-J{j}*N{j}),"")"#)),
         )?;
     }
-    for (name, headers, rows) in [
-        ("Op calibration", calibration::OP, &w.calibration.ops),
-        ("Pass calibration", calibration::PASS, &w.calibration.passes),
-    ] {
-        if rows.is_empty() {
-            continue;
-        }
-        let ws = sheet(wb, name, headers, &[])?;
-        ws.set_freeze_panes(1, 0)?;
-        for (i, h) in headers.iter().enumerate() {
-            let width = match *h {
-                "Key" if name.starts_with("Op") => 14,
-                "Kernel" => 46,
-                "Op" => 32,
-                "Shapes" | "Source" | "Tiling" => 40,
-                _ => continue,
-            };
-            ws.set_column_width(i as u16, width)?;
-        }
-        for (i, values) in rows.values().enumerate() {
-            for (j, v) in values.iter().enumerate() {
-                let (r, c) = (i as u32 + 1, j as u16);
-                match v {
-                    Data::Float(f) => {
-                        ws.write(r, c, *f)?;
-                    }
-                    Data::Int(n) => {
-                        ws.write(r, c, *n as f64)?;
-                    }
-                    Data::Empty => {}
-                    _ => {
-                        ws.write(r, c, v.to_string())?;
-                    }
-                }
-            }
-        }
-    }
     Ok(())
 }
 #[derive(Default)]
@@ -587,12 +611,12 @@ struct Operation {
     requests: i64,
     hits: i64,
 }
-fn operation_summary(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
+fn operation_summary(wb: &mut Workbook, w: &Schedule, t: &Table) -> Result<()> {
     let mut stats = HashMap::new();
     for a in t.ops.values() {
         let i = w.state.events[a.eid].node as usize;
         let entry = stats
-            .entry(&w.p.nodes[i].kernel)
+            .entry(&w.nodes[&i].kernel)
             .or_insert((false, false, 0.));
         if w.state.events[a.eid].kind == Kind::Compute {
             let d = &w.details[&i];
@@ -622,7 +646,7 @@ fn operation_summary(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
             a.names.push(r.kernel.clone())
         }
         let bytes = r.read_bytes + r.write_bytes;
-        let power = w.calibration.groups.get(&r.group).map_or(0., |m| m.power);
+        let power = w.measurements.get(&r.group).map_or(0., |m| m.power);
         for x in [a, &mut total] {
             x.cycles += r.span;
             x.bytes += bytes;
@@ -758,14 +782,94 @@ fn operation_summary(wb: &mut Workbook, w: &Walk, t: &Table) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn write(w: &Walk, t: &Table, path: &Path) -> Result<()> {
+
+/// Where each step ends whose recorded times were not given.
+fn predictions(wb: &mut Workbook, recorded: &Recorded) -> Result<()> {
+    let ws = sheet(
+        wb,
+        "Prediction",
+        &[
+            "Kernel",
+            "Step",
+            "Predicted end",
+            "Recorded end",
+            "Error (%)",
+        ],
+        &[(0, 40), (2, 16), (3, 16)],
+    )?;
+    for (i, (kernel, end)) in recorded.predictions().iter().enumerate() {
+        let step = end
+            .step
+            .map_or_else(|| "all".into(), |step| step.to_string());
+        row!(
+            ws,
+            i as u32 + 1,
+            kernel.as_str(),
+            step,
+            end.predicted as f64,
+            end.recorded as f64,
+            error(end.predicted as f64, end.recorded as f64)
+        );
+    }
+    Ok(())
+}
+
+/// Each recorded event against the rules.
+fn checks(wb: &mut Workbook, w: &Schedule, recorded: &Recorded) -> Result<()> {
+    let ws = sheet(
+        wb,
+        "Recording",
+        &[
+            "Kernel",
+            "Node",
+            "Iter",
+            "Event",
+            "Waits for",
+            "May come at",
+            "Recorded",
+            "Later by",
+            "Verdict",
+        ],
+        &[(0, 40), (1, 28), (3, 30), (4, 28), (8, 38)],
+    )?;
+    for (i, check) in recorded.checks().iter().take(MOST_ROWS - 1).enumerate() {
+        let n = &w.nodes[&(check.node as usize)];
+        row!(
+            ws,
+            i as u32 + 1,
+            n.kernel.as_str(),
+            n.name.as_str(),
+            format!("{:?}", check.path),
+            check.what,
+            recorded.name_of(check.reason),
+            check.release as f64,
+            check.time as f64,
+            (check.time - check.release) as f64,
+            check.told()
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn write(
+    w: &Schedule,
+    t: &Table,
+    recorded: Option<&Recorded>,
+    path: &Path,
+) -> Result<()> {
     let mut wb = Workbook::new();
-    summary(&mut wb, w, t)?;
+    summary(&mut wb, w, t, recorded)?;
     architecture(&mut wb, w.hw)?;
     operation_summary(&mut wb, w, t)?;
-    kernels(&mut wb, t)?;
-    operations(&mut wb, w, t)?;
-    events(&mut wb, w)?;
+    kernels(&mut wb, t, recorded)?;
+    operations(&mut wb, w, t, recorded)?;
+    events(&mut wb, w, recorded)?;
+    if let Some(recorded) = recorded {
+        checks(&mut wb, w, recorded)?;
+        if !recorded.predictions().is_empty() {
+            predictions(&mut wb, recorded)?;
+        }
+    }
     calibration(&mut wb, w, t)?;
     wb.save(path)
 }

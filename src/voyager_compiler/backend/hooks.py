@@ -50,20 +50,18 @@ class Backend:
             (``install_constants``, ``planned``, ``stored``,
             ``dump_tensors``, ``check_sync``, ``report``) and ``check``, the
             numerics check that grades each kernel's nest or None; returns
-            what ``compile()`` returns.  Voyager's builds the nests, plans
-            memory, synchronizes and writes the ``voyager`` IR
-            (``backend/voyager/adapter.py``); Trainium's bufferizes the graph
+            what ``compile()`` returns.  Voyager's builds the nests,
+            synchronizes, plans memory and writes the ``voyager`` IR
+            (``backend/voyager/emit.py``); Trainium's bufferizes the graph
             and writes NKI (``backend/trainium/emit.py``).
         unit_of: Which unit runs an op, as the op stands in its graph
             (``OpUnit``): a name the target's planners record in
             ``Pass.units``, or ``HOST_UNIT`` for the control CPU, with why
-            when no unit computes the op.  The builders ask it which ops of
-            a nest are dispatches and which units a flash attention's
-            dispatch runs on; the sync pass, which ops the CPU runs.  An op
-            no unit computes: ``transform()`` rewrites it by
-            ``decompositions`` or tabulates it when it can
-            (``fold_constant_generators``), op fusion keeps it out of every
-            kernel, and bufferization leaves it whole in DRAM.
+            when no unit computes the op.  An op no unit computes:
+            ``transform()`` rewrites it by ``decompositions`` or tabulates
+            it when it can (``fold_constant_generators``), op fusion keeps
+            it out of every kernel, and bufferization leaves it whole in
+            DRAM.
         fusion_groups: The groups of nodes the target must build as one
             kernel (``FusionGroup``), in program order: a pure function of
             a graph before grouping.  Op fusion builds each group as one

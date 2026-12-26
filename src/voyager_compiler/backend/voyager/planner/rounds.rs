@@ -4,9 +4,9 @@ use super::matrix::{Matrix, Role};
 use super::passes::{sizes_of, Assembler, Fit, Item, Kept, RunId, Takes};
 use super::sparse::{self, SparseTiles};
 use super::units::{Kind, Pipeline};
-use crate::plan::*;
-use crate::program::{Arg, OpId, OpKind, ValueId};
-use crate::refusal::Refusal;
+use crate::backend::voyager::program::{Arg, OpId, OpKind, ValueId};
+use crate::backend::voyager::refusal::Refusal;
+use crate::codegen::plan::*;
 
 /// The runs of the rounds behind the first.
 #[derive(Clone, Copy, Debug)]
