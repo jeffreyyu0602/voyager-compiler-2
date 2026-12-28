@@ -1,12 +1,15 @@
 //! The fewest cycles and bytes that a tile takes, known before its passes are made.
 use super::matrix::Kernel;
-use crate::backend::voyager::hardware::{ceil, Hardware};
+use crate::backend::voyager::hardware::{ceil, Hardware, CPU_SIGNAL_CYCLES, VECTOR_WRITE_CYCLES};
 use crate::codegen::ir::ops;
 use crate::codegen::plan::Cost;
 use crate::codegen::planning::kernel::From;
 use crate::codegen::planning::moves::Run;
 use crate::codegen::planning::refusal::Refusal;
 use std::collections::HashSet;
+
+/// The cycles in which the CPU sends a dispatch of the vector unit that waits for nothing.
+const SENT_CYCLES: i64 = CPU_SIGNAL_CYCLES + VECTOR_WRITE_CYCLES[0] + VECTOR_WRITE_CYCLES[1];
 
 /// The slots of a buffer.
 const MOST_SLOTS: i64 = 2;
@@ -82,6 +85,22 @@ impl Bound {
             }
         }
         Ok(Self { operands, others })
+    }
+
+    /// The least cost of a tile of a kernel without a matrix op, with what the CPU takes to
+    /// send the steps, one dispatch of the vector unit each at least: each step computes on a
+    /// block of the largest value. Where a tile has a single element the CPU can compute it.
+    pub fn sent(&self, kernel: &Kernel<'_>, least: &Cost, tile: &[i64], order: &[usize]) -> Cost {
+        let steps = |&axis: &usize| ceil(kernel.axes.axes[axis].length, tile[axis]);
+        let is_one = tile.iter().all(|&size| size == 1);
+        let dispatches = match kernel.matrix_op.is_some() || is_one {
+            true => 0,
+            false => order.iter().map(steps).product(),
+        };
+        Cost {
+            cycles: least.cycles.max(dispatches * SENT_CYCLES),
+            ..*least
+        }
     }
 
     /// The least cost of a tile, of so many elements of each axis, whose loops step in

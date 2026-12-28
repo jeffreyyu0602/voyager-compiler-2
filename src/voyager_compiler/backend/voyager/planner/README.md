@@ -241,7 +241,8 @@ Example: `(x * y).sum(0)` over 16 steps: each multiplies and sums, the last also
   first. `bytes_a_cycle` is what a cycle is worth in this program: `--latency_weight` (5) x its traffic / its cycles,
   with nothing fused. A kernel planned alone takes 5 x the bytes that the DRAM moves in a cycle.
 - **Skipping.** A tile that does not fit with one slot each is dropped first. One whose lower bounds, on the cycles (the
-  array's rows, its copies) and on the bytes, come to a larger sum than the best plan so far is not priced.
+  array's rows, its copies, and for a vector kernel the dispatches that the CPU sends, one a step at least) and on the
+  bytes, come to a larger sum than the best plan so far is not priced.
 - **A given tile** can be asked for: to replay a decision, or to match another kernel's cut.
 - **Not built, so on the CPU:** group and batch norm, 1-D and 3-D convs and pools, a dilated pool.
 

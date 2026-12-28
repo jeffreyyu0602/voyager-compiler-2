@@ -68,7 +68,7 @@ impl Walk<'_> {
         }
         let folded = fold.dims.iter().flat_map(|&dim| dims[dim].iter().copied());
         let cut = self.tiled.loops(&folded.collect::<Vec<_>>());
-        if !cut.is_empty() && self.form.room >= Room::Little {
+        if !cut.is_empty() && self.room >= Room::Little {
             return self.sum_in_rounds(open, step, fold, &sizes, cut);
         }
         if !cut.is_empty() {

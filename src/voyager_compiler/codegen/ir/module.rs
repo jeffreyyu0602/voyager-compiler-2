@@ -17,6 +17,7 @@ use super::ops::{self, Read, Target};
 use super::print;
 use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Index;
 
 /// The model's function, and the types of what it reads with `get_attr`.
@@ -169,6 +170,40 @@ pub struct OpId(u32);
 pub struct RegionId(u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ValueId(u32);
+
+/// Tables by id. An id is a number that this compiler counts up, so a product spreads it as
+/// well as a hash does that has to stand up to chosen keys, in a fraction of the time.
+pub type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
+pub type IdSet<K> = HashSet<K, BuildHasherDefault<IdHasher>>;
+
+#[derive(Clone, Copy, Default)]
+pub struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn write_u64(&mut self, id: u64) {
+        /// 2^64 over the golden ratio, as Knuth has it.
+        const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mixed = (self.0.rotate_left(5) ^ id).wrapping_mul(SPREAD);
+        // A table takes its place from the lowest bits, where a product mixes least.
+        self.0 = mixed ^ mixed >> 32;
+    }
+    fn write_u32(&mut self, id: u32) {
+        self.write_u64(id.into());
+    }
+    fn write_usize(&mut self, id: usize) {
+        self.write_u64(id as u64);
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..part.len()].copy_from_slice(part);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
 impl OpId {
     /// Its place in a table with an entry for each operation.

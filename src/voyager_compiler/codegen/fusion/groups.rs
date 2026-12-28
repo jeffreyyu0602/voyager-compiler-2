@@ -9,7 +9,7 @@ use super::Refusal;
 use crate::codegen::backend::Backend;
 use crate::codegen::bufferize::parts::shown;
 use crate::codegen::ir::interpret::Dtypes;
-use crate::codegen::ir::module::{Arg, Module, OpId, RegionId, Space, Type, ValueId};
+use crate::codegen::ir::module::{Arg, IdMap, IdSet, Module, OpId, RegionId, Space, Type, ValueId};
 use crate::codegen::ir::ops;
 use crate::codegen::ir::views::{layout_of, type_of, Move};
 use indexmap::IndexMap;
@@ -34,16 +34,16 @@ pub struct Groups<'a> {
     holders: Vec<Arc<[KernelId]>>,
     order: Arc<Order>,
     /// The kernels that stay as they are, and the tile each has to have.
-    fixed: Arc<HashMap<KernelId, Option<Vec<i64>>>>,
+    fixed: Arc<IdMap<KernelId, Option<Vec<i64>>>>,
 }
 
 /// The steps of some groups in an order in which each waits for earlier ones only. It
 /// still holds for the steps that are left when others have changed.
 #[derive(Default)]
 struct Order {
-    steps: HashMap<Step, usize>,
+    steps: IdMap<Step, usize>,
     /// By op, the place of the last step that did it.
-    ops: HashMap<OpId, usize>,
+    ops: IdMap<OpId, usize>,
 }
 
 /// What runs at one point of the program: a kernel, or an op on the CPU.
@@ -56,27 +56,27 @@ pub enum Step {
 /// What the region says of its ops, read once.
 struct Region {
     id: RegionId,
-    places: HashMap<OpId, usize>,
+    places: IdMap<OpId, usize>,
     /// A cat is a move too, which `Move` does not have.
-    moves: HashMap<OpId, Move>,
+    moves: IdMap<OpId, Move>,
     /// By op, those that have to run behind it because one of the two writes a
     /// buffer the other one reads or writes.
-    crossed: HashMap<OpId, Vec<OpId>>,
+    crossed: IdMap<OpId, Vec<OpId>>,
     /// The ops that have to share a kernel (1.6), but no views.
     together: Vec<Vec<OpId>>,
     /// By constant, those with the same contents, the first of them ahead.
-    equal: HashMap<ValueId, Arc<[ValueId]>>,
+    equal: IdMap<ValueId, Arc<[ValueId]>>,
     /// By value, the ops that read it, also through views, or a constant with its
     /// contents.
-    readers: HashMap<ValueId, Arc<[OpId]>>,
+    readers: IdMap<ValueId, Arc<[OpId]>>,
     /// The constants that earlier programs store as they are.
-    stored: HashSet<ValueId>,
+    stored: IdSet<ValueId>,
     /// The moves that read a constant as a window of what is stored joined (`earlier`).
     /// The load of a kernel does them: no price tells what it costs that the elements of
     /// a window lie apart, so the CPU's would look free.
-    windows: HashSet<OpId>,
+    windows: IdSet<OpId>,
     /// By matrix op that reads outliers, the quantize that packs them.
-    outliers: HashMap<OpId, OpId>,
+    outliers: IdMap<OpId, OpId>,
 }
 
 /// The operands of a linear that hold its features, which a stack joins.
@@ -97,7 +97,7 @@ impl<'a> Groups<'a> {
         earlier: &Earlier,
     ) -> std::result::Result<Self, Refusal> {
         let ops = &program[region].operations;
-        let mut moves = HashMap::new();
+        let mut moves = IdMap::default();
         for &op in ops {
             if let Some(what) = program.move_of(&program[op])? {
                 moves.insert(op, what);
@@ -122,10 +122,10 @@ impl<'a> Groups<'a> {
         let reads = |known: &dyn Fn(&String) -> bool| {
             let read = ops.iter().filter(|op| paths(op).is_some_and(known));
             read.map(|&op| program[op].results[0])
-                .collect::<HashSet<ValueId>>()
+                .collect::<IdSet<ValueId>>()
         };
         let mut windowed = reads(&|path| earlier.joined.iter().any(|joined| joined.path == *path));
-        let mut windows = HashSet::new();
+        let mut windows = IdSet::default();
         for &op in ops {
             let what = moves.contains_key(&op) || program[op].target == ops::CAT;
             let read = program[op].all_input_values();
@@ -672,7 +672,7 @@ impl<'a> Groups<'a> {
         let mut order = Order::default();
         // Each with the steps that wait for it, of which those left are not placed yet.
         let mut open: Vec<(Step, Vec<Step>)> = vec![];
-        let mut seen = HashSet::new();
+        let mut seen = IdSet::default();
         let mut done = vec![];
         for step in self.ops().iter().flat_map(|&op| self.steps_of(op)) {
             open.extend(seen.insert(step).then(|| (step, self.behind(step))));
@@ -797,7 +797,7 @@ fn equal_constants(
     program: &Module,
     ops: &[OpId],
     contents: &HashMap<String, String>,
-) -> HashMap<ValueId, Arc<[ValueId]>> {
+) -> IdMap<ValueId, Arc<[ValueId]>> {
     let mut alike: IndexMap<String, Vec<ValueId>> = IndexMap::new();
     for &op in ops
         .iter()
@@ -820,10 +820,10 @@ fn equal_constants(
 fn readers_through_views(
     program: &Module,
     ops: &[OpId],
-    moves: &HashMap<OpId, Move>,
-    equal: &HashMap<ValueId, Arc<[ValueId]>>,
-) -> HashMap<ValueId, Arc<[OpId]>> {
-    let mut readers: HashMap<ValueId, Vec<OpId>> = HashMap::new();
+    moves: &IdMap<OpId, Move>,
+    equal: &IdMap<ValueId, Arc<[ValueId]>>,
+) -> IdMap<ValueId, Arc<[OpId]>> {
+    let mut readers: IdMap<ValueId, Vec<OpId>> = IdMap::default();
     // Last to first, so that the readers of a view are known before those of its source.
     for &op in ops.iter().rev() {
         let through = match moves.get(&op) {
@@ -839,7 +839,7 @@ fn readers_through_views(
             known.splice(..0, through.iter().copied());
         }
     }
-    let mut shared: HashMap<ValueId, Arc<[OpId]>> = HashMap::new();
+    let mut shared: IdMap<ValueId, Arc<[OpId]>> = IdMap::default();
     for class in equal.values() {
         if !shared.contains_key(&class[0]) {
             let own = class.iter().filter_map(|value| readers.remove(value));

@@ -52,7 +52,7 @@ def lower_to_core_aten(model: GraphModule, split=frozenset()) -> None:
         split: The ops of ``OPTIONAL_OPS`` to decompose too: those the backend
             does not want whole.
     """
-    _lower(model, split, lowering_decompositions(split))
+    _lower(model, split, dict(lowering_decompositions(split)))
 
 
 def _outside_op_set(graph, split) -> list:
@@ -71,11 +71,10 @@ def _outside_op_set(graph, split) -> list:
 
 
 def _lower(model: GraphModule, split, table: dict) -> None:
-    """``lower_to_core_aten`` with ``table``, the decomposition table of
-    this one lowering (``lowering_decompositions`` makes a new one each
-    call).  The reference decomposition of each op that needs one is added
-    to it, so a later decomposition that holds the op traces it the same
-    way."""
+    """``lower_to_core_aten`` with ``table``, this one lowering's own copy
+    of the decomposition table (``lowering_decompositions``).  The reference
+    decomposition of each op that needs one is added to it, so a later
+    decomposition that holds the op traces it the same way."""
     graph = model.graph
     for node in list(graph.nodes):
         # A higher-order op's graph operands (a ``cond``'s branches, a

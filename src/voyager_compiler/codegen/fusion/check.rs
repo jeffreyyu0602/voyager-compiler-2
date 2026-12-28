@@ -2,9 +2,8 @@
 use super::groups::{Groups, KernelId, Step};
 use super::history::computed;
 use super::{Check, Refusal};
-use crate::codegen::ir::module::{Module, OpId, ValueId};
+use crate::codegen::ir::module::{IdSet, Module, OpId, ValueId};
 use crate::codegen::ir::ops;
-use std::collections::HashSet;
 
 /// Checks one of the kernels beside the others.
 ///
@@ -28,7 +27,7 @@ pub fn check(groups: &Groups, kernel: KernelId) -> Result<(), Refusal> {
 fn check_way_back(groups: &Groups, kernel: KernelId) -> Result<(), Refusal> {
     let own = Step::Kernel(kernel);
     let last = groups.last_ahead(kernel);
-    let mut seen = HashSet::new();
+    let mut seen = IdSet::default();
     // Each with the first step on the way to it.
     let mut found: Vec<(Step, Step)> = vec![];
     found.extend(groups.behind(own).into_iter().map(|step| (step, step)));

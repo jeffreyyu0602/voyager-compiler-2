@@ -92,10 +92,9 @@ def compile_graph(model, config, inputs, output_dir, options):
         (directory / "bufferized.txt").write_text(str(nests))
         program = backend.write(nests, nest_dtypes, _layers(fused, scopes))
         manifest = _write_program(program, fused, config, directory)
-        values = _values(program, manifest, model, inputs)
-        if not config.record_references:
-            given = {*manifest["inputs"], *manifest["params"]}
-            values = {name: values[name] for name in given}
+        values = _values(
+            program, manifest, model, inputs, config.record_references
+        )
         torch.save(values, directory / "tensors.pt")
 
     model.meta[FUSED] = fused
@@ -142,10 +141,22 @@ def _write_program(program, fused, config, directory):
     return manifest
 
 
-def _values(program, manifest, model, inputs):
+def _values(program, manifest, model, inputs, has_references):
     """What each tensor of ``manifest`` holds when ``program`` runs on
     ``inputs``, by its name there, and what each ``topk`` read and picked:
-    a kernel may pick another of equal scores.  ``model`` keeps its state."""
+    a kernel may pick another of equal scores.  ``model`` keeps its state.
+    Without ``has_references`` it does not run, and gives what it starts with:
+    the inputs and the parameters."""
+    inputs, parameters = _copies(model, inputs)
+    values = dict(zip(manifest["inputs"], [x.clone() for x in inputs]))
+    for name, path in program.paths.items():
+        values[name] = parameters[path]
+        if name in manifest["state"]:
+            values[name] = parameters[path].clone()
+    if not has_references:
+        given = {*manifest["inputs"], *manifest["params"]}
+        return {name: values[name] for name in given}
+
     calls = manifest["steps"]
     calls = calls + [inner for call in calls for inner in call.get("inner", ())]
     asked = {name for call in calls for name in call["inputs"]}
@@ -155,12 +166,6 @@ def _values(program, manifest, model, inputs):
     for op, tensor, state in program.states:
         if state in asked:
             states[op].append((tensor, state))
-    inputs, parameters = _copies(model, inputs)
-    values = dict(zip(manifest["inputs"], [x.clone() for x in inputs]))
-    for name, path in program.paths.items():
-        values[name] = parameters[path]
-        if name in manifest["state"]:
-            values[name] = parameters[path].clone()
     # The run writes into an input itself, such as a cache.
     memory, selects = dict(zip(manifest["inputs"], inputs)), []
 

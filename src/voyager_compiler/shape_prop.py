@@ -18,6 +18,7 @@ folder deferred is computed from its producer and installed, so the
 emitter's tensor dump and a numeric check see real values.
 """
 
+import functools
 import logging
 import operator
 from collections import Counter
@@ -211,6 +212,21 @@ def get_arg_value(
     )
 
 
+@functools.cache
+def _written_arguments(op) -> tuple:
+    """Names of the arguments that the schema of ATen op ``op`` marks
+    written (``Tensor(a!)``); none for an op that changes only an operand's
+    metadata, and for one of another namespace.  A pass asks for each node of
+    the graph, again and again; the schema of an op never changes."""
+    if op.namespace != "aten" or torch.Tag.inplace_view in op.tags:
+        return ()
+    return tuple(
+        argument.name
+        for argument in op._schema.arguments
+        if argument.alias_info is not None and argument.alias_info.is_write
+    )
+
+
 def written_operands(node) -> list:
     """The operands whose data ``node`` writes in place: those its ATen
     schema marks written (``Tensor(a!)``), a ``copy_``'s destination, and
@@ -218,11 +234,8 @@ def written_operands(node) -> list:
     (``_STATISTICS_UPDATES``).  Empty for any other node, and for an op
     that changes only an operand's metadata (``detach_``, ``t_``)."""
     target = node.target
-    if (
-        node.op != "call_function"
-        or not isinstance(target, torch._ops.OpOverload)
-        or target.namespace != "aten"
-        or torch.Tag.inplace_view in target.tags
+    if node.op != "call_function" or not isinstance(
+        target, torch._ops.OpOverload
     ):
         return []
     if target in _STATISTICS_UPDATES:
@@ -230,11 +243,7 @@ def written_operands(node) -> list:
             return []
         names = _RUNNING_STATISTICS
     else:
-        names = [
-            argument.name
-            for argument in target._schema.arguments
-            if argument.alias_info is not None and argument.alias_info.is_write
-        ]
+        names = _written_arguments(target)
     operands = [_operand(node, name) for name in names]
     return [operand for operand in operands if isinstance(operand, Node)]
 
@@ -250,12 +259,13 @@ def buffers_written_by(node) -> set:
     if node.op != "call_function":
         return set()
     target = node.target
-    if target in _HOPS or target is _with_scratch():
+    is_op = isinstance(target, torch._ops.OpOverload)
+    if not is_op and (target in _HOPS or target is _with_scratch()):
         operands = node.all_input_nodes
     elif written_operands(node):
         operands = [viewed_root(n) for n in written_operands(node)]
     elif (
-        isinstance(target, torch._ops.OpOverload)
+        is_op
         and target.namespace != "aten"
         and target._schema.name.endswith("_")
         and node.args

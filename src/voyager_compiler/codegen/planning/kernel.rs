@@ -7,12 +7,12 @@ use crate::codegen::axes::{relate, Axes, Dims, Factor, Factors, Tiled};
 use crate::codegen::bufferize::Dtypes;
 use crate::codegen::ir::folds::{sides, Join, Taps};
 use crate::codegen::ir::matrix::place;
-use crate::codegen::ir::module::{Contents, Error, Module, OpId, ValueId};
+use crate::codegen::ir::module::{Contents, Error, IdMap, IdSet, Module, OpId, ValueId};
 use crate::codegen::ir::ops;
 use crate::codegen::ir::views::Move;
 use crate::codegen::memory::Widths;
 use crate::codegen::plan::{gcd, Dtype};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub struct Kernel<'a> {
     pub module: &'a Module,
@@ -28,17 +28,17 @@ pub struct Kernel<'a> {
     pub stored_apart: Vec<Vec<Option<Access>>>,
     pub loads: Vec<Load>,
     /// The dims of each value that a step computes.
-    pub dims: HashMap<ValueId, Dims>,
+    pub dims: IdMap<ValueId, Dims>,
     /// Those of the tiles of which something reads a part of a dim that is several
     /// axes: with each axis in a dim of its own, and how many elements each has.
-    pub split: HashMap<ValueId, (Dims, Vec<i64>)>,
+    pub split: IdMap<ValueId, (Dims, Vec<i64>)>,
     /// Those of the tiles with the innermost dim split in two, by how many of its axes
     /// are the outer one, less one.
-    pub apart: HashMap<ValueId, Vec<Dims>>,
+    pub apart: IdMap<ValueId, Vec<Dims>>,
     /// The computed values that are pieces of a result, each stored to its place.
-    pub pieces: HashSet<ValueId>,
+    pub pieces: IdSet<ValueId>,
     /// How many steps and results read it.
-    pub reads: HashMap<ValueId, usize>,
+    pub reads: IdMap<ValueId, usize>,
     pub axes: Axes,
     /// The axes of each dim of the loop: of the matrix op's, or each axis on its own.
     pub shape: Vec<Vec<usize>>,
@@ -286,7 +286,7 @@ impl<'a> Kernel<'a> {
             .map(|result| result.access.with_rows_apart(&mut axes));
         let stored_apart = stored.collect();
         let read = || steps.iter().flat_map(|step| &step.operands).chain(&results);
-        let mut split = HashMap::new();
+        let mut split = IdMap::default();
         for (value, operand) in read().filter_map(|operand| Some((operand.from.made()?, operand))) {
             let several = |dim: &Vec<Factor>| axes.of(dim).count() > 1;
             let is_apart = match operand.access.taken(module.shape(value)) {
@@ -435,7 +435,7 @@ impl<'a> Kernel<'a> {
     /// No tile cuts a loop that one operand of an op is folded over and that
     /// another one follows.
     fn hold_folds(&mut self) -> Result<(), Refusal> {
-        let mut folded: HashMap<ValueId, HashSet<usize>> = HashMap::new();
+        let mut folded: IdMap<ValueId, HashSet<usize>> = IdMap::default();
         for step in &self.steps {
             let (mut ended, mut followed) = (HashSet::new(), HashSet::new());
             for operand in &step.operands {
@@ -470,7 +470,7 @@ fn put_matrix_op_first(steps: &mut Vec<Step>, matrix_op: OpId) {
     let Some(own) = steps.iter().position(|step| step.op == matrix_op) else {
         return;
     };
-    let mut needed = HashSet::new();
+    let mut needed = IdSet::default();
     let mut is_ahead = vec![false; steps.len()];
     for (nth, step) in steps.iter().enumerate().take(own + 1).rev() {
         is_ahead[nth] = nth == own || step.results.iter().any(|value| needed.contains(value));
@@ -495,7 +495,7 @@ fn is_result(module: &Module, op: OpId) -> bool {
 }
 
 /// The dims of the largest value that lies in a tile, which give the loops.
-fn loops_of(module: &Module, steps: &[Step], dims: &HashMap<ValueId, Dims>) -> Dims {
+fn loops_of(module: &Module, steps: &[Step], dims: &IdMap<ValueId, Dims>) -> Dims {
     let mut largest = (0, vec![]);
     for step in steps
         .iter()
@@ -521,7 +521,7 @@ fn join_chains(
     module: &Module,
     mut factors: Factors,
     steps: &[Step],
-    dims: &HashMap<ValueId, Dims>,
+    dims: &IdMap<ValueId, Dims>,
     loops: &Dims,
 ) -> Factors {
     let sizes = |factors: &Factors, dims: &Dims| -> Vec<i64> {
@@ -536,6 +536,11 @@ fn join_chains(
         if module.shape(*value).len() != loops.len()
             || sizes(&factors, own) != sizes(&factors, loops)
         {
+            continue;
+        }
+        let mut dims_beside = own.iter().zip(loops);
+        if dims_beside.all(|(dim, of)| factors.axes(dim) == factors.axes(of)) {
+            // A join would change nothing.
             continue;
         }
         let mut joined = factors.clone();
@@ -595,17 +600,17 @@ struct Reader<'a> {
     module: &'a Module,
     units: &'a dyn Units,
     matrix_op: Option<MatrixOp>,
-    inside: HashSet<OpId>,
+    inside: IdSet<OpId>,
     /// The casts that make a result of the kernel or a piece of a cat, and so
     /// run in the pass that writes it.
-    own_casts: HashSet<OpId>,
+    own_casts: IdSet<OpId>,
     factors: Factors,
     inputs: Vec<ValueId>,
     loads: Vec<Load>,
     /// Of the values that steps compute and of what is moved from them.
-    dims: HashMap<ValueId, Dims>,
-    made: HashSet<ValueId>,
-    reads: HashMap<ValueId, usize>,
+    dims: IdMap<ValueId, Dims>,
+    made: IdSet<ValueId>,
+    reads: IdMap<ValueId, usize>,
 }
 
 /// Where a value comes from.
@@ -627,13 +632,13 @@ impl<'a> Reader<'a> {
             units,
             matrix_op: None,
             inside: region.iter().copied().collect(),
-            own_casts: HashSet::new(),
+            own_casts: IdSet::default(),
             factors: Factors::default(),
             inputs: vec![],
             loads: vec![],
-            dims: HashMap::new(),
-            made: HashSet::new(),
-            reads: HashMap::new(),
+            dims: IdMap::default(),
+            made: IdSet::default(),
+            reads: IdMap::default(),
         }
     }
 

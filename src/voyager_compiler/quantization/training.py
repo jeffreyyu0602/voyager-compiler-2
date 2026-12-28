@@ -799,7 +799,7 @@ def capture_training(
 
     # Backward ops break into the ops a graph is lowered to for inference:
     # core ATen and the kept ops.
-    decompositions = lowering_decompositions()
+    decompositions = dict(lowering_decompositions())
     # Workaround for a PyTorch bug (2.13): the decomposition of CPU flash
     # attention returns the attention weights where its fused backward
     # expects the logsumexp, so the backward crashes in bf16 and computes

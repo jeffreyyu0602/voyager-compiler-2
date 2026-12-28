@@ -5,8 +5,19 @@
 
 use super::{Hardware, Phase};
 use crate::backend::voyager::hardware::{ceil, tensor_alloc_bytes};
+use crate::codegen::ir::module::IdMap;
 use crate::codegen::plan::{BufferId, Held, Padded, Plan, Tile, Window};
 type Placement = Vec<Vec<BufferId>>;
+
+/// The groups that were found for the tiles of a kernel. Many tiles ask for the same: those
+/// that have as many elements in other dims, and the same tile with one step in flight and
+/// with two.
+#[derive(Default)]
+pub struct Solved {
+    /// By all that the groups follow from: how many buffers, their slots, sizes and tails, and
+    /// what each phase asks of them, as bits.
+    known: IdMap<Vec<u64>, Option<Placement>>,
+}
 
 #[derive(Clone)]
 struct Group {
@@ -272,12 +283,13 @@ pub(super) fn place<'a>(
     tails: &[i64],
     h: &Hardware,
     phases: impl FnOnce() -> Vec<&'a Phase>,
+    solved: &mut Solved,
 ) -> Option<Placement> {
     match Room::of(slots.clone(), sizes, tails, h) {
         Room::None => None,
         Room::Apart if h.bank_bytes == 0 => Some(vec![]),
         Room::Apart => Some((0..sizes.len()).map(|i| vec![i]).collect()),
-        Room::Shared => group(slots, sizes, tails, &phases(), h),
+        Room::Shared => solved.group(slots, sizes, tails, &phases(), h),
     }
 }
 
@@ -285,6 +297,34 @@ pub(super) fn place<'a>(
 fn banks_alone(size: i64, tail: i64, slots: i64, bank: i64) -> i64 {
     let region = ceil(size, bank);
     (slots * region).max((slots - 1) * region + ceil(size + tail, bank))
+}
+
+impl Solved {
+    fn group(
+        &mut self,
+        slots: impl Iterator<Item = i64> + Clone,
+        sizes: &[i64],
+        tails: &[i64],
+        phases: &[&Phase],
+        h: &Hardware,
+    ) -> Option<Placement> {
+        let count = std::iter::once(sizes.len() as i64);
+        let buffers = count.chain(slots.clone());
+        let buffers = buffers.chain(sizes.iter().chain(tails).copied());
+        let asked = phases.iter().flat_map(|phase| {
+            let words = phase.words.iter().map(|words| words.to_bits());
+            [phase.floor.to_bits(), phase.runs as u64]
+                .into_iter()
+                .chain(words)
+        });
+        let key: Vec<u64> = buffers.map(|number| number as u64).chain(asked).collect();
+        if let Some(known) = self.known.get(&key) {
+            return known.clone();
+        }
+        let groups = group(slots, sizes, tails, phases, h);
+        self.known.insert(key, groups.clone());
+        groups
+    }
 }
 
 /// Prefer a transfer-aware merge, then allow a capacity-only merge.

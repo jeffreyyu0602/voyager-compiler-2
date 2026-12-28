@@ -1,5 +1,5 @@
 //! Which ops have to stay behind which since one of the two writes a buffer.
-use crate::codegen::ir::module::{Arg, Module, OpId, ValueId};
+use crate::codegen::ir::module::{Arg, IdMap, IdSet, Module, OpId, ValueId};
 use crate::codegen::ir::ops::{self, is_written};
 use crate::codegen::ir::views::Move;
 use std::collections::{HashMap, HashSet};
@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 pub fn crossed(
     program: &Module,
     ops: &[OpId],
-    moves: &HashMap<OpId, Move>,
-) -> HashMap<OpId, Vec<OpId>> {
+    moves: &IdMap<OpId, Move>,
+) -> IdMap<OpId, Vec<OpId>> {
     let buffers = Buffers::new(program, ops);
     let mut writes: HashMap<Buffer, Vec<usize>> = HashMap::new();
     for (place, &op) in ops.iter().enumerate() {
@@ -19,7 +19,7 @@ pub fn crossed(
             writes.entry(buffers.of(value)).or_default().push(place);
         }
     }
-    let mut crossed: HashMap<OpId, Vec<OpId>> = HashMap::new();
+    let mut crossed: IdMap<OpId, Vec<OpId>> = IdMap::default();
     let runs = |&(_, op): &(usize, &OpId)| moves.get(op) != Some(&Move::View);
     for (place, &op) in ops.iter().enumerate().filter(runs) {
         for value in read_by(program, op) {
@@ -95,17 +95,17 @@ struct Buffers<'a> {
     /// By result of an update that is copied back into the buffer it is an update of, that
     /// buffer: it is written in place. The update is an op such as an `index_put` into a
     /// cache, or a `cond` with such ones in its branches.
-    updates: HashMap<ValueId, ValueId>,
+    updates: IdMap<ValueId, ValueId>,
     /// These copies, which have nothing left to do.
-    copies: HashSet<OpId>,
+    copies: IdSet<OpId>,
 }
 
 impl<'a> Buffers<'a> {
     fn new(program: &'a Module, ops: &[OpId]) -> Self {
         let mut buffers = Self {
             program,
-            updates: HashMap::new(),
-            copies: HashSet::new(),
+            updates: IdMap::default(),
+            copies: IdSet::default(),
         };
         for &copy in ops.iter().filter(|&&op| program[op].target == ops::COPY_) {
             let [Arg::Value(target), Arg::Value(source), ..] = program[copy].args[..] else {

@@ -18,7 +18,7 @@ use super::Refusal;
 use crate::codegen::backend::PlanOptions;
 use crate::codegen::bufferize::Kernel;
 use crate::codegen::ir::interpret::{reads_from_outside, Dtypes};
-use crate::codegen::ir::module::{fail, Arg, Module, OpId, RegionId, Result, ValueId};
+use crate::codegen::ir::module::{fail, Arg, IdMap, Module, OpId, RegionId, Result, ValueId};
 use crate::codegen::ir::ops::{self, Target};
 use crate::codegen::ir::views::Move;
 use indexmap::{IndexMap, IndexSet};
@@ -716,7 +716,7 @@ impl Inner<'_> {
 }
 
 /// By name of a value of an extracted kernel, the first of the program it stands for.
-pub fn by_name(trial: &Trial, stood: HashMap<ValueId, ValueId>) -> HashMap<String, ValueId> {
+pub fn by_name(trial: &Trial, stood: IdMap<ValueId, ValueId>) -> HashMap<String, ValueId> {
     let first_last: BTreeSet<_> = stood
         .into_iter()
         .map(|(old, new)| Reverse((old, new)))

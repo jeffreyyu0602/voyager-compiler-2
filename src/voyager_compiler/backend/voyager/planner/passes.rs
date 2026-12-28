@@ -24,17 +24,6 @@ use crate::codegen::planning::refusal::Refusal;
 use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
 
-/// What the search tries of one tile.
-#[derive(Clone, Copy)]
-pub struct Form {
-    /// Two tiles are in flight: the CPU sends a step while the units still work on the one
-    /// before, whose store comes a step later. So the matrix ops of two steps overlap, and a
-    /// vector kernel does not wait for its last pass at each step. With one in flight, the
-    /// load of the next one is ahead.
-    pub has_two_in_flight: bool,
-    pub room: Room,
-}
-
 /// How far a tile does with little room. Each also has what those before it do.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Room {
@@ -58,19 +47,18 @@ pub fn fill(
     kernel: &Kernel<'_>,
     hardware: &Hardware,
     tiled: &Tiled<'_>,
-    form: Form,
+    room: Room,
     plan: &mut Plan,
 ) -> Result<(), Refusal> {
     let (mut stored, mut short) = (HashSet::new(), vec![]);
     loop {
         let draft = Draft::new(kernel, tiled, hardware, &short, plan)?;
-        draft.plan.has_two_in_flight = form.has_two_in_flight;
         let mut walk = Walk {
             kernel,
             hardware,
             draft,
             stored: &stored,
-            form,
+            room,
             failed: None,
             open: vec![],
             permuted: vec![],
@@ -95,7 +83,7 @@ struct Walk<'a> {
     draft: Draft<'a>,
     /// The values with several readers that lie in a tile.
     stored: &'a HashSet<ValueId>,
-    form: Form,
+    room: Room,
     /// One that has to be among them.
     failed: Option<ValueId>,
     open: Vec<Open>,
@@ -664,11 +652,11 @@ impl<'a> Walk<'a> {
     fn close(&mut self, mut open: Open, values: &[ValueId]) -> Result<(), Refusal> {
         // The last round does not need the sum any more that it has read.
         let sum = open.sum.map(|rounds| rounds.tile);
-        let mut over = sum.filter(|_| self.form.room >= Room::Little && values.len() == 1);
+        let mut over = sum.filter(|_| self.room >= Room::Little && values.len() == 1);
         if self.end_sum(&mut open, values)? {
             return Ok(());
         }
-        if let (None, Room::Least, &[value]) = (over, self.form.room, values) {
+        if let (None, Room::Least, &[value]) = (over, self.room, values) {
             over = self.read_last(open.pass, value);
         }
         let what = |nth: usize| match open.last {

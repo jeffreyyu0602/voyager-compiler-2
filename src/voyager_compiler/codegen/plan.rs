@@ -1026,6 +1026,18 @@ impl Plan {
         self.cost = Cost::default();
     }
 
+    /// Forgets what was chosen for the plan since its passes and buffers were made: the slots,
+    /// the banks, the split of the tile and the prices.
+    pub fn forget_choices(&mut self) {
+        for buffer in self.buffers.iter_mut() {
+            (buffer.slots, buffer.bank_group) = (1, None);
+        }
+        for pass in self.passes.iter_mut() {
+            pass.price = Price::default();
+        }
+        (self.mapping, self.cost) = (None, Cost::default());
+    }
+
     /// The loops that step an axis.
     pub fn loops_of(&self, axis: usize) -> Loops {
         let loops = self.loops.iter().enumerate();

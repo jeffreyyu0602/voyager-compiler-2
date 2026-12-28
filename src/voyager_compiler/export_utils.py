@@ -11,11 +11,13 @@ provenance capture stamps on every node.  ``WHOLE_CACHE_OP`` is the
 ``node.meta`` key naming the op a node of a split KV cache stands for.
 """
 
+import functools
 import logging
 import operator
 from collections import defaultdict
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from types import MappingProxyType
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 import torch
 from torch._dispatch.python import enable_python_dispatcher
@@ -200,14 +202,18 @@ def _pad(x, pad, value=0.0):
     return torch.nn.functional.pad(x, added, value=value) if any(added) else x
 
 
-def lowering_decompositions(split=frozenset()) -> dict:
+@functools.cache
+def lowering_decompositions(split=frozenset()) -> Mapping:
     """The decomposition table that lowers a graph to core ATen, ``KEPT_OPS``
     and the ``OPTIONAL_OPS`` not in ``split``: torch's default table without
     the kept ops, ``cumprod``, which torch only lowers into a prim,
     ``dropout`` and an attention's backward, which it has no entries for, and
     the two torch prims a graph meets (``fma``, which a reference
     decomposition writes, and ``convert_element_type``, a training graph's
-    cast), which no op set holds."""
+    cast), which no op set holds.
+
+    Torch takes long to list its table, so it is made once for each ``split``
+    and shared: a caller that adds to it or drops an op takes a copy."""
     table = torch.export.default_decompositions()
     for op in (KEPT_OPS | OPTIONAL_OPS) - split:
         table.pop(op, None)
@@ -218,7 +224,7 @@ def lowering_decompositions(split=frozenset()) -> dict:
     table[_ATTENTION_BACKWARD] = _attention_backward
     table[torch.ops.prims.fma.default] = _fma
     table[torch.ops.prims.convert_element_type.default] = _convert_element_type
-    return table
+    return MappingProxyType(table)
 
 
 # Meta a decomposition's ops do not inherit from the op they replace: the
@@ -257,7 +263,7 @@ def _views_as_reshapes(traced: Graph) -> None:
 def decompose_node(
     model: GraphModule,
     node: Node,
-    table: dict,
+    table: Mapping,
     is_known: Optional[Callable[[Any], bool]] = None,
 ) -> None:
     """Replace ``node`` by the ops its decomposition traces into.

@@ -98,6 +98,7 @@ impl Step<'_> {
             &tails,
             self.hardware,
             phases,
+            &mut placement::Solved::default(),
         ))
     }
 

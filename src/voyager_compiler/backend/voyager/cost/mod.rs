@@ -22,6 +22,7 @@ use ends::Ends;
 pub use matrix_op::{matrix_op_place, read_of};
 use matrix_op::{MatrixOpTile, Unit};
 use placement::Room;
+pub use placement::Solved;
 use std::cell::OnceCell;
 use std::ops::Range;
 use timing::Schedule;
@@ -476,7 +477,7 @@ impl Layout {
 
     /// Gives every buffer its banks, for the slots it has now; false when they
     /// do not fit.
-    pub fn place(&mut self, plan: &mut Plan, h: &Hardware) -> bool {
+    pub fn place(&mut self, plan: &mut Plan, h: &Hardware, solved: &mut Solved) -> bool {
         self.groups.clear();
         let slots = plan.buffers.iter().map(|buffer| buffer.slots);
         let phases = || {
@@ -488,7 +489,7 @@ impl Layout {
             let beside = &self.beside(plan, h).list;
             array.into_iter().flatten().chain(beside).collect()
         };
-        let groups = placement::place(slots, &self.sizes, &self.tails, h, phases);
+        let groups = placement::place(slots, &self.sizes, &self.tails, h, phases, solved);
         let Some(groups) = groups else { return false };
         for (id, group) in groups.iter().enumerate() {
             for &buffer in group {

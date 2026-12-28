@@ -5,7 +5,7 @@ use super::moves::{self, Taken};
 use super::refusal::Refusal;
 use super::Units;
 use crate::codegen::axes::{Dims, Factor, Span, Tiled};
-use crate::codegen::ir::module::ValueId;
+use crate::codegen::ir::module::{IdMap, ValueId};
 use crate::codegen::plan::{
     self, ceil, BufferId, Condition, Dim, Few, Held, Loop, Loops, PartCopy, PassId, PassOp, Placed,
     Plan, Read, Steps, Test, Tile, TileOp, Window, Write,
@@ -20,7 +20,7 @@ pub struct Draft<'a> {
     /// The axes whose rows are padded to whole vectors.
     pub short: &'a [usize],
     /// Where each value lies that has a tile.
-    pub tiles: HashMap<ValueId, BufferId>,
+    pub tiles: IdMap<ValueId, BufferId>,
     /// By load.
     pub loads: HashMap<usize, BufferId>,
     /// The loads into parts of buffers that no pass reads yet.
@@ -33,9 +33,9 @@ pub struct Draft<'a> {
     /// By buffer, the steps that bring it a block, if not all do.
     pub spans: Vec<Spans>,
     /// By pass, the loops over whose last step alone it runs.
-    pub waits: HashMap<PassId, Loops>,
+    pub waits: IdMap<PassId, Loops>,
     /// The part of a buffer that is not padding, if it has some.
-    pub own: HashMap<BufferId, Window>,
+    pub own: IdMap<BufferId, Window>,
     /// The results that no store permutes from their tile, with the pass that makes that.
     pub permuted: Vec<(usize, PassId)>,
 }
@@ -101,14 +101,14 @@ impl<'a> Draft<'a> {
             plan,
             units,
             short,
-            tiles: HashMap::new(),
+            tiles: IdMap::default(),
             loads: HashMap::new(),
             parts: vec![],
             stores: vec![],
             ready: vec![],
             spans: vec![],
-            waits: HashMap::new(),
-            own: HashMap::new(),
+            waits: IdMap::default(),
+            own: IdMap::default(),
             permuted: vec![],
         })
     }

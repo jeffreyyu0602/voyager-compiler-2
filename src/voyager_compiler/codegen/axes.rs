@@ -71,12 +71,21 @@ impl Factors {
 
     /// The axes that some factors are made of now.
     pub fn axes(&self, factors: &[Factor]) -> Vec<Factor> {
-        let axes = factors.iter().flat_map(|&factor| match self.nodes[factor] {
-            Node::Axis { .. } => vec![factor],
-            Node::Same(other) => self.axes(&[other]),
-            Node::Split(outer, inner) => self.axes(&[outer, inner]),
-        });
-        axes.collect()
+        let mut axes = Vec::with_capacity(factors.len());
+        factors
+            .iter()
+            .for_each(|&factor| self.add_axes(factor, &mut axes));
+        axes
+    }
+    fn add_axes(&self, factor: Factor, axes: &mut Vec<Factor>) {
+        match self.nodes[factor] {
+            Node::Axis { .. } => axes.push(factor),
+            Node::Same(other) => self.add_axes(other, axes),
+            Node::Split(outer, inner) => {
+                self.add_axes(outer, axes);
+                self.add_axes(inner, axes);
+            }
+        }
     }
 
     /// Has the same elements in the same order, given as factors of two values,
@@ -229,7 +238,9 @@ impl Factors {
     /// Whether two dims of a value follow one axis, as after a join of the rows and
     /// the columns of a square.
     pub fn is_diagonal(&self, dims: &Dims) -> bool {
-        let axes = self.axes(&dims.concat());
+        let mut axes = vec![];
+        let factors = dims.iter().flatten();
+        factors.for_each(|&factor| self.add_axes(factor, &mut axes));
         (1..axes.len()).any(|nth| axes[..nth].contains(&axes[nth]))
     }
 

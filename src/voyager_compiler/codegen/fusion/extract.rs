@@ -4,7 +4,7 @@ use super::shape::{ints, with_shape};
 use crate::codegen::backend::Backend;
 use crate::codegen::ir::interpret::Dtypes;
 use crate::codegen::ir::module::{
-    Arg, Contents, Module, OpId, RegionId, Result, Type, Value, ValueId,
+    Arg, Contents, IdMap, Module, OpId, RegionId, Result, Type, Value, ValueId,
 };
 use crate::codegen::ir::ops;
 use indexmap::IndexMap;
@@ -52,7 +52,7 @@ pub fn extract(
     kernel: KernelId,
     dtypes: &Dtypes,
     backend: &dyn Backend,
-) -> Result<(Trial, HashMap<ValueId, ValueId>)> {
+) -> Result<(Trial, IdMap<ValueId, ValueId>)> {
     let mut writer = Writer::new(groups.program, &groups.reads(kernel));
     for &op in groups.group(kernel) {
         for constant in constants_of(groups, op) {
@@ -196,9 +196,9 @@ pub struct Writer<'a> {
     from: &'a Module,
     pub to: Module,
     /// By value of `from`, the one in `to`.
-    pub stands: HashMap<ValueId, ValueId>,
+    pub stands: IdMap<ValueId, ValueId>,
     /// By new value that stands for none, the one whose dtype it is held in.
-    pub like: HashMap<ValueId, ValueId>,
+    pub like: IdMap<ValueId, ValueId>,
     function: RegionId,
     body: RegionId,
 }
@@ -217,7 +217,7 @@ impl<'a> Writer<'a> {
             from,
             to,
             stands,
-            like: HashMap::new(),
+            like: IdMap::default(),
             function,
             body,
         }

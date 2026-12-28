@@ -2,8 +2,10 @@
 //! (`planner/README.md`, section 7).
 use super::bound::Bound;
 use super::matrix::Kernel;
-use super::passes::{self, Form, Room};
-use crate::backend::voyager::cost::{matrix_op_place, read_of, Layout, Phase, Timed, Traffic};
+use super::passes::{self, Room};
+use crate::backend::voyager::cost::{
+    matrix_op_place, read_of, Layout, Phase, Solved, Timed, Traffic,
+};
 use crate::backend::voyager::hardware::{Hardware, INTRA_OP_COUNTER};
 use crate::codegen::axes::Tiled;
 use crate::codegen::ir::module::Module;
@@ -29,7 +31,19 @@ pub struct Search<'a> {
     pub refused: BTreeMap<Refusal, usize>,
     /// The axes of the batch that share a weight.
     repeated: Vec<usize>,
+    solved: Solved,
 }
+
+/// The tile that is tried, filled with passes for one kind of room.
+#[derive(Default)]
+struct Filled {
+    plan: Plan,
+    /// None if it was not asked for yet.
+    result: Option<Result<(), Refusal>>,
+}
+
+/// By `Room`.
+type FilledTile = [Filled; 3];
 
 /// A tile and an order of its loops.
 struct Candidate {
@@ -57,6 +71,7 @@ impl<'a> Search<'a> {
             bound: Bound::new(kernel)?,
             refused: BTreeMap::new(),
             repeated: kernel.repeated(),
+            solved: Solved::default(),
         })
     }
 
@@ -71,13 +86,23 @@ impl<'a> Search<'a> {
         }
         // The one that can be the best first: the others may not be worth a plan.
         candidates.sort_by(|one, other| self.best.compare(&one.least, &other.least));
-        let mut plan = Plan::default();
+        let mut filled = FilledTile::default();
         for candidate in &candidates {
             if self.best.beats(&candidate.least) {
                 return;
             }
+            let Candidate {
+                least, tile, order, ..
+            } = candidate;
+            // The order stays that of the first bound, so that the same plan wins.
+            if self
+                .best
+                .beats(&self.bound.sent(self.kernel, least, tile, order))
+            {
+                continue;
+            }
             self.place = candidate.place;
-            if let Err(refusal) = self.try_tile(candidate, &mut plan) {
+            if let Err(refusal) = self.try_tile(candidate, &mut filled) {
                 self.refuse(refusal);
             }
         }
@@ -131,40 +156,42 @@ impl<'a> Search<'a> {
     /// Prices a tile: of a matrix kernel with two in flight, of a vector kernel with one and
     /// with two. One that has no room, or none for a second slot of every buffer, may have it
     /// in the form that needs the least.
-    fn try_tile(&mut self, candidate: &Candidate, plan: &mut Plan) -> Result<(), Refusal> {
+    fn try_tile(&mut self, candidate: &Candidate, tile: &mut FilledTile) -> Result<(), Refusal> {
         let tiled = Tiled::new(&self.kernel.axes, &candidate.tile, &candidate.order);
-        let result = self.try_form(&tiled, self.kernel.matrix.is_some(), plan);
-        if self.kernel.matrix.is_some() || plan.steps() == 1 {
+        tile.iter_mut().for_each(|filled| filled.result = None);
+        let result = self.try_form(&tiled, self.kernel.matrix.is_some(), tile);
+        let is_whole = tile[Room::Plenty as usize].plan.steps() == 1;
+        if self.kernel.matrix.is_some() || is_whole {
             return result;
         }
-        self.try_form(&tiled, true, plan).or(result)
+        self.try_form(&tiled, true, tile).or(result)
     }
 
+    /// Prices a tile in one form.
+    ///
+    /// * `has_two_in_flight`: the CPU sends a step while the units still work on the one before,
+    ///   whose store comes a step later. So the matrix ops of two steps overlap, and a vector
+    ///   kernel does not wait for its last pass at each step. Else the load of the next step
+    ///   is ahead.
     fn try_form(
         &mut self,
         tiled: &Tiled,
         has_two_in_flight: bool,
-        plan: &mut Plan,
+        tile: &mut FilledTile,
     ) -> Result<(), Refusal> {
-        let (kernel, hardware) = (self.kernel, self.hardware);
-        let mut form = Form {
-            has_two_in_flight,
-            room: Room::Plenty,
-        };
         self.is_cramped = false;
-        passes::fill(kernel, hardware, tiled, form, plan)?;
+        let plan = self.filled(tiled, has_two_in_flight, Room::Plenty, tile)?;
+        let mut tiles = plan.buffers.len();
         let mut result = self.price_passes(plan);
         let has_no_room = matches!(&result, Err(refusal) if refusal.kind == RefusalKind::Room);
         if !self.is_cramped && !has_no_room {
             return result;
         }
-        let mut tiles = plan.buffers.len();
         for room in [Room::Little, Room::Least] {
-            form.room = room;
-            let filled = passes::fill(kernel, hardware, tiled, form, plan);
-            if filled.is_err() || plan.buffers.len() >= tiles {
+            let filled = self.filled(tiled, has_two_in_flight, room, tile);
+            let Some(plan) = filled.ok().filter(|plan| plan.buffers.len() < tiles) else {
                 continue;
-            }
+            };
             tiles = plan.buffers.len();
             self.is_cramped = false;
             let priced = self.price_passes(plan);
@@ -175,6 +202,28 @@ impl<'a> Search<'a> {
             }
         }
         result
+    }
+
+    /// The passes of the tile for one kind of room. How many tiles are in flight changes
+    /// nothing of them, so they are made once.
+    fn filled<'p>(
+        &self,
+        tiled: &Tiled,
+        has_two_in_flight: bool,
+        room: Room,
+        tile: &'p mut FilledTile,
+    ) -> Result<&'p mut Plan, Refusal> {
+        let Filled { plan, result } = &mut tile[room as usize];
+        let result = match result {
+            Some(known) => {
+                plan.forget_choices();
+                known
+            }
+            None => result.insert(passes::fill(self.kernel, self.hardware, tiled, room, plan)),
+        };
+        result.clone()?;
+        plan.has_two_in_flight = has_two_in_flight;
+        Ok(plan)
     }
 
     fn price_passes(&mut self, plan: &mut Plan) -> Result<(), Refusal> {
@@ -304,7 +353,7 @@ impl<'a> Search<'a> {
         }
         let mut timed = Timed::default();
         if mappings.is_empty() {
-            let fits = layout.place(plan, self.hardware);
+            let fits = layout.place(plan, self.hardware, &mut self.solved);
             if fits {
                 self.price(plan, layout, &traffic, None, &mut timed);
             }
@@ -324,7 +373,7 @@ impl<'a> Search<'a> {
                 continue;
             }
             tried = true;
-            if layout.place(plan, self.hardware) {
+            if layout.place(plan, self.hardware, &mut self.solved) {
                 fits = true;
                 self.price(plan, layout, &traffic, array, &mut timed);
             }
