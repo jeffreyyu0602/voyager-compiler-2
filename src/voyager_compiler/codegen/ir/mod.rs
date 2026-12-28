@@ -5,21 +5,24 @@
 //!   them.
 //! * `ops`: the list of ops, with their schemas.
 //! * `rules`: what must hold of each op of ours, and the types of its results.
-//! * `views`: where the elements lie that a view of PyTorch gives.
+//! * `views`: where the elements lie that a view of PyTorch gives, and what an op
+//!   moves; `folds`: what it makes of several elements.
 //! * `check`: the checker.
 //! * `numbers`: the indices and conditions the CPU computes.
 //! * `interpret`: runs a module on tensors.
 //! * `print`: the text.
-//! * `import`: from an FX graph; `layouts`: what its ops with a layout become.
+//! * `import`: from an FX graph.
+//! * `matrix`: which operand of a GEMM or a conv is the weight, and how each lies.
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 mod array;
 pub mod check;
+pub mod folds;
 mod import;
 pub mod interpret;
-pub mod layouts;
+pub mod matrix;
 pub mod module;
 pub mod numbers;
 pub mod ops;
@@ -29,8 +32,8 @@ pub mod views;
 
 /// Adds what Python calls to its module.
 pub fn add_to(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("LAYOUT_TWINS", layouts::LAYOUT_TWINS)?;
-    m.add("TOLD_BY_TYPES", layouts::TOLD_BY_TYPES)?;
+    m.add("COPIES", import::COPIES)?;
+    m.add("OUT_DTYPE", import::OUT_DTYPE)?;
     m.add_function(wrap_pyfunction!(load_ops, m)?)?;
     m.add_function(wrap_pyfunction!(import_fx, m)?)?;
     m.add_function(wrap_pyfunction!(run_module, m)?)?;
@@ -57,19 +60,19 @@ impl PyIr {
 
 /// Takes PyTorch's part of the op list, as `ops::load` does.
 #[pyfunction]
-fn load_ops(torch: Vec<(String, Option<String>, bool)>) -> PyResult<()> {
+fn load_ops(torch: Vec<ops::TorchOp>) -> PyResult<()> {
     Ok(ops::load(torch)?)
 }
 
-/// The FX graph `model` as a module, with the node of each kernel and the dtypes
-/// PyTorch holds its values in.
+/// The FX graph `model` as a module, by name of a value the node it stands for, and the
+/// dtypes PyTorch holds its values in.
 #[pyfunction]
 fn import_fx<'py>(
     model: &Bound<'py, PyAny>,
-) -> PyResult<(PyIr, import::Kernels<'py>, interpret::Dtypes)> {
-    let (module, kernels, dtypes) = import::import_fx(model)?;
+) -> PyResult<(PyIr, import::Nodes<'py>, interpret::Dtypes)> {
+    let (module, nodes, dtypes) = import::import_fx(model)?;
     check::check(&module, check::Stage::Fused)?;
-    Ok((PyIr(module), kernels, dtypes))
+    Ok((PyIr(module), nodes, dtypes))
 }
 
 /// Runs `module` on `inputs`: `interpret` of the Python package.
@@ -80,8 +83,9 @@ fn run_module<'py>(
     parameter: Bound<'py, PyAny>,
     dtypes: interpret::Dtypes,
     seen: Option<Bound<'py, PyAny>>,
+    is_wide: bool,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    interpret::Interpreter::new(&module.0, &dtypes, parameter, seen)?.run(inputs)
+    interpret::Interpreter::new(&module.0, &dtypes, is_wide, parameter, seen)?.run(inputs)
 }
 
 /// The block tables that a kernel reads, and those it writes, by name.
@@ -104,6 +108,6 @@ fn run_kernel<'py>(
     parameter: Bound<'py, PyAny>,
     dtypes: interpret::Dtypes,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let mut interpreter = interpret::Interpreter::new(&module.0, &dtypes, parameter, None)?;
+    let mut interpreter = interpret::Interpreter::new(&module.0, &dtypes, false, parameter, None)?;
     interpreter.run_kernel(kernel, given, wanted)
 }

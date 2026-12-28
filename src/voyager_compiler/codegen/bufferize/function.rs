@@ -1,12 +1,10 @@
 //! The function around the nests: every op of the model on whole tensors, on
 //! the buffers that `places` has decided on.
-use super::attention::{self, Attention};
-use super::create::ints;
 use super::kernel::Nest;
 use super::parts::{buffer_type, given_by, place_of};
 use super::places::Places;
 use super::sparse::{arrays_of, packs, slices_and_blocks, Matrix};
-use super::{under, Dtypes, Hooks, Kernel, Kernels, Metadata, Planned};
+use super::{under, Dtypes, Kernel, Kernels, Lowering, Metadata, Planned};
 use crate::codegen::ir::module::{
     fail, Arg, Module, OpId, Operation, RegionId, Result, Source, Space, Type, Value, ValueId,
 };
@@ -14,24 +12,12 @@ use crate::codegen::ir::ops;
 use indexmap::IndexMap;
 use std::collections::HashMap;
 
-/// The arguments that name a table a unit is set up with, which no copy moves.
-const TABLES: [&str; 8] = [
-    "code",
-    "input_code",
-    "weight_code",
-    "output_code",
-    "qmap",
-    "input_qmap",
-    "output_qmap",
-    "scale_qmap",
-];
-
 /// Writes the new module, from the first operation of the old one to the last.
 pub struct Writer<'a> {
     pub from: &'a Module,
     pub held: &'a Dtypes,
     pub kernels: &'a Kernels,
-    pub hooks: &'a Hooks,
+    pub lowering: &'a dyn Lowering,
     pub places: Places<'a>,
     pub to: Module,
     pub metadata: Metadata,
@@ -92,9 +78,6 @@ impl Writer<'_> {
             if self.places.is_read(result) {
                 self.buffer(result)?;
             }
-            return Ok(());
-        }
-        if result.is_some_and(|result| self.places.is_given(result)) {
             return Ok(());
         }
         let is_written = |v: &ValueId| self.stands.contains_key(v);
@@ -160,7 +143,8 @@ impl Writer<'_> {
         let name = &self.from[op].name;
         let planned = match self.kernels.get(&op) {
             Some(Kernel::Nest(planned)) => planned,
-            Some(Kernel::Attention(plan)) => return self.write_attention(op, plan),
+            Some(Kernel::Attention(plan)) => return self.write_scheduled(op, plan.op),
+            Some(Kernel::Scheduled { op: own, .. }) => return self.write_scheduled(op, *own),
             None => return fail(format!("{name}: a kernel without a plan")),
         };
         let matrix = self
@@ -180,41 +164,42 @@ impl Writer<'_> {
         }
         let mut inputs = vec![];
         for input in &planned.inputs {
-            inputs.push(match input {
-                Some(input) => Some(self.buffer(*input)?),
-                None => None,
-            });
+            inputs.push(self.buffer(*input)?);
         }
         let mut nest = Nest {
             from: self.from,
             held: self.held,
             kernel: op,
             planned,
-            hooks: self.hooks,
+            lowering: self.lowering,
             inputs,
             results,
             matrix,
             tiles: vec![],
+            own: vec![],
         };
         self.write_region(name, |m, metadata| nest.write(m, metadata))
     }
 
-    fn write_attention(&mut self, op: OpId, plan: &Attention) -> Result<()> {
-        let output = self.buffer(self.from[op].results[0])?;
-        let mut operands = HashMap::new();
-        for (argument, &(tensor, _)) in &plan.operands {
-            operands.insert(argument.clone(), self.buffer(tensor)?);
+    /// The kernel `op` that runs the op `own` in a schedule of the backend.
+    fn write_scheduled(&mut self, op: OpId, own: OpId) -> Result<()> {
+        let (from, lowering) = (self.from, self.lowering);
+        let output = self.buffer(from[op].results[0])?;
+        let mut buffers = HashMap::new();
+        let region = from[own].parent;
+        for &inside in &from[region].operations {
+            for value in from[inside].all_input_values() {
+                let is_inside = from
+                    .maker(value)
+                    .is_some_and(|maker| from[maker].parent == region);
+                if !is_inside {
+                    buffers.insert(value, self.buffer(value)?);
+                }
+            }
         }
-        let mut nest = attention::Nest {
-            name: &self.from[op].name,
-            from: self.from,
-            plan,
-            hooks: self.hooks,
-            operands,
-            output,
-            tiles: HashMap::new(),
-        };
-        self.write_region(nest.name, |m, metadata| nest.write(m, metadata))
+        self.write_region(&from[op].name, |m, metadata| {
+            lowering.scheduled(op, m, metadata, &buffers, output)
+        })
     }
 
     /// Writes the kernel `name`, whose region `nest` fills.
@@ -480,11 +465,8 @@ impl Writer<'_> {
         let elements: i64 = self.from[value].typ.shape().iter().product();
         let named = |user: &OpId| {
             let user = &self.from[*user];
-            let by_place = user.target.schema().arguments.iter().map(|a| &*a.name);
-            let by_place = by_place.zip(&user.args);
-            let by_name = user.kwargs.iter().map(|(name, arg)| (&**name, arg));
-            let mut given = by_place.chain(by_name);
-            given.any(|(name, arg)| *arg == Arg::Value(value) && TABLES.contains(&name))
+            // One of which rows are gathered stays in DRAM.
+            !ops::GATHERS.contains(&user.target) && user.is_table(value)
         };
         let users = &self.from[value].users;
         let is_written = users.iter().any(|&user| {
@@ -507,16 +489,9 @@ impl Writer<'_> {
                     let start = self.arg(start)?;
                     whole = self.to.along(whole, *dim, &start, place.shape[*dim])?;
                 }
-                match &place.order {
-                    Some(order) => {
-                        let args = vec![Arg::Value(whole), ints(order)];
-                        // The op that writes there has the name of the value.
-                        let name = self.from[value].name.replace('#', "_");
-                        let name = format!("{name}_out_view");
-                        self.to.create_view(ops::PERMUTE, args, &name)?
-                    }
-                    None if self.places.is_regrouped(value) => whole,
-                    None => self.to.reshaped(whole, &shape)?,
+                match self.places.is_regrouped(value) {
+                    true => whole,
+                    false => self.to.reshaped(whole, &shape)?,
                 }
             }
             None => {
@@ -537,18 +512,20 @@ impl Writer<'_> {
     }
 
     /// Whether a value is one element that the CPU computes from others and
-    /// keeps itself.
+    /// keeps itself: no kernel loads it.
     fn stays_on_cpu(&self, value: ValueId) -> bool {
         let one = |v: &ValueId| self.from[*v].typ.shape().iter().product::<i64>() == 1;
         let Source::Result(op) = self.from[value].source else {
             return false;
         };
         let op = &self.from[op];
-        op.regions.is_empty()
+        self.lowering.keeps_numbers()
+            && op.regions.is_empty()
             && op.results == [value]
             && one(&value)
             && op.all_input_values().iter().all(one)
             && !self.is_returned(value)
+            && !self.places.is_copied(value)
     }
     /// Whether the function gives a value, or a view of it, back.
     fn is_returned(&self, value: ValueId) -> bool {

@@ -5,7 +5,7 @@ a Trn2 core, in BF16 and in FP8, and checked.
 
 Each entry is ``<network>/<scheme>/trn2``.  ``<network>/BF16/trn2`` is the
 network's BF16 Voyager entry with ``--target trn2`` in place of Voyager's
-hardware and layout flags and without ``--conv2d_im2col`` (Trainium lowers
+hardware flags and without ``--conv2d_im2col`` (Trainium lowers
 every conv natively); a network with no BF16 Voyager entry gets one with
 the flags of its Voyager entries other than their quantization's.
 Training entries and float32 twins have none.  ``<network>/FP8/trn2`` is
@@ -73,9 +73,6 @@ _SCHEME_ARGS = {
         + voyager_ci._CALIBRATE
     ),
 }
-# Voyager's flags that a Trainium core's own hardware and layouts replace,
-# each followed by its value.
-_VOYAGER_VALUE_FLAGS = ("--conv2d_layout", "--gemm_layout")
 # A Voyager entry's flag with no value that Trainium drops: it lowers
 # every conv natively.
 _VOYAGER_SWITCHES = (voyager_ci._IM2COL,)
@@ -96,6 +93,11 @@ _BF16_ONLY = [
 _FLOAT32_TWIN = "_float32"
 
 
+# What ``kernels.json`` says of the merges that were tried: a replay tries
+# none.
+SEARCH_NOTES = {"apart_ms", "merged_with_next", "refusals"}
+
+
 def _network(command):
     """The entry's network: its label's first segment."""
     return command.network or command.model
@@ -113,16 +115,8 @@ def _is_inference(command):
 
 def _trainium_extra(command):
     """``command``'s extra flags without the ones Trainium replaces."""
-    kept = []
-    skip = False
-    for flag in shlex.split(command.extra):
-        if skip:
-            skip = False
-        elif flag in _VOYAGER_VALUE_FLAGS:
-            skip = True
-        elif flag not in _VOYAGER_SWITCHES:
-            kept.append(flag)
-    return shlex.join(kept)
+    flags = shlex.split(command.extra)
+    return shlex.join(flag for flag in flags if flag not in _VOYAGER_SWITCHES)
 
 
 # The 25 inference networks of the Voyager CI.
@@ -398,7 +392,13 @@ def _changed(own, replayed, folder, name):
     builds: ``kernels.json``'s kernels, or ``kernels.py``'s text."""
     texts = [(dest / folder / name).read_text() for dest in (own, replayed)]
     if name == "kernels.json":
-        texts = [json.loads(text)["kernels"] for text in texts]
+        texts = [
+            [
+                {key: kernel[key] for key in kernel.keys() - SEARCH_NOTES}
+                for kernel in json.loads(text)["kernels"]
+            ]
+            for text in texts
+        ]
     return texts[0] != texts[1]
 
 
@@ -430,7 +430,8 @@ def check_entry(command, run_dir, args):
     """Compiles one entry and makes the checks ``--check`` names on it.
 
     Returns:
-        Its ``results.json`` entry: argv, folder and status; under
+        Its ``results.json`` entry: argv, folder, status and by program the
+        checksum of its text; under
         ``numerics`` its findings (``numeric_findings``); under
         ``baseline`` the replay's comparison (``replay_comparison``), or
         ``no recorded decisions``.
@@ -441,6 +442,7 @@ def check_entry(command, run_dir, args):
         "argv": shlex.split(own.log.splitlines()[0].removeprefix("$ ")),
         "dir": str(own.dest),
         "status": own.status,
+        "kernels.py": voyager_ci.checksums(own.dest, "kernels.py"),
     }
     if "numerics" in args.check:
         entry["numerics"] = numeric_findings(command, own, args)

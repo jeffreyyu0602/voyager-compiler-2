@@ -1,0 +1,19 @@
+# Flash attention
+
+`scaled_dot_product_attention` and its block-scaled form are a kernel alone. The nest builder owns the passes and
+buffers (`backend/voyager/attention.rs`); the planner chooses the tile, the plans of its GEMMs and the banks.
+
+- **Tile:** rows x keys, in whole `R` and `C`. With a causal mask the rows of a tile lie in one head. Batch dims step
+  one by one outside, then rows, then keys.
+- **Loads** permute, slice and pad query, key and value. Heads are padded to whole `R` and `C`.
+- **Grouped queries** count as more rows: 32 query heads on 8 key heads of 1,024 rows are 8 heads of 4,096.
+- **Dtypes.** Scores, running maximum and sum are kept in the accumulation dtype if that is a float; probabilities in
+  the dtype their GEMM reads.
+- **Slots:** two; the running maximum three; the output, a row and the shrink factor one.
+- **A mask** has the tile's shape, or 1 along a dim it has only once, which the fetch repeats. A causal mask is one bit
+  an element or the scores' dtype, as the build says.
+- **Its GEMMs** (scores with scale and mask, context, and the same for a split cache) are planned as kernels of their
+  own, whole.
+- **Price:** the estimator's count of the nest. Tiles are counted in the order of a lower bound, the busiest unit's
+  work, until it cannot win. Then the winner as for any kernel.
+- **Any number of batch dims,** also none.

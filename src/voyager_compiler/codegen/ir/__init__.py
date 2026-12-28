@@ -1,79 +1,31 @@
 """The compiler's IR: a module of operations and regions, in Rust.
 
-``import_fx`` reads an FX graph after fusion into it, and ``interpret`` runs it
-on tensors.  The op list is closed: the ATen ops of ``aten_classifier`` and our
+``_native.import_fx`` reads an FX graph into it, and ``interpret`` runs it on
+tensors.  The op list is closed: the ATen ops of ``aten_classifier`` and our
 ``quantized_ops``, whose schemas are PyTorch's and are handed over here, and
-the ops of our own that ``ops.rs`` lists.  No op has a layout: one that reads
-an operand stored in another order reads it through an ``aten.permute``, and
-our copies of PyTorch's ops that take a layout are not on the list.
+the ops of our own that ``ops.rs`` lists.  Our copies of
+PyTorch's ops that take the dtype of their result are not on the list: here the
+type of the result says it.
 """
 
 import re
-from dataclasses import dataclass
+from types import SimpleNamespace as Record
 
 import torch
-from torch.fx import GraphModule, Node
 
 from voyager_compiler import _native
 from voyager_compiler import ops as _register_ops  # noqa: F401
-from voyager_compiler.codegen.aten_classifier import accepted_ops
-from voyager_compiler.codegen.bufferize.utils import graph_sites
+from voyager_compiler.codegen.aten_classifier import (
+    accepted_ops,
+    elementwise_ops,
+    is_compute_op,
+)
 
 # What an ``out`` overload can lack: ``out`` itself has them.
 _TOLD_BY_OUT = {"dtype", "layout", "device", "pin_memory"}
 
 
-@dataclass(frozen=True)
-class Label:
-    """What reports say of a kernel.  No pass that builds the program is
-    given it.
-
-    Attributes:
-        name: The kernel's name in the reports, its own in the program.
-        node: Its node in the graph.
-        ops: The name and the target of each op of the model in it.
-        reads: By the name of each node of the graph it reads, the name of the
-            value that stands for it in the module.
-        cycles: The predicted time.
-        tiling: Its tile and grid, as the planner tells them.
-        outlier_rate: The expected share of non-zeros of a sparse operand;
-            0.0 without one.
-    """
-
-    name: str
-    node: Node
-    ops: tuple
-    reads: dict
-    cycles: float
-    tiling: object
-    outlier_rate: float
-
-
-def import_fx(model: GraphModule):
-    """Reads ``model``, a graph after fusion, whose kernels have their plans.
-
-    Returns:
-        ``(module, plans, labels, dtypes)``: the module, checked, whose
-        ``str`` is its text; the plan and the ``Label`` of each kernel, by the
-        kernel's name in the module; and by its name, for each value that
-        PyTorch holds in another dtype than the chip stores, the name of that
-        dtype, which only ``interpret`` reads.
-
-    Raises:
-        ValueError: ``model`` holds something that is not on the op list, or
-            does not fit its op's schema.
-    """
-    module, kernels, dtypes = _native.import_fx(model)
-    plans = {name: node.meta["tile_result"].plan for name, node, _ in kernels}
-    # A kernel in a branch of a ``cond`` is called after that too.
-    scopes = {node: scope for _, node, scope in graph_sites(model)}
-    labels = {
-        name: _label(node, scopes[node], reads) for name, node, reads in kernels
-    }
-    return module, plans, labels, dtypes
-
-
-def interpret(module, inputs, parameter, dtypes, seen=None):
+def interpret(module, inputs, parameter, dtypes, seen=None, is_wide=False):
     """Runs ``module`` on tensors, at any stage.
 
     Args:
@@ -87,6 +39,8 @@ def interpret(module, inputs, parameter, dtypes, seen=None):
             arguments by the names of its schema, each buffer as a tensor on
             its memory, and its results.  The operations inside another come
             before it.
+        is_wide: Whether to compute in float64 what is bfloat16 or float32
+            otherwise.  The inputs and parameters have to be given so.
 
     Returns:
         What the function returns, as a list.
@@ -96,7 +50,9 @@ def interpret(module, inputs, parameter, dtypes, seen=None):
             than its type says.  The message names it and those around it.
     """
     with torch.no_grad():
-        return _native.run_module(module, inputs, parameter, dtypes, seen)
+        return _native.run_module(
+            module, inputs, parameter, dtypes, seen, is_wide
+        )
 
 
 def interpret_kernel(module, kernel, given, wanted, parameter, dtypes):
@@ -122,24 +78,6 @@ def interpret_kernel(module, kernel, given, wanted, parameter, dtypes):
         )
 
 
-def _label(node: Node, name: str, reads: dict) -> Label:
-    result = node.meta["tile_result"]
-    if node.op == "call_module":
-        nodes = node.meta["submodule"].graph.nodes
-        members = [n for n in nodes if n.op == "call_function"]
-    else:
-        members = [node]
-    return Label(
-        name=name,
-        node=node,
-        ops=tuple((n.name, str(n.target)) for n in members),
-        reads=reads,
-        cycles=result.cost.latency,
-        tiling=result.tiling,
-        outlier_rate=max(n.meta.get("outlier_rate", 0.0) for n in members),
-    )
-
-
 # What a model library adds to PyTorch's ops, and the form that writes into
 # ``out``.  It registers them when it is imported, which may be later.  They run
 # on the CPU.
@@ -154,10 +92,11 @@ _LIBRARY_OPS = {
 
 def _schemas():
     """Yields the schema of each op of the list but ours; that of its ``out``
-    overload, None for an op that gives no tensor or writes one; and whether
-    it takes random numbers."""
+    overload, None for an op that gives no tensor or writes one; whether it
+    takes random numbers; whether it computes element by element; and whether
+    it computes at all."""
     for op in sorted(accepted_ops(), key=str):
-        if str(op).removesuffix(".default") in _native.LAYOUT_TWINS:
+        if str(op).removesuffix(".default") in _native.COPIES:
             continue
         returns = op._schema.returns
         out = None
@@ -165,18 +104,23 @@ def _schemas():
             overload = _out_overload(op)
             out = _with_out(op) if overload is None else str(overload._schema)
         random = torch.Tag.nondeterministic_seeded in op.tags
-        yield _schema(op), out, random
+        yield (
+            _schema(op),
+            out,
+            random,
+            op in elementwise_ops(),
+            is_compute_op(Record(target=op)),
+        )
     for schema, out in _LIBRARY_OPS.items():
-        yield schema, out, False
+        yield schema, out, False, False, True
 
 
 def _schema(op):
-    """The schema of ``op``; of a ``quantized_ops`` one, without the arguments
-    that the types of its operands and result tell."""
+    """The schema of ``op``, without the dtype of the result that a
+    ``quantized_ops`` one takes: the type of the result tells it."""
     schema = str(op._schema)
     if op.namespace == "quantized_ops":
-        told = "|".join(_native.TOLD_BY_TYPES)
-        schema = re.sub(rf', [\w?]+ ({told})=("[^"]*"|None)', "", schema)
+        schema = re.sub(rf", [\w?]+ {_native.OUT_DTYPE}=None", "", schema)
         # Nothing may be left that is given by name alone.
         schema = schema.replace(", *)", ")")
     return schema

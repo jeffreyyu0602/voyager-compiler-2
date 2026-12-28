@@ -1,4 +1,4 @@
-"""Pattern tests, category 8 of README.md: speed.
+"""Pattern tests of kernel fusion: speed.
 
 Every merge priced (``benchmark_fusion``, the compiler's default), on the
 cases measured on the Sphinx SoC RTL (simulated with
@@ -9,10 +9,9 @@ default) and checks that the merge decision matches the faster mapping the
 SoC measured, and that the numerics hold.
 
 The SoC testbench moves DRAM data at no bus cost, so its cycles count
-passes, overlap, tiles and dispatches, not DRAM traffic. A case whose
-measured gap is inside the merge rule's margin expects the merge: of the
-options within 1 % of the fastest one's latency, the one moving the
-fewest DRAM bytes wins (``pick``).
+passes, overlap, tiles and dispatches, not DRAM traffic. A case measured
+a little slower merged than apart expects the merge where the DRAM bytes it
+saves are worth more (``latency_weight``).
 
     python -m pytest test/codegen/fusion/test_fusion_8_speed.py
 """
@@ -132,9 +131,8 @@ def test_add_joins_the_bigger_gemm(case, merged, tmp_path):
     17243. The ranking's choice is faster by 6.1 %, so the add joins the
     big GEMM.  R2.9c, ``rms_norm(x)*g`` on ``[256, 1024]`` bf16. SoC:
     merged 51368 cycles, apart 51008. The merge is 0.7 % slower, because
-    it forces the mul onto the norm's 32-row tile; that is inside the 1 %
-    margin, and the merge saves the norm output's DRAM round trip. So the
-    merge stands."""
+    it forces the mul onto the norm's 32-row tile, but it saves the norm
+    output's DRAM round trip, which is worth more. So the merge stands."""
     run = case.run(tmp_path)
     assert_same_kernel(run, *merged(run))
     assert_numerics(run)
@@ -189,20 +187,21 @@ def compute_records(run, kernel):
 def test_conv_kernel_prediction_matches_the_soc(identity_blocks_free_dram):
     """The identity blocks' conv kernel ``b2``, M[conv] then two vector passes,
     against the SoC RTL run of that mapping with DRAM free and the done
-    interrupt off (6544 cycles).  The reference, 5455, leaves out the CPU's
-    work the model does not price: its 12 counter resets and 4 buffer zeroes
-    before the kernel (950) and the 4 satisfied waits after its last held one
-    (139).  It holds the 6 load requests, 848 cycles there; the model prices
-    each copy at 260 (the 3 store requests are hidden under the last vector
-    pass and the testbench's settle window).  The waveform
-    shows a partial sum taking two cycles per row down the 64 x 64 array and
-    an input a cycle per column across it, so the matrix pass is done the
-    skew, 2 x 64 + 64 = 192, plus its 256-beat store after its last row
-    enters the array.  The prediction stays below the reference by no more
-    than what the model leaves out: the testbench's 1000-cycle settle after
-    the last vector pass's done before it serves the stores, the 23-cycle
-    poll that sees them, that pass's 54 cycles beyond its priced 288 and
-    the 2 it starts after its record."""
+    interrupt off (5456 cycles).  The reference, 4668, leaves out the CPU's
+    work the model does not price: what it does before the first load, 12
+    counter resets and 3 buffer zeroes (695), and the 3 satisfied waits
+    after its last held one (93).  It holds the 6 load requests, 868 cycles
+    there, since the testbench serves them; the model prices each as a copy
+    of the DMA (the 3 store requests are hidden under the last vector pass
+    and the testbench's settle window).  The waveform shows a partial sum
+    taking two cycles per row down the 64 x 64 array and an input a cycle
+    per column across it, so the matrix pass is done the skew, 2 x 64 + 64
+    = 192, plus its 256-beat store after its last row enters the array.
+    The prediction stays below the reference by no more than what the model
+    leaves out: the testbench's 1000-cycle settle after the last vector
+    pass's done before it serves the stores, the 21-cycle poll that sees
+    them, that pass's 54 cycles beyond its priced 288 and the 2 it starts
+    after its record."""
     run = identity_blocks_free_dram
     kernel = next(k for k in run.kernels if k["name"].startswith("b2"))
     units = [p["units"] for p in kernel["passes"]]
@@ -210,7 +209,7 @@ def test_conv_kernel_prediction_matches_the_soc(identity_blocks_free_dram):
     matrix = compute_records(run, "b2")["mma"]
     assert matrix.done - matrix.end == 192 + 256
     predicted = round(kernel["pred_ms"] * 1e6)
-    assert 0 <= 5455 - predicted <= 1000 + 23 + 54 + 2, predicted
+    assert 0 <= 4668 - predicted <= 1000 + 21 + 54 + 2, predicted
 
 
 def test_riding_half_pays_the_launch(identity_blocks_free_dram):
@@ -237,10 +236,10 @@ def test_prologue_quantize_joins_a_split_k_gemm(tmp_path):
         lambda: (bf16(64, 2048),),
         "NF4",
     ).run(tmp_path)
-    (gemm,) = ops_of_kind(run, "linear_mx")
+    (gemm,) = ops_of_kind(run, "matmul_mx")
     rounds = {p["runs_when"] for p in kernel_of(run, gemm)["passes"]}
     assert rounds != {"every step"}, "precondition: K was not split"
-    assert_same_kernel(run, *ops_of_kind(run, "quantize_mx", "linear_mx"))
+    assert_same_kernel(run, *ops_of_kind(run, "quantize_mx", "matmul_mx"))
     assert_numerics(run)
 
 

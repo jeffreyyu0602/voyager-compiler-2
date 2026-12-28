@@ -1,6 +1,5 @@
 //! A bank serves one beat per cycle. Measure concurrent requests on the
 //! first timeline and add the mean excess to both streams once.
-use super::product::Unit;
 use super::timing::Busy;
 use super::{ArrayPrice, Layout, Phase, Phases};
 use crate::backend::voyager::hardware::{ceil, VECTOR_LAUNCH_CYCLES};
@@ -12,9 +11,11 @@ pub(super) fn possible(plan: &Plan, layout: &Layout, phases: Phases) -> bool {
         return false;
     }
     let Some([_, body, ride]) = phases.array else {
-        let units = layout.product.as_ref().map(|product| product.unit);
-        return units.is_some_and(|unit| unit != Unit::Vector)
-            && plan.passes.iter().any(|pass| pass.units.product.is_none());
+        return layout.matrix_op.is_some()
+            && plan
+                .passes
+                .iter()
+                .any(|pass| pass.units.matrix_op.is_none());
     };
     layout.groups.iter().any(|g| {
         let uses = |phase: &Phase| g.iter().any(|&i| phase.words[i] > 0.);
@@ -24,10 +25,10 @@ pub(super) fn possible(plan: &Plan, layout: &Layout, phases: Phases) -> bool {
     })
 }
 
-// Members of a group are contiguous. Slot 1 starts on the next bank
-// boundary after the entire group, including its one-slot members. A bank
-// holding none of the dispatch's buffers is never shared: it stays at
-// minus infinity, which no other dispatch's beats can raise.
+/// Members of a group are contiguous. Slot 1 starts on the next bank
+/// boundary after the entire group, including its one-slot members. A bank
+/// holding none of the dispatch's buffers is never shared: it stays at
+/// minus infinity, which no other dispatch's beats can raise.
 fn loads(
     plan: &Plan,
     layout: &Layout,
@@ -92,9 +93,9 @@ pub(super) fn charge(
     array: Option<&mut ArrayPrice>,
     prices: &mut [Price],
 ) -> bool {
-    let produces = |pass: PassId| layout.works[pass].product;
+    let produces = |pass: PassId| layout.works[pass].matrix_op;
     let blocks = array.as_ref().map_or(1., |array| array.blocks);
-    // The phases that share banks with other units: of a product its own, not
+    // The phases that share banks with other units: of a matrix op its own, not
     // those of the stream behind it.
     let shared = |pass: PassId| {
         let own = phases.of_pass(pass);

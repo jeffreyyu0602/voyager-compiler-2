@@ -5,7 +5,9 @@
 //! `codegen/aten_classifier.py` and our `quantized_ops`, with the schemas
 //! PyTorch has. Ours are written below in the same notation and read by the
 //! same parser.
-use super::module::{fail, Arg, Dtype, Error, Result, ValueId};
+use super::folds::{self, Pool};
+use super::matrix::{self, MatrixOp};
+use super::module::{fail, Arg, Dtype, Error, Module, Operation, Result, Space, ValueId};
 use super::rules::{self, Rule};
 use indexmap::IndexMap;
 use std::collections::HashMap;
@@ -62,6 +64,7 @@ targets! {
     VIEW = "aten.view";
     RESHAPE = "aten.reshape";
     EXPAND = "aten.expand";
+    REPEAT = "aten.repeat";
     UNSQUEEZE = "aten.unsqueeze";
     SQUEEZE_DIM = "aten.squeeze.dim";
     SQUEEZE_DIMS = "aten.squeeze.dims";
@@ -76,11 +79,7 @@ targets! {
     AMAX = "aten.amax";
     SUM = "aten.sum.dim_IntList";
     LINEAR = "aten.linear";
-    MATMUL = "aten.matmul";
-    CONV2D = "aten.conv2d";
     LINEAR_MX = "quantized_ops.linear_mx";
-    MATMUL_MX = "quantized_ops.matmul_mx";
-    CONV2D_MX = "quantized_ops.conv2d_mx";
     ALIAS = "aten.alias";
     LIFT_FRESH_COPY = "aten.lift_fresh_copy";
     PAD = "aten.constant_pad_nd";
@@ -100,16 +99,95 @@ targets! {
     EXP = "aten.exp";
     RELU = "aten.relu";
     DEQUANTIZE = "quantized_ops.dequantize";
-    MAX_POOL2D = "aten.max_pool2d";
-    AVG_POOL2D = "aten.avg_pool2d";
+    QUANTIZE = "quantized_ops.quantize";
+    QUANTIZE_MX = "quantized_ops.quantize_mx";
+    QUANTIZE_MX_OUTLIER = "quantized_ops.quantize_mx_outlier";
+    QUANTIZE_AFFINE = "quantized_ops.quantize_affine";
+    SUB_SCALAR = "aten.sub.Scalar";
+    RSUB_SCALAR = "aten.rsub.Scalar";
+    DIV_SCALAR = "aten.div.Scalar";
+    NEG = "aten.neg";
+    ABS = "aten.abs";
+    SQRT = "aten.sqrt";
+    RSQRT = "aten.rsqrt";
+    POW_SCALAR = "aten.pow.Tensor_Scalar";
+    MEAN = "aten.mean.dim";
+    MEAN_OF_ALL = "aten.mean";
+    SOFTMAX = "aten.softmax.int";
+    SOFTMAX_ = "aten._softmax";
+    ATTENTION = "aten.scaled_dot_product_attention";
+    ATTENTION_MX = "quantized_ops.sdpa_mx";
+    LOG_SOFTMAX_ = "aten._log_softmax";
+    LAYER_NORM = "aten.layer_norm";
+    RMS_NORM = "aten.rms_norm";
+    GELU = "aten.gelu";
+    SILU = "aten.silu";
+    TANH = "aten.tanh";
+    SIGMOID = "aten.sigmoid";
+    HARDSIGMOID = "aten.hardsigmoid";
+    HARDSWISH = "aten.hardswish";
+    HARDTANH = "aten.hardtanh";
+    LEAKY_RELU = "aten.leaky_relu";
+    MISH = "aten.mish";
+    SOFTPLUS = "aten.softplus";
+    ELU = "aten.elu";
     ADAPTIVE_AVG_POOL2D = "aten.adaptive_avg_pool2d";
     ADAPTIVE_AVG_POOL2D_ = "aten._adaptive_avg_pool2d";
-    SPMM_CSR = "quantized_ops.spmm_csr";
-    QUANTIZE_MX = "quantized_ops.quantize_mx";
+    AMIN = "aten.amin";
+    ANY = "aten.any.dim";
+    BITWISE_AND = "aten.bitwise_and.Tensor";
+    BITWISE_NOT = "aten.bitwise_not";
+    BITWISE_OR = "aten.bitwise_or.Tensor";
+    CLAMP = "aten.clamp";
+    CONV1D = "aten.conv1d";
+    CONV2D = "aten.conv2d";
+    COS = "aten.cos";
+    DIV_SCALAR_MODE = "aten.div.Scalar_mode";
+    EMBEDDING = "aten.embedding";
+    EQ = "aten.eq.Tensor";
+    EQ_SCALAR = "aten.eq.Scalar";
+    GE = "aten.ge.Tensor";
+    GE_SCALAR = "aten.ge.Scalar";
+    GROUP_NORM = "aten.group_norm";
+    GT = "aten.gt.Tensor";
+    GT_SCALAR = "aten.gt.Scalar";
+    INDEX = "aten.index.Tensor";
+    LE = "aten.le.Tensor";
+    LE_SCALAR = "aten.le.Scalar";
+    LOG = "aten.log";
+    LOGICAL_AND = "aten.logical_and";
+    LOGICAL_NOT = "aten.logical_not";
+    LOGICAL_OR = "aten.logical_or";
+    LT = "aten.lt.Tensor";
+    LT_SCALAR = "aten.lt.Scalar";
+    MAXIMUM = "aten.maximum";
+    MAX_POOL2D = "aten.max_pool2d";
+    MINIMUM = "aten.minimum";
+    NE = "aten.ne.Tensor";
+    NE_SCALAR = "aten.ne.Scalar";
+    SIN = "aten.sin";
+    TOPK = "aten.topk";
+    WHERE = "aten.where.self";
+    WHERE_SCALAR = "aten.where.Scalar";
+    WHERE_SCALAR_OTHER = "aten.where.ScalarOther";
+    WHERE_SCALAR_SELF = "aten.where.ScalarSelf";
 }
 
-/// The ops that a matrix unit runs: a sum over products of its operands.
-pub const PRODUCTS: [Target; 6] = [LINEAR, MATMUL, CONV2D, LINEAR_MX, MATMUL_MX, CONV2D_MX];
+/// The arguments of a matrix op that name the entries, columns and pointers of a sparse
+/// operand.
+pub const OUTLIERS: [&str; 3] = ["A_data", "A_indices", "A_indptr"];
+
+/// The argument by which a GEMM gives its features ahead of its rows.
+pub const TRANSPOSE_OUTPUT: &str = "transpose_output";
+
+/// Ops that take rows of their first operand by their positions.
+pub const GATHERS: [Target; 2] = [EMBEDDING, INDEX];
+
+/// Whether an argument is a table of a unit, which its instruction holds: the ops call
+/// those that decode `..code`, those that quantize `..qmap`, and nothing else so.
+pub fn is_table(argument: &str) -> bool {
+    argument.ends_with("code") || argument.ends_with("qmap")
+}
 
 /// Ours, after MLIR's: the schema, how many regions one can have, and its rule.
 const OURS: &[(&str, &[usize], Rule)] = &[
@@ -220,7 +298,29 @@ const OURS: &[(&str, &[usize], Rule)] = &[
 ];
 const NONE: &[usize] = &[0];
 
+/// What a backend adds to the IR, as an MLIR dialect does. A pass knows of an op here what
+/// its schema says: what it writes, `Tensor(a!)`, and what it gives.
+pub struct Dialect {
+    /// The schema of each op, and its rule; without one its results have the types that they
+    /// are made with, as PyTorch's have. In `torch.ops` each has the code that the
+    /// interpreter runs.
+    pub ops: &'static [(&'static str, Option<Rule>)],
+    /// Those of them that are GEMMs and convs, those that are pools, and those whose result
+    /// can take the place of an operand (`Schema::keeps_order`).
+    pub matrix_ops: &'static [MatrixOp],
+    pub pools: &'static [Pool],
+    pub in_place: &'static [&'static str],
+    /// Memories beside those that all backends have.
+    pub spaces: &'static [Space],
+    /// One more argument of an op above, always given by name, and what must hold of the
+    /// op then.
+    pub attributes: &'static [(Target, &'static str, Check)],
+}
+pub type Check = fn(&Module, &Operation) -> Result<()>;
 pub struct Schema {
+    /// How a GEMM or a conv has its operands lie.
+    pub matrix: Option<&'static MatrixOp>,
+    pub pool: Option<&'static Pool>,
     pub arguments: Vec<Argument>,
     pub returns: Vec<Return>,
     /// The overload that writes its results into `out`: what the op becomes
@@ -232,6 +332,14 @@ pub struct Schema {
     pub regions: &'static [usize],
     /// Whether it takes random numbers.
     pub is_random: bool,
+    /// Whether it computes each element of its result from those at the same
+    /// place of its operands.
+    pub is_elementwise: bool,
+    /// Whether it reads each element for the last time as it computes the one at the same
+    /// place, though it may need others for it: its units fold those ahead.
+    pub keeps_order: bool,
+    /// Whether it does arithmetic, and not only moves or makes elements.
+    pub computes: bool,
     /// None for an op of PyTorch: the types of its results are given with it.
     pub rule: Option<Rule>,
 }
@@ -244,6 +352,8 @@ pub struct Argument {
     /// `a` of `Tensor(a)`, whose memory a result shares; `a!` of `Tensor(a!)`,
     /// which the op writes.
     pub alias: Option<String>,
+    /// Of one that a backend adds.
+    pub check: Option<Check>,
 }
 
 pub struct Return {
@@ -294,13 +404,28 @@ const TYPES: &[(&str, ArgType)] = &[
 
 static SCHEMAS: OnceLock<IndexMap<String, Schema>> = OnceLock::new();
 
-/// Takes PyTorch's part of the list: the schema of each op, that of its `out`
-/// overload if it has one, and whether it takes random numbers.
-pub fn load(torch: Vec<(String, Option<String>, bool)>) -> Result<()> {
+/// Those of PyTorch's ops that fold each row first, and then compute it element by element.
+const SCALED_BY_ROW: [&str; 6] = [
+    "aten.softmax.int",
+    "aten._softmax",
+    "aten._log_softmax",
+    "aten.layer_norm",
+    "aten.rms_norm",
+    "aten.group_norm",
+];
+
+/// An op of PyTorch: its schema, that of its `out` overload if it has one, whether
+/// it takes random numbers, whether it computes element by element, and whether it
+/// computes at all.
+pub type TorchOp = (String, Option<String>, bool, bool, bool);
+
+/// Takes PyTorch's part of the list.
+pub fn load(torch: Vec<TorchOp>) -> Result<()> {
     let mut schemas = HashMap::new();
-    for (op, out, is_random) in torch {
+    for (op, out, is_random, is_elementwise, computes) in torch {
         let (name, mut schema) = parse(&op)?;
-        schema.is_random = is_random;
+        (schema.is_random, schema.is_elementwise) = (is_random, is_elementwise);
+        schema.computes = computes;
         if let Some(out) = out {
             let (out, mut writing) = parse(&out)?;
             writing.writes_of = Some(name.clone());
@@ -309,10 +434,35 @@ pub fn load(torch: Vec<(String, Option<String>, bool)>) -> Result<()> {
         }
         schemas.insert(name, schema);
     }
-    for &(op, regions, rule) in OURS {
+    let own = crate::DIALECTS.iter().flat_map(|dialect| dialect.ops);
+    let own = own.map(|&(op, rule)| (op, NONE, rule));
+    let ours = OURS
+        .iter()
+        .map(|&(op, regions, rule)| (op, regions, Some(rule)));
+    for (op, regions, rule) in ours.chain(own) {
         let (name, mut schema) = parse(op)?;
-        (schema.regions, schema.rule) = (regions, Some(rule));
+        (schema.regions, schema.rule) = (regions, rule);
+        schema.computes |= rule.is_none();
         schemas.insert(name, schema);
+    }
+    let in_place = crate::DIALECTS.iter().flat_map(|dialect| dialect.in_place);
+    for own in SCALED_BY_ROW.iter().chain(in_place) {
+        let Some(schema) = schemas.get_mut(*own) else {
+            return fail(format!("{own} is not on the list of ops"));
+        };
+        schema.keeps_order = true;
+    }
+    for own in matrix::ops() {
+        let Some(schema) = schemas.get_mut(own.op) else {
+            return fail(format!("{} is not on the list of ops", own.op));
+        };
+        schema.matrix = Some(own);
+    }
+    for own in folds::pools() {
+        let Some(schema) = schemas.get_mut(own.op) else {
+            return fail(format!("{} is not on the list of ops", own.op));
+        };
+        schema.pool = Some(own);
     }
     let mut list = IndexMap::new();
     for &name in NAMED {
@@ -322,6 +472,11 @@ pub fn load(torch: Vec<(String, Option<String>, bool)>) -> Result<()> {
         list.insert(name, schema);
     }
     list.extend(schemas);
+    for &(op, argument, check) in crate::DIALECTS.iter().flat_map(|d| d.attributes) {
+        let mut argument = Parser { rest: argument }.argument(true)?;
+        argument.check = Some(check);
+        list[usize::from(op.0)].arguments.push(argument);
+    }
     let loaded = SCHEMAS.set(list);
     loaded.or_else(|_| fail("the list of ops has been loaded before"))
 }
@@ -337,6 +492,12 @@ impl Target {
 
     pub fn schema(self) -> &'static Schema {
         self.entry().1
+    }
+
+    /// Its name without namespace and overload: `add`.
+    pub fn symbol(self) -> &'static str {
+        let name = self.entry().0;
+        name.split('.').nth(1).unwrap_or(name)
     }
 
     fn entry(self) -> (&'static String, &'static Schema) {
@@ -546,12 +707,17 @@ impl<'a> Parser<'a> {
             return fail("something is left");
         }
         let schema = Schema {
+            matrix: None,
+            pool: None,
             arguments,
             returns,
             out: None,
             writes_of: None,
             regions: NONE,
             is_random: false,
+            is_elementwise: false,
+            keeps_order: false,
+            computes: false,
             rule: None,
         };
         Ok((name, schema))
@@ -559,7 +725,8 @@ impl<'a> Parser<'a> {
 
     fn argument(&mut self, kwarg_only: bool) -> Result<Argument> {
         let (mut typ, alias, length) = self.typ()?;
-        let name = self.word().to_string();
+        let name = self.until(|c| !c.is_alphanumeric() && !"_.".contains(c));
+        let name = name.to_string();
         let mut default = None;
         if self.takes("=") {
             default = Some(match (&typ, self.constant()?) {
@@ -583,6 +750,7 @@ impl<'a> Parser<'a> {
             default,
             kwarg_only,
             alias,
+            check: None,
         })
     }
 

@@ -5,7 +5,7 @@
 
 use super::{Hardware, Phase};
 use crate::backend::voyager::hardware::{ceil, tensor_alloc_bytes};
-use crate::codegen::plan::{BufferId, Held, Plan, Tile, Window};
+use crate::codegen::plan::{BufferId, Held, Padded, Plan, Tile, Window};
 type Placement = Vec<Vec<BufferId>>;
 
 #[derive(Clone)]
@@ -22,8 +22,11 @@ struct Group {
 /// and memory planning keeps those bytes free too.
 pub fn read_tails(plan: &Plan, h: &Hardware, sizes: &[i64]) -> Vec<i64> {
     let mut tails = vec![0; sizes.len()];
-    let mut past = |id: BufferId, part: Option<&Window>| {
-        let Some(part) = part else { return };
+    let mut past = |id: BufferId, part: Option<&Window>, padded: Option<&Padded>| {
+        // One held as a row has room for all that is read.
+        let Some(part) = part.filter(|_| padded.is_none()) else {
+            return;
+        };
         let buffer = &plan.buffers[id];
         let (last, run) = last_run(plan, &buffer.tile, part);
         let bytes = tensor_alloc_bytes(
@@ -37,11 +40,11 @@ pub fn read_tails(plan: &Plan, h: &Hardware, sizes: &[i64]) -> Vec<i64> {
     for pass in plan.passes.iter() {
         for read in &pass.reads {
             if let Held::Tile(buffer, part) = &read.held {
-                past(*buffer, part.as_ref());
+                past(*buffer, part.as_ref(), read.padded.as_ref());
             }
         }
         for write in &pass.writes {
-            past(write.into, write.part.as_ref());
+            past(write.into, write.part.as_ref(), write.padded.as_ref());
         }
     }
     tails
@@ -68,9 +71,9 @@ fn last_run(plan: &Plan, tile: &Tile, window: &Window) -> (i64, i64) {
     (last, run)
 }
 
-// Prices that agree to six decimals tie, whatever order their terms were added
-// in. Scaling a binary float by 1e6 before rounding can move it onto a tie, so
-// the integers are scaled. Integer prices dominate here.
+/// Prices that agree to six decimals tie, whatever order their terms were added
+/// in. Scaling a binary float by 1e6 before rounding can move it onto a tie, so
+/// the integers are scaled. Integer prices dominate here.
 fn price_key(value: f64) -> u64 {
     if value.fract() == 0.0 || value >= 8589934592.0 {
         return value.to_bits();
@@ -90,22 +93,23 @@ fn price_key(value: f64) -> u64 {
     (rounded as f64 / 1_000_000.0).to_bits()
 }
 
-// Nonnegative binary64 prices sort like their bits. Lowering merges
-// always precede non-lowering ones. The final two indices break ties in
-// the same order as the original buffer list.
+/// Nonnegative binary64 prices sort like their bits. Lowering merges
+/// always precede non-lowering ones. The final two indices break ties in
+/// the same order as the original buffer list.
 type Edge = (bool, u64, i64, i64, usize, usize);
 struct Problem<'a> {
     phases: &'a [&'a Phase],
     width: i64,
     deepening: bool,
-    // The buffers, each in a group of its own, and its read tail.
+    /// The buffers, each in a group of its own.
     buffers: &'a [Group],
+    /// How far each is read past its last slot.
     tails: Option<&'a [i64]>,
 }
 
 impl Problem<'_> {
-    // A slot region holds the members side by side in whole banks. A read
-    // past a member's last slot can run on into the banks behind it.
+    /// A slot region holds the members side by side in whole banks. A read
+    /// past a member's last slot can run on into the banks behind it.
     fn banks(&self, a: &Group, b: &Group) -> i64 {
         let region = ceil(a.bytes + b.bytes, self.width);
         let banks = a.depth.max(b.depth) * region;

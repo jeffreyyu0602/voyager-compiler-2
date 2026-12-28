@@ -40,8 +40,8 @@ persistent cache, so ``kv_bits`` does not apply to it.
 """
 
 import argparse
+import json
 import multiprocessing
-import operator
 import os
 import re
 import subprocess
@@ -49,6 +49,7 @@ import sys
 import tempfile
 import time
 import traceback
+from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
@@ -82,22 +83,14 @@ from voyager_compiler import (
     QuantizationSpec,
     Stage,
     export_model,
-    fuse_kernels,
     get_default_quantizer,
     match_and_fuse_rms_norm,
-    pipeline,
     quantizes_kv_cache,
     split_kv_cache,
 )
 from voyager_compiler.codegen import main_cache_reads
-from voyager_compiler.codegen.aten_classifier import is_compute_op
-from voyager_compiler.codegen.tiling import (
-    DEFAULT_RUNTIME_TOLERANCE,
-    build_tiler,
-)
-from voyager_compiler.codegen.visualize import print_bufferized_graph
+from voyager_compiler.backend.hooks import DEFAULT_LATENCY_WEIGHT
 from voyager_compiler.hardware_config import AcceleratorConfig
-from voyager_compiler.ops import is_gemm_op
 from voyager_compiler.quantization.fake_quantize import (
     FakeQuantizeBase,
     MXFakeQuantize,
@@ -195,7 +188,7 @@ class SweepConfig:
     bool_mask: bool = field(kw_only=True)
     num_layers_override: Optional[int] = None
 
-    runtime_tolerance: float = DEFAULT_RUNTIME_TOLERANCE
+    latency_weight: float = DEFAULT_LATENCY_WEIGHT
     dump_dir: Optional[str] = None
     calibration: Optional[str] = None
     calibration_rows_dir: Optional[str] = None
@@ -647,9 +640,8 @@ class Metrics:
 
     A whole-graph run leaves the runtime-breakdown fields
     (``compute / memory / overlap / stall``) and the block identity
-    (``name / count``) at their defaults; the per-module path fills them,
-    because it holds the ``ScheduleResult`` and computes ``_time_split`` while a
-    whole-graph run keeps only the summary scalars."""
+    (``name / count``) at their defaults; the per-module path fills them from
+    the schedule's row of each kernel."""
 
     total_latency: int
     dram_read_bytes: int
@@ -826,11 +818,7 @@ def _frontend(cfg: SweepConfig):
     )
     _calibrate(program.graphs[name], stage.args, stage.kwargs, model.dtype)
     program.convert()
-    program.transform(
-        conv2d_layout="NHWC,HWIO->NHWC",
-        gemm_layout="xc,ck->xk",
-        keep_fp32=False,
-    )
+    program.transform(keep_fp32=False)
     return program, name, model
 
 
@@ -839,7 +827,7 @@ def _compile_options(cfg: SweepConfig) -> dict:
     config. Sweep points skip tensor dumps and synchronization checks."""
     return {
         "dump_tensors": False,
-        "runtime_tolerance": cfg.runtime_tolerance,
+        "latency_weight": cfg.latency_weight,
         "bool_mask": cfg.bool_mask,
         "check_sync": False,
     }
@@ -858,8 +846,17 @@ def _output_dir(dump_dir, name):
     yield path
 
 
-def _compile(cfg: SweepConfig):
-    """Compile a point and collect its native estimate in the same call."""
+def _compile(cfg: SweepConfig, write_report=False):
+    """Compile a point and collect its native estimate in the same call.
+
+    Args:
+        cfg: The point. Its files go to a folder of ``cfg.dump_dir``.
+        write_report: Whether they include the workbook and the Perfetto trace.
+
+    Returns:
+        ``(graph, model, plan)``: the compiled graph, the model it was exported
+        from, and the memory plan.
+    """
     program, name, model = _frontend(cfg)
     stem = _cfg_stem(cfg)
     with _output_dir(cfg.dump_dir, stem) as out:
@@ -867,7 +864,8 @@ def _compile(cfg: SweepConfig):
             {name: out},
             output_file=stem,
             report=SimpleNamespace(
-                path=None,
+                path=os.path.join(out, stem) if write_report else None,
+                perfetto=write_report,
                 calibration=cfg.calibration,
                 full_walk=cfg.full_walk,
                 compare_analytic=cfg.dram_sim is not None,
@@ -879,11 +877,7 @@ def _compile(cfg: SweepConfig):
             ),
             **_compile_options(cfg),
         )
-        gm = program.graphs[name]
-        if cfg.dump_dir is not None:
-            path = os.path.join(out, stem + ".bufferized.txt")
-            with open(path, "w") as f:
-                f.write(print_bufferized_graph(gm, to_string=True))
+    gm = program.graphs[name]
     return gm, model, gm.meta["memory_plan"]
 
 
@@ -1090,388 +1084,126 @@ def run_points_parallel(
 # -------------------------------------------------------------------------
 # Per-module operator breakdown
 # -------------------------------------------------------------------------
-# The decoder layer an op belongs to, as its name carries it
+# The decoder layer of an op, as its name carries it
 # (``model_layers_3_mlp_down_proj``, ``model_model_layers_3_...``).
 _LAYER_INDEX = re.compile(r"layers_(\d+)_")
 
 
-def _is_block(n):
-    """A block worth reporting: a group ``fuse_kernels`` merged into a
-    ``call_module``, or a bare compute ``call_function`` (skip control / nop
-    / data-movement ops)."""
-    if n.op == "call_module":
-        return True
-    if n.op != "call_function":
-        return False
-    return is_compute_op(n) and isinstance(
-        getattr(n, "value", None), (torch.Tensor, list, tuple)
-    )
+def _rows_by_layer(gm):
+    """The rows of the schedule for the kernels of each decoder layer, by its
+    index.  What the CPU does between them is left out.
 
-
-def _grouped_submodule(node):
-    """Which submodule does the grouped ``call_module`` ``node`` run?  The one
-    grouping recorded in ``node.meta["submodule"]``.
-
-    Raises:
-        ValueError: ``node`` records no submodule, so what it holds is
-            unknown.
+    A kernel lies in the layer that its name tells, else in the first that one
+    of its ops tells, else in that of the kernel ahead of it: a ``down_proj``
+    kernel that also holds the next layer's ``input_layernorm`` counts in its
+    own layer, and what follows the last layer in that one.
     """
-    submodule = node.meta.get("submodule")
-    if not isinstance(submodule, torch.fx.GraphModule):
-        raise ValueError(
-            f"{node.name} records no grouped submodule, so its ops and its "
-            "layer are unknown"
-        )
-    return submodule
-
-
-def _held_op_names(node):
-    """Which ops does ``node`` compute?  Their names: its own, plus for a
-    grouped ``call_module`` the name of every op inside its submodule."""
-    names = [node.name]
-    if node.op == "call_module":
-        names += [
-            op.name
-            for op in _grouped_submodule(node).graph.nodes
-            if op.op == "call_function"
-        ]
-    return names
-
-
-def _matrix_op(node):
-    """Which matrix op (GEMM / conv) does block ``node`` compute?  The bare
-    node itself, or the one a grouped ``call_module`` holds (a group holds at
-    most one: ``fuse_kernels`` refuses a second).
-
-    Returns:
-        The matrix op; ``None`` when ``node`` computes none.
-    """
-    if node.op != "call_module":
-        return node if is_gemm_op(node) else None
-    ops = _grouped_submodule(node).graph.nodes
-    return next((op for op in ops if is_gemm_op(op)), None)
-
-
-def _input_norm_holder(gm, layer):
-    """Which top-level node holds decoder ``layer``'s ``input_layernorm``?
-    The first, in graph order, that computes it itself or inside its group.
-
-    Returns:
-        The holding node; ``None`` when no node holds that norm.
-    """
-    # Prefill names layers ``model_layers_{l}_``; the decode wrapper nests
-    # one level deeper (``model_model_layers_{l}_``).  Match the
-    # ``layers_{l}_input_layernorm`` segment anywhere so both export shapes
-    # work (``layers_0_`` does not substring-match ``layers_10_``).
-    pattern = f"layers_{layer}_input_layernorm"
-    return next(
-        (
-            n
-            for n in gm.graph.nodes
-            if n.op != "get_attr"
-            and any(pattern in name for name in _held_op_names(n))
-        ),
-        None,
-    )
-
-
-def _layer_block_nodes(gm, layer):
-    """Which blocks make up decoder ``layer``?  A block belongs to the layer
-    of its matrix op: a block whose matrix op carries ``layers_<N>_`` in its
-    name belongs to layer N wherever it stands, so layer L's ``down_proj``
-    group, which grouping may give layer L+1's ``input_layernorm`` or the
-    final norm, counts in layer L.  Any other block -- no matrix op, or one
-    whose name carries no layer, such as an attention matmul -- belongs to
-    the layer it stands in: in graph order from the node holding this
-    layer's ``input_layernorm`` up to the one holding the next layer's.
-
-    Raises:
-        ValueError: No node holds either ``input_layernorm``; a block
-            holding one has a matrix op whose name carries no layer, so its
-            layer is unknown; or a grouped block records no submodule.
-    """
-    nodes = [n for n in gm.graph.nodes if n.op != "get_attr"]
-    bounds = {
-        bound: _input_norm_holder(gm, bound) for bound in (layer, layer + 1)
+    held = {
+        kernel["name"]: kernel["ops"]
+        for kernel in json.loads(gm.meta["fused"].report)
     }
-    for bound, holder in bounds.items():
-        if holder is None:
-            raise ValueError(
-                f"no node holds layer {bound}'s input_layernorm, so "
-                f"layer {layer}'s blocks have no bound"
-            )
-    start = nodes.index(bounds[layer])
-    end = nodes.index(bounds[layer + 1])
-    blocks = []
-    for index, node in enumerate(nodes):
-        if not _is_block(node):
+    layers, layer = defaultdict(list), None
+    for row in gm.meta["schedule"].rows:
+        if row.kernel not in held:
             continue
-        matrix_op = _matrix_op(node)
-        named_layer = (
-            _LAYER_INDEX.search(matrix_op.name)
-            if matrix_op is not None
-            else None
-        )
-        if named_layer is not None:
-            if int(named_layer.group(1)) == layer:
-                blocks.append(node)
-            continue
-        if matrix_op is not None and index in (start, end):
-            held_layer = layer if index == start else layer + 1
-            raise ValueError(
-                f"{node.name} holds layer {held_layer}'s input_layernorm, "
-                f"but its matrix op {matrix_op.name} names no decoder "
-                "layer, so the block's layer is unknown"
-            )
-        if start <= index < end:
-            blocks.append(node)
-    return blocks
+        named = _LAYER_INDEX.search(" ".join([row.kernel, *held[row.kernel]]))
+        if named is not None:
+            layer = int(named.group(1))
+        if layer is not None:
+            layers[layer].append(row)
+    return layers
 
 
-def _extract_standalone(gm, node):
-    """A one-block ``GraphModule``: ``node`` with every operand promoted to a
-    DRAM placeholder (value + dtype meta carried).  A multi-output node gets
-    ``getitem`` outputs so the splice routes correctly."""
-    root = torch.nn.Module()
-    g = torch.fx.Graph()
-    remap = {}
-    for inp in node.all_input_nodes:
-        ph = g.placeholder(inp.name)
-        ph.value = inp.value
-        ph.shape = getattr(inp, "shape", None)
-        for k, v in inp.meta.items():
-            if k != "source_node":
-                ph.meta[k] = v
-        remap[inp] = ph
+def _count_runs(layers, layer, num_layers):
+    """How often each kernel runs in the whole model.
 
-    if node.op == "call_module":
-        submod = getattr(gm, node.target)
-        for p in submod.graph.nodes:
-            if p.op == "placeholder" and p.meta.get("source_node") in remap:
-                p.meta["source_node"] = remap[p.meta["source_node"]]
-        setattr(root, node.target, submod)
-
-    new = g.node_copy(node, lambda n: remap[n])
-    new.value = node.value
-    new.shape = getattr(node, "shape", None)
-    if isinstance(node.value, (list, tuple)):
-        outs = []
-        for i, v in enumerate(node.value):
-            gi = g.call_function(operator.getitem, (new, i))
-            gi.value, gi.shape = v, tuple(v.shape)
-            outs.append(gi)
-        g.output(tuple(outs))
-    else:
-        g.output(new)
-
-    sub = torch.fx.GraphModule(root, g)
-    sub.graph.lint()
-    sub.recompile()
-    return sub
-
-
-def _time_split(result):
-    """Split a schedule's makespan into ``(compute, memory, overlap, stall)``
-    cycles, from the exact busy-lane unions the walk keeps."""
-    c, m = result.busy_compute, result.busy_dram
-    overlap = c + m - result.busy_any
-    stall = max(0, result.total_latency - result.busy_any)
-    return c - overlap, m - overlap, overlap, stall
-
-
-def _tail_block_nodes(gm):
-    """Which blocks come *after* the decoder stack?  ``lm_head``, and the
-    final norm when it is a block of its own.  A final norm grouped into the
-    last layer's ``down_proj`` kernel belongs to that layer, the layer of
-    the kernel's matrix op, so it is no tail block.  ``embed_tokens`` is an
-    ``aten.embedding`` lookup (a memory op), so it is not a compute block and
-    carries no latency -- it is deliberately excluded.
-
-    Raises:
-        ValueError: No block is named ``lm_head``; no block holds the final
-            norm; or a block that is no tail block holds it without a matrix
-            op naming a decoder layer, so the norm would count nowhere.
-    """
-
-    def is_final_norm(name):
-        low = name.lower()
-        return "norm" in low and "layers" not in low
-
-    tail, final_norm_holders = [], []
-    for n in gm.graph.nodes:
-        if not _is_block(n):
-            continue
-        if "lm_head" in n.name.lower() or is_final_norm(n.name):
-            tail.append(n)
-        if any(is_final_norm(name) for name in _held_op_names(n)):
-            final_norm_holders.append(n)
-    if not any("lm_head" in n.name.lower() for n in tail):
-        raise ValueError(
-            "no top-level block is named lm_head, so the tail cannot be "
-            "reported"
-        )
-    if not final_norm_holders:
-        raise ValueError(
-            "no block holds the final norm, so it is in neither the tail "
-            "nor the last layer"
-        )
-    for holder in final_norm_holders:
-        if holder in tail:
-            continue
-        matrix_op = _matrix_op(holder)
-        if matrix_op is None or not _LAYER_INDEX.search(matrix_op.name):
-            raise ValueError(
-                f"{holder.name} holds the final norm but has no matrix op "
-                "naming a decoder layer, so the norm is in neither the tail "
-                "nor the last layer"
-            )
-    return tail
-
-
-def _block_counts(gm, layer, num_layers):
-    """How many times does each block the sheet reports run in the whole
-    model?  Decoder ``layer``'s blocks stand for every layer and run
-    ``num_layers`` times; tail blocks run once.  When grouping carries each
-    next layer's ``input_layernorm`` into a kernel of the layer before it
-    (decode), layer 0's own norm is the one standalone input norm in the
-    model: it is reported as a head block that runs once, ahead of
-    ``layer``'s blocks.
+    The first and the last decoder layer run once, ``layer`` stands for all
+    between them.
 
     Args:
-        gm: The grouped graph, compiled with at least ``layer + 2`` layers.
-        layer: The decoder layer standing for every layer.
+        layers: The rows of each layer (``_rows_by_layer``), ``layer`` the last
+            but one of them.
+        layer: The layer that stands for the others.
         num_layers: How many decoder layers the whole model has.
 
     Returns:
-        ``(node, count)`` per reported block: the head block if any, then
-        ``layer``'s other blocks in graph order, then the tail blocks.
-
-    Raises:
-        ValueError: Layers 0 to ``layer`` differ in whether the next layer's
-            norm rides in their kernels, so ``layer`` stands for no single
-            grouping; layer 0's norm rides with a matrix op, so it is no
-            standalone norm that runs once; or any case
-            ``_layer_block_nodes`` or ``_tail_block_nodes`` raises for.
+        ``(row, count)`` of each kernel of ``layer``; ahead of them those that
+        only the first layer has, such as decode's first ``input_layernorm``,
+        and behind them those that only the last one has, such as ``lm_head``.
     """
-    rides_next_norm = {
-        index: _input_norm_holder(gm, index + 1)
-        in _layer_block_nodes(gm, index)
-        for index in range(layer + 1)
-    }
-    if len(set(rides_next_norm.values())) > 1:
-        riding = [i for i, rides in rides_next_norm.items() if rides]
-        raise ValueError(
-            f"layers {riding} of 0..{layer} carry the next layer's "
-            "input_layernorm in their kernels and the others do not, so "
-            f"layer {layer} stands for no single grouping"
-        )
-    head = None
-    if rides_next_norm[0]:
-        head = _input_norm_holder(gm, 0)
-        if _matrix_op(head) is not None:
-            raise ValueError(
-                f"layer 0's input_layernorm rides in {head.name}, which "
-                "runs a matrix op, so it is no standalone norm that runs "
-                "once"
+    runs = [[row, num_layers - 2] for row in layers[layer]]
+    alone = []
+    for edge in (0, layer + 1):
+        left, only_here = list(runs), []
+        for row in layers[edge]:
+            same = next(
+                (run for run in left if run[0].group == row.group), None
             )
-    counts = [] if head is None else [(head, 1)]
-    counts += [
-        (node, num_layers)
-        for node in _layer_block_nodes(gm, layer)
-        if node is not head
-    ]
-    return counts + [(node, 1) for node in _tail_block_nodes(gm)]
+            if same is None:
+                only_here.append((row, 1))
+            else:
+                same[1] += 1
+                left.remove(same)
+        alone.append(only_here)
+    first, last = alone
+    return [*first, *map(tuple, runs), *last]
 
 
-def _estimate_block(cfg, model, gm, node, dump_dir):
-    """Compile + estimate one block standalone -> a ``Metrics`` (count 1),
-    through the *same* ``compile()`` and the native estimator the
-    whole-graph path uses -- the only addition is ``_time_split`` for the
-    runtime breakdown, which this path can compute because it still holds
-    the ``ScheduleResult``.  The block is grouped already, so the compile
-    keeps it as it is.  With ``dump_dir`` set, also write an xlsx +
-    perfetto pair for the block, and the compile's files under
-    ``<dump_dir>/<block>/``."""
-    sub = _extract_standalone(gm, node)
-    inputs = tuple(p.value for p in sub.graph.find_nodes(op="placeholder"))
-    with _output_dir(dump_dir, node.name) as out:
-        # A block cut out of a program already lowered and grouped is no
-        # stage of a model, so no ``Program`` holds it: it takes the
-        # per-graph compile, which keeps its grouping as it is.
-        pipeline.compile(
-            sub,
-            inputs,
-            output_dir=out,
-            output_file=node.name,
-            report=SimpleNamespace(
-                path=os.path.join(dump_dir, node.name) if dump_dir else None,
-                full_walk=cfg.full_walk,
-                perfetto=True,
-            ),
-            config=cfg.acc_config,
-            **_compile_options(cfg),
-        )
-    plan = sub.meta["memory_plan"]
-    r = sub.meta["schedule"]
-    compute, memory, overlap, stall = _time_split(r)
-    return Metrics(
-        dram_energy_pj=r.dram_total_pj,
-        total_latency=r.total_latency,
-        cpu_latency=r.cpu_latency,
-        dram_read_bytes=r.dram_read_bytes,
-        dram_write_bytes=r.dram_write_bytes,
-        dram_weight_bytes=r.dram_weight_bytes,
-        dram_activation_bytes=r.dram_activation_bytes,
-        dram_kv_bytes=r.dram_kv_bytes,
-        scratchpad_bytes=plan.scratchpad_bytes,
-        num_layers=model.config.get_text_config().num_hidden_layers,
-        num_params=_num_params(model),
-        compute=compute,
-        memory=memory,
-        overlap=overlap,
-        stall=stall,
-        name=node.name,
-        count=1,
-    )
+def _time_split(row):
+    """The cycles of a kernel in which only a unit computes, only data moves,
+    both do and none does: ``(compute, memory, overlap, stall)``."""
+    overlap = row.busy_compute + row.busy_dram - row.busy_any
+    compute = row.busy_compute - overlap
+    memory = row.busy_dram - overlap
+    return compute, memory, overlap, row.end - row.start - row.busy_any
 
 
 def report_per_module(cfg, layer, dump_dir=None):
-    """Operator-level breakdown: compile + estimate each block of decoder
-    ``layer`` on its own (keeping *raw*, per-block metrics), plus the
-    tail blocks (``lm_head``, and the final norm when it is a block of its
-    own).
+    """The time and the traffic of each kernel of a decoder layer, and of those
+    that only the first or the last layer has.
 
-    Each block's additive metrics are scaled to their whole-model contribution
-    by its ``count`` (``_block_counts``) -- ``num_hidden_layers`` for a
-    decoder-layer block (it repeats identically in every layer), 1 for a tail
-    block and for decode's standalone first ``input_layernorm``.  A block
-    counts in the layer of its matrix op, so a ``down_proj`` group that also
-    holds the next layer's ``input_layernorm`` (or the final norm) counts in
-    its own layer (see ``_layer_block_nodes``).  Only ``layer + 2`` decoder
-    layers are compiled: every layer lowers alike, and the one after
-    ``layer`` bounds its blocks off the tail's.  With ``dump_dir`` set, also
-    write an xlsx + perfetto pair per block."""
-    config = AutoConfig.from_pretrained(cfg.model_id)
-    n_layers = config.get_text_config().num_hidden_layers
-    cfg = replace(cfg, num_layers_override=layer + 2)
-    program, name, model = _frontend(cfg)
-    gm = program.graphs[name]
-    stage = program.stages[name]
-    # Grouped and tiled as ``compile()`` groups them: each block is then
-    # cut out and compiled alone.
-    flat_args, _ = torch.utils._pytree.tree_flatten((stage.args, stage.kwargs))
-    ShapeProp(gm).propagate(*map(fake_like, flat_args))
-    tiler = build_tiler(
-        cfg.acc_config,
-        runtime_tolerance=cfg.runtime_tolerance,
-        bool_mask=cfg.bool_mask,
-    )
-    fuse_kernels(gm, tiler)
-    rows = []
-    for node, count in _block_counts(gm, layer, n_layers):
-        m = _estimate_block(cfg, model, gm, node, dump_dir)
-        rows.append(_scale(m, count))
-    return rows
+    Compiles a model of ``layer + 2`` decoder layers and reads the schedule of
+    the whole program.
+
+    Args:
+        cfg: The design point.
+        layer: The decoder layer that stands for all but the first and the last
+            one. Layer 0 stands for itself alone, so 0 means layer 1.
+        dump_dir: Where the program's files go, with its workbook and its
+            Perfetto trace; None for nowhere.
+
+    Returns:
+        A ``Metrics`` for each kernel, its additive ones times ``count``, how
+        often the kernel runs in the whole model.
+    """
+    layer = max(layer, 1)
+    config = AutoConfig.from_pretrained(cfg.model_id).get_text_config()
+    cfg = replace(cfg, num_layers_override=layer + 2, dump_dir=dump_dir)
+    gm, model, plan = _compile(cfg, write_report=dump_dir is not None)
+    runs = _count_runs(_rows_by_layer(gm), layer, config.num_hidden_layers)
+    metrics = []
+    for row, count in runs:
+        compute, memory, overlap, stall = _time_split(row)
+        once = Metrics(
+            total_latency=row.end - row.start,
+            cpu_latency=row.cpu_cycles,
+            dram_read_bytes=row.read_bytes,
+            dram_write_bytes=row.write_bytes,
+            dram_weight_bytes=row.weight_bytes,
+            dram_activation_bytes=row.activation_bytes,
+            dram_kv_bytes=row.kv_bytes,
+            dram_energy_pj=row.dram_energy_pj,
+            scratchpad_bytes=plan.scratchpad_bytes,
+            num_layers=config.num_hidden_layers,
+            num_params=_num_params(model),
+            compute=compute,
+            memory=memory,
+            overlap=overlap,
+            stall=stall,
+            name=row.kernel,
+        )
+        metrics.append(_scale(once, count))
+    return metrics
 
 
 def _display_name(name):

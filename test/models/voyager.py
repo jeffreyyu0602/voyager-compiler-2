@@ -40,6 +40,7 @@ Usage (from the repo root, with the conda env active)::
 import argparse
 import difflib
 import fcntl
+import hashlib
 import itertools
 import json
 import os
@@ -84,48 +85,40 @@ COMPILE_MODEL = REPO_ROOT / "scripts" / "compile_model.py"
 # wide as the PE array's columns, ``{block}`` (filled by ``_build``): the
 # vector unit makes one scale per array row.
 SCHEME_ARGS = {
-    "E4M3": (
-        "--activation fp8_e4m3_ieee --weight fp8_e4m3_ieee "
-        "--conv2d_layout NHWC,HWIO->NHWC --gemm_layout xc,ck->xk"
-    ),
-    "P8_1": (
-        "--activation posit8_1 --weight posit8_1 "
-        "--conv2d_layout NHWC,HWIO->NHWC --gemm_layout xc,ck->xk"
-    ),
+    "E4M3": "--activation fp8_e4m3_ieee --weight fp8_e4m3_ieee",
+    "P8_1": "--activation posit8_1 --weight posit8_1",
     "INT8": (
         "--activation int8,qs=per_tensor_symmetric "
         "--weight int8,qs=per_tensor_symmetric --accumulation_dtype int24 "
-        "--calibration_steps 3 --conv2d_layout NHWC,HWIO->NHWC "
-        "--gemm_layout xc,ck->xk"
+        "--calibration_steps 3"
     ),
     "MXINT8": (
         "--activation int8,qs=microscaling,bs={block},pot=1 "
-        "--weight int8,qs=microscaling,bs={block},pot=1 "
-        "--conv2d_layout NHWC,HWIO->NHWC --gemm_layout xc,ck->xk"
+        "--weight int8,qs=microscaling,bs={block},pot=1"
     ),
     "MXNF4": (
         "--activation lut4_to_int6,qs=microscaling,bs={block},scale=fp8_e5m3 "
         "--weight lut4_to_int6,qs=microscaling,bs={block},scale=fp8_e5m3 "
         "--residual fp8_e4m3_ieee --quantize_fc "
-        "--conv2d_layout NHWC,HWIO->NHWC --gemm_layout xc,ck->xk "
         "--scratchpad_size 2097152 --scratchpad_banks 16 --conv2d_im2col"
-        # The Sphinx accelerator double-buffers its accumulation buffer.
-        " --double_buffered_accum_buffer"
+        # The Sphinx build (``SphinxConfigs.scala``): its buffers, the sums'
+        # one doubled, and no depthwise unit.
+        " --input_buffer_size 512 --weight_buffer_size 576"
+        " --accum_buffer_size 256 --double_buffered_accum_buffer"
+        " --no-depthwise_unit"
     ),
-    "BF16": "--conv2d_layout NHWC,HWIO->NHWC --gemm_layout xc,ck->xk",
+    "BF16": "",
     # Training schemes: the gradients (--error) are quantized too.  FP8 is
     # e4m3 forward and e5m2 gradients with per-tensor delayed scaling.
     "FP8": (
         "--activation fp8_e4m3_ieee,qs=per_tensor_symmetric,ahl=16 "
         "--weight fp8_e4m3_ieee,qs=per_tensor_symmetric,ahl=16 "
-        "--error fp8_e5m2,qs=per_tensor_symmetric,ahl=16 "
-        "--conv2d_layout NHWC,HWIO->NHWC --gemm_layout xc,ck->xk"
+        "--error fp8_e5m2,qs=per_tensor_symmetric,ahl=16"
     ),
     "MXFP4": (
         "--activation fp4_e2m1,qs=microscaling,bs={block},pot=1 "
         "--weight fp4_e2m1,qs=microscaling,bs={block},pot=1 "
-        "--error fp4_e2m1,qs=microscaling,bs={block},pot=1 "
-        "--conv2d_layout NHWC,HWIO->NHWC --gemm_layout xc,ck->xk"
+        "--error fp4_e2m1,qs=microscaling,bs={block},pot=1"
     ),
 }
 
@@ -156,15 +149,15 @@ assert SCHEME_INPUT_BYTES.keys() == SCHEME_ARGS.keys()
 
 # The dtypes each scheme's matrix unit takes its inputs in
 # (``--matrix_input_dtype``): the ones its quantizer assigns, by the names
-# its flags give them, else the model's dtype.  A command whose own
-# quantization differs (``--qconfig``) names its own list in its extra
-# flags.
+# its flags give them, else the model's dtype.  MXNF4's are its build's own
+# (``INPUT_DATATYPE``, ``src/ArchitectureParams.h``), whether or not a model
+# uses them all; its 4-bit codes enter as indices into an int6 table.
 SCHEME_MATRIX_INPUTS = {
     "E4M3": "fp8_e4m3_ieee",
     "P8_1": "posit8_1",
     "INT8": "int8",
     "MXINT8": "int8",
-    "MXNF4": "lut4_to_int6",
+    "MXNF4": "lut4_to_int6 int4 int6 uint2",
     "BF16": "bfloat16",
     "FP8": "fp8_e4m3_ieee",
     "MXFP4": "fp4_e2m1",
@@ -178,16 +171,14 @@ _TRAINING_MATRIX_INPUTS = {
 
 # What each scheme's vector unit fetches (``--vector_input_dtype``) besides
 # the matrix unit's inputs, the model's dtype and its own, which ``_build``
-# adds: an MX scheme's block scales, and MXNF4's residual and mask
-# (``VU_INPUT_TYPES``, ``src/ArchitectureParams.h``).
+# adds: an MX scheme's block scales, and MXNF4's residual and mask.  MXNF4's
+# build has a list of its own (``VU_INPUT_TYPES``,
+# ``src/ArchitectureParams.h``), without the matrix units' inputs.
 SCHEME_VECTOR_INPUTS = {
     "MXINT8": "fp8_e8m0",
     "MXNF4": "fp8_e5m3 fp8_e4m3_ieee int1",
     "MXFP4": "fp8_e8m0",
 }
-# The dtype a matrix input is fetched in, where it is not its own: a lookup
-# table's input is stored as indices.
-_FETCHED_AS = {"lut4_to_int6": "int4"}
 
 # Unit widths, as multiples of the PE array's column count, for a scheme
 # whose hardware build sizes a unit differently from the array: the MXNF4
@@ -216,13 +207,8 @@ _LLM = (
 # ``--qconfig`` takes the prefill's table, then the decode's.  The decode's:
 # NF4 weights under int6 activations.
 _A_INT6 = "mxlut4_int6_e5m3_act_int6"
-_A_INT6_INPUTS = " --matrix_input_dtype lut4_to_int6 int6"
 # The prefill's: NF4 linears, int6 attention and lm_head activation.
-_LLM_MP = (
-    _LLM
-    + f" --qconfig mxlut4_int6_e5m3_attn_head_int6 {_A_INT6}"
-    + _A_INT6_INPUTS
-)
+_LLM_MP = _LLM + f" --qconfig mxlut4_int6_e5m3_attn_head_int6 {_A_INT6}"
 # The prefill's: the same, with each linear's outliers set aside (an outlier
 # CSR and SpMM).  An outlier CSR has one consumer GEMM: the linears reading
 # one input are merged before quantization.  The outlier threshold is
@@ -231,7 +217,6 @@ _LLM_OUTLIER_FILTER = (
     _LLM
     + f" --qconfig mxlut4_int6_e5m3_outlier {_A_INT6} --merge_linears "
     + _CALIBRATE
-    + _A_INT6_INPUTS
 )
 # MXNF4's vector unit reads a causal flash attention's mask table as int1.
 _BOOL_MASK = " --bool_mask"
@@ -488,6 +473,9 @@ COMMANDS = _with_float32_twins(
             # Prefill: NF4 linears with outliers set aside, int6 attention
             # and lm_head activation.  Decode: NF4 weights under int6
             # activations, a KIVI cache.
+            # With random weights two tiles of the prefill have more
+            # outliers than room for them.  The rest stays dense, which
+            # the check of the quantize and of its reader reports.
             Command(
                 "clm",
                 "MXNF4",
@@ -559,13 +547,22 @@ REPORT_LINE = re.compile(
     r"cpu_latency=(?P<cpu_latency>\d+) "
     r"accelerator_latency=(?P<accelerator_latency>\d+)"
 )
-# What ``compile_model.py --debug`` prints per program: its compiled
-# kernels' results and how many fail, each finding (a result beyond its
-# limit), whether each transformed output is within the limit
+# The same line behind the one with the program's folder, for each program.
+CPU_LINE = re.compile(
+    r"^\[report\] .* -> (?P<folder>.+)\n"
+    r"\[report\] .*cpu_latency=(?P<cycles>\d+)",
+    re.M,
+)
+# What ``compile_model.py --debug`` prints per program: how many of its
+# kernels were checked, their results and how many fail, each finding (a
+# result beyond its limit, or a kernel that was not checked), whether each
+# transformed output is within the limit
 # (information), and each state a transformed program no longer writes;
 # then its verdict.
 KERNELS_LINE = re.compile(
-    r"^(?:PASS|WARN) \S+: (\d+) kernel results, (\d+) failing$", re.M
+    r"^(?:PASS|WARN) \S+: (\d+) of (\d+) kernels checked, (\d+) results, "
+    r"(\d+) failing$",
+    re.M,
 )
 # A finding, printed under ``kernel_check.BEYOND_LIMIT``.
 FINDING_LINE = re.compile(r"^  (BEYOND LIMIT .*)$", re.M)
@@ -573,6 +570,16 @@ VERDICT_LINE = re.compile(r"^Numerics check: (match|warnings|failed)", re.M)
 OUTPUT_LINE = re.compile(
     r"^INFO transformed \S+ output \d+ \((within|beyond) limit\)", re.M
 )
+# An output of a compiled program: rounding adds up over a whole program, so
+# one beyond its limit is printed as information.
+SCORE_LINE = re.compile(
+    r"^INFO (\S+ output \d+): score (\S+) \(limit (\S+)\)", re.M
+)
+# The scores of such outputs that were looked at, by entry (written by
+# ``--accept_scores``) with their cause (written by hand), and how much one
+# may grow until it is a finding.
+ACCEPTED_SCORES = Path(__file__).with_name("accepted_scores.json")
+MOST_GROWTH = 1.5
 LOST_WRITE_LINE = re.compile(
     r"^FAIL transformed \S+ no longer writes .*$", re.M
 )
@@ -634,10 +641,12 @@ def _flag_values(argv, flag):
 
 def _vector_inputs(command, argv):
     """The dtypes the vector unit of ``command``'s build fetches: the matrix
-    unit's inputs in ``argv`` as they are stored, what its scheme adds
+    unit's inputs in ``argv`` unless it is MXNF4's, what its scheme adds
     (``SCHEME_VECTOR_INPUTS``), the model's dtype when it names one (a
     bfloat16 model on a float32 vector unit) and the vector unit's own."""
-    matrix = [_FETCHED_AS.get(d, d) for d in _flag_values(argv, _MATRIX_INPUTS)]
+    matrix = _flag_values(argv, _MATRIX_INPUTS)
+    if command.scheme == "MXNF4":
+        matrix = []
     scheme = SCHEME_VECTOR_INPUTS.get(command.scheme, "").split()
     model = _flag_values(argv, _MODEL_DTYPE)
     own = _flag_values(argv, _VECTOR_DTYPE) or [_DEFAULT_VECTOR_DTYPE]
@@ -694,6 +703,16 @@ def outputs(dest, names):
     return sorted(
         p.relative_to(dest) for name in names for p in dest.rglob(name)
     )
+
+
+def checksums(dest, name):
+    """The checksum of the file ``name`` of each program that a command wrote,
+    by the program's folder in ``dest``: two runs are compared by them
+    (``compare_runs.py``)."""
+    return {
+        str(path.parent): hashlib.md5((dest / path).read_bytes()).hexdigest()
+        for path in outputs(dest, (name,))
+    }
 
 
 @dataclass
@@ -901,19 +920,28 @@ def connected_violations(dest):
     return connected.check(programs, connected.STATE).violations
 
 
-def cost_mismatches(dest):
-    """The kernels priced otherwise than the estimator counts them
-    (``kernel_costs.cost_mismatches``) in each program a build wrote, each
-    behind the folder of its program when there are several."""
-    folders = [p.parent for p in outputs(dest, (kernel_costs.KERNEL_ROWS,))]
-    return [
-        line if len(folders) == 1 else f"{folder}: {line}"
-        for folder in folders
-        for line in kernel_costs.cost_mismatches(dest / folder)
-    ]
+def compare_costs(dest):
+    """Compares the price of each kernel with what the estimator counts for it
+    (``kernel_costs``), in each program a build wrote.
+
+    Returns:
+        The number of kernels compared, and a line per mismatch, behind the
+        folder of its program when there are several. A program without a
+        report has a line too: there is nothing to compare its prices with.
+    """
+    folders = [p.parent for p in outputs(dest, ("model.txt",))]
+    compared, lines = 0, []
+    for folder in folders:
+        found = ["has no report of the estimator's counts"]
+        if (dest / folder / kernel_costs.KERNEL_ROWS).exists():
+            found = kernel_costs.cost_mismatches(dest / folder)
+            compared += len(kernel_costs.compared_kernels(dest / folder))
+        named = len(folders) > 1
+        lines += [f"{folder}: {line}" if named else line for line in found]
+    return compared, lines
 
 
-def numeric_findings(build, expected_failure=""):
+def numeric_findings(build, expected_failure="", accepted=None):
     """What the numeric check found on a build.
 
     Args:
@@ -922,18 +950,26 @@ def numeric_findings(build, expected_failure=""):
             the command expects (XFAIL); a build that then compiles and
             passes its check (PASS or WARN) is XPASS.  Empty for a command
             expected to compile.
+        accepted: The entry's accepted ``scores`` and their ``cause``
+            (``ACCEPTED_SCORES``), the limit for an output that has none;
+            None checks no output of a compiled program.
 
     Returns:
         ``compiled``; ``error`` (the end of its run.log) when it did not
         compile; else ``verified`` (its ``--debug`` check held, findings
-        aside), ``kernels`` (``[passing, total]`` of the compiled kernels'
-        results), ``findings`` (each result beyond its limit), ``outputs``
+        aside), ``checked`` (``[checked, total]`` of the compiled
+        kernels), ``kernels`` (``[passing, total]`` of their results),
+        ``findings`` (each result beyond its limit, each kernel that was
+        not checked, and each output of a compiled program that is over
+        ``MOST_GROWTH`` times as far off as accepted), ``scores`` (of the
+        compiled programs' outputs beyond their limit), ``outputs``
         (``[within, total]``: the transformed programs' outputs within the
         limit, information only), ``lost_writes`` (each state a
         transformed program no longer writes), ``connected`` (the
-        connected check's violations) and ``cost_mismatches``; and its
-        ``verdict``: PASS when it compiled, verified with no finding,
-        connected and its costs agree, WARN (passed with warnings) when
+        connected check's violations), ``costs_compared`` (the number of
+        kernels) and ``cost_mismatches``; and its ``verdict``: PASS when
+        it compiled, verified with no finding, connected and its costs
+        agree, WARN (passed with warnings) when
         only findings stand against it, else FAILED,
         or XFAIL / XPASS against ``expected_failure`` (a FAILED build
         stays FAILED).
@@ -944,21 +980,41 @@ def numeric_findings(build, expected_failure=""):
         expected = expected_failure and re.search(expected_failure, build.log)
         found["verdict"] = "XFAIL" if expected else "FAILED"
         return found
-    kernels = [(int(t), int(f)) for t, f in KERNELS_LINE.findall(build.log)]
-    total = sum(t for t, _ in kernels)
+    counts = [map(int, line) for line in KERNELS_LINE.findall(build.log)]
+    checked, kernels, results, failing = map(sum, zip((0,) * 4, *counts))
     grades = OUTPUT_LINE.findall(build.log)
     found["verified"] = build.status in ("ok", "warnings")
-    found["kernels"] = [total - sum(f for _, f in kernels), total]
+    found["checked"] = [checked, kernels]
+    found["kernels"] = [results - failing, results]
     found["findings"] = FINDING_LINE.findall(build.log)
+    found["scores"] = {}
+    for output, score, limit in SCORE_LINE.findall(build.log):
+        score, limit = float(score), float(limit)
+        if score <= limit:
+            continue
+        found["scores"][output] = score
+        if accepted is None:
+            continue
+        known = accepted.get("scores", {}).get(output, limit)
+        if not score <= MOST_GROWTH * known:
+            cause = accepted.get("cause", "")
+            found["findings"].append(
+                f"{output}: score {score:g}, accepted {known:g}"
+                + (f" ({cause})" if cause else "")
+            )
     found["outputs"] = [grades.count("within"), len(grades)]
     found["lost_writes"] = LOST_WRITE_LINE.findall(build.log)
     found["connected"] = connected_violations(build.dest)
-    found["cost_mismatches"] = cost_mismatches(build.dest)
+    found["costs_compared"], found["cost_mismatches"] = compare_costs(
+        build.dest
+    )
     broken = found["connected"] or found["cost_mismatches"]
-    if not found["verified"] or broken:
+    # A check that compared nothing has not passed.
+    if not found["verified"] or not checked or broken:
         found["verdict"] = "FAILED"
     else:
-        found["verdict"] = "WARN" if build.status == "warnings" else "PASS"
+        warned = build.status == "warnings" or found["findings"]
+        found["verdict"] = "WARN" if warned else "PASS"
     if expected_failure and found["verdict"] != "FAILED":
         found["verdict"] = "XPASS"
     return found
@@ -1013,7 +1069,8 @@ def check_entry(command, run_dir, args):
 
     Returns:
         Its ``results.json`` entry: argv, folder, status and predicted
-        cost; under ``numerics`` its findings (``numeric_findings``); under
+        cost, by program the checksum of its text and the cycles of the CPU;
+        under ``numerics`` its findings (``numeric_findings``); under
         ``baseline`` the replay's comparison (``replay_comparison``), or
         ``no recorded decisions``.
     """
@@ -1024,9 +1081,19 @@ def check_entry(command, run_dir, args):
         "dir": str(own.dest),
         "status": own.status,
         "cost": own.report,
+        "model.txt": checksums(own.dest, "model.txt"),
+        "cpu_cycles": {
+            os.path.relpath(line["folder"], own.dest): int(line["cycles"])
+            for line in CPU_LINE.finditer(own.log)
+        },
     }
     if "numerics" in args.check:
-        entry["numerics"] = numeric_findings(own, command.expected_failure)
+        accepted = {}
+        if ACCEPTED_SCORES.exists():
+            accepted = json.loads(ACCEPTED_SCORES.read_text())
+        entry["numerics"] = numeric_findings(
+            own, command.expected_failure, accepted.get(label, {})
+        )
     if "baseline" in args.check:
         decisions = Path(args.decisions or "") / label / DECISIONS_FILE
         if args.decisions is None or not decisions.exists():
@@ -1056,8 +1123,12 @@ def report_lines(results):
         line = f"{found['verdict']:<7} {label}: {entry['status']}"
         if "kernels" in found:
             line += (
-                f" kernels {found['kernels'][0]}/{found['kernels'][1]}"
+                f" checked {found['checked'][0]} of {found['checked'][1]}"
+                f" kernels, results"
+                f" {found['kernels'][0]}/{found['kernels'][1]}"
                 f", outputs {found['outputs'][0]}/{found['outputs'][1]}"
+                f", costs of {len(found['cost_mismatches'])} of"
+                f" {found['costs_compared']} kernels differ"
                 f", {len(found['connected'])} connected violations"
             )
         elif "compiled" in found and not found["compiled"]:
@@ -1091,6 +1162,25 @@ def failed(entry):
     return entry["numerics"]["verdict"] in ("FAILED", "XPASS")
 
 
+def accept_scores(results):
+    """Writes the scores of a run's entries into ``ACCEPTED_SCORES``, each
+    with the cause that was noted for the entry."""
+    accepted = {}
+    if ACCEPTED_SCORES.exists():
+        accepted = json.loads(ACCEPTED_SCORES.read_text())
+    for label, entry in results.items():
+        if "scores" not in entry.get("numerics", {}):
+            continue
+        cause = accepted.pop(label, {}).get("cause", "")
+        if entry["numerics"]["scores"]:
+            accepted[label] = {
+                "cause": cause,
+                "scores": entry["numerics"]["scores"],
+            }
+    accepted = {label: accepted[label] for label in sorted(accepted)}
+    ACCEPTED_SCORES.write_text(json.dumps(accepted, indent=1) + "\n")
+
+
 def run(args, out, commands):
     """Checks every command, ``--jobs`` at a time, and writes
     ``report.txt`` and ``results.json``; returns the exit code."""
@@ -1117,6 +1207,8 @@ def run(args, out, commands):
         pool.shutdown(cancel_futures=True)
     results = {_label(c): results[_label(c)] for c in commands}
     (run_dir / "results.json").write_text(json.dumps(results, indent=1))
+    if args.accept_scores:
+        accept_scores(results)
     count = sum(failed(entry) for entry in results.values())
     warned = sum(
         entry.get("numerics", {}).get("verdict") == "WARN"
@@ -1158,6 +1250,12 @@ def main():
         "--decisions",
         help="Folder of recorded decisions, <label>/decisions.json per "
         "entry, which --check baseline replays.",
+    )
+    parser.add_argument(
+        "--accept_scores",
+        action="store_true",
+        help="Accept the scores of this run's outputs that are beyond their "
+        f"limit: write them to {ACCEPTED_SCORES.name}.",
     )
     parser.add_argument(
         "--real_weights",

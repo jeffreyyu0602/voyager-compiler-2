@@ -1,5 +1,4 @@
-"""Pattern tests, category 2 of README.md: one strong anchor with
-a prologue and/or an epilogue.
+"""Pattern tests of kernel fusion: one strong anchor, a prologue, an epilogue.
 
 By anchor kind: GEMM (R2.2-R2.7, with the matrix output as the stream,
 split K, operand decode, a training step's norm statistics, and ops beside
@@ -38,7 +37,6 @@ from fusion_record import (
 )
 from pattern_templates import (
     BF16,
-    CI_LAYOUT,
     OUTLIER_META,
     SCHEMES,
     SMALL_SCRATCHPAD_BYTES,
@@ -91,16 +89,7 @@ WINDOWED_CHANNELS, WINDOWED_SIDE = 64, 16
 SHORT_PATCH_SIDE = 18
 # The not-built refusals of a chain beside a matrix op on an operand whose
 # load is not a plain tile.
-TRANSPOSED_WEIGHT = ("legal passes", "its weight, loaded transposed")
-UNEVEN_CONV_INPUT = (
-    "legal passes",
-    "whose tiles do not cover each element once",
-)
-# A full amax beside that GEMM over twice the rows, on a scratchpad that cuts
-# both M and N and keeps the GEMM and the amax in one kernel (at 128 KiB they
-# split, at 256 KiB N stays whole).
-FULL_AMAX_ROWS = 256
-FULL_AMAX_SCRATCHPAD = 192 * 1024
+CONV_PROLOGUE = ("membership", "takes no prologue")
 # A row statistic scaling a GEMM's activation: rows, K and N.
 ROW_STAT_SHAPE = (128, 256, 512)
 # A scratchpad on which the search cuts a 3x3 conv over a 32x32 image into
@@ -235,24 +224,25 @@ def readers_of_one_producer(count, producer):
     )
 
 
-def test_producer_copied_into_two_gemms_one_through_a_transpose(tmp_path):
+def test_producer_of_two_gemms_is_stored_by_the_first_one(tmp_path):
     """R2.3: ``s = x*0.5`` read by two matmuls (bf16), one of them through
-    a transpose, so they read ``s`` two ways and do not stack: no merge is
-    left, so ``s`` is copied into each as its prologue (one pointwise op,
-    two readers), and ``s`` never goes to DRAM."""
+    a transpose, so they read ``s`` two ways and do not stack.  ``s`` is
+    computed once, as the prologue of its first reader, which stores it;
+    the other one's load transposes it."""
 
     def body(q, linears, x):
         shared = x * 0.5
         return linears[0](shared), linears[1](shared.t())
 
     case = Case(
-        "R2.3: a producer copied into two GEMMs",
+        "R2.3: a producer read by two GEMMs",
         lambda: Linears([(64, 64)] * 2, body),
         lambda: (bf16(64, 64),),
     )
     run = case.run(tmp_path)
     holders = gemm_kernels_with(run, {"mul"})
-    assert len(holders) == 2, f"not copied: {grouping(run)}"
+    assert len(holders) == 1, f"not computed once: {grouping(run)}"
+    assert len(run.kernels) == 2, grouping(run)
     assert_pattern(run, merged=None)
 
 
@@ -267,62 +257,29 @@ READER_VIEWS = [
 ]
 
 
-def chain_of(op_count):
-    """``op_count`` pointwise ops on ``x``: ``*0.5`` and ``+1`` in turn."""
-
-    def chain(x):
-        for step in range(op_count):
-            x = x * 0.5 if step % 2 == 0 else x + 1.0
-        return x
-
-    return chain
-
-
-def readers_through_distinct_views(count, op_count):
-    """A producer of ``op_count`` ops on ``x [64, 64]`` read by ``count``
-    linears, each through its own view."""
-    views = READER_VIEWS[:count]
-    producer = chain_of(op_count)
+def test_a_producer_read_in_five_views_is_stored_by_its_first_reader(tmp_path):
+    """R2.3: ``s = x*0.5`` read by five linears, each through another view,
+    so none stack.  ``s`` is computed once, as the prologue of its first
+    reader, which stores it; the loads of the others make their views."""
 
     def body(q, linears, x):
-        shared = producer(x)
+        shared = x * 0.5
         return tuple(
-            linear(view(shared)) for linear, (view, _) in zip(linears, views)
+            linear(view(shared))
+            for linear, (view, _) in zip(linears, READER_VIEWS)
         )
 
-    return Case(
-        f"R2.3: {op_count} ops read by {count} linears through distinct views",
-        lambda: Linears([(features, 64) for _, features in views], body),
+    case = Case(
+        "R2.3: a producer read by five linears through distinct views",
+        lambda: Linears([(features, 64) for _, features in READER_VIEWS], body),
         lambda: (bf16(64, 64),),
     )
-
-
-@pytest.mark.parametrize(
-    "count,op_count,copied",
-    [
-        pytest.param(4, 1, True, id="four_readers_at_the_cap"),
-        pytest.param(5, 1, False, id="five_readers_over_the_cap"),
-        pytest.param(2, 30, True, id="30_ops_at_the_limit"),
-        pytest.param(2, 31, False, id="31_ops_over_the_limit"),
-    ],
-)
-def test_producer_copied_up_to_its_limits(count, op_count, copied, tmp_path):
-    """R2.3 limits: a pointwise producer is copied into each of its readers
-    only with 2 to 4 reader kernels and at most 30 ops (fusion README,
-    Special rules).  Its readers are linears that each read it through
-    another view, so none stack and none merge: each is a kernel of its
-    own, and the copy decision sees all of them.  At the limits the
-    producer is copied into every reader; over them it is copied into
-    none, and at most one reader holds it, as its prologue."""
-    run = readers_through_distinct_views(count, op_count).run(tmp_path)
+    run = case.run(tmp_path)
     assert not stacked_kernels(run), f"readers stacked: {grouping(run)}"
-    matrix_kernels = kernels_with(run, MATRIX_OPS)
-    assert len(matrix_kernels) == count, grouping(run)
-    holders = gemm_kernels_with(run, {"mul", "add"})
-    if copied:
-        assert len(holders) == count, f"not copied: {grouping(run)}"
-    else:
-        assert len(holders) <= 1, f"copied over the limit: {holders}"
+    assert len(kernels_with(run, MATRIX_OPS)) == 5, grouping(run)
+    holders = gemm_kernels_with(run, {"mul"})
+    assert len(holders) == 1, f"not computed once: {grouping(run)}"
+    assert len(run.kernels) == 5, grouping(run)
     assert_pattern(run, merged=None)
 
 
@@ -645,7 +602,7 @@ def test_training_norm_statistics_join_the_forward_gemm(scheme, tmp_path):
     program.calibrate([[(TRAINING, batch, {})]] * CALIBRATION_RUNS)
     program.convert(optimizer=torch.optim.AdamW)
     with torch.no_grad():
-        program.transform(keep_fp32=False, **CI_LAYOUT)
+        program.transform(keep_fp32=False)
     run = compile_pattern(program, GRADIENT, scheme, tmp_path)
     # The norm's row mean keeps its rows; the loss's mean is one value.
     (row_mean,) = [
@@ -748,9 +705,10 @@ def test_a_sibling_runs_beside_the_gemm_on_the_last_n_step(features, tmp_path):
     so it runs beside the GEMM on its input's tiles, once per tile: on the
     last step along N (the search cuts N), where its tile is stored, for
     N equal to K or not.  The search cuts K too, so the GEMM sums in two
-    rounds.  One kernel, four passes: ``V[mul]`` every step, ``V[mul]`` on
-    the last N step only, ``M[linear]`` on the first K step, ``M[linear]
-    + V[add]`` on the other; ``y*3`` written once."""
+    rounds.  One kernel, four passes: ``V[mul]`` every step, ``M[linear]``
+    on the first K step, ``M[linear] + V`` on the other, whose vector unit
+    adds the first round's sum, and ``V[mul]`` on the last N step only;
+    ``y*3`` written once."""
 
     def body(q, linears, x):
         y = x * 2
@@ -763,16 +721,16 @@ def test_a_sibling_runs_beside_the_gemm_on_the_last_n_step(features, tmp_path):
     passes = kernel["passes"]
     assert [(p["units"], p["ops"]) for p in passes] == [
         ("vector", ["mul"]),
+        ("matrix", ["linears_0"]),
+        ("matrix+vector", ["linears_0"]),
         ("vector", ["mul_1"]),
-        ("matrix", ["linear_default"]),
-        ("matrix+vector", ["linear_default", "add_tensor"]),
     ]
-    prologue, beside, *rounds = passes
+    prologue, *rounds, beside = passes
     assert prologue["runs_when"] == "every step"
     assert "last" in beside["runs_when"], beside["runs_when"]
     assert [p["runs_when"] for p in rounds] == [
         "first K step of each tile",
-        "every K step but the first of each tile",
+        "last K step of each tile",
     ]
     assert beside["count"] == kernel["steps"] // n_tiles
     assert_pattern(run, merged=ALL)
@@ -794,12 +752,11 @@ def test_a_chain_on_a_plainly_loaded_weight_merges(tmp_path):
     assert_pattern(case.run(tmp_path), merged=ALL)
 
 
-def test_a_chain_on_a_transposed_weight_stays_apart(tmp_path):
+def test_a_chain_on_a_transposed_weight_merges(tmp_path):
     """R2.11: ``matmul(x*2, w.t()), w*3``: the GEMM layout here stores the
     weight ``[K, N]``, so the matmul's load transposes ``w [N, K]``, and
-    ``w*3`` would read that transposed tile, not a plain tile of ``w``:
-    the planner does not build it beside the matmul.  Two kernels, the
-    refusal not built, naming the transposed weight."""
+    ``w*3`` reads a tile of ``w`` beside it: one kernel, which loads ``w``
+    once."""
     case = Case(
         "R2.11: w*3 beside matmul(x*2, w.t())",
         lambda: Pointwise(lambda q, x, w: (torch.matmul(x * 2, w.t()), w * 3)),
@@ -808,9 +765,14 @@ def test_a_chain_on_a_transposed_weight_stays_apart(tmp_path):
             bf16(NARROW_FEATURES, BESIDE_SIDE),
         ),
     )
-    run = case.run(tmp_path)
-    assert len(run.kernels) == 2, grouping(run)
-    assert_pattern(run, merged=None, refused=TRANSPOSED_WEIGHT)
+    assert_pattern(case.run(tmp_path), merged=ALL)
+
+
+# A full amax beside that GEMM over twice the rows, on a scratchpad that cuts
+# both M and N and keeps the GEMM and the amax in one kernel (at 128 KiB they
+# split, at 256 KiB N stays whole).
+FULL_AMAX_ROWS = 256
+FULL_AMAX_SCRATCHPAD = 192 * 1024
 
 
 def test_a_full_amax_beside_the_gemm_folds_across_its_steps(tmp_path):
@@ -859,8 +821,13 @@ EPILOGUE_CHAINS = [
         expect={
             "merged": ALL,
             "passes": (
-                "linear",
-                {("vector", "every"): 3, ("matrix", "every"): 1},
+                "matmul",
+                {
+                    ("vector", "first"): 3,
+                    ("matrix", "first"): 1,
+                    ("matrix", "middle"): 1,
+                    ("matrix", "last"): 1,
+                },
             ),
         },
     ),
@@ -881,10 +848,10 @@ EPILOGUE_CHAINS = [
 @pytest.mark.parametrize("case", EPILOGUE_CHAINS, ids=lambda c: c.test_id)
 def test_a_chain_on_no_reduction_axis_runs_with_the_epilogue(case, tmp_path):
     """R2.11: the exp chain reads nothing the GEMM's result reaches, but no
-    value along K either, so it runs with the epilogue on the result's
-    tiles, reading ``r`` as the prologue made it: one kernel of four
-    passes, every step -- ``V[mul, mean]``, ``V[mul]``, ``M[linear]``,
-    ``V[exp, mul]`` -- the mean computed once.  R2.4a: a value the group
+    value along K either, so it reads ``r`` as the prologue made it: one
+    kernel of four passes.  The tile cuts the features, so ``M[linear]``
+    runs every step and the others the first one alone -- ``V[mul,
+    mean]``, ``V[mul]``, ``V[exp, mul]``.  R2.4a: a value the group
     also returns is an extra output of the kernel.  R3.2b: two full
     reductions over an input larger than the scratchpad are tiled in one
     kernel, each combining its partials on the last step."""
@@ -1001,9 +968,9 @@ def test_a_chain_on_a_1x1_conv_input_merges(tmp_path):
 def test_a_chain_on_an_uneven_conv_input_stays_apart(conv, tmp_path):
     """R2.11: ``y*3`` beside a conv of ``y`` whose input tiles do not
     cover each element once (they overlap, skip elements or stop short of
-    the end): they are not plain tiles of ``y``, so the planner does not
-    build ``y*3`` beside the conv: two kernels, the refusal not built,
-    naming the conv's input."""
+    the end).  A conv wider than one tap takes no prologue, so ``x*2``
+    stays apart, and ``y*3`` with it: two kernels, the refusal naming the
+    prologue.  A 1x1 conv that skips elements takes both: one kernel."""
     features, window, side = UNEVEN_CONVS[conv]
     case = Case(
         f"R2.11: y*3 beside a {conv} conv of y",
@@ -1011,8 +978,11 @@ def test_a_chain_on_an_uneven_conv_input_stays_apart(conv, tmp_path):
         lambda: (bf16(1, WINDOWED_CHANNELS, side, side),),
     )
     run = case.run(tmp_path)
+    if window[0] == 1:
+        assert_pattern(run, merged=ALL)
+        return
     assert len(run.kernels) == 2, grouping(run)
-    assert_pattern(run, merged=None, refused=UNEVEN_CONV_INPUT)
+    assert_pattern(run, merged=None, refused=CONV_PROLOGUE)
 
 
 def test_stem_conv_is_one_tile(tmp_path):
@@ -1079,15 +1049,15 @@ def one_row(rule, scheme, epilogue=None, prologue=None, sides=(), **kwargs):
 # takes no tensor (192-196).
 ONE_DOT_PRODUCT = {("vector", "every"): 1}
 # Split K: every round is one launch, its running sum added at stage 2
-# from f2; the residual rides round 1 as the GEMV's bias, where f2 is free
-# (177-183), as no later round has a second f2 slot or stage-0 tensor
-# slot (VectorPipeline.h:256-263, 615-633).  The layer_norm reads the
-# stored sum, so it is a pass of its own on the last round (a launch has
-# one writer, VectorUnit.h:370-380; TC LayerNorm.h:59-291).
+# from f2; the last round has no second f2 slot or stage-0 tensor slot for
+# the residual (VectorPipeline.h:256-263, 615-633), which is added in a
+# pass of its own behind it.  The layer_norm reads the stored sum, so it is
+# a pass of its own too (a launch has one writer, VectorUnit.h:370-380; TC
+# LayerNorm.h:59-291).
 SPLIT_K_DOT_PRODUCT_NORM = {
     ("vector", "first"): 1,
     ("vector", "middle"): 1,
-    ("vector", "last"): 2,
+    ("vector", "last"): 3,
 }
 # A tanh prologue is a poly op on stages 0 and 2 (VectorPipeline.h:311-321;
 # TC Common.h:84-92), which the dot product's stage 0 leaves no room for:
@@ -1137,7 +1107,7 @@ GEMVS = [
         "R2.4 on a vector GEMV: relu",
         "BF",
         epilogue=lambda q, y: F.relu(y),
-        expect={"merged": ALL, "passes": ("linear", ONE_DOT_PRODUCT)},
+        expect={"merged": ALL, "passes": ("sum", ONE_DOT_PRODUCT)},
     ),
     Case(
         "R2.4 on a vector GEMV: split K add + norm",
@@ -1155,14 +1125,14 @@ GEMVS = [
         },
         expect={
             "merged": ALL,
-            "passes": ("linear", SPLIT_K_DOT_PRODUCT_NORM),
+            "passes": ("sum", SPLIT_K_DOT_PRODUCT_NORM),
         },
     ),
     one_row(
         "R2.4 on a vector GEMV: tanh pooler prologue",
         "BF",
         prologue=lambda q, x: torch.tanh(x),
-        expect={"merged": ALL, "passes": ("linear", PROLOGUE_THEN_DOT_PRODUCT)},
+        expect={"merged": ALL, "passes": ("sum", PROLOGUE_THEN_DOT_PRODUCT)},
     ),
     Case(
         "R2.4 on a vector GEMV: head store",
@@ -1175,7 +1145,7 @@ GEMVS = [
         "BF",
         # The bias rides at stage 2 from f2, the 0.5 at stage 3; one row
         # in head order is the dense row (OutputController.h:272-280).
-        expect={"merged": ALL, "passes": ("linear", ONE_DOT_PRODUCT)},
+        expect={"merged": ALL, "passes": ("sum", ONE_DOT_PRODUCT)},
     ),
 ]
 
@@ -1225,19 +1195,20 @@ def test_sparse_gemm(case, tmp_path):
 # An SpMM-corrected GEMM split along K with a residual: stage 0 adds the
 # SpMM sum every round (TC MatrixOps.h:688-694; VectorPipeline.h:224-234),
 # so the running sum takes stage 2 from f2 (MatrixOps.h:744-747) and the
-# residual, with no adder left on the last round, rides round 1's free f2
-# (RTL report, 2026-11-28): one pass per round.
+# residual, with no adder left on the last round, has a pass of its own
+# behind it.
 SPARSE_SPLIT_K = {
     ("matrix+spmm+vector", "first"): 1,
     ("matrix+spmm+vector", "middle"): 1,
     ("matrix+spmm+vector", "last"): 1,
+    ("vector", "last"): 1,
 }
 
 
 def test_sparse_gemm_residual_on_round_one(tmp_path):
     """R2.4 on SpMM: split K with a residual.  The SpMM sum holds stage 0
-    every round, the running sum stage 2, so the residual rides round 1:
-    one pass per round."""
+    every round, the running sum stage 2, so the residual is added behind
+    the last round, in a pass of the vector unit."""
     case = Case(
         "R2.4 on SpMM: + residual on round 1",
         lambda: SparseGemm(SPLIT_K_DEPTH, 64, 64, lambda q, y, r: y + r),
@@ -1251,7 +1222,9 @@ def test_sparse_gemm_residual_on_round_one(tmp_path):
         },
     )
     assert_pattern(
-        case.run(tmp_path), merged=None, passes=("linear_mx", SPARSE_SPLIT_K)
+        case.run(tmp_path),
+        merged=None,
+        passes=("matmul_mx_outlier", SPARSE_SPLIT_K),
     )
 
 
@@ -1387,8 +1360,8 @@ def test_a_pool_across_a_cut_tile_stays_apart(tmp_path):
     )
     run = case.run(tmp_path)
     (conv,) = ops_of_kind(run, "conv2d")
-    # The conv's result is NHWC: its tile's rows are dim 1.  The kernel
-    # stores only the pool's 16 channels of it, so its tile is scratch.
-    tile_rows = kernel_of(run, conv)["tile_sizes"]["s1"][1]
+    # The conv's result is NHWC: its tile's rows are dim 1.  Its pass runs the
+    # relu too, so that tile is the kernel's result.
+    tile_rows = kernel_of(run, conv)["tile_sizes"]["out"][1]
     assert tile_rows < ROW_TILE_SIDE, "precondition: no row tiles"
     assert_pattern(run, merged=None, refused=("fit", ""))

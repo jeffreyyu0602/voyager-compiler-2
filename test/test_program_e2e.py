@@ -87,7 +87,6 @@ DECODE_MAX_GEN = 128
 # The vector lanes, which a residual is a multiple of.
 LANES = 64
 COMPILE_FLAGS = (
-    "--conv2d_layout NHWC,HWIO->NHWC --gemm_layout xc,ck->xk "
     "--scratchpad_size 2097152 --scratchpad_banks 16 --pe_array_size 64,64 "
     "--remove_fp32_casts "
     "--scratchpad_word_bytes 32"

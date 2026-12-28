@@ -1,748 +1,543 @@
-//! The search over the tiles of a kernel: each is planned in every way, placed
-//! on chip and priced.
-use super::loops::Tiling;
-use super::mapping::Split;
-use super::matrix::Matrix;
-use super::{ways, Bench, Way};
-use crate::backend::voyager::cost::{Layout, Phase, Timed, Traffic};
-use crate::backend::voyager::hardware::Hardware;
-use crate::backend::voyager::program::{Kernel, Program};
-use crate::backend::voyager::refusal::Refusal;
+//! Which tile and which slots: every one is priced, the best wins
+//! (`RULES.md`, section 7).
+use super::bound::Bound;
+use super::matrix::Kernel;
+use super::passes::{self, Form, Room};
+use crate::backend::voyager::cost::{matrix_op_place, read_of, Layout, Phase, Timed, Traffic};
+use crate::backend::voyager::hardware::{Hardware, INTRA_OP_COUNTER};
+use crate::codegen::axes::Tiled;
+use crate::codegen::ir::module::Module;
 use crate::codegen::plan::{
-    BufferId, Condition, Cost, Few, Held, Loops, Mapping, Pass, Plan, Steps, Test, Tile, Units,
+    BufferId, Cost, Held, Loops, Mapping, PartCopy, Pass, Plan, Position, Steps, Test,
 };
-use pyo3::prelude::*;
+use crate::codegen::planning::refusal::{Refusal, RefusalKind};
+use crate::codegen::planning::tiles::{self, Best, Order};
+use indexmap::IndexMap;
+use std::cmp::{Ordering, Reverse};
+use std::collections::BTreeMap;
 
-/// What a caller asks for beside the kernel.
-#[derive(FromPyObject)]
-pub struct Options {
-    /// How much slower than the fastest a plan that moves fewer bytes may be;
-    /// without it the fastest wins.
-    pub tolerance: Option<f64>,
-    /// The one tile to plan.
-    pub pinned: Option<Pin>,
-}
-#[derive(FromPyObject)]
-pub enum Pin {
-    /// The elements of each loop a tile may cut.
-    Tile(Vec<i64>),
-    /// The blocks, orders and shares of a [`Mapping`], and its batch split.
-    Mapped([[i64; 4]; 7], [[i64; 4]; 7], [[i64; 4]; 7], bool),
-}
-
-/// The best plan of a kernel, and why tiles have none.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Answer {
-    /// None when no tile has a plan. The plan points into the program.
-    pub winner: Option<(Program, Plan)>,
-    /// The loops a tile may cut.
-    pub axes: Vec<usize>,
-    /// Each reason, and how often it was met.
-    pub refused: Vec<(Refusal, usize)>,
-}
-
-pub fn search(kernel: &Kernel, hardware: &Hardware, options: &Options) -> Result<Answer, Refusal> {
-    solve(ways(kernel, hardware)?, hardware, options)
-}
-
-/// The best plan of a kernel over its ways.
-pub fn solve(
-    mut ways: Vec<Way>,
-    hardware: &Hardware,
-    options: &Options,
-) -> Result<Answer, Refusal> {
-    let axes = ways[0].limits.axes.clone();
-    let mut search = Search {
-        ways: &ways,
-        hardware,
-        tolerance: options.tolerance,
-        bench: Bench::default(),
-        trial: Plan::default(),
-        refused: vec![],
-    };
-    let found = match &options.pinned {
-        Some(Pin::Mapped(blocks, orders, arrays, split_batch)) => search.mapped(Mapping {
-            blocks: *blocks,
-            orders: *orders,
-            arrays: *arrays,
-            split_batch: *split_batch,
-        })?,
-        Some(Pin::Tile(sizes)) => search.grid_tiles(Some(sizes))?,
-        None if ways[0].is_mapped() => search.array_tiles()?,
-        None => search.grid_tiles(None)?,
-    };
-    let refused = search.refused;
-    let winner = found.map(|choice| (ways.swap_remove(choice.way).draft.program, choice.plan));
-    Ok(Answer {
-        winner,
-        axes,
-        refused,
-    })
-}
-
-/// The tiles that get two slots, one bit each: the next block is copied or
-/// computed while a pass works on this one.
-type Doubled = u64;
-
-/// A priced plan.
-struct Choice {
-    way: usize,
-    doubled: Doubled,
-    plan: Plan,
-}
-
-/// The fastest plan of a tile so far.
-struct Best {
-    /// The most cycles a plan may take.
-    limit: i64,
-    /// Which split of the tile it has, and which order. Of equals the first in
-    /// this rank wins, whatever way was planned first.
-    rank: (usize, usize),
-    choice: Option<Choice>,
-}
-impl Best {
-    fn below(limit: i64) -> Self {
-        Self {
-            limit,
-            rank: (0, 0),
-            choice: None,
-        }
-    }
-    fn limit(&self, rank: (usize, usize)) -> i64 {
-        match &self.choice {
-            None => self.limit,
-            Some(choice) => choice.plan.cost.cycles - i64::from(rank >= self.rank),
-        }
-    }
-    fn take(&mut self, choice: Choice, rank: (usize, usize)) {
-        if choice.plan.cost.cycles <= self.limit(rank) {
-            (self.rank, self.choice) = (rank, Some(choice));
-        }
-    }
-}
-
-/// A tile the array runs, and the least any split of it costs: what the array
-/// or the DMA works, whichever is longer.
-struct Bound {
-    tiling: Tiling,
-    cycles: i64,
-    dram_bytes: i64,
-    searched: bool,
-}
-
-const SUM_STEPS: &str = "the array reads a partial sum again before it is written while the SpMM unit holds its results up: fewer than 16 steps inside the reduction (RTL src/matrix_unit/MatrixProcessor.h, process_accumulation and write_back)";
-const SCALE_ROWS: &str = "the SpMM unit's 32-row weight-scale buffer (RTL src/spmm_unit/SpMMUnit.h, SpMMUnit's weight_scale_buffer)";
-
-/// One search over the tiles of a kernel.
-struct Search<'a> {
-    ways: &'a [Way],
+/// The best plan so far, and why tiles have none.
+pub struct Search<'a> {
+    kernel: &'a Kernel<'a>,
     hardware: &'a Hardware,
-    tolerance: Option<f64>,
-    bench: Bench,
-    trial: Plan,
-    /// Each reason, and how often it was met.
-    refused: Vec<(Refusal, usize)>,
+    pub best: Best,
+    /// Whether a buffer of the last tile had no room for a second slot.
+    is_cramped: bool,
+    /// The place of the tile that is priced.
+    place: usize,
+    bound: Bound,
+    pub refused: BTreeMap<Refusal, usize>,
+    /// The axes of the batch that share a weight.
+    repeated: Vec<usize>,
 }
 
-impl Search<'_> {
-    /// The slowest a plan may be beside one of so many cycles.
-    fn slowest(&self, fastest: i64) -> i64 {
-        match fastest {
-            i64::MAX => i64::MAX,
-            _ => ((1. + self.tolerance.unwrap_or(0.)) * fastest as f64) as i64,
-        }
-    }
+/// A tile and an order of its loops.
+struct Candidate {
+    /// The least that it can cost.
+    least: Cost,
+    /// Its place among all.
+    place: usize,
+    /// By axis.
+    tile: Vec<i64>,
+    order: Vec<usize>,
+}
 
-    /// The best of some plans: of those that take little more than the fastest
-    /// the one that moves the fewest bytes, of these the fastest, then the
-    /// first.
-    fn best(&self, found: &[Choice]) -> Option<usize> {
-        let costs = || found.iter().map(|choice| choice.plan.cost).enumerate();
-        let limit = self.slowest(costs().map(|(_, cost)| cost.cycles).min()?);
-        let close = costs().filter(|(_, cost)| cost.cycles <= limit);
-        let best = close.min_by_key(|(_, cost)| match self.tolerance {
-            Some(_) => (cost.dram_bytes, cost.cycles),
-            None => (cost.cycles, 0),
-        });
-        best.map(|(at, _)| at)
-    }
-
-    /// The best plan of the first try that has any. Of the tiles listed only
-    /// the `pinned` one, if a caller asks for it.
-    fn grid_tiles(&mut self, pinned: Option<&Vec<i64>>) -> Result<Option<Choice>, Refusal> {
-        let way = &self.ways[0];
-        let axes = &way.limits.axes;
-        let asked = |tile: &[i64]| {
-            pinned.is_none_or(|sizes| axes.iter().map(|&axis| &tile[axis]).eq(sizes))
-        };
-        for &whole_from in &way.limits.whole_from {
-            let mut found = vec![];
-            let mut fastest = i64::MAX;
-            for sizes in way.limits.tiles(&way.space.lengths, whole_from) {
-                if !asked(&sizes) {
-                    continue;
-                }
-                for tiling in way.tilings_of(&sizes)? {
-                    let limit = self.slowest(fastest);
-                    if let Some(choice) = self.plan(&tiling, &[Split::WHOLE], limit) {
-                        fastest = fastest.min(choice.plan.cost.cycles);
-                        found.push(choice);
-                    }
-                }
-            }
-            if let Some(best) = self.best(&found) {
-                return Ok(Some(found.swap_remove(best)));
-            }
-        }
-        Ok(None)
-    }
-
-    /// The plan of the one mapping a caller asks for.
-    fn mapped(&mut self, mapping: Mapping) -> Result<Option<Choice>, Refusal> {
-        let way = &self.ways[0];
-        let Some(matrix) = &way.matrix else {
-            return Err(Refusal::invalid("a mapping of a kernel without a product"));
-        };
-        let tile = matrix.tile_of(&way.draft, &mapping)?;
-        let splits: Vec<_> = matrix.splits(&way.draft, &tile, self.hardware).collect();
-        for nest in matrix.nests(&way.draft, &way.space.lengths, &tile)? {
-            let tiling = Tiling { tile, nest };
-            let whole = matrix.mapping(&way.draft, &tiling, self.hardware);
-            let is_own = |split: &Split| whole.map(|whole| whole.split(split)) == Some(mapping);
-            let mut one_by_one = splits.iter().flat_map(Split::one_by_one);
-            if let Some(split) = one_by_one.find(is_own) {
-                return Ok(self.plan(&tiling, &[split], i64::MAX));
-            }
-        }
-        Err(Refusal::invalid("a mapping no tile of the kernel has"))
-    }
-
-    /// The best plan of the tiles the array runs. Splits are tried only of a
-    /// tile that may still win, those with the lowest bounds first.
-    fn array_tiles(&mut self) -> Result<Option<Choice>, Refusal> {
-        let ways = self.ways;
-        let way = &ways[0];
-        let Some(matrix) = &way.matrix else {
-            return Ok(None);
-        };
-        let mut bounds = self.bounds(way, matrix)?;
-        bounds.sort_by_key(|bound| (bound.cycles, bound.dram_bytes));
-        let within = 1. + self.tolerance.unwrap_or(0.);
-        let mut found: Vec<Choice> = vec![];
-        let mut fastest = i64::MAX;
-        loop {
-            let chosen = self.best(&found).map(|best| found[best].plan.cost);
-            let may_win = |bound: &Bound| {
-                let Some(chosen) = chosen else { return true };
-                let cycles = bound.cycles as f64;
-                if self.tolerance.is_none() {
-                    return bound.cycles < fastest;
-                }
-                let saves = (bound.dram_bytes, bound.cycles) < (chosen.dram_bytes, chosen.cycles);
-                cycles < chosen.cycles as f64 / within || cycles <= within * fastest as f64 && saves
-            };
-            let next = bounds.iter_mut().find(|b| !b.searched && may_win(b));
-            let Some(next) = next else { break };
-            next.searched = true;
-            let limit = self.slowest(fastest);
-            let splits = matrix.splits(&way.draft, &next.tiling.tile, self.hardware);
-            let splits: Vec<_> = splits.collect();
-            if let Some(choice) = self.plan(&next.tiling, &splits, limit) {
-                fastest = fastest.min(choice.plan.cost.cycles);
-                found.push(choice);
-            }
-        }
-        Ok(self.best(&found).map(|best| found.swap_remove(best)))
-    }
-
-    /// The tiles of a product the array may run, each with its bound.
-    fn bounds(&mut self, way: &Way, matrix: &Matrix) -> Result<Vec<Bound>, Refusal> {
-        let lengths = &way.space.lengths;
-        let mut bounds = vec![];
-        for sizes in way.limits.tiles(lengths, None) {
-            let mut splits = matrix.splits(&way.draft, &sizes, self.hardware);
-            if splits.next().is_none() {
-                continue;
-            }
-            let tile = Few::collect(sizes.iter().copied())?;
-            let tries_split = matrix.tries_split_batch(&way.draft, lengths, &sizes);
-            for nest in matrix.nests(&way.draft, lengths, &sizes)? {
-                if nest.len() > lengths.len() && !tries_split {
-                    continue;
-                }
-                let tiling = Tiling { tile, nest };
-                let mut least: Option<(i64, i64)> = None;
-                for way in 0..self.ways.len() {
-                    match self.bound(way, &tiling) {
-                        Ok(bound) => {
-                            least = Some(least.map_or(bound, |other| other.min(bound)));
-                        }
-                        Err(refusal) => self.count(refusal, 1),
-                    }
-                }
-                if let Some((cycles, dram_bytes)) = least {
-                    bounds.push(Bound {
-                        tiling,
-                        cycles,
-                        dram_bytes,
-                        searched: false,
-                    });
-                }
-            }
-        }
-        Ok(bounds)
-    }
-    fn bound(&mut self, way: usize, tiling: &Tiling) -> Result<(i64, i64), Refusal> {
-        let (hardware, trial) = (self.hardware, self.trial(way, tiling, true)?);
-        let fed = trial.layout.fed(hardware).unwrap_or(0);
-        let copies = trial.copies;
-        Ok((copies.cycles.max(fed), copies.dram_bytes))
-    }
-
-    fn count(&mut self, refusal: Refusal, times: usize) {
-        if times == 0 {
-            return;
-        }
-        let mut known = self.refused.iter_mut();
-        match known.find(|(reason, _)| *reason == refusal) {
-            Some((_, met)) => *met += times,
-            None => self.refused.push((refusal, times)),
-        }
-    }
-
-    /// The fastest plan of a tile over every way and these splits, the first
-    /// of equals; None when none takes `limit` cycles or fewer. A way that
-    /// keeps the tile a run reads apart from the one it writes is also tried
-    /// with one tile for both; its refusals count nowhere.
-    fn plan(&mut self, tiling: &Tiling, splits: &[Split], limit: i64) -> Option<Choice> {
-        let (mut fitting, mut unfit) = (vec![], vec![]);
-        let mut splits = splits;
-        if let Some(matrix) = self.ways[0].matrix.as_ref().filter(|m| m.sparse.is_some()) {
-            let (tile, hardware) = (&tiling.tile, self.hardware);
-            let why = |split: &Split| match split {
-                _ if matrix.overfills_sparse_unit(split, tile, hardware) => Some(SCALE_ROWS),
-                _ if matrix.rereads_sums(split, tile, hardware) => Some(SUM_STEPS),
-                _ => None,
-            };
-            unfit.extend(splits.iter().filter_map(why));
-            fitting.extend(splits.iter().filter(|split| why(split).is_none()).copied());
-            splits = &fitting;
-        }
-        let mut best = Best::below(limit);
-        let mut kept_apart = vec![false; self.ways.len()];
-        let every = [true, false].into_iter();
-        let every = every.flat_map(|staging| (0..self.ways.len()).map(move |way| (way, staging)));
-        for (way, staging) in every {
-            if !staging && !kept_apart[way] {
-                continue;
-            }
-            let planned = self.trial(way, tiling, staging).and_then(|mut trial| {
-                let mut twins = trial.plan.buffers.iter().filter(|b| b.twin_of.is_some());
-                kept_apart[way] |= twins.next().is_some();
-                trial.place(splits, &mut best)
-            });
-            if !staging {
-                continue;
-            }
-            for &why in &unfit {
-                self.count(Refusal::limit(why), 1);
-            }
-            match planned {
-                Ok(cramped) => self.count(Refusal::limit("the scratchpad's banks"), cramped),
-                Err(refusal) => self.count(refusal, splits.len()),
-            }
-        }
-        best.choice
-    }
-
-    /// The plan of a tile in one way, before it is placed.
-    fn trial(&mut self, way: usize, tiling: &Tiling, staging: bool) -> Result<Trial<'_>, Refusal> {
-        const ONE_ROW: &str = "no pass list: the tile's matrix op is a GEMV, not on the array (the mapper's map_operation, toolchain/MapOperation.cc)";
-        let (own, hardware, plan) = (&self.ways[way], self.hardware, &mut self.trial);
-        own.plan_tile(tiling, hardware, staging, &mut self.bench, plan)
-            .map_err(|refusal| refusal.under("no pass list"))?;
-        let mapped = own.matrix.as_ref().filter(|_| own.is_mapped());
-        plan.mapping = mapped.and_then(|matrix| matrix.mapping(&own.draft, tiling, hardware));
-        let layout = Layout::new(plan, &own.draft.program, hardware);
-        if mapped.is_some() && layout.fed(hardware).is_none() {
-            return Err(Refusal::limit(ONE_ROW));
-        }
-        let mut slots = Slots::of(plan)?;
-        if hardware.bank_bytes == 0 && plan.mapping.is_none() {
-            // Without banks a grid is placed as it is or not at all.
-            (slots.spare, slots.handed) = (vec![], 0);
-        }
-        set_slots(plan, slots.copied);
-        let traffic =
-            Traffic::new(plan, hardware).map_err(|refusal| refusal.under("not priced"))?;
-        let copies = Cost {
-            cycles: traffic.cycles,
-            dram_bytes: traffic.bytes,
-        };
-        Ok(Trial {
-            way,
-            whole: plan.mapping,
-            tried: vec![(slots.copied, traffic, Timed::default())],
-            slots,
-            layout,
-            copies,
-            orders: vec![],
-            fewer: vec![],
-            plan,
+impl<'a> Search<'a> {
+    pub fn new(
+        kernel: &'a Kernel<'a>,
+        hardware: &'a Hardware,
+        bytes_a_cycle: f64,
+    ) -> Result<Self, Refusal> {
+        Ok(Self {
+            kernel,
             hardware,
+            best: Best::new(bytes_a_cycle),
+            is_cramped: false,
+            place: 0,
+            bound: Bound::new(kernel)?,
+            refused: BTreeMap::new(),
+            repeated: kernel.repeated(),
         })
     }
-}
 
-/// The slots the buffers of a tile may have.
-#[derive(Clone, Debug)]
-struct Slots {
-    /// Two for each tile that is copied more than once.
-    copied: Doubled,
-    /// Those of `copied` that could do with one, in their order.
-    spare: Vec<BufferId>,
-    /// Tiles one unit computes for another, which may take a second.
-    handed: Doubled,
-}
-
-fn set_slots(plan: &mut Plan, doubled: Doubled) {
-    for (id, buffer) in plan.buffers.iter_mut().enumerate() {
-        buffer.slots = 1 + (doubled >> id & 1) as i64;
-    }
-    if let Some(sparse) = plan.sparse.filter(|sparse| sparse.counts.is_none()) {
-        // The blocks a gather brings turn with their pointers.
-        let slots = plan.buffers[sparse.pointers].slots;
-        for id in [sparse.data, sparse.indices] {
-            plan.buffers[id].slots = slots;
+    /// Prices every tile, or the given one alone.
+    pub fn run(&mut self, given: Option<&[i64]>) {
+        let mut candidates = vec![];
+        match tiles::tiles(self.kernel, given) {
+            Ok(tiles) => tiles
+                .into_iter()
+                .for_each(|tile| self.add_candidates(tile, &mut candidates)),
+            Err(refusal) => return self.refuse(refusal),
         }
-    }
-}
-
-impl Slots {
-    fn of(plan: &Plan) -> Result<Self, Refusal> {
-        if plan.buffers.len() > Doubled::BITS as usize {
-            return Err(Refusal::unbuilt(format!(
-                "a kernel of {} tiles on chip",
-                plan.buffers.len()
-            )));
-        }
-        let mut slots = Self {
-            copied: 0,
-            spare: vec![],
-            handed: 0,
-        };
-        // Behind a product, stores trail the passes by a step.
-        let trails = plan.store_lag > 0;
-        for (id, buffer) in plan.buffers.iter().enumerate() {
-            let parts = plan.passes.iter().flat_map(|pass| &pass.stores);
-            let mut parts = parts.filter(|part| part.buffer == id).peekable();
-            let (copies, spare) = match (&buffer.load, &buffer.store) {
-                (Some(load), _) => (copies(plan, &buffer.tile, &load.on), true),
-                (None, Some(store)) => {
-                    let on = plan.store_steps(buffer, store)?;
-                    let late = !trails || writes_late(plan, id)?;
-                    (copies(plan, store.tile(buffer), &on), late)
-                }
-                (None, None) if !trails => (1, false),
-                (None, None) if parts.peek().is_some() => {
-                    let on = Steps::default();
-                    let copies = parts.map(|part| copies(plan, part.copy.tile(buffer), &on));
-                    (copies.max().unwrap_or(1), false)
-                }
-                (None, None) => {
-                    slots.handed |= Doubled::from(is_handed(plan, id)) << id;
-                    (1, false)
-                }
-            };
-            if copies > 1 {
-                slots.copied |= 1 << id;
-                if spare {
-                    slots.spare.push(id);
-                }
+        // The one that can be the best first: the others may not be worth a plan.
+        candidates.sort_by(|one, other| self.best.compare(&one.least, &other.least));
+        let mut plan = Plan::default();
+        for candidate in &candidates {
+            if self.best.beats(&candidate.least) {
+                return;
+            }
+            self.place = candidate.place;
+            if let Err(refusal) = self.try_tile(candidate, &mut plan) {
+                self.refuse(refusal);
             }
         }
-        Ok(slots)
     }
 
-    /// With one for each tile that can do with one.
-    fn least(&self) -> Doubled {
-        let spare = self.spare.iter();
-        spare.fold(self.copied, |all, id| all & !(1 << id))
-    }
-}
-
-/// How often a tile is copied over the nest, by a copy that runs on these
-/// steps.
-fn copies(plan: &Plan, tile: &Tile, on: &Steps) -> i64 {
-    let steps = |position: usize| plan.times_of(Loops::one(position), on);
-    let mut inner = (0..plan.loops.len()).rev().filter(|&p| steps(p) > 1);
-    let Some((position, every)) = inner.find_map(|p| Some((p, plan.advance(tile, p)?))) else {
-        return 1;
-    };
-    let outer: i64 = (0..position).map(steps).product();
-    outer * (steps(position) / every).max(1)
-}
-
-/// The units of the passes that write a tile, and on which steps.
-fn writers(plan: &Plan, buffer: BufferId) -> impl Iterator<Item = (Units, &Steps)> {
-    let writes = move |pass: &&Pass| pass.writes.iter().any(|w| w.into == buffer);
-    plan.passes
-        .iter()
-        .filter(writes)
-        .map(|pass| (pass.units, &pass.on))
-}
-
-/// Whether each block of a result comes once, stays for several steps and is
-/// written on the last of them only: the block before it has left by then.
-fn writes_late(plan: &Plan, buffer: BufferId) -> Result<bool, Refusal> {
-    let tile = &plan.buffers[buffer].tile;
-    let moves = |position: &usize| {
-        let mut dims = tile.iter().filter(|dim| !dim.stretched);
-        dims.any(|dim| dim.loops.contains(*position))
-    };
-    let stepping = (0..plan.loops.len()).filter(|&position| plan.loops[position].steps > 1);
-    let held: Few<usize> = Few::collect(stepping.skip_while(moves))?;
-    if held.is_empty() || held.iter().any(moves) {
-        return Ok(false);
-    }
-    // A pass that also leaves out some blocks does not count.
-    let late = |on: &Steps| {
-        let last = |&position: &usize| Condition {
-            loops: Loops::one(position),
-            test: Test::Is(plan.loops[position].steps - 1),
-        };
-        on.len() == held.len() && held.iter().all(|position| on.contains(&last(position)))
-    };
-    let mut writers = writers(plan, buffer).peekable();
-    Ok(writers.peek().is_some() && writers.all(|(_, on)| late(on)))
-}
-
-/// Whether a tile moves on and other units than those that write it read it.
-fn is_handed(plan: &Plan, buffer: BufferId) -> bool {
-    let tile = &plan.buffers[buffer].tile;
-    let reads = |pass: &Pass| {
-        let mut reads = pass.reads.iter();
-        reads.any(|read| matches!(read.held, Held::Tile(id, _) if id == buffer))
-    };
-    let mut readers = plan.passes.iter().filter(|pass| reads(pass));
-    tile.iter().any(|dim| plan.count(dim.loops) > 1)
-        && readers.any(|pass| writers(plan, buffer).all(|(units, _)| units != pass.units))
-}
-
-/// Goes on to the next choice of so many of `count` things, in dictionary
-/// order; false behind the last.
-fn next_choice(chosen: &mut [usize], count: usize) -> bool {
-    let taken = chosen.len();
-    let Some(at) = (0..taken).rfind(|&at| chosen[at] < count - taken + at) else {
-        return false;
-    };
-    chosen[at] += 1;
-    for next in at + 1..taken {
-        chosen[next] = chosen[next - 1] + 1;
-    }
-    true
-}
-
-/// A split of a tile with one order.
-struct Order {
-    /// Its place among the orders of the split.
-    at: usize,
-    mapping: Option<Mapping>,
-    /// The fewest cycles the array or the DMA works.
-    least: i64,
-    /// Counted once its tiles may fit.
-    array: Option<[Phase; 3]>,
-}
-impl Order {
-    /// Whether it may be faster than the best plan.
-    fn may_win(&self, split: usize, best: &Best) -> bool {
-        self.least <= best.limit((split, self.at))
-    }
-}
-
-/// The plan of a tile in one way, with what all its placements share.
-struct Trial<'a> {
-    way: usize,
-    slots: Slots,
-    layout: Layout,
-    /// The least its copies cost: with fewer slots some tiles load again.
-    copies: Cost,
-    /// The slots priced so far.
-    tried: Vec<(Doubled, Traffic, Timed)>,
-    /// The mapping of the tile before it is split.
-    whole: Option<Mapping>,
-    /// Those of the split at hand that may win.
-    orders: Vec<Order>,
-    /// The slots that may fit, by how many tiles gave one up.
-    fewer: Vec<Vec<Doubled>>,
-    plan: &'a mut Plan,
-    hardware: &'a Hardware,
-}
-impl Trial<'_> {
-    /// Prices the placements of every split and keeps the fastest. Returns how
-    /// many splits have no room.
-    fn place(&mut self, splits: &[Split], best: &mut Best) -> Result<usize, Refusal> {
-        let mut cramped = 0;
-        for (at, split) in splits.iter().enumerate() {
-            cramped += usize::from(!self.place_split(at, split, best)?);
-        }
-        Ok(cramped)
+    fn refuse(&mut self, refusal: Refusal) {
+        *self.refused.entry(refusal).or_default() += 1;
     }
 
-    fn place_split(&mut self, at: usize, split: &Split, best: &mut Best) -> Result<bool, Refusal> {
-        self.map(at, split, best);
-        // Who asks for the refusals has no plan.
-        if !self.may_win(at, best) {
-            return Ok(true);
-        }
-        let (copied, handed) = (self.slots.copied, self.slots.handed);
-        let mut fits = self.price(copied, at, best)?;
-        if handed != 0 && (fits || self.whole.is_some()) {
-            fits |= self.price(copied | handed, at, best)?;
-        }
-        let spare = self.slots.spare.len();
-        if fits || spare == 0 {
-            return Ok(fits);
-        }
-        // The fewest tiles that make room give up their second slot.
-        set_slots(self.plan, self.slots.least());
-        if !self.layout.place(self.plan, self.hardware) {
-            return Ok(false);
-        }
-        // A tile of the grid then tries the other slots on top of the fastest.
-        let handed = if self.whole.is_some() { 0 } else { handed };
-        let mut single = Best::below(i64::MAX);
-        let fastest = if handed == 0 { &mut *best } else { &mut single };
-        for count in 1..=spare {
-            for at_doubled in 0..self.with_fewer(count).len() {
-                if fits && !self.may_win(at, fastest) {
-                    break;
-                }
-                let doubled = self.with_fewer(count)[at_doubled];
-                fits |= self.price(doubled, at, fastest)?;
+    /// Adds every order of the loops of a tile, if the matrix unit takes it.
+    fn add_candidates(&mut self, tile: Vec<i64>, candidates: &mut Vec<Candidate>) {
+        let kernel = self.kernel;
+        if let (Some(matrix), Some(matrix_op)) = (&kernel.matrix, &kernel.matrix_op) {
+            if let Err(refusal) = matrix.check(matrix_op, &kernel.sizes(&tile), self.hardware) {
+                return self.refuse(refusal);
             }
-            if fits {
+        }
+        for order in self.orders(&tile) {
+            let least = self.bound.least(kernel, self.hardware, &tile, &order);
+            candidates.push(Candidate {
+                least,
+                place: candidates.len(),
+                tile: tile.clone(),
+                order,
+            });
+        }
+    }
+
+    /// Every order of the loops of a tile. Elements of the batch that share a weight also
+    /// step around the reduction alone: what they share is loaded once.
+    fn orders(&self, tile: &[i64]) -> Vec<Vec<usize>> {
+        let is_repeated = |axis: &usize| self.repeated.contains(axis);
+        let mut orders = vec![];
+        for order in tiles::orders(self.kernel, tile) {
+            orders.push(order.all());
+            let Order {
+                batch,
+                between,
+                reduction,
+            } = &order;
+            let shared = batch.iter().filter(|axis| !is_repeated(axis)).count();
+            let (own, repeated) = batch.split_at(shared);
+            let is_inner = repeated.iter().all(is_repeated);
+            if is_inner && !repeated.is_empty() && !between.is_empty() {
+                orders.push([own, between, repeated, reduction].concat());
+            }
+        }
+        orders
+    }
+
+    /// Prices a tile: of a matrix kernel with two in flight, of a vector kernel with one and
+    /// with two. One that has no room, or none for a second slot of every buffer, may have it
+    /// in the form that needs the least.
+    fn try_tile(&mut self, candidate: &Candidate, plan: &mut Plan) -> Result<(), Refusal> {
+        let tiled = Tiled::new(&self.kernel.axes, &candidate.tile, &candidate.order);
+        let result = self.try_form(&tiled, self.kernel.matrix.is_some(), plan);
+        if self.kernel.matrix.is_some() || plan.steps() == 1 {
+            return result;
+        }
+        self.try_form(&tiled, true, plan).or(result)
+    }
+
+    fn try_form(
+        &mut self,
+        tiled: &Tiled,
+        has_two_in_flight: bool,
+        plan: &mut Plan,
+    ) -> Result<(), Refusal> {
+        let (kernel, hardware) = (self.kernel, self.hardware);
+        let mut form = Form {
+            has_two_in_flight,
+            room: Room::Plenty,
+        };
+        self.is_cramped = false;
+        passes::fill(kernel, hardware, tiled, form, plan)?;
+        let mut result = self.price_passes(plan);
+        let has_no_room = matches!(&result, Err(refusal) if refusal.kind == RefusalKind::Room);
+        if !self.is_cramped && !has_no_room {
+            return result;
+        }
+        let mut tiles = plan.buffers.len();
+        for room in [Room::Little, Room::Least] {
+            form.room = room;
+            let filled = passes::fill(kernel, hardware, tiled, form, plan);
+            if filled.is_err() || plan.buffers.len() >= tiles {
+                continue;
+            }
+            tiles = plan.buffers.len();
+            self.is_cramped = false;
+            let priced = self.price_passes(plan);
+            let has_room = priced.is_ok() && !self.is_cramped;
+            result = priced.or(result);
+            if has_room {
                 break;
             }
         }
-        if let Some(choice) = single.choice {
-            let doubled = choice.doubled | handed;
-            best.take(choice, (at, 0));
-            self.price(doubled, at, best)?;
-        }
-        Ok(true)
+        result
     }
 
-    /// Whether an order of the split at hand may be faster than the best.
-    fn may_win(&self, at: usize, best: &Best) -> bool {
-        self.orders.iter().any(|order| order.may_win(at, best))
+    fn price_passes(&mut self, plan: &mut Plan) -> Result<(), Refusal> {
+        check_counters(plan)?;
+        let mappings = self.mappings(plan);
+        plan.mapping = mappings.first().copied();
+        if mappings.is_empty() && self.kernel.is_split() {
+            return Err(Refusal::limit(
+                "no block of the tile fits the array's buffers",
+            ));
+        }
+        self.try_slots(plan, &mappings)
     }
 
-    /// The slots that may fit when so many tiles give up their second one.
-    fn with_fewer(&mut self, count: usize) -> &[Doubled] {
-        while self.fewer.len() < count {
-            let spare = &self.slots.spare;
-            let mut chosen: Vec<usize> = (0..=self.fewer.len()).collect();
-            let mut found = vec![];
-            loop {
-                let ones = chosen.iter().fold(0, |ones, &at| ones | 1 << spare[at]);
-                let doubled = self.slots.copied & !ones;
-                set_slots(self.plan, doubled);
-                if self.layout.may_fit(self.plan, self.hardware) {
-                    found.push(doubled);
-                }
-                if !next_choice(&mut chosen, spare.len()) {
-                    break;
-                }
-            }
-            self.fewer.push(found);
-        }
-        &self.fewer[count - 1]
-    }
-
-    /// Takes up the orders of a split that may be faster than the best plan.
-    fn map(&mut self, at: usize, split: &Split, best: &Best) {
-        self.orders.clear();
-        for (order, split) in split.one_by_one().enumerate() {
-            let mapping = self.whole.map(|whole| whole.split(&split));
-            if let Some(mapping) = &mapping {
-                self.layout.map(mapping);
-            }
-            let order = Order {
-                at: order,
-                mapping,
-                least: self
-                    .layout
-                    .least(self.plan, self.hardware)
-                    .max(self.copies.cycles),
-                array: None,
-            };
-            if order.may_win(at, best) {
-                self.orders.push(order);
-            }
-        }
-    }
-
-    /// Counts what the array asks of the banks, which tells more exactly how
-    /// long it works.
-    fn count_phases(&mut self) {
-        for order in self.orders.iter_mut().filter(|order| order.array.is_none()) {
-            if let Some(mapping) = &order.mapping {
-                self.layout.map(mapping);
-            }
-            order.array = self.layout.array_phases(self.plan, self.hardware);
-            if let Some(phases) = &order.array {
-                let works = self.layout.array_works(phases, self.hardware);
-                order.least = order.least.max(works);
-            }
-        }
-    }
-
-    /// Places the buffers with these slots and prices every order of the split
-    /// at hand. False when they do not fit.
-    fn price(&mut self, doubled: Doubled, at: usize, best: &mut Best) -> Result<bool, Refusal> {
-        set_slots(self.plan, doubled);
-        if !self.layout.may_fit(self.plan, self.hardware) {
-            return Ok(false);
-        }
-        self.count_phases();
-        if !self.may_win(at, best) {
-            return Ok(true);
-        }
-        if !self.layout.place(self.plan, self.hardware) {
-            return Ok(false);
-        }
-        let known = self.tried.iter().position(|tried| tried.0 == doubled);
-        let known = match known {
-            Some(known) => known,
-            None => {
-                let traffic = Traffic::new(self.plan, self.hardware);
-                let traffic = traffic.map_err(|refusal| refusal.under("not priced"))?;
-                self.tried.push((doubled, traffic, Timed::default()));
-                self.tried.len() - 1
-            }
+    /// The splits of a plan's tile into blocks; none for a unit that takes it whole.
+    fn mappings(&self, plan: &Plan) -> Vec<Mapping> {
+        let own = (&self.kernel.matrix, &self.kernel.matrix_op);
+        let ((Some(matrix), Some(matrix_op)), true) = (own, self.kernel.is_split()) else {
+            return vec![];
         };
-        let (_, traffic, timed) = &mut self.tried[known];
-        for order in &self.orders {
-            if !order.may_win(at, best) {
+        let steps = (0..plan.tile.len()).map(|dim| plan.count(plan.loops_of(dim)));
+        let steps: Vec<i64> = steps.collect();
+        let places: Vec<usize> = plan.loops.iter().rev().map(|own| own.axis).collect();
+        matrix.mappings(matrix_op, &plan.tile, &steps, &places, self.hardware)
+    }
+
+    fn try_slots(&mut self, plan: &mut Plan, mappings: &[Mapping]) -> Result<(), Refusal> {
+        for id in 0..plan.buffers.len() {
+            if is_overwritten(plan, id) {
+                plan.buffers[id].slots = 2;
+            }
+        }
+        let mut layout = Layout::new(plan, self.kernel.module, self.hardware);
+        if !layout.may_fit(plan, self.hardware) {
+            return Err(Refusal::room("the scratchpad's room"));
+        }
+        // The fewest cycles that the array works on the blocks of each split.
+        let mut least = |mapping: &Mapping| {
+            layout.map(mapping);
+            (layout.least(plan, self.hardware), *mapping)
+        };
+        let mut mappings: Vec<_> = mappings.iter().map(&mut least).collect();
+        mappings.sort_by_key(|&(least, _)| least);
+        let mut turns = taking_turns(self.kernel.module, plan)?;
+        turns.retain(|&(buffer, _)| plan.buffers[buffer].slots == 1);
+        turns.sort_by_key(|&(buffer, times)| Reverse((times, layout.size(buffer))));
+        let mut often: Vec<i64> = turns.iter().rev().map(|&(_, times)| times).collect();
+        often.dedup();
+        if often.is_empty() {
+            often.push(0);
+        }
+        // Those that change most often come first. Of the equal ones among which not all
+        // fit, as few as possible keep one slot, and every choice of so few is priced.
+        for times in often {
+            let of = |which: Ordering| {
+                let own = turns.iter().filter(move |turn| turn.1.cmp(&times) == which);
+                own.map(|&(buffer, _)| buffer).collect::<Vec<_>>()
+            };
+            let (equal, rarer) = (of(Ordering::Equal), of(Ordering::Less));
+            for buffer in of(Ordering::Greater) {
+                plan.buffers[buffer].slots = 2;
+            }
+            for fewer in 0..=equal.len() {
+                if self.try_choices(plan, &mut layout, &mappings, &equal, &rarer, fewer)? {
+                    self.is_cramped |= fewer > 0 || !rarer.is_empty();
+                    return Ok(());
+                }
+            }
+        }
+        Err(Refusal::room("the scratchpad's banks"))
+    }
+
+    /// Prices every choice of so few of the `equal` that keep one slot, of alike ones the
+    /// first or the last; the `rarer` take what room is left. False if none fits.
+    fn try_choices(
+        &mut self,
+        plan: &mut Plan,
+        layout: &mut Layout,
+        mappings: &[(i64, Mapping)],
+        equal: &[BufferId],
+        rarer: &[BufferId],
+        fewer: usize,
+    ) -> Result<bool, Refusal> {
+        // The largest leave the most room.
+        give_slots(plan, equal, (1 << fewer) - 1);
+        give_slots(plan, rarer, u64::MAX);
+        if !layout.may_fit(plan, self.hardware) {
+            return Ok(false);
+        }
+        let mut fits = false;
+        for choice in choices(&alike(self.kernel.module, plan, layout, equal), fewer) {
+            give_slots(plan, equal, choice);
+            give_slots(plan, rarer, u64::MAX);
+            if !layout.may_fit(plan, self.hardware) {
                 continue;
             }
-            let rank = (at, order.at);
-            if let Some(mapping) = &order.mapping {
-                self.layout.map(mapping);
+            for &buffer in rarer {
+                plan.buffers[buffer].slots = 2;
+                if !layout.may_fit(plan, self.hardware) {
+                    plan.buffers[buffer].slots = 1;
+                }
             }
-            self.plan.mapping = order.mapping;
-            let (array, limit) = (order.array.as_ref(), best.limit(rank));
-            let (plan, layout) = (&mut *self.plan, &self.layout);
-            if layout.price(plan, self.hardware, traffic, timed, array, limit) {
-                let choice = Choice {
-                    way: self.way,
-                    doubled,
-                    plan: self.plan.clone(),
-                };
-                best.take(choice, rank);
+            fits |= self.price_slots(plan, layout, mappings)?;
+            // They can fit by their sizes and still find no banks.
+            for &buffer in rarer.iter().rev() {
+                if !fits && plan.buffers[buffer].slots == 2 {
+                    plan.buffers[buffer].slots = 1;
+                    fits = self.price_slots(plan, layout, mappings)?;
+                }
             }
         }
-        Ok(true)
+        Ok(fits)
+    }
+
+    /// Prices a plan whose slots are chosen, with every split of its tile. False if its
+    /// buffers find no banks.
+    fn price_slots(
+        &mut self,
+        plan: &mut Plan,
+        layout: &mut Layout,
+        mappings: &[(i64, Mapping)],
+    ) -> Result<bool, Refusal> {
+        let quickest = mappings.first().map_or(0, |&(least, _)| least);
+        let traffic = Traffic::new(plan, self.hardware)?;
+        if traffic.cycles.max(quickest) > self.limit(traffic.bytes) {
+            return Ok(true);
+        }
+        let mut timed = Timed::default();
+        if mappings.is_empty() {
+            let fits = layout.place(plan, self.hardware);
+            if fits {
+                self.price(plan, layout, &traffic, None, &mut timed);
+            }
+            return Ok(fits);
+        }
+        let (mut fits, mut tried) = (false, false);
+        for (least, mapping) in mappings {
+            // The others work longer still.
+            if *least > self.limit(traffic.bytes) {
+                break;
+            }
+            layout.map(mapping);
+            plan.mapping = Some(*mapping);
+            let array = layout.array_phases(plan, self.hardware);
+            let limit = self.limit(traffic.bytes);
+            if !layout.may_win(plan, self.hardware, &traffic, array.as_ref(), limit) {
+                continue;
+            }
+            tried = true;
+            if layout.place(plan, self.hardware) {
+                fits = true;
+                self.price(plan, layout, &traffic, array, &mut timed);
+            }
+        }
+        Ok(fits || !tried)
+    }
+
+    /// The most cycles with which a plan that moves so many bytes can still win.
+    fn limit(&self, bytes: i64) -> i64 {
+        self.best.limit(self.place, bytes)
+    }
+
+    /// Prices a plan that has its banks and `array` for what the array asks of them.
+    fn price(
+        &mut self,
+        plan: &mut Plan,
+        layout: &Layout,
+        traffic: &Traffic,
+        array: Option<[Phase; 3]>,
+        timed: &mut Timed,
+    ) {
+        let limit = self.limit(traffic.bytes);
+        if !layout.price(plan, self.hardware, traffic, timed, array.as_ref(), limit) {
+            return;
+        }
+        self.best.add(self.place, plan);
+    }
+}
+
+/// The buffers whose second slot lets a copy, or another unit, work beside the
+/// passes: those that are copied more than once, or that one unit writes and
+/// another one reads. With each on how many steps it changes.
+fn taking_turns(module: &Module, plan: &Plan) -> Result<Vec<(BufferId, i64)>, Refusal> {
+    let mut twice = vec![];
+    for (id, buffer) in plan.buffers.iter().enumerate() {
+        let load = buffer
+            .load
+            .map(|load| plan.load_steps(buffer, &load))
+            .transpose()?;
+        let store = buffer
+            .store
+            .map(|store| plan.store_steps(buffer, &store))
+            .transpose()?;
+        let mut steps: Vec<_> = load.into_iter().chain(store).collect();
+        for pass in plan.passes.iter() {
+            let parts = pass.loads.iter().chain(&pass.stores);
+            for part in parts.filter(|part| part.buffer == id) {
+                steps.push(part.copy.on);
+            }
+        }
+        let own = buffer.tile.iter().map(|dim| dim.loops);
+        let tiles = plan.count(own.fold(Loops::default(), Loops::with));
+        let is_new = tiles > 1;
+        let gathered = plan.sparse.filter(|sparse| {
+            sparse.counts.is_none() && [sparse.data, sparse.indices].contains(&id)
+        });
+        steps.extend(gathered.map(|sparse| sparse.on));
+        let times = steps.iter().map(|on| plan.times(on)).max().unwrap_or(0);
+        if times > 1 || is_new && is_handed_on(module, plan, id) {
+            twice.push((id, times.max(tiles)));
+        }
+    }
+    Ok(twice)
+}
+
+/// Whether a step writes the tile that the step before has left to be stored beside
+/// it. The first round of a matrix op writes no tile that the last one stores.
+fn is_overwritten(plan: &Plan, buffer: BufferId) -> bool {
+    let own = &plan.buffers[buffer];
+    let parts = |copies: fn(&Pass) -> &Vec<PartCopy>| {
+        let copies = plan.passes.iter().flat_map(copies);
+        let copies = copies.filter(|part| part.buffer == buffer);
+        copies.map(|part| part.copy.on).collect::<Vec<_>>()
+    };
+    let mut stores = parts(|pass| &pass.stores);
+    stores.extend(own.store.map(|store| store.on));
+    let end: Position = std::array::from_fn(|p| plan.loops.get(p).map_or(0, |own| own.steps - 1));
+    // Nothing comes behind the last step.
+    let is_behind = |on: &Steps| plan.times(on) == 1 && plan.runs(on, &end);
+    if !plan.has_two_in_flight || stores.iter().all(is_behind) {
+        return false;
+    }
+    let mut writes = parts(|pass| &pass.loads);
+    writes.extend(own.load.map(|load| load.on));
+    let passes = plan.passes.iter();
+    let passes = passes.filter(|pass| pass.writes.iter().any(|write| write.into == buffer));
+    writes.extend(passes.map(|pass| pass.on));
+    if writes.iter().map(|on| plan.times(on)).sum::<i64>() <= 1 {
+        return false;
+    }
+    let rounds = plan.loops_of(plan.tile.len() - 1);
+    let last = plan.count(rounds) - 1;
+    let tests = |on: &Steps, test: &dyn Fn(Test) -> bool| {
+        let mut own = on.iter().filter(|condition| condition.loops == rounds);
+        own.any(|condition| test(condition.test))
+    };
+    let is_apart = last > 0
+        && stores
+            .iter()
+            .all(|on| tests(on, &|test| test == Test::Is(last)))
+        && writes.iter().all(|on| tests(on, &|test| !test.holds(0)));
+    !is_apart
+}
+
+/// Whether one unit writes a buffer and another one reads it.
+fn is_handed_on(module: &Module, plan: &Plan, buffer: BufferId) -> bool {
+    // By unit, the matrix and the vector unit, whether it writes and reads it.
+    let (mut writes, mut reads) = ([false; 2], [false; 2]);
+    for pass in plan.passes.iter() {
+        let units = pass.units;
+        let is_written = pass.writes.iter().any(|write| write.into == buffer);
+        writes[usize::from(units.matrix_op.is_none())] |= is_written;
+        let matrix_op = matrix_op_place(module, pass).filter(|_| units.matrix_op.is_some());
+        let factors = matrix_op
+            .iter()
+            .flat_map(|&op| pass.ops[op].operands.iter());
+        let factors: Vec<_> = factors
+            .filter_map(|&factor| read_of(pass, factor))
+            .collect();
+        for (nth, read) in pass.reads.iter().enumerate() {
+            if matches!(read.held, Held::Tile(tile, _) if tile == buffer) {
+                reads[usize::from(!factors.contains(&nth))] = true;
+            }
+        }
+    }
+    writes[0] && reads[1] || writes[1] && reads[0]
+}
+
+/// Gives those of some buffers whose bits are set one slot, the others two.
+fn give_slots(plan: &mut Plan, buffers: &[BufferId], single: u64) {
+    for (nth, &buffer) in buffers.iter().enumerate() {
+        plan.buffers[buffer].slots = if single >> nth & 1 == 1 { 1 } else { 2 };
+    }
+}
+
+/// The places of buffers of which any can take another one's part: they are as large and
+/// copied alike, and read and written so by passes that do the same with such buffers.
+/// Several quantizes side by side have such.
+fn alike(module: &Module, plan: &Plan, layout: &Layout, buffers: &[BufferId]) -> Vec<Vec<usize>> {
+    let looks = |id: BufferId| {
+        let buffer = &plan.buffers[id];
+        (
+            layout.size(id),
+            buffer.load.is_some(),
+            buffer.store.is_some(),
+        )
+    };
+    let mut groups: IndexMap<_, Vec<usize>> = IndexMap::new();
+    for (place, &id) in buffers.iter().enumerate() {
+        let mut uses = vec![];
+        for pass in plan.passes.iter() {
+            let reads = pass.reads.iter().map(|read| match read.held {
+                Held::Tile(tile, _) => Some(tile),
+                Held::Input(_) => None,
+            });
+            let writes = pass.writes.iter().map(|write| Some(write.into));
+            let tiles: Vec<_> = reads.chain(writes).collect();
+            if tiles.contains(&Some(id)) {
+                let ops = pass
+                    .ops
+                    .iter()
+                    .map(|op| Some(module[op.what.op()?].target.symbol()));
+                let tiles = tiles
+                    .iter()
+                    .map(|&tile| (tile == Some(id), tile.map(looks)));
+                uses.push((ops.collect::<Vec<_>>(), tiles.collect::<Vec<_>>()));
+            }
+        }
+        groups.entry((looks(id), uses)).or_default().push(place);
+    }
+    groups.into_values().collect()
+}
+
+/// The sets of `few` places, as bits, that take the first or the last ones of each group.
+fn choices(groups: &[Vec<usize>], few: usize) -> Vec<u64> {
+    let Some((group, others)) = groups.split_last() else {
+        return if few == 0 { vec![0] } else { vec![] };
+    };
+    let mut sets = vec![];
+    for own in 0..=few.min(group.len()) {
+        let left = choices(others, few - own);
+        let mut ends = vec![&group[..own], &group[group.len() - own..]];
+        ends.dedup();
+        for end in ends {
+            let own_set = end.iter().fold(0, |set, place| set | 1 << place);
+            sets.extend(left.iter().map(|set| set | own_set));
+        }
+    }
+    sets
+}
+
+/// A kernel has a counter for each unit it uses, and for each buffer that is
+/// loaded or stored.
+fn check_counters(plan: &Plan) -> Result<(), Refusal> {
+    let matrix = plan
+        .passes
+        .iter()
+        .any(|pass| pass.units.matrix_op.is_some());
+    let vector = plan.passes.iter().any(|pass| pass.units.vector);
+    let loads = plan.buffers.iter().filter(|buffer| buffer.load.is_some());
+    let stores = plan.buffers.iter().filter(|buffer| buffer.store.is_some());
+    let parts = |loads: bool| {
+        let passes = plan.passes.iter();
+        let copies = passes.flat_map(|pass| if loads { &pass.loads } else { &pass.stores });
+        let mut buffers: Vec<_> = copies.map(|copy| copy.buffer).collect();
+        buffers.sort_unstable();
+        buffers.dedup();
+        buffers.len()
+    };
+    let units = usize::from(matrix) + usize::from(vector);
+    let used = units + loads.count() + stores.count() + parts(true) + parts(false);
+    match used <= INTRA_OP_COUNTER {
+        true => Ok(()),
+        false => Err(Refusal::limit(format!("it needs {used} counters"))),
     }
 }

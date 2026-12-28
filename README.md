@@ -42,7 +42,7 @@ the lowering can be checked numerically against the original model.
 ## Installation
 
 Use Python 3.10 or newer and a system linker for source builds.
-The build compiles Voyager’s Rust schedule timer. It uses `RUSTC` or
+The build compiles the compiler’s Rust library. It uses `RUSTC` or
 `rustc` on `PATH`, including an active Conda environment. If neither is
 available, pip’s isolated build downloads a minimal Rust toolchain into
 the user cache on first use. That step needs network access. Installing a
@@ -57,7 +57,7 @@ cd voyager-compiler-2
 pip install -e .            # or: pip install -e ".[dev]" for black and ruff
 ```
 
-After editing `schedule.rs` in an editable checkout, rebuild the library
+After editing a `.rs` file in an editable checkout, rebuild the library
 with `python -m pip install -e . --no-deps`. For an offline build, supply
 an installed `rustc` and the Python build dependencies locally.
 
@@ -83,7 +83,6 @@ with FP8 (E4M3) for a 16×16 PE array:
 ```bash
 python scripts/compile_model.py resnet18 \
     --activation fp8_e4m3 --weight fp8_e4m3 --matrix_input_dtype fp8_e4m3 \
-    --conv2d_layout 'NHWC,HWIO->NHWC' --gemm_layout 'xc,ck->xk' \
     --pe_array_size 16,16 \
     --scratchpad_size 2097152 --scratchpad_banks 16 --scratchpad_word_bytes 16 \
     --model_output_dir out/resnet18 --debug
@@ -221,8 +220,7 @@ command with one -- the FP8 and INT8 schemes, or an image model's first layer
 and `--residual` under an MX scheme -- passes `--calibration_steps 2` or more;
 the model checks' commands do.
 
-The table's schemes all add `--conv2d_layout 'NHWC,HWIO->NHWC'
---gemm_layout 'xc,ck->xk' --scratchpad_size 2097152 --scratchpad_banks 16`.
+The table's schemes all add `--scratchpad_size 2097152 --scratchpad_banks 16`.
 They also set `--scratchpad_word_bytes` to the PE array's column count times
 the activation width in bytes: one byte for the 8-bit schemes, half a byte for
 MXNF4. To see every command in full, run
@@ -234,7 +232,6 @@ python scripts/compile_model.py clm --stage prefill \
     --activation lut4_to_int6,qs=microscaling,bs=64,scale=fp8_e5m3 \
     --weight lut4_to_int6,qs=microscaling,bs=64,scale=fp8_e5m3 \
     --matrix_input_dtype lut4_to_int6 \
-    --conv2d_layout 'NHWC,HWIO->NHWC' --gemm_layout 'xc,ck->xk' \
     --pe_array_size 64,64 \
     --scratchpad_size 2097152 --scratchpad_banks 16 --scratchpad_word_bytes 32 \
     --context_length 1024 --num_hidden_layers 1 \
@@ -327,7 +324,7 @@ program.convert()
 reference = program.run("model", *example_args)
 
 # 2. Lower and compile for the config.
-program.transform(conv2d_layout="NHWC,HWIO->NHWC", gemm_layout="xc,ck->xk")
+program.transform()
 program.compile({"model": "out"})
 
 # 3. The lowered program still runs and matches the quantized model by the
@@ -348,12 +345,13 @@ all read; without one it models no hardware.
 
 - **`transform()`** runs the graph-level passes over every stage in place.
   They fold quantize/dequantize into their producers, pad matrix and vector
-  ops to the hardware and normalize data layouts. One step decides how
-  each constant is stored, from the layouts all the ops reading it ask for
+  ops to the hardware, and write each GEMM, conv and pool as the op of the unit
+  that runs it, which reads its operands in one order. One step decides how
+  each constant is stored, from the orders all the ops reading it ask for
   across the stages, and stores it once; a tensor several stages hold is
   one tensor under one name. No op is fused here.
 - **`compile()`** compiles the stages it is given an output directory for,
-  as one connected program: it groups the ops into kernels (`fuse_kernels`:
+  as one connected program: it groups the ops into kernels (`codegen/fusion`:
   which ops share a tile loop, by the backend's rules and prices, each
   kernel with the list of hardware passes it runs), tiles each kernel,
   rewrites it into explicit loop nests, synchronizes the dispatches, plans
@@ -420,11 +418,9 @@ python benchmarks/runner.py --only quant --jobs 4
 
 ## AWS Trainium
 
-The Trainium backend reuses the shared fusion, tiling and bufferization with
-a Trainium cost model and Trainium's own builders, then writes NKI kernels
-and a host program from the bufferized graph. `compile_model.py --target trn2` (or `trn3`)
-compiles any model for a Trainium core, with Trainium's layouts unless the
-layout flags say otherwise; `benchmarks/trainium/compile_lm.py` and
+The Trainium backend runs the shared fusion and bufferization with a planner
+and a cost model of its own, then writes NKI kernels and a host program. `compile_model.py --target trn2` (or `trn3`)
+compiles any model for a Trainium core; `benchmarks/trainium/compile_lm.py` and
 `compile_kernel.py` translate their own flags onto it:
 
 ```bash
@@ -454,6 +450,55 @@ studies:
 | `speech_recognition/` | Whisper on LibriSpeech |
 | `audio_classification/` | Keyword spotting on SUPERB |
 
+
+## How to verify a change
+
+Four steps, in this order:
+
+1. **The tracked tests** say whether the rules and edge cases that they were
+   written for still hold.
+
+   ```bash
+   python -m pytest test
+   ```
+
+2. **Random programs** find combinations of ops that nobody wrote a test for
+   ([how](test/codegen/fusion/README.md#random-programs)).
+
+   ```bash
+   PYTHONPATH=test/models python test/codegen/fusion/random_programs.py \
+       random_runs --seconds 300 --workers 16
+   ```
+
+3. **The full CI** says whether every model compiles and still computes what its
+   graph does ([more](#regression-testing-and-model-tests)).
+
+   ```bash
+   python test/models/voyager.py ci_runs --jobs 6 --threads 4
+   python test/models/trainium.py ci_runs --trn_env <script> --jobs 6
+   ```
+
+4. **The comparison with a CI run from before the change** says which programs
+   are the same and what the others gain or lose in latency and DRAM traffic. A
+   refactoring leaves all of them the same.
+
+   ```bash
+   python test/models/compare_runs.py <run before> <run after>
+   python test/models/compare_runs.py <run before> <run after> \
+       --program bert/MXNF4/64x64
+   ```
+
+   Of an old run, `results.json` and the `kernels.json` files are enough.
+
+If step 3 finds a result beyond its limit, this tells rounding from a fault:
+
+```bash
+python test/models/rounding_check.py <run> gpt-oss-20b/FP8/64x64
+```
+
+It takes from half a minute (vit) to a few minutes (gpt-oss), a training step
+half an hour. Step 1 takes 4 minutes, step 3 two hours on 128 cores, step 4 a
+few seconds.
 
 ## Regression testing and model tests
 
@@ -511,11 +556,10 @@ Before every push, rebase on origin/main and then, in this order:
 3. **Every change is recorded in `CHANGELOG.md`.** Every commit that
    changes `model.txt`, predicted latency or DRAM traffic, or the numerics,
    gets an entry that says what changed and why. The model checks compile
-   only the working tree, so build the entries a change touches on its
-   parent commit too and compare each pair: `python test/models/canon_model.py
-   OLD.txt NEW.txt --diff` for `model.txt`, and the `[report]` line of each
-   `run.log` for the predicted cost. A change you cannot explain is a bug to
-   fix, not an entry.
+   only the working tree, so compare them with a run of the parent commit
+   (`compare_runs.py`), and a `model.txt` with `python
+   test/models/canon_model.py OLD.txt NEW.txt --diff`. A change you cannot
+   explain is a bug to fix, not an entry.
 
 4. **Commit the change log last.** Entries name commits by hash, so write
    them after the final rebase, and commit `CHANGELOG.md` on top of the
@@ -529,28 +573,28 @@ src/voyager_compiler/
   program.py         Program: a model's stages, quantized, lowered and compiled together
   pipeline.py        the per-graph transform() and compile()
   quantization/      PT2E quantizer, spec strings, data types, GPTQ, codebooks, training
-  ops/               the quantized_ops torch library and hardware-layout ops
+  ops/               the quantized_ops torch library
   codegen/
-    transform/       rewrites, quant folding, padding, layout
+    transform/       rewrites, quant folding, padding, how constants are stored
     fusion/          kernel fusion (grouping kernels)
-    tiling/          backend-neutral tile search
-    ir/              the IR of the Rust backend: ops, checker, text, interpreter
-    bufferize/       loop nests: in Rust for Voyager, in Python for Trainium
+    planning/        what the planners of both backends share
+    ir/              the IR: ops, checker, text, interpreter
+    bufferize/       buffers and loop nests
     visualize.py     FX graph rendering and diagnostic printing
     voyager_ir.proto
   backend/
     voyager/         the Voyager backend, in Rust behind an FX adapter
-      planner/       fusion candidate and tiling search
+      planner/       the passes and tiles of a kernel
       cost/          placement, timing and traffic
       synchronize.rs, waits.rs, addresses.rs, emit.rs
       estimate/      schedule simulation
       report/        Excel, Perfetto and calibration
-    trainium/        Trainium hooks, planners, cost models, builders and NKI writer
+    trainium/        the Trainium backend: planner, cost model, loop nests and NKI writer
     gpu/             real FP8 / NVFP4 GEMMs for a quantized graph
   hardware_config.py AcceleratorConfig
   driver.py          the front end every model compiles through
 scripts/             compile_model.py (driver), models/ (one family per model) and dataset/
-test/                tests by subsystem, models/ (configs and the connected check), ci/ (the Voyager and Trainium CI)
+test/                tests of programs, codegen/ (fusion, plans, Trainium), models/ (the Voyager and Trainium CI)
 benchmarks/          design-space sweeps, Trainium drivers
 examples/            accuracy studies
 ```

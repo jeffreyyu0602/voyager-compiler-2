@@ -1,5 +1,13 @@
 [build-system]
-requires = ["setuptools>=64", "setuptools-rust>=1.11", "puccinialin==0.1.15"]
+requires = [
+    "setuptools>=64",
+    "setuptools-rust>=1.11",
+    "puccinialin==0.1.15",
+    # HiGHS, the solver of kernel fusion, is C++ that cmake builds; bindgen
+    # reads its header with libclang.
+    "cmake>=3.15",
+    "libclang>=14",
+]
 build-backend = "setuptools.build_meta"
 
 [project]

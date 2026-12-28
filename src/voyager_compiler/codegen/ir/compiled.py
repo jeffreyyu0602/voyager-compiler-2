@@ -6,18 +6,23 @@ import torch
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from voyager_compiler import _native
-from voyager_compiler.codegen.bufferize.utils import collect_codebook_nodes
 from voyager_compiler.shape_prop import fetch_attr, written_buffers
 
 from . import interpret, interpret_kernel
 
+# The ``GraphModule.meta`` key of a compiled graph with its ``Compiled``.
+COMPILED = "compiled"
 
-def _as_buffer(value):
-    """A tensor as a program has it: in the memory of the CPU, dense by rows; a
-    copy if it is not.  A number stays one."""
-    if isinstance(value, torch.Tensor):
-        return value.cpu().contiguous()
-    return value
+
+def _as_buffer(value, is_wide=False):
+    """A tensor as a program has it: in the memory of the CPU, dense by rows,
+    and a float in float64 if ``is_wide``; a copy if it is not.  A number
+    stays one."""
+    if not isinstance(value, torch.Tensor):
+        return value
+    if is_wide and value.is_floating_point():
+        value = value.double()
+    return value.cpu().contiguous()
 
 
 def _write_back(buffer, tensor):
@@ -30,105 +35,82 @@ def _write_back(buffer, tensor):
 
 
 class Compiled:
-    """Runs a module with buffers, whole or one kernel of it.
+    """Runs a compiled program, whole or one kernel of it.
 
     Args:
-        module: The module.
+        module: The program.
         dtypes: The dtypes PyTorch holds its values in.
-        stands: By the name of a value of the module of tensors it was made
-            from, the name of what stands for it.
-        kernels: Of each kernel its ``name`` in the module, its ``layer``, by
-            which it is run, and the names of the values it ``reads``.
+        places: The names of all places in the program that hold a value of
+            the graph.
         model: The graph, which stores the parameters.
     """
 
-    def __init__(self, module, dtypes, stands, kernels, model):
+    def __init__(self, module, dtypes, places, model):
         self._module = module
         self._dtypes = dtypes
-        self._stands = stands
-        self._by_layer = {kernel.layer: kernel for kernel in kernels}
-        # The buffers that no value of the module of tensors stands for: where
-        # the blocks of a sparse matrix start.  Those a kernel reads, and those
-        # it writes.
-        known = list(stands.values())
-        self._tables = {
-            kernel.name: _native.block_tables(module, kernel.name, known)
-            for kernel in kernels
-        }
+        self._places = places
         self._model = model
 
-    @property
-    def kernels(self):
-        """The layers of the kernels, by which each can run alone."""
-        return set(self._by_layer)
-
-    def _results(self, name):
-        """What the results of a kernel lie in, in their order."""
-        single = self._stands.get(name)
-        if single is not None:
-            return [single]
-        count = 0
-        while f"{name}#{count}" in self._stands:
-            count += 1
-        return [self._stands[f"{name}#{i}"] for i in range(count)]
-
-    def tables(self, layer):
-        """The kernels whose block tables ``layer`` takes behind its
-        inputs."""
-        reads, _ = self._tables[self._by_layer[layer].name]
-        makers = {
-            buffer: kernel.layer
-            for kernel in self._by_layer.values()
-            for buffer in self._tables[kernel.name][1]
-        }
-        return [makers[buffer] for buffer in reads]
-
-    def run(self, inputs, layer=None, seen=None):
+    def run(self, inputs, seen=None, is_wide=False):
         """What the program computes.
 
         Args:
             inputs: Its tensors, in the order it takes them.  A buffer it
                 writes is written in place.
-            layer: The kernel to run alone, on its own inputs; None runs the
-                whole program.
-            seen: Called behind each operation of the whole program, if given
-                (``interpret``).
+            seen: Called behind each operation, if given (``interpret``).
+            is_wide: Whether to compute in float64 (``interpret``).
 
         Returns:
-            The results as a flat list; behind those of one kernel, the block
-            table it writes.
+            The results as a flat list.
         """
-        held = [_as_buffer(value) for value in inputs]
+        held = [_as_buffer(value, is_wide) for value in inputs]
         moved = {}
 
         def parameter(path):
             tensor = fetch_attr(self._model, path)
-            buffer = _as_buffer(tensor)
+            buffer = _as_buffer(tensor, is_wide)
             if buffer is not tensor:
                 return moved.setdefault(path, buffer)
             return tensor
 
-        if layer is None:
-            results = interpret(
-                self._module, held, parameter, self._dtypes, seen
-            )
-        else:
-            results = self._run_kernel(layer, held, parameter)
+        results = interpret(
+            self._module, held, parameter, self._dtypes, seen, is_wide
+        )
         for tensor, buffer in zip(inputs, held):
             _write_back(buffer, tensor)
         for path, buffer in moved.items():
             _write_back(buffer, fetch_attr(self._model, path))
         return results
 
-    def _run_kernel(self, layer, inputs, parameter):
-        kernel = self._by_layer[layer]
-        reads, writes = self._tables[kernel.name]
-        operands = [self._stands[name] for name in kernel.reads.values()]
-        given = dict(zip([*operands, *reads], inputs, strict=True))
-        wanted = [*self._results(kernel.name), *writes]
-        return interpret_kernel(
-            self._module, kernel.name, given, wanted, parameter, self._dtypes
+    def run_kernel(self, kernel, given, wanted, tables):
+        """What one kernel computes when it runs alone.
+
+        Args:
+            kernel: Its name.
+            given: By place, the values that it reads, which it may write
+                into.
+            wanted: The places whose values are asked for.
+            tables: By place, where the blocks of each sparse matrix start
+                that a kernel before it stored; that of its own is added.
+
+        Returns:
+            ``(results, table)``: the values that are asked for, and the block
+            table of the sparse matrix that it stores, or None.
+        """
+        reads, writes = _native.block_tables(self._module, kernel, self._places)
+        buffers = {place: _as_buffer(value) for place, value in given.items()}
+        buffers.update((table, tables[table]) for table in reads)
+        results = interpret_kernel(
+            self._module,
+            kernel,
+            buffers,
+            [*wanted, *writes],
+            lambda path: _as_buffer(fetch_attr(self._model, path)),
+            self._dtypes,
         )
+        made = results[len(wanted) :]
+        tables.update(zip(writes, made))
+        return results[: len(wanted)], made[0] if made else None
 
     def dump_tensors(self, inputs, directory):
         """Runs the program and writes its tensors to ``directory``, as float32
@@ -142,23 +124,19 @@ class Compiled:
             for path in written_buffers(self._model.graph)
             if isinstance(buffer := fetch_attr(self._model, path), torch.Tensor)
         ]
-        # The tables of a dtype's codes are no tensors of the model.
-        tables = {
-            node.name
-            for node in collect_codebook_nodes(self._model)
-            if "qmap" in node.name
-        }
         # The tiles by where they begin.
         buffers, tiles, saved = {}, {}, set()
 
         def save(name, value):
             name = name.replace("#", "__")
-            if isinstance(value, torch.Tensor) and name not in tables | saved:
+            if isinstance(value, torch.Tensor) and name not in saved:
                 saved.add(name)
                 value = value.detach().contiguous().float().numpy()
                 value.tofile(directory / f"{name}.bin")
 
         def seen(name, op, arguments, results):
+            if op == "get_attr" and "qmap" in name:
+                return  # The table of a dtype's codes, no tensor of the model.
             if op == "get_attr" or arguments.get("space") == "dram":
                 buffers[name] = results[0]
             elif op == "voyager.alloc":

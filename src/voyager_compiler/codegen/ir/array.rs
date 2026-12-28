@@ -1,6 +1,7 @@
 //! Parts of PyTorch's tensors: what a memref is while a module runs.
 use super::module::{fail, Result};
 use pyo3::prelude::*;
+use std::ops::Range;
 use std::rc::Rc;
 
 /// A tensor of PyTorch, or a part of one.
@@ -92,6 +93,62 @@ impl<'py> Array<'py> {
         let order = 0..self.shape.len();
         let order = order.filter(|&dim| !dims.contains(&(dim as i64)));
         self.permute(&order.collect::<Vec<_>>());
+    }
+
+    /// Whether it is the same elements of the same memory, in the same order.
+    pub fn is_same(&self, other: &Self) -> bool {
+        // By dim how many and how far apart; those that go on in each other are one.
+        let steps = |array: &Self| {
+            let mut all: Vec<(i64, i64)> = vec![];
+            let dims = array.shape.iter().zip(&array.strides);
+            for (&count, &stride) in dims.filter(|dim| *dim.0 > 1) {
+                match all.last_mut() {
+                    Some(outer) if outer.1 == count * stride => *outer = (outer.0 * count, stride),
+                    _ => all.push((count, stride)),
+                }
+            }
+            all
+        };
+        (self.address(), steps(self)) == (other.address(), steps(other))
+    }
+
+    /// Whether an element of it lies where one of another array does.
+    pub fn meets(&self, other: &Self) -> bool {
+        if self.storage.address != other.storage.address {
+            return false;
+        }
+        let (own, others) = (self.stretches(), other.stretches());
+        let (mut own, mut others) = (own.iter().peekable(), others.iter().peekable());
+        while let (Some(one), Some(two)) = (own.peek(), others.peek()) {
+            match (one.end <= two.start, two.end <= one.start) {
+                (true, _) => drop(own.next()),
+                (_, true) => drop(others.next()),
+                _ => return true,
+            }
+        }
+        false
+    }
+
+    /// The elements of its tensor that it has, the first ones first.
+    fn stretches(&self) -> Vec<Range<i64>> {
+        let mut dims: Vec<_> = self.shape.iter().zip(&self.strides).collect();
+        dims.sort_by_key(|&(_, &stride)| stride);
+        let mut size = 1;
+        let mut starts = vec![self.start];
+        for (&count, &stride) in dims {
+            match stride == size {
+                true => size *= count,
+                false => {
+                    let along = |nth| starts.iter().map(move |start| start + nth * stride);
+                    starts = (0..count).flat_map(along).collect();
+                }
+            }
+        }
+        starts.sort_unstable();
+        starts
+            .into_iter()
+            .map(|start| start..start + size)
+            .collect()
     }
 
     /// Copies its elements to `target`, of the same shape. PyTorch converts

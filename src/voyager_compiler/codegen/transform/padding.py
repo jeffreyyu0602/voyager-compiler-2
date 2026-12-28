@@ -15,6 +15,7 @@ from voyager_compiler.codegen.node_info import (
     contents_readers,
     index_write,
     is_computed_from_no_input,
+    is_data_move,
     is_depthwise_conv,
     is_elementwise_node,
     is_float_cast,
@@ -40,6 +41,12 @@ logger = logging.getLogger(__name__)
 
 _SDPA = torch.ops.aten.scaled_dot_product_attention.default
 _SDPA_MX = torch.ops.quantized_ops.sdpa_mx.default
+_POOLS_2D = (
+    torch.ops.aten.max_pool2d.default,
+    torch.ops.aten.avg_pool2d.default,
+    torch.ops.aten.adaptive_avg_pool2d.default,
+    torch.ops.aten._adaptive_avg_pool2d.default,
+)
 
 __all__ = [
     "pad_matrix_op_dimensions",
@@ -138,8 +145,9 @@ def _dim_above(node, dim):
     """``dim`` -- counted from the end of ``node``'s output -- restated against
     its input, or ``None`` if ``node`` does not hand that dim through intact.
 
-    A permute genuinely moves the dim, so it is remapped; the rest
-    of ``_PAD_IMMUNE_OPS`` only touch dims to its left and leave it where it is.
+    A permute genuinely moves the dim, so it is remapped; the rest of
+    ``_PAD_IMMUNE_OPS`` leave it where it is if they only touch dims to its
+    left.
     """
     src = node.args[0]
     if not isinstance(src, Node) or not hasattr(src, "value"):
@@ -150,8 +158,10 @@ def _dim_above(node, dim):
     if node.target is torch.ops.aten.permute.default:
         perm = [int(p) % rank for p in node.args[1]]
         above = perm[dim + rank] - rank
-    else:
+    elif inp[dim:] == out[dim:]:
         above = dim
+    else:
+        return None
 
     if len(inp) < -above or inp[above] != out[dim]:
         return None
@@ -221,17 +231,14 @@ def _drop_slice_through_chain(cancel, chain, dims):
     below is unnecessary."""
     full = cancel.args[0]
     chain[-1].replace_input_with(cancel, full)
-    _restate_chain(chain, dims, full.value.shape[dims[-1]])
+    # The slice cuts the dim that the pad grows (``_find_cancelling_slice``).
+    _restate_chain(chain, dims, full.value.shape[dims[0]])
 
 
 # Whether a pad on a KV-cache write is taken into the buffer rather than run
 # over the whole cache every step (``_fold_pad_into_cache``).  It rewrites the
 # buffer's contents and its dtype, so it is worth being able to turn off.
 FOLD_PAD_INTO_CACHE = True
-
-# Input channels of an image network's first conv, which a non-MX conv over
-# them keeps (``pad_matrix_op_dimensions``).
-IMAGE_CHANNELS = 3
 
 
 def _fold_pad_into_cache(model, idx, pad, pad_value, fold_cache):
@@ -484,6 +491,18 @@ def _slice_readers(model, shapes, padded_for):
             reader.replace_input_with(output, sliced)
 
 
+def _is_sliced_alike(operand, node, slice_args):
+    """Whether ``operand`` is a slice by ``slice_args`` of a tensor that is as
+    long as ``node`` along the sliced dim."""
+    if (
+        operand.target != torch.ops.aten.slice.Tensor
+        or operand.args[1:] != slice_args
+    ):
+        return False
+    whole, padded, dim = operand.args[0].shape, node.shape, slice_args[0]
+    return len(whole) == len(padded) and whole[dim] == padded[dim]
+
+
 def _crossable(node, user, slice_args):
     """Whether ``user`` can read ``node`` unsliced -- and widen it to, if so.
 
@@ -506,11 +525,7 @@ def _crossable(node, user, slice_args):
 
     if len(user.all_input_nodes) != 1:
         if not all(
-            n == node
-            or (
-                n.target == torch.ops.aten.slice.Tensor
-                and n.args[1:] == slice_args
-            )
+            n == node or _is_sliced_alike(n, node, slice_args)
             for n in user.all_input_nodes
         ):
             return False
@@ -533,10 +548,7 @@ def _padded_inputs(node, dropped, user, slice_args):
     for operand in user.all_input_nodes:
         if operand is node:
             padded[node] = dropped
-        elif (
-            operand.target == torch.ops.aten.slice.Tensor
-            and operand.args[1:] == slice_args
-        ):
+        elif _is_sliced_alike(operand, node, slice_args):
             padded[operand.args[0]] = operand.meta.get(DROPPED_VALUE)
     return padded
 
@@ -589,7 +601,7 @@ def _value_in_dropped(op, padded, slice_args):
     return values.item() if values.numel() == 1 else None
 
 
-def slice_output(model, node, slice_args, dropped):
+def slice_output(model, node, slice_args, dropped, sinks=True):
     """Slice ``node``'s padded output back to its traced extent for each
     reader that needs it: the slice sinks past the readers that keep every
     element to itself (``_crossable``), nearer a pad that may cancel it.
@@ -601,6 +613,7 @@ def slice_output(model, node, slice_args, dropped):
         dropped: The value every element the slice drops holds in
             ``node``'s output, ``None`` when it is not one known value.
             Each crossed reader recomputes it (``_value_in_dropped``).
+        sinks: False leaves the slice right behind ``node``.
     """
     frontier = [(node, dropped)]
 
@@ -609,7 +622,7 @@ def slice_output(model, node, slice_args, dropped):
         needs_slice = []
         for user in list(node.users.keys()):
             padded = _padded_inputs(node, dropped, user, slice_args)
-            if _crossable(node, user, slice_args):
+            if sinks and _crossable(node, user, slice_args):
                 dropped_value = _value_in_dropped(user, padded, slice_args)
                 frontier.append((user, dropped_value))
             else:
@@ -660,10 +673,11 @@ def _key_pad_mask(model, node, rows, keys, pad):
     return mask
 
 
-def _pad_attention_tokens(model, node, multiple, fold_cache):
+def _pad_attention(model, node, multiple, reduction_width, fold_cache):
     """Pad the tokens of attention ``node`` (``scaled_dot_product_attention``
     or ``sdpa_mx``) to a multiple of ``multiple``, the PE array's rows and
-    columns.
+    columns, and what its two GEMMs sum over, the features and the keys, to
+    one of ``reduction_width``, which their unit takes at once.
 
     Its keys always: the scores product emits one output feature per key
     and the context product sums over them; under MX they pad to whole
@@ -672,13 +686,15 @@ def _pad_attention_tokens(model, node, multiple, fold_cache):
     is a whole number of the array's side or the whole query
     (``AttentionSpace.unit``), and the output is sliced back to the real
     rows.  The key and value pad with zeros, the query with zeros too, an
-    MX operand with its scale (``pad_input_node``), and the mask drops the
+    MX operand with its scale (``pad_input_node``).  The mask drops the
     padded keys: an explicit additive mask pads with the lowest value of
     its dtype (the fill ``normalize_attention_operands`` gives a bool
     mask), its padded rows too, which are sliced off, and an attention with
     none gets one that is zero over the real keys and that fill over the
     padded ones.  A causal attention needs none while every real query row
     sits ahead of the first padded key.
+    Padded features add nothing to a score.  Its scale, which the op takes
+    from the features, is written out, and the output is sliced back.
 
     Raises:
         NotImplementedError: A causal attention with more query rows than
@@ -688,9 +704,13 @@ def _pad_attention_tokens(model, node, multiple, fold_cache):
     query, key, value = node.args[:3]
     queries, keys = query.value.shape[-2], key.value.shape[-2]
     block = node.kwargs.get("block_size") or 1
-    key_pad = (-keys) % math.lcm(multiple, block)
+    key_pad = (-keys) % math.lcm(multiple, block, reduction_width)
     query_pad = (-queries) % multiple if queries > multiple else 0
-    if not key_pad and not query_pad:
+    features, outputs = query.value.shape[-1], value.value.shape[-1]
+    feature_pad = 0
+    if reduction_width > 1:
+        feature_pad = (-features) % math.lcm(block, reduction_width)
+    if not key_pad and not query_pad and not feature_pad:
         return
     causal = get_arg_value(node, 5, "is_causal", False)
     if causal and key_pad and queries > keys:
@@ -702,14 +722,16 @@ def _pad_attention_tokens(model, node, multiple, fold_cache):
         )
     logger.info(
         f"Padding the queries of {node} with {query_pad}, its keys with "
-        f"{key_pad}"
+        f"{key_pad}, its features with {feature_pad}"
     )
+    if feature_pad and node.kwargs.get("scale") is None:
+        node.update_kwarg("scale", 1 / math.sqrt(features))
     pads = {key: (1, key_pad), value: (2, key_pad)}
     # A query that is also the key takes the key's rows.
     query_pad = max(pads.get(query, (0, 0))[1], query_pad)
     pads[query] = (0, query_pad)
     for operand, (position, pad) in pads.items():
-        if not pad:
+        if not pad and not feature_pad:
             continue
         # The value's scale holds one row per block of keys, a partial
         # block counting as one; the query's and key's one per row.
@@ -718,14 +740,19 @@ def _pad_attention_tokens(model, node, multiple, fold_cache):
         scale_pad = math.ceil((rows + pad) / per_row) - math.ceil(
             rows / per_row
         )
+        # Along the features it is the other way round.
+        per_feature = 1 if position == 2 else block
+        wider_scale = math.ceil(
+            (features + feature_pad) / per_feature
+        ) - math.ceil(features / per_feature)
         rank = operand.value.dim()
         positions = [p for p in range(3) if node.args[p] is operand]
         pad_input_node(
             model,
             node,
             positions,
-            _end_padding(rank, {-2: pad}),
-            _end_padding(rank, {-2: scale_pad}),
+            _end_padding(rank, {-2: pad, -1: feature_pad}),
+            _end_padding(rank, {-2: scale_pad, -1: wider_scale}),
             fold_cache,
         )
     mask = get_arg_value(node, 3, "attn_mask", None)
@@ -733,6 +760,17 @@ def _pad_attention_tokens(model, node, multiple, fold_cache):
     if isinstance(mask, Node):
         rank = mask.value.dim()
         rows = mask.value.shape[-2]
+        if key_pad and mask.value.shape[-1] < keys:
+            # The padded keys need elements of their own.
+            size = [*mask.value.shape[:-1], keys]
+            with model.graph.inserting_before(node):
+                repeated = model.graph.call_function(
+                    torch.ops.aten.expand.default, (mask, size)
+                )
+            propagate_shape(repeated)
+            repeated.meta["dtype"] = mask.meta.get("dtype")
+            node.replace_input_with(mask, repeated)
+            mask = repeated
         grown = {-1: key_pad, -2: query_pad if rows == queries else 0}
         padded = _insert_pad(model, mask, _end_padding(rank, grown), lowest)
         node.replace_input_with(mask, padded)
@@ -746,33 +784,54 @@ def _pad_attention_tokens(model, node, multiple, fold_cache):
         # A padded query row attends over the keys like a real one: its
         # output rows hold no one known value.
         slice_output(model, node, (node.value.dim() - 2, 0, queries), None)
+    if feature_pad:
+        slice_output(model, node, (node.value.dim() - 1, 0, outputs), 0)
+
+
+def _pad_pool_channels(model, node, vector_lanes, fold_cache):
+    """Pad the channels of pool ``node`` to whole vectors of ``vector_lanes``
+    with zeros, and slice its result back: a fetch reads each pixel as whole
+    vectors.  A window of zeros pools to 0."""
+    channels = node.args[0].shape[-3]
+    padding = (-channels) % vector_lanes
+    if not padding:
+        return
+    logger.info(f"Padding the channels of pool {node} with {padding}")
+    input = node.args[0]
+    rank = len(input.shape)
+    pad = _end_padding(rank, {-3: padding})
+    node.update_arg(0, _insert_pad(model, input, pad, 0, fold_cache))
+    propagate_shape(node)
+    slice_output(model, node, (rank - 3, 0, channels), 0)
 
 
 def pad_matrix_op_dimensions(
     model: GraphModule,
     pe_array_size,
+    vector_lanes,
     reduction_width,
     pads,
     fold_cache: bool = FOLD_PAD_INTO_CACHE,
 ) -> GraphModule:
     """Pad each GEMM's operands so its channels fill the unit it runs on,
-    and each attention's tokens so its products' do
-    (``_pad_attention_tokens``).
+    each attention's tokens and features so its GEMMs' do (``_pad_attention``),
+    and each 2-D pool's channels so its pixels are whole vectors
+    (``_pad_pool_channels``).
 
     Input channels pad to a multiple of the PE array's number of rows, of
     the GEMM's MX block and of the reduction width its unit needs;
     output channels pad to a multiple of the PE array's number of columns,
-    and the output is sliced back to its original channels.  A conv over
-    an image's 3 channels that is not MX keeps them; an MX one pads them
-    to a whole block, as any GEMM does.
+    and the output is sliced back to its original channels, right behind the
+    op if these are less than one vector.
 
     Args:
         model: The graph to transform.
         pe_array_size: The PE array's ``(input, output)`` channel counts.
+        vector_lanes: Lanes the vector unit computes at once.
         reduction_width: The target's ``Backend.reduction_width``: the
             width a GEMM's reduction pads to a multiple of for its unit.
         pads: The target's ``Backend.pads_matrix_op``: whether a matrix
-            op's channels pad at all.
+            op's or pool's channels pad at all.
         fold_cache: Take a pad on a KV-cache write into the buffer.
 
     Returns:
@@ -780,10 +839,16 @@ def pad_matrix_op_dimensions(
     """
     for node in list(model.graph.nodes):
         if node.target in (_SDPA, _SDPA_MX):
-            _pad_attention_tokens(
-                model, node, math.lcm(*pe_array_size), fold_cache
+            _pad_attention(
+                model,
+                node,
+                math.lcm(*pe_array_size),
+                reduction_width(node),
+                fold_cache,
             )
             continue
+        if node.target in _POOLS_2D and pads(node):
+            _pad_pool_channels(model, node, vector_lanes, fold_cache)
         if not is_gemm_op(node) or not pads(node):
             continue
 
@@ -793,15 +858,8 @@ def pad_matrix_op_dimensions(
 
         input, weight = node.args[0], node.args[1]
         ic = input.shape[1] if is_conv else input.shape[-1]
-        oc = weight.shape[-1] if is_mm else weight.shape[0]
-
-        # A non-MX conv over an image's 3 channels keeps them, as the
-        # toolchain's replication of its window takes them.  An MX conv's
-        # scale holds one entry per block of channels, which replication
-        # cannot apply, so its channels pad to whole blocks.
-        is_mx = node.kwargs.get("block_size") is not None
-        if is_conv and ic == IMAGE_CHANNELS and not is_mx:
-            continue
+        # Not the weight's: another GEMM that reads it may have padded it.
+        oc = node.shape[1] if is_conv else node.shape[-1]
 
         # The contraction pads to whole PE rows, whole MX blocks and whole
         # chunks of its unit's reduction width, and its scales to one per
@@ -848,15 +906,18 @@ def pad_matrix_op_dimensions(
                 weight_ic / bs
             )
 
-        if padding_ic or padding_oc:
+        padding_weight_oc = oc + padding_oc - weight.shape[oc_dim]
+        if padding_ic or padding_weight_oc:
             ndim = len(weight.shape)
             pad_input_node(
                 model,
                 node,
                 (1,),
-                _end_padding(ndim, {ic_dim: padding_ic, oc_dim: padding_oc}),
                 _end_padding(
-                    ndim, {ic_dim: padding_ic_scale, oc_dim: padding_oc}
+                    ndim, {ic_dim: padding_ic, oc_dim: padding_weight_oc}
+                ),
+                _end_padding(
+                    ndim, {ic_dim: padding_ic_scale, oc_dim: padding_weight_oc}
                 ),
                 fold_cache,
             )
@@ -871,7 +932,9 @@ def pad_matrix_op_dimensions(
             # The padded output channels read zero weights (and a zero
             # bias), so they hold 0.
             slice_dim = 1 if is_conv else -1
-            slice_output(model, node, (slice_dim, 0, oc), 0)
+            slice_output(
+                model, node, (slice_dim, 0, oc), 0, sinks=oc >= vector_lanes
+            )
 
     model.graph.lint()
     model.graph.eliminate_dead_code()
@@ -1282,11 +1345,29 @@ def _fill_behind(model, value, dim, pad):
     return _computed_fill(model, value, dim, fills)
 
 
+def _has_room_behind(value, dim, pad, fill, on_unit):
+    """Whether the op that always shares the kernel of what makes ``value``, a
+    dequantize, can read ``pad`` more elements of ``fill`` along ``dim``:
+    ``value`` is loaded, or was cropped from a row that holds them."""
+    source = value
+    while is_view(source) or is_data_move(source):
+        if (
+            source.meta.get(DROPPED_VALUE) == fill
+            and source.shape[dim:] == value.shape[dim:]
+            and source.args[1] % len(source.shape) == len(source.shape) + dim
+            and source.args[0].shape[dim] >= value.shape[dim] + pad
+        ):
+            return True
+        source = source.args[0]
+    return not on_unit(source)
+
+
 def _operand_fills(model, op, dim, pad, fill, on_unit):
     """The fill of each operand of ``op`` that follows its row along ``dim``
     from which ``op`` computes ``fill``; ``None`` when no pad may be taken
     above ``op``: the CPU, unlike a unit (``on_unit``), would work on the pad
-    too."""
+    too, and it would part a dequantize from its GEMM (``_has_room_behind``).
+    """
     operands = _row_operands(op, dim, op.shape[dim])
     if not operands or not on_unit(op):
         return None
@@ -1302,7 +1383,13 @@ def _operand_fills(model, op, dim, pad, fill, on_unit):
         choices.append([f for f in tried if finite or not math.isinf(f)])
     for fills in itertools.product(*choices):
         fills = dict(zip(operands, fills))
-        if _computed_fill(model, op, dim, fills) == fill:
+        if _computed_fill(model, op, dim, fills) == fill and (
+            op.target not in CALIBRATED_QDQ_OPS
+            or all(
+                _has_room_behind(n, dim, pad, behind, on_unit)
+                for n, behind in fills.items()
+            )
+        ):
             return fills
     return None
 
@@ -1344,13 +1431,24 @@ def _pad_row(model, value, reader, dim, pad, fill, on_unit):
     that keeps the rows too, so that all who read them padded read one pad, and
     above another pad with ``fill``."""
     if dim == -1 and _keeps_rows(value):
-        padded = _pad_row(model, value.args[0], None, dim, pad, fill, on_unit)
         shape = [*value.shape[:-1], value.shape[-1] + pad]
-        with model.graph.inserting_after(value):
-            return _move(model, torch.ops.aten.reshape.default, padded, shape)
+        if any(user is not reader for user in value.users):
+            # The others keep the view, and with it their rows of its source.
+            with model.graph.inserting_after(value):
+                value = model.graph.node_copy(value)
+            propagate_shape(value)
+        source = value.args[0]
+        padded = _pad_row(model, source, value, dim, pad, fill, on_unit)
+        value.target, value.kwargs = torch.ops.aten.reshape.default, {}
+        value.args = (padded, shape)
+        propagate_shape(value)
+        return value
     if _pads_with(value, fill):
         source, pads = value.args[:2]
-        rows = _pad_row(model, source, value, dim, pad, fill, on_unit)
+        # The old pad goes on reading its own rows if others read it.
+        is_read_elsewhere = any(user is not reader for user in value.users)
+        above = None if is_read_elsewhere else value
+        rows = _pad_row(model, source, above, dim, pad, fill, on_unit)
         with model.graph.inserting_after(value):
             padded = model.graph.call_function(value.target, (rows, pads, fill))
         propagate_shape(padded)
@@ -1371,8 +1469,17 @@ def _pad_row(model, value, reader, dim, pad, fill, on_unit):
         # theirs. A computed value would take a second pass.
         with model.graph.inserting_before(value):
             value = model.graph.node_copy(value)
+        propagate_shape(value)
         others = []
     for operand, operand_fill in fills.items():
+        if operand not in value.all_input_nodes:
+            # Another operand is computed from it, so it is padded already, and
+            # ``value`` reads its row cropped back.
+            operand = next(
+                read
+                for read in value.all_input_nodes
+                if DROPPED_VALUE in read.meta and read.args[0] is operand
+            )
         padded = _pad_row(
             model, operand, value, dim, pad, operand_fill, on_unit
         )
@@ -1465,7 +1572,12 @@ def _operands_along(op, batch):
         serves_all = math.prod(ahead) == 1 and operand.shape[:count] != batch
         if ahead != batch and not serves_all:
             return None
-    return [n for n in operands if math.prod(n.shape) > 1]
+    # One element serves every place, unless it has more dims than are left once
+    # those of the batch are one.
+    left = len(op.shape) - count + 1
+    return [
+        n for n in operands if math.prod(n.shape) > 1 or len(n.shape) > left
+    ]
 
 
 def _short_row_ops(fold, count, lanes, on_unit):

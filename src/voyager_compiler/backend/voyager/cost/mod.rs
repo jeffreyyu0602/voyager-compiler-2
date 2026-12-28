@@ -3,25 +3,30 @@
 //! sends to the scratchpad's banks.
 pub mod attention;
 mod bandwidth;
+mod ends;
+mod matrix_op;
 mod overlap;
 mod placement;
-mod product;
 mod timing;
 mod traffic;
 mod vector;
 mod waits;
 
 use crate::backend::voyager::hardware::{
-    ceil, gcd, host_rate, Hardware, MVM_BUFFERED_BLOCKS, VECTOR_LAUNCH_CYCLES, VECTOR_ROUND_CYCLES,
+    ceil, gcd, host_rate, Hardware, MVM_BUFFERED_BLOCKS, REDUCER_ROUND_CYCLES, VECTOR_LAUNCH_CYCLES,
 };
-use crate::backend::voyager::program::{OpKind, Program};
+use crate::codegen::ir::module::{Module, OpId};
+use crate::codegen::ir::{ops, views};
 use crate::codegen::plan::*;
+use ends::Ends;
+pub use matrix_op::{matrix_op_place, read_of};
+use matrix_op::{MatrixOpTile, Unit};
 use placement::Room;
-use product::{Product, Unit};
 use std::cell::OnceCell;
 use std::ops::Range;
 use timing::Schedule;
 pub use traffic::Traffic;
+pub use vector::is_worth_a_second_trip;
 use vector::Launch;
 
 /// What the price needs of a tile's plan again and again, whatever slots its
@@ -33,7 +38,7 @@ pub struct Layout {
     tails: Vec<i64>,
     /// By pass.
     works: Vec<Work>,
-    product: Option<Product>,
+    matrix_op: Option<MatrixOpTile>,
     /// The buffers that share banks, None without banks.
     groups: Vec<Vec<BufferId>>,
     /// Counted once the first price or shared bank needs them.
@@ -47,11 +52,11 @@ pub struct Layout {
 struct Work {
     launch: Launch,
     /// It holds a matmul or conv, on whatever unit.
-    product: bool,
-    /// The reads that op takes, one bit each, and those it takes through a
-    /// view.
-    product_reads: u32,
-    viewed_reads: u32,
+    matrix_op: bool,
+    /// The reads that op takes, one bit each, and those of them that count as streams of the
+    /// ops behind too.
+    matrix_op_reads: u32,
+    shared_reads: u32,
     /// Ops of its own behind the first.
     follows: bool,
     /// Its end shows on the counter of the matrix units.
@@ -94,7 +99,7 @@ struct Beside {
 #[derive(Clone, Copy)]
 struct Phases<'a> {
     beside: &'a Beside,
-    /// Those of a product on the array under one mapping, which stand for all
+    /// Those of a matrix op on the array under one mapping, which stand for all
     /// its rounds: the fill of its buffers, a block, the stream behind it.
     array: Option<&'a [Phase; 3]>,
 }
@@ -107,32 +112,42 @@ struct ArrayPrice {
 }
 
 impl Work {
-    fn of(plan: &Plan, program: &Program, pass: &Pass) -> Self {
-        let product = product::product_op(program, pass).map(|(at, _)| at);
-        let mut product_reads = 0;
-        let mut viewed_reads = 0;
-        let decoded = product.filter(|_| pass.units.product == Some(ProductUnit::MatrixVector));
+    fn of(plan: &Plan, module: &Module, pass: &Pass) -> Self {
+        let matrix_op = matrix_op::matrix_op_place(module, pass);
+        let mut matrix_op_reads = 0;
+        let mut shared_reads = 0;
+        let decoded =
+            matrix_op.filter(|_| pass.units.matrix_op == Some(MatrixOpUnit::MatrixVector));
         for operand in pass.ops[..decoded.unwrap_or(0)]
             .iter()
             .flat_map(|op| op.operands.iter())
         {
             // The scales its fetch decodes an operand with.
             if let Operand::Read(read) = operand {
-                product_reads |= 1 << read;
+                matrix_op_reads |= 1 << read;
             }
         }
-        for &operand in product.iter().flat_map(|&at| pass.ops[at].operands.iter()) {
-            let read = product::read_of(pass, operand).map_or(0, |read| 1 << read);
-            product_reads |= read;
-            if matches!(operand, Operand::Made { .. }) {
-                viewed_reads |= read;
+        let named = matrix_op.and_then(|at| Some((at, pass.ops[at].what.op()?)));
+        if let Some((at, op)) = named {
+            let has_window = matches!(module.taps(op), Ok(Some(_)));
+            let is_array = pass.units.matrix_op == Some(MatrixOpUnit::Array);
+            let names = module[op].named_values().into_iter().map(|(name, _)| name);
+            for (name, &operand) in names.zip(pass.ops[at].operands.iter()) {
+                let read = matrix_op::read_of(pass, operand).map_or(0, |read| 1 << read);
+                matrix_op_reads |= read;
+                // The array reads its weight, and the image of a conv, while they write: only
+                // so does the placement see that these meet.
+                let is_held = name.starts_with("weight") || has_window && name.starts_with("input");
+                if matches!(operand, Operand::Made { .. }) || is_array && is_held {
+                    shared_reads |= read;
+                }
             }
         }
         let mut work = Self {
-            launch: Launch::of(program, plan, pass),
-            product: product.is_some(),
-            product_reads,
-            viewed_reads,
+            launch: Launch::of(module, plan, pass),
+            matrix_op: matrix_op.is_some(),
+            matrix_op_reads,
+            shared_reads,
             follows: false,
             ends_on_matrix: false,
             host_cycles: None,
@@ -141,14 +156,15 @@ impl Work {
             entries: Few::default(),
         };
         let mut works = pass.ops.iter().enumerate();
-        let last = works.rfind(|(_, op)| !renames(program, &op.what));
+        let last = works.rfind(|(_, op)| !renames(module, &op.what));
         let last = last.map(|(at, _)| at);
-        work.follows = product.is_some() && last != product;
+        work.follows = matrix_op.is_some() && last != matrix_op;
         // The vector unit always finishes what the sparse unit adds to.
-        work.ends_on_matrix = pass.units.product.is_some() && !pass.units.sparse && last == product;
+        work.ends_on_matrix =
+            pass.units.matrix_op.is_some() && !pass.units.sparse && last == matrix_op;
 
         for write in &pass.writes {
-            match quantized_part(program, pass, write.what) {
+            match quantized_part(module, pass, write.what) {
                 Some(QuantizedPart::Codes) => work.output = write.into,
                 Some(QuantizedPart::Scale) => work.scale = Some(write.into),
                 // A quantize has three such results, which the list holds.
@@ -166,9 +182,9 @@ impl Work {
             let rate = |op: &PassOp| match op.what {
                 TileOp::Clone => 0,
                 // An expand that repeats is work, also for a tile of one element.
-                TileOp::Resize(id, _) if program.is_broadcast(id) => host_rate(""),
-                what if renames(program, &what) => 0,
-                TileOp::Op(id) => host_rate(program[id].symbol()),
+                TileOp::Resize(id, _) if module[id].target == ops::EXPAND => host_rate(""),
+                what if renames(module, &what) => 0,
+                TileOp::Op(id) => host_rate(module[id].target.symbol()),
                 _ => host_rate(""),
             };
             work.host_cycles = Some(elements * pass.ops.iter().map(rate).sum::<i64>());
@@ -178,12 +194,16 @@ impl Work {
 }
 
 /// An op of a pass that only names a tile anew.
-fn renames(program: &Program, what: &TileOp) -> bool {
+fn renames(module: &Module, what: &TileOp) -> bool {
     match what {
         TileOp::View(_) | TileOp::Resize(..) | TileOp::Dense(_) => true,
-        TileOp::Op(id) => matches!(program[*id].kind, OpKind::View | OpKind::AsStrided),
+        TileOp::Op(id) => views::is_view(module[*id].target),
         _ => false,
     }
+}
+
+fn is_block_quantize(module: &Module, op: OpId) -> bool {
+    [ops::QUANTIZE_MX, ops::QUANTIZE_MX_OUTLIER].contains(&module[op].target)
 }
 
 enum QuantizedPart {
@@ -193,23 +213,24 @@ enum QuantizedPart {
 }
 
 /// Which result of a block quantize an operand is, under whatever name.
-fn quantized_part(program: &Program, pass: &Pass, mut what: Operand) -> Option<QuantizedPart> {
+fn quantized_part(module: &Module, pass: &Pass, mut what: Operand) -> Option<QuantizedPart> {
     loop {
         let Operand::Made { op, result } = what else {
             return None;
         };
         let op = &pass.ops[usize::from(op)];
-        if renames(program, &op.what) {
+        if renames(module, &op.what) {
             what = *op.operands.first()?;
             continue;
         }
         let (TileOp::Op(id) | TileOp::Pack(id)) = op.what else {
             return None;
         };
-        let OpKind::BlockQuantize { outliers, .. } = &program[id].kind else {
+        if !is_block_quantize(module, id) {
             return None;
-        };
-        return Some(match (outliers.is_some(), result) {
+        }
+        let has_outliers = module[id].target == ops::QUANTIZE_MX_OUTLIER;
+        return Some(match (has_outliers, result) {
             (false, 0) | (true, 3) => QuantizedPart::Scale,
             (false, _) | (true, 4) => QuantizedPart::Codes,
             (true, _) => QuantizedPart::Entries,
@@ -217,29 +238,27 @@ fn quantized_part(program: &Program, pass: &Pass, mut what: Operand) -> Option<Q
     }
 }
 
-/// The tiles a pass reads besides its product's operands.
-fn reads_beside<'a>(
-    pass: &'a Pass,
-    work: &Work,
-) -> impl Iterator<Item = (BufferId, Option<&'a Window>)> {
-    let taken = work.product_reads;
+/// The tiles a pass reads besides its matrix op's operands.
+fn reads_beside<'a>(pass: &'a Pass, work: &Work) -> impl Iterator<Item = (BufferId, &'a Read)> {
+    let taken = work.matrix_op_reads;
     let reads = pass.reads.iter().enumerate();
     reads
         .filter(move |(i, _)| taken >> i & 1 == 0)
-        .filter_map(|(_, read)| match &read.held {
-            Held::Tile(buffer, part) => Some((*buffer, part.as_ref())),
+        .filter_map(|(_, read)| match read.held {
+            Held::Tile(buffer, _) => Some((buffer, read)),
             Held::Input(_) => None,
         })
 }
 
-/// The kernel inputs that the ops behind a product on the array count as their
-/// streams: those they read, and an operand the array takes through a view.
+/// The kernel inputs that the ops behind a matrix op on the array count as their
+/// streams: those they read, the weight, a conv's image, and an operand the array takes
+/// through a view.
 fn streams_beside<'a>(
     plan: &'a Plan,
     pass: &'a Pass,
     work: &Work,
 ) -> impl Iterator<Item = BufferId> + 'a {
-    let taken = work.product_reads & !work.viewed_reads;
+    let taken = work.matrix_op_reads & !work.shared_reads;
     let pointers = plan.sparse.map(|sparse| sparse.pointers);
     let reads = pass.reads.iter().enumerate();
     reads.filter_map(move |(i, read)| match &read.held {
@@ -290,19 +309,18 @@ impl Beside {
         for &id in &plan.order {
             let work = &layout.works[id];
             let start = list.len();
-            match layout.product.as_ref().filter(|_| work.product) {
-                Some(product) => match product.unit {
+            match layout.matrix_op.as_ref().filter(|_| work.matrix_op) {
+                Some(matrix_op) => match matrix_op.unit {
                     Unit::Array => {
                         of_pass[id] = None;
                         continue;
                     }
-                    Unit::Image => list.push(product::image(plan, id, product, h)),
-                    Unit::Vector => list.push(product::dot(plan, layout, id, product, h)),
+                    Unit::Image => list.push(matrix_op::image(plan, id, matrix_op, h)),
                     Unit::MatrixVector => {
-                        list.push(product::dot(plan, layout, id, product, h));
-                        // The placement considers only the dot products. The
+                        list.push(matrix_op::dot(plan, id, matrix_op, h));
+                        // The placement considers only the GEMMs of the vector unit. The
                         // stream behind them still takes its time.
-                        let stream = vector::stream(plan, layout, id, product, h);
+                        let stream = vector::stream(plan, layout, id, matrix_op, h);
                         list.push(Phase { runs: 0, ..stream });
                     }
                 },
@@ -328,8 +346,8 @@ impl<'a> Phases<'a> {
     }
 }
 
-// One slot per allocated buffer. A group may span several banks, and
-// independent streams can share the part of a bank where their slots meet.
+/// One slot per allocated buffer. A group may span several banks, and
+/// independent streams can share the part of a bank where their slots meet.
 fn peaks(phase: &Phase, plan: &Plan, layout: &Layout, bank: i64) -> [f64; 2] {
     // Average the two slot layouts. Shallow members stay in region zero
     // when their double-buffered neighbours advance to the second region.
@@ -360,11 +378,28 @@ fn peaks(phase: &Phase, plan: &Plan, layout: &Layout, bank: i64) -> [f64; 2] {
     [first, second]
 }
 
+/// How many tiles a pass reads or writes at an address that the CPU computes on each step.
+fn moving(plan: &Plan, pass: &Pass) -> i64 {
+    let reads = pass.reads.iter().filter_map(|read| match &read.held {
+        Held::Tile(buffer, part) => Some((*buffer, part.as_ref())),
+        Held::Input(_) => None,
+    });
+    let writes = pass
+        .writes
+        .iter()
+        .map(|write| (write.into, write.part.as_ref()));
+    let moves = |(buffer, part): &(BufferId, Option<&Window>)| {
+        let mut starts = part.iter().flat_map(|part| part.start.iter());
+        plan.buffers[*buffer].slots > 1 || starts.any(|start| start.moves.is_some())
+    };
+    reads.chain(writes).filter(moves).count() as i64
+}
+
 /// The cycles the busiest of the array, the vector unit and the host works.
 fn busiest(plan: &Plan, works: &[Work], prices: &[Price]) -> i64 {
     let [mut array, mut vector, mut host] = [0; 3];
     for (pass, (work, price)) in plan.passes.iter().zip(works.iter().zip(prices)) {
-        let engine = match (work.host_cycles, pass.units.product) {
+        let engine = match (work.host_cycles, pass.units.matrix_op) {
             (Some(_), _) => &mut host,
             (_, Some(_)) => &mut array,
             _ => &mut vector,
@@ -375,19 +410,18 @@ fn busiest(plan: &Plan, works: &[Work], prices: &[Price]) -> i64 {
 }
 
 impl Layout {
-    pub fn new(plan: &Plan, program: &Program, h: &Hardware) -> Self {
-        let size =
-            |buffer: &Buffer| h.allocation(buffer.elements(), i64::from(buffer.stored_as.bits));
+    pub fn new(plan: &Plan, module: &Module, h: &Hardware) -> Self {
+        let size = |buffer: &Buffer| h.allocation(buffer.room(), i64::from(buffer.stored_as.bits));
         let sizes: Vec<_> = plan.buffers.iter().map(size).collect();
         let works: Vec<_> = plan
             .passes
             .iter()
-            .map(|pass| Work::of(plan, program, pass))
+            .map(|pass| Work::of(plan, module, pass))
             .collect();
-        let rounds = plan.order.iter().copied().filter(|&id| works[id].product);
+        let rounds = plan.order.iter().copied().filter(|&id| works[id].matrix_op);
         Self {
             tails: placement::read_tails(plan, h, &sizes),
-            product: Product::of(plan, program, &rounds.collect::<Vec<_>>()),
+            matrix_op: MatrixOpTile::of(plan, module, &rounds.collect::<Vec<_>>()),
             sizes,
             works,
             groups: vec![],
@@ -402,38 +436,30 @@ impl Layout {
 
     /// The fewest cycles the array works, as far as they are quickly known.
     pub fn least(&self, plan: &Plan, h: &Hardware) -> i64 {
-        let product = self.product.as_ref().filter(|p| p.unit == Unit::Array);
-        product.map_or(0, |product| product.least(plan, h))
-    }
-
-    /// The fewest cycles it works with these phases, whatever shares banks.
-    pub fn array_works(&self, [fill, block, _]: &[Phase; 3], h: &Hardware) -> i64 {
-        let product = self.product.as_ref();
-        product.map_or(0, |product| product.array_works(fill.floor, block.floor, h))
+        let matrix_op = self.matrix_op.as_ref().filter(|p| p.unit == Unit::Array);
+        matrix_op.map_or(0, |matrix_op| matrix_op.least(plan, h))
     }
 
     /// What the array asks of the banks under the mapping the layout has.
     pub fn array_phases(&self, plan: &Plan, h: &Hardware) -> Option<[Phase; 3]> {
-        let product = self.product.as_ref().filter(|p| p.unit == Unit::Array)?;
-        Some(product::matrix_phases(plan, self, product, h, false))
+        let matrix_op = self.matrix_op.as_ref().filter(|p| p.unit == Unit::Array)?;
+        Some(matrix_op::matrix_phases(plan, self, matrix_op, h, false))
     }
 
-    /// Takes another mapping of the array's loops for the product.
+    /// Takes another mapping of the array's loops for the matrix op.
     pub fn map(&mut self, mapping: &Mapping) {
-        let Some(product) = &mut self.product else {
+        let Some(matrix_op) = &mut self.matrix_op else {
             return;
         };
         // The order of the blocks does not decide what shares banks.
-        if product.map(mapping) {
+        if matrix_op.map(mapping) {
             self.placing.take();
         }
     }
-    /// The rows of inputs the array takes over all steps; None when the
-    /// product runs elsewhere.
-    pub fn fed(&self, h: &Hardware) -> Option<i64> {
-        let product = self.product.as_ref().filter(|p| p.unit == Unit::Array)?;
-        let tile: i64 = product.tile(h.array).iter().product();
-        Some(product.runs * tile * product.taps())
+
+    /// The bytes of one slot of a buffer.
+    pub fn size(&self, buffer: BufferId) -> i64 {
+        self.sizes[buffer]
     }
 
     /// Whether the buffers may fit with the slots they have now.
@@ -448,9 +474,9 @@ impl Layout {
         self.groups.clear();
         let slots = plan.buffers.iter().map(|buffer| buffer.slots);
         let phases = || {
-            let product = self.product.as_ref().filter(|p| p.unit == Unit::Array);
-            let array = product.map(|product| {
-                let phases = || product::matrix_phases(plan, self, product, h, true);
+            let matrix_op = self.matrix_op.as_ref().filter(|p| p.unit == Unit::Array);
+            let array = matrix_op.map(|matrix_op| {
+                let phases = || matrix_op::matrix_phases(plan, self, matrix_op, h, true);
                 self.placing.get_or_init(phases)
             });
             let beside = &self.beside(plan, h).list;
@@ -467,6 +493,100 @@ impl Layout {
         true
     }
 
+    /// Whether a plan can take no more cycles than the limit, before its buffers have
+    /// banks: as if none shared one.
+    pub fn may_win(
+        &mut self,
+        plan: &Plan,
+        h: &Hardware,
+        traffic: &Traffic,
+        array: Option<&[Phase; 3]>,
+        limit: i64,
+    ) -> bool {
+        self.groups.clear();
+        let phases = Phases {
+            beside: self.beside(plan, h),
+            array,
+        };
+        let prices = self.prices(plan, h, traffic, phases, &|phase| phase.floor, limit);
+        prices.is_some()
+    }
+
+    fn prices(
+        &self,
+        plan: &Plan,
+        h: &Hardware,
+        traffic: &Traffic,
+        phases: Phases<'_>,
+        cycles: &impl Fn(&Phase) -> f64,
+        limit: i64,
+    ) -> Option<(Option<ArrayPrice>, Vec<Price>)> {
+        // Each engine works on one thing at a time, the DMA too.
+        if traffic.cycles > limit {
+            return None;
+        }
+        let mut array = None;
+        if let (Some(matrix_op), Some(of_array)) = (&self.matrix_op, phases.array) {
+            let Some(price) = self.array_price(plan, h, matrix_op, of_array, cycles, limit) else {
+                return None;
+            };
+            array = Some(price);
+        }
+        let units = || plan.passes.iter().map(|pass| pass.units);
+        let rides = units().any(|units| units.matrix_op.is_some() && units.vector);
+        let mut prices = vec![Price::default(); plan.passes.len()];
+        for (id, price) in prices.iter_mut().enumerate() {
+            let units = plan.passes[id].units;
+            let own = phases.of_pass(id);
+            *price = match (&array, &self.matrix_op) {
+                (Some((_, price)), _) if self.works[id].matrix_op => {
+                    let launch = i64::from(units.vector) * VECTOR_LAUNCH_CYCLES;
+                    Price {
+                        riding: if rides { price.riding + launch } else { 0 },
+                        ..*price
+                    }
+                }
+                (None, Some(matrix_op))
+                    if self.works[id].matrix_op && matrix_op.unit == Unit::Image =>
+                {
+                    self.image_price(plan, id, matrix_op, cycles(&own[0]), h)
+                }
+                (None, Some(matrix_op)) if units.matrix_op == Some(MatrixOpUnit::MatrixVector) => {
+                    // It streams output blocks to the vector unit.
+                    Price {
+                        span: cycles(&own[0]).ceil() as i64 + VECTOR_LAUNCH_CYCLES,
+                        riding: cycles(&own[1]).ceil() as i64,
+                        steps: ceil(matrix_op.columns, h.array[0]),
+                        lead_steps: MVM_BUFFERED_BLOCKS,
+                        first_row_steps: 1,
+                        ..Price::default()
+                    }
+                }
+                _ => self.vector_price(id, &plan.passes[id], own.iter().map(cycles), h),
+            };
+            price.engine = match units.matrix_op {
+                None => Engine::None,
+                Some(MatrixOpUnit::Array) => Engine::Array,
+                Some(MatrixOpUnit::MatrixVector) => Engine::MatrixVector,
+            };
+            price.vector = units.vector;
+            price.moving = moving(plan, &plan.passes[id]);
+        }
+        if busiest(plan, &self.works, &prices) > limit {
+            return None;
+        }
+        let ends = Ends {
+            plan,
+            traffic,
+            works: &self.works,
+            prices: &prices,
+        };
+        if ends.least() > limit {
+            return None;
+        }
+        Some((array.map(|(price, _)| price), prices))
+    }
+
     /// Prices a placed plan and writes the cost into it. False once it is known
     /// to take more cycles than the limit.
     pub fn price(
@@ -478,10 +598,6 @@ impl Layout {
         array: Option<&[Phase; 3]>,
         limit: i64,
     ) -> bool {
-        // Each engine works on one thing at a time, the DMA too.
-        if traffic.cycles > limit {
-            return false;
-        }
         let phases = Phases {
             beside: self.beside(plan, h),
             array,
@@ -491,53 +607,10 @@ impl Layout {
             let [first, second] = peaks(phase, plan, self, bank);
             (first + second) * 0.5
         };
-        let mut array = None;
-        if let (Some(product), Some(of_array)) = (&self.product, phases.array) {
-            let Some(price) = self.array_price(plan, h, product, of_array, &cycles, limit) else {
-                return false;
-            };
-            array = Some(price);
-        }
-        let units = || plan.passes.iter().map(|pass| pass.units);
-        let rides = units().any(|units| units.product.is_some() && units.vector);
-        let mut prices = vec![Price::default(); plan.passes.len()];
-        for (id, price) in prices.iter_mut().enumerate() {
-            let units = plan.passes[id].units;
-            let own = phases.of_pass(id);
-            *price = match (&array, &self.product) {
-                (Some((_, price)), _) if self.works[id].product => {
-                    let launch = i64::from(units.vector) * VECTOR_LAUNCH_CYCLES;
-                    Price {
-                        riding: if rides { price.riding + launch } else { 0 },
-                        ..*price
-                    }
-                }
-                (None, Some(product)) if self.works[id].product && product.unit == Unit::Image => {
-                    self.image_price(plan, id, product, cycles(&own[0]), h)
-                }
-                (None, Some(product)) if units.product == Some(ProductUnit::MatrixVector) => {
-                    // It streams output blocks to the vector unit.
-                    Price {
-                        span: cycles(&own[0]).ceil() as i64 + VECTOR_LAUNCH_CYCLES,
-                        riding: cycles(&own[1]).ceil() as i64,
-                        steps: ceil(product.columns, h.array[0]),
-                        lead_steps: MVM_BUFFERED_BLOCKS,
-                        first_row_steps: 1,
-                        ..Price::default()
-                    }
-                }
-                _ => self.vector_price(id, own.iter().map(&cycles), h),
-            };
-            price.engine = match units.product {
-                None => Engine::None,
-                Some(ProductUnit::Array) => Engine::Array,
-                Some(ProductUnit::MatrixVector) => Engine::MatrixVector,
-            };
-            price.vector = units.vector;
-        }
-        if busiest(plan, &self.works, &prices) > limit {
+        let known = self.prices(plan, h, traffic, phases, &cycles, limit);
+        let Some((mut array, mut prices)) = known else {
             return false;
-        }
+        };
         // Another order of the blocks often changes no price.
         let (least, last) = &timed.last;
         if *least > limit && *last == prices {
@@ -552,8 +625,15 @@ impl Layout {
         let mut latency = timing::latency(plan, schedule, &prices, traffic.cycles, limit, trace);
         timed.last = (latency.min(limit.saturating_add(1)), prices.clone());
         if latency <= limit && !windows.is_empty() {
-            let array = array.as_mut().map(|(price, _)| price);
-            if overlap::charge(plan, self, phases, bank, &windows, array, &mut prices) {
+            if overlap::charge(
+                plan,
+                self,
+                phases,
+                bank,
+                &windows,
+                array.as_mut(),
+                &mut prices,
+            ) {
                 latency = timing::latency(plan, schedule, &prices, traffic.cycles, limit, None);
             }
         }
@@ -570,41 +650,41 @@ impl Layout {
         true
     }
 
-    /// The price all rounds of a product on the array share.
+    /// The price all rounds of a matrix op on the array share.
     fn array_price(
         &self,
         plan: &Plan,
         h: &Hardware,
-        product: &Product,
+        matrix_op: &MatrixOpTile,
         phases: &[Phase; 3],
         cycles: &impl Fn(&Phase) -> f64,
         limit: i64,
     ) -> Option<(ArrayPrice, Price)> {
         let [cold, body, stream] = phases;
-        let first = product.ends[0];
-        let [m, n, k] = product.tile(h.array);
-        let [x, c, _] = product.blocked();
+        let first = matrix_op.ends[0];
+        let [m, n, k] = matrix_op.tile(h.array);
+        let [x, c, _] = matrix_op.blocked();
         let fill = cycles(cold);
-        let prices = product::block_prices(plan, self, product, body, h.bank_bytes);
+        let prices = matrix_op::block_prices(plan, self, matrix_op, body, h.bank_bytes);
         let block = (prices[0] + prices[1]) * 0.5;
-        if product.array_works(fill, block, h) > limit {
+        if matrix_op.array_works(fill, block, h) > limit {
             return None;
         }
         let skew = h.skew();
-        let blocks = product.blocks(h.array) as f64;
-        let stall = product::tail_stall(plan, self, product, h, phases, prices);
+        let blocks = matrix_op.blocks(h.array) as f64;
+        let stall = matrix_op::tail_stall(plan, self, matrix_op, h, phases, prices);
         let steady = block * blocks + stall;
-        let port = h.port(product.input_bits(plan));
-        let (beats, parked) = product::tail_beats(plan, self, first, Some(product), h, port);
+        let port = h.port(matrix_op.input_bits(plan));
+        let (beats, parked) = matrix_op::tail_beats(plan, self, first, Some(matrix_op), h, port);
         let ride = cycles(stream);
-        let riding = (ride > 0. && !product.staged(plan, self, first)).then_some(ride);
+        let riding = (ride > 0. && !matrix_op.staged(plan, self, first)).then_some(ride);
         let drain = if parked {
             (x * c) as f64 * riding.map_or(beats as f64, |v| v / (m * n) as f64)
         } else {
             0.
         };
-        let block_rows = product.rows_held(h);
-        let k = k * product.taps();
+        let block_rows = matrix_op.rows_held(h);
+        let k = k * matrix_op.taps();
         let price = Price {
             spmm: plan.sparse.is_some(),
             fill: fill.ceil() as i64,
@@ -630,21 +710,21 @@ impl Layout {
         &self,
         plan: &Plan,
         pass: PassId,
-        product: &Product,
+        matrix_op: &MatrixOpTile,
         cycles: f64,
         h: &Hardware,
     ) -> Price {
         let [ic, oc] = h.array;
         let vector = plan.passes[pass].units.vector;
-        let rows = product.rows * ceil(product.columns, oc);
-        let iterations = ceil(product.summed() * product.taps(), ic);
+        let rows = matrix_op.rows * ceil(matrix_op.columns, oc);
+        let iterations = ceil(matrix_op.summed() * matrix_op.taps(), ic);
         let block = if h.accum_rows > 0 {
             rows.min(h.accum_rows)
         } else {
             rows
         };
         let riding = if vector {
-            product::riding_cycles(plan, self, pass, h, product.rows * product.columns)
+            matrix_op::riding_cycles(plan, self, pass, h, matrix_op.rows * matrix_op.columns)
         } else {
             0
         };
@@ -657,16 +737,16 @@ impl Layout {
             riding: riding + i64::from(vector) * VECTOR_LAUNCH_CYCLES,
             ..Price::default()
         };
-        if product.stem() {
+        if matrix_op.stem() {
             // Replication fills the first weight tile, then pushes it
             // through the array. The last 16x16 output tile drains once.
-            let port = h.port(product.input_bits(plan));
+            let port = h.port(matrix_op.input_bits(plan));
             // Wider arrays shrink the outer feature loop before the
             // two inner passes, so an odd number of passes leaves one.
-            let inner = gcd(product.columns / oc, 2);
-            price.fill = product.filter_fetches(plan, inner, oc, port) + ic;
+            let inner = gcd(matrix_op.columns / oc, 2);
+            price.fill = matrix_op.filter_fetches(plan, inner, oc, port) + ic;
             price.skew = h.skew();
-            let (beats, parked) = product::tail_beats(plan, self, pass, None, h, port);
+            let (beats, parked) = matrix_op::tail_beats(plan, self, pass, None, h, port);
             let drain = if parked {
                 price.first_row_steps += block;
                 let pace = if vector {
@@ -687,27 +767,32 @@ impl Layout {
     fn vector_price(
         &self,
         pass: PassId,
+        run: &Pass,
         launches: impl ExactSizeIterator<Item = f64>,
         h: &Hardware,
     ) -> Price {
         let mut elapsed = 0.;
         let mut runs = Runs::default();
         for cycles in launches {
-            let cycles = cycles + VECTOR_LAUNCH_CYCLES as f64;
+            let cycles = cycles + vector::pass_cycles(run) as f64;
             elapsed += cycles;
             // It has room for the longest op, a layer norm.
             let _ = runs.push(cycles.ceil() as i64);
         }
-        // Beside a product it is one run, which starts with the product.
-        if self.works[pass].product || runs.len() == 1 {
+        // Beside a matrix op it is one run, which starts with the matrix op.
+        if self.works[pass].matrix_op || runs.len() == 1 {
             runs = Runs::default();
         }
         // A bias, like a fused epilogue, sends the reduced outputs back
         // through the vector pipeline once per lane group.
-        if let Some(product) = self.product.as_ref().filter(|_| self.works[pass].product) {
-            if product.biased || self.works[pass].follows {
-                let groups = ceil(product.columns, h.lanes);
-                elapsed += ((groups - 1) * VECTOR_ROUND_CYCLES) as f64;
+        if let Some(matrix_op) = self
+            .matrix_op
+            .as_ref()
+            .filter(|_| self.works[pass].matrix_op)
+        {
+            if matrix_op.biased || self.works[pass].follows {
+                let groups = ceil(matrix_op.columns, h.lanes);
+                elapsed += ((groups - 1) * REDUCER_ROUND_CYCLES) as f64;
             }
         }
         Price {

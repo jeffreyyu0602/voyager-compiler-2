@@ -1,6 +1,7 @@
 //! Writes a module as the messages of `voyager_ir.proto`: for each operation that
 //! does something, one message.
-use super::accesses::{is_behind_ordered, only_names, VECTOR};
+use super::accesses::{only_names, VECTOR};
+use super::hardware::ceil;
 use super::protobuf::pb::{
     argument::ArgType as A, operation::OpType, output::ResultType as Out, scalar_value::Value as V,
     Memory as Place, *,
@@ -173,14 +174,14 @@ impl Emitter<'_> {
 
     fn dispatch(&self, op: &Op) -> Result<Operation> {
         let mut calls = vec![];
-        let mut product = 0;
+        let mut matrix_op = 0;
         for &inner in &self.module[op.regions[0]].operations {
             let inner = &self.module[inner];
             if inner.target == ops::YIELD || only_names(self.module, inner)? {
                 continue;
             }
-            if ops::PRODUCTS.contains(&inner.target) {
-                product = calls.len();
+            if inner.target.is_matrix() {
+                matrix_op = calls.len();
             }
             calls.push(self.call(inner, "call_function")?);
         }
@@ -190,7 +191,7 @@ impl Emitter<'_> {
         let name = last.name.clone();
         for (argument, buffer) in op.arg::<Vec<(&str, ValueId)>>("scratch")? {
             let buffer = self.reference(buffer)?.into();
-            calls[product].kwargs.insert(argument.into(), buffer);
+            calls[matrix_op].kwargs.insert(argument.into(), buffer);
         }
         let kind = match <[PrimOp; 1]>::try_from(calls) {
             Ok([call]) => OpType::Prim(call),
@@ -431,7 +432,7 @@ impl Emitter<'_> {
         let number = match self.module.parameters()[path].contents? {
             Contents::Fill(number) => number,
             Contents::CountsFrom(first) => first as f64,
-            Contents::CausalMask { .. } => return None,
+            Contents::ZeroAt(_) | Contents::Finite | Contents::CausalMask { .. } => return None,
         };
         let number = match self.scalar_type(value) {
             SCALAR_FLOAT => V::FloatValue(number),
@@ -531,17 +532,19 @@ impl Emitter<'_> {
         if at.is_none() && *space != Space::Immediate {
             return fail(format!("%{} has no address", value.name));
         }
+        let level = match space {
+            Space::Immediate => 0,
+            Space::Register => 1,
+            Space::Scratchpad => 3,
+            Space::Dram => 4,
+            Space::Own(name) => return fail(format!("Voyager has no {name}")),
+        };
         Ok(TensorBox {
             node: self.name(buffer),
             dtype: dtype.0.clone(),
             shape: shape[usize::from(slots > 0)..].to_vec(),
             memory: Some(Place {
-                level: match space {
-                    Space::Immediate => 0,
-                    Space::Register => 1,
-                    Space::Scratchpad => 3,
-                    Space::Dram => 4,
-                },
+                level,
                 partition: 0,
                 address: at.map_or(0, |at| at.start as u64),
             }),
@@ -574,16 +577,7 @@ impl Emitter<'_> {
             }
             ops::SLICE | ops::SELECT_INT if is_tile => self.slice(op)?,
             ops::EXPAND if is_tile && !only_names(module, op)? => self.repeated(op)?,
-            // One stored in another order is named as it is stored.
-            ops::PERMUTE if is_tile => return self.reference(op.arg("self")?),
-            _ if only_names(module, op)? => {
-                let part = self.reference(op.all_input_values()[0])?;
-                // Dims are shown as they are stored.
-                if op.target == ops::PERMUTE && !is_behind_ordered(module, op) {
-                    return Ok(part);
-                }
-                part
-            }
+            _ if only_names(module, op)? => self.reference(op.all_input_values()[0])?,
             _ if is_tile => {
                 return fail(format!("{} of a buffer is not written yet", op.target));
             }
@@ -779,18 +773,26 @@ fn compose(
             let start =
                 t.offsets[a].number().ok_or(err)? * extent[a + 1..i].iter().product::<i64>();
             let inside = shape[c + 1..j].iter().product::<i64>();
-            if inside == 0 || span % inside != 0 || start % inside != 0 {
+            // The buffer can end inside the last row of all.
+            let is_outermost = extent[banks..a.max(banks)].iter().all(|&size| size == 1);
+            if inside == 0 || span % inside != 0 && !is_outermost {
                 return Err(err.into());
             }
             dims.push((
-                span / inside,
+                ceil(span, inside),
                 ScalarValue::index(start / inside),
                 shape[c],
                 1,
                 Some(c),
             ));
+            // One that starts inside a row takes each row from there on: it goes past the
+            // end of the dim, into the next row.
+            let (mut row, mut rest) = (inside, start % inside);
             for (k, &extent) in shape.iter().enumerate().take(j).skip(c + 1) {
-                dims.push((extent, ScalarValue::index(0), extent, 1, Some(k)))
+                row /= extent;
+                let own = ScalarValue::index(rest / row);
+                rest %= row;
+                dims.push((extent, own, extent, 1, Some(k)))
             }
         }
     }

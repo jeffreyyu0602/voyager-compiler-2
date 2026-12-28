@@ -26,7 +26,6 @@ from voyager_compiler import (
     add_quantization_args,
     get_default_quantizer,
 )
-from voyager_compiler.backend.trainium import LAYOUT
 from voyager_compiler.codegen.bufferize import (
     BEYOND_LIMIT,
     findings,
@@ -221,8 +220,7 @@ def make_parser():
 
 
 def parse_args(argv):
-    """Parse ``argv`` with the named family's options added; on a Trainium
-    target the layouts default to Trainium's (``LAYOUT``).
+    """Parse ``argv`` with the named family's options added.
 
     Returns:
         ``(args, family class)``.
@@ -231,8 +229,6 @@ def parse_args(argv):
     known, _ = parser.parse_known_args(argv)
     family = family_class(known.model)
     family.add_args(parser)
-    if known.target in TRAINIUM_TARGETS:
-        parser.set_defaults(**LAYOUT)
     args = parser.parse_args(argv)
     family.check_args(args, parser)
     training = args.stage == "training"
@@ -352,9 +348,9 @@ def show_transform(reference, transformed, gradings):
 
 
 def check_kernels(kernels):
-    """Print the kernel check of each program: a count of the compiled
-    kernels' results (``KernelValues.grades``) and of the values kernel
-    fusion made (``KernelValues.group_grades``), each finding
+    """Print the kernel check of each program: a count of the kernels that
+    were checked, of their results (``KernelValues.grades``) and of the
+    values kernel fusion made (``KernelValues.group_grades``), each finding
     (``findings``), the kernel result with the largest score
     (``Grade.score``), and each output of the grouped graph against the
     graph's before fusion, as information (``KernelValues.output_grades``).
@@ -370,9 +366,11 @@ def check_kernels(kernels):
         found = findings(check)
         count += len(found)
         failing = sum(1 for *_, g in check.grades if not g.passed)
+        checked = len({kernel for kernel, *_ in check.grades})
         print(
-            f"{'WARN' if failing else 'PASS'} {name}: {len(check.grades)} "
-            f"kernel results, {failing} failing"
+            f"{'WARN' if failing or check.unchecked else 'PASS'} {name}: "
+            f"{checked} of {checked + len(check.unchecked)} kernels checked, "
+            f"{len(check.grades)} results, {failing} failing"
         )
         failing = sum(1 for *_, g in check.group_grades if not g.passed)
         print(

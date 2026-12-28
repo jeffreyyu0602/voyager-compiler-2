@@ -1,7 +1,7 @@
 //! A pass of a plan as one `voyager.dispatch`: the model's ops on tiles.
 use super::create::{ints, values};
 use super::kernel::{sizes, At, Nest};
-use super::{tile_and_grid, Dtypes, Hooks, Metadata, Run, TAKE_ANY_ORDER};
+use super::{tile_and_grid, Dtypes, Lowering, Metadata, Run};
 use crate::codegen::ir::module::{fail, Arg, Dtype, Module, OpId, Result, Space, Type, ValueId};
 use crate::codegen::ir::ops::{self, Target};
 use crate::codegen::ir::views;
@@ -14,20 +14,9 @@ use std::collections::HashMap;
 /// The floats of PyTorch, the wider ones last.
 const FLOATS: [&str; 4] = ["bfloat16", "float16", "float32", "float64"];
 
-/// Ops whose result has another dtype than their operands.
-const PRODUCTS: [Target; 6] = [
-    ops::LINEAR,
-    ops::MATMUL,
-    ops::CONV2D,
-    ops::LINEAR_MX,
-    ops::MATMUL_MX,
-    ops::CONV2D_MX,
-];
-
 /// How a dispatch runs.
 pub struct Dispatch<'a> {
-    pub hooks: &'a Hooks,
-    pub units: Units,
+    pub lowering: &'a dyn Lowering,
     pub mapping: Option<&'a Mapping>,
     /// The tiles its units use themselves, by the name they have for them.
     pub scratch: Vec<(&'static str, ValueId)>,
@@ -46,57 +35,88 @@ impl Dispatch<'_> {
         outs: &[ValueId],
         body: impl FnOnce(&mut Module, &mut Metadata, &HashMap<ValueId, Arg>) -> Result<Vec<Arg>>,
     ) -> Result<()> {
-        let ins: IndexSet<_> = reads.into_iter().collect();
-        let given = ins
-            .iter()
-            .map(|&v| (m[v].name.clone(), m[v].typ.as_tensor()));
-        let given: Vec<_> = given.collect();
-        let given = given.iter().map(|(name, typ)| (&**name, typ.clone()));
-        let region = m.fill(given.collect(), |m, tensors| {
-            let mut found = HashMap::new();
-            for (&buffer, &tensor) in ins.iter().zip(tensors) {
-                let keeps = held(m, &metadata.dtypes, buffer);
-                note(m, &mut metadata.dtypes, tensor, &keeps);
-                found.insert(buffer, Arg::Value(tensor));
-            }
-            let given = body(m, metadata, &found)?;
-            m.end(ops::YIELD, given)
-        })?;
-        let mut kwargs = IndexMap::new();
-        if let Some(mapping) = self.mapping {
-            kwargs.insert("mapping".into(), (self.hooks.mapping)(mapping));
-        }
-        if !self.scratch.is_empty() {
-            let scratch = self.scratch.into_iter();
-            let scratch =
-                scratch.map(|(name, v)| Arg::List(vec![Arg::Str(name.into()), Arg::Value(v)]));
-            kwargs.insert("scratch".into(), Arg::List(scratch.collect()));
-        }
-        let args = vec![values(&ins), values(outs)];
-        let made = m.create_node(
-            ops::DISPATCH,
-            args,
-            kwargs,
-            vec![region],
-            vec![],
-            "dispatch",
-        )?;
-        metadata.units.insert(m[made].name.clone(), self.units);
+        let mapping = self.mapping.map(|mapping| self.lowering.mapping(mapping));
+        let made = dispatch(m, metadata, reads, outs, mapping, &self.scratch, body)?;
         metadata.runs.insert(m[made].name.clone(), self.run);
         Ok(())
     }
 }
 
+/// Writes a `voyager.dispatch`. `scratch`: the tiles that its units use themselves, by the
+/// name they have for them. `body` is given the tensor of each buffer it `reads`, and gives
+/// what goes into `outs`.
+pub fn dispatch(
+    m: &mut Module,
+    metadata: &mut Metadata,
+    reads: Vec<ValueId>,
+    outs: &[ValueId],
+    mapping: Option<Arg>,
+    scratch: &[(&'static str, ValueId)],
+    body: impl FnOnce(&mut Module, &mut Metadata, &HashMap<ValueId, Arg>) -> Result<Vec<Arg>>,
+) -> Result<OpId> {
+    let ins: IndexSet<_> = reads.into_iter().collect();
+    let given = ins
+        .iter()
+        .map(|&v| (m[v].name.clone(), m[v].typ.as_tensor()));
+    let given: Vec<_> = given.collect();
+    let given = given.iter().map(|(name, typ)| (&**name, typ.clone()));
+    let region = m.fill(given.collect(), |m, tensors| {
+        let mut found = HashMap::new();
+        for (&buffer, &tensor) in ins.iter().zip(tensors) {
+            let keeps = held(m, &metadata.dtypes, buffer);
+            note(m, &mut metadata.dtypes, tensor, &keeps);
+            found.insert(buffer, Arg::Value(tensor));
+        }
+        let given = body(m, metadata, &found)?;
+        m.end(ops::YIELD, given)
+    })?;
+    let mut kwargs = IndexMap::new();
+    kwargs.extend(mapping.map(|mapping| ("mapping".into(), mapping)));
+    if !scratch.is_empty() {
+        let scratch = scratch.iter();
+        let scratch =
+            scratch.map(|&(name, v)| Arg::List(vec![Arg::Str(name.into()), Arg::Value(v)]));
+        kwargs.insert("scratch".into(), Arg::List(scratch.collect()));
+    }
+    let args = vec![values(&ins), values(outs)];
+    let regions = vec![region];
+    m.create_node(ops::DISPATCH, args, kwargs, regions, vec![], "dispatch")
+}
+
 /// What an op of a pass is on its tile: the op, its arguments, and the types
 /// and names of its results.
-struct TileCall {
-    target: Target,
-    args: Vec<Arg>,
-    kwargs: IndexMap<String, Arg>,
-    name: String,
+pub struct TileCall {
+    pub target: Target,
+    pub args: Vec<Arg>,
+    pub kwargs: IndexMap<String, Arg>,
+    pub name: String,
 }
 
 impl Nest<'_> {
+    /// What a pass reads at the indices of a step, and where it writes.
+    pub fn tiles_of(
+        &self,
+        m: &mut Module,
+        pass: &Pass,
+        at: &At,
+    ) -> Result<(Vec<Arg>, Vec<ValueId>)> {
+        let mut read = vec![];
+        for given in &pass.reads {
+            read.push(Arg::Value(match &given.held {
+                Held::Input(input) => self.input(*input)?,
+                Held::Tile(buffer, part) => {
+                    self.region(m, *buffer, part.as_ref(), given.padded.as_ref(), at)?
+                }
+            }));
+        }
+        let mut outs = vec![];
+        for write in &pass.writes {
+            let (part, padded) = (write.part.as_ref(), write.padded.as_ref());
+            outs.push(self.region(m, write.into, part, padded, at)?);
+        }
+        Ok((read, outs))
+    }
+
     /// Writes a pass at the indices of a step.
     pub fn dispatch(
         &self,
@@ -105,43 +125,18 @@ impl Nest<'_> {
         pass: &Pass,
         at: &At,
     ) -> Result<()> {
-        let mut read = vec![];
-        for given in &pass.reads {
-            read.push(Arg::Value(match &given.held {
-                Held::Input(input) => self.input(*input)?,
-                Held::Tile(buffer, part) => {
-                    let tile = self.tile(m, *buffer, at)?;
-                    match part {
-                        Some(part) => self.part(m, tile, part, at)?,
-                        None => tile,
-                    }
-                }
-            }));
-        }
-        let mut outs = vec![];
-        for write in &pass.writes {
-            let tile = self.tile(m, write.into, at)?;
-            outs.push(match &write.part {
-                Some(part) => self.part(m, tile, part, at)?,
-                None => tile,
-            });
-        }
-        // By op, what it gives where it needs no unit: a view of a buffer in
-        // another order of its dims, or a number that the CPU reads.
+        let (read, outs) = self.tiles_of(m, pass, at)?;
+        // By op, the number that it has the CPU read.
         let mut ahead = vec![None; pass.ops.len()];
         for (nth, op) in pass.ops.iter().enumerate() {
             let Some(&Operand::Read(from)) = op.operands.first() else {
                 continue;
             };
-            let from = &read[usize::from(from)];
-            let is_view = self.permutes(op) && self.is_read_in_any_order(pass, nth);
-            if is_view || op.what == TileOp::Scalar {
-                let call = self.call(op, vec![from.clone()])?;
-                ahead[nth] = Some(match (is_view, from) {
-                    (true, _) => Arg::Value(m.create_view(call.target, call.args, &call.name)?),
-                    (false, Arg::Value(buffer)) => m.read_number(*buffer)?,
-                    _ => return fail("a pass reads a number from no buffer"),
-                });
+            if op.what == TileOp::Scalar {
+                let Arg::Value(buffer) = read[usize::from(from)] else {
+                    return fail("a pass reads a number from no buffer");
+                };
+                ahead[nth] = Some(m.read_number(buffer)?);
             }
         }
         if pass.units == Units::default() {
@@ -171,9 +166,8 @@ impl Nest<'_> {
         let slots = plan.buffers.iter().map(|buffer| buffer.slots);
         let (tile, grid) = tile_and_grid(plan, &self.planned.axes);
         let run = Dispatch {
-            hooks: self.hooks,
-            units: pass.units,
-            mapping: mapping.filter(|_| pass.units.product.is_some()),
+            lowering: self.lowering,
+            mapping: mapping.filter(|_| pass.units.matrix_op.is_some()),
             scratch,
             run: Run {
                 price: pass.price,
@@ -205,7 +199,14 @@ impl Nest<'_> {
                     made.push(operands);
                     continue;
                 }
-                let results = self.compute(m, metadata, pass, nth, operands, &outs)?;
+                let typed = |m: &Module, dtypes: &Dtypes, made, target, operands: &[Arg]| {
+                    match pass.writes.iter().position(|write| write.what == made) {
+                        // The plan tells how a buffer is stored.
+                        Some(at) => (dtype(&m[outs[at]].typ), held(m, dtypes, outs[at])),
+                        None => self.dtype_of(m, dtypes, pass, made, target, operands),
+                    }
+                };
+                let results = self.compute(m, metadata, pass, nth, operands, typed)?;
                 made.push(results.into_iter().map(Arg::Value).collect());
             }
             let mut given = vec![];
@@ -232,6 +233,15 @@ impl Nest<'_> {
         ahead: Vec<Option<Arg>>,
         outs: &[ValueId],
     ) -> Result<()> {
+        let mut read = read.to_vec();
+        for (own, given) in read.iter_mut().zip(&pass.reads) {
+            // An input of one element lies in the shape that it has outside the kernel.
+            if let (Held::Input(_), Some(value), &mut Arg::Value(buffer)) =
+                (&given.held, given.value, &mut *own)
+            {
+                *own = Arg::Value(m.reshaped(buffer, self.from.shape(value))?);
+            }
+        }
         let mut made: Vec<Arg> = vec![];
         for (nth, ahead) in ahead.into_iter().enumerate() {
             if let Some(given) = ahead {
@@ -272,21 +282,34 @@ impl Nest<'_> {
         Ok(())
     }
 
-    /// Makes an op of a pass on its tensors.
-    fn compute(
+    /// Makes an op of a pass on its tensors. `typed` gives the dtype of each result, and
+    /// PyTorch's.
+    pub fn compute(
         &self,
         m: &mut Module,
         metadata: &mut Metadata,
         pass: &Pass,
         nth: usize,
         operands: Vec<Arg>,
-        outs: &[ValueId],
+        typed: impl Fn(&Module, &Dtypes, Operand, Target, &[Arg]) -> (Dtype, String),
     ) -> Result<Vec<ValueId>> {
         let op = &pass.ops[nth];
         let count = self
             .region_op(op)
             .map_or(1, |own| self.from[own].results.len());
-        let call = self.call(op, operands.clone())?;
+        let mut call = self.call(op, operands.clone())?;
+        let is_number = |arg: &Arg| match arg {
+            Arg::Value(value) => m[*value].typ.shape().iter().product::<i64>() == 1,
+            _ => false,
+        };
+        let can_swap = [ops::ADD, ops::MUL].contains(&call.target) && call.kwargs.is_empty();
+        if can_swap && self.lowering.streams_first() {
+            if let [first, second] = &mut call.args[..] {
+                if is_number(first) && !is_number(second) {
+                    std::mem::swap(first, second);
+                }
+            }
+        }
         let (mut types, mut kept_as) = (vec![], vec![]);
         for result in 0..count {
             let made = Operand::Made {
@@ -302,16 +325,7 @@ impl Nest<'_> {
                 _ if count > 1 => self.share_of(op, result)?,
                 _ => op.sizes.to_vec(),
             };
-            let (dtype, keeps) = match written {
-                // The plan tells how a buffer is stored.
-                Some(at) => {
-                    let Type::Memref { dtype, .. } = &m[outs[at]].typ else {
-                        return fail("a pass writes into no buffer");
-                    };
-                    (dtype.clone(), held(m, &metadata.dtypes, outs[at]))
-                }
-                None => self.dtype_of(m, &metadata.dtypes, pass, made, call.target, &operands),
-            };
+            let (dtype, keeps) = typed(m, &metadata.dtypes, made, call.target, &operands);
             types.push(Type::Tensor { shape, dtype });
             kept_as.push(keeps);
         }
@@ -332,7 +346,7 @@ impl Nest<'_> {
 
     /// The dtype of a result that stays in the pass, and PyTorch's: those of
     /// the model's op, but where the pass has left out a cast ahead of it.
-    fn dtype_of(
+    pub fn dtype_of(
         &self,
         m: &Module,
         dtypes: &Dtypes,
@@ -344,13 +358,14 @@ impl Nest<'_> {
         let is_view = views::is_view(target);
         let own = self.value_of(pass, made).filter(|_| !is_view);
         let Some(own) = own else {
-            // One that only the plan has gives the dtype it reads.
-            let first = operands.iter().find_map(|arg| match arg {
+            // One that only the plan has gives the widest dtype it reads.
+            let read = operands.iter().rev().filter_map(|arg| match arg {
                 Arg::Value(v) => Some(*v),
                 _ => None,
             });
+            let widest = read.max_by_key(|&v| width(&held(m, dtypes, v)));
             let of = |v: ValueId| (dtype(&m[v].typ), held(m, dtypes, v));
-            return first.map_or((Dtype(String::new()), String::new()), of);
+            return widest.map_or((Dtype(String::new()), String::new()), of);
         };
         let (stored, keeps) = (dtype(&self.from[own].typ), held(self.from, self.held, own));
         let arrays = operands.iter().filter_map(|arg| match arg {
@@ -360,7 +375,7 @@ impl Nest<'_> {
         let widest = arrays
             .filter(|name| width(name).is_some())
             .max_by_key(|name| width(name));
-        let told = target == ops::CAST || PRODUCTS.contains(&target);
+        let told = target == ops::CAST || target.is_matrix();
         match widest.filter(|_| !told && width(&keeps).is_some()) {
             Some(widest) if stored.0 == keeps => (Dtype(widest.clone()), widest),
             Some(widest) => (stored, widest),
@@ -387,7 +402,7 @@ impl Nest<'_> {
     }
 
     /// `value` as the buffer `out` holds it.
-    fn as_written(
+    pub fn as_written(
         &self,
         m: &mut Module,
         metadata: &mut Metadata,
@@ -423,29 +438,24 @@ impl Nest<'_> {
 impl Nest<'_> {
     /// The operation of the region that it computes, or computes a part of.
     fn region_op(&self, op: &PassOp) -> Option<OpId> {
-        op.what.op().map(|op| self.planned.ops[&op])
+        op.what.op()
     }
 
     /// The value of the region that an operand of a pass is, or is a part of.
     pub fn value_of(&self, pass: &Pass, operand: Operand) -> Option<ValueId> {
-        let value = match operand {
-            Operand::None => return None,
-            Operand::Read(read) => pass.reads[usize::from(read)].value?,
+        match operand {
+            Operand::None => None,
+            Operand::Read(read) => pass.reads[usize::from(read)].value,
             Operand::Made { op, result } => {
                 let op = &pass.ops[usize::from(op)];
-                match (op.makes, self.region_op(op)) {
-                    (Some(value), _) => value,
-                    (None, own) => {
-                        return own.map(|own| self.from[own].results[usize::from(result)])
-                    }
-                }
+                let own = || Some(self.from[op.what.op()?].results[usize::from(result)]);
+                op.makes.or_else(own)
             }
-        };
-        self.planned.values.get(&value).copied()
+        }
     }
 
     /// Whether an op is a clone beside others: a tile is dense already.
-    fn is_named_anew(&self, pass: &Pass, op: &PassOp) -> bool {
+    pub fn is_named_anew(&self, pass: &Pass, op: &PassOp) -> bool {
         let target = |op: &PassOp| self.region_op(op).map(|own| self.from[own].target);
         let clones =
             |op: &PassOp| matches!(op.what, TileOp::Op(_)) && target(op) == Some(ops::CLONE);
@@ -453,29 +463,8 @@ impl Nest<'_> {
         clones(op) && pass.ops.iter().any(computes)
     }
 
-    fn permutes(&self, op: &PassOp) -> bool {
-        let is_permute = |own: OpId| self.from[own].target == ops::PERMUTE;
-        matches!(op.what, TileOp::Op(_)) && self.region_op(op).is_some_and(is_permute)
-    }
-
-    /// Whether only ops that take any order of dims read what an op of the pass
-    /// gives.
-    fn is_read_in_any_order(&self, pass: &Pass, nth: usize) -> bool {
-        let is_it = |operand: &Operand| match *operand {
-            Operand::Made { op, .. } => usize::from(op) == nth,
-            _ => false,
-        };
-        let mut readers = pass.ops.iter().filter(|op| op.operands.iter().any(is_it));
-        let is_written = pass.writes.iter().any(|write| is_it(&write.what));
-        !is_written
-            && readers.all(|op| {
-                let own = self.region_op(op).map(|own| self.from[own].target);
-                own.is_some_and(|own| TAKE_ANY_ORDER.contains(&own))
-            })
-    }
-
     /// The op of PyTorch that computes it, on these operands.
-    fn call(&self, op: &PassOp, operands: Vec<Arg>) -> Result<TileCall> {
+    pub fn call(&self, op: &PassOp, operands: Vec<Arg>) -> Result<TileCall> {
         let sizes = |sizes: &[i64]| ints(sizes);
         let mut operands = operands.into_iter();
         let Some(own) = self.region_op(op).map(|own| &self.from[own]) else {
@@ -489,7 +478,8 @@ impl Nest<'_> {
                 TileOp::Reduce { how, dims, keep } => {
                     // The reducer folds the last dims, counted from the end.
                     let back = match op.placed {
-                        Placed::Reducer => dims.iter().max().map_or(0, |last| last + 1),
+                        Placed::Reducer if *keep => op.sizes.len(),
+                        Placed::Reducer => op.sizes.len() + dims.len(),
                         _ => 0,
                     };
                     let dims = dims.iter().map(|&dim| dim as i64 - back as i64);
@@ -539,12 +529,26 @@ impl Nest<'_> {
                 call.args.truncate(1);
                 call.args.push(sizes(shape));
             }
-            TileOp::Unpadded(_) => call.set("padding", ints(&[0, 0])),
+            TileOp::Unpadded(_) => {
+                let sides: Vec<i64> = own.arg("padding")?;
+                call.set("padding", ints(&vec![0; sides.len()]));
+            }
             TileOp::Pack(_) => {
                 let count = operands.next().unwrap_or(Arg::None);
                 call.set("indptr_offset", count);
             }
             _ => {}
+        }
+        let groups = match own.target {
+            ops::GROUP_NORM => "num_groups",
+            ops::CONV1D | ops::CONV2D => "groups",
+            _ => return Ok(call),
+        };
+        let count: i64 = own.arg(groups)?;
+        if count > 1 {
+            // A tile has whole groups of the channels.
+            let channels = self.from.shape(own.results[0])[1];
+            call.set(groups, Arg::Int(count * op.sizes[1] / channels));
         }
         Ok(call)
     }

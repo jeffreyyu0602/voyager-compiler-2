@@ -7,9 +7,7 @@ alone separates the two: the unbufferized graph is run once on real inputs
 (``record_kernel_values``, both branches of a ``cond`` too), each kernel's
 nest is then run on the values its operands held in that run, and its
 results are compared with the ones the unbufferized kernel computed from
-them (``kernel_grades``).  The grouped graph's own outputs are compared
-with the graph's before grouping (``grade_grouped_outputs``), for
-information.  A result is scored by its worst ``TILE_SIDE`` square tile,
+them (``KernelCheck.grade``, ``ir/kernel_check.py``).  A result is scored by its worst ``TILE_SIDE`` square tile,
 the tile's RMS error over its RMS value or the whole result's, whichever
 is larger (``grade``): rounding stays near the format's precision, a
 misplaced or missing tile, row or scale does not.  An outlier quantize's
@@ -17,39 +15,36 @@ CSR is stored in another layout by its kernel (the packed blocks of
 ``sparse.rs``), so its data, indices and row pointers are graded together
 as the outlier matrix each side encodes (``outlier_matrix``), exactly; the
 kernel's own CSR buffers, with its block table, are what a sparse GEMM
-reading them runs on.  The check runs beside the compile in steps
-(``NumericsCheck``); a result beyond its limit is a finding (``findings``),
+reading them runs on.  A result beyond its limit is a finding (``findings``),
 printed, and any other error raises.
 """
 
 import itertools
 import math
 import operator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
 
 import torch
 from torch.fx import GraphModule, Interpreter, Node
-from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
+from torch.utils._pytree import tree_flatten, tree_map
 
-from voyager_compiler.codegen.bufferize.ops import one_iteration_alone
-from voyager_compiler.codegen.node_info import is_kernel_node, kernel_inputs
 from voyager_compiler.codegen.bufferize.rounded_once import (
+    UnsummedGemm,
     rounded_once_kernels,
 )
-from voyager_compiler.codegen.bufferize.utils import graph_sites
-from voyager_compiler.codegen.subgraph import placeholder_operands
-from voyager_compiler.codegen.tiling import read_kernel
 from voyager_compiler.ops import repeat_per_block
 from voyager_compiler.quantization import IntegerDtype, parse_dtype
 from voyager_compiler.shape_prop import (
+    buffers_written_by,
     fetch_attr,
+    viewed_root,
     written_buffers,
-    written_operands,
 )
-from voyager_compiler.timing import tallied
 
 _COND = torch.ops.higher_order.cond
+# Ops that add a step to a state.
+_STEPS = (torch.ops.aten.add.Tensor, torch.ops.aten.sub.Tensor)
 # The score (``grade``) a result may reach: ``FLOAT32_LIMIT`` for a kernel
 # that computes only in float32 or wider, ``ROUNDED_LIMIT`` for one that
 # rounds to bfloat16, float16 or a quantized format.  A wrong tile, row,
@@ -64,9 +59,6 @@ CODE_BITS = 16
 # The dtype an outlier CSR is graded as, the matrix it encodes, which must
 # be exact.
 OUTLIER_MATRIX = "outlier matrix"
-# The results of ``quantize_mx_outlier`` that make up its CSR, by position:
-# data, indices, row pointers.
-_CSR_RESULTS = (0, 1, 2)
 _OUTLIER_QUANTIZE = torch.ops.quantized_ops.quantize_mx_outlier.default
 # Each MX quantize: the position of its block size among its arguments,
 # and its results as ``{codes position: scale position}``.
@@ -274,11 +266,25 @@ class OutputGrading:
             the graph reads and computes no value stored quantized and
             computes every value in float32 or wider, else
             ``ROUNDED_LIMIT`` (``_kernel_limit``'s rule over the graph).
+        states: Each output that is graded by what the program changes in a
+            state -> that buffer's target (``_changed_state``).
+        starts: What those buffers hold before the reference run, by output
+            (``note_starts``).
     """
 
     dtypes: list
     scales: dict
     limit: float
+    states: Dict[int, str] = field(default_factory=dict)
+    starts: Dict[int, torch.Tensor] = field(default_factory=dict)
+
+    def note_starts(self, model: GraphModule) -> None:
+        """Keep what each of ``states`` holds now in ``model``, the graph
+        that ``output_grading`` read."""
+        self.starts = {
+            index: fetch_attr(model, target).clone()
+            for index, target in self.states.items()
+        }
 
 
 def output_grading(model: GraphModule) -> OutputGrading:
@@ -297,14 +303,46 @@ def output_grading(model: GraphModule) -> OutputGrading:
         for i in positions[codes]
     }
     dtypes = [_output_dtype(node) for node in produced]
-    return OutputGrading(dtypes, scales, _graph_limit(model))
+    states = {
+        i: target
+        for i, node in enumerate(produced)
+        if i not in scales
+        and (target := _changed_state(model, node)) is not None
+    }
+    return OutputGrading(dtypes, scales, _graph_limit(model), states)
+
+
+def _changed_state(model: GraphModule, node: Node) -> Optional[str]:
+    """The buffer that output ``node`` gives back with a step added, as a
+    sampler its latents, or with a part written, as a decode its cache.
+    None for any other output, also for a state that is made anew: the new
+    contents may equal the old ones, so what changed tells nothing."""
+    targets = buffers_written_by(node)
+    if len(targets) != 1:
+        return None
+    (target,) = targets
+    if fetch_attr(model, target).shape != _recorded_value(node).shape:
+        return None
+    if node.target is not torch.ops.aten.copy_.default:
+        return target
+    value = viewed_root(node.args[1])
+    if value.target not in _STEPS:
+        return None
+    moved = [viewed_root(operand) for operand in value.all_input_nodes]
+    is_moved = any((n.op, n.target) == ("get_attr", target) for n in moved)
+    return target if is_moved else None
 
 
 def _graph_limit(model: GraphModule) -> float:
-    """``_kernel_limit``'s rule over every node of ``model``: a stored
-    (quantized) dtype anywhere, or a computed float narrower than 32 bits,
-    gives ``ROUNDED_LIMIT``."""
-    for node in model.graph.nodes:
+    """``rounding_limit`` of every node of ``model``."""
+    return rounding_limit(model.graph.nodes)
+
+
+def rounding_limit(nodes) -> float:
+    """The score that what ``nodes`` compute may reach: a stored (quantized)
+    dtype anywhere, or a computed float narrower than 32 bits, gives
+    ``ROUNDED_LIMIT``, else ``FLOAT32_LIMIT``."""
+    for node in nodes:
         stored = node.meta.get("dtype")
         stored = stored if isinstance(stored, (list, tuple)) else [stored]
         if any(_narrow(dtype) for dtype in stored if dtype is not None):
@@ -348,7 +386,10 @@ def grade_output(grading: OutputGrading, index: int, wanted, got) -> Grade:
     """``grade`` of output ``index`` of ``got`` against ``wanted``, a
     graph's flat outputs, as ``grading`` says, MX codes with their scales
     when those are an output too; a further result (a buffer written in
-    place) as its tensor dtype; at the grading's limit.
+    place) as its tensor dtype; at the grading's limit.  An output that is a
+    state (``OutputGrading.starts``) is graded by what changed in it, so that
+    a small step on large contents counts in full, and what the reference
+    leaves alone has to stay.
 
     Raises:
         ValueError: The output's dtype is unknown.
@@ -361,8 +402,21 @@ def grade_output(grading: OutputGrading, index: int, wanted, got) -> Grade:
             f"output {index}: its dtype is unknown, so the numerics check "
             "cannot grade it"
         )
+    start = grading.starts.get(index)
+    if start is not None and got[index].shape == want.shape:
+        changes = (_change(start, value) for value in (want, got[index]))
+        result = grade(*changes, dtype, grading.limit)
+        detail = f"{result.detail} of the change in its state"
+        return replace(result, detail=detail)
     paired = _paired_scales(index, grading.scales, wanted, got)
     return grade(want, got[index], dtype, grading.limit, paired)
+
+
+def _change(start: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    """``value - start`` in float64, 0 where they are equal, infinities
+    too."""
+    start, value = start.to(torch.float64), value.to(torch.float64)
+    return torch.where(value == start, 0.0, value - start)
 
 
 def grade_outputs(grading: OutputGrading, wanted, got) -> List[Grade]:
@@ -390,6 +444,9 @@ class KernelValues:
         grades: ``(kernel, result index, Grade)`` of every kernel result
             compared so far, in program order.  An outlier quantize's CSR
             is one grade, at its data result's index.
+        unchecked: ``(kernel, why)`` of each kernel that has no grade.
+        overflows: ``(node, detail)`` of each sum that the build's integer
+            accumulation dtype cannot hold (``sums_too_large``).
         output_grades: ``(output index, Grade)`` of each output of the
             grouped graph against the graph's before grouping
             (``grade_grouped_outputs``), for information.
@@ -409,6 +466,8 @@ class KernelValues:
     before_writes: Dict[Node, torch.Tensor]
     outputs: object
     grades: List[Tuple[str, int, Grade]] = field(default_factory=list)
+    unchecked: List[Tuple[str, str]] = field(default_factory=list)
+    overflows: List[Tuple[str, str]] = field(default_factory=list)
     output_grades: List[Tuple[int, Grade]] = field(default_factory=list)
     group_grades: List[Tuple[str, tuple, str, Grade]] = field(
         default_factory=list
@@ -422,10 +481,15 @@ def _as_stored(value):
     each tensor contiguous in its shape.  A kernel stores its result so,
     and a group's boundary views it so, though the ops that make it in FX
     (a permute a store does, a conv in a channels-last layout) may leave it
-    strided."""
-    return tree_map(
-        lambda v: v.contiguous() if isinstance(v, torch.Tensor) else v, value
-    )
+    strided.  The products of a GEMM are none, whose sum is computed with
+    them (``UnsummedGemm``)."""
+
+    def stored(v):
+        if isinstance(v, UnsummedGemm) or not isinstance(v, torch.Tensor):
+            return v
+        return v.contiguous()
+
+    return tree_map(stored, value)
 
 
 class _Recorder(Interpreter):
@@ -464,8 +528,7 @@ def record_kernel_values(model: GraphModule, args) -> KernelValues:
     in place are put back, also when it raises.
 
     Args:
-        model: The grouped graph, before ``bufferize_graph``, its deferred
-            constants installed.
+        model: The graph, its deferred constants installed.
         args: Its flat inputs, real tensors.
     """
     written = written_buffers(model.graph)
@@ -511,32 +574,26 @@ def record_kernel_values(model: GraphModule, args) -> KernelValues:
     )
 
 
-def grade_grouped_outputs(
-    recorded: KernelValues, ungrouped, grading: OutputGrading
-) -> None:
-    """Append to ``recorded.output_grades`` the grade of each tensor output
-    of the grouped graph against the same output of the graph before
-    grouping, run on the same inputs (``grade_output``): a whole program's
-    output, where later layers amplify a kernel's rounding, so it is
-    information, not part of the check.
-
-    Args:
-        recorded: The grouped graph's run (``record_kernel_values``).
-        ungrouped: The flat outputs of the graph before ``fuse_kernels``.
-        grading: How the graph before ``fuse_kernels`` grades its outputs
-            (``output_grading``).
-
-    Raises:
-        ValueError: An output's dtype is unknown.
-    """
-    got = recorded.outputs
-    for index, want in enumerate(ungrouped[: len(got)]):
-        if isinstance(want, torch.Tensor) and isinstance(
-            got[index], torch.Tensor
-        ):
-            recorded.output_grades.append(
-                (index, grade_output(grading, index, ungrouped, got))
-            )
+def sums_too_large(values) -> List[Tuple[str, str]]:
+    """Of ``values``, by node, the sums in an integer accumulation dtype that
+    has no such number: the hardware wraps around, and here the sum stays
+    whole.  Gives each node's name and by how much; not a view of one."""
+    found = {}
+    for node, value in values.items():
+        stored = node.meta.get("dtype")
+        dtype = parse_dtype(stored) if isinstance(stored, str) else None
+        is_sum = isinstance(dtype, IntegerDtype) and dtype.bits > CODE_BITS
+        if not is_sum or not isinstance(value, torch.Tensor):
+            continue
+        most, largest = 2 ** (dtype.bits - 1) - 1, value.abs().max().item()
+        if largest > most:
+            why = f"{largest:,.0f} does not fit {stored} (up to {most:,})"
+            found[node] = (node.name, why)
+    return [
+        what
+        for node, what in found.items()
+        if not any(source in found for source in node.all_input_nodes)
+    ]
 
 
 def _mx_scale_position(quantize, position) -> Optional[Tuple[int, int]]:
@@ -564,237 +621,6 @@ def _mx_pairs(nodes) -> Dict[Node, Tuple[Node, int]]:
         if scales is not None:
             pairs[codes] = (scales, found[1])
     return pairs
-
-
-def _stood_for(node: Node, unfused: KernelValues, stands_for) -> Node:
-    """The node whose value ``node`` holds, following ``stands_for``
-    (``FusionRecord.stands_for``) to a node the run before fusion
-    recorded, or to the last node fusion made on the way (a stacked
-    linear's whole result, which stands for values of the graph before
-    fusion only through its views)."""
-    while node not in unfused.values and node in stands_for:
-        node = stands_for[node]
-    return node
-
-
-def _producing_kernel(node: Node) -> Optional[Node]:
-    """The kernel whose result ``node`` picks or views: ``node`` itself,
-    or the first kernel up its chain of first operands."""
-    while node.op == "call_function" and not is_kernel_node(node):
-        operands = node.all_input_nodes
-        if not operands:
-            return None
-        node = operands[0]
-    return node if node.op == "call_module" or is_kernel_node(node) else None
-
-
-class _UnfusedInputs(Interpreter):
-    """Runs a grouped graph with every value the graph before fusion
-    computed taken from that run (``unfused``): a node fusion kept holds
-    its recorded value, and a node fusion made to stand for one
-    (``stands_for``) is computed from those values, kept as ``stand_ins``
-    and then replaced by the value it stands for.  So every fused kernel
-    runs on the values its original ops read.  Each value is handed on as
-    memory holds it (``_as_stored``).
-
-    Args:
-        module: The grouped graph, or a ``cond`` branch of it.
-        unfused: The run before fusion (``record_kernel_values``).
-        stands_for: ``FusionRecord.stands_for``.
-        stand_ins: Receives ``(node, original, computed value)`` per
-            stand-in.
-
-    Raises:
-        NotImplementedError: A stand-in for a value written in place,
-            which the run before fusion no longer holds.
-    """
-
-    def __init__(self, module, unfused, stands_for, stand_ins):
-        super().__init__(module, garbage_collect_values=True)
-        self.unfused = unfused
-        self.stands_for = stands_for
-        self.stand_ins = stand_ins
-
-    def run_node(self, node):
-        return _as_stored(self._value_of(node))
-
-    def _value_of(self, node):
-        """The value ``node`` takes in the run, as FX computes it."""
-        if node in self.unfused.values:
-            return self.unfused.values[node]
-        if node.op == "call_module":
-            computed = self._run_group(node)
-        else:
-            computed = super().run_node(node)
-        if node not in self.stands_for:
-            return computed
-        original = _stood_for(node, self.unfused, self.stands_for)
-        if original not in self.unfused.values:
-            # A value fusion made itself: graded where its views stand for
-            # values of the graph before fusion.
-            return computed
-        if written_operands(original) or original in self.unfused.before_writes:
-            raise NotImplementedError(
-                f"{node.name}: the check compares no fused value standing "
-                f"for {original.name}, which is written in place"
-            )
-        self.stand_ins.append((node, original, computed))
-        return self.unfused.values[original]
-
-    def _run_group(self, node):
-        """Run group ``node`` on copies of its operands' values when it
-        writes any of them in place."""
-        args, kwargs = self.fetch_args_kwargs_from_env(node)
-        module = fetch_attr(self.module, node.target)
-        if any(written_operands(n) for n in module.graph.nodes):
-            args, kwargs = tree_map(
-                lambda v: v.clone() if isinstance(v, torch.Tensor) else v,
-                (args, kwargs),
-            )
-        return self.call_module(node.target, args, kwargs)
-
-
-def _graph_modules(model: GraphModule) -> list:
-    """``model`` and the branches of each of its ``cond``s."""
-    return [model] + [
-        fetch_attr(model, handle.target)
-        for node in model.graph.nodes
-        if node.op == "call_function" and node.target is _COND
-        for handle in node.args[1:3]
-    ]
-
-
-def run_stand_ins(module, unfused: KernelValues, stands_for, stand_ins):
-    """Run ``module``, the grouped graph or a ``cond`` branch of it, with
-    every kernel on the values its original ops read before fusion
-    (``_UnfusedInputs``), appending its stand-ins to ``stand_ins``."""
-    run = _UnfusedInputs(module, unfused, stands_for, stand_ins)
-    with torch.no_grad(), rounded_once_kernels():
-        run.run(initial_env=_placeholder_values(module, unfused))
-
-
-def grade_stand_ins(model: GraphModule, unfused: KernelValues, stand_ins):
-    """Grade every value a kernel fusion made stands for -- a group's
-    result as its readers read it, a view of a stacked linear's result, a
-    copy of a producer -- computed with every kernel run on the values its
-    original ops read before fusion (``run_stand_ins``), against the value
-    it stands for, at its kernel's limit (``grade``).  A multi-output op's
-    value is graded result by result, and an MX quantize's codes with
-    their scales.
-
-    Args:
-        model: The grouped graph.
-        unfused: The run of the graph before fusion, on the same inputs.
-        stand_ins: ``run_stand_ins``'s, over ``model`` and its branches.
-
-    Returns:
-        ``KernelValues.group_grades``.
-    """
-    computed = {original: value for _, original, value in stand_ins}
-    grades = []
-    for node, original, value in stand_ins:
-        kernel = _producing_kernel(node)
-        name = node.name if kernel is None else kernel.name
-        members = () if kernel is None else _members(model, kernel)
-        limit = (
-            ROUNDED_LIMIT
-            if kernel is None
-            else _kernel_limit(read_kernel(kernel))
-        )
-        for label, result in _stand_in_grades(
-            original, value, unfused, computed, limit
-        ):
-            grades.append((name, members, label, result))
-    return grades
-
-
-def _stand_in_grades(original, value, unfused, computed, limit):
-    """``(value name, Grade)`` of ``value``, computed for ``original``,
-    against its value before fusion: one per result of a multi-output op,
-    ``name[i]``; MX codes graded with their scales (the stand-in's own for
-    a whole quantize, else the scales' stand-in among ``computed``).
-
-    Raises:
-        RuntimeError: ``value`` has another number of results than
-            ``original``, or a non-tensor result that differs.
-    """
-    want = unfused.values[original]
-    if isinstance(want, torch.Tensor):
-        paired = None
-        if original in unfused.mx_scales:
-            scales, block_size = unfused.mx_scales[original]
-            if scales in computed:
-                paired = (unfused.values[scales], computed[scales], block_size)
-        dtype = original.meta.get("dtype")
-        if not isinstance(dtype, str):
-            dtype = want.dtype
-        return [(original.name, grade(want, value, dtype, limit, paired))]
-    wanted, _ = tree_flatten(want)
-    got, _ = tree_flatten(value)
-    if len(wanted) != len(got):
-        raise RuntimeError(
-            f"{len(got)} fused results stand for the {len(wanted)} of "
-            f"{original.name}"
-        )
-    dtypes = original.meta.get("dtype")
-    if not isinstance(dtypes, (list, tuple)):
-        dtypes = [None] * len(wanted)
-    grades = []
-    for index, (want, result) in enumerate(zip(wanted, got)):
-        label = f"{original.name}[{index}]"
-        if not isinstance(want, torch.Tensor):
-            if want != result:
-                raise RuntimeError(
-                    f"the fused value of {label} is {result!r}, not {want!r}"
-                )
-            continue
-        paired = None
-        found = _mx_scale_position(original, index)
-        if found is not None:
-            paired = (wanted[found[0]], got[found[0]], found[1])
-        dtype = dtypes[index] if index < len(dtypes) else None
-        if not isinstance(dtype, str):
-            dtype = want.dtype
-        grades.append((label, grade(want, result, dtype, limit, paired)))
-    return grades
-
-
-def _members(model, kernel: Node) -> tuple:
-    """The names of the ops kernel ``kernel`` holds: a group's compute
-    ops, or a bare op itself."""
-    if kernel.op != "call_module":
-        return (kernel.name,)
-    module = kernel.meta.get("submodule")
-    if module is None:
-        module = fetch_attr(model, kernel.target)
-    return tuple(
-        n.name
-        for n in module.graph.nodes
-        if n.op == "call_function" and is_kernel_node(n)
-    )
-
-
-def _placeholder_values(module, unfused):
-    """Each placeholder of ``module`` -> its value in the run before
-    fusion."""
-    return {
-        node: unfused.values[node]
-        for node in module.graph.find_nodes(op="placeholder")
-    }
-
-
-def name_results(recorded: KernelValues, node: Node, results) -> None:
-    """Record that the buffers ``results`` now stand for kernel ``node``'s
-    results in the graph, so a later kernel reading one is run on the
-    value ``node`` computed.  A buffer of another shape than its result (a
-    result stored padded or in another order) gets no value: the check
-    raises at a kernel reading it (``_operand_values``)."""
-    wanted, _ = tree_flatten(recorded.values[node])
-    for result, want in zip(results, wanted):
-        shape = getattr(result, "shape", None)
-        if isinstance(want, torch.Tensor) and shape is not None:
-            if tuple(shape) == tuple(want.shape):
-                recorded.values[result] = want
 
 
 def outlier_matrix(data, indices, indptr, table, columns) -> torch.Tensor:
@@ -843,336 +669,18 @@ def outlier_matrix(data, indices, indptr, table, columns) -> torch.Tensor:
     return matrix.reshape(*batch, rows, columns)
 
 
-def _result_dtypes(kernel) -> list:
-    """The logical dtype of each result of ``kernel`` (a ``KernelGraph``),
-    in result order: its stored format (``KernelGraph.logical``), else its
-    tensor dtype; None when neither is recorded."""
-    return [
-        kernel.logical.get(result) or kernel.dtypes.get(result)
-        for result in kernel.results
-    ]
-
-
-def _kernel_limit(kernel) -> float:
-    """The score ``kernel``'s results may reach: ``FLOAT32_LIMIT``
-    when it reads and computes no value stored quantized and computes
-    every value in float32 or wider (or not a float), else
-    ``ROUNDED_LIMIT``.  A kernel reading quantized values may requantize
-    inside an op (an MX attention quantizes its probabilities per key
-    tile)."""
-    if any(dtype is not None for dtype in kernel.logical.values()):
-        return ROUNDED_LIMIT
-    inputs = set(kernel.inputs)
-    for value, dtype in kernel.dtypes.items():
-        if value in inputs or not isinstance(dtype, torch.dtype):
-            continue
-        if dtype.is_floating_point and torch.finfo(dtype).bits < 32:
-            return ROUNDED_LIMIT
-    return FLOAT32_LIMIT
-
-
-def _mx_scales(kernel) -> Dict[int, Tuple[int, int]]:
-    """The results of ``kernel`` that are MX codes whose block scales are
-    results too: ``{codes index: (scales index, block size)}``."""
-    index = {result: i for i, result in enumerate(kernel.results)}
-    return {
-        index[codes]: (index[scales], block_size)
-        for codes, (scales, block_size) in _mx_pairs(kernel.results).items()
-    }
-
-
-def _csr_results(kernel) -> Tuple[Dict[int, int], Optional[int]]:
-    """Which results of ``kernel`` (a ``KernelGraph``) are an outlier
-    quantize's CSR: ``({result index: CSR part}, columns)``, the parts its
-    data (0), indices (1) and row pointers (2), and the columns of the
-    matrix it quantizes; ``({}, None)`` for a kernel with no outlier
-    quantize."""
-    parts, columns = {}, None
-    for index, result in enumerate(kernel.results):
-        quantize = result.args[0] if result.target is operator.getitem else None
-        if getattr(quantize, "target", None) is not _OUTLIER_QUANTIZE:
-            continue
-        if result.args[1] in _CSR_RESULTS:
-            parts[index] = result.args[1]
-            columns = kernel.shapes[quantize.args[0]][-1]
-    return parts, columns
-
-
-def _operand_values(name: str, operands, recorded: KernelValues) -> list:
-    """The values the ``operands`` of kernel ``name`` held in the recorded
-    run, None for one the kernel leaves out.  Activations and the buffers the
-    graph writes are copies, so a nest that stores into an operand changes no
-    recorded value.
-
-    Raises:
-        NotImplementedError: An operand has no recorded value (an earlier
-            kernel's result stored in another size).
-    """
-    known = recorded.values.keys() | recorded.before_writes.keys()
-    unknown = [o.name for o in operands if o is not None and o not in known]
-    if unknown:
-        raise NotImplementedError(
-            f"kernel {name}: the check runs no nest reading a buffer "
-            f"stored in another shape than its value ({', '.join(unknown)})"
-        )
-    inputs = []
-    for operand in operands:
-        if operand is None:
-            inputs.append(None)
-            continue
-        value = recorded.before_writes.get(operand)
-        if value is None:
-            value = recorded.values[operand]
-        if operand.op != "get_attr" or operand in recorded.before_writes:
-            value, spec = tree_flatten(value)
-            value = [
-                v.clone() if isinstance(v, torch.Tensor) else v for v in value
-            ]
-            value = tree_unflatten(value, spec)
-        inputs.append(value)
-    return inputs
-
-
-def _result_grades(
-    node: Node, kernel, results, recorded: KernelValues, table=None
-) -> List[Tuple[int, Grade]]:
-    """``(result index, Grade)`` of each tensor result of kernel ``node``
-    against the same one of ``results``, what its nest computed from the
-    values ``node``'s operands held in the recorded run, graded as the
-    result's logical dtype.  An outlier quantize's CSR is one grade, at its
-    data result's index: the outlier matrix the nest's CSR and block table
-    encode against the graph's (``outlier_matrix``).
-
-    Args:
-        node: The kernel.
-        kernel: Its ``KernelGraph``.
-        results: The flat results of its nest.
-        recorded: The recorded run.
-        table: The block table an outlier quantize's nest filled.
-
-    Raises:
-        RuntimeError: The nest returns no tensor for a result.
-        ValueError: A result's dtype is unknown.
-    """
-    wanted, _ = tree_flatten(recorded.values[node])
-    dtypes = _result_dtypes(kernel)
-    limit = _kernel_limit(kernel)
-    scales = _mx_scales(kernel)
-    parts, columns = _csr_results(kernel)
-    grades = []
-    if parts:
-        by_part = {part: index for index, part in parts.items()}
-        want_csr = [wanted[by_part[part]] for part in _CSR_RESULTS]
-        got_csr = [results[by_part[part]] for part in _CSR_RESULTS]
-        batch = want_csr[0].shape[:-1]
-        graph_table = torch.zeros(*batch, 1, 1, dtype=torch.int64)
-        want_csr[2] = want_csr[2].unsqueeze(-2)
-        grades.append(
-            (
-                by_part[0],
-                grade(
-                    outlier_matrix(*want_csr, graph_table, columns),
-                    outlier_matrix(*got_csr, table, columns),
-                    OUTLIER_MATRIX,
-                    limit,
-                ),
-            )
-        )
-    for index, want in enumerate(wanted):
-        if not isinstance(want, torch.Tensor) or index in parts:
-            continue
-        got = results[index] if index < len(results) else None
-        if not isinstance(got, torch.Tensor):
-            raise RuntimeError(
-                f"kernel {node.name}: its nest returns no tensor result "
-                f"{index}"
-            )
-        dtype = dtypes[index] if index < len(dtypes) else want.dtype
-        if dtype is None:
-            raise ValueError(
-                f"kernel {node.name} result {index}: its dtype is unknown, so "
-                "the numerics check cannot grade it"
-            )
-        paired = _paired_scales(index, scales, wanted, results)
-        grades.append((index, grade(want, got, dtype, limit, paired)))
-    return grades
-
-
-def kernel_grades(
-    node: Node, nest: GraphModule, recorded: KernelValues
-) -> None:
-    """Grade ``nest``, the bufferized form of kernel ``node``: append the
-    grade of each of its results, run on the values ``node``'s operands
-    held in the recorded run, against ``node``'s own to
-    ``recorded.grades``.
-
-    Args:
-        node: The kernel.
-        nest: Its bufferized form.
-        recorded: The recorded run.
-    """
-    operands = placeholder_operands(nest, node).values()
-    inputs = _operand_values(node.name, list(operands), recorded)
-    with torch.no_grad(), one_iteration_alone(), rounded_once_kernels():
-        results, _ = tree_flatten(Interpreter(nest).run(*inputs))
-    grades = _result_grades(node, read_kernel(node), results, recorded)
-    recorded.grades.extend((node.name, index, value) for index, value in grades)
-
-
-@dataclass
-class _GroupedKernel:
-    """A kernel of the grouped graph as ``NumericsCheck.nests`` reads it.
-
-    Attributes:
-        node: Its node.
-        graph: Its ``KernelGraph``.
-        operands: The nodes it reads, each once (``kernel_inputs``).
-        picks: By result index, the ``getitem`` that picks the result.
-    """
-
-    node: Node
-    graph: object
-    operands: List[Node]
-    picks: Dict[int, Node]
-
-
-def _grouped_kernels(model: GraphModule) -> Dict[str, _GroupedKernel]:
-    """The kernels of grouped ``model`` by layer name, in program order."""
-    return {
-        layer: _GroupedKernel(
-            node,
-            read_kernel(node),
-            list(dict.fromkeys(kernel_inputs(node))),
-            {
-                user.args[1]: user
-                for user in node.users
-                if user.target is operator.getitem
-            },
-        )
-        for _, node, layer in graph_sites(model)
-        if "tile_result" in node.meta
-    }
-
-
-class NumericsCheck:
-    """The ``--debug`` numerics check of one compile, run step by step
-    beside it: the graph before fusion is run on real inputs, every value
-    fusion made is graded against the value it stands for
-    (``grade_stand_ins``), the grouped graph is run, and each kernel's
-    nest is graded as it is built (``kernel_grades``).  A result beyond its
-    limit is a finding; any error in a step raises, failing the compile.
-
-    Args:
-        args: The graph's flat inputs, real tensors.
-
-    Attributes:
-        values: What the check found (``KernelValues``).
-    """
-
-    def __init__(self, args):
-        self.args = args
-        self.values = KernelValues({}, {}, None)
-        self._unfused = None
-        self._outputs_before = None
-        self._grading = None
-        self._kernels = {}
-
-    def before_fusion(self, model: GraphModule) -> None:
-        """Run ``model`` before ``fuse_kernels``, its constants installed,
-        and read how its outputs are graded (``output_grading``)."""
-        self._unfused = record_kernel_values(model, self.args)
-        self._grading = output_grading(model)
-
-    def after_fusion(self, model: GraphModule, stands_for) -> None:
-        """Grade every value fusion made in grouped ``model`` against the
-        value it stands for (``FusionRecord.stands_for``), its constants
-        installed; the run before fusion is then dropped."""
-        unfused, self._unfused = self._unfused, None
-        self._outputs_before = unfused.outputs
-        stand_ins = []
-        for module in _graph_modules(model):
-            run_stand_ins(module, unfused, stands_for, stand_ins)
-        self.values.group_grades = grade_stand_ins(model, unfused, stand_ins)
-
-    def after_tiling(self, model: GraphModule) -> None:
-        """Run grouped and tiled ``model``, before ``bufferize_graph``, and
-        grade its outputs against the graph's before fusion, for
-        information (``grade_grouped_outputs``)."""
-        recorded = record_kernel_values(model, self.args)
-        grade_grouped_outputs(recorded, self._outputs_before, self._grading)
-        recorded.group_grades = self.values.group_grades
-        self.values = recorded
-        self._kernels = _grouped_kernels(model)
-
-    def nests(self, compiled) -> None:
-        """Grade every kernel of ``compiled``, a backend's compiled program,
-        run alone on the values its operands held in the grouped run
-        (``_result_grades``).
-
-        Args:
-            compiled: Runs a kernel by its layer name: ``run(inputs,
-                kernel)``.  Behind a kernel's operands it takes the block
-                tables of the producers ``tables(kernel)`` names; an outlier
-                quantize gives its own behind its results.
-
-        Raises:
-            RuntimeError: ``compiled`` has a kernel the grouped graph lacks.
-        """
-        if unknown := compiled.kernels - self._kernels.keys():
-            raise RuntimeError(
-                f"the check knows no kernel {', '.join(sorted(unknown))}"
-            )
-        for layer, kernel in self._kernels.items():
-            if layer not in compiled.kernels:
-                continue
-            with tallied("debug: kernel check", kernel.node.name):
-                self._grade_nest(compiled, layer, kernel)
-
-    def _grade_nest(self, compiled, layer, kernel) -> None:
-        recorded, name = self.values, kernel.node.name
-        inputs = _operand_values(name, kernel.operands, recorded)
-        inputs += [recorded.block_tables[p] for p in compiled.tables(layer)]
-        with torch.no_grad(), rounded_once_kernels():
-            results = compiled.run(inputs, layer)
-        table = None
-        if len(results) > len(kernel.graph.results):
-            table = recorded.block_tables[layer] = results.pop()
-        grades = _result_grades(
-            kernel.node, kernel.graph, results, recorded, table
-        )
-        recorded.grades.extend((name, index, grade) for index, grade in grades)
-        # A later kernel reads this one's own CSR.
-        parts, _ = _csr_results(kernel.graph)
-        for index in parts.keys() & kernel.picks.keys():
-            recorded.values[kernel.picks[index]] = results[index]
-
-    def kernel(self, node: Node, nest: GraphModule) -> None:
-        """``kernel_grades`` of kernel ``node``'s nest."""
-        kernel_grades(node, nest, self.values)
-
-    def kernel_results(self, node: Node, results) -> None:
-        """``name_results`` of kernel ``node``'s spliced ``results``."""
-        name_results(self.values, node, results)
-
-    def release(self) -> None:
-        """Drop the node values, which bufferization has made stale: the
-        grades and the outputs are kept."""
-        self._kernels.clear()
-        self.values.values.clear()
-        self.values.before_writes.clear()
-
-
 # How a finding is printed.
 BEYOND_LIMIT = "BEYOND LIMIT"
 
 
 @dataclass
 class Finding:
-    """A result beyond its limit, which the check reports.
+    """A result beyond its limit, or a kernel that has no grade, which the
+    check reports.
 
     Attributes:
-        what: The kernel result or fused value.
-        detail: Its grade (``Grade.detail``).
+        what: The kernel, its result, or the fused value.
+        detail: Its grade (``Grade.detail``), or why it has none.
     """
 
     what: str
@@ -1180,10 +688,15 @@ class Finding:
 
 
 def findings(values: KernelValues) -> List[Finding]:
-    """What the check found on one program: each kernel result and fused
-    value beyond its limit.  The grouped graph's outputs are information,
-    never a finding."""
+    """What the check found on one program: each kernel that it could not
+    check, and each kernel result and fused value beyond its limit.  The
+    grouped graph's outputs are information, never a finding."""
     found = [
+        Finding(f"kernel {kernel}", f"not checked: {why}")
+        for kernel, why in values.unchecked
+    ]
+    found += [Finding(f"sum {node}", why) for node, why in values.overflows]
+    found += [
         Finding(f"kernel {kernel} result {index}", result.detail)
         for kernel, index, result in values.grades
         if not result.passed

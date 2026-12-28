@@ -4,6 +4,7 @@ use super::places::Place;
 use crate::codegen::ir::module::{
     fail, Arg, Contents, Module, OpId, Operation, RegionId, Result, Source, Space, Type, ValueId,
 };
+use crate::codegen::ir::numbers::is_arithmetic;
 use crate::codegen::ir::ops;
 
 /// The tensors an operation reads from around it.
@@ -183,7 +184,7 @@ fn is_known(module: &Module, number: &Arg, region: RegionId) -> bool {
         Source::Result(op) if module[op].parent == region => {
             let op = &module[op];
             let operands = op.all_input_values();
-            op.target.schema().rule.is_some()
+            is_arithmetic(op)
                 && operands
                     .iter()
                     .all(|&v| is_known(module, &Arg::Value(v), region))

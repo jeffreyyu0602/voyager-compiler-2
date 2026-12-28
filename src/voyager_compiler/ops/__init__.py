@@ -1,33 +1,23 @@
 """Custom operator registrations and the layouts they work in.
 
 Importing this package defines the ``quantized_ops`` torch.library: the
-decomposed quantize / dequantize / microscaling ops, plus the
-hardware-layout forms of the aten operators the data-layout passes
-retarget.  Import it for that side effect before referencing any
-``torch.ops.quantized_ops.*`` target — the op namespace resolves lazily, so
-a missing registration surfaces at call time, not at import.  The
-fake-quant and calibration ops are not hardware ops; they live in
+decomposed quantize / dequantize / microscaling ops, plus the GEMMs and
+convs that say the dtype of their result.  Import it for that side effect
+before referencing any ``torch.ops.quantized_ops.*`` target — the op namespace
+resolves lazily, so a missing registration surfaces at call time, not at import.
+The fake-quant and calibration ops are not hardware ops; they live in
 ``quantization.ops``.
 """
 
 from voyager_compiler.ops.layout import (
-    CONV2D_LAYOUTS,
-    DEFAULT_CONV2D_LAYOUT,
-    DEFAULT_GEMM_LAYOUT,
-    GEMM_LAYOUTS,
-    GEMM_WEIGHT_LAYOUTS,
-    GEMV_LAYOUTS,
     HWIO_TO_OIHW,
     NCHW_TO_NHWC,
-    NHWC_OP_VARIANTS,
     NHWC_TO_NCHW,
     OIHW_TO_HWIO,
     is_conv2d,
     is_gemm_op,
     is_linear,
     is_matmul,
-    project,
-    unproject,
 )
 from voyager_compiler.ops.quantized import (
     EAGER_NUMERICS,
@@ -52,18 +42,11 @@ from voyager_compiler.ops.quantized import (
 )
 
 __all__ = [
-    "CONV2D_LAYOUTS",
-    "DEFAULT_CONV2D_LAYOUT",
-    "DEFAULT_GEMM_LAYOUT",
     "EAGER_NUMERICS",
-    "GEMM_LAYOUTS",
-    "GEMM_WEIGHT_LAYOUTS",
-    "GEMV_LAYOUTS",
     "HADAMARD_SIZE",
     "QMAP_SIZE",
     "HWIO_TO_OIHW",
     "NCHW_TO_NHWC",
-    "NHWC_OP_VARIANTS",
     "NHWC_TO_NCHW",
     "OIHW_TO_HWIO",
     "calculate_mx_qparam",
@@ -76,7 +59,6 @@ __all__ = [
     "is_gemm_op",
     "is_linear",
     "is_matmul",
-    "project",
     "qmap_levels",
     "quantize",
     "quantize_mx",
@@ -86,6 +68,5 @@ __all__ = [
     "repeat_per_block",
     "slice_csr_tensor",
     "spmm_csr",
-    "unproject",
     "vmap",
 ]

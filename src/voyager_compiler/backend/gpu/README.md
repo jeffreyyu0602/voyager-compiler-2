@@ -126,9 +126,8 @@ per GEMM node, `"fp8"`, `"nvfp4"` or why it was left alone:
   Philox bits, indexed by element in the tensor `quantize_mx` sees, and its
   random Hadamard transform is Voyager's `hadamard_rotate`. On the CPU: 0
   mismatches on random and edge tensors, with and without either.
-- Unpacked NVFP4 operands are exact in bfloat16, so the emulator
-  (`emulate_nvfp4_linear`: unpack, then `linear_mx`) gives the converted
-  graph's output bit for bit. Like the real GEMM, `linear_mx` scales the
+- Unpacked NVFP4 operands are exact in bfloat16, so `unpack_nvfp4`, then
+  `linear_mx`, gives the converted graph's output bit for bit. Like the real GEMM, `linear_mx` scales the
   float32 sum by alpha, adds the bias and rounds once; they differ only in
   the order the sum is accumulated.
 

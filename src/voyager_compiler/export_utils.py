@@ -47,9 +47,6 @@ KEPT_OPS = frozenset(
         torch.ops.aten._grouped_mm.default,
         # Its 1x1 form lowers to a mean, losing the pool mapping.
         torch.ops.aten.adaptive_avg_pool2d.default,
-        # Voyager's chain skips the multiply by value 1; torch's does not.
-        torch.ops.aten.addcdiv.default,
-        torch.ops.aten.addcmul.default,
         # Lowers to native_batch_norm, which is not core.
         torch.ops.aten.batch_norm.default,
         # Depthwise-conv1d planning keys on it.
@@ -62,9 +59,6 @@ KEPT_OPS = frozenset(
         torch.ops.aten.eye.default,
         # A norm the vector unit maps (until a native group norm exists).
         torch.ops.aten.group_norm.default,
-        # Polynomial activations on the vector unit.
-        torch.ops.aten.hardsigmoid.default,
-        torch.ops.aten.hardswish.default,
         # No core decomposition; the control CPU runs it.
         torch.ops.aten.histc.default,
         # Its core form is a gather; the im2col mapping takes it whole.
@@ -73,8 +67,6 @@ KEPT_OPS = frozenset(
         torch.ops.aten.layer_norm.default,
         # No core decomposition; the control CPU runs it.
         torch.ops.aten.linalg_solve_triangular.default,
-        # Torch's chain selects with a where the vector unit cannot stream.
-        torch.ops.aten.lerp.Scalar,
         # No core decomposition.
         torch.ops.aten.lift_fresh_copy.default,
         # The quantizer and the matrix planners map them.
@@ -84,15 +76,12 @@ KEPT_OPS = frozenset(
         torch.ops.aten.max_pool2d.default,
         # No core decomposition; the control CPU runs it.
         torch.ops.aten.min.default,
-        # A polynomial activation on the vector unit.
-        torch.ops.aten.mish.default,
         # Its core form inserts a real clone the passes would have to undo.
         torch.ops.aten.reshape.default,
         # The norm mapping.
         torch.ops.aten.rms_norm.default,
         # Torch's sub(other, x, alpha) is not Voyager's chain.
         torch.ops.aten.rsub.Scalar,
-        torch.ops.aten.rsub.Tensor,
         # Flash attention.
         torch.ops.aten.scaled_dot_product_attention.default,
         # Polynomial activations on the vector unit.
@@ -100,6 +89,22 @@ KEPT_OPS = frozenset(
         torch.ops.aten.softplus.default,
         # The softmax mapping.
         torch.ops.aten.softmax.int,
+    }
+)
+
+# Further ones that a backend may want whole (``Backend.whole_ops``).  What
+# lowers a graph before its backend is known, such as the capture of a training
+# step, keeps them all, and ``transform()`` splits those the backend does not
+# name.
+OPTIONAL_OPS = frozenset(
+    {
+        torch.ops.aten.addcdiv.default,
+        torch.ops.aten.addcmul.default,
+        torch.ops.aten.hardsigmoid.default,
+        torch.ops.aten.hardswish.default,
+        torch.ops.aten.lerp.Scalar,
+        torch.ops.aten.mish.default,
+        torch.ops.aten.rsub.Tensor,
     }
 )
 
@@ -137,15 +142,16 @@ def _convert_element_type(a, dtype):
     return torch.ops.aten._to_copy.default(a, dtype=dtype)
 
 
-def lowering_decompositions() -> dict:
-    """The decomposition table that lowers a graph to core ATen and
-    ``KEPT_OPS``: torch's default table without the kept ops, ``cumprod``,
-    which torch only lowers into a prim, ``dropout``, which it has no entry
-    for, and the two torch prims a graph meets (``fma``, which a reference
-    decomposition writes, and ``convert_element_type``, a training graph's
-    cast), which no op set holds."""
+def lowering_decompositions(split=frozenset()) -> dict:
+    """The decomposition table that lowers a graph to core ATen, ``KEPT_OPS``
+    and the ``OPTIONAL_OPS`` not in ``split``: torch's default table without
+    the kept ops, ``cumprod``, which torch only lowers into a prim,
+    ``dropout``, which it has no entry for, and the two torch prims a graph
+    meets (``fma``, which a reference decomposition writes, and
+    ``convert_element_type``, a training graph's cast), which no op set
+    holds."""
     table = torch.export.default_decompositions()
-    for op in KEPT_OPS:
+    for op in (KEPT_OPS | OPTIONAL_OPS) - split:
         table.pop(op, None)
     table = dict(table.items())
     table[torch.ops.aten.cumprod.default] = _cumprod
@@ -446,6 +452,7 @@ def rewrite_gemms(model: GraphModule) -> None:
 __all__ = [
     "DECOMPOSED_FROM_META",
     "KEPT_OPS",
+    "OPTIONAL_OPS",
     "WHOLE_CACHE_OP",
     "convert_scalar_args_to_attrs",
     "create_getattr_from_value",

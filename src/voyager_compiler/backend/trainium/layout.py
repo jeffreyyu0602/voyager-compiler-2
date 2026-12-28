@@ -8,7 +8,7 @@ import itertools
 import logging
 import math
 import operator
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
@@ -25,15 +25,15 @@ from voyager_compiler.codegen.node_info import (
     op_name,
     quant_param_arg_nodes,
     reduced_dims,
-    set_gemm_layout,
     swaps_last_two_dims,
     written_buffer,
 )
-from voyager_compiler.codegen.transform import (
+from voyager_compiler.codegen import (
     RESULT,
     STORED_AS,
     DimOrder,
     constant_view,
+    deduplicate_nodes,
 )
 from voyager_compiler.export_utils import (
     create_getattr_from_value,
@@ -50,14 +50,14 @@ from voyager_compiler.shape_prop import (
     state_buffers,
 )
 
-from .forms import entry_of
 from .rewritten import EXACT_FLOAT32
-from .hardware import IMMEDIATE, PARTITIONS, SELECTS, TOP_K
+from .hardware import PARTITIONS, SELECT_ROW_MAX, SELECTS, TOP_K
 from .ops import (
-    CONTRACTION_MAJOR_CONV,
+    CONV2D,
     CONV_WEIGHT_DIMS,
-    RMS_NORM_KMAJOR,
-    SDPA_KMAJOR,
+    MATMUL,
+    TRN_RMS_NORM,
+    TRN_SDPA,
 )
 
 logger = logging.getLogger(__name__)
@@ -96,14 +96,9 @@ HALF_TO_FLOAT = frozenset({aten._softmax.default, aten._log_softmax.default})
 # than one scale per tensor: a zero point, axes, a block size, an output
 # table and a seed.
 QUANTIZE_EXTRAS = (2, 3, 4, 6, 7)
-# The ops that read their activation K-major: the GEMMs taking a CK weight,
-# each restated as the GEMM taking a ``layout`` argument, and attention, as
-# its K-major twin.
-TWINS = {
-    quantized_ops.linear.default: quantized_ops.linear.default,
-    aten.matmul.default: quantized_ops.matmul.default,
-    SDPA: SDPA_KMAJOR,
-}
+# The GEMMs a model comes with, which TensorE runs as ``MATMUL``.
+LINEARS = frozenset({aten.linear.default, quantized_ops.linear.default})
+GEMMS = LINEARS | {aten.matmul.default, quantized_ops.matmul.default}
 VIEW_OPS = {
     aten.view.default,
     aten.reshape.default,
@@ -143,7 +138,7 @@ def _norm_layout(norm: Node, perm: Perm) -> Optional[str]:
     """How an RMS norm runs on its input stored in ``perm``: ``"row"`` when
     the normalized dims stay innermost in order, ``"kmajor"`` when the one
     normalized dim lies second-last, on the partitions
-    (``rms_norm_kmajor``), and ``None`` when neither holds.  Leading dims
+    (``trainium.rms_norm``), and ``None`` when neither holds.  Leading dims
     may lie in any order: they are batch."""
     rank = len(perm)
     count = len(norm.args[1])
@@ -361,14 +356,15 @@ class _Island:
 
     Attributes:
         nodes: The members, in graph order.
-        kmajor: Whether the plan stores the island K-major.
+        carries: Whether the plan carries one orientation through the
+            island's views and moves, which then store nothing new.
         perms: Each member's physical perm under the plan.
         relayouts: The layout changes the plan needs.
     """
 
     def __init__(self, nodes: List[Node]):
         self.nodes = nodes
-        self.kmajor = False
+        self.carries = False
         self.perms: Dict[Node, Perm] = {}
         self.relayouts: List[Relayout] = []
 
@@ -380,16 +376,33 @@ def _extend(perm: Perm, rank: int) -> Perm:
     return _identity(lead) + tuple(a + lead for a in perm)
 
 
-def _kmajor_operands(twin: Node) -> tuple:
-    """The operands a twin reads K-major: a GEMM's activation, an
+def _kmajor_operands(op: Node) -> tuple:
+    """The operands that TensorE reads K-major: a GEMM's activation, an
     attention's query and key."""
-    return twin.args[:2] if twin.target is SDPA else twin.args[:1]
+    return op.args[:2] if op.target is SDPA else op.args[:1]
 
 
-def _demands(node: Node, perm: Perm, twins: Set[Node]) -> List[Relayout]:
+def _read_in_two_orders(model: GraphModule, op: Node) -> None:
+    """Has ``op`` read a view of a value that it reads K-major and row-major,
+    as an attention its query that is the value too: then each value has one
+    order for each op."""
+    transposed = _kmajor_operands(op)
+    for place, arg in enumerate(op.args[len(transposed) :], len(transposed)):
+        if not isinstance(arg, Node) or arg not in transposed:
+            continue
+        with model.graph.inserting_before(op):
+            view = model.graph.call_function(
+                aten.view.default, (arg, list(arg.value.shape))
+            )
+        view.meta["dtype"] = arg.meta.get("dtype")
+        propagate_shape(view, model)
+        op.update_arg(place, view)
+
+
+def _demands(node: Node, perm: Perm, kmajor_ops: Set[Node]) -> List[Relayout]:
     """The relayouts ``node``'s readers need of it, stored in ``perm``, when
-    each reads it in its own layout: an op getting a K-major twin (one of
-    ``twins``) its ``_kmajor_operands`` K-major, the copy of a cache write
+    each reads it in its own layout: one of ``kmajor_ops`` its
+    ``_kmajor_operands`` K-major, the copy of a cache write
     back into its buffer none (the buffer is stored as the write is),
     anything else row-major."""
     rank = len(perm)
@@ -397,7 +410,9 @@ def _demands(node: Node, perm: Perm, twins: Set[Node]) -> List[Relayout]:
     for user in node.users:
         if _writes_back(user, node):
             continue
-        if user in twins and any(a is node for a in _kmajor_operands(user)):
+        if user in kmajor_ops and any(
+            a is node for a in _kmajor_operands(user)
+        ):
             dst = _swapped(rank)
         else:
             dst = _identity(rank)
@@ -406,15 +421,17 @@ def _demands(node: Node, perm: Perm, twins: Set[Node]) -> List[Relayout]:
     return relayouts
 
 
-def _plan_kmajor(
+def _plan_carried(
     island: _Island,
     members: Dict[Node, _Island],
     shapes: Dict[Node, tuple],
-    twins: Set[Node],
+    kmajor_ops: Set[Node],
+    orient: Callable[[int], Perm],
 ) -> Tuple[Dict[Node, Perm], List[Relayout]]:
-    """The perms and relayouts of storing ``island`` K-major: its GEMMs
-    write swapped, its views and moves carry their input's storage, and an
-    input from outside enters swapped.  A ``cat`` across the partitions that
+    """The perms and relayouts of storing ``island`` in the orientation
+    ``orient`` gives for a rank, ``_swapped`` (K-major) or ``_identity``: its
+    GEMMs write it so, its views and moves carry their input's storage, and
+    an input from outside enters so.  A ``cat`` across the partitions that
     is no rotate-half, or an op the storage cannot express, reads its input
     row-major."""
     perms: Dict[Node, Perm] = {}
@@ -426,26 +443,28 @@ def _plan_kmajor(
         return _identity(arg.value.ndim)
 
     def need(node, arg, src, dst):
+        if relayouts and relayouts[-1][:2] == (node, arg):
+            # A second move of one operand goes on from the first: they are one.
+            src = relayouts.pop()[2]
         if src != dst:
             relayouts.append((node, arg, src, dst))
 
     for node in island.nodes:
         rank = len(shapes[node])
-        if node in twins:
-            perms[node] = _swapped(rank)
+        if node in kmajor_ops:
+            perms[node] = orient(rank)
             continue
 
-        data = node.args[0]
-        if node.target is aten.cat.default:
-            data = node.args[0][0]
+        # The first piece of a ``cat``; a ``pow`` can have a number ahead.
+        data = node.all_input_nodes[0]
         src = perm_of(data)
         single = (
             node.target in SINGLE_INPUT_OPS or index_write(node) is not None
         )
         if single and members.get(data) is not island:
             # An input from outside enters in the island's orientation.
-            need(node, data, src, _swapped(len(src)))
-            src = _swapped(len(src))
+            need(node, data, src, orient(len(src)))
+            src = orient(len(src))
 
         out = None
         if node.target in SAME_LAYOUT_OPS | {aten.expand.default}:
@@ -487,7 +506,7 @@ def _plan_kmajor(
                 for a in tensors
                 if members.get(a) is island and shapes[a] == shapes[node]
             ]
-            out = perms[full[0]] if full else _swapped(rank)
+            out = perms[full[0]] if full else orient(rank)
             for arg in tensors:
                 if arg.value.numel() > 1:
                     need(node, arg, _extend(perm_of(arg), rank), out)
@@ -502,19 +521,21 @@ def _plan_kmajor(
     for node in island.nodes:
         relayouts += [
             r
-            for r in _demands(node, perms[node], twins)
-            if members.get(r[0]) is not island or r[0] in twins
+            for r in _demands(node, perms[node], kmajor_ops)
+            if members.get(r[0]) is not island or r[0] in kmajor_ops
         ]
     return perms, relayouts
 
 
 def _plan_row(
-    island: _Island, twins: Set[Node]
+    island: _Island, kmajor_ops: Set[Node]
 ) -> Tuple[Dict[Node, Perm], List[Relayout]]:
     """The perms and relayouts of leaving ``island`` as it is: each GEMM
     reading a member as its activation takes it transposed."""
     perms = {n: _identity(n.value.ndim) for n in island.nodes}
-    relayouts = [r for n in island.nodes for r in _demands(n, perms[n], twins)]
+    relayouts = [
+        r for n in island.nodes for r in _demands(n, perms[n], kmajor_ops)
+    ]
     return perms, relayouts
 
 
@@ -587,9 +608,9 @@ def _resolve_writes(
 
 
 def _islands(
-    model: GraphModule, twins: Set[Node], writes: Set[Node]
+    model: GraphModule, kmajor_ops: Set[Node], writes: Set[Node]
 ) -> List[_Island]:
-    """The graph's islands: the outputs of ``twins``, of the cache
+    """The graph's islands: the outputs of ``kmajor_ops``, of the cache
     ``writes`` and of layout-agnostic ops over activations of rank 2 or
     more, joined along agnostic consumers.  A cache write joins no island
     through what it stores, which is relaid on its way in, and the writes
@@ -608,7 +629,7 @@ def _islands(
         if node.value.ndim < 2:
             continue
         activations = [a for a in node.all_input_nodes if a.op != "get_attr"]
-        if node in twins or node in writes:
+        if node in kmajor_ops or node in writes:
             parent[node] = node
         elif node.target in AGNOSTIC_OPS or is_elementwise_op(node):
             if not activations:
@@ -624,14 +645,14 @@ def _islands(
         parent[find(node)] = find(first)
 
     # The members reading one outside tensor share its relayout, so they
-    # share an orientation; a twin or a cache write relays it on its own.
+    # share an orientation; a K-major op or a cache write relays it on its own.
     for node in model.graph.nodes:
         if node in parent or node.op == "get_attr":
             continue
         readers = [
             u
             for u in node.users
-            if u in parent and u not in twins and u not in writes
+            if u in parent and u not in kmajor_ops and u not in writes
         ]
         for user in readers[1:]:
             parent[find(user)] = find(readers[0])
@@ -665,13 +686,14 @@ def _insert_relayout(
     ]
     if arg.op == "get_attr" and not only_units_move:
         return constant_view(model, arg, phys, dims, arg.name + "_kmajor")
+    view = arg
     with graph.inserting_after(arg):
         if only_units_move:
             out = tuple(full[a] for a in dst)
             return graph.call_function(aten.reshape.default, (arg, out))
-        view = arg
         if lead:
             view = graph.call_function(aten.reshape.default, (arg, phys))
+    with graph.inserting_after(view):
         return graph.call_function(aten.permute.default, (view, dims))
 
 
@@ -687,7 +709,7 @@ def _relay_buffer(model: GraphModule, target: str, src: Perm, dst: Perm):
 def _rewrite(
     model: GraphModule, node: Node, perm: Perm, shapes: Dict[Node, tuple]
 ) -> None:
-    """Restate a K-major island member's args for its output stored in
+    """Restate a carried island member's args for its output stored in
     ``perm``."""
     rank = len(perm)
     out_shape = shapes[node]
@@ -697,7 +719,8 @@ def _rewrite(
     elif node.target is aten.expand.default:
         node.args = (node.args[0], [out_shape[a] for a in perm])
     elif node.target in DIM_OPS:
-        node.update_arg(1, perm.index(_cat_dim(node) % rank))
+        dim = perm.index(_cat_dim(node) % rank)
+        node.args = (node.args[0], dim, *node.args[2:])
     elif (write := index_write(node)) is not None:
         _, dim, index, _ = write
         node.update_arg(1, [None] * perm.index(dim) + [index])
@@ -713,7 +736,7 @@ def _rewrite(
                     weight.value.reshape(-1, 1),
                     derived_producer(weight, torch.reshape, (-1, 1)),
                 )
-        node.target = RMS_NORM_KMAJOR
+        node.target = TRN_RMS_NORM
         node.args = (node.args[0], weight, eps)
 
 
@@ -730,13 +753,10 @@ def _rotation(size: int, dtype: torch.dtype) -> torch.Tensor:
 
 def _rotate_by_matmul(graph, cat: Node, x: Node, rotation: Node) -> None:
     """Replace ``cat``, the rotate-half of K-major ``x`` across its
-    partitions, by ``matmul(x, rotation, layout="cx,ck->kx")``, ``rotationᵀ
-    x`` (``_rotation``)."""
+    partitions, by ``rotationᵀ x`` (``_rotation``)."""
     with graph.inserting_before(cat):
         matmul = graph.call_function(
-            quantized_ops.matmul.default,
-            (x, rotation),
-            {"layout": "cx,ck->kx"},
+            MATMUL, (x, rotation), {"transpose_output": True}
         )
     matmul.meta["dtype"] = cat.meta.get("dtype")
     cat.replace_all_uses_with(matmul)
@@ -747,22 +767,64 @@ def _rotate_by_matmul(graph, cat: Node, x: Node, rotation: Node) -> None:
             graph.erase_node(node)
 
 
-def normalize_activation_layout(model: GraphModule) -> GraphModule:
-    """Store the activations K-major wherever that transposes fewer blocks.
+def _contraction_major(model: GraphModule, weight: Node) -> Node:
+    """The weight ``[out, in]`` of a linear read ``[in, out]``: a constant
+    through a view asking for it stored so (``constant_view``), a value that
+    is a transpose already as what it transposes, any other through a
+    permute."""
+    read = constant_weight(weight)
+    dims = last_two_swapped(len(weight.shape))
+    if read is not None and read[0].target not in state_buffers(model):
+        constant, shape, held = read
+        name = f"{constant.name}_ck"
+        dims = tuple(held[axis] for axis in dims)
+        return constant_view(model, constant, shape, dims, name)
+    if swaps_last_two_dims(weight):
+        return weight.args[0]
+    with model.graph.inserting_after(weight):
+        turned = model.graph.call_function(
+            aten.permute.default, (weight, list(dims))
+        )
+    turned.meta["dtype"] = weight.meta.get("dtype")
+    propagate_shape(turned, model)
+    return turned
 
-    A Trainium TensorE contracts over the SBUF partitions, so a GEMM wants its
-    activation ``[M, K]`` stored ``[K, M]``.  ``normalize_gemm_weight_layout``
-    reads the weights that way; this pass does it for the activations.  It
-    splits the graph into islands -- the GEMM outputs and the layout-agnostic
-    ops joined to them (elementwise ops, views, moves, ``expand``, ``slice``,
-    ``cat``, RMS norms) -- and stores each island either as it is or K-major:
-    its GEMM outputs' last two dims swapped and the swap carried through its
-    views and moves, whichever transposes fewer 128 x 128 blocks where the
-    island meets a reader that wants the other layout.  Every matrix-matrix
-    GEMM reads its activation K-major and writes its output in its island's
-    orientation, as its ``layout`` argument says (``"cx,ck->xk"``, or
-    ``"cx,ck->kx"`` for an output ``[N, M]``).  So does every attention,
-    ``sdpa_kmajor`` (its output by ``transpose_output``):
+
+def _write_matmul(gemm: Node, activation: Node, transposed: bool) -> None:
+    """Make GEMM ``gemm``, its weight contraction-major already, the
+    ``MATMUL`` it is, reading ``activation`` K-major, its result
+    ``transposed`` or not."""
+    bias = None
+    if gemm.target in LINEARS:
+        bias = get_arg_value(gemm, 2, "bias", None)
+    out_dtype = gemm.kwargs.get("out_dtype")
+    gemm.target = MATMUL
+    gemm.args = (activation, gemm.args[1]) + (() if bias is None else (bias,))
+    gemm.kwargs = {
+        **({"transpose_output": True} if transposed else {}),
+        **({} if out_dtype is None else {"out_dtype": out_dtype}),
+    }
+
+
+def write_tensor_ops(model: GraphModule, kmajor: bool) -> GraphModule:
+    """Write each GEMM, attention and RMS norm over the partitions as the op
+    of Trainium that runs it, and store the activations K-major wherever that
+    transposes fewer blocks.
+
+    TensorE contracts over the SBUF partitions, so a GEMM reads its activation
+    and its weight with the contraction ahead: ``MATMUL``, ``[K, M]`` and
+    ``[K, N]``.  A weight is stored so (``decide_stored_layouts``) or turned;
+    for the activations this pass decides.  It splits the graph into islands
+    -- the GEMM outputs and the layout-agnostic ops joined to them
+    (elementwise ops, views, moves, ``expand``, ``slice``, ``cat``, RMS
+    norms) -- and stores each island in one of three ways: as it is; K-major,
+    its GEMM outputs' last two dims swapped; or as its GEMMs write it,
+    unswapped.  The latter two are carried through its views and moves, which
+    then move nothing.  It takes the way that transposes fewest 128 x 128
+    blocks, in moves and where the island meets a reader that wants the other
+    layout.  A GEMM writes its output in its island's orientation, ``[M, N]``,
+    or ``[N, M]`` with
+    ``transpose_output``.  So does every attention, ``trainium.sdpa``:
     TensorE contracts the head dim of ``Q Kᵀ`` over the partitions, so it
     reads its query and key K-major, ``[..., head_dim, tokens]``, and its
     value and mask as they are.  It writes a transposed output by transposing
@@ -780,16 +842,16 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
 
     Two ops reduce or move data across the partitions of a K-major tensor, and
     both run on TensorE: an RMS norm whose normalized dim lies on the
-    partitions -- the hidden dim, or a head's -- becomes ``rms_norm_kmajor``
+    partitions -- the hidden dim, or a head's -- becomes ``trainium.rms_norm``
     (a ones-matmul sums the squares), and RoPE's rotate-half
     -- ``cat([-x2, x1])`` of the two halves of the head dim -- becomes a
-    K-major ``matmul`` by a signed permutation.  A GEMM whose activation is a
-    single row or column -- a matrix-vector product, an outer product -- keeps
-    its op: its activation has the same bytes either way.
+    ``matmul`` by a signed permutation.  An activation of a single row or
+    column -- a matrix-vector product, an outer product -- has the same bytes
+    either way and is only viewed K-major.
 
     Args:
-        model: The graph, after ``normalize_gemm_weight_layout`` has made
-            every GEMM read its weight CK; rewritten in place.
+        model: The graph, its GEMMs as PyTorch has them; rewritten in place.
+        kmajor: False stores every island as it is.
 
     Returns:
         ``model``.
@@ -799,15 +861,31 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
             another order is read here other than through cache writes.
     """
     graph = model.graph
-    shapes = {n: tuple(n.value.shape) for n in graph.nodes if _is_tensor(n)}
-    twins = {
+    gemms = [
         n
         for n in graph.nodes
-        if n.target is SDPA
-        or (n.target in TWINS and min(shapes[n.args[0]][-2:]) > 1)
-    }
+        if n.target in GEMMS
+        and min(a.value.ndim for a in n.args[:2]) > 1
+        and not _has_single_element(n)
+    ]
+    for gemm in gemms:
+        if gemm.target in LINEARS:
+            gemm.update_arg(1, _contraction_major(model, gemm.args[1]))
+    # Each GEMM was padded on its own: those reading one value padded alike
+    # are to share its relayout.
+    merged = deduplicate_nodes(model)
+    gemms = [gemm for gemm in gemms if gemm not in merged]
+    for op in [n for n in graph.nodes if n.target is SDPA or n in gemms]:
+        _read_in_two_orders(model, op)
+    shapes = {n: tuple(n.value.shape) for n in graph.nodes if _is_tensor(n)}
+    # A set of nodes in the graph's order.
+    kmajor_ops = dict.fromkeys(
+        n
+        for n in graph.nodes
+        if n.target is SDPA or (n in gemms and min(shapes[n.args[0]][-2:]) > 1)
+    )
     writes = _cache_writes(graph)
-    islands = _islands(model, twins, writes)
+    islands = _islands(model, kmajor_ops, writes)
     members = {n: island for island in islands for n in island.nodes}
 
     # A cache write joins its buffer's island but not its source's, so the
@@ -832,8 +910,13 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
                 f"{perm}, read here other than through cache writes"
             )
     for island in sorted(islands, key=lambda i: writes.isdisjoint(i.nodes)):
-        row = _plan_row(island, twins)
-        kmajor = _plan_kmajor(island, members, shapes, twins)
+        plans = [_plan_row(island, kmajor_ops)]
+        # The next program expects a buffer in one of the first two.
+        holds_buffer = not writes.isdisjoint(island.nodes)
+        for orient in (_swapped,) if holds_buffer else (_swapped, _identity):
+            plans.append(
+                _plan_carried(island, members, shapes, kmajor_ops, orient)
+            )
         crossings = [
             (write, source, None, None)
             for write, source in sources.items()
@@ -846,29 +929,30 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
                 ),
                 shapes,
             )
-            for perms, relayouts in (row, kmajor)
+            for perms, relayouts in plans
         ]
         costs[0] += _moved_blocks(island, shapes)
-        island.kmajor = costs[1] < costs[0]
+        chosen = costs.index(min(costs)) if kmajor else 0
         kept = {
             stored[target]
             for write in writes.intersection(island.nodes)
             if (target := index_write(write)[0].target) in stored
         }
         if kept:
-            island.kmajor = _kept_kmajor(island, kept)
-        island.perms, island.relayouts = kmajor if island.kmajor else row
-        if island.kmajor:
+            chosen = int(_kept_kmajor(island, kept))
+        island.carries = chosen > 0
+        island.perms, island.relayouts = plans[chosen]
+        if island.carries:
             decided |= island.perms
         logger.debug(
             f"island {island.nodes[0].name} ({len(island.nodes)} nodes): "
-            f"row {costs[0]:.0f}, kmajor {costs[1]:.0f} blocks"
+            f"as it is, K-major, as written: {costs}, takes {chosen}"
         )
 
     perms = {
         n: p
         for island in islands
-        if island.kmajor
+        if island.carries
         for n, p in island.perms.items()
     }
     # For the programs of the set lowered after this one.
@@ -881,7 +965,7 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
             for write in writes
         },
     }
-    # A rotate-half across the partitions of a K-major island: the cat,
+    # A rotate-half across the partitions of a carried island: the cat,
     # the tensor it rotates and the partitions' extent, read before the
     # rewrite restates them.
     rotations = [
@@ -898,13 +982,20 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
         for relayout in _resolve_writes(island.relayouts, writes, perms, shapes)
     ]
 
-    # A twin fed by a fixed op (softmax, the embedding) reads it transposed.
-    for node in [n for n in graph.nodes if n in twins]:
+    # One fed by a fixed op (softmax, the embedding) reads it transposed.
+    for node in [n for n in graph.nodes if n in kmajor_ops]:
         for arg in _kmajor_operands(node):
             if arg not in members:
                 rank = len(shapes[arg])
                 relayouts.append((node, arg, _identity(rank), _swapped(rank)))
 
+    # A single row or column has the same bytes in either order, so a GEMM
+    # reads one through a view: of what it is stored as.
+    single = {
+        gemm: (gemm.args[0], shapes[gemm.args[0]])
+        for gemm in gemms
+        if gemm not in kmajor_ops
+    }
     made = {}
     relaid_buffers = set()
     for consumer, arg, src, dst in relayouts:
@@ -920,7 +1011,7 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
             )
         consumer.replace_input_with(arg, made[(arg, dst)])
 
-    # A move in a K-major island stores nothing new: its readers read the
+    # A move in a carried island stores nothing new: its readers read the
     # physical tensor it moves.
     moved = {}
     for node in list(perms):
@@ -928,18 +1019,31 @@ def normalize_activation_layout(model: GraphModule) -> GraphModule:
             moved[node] = node.args[0]
             node.replace_all_uses_with(node.args[0])
             graph.erase_node(node)
-        elif node not in twins:
+        elif node not in kmajor_ops:
             _rewrite(model, node, perms[node], shapes)
 
-    for node in twins:
-        transposed = perms.get(node) == _swapped(len(shapes[node]))
-        node.target = TWINS[node.target]
-        if node.target is SDPA_KMAJOR:
+    for node in kmajor_ops:
+        if node.target is SDPA:
+            transposed = perms.get(node) == _swapped(len(shapes[node]))
+            node.target = TRN_SDPA
             node.kwargs = {**node.kwargs, "transpose_output": transposed}
-        else:
-            set_gemm_layout(
-                node, activation="cx", output="kx" if transposed else "xk"
-            )
+    for gemm in gemms:
+        activation = gemm.args[0]
+        if gemm in single:
+            arg, shape = single[gemm]
+            wanted = [*shape[:-2], shape[-1], shape[-2]]
+            stored_as = perms.get(arg, _identity(len(shape)))
+            if [shape[axis] for axis in stored_as] == wanted:
+                while arg in moved:
+                    arg = moved[arg]
+                activation = arg
+            else:
+                with graph.inserting_before(gemm):
+                    activation = graph.call_function(
+                        aten.reshape.default, (activation, wanted)
+                    )
+        transposed = perms.get(gemm) == _swapped(len(shapes[gemm]))
+        _write_matmul(gemm, activation, transposed)
 
     # The tables go ahead of every op: ``rotations`` follows the islands,
     # not the graph, so a later cat's matmul may come first.
@@ -993,41 +1097,56 @@ def _regrouped_constant(weight: Node) -> Optional[Node]:
     return read[0]
 
 
-def store_conv_weights(model: GraphModule) -> GraphModule:
-    """Read each dense conv's weight contraction-major, ``[in, kH, kW,
-    out]``, which the conv reads as its ``layout`` argument says
-    (``CONTRACTION_MAJOR_CONV``, ``quantized_ops.conv2d``), through a view
-    of the constant (``constant_view``) that asks for it stored so: a tile
-    of it lands with the input channels each tap contracts on the
-    partitions, every tap's output channels beside them.  A depthwise or
-    grouped conv keeps its weight: its taps run per channel.
+def _has_single_element(op: Node) -> bool:
+    """Whether the input or the weight of a GEMM or a conv is one element:
+    TensorE takes tiles only, so the op stays PyTorch's."""
+    return min(operand.value.numel() for operand in op.args[:2]) == 1
+
+
+def write_convs(model: GraphModule) -> GraphModule:
+    """Write each dense conv as ``CONV2D``, whose weight is ``[in, kH, kW,
+    out]``: read through a view of the constant (``constant_view``) that asks
+    for it stored so, a tile of it lands with the input channels each tap
+    contracts on the partitions, every tap's output channels beside them.  A
+    depthwise conv keeps its op and weight: its taps run per channel.
 
     Raises:
         NotImplementedError: A dense conv's weight is no constant of the
-            model, or the conv already takes another layout.
+            model.
     """
     graph = model.graph
     for conv in list(graph.nodes):
         if not is_conv2d(conv) or get_arg_value(conv, 6, "groups", 1) != 1:
             continue
-        weight = conv.args[1]
-        read = constant_weight(weight)
-        if read is None or conv.kwargs.get("layout") not in (None, "nchw"):
+        if _has_single_element(conv):
+            continue
+        if _pair(get_arg_value(conv, 5, "dilation", 1)) != (1, 1):
+            logger.warning(f"{conv.name}: a dilated conv is not built")
+            continue
+        read = constant_weight(conv.args[1])
+        if read is None:
             raise NotImplementedError(
-                f"{conv.name}: a conv weight {weight.name} that is no "
-                "constant of the model, or a conv in another layout"
+                f"{conv.name}: a conv weight {conv.args[1].name} that is no "
+                "constant of the model"
             )
         constant, shape, held = read
-        stored = constant_view(
+        weight = constant_view(
             model,
             constant,
             shape,
             tuple(held[axis] for axis in CONV_WEIGHT_DIMS),
             f"{constant.name}_ihwo",
         )
-        conv.replace_input_with(weight, stored)
-        conv.target = quantized_ops.conv2d.default
-        conv.kwargs = {**conv.kwargs, "layout": CONTRACTION_MAJOR_CONV}
+        out_dtype = conv.kwargs.get("out_dtype")
+        conv.args = (
+            conv.args[0],
+            weight,
+            get_arg_value(conv, 2, "bias", None),
+            list(_pair(get_arg_value(conv, 3, "stride", 1))),
+            list(_pair(get_arg_value(conv, 4, "padding", 0))),
+        )
+        conv.kwargs = {} if out_dtype is None else {"out_dtype": out_dtype}
+        conv.target = CONV2D
         propagate_shape(conv, model)
     graph.eliminate_dead_code()
     graph.lint()
@@ -1137,7 +1256,7 @@ def patch_convs_as_gemms(model: GraphModule) -> GraphModule:
     windows (a vision transformer's patch embedding) -- as the GEMM it is:
     its input regrouped ``[batch, positions, in * kH * kW]`` by a view, a
     permute and a view, which its load moves, then a ``linear`` by its
-    weight read ``[in * kH * kW, out]`` through a view of the constant
+    weight read ``[out, in * kH * kW]`` through a view of the constant
     (``constant_view``), adding its bias, its result's channels moved
     first and viewed back as the conv's result.
 
@@ -1178,7 +1297,7 @@ def patch_convs_as_gemms(model: GraphModule) -> GraphModule:
             model,
             constant,
             (weight.shape[0], depth),
-            (1, 0),
+            (0, 1),
             f"{constant.name}_patches",
         )
         dtype = source.meta.get("dtype")
@@ -1196,7 +1315,6 @@ def patch_convs_as_gemms(model: GraphModule) -> GraphModule:
             product = graph.call_function(
                 quantized_ops.linear.default,
                 (columns, stored, get_arg_value(conv, 2, "bias", None)),
-                {"layout": "xc,ck->xk"},
             )
             channels_first = graph.call_function(
                 aten.permute.default, (product, [0, 2, 1])
@@ -1417,25 +1535,20 @@ def pads_after_quantizes(model: GraphModule) -> GraphModule:
 def longest_row(node: Node, partition_bytes: int) -> int:
     """How many elements may one row of row op ``node`` -- a softmax or a
     reduction over the last dim, which holds its row whole on its
-    partition -- take, of a partition's ``partition_bytes``?  As many as the
-    writer's tiles for it fit (``plan/chunks.row_op_tiles``): a reduction's
-    input in its slots (its result is one column); a softmax's input, its
-    result and its float32 exponentials, each in its slots; a select's
-    input and its float32 row with the values found replaced, each in its
-    slots (``plan/chunks.select_tiles``); and no more than the op's
-    registry entry takes (``forms.Entry.row_limit``: the most ``max8``
-    reads).  ``transform()`` asks it before any tile search, since cutting
-    a row changes the graph the search sees."""
+    partition -- take, of a partition's ``partition_bytes``?  As many as its
+    tiles fit: a reduction's input in its slots (its result is one column); a
+    softmax's input, its result and its float32 exponentials, each in its
+    slots; a select's input and its float32 row with the values found
+    replaced, each in its slots, and no more than ``max8`` reads
+    (``SELECT_ROW_MAX``).  ``transform()`` asks it before any tile search,
+    since cutting a row changes the graph the search sees."""
     row_bytes = node.args[0].value.dtype.itemsize
     if node.target in SOFTMAX_OPS:
         row_bytes += node.value.dtype.itemsize + FLOAT32.itemsize
     if node.target in SELECTS:
         row_bytes += FLOAT32.itemsize
     longest = partition_bytes // (ROW_SLOTS * row_bytes)
-    entry = entry_of(node)
-    if entry is not None and entry.row_limit is not None:
-        longest = min(longest, entry.row_limit)
-    return longest
+    return min(longest, SELECT_ROW_MAX) if node.target in SELECTS else longest
 
 
 def _row_chunk(node: Node, cols: int, longest: int) -> int:
@@ -1648,6 +1761,46 @@ def _select_in_chunks(model: GraphModule, node: Node, chunk: int, emit):
     return emit(operator.getitem, final, 0), chosen
 
 
+EXTREMES = (aten.amax.default, aten.amin.default, aten.any.dim)
+
+
+def swap_long_columns(model: GraphModule, partition_bytes: int) -> None:
+    """Restate each ``amax``, ``amin`` and ``any`` over dims ahead of the last
+    one as one along the last dim, if these dims and the last one are more than a
+    partition of ``partition_bytes`` holds (``longest_row``): ``amax(x, 0)``
+    of ``[4096, 197]`` is ``amax(x.t(), -1)``.  A sum stays, since TensorE
+    adds up any number of rows."""
+    graph = model.graph
+    for node in list(graph.nodes):
+        if node.target not in EXTREMES:
+            continue
+        source = node.args[0]
+        shape = list(source.shape)
+        folded = reduced_dims(node, len(shape))
+        kept = [dim for dim in range(len(shape)) if dim not in folded]
+        elements = math.prod(shape[dim] for dim in folded)
+        if (
+            not kept
+            or kept[-1] != len(shape) - 1
+            or elements * shape[-1] <= longest_row(node, partition_bytes)
+        ):
+            continue
+        emit = _chunk_emitter(model, node)
+        rows = emit(aten.permute.default, source, kept + list(folded))
+        sizes = [shape[dim] for dim in kept] + [elements]
+        rows = emit(aten.reshape.default, rows, sizes)
+        rows.meta["dtype"] = source.meta.get("dtype")
+        takes_one = node.target is aten.any.dim
+        made = emit(node.target, rows, -1 if takes_one else [-1])
+        result = emit(aten.reshape.default, made, list(node.shape))
+        for own_node in (made, result):
+            own_node.meta["dtype"] = node.meta.get("dtype")
+        node.replace_all_uses_with(result)
+        graph.erase_node(node)
+    graph.lint()
+    model.recompile()
+
+
 def split_long_rows(model: GraphModule, partition_bytes: int) -> GraphModule:
     """Restate each reduction over the last dim (a sum, mean, max or min,
     ``CHUNKED_REDUCTIONS``) and each softmax or log-softmax whose rows are
@@ -1742,22 +1895,55 @@ def keep_reduced_dims(model: GraphModule) -> GraphModule:
     return model
 
 
-def mark_immediates(model: GraphModule) -> None:
-    """Record on each one-element floating constant of ``model`` -- a
-    ``get_attr`` no program writes (``state_buffers``), such as a per-tensor
-    FP8 scale -- its value (``IMMEDIATE``), which the instructions reading
-    it take as an immediate operand.  A scale the program computes or
-    writes (delayed scaling) is no constant and stays a tensor it loads."""
-    state = state_buffers(model)
-    for node in model.graph.find_nodes(op="get_attr"):
-        value = getattr(node, "value", None)
+def join_folded_dims(model: GraphModule) -> GraphModule:
+    """Restate each reduction over dims that no kernel folds as they lie as
+    one over a single dim: these joined, right ahead of the last dim, or in
+    its place if it is one of them.  A kernel folds the last dims, or the
+    one ahead of the last; ``amax(x, 0)`` of ``[3, 197, 512]`` is one over
+    dim 1 of ``[197, 3, 512]``, which its load permutes."""
+    graph = model.graph
+    for node in list(graph.nodes):
         if (
-            isinstance(value, torch.Tensor)
-            and value.numel() == 1
-            and value.is_floating_point()
-            and node.target not in state
+            node.op != "call_function"
+            or node.target is SDPA
+            or op_name(node) not in REDUCTION_OP_NAMES
+            or not keeps_dims(node)
         ):
-            node.meta[IMMEDIATE] = constant_value(model, node).item()
+            continue
+        source = node.args[0]
+        shape = list(source.shape)
+        folded = reduced_dims(node, len(shape))
+        long = [dim for dim, size in enumerate(shape) if size > 1]
+        own = [dim for dim in long if dim in folded]
+        if not own or own in (long[-len(own) :], long[-2:-1]):
+            continue
+        last = [dim for dim in long[-1:] if dim not in own]
+        lead = [d for d in range(len(shape)) if d not in own + last]
+        emit = _chunk_emitter(model, node)
+        rows = emit(aten.permute.default, source, lead + own + last)
+        sizes = [shape[dim] for dim in lead]
+        sizes.append(math.prod(shape[dim] for dim in own))
+        sizes += [shape[dim] for dim in last]
+        rows = emit(aten.reshape.default, rows, sizes)
+        rows.meta["dtype"] = source.meta.get("dtype")
+        dim = len(lead)
+        takes_one = isinstance(get_arg_value(node, 1, "dim"), int)
+        others = {
+            name: value
+            for name, value in node.kwargs.items()
+            if name not in ("dim", "keepdim")
+        }
+        made = emit(
+            node.target, rows, dim if takes_one else [dim], True, **others
+        )
+        result = emit(aten.reshape.default, made, list(node.shape))
+        for own_node in (made, result):
+            own_node.meta["dtype"] = node.meta.get("dtype")
+        node.replace_all_uses_with(result)
+        graph.erase_node(node)
+    graph.lint()
+    model.recompile()
+    return model
 
 
 def float64_as_float32(model: GraphModule) -> None:
@@ -2152,30 +2338,54 @@ def casts_as_products(model: GraphModule) -> GraphModule:
     return model
 
 
-def dim_order_relation(node: Node, key, order: DimOrder) -> Optional[dict]:
-    """Relates the dim orders of ``sdpa_kmajor``'s query and key.
+# What each of the last dims of an op's operands and result is: ``k`` is
+# contracted, ``n`` the output features, ``m`` rows; a query's and a key's
+# tokens relate to nothing.
+_DIM_ROLES = {
+    MATMUL: {(0,): "km", (1,): "kn", RESULT: "mn"},
+    TRN_SDPA: {(0,): "k ", (1,): "k "},
+}
 
-    Trainium's ``Backend.dim_order_relation``. The query and key hold their
-    head dim second-last (``[..., head_dim, tokens]``) and contract it, so
-    an order of that dim on one of them ends there when the other holds the
-    same order, as a GEMM's contraction does.
+
+def dim_order_relation(node: Node, key, order: DimOrder) -> Optional[dict]:
+    """Relates the dim orders of the operands of an op that TensorE runs.
+
+    Trainium's ``Backend.dim_order_relation``. An order of the contraction on
+    one operand ends there when the other holds the same order; one of a
+    GEMM's rows or features goes on in its result.
 
     Args:
         node: The op the order reaches.
-        key: The operand key the order arrives on.
+        key: The operand key the order arrives on, or ``RESULT``.
         order: The order of that operand.
 
     Returns:
-        The order the other operand must hold, with no order on the result;
-        None for any other op, operand or dim, which takes no order.
+        The order that each other operand, and the result, must hold; None
+        for an op, operand or dim that takes no order.
     """
-    if node.target is not SDPA_KMAJOR or key not in ((0,), (1,)):
+    roles = dict(_DIM_ROLES.get(node.target, {}))
+    if roles and node.kwargs.get("transpose_output") and RESULT in roles:
+        roles[RESULT] = roles[RESULT][::-1]
+    bias = get_arg_value(node, 2, "bias", None) if RESULT in roles else None
+    if bias is not None:
+        roles[(2,)] = "n"
+
+    def rank_of(place):
+        value = node if place == RESULT else node.args[place[0]]
+        return len(value.value.shape)
+
+    if key not in roles:
         return None
-    if order.dim != len(node.args[key[0]].value.shape) - 2:
+    behind = rank_of(key) - 1 - order.dim
+    role = roles[key][::-1][behind : behind + 1]
+    if not role.strip():
         return None
-    other = (1,) if key == (0,) else (0,)
-    rank = len(node.args[other[0]].value.shape)
-    return {other: DimOrder(rank - 2, order.order), RESULT: None}
+    relation = {RESULT: None}
+    for place, held in roles.items():
+        if place != key and role in held:
+            dim = rank_of(place) - len(held) + held.index(role)
+            relation[place] = DimOrder(dim, order.order)
+    return relation
 
 
 def transform_layouts(
@@ -2185,34 +2395,35 @@ def transform_layouts(
     float32, a pad moved below the quantize reading it, a softmax over a
     cat read back on its first piece restated without the cat, a decode
     step's matmul by a transposed joined key a sum over its pieces, a cast
-    of an integer tensor read only by GEMMs a product by one, its
+    of an integer tensor read only by GEMMs a product by one, a maximum down
+    long columns one along the last dim (``swap_long_columns``), its
     reductions and softmaxes over rows longer than a partition of
     ``partition_bytes`` holds over chunks of them (``split_long_rows``),
-    every reduction keeping its reduced dims, no grouped conv but depthwise
-    ones, every dense ``conv1d`` a ``conv2d`` of one row, every conv whose
-    windows tile its input a GEMM, every mean of a map over its positions a
-    global average pool, a stem's kernel rows folded onto its channels,
-    every dense conv's weight contraction-major, then, given ``kmajor``
-    (``TrainiumConfig.kmajor_activations``), the activations K-major
-    (``normalize_activation_layout``), each permute swapping two groups of
-    dims a swap of the last two (``permutes_as_swaps``), and each
-    one-element floating constant's value recorded for its readers to take
-    as an immediate (``mark_immediates``)."""
+    every reduction keeping its reduced dims, these joined right ahead of
+    the last dim (``join_folded_dims``), no grouped conv but depthwise ones,
+    every dense ``conv1d`` a ``conv2d`` of one row, every conv whose windows
+    tile its input a GEMM, every mean of a map over its positions a global
+    average pool, a stem's kernel rows folded onto its channels, every dense
+    conv and GEMM written as the op of Trainium that runs it, its operands
+    contraction-major (``write_convs``, ``write_tensor_ops``), given
+    ``kmajor`` (``TrainiumConfig.kmajor_activations``) also the activations
+    between them, and each permute swapping two groups of dims a swap of the
+    last two (``permutes_as_swaps``)."""
     float64_as_float32(model)
     pads_after_quantizes(model)
     fold_softmax_cats(model)
     split_matmuls_over_cats(model)
     casts_as_products(model)
+    swap_long_columns(model, partition_bytes)
     split_long_rows(model, partition_bytes)
     keep_reduced_dims(model)
+    join_folded_dims(model)
     refuse_grouped_convs(model)
     conv1d_as_conv2d(model)
     patch_convs_as_gemms(model)
     spatial_means_as_pools(model)
     fold_kernel_rows(model)
-    store_conv_weights(model)
-    if kmajor:
-        normalize_activation_layout(model)
+    write_convs(model)
+    write_tensor_ops(model, kmajor)
     permutes_as_swaps(model)
-    mark_immediates(model)
     return model

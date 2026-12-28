@@ -10,34 +10,20 @@ from typing import Dict, List, Optional
 
 import torch
 from torch.fx import Graph, GraphModule, Node
-from torch.fx.node import map_arg
 from transformers.utils.import_utils import is_torch_greater_or_equal
 
-from voyager_compiler.codegen.iteration_space import (
-    NormalizationConfig,
-    NormalizationError,
-    normalize_group,
-)
+from voyager_compiler.codegen.aten_classifier import is_registered_op
 from voyager_compiler.codegen.node_info import (
     NORM_OPS,
-    is_nop,
     kernel_inputs,
-    is_reshape_op,
     swaps_last_two_dims,
 )
 from voyager_compiler.export_utils import create_getattr_from_value
-from voyager_compiler.ops import is_gemm_op
 from voyager_compiler.shape_prop import (
-    ShapeProp,
     fetch_attr,
     get_arg_value,
     propagate_shape,
-    set_node_value,
 )
-
-# ``Node.meta`` key of a normalized group's call: its
-# ``NormalizationResult`` (``create_and_insert_subgraph``).
-NORMALIZED_META = "normalized"
 
 
 def copy_graph_module(
@@ -199,29 +185,6 @@ def replace_node_with_graph_module(
     return [value_remap[n] for n in output]
 
 
-def create_subgraph(nodes: List[Node], results: List[Node]):
-    """``nodes`` as a ``GraphModule`` returning ``results``' values, a tuple
-    of them when there are several, and the values it takes as operands."""
-    new_args = []
-    new_graph = torch.fx.Graph()
-    value_remap = {}
-
-    for node in nodes:
-        for n in node.all_input_nodes:
-            if n not in value_remap:
-                value_remap[n] = new_graph.placeholder(n.name)
-                new_args.append(n)
-        value_remap[node] = new_graph.node_copy(node, lambda n: value_remap[n])
-
-    if len(results) == 1:
-        new_graph.output(value_remap[results[0]])
-    else:
-        new_graph.output(tuple(value_remap[n] for n in results))
-    new_graph.lint()
-    gm = torch.fx.GraphModule(torch.nn.Module(), new_graph)
-    return gm, tuple(new_args)
-
-
 OP_PARAM_ARG_INDEX = {
     torch.ops.aten.conv2d.default: 1,
     torch.ops.aten.linear.default: 1,
@@ -233,11 +196,20 @@ OP_PARAM_ARG_INDEX = {
 }
 
 
+def _weight_position(node: Node) -> Optional[int]:
+    """Which argument of ``node`` is the weight it is named after: of a conv, a
+    linear, a norm, or a backend's own op that has one."""
+    if is_registered_op(node.target):
+        names = [a.name for a in node.target._schema.arguments]
+        return names.index("weight") if "weight" in names else None
+    return OP_PARAM_ARG_INDEX.get(node.target)
+
+
 def get_unique_node_name(node: Node):
     """
     Generate a unique and meaningful name for the node based on its parameter.
     """
-    if (pos := OP_PARAM_ARG_INDEX.get(node.target)) is not None:
+    if (pos := _weight_position(node)) is not None:
         # A norm without an affine has no weight to name it by.
         weight_node = get_arg_value(node, pos, "weight")
         # There are cases where weights are sliced, or read through the
@@ -252,7 +224,10 @@ def get_unique_node_name(node: Node):
             weight_node = weight_node.args[0]
 
         if isinstance(weight_node, Node) and weight_node.op == "get_attr":
-            return weight_node.name.split("_weight")[0]
+            name, is_weight, _ = weight_node.name.partition("_weight")
+            # A backend's matmul also reads constants that are no module's.
+            if is_weight or not is_registered_op(node.target):
+                return name
 
     return node.name
 
@@ -301,191 +276,15 @@ def get_new_node_name_with_prefix(prefix: str):
     return get_new_node_name
 
 
-def get_submodule_name(module, nodes: List[Node]):
-    prefix = "submodule"
-    if is_torch_greater_or_equal("2.5"):
-        anchor_node = None
-        for n in nodes:
-            if n.target in OP_PARAM_ARG_INDEX or is_gemm_op(n):
-                anchor_node = n
-                break
-            if (
-                n.op == "call_function"
-                and not is_nop(n)
-                and not is_reshape_op(n)
-                and (
-                    anchor_node is None
-                    or anchor_node.target
-                    == torch.ops.quantized_ops.dequantize.default
-                )
-            ):
-                anchor_node = n
-        if anchor_node is not None:
-            prefix = get_unique_node_name(anchor_node)
-            if len(nodes) > 1:
-                prefix += "_fused"
-
-    get_new_node_name = get_new_node_name_with_prefix(prefix)
-    return get_new_node_name(module)
-
-
 def rename_nodes_with_param_names(model: GraphModule):
     if not is_torch_greater_or_equal("2.5"):
         return
     graph = model.graph
     for node in list(graph.nodes):
-        if node.target in OP_PARAM_ARG_INDEX:
-            node.name = get_submodule_name(model, [node])
+        if _weight_position(node) is None:
+            continue
+        name = get_unique_node_name(node)
+        if name != node.name:
+            node.name = get_new_node_name_with_prefix(name)(model)
     graph.lint()
     model.recompile()
-
-
-def create_and_insert_subgraph(
-    nodes: List[Node],
-    model: torch.nn.Module,
-    node_order: Dict[Node, int] = None,
-    normalization: Optional[NormalizationConfig] = None,
-    results: Optional[List[Node]] = None,
-) -> Node:
-    """Outline ``nodes`` into a submodule of ``model`` called where the last
-    of them stands.
-
-    Args:
-        nodes: The nodes to outline; sorted in place into program order.
-        model: The module whose graph holds them.
-        node_order: Each node's position in the graph; computed if ``None``.
-        normalization: How to normalize the group to its anchor's iteration
-            space (``normalize_group``), leaving it unfused if it cannot; its
-            ``NormalizationResult`` is recorded on the call as
-            ``meta[NORMALIZED_META]``.  ``None`` leaves the group as it is.
-        results: The nodes whose values the call returns, each read through
-            a ``getitem`` when there are several; ``None`` for the last
-            node's alone.
-
-    Returns:
-        The ``call_module`` node.
-
-    Raises:
-        NormalizationError: The group shares no iteration space; ``model``
-            is left as it was, and the error says why.
-    """
-    if node_order is None:
-        node_order = {n: i for i, n in enumerate(model.graph.nodes)}
-    nodes.sort(key=lambda n: node_order[n])
-    if results is None:
-        results = [nodes[-1]]
-    submodule, new_args = create_subgraph(nodes, results)
-    node_name = get_submodule_name(model, nodes)
-    setattr(model, node_name, submodule)
-    with model.graph.inserting_after(nodes[-1]):
-        new_node = model.graph.create_node(
-            "call_module", node_name, new_args, {}
-        )
-    new_node.meta["submodule"] = submodule
-    items = []
-    if len(results) == 1:
-        if (dtype := results[0].meta.get("dtype", None)) is not None:
-            new_node.meta["dtype"] = dtype
-        results[0].replace_all_uses_with(new_node, lambda u: u not in nodes)
-    else:
-        for index, node in enumerate(results):
-            with model.graph.inserting_after(items[-1] if items else new_node):
-                items.append(
-                    model.graph.call_function(
-                        operator.getitem, (new_node, index)
-                    )
-                )
-            if (dtype := node.meta.get("dtype")) is not None:
-                items[-1].meta["dtype"] = dtype
-            node.replace_all_uses_with(items[-1], lambda u: u not in nodes)
-
-    # An operand is cloned so propagation cannot write through it, but a group
-    # may also take a scalar -- an index or a running offset read out of a
-    # buffer, which the datapath walk stops at -- and those are passed as is.
-    args = map_arg(
-        new_node.args,
-        lambda n: (
-            n.value.clone() if isinstance(n.value, torch.Tensor) else n.value
-        ),
-    )
-    result = ShapeProp(submodule).propagate(*args)
-    set_node_value(new_node, result)
-    if items:
-        for item, value in zip(items, result):
-            set_node_value(item, value)
-
-    # Normalize the fused submodule to the anchor's iteration space; leave
-    # the group unfused if it cannot share one iteration space.
-    if normalization is not None:
-        try:
-            new_node.meta[NORMALIZED_META] = normalize_group(
-                model, new_node, normalization
-            )
-        except NormalizationError:
-            # Each result's readers read it again, the picks of several
-            # results first.
-            for item, node in zip(items, results):
-                item.replace_all_uses_with(node)
-                model.graph.erase_node(item)
-            # A group of no results (its nodes only write buffers in place)
-            # has no reader to give back.
-            if len(results) == 1:
-                new_node.replace_all_uses_with(results[0])
-            delattr(model, node_name)
-            model.graph.erase_node(new_node)
-            raise
-
-        _return_each_value_once(model, new_node)
-
-    for node in reversed(nodes):
-        if not node.users:
-            model.graph.erase_node(node)
-    return new_node
-
-
-def _return_each_value_once(model, call: Node) -> None:
-    """Make the group ``call`` runs return each of its values once.
-
-    Normalizing a group can leave two of its results the same value (a
-    result and a view of it that moved out of the group).  A kernel stores
-    a value in one buffer, so the value keeps its first place among the
-    results and every reader of a later place reads that one.
-    """
-    submodule = fetch_attr(model, call.target)
-    output = next(n for n in submodule.graph.nodes if n.op == "output")
-    returned = output.args[0]
-    if not isinstance(returned, (tuple, list)):
-        return
-    kept = list(dict.fromkeys(returned))
-    if len(kept) == len(returned):
-        return
-    picks = {
-        user.args[1]: user
-        for user in list(call.users)
-        if user.target is operator.getitem
-    }
-    reader_of = {}
-    for index, value in enumerate(returned):
-        pick = picks.get(index)
-        if pick is None:
-            continue
-        first = reader_of.setdefault(value, pick)
-        if first is not pick:
-            pick.replace_all_uses_with(first)
-            model.graph.erase_node(pick)
-    values = call.value
-    if len(kept) == 1:
-        output.args = (kept[0],)
-        set_node_value(call, values[returned.index(kept[0])])
-        # No pick when nothing outside reads the value.
-        for pick in reader_of.values():
-            if "dtype" in pick.meta:
-                call.meta["dtype"] = pick.meta["dtype"]
-            pick.replace_all_uses_with(call)
-            model.graph.erase_node(pick)
-    else:
-        output.args = (tuple(kept),)
-        set_node_value(call, tuple(values[returned.index(v)] for v in kept))
-        for value, pick in reader_of.items():
-            pick.args = (call, kept.index(value))
-    submodule.recompile()

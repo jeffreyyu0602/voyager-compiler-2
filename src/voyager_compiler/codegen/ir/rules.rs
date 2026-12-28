@@ -178,7 +178,9 @@ pub fn alloc(_: &Module, op: &Operation) -> Result<Vec<Type>> {
         shape.insert(0, slots);
     }
     let name: &str = op.arg("space")?;
-    let Some(space) = SPACES.into_iter().find(|space| space.to_string() == name) else {
+    let own = crate::DIALECTS.iter().flat_map(|dialect| dialect.spaces);
+    let mut spaces = SPACES.iter().chain(own);
+    let Some(&space) = spaces.find(|space| space.to_string() == name) else {
         return fail(format!("{name} is no memory space"));
     };
     let dtype = op.arg::<&Dtype>("dtype")?.clone();

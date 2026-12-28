@@ -5,46 +5,29 @@
 //!   tells whether a place is right, `parts` which part of a tensor an op means.
 //! * `function`: writes the function.
 //! * `kernel`, `dispatch`: the nest of a kernel.
-//! * `attention`: the nest of a flash attention.
+//! * `attention`: the plan of a flash attention.
 //! * `sparse`: what the nest of one with a sparse matrix has beside.
 //! * `create`: short functions that make one operation each.
 //! * `cleanup`: equal operations merged, dead ones erased.
 use super::ir::check::{check, Stage};
-use super::ir::module::{Arg, Error, Module, OpId, Result, ValueId};
-use super::ir::ops::{self, Target};
-use super::plan::{self, Mapping, Plan, Price, Units};
+use super::ir::module::{fail, Arg, Error, Module, OpId, Result, Space, Type, ValueId};
+use super::plan::{Buffer, DmaCopy, Mapping, PassId, Plan, Price};
 use attention::Attention;
 use function::Writer;
+pub use kernel::{sizes, At, Nest};
 use places::Places;
 use std::collections::HashMap;
 
 pub mod attention;
 pub mod cleanup;
-mod create;
-mod dispatch;
+pub mod create;
+pub mod dispatch;
 mod function;
 mod kernel;
-mod parts;
+pub(crate) mod parts;
 mod places;
 mod sparse;
 mod walk;
-
-/// The ops that a unit or the CPU runs on operands stored in any order of their
-/// dims, and that so read and write a view of the buffer. Any other op that is
-/// given a permuted tensor is given its elements moved.
-const TAKE_ANY_ORDER: [Target; 11] = [
-    ops::LINEAR,
-    ops::MATMUL,
-    ops::CONV2D,
-    ops::LINEAR_MX,
-    ops::MATMUL_MX,
-    ops::CONV2D_MX,
-    ops::SPMM_CSR,
-    ops::MAX_POOL2D,
-    ops::AVG_POOL2D,
-    ops::ADAPTIVE_AVG_POOL2D,
-    ops::ADAPTIVE_AVG_POOL2D_,
-];
 
 /// The dtype in which PyTorch holds a value, by the value's name, where it is
 /// not the one the chip stores.
@@ -54,20 +37,15 @@ pub type Dtypes = HashMap<String, String>;
 /// place among them. By the name of the buffer.
 pub type Banks = HashMap<String, (i64, i64)>;
 
-/// The units that run each dispatch, by its name.
-pub type DispatchUnits = HashMap<String, Units>;
-
 /// What is known of a module of buffers and is no argument of its operations, by
-/// the names it has. Bufferization fills it, and nothing changes it after. `units`
-/// and `banks` decide how the program comes out; the others serve the estimator and
-/// the check of the numbers. A pass is given only the table it needs.
+/// the names it has. Bufferization fills it, and nothing changes it after. `banks`
+/// decides how the program comes out; the others serve the estimator and the check of
+/// the numbers. A pass is given only the table it needs.
 #[derive(Default)]
 pub struct Metadata {
     pub dtypes: Dtypes,
     /// What memory planning follows: the planner chose and priced it.
     pub banks: Banks,
-    /// What sync orders: which unit reads and writes what.
-    pub units: DispatchUnits,
     pub runs: HashMap<String, Run>,
     /// Of a copy that moves the entries of a sparse matrix: the share of the
     /// tile they are expected to fill.
@@ -78,7 +56,7 @@ pub struct Metadata {
 }
 
 /// What reports say of a dispatch.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Run {
     pub price: Price,
     /// The most slots a buffer of its kernel has.
@@ -90,19 +68,36 @@ pub struct Run {
 
 /// How each kernel of a module runs.
 pub type Kernels = HashMap<OpId, Kernel>;
+
+#[derive(Clone, Debug)]
 pub enum Kernel {
     Nest(Planned),
     Attention(Attention),
+    /// The op `op` with this tile and so many steps along each axis, in a schedule that its
+    /// backend writes. `block`: the kernel that it runs again and again, if it does.
+    Scheduled {
+        op: OpId,
+        tile: Vec<i64>,
+        grid: Vec<i64>,
+        block: Option<Box<Block>>,
+    },
 }
 
-/// A kernel's plan, and what it names in the kernel's region.
+/// A kernel in a module of its own, and its plan.
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub module: Module,
+    pub kernel: OpId,
+    pub planned: Planned,
+}
+
+/// A kernel's plan. Its ids are those of the kernel's region.
+#[derive(Clone, Debug)]
 pub struct Planned {
     pub plan: Plan,
     /// The values the region reads from outside, by the numbers the plan gives
-    /// them. None for a run of another one, which its loads name.
-    pub inputs: Vec<Option<ValueId>>,
-    pub ops: HashMap<plan::OpId, OpId>,
-    pub values: HashMap<plan::ValueId, ValueId>,
+    /// them.
+    pub inputs: Vec<ValueId>,
     /// The axes a tile may cut.
     pub axes: Vec<usize>,
 }
@@ -114,10 +109,87 @@ pub fn tile_and_grid(plan: &Plan, axes: &[usize]) -> (Vec<i64>, Vec<i64>) {
     (tile.collect(), grid.collect())
 }
 
-/// What only the backend knows of a dispatch.
-pub struct Hooks {
-    /// How the array runs a tile: the `mapping` of a `voyager.dispatch`.
-    pub mapping: fn(&Mapping) -> Arg,
+/// What a backend decides of a loop nest.
+pub trait Lowering {
+    /// How the tile of a buffer lies in memory.
+    fn allocation(&self, buffer: &Buffer) -> Allocation;
+    /// Whether a load or a store can move a tile if the tensor lies so in DRAM, as in a part
+    /// of a larger buffer. The plan knows the tensor alone.
+    fn reaches(&self, _buffer: &Buffer, _copy: &DmaCopy, _there: &Type) -> bool {
+        true
+    }
+    /// Allocates what the passes need beside the tiles of the plan: `Nest::own`.
+    fn own_tiles(
+        &self,
+        _nest: &Nest<'_>,
+        _m: &mut Module,
+        _metadata: &mut Metadata,
+    ) -> Result<Vec<ValueId>> {
+        Ok(vec![])
+    }
+    /// Writes a pass at the indices of a step.
+    fn pass(
+        &self,
+        nest: &Nest<'_>,
+        m: &mut Module,
+        metadata: &mut Metadata,
+        pass: PassId,
+        at: &At,
+    ) -> Result<()>;
+    /// Loads the block of `from` that starts at `starts` into a tile.
+    fn load(
+        &self,
+        m: &mut Module,
+        from: ValueId,
+        into: ValueId,
+        starts: Vec<Arg>,
+        how: Vec<(&str, Arg)>,
+    ) -> Result<()> {
+        m.load(from, into, starts, how)
+    }
+    /// Stores a tile as the block of `into` that starts at `starts`.
+    fn store(
+        &self,
+        m: &mut Module,
+        from: ValueId,
+        into: ValueId,
+        starts: Vec<Arg>,
+        how: Vec<(&str, Arg)>,
+    ) -> Result<()> {
+        m.store(from, into, starts, how)
+    }
+    /// Whether a unit streams the first operand of an op: a single number that it adds or
+    /// multiplies then has to stand second.
+    fn streams_first(&self) -> bool {
+        false
+    }
+    /// Fills the region of a kernel with a schedule of the backend's own.
+    /// `buffers`: by value around the kernel that it reads, its buffer; `output`: that of its
+    /// result.
+    fn scheduled(
+        &self,
+        _kernel: OpId,
+        _m: &mut Module,
+        _metadata: &mut Metadata,
+        _buffers: &HashMap<ValueId, ValueId>,
+        _output: ValueId,
+    ) -> Result<()> {
+        fail("a schedule of its own")
+    }
+    /// Whether the CPU itself keeps a result of one element that it computes from others,
+    /// and no buffer in DRAM holds it.
+    fn keeps_numbers(&self) -> bool;
+    /// How an array runs a tile: the `mapping` of a `voyager.dispatch`.
+    fn mapping(&self, mapping: &Mapping) -> Arg;
+}
+
+/// What a `voyager.alloc` is given for one slot of a tile.
+pub struct Allocation {
+    /// The ops see the tile in the dims of the plan, through a view of this shape.
+    pub shape: Vec<i64>,
+    pub space: Space,
+    /// The arguments that a `Dialect` adds.
+    pub attributes: Vec<(&'static str, Arg)>,
 }
 
 /// The module with loops and buffers, and its metadata.
@@ -125,15 +197,15 @@ pub fn bufferize(
     module: &Module,
     dtypes: &Dtypes,
     kernels: &Kernels,
-    hooks: &Hooks,
+    lowering: &dyn Lowering,
 ) -> Result<(Module, Metadata)> {
     let function = module[module[module.body].operations[0]].regions[0];
     let mut writer = Writer {
         from: module,
         held: dtypes,
         kernels,
-        hooks,
-        places: Places::decide(module, dtypes, kernels, function)?,
+        lowering,
+        places: Places::decide(module, dtypes, kernels, lowering, function)?,
         to: Module::default(),
         metadata: Metadata::default(),
         stands: HashMap::new(),

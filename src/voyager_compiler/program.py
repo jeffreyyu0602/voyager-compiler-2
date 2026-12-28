@@ -841,7 +841,7 @@ class Program(nn.Module):
             stage_options: ``pipeline.transform`` options by stage name,
                 beside ``options``; None for none.
             **options: ``pipeline.transform`` options every stage takes
-                (layouts, ``keep_fp32``, ``host_scalars``), beside the
+                (``keep_fp32``, ``host_scalars``), beside the
                 program's ``config`` and ``model_dtype``.
 
         Raises:
@@ -1065,8 +1065,8 @@ class Program(nn.Module):
         input a training step's stages share -- keeps its address, and
         nothing else overlaps their DRAM.  The first stage to stack a group
         of sibling linears decides that their weights are stored stacked,
-        and a later stage reads its window of the stack (``fuse_kernels``'
-        ``stored``).
+        and a later stage reads its window of the stack (op fusion's
+        ``earlier``).
 
         Args:
             output_dirs: Each stage's output directory, by name.
@@ -1074,7 +1074,7 @@ class Program(nn.Module):
                 name, as ``run`` takes them; a stage not named compiles for
                 its example's.
             replay: The kernels each stage replays, by stage name
-                (``fuse_kernels``' ``replay``); a stage not named replays
+                (``codegen/fusion``); a stage not named replays
                 none.
             **options: ``pipeline.compile`` options every stage takes,
                 beside the program's ``config``.
@@ -1109,13 +1109,11 @@ class Program(nn.Module):
                 kwargs,
                 output_dir=output_dirs[name],
                 planned=tuple(self._planned),
-                stored=self.stored,
                 replay=(replay or {}).get(name),
                 name=name,
                 config=self.config,
                 **options,
             )
-            self.stored.hold(graph)
             self._installed.add(graph)
             self._planned.append((graph, flat))
         return models

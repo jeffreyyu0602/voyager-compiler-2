@@ -6,12 +6,14 @@
 //! and none for each kind of op.
 use super::kernel::{block_seen_as, sizes};
 use super::parts::{given_by, place_of, reads_of, replaced, shown, Replaced};
-use super::walk::stores_of;
-use super::{Dtypes, Kernel, Kernels, TAKE_ANY_ORDER};
+use super::walk::{loads_of, stores_of};
+use super::{Dtypes, Kernel, Kernels, Lowering};
 use crate::codegen::ir::module::{
     Arg, Module, OpId, Operation, RegionId, Result, Source, Type, ValueId,
 };
 use crate::codegen::ir::ops;
+use crate::codegen::ir::views::{self, has_view};
+use crate::codegen::plan::{Buffer, DmaCopy, Moves};
 use std::collections::{HashMap, HashSet};
 
 /// A value that has no buffer of its own.
@@ -23,20 +25,12 @@ pub struct Place {
     pub part: Option<(usize, Arg)>,
     /// The shape of the part, which the value can see in another one.
     pub shape: Vec<i64>,
-    /// The dims of the part in the order the value has them, if that is
-    /// another.
-    pub order: Option<Vec<i64>>,
 }
 
 impl Place {
     /// All of `of`, or a part of it, in this shape.
     pub fn new(of: ValueId, part: Option<(usize, Arg)>, shape: Vec<i64>) -> Self {
-        Self {
-            of,
-            part,
-            shape,
-            order: None,
-        }
+        Self { of, part, shape }
     }
 }
 
@@ -44,13 +38,13 @@ pub struct Places<'a> {
     pub(super) module: &'a Module,
     dtypes: &'a Dtypes,
     pub(super) kernels: &'a Kernels,
+    lowering: &'a dyn Lowering,
+    /// The loads and stores of the kernels, by what they load or store.
+    copies: HashMap<ValueId, Vec<(&'a Buffer, &'a DmaCopy)>>,
     pub(super) function: RegionId,
     pub(super) places: HashMap<ValueId, Place>,
     /// The values that views give, which hold nothing themselves.
     pub(super) views: HashSet<ValueId>,
-    /// The values that an op writes where a view of them lies: the view makes
-    /// nothing more.
-    pub(super) given: HashSet<ValueId>,
     /// The results that a kernel stores in the shape of their place, not in their
     /// own.
     regrouped: HashSet<ValueId>,
@@ -71,16 +65,18 @@ impl<'a> Places<'a> {
         module: &'a Module,
         dtypes: &'a Dtypes,
         kernels: &'a Kernels,
+        lowering: &'a dyn Lowering,
         function: RegionId,
     ) -> Result<Self> {
         let mut places = Self {
             module,
             dtypes,
             kernels,
+            lowering,
+            copies: copies_of(module, kernels),
             function,
             places: HashMap::new(),
             views: HashSet::new(),
-            given: HashSet::new(),
             regrouped: HashSet::new(),
             inside: HashMap::new(),
             state: module[function].arguments.iter().copied().collect(),
@@ -95,8 +91,6 @@ impl<'a> Places<'a> {
         for &op in &all {
             if places.renames(&module[op])? {
                 places.see(op, None);
-            } else if module[op].target == ops::PERMUTE {
-                places.see_in_order(op)?;
             }
         }
         // An update that copies a whole cache costs more than a slice that is
@@ -151,10 +145,6 @@ impl<'a> Places<'a> {
     /// Whether a value is a view, which holds nothing itself.
     pub fn is_view(&self, value: ValueId) -> bool {
         self.views.contains(&value)
-    }
-    /// Whether a value is a view of what lies in it already.
-    pub fn is_given(&self, value: ValueId) -> bool {
-        self.given.contains(&value)
     }
     /// Whether a kernel stores a result in the shape of its place.
     pub fn is_regrouped(&self, value: ValueId) -> bool {
@@ -251,45 +241,6 @@ impl Places<'_> {
         if !self.put(value, Place::new(of, None, shape)) {
             self.views.remove(&value);
         }
-    }
-
-    /// Has the operands and the result of an op of the CPU that takes any order
-    /// of dims lie as they are stored. Any other op reads the elements moved.
-    fn see_in_order(&mut self, op: OpId) -> Result<()> {
-        let operation = &self.module[op];
-        let (from, result) = (operation.all_input_values()[0], operation.results[0]);
-        let order: Vec<i64> = operation.arg("dims")?;
-        let rank = order.len();
-        let order: Vec<_> = order.into_iter().map(|dim| place_of(dim, rank)).collect();
-        let takes_any = |op: OpId| TAKE_ANY_ORDER.contains(&self.module[op].target);
-        let users = &self.module[result].users;
-        if !users.is_empty() && users.iter().all(|&user| takes_any(user)) {
-            let shape = self.shape(from).to_vec();
-            self.views.insert(result);
-            let place = Place {
-                order: Some(order.iter().map(|&dim| dim as i64).collect()),
-                ..Place::new(from, None, shape)
-            };
-            if !self.put(result, place) {
-                self.views.remove(&result);
-            }
-            return Ok(());
-        }
-        let is_made = matches!(self.module[from].source, Source::Result(maker) if takes_any(maker));
-        if is_made && self.module[from].users == [op] {
-            let mut back = vec![0; order.len()];
-            for (place, &dim) in order.iter().enumerate() {
-                back[dim] = place as i64;
-            }
-            let shape = self.shape(result).to_vec();
-            let place = Place {
-                order: Some(back),
-                ..Place::new(result, None, shape)
-            };
-            self.lay(from, place);
-            self.given.insert(result);
-        }
-        Ok(())
     }
 
     /// Has a tensor with a part of it replaced lie where the tensor does.
@@ -488,8 +439,18 @@ impl Places<'_> {
         }
     }
 
+    /// Whether all that reads `value` are views of it that end in `view`.
+    fn is_read_as(&self, value: ValueId, view: ValueId) -> bool {
+        self.module[value].users.iter().all(|&user| {
+            let user = &self.module[user];
+            matches!(self.renames(user), Ok(true))
+                && (user.results == [view] || self.is_read_as(user.results[0], view))
+        })
+    }
+
     /// Whether a kernel can store its result in the shape of `view`: that is all
-    /// that reads the result, and each tile is a block in this shape too.
+    /// that reads the result, and each tile is a block in this shape too, also on chip,
+    /// where a part of a tile has gaps.
     fn can_store_as(&self, made: ValueId, view: ValueId) -> bool {
         let Source::Result(op) = self.module[made].source else {
             return false;
@@ -497,20 +458,36 @@ impl Places<'_> {
         let Some(Kernel::Nest(planned)) = self.kernels.get(&op) else {
             return false;
         };
-        let is_viewer = |&user: &OpId| {
-            let user = &self.module[user];
-            user.results == [view] && matches!(self.renames(user), Ok(true))
-        };
-        if !self.module[made].users.iter().all(is_viewer) {
+        if !self.is_read_as(made, view) {
             return false;
         }
         let result = self.module[op].results.iter().position(|&v| v == made);
         let (whole, seen) = (self.shape(made), self.shape(view));
-        stores_of(&planned.plan).all(|(buffer, copy)| {
-            let is_plain = copy.moves.order.is_none() && copy.moves.place.is_none();
+        let is_block = stores_of(&planned.plan).all(|(buffer, copy)| {
+            let is_plain = copy.moves == Moves::default();
             let tile = sizes(copy.tile(buffer));
             Some(copy.tensor) != result || is_plain && block_seen_as(&tile, whole, seen).is_some()
-        })
+        });
+        let mut parts = planned.plan.passes.iter().flat_map(|pass| &pass.stores);
+        is_block
+            && parts.all(|store| {
+                if Some(store.copy.tensor) != result {
+                    return true;
+                }
+                let buffer = &planned.plan.buffers[store.buffer];
+                let tile = sizes(store.copy.tile(buffer));
+                let Some(block) = block_seen_as(&tile, whole, seen) else {
+                    return true;
+                };
+                let block: Vec<i64> = block.iter().map(|dim| dim.size).collect();
+                let held = sizes(&buffer.tile);
+                let behind = |dim: usize| held[dim + 1..].iter().product::<i64>();
+                let part = store.part.count.iter().zip(store.part.step.iter());
+                let lies = part
+                    .enumerate()
+                    .map(|(dim, (&count, &step))| (count, step * behind(dim)));
+                has_view(&lies.collect::<Vec<_>>(), &block)
+            })
     }
 
     /// The result of a kernel or of a cat that `value` is all of: they can be
@@ -534,8 +511,50 @@ impl Places<'_> {
     }
 }
 
+/// The loads and stores of the kernels, each with its tile, by what it moves.
+fn copies_of<'a>(
+    module: &Module,
+    kernels: &'a Kernels,
+) -> HashMap<ValueId, Vec<(&'a Buffer, &'a DmaCopy)>> {
+    let mut copies: HashMap<_, Vec<_>> = HashMap::new();
+    for (&op, kernel) in kernels {
+        let Kernel::Nest(planned) = kernel else {
+            continue;
+        };
+        for (buffer, load) in loads_of(&planned.plan) {
+            let input = planned.inputs[load.tensor];
+            copies.entry(input).or_default().push((buffer, load));
+        }
+        for (buffer, store) in stores_of(&planned.plan) {
+            let result = module[op].results[store.tensor];
+            copies.entry(result).or_default().push((buffer, store));
+        }
+    }
+    copies
+}
+
 /// What the module says of a value or an op.
 impl Places<'_> {
+    /// Whether a kernel loads or stores a value, or one that lies in it.
+    pub fn is_copied(&self, value: ValueId) -> bool {
+        let there = self.all_in(value);
+        there.iter().any(|value| self.copies.contains_key(value))
+    }
+
+    /// Whether the kernels can load and store a value where it lies.
+    pub fn is_reached(&self, value: ValueId, there: &Type) -> bool {
+        let mut copies = self.copies.get(&value).into_iter().flatten();
+        copies.all(|(buffer, copy)| {
+            let is_seen = |shape| views::reshaped(there, shape).is_ok();
+            let has_shape = copy
+                .moves
+                .seen_as
+                .as_ref()
+                .is_none_or(|shape| is_seen(shape));
+            has_shape && self.lowering.reaches(buffer, copy, there)
+        })
+    }
+
     pub fn shape(&self, value: ValueId) -> &[i64] {
         self.module[value].typ.shape()
     }
@@ -575,7 +594,7 @@ impl Places<'_> {
                 Some(Arg::Str(format)) if format == "contiguous_format"
             ),
             ops::CAST => self.held(source) == self.held(result),
-            ops::CAT => op.all_input_values().len() == 1,
+            ops::CAT => op.arg::<Vec<ValueId>>("tensors")?.len() == 1,
             _ => false,
         })
     }

@@ -1,11 +1,11 @@
-"""The pattern tests' setup: the CI schemes and geometries, the templates
-of README.md with ops plugged into their slots, and one end-to-end run.
+"""The pattern tests' setup: the CI schemes and geometries, templates
+with ops plugged into their slots, and one end-to-end run.
 
 A pattern test builds a small model from a template (``Pointwise``,
 ``Gemm``, ``Conv``...), compiles it with ``run_pattern`` under one of the
 CI schemes (``SCHEMES``, as ``test/models/voyager.py`` sets them), and
-reads back what the compile decided: the fusion record, ``kernels.json``,
-each kernel's DRAM traffic and the graph as fusion received it
+reads back what the compile decided: ``kernels.json`` with its refusals, the
+decisions, each kernel's DRAM traffic and the graph as fusion received it
 (``GraphView``).
 The compile runs with ``benchmark_fusion`` off, so a merge stands when
 it is legal and fits and competing merges go by DRAM saving; the speed
@@ -23,12 +23,6 @@ Opt-in stages, off unless a test calls them:
   each kernel's DRAM bytes as ``model.txt``'s DMAs move them, its control
   code run, must be the estimator's (``assert_emitted_dma``); a mismatch
   fails naming the kernel and both figures.
-- ``fixed_prices`` (a ``run_pattern`` argument): fusion prices each kernel
-  named, by its ops, at a given ``(cycles, DRAM bytes)`` instead of its
-  tile search's (``prices_fixed``), so a priced compile's merge rule can
-  be tested at its tolerance end to end.  A name ``+<move>`` in a
-  kernel's key prices it only while it holds that view or data move, so a
-  test can price a load's or a store's take of the move.
 - ``forced_plan`` (a ``run_pattern`` argument): fusion builds a hand-given
   grouping, each kernel a list of op names of the graph it receives (an op
   listed in two kernels is copied into both), each kernel tiled by its own
@@ -43,12 +37,10 @@ import math
 import operator
 import re
 from collections import ChainMap
-from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, Optional
-from unittest import mock
 
 import torch
 
@@ -62,31 +54,19 @@ from voyager_compiler import (
 )
 from voyager_compiler import pipeline
 from voyager_compiler.codegen.bufferize import kernel_check
-from voyager_compiler.codegen.fusion import kernel_fusion
-from voyager_compiler.codegen.fusion.kernel_fusion import STACKED_LINEARS_META
 from voyager_compiler.codegen import voyager_ir_pb2
 from voyager_compiler.codegen.node_info import (
     commutes_with_views,
     dtype_byte_size,
-    is_kernel_node,
-    kernel_inputs,
 )
 from voyager_compiler.codegen.transform.rewrites import (
     replace_conv2d_with_im2col,
 )
 from voyager_compiler.codegen.fusion.replay import (
-    DECISIONS_VERSION,
-    RecordedKernel,
+    DECISIONS_FILE,
     load_decisions,
-    member_index,
+    member_keys,
     program_decisions,
-)
-from voyager_compiler.codegen.tiling import (
-    GridTiling,
-    InputSpec,
-    MappingPoint,
-    Window,
-    search_tiling,
 )
 from voyager_compiler.hardware_config import (
     AcceleratorConfig,
@@ -95,7 +75,7 @@ from voyager_compiler.hardware_config import (
 from voyager_compiler.program import GRADIENT
 from voyager_compiler.quantization import TRAINING, parse_dtype
 from voyager_compiler.quantization.dtypes import quantize_to_nf
-from voyager_compiler.shape_prop import set_node_value
+from voyager_compiler.shape_prop import ShapeProp, fake_like
 
 from fusion_common import (
     CALIBRATION_RUNS,
@@ -111,9 +91,6 @@ from kernel_costs import KERNEL_ROWS
 
 BF16 = torch.bfloat16
 _COND = torch.ops.higher_order.cond
-# The meta key naming the graph node a node was copied from
-# (``mark_origins``).
-ORIGIN_META = "pattern_origin"
 
 # The CI's DEFAULT_TILER_ARGS: every scheme's scratchpad and bank count.
 CI_SCRATCHPAD_BYTES = 2 * 1024 * 1024
@@ -126,7 +103,6 @@ SMALL_SCRATCHPAD_BYTES = 64 * 1024
 SPHINX_REDUCER_RATIO = 0.5
 SPHINX_ACCUMULATOR_RATIO = 0.5
 SPHINX_MVM_RATIO = 2
-CI_LAYOUT = dict(conv2d_layout="NHWC,HWIO->NHWC", gemm_layout="xc,ck->xk")
 
 
 @dataclass(frozen=True)
@@ -202,9 +178,6 @@ SCHEMES = {
         "MF4", 32, "fp4_e2m1,qs=microscaling,bs=32,pot=1", 0.5, ("fp4_e2m1",)
     ),
 }
-# The decisions file a recording compile writes into its output folder:
-# the name the CI's ``--check baseline`` reads (test/models/voyager.py).
-DECISIONS_FILE = "decisions.json"
 
 # What a scheme's training step's matrix unit takes beyond its inference,
 # by ``SCHEMES`` key: FP8's e5m2 gradients (the CI's
@@ -316,11 +289,12 @@ def lower_for(
     residual=False,
     im2col=False,
     unquantized=(),
+    meta=(),
 ):
     """``model`` as the one stage (``STAGE``) of a ``Program``: exported,
     quantized under ``scheme`` (unless bf16) through the PT2E flow, its
     matrix-unit GEMMs' results typed as the build's matrix unit outputs
-    them, and run through ``Program.transform``, with the CI's layouts, as
+    them, and run through ``Program.transform``, as
     ``compile_model.py`` does.
 
     Args:
@@ -332,6 +306,8 @@ def lower_for(
         im2col: Rewrite a conv over 3 channels as im2col and a GEMM before
             quantization, as MXNF4's ``--conv2d_im2col``.
         unquantized: Module names left in bf16.
+        meta: What a conversion records, as ``run_pattern`` takes it: set
+            ahead of the transform, which reads it.
 
     Returns:
         The transformed ``Program``.
@@ -353,7 +329,17 @@ def lower_for(
         )
         program.calibrate([[(STAGE, inputs, {})]] * CALIBRATION_RUNS)
         program.convert()
-        program.transform(keep_fp32=False, **CI_LAYOUT)
+        for op, key, value, *operand in meta:
+            for node in program.graphs[STAGE].graph.nodes:
+                if node.op != "call_function" or short_name(node.target) != op:
+                    continue
+                target = node
+                if operand and isinstance(operand[0], int):
+                    target = node.args[operand[0]]
+                elif operand:
+                    target = node.kwargs[operand[0]]
+                target.meta[key] = value
+        program.transform(keep_fp32=False)
     return program
 
 
@@ -486,7 +472,7 @@ def _branch_ops(graph_module):
 
 
 def view_of(graph_module):
-    """The graph ``fuse_kernels`` receives, as ``{name: NodeView}`` in
+    """The graph fusion receives, as ``{name: NodeView}`` in
     program order, with the ops of its ``cond`` branches by name."""
     views = {}
     for node in graph_module.graph.nodes:
@@ -547,297 +533,90 @@ class GraphView:
 
 
 @dataclass(frozen=True)
-class Load:
-    """One buffer a kernel loads from DRAM, as its tiling loads it.
+class Decided:
+    """What a compile says of the merges and moves it did not make.
 
     Attributes:
-        name: The buffer's name in its kernel.
-        tile: The tile's sizes, per tile dim.
-        spans: Per tile dim, the grid dim its block walks along; ``None``
-            for a dim loaded whole or broadcast.
-        repeat: Per tile dim, the grid steps one block holds still for.
-        strides: Per tile dim, the step from one block to the next.
-        pad: Per tile dim, the padding before the tensor's first element;
-            a tile's padded part is filled on chip, not read.
-        extent: Per tile dim, the elements of the loaded tensor (of its
-            piece, when the buffer is one) along it.
-        stored_dtype: The dtype the tensor is stored in in DRAM.
+        rejected: Each refused merge: ``(first ops, second ops, check,
+            detail)``.
+        not_built: Each one that the compiler does not build, alike.
+        on_cpu: Each op that no unit computes, with why.
+        replay: What a replay came to, as ``kernels.json`` has it; None for
+            a compile without one.
     """
 
-    name: str
-    tile: tuple
-    spans: tuple
-    repeat: tuple
-    strides: tuple
-    pad: tuple
-    extent: tuple
-    stored_dtype: object
+    rejected: list
+    not_built: list
+    on_cpu: list
+    replay: Optional[dict]
 
 
-def _kernel_nodes(graph_module):
-    """The kernels of grouped ``graph_module``: each node carrying a
-    ``tile_result``, those in ``cond`` branches included."""
-    for node in graph_module.graph.nodes:
-        if node.op == "call_function" and node.target is _COND:
-            for branch in node.args[1:3]:
-                yield from _kernel_nodes(getattr(graph_module, branch.target))
-        elif "tile_result" in node.meta:
-            yield node
+def decided(graph_module, config, table):
+    """The ``Decided`` of a compile.
 
-
-def _buffer_sources(node):
-    """Kernel ``node``'s inputs (``kernel_inputs``) by the names its buffers
-    know them by: a group's submodule placeholders, a bare op's positions
-    (``in0``...)."""
-    outer = kernel_inputs(node)
-    if node.op == "call_module":
-        names = [
-            n.name
-            for n in node.meta["submodule"].graph.nodes
-            if n.op == "placeholder"
-        ]
-    else:
-        names = [f"in{position}" for position in range(len(outer))]
-    return dict(zip(names, outer))
-
-
-def _fits(extent, tile, blocks, stride, pad, padded):
-    """Whether ``blocks`` tiles of ``tile`` elements, ``stride`` apart from
-    ``-pad``, can walk a tensor dim of ``extent`` elements padded by ``pad``
-    on both sides: the last tile starts inside the padded dim, and a tile is
-    no longer than the padded dim, but a ``padded`` load's, whose fill may run
-    past the dim's end by more than ``pad`` (a pad on the high side only).
-    A strided conv's tiles may stop short of the end."""
-    last_start = (blocks - 1) * stride - pad
-    return last_start < extent + pad and (padded or tile <= extent + 2 * pad)
-
-
-def _load_of(spec, source, grid):
-    """``spec``, an ``InputSpec``, as a ``Load`` of ``source``, the kernel
-    input node it is cut from.
-
-    The spec's dims follow the kernel's view of the input.  A spec that says
-    which elements its load reads states its extent: a padded load's
-    ``bounds``, else the run it reads (``region``, the whole input without
-    one) through the ``permutation`` it lands it in, both naming dims of the
-    shape the load views the input as (``source_shape``); a load landing a
-    tile its spec names regrouped is read from the landed spec
-    (``InputSpec.landed``).  Otherwise the extent is the input's shape or
-    its last two dims swapped.  The tiles
-    must walk the extent (``_fits``).  A buffer of another rank than its
-    input is laid out by the kernel (an outlier CSR, cut per K slice): its
-    extent is its tiles' whole walk.
-
-    Raises:
-        ValueError: Neither orientation of the input's shape, of the
-            spec's rank, matches the spec's tiles.
+    Args:
+        graph_module: The graph fusion received.
+        config: The accelerator.
+        table: What ``kernels.json`` holds.
     """
-    if spec.landed is not None:
-        # The load lands a tile its spec names regrouped; the landed spec
-        # describes the load.
-        return _load_of(spec.landed, source, grid)
-    tensor = source.value
-    rank = len(spec.tile_sizes)
-    repeat = spec.repeat or (1,) * rank
-    strides = spec.strides or spec.tile_sizes
-    pad = spec.pad or (0,) * rank
-    spans = tuple(
-        None if grid_dim is None or broadcast else grid_dim
-        for grid_dim, broadcast in zip(spec.index_map, spec.is_broadcast)
-    )
-    # A dim following several grid dims steps through their flattened
-    # index.
-    steps = [
-        (
-            1
-            if span is None
-            else (
-                math.prod(grid[g] for g in span)
-                if isinstance(span, tuple)
-                else grid[span]
-            )
-        )
-        for span in spans
+    refused = {"rejected": [], "not_built": []}
+    for entry in (r for kernel in table["kernels"] for r in kernel["refusals"]):
+        first, second = (entry[side].split(" + ") for side in SIDES)
+        found = (first, second, entry["check"], entry["detail"])
+        if found not in refused[entry["section"]]:
+            refused[entry["section"]].append(found)
+    unit_of = config.backend().unit_of
+    units = [
+        (node.name, unit_of(node).cpu_reason)
+        for node in graph_module.graph.nodes
+        if node.op == "call_function"
     ]
-    # A load guarded to some steps of a grid dim (``InputSpec.guards``)
-    # walks only those.
-    for position, span in enumerate(spans):
-        if isinstance(span, int) and any(d == span for d, _, _ in spec.guards):
-            steps[position] = sum(
-                all(
-                    test(g, value)
-                    for d, value, test in spec.guards
-                    if d == span
-                )
-                for g in range(grid[span])
-            )
-    blocks = [-(-count // held) for count, held in zip(steps, repeat)]
-    # A dim whose block index wraps (``InputSpec.wrap``) walks that many.
-    blocks = [
-        count if wraps is None else min(count, wraps)
-        for count, wraps in zip(blocks, spec.wrap or (None,) * rank)
-    ]
-    shape = tuple(tensor.shape)
-    stated = None
-    if spec.bounds is not None:
-        stated = tuple(spec.bounds)
-    elif spec.region is not None or spec.permutation is not None:
-        # ``region`` and ``permutation`` name dims of the shape the load
-        # views the input as (``source_shape``), the input's own without one.
-        viewed = shape if spec.source_shape is None else spec.source_shape
-        run = tuple(viewed) if spec.region is None else tuple(spec.region[1])
-        order = spec.permutation or range(len(run))
-        stated = tuple(run[d] for d in order)
-    if stated is not None:
-        candidates = [stated]
-    elif len(shape) != rank:
-        candidates = [
-            tuple(
-                (count - 1) * stride + tile
-                for count, stride, tile in zip(blocks, strides, spec.tile_sizes)
-            )
-        ]
-    else:
-        candidates = [shape, shape[:-2] + shape[:-3:-1]]
-    padded = spec.bounds is not None
-    for extent in candidates:
-        if all(
-            _fits(*dims, padded)
-            for dims in zip(extent, spec.tile_sizes, blocks, strides, pad)
-        ):
-            return Load(
-                spec.name,
-                tuple(spec.tile_sizes),
-                spans,
-                tuple(repeat),
-                tuple(strides),
-                tuple(pad),
-                extent,
-                source.meta.get("dtype") or tensor.dtype,
-            )
-    raise ValueError(
-        f"buffer {spec.name}: tiles {spec.tile_sizes} x {blocks} fit no "
-        f"orientation of its input's shape {shape}"
-    )
+    on_cpu = [(name, reason) for name, reason in units if reason is not None]
+    return Decided(**refused, on_cpu=on_cpu, replay=table.get("replay"))
 
 
-def created_ops(graph_module, graph):
-    """The ops fusion created in grouped ``graph_module`` (a copy of a
-    producer, a stacked linear): every kernel member ``graph``, the graph
-    fusion received, does not hold, with its short op name, by name."""
-    found = {}
-    for node in _kernel_nodes(graph_module):
-        if node.op == "call_module":
-            members = node.meta["submodule"].graph.nodes
-        else:
-            members = [node]
-        for member in members:
-            if member.op == "call_function" and member.name not in graph.nodes:
-                found[member.name] = short_name(member.target)
-    return found
+# The two groups of ops of a refusal in ``kernels.json``.
+SIDES = ("first", "second")
 
 
-def held_ops(graph_module, kind):
-    """The graph's ops of short name ``kind`` each kernel of grouped
-    ``graph_module`` holds, by kernel name: named by the graph op each
-    copies (``meta[ORIGIN_META]``, ``mark_origins``).  A kernel's loads do
-    the constant pads it holds, its stores the slices behind its values."""
-    found = {}
-    for node in _kernel_nodes(graph_module):
-        submodule = node.meta.get("submodule")
-        members = submodule.graph.nodes if submodule is not None else []
-        found[node.name] = {
-            member.meta[ORIGIN_META]
-            for member in members
-            if member.op == "call_function"
-            and short_name(member.target) == kind
-            and ORIGIN_META in member.meta
-        }
-    return found
-
-
-def mark_origins(graph_module):
-    """Stamp each node of ``graph_module`` (its ``cond`` branches
-    included) with its own name as ``meta[ORIGIN_META]``: a copy fusion
-    makes of a node carries its meta, and so names the node it copies."""
-    for module in graph_module.modules():
-        if isinstance(module, torch.fx.GraphModule):
-            for node in module.graph.nodes:
-                node.meta[ORIGIN_META] = node.name
-
-
-def copied_from(graph_module, graph):
-    """The graph op each op fusion created in grouped ``graph_module`` as
-    a copy of one copies, by name: a created op whose ``meta[ORIGIN_META]``
-    (``mark_origins``) names an op of ``graph``, the graph fusion
-    received."""
-    found = {}
-    for node in _kernel_nodes(graph_module):
-        if node.op == "call_module":
-            members = node.meta["submodule"].graph.nodes
-        else:
-            members = [node]
-        for member in members:
-            origin = member.meta.get(ORIGIN_META)
-            if (
-                member.op == "call_function"
-                and member.name not in graph.nodes
-                and origin in graph.nodes
-            ):
-                found[member.name] = origin
-    return found
-
-
-def replaced_in(graph_module, record):
-    """The kernel computing each op that fusion replaced outside every
-    kernel of grouped ``graph_module``: a linear stacked with others, which
-    the stacked linear's ``STACKED_LINEARS_META`` lists as a part standing
-    in for it (``record.stands_for``), by the replaced op's name, the
-    stacked linear's kernel's name."""
-    found = {}
-    for kernel in _kernel_nodes(graph_module):
-        if kernel.op == "call_module":
-            members = kernel.meta["submodule"].graph.nodes
-        else:
-            members = [kernel]
-        for member in members:
-            parts, _ = member.meta.get(STACKED_LINEARS_META, ((), None))
-            for part in parts:
-                # A stack stacked again stands for the views of the first.
-                replaced = part.result
-                while replaced in record.stands_for:
-                    replaced = record.stands_for[replaced]
-                found[replaced.name] = kernel.name
-    return found
-
-
-def kernel_loads(graph_module):
-    """The buffers each kernel of grouped ``graph_module`` loads from
-    DRAM, by kernel name: every distinct ``InputSpec`` of its pass list
-    (a pass may read one through a ``Window``, or load one straight into
-    a window of another buffer, as a cat's piece), with the grid it walks.
-    A whole operand (a lookup table, a one-element value) has no spec: it
-    is passed through, not loaded.
+def stacked_linears(decisions, graph):
+    """The linears that fusion made one, by ``decisions``, the kernels of a
+    decisions file.
 
     Returns:
-        ``{kernel name: (grid, (Load, ...))}``.
+        ``(created, replaced_in)``: the short op name of each linear that
+        several became, by its name; and by the name of each of these, the
+        kernel computing it.
+    """
+    created, replaced_in = {}, {}
+    for kernel in decisions:
+        if "stack" not in kernel:
+            continue
+        parts = [
+            kernel["members"][place]["name"]
+            for place in kernel["stack"]["linears"]
+        ]
+        name = kernel["anchor"].removesuffix("_fused")
+        created[name] = graph.nodes[parts[0]].op
+        replaced_in.update((part, kernel["anchor"]) for part in parts)
+    return created, replaced_in
+
+
+def held_ops(program, kind, graph):
+    """The ops of short name ``kind`` of ``graph``, the graph fusion
+    received, that each kernel of ``program`` holds, by kernel name.
+
+    Args:
+        program: The text of the program with its kernels (``fused.txt``).
+        kind: The short op name.
+        graph: The ``GraphView``.
     """
     found = {}
-    for node in _kernel_nodes(graph_module):
-        result = node.meta["tile_result"]
-        sources = _buffer_sources(node)
-        grid = tuple(result.grid or ())
-        loads = {}
-        for kernel_pass in result.passes:
-            pieces = [spec for spec, _ in kernel_pass.loads]
-            for operand in [*kernel_pass.in_specs, *pieces]:
-                # A window reads part of a buffer the kernel loads whole.
-                spec = operand.spec if isinstance(operand, Window) else operand
-                if not isinstance(spec, InputSpec) or spec.name in loads:
-                    continue
-                source = sources[spec.source or spec.name]
-                loads[spec.name] = _load_of(spec, source, grid)
-        found[node.name] = (grid, tuple(loads.values()))
+    for name, body in re.findall(
+        r"%([\w.]+)(?::\d+)? = voyager\.kernel \{(.*?)\n\s*\}", program, re.S
+    ):
+        held = re.findall(rf"%([\w.]+) = aten\.{kind}(?:\.\w+)?\(", body)
+        found[name] = {op for op in held if op in graph.nodes}
     return found
 
 
@@ -849,16 +628,11 @@ class PatternRun:
         scheme: The ``Scheme`` it ran under.
         config: The accelerator.
         graph: The graph fusion received (``GraphView``).
-        record: The ``FusionRecord`` fusion returned.
-        loads: Each kernel's grid and the buffers it loads from DRAM, by
-            kernel name (``kernel_loads``).
-        created: The short op name of each op fusion created (a copy of a
-            producer, a stacked linear), by name (``created_ops``).
-        copied_from: The graph op each copy fusion made copies, by the
-            copy's name (``copied_from``).
-        replaced_in: The kernel computing each graph op fusion replaced
-            outside every kernel (a stacked linear's part), by the op's
-            name (``replaced_in``).
+        record: What was refused and left to the CPU (``Decided``).
+        created: The short op name of each linear that fusion made of several,
+            by name (``stacked_linears``).
+        replaced_in: The kernel computing each linear that became part of
+            another, by the linear's name (``stacked_linears``).
         pads: The graph's constant pads each kernel's loads do, by kernel
             name (``held_ops``).
         slices: The graph's slices each kernel holds, by kernel name
@@ -878,9 +652,7 @@ class PatternRun:
     config: AcceleratorConfig
     graph: GraphView
     record: object
-    loads: dict
     created: dict
-    copied_from: dict
     replaced_in: dict
     pads: dict
     slices: dict
@@ -905,11 +677,8 @@ def run_pattern(
     compile_options=None,
     meta=(),
     unquantized=(),
-    check_graph_order=False,
-    record_decisions=False,
     replay_decisions=None,
     check_emitted_dma=False,
-    fixed_prices=None,
     forced_plan=None,
 ):
     """``model`` lowered under ``scheme``, compiled end to end, and what
@@ -926,22 +695,15 @@ def run_pattern(
         compile_options: Further ``compile()`` options; they override
             ``NO_PRICING``.
         meta: ``(op name, key, value)``: ``meta[key] = value`` on every
-            node of that op before the compile, a fact a calibration or
+            node of that op before the transform, a fact a calibration or
             the quantizer records (an outlier quantize's ``outlier_rate``);
             ``(op name, key, value, operand)`` sets it on that op's
             operand instead, by position or keyword (a stored dtype).
         unquantized: Module names left in bf16.
-        check_graph_order: Lint the graph after each rewrite fusion
-            commits (``graph_order_checked``).
-        record_decisions: Write the compile's kernels to
-            ``output_dir / DECISIONS_FILE`` (``recorded_decisions``).
         replay_decisions: A decisions file whose kernels fusion takes
             instead of its own, as ``--replay_decisions`` does.
         check_emitted_dma: Fail unless each kernel's DMA bytes in
             ``model.txt`` are the estimator's (``assert_emitted_dma``).
-        fixed_prices: ``{op names: (cycles, DRAM bytes)}``: the price
-            fusion takes for each kernel named instead of its tile
-            search's (``prices_fixed``); ``None`` for none.
         forced_plan: The kernels fusion builds, each a list of op names of
             the graph it receives, every kernel tiled by its own search
             (``forced_kernels``); ``PlanOutcome.builds`` says whether the
@@ -953,28 +715,23 @@ def run_pattern(
     config = config or accelerator(SCHEMES[scheme])
     model = model.to(BF16).requires_grad_(False)
     program = lower_for(
-        SCHEMES[scheme], model, inputs, config, residual, im2col, unquantized
+        SCHEMES[scheme],
+        model,
+        inputs,
+        config,
+        residual,
+        im2col,
+        unquantized,
+        meta,
     )
-    for op, key, value, *operand in meta:
-        for node in program.graphs[STAGE].graph.nodes:
-            if node.op == "call_function" and short_name(node.target) == op:
-                target = node
-                if operand and isinstance(operand[0], int):
-                    target = node.args[operand[0]]
-                elif operand:
-                    target = node.kwargs[operand[0]]
-                target.meta[key] = value
     return compile_pattern(
         program,
         STAGE,
         scheme,
         output_dir,
         compile_options,
-        check_graph_order=check_graph_order,
-        record_decisions=record_decisions,
         replay_decisions=replay_decisions,
         check_emitted_dma=check_emitted_dma,
-        fixed_prices=fixed_prices,
         forced_plan=forced_plan,
     )
 
@@ -1031,66 +788,10 @@ def run_training_step(
     program.calibrate([[(TRAINING, batch, {})]] * CALIBRATION_RUNS)
     program.convert(optimizer=torch.optim.AdamW)
     with torch.no_grad():
-        program.transform(keep_fp32=float32, **CI_LAYOUT)
+        program.transform(keep_fp32=float32)
     return compile_pattern(
         program, GRADIENT, scheme, output_dir, compile_options
     )
-
-
-def _tiling_record(tiling):
-    """``tiling`` as a decisions file states it (``replay.py``): a matrix
-    ``MappingPoint``, a ``GridTiling`` or an attention tiling, which a
-    replay does not take."""
-    if isinstance(tiling, MappingPoint):
-        return {
-            "kind": "matrix",
-            "loop_orders": tiling.loop_orders,
-            "loop_blockings": tiling.loop_blockings,
-            "loop_partitionings": tiling.loop_partitionings,
-            "split_batch": tiling.split_batch,
-        }
-    if isinstance(tiling, GridTiling):
-        return {
-            "kind": "grid",
-            "tile_sizes": list(tiling.tile_sizes),
-            "grid": list(tiling.grid),
-        }
-    return {"kind": "attention"}
-
-
-def recorded_decisions(grouped, keys, stage):
-    """The decisions file (``replay.py``'s format, version
-    ``DECISIONS_VERSION``) of ``grouped``, a module fusion has grouped:
-    each kernel of its own graph (a replay takes no ``cond`` branch's) by
-    its name, its members by their ``(scope, target, index)`` in the graph
-    fusion received (``keys``, by name) and its tiling.  An op fusion made
-    (a copy, a stacked linear, an op moved out of a kernel) names no op of
-    that graph and is left out, and so is a kernel of such ops alone."""
-    kernels = []
-    for node in grouped.graph.nodes:
-        if "tile_result" not in node.meta:
-            continue
-        if node.op == "call_module":
-            members = node.meta["submodule"].graph.nodes
-        else:
-            members = [node]
-        recorded = [
-            dict(zip(("scope", "target", "index"), keys[member.name]))
-            for member in members
-            if member.op == "call_function" and member.name in keys
-        ]
-        if recorded:
-            kernels.append(
-                {
-                    "anchor": node.name,
-                    "members": recorded,
-                    "tiling": _tiling_record(node.meta["tile_result"].tiling),
-                }
-            )
-    return {
-        "version": DECISIONS_VERSION,
-        "programs": [{"name": stage, "kernels": kernels}],
-    }
 
 
 def _run_on_copies(graph_module, inputs):
@@ -1108,131 +809,14 @@ def _run_on_copies(graph_module, inputs):
     return results, copies, held_values(graph_module)
 
 
-def _linted(rewrite, graph_of):
-    """``rewrite`` followed by a lint of the graph ``graph_of`` names from
-    its arguments: a node read before it is defined fails the test at the
-    rewrite that left it so."""
-
-    def checked(*args, **kwargs):
-        result = rewrite(*args, **kwargs)
-        graph_of(*args, **kwargs).lint()
-        return result
-
-    return checked
-
-
-@contextmanager
-def graph_order_checked():
-    """Lint the model's graph after each rewrite fusion commits to it: a
-    kernel's commit step, once its call is inserted and the readers standing
-    ahead of it are moved behind it (``_Grouping._move_early_readers``), and
-    a shared store take (``_Grouping._take_shared``).  ``fuse_kernels``
-    lints only once at its end, after later rewrites may have put back an
-    order an earlier one broke."""
-    grouping = kernel_fusion._Grouping
-    step = _linted(
-        grouping._move_early_readers,
-        lambda self, *args, **kwargs: self.model.graph,
-    )
-    take = _linted(
-        grouping._take_shared, lambda self, *args, **kwargs: self.model.graph
-    )
-    with (
-        mock.patch.object(grouping, "_move_early_readers", step),
-        mock.patch.object(grouping, "_take_shared", take),
-    ):
-        yield
-
-
-# Marks a name in a ``fixed_prices`` key as a view or data move the kernel
-# holds (``prices_fixed``).
-HELD_MOVE_PREFIX = "+"
-
-
-@contextmanager
-def prices_fixed(prices):
-    """Fusion prices each kernel named in ``prices`` at the price given
-    there instead of its tile search's.
-
-    Every decision fusion makes reads a kernel's price from its search
-    (``_Grouping.search``): the merge rule (``pick``) compares a merged
-    kernel with the kernels it takes apart, and the options of a choice
-    sum the kernels they leave.  The patch keeps each kernel's search and
-    tiling and replaces only the ``Cost``'s latency and DRAM bytes, so the
-    compile still builds, emits and runs every kernel, and a test sets the
-    prices ``pick`` compares end to end.  Only fusion's decisions read the
-    fixed prices: the kernels it keeps are stamped by fusion's final
-    search, so ``kernels.json``'s predictions and the estimator are the
-    cost model's.
-
-    Args:
-        prices: ``{op names: (cycles, DRAM bytes)}``: a kernel is named by
-            the graph ops it holds (``_Kernel.names``), in any order, a bare
-            op by its own name.  A name ``+<move>`` (``HELD_MOVE_PREFIX``)
-            makes the key match only while the kernel holds that view or
-            data move (a take into its load or store); the key naming the
-            most such moves wins.
-
-    Raises:
-        ValueError: A kernel ``prices`` names was never priced, so a test
-            would check a decision its prices did not reach.
-    """
-    fixed = {}
-    for names, price in prices.items():
-        ops = frozenset(n for n in names if not n.startswith(HELD_MOVE_PREFIX))
-        moves = frozenset(
-            n.removeprefix(HELD_MOVE_PREFIX)
-            for n in names
-            if n.startswith(HELD_MOVE_PREFIX)
-        )
-        fixed[ops, moves] = price
-    grouping = kernel_fusion._Grouping
-    real_search = grouping.search
-    priced = set()
-
-    def key_of(kernel):
-        """The key of ``fixed`` pricing ``kernel``, or ``None``."""
-        held = {node.name for node in kernel.nodes}
-        keys = [
-            (ops, moves)
-            for ops, moves in fixed
-            if ops == frozenset(kernel.names) and moves <= held
-        ]
-        return max(keys, key=lambda key: len(key[1]), default=None)
-
-    def search(self, kernel):
-        result = real_search(self, kernel)
-        key = key_of(kernel)
-        if result is None or key is None:
-            return result
-        priced.add(key)
-        latency, dram_bytes = fixed[key]
-        cost = replace(result.cost, latency=latency, dram_bytes=dram_bytes)
-        kernel.result = replace(result, cost=cost)
-        return kernel.result
-
-    with mock.patch.object(grouping, "search", search):
-        yield
-    unpriced = [
-        sorted(ops) + sorted(HELD_MOVE_PREFIX + m for m in moves)
-        for ops, moves in fixed
-        if (ops, moves) not in priced
-    ]
-    if unpriced:
-        raise ValueError(f"fusion never priced the kernels {unpriced}")
-
-
 def compile_pattern(
     program,
     stage,
     scheme,
     output_dir,
     compile_options=None,
-    check_graph_order=False,
-    record_decisions=False,
     replay_decisions=None,
     check_emitted_dma=False,
-    fixed_prices=None,
     forced_plan=None,
 ):
     """Stage ``stage`` of ``program``, a transformed ``Program``, compiled
@@ -1252,24 +836,17 @@ def compile_pattern(
         output_dir: Where ``compile()`` writes.
         compile_options: Further ``compile()`` options; they override
             ``NO_PRICING``.
-        check_graph_order: Lint the graph after each rewrite fusion
-            commits (``graph_order_checked``).
-        record_decisions: Write the compile's kernels to
-            ``output_dir / DECISIONS_FILE`` (``recorded_decisions``).
         replay_decisions: A decisions file whose kernels fusion takes
             instead of its own, read as ``--replay_decisions`` reads it
             (``load_decisions``, ``program_decisions``).
         check_emitted_dma: Fail unless each kernel's DMA bytes in
             ``model.txt`` are the estimator's (``assert_emitted_dma``).
-        fixed_prices: ``{op names: (cycles, DRAM bytes)}``: the price
-            fusion takes for each kernel named instead of its tile
-            search's (``prices_fixed``); ``None`` for none.
         forced_plan: The kernels fusion builds instead of its own, each a
             list of op names of the graph it receives, replayed with every
-            kernel tiled by its own search (``forced_kernels``,
-            ``searched_forced_tilings``); an op several kernels list is
-            copied into each.  A kernel the replay cannot take falls back
-            to fusion's choice, its reason in ``record.replay``.
+            kernel tiled by its own search (``forced_kernels``); an op
+            several kernels list is copied into each.  A kernel the replay
+            cannot take falls back to fusion's choice, its reason in
+            ``record.replay``.
 
     Returns:
         The ``PatternRun``.
@@ -1283,39 +860,13 @@ def compile_pattern(
     config = program.config
     graph_module = program.graphs[stage]
     inputs = program.stages[stage].args
-    captured = {}
-    real_fuse = pipeline.fuse_kernels
-
-    def recording_fuse(model, tiler, *args, **kwargs):
-        captured["graph"] = view_of(model)
-        mark_origins(model)
-        keys = {}
-        if record_decisions:
-            nodes = (n for n in model.graph.nodes if n.op == "call_function")
-            keys = {n.name: key for key, n in member_index(nodes).items()}
-        if forced_plan is not None:
-            benchmark_fusion, stored, _ = args
-            args = (
-                benchmark_fusion,
-                stored,
-                forced_kernels(model, forced_plan),
-            )
-        captured["record"] = real_fuse(model, tiler, *args, **kwargs)
-        if record_decisions:
-            output_dir.mkdir(parents=True, exist_ok=True)
-            (output_dir / DECISIONS_FILE).write_text(
-                json.dumps(recorded_decisions(model, keys, stage), indent=1)
-            )
-        captured["loads"] = kernel_loads(model)
-        captured["created"] = created_ops(model, captured["graph"])
-        captured["copied_from"] = copied_from(model, captured["graph"])
-        captured["replaced_in"] = replaced_in(model, captured["record"])
-        captured["pads"] = held_ops(model, "constant_pad_nd")
-        captured["slices"] = held_ops(model, "slice")
-        return captured["record"]
-
     with torch.no_grad():
         install_deferred_constants(graph_module)
+        ShapeProp(graph_module, recurse=True).propagate(*map(fake_like, inputs))
+        graph = view_of(graph_module)
+        if forced_plan is not None:
+            forced = forced_kernels(graph_module, forced_plan)
+            compile_options["replay"] = {stage: forced}
         grading = kernel_check.output_grading(graph_module)
         state = held_values(graph_module)
         reference, reference_inputs, reference_state = _run_on_copies(
@@ -1338,35 +889,16 @@ def compile_pattern(
             for name, value in reference_state.items()
             if not identical(value, state[name])
         ]
-        order_check = (
-            graph_order_checked() if check_graph_order else nullcontext()
+        program.compile(
+            {stage: str(output_dir)},
+            dump_tensors=False,
+            report=SimpleNamespace(
+                path=None,
+                record_events=True,
+                kernel_rows=(str(output_dir / KERNEL_ROWS), stage),
+            ),
+            **compile_options,
         )
-        price_fix = (
-            nullcontext()
-            if fixed_prices is None
-            else prices_fixed(fixed_prices)
-        )
-        searched = (
-            searched_forced_tilings()
-            if forced_plan is not None
-            else nullcontext()
-        )
-        with (
-            mock.patch.object(pipeline, "fuse_kernels", recording_fuse),
-            order_check,
-            price_fix,
-            searched,
-        ):
-            program.compile(
-                {stage: str(output_dir)},
-                dump_tensors=False,
-                report=SimpleNamespace(
-                    path=None,
-                    record_events=True,
-                    kernel_rows=(str(output_dir / KERNEL_ROWS), stage),
-                ),
-                **compile_options,
-            )
         values, compiled_inputs, compiled_state = _run_on_copies(
             graph_module, inputs
         )
@@ -1375,19 +907,20 @@ def compile_pattern(
     reference += tuple(reference_state[name] for name in written_buffers)
     values += tuple(compiled_inputs[i] for i in written_inputs)
     values += tuple(compiled_state[name] for name in written_buffers)
-    kernels = json.loads((output_dir / "kernels.json").read_text())
+    table = json.loads((output_dir / "kernels.json").read_text())
+    (kernels,) = load_decisions(output_dir / DECISIONS_FILE).values()
+    created, replaced_in = stacked_linears(kernels, graph)
+    fused = (output_dir / "fused.txt").read_text()
     run = PatternRun(
         scheme=SCHEMES[scheme],
         config=config,
-        graph=captured["graph"],
-        record=captured["record"],
-        loads=captured["loads"],
-        created=captured["created"],
-        copied_from=captured["copied_from"],
-        replaced_in=captured["replaced_in"],
-        pads=captured["pads"],
-        slices=captured["slices"],
-        kernels=kernels["kernels"],
+        graph=graph,
+        record=decided(graph_module, config, table),
+        created=created,
+        replaced_in=replaced_in,
+        pads=held_ops(fused, "constant_pad_nd", graph),
+        slices=held_ops(fused, "slice", graph),
+        kernels=table["kernels"],
         traffic={
             row.kernel: (row.read_bytes, row.write_bytes)
             for row in schedule.rows
@@ -1437,7 +970,7 @@ def lower_split_cache_decode(model, inputs, config, residual_length):
     positions (``split_kv_cache``), the main caches quantized to KIVI's
     2-bit groups (``annotate_kivi_cache``), the attention matmuls
     configured for them (``set_kivi_attention_qconfig``), then calibrated,
-    converted and transformed with the CI's layouts.
+    converted and transformed.
 
     Args:
         model: The eager module in bf16.  It writes each cache buffer in
@@ -1470,7 +1003,7 @@ def lower_split_cache_decode(model, inputs, config, residual_length):
         )
         program.calibrate([[(STAGE, inputs, {})]] * CALIBRATION_RUNS)
         program.convert()
-        program.transform(keep_fp32=False, **CI_LAYOUT)
+        program.transform(keep_fp32=False)
     return program
 
 
@@ -1481,7 +1014,6 @@ def run_split_cache_decode(
     *,
     residual_length=KIVI_RESIDUAL_LENGTH,
     compile_options=None,
-    check_graph_order=False,
 ):
     """Opt-in stage: ``model``, one decode step over a KIVI split KV cache,
     lowered (``lower_split_cache_decode``) on the MXNF4 build whose matrix
@@ -1498,8 +1030,6 @@ def run_split_cache_decode(
         output_dir: Where ``compile()`` writes.
         residual_length: Positions per chunk.
         compile_options: Further ``compile()`` options.
-        check_graph_order: Lint the graph after each rewrite fusion
-            commits (``graph_order_checked``).
 
     Returns:
         The ``PatternRun``.
@@ -1513,7 +1043,6 @@ def run_split_cache_decode(
         "NF4",
         output_dir,
         compile_options,
-        check_graph_order=check_graph_order,
     )
 
 
@@ -1806,7 +1335,7 @@ def assert_emitted_dma(run):
 
 
 # ---------------------------------------------------------------------------
-# Templates: README.md's shapes with slots for ops.  A slot is a callable
+# Templates: models with slots for ops.  A slot is a callable
 # whose first argument is a ``QuantOps`` (the quantize ops a test plugs in
 # by hand), then the tensors it reads; ``None`` leaves the slot out.
 # ---------------------------------------------------------------------------
@@ -2178,120 +1707,32 @@ class Case:
 # ---------------------------------------------------------------------------
 
 # The tiling of a kernel a forced plan names (``forced_kernels``): none, so
-# the tile search tiles it as it tiles any kernel fusion forms
-# (``searched_forced_tilings``).
+# the tile search tiles it as it tiles any kernel fusion forms.
 SEARCHED_TILING = {"kind": "search"}
 
 
 def forced_kernels(model, plan):
     """The kernels ``plan`` forces on ``model``, the graph fusion receives,
-    as a replay's records (``RecordedKernel``) tiled by the search
-    (``SEARCHED_TILING``).
+    as a decisions file has them, tiled by the search (``SEARCHED_TILING``).
 
     ``plan`` lists each kernel's ops by name.  An op several kernels list
     is computed in each, as fusion copies a pointwise producer into its
-    readers: the first kernel keeps the op, and each later one reads a copy
-    of its own, placed right behind the op in ``model``.  A cat a kernel
-    reads and computes no piece of is recorded in it, so the replay takes
-    it as fusion's cat round first offers a cat, to the kernel reading it
-    (``_cat_reads``); a pinned kernel takes no cat afterwards.
-
-    Raises:
-        NotImplementedError: A kernel lists an op it reads only through
-            another node (a view, a ``getitem``), which is not copied.
+    readers.
     """
-    graph = model.graph
-    nodes = {node.name: node for node in graph.nodes}
-    placed = set()
-    kernels = []
-    for names in plan:
-        members = [nodes[name] for name in names]
-        for position, node in enumerate(members):
-            if node.name not in placed:
-                placed.add(node.name)
-                continue
-            readers = [m for m in members if node in m.all_input_nodes]
-            if not readers:
-                raise NotImplementedError(
-                    f"forced plan: {node.name} is listed in {names}, which "
-                    "reads it only through another node"
-                )
-            with graph.inserting_after(node):
-                copy = graph.node_copy(node)
-            set_node_value(copy, node.value)
-            for reader in readers:
-                reader.replace_input_with(node, copy)
-            members[position] = copy
-        kernels.append(members + _cat_reads(members))
-    calls = (n for n in graph.nodes if n.op == "call_function")
-    keys = {node: key for key, node in member_index(calls).items()}
+    keys = member_keys(model.graph)
+
+    def member(name):
+        scope, target, index = keys[name]
+        return dict(name=name, scope=scope, target=target, index=index)
+
     return [
-        RecordedKernel(
-            f"forced_{number}", [keys[n] for n in members], SEARCHED_TILING
-        )
-        for number, members in enumerate(kernels)
+        {
+            "anchor": f"forced_{number}",
+            "members": [member(name) for name in names],
+            "tiling": SEARCHED_TILING,
+        }
+        for number, names in enumerate(plan)
     ]
-
-
-def _connector_sources(node):
-    """The nodes ``node`` reads, looked through the connectors ahead of
-    them (views, data moves, cats, ``getitem``) to the compute ops and graph
-    inputs they start at, with the connectors on the way."""
-    sources, connectors = set(), set()
-    pending = list(node.all_input_nodes)
-    while pending:
-        source = pending.pop()
-        if source.op != "call_function" or is_kernel_node(source):
-            sources.add(source)
-        elif source not in connectors:
-            connectors.add(source)
-            pending += source.all_input_nodes
-    return sources, connectors
-
-
-def _cat_reads(members):
-    """The cats kernel ``members`` reads through connectors and computes no
-    piece of."""
-    cats = []
-    for member in members:
-        _, connectors = _connector_sources(member)
-        for cat in connectors:
-            pieces, _ = _connector_sources(cat)
-            if (
-                cat.target is torch.ops.aten.cat.default
-                and cat not in cats
-                and not pieces & set(members)
-            ):
-                cats.append(cat)
-    return cats
-
-
-@contextmanager
-def searched_forced_tilings():
-    """Let the replay take a kernel whose record names ``SEARCHED_TILING``
-    and tile it by the search: the replay reads that record's tiling as the
-    marker, and pricing the marker runs the tile search (``search_tiling``)
-    on the kernel's trial and again on the committed kernel, as fusion's
-    own search does.  Every other record replays as recorded."""
-    recorded, priced = kernel_fusion.recorded_tiling, kernel_fusion.price_tiling
-
-    def recorded_or_searched(record):
-        if record.tiling is SEARCHED_TILING:
-            return SEARCHED_TILING, None
-        return recorded(record)
-
-    def priced_or_searched(node, tiler, tiling):
-        if tiling is SEARCHED_TILING:
-            return search_tiling(node, tiler, tiler.model.prepare(node))
-        return priced(node, tiler, tiling)
-
-    with (
-        mock.patch.object(
-            kernel_fusion, "recorded_tiling", recorded_or_searched
-        ),
-        mock.patch.object(kernel_fusion, "price_tiling", priced_or_searched),
-    ):
-        yield
 
 
 @dataclass(frozen=True)
@@ -2340,11 +1781,11 @@ def plan_outcome(run):
     replay = run.record.replay
     grades = kernel_check.grade_outputs(run.grading, run.reference, run.values)
     return PlanOutcome(
-        kernels=tuple(
-            tuple(sorted(run.copied_from.get(op, op) for op in kernel["ops"]))
-            for kernel in run.kernels
+        kernels=tuple(tuple(sorted(kernel["ops"])) for kernel in run.kernels),
+        fallbacks=tuple(
+            (one["anchor"], one["reason"])
+            for one in (replay or {"fallback": ()})["fallback"]
         ),
-        fallbacks=tuple(replay.fallbacks) if replay is not None else (),
         numerics=tuple(
             f"result {index}: {grade.detail}"
             for index, grade in enumerate(grades)

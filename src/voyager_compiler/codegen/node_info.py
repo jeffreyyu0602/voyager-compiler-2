@@ -1,7 +1,5 @@
 import logging
 import math
-import operator
-from dataclasses import dataclass
 from typing import Iterator, Mapping, NamedTuple, Optional, Tuple
 
 import torch
@@ -14,13 +12,7 @@ from voyager_compiler.codegen.aten_classifier import (  # noqa: F401
     is_elementwise_op,
     register_compute_op,
 )
-from voyager_compiler.ops import is_conv2d, is_gemm_op, is_linear, is_matmul
-from voyager_compiler.ops.layout import (
-    LINEAR_LAYOUT,
-    MATMUL_LAYOUT,
-    NHWC_OP_VARIANTS,
-    GemmLayout,
-)
+from voyager_compiler.ops import is_conv2d
 from voyager_compiler.quantization import QuantizedDtype, parse_dtype
 from voyager_compiler.shape_prop import (
     FUNCTIONAL_WRITES,
@@ -59,50 +51,42 @@ _OPERAND_KWARGS = {
 }
 
 
-class AttentionLayout(NamedTuple):
-    """How a flash attention stores its operands.
-
-    Attributes:
-        reads_kmajor: Its query and key are stored ``[..., head_dim,
-            tokens]``.
-        writes_transposed: Its output is stored ``[..., head_dim,
-            tokens]``.
-    """
-
-    reads_kmajor: bool
-    writes_transposed: bool
-
-
-def _row_major(node: Node) -> AttentionLayout:
-    """The layout of an attention storing every operand as aten's."""
-    return AttentionLayout(False, False)
-
-
-# The flash attentions, each with how a node of it stores its operands:
-# aten's, its microscaling twin, and a backend's own
+# The flash attentions: aten's, its microscaling twin, and a backend's own
 # (``register_flash_attention``).
 FLASH_ATTENTION_OPS = {
-    torch.ops.aten.scaled_dot_product_attention.default: _row_major,
-    torch.ops.quantized_ops.sdpa_mx.default: _row_major,
+    torch.ops.aten.scaled_dot_product_attention.default,
+    torch.ops.quantized_ops.sdpa_mx.default,
 }
-# A backend's own norms (``register_norm``).
-REGISTERED_NORM_OPS = set()
 
 
-def register_flash_attention(op, layout) -> None:
+def register_flash_attention(op) -> None:
     """Register ``op``, an op of a backend's own library, as a flash
-    attention the shared passes group and tile as aten's, a node of it
-    storing its operands as ``layout(node)`` (``AttentionLayout``) says."""
+    attention."""
     register_compute_op(op)
-    FLASH_ATTENTION_OPS[op] = layout
+    FLASH_ATTENTION_OPS.add(op)
 
 
-def register_norm(op) -> None:
-    """Register ``op``, an op of a backend's own library, as a norm: a
-    compute op whose result keeps its input's dims and that anchors a
-    kernel as aten's norms do."""
+class MatrixOp(NamedTuple):
+    """How a GEMM of a backend's own library stores its operands: a letter for
+    each of the last two dims, the outermost first. ``k`` is summed over, ``n``
+    the output features, ``r`` the rows."""
+
+    input: str
+    weight: str
+    result: str
+
+
+# A backend's own GEMMs (``register_matrix_op``).
+MATRIX_OPS = {}
+
+
+def register_matrix_op(op, input: str, weight: str, result: str) -> None:
+    """Register ``op``, an op of a backend's own library with the operands
+    ``input``, ``weight`` and maybe ``weight_scale`` and ``bias``, as a GEMM
+    whose load may swap the last two dims of the weight and its scale.  The
+    orders are as ``MatrixOp`` has them."""
     register_compute_op(op)
-    REGISTERED_NORM_OPS.add(op)
+    MATRIX_OPS[op] = MatrixOp(input, weight, result)
 
 
 # Positional arg holding the axes a quantize blocks along, per op.
@@ -177,29 +161,6 @@ def out_of_place(target):
     return getattr(packet, target._overloadname, target)
 
 
-def get_anchor_node(node):
-    """The compute anchor of ``node``: for a fused ``call_module`` (its
-    submodule in ``node.meta['submodule']``, set at fusion), the flash
-    attention or GEMM/conv/pool/pointwise op inside the submodule (``None``
-    if it has none); for any other node, ``node`` itself.
-    """
-    if node.op != "call_module":
-        return node
-    submod = node.meta.get("submodule")
-    if not isinstance(submod, GraphModule):
-        return None
-    anchor_node = None
-    for n in submod.graph.nodes:
-        if is_gemm_op(n) or n.target in FLASH_ATTENTION_OPS:
-            return n
-        if n.op == "call_function" and (
-            anchor_node is None
-            or anchor_node.target == torch.ops.quantized_ops.dequantize.default
-        ):
-            anchor_node = n
-    return anchor_node
-
-
 def bound_operands(node, submod) -> dict:
     """Each ``submod`` placeholder -> the operand ``node`` binds to it.
 
@@ -248,7 +209,10 @@ def quant_param_arg_nodes(node: Node, params: set = QUANT_PARAMS) -> set:
     by schema arg name so positions need not be hardcoded.  ``params`` selects
     the family — ``QMAP_PARAMS``, ``CODEBOOK_PARAMS``, or both (the default)."""
     result = set()
-    if getattr(node.target, "namespace", None) != "quantized_ops":
+    if getattr(node.target, "namespace", None) not in (
+        "quantized_ops",
+        "voyager",
+    ):
         return result
     for i, arg in enumerate(node.target._schema.arguments):
         if arg.name not in params:
@@ -295,134 +259,6 @@ def is_depthwise_conv(node: Node) -> bool:
     return is_conv2d(node) and get_arg_value(node, 6, "groups", 1) != 1
 
 
-def is_channels_last(node: Node) -> bool:
-    """Does ``node`` read and write its activations channels-last (NHWC):
-    a conv whose ``layout`` argument is ``"nhwc"``, or a pool's NHWC twin
-    (``NHWC_OP_VARIANTS``), as the data-layout pass makes them?"""
-    if is_conv2d(node):
-        return node.kwargs.get("layout") == "nhwc"
-    return node.target in NHWC_OP_VARIANTS.values()
-
-
-def result_dtypes(node: Node, count: int) -> list:
-    """What dtype is each of ``node``'s ``count`` results stored in?
-
-    A multi-output op with no dtype of its own keeps its results' stored
-    dtypes on the ``getitem`` picks of them.
-
-    Returns:
-        One entry per result: a dtype name, or ``None`` for a result
-        stored in the dtype it computes in.
-    """
-    dtypes = node.meta.get("dtype")
-    if isinstance(dtypes, (tuple, list)):
-        return list(dtypes)
-    if dtypes is None and count > 1:
-        picked = {
-            user.args[1]: user.meta.get("dtype")
-            for user in node.users
-            if user.target is operator.getitem
-        }
-        return [picked.get(position) for position in range(count)]
-    return [dtypes] * count
-
-
-def gemm_layout(node: Node) -> GemmLayout:
-    """How GEMM ``node`` stores its operands and result: its ``layout``
-    argument, or, for an aten op, which takes none, the layout it computes
-    in."""
-    native = MATMUL_LAYOUT if is_matmul(node) else LINEAR_LAYOUT
-    return GemmLayout.parse(node.kwargs.get("layout", native))
-
-
-def set_gemm_layout(node: Node, **parts: str) -> None:
-    """Restate GEMM ``node``'s ``layout`` argument with ``parts`` -- its
-    ``activation``, ``weight`` or ``output`` layout -- replaced."""
-    layout = gemm_layout(node)._replace(**parts)
-    node.kwargs = {**node.kwargs, "layout": str(layout)}
-
-
-def reads_kmajor(node: Node) -> bool:
-    """Whether GEMM ``node`` stores its activation K-major, ``[..., K, M]``
-    (``gemm_layout``), or attention ``node`` its query and key ``[...,
-    head_dim, tokens]`` (its ``AttentionLayout``)."""
-    layout = FLASH_ATTENTION_OPS.get(node.target)
-    if layout is not None:
-        return layout(node).reads_kmajor
-    gemm = is_linear(node) or is_matmul(node)
-    return gemm and gemm_layout(node).activation == "cx"
-
-
-def query_kmajor(node: Node) -> bool:
-    """Whether attention ``node`` stores its query K-major over more than
-    one token: a K-major query of one token holds a row-major one's bytes,
-    and is read as one."""
-    return reads_kmajor(node) and node.args[0].shape[-1] > 1
-
-
-def writes_transposed(node: Node) -> bool:
-    """Whether GEMM or attention ``node`` stores its output with its last two
-    dims swapped, ``[..., N, M]`` (a GEMM's ``gemm_layout``, an
-    attention's ``AttentionLayout``)."""
-    layout = FLASH_ATTENTION_OPS.get(node.target)
-    if layout is not None:
-        return layout(node).writes_transposed
-    gemm = is_linear(node) or is_matmul(node)
-    return gemm and gemm_layout(node).output == "kx"
-
-
-def _logical(shape, swapped: bool) -> tuple:
-    """``shape`` with its last two dims swapped back when ``swapped``."""
-    shape = tuple(shape)
-    return shape[:-2] + shape[:-3:-1] if swapped else shape
-
-
-def gemm_input_shape(node: Node) -> tuple:
-    """GEMM ``node``'s activation shape in logical ``[..., M, K]`` order,
-    however it is stored (``reads_kmajor``)."""
-    return _logical(node.args[0].shape, reads_kmajor(node))
-
-
-def attention_shapes(node: Node) -> Tuple[tuple, tuple, tuple]:
-    """Attention ``node``'s query, key and output shapes in logical
-    ``[..., tokens, head_dim]`` order, however they are stored
-    (``reads_kmajor``, ``writes_transposed``)."""
-    kmajor = reads_kmajor(node)
-    return (
-        _logical(node.args[0].shape, kmajor),
-        _logical(node.args[1].shape, kmajor),
-        _logical(node.shape, writes_transposed(node)),
-    )
-
-
-def is_bmm(node: Node) -> bool:
-    if is_matmul(node):
-        input_shape = node.args[0].shape
-        other_shape = node.args[1].shape
-        return len(input_shape) > 2 or len(other_shape) > 2
-    return False
-
-
-def is_fully_connected(node: Node) -> bool:
-    """Whether matrix op ``node`` multiplies one row.  A GEMM that reads its
-    activation's outliers as a CSR (``A_data``) is none: it runs as a GEMM
-    whatever its rows, as only that corrects its sums by the outliers."""
-    if node.kwargs.get("A_data") is not None:
-        return False
-    if is_linear(node):
-        input_shape = gemm_input_shape(node)
-        return all(s == 1 for s in input_shape[:-1])
-
-    if is_matmul(node):
-        input_shape = gemm_input_shape(node)
-        if is_bmm(node):
-            return input_shape[-2] == 1
-        else:
-            return all(s == 1 for s in input_shape[:-1])
-
-    return False
-
-
 def operand_kwargs(node: Node, position: int):
     """Which kwargs of matrix op ``node`` hold the MX scale and the code
     table of its operand ``position`` (a GEMM's input 0 or weight 1, an
@@ -431,29 +267,6 @@ def operand_kwargs(node: Node, position: int):
     residual)."""
     kwargs = _OPERAND_KWARGS.get(node.target, _GEMM_OPERAND_KWARGS)
     return kwargs.get(position, (None, None))
-
-
-def is_pooling(node: Node) -> bool:
-    return node.target in [
-        # Core Aten IR
-        aten._adaptive_avg_pool2d,
-        aten._adaptive_avg_pool3d,
-        aten.adaptive_avg_pool1d,
-        aten.avg_pool1d,
-        aten.avg_pool2d,
-        aten.avg_pool3d,
-        aten.max_pool2d_with_indices,
-        aten.max_pool3d_with_indices,
-        # export_for_training IR
-        aten.adaptive_avg_pool2d.default,
-        aten.avg_pool2d.default,
-        aten.max_pool2d.default,
-        # NHWC variants (after the data-layout transform)
-        torch.ops.quantized_ops.max_pool2d.default,
-        torch.ops.quantized_ops.avg_pool2d.default,
-        torch.ops.quantized_ops.adaptive_avg_pool2d.default,
-        torch.ops.quantized_ops._adaptive_avg_pool2d.default,
-    ]
 
 
 def is_reshape_op(node: Node) -> bool:
@@ -560,30 +373,8 @@ def is_nop(node: Node) -> bool:
     ]
 
 
-def is_aliasing_op(node: Node) -> bool:
-    """``node`` is a second name for its input's bytes under a different shape
-    — a ``view`` / ``reshape`` / ``squeeze`` / ``unsqueeze`` / size-1 ``select``
-    that regroups or drops dims, computing nothing.  Such a node sitting
-    *between* two fused compute stages breaks the single-iteration-space
-    assumption and is relocated to the fused module's boundary by the
-    iteration-space normalizer (see ``iteration_space.py``).  A nop
-    that also preserves the shape (same in/out) can stay inside the fused
-    chain.
-    """
-    if not is_nop(node):
-        return False
-    inp = node.args[0]
-    return (
-        hasattr(node, "shape")
-        and hasattr(inp, "shape")
-        and tuple(node.shape) != tuple(inp.shape)
-    )
-
-
 # --------------------------------------------------------------------------
-# Buffers and compute in a bufferized graph, as the passes after
-# bufferization read it.  The ``voyager.*`` ops are looked up at call time:
-# they are registered by ``bufferize.ops``, which imports this module.
+# Buffers, writes and control flow in a graph.
 # --------------------------------------------------------------------------
 
 _WHILE_LOOP = torch.ops.higher_order.while_loop
@@ -613,16 +404,6 @@ def nested_graph_modules(model: GraphModule) -> Iterator[GraphModule]:
         for branch in node.args:
             if isinstance(branch, Node) and branch.op == "get_attr":
                 yield from nested_graph_modules(getattr(model, branch.target))
-
-
-def subgraph_module(gm: GraphModule, target) -> Optional[GraphModule]:
-    """Which GraphModule of ``gm`` does ``target`` name: a loop body, a cond
-    branch or a fused submodule?  ``None`` if it names no GraphModule."""
-    try:
-        sub = gm.get_submodule(str(target))
-    except AttributeError:
-        return None
-    return sub if isinstance(sub, GraphModule) else None
 
 
 def produces_tensor(node: Node) -> bool:
@@ -676,22 +457,6 @@ def is_elementwise_node(node: Node) -> bool:
     return is_elementwise_op(node) or is_float_cast(node)
 
 
-def is_compute_node(node: Node) -> bool:
-    """Is ``node`` a tile-compute op subject to the destination-passing rule:
-    one that yields a tensor and performs arithmetic?  A fused
-    ``call_module`` is one compute op.
-
-    ``is_compute_op`` is an allowlist of ATen and quantized ops, so the
-    memory and control-flow primitives around a kernel -- the buffer producer
-    ``alloc``, the ``zeros`` / ``ones`` fills, the ``insert`` store, the async
-    DMA, the index arithmetic (``delinearize_index``), the slot-read ``select``
-    and the multi-output ``getitem`` -- are all excluded by not being in it.
-    """
-    if not produces_tensor(node):
-        return False
-    return node.op == "call_module" or is_compute_op(node)
-
-
 def kernel_inputs(node: Node) -> list:
     """The values kernel ``node`` takes, one per input it reads, in order: a
     group's ``call_module`` one per argument, as its submodule's placeholders
@@ -702,27 +467,6 @@ def kernel_inputs(node: Node) -> list:
     inputs = []
     torch.fx.map_arg(node.args, inputs.append)
     return inputs
-
-
-def is_kernel_node(node: Node) -> bool:
-    """Is ``node``, in a graph not yet bufferized, an op that runs as a
-    kernel or inside one: a compute node, or a cast between floating-point
-    dtypes (``is_float_cast``)?  Inside a bufferized nest such a cast is not
-    a compute node of its own: it rides the store of the op that produces
-    its operand.
-    """
-    return is_compute_node(node) or is_float_cast(node)
-
-
-def owns_storage(node: Node) -> bool:
-    """Is ``node`` a buffer rather than a name for one: a model input, a
-    weight or an explicit ``voyager.alloc``?"""
-    if node.op in ("placeholder", "get_attr"):
-        return True
-    return (
-        node.op == "call_function"
-        and node.target is torch.ops.voyager.alloc.default
-    )
 
 
 def is_scalar_work(op: Node, values: Optional[Mapping] = None) -> bool:
@@ -758,25 +502,7 @@ def is_scalar_work(op: Node, values: Optional[Mapping] = None) -> bool:
     return all(isinstance(v, torch.Tensor) and v.numel() == 1 for v in tensors)
 
 
-def held_by_cpu(node) -> bool:
-    """Is ``node`` a scalar compute op's result (``is_scalar_work``) that
-    owns no storage (``owns_storage``, as one the program returns does),
-    which the CPU holds in a local variable and the IR names as a scalar?
-    ``False`` for an op of several results (a ``topk``): each result picked
-    from it (``getitem``) is stored in a buffer of its own."""
-    value = getattr(node, "meta", {}).get("val", getattr(node, "value", None))
-    return (
-        isinstance(node, Node)
-        and is_scalar_work(node)
-        and not isinstance(value, (tuple, list))
-        and not owns_storage(node)
-    )
-
-
-# The in-place writes a bufferized graph stores into the buffer they name:
-# ``transform()`` makes every write functional, copying a buffer's final
-# contents back with a ``copy_`` (``functionalize_buffer_writes``), and
-# bufferization folds a scatter into a buffer back into one of these.
+# The in-place writes into the buffer they name.
 STORE_OPS = (aten.copy_.default, aten.index_put_.default)
 
 
@@ -870,91 +596,6 @@ def store_destination(node: Node) -> Optional[Node]:
     return None
 
 
-def viewed_buffer(node: Node) -> Optional[Node]:
-    """Which buffer's bytes does ``node`` name?  ``None`` when ``node``
-    writes bytes of its own.
-
-    Some nodes allocate nothing: they are a second name for a buffer that
-    already exists, and so take its space rather than a space of their own.
-
-      * a ``voyager.subview`` -- a window onto a buffer (the slot a step
-        reads);
-      * a NOP (``reshape``, ``view``, a same-dtype ``to``) -- the same bytes;
-      * ``getitem`` of a ``while_loop`` -- the loop wrote the carried buffer
-        in place, so its result *is* that buffer;
-      * ``getitem`` of a ``cond`` -- the ``cond``, which computes into the
-        destination its ``insert`` names and so owns no space either;
-      * a store (``copy_`` / ``index_put_``) the control processor runs --
-        the destination it writes and returns.
-
-    Everything else writes a tensor of its own and owns it -- including an
-    ``aten.select`` that reads a sub-tensor (a *slot* is a ``subview``, so a
-    select here is a model slicing a tensor) and a ``to.dtype`` that really
-    converts.
-    """
-    if node.target is torch.ops.voyager.subview.default or is_nop(node):
-        return node.args[0]
-
-    if (destination := store_destination(node)) is not None:
-        return destination
-
-    if node.target is operator.getitem:
-        src, index = node.args[0], node.args[1]
-        if src.target is _WHILE_LOOP:
-            carried = list(src.args[2])
-            if index < len(carried):
-                return carried[index]
-        if src.target is _COND:
-            return src
-    return None
-
-
-def names_before_write(name: Node, write: Optional[Node] = None) -> list:
-    """Which nodes name the contents ``name`` names before ``write``?
-
-    ``name`` (with every ``get_attr`` of its target, when it is one) and each
-    node reached from those, other than ``write``, that names the same bytes: a
-    view of one (``viewed_buffer``: a window, a nop, a store's result) or a
-    functional write of one (``FUNCTIONAL_WRITES``), whose result is those bytes
-    updated in place where bufferization stores it.  A name reached only through
-    ``write`` holds its update.
-    """
-    starts = [name]
-    if name.op == "get_attr":
-        starts = list(name.graph.find_nodes(op="get_attr", target=name.target))
-    names, frontier = dict.fromkeys(starts), list(starts)
-    while frontier:
-        node = frontier.pop()
-        for user in node.users:
-            if user is write or user in names:
-                continue
-            if viewed_buffer(user) is node or (
-                user.target in FUNCTIONAL_WRITES and user.args[0] is node
-            ):
-                names[user] = None
-                frontier.append(user)
-    return list(names)
-
-
-def reads_before_write(name: Node, write: Optional[Node] = None) -> list:
-    """Which nodes read the contents ``name`` names before ``write``
-    (``names_before_write``)?  Each node other than ``write`` that takes one of
-    those names as an operand, except a view of it and a store into it; a
-    functional write of one reads it, as it copies it wherever it is not
-    stored in place."""
-    names = names_before_write(name, write)
-    named = set(names)
-    reads = {}
-    for node in names:
-        for user in node.users:
-            if user is write or store_destination(user) is node:
-                continue
-            if user in named and user.target not in FUNCTIONAL_WRITES:
-                continue
-            reads[user] = None
-    return list(reads)
-
-
 def passed_whole(node: Node, codebooks: set) -> bool:
     """Is ``node`` an operand handed to its op whole rather than tiled into a
     slot, and so exempt from the Scratchpad rule: a codebook / qmap (a
@@ -970,28 +611,6 @@ def passed_whole(node: Node, codebooks: set) -> bool:
 # Op kinds by short name (``op_name``), as the pass planners read a kernel
 # --------------------------------------------------------------------------
 
-# Ops that return their first operand's dims unchanged: a reduction of a
-# whole row inside one op, a quantize, a decode, a cast.
-SAME_DIMS_OP_NAMES = frozenset(
-    {
-        "softmax",
-        "_softmax",
-        "log_softmax",
-        "_log_softmax",
-        "layer_norm",
-        "rms_norm",
-        "quantize",
-        "dequantize",
-        "_to_copy",
-        "clone",
-        "slice",
-        "constant_pad_nd",
-    }
-)
-# Ops whose results are ``(scales, codes, ...)`` of their first operand.
-BLOCK_QUANTIZE_OP_NAMES = frozenset(
-    {"quantize_mx", "quantize_mx_outlier", "quantize_affine"}
-)
 # Ops that fold dims of their first operand into fewer values.  ``max`` and
 # ``min`` do so only in their ``default`` and ``dim`` overloads
 # (``is_reduction``); their other overloads are elementwise.
@@ -1005,8 +624,6 @@ _TOP_K_NAMES = frozenset({"topk"})
 _ADAPTIVE_AVERAGE_POOL_NAMES = frozenset(
     {"adaptive_avg_pool2d", "_adaptive_avg_pool2d"}
 )
-VIEW_OP_NAMES = frozenset({"view", "reshape"})
-PERMUTE_OP_NAMES = frozenset({"permute"})
 
 
 def op_name(node):
@@ -1090,215 +707,6 @@ def is_window(node):
     return node.op == "call_function" and node.target is aten.slice.Tensor
 
 
-def is_read_in_place(node):
-    """Whether a reader reads the ``slice`` ``node`` where it lies in its
-    operand's buffer, as a window of it, rather than from a copy: a slice of
-    step 1 with literal bounds, one run of the buffer or equal runs a fixed
-    pitch apart, which a load reads by address and the runtime resolves for
-    a host op (``resolve_window``, runtime/GraphUtils.cc).  View lowering
-    folds it into a ``voyager.subview`` (``lower_views``), unless a write
-    lands in the buffer before a read of it."""
-    if not is_window(node) or window_step(node) != 1:
-        return False
-    bounds = (get_arg_value(node, 2, "start"), get_arg_value(node, 3, "end"))
-    return not any(isinstance(bound, Node) for bound in bounds)
-
-
-def composed_window_offset(carried, offset, stride):
-    """Where along a dim does a window start that sits at ``offset`` of a
-    window starting at ``carried`` with step ``stride``, as one value?  An
-    ``int`` is a literal; anything else is a value computed at run time (a
-    node, or the scalar a reference names).  ``None`` when no one value
-    says it: both start at run time, or one starting at run time meets a
-    step or a nonzero literal start."""
-    if isinstance(carried, int) and isinstance(offset, int):
-        return carried + offset * stride
-    if not isinstance(offset, int) and carried == 0 and stride == 1:
-        return offset
-    if isinstance(offset, int) and offset == 0:
-        return carried
-    return None
-
-
-class PresentedDim(NamedTuple):
-    """One dim of a window stated over a buffer's presented dims: the
-    dim's extent in the presentation, the window's offset, size and step
-    along it, and the dim of the window's source it stands for (``None``
-    for a dim the source does not present: one the window squeezes, or a
-    unit dim it takes one element of)."""
-
-    extent: int
-    offset: object
-    size: int
-    stride: int
-    source_dim: Optional[int]
-
-
-def presented_window(extents, window, squeezed, shape) -> Optional[list]:
-    """A window over a buffer of ``extents`` as ``PresentedDim``s over the
-    buffer presented so that the window's dims are ``shape``, the dims a
-    view of the window regroups it into; ``None`` when no presentation of
-    the buffer makes the regrouped region one window of it.
-
-    A window dim the view keeps is kept.  Window dims the view merges or
-    splits are one run of the buffer only when every one but the first
-    spans its whole extent at step 1; the run splits into the view's dims
-    when its length and its start are whole multiples of the inner dims'
-    span, and the buffer is presented with the run's dims so split.
-
-    Args:
-        extents: The buffer's dims the window indexes.
-        window: The window's ``(offsets, sizes, strides)``, one entry per
-            dim of ``extents``; an offset that is no ``int`` is known only
-            at run time.
-        squeezed: The window dims its result drops.
-        shape: The dims the view presents the window's result at.
-    """
-    offsets, sizes, strides = (list(arg) for arg in window)
-    kept = [d for d in range(len(sizes)) if d not in squeezed]
-    dims = []
-    i = j = 0
-
-    def carry(d, source_dim):
-        dims.append(
-            PresentedDim(
-                extents[d], offsets[d], sizes[d], strides[d], source_dim
-            )
-        )
-
-    position = 0
-    while i < len(kept) or j < len(shape):
-        d = kept[i] if i < len(kept) else None
-        # The squeezed dims ahead of ``d`` stay in place.
-        while position < len(sizes) and (d is None or position < d):
-            if position in squeezed:
-                carry(position, None)
-            position += 1
-        if d is not None and j < len(shape) and sizes[d] == shape[j]:
-            carry(d, j)
-            i, j, position = i + 1, j + 1, d + 1
-            continue
-        if d is not None and sizes[d] == 1:
-            carry(d, None)
-            i, position = i + 1, d + 1
-            continue
-        if j < len(shape) and shape[j] == 1:
-            dims.append(PresentedDim(1, 0, 1, 1, j))
-            j += 1
-            continue
-        if d is None or j >= len(shape):
-            return None
-        # The fewest window dims and view dims of one element count.
-        i_end, j_end = i + 1, j + 1
-        run, wanted = sizes[d], shape[j]
-        while run != wanted:
-            if run < wanted and i_end < len(kept):
-                run *= sizes[kept[i_end]]
-                i_end += 1
-            elif wanted < run and j_end < len(shape):
-                wanted *= shape[j_end]
-                j_end += 1
-            else:
-                return None
-        merged = kept[i:i_end]
-        if merged != list(range(merged[0], merged[-1] + 1)):
-            return None
-        if any(strides[m] != 1 for m in merged) or not isinstance(
-            offsets[d], int
-        ):
-            return None
-        if any(offsets[m] != 0 or sizes[m] != extents[m] for m in merged[1:]):
-            return None
-        span = math.prod(extents[m] for m in merged)
-        start = offsets[d] * math.prod(extents[m] for m in merged[1:])
-        inner = math.prod(shape[j + 1 : j_end])
-        if span % inner or start % inner:
-            return None
-        dims.append(PresentedDim(span // inner, start // inner, shape[j], 1, j))
-        for k in range(j + 1, j_end):
-            dims.append(PresentedDim(shape[k], 0, shape[k], 1, k))
-        i, j, position = i_end, j_end, merged[-1] + 1
-    while position < len(sizes):
-        if position in squeezed:
-            carry(position, None)
-        position += 1
-    return dims
-
-
-def stored_pieces(cat: Node, storage_of) -> Optional[list]:
-    """Where can each piece of ``cat`` be computed straight into the joined
-    value's buffer?
-
-    Args:
-        cat: The ``cat``.
-        storage_of: The node whose storage a piece names when a kernel
-            computes it, else ``None``.
-
-    Returns:
-        ``(window, storage)`` per piece: its ``(offsets, sizes, strides)`` in
-        the joined value, and the storage that can be that window, ``None``
-        for a piece the CPU copies in.  ``None`` for a cat the CPU joins
-        whole: its pieces are of several dtypes or ranks.
-    """
-    pieces = cat.args[0]
-    shape = list(cat.value.shape)
-    dim = get_arg_value(cat, 1, "dim", 0) % len(shape)
-    if (
-        any(piece.value.dim() != len(shape) for piece in pieces)
-        or any(piece.value.dtype != cat.value.dtype for piece in pieces)
-        or len({piece.meta.get("dtype") for piece in pieces}) != 1
-    ):
-        return None
-    placed, start = [], 0
-    for piece in pieces:
-        sizes = list(piece.value.shape)
-        offsets = [0] * len(shape)
-        offsets[dim] = start
-        start += sizes[dim]
-        window = (offsets, sizes, [1] * len(shape))
-        storage = storage_of(piece)
-        # A storage is one window: a second piece of it is a copy.
-        if any(storage is other for _, other in placed) or (
-            storage is not None
-            and not _fits_window(storage, cat, shape, window)
-        ):
-            storage = None
-        placed.append((window, storage))
-    return placed
-
-
-def _fits_window(storage: Node, cat: Node, extents, window) -> bool:
-    """Whether ``storage`` and each view of it still name one window of a
-    buffer of ``extents`` when ``storage`` is its ``window``
-    (``presented_window``).  A view of a slice of it must keep the slice's
-    dims, but for those of one element.  A store into ``storage`` behind
-    ``cat`` would change the joined value too, so it does not fit."""
-
-    def long_dims(node):
-        return [size for size in node.value.shape if size > 1]
-
-    whole = storage.value.numel()
-    names = [storage]
-    for name in names:
-        if name.value.numel() == whole:
-            shape = list(name.value.shape)
-            if presented_window(extents, window, (), shape) is None:
-                return False
-        elif is_nop(name) and long_dims(name) != long_dims(name.args[0]):
-            return False
-        for user in name.users:
-            in_loop = user.target is _WHILE_LOOP
-            stores = in_loop or store_destination(user) is name
-            for result in user.users if in_loop else (user,):
-                if viewed_buffer(result) is name:
-                    if stores and user > cat:
-                        return False
-                elif not (is_window(result) and result.args[0] is name):
-                    continue
-                names.append(result)
-    return True
-
-
 def window_step(node):
     """How many elements apart along its dim does the window ``node``
     (``is_window``) read?  1 for a contiguous run."""
@@ -1325,29 +733,6 @@ def permutation(node, rank):
     order = list(range(rank))
     order[first], order[second] = order[second], order[first]
     return order
-
-
-def inverse_permutation(order):
-    """The dim order that undoes a permute by ``order``: entry ``d`` is
-    where dim ``d`` of the permute's source lands in its result."""
-    inverse = [0] * len(order)
-    for position, dim in enumerate(order):
-        inverse[dim] = position
-    return inverse
-
-
-def moved_dims(order, sizes):
-    """Which dims of a value of ``sizes`` does a permute by ``order`` take
-    out of order?  The dims longer than one element whose place among such
-    dims changes, in the permute's result order; empty when it moves no
-    element (it reorders dims of one element only).
-
-    Args:
-        order: The source dim each result dim takes (``permutation``).
-        sizes: The source's sizes: a whole value's, or a tile's.
-    """
-    kept = [dim for dim in order if sizes[dim] > 1]
-    return [dim for dim, place in zip(kept, sorted(kept)) if dim != place]
 
 
 def is_global_pool(node):
@@ -1406,9 +791,8 @@ def reduction_dims_as_written(node):
     counting from the end), a global pool's spatial dims; empty for a
     reduction over every dim."""
     if is_global_pool(node):
-        # The spatial dims: the last two, or the two ahead of the channels
-        # for the channels-last twin the data-layout pass makes.
-        return (-3, -2) if is_channels_last(node) else (-2, -1)
+        # The spatial dims.
+        return (-2, -1)
     # ``topk`` names one dim, the last when the call leaves it out.
     dims = _schema_argument(node, "dim", -1 if is_top_k(node) else None)
     if dims is None or isinstance(dims, bool):
@@ -1433,45 +817,6 @@ def keeps_dims(node):
     if is_global_pool(node) or is_top_k(node):
         return True
     return bool(_schema_argument(node, "keepdim", False))
-
-
-# The dim of a group or batch norm's input that holds its channels.
-CHANNEL_DIM = 1
-
-
-def group_norm_groups(node, shape):
-    """Which elements does group norm ``node`` normalize together, on an
-    input of ``shape``?  ``(channels per group, spatial dims)``: each run of
-    that many channels along ``CHANNEL_DIM`` is normalized over its channels
-    and every spatial dim, so a tile holds the spatial dims whole and the
-    channels in whole groups."""
-    num_groups = get_arg_value(node, 1, "num_groups")
-    channels = shape[CHANNEL_DIM]
-    spatial = list(range(CHANNEL_DIM + 1, len(shape)))
-    return channels // num_groups, spatial
-
-
-# Where a conv takes its group count.
-CONV_GROUPS_ARG = 6
-
-
-def conv_channel_dim(node):
-    """Which dim of conv ``node``'s input and result its channels are: the
-    one ahead of its positions, -2 for a ``conv1d``, -3 for a
-    ``conv2d``."""
-    return -2 if op_name(node) == "conv1d" else -3
-
-
-def is_windowed_depthwise_conv(node, shapes):
-    """Is ``node`` a depthwise ``conv1d`` or channels-first ``conv2d``: one
-    group per channel, as many output channels as input ones?  Its channels
-    are then independent, so a tile may cut them.  ``shapes`` gives each
-    operand's shape."""
-    if op_name(node) not in ("conv1d", "conv2d") or is_channels_last(node):
-        return False
-    channels = shapes[node.args[0]][conv_channel_dim(node)]
-    groups = get_arg_value(node, CONV_GROUPS_ARG, "groups", 1)
-    return groups == channels == shapes[node.args[1]][0]
 
 
 # --------------------------------------------------------------------------
@@ -1576,42 +921,6 @@ def is_broadcast_op(node: Node) -> bool:
     return node.op == "call_function" and node.target in _BROADCAST_OPS
 
 
-@dataclass(frozen=True)
-class Interleave:
-    """Where a window of interleaved blocks reads its source: along source
-    dim ``dim``, features come in groups of ``count`` blocks of ``block``,
-    and the window holds block ``index`` of each group, so its feature
-    ``f`` is the source's ``(f // block) * count * block + index * block +
-    f % block``."""
-
-    dim: int
-    block: int
-    count: int
-    index: int
-
-
-def interleaved_window_steps(shape, interleave: "Interleave", size: int):
-    """The views that read part ``interleave.index`` (``size`` features) of
-    a tensor of ``shape`` whose parts interleave along ``interleave.dim``:
-    the view of that dim as ``[groups, count * block]``, the slice of the
-    part's block of each group, and the reshape back.  Returns each as
-    ``(target, arguments after the operand)``, in order.
-    A later program reads the part through these views, which its load
-    does (``load_moves``)."""
-    dim = interleave.dim % len(shape)
-    block, count = interleave.block, interleave.count
-    shape = list(shape)
-    groups = shape[:dim] + [shape[dim] // (count * block), count * block]
-    groups += shape[dim + 1 :]
-    span = interleave.index * block, (interleave.index + 1) * block
-    whole = shape[:dim] + [size] + shape[dim + 1 :]
-    return [
-        (torch.ops.aten.view.default, (groups,)),
-        (torch.ops.aten.slice.Tensor, (dim + 1, *span)),
-        (torch.ops.aten.reshape.default, (whole,)),
-    ]
-
-
 def last_two_swapped(rank: int) -> list:
     """The ``permute`` dims of a ``rank``-d tensor's last two dims swapped,
     the transpose a GEMM operand is read through."""
@@ -1631,97 +940,9 @@ def swaps_last_two_dims(node: Node) -> bool:
     ] == last_two_swapped(value.ndim)
 
 
-def weight_is_ck(node: Node) -> bool:
-    """Whether GEMM ``node``'s right operand is physically stored
-    ``[contraction, out]`` (``gemm_layout``)."""
-    return gemm_layout(node).weight == "ck"
-
-
-def weight_transforms(node: Node, repeated=None):
-    """The transforms fused onto a GEMM weight, and the operand beneath them.
-
-    An attention ``Q @ Kᵀ`` fuses ``K.transpose(-2, -1)`` onto the weight, and
-    GQA the repeat that turns 8 KV heads into 32.  Neither is emitted:
-    ``transposed`` folds into the DMA (the fetch swaps its last two dims and
-    ``async_load`` ``.mT``s the tile into the bank), ``repeat`` into the
-    block offset (``grid_index // repeat[d]`` blocks in, so four query heads
-    share one KV tile).  A repeat is the load's (``repeated_loads``).
-
-    A ``dequantize`` -- a KIVI KV cache, packed in DRAM -- does *not* fold into
-    the addressing, because it computes: it comes back for the builder to run on
-    the fetched tile, which is what lets the cache stay packed all the way into
-    the bank.
-
-    Only transforms over an external operand — a placeholder, i.e. something
-    the fused submodule is handed rather than computes — count; anything else
-    comes back unchanged.
-
-    Args:
-        node: The GEMM's operand.
-        repeated: The values a kernel input's load repeats, its last two
-            dims then swapped or not -> ``(input, swapped, repeat)``
-            (``repeated_loads``); None for none.
-
-    Returns:
-        ``(node, transposed, repeat, dequant)``: the operand the
-        transforms read, followed by the transforms themselves.
-    """
-    inner = node
-    dequant = None
-    if inner.target is torch.ops.quantized_ops.dequantize.default:
-        dequant = inner
-        inner = inner.args[0]
-
-    if repeated and inner in repeated:
-        source, swapped, repeat = repeated[inner]
-        return source, swapped, repeat, dequant
-
-    # A ``Kᵀ`` sits under the decode, never over it (``_insert_transpose_op``
-    # hoists it there).  The decode is none the wiser: the tile the fetch
-    # transposes into the bank is the one it was written against.
-    transposed = swaps_last_two_dims(inner)
-    if transposed:
-        inner = inner.args[0]
-
-    if inner.op == "placeholder":
-        return inner, transposed, None, dequant
-
-    return node, False, None, None
-
-
-def activation_transforms(node: Node):
-    """The transpose fused onto a GEMM activation, and the operand beneath it.
-
-    A weight gradient ``dYᵀ @ X`` fuses ``dY.transpose(-2, -1)`` onto its
-    activation, and the transpose folds into the DMA as a weight's does.
-    Only a transpose over an external operand -- a placeholder -- counts.
-
-    Returns:
-        ``(node, transposed)``: the operand the transpose reads, and whether
-        there is one.
-    """
-    if swaps_last_two_dims(node) and node.args[0].op == "placeholder":
-        return node.args[0], True
-    return node, False
-
-
 # --------------------------------------------------------------------------
 # Dtype access
 # --------------------------------------------------------------------------
-
-
-def stored_bytes(node):
-    """Bytes ``node``'s tensors take in DRAM, from their shapes and stored
-    dtypes (``result_dtypes``)."""
-    value = getattr(node, "value", None)
-    values = value if isinstance(value, (tuple, list)) else [value]
-    total = 0
-    for tensor, dtype in zip(values, result_dtypes(node, len(values))):
-        if isinstance(tensor, torch.Tensor):
-            total += math.ceil(
-                tensor.numel() * dtype_byte_size(dtype or tensor.dtype)
-            )
-    return total
 
 
 def dtype_byte_size(dtype):
@@ -1803,78 +1024,4 @@ def node_dtype_bits(node, default: Optional[int] = None):
 # --------------------------------------------------------------------------
 
 
-def reshape_preserves_full_blocks(
-    input_shape: tuple[int, ...],
-    input_axis: int,
-    output_shape: tuple[int, ...],
-    output_axis: int,
-    group_size: int,
-) -> bool:
-    if math.prod(input_shape) != math.prod(output_shape):
-        return False
-
-    if group_size == 1:
-        return True
-
-    input_minor = math.prod(input_shape[input_axis + 1 :])
-    output_minor = math.prod(output_shape[output_axis + 1 :])
-
-    return (
-        input_minor == output_minor
-        and input_shape[input_axis] % group_size == 0
-        and output_shape[output_axis] % group_size == 0
-    )
-
-
 # --- outlier CSR producers and consumers -------------------------------------
-
-
-def csr_quantize_node(node):
-    """The ``quantize_mx_outlier`` ``node`` lowers, or ``None``.
-
-    A bare node is its own; a fused ``call_module`` carries it as an op of
-    its submodule.
-    """
-    target = torch.ops.quantized_ops.quantize_mx_outlier.default
-    if node.op == "call_function" and node.target is target:
-        return node
-    if node.op != "call_module":
-        return None
-    submod = node.meta.get("submodule")
-    if not isinstance(submod, GraphModule):
-        return None
-    return next(
-        (
-            n
-            for n in submod.graph.nodes
-            if n.op == "call_function" and n.target is target
-        ),
-        None,
-    )
-
-
-def csr_consumers(producer):
-    """The GEMMs that consume the outlier CSR ``producer`` emits.
-
-    Each is the bare ``linear_mx`` / ``matmul_mx`` or the fused
-    ``call_module`` around one, reached from the producer's ``getitem``
-    results through any nop view in between (the reshape between a decoder
-    layer and ``lm_head``).
-    """
-    found = []
-    for use in producer.users:
-        if use.target is not operator.getitem:
-            continue
-        stack = list(use.users)
-        while stack:
-            user = stack.pop()
-            if is_nop(user):
-                stack.extend(user.users)
-                continue
-            anchor = get_anchor_node(user)
-            if anchor is None or not is_gemm_op(anchor):
-                continue
-            if anchor.kwargs.get("A_indptr") is None or user in found:
-                continue
-            found.append(user)
-    return found

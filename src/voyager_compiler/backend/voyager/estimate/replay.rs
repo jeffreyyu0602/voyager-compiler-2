@@ -2,7 +2,7 @@
 //! the recorded times of all that came before, when it may start: `clock` is asked,
 //! nothing here knows a rule. The work that lies between the times then goes into
 //! the steps behind the recording.
-use super::recording::{CpuTimes, ProductTimes, Recording, Span, VectorTimes};
+use super::recording::{CpuTimes, MatrixOpTimes, Recording, Span, VectorTimes};
 use super::resources::{Raise, Reason, Resources};
 use crate::backend::voyager::clock::{self, Clock, Delay, Issue, Ran, Sends, CLOCKS, CPU, STORES};
 use crate::backend::voyager::hardware::{ceil, CPU_COPY_CYCLES};
@@ -16,7 +16,7 @@ const HANDSHAKE_CYCLES: i64 = 32;
 
 const NOTHING: Sends = Sends {
     commands: 0,
-    product: [0; 2],
+    matrix_op: [0; 2],
     sparse: [0; 2],
     vector: [0; 2],
     further: 0,
@@ -37,14 +37,14 @@ pub enum Piece {
     /// A part of the CPU's work for a dispatch.
     Sends(usize),
     Fill,
-    /// The product of a pass, or a pass of the vector unit alone.
-    Product,
+    /// The matrix op of a pass, or a pass of the vector unit alone.
+    MatrixOp,
     Vector,
     /// How long the array computes until its buffers are full.
     Ahead,
     /// Until it goes on once the vector unit has started.
     Resume,
-    /// From the end of the product, or of a pass of the vector unit, to its counter.
+    /// From the end of the matrix op, or of a pass of the vector unit, to its counter.
     Tail,
     Post,
     FirstRow,
@@ -60,7 +60,7 @@ impl Piece {
             Self::Between | Self::Poll => "the CPU's work beside",
             Self::CopyStart | Self::Sends(_) => "the CPU's work for",
             Self::Load(_) | Self::Store(_) => "the copy",
-            Self::Cpu | Self::Product | Self::Vector | Self::Run(_) => "the work",
+            Self::Cpu | Self::MatrixOp | Self::Vector | Self::Run(_) => "the work",
             Self::Fill => "the time to fill the unit",
             Self::Ahead => "how far the array runs ahead",
             Self::Resume => "when the array goes on",
@@ -211,7 +211,7 @@ struct Pass<'a> {
     price: Price,
     ran: Ran,
     sent: Sent,
-    /// What the product and the vector unit wait for.
+    /// What the matrix op and the vector unit wait for.
     raised: [Raise; 2],
     /// When the vector unit had read the rows of the pass before.
     rows_read: i64,
@@ -222,11 +222,11 @@ struct Pass<'a> {
 impl Pass<'_> {
     /// What the rules say when all is sent as recorded.
     fn start(&self, mut clock: Clock) -> Ran {
-        let [product, vector] = self.sent.at;
-        clock[clock::PRODUCT_QUEUE..].fill(0);
+        let [matrix_op, vector] = self.sent.at;
+        clock[clock::MATRIX_OP_QUEUE..].fill(0);
         clock[CPU] = match self.price.engine {
             Engine::None => vector,
-            _ => product,
+            _ => matrix_op,
         };
         let ready = [self.raised[0].at, self.raised[1].at.max(vector)];
         clock::dispatch(
@@ -244,12 +244,19 @@ impl Pass<'_> {
         let mut price = self.price;
         price.fill = 0;
         change(&mut price);
-        let [product, vector] = self.starts;
+        let [matrix_op, vector] = self.starts;
         let mut clock = [0; CLOCKS];
-        clock[clock::PRODUCT] = product;
+        clock[clock::MATRIX_OP] = matrix_op;
         clock[clock::VECTOR] = vector;
         clock[clock::ROWS_READ] = self.rows_read;
-        clock::dispatch(&mut clock, &price, &NOTHING, product, vector, |_, _, _| {})
+        clock::dispatch(
+            &mut clock,
+            &price,
+            &NOTHING,
+            matrix_op,
+            vector,
+            |_, _, _| {},
+        )
     }
 
     fn why(&self, unit: usize) -> Reason {
@@ -405,7 +412,7 @@ impl Resources {
         }
     }
 
-    fn next_product(&mut self, engine: Engine) -> Option<ProductTimes> {
+    fn next_matrix_op(&mut self, engine: Engine) -> Option<MatrixOpTimes> {
         let kernel = self.replayed()?;
         let (list, next, name) = match engine {
             Engine::MatrixVector => (
@@ -449,7 +456,7 @@ impl Resources {
         if let Some(works) = works.get(&(node, piece)) {
             return Some(average(works).round() as i64);
         }
-        // Where every pass ended with its product, its vector part is no longer than that.
+        // Where every pass ended with its matrix op, its vector part is no longer than that.
         // This tells nothing of other operations.
         if let (Piece::Riding, Some(bounds)) = (piece, works.get(&(node, Piece::RidingAtMost))) {
             return bounds.iter().map(|work| work.recorded).min();
@@ -698,8 +705,8 @@ impl Resources {
     ) -> Option<(Price, Ran, Vec<(Issue, i64, i64)>)> {
         let multiplies = price.engine != Engine::None;
         let (cpu, [start, issued]) = self.next_cpu("dispatch", |times| times.dispatch)?;
-        let product = match multiplies {
-            true => Some(self.next_product(price.engine)?),
+        let matrix_op = match multiplies {
+            true => Some(self.next_matrix_op(price.engine)?),
             false => None,
         };
         let vector = match price.vector {
@@ -731,14 +738,14 @@ impl Resources {
             starts: [0; 2],
         };
         self.compare_queues(&pass, start);
-        if let Some(times) = &product {
-            self.replay_product_start(&mut pass, times);
+        if let Some(times) = &matrix_op {
+            self.replay_matrix_op_start(&mut pass, times);
         }
         if let Some(times) = &vector {
             self.replay_vector_start(&mut pass, times);
         }
-        if let Some(times) = &product {
-            self.replay_product_end(&mut pass, times);
+        if let Some(times) = &matrix_op {
+            self.replay_matrix_op_end(&mut pass, times);
         }
         match (&vector, vector.as_ref().and_then(|times| times.first_row)) {
             (Some(times), Some(row)) if multiplies => self.replay_riding(&mut pass, times, row),
@@ -757,12 +764,12 @@ impl Resources {
         let Pass { price, sent, .. } = pass;
         let mut told = vec![];
         let mut clock = self.clock;
-        let [product, vector] = pass.raised.map(|raise| raise.at);
+        let [matrix_op, vector] = pass.raised.map(|raise| raise.at);
         let rule = clock::dispatch(
             &mut clock,
             price,
             &sent.sends,
-            product,
+            matrix_op,
             vector,
             |issue, from, until| told.push((issue, from, until)),
         );
@@ -772,7 +779,7 @@ impl Resources {
             _ => rule.sent[0],
         };
         let wanted = [
-            commands + sent.sends.product[0],
+            commands + sent.sends.matrix_op[0],
             before + sent.sends.vector[0],
         ];
         for unit in 0..2 {
@@ -787,34 +794,34 @@ impl Resources {
         }
     }
 
-    fn replay_product_start(&mut self, pass: &mut Pass, times: &ProductTimes) {
+    fn replay_matrix_op_start(&mut self, pass: &mut Pass, times: &MatrixOpTimes) {
         let at = pass.at;
-        self.compare_waits(pass, 0, "the product's waits are met", times.ready);
+        self.compare_waits(pass, 0, "the matrix op's waits are met", times.ready);
         let estimated = pass.start(self.clock);
-        let reason = match estimated.taken > estimated.product_ready {
+        let reason = match estimated.taken > estimated.matrix_op_ready {
             true => Reason::PassBefore,
             false => pass.why(0),
         };
-        let what = "the unit takes the product";
+        let what = "the unit takes the matrix op";
         self.compare(at, what, reason, estimated.taken, times.taken);
         // The time to fill the unit shows only where nothing else holds it up.
         let fill = std::mem::replace(&mut pass.price.fill, 0);
         let free = pass.start(self.clock);
-        let most = (times.start - free.product_ready).max(0);
+        let most = (times.start - free.matrix_op_ready).max(0);
         pass.price.fill = fill.min(most);
-        if times.start - free.product[0] > HANDSHAKE_CYCLES {
+        if times.start - free.matrix_op[0] > HANDSHAKE_CYCLES {
             pass.price.fill = most;
             self.sample(at.0, Piece::Fill, most, pass.estimate.fill);
         }
         let fitted = pass.start(self.clock);
-        let reason = match free.product[0] > free.product_ready + pass.price.fill {
+        let reason = match free.matrix_op[0] > free.matrix_op_ready + pass.price.fill {
             true => Reason::PassBefore,
             false => Reason::Fill,
         };
-        let rules = [estimated.product[0], fitted.product[0]];
-        self.compare_work(at, "the product starts", reason, rules, times.start);
+        let rules = [estimated.matrix_op[0], fitted.matrix_op[0]];
+        self.compare_work(at, "the matrix op starts", reason, rules, times.start);
         pass.starts[0] = times.start;
-        pass.ran.product_ready = fitted.product_ready;
+        pass.ran.matrix_op_ready = fitted.matrix_op_ready;
         pass.ran.taken = times.taken;
     }
 
@@ -842,9 +849,9 @@ impl Resources {
         }
     }
 
-    fn replay_product_end(&mut self, pass: &mut Pass, times: &ProductTimes) {
+    fn replay_matrix_op_end(&mut self, pass: &mut Pass, times: &MatrixOpTimes) {
         let at = pass.at;
-        let end = |span| pass.with(|price| price.span = span).product[1];
+        let end = |span| pass.with(|price| price.span = span).matrix_op[1];
         let estimate = pass.estimate.span;
         let latency = times.end - times.start;
         // The work is what the stall leaves. One that is not known follows from how
@@ -866,10 +873,10 @@ impl Resources {
             _ => times.end,
         };
         let rules = [end(estimate), fitted];
-        self.compare_work(at, "the product ends", Reason::Work, rules, times.end);
+        self.compare_work(at, "the matrix op ends", Reason::Work, rules, times.end);
         pass.price.span = span;
         if let Some(work) = work {
-            self.sample(at.0, Piece::Product, work, estimate);
+            self.sample(at.0, Piece::MatrixOp, work, estimate);
         }
         if let Some(done) = times.done {
             pass.price.tail = (done - times.end).max(0);
@@ -886,7 +893,7 @@ impl Resources {
             let estimate = pass.estimate.resume;
             self.sample(at.0, Piece::Resume, until - pass.starts[1], estimate);
         }
-        let (stops, goes_on) = ("the product stands still", "the product goes on");
+        let (stops, goes_on) = ("the matrix op stands still", "the matrix op goes on");
         match (stalled, hold) {
             (Some([rule, _]), Some([from, _])) => {
                 self.compare(at, stops, Reason::Buffers, rule, from);
@@ -903,7 +910,7 @@ impl Resources {
             self.compare(at, goes_on, Reason::VectorUnit, rule, until);
         }
         pass.ran.stalled = hold.or(stalled.filter(|_| times.hold.is_some()));
-        pass.ran.product = [times.start, times.end];
+        pass.ran.matrix_op = [times.start, times.end];
         pass.ran.done = times.end + pass.price.tail;
     }
 
@@ -918,7 +925,7 @@ impl Resources {
         };
         let what = "the vector unit has a first row";
         self.compare(at, what, reason, rule, first_row);
-        let [least, most] = fit(first_row - pass.ran.product[0], first_row, row);
+        let [least, most] = fit(first_row - pass.ran.matrix_op[0], first_row, row);
         // One that was there before the vector unit tells nothing.
         if first_row - times.start > HANDSHAKE_CYCLES {
             self.sample(at.0, Piece::FirstRow, least, pass.estimate.skew);
@@ -935,7 +942,7 @@ impl Resources {
             rules,
             times.done,
         );
-        // Of a pass that ends with its product it tells the most the work can be.
+        // Of a pass that ends with its matrix op it tells the most the work can be.
         let piece = match times.done > pass.ran.done {
             true => Piece::Riding,
             false => Piece::RidingAtMost,
@@ -1023,12 +1030,12 @@ impl Resources {
         let [commands, a, b, c, d, e, f, further] = parts;
         let sends = Sends {
             commands,
-            product: [a, b],
+            matrix_op: [a, b],
             sparse: [c, d],
             vector: [e, f],
             further,
         };
-        let is_product = price.engine != Engine::None;
+        let is_matrix_op = price.engine != Engine::None;
         let mut recorded = *price;
         let mut unknown = vec![];
         let mut set = |piece, field: fn(&mut Price) -> &mut i64| {
@@ -1038,9 +1045,9 @@ impl Resources {
                 None => unknown.push((piece, field)),
             }
         };
-        if is_product {
+        if is_matrix_op {
             set(Piece::Fill, |price| &mut price.fill);
-            set(Piece::Product, |price| &mut price.span);
+            set(Piece::MatrixOp, |price| &mut price.span);
             set(Piece::Tail, |price| &mut price.tail);
             set(Piece::FirstRow, |price| &mut price.skew);
             set(Piece::Riding, |price| &mut price.riding);
@@ -1068,12 +1075,12 @@ impl Resources {
         });
         // What is not known is named only where it changes something.
         let run = |price: &Price| {
-            let [product, vector] = ready;
+            let [matrix_op, vector] = ready;
             clock::dispatch(
                 &mut self.clock.clone(),
                 price,
                 &sends,
-                product,
+                matrix_op,
                 vector,
                 |_, _, _| {},
             )
@@ -1121,7 +1128,7 @@ fn has_part(price: &Price, part: usize) -> bool {
 fn parts(sends: &Sends) -> [i64; 8] {
     let Sends {
         commands,
-        product: [a, b],
+        matrix_op: [a, b],
         sparse: [c, d],
         vector: [e, f],
         further,
@@ -1132,14 +1139,14 @@ fn parts(sends: &Sends) -> [i64; 8] {
 /// What the CPU sent for a dispatch.
 struct Sent {
     sends: Sends,
-    /// When the parameters of the product and of the vector unit are in.
+    /// When the parameters of the matrix op and of the vector unit are in.
     at: [i64; 2],
     /// While they had no room in the queue; and when they wanted in.
     held: [Option<Span>; 2],
     passed: [i64; 2],
     /// While those of the further runs had none.
     later_held: Vec<Span>,
-    /// Of the product, the sparse and the vector unit.
+    /// Of the matrix op, the sparse and the vector unit.
     spans: [Option<Span>; 3],
     issued: i64,
 }
@@ -1147,7 +1154,7 @@ struct Sent {
 impl Sent {
     /// None if the times of a unit are missing.
     fn new(cpu: &CpuTimes, price: &Price, sends: &Sends, start: i64, issued: i64) -> Option<Self> {
-        let product = match price.engine {
+        let matrix_op = match price.engine {
             Engine::None => None,
             Engine::Array => Some(cpu.array?),
             Engine::MatrixVector => Some(cpu.matrix_vector?),
@@ -1182,22 +1189,22 @@ impl Sent {
         let held: i64 = later_held.iter().map(|[from, until]| until - from).sum();
         let vector_sends = split(vector, sends.vector);
         let sends = Sends {
-            commands: product.or(vector)?[0] - start,
-            product: split(product, sends.product),
+            commands: matrix_op.or(vector)?[0] - start,
+            matrix_op: split(matrix_op, sends.matrix_op),
             sparse: split(sparse, sends.sparse),
             vector: vector_sends,
             further: issued - vector_sent - held,
         };
         Some(Self {
             sends,
-            at: [sparse.or(product).map_or(0, |span| span[1]), vector_sent],
-            held: [product.and_then(held_in), vector.and_then(held_in)],
+            at: [sparse.or(matrix_op).map_or(0, |span| span[1]), vector_sent],
+            held: [matrix_op.and_then(held_in), vector.and_then(held_in)],
             passed: [
-                product.map_or(0, |span| span[0] + sends.product[0]),
+                matrix_op.map_or(0, |span| span[0] + sends.matrix_op[0]),
                 vector.map_or(0, |span| span[0] + sends.vector[0]),
             ],
             later_held,
-            spans: [product, sparse, vector],
+            spans: [matrix_op, sparse, vector],
             issued,
         })
     }
@@ -1205,7 +1212,7 @@ impl Sent {
     /// The same as the engine tells it.
     fn told(&self, start: i64) -> Vec<(Issue, i64, i64)> {
         let mut told = vec![(Issue::Sends, start, start + self.sends.commands)];
-        let parts = [self.sends.product, self.sends.sparse, self.sends.vector];
+        let parts = [self.sends.matrix_op, self.sends.sparse, self.sends.vector];
         for (span, [first, rest]) in self.spans.iter().zip(parts) {
             if let Some([from, until]) = *span {
                 told.push((Issue::Sends, from, from + first));
@@ -1247,7 +1254,7 @@ impl CpuTimes {
     }
 }
 
-impl ProductTimes {
+impl MatrixOpTimes {
     fn moved(&self, shift: i64) -> Self {
         Self {
             ready: self.ready.map(|at| at + shift),

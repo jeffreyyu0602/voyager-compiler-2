@@ -1,13 +1,12 @@
 """Voyager's op set, and which of its ops compute and which elementwise.
 
 ``transform()`` lowers every graph to Voyager's op set: core ATen plus the
-ops some backend maps as they are (``export_utils.KEPT_OPS``), with the
+ops kept whole (``export_utils.KEPT_OPS``, ``OPTIONAL_OPS``), with the
 ``copy_`` storing a buffer back and the scalar assertion a builder keeps.
 An op is **compute** when it performs arithmetic -- a kernel, not data
 movement -- and **elementwise** when it computes each output element from
 the elements at the same position of its operands; elementwise is a subset
-of compute.  The sets are written here, by class; a test checks the core
-ones against torch's ``core`` tag and the kept ones against ``KEPT_OPS``.
+of compute.  The sets are written here, by class.
 """
 
 import functools
@@ -16,7 +15,7 @@ import torch
 from torch._ops import OpOverload
 from torch.fx import Node
 
-from voyager_compiler.export_utils import KEPT_OPS
+from voyager_compiler.export_utils import KEPT_OPS, OPTIONAL_OPS
 
 # Core ATen ops computing one output element from the elements at the
 # same position of their operands.
@@ -232,7 +231,7 @@ CORE_DATA_MOVEMENT = frozenset(
     }
 )
 
-# ``export_utils.KEPT_OPS``, by class.
+# ``export_utils.KEPT_OPS`` and ``OPTIONAL_OPS``, by class.
 KEPT_ELEMENTWISE = frozenset(
     {
         torch.ops.aten.addcdiv.default,
@@ -271,17 +270,6 @@ KEPT_COMPUTE = frozenset(
 )
 
 
-KEPT_DATA_MOVEMENT = frozenset(
-    {
-        torch.ops.aten.empty_like.default,
-        torch.ops.aten.eye.default,
-        torch.ops.aten.im2col.default,
-        torch.ops.aten.lift_fresh_copy.default,
-        torch.ops.aten.reshape.default,
-    }
-)
-
-
 # Outside core ATen but in a lowered graph: the copy of a buffer's final
 # contents back into it (``functionalize_buffer_writes``), and the scalar
 # assertion a builder's traced nest keeps.  Neither computes.
@@ -304,16 +292,12 @@ _SCALAR_WHERE = frozenset(
 # Our ``quantized_ops``, by name: they register when the package imports,
 # after this module is read, so they are resolved on first use.
 _QUANTIZED_COMPUTE_OPS = (
-    "_adaptive_avg_pool2d",
-    "adaptive_avg_pool2d",
-    "avg_pool2d",
     "conv2d",
     "conv2d_mx",
     "linear",
     "linear_mx",
     "matmul",
     "matmul_mx",
-    "max_pool2d",
     "quantize_affine",
     "quantize_mx",
     "quantize_mx_outlier",
@@ -324,8 +308,7 @@ _QUANTIZED_ELEMENTWISE_OPS = ("dequantize", "quantize", "vmap")
 
 # The core ATen ops and the kept ops, the ones ``transform()`` lowers to.
 CORE_OPS = CORE_ELEMENTWISE | CORE_COMPUTE | CORE_DATA_MOVEMENT
-CLASSIFIED_KEPT_OPS = KEPT_ELEMENTWISE | KEPT_COMPUTE | KEPT_DATA_MOVEMENT
-_OP_SET = CORE_OPS | KEPT_OPS | _BUFFER_WRITE_AND_ASSERTION
+_OP_SET = CORE_OPS | KEPT_OPS | OPTIONAL_OPS | _BUFFER_WRITE_AND_ASSERTION
 # The namespaces whose ops are either in the op set or lowered into it: no
 # torch prim is in it.
 _LOWERED_NAMESPACES = ("aten", "prims")
@@ -353,7 +336,9 @@ def register_compute_op(op: OpOverload) -> None:
 
 
 @functools.cache
-def _elementwise_ops() -> frozenset:
+def elementwise_ops() -> frozenset:
+    """Every op that computes one output element from the elements at the same
+    position of its operands."""
     return (
         CORE_ELEMENTWISE
         | KEPT_ELEMENTWISE
@@ -365,7 +350,7 @@ def _elementwise_ops() -> frozenset:
 @functools.cache
 def _compute_ops() -> frozenset:
     return (
-        _elementwise_ops()
+        elementwise_ops()
         | CORE_COMPUTE
         | KEPT_COMPUTE
         | _quantized(_QUANTIZED_COMPUTE_OPS)
@@ -394,6 +379,11 @@ def accepted_ops() -> frozenset:
     return _OP_SET | _SCALAR_WHERE | scalars | _quantized(names)
 
 
+def is_registered_op(target) -> bool:
+    """Whether ``target`` is a compute op of a backend's own library."""
+    return target in _REGISTERED_COMPUTE_OPS
+
+
 def is_compute_op(node: Node) -> bool:
     """Whether ``node`` performs arithmetic -- a kernel, not data movement."""
     target = node.target
@@ -402,4 +392,4 @@ def is_compute_op(node: Node) -> bool:
 
 def is_elementwise_op(node: Node) -> bool:
     """Whether ``node`` maps one output element per input element."""
-    return node.target in _elementwise_ops()
+    return node.target in elementwise_ops()

@@ -1,4 +1,4 @@
-"""Pattern tests, category 7 of README.md: the merge machinery.
+"""Pattern tests of kernel fusion: the merge machinery.
 
 Candidates (CPU-routed ops join nothing, R7.1), no cycle (R7.3), no
 group-size cap but the 31 sync counters (R7.4), settling a group that
@@ -150,10 +150,7 @@ NO_LEGAL_PASS_LIST = [
         "R1.2b: a*s + 1, b*s with a one-element s",
         lambda: Pointwise(scaled_by_a_shared_immediate),
         lambda: (bf16(ROWS, WIDTH), bf16(ROWS, WIDTH), bf16(1)),
-        expect={
-            "merged": None,
-            "refused": ("legal passes", "no op links", "not_built"),
-        },
+        expect={"merged": None},
     ),
 ]
 
@@ -163,10 +160,8 @@ def test_31_adds_over_32_inputs_split_on_counters(case, tmp_path):
     """R7.4: 31 adds over 32 inputs need more than the 31 sync counters in
     one kernel, so the group splits: refused by the pass list ("legal
     passes"), naming the counters.  R1.2b: ``a*s + 1`` and ``b*s`` share
-    only ``s``, a one-element value passed whole, which gives no dim of
-    the one a loop axis: nothing links the two loops, so the merge is
-    refused (fusion README, Loop axes, step 4) and they stay two
-    kernels."""
+    only ``s``, a one-element value, which is no reason to merge: the pair
+    is not tried, and they stay two kernels."""
     assert_pattern(case.run(tmp_path), **case.expect)
 
 
@@ -215,6 +210,23 @@ def test_a_tiling_the_cost_model_cannot_price_is_left_out(tmp_path):
         SquaredWithASibling().to(torch.bfloat16),
         (bf16(2 * ROWS, 2 * WIDTH),),
         output_dir=tmp_path,
-        transform_options={"conv2d_layout": "NHWC,HWIO->NHWC"},
     )
     assert grouping(compiled) == [["mul", "matmul", "mul_1"]]
+
+
+def test_a_small_producer_is_computed_in_each_kernel_that_reads_it(tmp_path):
+    """R2.3 with prices, on the tiny accelerator: the sum of a column and a
+    row is small to load and large to store, so both matmuls that read it
+    compute it, and none stores it."""
+
+    def body(q, column, row, a, b):
+        shared = column + row
+        return shared @ a, shared @ b.t()
+
+    inputs = bf16(1024, 1), bf16(1, 256), bf16(256, 512), bf16(512, 256)
+    compiled = compile_and_read(Pointwise(body), inputs, output_dir=tmp_path)
+    ops = [kernel["ops"] for kernel in compiled.kernels]
+    assert ops == [["add", "matmul"], ["add", "matmul_1"]]
+    moved = 2 * (1024 + 256 + 256 * 512 + 1024 * 512) * 2 / 1e6
+    dram = sum(kernel["dram_mb"] for kernel in compiled.kernels)
+    assert dram == pytest.approx(moved, rel=0.01)

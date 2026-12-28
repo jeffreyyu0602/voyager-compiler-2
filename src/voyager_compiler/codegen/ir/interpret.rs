@@ -6,12 +6,13 @@
 //! those in a dispatch, whose region runs on the tensors of its buffers.
 use super::array::Array;
 use super::module::{
-    fail, Arg, Contents, Dtype, Module, OpId, Operation, RegionId, Result, Source, Type, Value,
-    ValueId,
+    fail, Arg, Contents, Dtype, Module, OpId, Operation, Region, RegionId, Result, Source, Type,
+    Value, ValueId,
 };
 use super::numbers::{self, Number};
 use super::ops::{self, ArgType};
 use super::print;
+use super::views::Move;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyList};
 use std::collections::{HashMap, HashSet};
@@ -37,6 +38,8 @@ enum Held<'py> {
 pub struct Interpreter<'a, 'py> {
     module: &'a Module,
     dtypes: &'a Dtypes,
+    /// Whether float64 holds what bfloat16 and float32 do otherwise.
+    is_wide: bool,
     /// Gives the tensor of a parameter, by its path.
     parameter: Object<'py>,
     /// `interpreter.compute`, which runs one op of PyTorch.
@@ -53,6 +56,7 @@ impl<'a, 'py> Interpreter<'a, 'py> {
     pub fn new(
         module: &'a Module,
         dtypes: &'a Dtypes,
+        is_wide: bool,
         parameter: Object<'py>,
         seen: Option<Object<'py>>,
     ) -> PyResult<Self> {
@@ -67,6 +71,7 @@ impl<'a, 'py> Interpreter<'a, 'py> {
         Ok(Self {
             module,
             dtypes,
+            is_wide,
             parameter,
             compute: py.import(INTERPRETER)?.getattr("compute")?,
             seen,
@@ -139,7 +144,8 @@ impl<'a, 'py> Interpreter<'a, 'py> {
     }
 
     /// Has a value of the function be there for a kernel that runs alone: what is
-    /// given, a part or view of it, a parameter, or a buffer.
+    /// given, a part or view of it, a parameter, or a buffer. Of tensors also what
+    /// moves their elements.
     fn reach(&mut self, value: ValueId) -> PyResult<()> {
         if self.values.contains_key(&value) {
             return Ok(());
@@ -157,7 +163,11 @@ impl<'a, 'py> Interpreter<'a, 'py> {
                     held => held,
                 }
             }
-            Source::Result(op) if is_view || numbers::is_arithmetic(&module[op]) => {
+            Source::Result(op)
+                if is_view
+                    || numbers::is_arithmetic(&module[op])
+                    || module.move_of(&module[op])?.is_some() =>
+            {
                 for operand in module[op].all_input_values() {
                     self.reach(operand)?;
                 }
@@ -211,7 +221,35 @@ impl<'a, 'py> Interpreter<'a, 'py> {
         Ok(vec![])
     }
 
+    /// Computes a `mul` and the sum that alone reads it as one GEMM, where the `mul` stands: so
+    /// no product is rounded, nor is there memory for all of them. False for any other op.
+    fn sum_gemm(&mut self, op: &Operation) -> PyResult<bool> {
+        let module = self.module;
+        let is_summed = |multiply: OpId| Ok::<_, PyErr>(module.summed_by(multiply)?);
+        if op.target == ops::SUM {
+            let multiply = module.maker(op.arg("self")?);
+            return Ok(multiply.map(is_summed).transpose()?.flatten().is_some());
+        }
+        let multiply = module.maker(op.results[0]).expect("the op makes it");
+        let Some(sum) = is_summed(multiply)? else {
+            return Ok(false);
+        };
+        let sum = &module[sum];
+        let factor = |name| -> PyResult<_> { self.array(op.arg(name)?)?.tensor() };
+        let (x, y) = (factor("self")?, factor("other")?);
+        let (keeps, dtype): (bool, _) = (sum.arg("keepdim")?, self.dtype_of(sum.results[0])?);
+        let py = self.torch.py().import(INTERPRETER)?;
+        let result = py.getattr("summed_gemm")?.call1((x, y, keeps, dtype))?;
+        self.keep(sum.results[0], held(result)?)?;
+        Ok(true)
+    }
+
     fn operation(&mut self, op: &Operation) -> PyResult<()> {
+        // Who asks to see each op is shown both.
+        let can_join = self.seen.is_none() && [ops::MUL, ops::SUM].contains(&op.target);
+        if can_join && self.sum_gemm(op)? {
+            return Ok(());
+        }
         let results = match op.target {
             ops::FOR => self.run_loop(op)?,
             ops::IF => {
@@ -250,7 +288,7 @@ impl<'a, 'py> Interpreter<'a, 'py> {
                 dst.call_method1("fill_", (value,))?;
                 vec![]
             }
-            _ if op.target.schema().rule.is_some() => {
+            _ if numbers::is_arithmetic(op) => {
                 let given = |arg: &Arg| match self.held(arg) {
                     Ok(Held::Number(number)) => Ok(Some(number)),
                     _ => fail("it computes with what is no number"),
@@ -309,6 +347,7 @@ impl<'a, 'py> Interpreter<'a, 'py> {
         for (_, counter, reached) in op.arg::<Vec<(&str, ValueId, &Arg)>>("waits")? {
             self.wait(counter, reached)?;
         }
+        self.check_order(op)?;
         let ins = op.arg::<Vec<ValueId>>("ins")?.into_iter();
         let ins = ins.map(|value| Ok(Held::Array(self.array(value)?.clone())));
         let ins = ins.collect::<PyResult<Vec<_>>>()?;
@@ -322,13 +361,38 @@ impl<'a, 'py> Interpreter<'a, 'py> {
         Ok(())
     }
 
+    /// Refuses a dispatch that reads elements where it has written others. Here it reads all
+    /// before it writes; the units do both as they go. So a result can only take the place of
+    /// an operand that it needs element by element.
+    fn check_order(&self, op: &Operation) -> PyResult<()> {
+        let region = &self.module[op.regions[0]];
+        let ins = op.arg::<Vec<ValueId>>("ins")?.into_iter();
+        let outs: Vec<ValueId> = op.arg("outs")?;
+        for (value, &argument) in ins.zip(&region.arguments) {
+            let read = self.array(value)?;
+            for (nth, &out) in outs.iter().enumerate() {
+                let written = self.array(out)?;
+                if !read.meets(written) {
+                    continue;
+                }
+                if !read.is_same(written) || !is_in_order(self.module, region, argument, nth)? {
+                    let [read, written] = [value, out].map(|value| &self.module[value].name);
+                    fail(format!("%{read} is read behind writes to %{written}"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The tensor of a parameter: the model's, or one that holds what the module
     /// says.
     fn read_parameter(&self, op: &Operation) -> PyResult<Held<'py>> {
         let path: &str = op.arg("target")?;
         let parameter = &self.module.parameters()[path];
         let (fill, more_keys) = match parameter.contents {
-            None | Some(Contents::CountsFrom(_)) => return held(self.parameter.call1((path,))?),
+            None | Some(Contents::CountsFrom(_) | Contents::ZeroAt(_) | Contents::Finite) => {
+                return held(self.parameter.call1((path,))?)
+            }
             Some(Contents::Fill(number)) => (number, None),
             Some(Contents::CausalMask { hidden, more_keys }) => (hidden, Some(more_keys)),
         };
@@ -552,11 +616,18 @@ impl<'a, 'py> Interpreter<'a, 'py> {
             return Ok(None);
         };
         let dtype = self.dtypes.get(name).unwrap_or(&dtype.0);
-        match self.torch.getattr_opt(&**dtype)? {
+        match self.torch.getattr_opt(self.held_in(dtype))? {
             None => Ok(fail(format!(
                 "PyTorch has no {dtype}, and no dtype is told that holds %{name}"
             ))?),
             dtype => Ok(dtype),
+        }
+    }
+
+    fn held_in<'d>(&self, dtype: &'d str) -> &'d str {
+        match dtype {
+            "bfloat16" | "float32" if self.is_wide => "float64",
+            _ => dtype,
         }
     }
 
@@ -618,7 +689,7 @@ impl<'a, 'py> Interpreter<'a, 'py> {
             (Arg::Str(name), ArgType::MemoryFormat | ArgType::Layout) => {
                 self.torch.getattr(&**name)?
             }
-            (Arg::Dtype(Dtype(name)), _) => match self.torch.getattr_opt(&**name)? {
+            (Arg::Dtype(Dtype(name)), _) => match self.torch.getattr_opt(self.held_in(name))? {
                 Some(dtype) => dtype,
                 // One that only the chip has, for `seen`.
                 None => name.into_pyobject(py)?.into_any(),
@@ -710,6 +781,42 @@ fn values_of_function(module: &Module) -> HashMap<&str, ValueId> {
     found
 }
 
+/// Whether a region reads an argument element by element, and gives its `nth` result in the
+/// order of these.
+fn is_in_order(module: &Module, region: &Region, argument: ValueId, nth: usize) -> Result<bool> {
+    let size = |value: ValueId| module.shape(value).iter().product::<i64>();
+    let mut read = HashSet::from([argument]);
+    let mut follows = read.clone();
+    for &id in &region.operations {
+        let op = &module[id];
+        if op.target == ops::YIELD {
+            let given: Vec<&Arg> = op.arg("values")?;
+            return Ok(matches!(given[nth], Arg::Value(value) if follows.contains(value)));
+        }
+        let has = |values: &HashSet<ValueId>| {
+            let mut inputs = op.all_input_values().into_iter();
+            inputs.any(|value| values.contains(&value))
+        };
+        let is_view = module.move_of(op)? == Some(Move::View);
+        let is_even = op
+            .results
+            .iter()
+            .all(|&result| size(result) == size(argument));
+        let is_in_order = module.is_pointwise(id) || op.target.schema().keeps_order;
+        let keeps_order = is_even && (is_view || is_in_order);
+        if has(&read) && !keeps_order {
+            return Ok(false);
+        }
+        if has(&read) && is_view {
+            read.extend(&op.results);
+        }
+        if has(&follows) && keeps_order {
+            follows.extend(&op.results);
+        }
+    }
+    Ok(false)
+}
+
 /// What an operation writes into.
 fn written_by(op: &Operation) -> Vec<ValueId> {
     let arguments = op.target.schema().arguments.iter().enumerate();
@@ -746,7 +853,7 @@ fn is_parameter(module: &Module, value: ValueId) -> bool {
 }
 
 /// The values that operations in `region` read and that are defined around it.
-fn reads_from_outside(module: &Module, region: RegionId) -> Vec<ValueId> {
+pub fn reads_from_outside(module: &Module, region: RegionId) -> Vec<ValueId> {
     let mut outside = vec![];
     for op in module.walk(region) {
         for value in module[op].all_input_values() {

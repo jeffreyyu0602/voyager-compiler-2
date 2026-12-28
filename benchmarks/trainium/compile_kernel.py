@@ -1,9 +1,8 @@
 """Compile one of the prior-work benchmark kernels measured on Trn2.
 
-Voyager compiles the kernel as a model of its own -- exported, transformed,
-tiled under ``TrainiumModel``, bufferized and planned -- writes ``model.txt``
-to ``--out``, and ``translate`` turns it into NKI there, beside
-``tensors.pt`` (the references), as ``compile_lm.py`` does for a causal LM:
+The compiler takes the kernel as a model of its own and writes its NKI to
+``--out``, beside ``tensors.pt``, the values that ``runtime/check.py`` compares
+it with, as ``compile_lm.py`` does for a causal LM:
 
     python benchmarks/trainium/compile_kernel.py --kernel layernorm \\
         --out <dir> [--target trn2] [--vector_unit_dtype float32]
@@ -22,17 +21,14 @@ sys.path.insert(
 import compile_model  # noqa: E402
 from models.kernels import KERNELS  # noqa: E402
 
-from voyager_compiler.backend.trainium import LAYOUT  # noqa: E402
-from voyager_compiler.codegen.fusion.kernel_fusion import (  # noqa: E402
-    DEFAULT_BENCHMARK_FUSION,
-)
+from voyager_compiler import DEFAULT_BENCHMARK_FUSION  # noqa: E402
 
 TARGETS = ("trn2", "trn3")
 
 
 def compile_model_argv(args):
-    """The ``compile_model.py`` command line of ``args``: the kernel at
-    Trainium's layouts, its causal tables stored as int1."""
+    """The ``compile_model.py`` command line of ``args``: the kernel, its
+    causal tables stored as int1."""
     argv = [
         "kernels",
         "--kernel",
@@ -49,8 +45,6 @@ def compile_model_argv(args):
         args.out,
         "--bool_mask",
     ]
-    for flag, value in LAYOUT.items():
-        argv += [f"--{flag}", value]
     if not args.benchmark_fusion:
         argv.append("--no-benchmark_fusion")
     return argv

@@ -1,5 +1,4 @@
-"""Pattern tests, category 5 of README.md: layout ops, wherever
-they sit.
+"""Pattern tests of kernel fusion: layout ops, wherever they sit.
 
 Views move to the boundary (R5.1); a transpose behind a reduction or a
 matrix op stays in its kernel, read by fetch 0 (R5.2); a head-split
@@ -30,6 +29,7 @@ from fusion_record import (
     assert_pattern,
     grouping,
     kernel_of,
+    numerics_failures,
     ops_of_kind,
 )
 from pattern_templates import (
@@ -205,19 +205,8 @@ LAYOUTS = [
         "NF4",
         expect={
             "merged": None,
-            "refused": ("fit", "a pass writes one dense run", "rejected"),
+            "refused": ("legal passes", "a pass writes a piece of a cat"),
         },
-    ),
-    # The slice is a window of the tile of ``x`` the relu reads whole, so
-    # the kernel loads ``x`` once (the DRAM check).
-    Case(
-        "R5.5d: a slice of an input the kernel also reads whole",
-        lambda: Pointwise(
-            lambda q, a: F.relu(a)
-            + torch.exp(a[:, : WIDTH // 2]).sum(-1, keepdim=True)
-        ),
-        lambda: (bf16(ROWS, WIDTH),),
-        expect={"merged": ALL},
     ),
     Case(
         "R5.6: an element-strided slice of an input",
@@ -234,6 +223,24 @@ def test_layout_op(case, tmp_path):
     store, or are windows and pieces of dense buffers; what the iteration
     space cannot represent is refused."""
     assert_pattern(case.run(tmp_path), **case.expect)
+
+
+def test_a_slice_of_an_input_the_kernel_also_reads_whole(tmp_path):
+    """R5.5d: ``relu(x) + exp(x[:, :128]).sum(-1, keepdim=True)`` is one
+    kernel. The relu loads ``x`` and the exp its half of it."""
+    case = Case(
+        "R5.5d: a slice of an input the kernel also reads whole",
+        lambda: Pointwise(
+            lambda q, a: F.relu(a)
+            + torch.exp(a[:, : WIDTH // 2]).sum(-1, keepdim=True)
+        ),
+        lambda: (bf16(ROWS, WIDTH),),
+    )
+    run = case.run(tmp_path)
+    assert not numerics_failures(run)
+    (kernel,) = run.kernels
+    whole = ROWS * WIDTH * BF16.itemsize
+    assert run.traffic[kernel["name"]] == (whole + whole // 2, whole)
 
 
 def joined_and_normed(q, linears, *pieces):
@@ -294,9 +301,9 @@ def test_head_split_on_a_projection_cut_along_heads_and_k(tmp_path):
     (linear,) = ops_of_kind(run, *MATRIX_OPS)
     kernel = kernel_of(run, linear)
     split = any(p["runs_when"] != "every step" for p in kernel["passes"])
-    # The result tile is the computed value's, [1, rows, heads, head size],
-    # which the store writes head-split.
-    head_tiles = CUT_HEAD_COUNT // kernel["tile_sizes"]["out"][2]
+    # The result tile has the heads side by side, [1, rows, heads * head
+    # size]; the store writes it head-split.
+    head_tiles = CUT_HEAD_COUNT * HEAD_SIZE // kernel["tile_sizes"]["out"][-1]
     assert head_tiles > 1 and split, (
         "precondition: the search did not cut the projection along its "
         f"heads and K: grid {kernel['grid']}"
@@ -329,7 +336,7 @@ EPILOGUES_ON_MOVED_RESULTS = [
         ),
         expect={
             "merged": ALL,
-            "passes": ("linear", {("matrix+vector", "every"): 1}),
+            "passes": ("matmul", {("matrix+vector", "every"): 1}),
         },
     ),
     Case(
@@ -338,7 +345,10 @@ EPILOGUES_ON_MOVED_RESULTS = [
         lambda: (bf16(ROWS, WIDTH), bf16(WIDTH, FEATURES)),
         expect={
             "merged": ALL,
-            "passes": ("matmul", {("matrix+vector", "every"): 1}),
+            "passes": (
+                "matmul",
+                {("matrix", "first"): 1, ("matrix+vector", "last"): 1},
+            ),
         },
     ),
     Case(
@@ -366,11 +376,11 @@ def test_rotary_joins_its_projection(case, tmp_path):
     inverse, and the head split moves into the store, so the GEMM and the
     add are one kernel, the add riding the matrix pass.  R5.2b:
     ``relu(matmul(x, w).t())``: the transpose of the product moves behind
-    the relu into the store: one matrix pass with the relu on its output.
-    R5.2d: ``permute(0, 2, 3, 1)`` of a ``[1, 128, 1, 64]`` norm result
-    is, with its dims of one element dropped, a ``[128, 64]`` transpose,
-    which fetch 0 reads: the norm and the relu are one kernel, the norm's
-    pass then the pass reading the transpose."""
+    the relu into the store: the relu rides the matrix pass of the last
+    step.  R5.2d: ``permute(0, 2, 3, 1)`` of a ``[1, 128, 1, 64]`` norm
+    result is, with its dims of one element dropped, a ``[128, 64]``
+    transpose, which fetch 0 reads: the norm and the relu are one kernel,
+    the norm's pass then the pass reading the transpose."""
     assert_pattern(case.run(tmp_path), **case.expect)
 
 
@@ -500,10 +510,10 @@ def test_readers_through_one_move_merge_and_load_once(tmp_path):
 
 def test_a_conv_input_padded_with_another_fill_stays_a_host_pad(tmp_path):
     """R5.6c: a conv's input load pads with the fill of the conv's own
-    padding, so a pad of the input with another fill is not built (the
-    Voyager README, Operands): it stays a host op, the conv loads the
-    padded value, and the values and DRAM bytes are right (the conv's
-    kernel reads the padded tensor, which the host wrote)."""
+    padding, so a pad of the input with another fill is not built: it stays
+    a host op, the conv loads the padded value, and the values and DRAM
+    bytes are right (the conv's kernel reads the padded tensor, which the
+    host wrote)."""
     case = Case(
         "R5.6c: a conv input padded with another fill",
         lambda: Conv(
@@ -515,7 +525,9 @@ def test_a_conv_input_padded_with_another_fill_stays_a_host_pad(tmp_path):
         lambda: (bf16(1, CONV_CHANNELS, CONV_SIDE, CONV_SIDE),),
     )
     assert_pattern(
-        case.run(tmp_path), merged=None, refused=("legal passes", "a fill of")
+        case.run(tmp_path),
+        merged=None,
+        refused=("legal passes", "a copy pads with one value"),
     )
 
 
@@ -525,11 +537,9 @@ def linear_with_a_strided_bias(q, a, weight, bias):
     return F.linear(a, weight, bias[::2])
 
 
-def test_a_slice_of_a_gemm_bias_stays_a_host_op(tmp_path):
-    """R5.6d: a GEMM's bias, scales and CSR arrays load a swap of their
-    last two dims only (and a repeat), so a slice of the bias is not built
-    (Voyager README, Operands): the slice stays a host op and the GEMM
-    loads the sliced bias."""
+def test_a_slice_of_a_gemm_bias_is_done_by_its_load(tmp_path):
+    """R5.6d: the load of a GEMM's bias takes every other element of it, as
+    any load does with a slice: no host op copies it."""
     case = Case(
         "R5.6d: a GEMM's bias read through a strided slice",
         lambda: Pointwise(linear_with_a_strided_bias),
@@ -539,15 +549,7 @@ def test_a_slice_of_a_gemm_bias_stays_a_host_op(tmp_path):
             bf16(2 * FEATURES),
         ),
     )
-    assert_pattern(
-        case.run(tmp_path),
-        merged=None,
-        refused=(
-            "legal passes",
-            "doing other than the swap of its last two dims",
-            "not_built",
-        ),
-    )
+    assert_pattern(case.run(tmp_path), merged=ALL, no_host_copy=True)
 
 
 LIFTED = [
@@ -631,8 +633,7 @@ def squared_then_transposed(q, a):
 def test_lift_over_an_op_reading_one_value_twice(tmp_path):
     """R5.7c: a transpose behind ``e * e`` is lifted over the multiply,
     which takes its one operand through the transpose once, and over the
-    ``exp`` to the input, whose load does it: one kernel, no host copy
-    (fusion README, One loop per kernel, step 4)."""
+    ``exp`` to the input, whose load does it: one kernel, no host copy."""
     case = Case(
         "R5.7c: a lift over an op reading one value twice",
         lambda: Pointwise(squared_then_transposed),
@@ -770,8 +771,8 @@ def test_cache_rows_read_before_a_write_are_read_before_it(tmp_path):
     """R5.8c: as R5.8a, with the move a run of the cache's leading rows,
     which the program names as a view of the cache rather than a copy:
     the result holds the old slot, and no kernel of ``model.txt`` loads
-    the cache after the in-place write (fusion README, Layout ops: a
-    kernel never reads a buffer's contents across its write)."""
+    the cache after the in-place write: a kernel never reads a buffer's
+    contents across its write."""
     case = Case(
         "R5.8c: cache rows read before its write",
         CacheRowsReadBeforeWrite,
@@ -834,9 +835,8 @@ def test_a_cache_read_between_two_writes(case, tmp_path):
     the cache holds the new one; a kernel merging the exp and the scale
     stands after the write, so the move is read before the write.  R5.8b:
     as R5.8a, with the cache a graph input written in place: the move is
-    not taken into the kernel that stands after the write (NOT BUILT,
-    "buffer write"; fusion README, Layout ops), so the write stays in
-    place.  R5.8d: a kernel loading the cache through a move between two
-    in-place writes, standing after the second, reads what the first left
-    and not what the second wrote."""
+    not taken into the kernel that stands after the write ("buffer
+    write"), so the write stays in place.  R5.8d: a kernel loading the
+    cache through a move between two in-place writes, standing after the
+    second, reads what the first left and not what the second wrote."""
     assert_pattern(case.run(tmp_path), **case.expect)

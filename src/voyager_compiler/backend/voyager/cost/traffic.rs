@@ -2,9 +2,8 @@
 //! how many bytes and in how many cycles. The DRAM traffic and the timeline
 //! both come from this list.
 use crate::backend::voyager::hardware::{ceil, lcm, Hardware};
-use crate::backend::voyager::program::Dtype;
-use crate::backend::voyager::refusal::Refusal;
 use crate::codegen::plan::*;
+use crate::codegen::planning::refusal::Refusal;
 
 /// The load of a buffer's whole tile, or of a part of it that goes with a pass.
 pub struct Load {
@@ -74,12 +73,18 @@ pub struct Traffic {
 }
 
 impl Clipped {
-    fn new(plan: &Plan, buffer: &Buffer, load: &DmaCopy, hardware: &Hardware) -> Option<Self> {
+    fn new(
+        plan: &Plan,
+        buffer: &Buffer,
+        load: &DmaCopy,
+        stored: Dtype,
+        hardware: &Hardware,
+    ) -> Option<Self> {
         let pad = load.moves.pad.as_ref()?;
         let tile = load.landed(buffer);
         let mut dims = vec![];
-        // Elements of a tile, and how many tiles have so many.
-        let mut sizes = vec![(buffer.elements(), 1)];
+        // The dims of a tile, and how many tiles have these.
+        let mut sizes = vec![(sizes_of(tile), 1)];
         for (i, (dim, (&before, &bound))) in tile
             .iter()
             .zip(pad.before.iter().zip(pad.bounds.iter()))
@@ -106,9 +111,11 @@ impl Clipped {
             sizes = lengths
                 .iter()
                 .flat_map(|&(length, count)| {
-                    let size =
-                        move |&(n, tiles): &(i64, i64)| (n / dim.size * length, tiles * count);
-                    sizes.iter().map(size)
+                    sizes.iter().map(move |(own, tiles): &(Vec<i64>, i64)| {
+                        let mut own = own.clone();
+                        own[i] = length;
+                        (own, tiles * count)
+                    })
                 })
                 .collect();
             dims.push((*dim, places));
@@ -116,14 +123,15 @@ impl Clipped {
         if dims.is_empty() {
             return None;
         }
-        let bits = i64::from(buffer.stored_as.bits);
         let mut total = (0, 0);
         let costs = sizes
             .iter()
-            .map(|&(elements, tiles)| {
-                let bytes = ceil(elements * bits, 8);
+            .map(|(own, tiles)| {
+                let bytes = stored.bytes(own.iter().product());
                 // A tile of padding alone still costs its copy.
-                let cycles = hardware.stream_cycles(bytes);
+                let block = load.block(buffer, None, own);
+                let bits = i64::from(stored.bits);
+                let cycles = hardware.block_cycles(bytes, bits, &block);
                 total.0 += bytes * tiles;
                 total.1 += cycles * tiles;
                 (bytes, cycles)
@@ -150,6 +158,19 @@ impl Load {
             .map(|(dim, places)| places[plan.block(dim, position) as usize])
             .sum();
         clipped.costs[place]
+    }
+    /// What the steps of the loops from `inner` on see of the others: two starts of a
+    /// sweep of these loops that see the same load tiles of the same sizes.
+    fn seen(&self, plan: &Plan, at: &Position, inner: usize, seen: &mut Vec<i64>) {
+        for (dim, places) in self.clipped.iter().flat_map(|clipped| &clipped.dims) {
+            let block = plan.block(dim, at);
+            let is_outside = dim.loops.iter().all(|position| position < inner);
+            seen.push(if is_outside {
+                places[block as usize] as i64
+            } else {
+                block
+            });
+        }
     }
     /// The loops along which its tiles differ in size.
     pub fn uneven(&self) -> impl Iterator<Item = usize> + '_ {
@@ -229,36 +250,31 @@ impl Traffic {
             latency: hardware.latency_cycles(),
             turns: Vec::with_capacity(plan.buffers.len()),
         };
-        let mut inputs = vec![];
         for (id, buffer) in plan.buffers.iter().enumerate() {
             let turns = match &buffer.load {
                 Some(load) => {
                     let on = plan.load_steps(buffer, load)?;
-                    traffic.load(plan, id, load, on, hardware);
-                    inputs.push(load.tensor);
+                    let entry = traffic.load(plan, id, load, None, on, hardware);
+                    traffic.loads.push(entry);
                     input_turns(plan, load, &on)?
                 }
                 None => made_turns(plan, buffer)?,
             };
             traffic.turns.push(turns);
             if let Some(store) = &buffer.store {
-                traffic.store(plan, id, None, store, hardware)?;
+                traffic.store(plan, id, store, None, hardware)?;
             }
         }
         for pass in plan.order.iter().map(|&id| &plan.passes[id]) {
-            for PartCopy { buffer, part, copy } in &pass.stores {
-                traffic.store(plan, *buffer, Some(part), copy, hardware)?;
+            for part in &pass.stores {
+                traffic.store(plan, part.buffer, &part.copy, Some(&part.part), hardware)?;
             }
         }
-        let mut order: Vec<_> = (0..inputs.len()).collect();
-        order.sort_by_key(|&i| inputs[i]);
-        let mut loads: Vec<_> = traffic.loads.drain(..).map(Some).collect();
-        traffic
-            .loads
-            .extend(order.into_iter().filter_map(|i| loads[i].take()));
-        traffic.stores.sort_by(|a, b| {
-            let key = |store: &Store| (store.place.0, store.place.1.to_vec());
-            key(a).cmp(&key(b))
+        let rank = |load: &Load| plan.load_rank(load.buffer);
+        traffic.loads.sort_by_cached_key(rank);
+        traffic.stores.sort_by_cached_key(|store| {
+            let (tensor, start) = &store.place;
+            (plan.made_at(store.buffer), *tensor, start.to_vec())
         });
         traffic.load_parts(plan, hardware);
         if let Some(sparse) = &plan.sparse {
@@ -267,21 +283,34 @@ impl Traffic {
         Ok(traffic)
     }
 
-    /// Counts copies of so many elements of a dtype; the cycles of one.
-    fn copy(&mut self, stored: Dtype, elements: i64, times: i64, hardware: &Hardware) -> i64 {
-        let bytes = ceil(elements * i64::from(stored.bits), 8);
-        self.moves(bytes, times, hardware)
+    /// Counts copies of a block of these sizes; the cycles of one.
+    fn copy(&mut self, block: Block, stored: Dtype, times: i64, hardware: &Hardware) -> i64 {
+        let (bytes, bits) = (stored.bytes(block.elements()), i64::from(stored.bits));
+        let cycles = hardware.block_cycles(bytes, bits, &block);
+        self.count(bytes, cycles, times)
     }
     fn moves(&mut self, bytes: i64, times: i64, hardware: &Hardware) -> i64 {
-        let cycles = hardware.stream_cycles(bytes);
+        self.count(bytes, hardware.stream_cycles(bytes, 1), times)
+    }
+    fn count(&mut self, bytes: i64, cycles: i64, times: i64) -> i64 {
         self.bytes += bytes * times;
         self.cycles += cycles * times;
         cycles
     }
 
-    fn load(&mut self, plan: &Plan, id: BufferId, load: &DmaCopy, on: Steps, hardware: &Hardware) {
+    /// Counts the loads of a tile, or of a part of one, on these steps.
+    fn load(
+        &mut self,
+        plan: &Plan,
+        id: BufferId,
+        load: &DmaCopy,
+        part: Option<&Window>,
+        on: Steps,
+        hardware: &Hardware,
+    ) -> Load {
         let buffer = &plan.buffers[id];
-        let clipped = Clipped::new(plan, buffer, load, hardware);
+        let stored = load.other_types.map_or(buffer.stored_as, |types| types.1);
+        let clipped = Clipped::new(plan, buffer, load, stored, hardware);
         let mut entry = Load {
             buffer: id,
             on,
@@ -292,12 +321,9 @@ impl Traffic {
         };
         match &entry.clipped {
             None => {
-                entry.cycles = self.copy(
-                    buffer.stored_as,
-                    buffer.elements(),
-                    plan.times(&on),
-                    hardware,
-                )
+                let sizes = sizes_of(load.landed(buffer));
+                let times = plan.times(&on);
+                entry.cycles = self.copy(load.block(buffer, part, &sizes), stored, times, hardware)
             }
             Some(clipped) if load.on.is_empty() => {
                 let rounds = plan.times(&on) / clipped.tiles;
@@ -312,22 +338,27 @@ impl Traffic {
                 }
             }
         }
-        self.loads.push(entry);
+        entry
     }
 
     fn store(
         &mut self,
         plan: &Plan,
         id: BufferId,
-        part: Option<&Window>,
         store: &DmaCopy,
+        part: Option<&Window>,
         hardware: &Hardware,
     ) -> Result<(), Refusal> {
         let buffer = &plan.buffers[id];
         let on = plan.store_steps(buffer, store)?;
-        let elements = elements(buffer, part);
         let stored = store.other_types.map_or(buffer.stored_as, |types| types.1);
-        let cycles = self.copy(stored, elements, plan.times(&on), hardware);
+        let sizes = sizes_of(store.tile(buffer));
+        let cycles = self.copy(
+            store.block(buffer, part, &sizes),
+            stored,
+            plan.times(&on),
+            hardware,
+        );
         let place = store.moves.place;
         self.stores.push(Store {
             buffer: id,
@@ -341,13 +372,25 @@ impl Traffic {
         Ok(())
     }
 
+    /// Adds the copies into parts of buffers: those for the same step first, as the loads
+    /// of whole tiles stand.
+    fn load_parts(&mut self, plan: &Plan, hardware: &Hardware) {
+        let whole = std::mem::take(&mut self.loads).into_iter();
+        let (early, now) = whole.partition(|load| load.once || load.ahead);
+        self.load_in_turn(plan, now, false, hardware);
+        self.load_in_turn(plan, early, true, hardware);
+    }
+
     /// Copies into parts of buffers go in front of the first load of a tile
     /// that no pass before theirs reads.
-    fn load_parts(&mut self, plan: &Plan, hardware: &Hardware) {
-        let mut whole = std::mem::take(&mut self.loads).into_iter().peekable();
+    fn load_in_turn(&mut self, plan: &Plan, whole: Vec<Load>, ahead: bool, hardware: &Hardware) {
+        let mut whole = whole.into_iter().peekable();
         for (at, &pass) in plan.order.iter().enumerate() {
-            let parts = &plan.passes[pass].loads;
-            if parts.is_empty() {
+            let parts = plan.passes[pass].loads.iter();
+            let mut parts = parts
+                .filter(|part| plan.is_loaded_ahead(part.buffer) == ahead)
+                .peekable();
+            if parts.peek().is_none() {
                 continue;
             }
             let before = plan.order[..at].iter();
@@ -360,18 +403,12 @@ impl Traffic {
                 self.loads.push(load);
             }
             for part in parts {
-                let buffer = &plan.buffers[part.buffer];
-                let types = part.copy.other_types;
-                let stored = types.map_or(buffer.stored_as, |types| types.1);
-                let times = plan.times(&part.copy.on);
-                let cycles = self.copy(stored, part_elements(buffer, part), times, hardware);
+                let (own, on) = (Some(&part.part), part.copy.on);
+                let load = self.load(plan, part.buffer, &part.copy, own, on, hardware);
                 self.loads.push(Load {
-                    buffer: part.buffer,
-                    on: part.copy.on,
                     once: false,
-                    ahead: false,
-                    cycles,
-                    clipped: None,
+                    ahead,
+                    ..load
                 });
             }
         }
@@ -386,7 +423,8 @@ impl Traffic {
         let mut entries = |id: BufferId| {
             let bits = i64::from(plan.buffers[id].stored_as.bits);
             let room = ceil(sparse.entries_per_block * bits, 8);
-            self.moves((sparse.fill * room as f64).ceil() as i64, copies, hardware)
+            let bytes = (sparse.fill * room as f64).ceil() as i64;
+            self.moves(bytes, copies, hardware)
         };
         let (data, indices) = (entries(sparse.data), entries(sparse.indices));
         if sparse.counts.is_none() {
@@ -408,7 +446,8 @@ impl Traffic {
         }
         let mut whole = |id: BufferId, times| {
             let buffer = &plan.buffers[id];
-            self.copy(buffer.stored_as, buffer.elements(), times, hardware)
+            let bytes = buffer.stored_as.bytes(buffer.elements());
+            self.moves(bytes, times, hardware)
         };
         self.packed = Packed {
             data,
@@ -440,6 +479,50 @@ impl Traffic {
         }
         (count % slots) as usize
     }
+    /// What a sweep of the loops from `inner` on sees of the others, on its first step:
+    /// two that see the same load, store and take turns alike.
+    pub fn seen(&self, plan: &Plan, at: &Position, inner: usize) -> Vec<i64> {
+        let mut seen = vec![];
+        let loads = self.loads.iter().map(|load| &load.on);
+        let stores = self.stores.iter().map(|store| &store.on);
+        let passes = plan.passes.iter().map(|pass| &pass.on);
+        let sparse = plan.sparse.iter().map(|sparse| &sparse.on);
+        let on = loads.chain(stores).chain(passes).chain(sparse);
+        for condition in on.flat_map(|steps| steps.iter()) {
+            let loops = condition.loops;
+            if loops.iter().all(|position| position >= inner) {
+                continue;
+            }
+            let inside = loops.iter().filter(|&position| position >= inner);
+            let count: i64 = inside.map(|position| plan.loops[position].steps).product();
+            let start = plan.index(loops, at);
+            seen.push(match condition.test {
+                Test::Is(n) | Test::Above(n) | Test::Below(n) => (n - start).clamp(-1, count),
+                Test::Starts(every) => start % every,
+            });
+        }
+        for (buffer, turns) in plan.buffers.iter().zip(&self.turns) {
+            let is_seen = |turn: &Turn| turn.position < inner;
+            if buffer.slots == 1 || !turns.iter().any(is_seen) {
+                continue;
+            }
+            let (mut count, mut turning) = (0, true);
+            for turn in turns.iter() {
+                count *= ceil(turn.to - turn.from, turn.every);
+                if turning && is_seen(turn) {
+                    let step = at[turn.position];
+                    count += (step.clamp(turn.from, turn.to) - turn.from) / turn.every;
+                    turning = (turn.from..turn.to).contains(&step);
+                }
+            }
+            seen.extend([count % buffer.slots, i64::from(turning)]);
+        }
+        for load in &self.loads {
+            load.seen(plan, at, inner, &mut seen);
+        }
+        seen
+    }
+
     /// After how many steps of this loop every buffer turned a whole number of
     /// times.
     pub fn turns_together(&self, position: usize) -> i64 {
@@ -450,16 +533,11 @@ impl Traffic {
     }
 }
 
+fn sizes_of(tile: &Tile) -> Vec<i64> {
+    tile.iter().map(|dim| dim.size).collect()
+}
+
 /// The elements of a tile, or of a part of it.
 pub fn elements(buffer: &Buffer, part: Option<&Window>) -> i64 {
     part.map_or_else(|| buffer.elements(), |part| part.count.iter().product())
-}
-
-/// The elements a copy into a part of a tile brings: those the tensor has.
-fn part_elements(buffer: &Buffer, load: &PartCopy) -> i64 {
-    let Some(pad) = &load.copy.moves.pad else {
-        return elements(buffer, Some(&load.part));
-    };
-    let sizes = load.copy.landed(buffer).iter().zip(pad.bounds.iter());
-    sizes.map(|(dim, &bound)| dim.size.min(bound)).product()
 }

@@ -4,22 +4,36 @@ import functools
 
 import torch
 
-# The products that the hardware sums in float32.  The type of their result
-# says in which dtype it is given.
-_PRODUCTS = ("aten.linear", "aten.matmul", "aten.conv2d")
-_MX_PRODUCTS = (
-    "quantized_ops.linear_mx",
-    "quantized_ops.matmul_mx",
-    "quantized_ops.conv2d_mx",
-    "quantized_ops.spmm_csr",
+from voyager_compiler import _native
+from voyager_compiler.codegen.bufferize.rounded_once import (  # noqa: F401
+    UnsummedGemm,
+    summed_gemm,
 )
+
+# PyTorch's matrix ops.  The hardware sums in float32, and the type of the
+# result says in which dtype it is given; ours are told it (``OUT_DTYPE``).
+_MATRIX_OPS = ("aten.linear", "aten.matmul", "aten.conv2d")
 
 
 @functools.lru_cache(maxsize=None)
 def _overload(target):
+    """The op, and whether it can be told the dtype of its result."""
     namespace, name, *overload = target.split(".")
     packet = getattr(getattr(torch.ops, namespace), name)
-    return getattr(packet, overload[0] if overload else "default")
+    op = getattr(packet, overload[0] if overload else "default")
+    names = [argument.name for argument in op._schema.arguments]
+    return op, _native.OUT_DTYPE in names
+
+
+def _only_rounds(table):
+    """Whether an argument is the table that gives each bfloat16 number
+    itself, by which a ``dequantize`` rounds its result."""
+    if not isinstance(table, torch.Tensor) or table.shape != (1 << 16,):
+        return False
+    patterns = torch.arange(1 << 16, dtype=torch.int32).to(torch.uint16)
+    numbers = patterns.view(torch.bfloat16)
+    is_number = numbers.isfinite()
+    return torch.equal(table[is_number], numbers.to(table)[is_number])
 
 
 def compute(target, args, kwargs, dtype):
@@ -34,16 +48,29 @@ def compute(target, args, kwargs, dtype):
     Returns:
         Its results, as a list.
     """
-    op = _overload(target)
-    if target in _PRODUCTS and dtype != args[0].dtype:
+    if is_wide := dtype == torch.float64:
+        args = [None if _only_rounds(a) else a for a in args]
+        if target == "aten._grouped_mm":
+            # PyTorch has none in float64: that of the model library.
+            target, args = "transformers.grouped_mm_fallback", args[:3]
+    op, takes_dtype = _overload(target)
+    if target in _MATRIX_OPS and dtype != args[0].dtype:
         args = [a.float() if isinstance(a, torch.Tensor) else a for a in args]
         return [op(*args, **kwargs).to(dtype)]
-    if target in _MX_PRODUCTS and dtype != args[0].dtype:
-        kwargs = {**kwargs, "out_dtype": dtype}
+    if takes_dtype and dtype != args[0].dtype:
+        kwargs = {**kwargs, _native.OUT_DTYPE: dtype}
     results = op(*args, **kwargs)
     if results is None:
         return []
-    return list(results) if isinstance(results, (tuple, list)) else [results]
+    if not isinstance(results, (tuple, list)):
+        results = [results]
+    # The interpreter reads a result's memory.
+    results = [
+        result.whole() if isinstance(result, UnsummedGemm) else result
+        for result in results
+    ]
+    # Of plain numbers PyTorch makes a float32 tensor.
+    return [results[0].to(dtype), *results[1:]] if is_wide else results
 
 
 def filled(shape, dtype, number, more_keys):

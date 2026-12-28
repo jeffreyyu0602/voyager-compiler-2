@@ -133,6 +133,10 @@ impl Module {
                 if given("post").is_some_and(|post| *post != Arg::None) {
                     head.push(format!("post={}", shown("post")));
                 }
+                // What a dialect adds.
+                let own = operation.kwargs.iter();
+                let own = own.filter(|(name, _)| name.contains('.'));
+                head.extend(own.map(|(name, arg)| format!("{name}={}", self.arg(arg))));
             }
             _ => {
                 if target == ops::GET_ATTR {
@@ -271,6 +275,7 @@ impl Display for Space {
             Self::Scratchpad => "scratchpad",
             Self::Register => "register",
             Self::Immediate => "immediate",
+            Self::Own(name) => name,
         })
     }
 }

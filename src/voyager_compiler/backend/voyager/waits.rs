@@ -4,9 +4,8 @@
 //! Whoever has waited for a piece of work knows that this is done, and all that
 //! it had waited for itself. An access is right if it knows of the last write
 //! of its slot, and a write also of the reads since.
-use super::accesses::{accesses, names_its_matrix_unit, posts, Access, Agent, VECTOR};
+use super::accesses::{accesses, posts, Access, Agent, VECTOR};
 use super::copies::{moved, sides, Runs};
-use crate::codegen::bufferize::DispatchUnits;
 use crate::codegen::ir::module::{fail, Arg, Module, OpId, RegionId, Result, ValueId};
 use crate::codegen::ir::numbers::{given_at_end, is_arithmetic, split, steps, Number, Numbers};
 use crate::codegen::ir::ops;
@@ -15,24 +14,23 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 /// Checks a synchronized module.
-pub fn check(module: &Module, units: &DispatchUnits) -> Result<()> {
-    follow(module, units, true).map(|_| ())
+pub fn check(module: &Module) -> Result<()> {
+    follow(module, true).map(|_| ())
 }
 
 /// The copies that reach an element in DRAM which another copy of their kernel
 /// wrote or has yet to read, each with one that it has to wait for.
-pub fn meeting_in_dram(module: &Module, units: &DispatchUnits) -> Result<Vec<(OpId, OpId)>> {
+pub fn meeting_in_dram(module: &Module) -> Result<Vec<(OpId, OpId)>> {
     let reaches_both_ways = reaches_both_ways(module)?;
     match reaches_both_ways.is_empty() {
         true => Ok(vec![]),
-        false => follow(module, units, false),
+        false => follow(module, false),
     }
 }
 
-fn follow(module: &Module, units: &DispatchUnits, checks: bool) -> Result<Vec<(OpId, OpId)>> {
+fn follow(module: &Module, checks: bool) -> Result<Vec<(OpId, OpId)>> {
     let mut check = Check {
         module,
-        units,
         checks,
         in_dram: reaches_both_ways(module)?,
         met: HashMap::new(),
@@ -173,7 +171,6 @@ struct State {
 
 struct Check<'a> {
     module: &'a Module,
-    units: &'a DispatchUnits,
     /// False while it only looks for the copies that meet in DRAM.
     checks: bool,
     in_dram: HashSet<OpId>,
@@ -194,7 +191,7 @@ struct Met<'a> {
 }
 
 impl<'a> Met<'a> {
-    fn new(module: &'a Module, units: &DispatchUnits, op: OpId) -> Result<Self> {
+    fn new(module: &'a Module, op: OpId) -> Result<Self> {
         let operation = &module[op];
         let mut waits = vec![];
         if operation.target == ops::ASYNC_WAIT {
@@ -202,12 +199,11 @@ impl<'a> Met<'a> {
             waits.push((false, counter, count));
         }
         if operation.target == ops::DISPATCH {
-            names_its_matrix_unit(module, units, op)?;
             let given: Vec<(&str, ValueId, &Arg)> = operation.arg("waits")?;
             let given = given.into_iter();
             waits.extend(given.map(|(unit, counter, count)| (unit == VECTOR, counter, count)));
         }
-        let raises = match posts(module, units, op)? {
+        let raises = match posts(module, op)? {
             None => None,
             Some(agent) => {
                 let is_dispatch = operation.target == ops::DISPATCH;
@@ -218,7 +214,7 @@ impl<'a> Met<'a> {
                 }
             }
         };
-        let accesses = accesses(module, units, op)?;
+        let accesses = accesses(module, op)?;
         Ok(Self {
             accesses,
             raises,
@@ -308,9 +304,7 @@ impl Check<'_> {
     fn run(&mut self, op: OpId, state: &mut State) -> Result<()> {
         let met = match self.met.entry(op) {
             Entry::Occupied(met) => met.get().clone(),
-            Entry::Vacant(new) => new
-                .insert(Rc::new(Met::new(self.module, self.units, op)?))
-                .clone(),
+            Entry::Vacant(new) => new.insert(Rc::new(Met::new(self.module, op)?)).clone(),
         };
         if self.module[op].target == ops::ASYNC_WAIT {
             for &(_, counter, count) in &met.waits {

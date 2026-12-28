@@ -9,22 +9,21 @@ it by path:
     python check.py <dir> --program    # run program.py end to end
     python check.py <dir> --neff --target trn2   # compile each distinct one
 
-``<dir>`` holds the compiled program (``emit``'s ``kernels.py``,
-``program.py`` and ``manifest.json``) beside ``tensors.pt``, the value of
-every HBM tensor -- the inputs, the parameters and each kernel's results,
-as the bufferized graph computed them.  A kernel call runs on the values of
-its inputs and is graded against the values of its outputs, an output it
-writes part of (its step's ``partial``) as the reference with those parts
-written.  A kernel holding several of the compiler's kernels (a step with
-``inner``) is graded as each of them, each run alone on the reference's
-inputs to it (``INNER_KERNELS``), so one kernel's error does not reach the
-next; the program runs on the inputs and parameters alone, every kernel as
-the program calls it, and is graded on its outputs.  Every result is
-graded by the compiler's numerics check metric
+``<dir>`` holds the compiled program (``kernels.py``, ``program.py`` and
+``manifest.json``) beside ``tensors.pt``: the value of each tensor in HBM --
+the inputs, the parameters and what each kernel stores -- as the program
+with its loop nests computed it.  A kernel call runs on the values of its
+inputs and is graded against those of its outputs; of one it writes in part
+the blocks that it does (its call's ``written``).  Where a call that holds
+several of the compiler's kernels (``inner``) is over the limit, each of
+them is run alone on the reference's inputs to it (``INNER_KERNELS``), and
+their grades count.  The program runs on the inputs and parameters
+alone, every kernel as the program calls it, and is graded on its outputs.
+Every result is graded by the compiler's numerics check metric
 (``codegen/bufferize/kernel_check.grade``, restated in ``score``): an
 integer or boolean one must equal its reference, any other's worst
 ``TILE_SIDE`` square tile may reach ``LIMIT``.  A select's positions (a
-step's ``positions``) are graded by the scores they pick
+call's ``positions``) are graded by the scores they pick
 (``positions_score``): a pick among tied scores passes.
 """
 
@@ -42,8 +41,8 @@ import nki
 import numpy as np
 import torch
 
-# The file of the inner kernels of the kernels holding several
-# (``emit.INNER_KERNELS_FILE``), beside ``kernels.py``.
+# The file of the inner kernels of the kernels holding several, beside
+# ``kernels.py``.
 INNER_KERNELS = "inner_kernels"
 # The worst tile score a result may reach (``kernel_check.ROUNDED_LIMIT``)
 # and the tile's side (``kernel_check.TILE_SIDE``).
@@ -53,9 +52,10 @@ TILE_SIDE = 16
 BITS = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 # The manifest dtypes whose results must equal their references.
 EXACT_DTYPES = ("bool", "int32", "int64")
-# The keys of the rows a select read and the positions it picked, which a
-# positions result is graded by (``references.SCORES``, ``PICKS``).
-SCORES, PICKS = "#scores", "#picks"
+# The key of what each select of the reference run read and picked, ``[(scores
+# [.., n], positions [.., k])]``, a tile at a time, by which a result of
+# positions is graded.
+SELECTS = "#selects"
 # The layout of an MX array in HBM: a codes word packs 4
 # consecutive contraction elements, 128 of them hold a chunk of 512, and a
 # chunk's 16 block scales are 16 rows of bytes.
@@ -93,7 +93,7 @@ def to_kernel(tensor, dtype):
 
 def to_numpy(tensor):
     """``tensor`` as a numpy array, a type numpy lacks kept bit for bit."""
-    tensor = tensor.contiguous()
+    tensor = tensor.detach().contiguous()
     if tensor.dtype in NUMPY_TYPES:
         bits, numpy_type = NUMPY_TYPES[tensor.dtype]
         return tensor.view(bits).numpy().view(numpy_type)
@@ -156,7 +156,8 @@ def score(got, want, dtype):
         return 0.0
     as_rows = (-1, want.shape[-1]) if want.dim() else (1, 1)
     want, got = want.reshape(as_rows), got.reshape(as_rows)
-    if (want.isnan() | got.isnan()).any():
+    # Where both have one, nothing is written yet.
+    if (want.isnan() != got.isnan()).any():
         return math.inf
     if ((want.isinf() | got.isinf()) & (want != got)).any():
         return math.inf
@@ -173,60 +174,40 @@ def score(got, want, dtype):
     return scores.max().item()
 
 
-def select_rows(tensors, name):
-    """``(scores, picks)`` of each shape of select the kernel writing
-    positions result ``name`` ran in the reference run (``references``):
-    the rows each read, ``[rows, n]``, and the positions it picked, ``[rows,
-    k]``."""
-    pairs, j = [], 0
-    while f"{name}{SCORES}{j}" in tensors:
-        pairs.append(
-            (tensors[f"{name}{SCORES}{j}"], tensors[f"{name}{PICKS}{j}"])
-        )
-        j += 1
-    return pairs
-
-
-def positions_score(got, want, rows):
+def positions_score(got, want, selects):
     """The grade of a select's positions ``got`` against its reference
-    ``want``, by the scores they pick: 0 when they are equal; else the
-    ``score`` of the scores at ``got``'s positions against the scores at
-    ``want``'s, each row they differ in graded alone (one row's picks are
-    its tile, so a wrong pick is not averaged away among other rows), the
-    worst row's grade; a pick among tied scores scores 0.  The scores are
-    those of the select of ``rows`` (from ``select_rows``) whose picks are
-    ``want`` row for row, or else of the first whose picks are ``want``'s
-    each row moved by one constant (a select of a chunk of a longer row, its
-    positions moved by the chunk's start); ``inf`` when no select's picks
-    are, or a pick lies outside its row."""
+    ``want``, by the scores they pick: 0 when they are equal; else the worst
+    row's ``score`` of the scores that ``got`` picks against those that
+    ``want`` does, so a pick among tied scores scores 0.  The scores of a row
+    are those of the row of ``selects`` (``SELECTS``) whose picks are
+    ``want``'s, or ``want``'s moved by one constant (a select of a chunk of a
+    longer row, its positions moved by the chunk's start); ``inf`` when there
+    is none, or a pick lies outside its row or is there twice."""
     want = want.long()
     width = want.shape[-1] if want.dim() else 1
     got = to_torch(got) if not isinstance(got, torch.Tensor) else got
     got = got.long().reshape(-1, width)
     want = want.reshape(-1, width)
-    differ = (got != want).any(1)
-    if not differ.any():
-        return 0.0
-    candidates = [(s, picks.long().reshape(-1, width)) for s, picks in rows]
-    # An exact match first: with one pick a row, every select's picks equal
-    # ``want`` up to a shift.
-    candidates.sort(key=lambda pair: not torch.equal(pair[1], want))
-    scores = None
-    for row_scores, picks in candidates:
-        if picks.shape != want.shape:
-            continue
-        moved = want - picks
-        if torch.equal(moved, moved[:, :1].expand_as(moved)):
-            scores = row_scores.reshape(len(picks), -1)
-            got, want = got - moved, picks
-            break
-    if scores is None:
-        return math.inf
-    got, want, scores = got[differ], want[differ], scores[differ]
-    if (got < 0).any() or (got >= scores.shape[-1]).any():
-        return math.inf
-    picked, wanted = scores.gather(1, got), scores.gather(1, want)
-    return max(score(p, w, "float32") for p, w in zip(picked, wanted))
+    worst = 0.0
+    for row in (got != want).any(1).nonzero()[:, 0].tolist():
+        grades = [math.inf]
+        for scores, picks in selects:
+            if picks.shape[-1] != width:
+                continue
+            picks = picks.long().reshape(-1, width)
+            moved = want[row] - picks
+            same = (moved == moved[:, :1]).all(1).nonzero()[:, 0].tolist()
+            for own in same:
+                of_row = scores.reshape(len(picks), -1)[own]
+                chosen = got[row] - moved[own, 0]
+                if (chosen < 0).any() or (chosen >= len(of_row)).any():
+                    continue
+                if len(chosen.unique()) < width:
+                    continue
+                pair = (of_row[chosen], of_row[picks[own]])
+                grades.append(score(*pair, "float32"))
+        worst = max(worst, min(grades))
+    return worst
 
 
 def mx_values(codes, scales, entry):
@@ -297,91 +278,88 @@ def _kernel_line(error):
     return lines[-1] if lines else "?"
 
 
-def check_calls(directory, kernels, manifest, tensors, only, distinct):
-    """Simulate every kernel call -- each kernel step, or each of its inner
-    kernels when it has them -- the first of each distinct kernel when
-    ``distinct``, or those numbered ``only``; returns how many failed."""
+def grade(call, results, manifest, tensors):
+    """The grade of each output of ``call`` against its reference."""
+    dtypes = manifest["dtypes"]
+    got = dict(zip(call["outputs"], results, strict=True))
+    pairs = manifest.get("mx", {})
+    codes_of = {e["scales"]: codes for codes, e in pairs.items()}
+    grades = []
+    for name in call["outputs"]:
+        want = tensors[name]
+        written = got[name].reshape(want.shape)
+        # An MX array is checked with the other half of its pair.
+        codes = codes_of.get(name, name)
+        if codes in pairs:
+            scales = pairs[codes]["scales"]
+            if {codes, scales} & set(call["written"]):
+                raise NotImplementedError(
+                    f"{name}: an MX array written in part"
+                )
+            if codes not in got or scales not in got:
+                raise NotImplementedError(f"{name}: half an MX pair written")
+            halves = (got[codes], got[scales], tensors[codes], tensors[scales])
+            grades.append(mx_score(*halves, pairs[codes]))
+        elif name in call["positions"]:
+            selects = tensors[SELECTS]
+            grades.append(positions_score(written, want, selects))
+        else:
+            whole = [[0] * want.dim(), list(want.shape)]
+            worst = 0.0
+            for starts, sizes in call["written"].get(name, [whole]):
+                block = tuple(
+                    slice(start, start + size)
+                    for start, size in zip(starts, sizes)
+                )
+                own = score(written[block], want[block], dtypes[name])
+                worst = max(worst, own)
+            grades.append(worst)
+    return grades
+
+
+def run_call(kernels, call, manifest, tensors):
+    """Simulates ``call`` on the reference's inputs and prints its grades;
+    returns whether all are within the limit."""
+    dtypes = manifest["dtypes"]
+    args = [to_kernel(tensors[b], dtypes[b]) for b in call["inputs"]]
+    title = f"{call['ops'][0]} ({call['kernel']})"
+    try:
+        results = simulate(kernels, call["kernel"], args)
+    except Exception as error:  # noqa: BLE001 - reported per call
+        # A kernel the simulator rejects fails; the others still run.
+        return False, (
+            f"{title}: the simulator stopped: {type(error).__name__}: "
+            f"{error} at {_kernel_line(error)}"
+        )
+    grades = grade(call, results, manifest, tensors)
+    texts = [f"{b} {e:.2e}" for b, e in zip(call["outputs"], grades)]
+    is_right = all(e <= LIMIT for e in grades)
+    return is_right, f"{title}: {', '.join(texts)}"
+
+
+def check_calls(kernels, manifest, tensors, only, distinct):
+    """Simulates every kernel call, the first of each distinct kernel when
+    ``distinct``, or those numbered ``only``; returns how many failed.  One
+    that holds several of the compiler's kernels passes too when each of them
+    does alone: a long chain drifts by rounding."""
     failed, seen = 0, set()
-    calls = [
-        call
-        for step in manifest["steps"]
-        if step["kernel"] is not None
-        for call in step.get("inner") or [step]
-    ]
-    for i, call in enumerate(calls):
+    for i, call in enumerate(manifest["steps"]):
         if only is not None and i not in only:
             continue
         if distinct and call["kernel"] in seen:
             continue
         seen.add(call["kernel"])
-        dtypes = manifest["dtypes"]
-        args = [to_kernel(tensors[b], dtypes.get(b)) for b in call["inputs"]]
-        try:
-            results = simulate(kernels, call["kernel"], args)
-        except Exception as error:  # noqa: BLE001 - reported per call
-            # A kernel the simulator rejects fails; the others still run.
-            failed += 1
-            print(
-                f"FAIL [{i}] {call['ops'][0]} ({call['kernel']}): the "
-                f"simulator stopped: {type(error).__name__}: {error} at "
-                f"{_kernel_line(error)}",
-                flush=True,
-            )
-            continue
-        got = dict(zip(call["outputs"], results))
-        pairs = manifest.get("mx", {})
-        codes_of = {e["scales"]: codes for codes, e in pairs.items()}
-        errors = []
-        for b in call["outputs"]:
-            # An MX array is checked with the other half of its pair.
-            codes = codes_of.get(b, b)
-            if codes not in pairs:
-                want = tensors[b]
-                # A part written is graded in the reference with only that
-                # part replaced by the kernel's.
-                written = got[b].reshape(want.shape)
-                runs = call["partial"].get(b)
-                if runs is not None:
-                    # No run: the kernel writes none of it.
-                    at = torch.cat(
-                        [torch.arange(a, z) for a, z in runs]
-                        or [torch.arange(0)]
-                    )
-                    # Merged as bits: torch indexes no 8-bit float.
-                    bits = BITS[want.element_size()]
-                    merged = want.flatten().view(bits).clone()
-                    merged[at] = written.flatten().to(want.dtype).view(bits)[at]
-                    written = merged.view(want.dtype).reshape(want.shape)
-                if b in call.get("positions", ()):
-                    rows = select_rows(tensors, b)
-                    errors.append(positions_score(written, want, rows))
-                    continue
-                errors.append(score(written, want, dtypes.get(b)))
-                continue
-            scales = pairs[codes]["scales"]
-            if {codes, scales} & set(call["partial"]):
-                raise NotImplementedError(f"{b}: an MX array written in part")
-            if codes not in got or scales not in got:
-                raise NotImplementedError(f"{b}: half an MX pair written")
-            errors.append(
-                mx_score(
-                    got[codes],
-                    got[scales],
-                    tensors[codes],
-                    tensors[scales],
-                    pairs[codes],
-                )
-            )
-        ok = all(e <= LIMIT for e in errors)
-        failed += not ok
-        print(
-            f"{'PASS' if ok else 'FAIL'} [{i}] {call['ops'][0]} "
-            f"({call['kernel']}): "
-            + ", ".join(
-                f"{b} {e:.2e}" for b, e in zip(call["outputs"], errors)
-            ),
-            flush=True,
-        )
+        is_right, text = run_call(kernels, call, manifest, tensors)
+        texts = [text]
+        inner = [] if is_right else call.get("inner", [])
+        alone = [run_call(kernels, own, manifest, tensors) for own in inner]
+        for own_right, text in alone:
+            texts.append(f"  {'right' if own_right else 'wrong'} alone: {text}")
+        if alone:
+            is_right = all(own_right for own_right, _ in alone)
+        failed += not is_right
+        texts = "\n".join(texts)
+        print(f"{'PASS' if is_right else 'FAIL'} [{i}] {texts}", flush=True)
     return failed
 
 
@@ -395,27 +373,24 @@ def check_program(directory, kernels, manifest, tensors):
     # Copies: the program writes the state buffers it takes in place, which
     # would change the references it is checked against.
     inputs = {b: tensors[b].clone() for b in manifest["inputs"]}
-    params = {b: tensors[b].clone() for b in manifest["params"]}
+    # The reference run holds FP8 as BF16, the program as FP8.
+    params = {}
+    for name in manifest["params"]:
+        dtype = manifest["dtypes"][name]
+        value = tensors[name].clone()
+        params[name] = (
+            to_kernel(value, dtype) if dtype.startswith("fp8") else value
+        )
     got = program.run(
         inputs, params, lambda name, *args: simulate(kernels, name, args)
     )
-    # A tensor a kernel stores into is referenced, as the kernel leaves
-    # it, under the result's name; an output the program takes in is the
-    # last such result.
-    latest = {}
-    for step in manifest["steps"]:
-        for result, name in step.get("written", {}).items():
-            if result not in step.get("windows", {}):
-                latest[name] = result
-    positions = {b for s in manifest["steps"] for b in s.get("positions", ())}
-    for value, name in zip(got, manifest["outputs"]):
-        reference = latest.get(name, name)
-        want = tensors[reference]
-        if reference in positions:
-            rows = select_rows(tensors, reference)
-            result = positions_score(value, want, rows)
+    positions = {b for call in manifest["steps"] for b in call["positions"]}
+    for value, name in zip(got, manifest["outputs"], strict=True):
+        want = tensors[name]
+        if name in positions:
+            result = positions_score(value, want, tensors[SELECTS])
         else:
-            result = score(value, want, manifest["dtypes"].get(name))
+            result = score(value, want, manifest["dtypes"][name])
         within = "within" if result <= LIMIT else "over"
         print(f"INFO output {name}: score {result:.2e} ({within} {LIMIT})")
     return 0
@@ -426,8 +401,7 @@ def build_neffs(directory, manifest, target):
     ``<dir>/neff/<target>/<kernel>``, each in its own process, unless one is
     there; returns how many failed."""
     failed = 0
-    calls = [s for s in manifest["steps"] if s["kernel"] is not None]
-    for call in {c["kernel"]: c for c in calls}.values():
+    for call in {c["kernel"]: c for c in manifest["steps"]}.values():
         out = os.path.join(directory, "neff", target, call["kernel"])
         os.makedirs(out, exist_ok=True)
         # A kernel's name is a digest of its source: a NEFF there is its.
@@ -498,12 +472,7 @@ def main():
         failed = check_program(args.directory, kernels, manifest, tensors)
     else:
         failed = check_calls(
-            args.directory,
-            kernels,
-            manifest,
-            tensors,
-            args.only,
-            args.distinct,
+            kernels, manifest, tensors, args.only, args.distinct
         )
     sys.exit(1 if failed else 0)
 

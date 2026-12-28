@@ -174,6 +174,9 @@ impl Module {
                 let given = print::typed(self, arg);
                 return fail(format!("argument {name} is {typ}, not {given}"));
             }
+            if let Some(check) = argument.check {
+                check(self, operation)?;
+            }
         }
         Ok(())
     }

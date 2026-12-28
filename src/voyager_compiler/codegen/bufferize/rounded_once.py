@@ -2,20 +2,26 @@
 
 The stock CPU kernels sum in an order set by a tensor's length and memory
 layout, round a short ``rsqrt`` otherwise than a long one, and add a
-linear's bias before or after rounding its product as its input's layout
+linear's bias before or after rounding its result as its input's layout
 decides.  So a softmax or an attention padded with entries that add exact
 zeros, a conv computed NHWC, a GEMM over a transposed weight, a tiled RMS
 norm, a group or layer norm over a channels-last operand or a linear over
 a permuted one would differ from the reference by that alone, which a
 discontinuous op after it (a top-k, a requantize) or a deep network
-amplifies.  Each kernel here computes its op's exact aten semantics --
-result dtype and layout, broadcasting, masking, errors -- in float64 and
-rounds the result once to the stock kernel's result dtype.
+amplifies.  And a GEMM of the vector unit, a ``mul`` and a ``sum``, would
+round each product and hold ``[rows, features, contraction]`` of them.  Each
+kernel here computes its op's exact aten semantics -- result dtype and layout,
+broadcasting, masking, errors -- in float64 and rounds the result once to the
+stock kernel's result dtype.
 """
 
+import string
 from contextlib import contextmanager
 
 import torch
+from torch.utils._pytree import tree_map
+
+aten = torch.ops.aten
 
 # ``_convolution``'s trailing flags after ``convolution``'s own arguments:
 # benchmark, deterministic, cudnn and tf32, all off.
@@ -147,9 +153,9 @@ def _native_layer_norm(input, normalized_shape, weight, bias, eps):
     )
 
 
-def _product(out_overload):
-    """A matrix product's kernel computing through ``out_overload``, the
-    product's ``.out`` form, which keeps its stock kernel: integer operands
+def _gemm(out_overload):
+    """A GEMM's kernel computing through ``out_overload``, the
+    GEMM's ``.out`` form, which keeps its stock kernel: integer operands
     as they are, floating-point ones widened; operands of different dtypes
     raise as the stock kernel does."""
 
@@ -168,9 +174,83 @@ def _product(out_overload):
     return kernel
 
 
+def summed_gemm(x, y, keepdim=False, dtype=None):
+    """``(x * y).sum(-1, keepdim)``, rounded once and with no product stored:
+    a dim that only one factor has is one of its rows or features."""
+    rank = max(x.dim(), y.dim())
+    whole = torch.broadcast_shapes(x.shape, y.shape)
+    terms, factors = [], []
+    for factor in (x, y):
+        sizes = (1,) * (rank - factor.dim()) + tuple(factor.shape)
+        dims = [dim for dim in range(rank) if sizes[dim] > 1]
+        terms.append("".join(string.ascii_letters[dim] for dim in dims))
+        factors.append(
+            factor.reshape([sizes[dim] for dim in dims]).to(torch.float64)
+        )
+    given = sorted(set("".join(terms)) - {string.ascii_letters[rank - 1]})
+    result = torch.einsum(f"{terms[0]},{terms[1]}->{''.join(given)}", *factors)
+    shape = whole[:-1] + ((1,) if keepdim else ())
+    return result.reshape(shape).to(dtype or torch.result_type(x, y))
+
+
+def _multiply(x, y):
+    """``x * y`` by the stock kernel."""
+    result = torch.empty(0, dtype=torch.result_type(x, y))
+    return aten.mul.out(x, y, out=result)
+
+
+class UnsummedGemm(torch.Tensor):
+    """``x * y`` where one factor is repeated along rows of the other, as its
+    factors: a sum over the last dim gives ``summed_gemm``, and any other op
+    reads the product."""
+
+    @staticmethod
+    def __new__(cls, x, y):
+        shape = torch.broadcast_shapes(x.shape, y.shape)
+        dtype = torch.result_type(x, y)
+        return torch.Tensor._make_wrapper_subclass(cls, shape, dtype=dtype)
+
+    def __init__(self, x, y):
+        self.factors = (x, y)
+
+    def whole(self):
+        return _multiply(*self.factors)
+
+    @classmethod
+    def __torch_dispatch__(cls, op, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if op is aten.sum.dim_IntList and tuple(args[1] or ()) in (
+            (-1,),
+            (args[0].dim() - 1,),
+        ):
+            keepdim = args[2] if len(args) > 2 else kwargs.get("keepdim", False)
+            dtype = kwargs.get("dtype")
+            return summed_gemm(*args[0].factors, keepdim, dtype)
+
+        def read(value):
+            return value.whole() if isinstance(value, cls) else value
+
+        return op(*tree_map(read, args), **tree_map(read, kwargs))
+
+
+def _mul(x, y):
+    """``aten::mul``; a floating-point product with rows of one factor repeated
+    is left to what reads it (``UnsummedGemm``).  ``y`` can be a number."""
+    factors = (x, y)
+    if (
+        all(isinstance(factor, torch.Tensor) for factor in factors)
+        and all(factor.is_floating_point() for factor in factors)
+        and min(x.dim(), y.dim()) > 0
+        and x.shape[-1] == y.shape[-1] > 1
+        and x.shape != y.shape
+    ):
+        return UnsummedGemm(x, y)
+    return _multiply(x, y)
+
+
 def _linear(input, weight, bias=None):
     """``aten::linear``: ``input @ weight.T + bias``, the bias added before
-    the one rounding.  The stock composite rounds the product before adding
+    the one rounding.  The stock composite rounds the GEMM before adding
     the bias for an ``input`` that is not contiguous, and after for one
     that is.  Operands of different dtypes raise as the stock kernel
     does."""
@@ -253,11 +333,12 @@ ROUNDED_ONCE = {
     "_softmax": _softmax,
     "convolution": _convolution,
     "linear": _linear,
+    "mul.Tensor": _mul,
     "native_group_norm": _native_group_norm,
     "native_layer_norm": _native_layer_norm,
     "_scaled_dot_product_flash_attention_for_cpu": _attention,
     **{
-        name: _product(getattr(torch.ops.aten, name).out)
+        name: _gemm(getattr(torch.ops.aten, name).out)
         for name in ("mm", "addmm", "bmm", "baddbmm")
     },
 }

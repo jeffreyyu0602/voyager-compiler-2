@@ -112,16 +112,9 @@ def compiled_cuda_kernel(fn):
     return fn
 
 
-# Registers the hardware-layout ops (the conv2d / max_pool2d /
-# adaptive_avg_pool2d twins, linear / matmul) into the namespace just
+# Registers ``conv2d``, ``linear`` and ``matmul`` into the namespace just
 # created, before any importer references them.
-from voyager_compiler.ops.layout import (  # noqa: E402
-    DEFAULT_GEMM_OUTPUT,
-    DEFAULT_TENSOR_LAYOUT,
-    LINEAR_LAYOUT,
-    MATMUL_LAYOUT,
-    GemmLayout,
-)
+import voyager_compiler.ops.layout  # noqa: E402, F401
 
 
 def repeat_per_block(scale, input, block_size):
@@ -606,15 +599,13 @@ def _decode_and_scale(input, scale, code, block_size):
     return input
 
 
-# ``quantized_ops.conv2d`` on the decoded operands: ``layout`` and
-# ``out_dtype`` are its arguments.
+# ``quantized_ops.conv2d`` on the decoded operands.
 quantized_ops_lib.define(
     "conv2d_mx(Tensor input, Tensor weight, Tensor? bias=None, "
     "SymInt[2] stride=1, SymInt[2] padding=0, SymInt[2] dilation=1, "
     "SymInt groups=1, *, Tensor? input_scale=None, Tensor? weight_scale=None, "
     "int? block_size=None, Tensor? input_code=None, "
-    f'Tensor? weight_code=None, str layout="{DEFAULT_TENSOR_LAYOUT}", '
-    "ScalarType? out_dtype=None) -> Tensor"
+    "Tensor? weight_code=None, ScalarType? out_dtype=None) -> Tensor"
 )
 
 
@@ -633,7 +624,6 @@ def conv2d_mx(
     block_size: Optional[int] = None,
     input_code: Optional[torch.Tensor] = None,
     weight_code: Optional[torch.Tensor] = None,
-    layout: str = DEFAULT_TENSOR_LAYOUT,
     out_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     input = _dequantize_mx(input, input_scale, input_code, block_size)
@@ -651,23 +641,19 @@ def conv2d_mx(
         padding,
         dilation,
         groups,
-        layout=layout,
         out_dtype=out_dtype,
     )
 
 
 # ``alpha`` scales a GEMM's product, as in ``alpha * (A @ B) + bias``: the
-# operands' global scales, which factor out of the contraction.  ``layout``
-# says how the operands and the result are stored (``GemmLayout``), and
-# ``out_dtype`` the dtype the product is returned in, as for
-# ``quantized_ops.linear``.
+# operands' global scales, which factor out of the contraction.  ``out_dtype``
+# is the dtype the product is returned in, as for ``quantized_ops.linear``.
 quantized_ops_lib.define(
     "linear_mx(Tensor input, Tensor weight, Tensor? bias=None, *, "
     "Tensor? input_scale=None, Tensor? weight_scale=None, "
     "int? block_size=None, Tensor? input_code=None, Tensor? weight_code=None, "
     "Tensor? alpha=None, Tensor? A_data=None, Tensor? A_indices=None, "
-    f'Tensor? A_indptr=None, str layout="{LINEAR_LAYOUT}", '
-    "ScalarType? out_dtype=None) -> Tensor"
+    "Tensor? A_indptr=None, ScalarType? out_dtype=None) -> Tensor"
 )
 
 
@@ -686,11 +672,8 @@ def linear_mx(
     A_data: Optional[torch.Tensor] = None,
     A_indices: Optional[torch.Tensor] = None,
     A_indptr: Optional[torch.Tensor] = None,
-    layout: str = LINEAR_LAYOUT,
     out_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
-    stored = GemmLayout.parse(layout)
-
     decoded_input = _dequantize_mx(input, input_scale, input_code, block_size)
     decoded_weight = _dequantize_mx(
         weight, weight_scale, weight_code, block_size
@@ -704,13 +687,10 @@ def linear_mx(
     dtype = decoded_input.dtype if out_dtype is None else out_dtype
     accumulate = torch.promote_types(dtype, torch.float32)
 
-    # The product is computed [tokens, out], the order the bias and the
-    # outlier product add in, and stored as ``layout`` says last.
     out = torch.ops.quantized_ops.linear(
         decoded_input,
         decoded_weight,
         bias if alpha is None else None,
-        layout=str(stored._replace(output=DEFAULT_GEMM_OUTPUT)),
         out_dtype=accumulate,
     )
 
@@ -720,20 +700,11 @@ def linear_mx(
             out = out + bias
 
     if A_data is not None:
-        out = out + torch.ops.quantized_ops.spmm_csr(
-            A_data,
-            A_indices,
-            A_indptr,
-            weight,
-            weight_scale,
-            weight_code,
-            block_size,
-            stored.weight,
-            out_dtype=accumulate,
+        out = out + _sparse_product(
+            A_data, A_indices, A_indptr, decoded_weight.mT, accumulate
         )
 
-    out = out.to(dtype)
-    return out.mT.contiguous() if stored.output != DEFAULT_GEMM_OUTPUT else out
+    return out.to(dtype)
 
 
 @torch.library.register_fake("quantized_ops::linear_mx")
@@ -749,7 +720,6 @@ def _(
         input,
         weight,
         bias,
-        layout=kwargs.get("layout", LINEAR_LAYOUT),
         out_dtype=kwargs.get("out_dtype") or input.dtype,
     )
 
@@ -759,7 +729,7 @@ quantized_ops_lib.define(
     "Tensor? weight_scale=None, int? block_size=None, Tensor? input_code=None, "
     "Tensor? weight_code=None, Tensor? alpha=None, Tensor? A_data=None, "
     "Tensor? A_indices=None, Tensor? A_indptr=None, "
-    f'str layout="{MATMUL_LAYOUT}", ScalarType? out_dtype=None) -> Tensor'
+    "ScalarType? out_dtype=None) -> Tensor"
 )
 
 
@@ -777,11 +747,8 @@ def matmul_mx(
     A_data: Optional[torch.Tensor] = None,
     A_indices: Optional[torch.Tensor] = None,
     A_indptr: Optional[torch.Tensor] = None,
-    layout: str = MATMUL_LAYOUT,
     out_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
-    stored = GemmLayout.parse(layout)
-
     decoded_self = _dequantize_mx(self, input_scale, input_code, block_size)
     decoded_other = _dequantize_mx(other, weight_scale, weight_code, block_size)
 
@@ -791,12 +758,9 @@ def matmul_mx(
     dtype = decoded_self.dtype if out_dtype is None else out_dtype
     accumulate = torch.promote_types(dtype, torch.float32)
 
-    # As in ``linear_mx``: computed [tokens, out], stored as ``layout`` says
-    # last.
     out = torch.ops.quantized_ops.matmul(
         decoded_self,
         decoded_other,
-        layout=str(stored._replace(output=DEFAULT_GEMM_OUTPUT)),
         out_dtype=accumulate,
     )
 
@@ -804,20 +768,11 @@ def matmul_mx(
         out = out * alpha
 
     if A_data is not None:
-        out = out + torch.ops.quantized_ops.spmm_csr(
-            A_data,
-            A_indices,
-            A_indptr,
-            other,
-            weight_scale,
-            weight_code,
-            block_size,
-            stored.weight,
-            out_dtype=accumulate,
+        out = out + _sparse_product(
+            A_data, A_indices, A_indptr, decoded_other, accumulate
         )
 
-    out = out.to(dtype)
-    return out.mT.contiguous() if stored.output != DEFAULT_GEMM_OUTPUT else out
+    return out.to(dtype)
 
 
 @torch.library.register_fake("quantized_ops::matmul_mx")
@@ -831,7 +786,6 @@ def _(
     return torch.ops.quantized_ops.matmul(
         self,
         other,
-        layout=kwargs.get("layout", MATMUL_LAYOUT),
         out_dtype=kwargs.get("out_dtype") or self.dtype,
     )
 
@@ -1592,12 +1546,13 @@ def _(
     return fake_data, fake_indices, fake_indptr
 
 
-# The product of the CSR matrix ``data``/``indices``/``indptr`` and ``B``,
-# summed in float32 and returned in ``out_dtype``, or ``B``'s dtype.
+# The product of the CSR matrix ``data``/``indices``/``indptr`` and the weight
+# ``B``, ``[out, contraction]`` as a linear's, summed in float32 and returned in
+# ``out_dtype``, or ``B``'s dtype.
 quantized_ops_lib.define(
     "spmm_csr(Tensor data, Tensor indices, Tensor indptr, Tensor B, "
     "Tensor? B_scale=None, Tensor? B_code=None, int? block_size=None, "
-    'str weight_layout="kc", *, ScalarType? out_dtype=None) -> Tensor'
+    "*, ScalarType? out_dtype=None) -> Tensor"
 )
 
 
@@ -1610,23 +1565,19 @@ def spmm_csr(
     B_scale: Optional[torch.Tensor] = None,
     B_code: Optional[torch.Tensor] = None,
     block_size: Optional[int] = None,
-    weight_layout: str = "kc",
     *,
     out_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
-    assert weight_layout in ("kc", "ck"), weight_layout
-
     if B_code is not None:
         B = decode(B, B_code)
     if B_scale is not None:
         B = B * repeat_per_block(B_scale, B, block_size)
+    return _sparse_product(data, indices, indptr, B.mT, out_dtype)
 
-    # A KC-stored B is [out, contraction]; the sparse mm needs
-    # [contraction, out], so transpose it.  A CK-stored B is already
-    # in that layout.
-    if weight_layout == "kc":
-        B = B.mT
 
+def _sparse_product(data, indices, indptr, B, out_dtype):
+    """The product of a CSR matrix and ``B``, ``[contraction, out]``, summed in
+    float32 and returned in ``out_dtype``, or ``B``'s dtype for None."""
     batch_shape = indptr.shape[:-1]
     num_batches = int(math.prod(batch_shape))
 
@@ -1683,11 +1634,10 @@ def _(
     B_scale: Optional[torch.Tensor] = None,
     B_code: Optional[torch.Tensor] = None,
     block_size: Optional[int] = None,
-    weight_layout: str = "kc",
     *,
     out_dtype: Optional[torch.dtype] = None,
 ):
     batch_shape = indptr.shape[:-1]
     X = indptr.shape[-1] - 1
-    K = B.shape[-1] if weight_layout == "ck" else B.shape[-2]
+    K = B.shape[-2]
     return data.new_empty((*batch_shape, X, K), dtype=out_dtype)

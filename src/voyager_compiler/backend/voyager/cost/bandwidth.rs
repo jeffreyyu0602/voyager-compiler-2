@@ -1,10 +1,10 @@
 //! SRAM request packing and bank switches for a strided address walk.
 use crate::backend::voyager::hardware::{ceil, gcd, Hardware, BANK_SWITCH_CYCLES};
-use crate::backend::voyager::program::Window as Taps;
+use crate::codegen::ir::folds::Taps;
 use crate::codegen::plan::Dims;
 
-// Requests pack within a loop only if every request ends on a row
-// boundary. Misaligned pitches periodically cost a flush cycle.
+/// Requests pack within a loop only if every request ends on a row
+/// boundary. Misaligned pitches periodically cost a flush cycle.
 pub(super) fn request(count: f64, row: i64, bound: i64, pitch: i64, port: i64) -> f64 {
     if row == 0 {
         return 0.0;
@@ -55,20 +55,14 @@ pub(super) fn walk(nest: &[(i64, i64)], width: i64, bank: i64, offset: i64) -> (
     (cost, first, prev)
 }
 
-// Pooling visits each output pixel, then each channel group, then the
-// kernel taps. A strided channel dimension issues individual reads.
-pub(super) fn pool_switches(
-    sizes: &Dims,
-    bits: i64,
-    taps: &Taps,
-    channels_last: bool,
-    h: &Hardware,
-) -> i64 {
+/// Pooling visits each output pixel, then each channel group, then the
+/// kernel taps. The channels lie last.
+pub(super) fn pool_switches(sizes: &Dims, bits: i64, taps: &Taps, h: &Hardware) -> i64 {
     if h.bank_bytes == 0 {
         return 0;
     }
     let side = |i: usize| sizes.get(i).copied().unwrap_or(1);
-    let (y, x, c) = if channels_last { (1, 2, 3) } else { (2, 3, 1) };
+    let (y, x, c) = (1, 2, 3);
     let stride = |i: usize| (i + 1..sizes.len()).map(side).product::<i64>();
     let pixels = |i: usize, dim: usize| {
         let reach = taps.dilation[i] * (taps.size[i] - 1) + 1;
@@ -98,17 +92,9 @@ pub(super) fn pool_switches(
                     let n = chunk.min(side(c) - k);
                     for dy in 0..taps.size[0] {
                         for dx in 0..taps.size[1] {
-                            let start = base
-                                + k * stride(c)
-                                + dy * taps.dilation[0] * stride(y)
-                                + dx * taps.dilation[1] * stride(x);
-                            if stride(c) == 1 {
-                                fetch(start, n)
-                            } else {
-                                for j in 0..n {
-                                    fetch(start + j * stride(c), 1)
-                                }
-                            }
+                            let row = dy * taps.dilation[0] * stride(y);
+                            let column = dx * taps.dilation[1] * stride(x);
+                            fetch(base + row + column + k, n);
                         }
                     }
                 }

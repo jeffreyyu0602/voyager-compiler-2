@@ -2,7 +2,7 @@
 //!
 //! The matrix is packed in blocks: some rows of one slice of the reduction. A
 //! quantize that sets outliers aside puts each block right behind the one
-//! before and notes in a table where it starts. A product looks its blocks up
+//! before and notes in a table where it starts. A matrix op looks its blocks up
 //! there and copies them on chip.
 //!
 //! The model's op has one array of pointers for the whole matrix, the packed
@@ -11,12 +11,9 @@ use super::create::ints;
 use super::kernel::{At, Nest};
 use super::{Metadata, Planned};
 use crate::codegen::ir::module::{fail, Arg, Module, OpId, Result, Source, ValueId};
-use crate::codegen::ir::ops;
+use crate::codegen::ir::ops::{self, OUTLIERS};
 use crate::codegen::plan::{Loops, Plan, Sparse, Table, TileOp};
 use indexmap::IndexMap;
-
-/// The arguments of a product that name the arrays of its sparse operand.
-const ARRAYS: [&str; 3] = ["A_data", "A_indices", "A_indptr"];
 
 /// The matrix in DRAM.
 pub struct Matrix {
@@ -34,14 +31,14 @@ pub fn arrays_of(from: &Module, kernel: OpId, planned: &Planned) -> Result<[Valu
     if packs(&planned.plan) {
         let mut packers = ops.filter(|op| matches!(op.what, TileOp::Pack(_)));
         let packer = packers.next().and_then(|op| op.what.op());
-        let Some(packer) = packer.map(|op| &from[planned.ops[&op]]) else {
+        let Some(packer) = packer.map(|op| &from[op]) else {
             return fail("nothing packs the outliers");
         };
         let region = &from[from[kernel].regions[0]];
         let end = &from[region.operations[region.operations.len() - 1]];
         let given: Vec<&Arg> = end.arg("values")?;
         let mut arrays = vec![];
-        for &made in &packer.results[..ARRAYS.len()] {
+        for &made in &packer.results[..OUTLIERS.len()] {
             match given.iter().position(|&arg| *arg == Arg::Value(made)) {
                 Some(place) => arrays.push(from[kernel].results[place]),
                 None => return fail("a sparse matrix that misses an array"),
@@ -50,14 +47,11 @@ pub fn arrays_of(from: &Module, kernel: OpId, planned: &Planned) -> Result<[Valu
         return Ok([arrays[0], arrays[1], arrays[2]]);
     }
     for op in ops.filter_map(|op| op.what.op()) {
-        let op = &from[planned.ops[&op]];
-        if op.target.schema().position(ARRAYS[0]).is_some() {
+        let op = &from[op];
+        if op.target.schema().position(OUTLIERS[0]).is_some() {
             let mut arrays = vec![];
-            for name in ARRAYS {
-                let Some(array) = op.arg::<Option<ValueId>>(name)? else {
-                    return fail("a sparse matrix that misses an array");
-                };
-                arrays.push(outside(from, kernel, array));
+            for name in OUTLIERS {
+                arrays.push(outside(from, kernel, op.arg(name)?));
             }
             return Ok([arrays[0], arrays[1], arrays[2]]);
         }
@@ -98,7 +92,7 @@ impl Nest<'_> {
         tables.next().map(|&(_, id)| id)
     }
 
-    /// Before the loop: a product has the CPU know where the blocks start, a
+    /// Before the loop: a matrix op has the CPU know where the blocks start, a
     /// quantize starts to count.
     pub fn open_matrix(&self, m: &mut Module) -> Result<()> {
         let Some((matrix, sparse)) = self.matrix() else {

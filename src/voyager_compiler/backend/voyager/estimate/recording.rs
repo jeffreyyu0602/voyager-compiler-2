@@ -99,8 +99,8 @@ pub struct Recording {
     pub given: Option<i64>,
     pub cpu: Vec<CpuTimes>,
     pub dma: Vec<Span>,
-    pub array: Vec<ProductTimes>,
-    pub matrix_vector: Vec<ProductTimes>,
+    pub array: Vec<MatrixOpTimes>,
+    pub matrix_vector: Vec<MatrixOpTimes>,
     pub vector: Vec<VectorTimes>,
 }
 
@@ -140,7 +140,7 @@ fn with_null<'a, D: Deserializer<'a>>(value: D) -> Result<Option<Option<Span>>, 
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ProductTimes {
+pub struct MatrixOpTimes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<i64>,
     pub taken: i64,
@@ -271,7 +271,7 @@ impl Recorder {
         if self.is_over {
             return None;
         }
-        let [product, vector] = ran.sent;
+        let [matrix_op, vector] = ran.sent;
         let first = start + sends.commands;
         let mut times = CpuTimes {
             dispatch: Some([start, ran.issued]),
@@ -282,8 +282,8 @@ impl Recorder {
         } else {
             0
         };
-        times.sparse = price.spmm.then_some([product - sparse, product]);
-        let sent = Some([first, product - sparse]);
+        times.sparse = price.spmm.then_some([matrix_op - sparse, matrix_op]);
+        let sent = Some([first, matrix_op - sparse]);
         match price.engine {
             Engine::Array => times.array = sent,
             Engine::MatrixVector => times.matrix_vector = sent,
@@ -292,20 +292,20 @@ impl Recorder {
         let multiplies = price.engine != Engine::None;
         times.vector = price
             .vector
-            .then_some([if multiplies { product } else { first }, vector]);
+            .then_some([if multiplies { matrix_op } else { first }, vector]);
         for &(issue, from, until) in told {
             if issue == Issue::IsFull {
                 times.full.push([from, until]);
             }
         }
         self.kernel.cpu.push(times);
-        let products = self.products(price.engine).len();
-        let places = [products, self.kernel.vector.len()];
+        let matrix_ops = self.matrix_ops(price.engine).len();
+        let places = [matrix_ops, self.kernel.vector.len()];
         self.units_ran(places, price, ran, told);
         Some(places)
     }
 
-    fn products(&mut self, engine: Engine) -> &mut Vec<ProductTimes> {
+    fn matrix_ops(&mut self, engine: Engine) -> &mut Vec<MatrixOpTimes> {
         match engine {
             Engine::MatrixVector => &mut self.kernel.matrix_vector,
             _ => &mut self.kernel.array,
@@ -320,11 +320,11 @@ impl Recorder {
         ran: &Ran,
         told: &[(Issue, i64, i64)],
     ) {
-        let [product, vector] = places;
+        let [matrix_op, vector] = places;
         let multiplies = price.engine != Engine::None;
         if multiplies {
-            let [start, end] = ran.product;
-            let times = ProductTimes {
+            let [start, end] = ran.matrix_op;
+            let times = MatrixOpTimes {
                 ready: None,
                 taken: ran.taken,
                 start,
@@ -332,7 +332,7 @@ impl Recorder {
                 done: Some(end + price.tail),
                 hold: ran.stalled.map(Some),
             };
-            put(self.products(price.engine), product, times);
+            put(self.matrix_ops(price.engine), matrix_op, times);
         }
         if price.vector {
             let [start, computes, _] = ran.vector;

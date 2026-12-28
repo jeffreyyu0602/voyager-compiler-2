@@ -1,4 +1,4 @@
-"""Pattern tests, category 4 of README.md: two anchors.
+"""Pattern tests of kernel fusion: two anchors.
 
 One matrix op per kernel (R4.1), flash attention a kernel of its own, no
 softmax or norm as a matrix op's prologue (R4.2), and sibling linears
@@ -23,7 +23,6 @@ from fusion_record import (
     grouping,
     kernel_of,
     ops_of_kind,
-    refusals,
     stacked_kernels,
 )
 from pattern_templates import Case, Linears, Pointwise, bf16
@@ -250,11 +249,10 @@ def glu_beside_a_third_linear(q, linears, x):
 
 @pytest.mark.parametrize("scheme", ["I8", "E4"])
 def test_stack_reading_a_per_tensor_quantized_input(tmp_path, scheme):
-    """R4.3: gate and up stack under a per-tensor scheme, and a third
-    linear of the same input stays a kernel of its own.  The input's
-    quantize is copied into the stack's kernel and stays in the third
-    linear's, so no kernel writes the quantized input to DRAM: a stacked
-    part reads its input in the stack's kernel."""
+    """R4.3: gate and up stack under a per-tensor scheme, and the stack
+    takes a third linear of the same input too.  The input's quantize is
+    in the stack's kernel, so no kernel writes the quantized input to
+    DRAM: a stacked part reads its input in the stack's kernel."""
     case = Case(
         f"R4.3: stack beside a third linear, {scheme}",
         lambda: Linears([(64, 128)] * 3, glu_beside_a_third_linear),
@@ -264,35 +262,32 @@ def test_stack_reading_a_per_tensor_quantized_input(tmp_path, scheme):
     run = case.run(tmp_path)
     stacked = stacked_kernels(run)
     assert len(stacked) == 1, f"gate/up not stacked: {grouping(run)}"
-    (other,) = [
-        op for op in ops_of_kind(run, *MATRIX_OPS) if kernel_of(run, op)
-    ]
-    assert kernel_of(run, other) is not stacked[0], grouping(run)
-    assert_pattern(run, merged=None)
+    assert run.kernels == stacked, f"a kernel beside it: {grouping(run)}"
+    alone = [op for op in ops_of_kind(run, *MATRIX_OPS) if kernel_of(run, op)]
+    assert not alone, f"linears that are not in the stack: {alone}"
+    assert_pattern(run, merged=["quantize_default", "silu", "mul"])
 
 
-def test_gate_up_stack_for_one_token(tmp_path):
-    """R4.3c: one token in bf16: gate and up are GEMVs on the vector unit,
-    which stack like any legal merge; the stacked GEMV's kernel runs the
-    GLU's silu and product."""
+def test_gate_and_up_share_a_kernel_for_one_token(tmp_path):
+    """R4.3c: one token in bf16: gate and up run on the vector unit, each a
+    ``mul`` and a ``sum``, so nothing is stacked; one kernel loads their
+    input once and runs both, the GLU's silu and its product."""
     case = Case(
-        "R4.3c: gate/up stack, one token, bf16",
+        "R4.3c: gate and up, one token, bf16",
         lambda: Linears([(WIDTH, WIDTH)] * 2, glu),
         lambda: (bf16(1, WIDTH),),
     )
     run = case.run(tmp_path)
-    stacked = stacked_kernels(run)
-    assert len(stacked) == 1, f"gate/up not stacked: {grouping(run)}"
-    (silu,) = ops_of_kind(run, "silu")
-    (product,) = run.graph.readers(silu)
-    assert kernel_of(run, silu) is stacked[0], grouping(run)
-    assert_pattern(run, merged=[silu, product])
+    assert not stacked_kernels(run), f"gate/up stacked: {grouping(run)}"
+    assert len(ops_of_kind(run, "sum")) == 2, "precondition: two GEMVs"
+    assert_pattern(run, merged=ALL)
 
 
 def test_siblings_on_two_units_do_not_stack(tmp_path):
     """R4.3: of three sibling GEMVs, one left in bf16 runs on the
-    vector unit and the two MXNF4 ones on the matrix-vector unit; GEMVs on
-    two units do not stack, and the refusal names both units."""
+    vector unit, as a ``mul`` and a ``sum``, and the two MXNF4 ones on the
+    matrix-vector unit: these two are stacked, the third has a pass of its
+    own in their kernel."""
     case = Case(
         "R4.3: siblings on two units",
         lambda: Linears([(WIDTH, WIDTH)] * 3, qkv),
@@ -301,13 +296,10 @@ def test_siblings_on_two_units_do_not_stack(tmp_path):
         {"unquantized": ("linears.2",)},
     )
     run = case.run(tmp_path)
-    named = [
-        entry
-        for entry in refusals(run, "membership", "on two units")
-        if "on the vector unit" in entry[4] and "on the mvm unit" in entry[4]
-    ]
-    assert named, (
-        "no refusal names the two units: "
-        f"{[entry[3:] for entry in refusals(run)]}"
-    )
+    (stack,) = stacked_kernels(run)
+    passes = [(each["units"], each["ops"]) for each in stack["passes"]]
+    (on_matrix_vector_unit,) = [ops for units, ops in passes if "mvm" in units]
+    (total,) = ops_of_kind(run, "sum")
+    assert total not in on_matrix_vector_unit, passes
+    assert any(units == "vector" and total in ops for units, ops in passes)
     assert_pattern(run, merged=None)

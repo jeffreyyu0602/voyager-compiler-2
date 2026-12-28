@@ -18,7 +18,6 @@ use super::accesses::{accesses, posts, units_of, Access, Agent, VECTOR};
 use super::buffers;
 use super::hardware::INTRA_OP_COUNTER;
 use super::waits;
-use crate::codegen::bufferize::DispatchUnits;
 use crate::codegen::ir::check::{check, Stage};
 use crate::codegen::ir::module::{fail, Arg, Dtype, Module, OpId, RegionId};
 use crate::codegen::ir::module::{Result, Space, Type, ValueId};
@@ -32,18 +31,24 @@ const WAITS_PER_UNIT: usize = 16;
 const UNITS: [Agent; 2] = [Agent::Matrix, Agent::Vector];
 
 /// Adds counters and waits to a module with buffers.
-pub fn synchronize(module: Module, units: &DispatchUnits) -> Result<Module> {
-    let mut ordered = module.clone();
-    add_waits(&mut ordered, units, &[])?;
-    // Two copies of a kernel can meet in DRAM too. Only a run tells which do.
-    let meeting = waits::meeting_in_dram(&ordered, units)?;
-    if !meeting.is_empty() {
-        ordered = module;
-        add_waits(&mut ordered, units, &meeting)?;
-    }
+pub fn synchronize(module: Module) -> Result<Module> {
+    let mut ordered = order(module)?;
     simplify(&mut ordered)?;
     drop_met_waits(&mut ordered)?;
     check(&ordered, Stage::Synchronized)?;
+    Ok(ordered)
+}
+
+/// The same before its numbers are simplified, which takes as long.
+pub fn order(module: Module) -> Result<Module> {
+    let mut ordered = module.clone();
+    add_waits(&mut ordered, &[])?;
+    // Two copies of a kernel can meet in DRAM too. Only a run tells which do.
+    let meeting = waits::meeting_in_dram(&ordered)?;
+    if !meeting.is_empty() {
+        ordered = module;
+        add_waits(&mut ordered, &meeting)?;
+    }
     Ok(ordered)
 }
 
@@ -70,14 +75,13 @@ fn drop_met_waits(module: &mut Module) -> Result<()> {
 }
 
 /// Each copy of `meeting` also waits for all that the copy beside it is one of.
-fn add_waits(module: &mut Module, units: &DispatchUnits, meeting: &[(OpId, OpId)]) -> Result<()> {
+fn add_waits(module: &mut Module, meeting: &[(OpId, OpId)]) -> Result<()> {
     let mut kernels = module.walk(module.body);
     kernels.retain(|&op| module[op].target == ops::KERNEL);
     for op in kernels {
         let mut kernel = Kernel {
             region: module[op].regions[0],
             module,
-            units,
             meeting,
             copies: HashMap::new(),
             written: HashSet::new(),
@@ -114,7 +118,6 @@ type Wait = (Agent, Arg);
 
 struct Kernel<'a> {
     module: &'a mut Module,
-    units: &'a DispatchUnits,
     region: RegionId,
     meeting: &'a [(OpId, OpId)],
     /// The copies into and out of each buffer.
@@ -165,7 +168,7 @@ impl Kernel<'_> {
                 }
                 changed.extend(inside);
             }
-            let Some(posts) = posts(self.module, self.units, op)? else {
+            let Some(posts) = posts(self.module, op)? else {
                 continue;
             };
             if let Agent::Load(buffer) | Agent::Store(buffer) = posts {
@@ -175,7 +178,7 @@ impl Kernel<'_> {
                 }
             }
             changed.insert(Key::Done(posts));
-            for access in accesses(self.module, self.units, op)? {
+            for access in accesses(self.module, op)? {
                 if access.writes {
                     self.written.insert(access.buffer);
                 }
@@ -294,7 +297,7 @@ impl Kernel<'_> {
 
     /// Has one operation wait for what it needs, and raise its counter.
     fn order(&mut self, op: OpId, state: &mut State) -> Result<()> {
-        let accesses = accesses(self.module, self.units, op)?;
+        let accesses = accesses(self.module, op)?;
         let mut waits = vec![];
         for agent in accesses.iter().map(|a| a.agent).collect::<IndexSet<_>>() {
             let accesses: Vec<_> = accesses.iter().filter(|a| a.agent == agent).collect();
@@ -319,11 +322,11 @@ impl Kernel<'_> {
                 waits.push(Arg::List(vec![unit, counter, number]));
             }
         }
-        let Some(posts) = posts(self.module, self.units, op)? else {
+        let Some(posts) = posts(self.module, op)? else {
             return Ok(());
         };
         for &(_, beside) in self.meeting.iter().filter(|(copy, _)| *copy == op) {
-            let Some(copies) = self::posts(self.module, self.units, beside)? else {
+            let Some(copies) = self::posts(self.module, beside)? else {
                 continue;
             };
             let wait = (copies, value(state, Key::Done(copies)));
@@ -531,7 +534,7 @@ impl Kernel<'_> {
 
     /// The unit of the dispatch `op` that `agent` stands for.
     fn unit(&self, op: OpId, agent: Agent) -> Result<String> {
-        let units = buffers::units(&units_of(self.module, self.units, op)?);
+        let units = buffers::units(&units_of(self.module, op)?);
         let is_it = |unit: &&&str| (**unit == VECTOR) == (agent == Agent::Vector);
         match units.iter().find(is_it) {
             Some(unit) => Ok(unit.to_string()),

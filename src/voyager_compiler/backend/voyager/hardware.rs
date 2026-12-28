@@ -9,15 +9,37 @@ pub const INTRA_OP_COUNTER: usize = NUM_COUNTERS - 1;
 /// The most steps a loop of a vector fetch may take: its counters have 16 bits
 /// (README, Hardware assumptions).
 pub const MAX_FETCH_LOOP: i64 = (1 << 16) - 1;
-pub const SIDE_FETCH_RANK: usize = 3;
+/// How often in a row a vector fetch keeps some dims of a tile and repeats the
+/// next ones. It has three dims in two levels, and each dim is kept or repeated as
+/// a whole (`vector_unit/VectorFetch.h`, `send_request_1`): of six such groups one
+/// has no place.
+pub const MAX_FETCH_GROUPS: usize = 5;
+/// The most elements from one vector to the next that a fetch reads each for itself:
+/// its stride has 8 bits (`Params.h`).
+pub const MAX_FETCH_STRIDE: i64 = (1 << 8) - 1;
+/// The windows under which the array reads several pixels of three channels in a row, a
+/// quarter as many as it has rows, and no more than eight (`toolchain/Tiling.cc`).
+pub const PACKED_WINDOWS: [[i64; 2]; 2] = [[7, 7], [16, 16]];
+pub const PIXEL_CHANNELS: i64 = 3;
+pub const MOST_PIXELS: i64 = 8;
+/// How many rows, and columns, the windows of a pool may reach past its image: 4 bits
+/// (`VectorFetch.h`, `padding_x`).
+pub const MAX_POOL_PADDING: i64 = (1 << 4) - 1;
 // VectorFetch::feed_data_0 fills the transpose buffer, then drains it.
 const TRANSPOSE_ELEMENTS: i64 = 1024;
 pub const FLAT_RANK: usize = 6;
 pub const TILED_RANK: usize = 3;
-pub const CPU_SYNC_COMMAND_CYCLES: i64 = 32;
-// A copy has 14 registers of the DMA to write (soc/src/main/scala/VoyagerDMA.scala),
-// which takes the CPU this long on the SoC RTL.
-pub const CPU_COPY_CYCLES: i64 = 260;
+// What the CPU takes for its operations, measured on the SoC RTL, with its variables in the
+// memory of the core. Between two operations lie 17 to 40 cycles, which are counted here with
+// each copy and with the parameters of each unit.
+const CPU_GAP_CYCLES: i64 = 26;
+/// Of a copy: it writes 14 registers of the DMA (soc/src/main/scala/VoyagerDMA.scala).
+pub const CPU_COPY_CYCLES: i64 = 163 + CPU_GAP_CYCLES;
+/// Of a dispatch: each command to wait, the one to signal, and each address that changes with
+/// the step.
+pub const CPU_WAIT_CYCLES: i64 = 16;
+pub const CPU_SIGNAL_CYCLES: i64 = 13;
+pub const CPU_ADDRESS_CYCLES: i64 = 25;
 // Sphinx: firmware/common/{voyager_params.h,run_voyager_operation.c}.
 // Each MMIO record starts with a dispatch. The wrapper queue and retired
 // store accept two further words when ParamsDeserializer blocks.
@@ -43,13 +65,20 @@ const fn record(cycles: i64, params: i64, instructions: i64) -> [i64; 2] {
     let free = cycles * (1 + taken + 2) / (1 + words + (instructions + 63) / 64);
     [free, cycles - free]
 }
-pub const VECTOR_WRITE_CYCLES: [i64; 2] = record(1099, 925, 1887);
-pub const MATRIX_WRITE_CYCLES: [i64; 2] = record(420, 1080, 0);
+pub const VECTOR_WRITE_CYCLES: [i64; 2] = record(626 + CPU_GAP_CYCLES, 925, 1887);
+/// How long the CPU sends one dispatch more to the vector unit: its parameters, a
+/// command to wait and one to signal.
+pub const VECTOR_DISPATCH_CYCLES: i64 =
+    CPU_WAIT_CYCLES + CPU_SIGNAL_CYCLES + VECTOR_WRITE_CYCLES[0] + VECTOR_WRITE_CYCLES[1];
+pub const MATRIX_WRITE_CYCLES: [i64; 2] = record(234 + CPU_GAP_CYCLES, 1080, 0);
 
 // Documented Voyager convention: 16-bit floats can compute on FP32.
 fn unit_takes(unit: &str, value: &str) -> bool {
     unit == value || (unit == "float32" && matches!(value, "bfloat16" | "float16"))
 }
+
+/// The dtypes of the scales of blocks (`SCALE_DATATYPE` in `src/ArchitectureParams.h`).
+const BLOCK_SCALES: [&str; 2] = ["fp8_e8m0", "fp8_e5m3"];
 
 // Arithmetic costs about ten scalar-core cycles per result element.
 // Transcendentals call libm and take about a hundred.
@@ -73,13 +102,28 @@ pub const BANK_SWITCH_CYCLES: i64 = 8;
 // MatrixUnitOutputController.h and Skewer.h buffer direct writes alongside
 // the vector pipeline. The combined capacity depends on the HLS schedule.
 pub const VECTOR_LAUNCH_CYCLES: i64 = 32;
-// A result that goes on in its pass drains the pipeline once, with no memory in
-// between: 27 to 39 cycles on the RTL for each vector of results.
-pub const VECTOR_ROUND_CYCLES: i64 = 32;
-const DIRECT_PATH_BUFFER_ROWS: i64 = 64;
+// The pipeline takes a vector of results of a fold on its second trip alone: the
+// stages stall for so long, on the RTL 27 to 39 cycles behind the accumulator.
+pub const ACCUMULATOR_ROUND_CYCLES: i64 = 32;
+pub const REDUCER_ROUND_CYCLES: i64 = 39;
+// What a pass of the vector unit alone takes beside its vectors, on the SoC RTL: through
+// the stages, one that ends in a fold, and one whose results go on.
+pub const STAGES_PASS_CYCLES: i64 = 46;
+pub const FOLD_PASS_CYCLES: i64 = 53;
+pub const SECOND_TRIP_PASS_CYCLES: i64 = 33;
+pub const DIRECT_PATH_BUFFER_ROWS: i64 = 64;
 
-#[pyo3::pyfunction]
-pub fn dram_cycles(bytes: i64, latency: f64, bandwidth: f64, frequency: f64) -> i64 {
+// The DMA sends a request for each word, or for a shorter run of data
+// (`VoyagerDMA.scala`, `beatBytes`), at most one a cycle.
+const DMA_WORD_BYTES: i64 = 64;
+const WORD_BITS: i64 = 8 * DMA_WORD_BYTES;
+// What the DMA itself needs for a request, however short. How much longer a short one takes
+// hangs on the DRAM.
+const REQUEST_CYCLES: i64 = 1;
+// The largest block that the DMA's transpose buffers swap at once has so many rows.
+const MAX_SWAPPED_ROWS: i64 = 128;
+
+fn dram_cycles(bytes: i64, latency: f64, bandwidth: f64, frequency: f64) -> i64 {
     ((latency + bytes as f64 / bandwidth) * frequency).ceil() as i64
 }
 
@@ -95,7 +139,9 @@ pub fn tensor_alloc_bytes(elements: i64, bits: i64, word: Option<i64>, lanes: Op
     align((ceil(elements, lanes) - 1) * beat + align(beat))
 }
 
-use crate::backend::voyager::refusal::Refusal;
+pub use crate::codegen::plan::{ceil, gcd, lcm};
+use crate::codegen::plan::{Block, Cut};
+use crate::codegen::planning::refusal::Refusal;
 use pyo3::prelude::*;
 fn size(value: &Bound<'_, PyAny>) -> PyResult<i64> {
     Ok(value.extract::<Option<i64>>()?.unwrap_or_default())
@@ -145,6 +191,9 @@ pub struct Hardware {
     pub vector_dtype: String,
     #[pyo3(from_py_with = dtype)]
     pub accumulation_dtype: String,
+    /// The widths of the elements that the DMA swaps rows and columns of; None for any.
+    #[pyo3(default)]
+    pub transposed_widths: Option<Vec<i64>>,
     #[pyo3(attribute("input_buffer_size"), from_py_with = size)]
     pub input_rows: i64,
     #[pyo3(attribute("weight_buffer_size"), from_py_with = size)]
@@ -153,6 +202,10 @@ pub struct Hardware {
     pub accum_rows: i64,
     #[pyo3(attribute("double_buffered_accum_buffer"))]
     pub double_buffered: bool,
+    /// The units a build may leave out. Without the matrix-vector unit the array
+    /// runs its GEMMs, without the depthwise unit the CPU its convs.
+    pub has_matrix_vector_unit: bool,
+    pub has_depthwise_unit: bool,
     #[pyo3(attribute("usable_scratchpad_size"), from_py_with = size)]
     pub scratch: i64,
     #[pyo3(attribute("scratchpad_bank_bytes"), from_py_with = size)]
@@ -169,17 +222,34 @@ pub struct Hardware {
     pub latency: f64,
 }
 
-pub fn ceil(n: i64, d: i64) -> i64 {
-    (n + d - 1) / d
-}
-pub fn gcd(mut a: i64, mut b: i64) -> i64 {
-    while b != 0 {
-        (a, b) = (b, a % b);
+/// How many requests for a whole word, and for less, the DMA sends for so many rows of so many
+/// elements, one `pitch` elements behind the other. It takes `side` elements of a row at once,
+/// in two requests if they lie in two words.
+fn requests([rows, length]: [i64; 2], pitch: i64, side: i64, bits: i64) -> [i64; 2] {
+    let mut sent = [0; 2];
+    let mut take = |from: i64, elements: i64, times: i64| {
+        let from = from % WORD_BITS;
+        match from == 0 && elements * bits == WORD_BITS {
+            true => sent[0] += times,
+            false => sent[1] += times * ceil(from + elements * bits, WORD_BITS),
+        }
+    };
+    let (whole, rest) = (length / side, length % side);
+    // Where in a word the rows start is the same again after so many.
+    let period = (WORD_BITS / gcd(pitch * bits, WORD_BITS)).min(rows);
+    for row in 0..period {
+        let times = rows / period + i64::from(row < rows % period);
+        let start = row * pitch * bits;
+        if side * bits == WORD_BITS {
+            take(start, side, times * whole);
+        } else {
+            (0..whole).for_each(|nth| take(start + nth * side * bits, side, times));
+        }
+        if rest > 0 {
+            take(start + whole * side * bits, rest, times);
+        }
     }
-    a
-}
-pub fn lcm(a: i64, b: i64) -> i64 {
-    a / gcd(a, b) * b
+    sent
 }
 
 impl Hardware {
@@ -206,6 +276,12 @@ impl Hardware {
             }
             _ => Ok(()),
         }
+    }
+    /// The dtype that the vector unit writes the scales of blocks in, if the build names it
+    /// among those that the unit reads.
+    pub fn scale_dtype(&self) -> Option<&str> {
+        let known = self.vector_inputs.iter().flatten().map(String::as_str);
+        known.into_iter().find(|name| BLOCK_SCALES.contains(name))
     }
     pub fn vector_takes(&self, dtype: &str) -> bool {
         unit_takes(&self.vector_dtype, dtype)
@@ -255,22 +331,71 @@ impl Hardware {
         let word = (self.word_bytes > 0).then_some(self.word_bytes);
         tensor_alloc_bytes(elements, bits, word, None)
     }
+    /// The most bytes that the DRAM moves in a cycle.
+    pub fn dram_bytes_a_cycle(&self) -> f64 {
+        self.bandwidth / self.frequency
+    }
     /// The cycles until the first byte of a copy comes.
     pub fn latency_cycles(&self) -> i64 {
         dram_cycles(0, self.latency, self.bandwidth, self.frequency)
     }
-    /// The cycles in which all bytes of a copy come.
-    pub fn stream_cycles(&self, bytes: i64) -> i64 {
-        dram_cycles(bytes, 0., self.bandwidth, self.frequency)
+    /// The cycles in which all bytes of a copy come, for which the DMA sends at least so many
+    /// requests.
+    pub fn stream_cycles(&self, bytes: i64, requests: i64) -> i64 {
+        let cycles = dram_cycles(bytes, 0., self.bandwidth, self.frequency);
+        cycles.max(REQUEST_CYCLES * requests)
+    }
+    /// The cycles in which a load or a store moves the bytes of a block, whose elements have so
+    /// many bits. The DMA sends a request for each stretch that lies end to end on both sides,
+    /// or for each word of it.
+    pub fn block_cycles(&self, bytes: i64, bits: i64, block: &Block) -> i64 {
+        let elements = block.elements();
+        let takes = self.transposed_widths.as_ref();
+        let requests = match block.cut() {
+            _ if elements == 0 => 0,
+            // Whole words, or a single request.
+            Cut::Stretches(length) if length * bits >= WORD_BITS || length == elements => 1,
+            Cut::Stretches(length) => ceil(elements, length),
+            Cut::Swap { .. } if takes.is_some_and(|widths| !widths.contains(&bits)) => elements,
+            Cut::Swap {
+                columns,
+                rows,
+                pitch,
+            } => match self.swap_cycles([rows, columns], pitch, bits) {
+                Some([cycles, last]) => {
+                    let swaps = elements / (columns * rows);
+                    return self.stream_cycles(bytes, 1).max(swaps * cycles + last);
+                }
+                None => elements,
+            },
+        };
+        self.stream_cycles(bytes, requests)
+    }
+    /// The cycles in which the DMA swaps so many rows, of so many columns in DRAM, and those
+    /// in which its transpose buffer empties. It takes square blocks, whose rows are at most a
+    /// word (`VoyagerDMA.scala`, `DMARunGen`). None if the toolchain has it copy each element
+    /// alone, which is faster for a few (`DMALowering.cc`, `fit`).
+    fn swap_cycles(
+        &self,
+        [rows, columns]: [i64; 2],
+        [in_dram, on_chip]: [i64; 2],
+        bits: i64,
+    ) -> Option<[i64; 2]> {
+        let side = MAX_SWAPPED_ROWS.min(1 << (WORD_BITS / bits).ilog2());
+        // A row goes into the buffer in each cycle, also one that the block does not have.
+        let taken = ceil(rows, side) * ceil(columns, side) * side;
+        if rows * columns < taken {
+            return None;
+        }
+        let words = requests([rows, columns], in_dram, side, bits);
+        let word = DMA_WORD_BYTES as f64 * self.frequency / self.bandwidth;
+        let moved = words[0] as f64 * word + (REQUEST_CYCLES * words[1]) as f64;
+        // On chip each request takes a cycle.
+        let landed: i64 = requests([columns, rows], on_chip, side, bits).iter().sum();
+        Some([taken.max(landed).max(moved.ceil() as i64), side])
     }
     pub fn skew(&self) -> i64 {
         self.pe_latency * self.array[0] + self.array[1]
-    }
-    pub fn parks(&self, beats: i64) -> bool {
-        self.double_buffered && beats > 1
-    }
-    pub fn direct_stall(rows: i64, burst: i64, beats: i64) -> i64 {
-        ((rows - DIRECT_PATH_BUFFER_ROWS) * beats - burst).max(0)
     }
     /// The columns of the strips in which the main fetch swaps a tile, each a
     /// vector long.
@@ -294,7 +419,7 @@ impl Hardware {
 
     pub fn vector_port(&self) -> i64 {
         if self.word_bytes == 0 {
-            (self.bandwidth / self.frequency).round_ties_even().max(1.) as i64 * 8
+            self.dram_bytes_a_cycle().round_ties_even().max(1.) as i64 * 8
         } else {
             self.word_bytes * 8
         }

@@ -7,8 +7,9 @@ use super::recording::{CpuTimes, Recorder};
 use super::replay::{Piece, Replay};
 use crate::backend::voyager::clock::{self, Clock, Delay, Issue, Ran, Sends, CLOCKS, CPU, STORES};
 use crate::backend::voyager::hardware::CPU_COPY_CYCLES;
-use crate::codegen::plan::{Engine, Price};
+use crate::codegen::plan::{Block, Engine, Price};
 use std::collections::BTreeMap;
+use std::mem::take;
 
 // The lanes of the reports, behind those of the array, the matrix-vector unit and
 // the sparse unit.
@@ -17,13 +18,15 @@ const DRAM: usize = 4;
 const CONTROL: usize = 5;
 
 /// A copy between DRAM and the scratchpad, or DRAM and the CPU.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Copy {
     pub node: i64,
     pub read: bool,
     /// What the report counts the tensor as.
     pub category: i64,
     pub post: Option<i64>,
+    /// None of one that moves a whole buffer.
+    pub block: Option<Block>,
 }
 
 /// How the steps of a loop were followed.
@@ -116,9 +119,9 @@ pub enum Reason {
     Queue,
     /// The operands that fill the unit.
     Fill,
-    /// The first row of results of the product.
+    /// The first row of results of the matrix op.
     FirstRow,
-    /// Room in the buffers behind the product.
+    /// Room in the buffers behind the matrix op.
     Buffers,
     VectorUnit,
     /// The end of its own work.
@@ -218,9 +221,9 @@ struct Sent {
 #[derive(Clone)]
 pub struct Resources {
     pub clock: Clock,
-    /// The unit of the last product.
+    /// The unit of the last matrix op.
     engine: Engine,
-    /// The first product that ran behind one on the other matrix unit.
+    /// The first matrix op that ran behind one on the other matrix unit.
     pub behind_other_unit: Option<i64>,
     pub posts: BTreeMap<i64, Vec<Raise>>,
     /// Those of the kernel, in their order.
@@ -238,6 +241,15 @@ pub struct Resources {
     pub loops: indexmap::IndexMap<usize, LoopStats>,
     pub recorder: Recorder,
     pub replay: Option<Replay>,
+}
+
+/// The state ahead of a skip that may turn out wrong.
+pub struct Checkpoint {
+    pub state: Resources,
+    /// By counter, the first raise that can still change, and those from it on.
+    raises: Vec<(i64, usize, Vec<Raise>)>,
+    events: Vec<Event>,
+    skips: Vec<Skip>,
 }
 
 impl Resources {
@@ -348,7 +360,7 @@ impl Resources {
             return Err("no unit runs it".into());
         }
         if multiplies {
-            let is_busy = self.clock[clock::PRODUCT] > self.clock[CPU];
+            let is_busy = self.clock[clock::MATRIX_OP] > self.clock[CPU];
             if is_busy && self.engine != price.engine {
                 self.behind_other_unit.get_or_insert(runs);
             }
@@ -462,14 +474,14 @@ impl Resources {
             clock[CPU] = sent.start;
             let before = clock;
             let ready = self.ready(&sent.waits).unwrap_or_default();
-            let [product, vector] = ready.map(|raise| raise.at);
+            let [matrix_op, vector] = ready.map(|raise| raise.at);
             let Sent { price, sends, .. } = sent;
             let mut told = vec![];
             let ran = clock::dispatch(
                 &mut clock,
                 price,
                 sends,
-                product,
+                matrix_op,
                 vector,
                 |issue, from, until| told.push((issue, from, until)),
             );
@@ -484,7 +496,7 @@ impl Resources {
                 self.recorder.units_ran(places, price, &ran, &told);
             }
         }
-        self.clock[clock::PRODUCT..].copy_from_slice(&clock[clock::PRODUCT..]);
+        self.clock[clock::MATRIX_OP..].copy_from_slice(&clock[clock::MATRIX_OP..]);
         self.sent = all;
     }
 
@@ -525,6 +537,7 @@ impl Resources {
             read,
             category,
             post,
+            ..
         } = *copy;
         self.settle();
         let busy = self.clock[clock::engine(read)];
@@ -676,9 +689,9 @@ fn units(runs: i64, price: &Price, ran: &Ran, ready: [Raise; 2], before: &Clock)
     };
     if multiplies {
         let lane = usize::from(price.engine == Engine::MatrixVector);
-        let [start, end] = ran.product;
+        let [start, end] = ran.matrix_op;
         let mut event = Event::new(runs, Kind::Compute, lane, start, end);
-        event.ready = ran.product_ready;
+        event.ready = ran.matrix_op_ready;
         event.compute_start = start;
         event.done = end + price.tail;
         event.fill = price.fill;
@@ -687,7 +700,7 @@ fn units(runs: i64, price: &Price, ran: &Ran, ready: [Raise; 2], before: &Clock)
             event.stalled = (from, until);
         }
         event.reason = Some(
-            match before[clock::PRODUCT] >= ran.product_ready + price.fill {
+            match before[clock::MATRIX_OP] >= ran.matrix_op_ready + price.fill {
                 true => Reason::PassBefore,
                 false => why(0),
             },
@@ -837,6 +850,57 @@ impl Resources {
         });
         self.stores.extend(open);
     }
+    /// What it takes to come back to here from a period that `recipe` skips. Events,
+    /// skips and raises only grow in number, and a raise changes no more once its copy or
+    /// dispatch is done: they are not copied.
+    pub fn checkpoint(&mut self, recipe: &Recipe) -> Checkpoint {
+        let (events, skips) = (take(&mut self.events), take(&mut self.skips));
+        let posts = take(&mut self.posts);
+        let state = self.clone();
+        self.posts = posts;
+        let stores = self.stores_under_way();
+        let stores = stores.map(|(store, _)| (store.counter, store.nth));
+        let sent = self.sent.iter().map(|sent| sent.raise);
+        let open: Vec<(i64, usize)> = stores.chain(sent).collect();
+        let raises = self.posts.iter().map(|(&counter, raises)| {
+            let own = open.iter().filter(|(other, _)| *other == counter);
+            let last = raises.len() - recipe.added.get(&counter).unwrap_or(&0);
+            let start = own.map(|&(_, nth)| nth).fold(last, usize::min);
+            (counter, start, raises[start..].to_vec())
+        });
+        Checkpoint {
+            state,
+            raises: raises.collect(),
+            events,
+            skips,
+        }
+    }
+
+    /// Goes back to where a checkpoint was made.
+    pub fn go_back(&mut self, to: Checkpoint) {
+        let mut posts = take(&mut self.posts);
+        posts.retain(|counter, _| to.raises.iter().any(|(own, ..)| own == counter));
+        for (counter, start, raises) in to.raises {
+            let own = posts.entry(counter).or_default();
+            own.truncate(start);
+            own.extend(raises);
+        }
+        *self = Self {
+            posts,
+            events: to.events,
+            skips: to.skips,
+            ..to.state
+        };
+    }
+
+    /// Goes on from here, with all that was ahead of a checkpoint.
+    pub fn go_on(&mut self, from: Checkpoint) {
+        let (mut events, mut skips) = (from.events, from.skips);
+        events.append(&mut self.events);
+        skips.append(&mut self.skips);
+        (self.events, self.skips) = (events, skips);
+    }
+
     // Verify the trial period against the extrapolated state, including
     // every newly posted counter. Exact comparisons guard the fast path.
     pub fn confirms(&mut self, b: &Stamp, r: &Recipe, times: i64) -> bool {

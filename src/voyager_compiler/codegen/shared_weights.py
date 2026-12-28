@@ -26,18 +26,9 @@ by its value, a literal of the set:
   whose name an earlier program gives another tensor is renamed.  A state
   the programs hand on is one tensor and keeps its name.
 
-The set records, for each of its programs, the buffers that are its
-tensors (``StoredWeights.members``): every buffer each program holds when
-the set is formed, and the stacked tensors fusion makes.  Only those are
-the set's; a buffer a compile makes otherwise (a builder's constant) is its
-program's own, whatever its name.
-
 ``StoredWeights`` carries what the programs decided to the next: the form
-each constant is stored in, the name of each tensor they hold, which a
-program lowered later adopts (``StoredWeights.adopt``), and where a weight
-an earlier program stacked with its siblings (``fuse_kernels``) sits in the
-stacked tensor, so a later program reads that window of it rather than a
-copy of its own.
+each constant is stored in and the name of each tensor they hold, which a
+program lowered later adopts (``StoredWeights.adopt``).
 """
 
 import hashlib
@@ -52,8 +43,6 @@ from torch.fx import GraphModule, Node
 from torch.fx.node import map_arg
 
 from voyager_compiler.codegen.node_info import (
-    Interleave,
-    interleaved_window_steps,
     passed_whole,
     quant_param_arg_nodes,
 )
@@ -65,14 +54,9 @@ from voyager_compiler.shape_prop import (
     state_buffers,
 )
 
-__all__ = ["StoredWeights", "WINDOW_META", "share_weights"]
-
-# The ``Window`` of a stacked tensor the last view reading it holds, on that
-# view's meta (``StoredWeights.read_windows``).
-WINDOW_META = "stored_window"
+__all__ = ["StoredWeights", "share_weights"]
 
 _RESHAPE = torch.ops.aten.reshape.default
-_SLICE = torch.ops.aten.slice.Tensor
 _VIEW = torch.ops.aten.view.default
 # Steps that regroup a tensor's elements in order: the same bytes, read by
 # any op as they are.  ``torch.reshape`` is how a pass spells one in a
@@ -488,10 +472,9 @@ def share_weights(
     Args:
         programs: The transformed programs of one set, by name, in the
             order they run.
-        stored: The set's record, holding no program yet: it takes each
-            program's buffers as the set's tensors and the name and tensor
-            of each, so a program lowered later adopts them
-            (``StoredWeights.adopt``).
+        stored: The set's record, holding no program yet: it takes the name
+            and tensor of each program's buffers, so a program lowered later
+            adopts them (``StoredWeights.adopt``).
     """
     graphs = list(programs.values())
     keys = stored.keys
@@ -521,14 +504,7 @@ def share_weights(
         for module in _graph_modules(graph):
             module.graph.lint()
             module.recompile()
-            stored.members[module] = _buffer_names(module)
             stored.record(module)
-
-
-def _buffer_names(module: GraphModule) -> set:
-    """The name of every buffer (``get_attr``) of ``module``'s own
-    graph."""
-    return {node.name for node in module.graph.find_nodes(op="get_attr")}
 
 
 def _buffer_key(module: GraphModule, node: Node, keys: _Keys, written):
@@ -586,34 +562,6 @@ def _name_one_tensor_each(
 # --------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class Window:
-    """Where one weight-side operand of a stacked linear sits in the
-    stacked tensor: features ``start`` to ``start + size`` along ``dim``,
-    one part after another, or, interleaved in blocks of ``block``, block
-    ``index`` of each ``count * block`` features.
-
-    Attributes:
-        stacked: The stacked tensor's name.
-        tensor: The stacked tensor.
-        dim: The dim holding the features.
-        start: The part's first feature, for parts one after another.
-        size: The part's features.
-        block: The interleave block; ``None`` for parts one after another.
-        count: The parts interleaved.
-        index: The part's place among them.
-    """
-
-    stacked: str
-    tensor: torch.Tensor
-    dim: int
-    start: int
-    size: int
-    block: Optional[int]
-    count: int
-    index: int
-
-
 @dataclass
 class StoredWeights:
     """The tensors the programs of a set hold, as the set stores them.
@@ -630,13 +578,6 @@ class StoredWeights:
             (``constant_key``) -> the form it is stored in, ``(shape,
             dims)`` of the view it is stored through, or None for as it
             is (``decide_stored_layouts``).
-        held: The name of every tensor of the set a compiled program holds.
-        windows: A weight-side operand an earlier program stacked with its
-            siblings, by its name -> its ``Window`` of the stacked tensor.
-        members: Each graph module of the set's programs (a program, a
-            ``cond`` branch) -> the names of its buffers that are tensors
-            of the set, each the name of one tensor in the whole set.  Any
-            other buffer of the module is its program's own.
         state_orders: Each state buffer whose dim the programs hold in
             another order, by tensor id -> that ``DimOrder``
             (``reorder_stepped_reads``), which a program lowered later
@@ -647,14 +588,7 @@ class StoredWeights:
     named: dict = field(default_factory=dict)
     tensors: dict = field(default_factory=dict)
     layouts: dict = field(default_factory=dict)
-    held: set = field(default_factory=set)
-    windows: Dict[str, Window] = field(default_factory=dict)
-    members: Dict[GraphModule, set] = field(default_factory=dict)
     state_orders: Optional[dict] = None
-
-    def is_member(self, module: GraphModule, node: Node) -> bool:
-        """Whether buffer ``node`` of ``module`` is a tensor of the set."""
-        return node.name in self.members.get(module, ())
 
     def constant_key(self, module: GraphModule, node: Node) -> Optional[int]:
         """Which constant does ``get_attr`` ``node`` of ``module`` read, the
@@ -705,8 +639,7 @@ class StoredWeights:
         constant the set holds is that tensor under its name, read as it
         is or through the regroupings it differs by, and any other buffer
         takes a name no other tensor of the set has (``share_weights``'
-        rules, with the set's earlier programs first).  Its buffers become
-        tensors of the set.
+        rules, with the set's earlier programs first).
 
         Args:
             graph: The transformed program.
@@ -744,7 +677,6 @@ class StoredWeights:
                 self.named.setdefault(node.name, key)
             module.graph.lint()
             module.recompile()
-            self.members[module] = _buffer_names(module)
             self.record(module)
 
     def _adopt_constant(self, module: GraphModule, node: Node) -> Node:
@@ -771,94 +703,3 @@ class StoredWeights:
             read.meta["dtype"] = node.meta["dtype"]
         _read_through_views(member, read)
         return _named_exactly(module, read, name)
-
-    def hold(self, graph: GraphModule) -> None:
-        """Record the tensors of the set compiled program ``graph`` holds:
-        the members it still reads, and each tensor its compile stacked
-        weights into (a stacked tensor no program held before)."""
-        stacked = {window.stacked for window in self.windows.values()}
-        made = stacked - self.held
-        for module in _graph_modules(graph):
-            names = _buffer_names(module)
-            members = self.members.get(module, set()) & names
-            members |= names & made
-            self.members[module] = members
-            self.held |= members
-
-    def read_windows(self, module: GraphModule) -> None:
-        """Point every reader of a weight an earlier program stacked at
-        its window of the stacked tensor, in place: a slice of the stacked
-        ``get_attr``, or for interleaved parts the view of its blocks and
-        a slice of them, its last view carrying the window
-        (``WINDOW_META``).  A name names one tensor in the set
-        (``share_weights``), so the node of a part's name is that part.
-
-        Raises:
-            RuntimeError: A state buffer carries a stacked part's name, which
-                no constant can share with a state.
-        """
-        graph = module.graph
-        reads = {}
-        written = state_buffers(module)
-        for node in list(graph.find_nodes(op="get_attr")):
-            window = self.windows.get(node.name)
-            if window is None:
-                continue
-            if node.target in written:
-                raise RuntimeError(
-                    f"{node.name}: a state buffer named as a weight an "
-                    "earlier program of the set stacked"
-                )
-            read = reads.get(window.stacked)
-            if read is None:
-                target = _register(module, window.stacked, window.tensor)
-                read = _named_read(module, target, window.stacked, node)
-                if read.name != window.stacked:
-                    raise RuntimeError(
-                        f"{node.name}: its graph has a node named "
-                        f"{window.stacked}, the name of the stacked tensor "
-                        "an earlier program of the set stores it in"
-                    )
-                if "dtype" in node.meta:
-                    read.meta["dtype"] = node.meta["dtype"]
-                propagate_shape(read, module)
-                reads[window.stacked] = read
-                self.members.setdefault(module, set()).add(window.stacked)
-            with graph.inserting_before(node):
-                view = _window_view(graph, module, read, window, node)
-            view.meta[WINDOW_META] = window
-            node.replace_all_uses_with(view)
-            graph.erase_node(node)
-            _drop_unread(module, node.target)
-        graph.lint()
-        module.recompile()
-
-
-def _window_view(graph, module, read, window, node):
-    """``window`` of the stacked tensor ``read`` as nodes of ``graph``,
-    each with its value and ``node``'s stored dtype; the last one."""
-    meta = {"dtype": node.meta["dtype"]} if "dtype" in node.meta else {}
-
-    def call(target, *args):
-        made = graph.call_function(target, args)
-        made.meta.update(meta)
-        propagate_shape(made, module)
-        return made
-
-    shape = list(window.tensor.shape)
-    dim = window.dim % len(shape)
-    if window.block is None:
-        view = call(_SLICE, read, dim, window.start, window.start + window.size)
-    else:
-        interleave = Interleave(dim, window.block, window.count, window.index)
-        view = read
-        for target, args in interleaved_window_steps(
-            shape, interleave, window.size
-        ):
-            view = call(target, view, *args)
-    if tuple(view.value.shape) != tuple(node.value.shape):
-        raise RuntimeError(
-            f"{node.name}: its window of {window.stacked} is "
-            f"{list(view.value.shape)}, not {list(node.value.shape)}"
-        )
-    return view

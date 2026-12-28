@@ -46,7 +46,10 @@ impl Places<'_> {
     pub fn views_fit(&self, value: ValueId) -> bool {
         let mut there = self.all_in(value).into_iter();
         let is_skipped = |value| self.is_view(value) && !self.is_read(value);
-        there.all(|value| is_skipped(value) || self.typed(value).is_ok())
+        there.all(|value| {
+            let is_there = |typ: Type| self.is_reached(value, &typ);
+            is_skipped(value) || self.typed(value).is_ok_and(is_there)
+        })
     }
 
     /// Whether an op reads a value where it lies, and not only a view of it.
@@ -68,10 +71,9 @@ impl Places<'_> {
             None => whole,
         };
         let part = views::reshaped(&part, &place.shape)?;
-        match &place.order {
-            Some(order) => Ok(views::permuted(&part, order)),
-            None if self.is_regrouped(value) => Ok(part),
-            None => views::reshaped(&part, self.shape(value)),
+        match self.is_regrouped(value) {
+            true => Ok(part),
+            false => views::reshaped(&part, self.shape(value)),
         }
     }
 
@@ -126,7 +128,7 @@ impl Places<'_> {
             return false;
         }
         for &result in &operation.results {
-            if !is_empty && !self.given.contains(&result) {
+            if !is_empty {
                 let room = self.room(result);
                 // A cat leaves the pieces that lie in it already.
                 let keeps = |v: ValueId| {
@@ -287,8 +289,7 @@ impl Places<'_> {
             // All versions of a tensor that is updated in place are one.
             let mut of = place.of;
             while let Some(around) = self.places.get(&of) {
-                if around.part.is_some() || around.order.is_some() || around.shape != self.shape(of)
-                {
+                if around.part.is_some() || around.shape != self.shape(of) {
                     break;
                 }
                 of = around.of;
@@ -315,11 +316,7 @@ impl Places<'_> {
     /// Whether both have the same memory, part by part.
     pub fn lies_at(&self, value: ValueId, other: ValueId) -> bool {
         let around = |mut value: ValueId| {
-            while let Some(place) = self
-                .places
-                .get(&value)
-                .filter(|p| p.part.is_none() && p.order.is_none())
-            {
+            while let Some(place) = self.places.get(&value).filter(|p| p.part.is_none()) {
                 value = place.of;
             }
             value
@@ -346,7 +343,7 @@ impl Places<'_> {
             .any(|pass| !pass.loads.is_empty() || !pass.stores.is_empty());
         let loads = plan.buffers.iter().filter_map(|buffer| {
             let load = buffer.load.as_ref()?;
-            (planned.inputs[load.tensor] == Some(read)).then_some((load.tile(buffer), load.moves))
+            (planned.inputs[load.tensor] == read).then_some((load.tile(buffer), load.moves))
         });
         let loads: Vec<_> = loads.collect();
         // What no load reads is read where it lies, on every step.
@@ -370,6 +367,14 @@ fn same_blocks(plan: &Plan, one: &Tile, other: &Tile) -> bool {
     };
     let alike = |(a, b): (&Dim, &Dim)| a == b || a.size == b.size && !moves(a) && !moves(b);
     one.len() == other.len() && one.iter().zip(other.iter()).all(alike)
+}
+
+/// The loads of a plan, of whole tiles and of parts, each with its buffer.
+pub fn loads_of(plan: &Plan) -> impl Iterator<Item = (&Buffer, &DmaCopy)> {
+    let whole = plan.buffers.iter();
+    let whole = whole.filter_map(|buffer| Some((buffer, buffer.load.as_ref()?)));
+    let parts = plan.passes.iter().flat_map(|pass| &pass.loads);
+    whole.chain(parts.map(|load| (&plan.buffers[load.buffer], &load.copy)))
 }
 
 /// The stores of a plan, of whole tiles and of parts, each with its buffer.

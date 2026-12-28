@@ -74,7 +74,8 @@ def _decompose_graph(model: GraphModule, decompositions, unsupported):
     not those of its branches."""
     graph = model.graph
     for node in list(graph.nodes):
-        if node.op != "call_function" or node.target not in decompositions:
+        # A rule can take a neighbour along.
+        if node._erased or node.target not in decompositions:
             continue
         rule = decompositions[node.target]
         # A rule rewrites an op of integer operands only when its chain

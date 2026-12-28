@@ -9,11 +9,11 @@ by legality and DRAM bytes, never latency, so
   membership, cycle, stored weight, iteration space, legal passes, buffer
   write) or for moving more DRAM merged than apart, never for cost
   (``untried_pairs``, ``cost_refusals``);
-- each kernel moves the DRAM bytes its grouping and tiling imply: the
-  buffers it loads are the inputs the graph gives it, each reloaded only
-  as its tile grid revisits it, and it writes each result once; the bytes
+- each kernel moves the DRAM bytes its grouping implies: it loads the inputs
+  the graph gives it, each at least once, and in one step no more than once
+  for each order it reads one in, and it writes each result once; the bytes
   are computed here from the tensor sizes of the graph fusion received
-  and the kernel's tiling (``dram_failures``);
+  (``dram_failures``);
 - the compiled graph computes what the uncompiled one does
   (``numerics_failures``).
 """
@@ -33,13 +33,15 @@ ALL = "all"
 TAIL = "tail"
 
 MATRIX_OPS = {
-    "linear",
     "matmul",
-    "conv2d",
-    "linear_mx",
     "matmul_mx",
+    "matmul_mx_outlier",
+    "matvec",
+    "matvec_mx",
+    "conv2d",
     "conv2d_mx",
 }
+CONV_OPS = {"conv2d", "conv2d_mx"}
 ATTENTION_OPS = {
     "scaled_dot_product_attention",
     "sdpa_mx",
@@ -47,7 +49,7 @@ ATTENTION_OPS = {
     "flash_attention",
 }
 # Ops that rename or view elements and compute nothing, which a pair is
-# read through (``kernel_fusion._CONNECTOR_TARGETS``, ``node_info.is_nop``).
+# read through.
 # A ``select`` is one only when its dim has size 1, a ``clone`` only to the
 # contiguous format (``is_layout``).  A pad, an im2col or an unfold makes a
 # new tensor: it is no layout op.
@@ -70,9 +72,6 @@ LAYOUT_OPS = {
 # Ops that make a new tensor on the host, outside every kernel: a pad, an
 # im2col, an unfold, and a ``select`` or ``clone`` that is no layout op.
 HOST_DATA_OPS = {"constant_pad_nd", "im2col", "unfold", "select", "clone"}
-# Fusion copies only pointwise producers into their readers (R2.3), never
-# a matrix-class op: a fusion-made op of these kinds is a stack, no copy.
-NEVER_COPIED = {"linear", "matmul", "conv2d", "linear_mx", "matmul_mx"}
 # The check name of a refusal made for speed; with the cost check off it
 # must never appear.
 COST_CHECK = "cost"
@@ -104,23 +103,16 @@ def stacked_kernels(run):
 
 
 def op_kind(run, name):
-    """The short op name of graph node ``name``; ``None`` for a node fusion
-    created (a copy of a producer, a stacked linear)."""
+    """The short op name of graph node ``name``; ``None`` for a stacked
+    linear, which fusion created."""
     node = run.graph.nodes.get(name)
     return None if node is None else node.op
 
 
-def copies_of(run, name, kernel):
-    """The ops of ``kernel`` that are copies fusion made of graph op
-    ``name`` (``run.copied_from``), which is never a matrix-class one."""
-    if op_kind(run, name) in NEVER_COPIED:
-        return []
-    return [op for op in kernel["ops"] if run.copied_from.get(op) == name]
-
-
 def kernel_of(run, op):
     """The ``kernels.json`` kernel holding graph op ``op``; ``None`` when
-    no kernel holds it (a CPU op, a host view, a copied producer)."""
+    no kernel holds it (a CPU op, a host view); the first of those that
+    compute it, if several do."""
     for kernel in run.kernels:
         if op in kernel["ops"]:
             return kernel
@@ -248,8 +240,8 @@ def _through_connectors(run, name, kernel_ops):
 def candidate_pairs(run):
     """Every merge the record must show, as ``(first, second, why)``:
     each producer -> consumer pair of kernel ops and each pair of kernel
-    ops reading one value, looking through view, reshape, slice, cat and
-    expand (fusion README "Candidates").  A flash attention joins nothing
+    ops reading one value of more than one element, looking through view,
+    reshape, slice, cat and expand.  A flash attention joins nothing
     (R4.1) and forms no pair."""
     placed = {
         op
@@ -262,6 +254,8 @@ def candidate_pairs(run):
         readers = sorted(set(_through_connectors(run, name, placed)))
         if name in placed:
             pairs |= {(name, r, "producer and reader") for r in readers}
+        if math.prod(run.graph.nodes[name].shape or ()) == 1:
+            continue
         pairs |= {
             (a, b, f"both read {name}")
             for a, b in itertools.combinations(readers, 2)
@@ -406,8 +400,21 @@ def _read_sources(run, name, members, pads=frozenset()):
             break
         chain.append(run.graph.nodes[node.inputs[0]])
     source = chain[-1]
+    order = tuple(
+        moved for moved in map(_element_order, chain) if moved is not None
+    )
     if _computed_inside(run, source, members):
-        return []
+        if not order or not source.commutes:
+            return []
+        # The kernel computes the op again for this order, from inputs that
+        # its loads permute.
+        return [
+            (smallest, value, (*order, *inner))
+            for operand in source.inputs
+            for smallest, value, inner in _read_sources(
+                run, operand, members, pads
+            )
+        ]
     if source.op == "cat":
         return [
             found
@@ -418,64 +425,31 @@ def _read_sources(run, name, members, pads=frozenset()):
     if not sized or math.prod(sized[-1].shape) <= 1:
         return []
     smallest = min(sized, key=lambda n: math.prod(n.shape))
-    order = tuple(
-        moved for moved in map(_element_order, chain) if moved is not None
-    )
     return [(smallest, source, order)]
 
 
-def _kernel_computing(run, op):
-    """The kernel computing graph op ``op``'s value: the one holding it,
-    or, for an op fusion replaced outside every kernel (a stacked linear's
-    part), the one holding its replacement (``run.replaced_in``); ``None``
-    when neither (a CPU op, a host view, a copied producer)."""
-    kernel = kernel_of(run, op)
-    if kernel is None and op in run.replaced_in:
-        name = run.replaced_in[op]
-        kernel = next(k for k in run.kernels if k["name"] == name)
-    return kernel
+def _kernels_computing(run, op):
+    """The kernels computing graph op ``op``'s value: those holding it, or,
+    for a linear that became part of a stacked one, the one holding that
+    (``run.replaced_in``); none for a CPU op or a host view."""
+    names = {run.replaced_in.get(op)}
+    return [k for k in run.kernels if op in k["ops"] or k["name"] in names]
 
 
-def _holds_a_copy(run, names, kernel):
-    """Whether ``kernel`` holds a copy fusion made of any graph op of
-    ``names`` (``copies_of``)."""
-    return kernel is not None and any(
-        copies_of(run, name, kernel) for name in names
-    )
-
-
-def _copied_without(run, reader, names, members):
-    """Whether fusion copied member ``reader`` into a kernel other than the
-    one holding ``members`` that holds no copy of any op of ``names``: that
-    copy reads their value from DRAM."""
-    return any(
-        copies_of(run, reader, kernel) and not _holds_a_copy(run, names, kernel)
-        for kernel in run.kernels
-        if not members & set(kernel["ops"])
-    )
-
-
-def _leaves(run, name, members, origin=None):
-    """Whether ``name``'s value, or a view or cat of it, is a graph result
-    or is read from DRAM: by an op outside ``members`` (other than through
-    a copy of it, or of the value ``origin`` it is a view of, that fusion
-    made in the reader's kernel), or by a copy of a member that fusion made
-    in another kernel without copying ``name`` (or ``origin``) there too.
-    An op fusion replaced (a stacked linear's part) reads from the kernel
-    computing its replacement."""
-    origin = origin or name
+def _leaves(run, name, member):
+    """Whether ``name``, a value that op ``member`` makes, or a view or cat of
+    one, is a graph result or is read from DRAM: by an op of the CPU, or by a
+    kernel that does not compute it."""
     if name in run.graph.results:
         return True
     for reader in run.graph.readers(name):
-        kernel = _kernel_computing(run, reader)
-        if kernel is not None and set(kernel["ops"]) == members:
-            if _copied_without(run, reader, {name, origin}, members):
-                return True
-            continue
-        if _holds_a_copy(run, {name, origin}, kernel):
+        kernels = _kernels_computing(run, reader)
+        if any(not {name, member} & set(k["ops"]) for k in kernels):
+            return True
+        if kernels:
             continue
         connector = is_layout(run, reader) or op_kind(run, reader) == "cat"
-        if not connector or _leaves(run, reader, members, origin):
+        if not connector or _leaves(run, reader, member):
             return True
     return False
 
@@ -496,8 +470,8 @@ def _results_of(run, member):
 def _pointwise_inside(run, name, members, rank):
     """The members computing ``name`` when each is a ``rank``-d op a view
     commutes with (``NodeView.commutes``) read by one op alone, down to the
-    kernel's inputs, which a move behind them is lifted onto (fusion README, One
-    loop per kernel, step 4); ``None`` when one is not."""
+    kernel's inputs, which a move behind them is lifted onto; ``None`` when
+    one is not."""
     if name not in members:
         return []
     node = run.graph.nodes[name]
@@ -550,14 +524,16 @@ def _sliced_elements(shape, rank, slices):
 
 
 def expected_traffic(run, kernel):
-    """``(bytes read, bytes written)`` of ``kernel`` from the tensor sizes of
-    the graph fusion received: each value in memory, a pad the kernel's load
-    does read through (``PatternRun.pads``), read once per element order its
-    views read it in (the views of one order together at most all of it), only
-    the part a slice lifted onto it keeps (``_lifted_slices``), each result
-    written once, through the slices its store does (``_written_bytes``).  A
-    lookup table its op reads (``NodeView.tables``) is held by the unit, not
-    loaded."""
+    """``(least read, most read, bytes written)`` of ``kernel`` from the tensor
+    sizes of the graph fusion received.
+
+    It reads each value in memory at least once, and in one step at most once
+    for each element order that its views read it in (the views of one order
+    together at most all of it), a pad that its load does read through
+    (``PatternRun.pads``), and only the part a slice lifted onto it keeps
+    (``_lifted_slices``).  It writes each result once, through the slices its
+    store does (``_written_bytes``).  A lookup table its op reads
+    (``NodeView.tables``) is held by the unit, not loaded."""
     members = set(kernel["ops"])
     pads = run.pads.get(kernel["name"], set())
     lifted = _lifted_slices(run, members)
@@ -577,21 +553,23 @@ def expected_traffic(run, kernel):
                         source.shape, len(node.shape), lifted[member]
                     )
                 views[smallest.name] = read
-    read = sum(
-        _bytes(
-            run.graph.nodes[source],
-            min(sum(views.values()), math.prod(run.graph.nodes[source].shape)),
+    reads = {}
+    for (source, _), views in elements.items():
+        whole = math.prod(run.graph.nodes[source].shape)
+        read = min(sum(views.values()), whole)
+        reads.setdefault(source, []).append(
+            _bytes(run.graph.nodes[source], read)
         )
-        for (source, _), views in elements.items()
-    )
+    least = sum(max(orders) for orders in reads.values())
+    most = sum(sum(orders) for orders in reads.values())
     slices = run.slices.get(kernel["name"], set())
     written = sum(
         _written_bytes(run, value, slices)
         for member in kernel["ops"]
         for value in _results_of(run, member)
-        if _leaves(run, value, members)
+        if _leaves(run, value, member)
     )
-    return read, written
+    return least, most, written
 
 
 def _written_bytes(run, value, slices):
@@ -604,74 +582,6 @@ def _written_bytes(run, value, slices):
     return sum(_bytes(run.graph.nodes[reader]) for reader in readers)
 
 
-def _tile_bytes(load, block):
-    """Bytes one copy of ``load``'s tile at ``block`` reads: the tile
-    clipped to the tensor, its padding filled on chip."""
-    elements = 1
-    for index, tile, stride, pad, extent in zip(
-        block, load.tile, load.strides, load.pad, load.extent
-    ):
-        start = index * stride - pad
-        elements *= max(0, min(start + tile, extent) - max(start, 0))
-    return math.ceil(elements * element_bits(load.stored_dtype) / 8)
-
-
-def tiled_reads(load, grid, slots):
-    """The bytes ``load`` reads from DRAM over the walk of ``grid`` (the
-    last grid dim innermost) in ``slots`` slots: the fewer of one copy of
-    its tile per run of consecutive steps that address the same block, and
-    one copy per block per sweep, a sweep being the longest run of
-    innermost grid dims over which the load reads at most ``slots``
-    blocks, each block of a sweep held in a slot of its own."""
-    walked = [d for d, span in enumerate(load.spans) if span is not None]
-    if not walked:
-        return _tile_bytes(load, (0,) * len(load.tile))
-
-    def block_at(step):
-        return tuple(
-            0 if span is None else step[span] // held
-            for span, held in zip(load.spans, load.repeat)
-        )
-
-    steps = list(itertools.product(*(range(n) for n in grid)))
-    runs, last = 0, None
-    for step in steps:
-        block = block_at(step)
-        if block != last:
-            runs += _tile_bytes(load, block)
-            last = block
-    start = len(grid)
-    while (
-        start > 0
-        and len({block_at(s) for s in steps if not any(s[: start - 1])})
-        <= slots
-    ):
-        start -= 1
-    # Each step of the dims outside the sweep starts another sweep, the one
-    # just outside it every block of it (its repeat).
-    held = dict(
-        (span, every)
-        for span, every in zip(load.spans, load.repeat)
-        if span is not None
-    )
-    swept, seen = 0, set()
-    for step in steps:
-        outer = step[: max(start - 1, 0)]
-        if start > 0:
-            outer += (step[start - 1] // held.get(start - 1, grid[start - 1]),)
-        key = (outer, block_at(step))
-        if key not in seen:
-            seen.add(key)
-            swept += _tile_bytes(load, key[1])
-    return min(runs, swept)
-
-
-def _once(load):
-    """The bytes of ``load``'s tensor, each element read once."""
-    elements = math.prod(load.extent)
-    return math.ceil(elements * element_bits(load.stored_dtype) / 8)
-
-
 # Ops whose kernels' DRAM bytes the graph fusion received cannot size:
 # one fusion created (``None``), a flash attention, an outlier quantize.
 UNSIZED_OPS = {None, *ATTENTION_OPS, "quantize_mx_outlier"}
@@ -679,17 +589,7 @@ UNSIZED_OPS = {None, *ATTENTION_OPS, "quantize_mx_outlier"}
 
 def _is_sparse_gemm(run, name):
     """Whether graph op ``name`` is a GEMM reading an outlier CSR."""
-    node = run.graph.nodes.get(name)
-    return (
-        node is not None
-        and node.op in MATRIX_OPS
-        and any(
-            op_kind(run, operand) == "getitem"
-            and op_kind(run, run.graph.nodes[operand].inputs[0])
-            == "quantize_mx_outlier"
-            for operand in node.inputs
-        )
-    )
+    return op_kind(run, name) == "matmul_mx_outlier"
 
 
 def host_copies(run):
@@ -713,26 +613,21 @@ def host_copies(run):
 
 
 def dram_failures(run):
-    """Each kernel whose DRAM traffic differs from what its grouping and
-    tiling imply.
+    """Each kernel whose DRAM traffic, as the estimator counts the built
+    program's DMAs, differs from what its grouping implies
+    (``expected_traffic``):
 
-    Three figures per kernel:
+    - it reads the inputs the graph gives it, each at least once and in one
+      step at most once an order, so it loads no value it should compute and
+      misses none (how often a tiling reads one again is its price's, which
+      ``assert_costs_agree`` holds against the same count); of a conv's image
+      it may leave out what no window reaches;
+    - it writes each result once.
 
-    - its loads cover what the grouping implies: the buffers it loads,
-      each read once, are as many bytes as the inputs the graph gives it
-      (``expected_traffic``), so it loads no value it should compute and
-      misses none;
-    - its reads follow its tiling: the estimator's read bytes (the DMAs
-      the built program issues) equal each buffer's copies over the grid
-      (``tiled_reads``), a kernel cut into tiles or K rounds reloading
-      what its walk revisits;
-    - it writes each result once (``expected_traffic``).
-
-    A kernel holding an op that fusion created (a copy, a stack), a flash
-    attention, an outlier quantize or a sparse GEMM is left out, because
-    its sizes are not in the graph fusion received: an outlier CSR is cut
-    per K slice and sized by its outlier share; so is a kernel in a
-    ``cond`` branch.
+    A kernel holding a stacked linear, a flash attention, an outlier quantize
+    or a sparse GEMM is left out, because its sizes are not in the graph
+    fusion received: an outlier CSR is cut per K slice and sized by its
+    outlier share; so is a kernel in a ``cond`` branch.
     """
     failures = []
     for kernel in run.kernels:
@@ -741,28 +636,21 @@ def dram_failures(run):
         if unsized or any(_is_sparse_gemm(run, op) for op in ops):
             continue
         name = kernel["name"]
-        want_once, want_written = expected_traffic(run, kernel)
-        grid, loads = run.loads[name]
-        loaded_once = sum(_once(load) for load in loads)
-        slots = kernel["slots"]
-        tiled = sum(
-            tiled_reads(load, grid, slots.get(load.name, 1)) for load in loads
-        )
-        got = run.traffic.get(name)
-        if loaded_once != want_once:
+        least, most, want_written = expected_traffic(run, kernel)
+        if any(op_kind(run, op) in CONV_OPS for op in ops):
+            least = 0
+        if kernel["steps"] > 1:
+            most = math.inf
+        read, written = run.traffic.get(name, (0, 0))
+        if not least <= read <= most:
             failures.append(
-                f"{name}: loads {loaded_once} B of inputs once over, the "
-                f"grouping implies {want_once} B"
+                f"{name}: DRAM read {read} B in {kernel['steps']} steps, the "
+                f"grouping implies {least} to {most} B"
             )
-        if got is None or got[0] != tiled:
+        if written != want_written:
             failures.append(
-                f"{name}: DRAM read {None if got is None else got[0]} B, "
-                f"its tiling implies {tiled} B"
-            )
-        if got is None or got[1] != want_written:
-            failures.append(
-                f"{name}: DRAM write {None if got is None else got[1]} B, "
-                f"the grouping implies {want_written} B"
+                f"{name}: DRAM write {written} B, the grouping implies "
+                f"{want_written} B"
             )
     return failures
 
@@ -844,9 +732,8 @@ def assert_pattern(
        stated (``passes``), the kernel runs in it; with ``no_host_copy``, no op
        outside the kernels moves DRAM bytes but a move whose value is a graph
        result.
-    3. DRAM bytes: each kernel loads the inputs its grouping gives it,
-       reloading them only as its tiling revisits them, and writes each
-       result once (``dram_failures``).
+    3. DRAM bytes: each kernel loads the inputs its grouping gives it and
+       writes each result once (``dram_failures``).
 
     Args:
         run: The ``PatternRun``, compiled with the cost check off.

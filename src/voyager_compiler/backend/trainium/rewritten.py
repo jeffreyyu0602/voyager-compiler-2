@@ -69,6 +69,10 @@ VECTOR_CONTRACTION_MAX = 8
 
 
 GROUP_NORM = torch.ops.aten.group_norm.default
+SDPA = torch.ops.aten.scaled_dot_product_attention.default
+# The most elements of a head that a flash attention takes: a bank of PSUM
+# holds as many columns.
+WIDEST_HEAD = 512
 
 
 # The views a running product's operand reaches its ``exp`` through.
@@ -140,6 +144,17 @@ def small_batched_matmul(op):
         return False
     batches = math.prod(op.value.shape[:-2])
     return batches > 1 and a.shape[-1] <= VECTOR_CONTRACTION_MAX
+
+
+def is_wide_attention(op):
+    """Whether ``op`` is an attention with heads of more than
+    ``WIDEST_HEAD`` elements, of values that are not quantized."""
+    if op.target is not SDPA:
+        return False
+    query = op.args[0]
+    return (
+        query.value.shape[-1] > WIDEST_HEAD and query.meta.get("dtype") is None
+    )
 
 
 def float_to_bool(op):
@@ -319,8 +334,9 @@ def rewrite_of(op) -> Optional[Rewrite]:
     largest first), a batched matmul contracting a few elements (products
     summed on VectorE), a ``pow`` but a square (no op, a fill, ScalarE's
     root, or squares and multiplies), a unit-triangular solve (matmuls), a
-    group norm of rows (a layer norm of groups) and a running product of
-    ``exp`` (``exp`` of a cumsum).  An integer ``max`` whose positions are
+    group norm of rows (a layer norm of groups), a running product of
+    ``exp`` (``exp`` of a cumsum) and an attention of very wide heads (its
+    matmuls and softmax).  An integer ``max`` whose positions are
     read stays on the host: ``max8`` is not shown exact on integers.
 
     Raises:
@@ -405,6 +421,9 @@ def rewrite_of(op) -> Optional[Rewrite]:
     if running_product_of_exp(op) is not None:
         reason = f"{name}: a running product of exp is exp of a cumsum"
         return Rewrite("running_product_of_exp", reason)
+    if is_wide_attention(op):
+        reason = f"{name}: heads wider than a bank of PSUM, as single ops"
+        return Rewrite("wide_attention", reason)
     if target is GROUPED_MM:
         reason = f"{name}: a grouped GEMM runs as a block_gemm"
         return Rewrite("grouped_mm", reason)

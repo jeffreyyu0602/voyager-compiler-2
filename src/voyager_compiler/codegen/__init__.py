@@ -1,8 +1,5 @@
-"""Hardware lowering: the ``transform()`` passes and the bufferized backend.
-
-Every pass ``transform()`` runs is exported from here, in the order the
-pipeline applies them.
-"""
+"""The graph passes ahead of the kernels, which ``pipeline.py`` and the backends
+run, and the drawing of a graph."""
 
 from voyager_compiler.codegen.subgraph import rename_nodes_with_param_names
 from voyager_compiler.codegen.visualize import gen_compute_graph
@@ -14,16 +11,21 @@ from voyager_compiler.codegen.transform.buffer_writes import (
     functionalize_buffer_writes,
 )
 from voyager_compiler.codegen.transform.data_layout import (
+    STORED_AS,
+    constant_view,
     decide_stored_layouts,
     eliminate_reshape_with_no_effect,
-    normalize_conv2d_layout,
-    normalize_gemm_weight_layout,
 )
 from voyager_compiler.codegen.transform.dim_order import (
+    RESULT,
+    DimOrder,
     reorder_stepped_reads,
 )
 from voyager_compiler.codegen.transform.padding import (
     pad_matrix_op_dimensions,
+    pad_reduction_rows,
+    pad_rms_norm_row,
+    pad_softmax_lanes,
     pad_vector_op_dimensions,
 )
 from voyager_compiler.codegen.transform.quant_folding import (
@@ -37,10 +39,15 @@ from voyager_compiler.codegen.transform.quant_folding import (
     split_token_blocked_caches,
     store_prompt_chunks,
 )
+from voyager_compiler.codegen.transform.moves import (
+    move_slices_up,
+    restate_repeats_and_selects,
+)
 from voyager_compiler.codegen.transform.rewrites import (
     clamp_slice_ends,
     deduplicate_nodes,
     drop_contiguous_clones,
+    drop_folds_of_one_element,
     drop_empty_cat_operands,
     extract_input_preprocessor,
     fold_constant_generators,
@@ -59,7 +66,6 @@ from voyager_compiler.codegen.transform.rewrites import (
     slice_split_pieces,
     remove_zero_attention_mask,
     replace_conv2d_with_im2col,
-    replace_interpolate,
     specialize_symbolic_sizes,
 )
 from voyager_compiler.codegen.transform.scalarize import (
@@ -69,15 +75,19 @@ from voyager_compiler.codegen.transform.decompose import (
     ExactOnIntegers,
     decompose_unsupported_ops,
 )
-from voyager_compiler.codegen.fusion.kernel_fusion import fuse_kernels
 
 __all__ = [
     "CacheFormat",
+    "DimOrder",
     "ExactOnIntegers",
+    "RESULT",
+    "STORED_AS",
+    "constant_view",
     "decompose_unsupported_ops",
     "deduplicate_nodes",
     "clamp_slice_ends",
     "drop_contiguous_clones",
+    "drop_folds_of_one_element",
     "drop_empty_cat_operands",
     "fold_constant_selects",
     "decide_stored_layouts",
@@ -98,26 +108,27 @@ __all__ = [
     "restate_as_strided",
     "match_and_fuse_rms_norm",
     "move_folds_out",
+    "move_slices_up",
     "normalize_attention_operands",
     "reshape_vector_activations",
-    "normalize_conv2d_layout",
-    "normalize_gemm_weight_layout",
     "pad_matrix_op_dimensions",
+    "pad_reduction_rows",
+    "pad_rms_norm_row",
+    "pad_softmax_lanes",
     "pad_vector_op_dimensions",
     "quantizes_kv_cache",
     "remove_fp32_casts",
     "remove_prunable_ops",
+    "restate_repeats_and_selects",
     "cast_cat_pieces",
     "flatten_nested_cats",
     "slice_split_pieces",
     "remove_zero_attention_mask",
     "rename_nodes_with_param_names",
     "replace_conv2d_with_im2col",
-    "replace_interpolate",
     "scalarize_single_elements",
     "specialize_symbolic_sizes",
     "split_kv_cache",
     "split_token_blocked_caches",
     "store_prompt_chunks",
-    "fuse_kernels",
 ]

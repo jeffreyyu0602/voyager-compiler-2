@@ -1,40 +1,40 @@
 //! What the Operations sheet says of a dispatch.
 use super::{EstimateInputs, Label};
-use crate::backend::voyager::accesses::{is_behind_ordered, only_names};
 use crate::backend::voyager::hardware::Hardware;
 use crate::backend::voyager::report::Detail;
 use crate::codegen::bufferize::Run;
-use crate::codegen::ir::module::{fail, Module, OpId, Operation, Result, Source, Type, ValueId};
+use crate::codegen::ir::matrix::place;
+use crate::codegen::ir::module::{fail, Module, OpId, Operation, Result, Type, ValueId};
 use crate::codegen::ir::ops;
 use crate::codegen::ir::views::is_view;
 use crate::codegen::plan::Engine;
 use std::collections::HashMap;
 
-/// The op a dispatch is reported as: its product, or else the first one that does
+/// The op a dispatch is reported as: its matrix op, or else the first one that does
 /// more than view or decode an operand. One with scratch memory for a single op
 /// is reported as that.
-pub fn main_op(module: &Module, op: OpId) -> Result<&Operation> {
+pub fn main_op(module: &Module, op: OpId) -> Result<OpId> {
     let dispatch = &module[op];
-    let inside = module[dispatch.regions[0]].operations.iter();
+    let inside = module[dispatch.regions[0]].operations.iter().copied();
     let inside: Vec<_> = inside
-        .map(|&op| &module[op])
-        .filter(|op| op.target != ops::YIELD)
+        .filter(|&op| module[op].target != ops::YIELD)
         .collect();
     let has_scratch = !dispatch.arg::<Vec<(&str, ValueId)>>("scratch")?.is_empty();
-    let computing = inside.iter().filter(|op| !is_view(op.target)).count();
-    let is_product = |op: &&&Operation| ops::PRODUCTS.contains(&op.target);
-    let alone = inside.last().filter(|_| has_scratch && computing == 1);
+    let computes = |op: &&OpId| !is_view(module[**op].target);
+    let alone = inside
+        .last()
+        .filter(|_| has_scratch && inside.iter().filter(computes).count() == 1);
     let found = inside
         .iter()
-        .find(is_product)
+        .find(|&&op| module[op].target.is_matrix())
         .or(alone)
         .or_else(|| {
-            let mut computing = inside.iter().filter(|op| !is_view(op.target));
-            computing.find(|op| op.target != ops::DEQUANTIZE)
+            let mut computing = inside.iter().filter(computes);
+            computing.find(|&&op| module[op].target != ops::DEQUANTIZE)
         })
         .or(inside.last());
     match found {
-        Some(found) => Ok(found),
+        Some(&found) => Ok(found),
         None => fail(format!("{}: it runs nothing", dispatch.name)),
     }
 }
@@ -46,7 +46,7 @@ const FUSED: &str = "_fused";
 /// op this is built around, else that of its own op behind it. In a branch of the
 /// model only its own.
 pub fn report_name(module: &Module, op: OpId, labels: &HashMap<String, Label>) -> Result<String> {
-    let main = main_op(module, op)?;
+    let main = &module[main_op(module, op)?];
     let around = |op: OpId| module[module[op].parent].parent;
     let mut kernels = std::iter::successors(Some(op), |&op| around(op));
     let kernel = kernels.find(|&op| module[op].target == ops::KERNEL);
@@ -90,18 +90,21 @@ pub fn detail(
     inputs: &EstimateInputs,
     hw: &Hardware,
 ) -> Result<Detail> {
-    let main = main_op(module, op)?;
-    let dispatch = &module[op];
+    let id = main_op(module, op)?;
+    let (main, dispatch) = (&module[id], &module[op]);
     let price = &run.price;
-    let mut operands = main.all_input_values().into_iter();
-    let first: Vec<_> = operands.next().into_iter().collect();
-    let is_product = ops::PRODUCTS.contains(&main.target);
+    let matrix = module.matrix(id)?;
+    let first = match &matrix {
+        Some(matrix) => vec![matrix.input],
+        None => main.all_input_values().into_iter().take(1).collect(),
+    };
+    let is_matrix_op = matrix.is_some();
     let has_scratch = !dispatch.arg::<Vec<(&str, ValueId)>>("scratch")?.is_empty();
     let given = module[dispatch.regions[0]].operations.last();
     let given = given.map(|&end| module[end].all_input_values());
     let (read, made) = match given {
         // One that writes several is told by its last one.
-        Some(given) if given.len() > 1 && has_scratch && !is_product => {
+        Some(given) if given.len() > 1 && has_scratch && !is_matrix_op => {
             let last = given[given.len() - 1];
             (given, vec![last])
         }
@@ -116,23 +119,19 @@ pub fn detail(
     let mut weight = String::new();
     let [ic, oc] = hw.array;
     let peak = |work: i64, lanes: i64| (work as u64).div_ceil(lanes.max(1) as u64) as i64;
-    let (kind, work, ideal) = if is_product {
-        let Some(value) = operands.next() else {
-            return fail(format!("{} has no weight", main.name));
-        };
-        dtypes += &format!(",{}", types.one(value));
-        weight = dims(stored(module, value));
-        let shape = module[value].typ.shape();
-        if [ops::CONV2D, ops::CONV2D_MX].contains(&main.target) {
-            let [_, c, kh, kw] = shape[..] else {
-                return fail(format!("{} is no conv over two dims", main.name));
-            };
-            let [n, f, h, w] = out[..] else {
+    let (kind, work, ideal) = if let Some(matrix) = matrix {
+        dtypes += &format!(",{}", types.one(matrix.weight));
+        let shape = module[matrix.weight].typ.shape();
+        weight = dims(shape);
+        if let Some(taps) = module.taps(id)? {
+            let of = |letter| place(&matrix.orders[1], letter, shape.len()).map(|dim| shape[dim]);
+            let c = of('k').unwrap_or(1);
+            let [kh, kw] = taps.size;
+            let [n, h, w, f] = out[..] else {
                 return fail(format!("{} is no conv over two dims", main.name));
             };
             let work = count * c * kh * kw;
-            let is_stem =
-                c == 3 && main.arg::<i64>("groups")? == 1 && kh == kw && matches!(kh, 7 | 16);
+            let is_stem = c == 3 && matrix.groups(module) == 1 && kh == kw && matches!(kh, 7 | 16);
             let ideal = match is_stem {
                 true => match replicated(ic, oc, kh, n, h, w, f) {
                     Ok(cycles) => cycles,
@@ -180,12 +179,12 @@ pub fn detail(
     Ok(Detail {
         kind,
         units: units.join("/"),
-        input: dims(stored_largest(module, &read)),
+        input: dims(largest(module, &read)),
         weight,
-        output: dims(stored_largest(module, &made)),
+        output: dims(largest(module, &made)),
         dtypes: format!("{dtypes}->{}", types.of(&made)),
-        // Of another pass its product tells the tile.
-        tiling: match is_product {
+        // Of another pass its matrix op tells the tile.
+        tiling: match is_matrix_op {
             true => tiling(dispatch, run)?,
             false => String::new(),
         },
@@ -274,48 +273,6 @@ fn largest<'a>(module: &'a Module, values: &[ValueId]) -> &'a [i64] {
     let shapes = values.iter().map(|&v| module[v].typ.shape());
     let largest = shapes.max_by_key(|shape| shape.iter().product::<i64>());
     largest.unwrap_or_default()
-}
-
-fn stored_largest<'a>(module: &'a Module, values: &[ValueId]) -> &'a [i64] {
-    let largest = values
-        .iter()
-        .max_by_key(|&&v| module[v].typ.shape().iter().product::<i64>());
-    largest.map_or(&[], |&v| stored(module, v))
-}
-
-/// The shape of a tensor of a dispatch as it lies in memory, which a `permute`
-/// ahead of the op or behind it tells.
-fn stored(module: &Module, value: ValueId) -> &[i64] {
-    let permuted = |op: OpId| module[op].target == ops::PERMUTE;
-    if let Source::Argument(region) = module[value].source {
-        let place = module[region].arguments.iter().position(|&v| v == value);
-        let dispatch = module[region].parent.map(|op| &module[op]);
-        let ins = dispatch.and_then(|op| op.arg::<Vec<ValueId>>("ins").ok());
-        if let (Some(place), Some(ins)) = (place, ins) {
-            let tile = ins[place];
-            return match module[tile].source {
-                Source::Result(op) if permuted(op) => {
-                    module[module[op].all_input_values()[0]].typ.shape()
-                }
-                _ => module[tile].typ.shape(),
-            };
-        }
-    }
-    // Inside, one says the order that a conv or pool reads or writes.
-    if let Source::Result(maker) = module[value].source {
-        let maker = &module[maker];
-        let is_order = maker.target == ops::PERMUTE && only_names(module, maker).unwrap_or(false);
-        if is_order && !is_behind_ordered(module, maker) {
-            return module[maker.all_input_values()[0]].typ.shape();
-        }
-    }
-    if let [user] = module[value].users[..] {
-        let user = &module[user];
-        if user.target == ops::PERMUTE && is_behind_ordered(module, user) {
-            return module[user.results[0]].typ.shape();
-        }
-    }
-    module[value].typ.shape()
 }
 
 /// The cycles of a stem on an image, whose taps the input controller repeats.

@@ -1,11 +1,9 @@
 """Compile a causal LM's prefill or decode step for one Trainium NeuronCore.
 
-Voyager compiles the step as it would for its own accelerator -- exported,
-quantized and transformed as ``scripts/compile_model.py clm`` does, tiled
-under ``TrainiumModel``, bufferized and planned -- and writes ``model.txt``
-to ``--out``; ``translate`` turns it into NKI there, beside ``tensors.pt``,
-the value of every HBM box as the bufferized graph computes it (check the
-translation with ``backend/trainium/runtime/check.py``).
+The step is exported, quantized and compiled as ``scripts/compile_model.py
+clm`` does it, and its NKI goes to ``--out``, beside ``tensors.pt``, the values
+that the program's loop nests give. ``backend/trainium/runtime/check.py``
+compares the two.
 
     python benchmarks/trainium/compile_lm.py \\
         --model meta-llama/Llama-3.1-8B-Instruct --phase prefill \\
@@ -15,10 +13,8 @@ The attention is one flash-attention kernel (``--attention sdpa``, the
 graph's ``scaled_dot_product_attention``) unless ``--attention eager``
 decomposes it into matmul / softmax / matmul.
 
-The layouts are Trainium's ``LAYOUT`` unless ``--conv2d_layout``,
-``--gemm_layout`` or ``--gemv_layout`` says otherwise
-(quote a GEMM layout: ``>`` is a shell redirect); the activations between
-GEMMs are K-major unless ``--row_major_activations`` keeps them row-major.
+The activations between GEMMs have the features ahead of the tokens, as
+TensorE reads them, unless ``--row_major_activations`` keeps the model's order.
 
 ``--dtype fp8`` quantizes the linear layers' activations and weights, per
 tensor, to the E4M3 Trn2 multiplies natively: the IEEE format
@@ -41,11 +37,7 @@ sys.path.insert(
 )
 import compile_model  # noqa: E402
 
-from voyager_compiler.backend.trainium import LAYOUT  # noqa: E402
-from voyager_compiler.cli_args import add_layout_args  # noqa: E402
-from voyager_compiler.codegen.fusion.kernel_fusion import (  # noqa: E402
-    DEFAULT_BENCHMARK_FUSION,
-)
+from voyager_compiler import DEFAULT_BENCHMARK_FUSION  # noqa: E402
 
 TARGETS = ("trn2", "trn3")
 DTYPES = {
@@ -58,9 +50,8 @@ DTYPES = {
 
 def compile_model_argv(args):
     """The ``compile_model.py`` command line of ``args``: the step at
-    the Voyager CI's BF16 LLM flags, the layouts given, and under a
-    ``--dtype`` the linear layers alone quantized, accumulating in
-    float32."""
+    the Voyager CI's BF16 LLM flags, and under a ``--dtype`` the linear
+    layers alone quantized, accumulating in float32."""
     argv = [
         "clm",
         "--model_name_or_path",
@@ -76,12 +67,6 @@ def compile_model_argv(args):
         "--model_output_dir",
         args.out,
         "--remove_fp32_casts",
-        "--conv2d_layout",
-        args.conv2d_layout,
-        "--gemm_layout",
-        args.gemm_layout,
-        "--gemv_layout",
-        args.gemv_layout,
     ]
     if args.layers is not None:
         argv += ["--num_hidden_layers", str(args.layers)]
@@ -138,14 +123,12 @@ def main():
         action="store_true",
         help="keep only the inputs and parameters, not every step's result",
     )
-    add_layout_args(parser)
     parser.add_argument(
         "--row_major_activations",
         action="store_true",
         help="keep the activations between GEMMs row-major, so each GEMM "
         "transposes its own (TrainiumConfig.kmajor_activations off)",
     )
-    parser.set_defaults(**LAYOUT)
     compile_model.main(compile_model_argv(parser.parse_args()))
 
 

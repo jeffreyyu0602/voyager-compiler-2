@@ -1,24 +1,29 @@
 """Trainium's own ops, in the ``trainium`` op library, and their classes.
 
-The K-major twins ``normalize_activation_layout`` (``layout.py``)
-retargets to.  The attention twin, ``sdpa_kmajor``, reads its query and key
-``[..., head_dim, tokens]``, its value and mask as aten's, and writes
-``[..., tokens, head_dim]``, or ``[..., head_dim, tokens]`` given
-``transpose_output``.  The RMS norm twin, ``rms_norm_kmajor``, normalizes
-``[..., hidden, tokens]`` over its hidden dim, the second-last, by a
-``[hidden, 1]`` weight.  Each is registered with the shared passes as the
-kind of op it is (``register_flash_attention``, ``register_norm``), so they
-group and tile it as they do aten's.
+``layout.py`` writes the ops that TensorE runs, each with its operands in
+the one order that it reads: what a matmul sums over lies on the partitions,
+so it is the second to last dim.
 
-Three ops are instructions that each make two results: the flash
-attention's (``bufferize/attention.py``) ``select_max`` copies scores out
-with their row max -- given a ``bound`` per row, the keys whose index
-(``start`` plus the column) is past it take ``fill`` -- and ``exp_sum``
-takes ``exp(scale·scores + bias)`` at ``dtype`` with its row sum, which a
-vector kernel's joined pass writes too; ``scalar_reduce`` is ``data op
-operand`` cast to ``dtype`` with its row ``reduction`` (``amax`` or
-``sum``), VectorE's ``tensor_scalar_reduce`` (``bufferize.gemm.
-FormPass``).
+- ``matmul(input [K, rows], weight [K, N])`` gives ``[rows, N]``, or ``[N,
+  rows]`` with ``transpose_output``;
+- ``conv2d`` reads maps ``[batch, channels, height, width]`` and a weight
+  ``[in, height, width, out]``;
+- ``sdpa`` reads its query and key ``[..., head_dim, tokens]``, its value and
+  mask as aten's, and writes ``[..., tokens, head_dim]``, or ``[...,
+  head_dim, tokens]`` with ``transpose_output``;
+- ``rms_norm`` normalizes ``[..., hidden, tokens]`` over its hidden dim by a
+  ``[hidden, 1]`` weight.
+
+``out_dtype``, when given, is the dtype in which a sum in float32 is given.
+All are registered with the shared passes as ops that compute
+(``register_compute_op``, ``register_flash_attention``).
+
+Some ops are single instructions of a loop nest (``dialect.rs``). Two of
+them, which the flash attention runs, make two results: ``select_max``
+copies scores out with their row max -- given a ``bound`` per row, the keys
+whose index (``start`` plus the column) is past it take ``fill`` -- and
+``exp_sum`` takes ``exp(scale·scores + bias)`` at ``dtype`` with its row
+sum.
 
 ``block_gemm(input, weight, block_expert, block_rows, block_count)`` is a
 grouped GEMM run as blocks of rows, each block one expert's (the rewrite of
@@ -27,47 +32,48 @@ grouped GEMM run as blocks of rows, each block one expert's (the rewrite of
 ``b`` of the first ``block_count`` takes expert ``block_expert[b]`` and the
 rows ``block_rows[b]`` name, a position of ``S`` or more naming no row.
 Row ``s`` of the ``[S, N]`` result is ``input[s] @ weight[e]`` for the
-block that names it, zero when none does.  It is registered as a compute op
-(``register_compute_op``).
+block that names it, zero when none does.
 
-Three DMAs of the gather, scatter and ``block_gemm`` kernels move rows by
-positions an on-chip tile holds (``bufferize/index.py``), each writing its
-destination in place, as ``voyager.async_load`` / ``async_store`` do:
+Two DMAs of the gather and ``block_gemm`` kernels move rows by positions
+that an on-chip tile holds, each writing its destination in place, as
+``voyager.async_load`` / ``async_store`` do:
 
 - ``gather_load(src, dst, offsets, positions)``: row ``i`` of ``dst`` (its
   leading dims flattened, the dims of a row of ``src`` after them) is the
   block at ``offsets`` of row ``positions[i]`` of ``src``;
 - ``scatter_store(src, dst, offsets, positions)``: the block at
-  ``offsets`` of row ``positions[i]`` of ``dst`` is row ``i`` of ``src``;
-- ``offset_load(src, dst, offsets, position)``: ``dst`` is the block at
-  ``offsets`` of ``src[position]``, ``position`` a one-element tile.
+  ``offsets`` of row ``positions[i]`` of ``dst`` is row ``i`` of ``src``.
 
 A position outside the rows of the HBM tensor moves nothing, as the DMA's
 ``oob_mode.skip`` does.
 """
 
 import torch
-from torch.fx.node import has_side_effect
 
 from voyager_compiler.codegen.node_info import (
-    AttentionLayout,
     register_compute_op,
     register_flash_attention,
-    register_norm,
 )
-from voyager_compiler.ops.layout import register_conv_layout
 
 # The library's handle must stay alive for its registrations to persist.
 _LIBRARY = torch.library.Library("trainium", "DEF")
 _LIBRARY.define(
-    "sdpa_kmajor(Tensor query, Tensor key, Tensor value, "
+    "matmul(Tensor input, Tensor weight, Tensor? bias=None, *, "
+    "bool transpose_output=False, ScalarType? out_dtype=None) -> Tensor"
+)
+_LIBRARY.define(
+    "conv2d(Tensor input, Tensor weight, Tensor? bias=None, "
+    "SymInt[2] stride=[1, 1], SymInt[2] padding=[0, 0], *, "
+    "ScalarType? out_dtype=None) -> Tensor"
+)
+_LIBRARY.define(
+    "sdpa(Tensor query, Tensor key, Tensor value, "
     "Tensor? attn_mask=None, float dropout_p=0.0, bool is_causal=False, *, "
     "float? scale=None, bool enable_gqa=False, bool transpose_output=False) "
     "-> Tensor"
 )
 _LIBRARY.define(
-    "rms_norm_kmajor(Tensor input, Tensor? weight=None, float? eps=None) "
-    "-> Tensor"
+    "rms_norm(Tensor input, Tensor? weight=None, float? eps=None) -> Tensor"
 )
 _LIBRARY.define(
     "select_max(Tensor scores, Tensor? bound=None, int start=0, "
@@ -77,10 +83,13 @@ _LIBRARY.define(
     "exp_sum(Tensor scores, Tensor bias, float scale, ScalarType dtype) "
     "-> (Tensor, Tensor)"
 )
+_LIBRARY.define("scale_add(Tensor data, Tensor scale, Tensor other) -> Tensor")
 _LIBRARY.define(
-    "scalar_reduce(Tensor data, str op, float operand, ScalarType dtype, "
-    "str reduction) -> (Tensor, Tensor)"
+    "tensor_scalar(Tensor data, Tensor? operand0, Tensor? operand1, *, "
+    "str op0, str op1, float number0=0., float number1=0., "
+    "bool reverse0=False, bool reverse1=False) -> Tensor"
 )
+_LIBRARY.define("diagonal(int size, float value, ScalarType dtype) -> Tensor")
 
 _LIBRARY.define(
     "block_gemm(Tensor input, Tensor weight, Tensor block_expert, "
@@ -95,14 +104,41 @@ _LIBRARY.define(
     "scatter_store(Tensor src, Tensor(a!) dst, SymInt[] offsets, "
     "Tensor positions) -> ()"
 )
-_LIBRARY.define(
-    "offset_load(Tensor src, Tensor(a!) dst, SymInt[] offsets, "
-    "Tensor position) -> ()"
-)
 
 
-@torch.library.impl(_LIBRARY, "sdpa_kmajor", "CompositeExplicitAutograd")
-def _sdpa_kmajor(
+def _summed_in_float32(aten_op, out_dtype, operands, *args):
+    """``aten_op`` on ``operands``, given in ``out_dtype`` if that is set."""
+    if out_dtype is None:
+        return aten_op(*operands, *args)
+    operands = [x if x is None else x.float() for x in operands]
+    return aten_op(*operands, *args).to(out_dtype)
+
+
+@torch.library.impl(_LIBRARY, "matmul", "CompositeExplicitAutograd")
+def _matmul(
+    input, weight, bias=None, *, transpose_output=False, out_dtype=None
+):
+    aten = torch.ops.aten
+    if weight.dim() == 2:
+        operands = (input.mT, weight.mT, bias)
+        out = _summed_in_float32(aten.linear, out_dtype, operands)
+    else:
+        out = _summed_in_float32(aten.matmul, out_dtype, (input.mT, weight))
+        out = out if bias is None else out + bias
+    return out.mT.contiguous() if transpose_output else out
+
+
+@torch.library.impl(_LIBRARY, "conv2d", "CompositeExplicitAutograd")
+def _conv2d(
+    input, weight, bias=None, stride=(1, 1), padding=(0, 0), *, out_dtype=None
+):
+    operands = (input, weight.permute(3, 0, 1, 2), bias)
+    conv = torch.ops.aten.conv2d
+    return _summed_in_float32(conv, out_dtype, operands, stride, padding)
+
+
+@torch.library.impl(_LIBRARY, "sdpa", "CompositeExplicitAutograd")
+def _sdpa(
     query,
     key,
     value,
@@ -127,8 +163,8 @@ def _sdpa_kmajor(
     return out.mT.contiguous() if transpose_output else out
 
 
-@torch.library.impl(_LIBRARY, "rms_norm_kmajor", "CompositeExplicitAutograd")
-def _rms_norm_kmajor(input, weight=None, eps=None):
+@torch.library.impl(_LIBRARY, "rms_norm", "CompositeExplicitAutograd")
+def _rms_norm(input, weight=None, eps=None):
     hidden = [input.shape[-2]]
     if weight is not None:
         weight = weight.reshape(hidden)
@@ -153,21 +189,38 @@ def _exp_sum(scores, bias, scale, dtype):
     return exps.to(dtype).clone(), torch.sum(exps, -1, keepdim=True)
 
 
-# The ALU ops ``scalar_reduce`` applies, by aten name, each of a tensor and
-# a number.
-_SCALAR_OPS = {
-    "add": torch.add,
-    "sub": torch.sub,
-    "mul": torch.mul,
-    "maximum": torch.clamp_min,
-}
+@torch.library.impl(_LIBRARY, "scale_add", "CompositeExplicitAutograd")
+def _scale_add(data, scale, other):
+    return data * scale + other
 
 
-@torch.library.impl(_LIBRARY, "scalar_reduce", "CompositeExplicitAutograd")
-def _scalar_reduce(data, op, operand, dtype, reduction):
-    value = _SCALAR_OPS[op](data, operand).to(dtype)
-    reduced = getattr(torch, reduction)(value, -1, keepdim=True)
-    return value.clone(), reduced
+@torch.library.impl(_LIBRARY, "tensor_scalar", "CompositeExplicitAutograd")
+def _tensor_scalar(
+    data,
+    operand0,
+    operand1,
+    *,
+    op0,
+    op1,
+    number0=0.0,
+    number1=0.0,
+    reverse0=False,
+    reverse1=False,
+):
+    made = data.float()
+    for op, operand, number, is_reversed in (
+        (op0, operand0, number0, reverse0),
+        (op1, operand1, number1, reverse1),
+    ):
+        beside = number if operand is None else operand.float()
+        compute = getattr(torch, op)
+        made = compute(beside, made) if is_reversed else compute(made, beside)
+    return made.to(data.dtype)
+
+
+@torch.library.impl(_LIBRARY, "diagonal", "BackendSelect")
+def _diagonal(size, value, dtype):
+    return torch.diag(torch.full((size,), value, dtype=dtype))
 
 
 @torch.library.impl(_LIBRARY, "block_gemm", "CompositeExplicitAutograd")
@@ -207,11 +260,6 @@ def _gather_load(src, dst, offsets, positions):
     landing[inside] = chosen[inside].to(dst.dtype)
 
 
-@torch.library.register_fake("trainium::gather_load")
-def _gather_load_fake(src, dst, offsets, positions):
-    return None
-
-
 @torch.library.impl(_LIBRARY, "scatter_store", "CompositeExplicitAutograd")
 def _scatter_store(src, dst, offsets, positions):
     block_shape = src.shape[src.dim() - (dst.dim() - 1) :]
@@ -223,52 +271,17 @@ def _scatter_store(src, dst, offsets, positions):
             dst[(row,) + window] = rows[i].to(dst.dtype)
 
 
-@torch.library.register_fake("trainium::scatter_store")
-def _scatter_store_fake(src, dst, offsets, positions):
-    return None
-
-
-@torch.library.impl(_LIBRARY, "offset_load", "CompositeExplicitAutograd")
-def _offset_load(src, dst, offsets, position):
-    row = int(position.reshape(-1)[0])
-    if not 0 <= row < src.shape[0]:
-        return
-    window = tuple(slice(o, o + n) for o, n in zip(offsets, dst.shape))
-    dst.copy_(src[row][window])
-
-
-@torch.library.register_fake("trainium::offset_load")
-def _offset_load_fake(src, dst, offsets, position):
-    return None
-
-
-SDPA_KMAJOR = torch.ops.trainium.sdpa_kmajor.default
-RMS_NORM_KMAJOR = torch.ops.trainium.rms_norm_kmajor.default
-SELECT_MAX = torch.ops.trainium.select_max.default
-EXP_SUM = torch.ops.trainium.exp_sum.default
+MATMUL = torch.ops.trainium.matmul.default
+CONV2D = torch.ops.trainium.conv2d.default
+TRN_SDPA = torch.ops.trainium.sdpa.default
+TRN_RMS_NORM = torch.ops.trainium.rms_norm.default
 BLOCK_GEMM = torch.ops.trainium.block_gemm.default
-GATHER_LOAD = torch.ops.trainium.gather_load.default
-SCATTER_STORE = torch.ops.trainium.scatter_store.default
-OFFSET_LOAD = torch.ops.trainium.offset_load.default
-# DCE never drops a DMA: each writes its destination in place.
-for _dma in (GATHER_LOAD, SCATTER_STORE, OFFSET_LOAD):
-    has_side_effect(_dma)
 
 
-def _sdpa_kmajor_layout(node):
-    """How ``sdpa_kmajor`` ``node`` stores its operands: its query and key
-    K-major, its output as ``transpose_output`` says."""
-    return AttentionLayout(True, node.kwargs.get("transpose_output", False))
+register_flash_attention(TRN_SDPA)
+for _op in (MATMUL, CONV2D, TRN_RMS_NORM, BLOCK_GEMM):
+    register_compute_op(_op)
 
-
-register_flash_attention(SDPA_KMAJOR, _sdpa_kmajor_layout)
-register_norm(RMS_NORM_KMAJOR)
-register_compute_op(BLOCK_GEMM)
-
-# A dense conv's weight stored contraction-major, ``[in, kH, kW, out]``: the
-# ``layout`` of ``quantized_ops.conv2d`` Trainium's convs take
-# (``layout.store_conv_weights``), the projection from ``[out, in, kH,
-# kW]``.
-CONTRACTION_MAJOR_CONV = "nchw_ihwo"
+# The order of a conv's weight, ``[in, height, width, out]``, by the dims it
+# has in PyTorch.
 CONV_WEIGHT_DIMS = (1, 2, 3, 0)
-register_conv_layout(CONTRACTION_MAJOR_CONV, CONV_WEIGHT_DIMS)

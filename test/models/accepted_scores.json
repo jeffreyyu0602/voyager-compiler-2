@@ -1,0 +1,672 @@
+{
+ "bert/MXNF4/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "inference output 0": 0.211
+  }
+ },
+ "deepseek-r1/FP8/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "prefill output 0": 0.294,
+   "decode output 0": 0.275
+  }
+ },
+ "diffusiongemma-26b-a4b/BF16/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "encode output 2": 0.306,
+   "encode output 3": 0.306,
+   "denoise output 0": 0.704
+  }
+ },
+ "diffusiongemma-26b-a4b/FP8/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "encode output 2": 0.309,
+   "encode output 3": 0.309,
+   "denoise output 0": 0.766
+  }
+ },
+ "diffusiongemma-26b-a4b/MXINT8/64x64": {
+  "cause": "rounding, MX flash attention's method; otherwise equal in 64 bits",
+  "scores": {
+   "encode output 2": 0.306,
+   "encode output 3": 0.306,
+   "denoise output 0": 0.736
+  }
+ },
+ "flux-3-klein/BF16/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "denoise output 0": 0.21
+  }
+ },
+ "flux-3-klein/FP8/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "denoise output 0": 0.262
+  }
+ },
+ "flux-3-klein/MXINT8/64x64": {
+  "cause": "rounding, MX flash attention's method; otherwise equal in 64 bits",
+  "scores": {
+   "denoise output 0": 0.239
+  }
+ },
+ "gemma-4-e4b/BF16/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "decode output 0": 0.214
+  }
+ },
+ "gemma-4-e4b/FP8/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "prefill output 0": 0.899,
+   "decode output 0": 1.02
+  }
+ },
+ "gemma-4-e4b/MXINT8/64x64": {
+  "cause": "rounding, the 2-bit cache's open chunk; otherwise equal in 64 bits",
+  "scores": {
+   "prefill output 0": 0.339,
+   "decode output 0": 0.468
+  }
+ },
+ "glm-5/FP8/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "prefill output 0": 0.281,
+   "decode output 0": 0.259
+  }
+ },
+ "gpt-oss-20b/FP8/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "prefill output 0": 0.62,
+   "decode output 0": 0.4
+  }
+ },
+ "lfm3-1.7b/FP8/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "prefill output 0": 0.293,
+   "decode output 0": 0.308
+  }
+ },
+ "llama/MXNF4/64x64": {
+  "cause": "rounding, the 2-bit cache's open chunk; otherwise equal in 64 bits",
+  "scores": {
+   "prefill output 0": 0.603,
+   "decode output 0": 0.596
+  }
+ },
+ "llama_mp/MXNF4/64x64": {
+  "cause": "rounding, the 2-bit cache's open chunk, its one rounded scale; otherwise equal in 64 bits",
+  "scores": {
+   "prefill output 0": 0.495,
+   "decode output 0": 0.421
+  }
+ },
+ "llama_outlier_filter/MXNF4/64x64": {
+  "cause": "rounding, the 2-bit cache's open chunk, its one rounded scale; otherwise equal in 64 bits",
+  "scores": {
+   "prefill output 0": 0.474,
+   "decode output 0": 0.51
+  }
+ },
+ "llama_sdpa/MXNF4/64x64": {
+  "cause": "rounding, MX flash attention's method, the 2-bit cache's open chunk; otherwise equal in 64 bits",
+  "scores": {
+   "prefill output 0": 0.63,
+   "decode output 0": 0.663
+  }
+ },
+ "llama_training/BF16/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "gradient output 24": 0.252,
+   "update output 17": 0.215,
+   "update output 43": 0.251,
+   "update output 44": 0.309,
+   "update output 59": 0.252
+  }
+ },
+ "llama_training/FP8/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "gradient output 14": 0.798,
+   "gradient output 15": 0.248,
+   "gradient output 16": 0.243,
+   "gradient output 17": 0.231,
+   "gradient output 18": 0.203,
+   "gradient output 22": 0.287,
+   "gradient output 23": 0.201,
+   "gradient output 24": 0.303,
+   "gradient output 25": 0.416,
+   "update output 13": 0.248,
+   "update output 14": 0.338,
+   "update output 16": 0.798,
+   "update output 17": 1.01,
+   "update output 19": 0.243,
+   "update output 20": 0.3,
+   "update output 22": 0.231,
+   "update output 23": 0.287,
+   "update output 25": 0.203,
+   "update output 26": 0.266,
+   "update output 29": 0.299,
+   "update output 32": 0.315,
+   "update output 35": 0.266,
+   "update output 37": 0.286,
+   "update output 38": 0.384,
+   "update output 40": 0.201,
+   "update output 41": 0.268,
+   "update output 43": 0.303,
+   "update output 44": 0.367,
+   "update output 46": 0.416,
+   "update output 47": 0.748,
+   "update output 49": 0.798,
+   "update output 50": 0.248,
+   "update output 51": 0.243,
+   "update output 52": 0.231,
+   "update output 53": 0.203,
+   "update output 57": 0.287,
+   "update output 58": 0.201,
+   "update output 59": 0.303,
+   "update output 60": 0.416
+  }
+ },
+ "llama_training/MXFP4/32x32": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "gradient output 14": 1.75,
+   "gradient output 15": 0.62,
+   "gradient output 16": 0.601,
+   "gradient output 17": 0.577,
+   "gradient output 18": 0.558,
+   "gradient output 19": 0.577,
+   "gradient output 20": 0.55,
+   "gradient output 21": 0.556,
+   "gradient output 22": 0.714,
+   "gradient output 23": 0.63,
+   "gradient output 24": 0.677,
+   "gradient output 25": 1.72,
+   "update output 13": 0.62,
+   "update output 14": 0.78,
+   "update output 16": 1.75,
+   "update output 17": 3.71,
+   "update output 19": 0.601,
+   "update output 20": 0.729,
+   "update output 22": 0.577,
+   "update output 23": 0.782,
+   "update output 25": 0.558,
+   "update output 26": 0.809,
+   "update output 28": 0.576,
+   "update output 29": 0.901,
+   "update output 31": 0.55,
+   "update output 32": 1.23,
+   "update output 34": 0.556,
+   "update output 35": 1.05,
+   "update output 37": 0.715,
+   "update output 38": 1.11,
+   "update output 40": 0.631,
+   "update output 41": 0.869,
+   "update output 43": 0.677,
+   "update output 44": 0.842,
+   "update output 46": 1.72,
+   "update output 47": 3.53,
+   "update output 49": 1.75,
+   "update output 50": 0.62,
+   "update output 51": 0.601,
+   "update output 52": 0.577,
+   "update output 53": 0.558,
+   "update output 54": 0.577,
+   "update output 55": 0.55,
+   "update output 56": 0.556,
+   "update output 57": 0.714,
+   "update output 58": 0.63,
+   "update output 59": 0.677,
+   "update output 60": 1.72
+  }
+ },
+ "llama_training_amp/BF16/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "gradient output 24": 0.244,
+   "update output 0": 0.0133,
+   "update output 1": 0.0218,
+   "update output 2": 0.0218,
+   "update output 3": 0.0207,
+   "update output 4": 0.0218,
+   "update output 5": 0.0226,
+   "update output 6": 0.0216,
+   "update output 7": 0.0227,
+   "update output 10": 0.00112,
+   "update output 11": 0.0152,
+   "update output 13": 0.0465,
+   "update output 14": 0.0627,
+   "update output 16": 0.123,
+   "update output 17": 0.178,
+   "update output 19": 0.045,
+   "update output 20": 0.0572,
+   "update output 22": 0.0423,
+   "update output 23": 0.0555,
+   "update output 25": 0.0451,
+   "update output 26": 0.06,
+   "update output 28": 0.0457,
+   "update output 29": 0.0662,
+   "update output 31": 0.0446,
+   "update output 32": 0.0703,
+   "update output 34": 0.044,
+   "update output 35": 0.0773,
+   "update output 37": 0.0588,
+   "update output 38": 0.0723,
+   "update output 40": 0.0531,
+   "update output 41": 0.0707,
+   "update output 43": 0.244,
+   "update output 44": 0.291,
+   "update output 46": 0.122,
+   "update output 47": 0.183,
+   "update output 49": 0.123,
+   "update output 50": 0.0465,
+   "update output 51": 0.045,
+   "update output 52": 0.0423,
+   "update output 53": 0.0451,
+   "update output 54": 0.0457,
+   "update output 55": 0.0446,
+   "update output 56": 0.044,
+   "update output 57": 0.0588,
+   "update output 58": 0.0531,
+   "update output 59": 0.244,
+   "update output 60": 0.122
+  }
+ },
+ "nanowhale-100m_training/BF16/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "gradient output 18": 1.57,
+   "gradient output 57": 0.29,
+   "gradient output 58": 0.36,
+   "gradient output 59": 0.476,
+   "update output 18": 1.57,
+   "update output 96": 0.224,
+   "update output 101": 0.289,
+   "update output 102": 0.34,
+   "update output 104": 0.361,
+   "update output 105": 0.403,
+   "update output 107": 0.476,
+   "update output 108": 0.724,
+   "update output 137": 0.29,
+   "update output 138": 0.36,
+   "update output 139": 0.476
+  }
+ },
+ "nanowhale-100m_training/FP8/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "gradient output 18": 1.7,
+   "gradient output 21": 0.866,
+   "gradient output 25": 1.0,
+   "gradient output 33": 0.378,
+   "gradient output 35": 0.207,
+   "gradient output 36": 0.215,
+   "gradient output 48": 0.258,
+   "gradient output 52": 0.303,
+   "gradient output 53": 0.46,
+   "gradient output 54": 0.326,
+   "gradient output 55": 3.96,
+   "gradient output 57": 0.497,
+   "gradient output 58": 0.504,
+   "gradient output 59": 2.6,
+   "gradient output 135": 0.219,
+   "update output 18": 1.7,
+   "update output 21": 0.866,
+   "update output 25": 1.0,
+   "update output 30": 0.253,
+   "update output 32": 0.377,
+   "update output 33": 0.59,
+   "update output 35": 0.207,
+   "update output 36": 0.288,
+   "update output 38": 0.214,
+   "update output 39": 0.245,
+   "update output 42": 0.28,
+   "update output 45": 0.226,
+   "update output 74": 0.258,
+   "update output 75": 0.352,
+   "update output 86": 0.297,
+   "update output 87": 0.657,
+   "update output 89": 0.46,
+   "update output 90": 0.667,
+   "update output 92": 0.326,
+   "update output 93": 0.394,
+   "update output 95": 3.98,
+   "update output 96": 23.7,
+   "update output 101": 0.497,
+   "update output 102": 0.602,
+   "update output 104": 0.503,
+   "update output 105": 0.38,
+   "update output 107": 2.61,
+   "update output 108": 12.0,
+   "update output 111": 0.317,
+   "update output 113": 0.378,
+   "update output 115": 0.207,
+   "update output 116": 0.215,
+   "update output 128": 0.258,
+   "update output 132": 0.303,
+   "update output 133": 0.46,
+   "update output 134": 0.326,
+   "update output 135": 3.96,
+   "update output 137": 0.497,
+   "update output 138": 0.504,
+   "update output 139": 2.6
+  }
+ },
+ "nanowhale-100m_training/MXFP4/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "gradient output 1": 0.708,
+   "gradient output 18": 1.86,
+   "gradient output 21": 1.33,
+   "gradient output 25": 1.41,
+   "gradient output 33": 0.765,
+   "gradient output 34": 0.517,
+   "gradient output 35": 0.467,
+   "gradient output 36": 0.6,
+   "gradient output 37": 0.483,
+   "gradient output 38": 0.449,
+   "gradient output 39": 0.425,
+   "gradient output 40": 0.386,
+   "gradient output 41": 0.379,
+   "gradient output 46": 7.22,
+   "gradient output 48": 0.518,
+   "gradient output 49": 2.28,
+   "gradient output 50": 0.509,
+   "gradient output 51": 3.13,
+   "gradient output 53": 1.27,
+   "gradient output 54": 0.855,
+   "gradient output 55": 1.31,
+   "gradient output 56": 0.308,
+   "gradient output 57": 1.08,
+   "gradient output 58": 1.06,
+   "gradient output 59": 0.304,
+   "gradient output 60": 0.639,
+   "update output 1": 0.708,
+   "update output 18": 1.86,
+   "update output 21": 1.33,
+   "update output 25": 1.41,
+   "update output 29": 0.518,
+   "update output 30": 0.566,
+   "update output 32": 0.765,
+   "update output 33": 1.56,
+   "update output 35": 0.467,
+   "update output 36": 0.576,
+   "update output 38": 0.601,
+   "update output 39": 0.677,
+   "update output 41": 0.483,
+   "update output 42": 0.952,
+   "update output 44": 0.449,
+   "update output 45": 0.533,
+   "update output 47": 0.424,
+   "update output 48": 0.532,
+   "update output 50": 0.386,
+   "update output 51": 0.466,
+   "update output 53": 0.379,
+   "update output 54": 0.46,
+   "update output 68": 7.22,
+   "update output 69": 24.3,
+   "update output 74": 0.518,
+   "update output 75": 0.678,
+   "update output 77": 2.29,
+   "update output 78": 3.57,
+   "update output 80": 0.509,
+   "update output 81": 0.62,
+   "update output 83": 3.13,
+   "update output 84": 9.27,
+   "update output 89": 1.27,
+   "update output 90": 1.12,
+   "update output 92": 0.854,
+   "update output 93": 0.836,
+   "update output 95": 1.31,
+   "update output 96": 0.905,
+   "update output 98": 0.307,
+   "update output 99": 0.35,
+   "update output 101": 1.08,
+   "update output 102": 1.06,
+   "update output 104": 1.06,
+   "update output 105": 0.617,
+   "update output 107": 0.304,
+   "update output 108": 0.698,
+   "update output 110": 0.64,
+   "update output 111": 1.43,
+   "update output 113": 0.765,
+   "update output 114": 0.517,
+   "update output 115": 0.467,
+   "update output 116": 0.6,
+   "update output 117": 0.483,
+   "update output 118": 0.449,
+   "update output 119": 0.425,
+   "update output 120": 0.386,
+   "update output 121": 0.379,
+   "update output 126": 7.22,
+   "update output 128": 0.518,
+   "update output 129": 2.28,
+   "update output 130": 0.509,
+   "update output 131": 3.13,
+   "update output 133": 1.27,
+   "update output 134": 0.855,
+   "update output 135": 1.31,
+   "update output 136": 0.308,
+   "update output 137": 1.08,
+   "update output 138": 1.06,
+   "update output 139": 0.304,
+   "update output 140": 0.639
+  }
+ },
+ "nanowhale-100m_training_float32/BF16/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "gradient output 18": 0.698,
+   "update output 18": 0.698
+  }
+ },
+ "nemotron-3-nano-4b_training/BF16/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "gradient output 6": 0.665,
+   "update output 6": 0.665,
+   "update output 76": 0.242
+  }
+ },
+ "nemotron-3-nano-4b_training/FP8/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "gradient output 6": 1.0,
+   "gradient output 20": 0.525,
+   "gradient output 21": 0.206,
+   "gradient output 26": 0.24,
+   "gradient output 27": 0.229,
+   "gradient output 28": 0.214,
+   "gradient output 33": 0.234,
+   "gradient output 34": 0.318,
+   "gradient output 35": 0.286,
+   "gradient output 39": 0.208,
+   "update output 6": 1.0,
+   "update output 21": 0.206,
+   "update output 22": 0.355,
+   "update output 24": 0.524,
+   "update output 25": 0.837,
+   "update output 28": 0.336,
+   "update output 37": 0.25,
+   "update output 39": 0.241,
+   "update output 40": 0.345,
+   "update output 42": 0.229,
+   "update output 43": 0.448,
+   "update output 45": 0.214,
+   "update output 46": 0.309,
+   "update output 49": 0.403,
+   "update output 52": 0.257,
+   "update output 55": 0.35,
+   "update output 58": 0.335,
+   "update output 60": 0.235,
+   "update output 61": 0.29,
+   "update output 63": 0.318,
+   "update output 64": 0.456,
+   "update output 66": 0.286,
+   "update output 67": 0.374,
+   "update output 70": 0.21,
+   "update output 76": 0.241,
+   "update output 78": 0.21,
+   "update output 79": 0.421,
+   "update output 81": 0.525,
+   "update output 82": 0.206,
+   "update output 87": 0.24,
+   "update output 88": 0.229,
+   "update output 89": 0.214,
+   "update output 94": 0.234,
+   "update output 95": 0.318,
+   "update output 96": 0.286,
+   "update output 100": 0.208
+  }
+ },
+ "nemotron-3-nano-4b_training/MXFP4/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "gradient output 6": 1.41,
+   "gradient output 9": 0.234,
+   "gradient output 20": 1.16,
+   "gradient output 21": 0.63,
+   "gradient output 22": 0.524,
+   "gradient output 23": 0.427,
+   "gradient output 24": 0.356,
+   "gradient output 25": 0.508,
+   "gradient output 26": 0.574,
+   "gradient output 27": 0.565,
+   "gradient output 28": 0.679,
+   "gradient output 29": 0.493,
+   "gradient output 30": 0.449,
+   "gradient output 31": 0.443,
+   "gradient output 32": 0.42,
+   "gradient output 33": 0.722,
+   "gradient output 34": 1.0,
+   "gradient output 35": 0.888,
+   "gradient output 36": 0.455,
+   "gradient output 37": 0.471,
+   "gradient output 38": 0.369,
+   "gradient output 39": 0.832,
+   "update output 6": 1.41,
+   "update output 9": 0.234,
+   "update output 21": 0.63,
+   "update output 22": 0.825,
+   "update output 24": 1.16,
+   "update output 25": 2.74,
+   "update output 27": 0.524,
+   "update output 28": 0.472,
+   "update output 30": 0.427,
+   "update output 31": 0.302,
+   "update output 33": 0.357,
+   "update output 34": 0.384,
+   "update output 36": 0.508,
+   "update output 37": 0.741,
+   "update output 39": 0.574,
+   "update output 40": 0.847,
+   "update output 42": 0.565,
+   "update output 43": 1.32,
+   "update output 45": 0.679,
+   "update output 46": 0.96,
+   "update output 48": 0.494,
+   "update output 49": 1.2,
+   "update output 51": 0.449,
+   "update output 52": 0.62,
+   "update output 54": 0.443,
+   "update output 55": 0.814,
+   "update output 57": 0.42,
+   "update output 58": 1.28,
+   "update output 60": 0.722,
+   "update output 61": 0.964,
+   "update output 63": 1.0,
+   "update output 64": 1.9,
+   "update output 66": 0.888,
+   "update output 67": 1.35,
+   "update output 69": 0.455,
+   "update output 70": 0.628,
+   "update output 72": 0.471,
+   "update output 73": 0.74,
+   "update output 75": 0.37,
+   "update output 76": 0.61,
+   "update output 78": 0.832,
+   "update output 79": 2.34,
+   "update output 81": 1.16,
+   "update output 82": 0.63,
+   "update output 83": 0.524,
+   "update output 84": 0.427,
+   "update output 85": 0.356,
+   "update output 86": 0.508,
+   "update output 87": 0.574,
+   "update output 88": 0.565,
+   "update output 89": 0.679,
+   "update output 90": 0.493,
+   "update output 91": 0.449,
+   "update output 92": 0.443,
+   "update output 93": 0.42,
+   "update output 94": 0.722,
+   "update output 95": 1.0,
+   "update output 96": 0.888,
+   "update output 97": 0.455,
+   "update output 98": 0.471,
+   "update output 99": 0.369,
+   "update output 100": 0.832
+  }
+ },
+ "nemotron-3-nano-4b_training_float32/FP8/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "gradient output 6": 0.867,
+   "gradient output 20": 0.384,
+   "update output 6": 0.867,
+   "update output 22": 0.28,
+   "update output 24": 0.384,
+   "update output 25": 0.757,
+   "update output 40": 0.234,
+   "update output 43": 0.431,
+   "update output 46": 0.246,
+   "update output 49": 0.41,
+   "update output 55": 0.237,
+   "update output 58": 0.217,
+   "update output 64": 0.209,
+   "update output 79": 0.244,
+   "update output 81": 0.384
+  }
+ },
+ "qwen3.5-9b/FP8/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "prefill output 0": 0.802,
+   "decode output 0": 0.321
+  }
+ },
+ "qwen3.5-9b/MXINT8/64x64": {
+  "cause": "rounding, the 2-bit cache's open chunk; otherwise equal in 64 bits",
+  "scores": {
+   "prefill output 0": 0.698
+  }
+ },
+ "sdxl-base-1.0/FP8/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "denoise output 0": 0.62
+  }
+ },
+ "sdxl-base-1.0/MXINT8/64x64": {
+  "cause": "rounding, MX flash attention's method; otherwise equal in 64 bits",
+  "scores": {
+   "denoise output 0": 0.261
+  }
+ },
+ "vit/MXNF4/64x64": {
+  "cause": "rounding; equal in 64 bits",
+  "scores": {
+   "inference output 0": 0.369
+  }
+ }
+}

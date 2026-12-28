@@ -21,31 +21,25 @@ from voyager_compiler.quantization import (
     BACKWARD_OVERRIDES,
     parse_dtype,
 )
-from voyager_compiler.ops.layout import (
-    CONV2D_LAYOUTS,
-    DEFAULT_CONV2D_LAYOUT,
-    DEFAULT_GEMM_LAYOUT,
-    GEMM_LAYOUTS,
-    GEMV_LAYOUTS,
-)
-from voyager_compiler.codegen.fusion.kernel_fusion import (
+from voyager_compiler.backend.hooks import (
     DEFAULT_BENCHMARK_FUSION,
+    DEFAULT_LATENCY_WEIGHT,
 )
-from voyager_compiler.codegen.tiling import DEFAULT_RUNTIME_TOLERANCE
+from voyager_compiler.backend.trainium import TRN2, TRN3
 
 __all__ = [
     "TARGETS",
     "add_quantization_args",
     "add_compile_args",
-    "add_layout_args",
     "add_experiment_args",
     "model_dtype",
 ]
 
 
 # The accelerators ``--target`` names: Voyager, built from the compile
-# flags, or a Trainium core (``voyager_compiler.driver``).
-TARGETS = ("voyager", "trn2", "trn3")
+# flags, or a Trainium core.
+TRAINIUM_TARGETS = {"trn2": TRN2, "trn3": TRN3}
+TARGETS = ("voyager", *TRAINIUM_TARGETS)
 
 
 def _float_dtype(name):
@@ -308,40 +302,6 @@ def add_experiment_args(parser=None):
     return parser
 
 
-def add_layout_args(parser):
-    """Add the ``transform`` data-layout options to ``parser``.
-
-    Args:
-        parser: The ``argparse.ArgumentParser`` to extend.
-    """
-    parser.add_argument(
-        "--conv2d_layout",
-        choices=CONV2D_LAYOUTS,
-        default=DEFAULT_CONV2D_LAYOUT,
-        help="conv2d layout as input,weight->output: NCHW,OIHW->NCHW "
-        "(PyTorch's) or NHWC,HWIO->NHWC (channels-last feature maps, which "
-        "the 2-D pools and the ops connected to the convs take too; a "
-        "grouped conv's weight stays OIHW). Quote it in a shell. GEMM "
-        "operands are not affected.",
-    )
-    parser.add_argument(
-        "--gemm_layout",
-        choices=GEMM_LAYOUTS,
-        default=DEFAULT_GEMM_LAYOUT,
-        help="Matrix-matrix GEMM layout in einsum form, in C (contraction), "
-        "K (output features) and X (tokens): xc,kc->xk is PyTorch's, "
-        "xc,ck->xk reads the weight [contraction, out]. Quote it in a "
-        "shell, e.g. --gemm_layout 'xc,ck->xk'.",
-    )
-    parser.add_argument(
-        "--gemv_layout",
-        choices=GEMV_LAYOUTS,
-        default=DEFAULT_GEMM_LAYOUT,
-        help="Matrix-vector GEMM layout (a single activation row): "
-        "xc,kc->xk or xc,ck->xk, quoted in a shell.",
-    )
-
-
 def add_compile_args(parser=None):
     if parser is None:
         parser = argparse.ArgumentParser()
@@ -438,7 +398,6 @@ def add_compile_args(parser=None):
     )
 
     # -- data layout + hardware unrolling -----------------------------------
-    add_layout_args(parser)
     parser.add_argument(
         "--pe_array_size",
         type=lambda x: tuple(map(int, x.split(","))),
@@ -478,6 +437,20 @@ def add_compile_args(parser=None):
         type=int,
         default=None,
         help="Vector unit lane count; defaults to the PE array columns.",
+    )
+    parser.add_argument(
+        "--matrix_vector_unit",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Whether the build has a matrix-vector unit; without it the PE "
+        "array runs the GEMMs of one row.",
+    )
+    parser.add_argument(
+        "--depthwise_unit",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Whether the build has a depthwise unit; without it the CPU runs "
+        "the depthwise convs.",
     )
     parser.add_argument(
         "--matrix_vector_unit_width",
@@ -520,6 +493,13 @@ def add_compile_args(parser=None):
         "tiling, which is faster to compile and meant for tests.",
     )
     parser.add_argument(
+        "--exact_fusion",
+        action="store_true",
+        help="Choose the kernels of a program all at once, by a solver, not "
+        "one merge after another.  Takes longer; Voyager only, and only with "
+        "--benchmark_fusion.",
+    )
+    parser.add_argument(
         "--replay_decisions",
         default=None,
         metavar="JSON",
@@ -528,8 +508,9 @@ def add_compile_args(parser=None):
         "recorded, and the search decides only the ops none takes.  JSON "
         '{"version": 1, "programs": [{"name", "kernels": [{"anchor", '
         '"members": [{"scope", "target", "index"}], "tiling": {"kind": '
-        '"matrix" with loop_orders, loop_blockings, loop_partitionings | '
-        '"grid" with tile_sizes, grid}}]}]}.  A kernel that cannot be taken '
+        '"matrix" with tile_sizes, grid, loop_orders, loop_blockings, '
+        'loop_partitionings | "grid" with tile_sizes, grid}}]}]}.  A kernel '
+        "that cannot be taken "
         "falls back to the search; each recorded kernel is printed as "
         '"[replay] <name>: replayed" or "[replay] <name>: fell back: '
         '<reason>".',
@@ -538,7 +519,8 @@ def add_compile_args(parser=None):
         "--remove_fp32_casts",
         action="store_true",
         help="Compute in 16-bit float where the model casts up to float32, "
-        "for an accelerator with no float32 datapath.",
+        "for an accelerator with no float32 datapath; the angles of sines "
+        "and cosines, which the CPU computes, stay in float32.",
     )
     parser.add_argument(
         "--bool_mask",
@@ -548,14 +530,13 @@ def add_compile_args(parser=None):
         "otherwise as the additive fill at the accumulation dtype.",
     )
     parser.add_argument(
-        "--runtime_tolerance",
+        "--latency_weight",
         type=float,
-        default=None,  # -> DEFAULT_RUNTIME_TOLERANCE in build_tiler()
-        help="How much longer than the fastest modeled tiling a tiling may "
-        "take and still be chosen, as a fraction: latencies that close count "
-        "as equal, and the one moving the fewest DRAM bytes wins.  Unused on "
-        "Trainium, where the fastest tiling wins "
-        f"(default: {DEFAULT_RUNTIME_TOLERANCE}).",
+        default=DEFAULT_LATENCY_WEIGHT,
+        help="One per cent of a program's latency is worth this many per cent "
+        "of its DRAM traffic when tilings and fusions are chosen.  0 takes the "
+        "least traffic, a very large number the fastest (default: "
+        "%(default)s).",
     )
 
     parser.add_argument(

@@ -3,8 +3,8 @@
 //! callers keep the times of the tiles, and tell when what a dispatch waits for is
 //! there, and how long each piece of work takes.
 use crate::backend::voyager::hardware::{
-    ceil, CPU_SYNC_COMMAND_CYCLES, MATRIX_DEPTH, MATRIX_WRITE_CYCLES, VECTOR_DEPTH,
-    VECTOR_WRITE_CYCLES,
+    ceil, CPU_ADDRESS_CYCLES, CPU_SIGNAL_CYCLES, CPU_WAIT_CYCLES, MATRIX_DEPTH,
+    MATRIX_WRITE_CYCLES, VECTOR_DEPTH, VECTOR_DISPATCH_CYCLES, VECTOR_WRITE_CYCLES,
 };
 use crate::codegen::plan::{Engine, Price};
 
@@ -14,18 +14,18 @@ pub const CPU: usize = 0;
 /// The engine of the DMA for loads, and the one for stores.
 pub const LOADS: usize = 1;
 pub const STORES: usize = 2;
-/// The unit of the products: the array or the matrix-vector unit. A product on one
+/// The unit of the matrix ops: the array or the matrix-vector unit. A matrix op on one
 /// runs behind that on the other.
-pub const PRODUCT: usize = 3;
+pub const MATRIX_OP: usize = 3;
 pub const VECTOR: usize = 4;
-/// When the last product started, and the last run of the vector unit.
-const PRODUCT_START: usize = 5;
+/// When the last matrix op started, and the last run of the vector unit.
+const MATRIX_OP_START: usize = 5;
 pub const VECTOR_START: usize = 6;
-/// When the vector unit had read the last rows of a product.
+/// When the vector unit had read the last rows of a matrix op.
 pub const ROWS_READ: usize = 7;
 /// The oldest first.
-pub const PRODUCT_QUEUE: usize = 8;
-const VECTOR_QUEUE: usize = PRODUCT_QUEUE + MATRIX_DEPTH;
+pub const MATRIX_OP_QUEUE: usize = 8;
+const VECTOR_QUEUE: usize = MATRIX_OP_QUEUE + MATRIX_DEPTH;
 pub const CLOCKS: usize = VECTOR_QUEUE + VECTOR_DEPTH;
 const _: () = assert!(MATRIX_DEPTH == 2 && VECTOR_DEPTH == 1);
 
@@ -33,9 +33,9 @@ const _: () = assert!(MATRIX_DEPTH == 2 && VECTOR_DEPTH == 1);
 /// are in two parts, between which the unit's queue must have room.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sends {
-    /// For the commands.
+    /// For the commands to wait and to signal, and to compute addresses.
     pub commands: i64,
-    pub product: [i64; 2],
+    pub matrix_op: [i64; 2],
     pub sparse: [i64; 2],
     pub vector: [i64; 2],
     /// For all further runs of the vector unit.
@@ -46,16 +46,15 @@ impl Sends {
     /// Of a dispatch that has so many waits.
     #[inline]
     pub fn new(price: &Price, waits: i64) -> Self {
-        // Each further run has parameters and two commands of its own.
-        let [first, rest] = VECTOR_WRITE_CYCLES;
-        let run = 2 * CPU_SYNC_COMMAND_CYCLES + first + rest;
         Self {
-            // A command for each wait, and one for the counter it raises.
-            commands: (waits + 1) * CPU_SYNC_COMMAND_CYCLES,
-            product: MATRIX_WRITE_CYCLES,
+            // Each wait, the counter it raises, and the addresses that change.
+            commands: waits * CPU_WAIT_CYCLES
+                + CPU_SIGNAL_CYCLES
+                + price.moving * CPU_ADDRESS_CYCLES,
+            matrix_op: MATRIX_WRITE_CYCLES,
             sparse: MATRIX_WRITE_CYCLES,
             vector: VECTOR_WRITE_CYCLES,
-            further: (price.runs.len().max(1) as i64 - 1) * run,
+            further: (price.runs.len().max(1) as i64 - 1) * VECTOR_DISPATCH_CYCLES,
         }
     }
 }
@@ -74,15 +73,15 @@ pub enum Issue {
 /// When a dispatch is issued, and when its units work.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Ran {
-    /// When the CPU has sent the parameters of the product and of the vector unit.
+    /// When the CPU has sent the parameters of the matrix op and of the vector unit.
     pub sent: [i64; 2],
     /// When the CPU goes on.
     pub issued: i64,
-    /// When the unit of the product has all it waits for, its parameters too.
-    pub product_ready: i64,
+    /// When the unit of the matrix op has all it waits for, its parameters too.
+    pub matrix_op_ready: i64,
     /// When it takes the dispatch out of its queue.
     pub taken: i64,
-    pub product: [i64; 2],
+    pub matrix_op: [i64; 2],
     /// While that unit stands still, since the vector unit is not there yet.
     pub stalled: Option<[i64; 2]>,
     pub vector_ready: i64,
@@ -177,7 +176,7 @@ pub fn engine(loads: bool) -> usize {
     }
 }
 
-/// The CPU issues a dispatch. `product_ready` and `vector_ready` tell when what
+/// The CPU issues a dispatch. `matrix_op_ready` and `vector_ready` tell when what
 /// each of its units waits for is there. `tell` hears what the CPU does, from when
 /// until when.
 #[inline]
@@ -185,7 +184,7 @@ pub fn dispatch(
     clock: &mut Clock,
     price: &Price,
     sends: &Sends,
-    product_ready: i64,
+    matrix_op_ready: i64,
     vector_ready: i64,
     mut tell: impl FnMut(Issue, i64, i64),
 ) -> Ran {
@@ -210,47 +209,47 @@ pub fn dispatch(
     };
     let multiplies = price.engine != Engine::None;
     if multiplies {
-        send(&mut cpu, sends.product, clock[PRODUCT_QUEUE]);
+        send(&mut cpu, sends.matrix_op, clock[MATRIX_OP_QUEUE]);
         if price.spmm {
             // The sparse unit starts with the array, so its queue is never the
             // fuller one.
             send(&mut cpu, sends.sparse, 0);
         }
         ran.sent[0] = cpu;
-        // The unit takes the parameters when it has started the product before.
+        // The unit takes the parameters when it has started the matrix op before.
         // It fills with operands while that one still runs.
-        let ready = cpu.max(product_ready);
-        ran.taken = ready.max(clock[PRODUCT_START]);
-        let start = clock[PRODUCT].max(ready + price.fill);
-        ran.product_ready = ready;
-        ran.product = [start, start + price.span];
-        ran.done = ran.product[1] + price.tail;
+        let ready = cpu.max(matrix_op_ready);
+        ran.taken = ready.max(clock[MATRIX_OP_START]);
+        let start = clock[MATRIX_OP].max(ready + price.fill);
+        ran.matrix_op_ready = ready;
+        ran.matrix_op = [start, start + price.span];
+        ran.done = ran.matrix_op[1] + price.tail;
     }
     if price.vector {
         send(&mut cpu, sends.vector, clock[VECTOR_QUEUE]);
         ran.sent[1] = cpu;
-        // It takes the settings as the unit of the product does.
+        // It takes the settings as the unit of the matrix op does.
         let ready = cpu.max(vector_ready);
         ran.vector_ready = ready;
         ran.vector_taken = ready.max(clock[VECTOR_START]);
         ran.last_taken = ran.vector_taken;
         if multiplies {
-            // The product runs ahead until the buffers behind it are full. It goes on
+            // The matrix op runs ahead until the buffers behind it are full. It goes on
             // when the vector unit has read one of them. That one computes from the
             // first row of results on.
             let begins = ready.max(clock[VECTOR]);
-            let [start, end] = ran.product;
+            let [start, end] = ran.matrix_op;
             let cycles = |steps: i64| ceil(steps * price.span, price.steps);
             let full = start + cycles(price.lead_steps).min(price.span);
             let goes_on = begins + price.resume;
             if full < end && full < goes_on {
                 // Rows of the pass before were in the buffers until then.
                 ran.stalled = Some([full.max(clock[ROWS_READ]), goes_on]);
-                ran.product[1] = end + goes_on - full;
+                ran.matrix_op[1] = end + goes_on - full;
             }
             let first_row = start + price.skew + cycles(price.first_row_steps);
             let computes = begins.max(first_row);
-            ran.done = (computes + price.riding).max(ran.product[1] + price.tail);
+            ran.done = (computes + price.riding).max(ran.matrix_op[1] + price.tail);
             ran.vector = [begins, computes, ran.done];
             ran.last_start = begins;
         } else {
@@ -294,9 +293,9 @@ pub fn dispatch(
 pub fn set(clock: &mut Clock, price: &Price, ran: &Ran) {
     clock[CPU] = ran.issued;
     if price.engine != Engine::None {
-        clock[PRODUCT_QUEUE] = clock[PRODUCT_QUEUE + 1];
-        clock[PRODUCT_QUEUE + 1] = ran.taken;
-        [clock[PRODUCT_START], clock[PRODUCT]] = ran.product;
+        clock[MATRIX_OP_QUEUE] = clock[MATRIX_OP_QUEUE + 1];
+        clock[MATRIX_OP_QUEUE + 1] = ran.taken;
+        [clock[MATRIX_OP_START], clock[MATRIX_OP]] = ran.matrix_op;
     }
     if price.vector {
         clock[VECTOR] = ran.done;

@@ -1,18 +1,16 @@
-//! The import from FX: the graph after fusion, as a module of tensors.
+//! The import from FX: the graph behind `transform()`, as a module of tensors.
 //!
 //! | In FX | Here |
 //! |---|---|
-//! | a kernel, which has a plan: a `call_module` or one op | `voyager.kernel` |
 //! | `placeholder`, `output` | an argument of the region, its `return` |
 //! | `getitem` | one of the results |
 //! | `torch.cond` | `scf.if` |
 //! | `operator.add` and its like, `torch.sym_ite` | `arith` |
-//! | an op with a layout | the op on `aten.permute` views (`layouts`) |
+//! | our copy of an op of PyTorch (`COPIES`) | the op |
 //!
-//! The graph of a kernel or branch has inputs of its own. Here its operations
-//! read the outer values they stand for.
+//! The graph of a branch has inputs of its own. Here its operations read the outer
+//! values they stand for.
 use super::interpret::Dtypes;
-use super::layouts::{self, order, permuted};
 use super::module::{fail, Arg, Contents, Dtype, Module, OpId, RegionId, Type, Value, ValueId};
 use super::ops::{self, ArgType, Target};
 use super::views;
@@ -21,8 +19,17 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyString, PyTuple};
 use std::collections::HashMap;
 
-/// Where fusion keeps the plan of a kernel.
-const PLAN: &str = "tile_result";
+/// Our copies of PyTorch's ops, which are also told the dtype of their result: here its type
+/// says it.
+pub const COPIES: [&str; 3] = [
+    "quantized_ops.linear",
+    "quantized_ops.matmul",
+    "quantized_ops.conv2d",
+];
+pub const OUT_DTYPE: &str = "out_dtype";
+
+/// The elements of the largest table of codes.
+const MOST_CODES: i64 = 256;
 
 /// Python's operators on numbers: the op, and for a comparison its predicate.
 const OPERATORS: &[(&str, Target, Option<&str>)] = &[
@@ -43,15 +50,14 @@ const OPERATORS: &[(&str, Target, Option<&str>)] = &[
 ];
 
 pub type Object<'py> = Bound<'py, PyAny>;
-/// The name of each kernel in the module, its node, and by the name of each
-/// node it reads the name of the value that stands for it.
-pub type Kernels<'py> = Vec<(String, Object<'py>, HashMap<String, String>)>;
+/// By name of a value of the module, the first node that it stands for.
+pub type Nodes<'py> = HashMap<String, Object<'py>>;
 
-pub fn import_fx<'py>(model: &Object<'py>) -> PyResult<(Module, Kernels<'py>, Dtypes)> {
+pub fn import_fx<'py>(model: &Object<'py>) -> PyResult<(Module, Nodes<'py>, Dtypes)> {
     let mut reader = Reader {
         module: Module::default(),
         known: HashMap::new(),
-        kernels: vec![],
+        nodes: HashMap::new(),
         dtypes: Dtypes::new(),
         node_class: model.py().import("torch.fx")?.getattr("Node")?,
     };
@@ -64,7 +70,7 @@ pub fn import_fx<'py>(model: &Object<'py>) -> PyResult<(Module, Kernels<'py>, Dt
     let body = reader.module.create_region(arguments.collect());
     let values = reader.module[body].arguments.clone();
     for (node, value) in inputs.iter().zip(values) {
-        reader.known.insert(address(node), Arg::Value(value));
+        reader.stand_for(node, Arg::Value(value));
         reader.note_dtype(value, &node.getattr("value")?)?;
     }
     // The reports find an op of the function by its name, which no op of a kernel
@@ -75,7 +81,7 @@ pub fn import_fx<'py>(model: &Object<'py>) -> PyResult<(Module, Kernels<'py>, Dt
     reader.read_into(body, model, "", ops::RETURN)?;
     let called = vec![Arg::Str("model".into())];
     reader.create_node(ops::FUNC, called, vec![body], vec![], "model")?;
-    Ok((reader.module, reader.kernels, reader.dtypes))
+    Ok((reader.module, reader.nodes, reader.dtypes))
 }
 
 struct Reader<'py> {
@@ -83,7 +89,7 @@ struct Reader<'py> {
     /// What stands for each node read so far, by its address: a value or a
     /// number, or a list for a node with several results.
     known: HashMap<usize, Arg>,
-    kernels: Kernels<'py>,
+    nodes: Nodes<'py>,
     dtypes: Dtypes,
     node_class: Object<'py>,
 }
@@ -103,7 +109,6 @@ impl<'py> Reader<'py> {
     ) -> PyResult<()> {
         let outer = self.module.inserting_at_end(region);
         for node in nodes(graph)? {
-            let is_kernel = node.getattr("meta")?.contains(PLAN)?;
             if path.is_empty() {
                 self.module.claim_name(&name(&node)?);
             }
@@ -113,11 +118,10 @@ impl<'py> Reader<'py> {
                 ("output", _) => self
                     .args(&node)
                     .and_then(|mut args| self.create_end(end, args.swap_remove(0))),
-                _ if is_kernel => self.read_kernel(&node, path),
                 ("call_function", "getitem") => self.read_getitem(&node),
                 ("call_function", "cond") => self.read_cond(graph, &node, path),
                 ("call_function", _) => self.read_op(&node),
-                (other, _) => error(format!("a {other} without a plan")),
+                (other, _) => error(format!("no op of a graph is a {other}")),
             };
             // The error names the node, and the kernel or branch around it.
             read.or_else(|e| error(format!("{}: {}", name(&node)?, e.value(node.py()))))?;
@@ -134,39 +138,16 @@ impl<'py> Reader<'py> {
         let path = format!("{path}{}", node.getattr("target")?);
         let contents = match counts_from(node)? {
             Some(first) => Some(Contents::CountsFrom(first)),
-            None => element(node)?.map(Contents::Fill),
+            None => match element(node)? {
+                Some(number) => Some(Contents::Fill(number)),
+                None if masks_attention(node)? => is_finite(node)?.then_some(Contents::Finite),
+                None => first_zero(node)?.map(Contents::ZeroAt),
+            },
         };
         self.module
             .add_parameter(&path, self.type_of(node)?, contents)?;
         let path = vec![Arg::Str(path)];
         self.read_as(node, ops::GET_ATTR, path, IndexMap::new(), vec![], vec![])?;
-        Ok(())
-    }
-
-    /// A kernel becomes a region with its ops.
-    fn read_kernel(&mut self, node: &Object<'py>, path: &str) -> PyResult<()> {
-        let region = self.module.create_region(vec![]);
-        if op(node)? == "call_module" {
-            let graph = node.getattr("meta")?.get_item("submodule")?;
-            self.bind(&graph, self.args(node)?)?;
-            self.read_into(region, &graph, path, ops::YIELD)?;
-        } else {
-            let outer = self.module.inserting_at_end(region);
-            self.read_op(node)?;
-            self.create_end(ops::YIELD, self.known[&address(node)].clone())?;
-            self.module.inserting_at(outer);
-        }
-        let none = IndexMap::new();
-        let kernel = self.read_as(node, ops::KERNEL, vec![], none, vec![region], vec![])?;
-        let name = self.module[kernel].name.clone();
-        let mut reads = HashMap::new();
-        for input in node.getattr("all_input_nodes")?.try_iter()? {
-            let input = input?;
-            if let Some(Arg::Value(value)) = self.known.get(&address(&input)) {
-                reads.insert(self::name(&input)?, self.module[*value].name.clone());
-            }
-        }
-        self.kernels.push((name, node.clone(), reads));
         Ok(())
     }
 
@@ -201,99 +182,24 @@ impl<'py> Reader<'py> {
 
         let target = target.str()?.to_string();
         let target = target.trim_end_matches(".default");
-        if let Some((stored, computed)) = layouts::of(target, node)? {
-            return self.read_stored(node, target, &stored, &computed);
-        }
-        let mut target = Target::find(target)?;
+        let mut target = match COPIES.contains(&target) {
+            true => Target::find(&target.replace("quantized_ops.", "aten."))?,
+            false => Target::find(target)?,
+        };
         let is_number = |arg: &Arg| matches!(arg, Arg::Int(_) | Arg::Float(_));
         let mut pairs = target.schema().arguments.iter().zip(&args);
         if pairs.any(|(argument, arg)| argument.typ == ArgType::Tensor && is_number(arg)) {
             // PyTorch takes `add.Tensor(x, 2)` too, and computes `add.Scalar`.
             target = Target::find(&target.to_string().replace(".Tensor", ".Scalar"))?;
         }
-        let kwargs = self.kwargs(node)?;
+        if target == ops::MEAN_OF_ALL {
+            target = ops::MEAN;
+            args.push(Arg::None);
+        }
+        let mut kwargs = self.kwargs(node)?;
+        kwargs.shift_remove(OUT_DTYPE);
         self.read_as(node, target, args, kwargs, vec![], self.types_of(node)?)?;
         Ok(())
-    }
-
-    /// An op whose operands and result are `stored` in one order, as
-    /// `xc,ck->xk`, and `computed` on in another, as `xc,kc->xk`. The op reads a
-    /// view of each operand that needs one, and a view of its result stands for
-    /// the node.
-    fn read_stored(
-        &mut self,
-        node: &Object<'py>,
-        called: &str,
-        stored: &str,
-        computed: &str,
-    ) -> PyResult<()> {
-        let plain = match layouts::LAYOUT_TWINS.contains(&called) {
-            true => called.replace("quantized_ops.", "aten."),
-            false => called.to_string(),
-        };
-        let target = Target::find(&plain)?;
-        let schema = target.schema();
-        let (mut args, mut kwargs) = (self.args(node)?, self.kwargs(node)?);
-        kwargs.retain(|name, _| !layouts::TOLD_BY_TYPES.contains(&&**name));
-        // `weight_layout` can be given by place, behind all others.
-        args.truncate(schema.arguments.len());
-
-        let (stored, stored_result) = stored.split_once("->").unwrap_or((stored, ""));
-        let (computed, result) = computed.split_once("->").unwrap_or((computed, ""));
-        let orders = stored.split(',').zip(computed.split(','));
-        for (names, (stored, computed)) in layouts::OPERANDS.iter().zip(orders) {
-            for name in *names {
-                let by_place = schema.position(name).and_then(|i| args.get_mut(i));
-                if let Some(arg) = by_place.or_else(|| kwargs.get_mut(*name)) {
-                    *arg = self.seen_as(arg, stored, computed)?;
-                }
-            }
-        }
-
-        let types = self.types_of(node)?;
-        if result == stored_result {
-            self.read_as(node, target, args, kwargs, vec![], types)?;
-            return Ok(());
-        }
-        let rank = types[0].shape().len();
-        let typ = permuted(&types[0], &order(stored_result, result, rank)?);
-        let (op, held) = (name(node)?, node.getattr("value")?);
-        let module = &mut self.module;
-        let made = module.create_node(target, args, kwargs, vec![], vec![typ], &op)?;
-        let computed = module[made].results[0];
-        self.note_dtype(computed, &held)?;
-        let dims = order(result, stored_result, rank)?;
-        let args = vec![Arg::Value(computed), int_list(&dims)];
-        let view = format!("{op}_{stored_result}");
-        let view = self.create_node(ops::PERMUTE, args, vec![], types, &view)?;
-        let view = self.module[view].results[0];
-        self.note_dtype(view, &held)?;
-        self.know(node, Arg::Value(view))
-    }
-
-    /// `arg`, stored in one order, seen in the order the op computes in. None,
-    /// for a scale that is not given, stays.
-    fn seen_as(&mut self, arg: &Arg, stored: &str, computed: &str) -> PyResult<Arg> {
-        let Arg::Value(value) = *arg else {
-            return Ok(arg.clone());
-        };
-        let Value { name, typ, .. } = &self.module[value];
-        // A single element has no order.
-        if stored == computed || typ.shape().iter().all(|&n| n == 1) {
-            return Ok(arg.clone());
-        }
-        let dims = order(stored, computed, typ.shape().len())?;
-        let types = vec![permuted(typ, &dims)];
-        // A result of several is called `q#1`.
-        let name = format!("{}_{computed}", name.replace('#', "_"));
-        let args = vec![arg.clone(), int_list(&dims)];
-        let dtype = self.dtypes.get(&self.module[value].name).cloned();
-        let view = self.create_node(ops::PERMUTE, args, vec![], types, &name)?;
-        let view = self.module[view].results[0];
-        if let Some(dtype) = dtype {
-            self.dtypes.insert(self.module[view].name.clone(), dtype);
-        }
-        Ok(Arg::Value(view))
     }
 
     fn read_cond(&mut self, graph: &Object<'py>, node: &Object<'py>, path: &str) -> PyResult<()> {
@@ -370,6 +276,14 @@ impl<'py> Reader<'py> {
         Ok(made)
     }
 
+    fn stand_for(&mut self, node: &Object<'py>, stands: Arg) {
+        if let Arg::Value(value) = stands {
+            let name = self.module[value].name.clone();
+            self.nodes.entry(name).or_insert_with(|| node.clone());
+        }
+        self.known.insert(address(node), stands);
+    }
+
     /// Notes the dtype of `held`, PyTorch's tensor for `value`, where it is not
     /// the one the chip stores.
     fn note_dtype(&mut self, value: ValueId, held: &Object<'py>) -> PyResult<()> {
@@ -387,7 +301,7 @@ impl<'py> Reader<'py> {
     /// type.
     fn know(&mut self, node: &Object<'py>, stands: Arg) -> PyResult<()> {
         let (typ, wanted) = (self.module.types_of([&stands]), self.type_of(node)?);
-        self.known.insert(address(node), stands);
+        self.stand_for(node, stands);
         match typ[0] == wanted {
             true => Ok(()),
             false => error(format!("it is {}, but {wanted} in the graph", typ[0])),
@@ -505,10 +419,6 @@ impl<'py> Reader<'py> {
     }
 }
 
-fn int_list(numbers: &[i64]) -> Arg {
-    Arg::List(numbers.iter().map(|&n| Arg::Int(n)).collect())
-}
-
 /// The type of a value of the graph, which the chip stores as `stored` if that
 /// is another dtype than PyTorch's.
 fn typed(value: &Object<'_>, stored: Option<Object<'_>>) -> PyResult<Type> {
@@ -530,6 +440,73 @@ fn typed(value: &Object<'_>, stored: Option<Object<'_>>) -> PyResult<Type> {
         shape: value.getattr("shape")?.extract()?,
         dtype: dtype(&stored)?,
     })
+}
+
+/// Whether an op of a backend reads a parameter as its `attn_mask`.
+fn masks_attention(node: &Object<'_>) -> PyResult<bool> {
+    let own = crate::DIALECTS.iter().flat_map(|dialect| dialect.ops);
+    let own: Vec<&str> = own.filter_map(|(op, _)| op.split('(').next()).collect();
+    for user in node.getattr("users")?.try_iter()? {
+        let user = user?;
+        let target = user.getattr("target")?.str()?.to_string();
+        if !own.contains(&target.trim_end_matches(".default")) {
+            continue;
+        }
+        if given(&user, "attn_mask")?.is_some_and(|mask| mask.is(node)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What a node is given as this argument; None if its op has none of that name, or the node
+/// leaves it out.
+fn given<'py>(node: &Object<'py>, name: &str) -> PyResult<Option<Object<'py>>> {
+    let schema = node.getattr("target")?.getattr("_schema")?;
+    for (place, argument) in schema.getattr("arguments")?.try_iter()?.enumerate() {
+        if argument?.getattr("name")?.extract::<String>()? == name {
+            let args = node.getattr("args")?;
+            return match place < args.len()? {
+                true => args.get_item(place).map(Some),
+                false => {
+                    let own = node.getattr("kwargs")?.call_method1("get", (name,))?;
+                    Ok((!own.is_none()).then_some(own))
+                }
+            };
+        }
+    }
+    Ok(None)
+}
+
+/// Whether all elements of a parameter are finite; false if the graph came without its
+/// tensors.
+fn is_finite(node: &Object<'_>) -> PyResult<bool> {
+    let value = node.getattr("value")?;
+    if value.get_type().name()? == "FakeTensor" || value.getattr("is_meta")?.extract()? {
+        return Ok(false);
+    }
+    value
+        .call_method0("isfinite")?
+        .call_method0("all")?
+        .call_method0("item")?
+        .extract()
+}
+
+/// The first element that is 0 of a parameter with as few as a table of codes; None
+/// if there is none, or if the graph came without its tensors.
+fn first_zero(node: &Object<'_>) -> PyResult<Option<i64>> {
+    let value = node.getattr("value")?;
+    let elements: i64 = value.call_method0("numel")?.extract()?;
+    let is_fake = value.get_type().name()? == "FakeTensor";
+    if elements > MOST_CODES || is_fake || value.getattr("is_meta")?.extract()? {
+        return Ok(None);
+    }
+    let elements: Vec<f64> = value
+        .call_method0("flatten")?
+        .call_method0("tolist")?
+        .extract()?;
+    let zero = elements.iter().position(|&element| element == 0.);
+    Ok(zero.map(|place| place as i64))
 }
 
 /// The element of a parameter that has one and that nothing writes, as a number.

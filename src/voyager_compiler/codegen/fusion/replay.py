@@ -18,10 +18,9 @@ Otherwise a member is found by its module scope (the innermost path of
 ``meta["nn_module_stack"]``, ``None`` for an op no module made), its op
 (``<namespace>::<name>``, the overload dropped) and its place among the
 ops of that scope and op in program order.  A tiling is ``{"kind":
-"matrix", "loop_orders", "loop_blockings", "loop_partitionings"}`` and an
-optional ``"split_batch"`` (a ``MappingPoint``), ``{"kind": "grid",
-"tile_sizes", "grid"}`` (a ``GridTiling``), ``{"kind": "attention",
-"tile_sizes", "grid"}`` or ``{"kind": "search"}``: the kernel's ops are
+"matrix", "tile_sizes", "grid", "loop_orders", "loop_blockings",
+"loop_partitionings"}``, ``{"kind": "grid", "tile_sizes", "grid"}``,
+``{"kind": "attention"}`` or ``{"kind": "search"}``: the kernel's ops are
 taken as recorded and its tiling is its own search's (a plan read from a
 kernel table, which states no tiling).  A program is taken by its name,
 or, when the file and the compile each hold one program, by that.
@@ -32,39 +31,15 @@ file in its output folder, so any build can be replayed.
 """
 
 from collections import defaultdict
-from dataclasses import dataclass, field
 import json
 from typing import Dict, List, Optional, Tuple
 
 from torch._ops import OpOverload, OpOverloadPacket
 
-from voyager_compiler.codegen.tiling import GridTiling, MappingPoint
-
 # The version of the decisions format this compiler reads and writes.
 DECISIONS_VERSION = 1
 # The decisions file a compile writes beside ``kernels.json``.
 DECISIONS_FILE = "decisions.json"
-# Ops that move no element: a recorded member of these the graph no longer
-# holds is a view the compile placed another way, not a missing op.
-VIEW_OPS = frozenset(
-    {
-        "view",
-        "_unsafe_view",
-        "reshape",
-        "transpose",
-        "permute",
-        "unsqueeze",
-        "squeeze",
-        "expand",
-        "slice",
-        "select",
-        "clone",
-        "contiguous",
-        "t",
-        "alias",
-        "getitem",
-    }
-)
 
 
 def node_scope(node) -> Optional[str]:
@@ -87,74 +62,7 @@ def node_target(node) -> str:
     return getattr(target, "__name__", str(target))
 
 
-def target_name(target: str) -> str:
-    """The op name of a recorded ``target``, its namespace dropped."""
-    return target.split("::")[-1]
-
-
-@dataclass
-class RecordedKernel:
-    """One kernel of a decisions file.
-
-    Attributes:
-        anchor: The kernel's name in the compile that recorded it.
-        members: ``(scope, target, index)`` of each op it holds, or the
-            op's node name alone for a member recorded by name only.
-        tiling: The recorded tiling, as the file states it.
-    """
-
-    anchor: str
-    members: List[object]
-    tiling: dict
-
-
-@dataclass
-class ReplayLog:
-    """What a replay took: the kernels a program's file records, and each
-    one that fell back to the compiler's own choice, with the reason.
-
-    Attributes:
-        anchors: The name of each kernel the file records for the program,
-            in its order.
-        fallbacks: ``(anchor, reason)`` per kernel not replayed.
-    """
-
-    anchors: List[str] = field(default_factory=list)
-    fallbacks: List[Tuple[str, str]] = field(default_factory=list)
-
-    @property
-    def replayed(self) -> int:
-        """The recorded kernels taken as recorded."""
-        return len(self.anchors) - len(self.fallbacks)
-
-    def lines(self) -> List[str]:
-        """The summary line, then one line per recorded kernel: replayed,
-        or fell back and why."""
-        reasons = dict(self.fallbacks)
-        lines = [
-            f"[replay] kernels={len(self.anchors)} replayed={self.replayed} "
-            f"fallback={len(self.fallbacks)}"
-        ]
-        for anchor in self.anchors:
-            if anchor in reasons:
-                lines.append(f"[replay] {anchor}: fell back: {reasons[anchor]}")
-            else:
-                lines.append(f"[replay] {anchor}: replayed")
-        return lines
-
-    def as_json(self) -> dict:
-        """The log as ``kernels.json`` holds it."""
-        return {
-            "kernels": len(self.anchors),
-            "replayed": self.replayed,
-            "fallback": [
-                {"anchor": anchor, "reason": reason}
-                for anchor, reason in self.fallbacks
-            ],
-        }
-
-
-def load_decisions(path) -> Dict[str, List[RecordedKernel]]:
+def load_decisions(path) -> Dict[str, List[dict]]:
     """The kernels of each program of decisions file ``path``, by program
     name.
 
@@ -168,24 +76,7 @@ def load_decisions(path) -> Dict[str, List[RecordedKernel]]:
             f"{path}: decisions version {data.get('version')}, this "
             f"compiler reads {DECISIONS_VERSION}"
         )
-    return {
-        program["name"]: [
-            RecordedKernel(
-                kernel["anchor"],
-                [
-                    (
-                        (m["scope"], m["target"], m["index"])
-                        if "scope" in m
-                        else m["name"]
-                    )
-                    for m in kernel["members"]
-                ],
-                kernel["tiling"],
-            )
-            for kernel in program["kernels"]
-        ]
-        for program in data["programs"]
-    }
+    return {program["name"]: program["kernels"] for program in data["programs"]}
 
 
 def program_decisions(decisions, name, names):
@@ -213,79 +104,11 @@ def member_index(nodes) -> Dict[Tuple[Optional[str], str, int], object]:
     return found
 
 
-def recorded_tiling(record: RecordedKernel):
-    """The tiling ``record`` states, as the compiler's tiling type;
-    ``None`` with the reason when it has none to give, and ``(None,
-    None)`` for ``{"kind": "search"}``: the kernel is taken as recorded and
-    tiled by its own search.
-
-    Returns:
-        ``(tiling, reason)``: at least one of them ``None``.
-    """
-    tiling = record.tiling
-    kind = tiling.get("kind")
-    if kind == "matrix":
-        return (
-            MappingPoint(
-                [list(level) for level in tiling["loop_orders"]],
-                [list(level) for level in tiling["loop_blockings"]],
-                [list(level) for level in tiling["loop_partitionings"]],
-                tiling.get("split_batch", False),
-            ),
-            None,
-        )
-    if kind == "grid":
-        return (
-            GridTiling(tuple(tiling["tile_sizes"]), tuple(tiling["grid"])),
-            None,
-        )
-    if kind == "search":
-        return None, None
-    return None, f"its {kind} tiling is not replayed"
-
-
 def member_keys(graph) -> Dict[str, Tuple[Optional[str], str, int]]:
     """Each op of ``graph``, the graph fusion receives, by name: its
     ``(scope, target, index)`` as a decisions file names a member."""
     calls = (node for node in graph.nodes if node.op == "call_function")
     return {node.name: key for key, node in member_index(calls).items()}
-
-
-def recorded_kernels(grouped, keys) -> List[dict]:
-    """The kernels of ``grouped``, a module fusion has grouped, as a
-    decisions file records them: each kernel of its own graph (a replay
-    takes no ``cond`` branch's) by its name, its members by their
-    ``keys`` (``member_keys`` of the graph fusion received) and its
-    tiling; each member also carries its node name, which a replay does
-    not read, so a kernel table naming ops (``kernels.json``) can be
-    turned into decisions.  An op fusion made (a copy, a stacked linear, an
-    op moved out of a kernel) names no op of that graph and is left out,
-    and so is a kernel of such ops alone."""
-    kernels = []
-    for node in grouped.graph.nodes:
-        if "tile_result" not in node.meta:
-            continue
-        if node.op == "call_module":
-            members = node.meta["submodule"].graph.nodes
-        else:
-            members = [node]
-        recorded = [
-            {
-                "name": member.name,
-                **dict(zip(("scope", "target", "index"), keys[member.name])),
-            }
-            for member in members
-            if member.op == "call_function" and member.name in keys
-        ]
-        if recorded:
-            kernels.append(
-                {
-                    "anchor": node.name,
-                    "members": recorded,
-                    "tiling": _tiling_record(node.meta["tile_result"].tiling),
-                }
-            )
-    return kernels
 
 
 def write_decisions(path, programs) -> None:
@@ -299,24 +122,3 @@ def write_decisions(path, programs) -> None:
     }
     with open(path, "w") as f:
         json.dump(data, f, indent=1)
-
-
-def _tiling_record(tiling) -> dict:
-    """``tiling`` as a decisions file states it: a matrix ``MappingPoint``,
-    a ``GridTiling`` or an attention tiling, which a replay does not
-    take."""
-    if isinstance(tiling, MappingPoint):
-        return {
-            "kind": "matrix",
-            "loop_orders": tiling.loop_orders,
-            "loop_blockings": tiling.loop_blockings,
-            "loop_partitionings": tiling.loop_partitionings,
-            "split_batch": tiling.split_batch,
-        }
-    if isinstance(tiling, GridTiling):
-        return {
-            "kind": "grid",
-            "tile_sizes": list(tiling.tile_sizes),
-            "grid": list(tiling.grid),
-        }
-    return {"kind": "attention"}

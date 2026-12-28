@@ -1,4 +1,4 @@
-"""Pattern tests, category 6 of README.md: special groups.
+"""Pattern tests of kernel fusion: special groups.
 
 An outlier quantize ends its group and never joins a matrix op, and its
 kernel's loads do the data moves on its inputs (R6.1); its CSR is cut once
@@ -105,7 +105,7 @@ def _outlier_quantize_ends_its_group(run):
     membership) and joins the norm ahead of it."""
     (quantize,) = ops_of_kind(run, "quantize_mx_outlier")
     (norm,) = ops_of_kind(run, "rms_norm")
-    (gemm,) = ops_of_kind(run, "linear_mx")
+    (gemm,) = ops_of_kind(run, "matmul_mx_outlier")
     assert kernel_of(run, quantize) is not kernel_of(run, gemm), grouping(run)
     assert_pattern(
         run,
@@ -144,7 +144,7 @@ OUTLIER_QUANTIZE_ENDS_ITS_GROUP = Case(
 def test_a_shared_csr_is_cut_once(case, check, tmp_path):
     """R6.2: one CSR read by two GEMMs is cut once, to the first
     consumer's tiles; the second is pinned to them (or the record names
-    the "CSR tiles" it cannot pin, NOT BUILT); both compute right.  R6.1:
+    the "CSR tiles" it cannot pin); both compute right.  R6.1:
     Llama's input norm into its outlier quantize (llama_prefill_spmm): the
     outlier quantize never joins its consumer GEMM (refused by
     membership), and no kernel holds both; the merge of the norm and the

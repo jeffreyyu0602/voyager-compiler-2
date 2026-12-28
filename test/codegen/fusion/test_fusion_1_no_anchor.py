@@ -1,4 +1,4 @@
-"""Pattern tests, category 1 of README.md: no strong anchor.
+"""Pattern tests of kernel fusion: no strong anchor.
 
 Pointwise chains and siblings: the widest stream sets the iteration space.
 R1.1 plugs one chain per row of the vector unit's op table into the
@@ -50,11 +50,11 @@ def test_one_chain_per_vector_row(case, tmp_path):
     assert_pattern(case.run(tmp_path), merged=ALL)
 
 
-def test_int8_codes_are_not_fetched_under_mxint8(tmp_path):
-    """R1.1 fetch dtypes: the MXINT8 build's fetch units read bf16 and
-    MX scales only (ArchitectureParams.h:125-126), so no vector pass may
-    read the int8 codes a dequantize takes: the dequantize runs off the
-    vector unit, in no kernel."""
+def test_int8_codes_are_fetched_under_mxint8(tmp_path):
+    """R1.1 fetch dtypes: the vector unit fetches every dtype of
+    ``--vector_input_dtype`` (Voyager README, Dtypes), so a vector
+    pass reads the int8 codes a dequantize takes: the dequantize and the
+    relu behind it are one kernel."""
     case = Case(
         "R1.1: int8 codes under MI8",
         lambda: Pointwise(lambda q, c: F.relu(q.dequantize(c))),
@@ -68,10 +68,8 @@ def test_int8_codes_are_not_fetched_under_mxint8(tmp_path):
         for op in kernel["ops"]
         if op in ops_of_kind(run, "dequantize")
     ]
-    assert (
-        not reading_int8
-    ), f"vector kernels {reading_int8} fetch int8 codes under MXINT8"
-    assert_pattern(run, merged=None)
+    assert reading_int8, "the dequantize of the int8 codes is in no kernel"
+    assert_pattern(run, merged=ALL)
 
 
 def one_operand_read_two_ways(q, a, b):
@@ -91,10 +89,7 @@ READERS_IN_TWO_ORDERS = [
         "R1.3a: s*y, s.t()*y",
         lambda: Pointwise(one_operand_read_two_ways),
         lambda: (bf16(WIDTH, WIDTH), bf16(WIDTH, WIDTH)),
-        expect={
-            "merged": None,
-            "refused": ("iteration space", "", "not_built"),
-        },
+        expect={"merged": ALL},
     ),
     Case(
         "R1.3: x*0.5 + 1 read plainly and transposed",
@@ -106,11 +101,10 @@ READERS_IN_TWO_ORDERS = [
 
 
 @pytest.mark.parametrize("case", READERS_IN_TWO_ORDERS, ids=lambda c: c.test_id)
-def test_readers_reading_an_operand_two_ways_stay_apart(case, tmp_path):
+def test_readers_reading_an_operand_two_ways_share_a_kernel(case, tmp_path):
     """R1.3a: ``s*y`` and ``s.t()*y`` returned together, ``s = relu(x)``:
-    the readers would run in two orders, so ``y`` would reach them at one
-    boundary shape in two orders, which the iteration space does not hold
-    (fusion README, Check the maps): refused, not built.  R1.3: the chain
+    one reads ``s`` in the loop's order and the other in one other order,
+    which a fetch does, so all three are one kernel.  R1.3: the chain
     ``s = x*0.5 + 1`` read by ``relu(s)`` and by ``exp(s.t())``: the
     readers share one loop, the exp's in transposed order, so the chain
     and both readers are one kernel and neither ``x*0.5`` nor ``s`` goes
@@ -124,21 +118,17 @@ def flattened_after_a_transpose(q, a, b):
     return activated, activated.t().flatten() + b
 
 
-def test_a_view_merging_permuted_dims_is_refused(tmp_path):
+def test_a_view_merging_permuted_dims_is_read_permuted(tmp_path):
     """R1.3b: ``r, r.t().flatten() + b`` with ``r = relu(x)``: the flatten
-    merges the dims the transpose reordered, so the add's read of ``r`` has
-    no address map in loop order (fusion README, Check the maps): refused
-    by the iteration space, not built."""
+    merges the dims the transpose reordered, so the add runs in the order
+    of ``r.t()`` and reads ``r`` through a permute: one kernel, which
+    writes ``r`` and the sum."""
     case = Case(
         "R1.3b: r, r.t().flatten() + b",
         lambda: Pointwise(flattened_after_a_transpose),
         lambda: (bf16(ROWS, WIDTH), bf16(ROWS * WIDTH)),
     )
-    assert_pattern(
-        case.run(tmp_path),
-        merged=None,
-        refused=("iteration space", "", "not_built"),
-    )
+    assert_pattern(case.run(tmp_path), merged=ALL)
 
 
 def test_pointwise_around_a_row_reduction(tmp_path):

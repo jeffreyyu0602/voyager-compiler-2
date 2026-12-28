@@ -22,9 +22,7 @@ from voyager_compiler import (
 )
 from voyager_compiler.codegen import voyager_ir_pb2
 from voyager_compiler.codegen.bufferize import kernel_check
-from voyager_compiler.codegen.fusion.kernel_fusion import (
-    DEFAULT_BENCHMARK_FUSION,
-)
+from voyager_compiler.backend.hooks import DEFAULT_BENCHMARK_FUSION
 from voyager_compiler.shape_prop import constant_value
 from voyager_compiler.hardware_config import (
     DEFAULT_DRAM_ACCESS_LATENCY_NS,

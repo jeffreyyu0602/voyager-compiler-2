@@ -71,44 +71,46 @@ comparing two runs.
 ## Architecture
 
 **The spine is `pipeline.py`:** `transform()` then `compile()`, both in place on
-an FX `GraphModule`. Read it first.
+an FX `GraphModule`. Read it first. `program.py` runs them over all stages of a
+model (prefill, decode, ...) as one connected program.
 
 1. **Quantize** (before `transform`): the PT2E flow, `prepare_pt2e` →
    calibration → `convert_pt2e`, configured by a `Quantizer` built from
    `QuantizationSpec`s.
-2. **`transform()`**: the graph-level passes in strict order (decompose, fold
-   quantize/dequantize, pad, layout, the backend's own rewrite). No fusion and
-   no tiling.
-3. **`compile()`**: `fuse_kernels` groups kernels and searches each one's
-   tiling, `bufferize_graph` builds each kernel as a loop nest, then the
-   backend's `Backend.emit` writes the output. Voyager's `emit` runs memory
-   planning, sync and `model.txt`; Trainium's writes NKI.
+2. **`transform()`** (Python): the graph passes in strict order (decompose, fold
+   quantize/dequantize, pad, the backend's own rewrite with its layouts). No
+   fusion and no tiling.
+3. **`compile()`** (Rust): `Backend.compile` imports the graph into the IR,
+   fusion groups it into kernels and asks the backend's planner for each one's
+   best tile and price, and bufferization writes the loop nests. Then Voyager
+   adds waits and addresses and writes `model.txt`; Trainium writes NKI.
 
 **Packages.** Each exposes its API from its `__init__.py`; import from the
 package, not the module inside it.
-- `quantization/`: PT2E flow, fake-quant ops, quantizers, `Program`.
+- `quantization/`: PT2E flow, fake-quant ops, quantizers.
 - `ops/`: the `quantized_ops` torch.library. Importing it registers the ops; the
   root `__init__.py` does that first.
-- `codegen/`: the shared lowering, by stage: `transform/`, `fusion/`, `tiling/`
-  (the backend-neutral tile search), `bufferize/` (the loop-nest builders), and
-  Voyager's `memory_planning.py`, `sync.py`, `emit.py`.
-- `backend/`: one folder per target. `hooks.py` holds `Backend`, a target's
-  hooks into `compile()`; `tiling/runtime_model.py` is the cost interface a
-  backend implements. `voyager/` and `trainium/` each hold their config,
-  planners, cost models and builders; `gpu/` lowers to GPU GEMMs.
-- `estimator/`: Voyager's latency and DRAM-traffic report.
+- `codegen/`: what all backends share, by stage: `transform/` (graph passes),
+  `ir/` (the IR and its interpreter), `fusion/`, `planning/` (the steps of a
+  planner that both backends take), `bufferize/` (the loop nests).
+- `backend/`: one folder per target, with its ops, layouts, planner, cost model
+  and output. `hooks.py` holds `Backend`, a target's hooks in Python; the Rust
+  ones are in `codegen/backend.rs`. Voyager's latency and DRAM report is in
+  `voyager/estimate/` and `voyager/report/`. `gpu/` lowers to GPU GEMMs and uses
+  neither `transform()` nor `compile()`.
 
-Each package's README explains its algorithms.
+READMEs explain the algorithms. The rules of fusion and of each planner are in
+their `RULES.md`: a rule that is not there does not exist, so change it there
+first, then the code.
 
 **Invariants:**
-- `tiling/` never imports `bufferize/`; shared queries live in `node_info.py`,
-  layout projections in `ops/layout.py`.
-- The `voyager` IR has three rules (read before touching `codegen/emit.py`):
-  storage is declared once and every use is a reference, so a slot `select` or
-  `subview` is not emitted; compute is destination-passing, so `voyager.insert`
-  is not emitted and its `dst` becomes the producer's destination; control logic
-  is emitted as `op: "cpu"`, and only a `while_loop`'s trip test is dropped.
-  Regenerate the bindings after editing the schema: `codegen/compile_protos.sh`.
+- `codegen/` never imports a backend; a backend's rules reach it through hooks.
+- `model.txt` has three rules (read before touching `backend/voyager/emit.rs`):
+  storage is declared once and every use is a reference, so an op that only
+  names something (`subview`, a view, `get_attr`) is not emitted; compute is
+  destination-passing, so an op names the buffer it writes; what the CPU does is
+  emitted as `op: "cpu"`, and a loop as a counted `for` loop. Regenerate the
+  bindings after editing the schema: `codegen/compile_protos.sh`.
 - Quantization specs are comma-separated strings parsed by `qspec.py`, e.g.
   `int8,qs=microscaling,bs=16,ax=-1,scale=fp8_e5m3`: the dtype first, then
   `key=value` (`qs` qscheme, `bs` block size, `ax` axis).
@@ -184,6 +186,10 @@ model or the estimator is the user's call.
 - **Lift a compiler limit, never refuse around it.** When a merge, a take or a
   plan fails because the compiler does not build something the hardware can do,
   the fix builds it. A refusal is right only for what the hardware cannot do.
+- **The toolchain only translates.** The compiler makes every decision (shapes,
+  offsets, data order, units), so each op in `model.txt` says exactly what the
+  hardware does. The C toolchain turns it into the hardware instruction, almost
+  one to one. This never costs performance.
 - **Backend rules stay in the backend.** A target's hardware fact (which ops
   must share a kernel, what a unit's store or fetch can do, which dtypes it
   decodes) lives in that target's backend. Shared code, such as fusion, only
@@ -267,9 +273,6 @@ flowchart TD
   (lines of code) and its effect on compile time next to its gain in latency or
   DRAM. When the cost is large for a small gain, the agent flags it to the user
   when the fix is done.
-- **Implementation choices are the agent's.** When every reasonable approach
-  leads to the same expected output, the choice is how to get there: the
-  implementer decides it without asking.
 - **Explore, then ask with the impact.** A question for the user names the
   reasonable options and, for each, what it does, which outputs it changes
   (`model.txt`, DRAM traffic, latency) and roughly how, on the affected entries.
@@ -277,12 +280,10 @@ flowchart TD
 
 ## Test design
 
-- **Pattern tests cover every regression and crash.** Each regression or crash
-  found in a model test has a pattern test that fails on the code that had it,
-  or is exempted with evidence the user approves. Several may share one test
-  when they come from the same pattern. Before proposing a test, look for the
-  pattern test that already covers the case; a model test that runs it does not
-  count.
+- **Tracked tests cover the compiler's rules:** common rules, easy-to-break
+  cases, performance-critical kernels and edge cases. Each states what it
+  expects, such as which ops share a kernel. A slip that was fixed once or a
+  shape that belongs to no rule gets no test.
 - **A test runs the whole compilation from model-level ops.** It starts from a
   PyTorch module or a plain callable and goes through quantize, `transform()`
   and `compile()`. Its body is model-level ops, close to the model's own code
@@ -319,10 +320,14 @@ seconds and isolates the problem from everything else in a model. Work on that
 small test until the problem is fully solved; no long run after an individual
 fix.
 
-The small test that reproduces a regression or crash becomes its tracked
-pattern test, unless an existing one already covers it. It must fail on the
-code before the fix and pass after it. All pattern tests pass before a full CI
-starts.
+**A cause is proven by changing it.** Call something the cause only after
+changing that one thing alone makes the problem go away on the small test. A log
+line, a refusal message or a plausible reading of the code is a lead, not a
+cause. Until it is proven, say "not traced yet" and what was checked.
+
+The small test that reproduces a bug fails on the code before the fix and
+passes after it. It becomes a tracked test only by the rule in "Test design".
+All tracked tests pass before a full CI starts.
 
 Work in rounds: fix agents fix every known bug on small reproducible tests;
 then the full CI, all tests and the benchmark run once, judged against the

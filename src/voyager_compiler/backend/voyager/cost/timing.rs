@@ -4,7 +4,7 @@
 //! for one run once more. The steps of a nest repeat, so each distinct step is built
 //! once, and a run of steps ends as soon as every clock advances by one amount.
 use super::traffic::{Load, Traffic};
-use super::waits::{waits_by_pass, Raised};
+use super::waits::waits_by_pass;
 use super::Work;
 use crate::backend::voyager::clock::{self, Ran, Sends, CLOCKS};
 use crate::backend::voyager::hardware::{
@@ -26,26 +26,26 @@ pub(super) const COUNTERS: usize = 5;
 const END: usize = CLOCKS;
 const ACCESSES: usize = END + 1;
 
-// The time of an access nothing has made yet. Adding cycles to it leaves
-// it far below every reachable time.
+/// The time of an access nothing has made yet. Adding cycles to it leaves
+/// it far below every reachable time.
 const NEVER: i64 = i64::MIN / 2;
 fn reachable(time: i64) -> bool {
     time > NEVER / 2
 }
 
-// One bit per buffer, set when its second slot is the current one.
+/// One bit per buffer, set when its second slot is the current one.
 pub(super) type Slots = u128;
 
-// The slot (or, before a step is known, the buffer) an access is in, the
-// counter it posts on, whether it writes.
+/// The slot (or, before a step is known, the buffer) an access is in, the
+/// counter it posts on, whether it writes.
 pub(super) type Touch = (usize, usize, bool);
 
-// The number of the last touch or the last write of a slot on a counter.
+/// The number of the last touch or the last write of a slot on a counter.
 fn last(slot: usize, write: bool, counter: usize) -> usize {
     (2 * slot + usize::from(write)) * COUNTERS + counter
 }
-// A write waits for all touches of its slot, a read for the writes. Copies on
-// one stream are already in order.
+/// A write waits for all touches of its slot, a read for the writes. Copies on
+/// one stream are already in order.
 fn awaited((slot, agent, write): Touch) -> impl Iterator<Item = usize> {
     let others = (0..COUNTERS).filter(move |&other| agent != other || agent >= MATRIX);
     others.map(move |other| last(slot, !write, other))
@@ -57,8 +57,8 @@ fn made((slot, agent, write): Touch) -> impl Iterator<Item = usize> {
     kinds.map(move |kind| last(slot, kind, agent))
 }
 
-// A touch with the places of the times it waits for and of those it sets. Only
-// an access that something makes and something else waits for has a time.
+/// A touch with the places of the times it waits for and of those it sets. Only
+/// an access that something makes and something else waits for has a time.
 #[derive(Clone, PartialEq)]
 struct Access {
     slot: usize,
@@ -137,7 +137,7 @@ struct Sent {
     waits: i64,
     accesses: Vec<Access>,
 }
-/// When the CPU began to send it, when what its product and its vector unit wait for is
+/// When the CPU began to send it, when what its matrix op and its vector unit wait for is
 /// there, and when it is done.
 const SENT_TIMES: usize = 4;
 
@@ -222,19 +222,19 @@ impl State {
         let (times, rest) = self.times.split_at_mut(layout.times);
         let (before, told) = rest.split_at_mut(layout.times);
         let cpu = times[clock::CPU];
-        for at in (clock::PRODUCT..CLOCKS).chain(layout.passes.iter().copied()) {
+        for at in (clock::MATRIX_OP..CLOCKS).chain(layout.passes.iter().copied()) {
             times[at] = before[at];
         }
         for (sent, told) in self.sent.iter().zip(told.chunks_exact_mut(SENT_TIMES)) {
-            let [start, product, vector, done] = told else {
+            let [start, matrix_op, vector, done] = told else {
                 unreachable!("a pass has so many times")
             };
             // The tiles of one that is done may be used again.
             if *done > cpu {
-                [*product, *vector] = ready(times, &sent.accesses);
+                [*matrix_op, *vector] = ready(times, &sent.accesses);
             }
             times[clock::CPU] = *start;
-            let ready = [*product, *vector];
+            let ready = [*matrix_op, *vector];
             *done = issue(times, &sent.price, sent.waits, &sent.accesses, ready).done;
         }
         times[clock::CPU] = cpu;
@@ -260,113 +260,6 @@ impl State {
             self.times.truncate(count);
         }
     }
-
-    /// By how much every time that moved since then did, if by one amount.
-    pub fn advance(&self, since: &Self) -> Option<i64> {
-        let gaps = self.times.iter().zip(&since.times);
-        let mut moved = gaps.map(|(now, old)| now - old).filter(|&gap| gap != 0);
-        let advance = moved.next().filter(|_| self.sent == since.sent)?;
-        moved.all(|gap| gap == advance).then_some(advance)
-    }
-
-    /// Moves on each time that moved since then.
-    pub fn skip(&mut self, since: &Self, cycles: i64) {
-        for (now, old) in self.times.iter_mut().zip(&since.times) {
-            *now += if now == old { 0 } else { cycles };
-        }
-    }
-}
-
-/// The clocks of a nest without a plan, which its price issues step by step. It
-/// is told twice: `start` parts the first time, which only notes the accesses
-/// that wait for each other, from the second, which times them.
-#[derive(Default)]
-pub(super) struct Clock {
-    buffers: usize,
-    latency: i64,
-    noted: Step,
-    /// Once they are noted.
-    layout: Option<Layout>,
-    raised: Raised,
-    pub state: State,
-}
-
-impl Clock {
-    pub fn new(buffers: usize, latency: i64) -> Self {
-        Self {
-            buffers,
-            latency,
-            raised: Raised::new(buffers),
-            ..Self::default()
-        }
-    }
-
-    /// `loops` tells whether the nest has a loop, where all stands ahead of each
-    /// pass.
-    pub fn start(&mut self, loops: bool) {
-        let layout = Layout::new(std::iter::once(&self.noted), self.buffers, self.latency);
-        self.state = State::new(&layout);
-        self.layout = Some(layout);
-        if loops {
-            self.raised.note(&on_buffers(&self.noted.touches));
-        }
-    }
-
-    pub fn end(&self) -> i64 {
-        self.state.times[END]
-    }
-
-    /// A copy into a slot, or out of it.
-    pub fn copy(&mut self, slot: usize, loads: bool, cycles: i64) {
-        let touch = (slot, if loads { LOAD } else { STORE }, loads);
-        match &self.layout {
-            Some(layout) => {
-                let access = access(touch, &layout.places);
-                self.state.copy(layout, &access, cycles, &mut |_, _, _| {});
-                self.raised.note(&on_buffers(&[touch]));
-            }
-            None => self
-                .noted
-                .push((Action::Copy { cycles, moves: 0 }, [touch])),
-        }
-    }
-
-    /// A pass that reads and writes these slots. What the array reads is waited
-    /// for on its own.
-    pub fn issue(&mut self, price: &Price, array: &[usize], read: &[usize], written: &[usize]) {
-        let (writer, reader) = match (price.engine, price.vector) {
-            (Engine::None, _) => (VEC, VEC),
-            (_, false) => (MATRIX, MATRIX),
-            (_, true) => (VEC, RIDING),
-        };
-        let touches = array.iter().map(|&slot| (slot, reader, false));
-        let touches = touches.chain(read.iter().map(|&slot| (slot, VEC, false)));
-        let touches = touches.chain(written.iter().map(|&slot| (slot, writer, true)));
-        match &self.layout {
-            Some(layout) => {
-                let touches: Vec<Touch> = touches.collect();
-                let accesses = touches.iter().map(|&touch| access(touch, &layout.places));
-                let accesses: Vec<_> = accesses.collect();
-                let touches = on_buffers(&touches);
-                let waits = self.raised.waits(&touches);
-                self.state
-                    .issue(layout, 0, price, waits, &accesses, &mut |_, _, _| {});
-                self.raised.note(&touches);
-            }
-            None => self.noted.push((Action::Issue { pass: 0 }, touches)),
-        }
-    }
-
-    pub fn is_noting(&self) -> bool {
-        self.layout.is_none()
-    }
-}
-
-/// Touches of slots, as those of their buffers.
-fn on_buffers(touches: &[Touch]) -> Vec<Touch> {
-    let touches = touches.iter();
-    let touches = touches.map(|&(slot, agent, write)| (slot / 2, agent, write));
-    touches.collect()
 }
 
 /// When a pass kept its units busy.
@@ -382,7 +275,7 @@ fn clock_of(times: &mut [i64]) -> &mut clock::Clock {
     times.first_chunk_mut().expect("the clock comes first")
 }
 
-/// When what the product and the vector unit of a pass wait for is there.
+/// When what the matrix op and the vector unit of a pass wait for is there.
 fn ready(times: &[i64], accesses: &[Access]) -> [i64; 2] {
     let mut ready = [NEVER; 2];
     for access in accesses {
@@ -406,9 +299,9 @@ fn issue(
     ready: [i64; 2],
 ) -> Ran {
     let sends = Sends::new(price, waits);
-    let [product, vector] = ready;
+    let [matrix_op, vector] = ready;
     let clock = clock_of(times);
-    let ran = clock::dispatch(clock, price, &sends, product, vector, |_, _, _| {});
+    let ran = clock::dispatch(clock, price, &sends, matrix_op, vector, |_, _, _| {});
     times[END] = times[END].max(ran.done);
     for access in accesses {
         access.set(times, ran.done);
@@ -418,7 +311,7 @@ fn issue(
 
 /// The buffers a pass touches: on which counter, and whether it writes.
 pub(super) fn touches(pass: &Pass, work: &Work) -> Vec<Touch> {
-    let product = pass.units.product.is_some();
+    let matrix_op = pass.units.matrix_op.is_some();
     let writer = if work.ends_on_matrix { MATRIX } else { VEC };
     let writes = pass.writes.iter().map(|write| write.into);
     let mut touched: Vec<_> = writes
@@ -430,7 +323,7 @@ pub(super) fn touches(pass: &Pass, work: &Work) -> Vec<Touch> {
         let Held::Tile(buffer, _) = read.held else {
             continue;
         };
-        let reader = match product && work.product_reads >> i & 1 == 1 {
+        let reader = match matrix_op && work.matrix_op_reads >> i & 1 == 1 {
             false => VEC,
             true if writer == VEC => RIDING,
             true => MATRIX,
@@ -451,7 +344,7 @@ const STEADY_PROBE: i64 = 4;
 const CARRIED_STEP_REPEATS: i64 = 8;
 const SHORT_RUNS: usize = 4;
 
-// What a step does, in program order.
+/// What a step does, in program order.
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     // The CPU waits for the tile, then issues the copy. `moves` tells apart two
@@ -462,7 +355,10 @@ enum Action {
     Issue { pass: PassId },
 }
 
-// Each action comes with the number of accesses it makes.
+/// How many steps a sweep has at least.
+const SWEEP_STEPS: usize = 8;
+
+/// Each action comes with the number of accesses it makes.
 #[derive(Clone, PartialEq)]
 struct Step<T = Touch> {
     actions: Vec<(Action, usize)>,
@@ -492,8 +388,8 @@ impl<T> Step<T> {
     }
 }
 
-// A sweep is a tree of runs. A node below the step count is a step, any
-// other one a list of (node, repeats).
+/// A sweep is a tree of runs. A node below the step count is a step, any
+/// other one a list of (node, repeats).
 type Node = usize;
 type Runs = Vec<(Node, i64)>;
 
@@ -509,8 +405,8 @@ pub struct Schedule {
     root: Node,
 }
 
-// A long loop repeats itself between its first and last indices. The table
-// holds two of these stretches and the tree repeats the second.
+/// A long loop repeats itself between its first and last indices. The table
+/// holds two of these stretches and the tree repeats the second.
 struct Span {
     /// The loop's position.
     position: usize,
@@ -521,7 +417,7 @@ struct Span {
 }
 
 impl Span {
-    // A stretch holds whole blocks of every input and whole slot turns.
+    /// A stretch holds whole blocks of every input and whole slot turns.
     fn new(position: usize, extent: i64, chunk: i64, whole: bool) -> Self {
         const EDGE: i64 = 3;
         let copies = (extent - 2 * EDGE) / chunk;
@@ -561,8 +457,8 @@ impl Span {
 }
 
 fn spans(plan: &Plan, traffic: &Traffic) -> Vec<Span> {
-    let mut whole = [false; MAX_RANK];
-    let mut chunks = [1; MAX_RANK];
+    let mut whole = [false; MAX_LOOPS];
+    let mut chunks = [1; MAX_LOOPS];
     for (position, chunk) in chunks.iter_mut().enumerate() {
         *chunk = traffic.turns_together(position);
     }
@@ -602,7 +498,34 @@ fn spans(plan: &Plan, traffic: &Traffic) -> Vec<Span> {
         .collect()
 }
 
-// The length of the shortest piece the items repeat.
+/// The steps of a sweep of the inner loops, which are the same whenever it finds the same
+/// outside.
+struct Sweep {
+    /// What it sees at its first step, what the step behind it sees, and the stores that
+    /// the step ahead of it has left.
+    from: Vec<i64>,
+    to: Vec<i64>,
+    left: Vec<(Action, [Touch; 1])>,
+    /// Where its steps start, and the stores it leaves itself.
+    start: usize,
+    leaves: Vec<(Action, [Touch; 1])>,
+}
+
+/// Goes to the next step of a table; false behind the last one.
+fn advance(table: &mut [usize], spans: &[Span], position: &mut Position) -> bool {
+    for (i, span) in table.iter_mut().zip(spans).rev() {
+        *i += 1;
+        if *i < span.table {
+            position[span.position] = span.coordinate(*i);
+            return true;
+        }
+        *i = 0;
+        position[span.position] = 0;
+    }
+    false
+}
+
+/// The length of the shortest piece the items repeat.
 fn period(items: &[Node]) -> usize {
     let mut failure = vec![0; items.len()];
     let mut k = 0;
@@ -623,7 +546,7 @@ fn encode(items: &[Node]) -> Runs {
         .collect()
 }
 
-// Equal lists of runs are one node.
+/// Equal lists of runs are one node.
 struct Tree {
     runs: Vec<Runs>,
     nodes: HashMap<Runs, Node>,
@@ -639,8 +562,8 @@ impl Tree {
         })
     }
 
-    // Cut one loop's children between the first and the last at the period
-    // they repeat with, for example two slots taking turns.
+    /// Cut one loop's children between the first and the last at the period
+    /// they repeat with, for example two slots taking turns.
     fn cut(&mut self, items: &[Node]) -> Node {
         let found = encode(items);
         if found.len() <= SHORT_RUNS {
@@ -701,7 +624,59 @@ impl Schedule {
         let mut step = Step::default();
         let mut pending = vec![];
         let mut finished = vec![];
-        loop {
+        // Sweeps of the loops behind the first, behind the second and so on.
+        let lengths = (1..spans.len()).map(|outer| {
+            let inside = spans[outer..].iter();
+            inside.map(|span| span.table).product::<usize>()
+        });
+        let lengths: Vec<_> = lengths
+            .take_while(|&length| length >= SWEEP_STEPS)
+            .collect();
+        let mut sweeps: Vec<Vec<Sweep>> = lengths.iter().map(|_| vec![]).collect();
+        // Notes what the sweeps that have come to their end leave.
+        let end = |sweeps: &mut [Vec<Sweep>], steps: usize, pending: &Vec<_>| {
+            for (own, length) in sweeps.iter_mut().zip(&lengths) {
+                let ended = own.last_mut().filter(|own| own.start + length == steps);
+                ended
+                    .into_iter()
+                    .for_each(|own| own.leaves.clone_from(pending));
+            }
+        };
+        'steps: loop {
+            for (level, length) in lengths.iter().enumerate() {
+                let outer = level + 1;
+                if table[outer..].iter().any(|&i| i != 0) {
+                    continue;
+                }
+                let inner = spans[outer].position;
+                let mut last = position;
+                for (place, own) in last.iter_mut().zip(plan.loops.iter()).skip(inner) {
+                    *place = own.steps - 1;
+                }
+                let from = traffic.seen(plan, &position, inner);
+                let to = plan
+                    .next(last)
+                    .map_or(vec![], |at| traffic.seen(plan, &at, inner));
+                let is_same =
+                    |other: &&Sweep| other.from == from && other.to == to && other.left == pending;
+                let Some(known) = sweeps[level].iter().find(is_same) else {
+                    sweeps[level].push(Sweep {
+                        from,
+                        to,
+                        left: pending.clone(),
+                        start: kinds.len(),
+                        leaves: vec![],
+                    });
+                    continue;
+                };
+                kinds.extend_from_within(known.start..known.start + length);
+                pending.clone_from(&known.leaves);
+                end(&mut sweeps[..level], kinds.len(), &pending);
+                if !advance(&mut table[..outer], &spans, &mut position) {
+                    break 'steps;
+                }
+                continue 'steps;
+            }
             step.actions.clear();
             step.touches.clear();
             let next = plan.next(position);
@@ -769,7 +744,7 @@ impl Schedule {
                 }
             }
             // A store that trails its pass goes out on the next step.
-            if plan.store_lag > 0 {
+            if plan.has_two_in_flight {
                 std::mem::swap(&mut pending, &mut finished);
             }
             finished.drain(..).for_each(|store| step.push(store));
@@ -781,17 +756,9 @@ impl Schedule {
                 steps.push(step.clone());
                 steps.len() - 1
             }));
-            if next.is_none() {
+            end(&mut sweeps, kinds.len(), &pending);
+            if !advance(&mut table, &spans, &mut position) {
                 break;
-            }
-            for (i, span) in table.iter_mut().zip(&spans).rev() {
-                *i += 1;
-                if *i < span.table {
-                    position[span.position] = span.coordinate(*i);
-                    break;
-                }
-                *i = 0;
-                position[span.position] = 0;
             }
         }
         let mut epilogue = Step::default();
@@ -854,9 +821,9 @@ fn placed(step: &Step, places: &[Option<usize>]) -> Step<Access> {
     }
 }
 
-// A traced walk records the windows of the steps it carries out. A proof
-// repeats steps only to look for a steady state. The rest of a run without
-// one is a single jump to the reference, whose windows it never sees.
+/// A traced walk records the windows of the steps it carries out. A proof
+/// repeats steps to look for a steady state, and the rest of a run that has none
+/// is only timed: both record no windows.
 #[derive(Clone, Copy, PartialEq)]
 enum Walk {
     Traced,
@@ -875,7 +842,7 @@ struct Left {
 impl Left {
     /// Of a pass, how often it still runs.
     fn passes(&mut self, units: Units, span: i64, times: i64) {
-        let unit = match units.product {
+        let unit = match units.matrix_op {
             Some(_) => &mut self.matrix,
             None => &mut self.vector,
         };
@@ -903,7 +870,7 @@ struct Timer<'a> {
 }
 
 impl Timer<'_> {
-    // None once the program is known to end after the limit.
+    /// None once the program is known to end after the limit.
     fn step(&mut self, step: &Step<Access>, walk: Walk) -> Option<()> {
         let Self {
             plan,
@@ -920,10 +887,10 @@ impl Timer<'_> {
                 return;
             };
             let units = plan.passes[pass].units;
-            let matrix = units.product.is_some();
+            let matrix = units.matrix_op.is_some();
             let [_, computes, end] = ran.vector;
             let vector = (computes, end);
-            let (start, end) = if matrix { ran.product.into() } else { vector };
+            let (start, end) = if matrix { ran.matrix_op.into() } else { vector };
             windows.push(Busy {
                 pass,
                 start,
@@ -964,7 +931,7 @@ impl Timer<'_> {
         // The DRAM moves the data of one copy at a time.
         let copied = times[clock::LOADS].max(times[clock::STORES]);
         let end = (copied + left.dma)
-            .max(times[clock::PRODUCT] + left.matrix)
+            .max(times[clock::MATRIX_OP] + left.matrix)
             .max(times[clock::VECTOR] + left.vector);
         times[END].max(end) <= self.limit
     }
@@ -1022,9 +989,9 @@ impl Timer<'_> {
         self.in_time().then_some(())
     }
 
-    // Every entry a repeat moves must move by one amount, and owe nothing
-    // to the entries it leaves alone. Each further repeat then moves the
-    // same entries by the same amount.
+    /// Every entry a repeat moves must move by one amount, and owe nothing
+    /// to the entries it leaves alone. Each further repeat then moves the
+    /// same entries by the same amount.
     fn steady(&mut self, node: Node, base: usize, before: Left, walk: Walk) -> Option<i64> {
         let mut advance = 0;
         let mut fixed = false;

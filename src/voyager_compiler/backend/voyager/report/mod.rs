@@ -168,6 +168,21 @@ pub struct Row {
     span: i64,
     read_bytes: i64,
     write_bytes: i64,
+    #[serde(skip)]
+    weight_bytes: i64,
+    #[serde(skip)]
+    activation_bytes: i64,
+    #[serde(skip)]
+    kv_bytes: i64,
+    #[serde(skip)]
+    cpu_cycles: i64,
+    /// The cycles in which a unit computes, in which data moves, and in which either does.
+    #[serde(skip)]
+    busy_compute: i64,
+    #[serde(skip)]
+    busy_dram: i64,
+    #[serde(skip)]
+    busy_any: i64,
     trip_count: usize,
     walked: usize,
     skipped: usize,
@@ -239,6 +254,19 @@ fn busy(mut spans: Vec<(i64, i64)>) -> i64 {
     }
     total
 }
+/// When the units compute, and when data moves.
+#[derive(Default)]
+struct Spans {
+    compute: Vec<(i64, i64)>,
+    dram: Vec<(i64, i64)>,
+}
+impl Spans {
+    /// The cycles in which a unit computes, in which data moves, and in which either does.
+    fn busy(self) -> [i64; 3] {
+        let any = [self.compute.clone(), self.dram.clone()].concat();
+        [self.compute, self.dram, any].map(busy)
+    }
+}
 #[derive(Default)]
 struct Aggregate {
     first: i64,
@@ -284,8 +312,7 @@ impl Table {
         let mut kernels: IndexMap<&str, Vec<usize>> = IndexMap::new();
         let mut skips: HashMap<&str, Vec<&Skip>> = HashMap::new();
         let mut loops = HashMap::new();
-        let mut compute = Vec::new();
-        let mut dram = Vec::new();
+        let mut spans: HashMap<&str, Spans> = HashMap::new();
         let mut multiplier = vec![1; state.events.len()];
         for (&i, l) in &state.loops {
             let name = w.nodes[&i].kernel.as_str();
@@ -296,11 +323,12 @@ impl Table {
         }
         let mut interval = |e: &Event, shift| {
             if e.end > e.start {
+                let own = spans.entry(&w.nodes[&(e.node as usize)].kernel);
                 let span = (e.start + shift, e.end + shift);
                 if e.lane == 4 {
-                    dram.push(span)
+                    own.or_default().dram.push(span)
                 } else if e.lane < 4 {
-                    compute.push(span)
+                    own.or_default().compute.push(span)
                 }
             }
         };
@@ -344,10 +372,12 @@ impl Table {
             }
         }
         summary.accelerator_latency = total - summary.cpu_latency;
-        summary.busy_compute = busy(compute.clone());
-        summary.busy_dram = busy(dram.clone());
-        compute.extend(dram);
-        summary.busy_any = busy(compute);
+        let of_all = |of: fn(&Spans) -> &Vec<(i64, i64)>| spans.values().flat_map(of).copied();
+        let all = Spans {
+            compute: of_all(|own| &own.compute).collect(),
+            dram: of_all(|own| &own.dram).collect(),
+        };
+        [summary.busy_compute, summary.busy_dram, summary.busy_any] = all.busy();
         if let Some(sim) = &w.dram {
             summary.background_pj = summary.dram_standby_pj
                 + sim.idle((total - summary.busy_dram).max(0) as f64 / w.hw.frequency);
@@ -367,7 +397,11 @@ impl Table {
                 start: i64::MAX,
                 ..Default::default()
             };
+            let own = spans.remove(kernel).unwrap_or_default();
+            [r.busy_compute, r.busy_dram, r.busy_any] = own.busy();
             let mut chosen = Vec::new();
+            // Of weights, activations and a KV cache.
+            let mut traffic = [0; 3];
             for &i in &records {
                 let e = &state.events[i];
                 r.start = r.start.min(e.start);
@@ -376,6 +410,12 @@ impl Table {
                     r.read_bytes += e.bytes
                 } else {
                     r.write_bytes += e.bytes
+                }
+                if e.category > 0 {
+                    traffic[e.category as usize - 1] += e.bytes
+                }
+                if e.kind == Kind::Cpu {
+                    r.cpu_cycles += (e.end - e.start) * multiplier[i]
                 }
                 if let Some(p) = e.price {
                     r.dram_energy_pj += p.energy;
@@ -401,6 +441,9 @@ impl Table {
                     r.end = r.end.max(s.start + s.shift * k);
                     r.read_bytes += s.delta.bytes[0] * k;
                     r.write_bytes += s.delta.bytes[1] * k;
+                    for (total, bytes) in traffic.iter_mut().zip(&s.delta.bytes[2..]) {
+                        *total += bytes * k
+                    }
                     r.dram_energy_pj += s.delta.energy * k as f64;
                     r.dram_requests += s.delta.requests * k;
                     r.dram_row_hits += s.delta.hits * k;
@@ -431,6 +474,7 @@ impl Table {
                 }
             }
             r.span = r.end - r.start;
+            [r.weight_bytes, r.activation_bytes, r.kv_bytes] = traffic;
             let occupied = busy(chosen.iter().map(|e| (e.start, e.end)).collect()) as f64;
             let mut counts = BTreeMap::new();
             let mut analytic = 0;

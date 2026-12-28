@@ -61,9 +61,7 @@ Nothing else is accepted. An op outside this list stops the compile by name.
 **`quantized_ops`**, what PyTorch has no op for: `linear_mx`, `matmul_mx`,
 `conv2d_mx`, `spmm_csr`, `sdpa_mx`, `quantize`, `dequantize`, `quantize_mx`,
 `quantize_mx_outlier`, `quantize_affine`, `vmap`. By the schemas they are registered
-with, but without `layout` and `out_dtype`: the types of the arguments and of the
-result say both. There are no copies of PyTorch's `linear`, `matmul`, `conv2d` and
-pools here: PyTorch's own are used for every layout.
+with, but without `out_dtype`: the type of the result says its dtype.
 
 **Destinations.** After bufferization every op writes into a buffer it is given;
 none makes one of its own. Two places name it:
@@ -81,26 +79,24 @@ none makes one of its own. Two places name it:
   schema says which) needs none: it moves nothing. Where the data must move,
   PyTorch's copying form does it: `aten.permute_copy.out`.
 
-**Layouts.** An op computes on the dims PyTorch gives it. How the data is stored
-is told by its operand, not by the op: an operand stored in another order is read
-through a view.
+**A backend's own matrix ops.** The GEMMs, convs and pools that an accelerator runs
+are ops of its backend, one for each unit, which read their operands in the one order
+that the unit reads. The backend gives a table of them (`Dialect`): the schema, and a
+letter for each dim of an operand. Two operands that share a letter share the dim.
 
-```
-%w = aten.permute(%w_ck, [1, 0]) : memref<512x256xfp8_e4m3, scratchpad, strides [1, 512]>
-```
+| Op of the Voyager backend | Input | Weight | Result |
+|---|---|---|---|
+| `voyager.matmul` | `rk` | `kn` | `rn` |
+| `voyager.matvec` | `rk` | `nk` | `rn` |
+| `voyager.conv2d` | `bhwk` | `hwkn` | `bhwn` |
 
-`%w_ck` is stored `[inputs, outputs]`; `%w` is the same memory seen as `[outputs,
-inputs]`, the order `aten.linear` reads. Nothing moves (MLIR: `memref.transpose`).
-Before bufferization the same `permute` stands in the kernel, on the tensor.
-
-Which orders a unit can read is a fact of the hardware and comes with the
-hardware configuration: `gemm_layout`, `gemv_layout`, `conv2d_layout`.
-
-| The order of the tile in the scratchpad | The planner |
-|---|---|
-| one the configuration has for that unit | reads it through the view |
-| another | has the load permute the data into one it has |
-| neither is possible | gives no plan, with the reason |
+- `k` is summed over, `r` are the rows and `n` the features. In `voyager.matmul` the
+  weight is `[inputs, features]`.
+- The stages ask for a dim by its letter, so none of them knows an order.
+- The backend's layout pass writes these ops before the import. PyTorch's own GEMMs,
+  convs and pools that are left run on the CPU.
+- An operand that lies otherwise goes through an `aten.permute`. That moves data: a
+  load does it, or a store, or the CPU.
 
 **Our ops**, each after an MLIR op:
 
@@ -167,6 +163,7 @@ Always on. A failure stops the compile and names the op and the rule.
 | | its own rule: a load goes from `dram` to `scratchpad`; `out` has the result's shape and dtype; what a dispatch yields fits its `outs`; what a loop yields fits what it carries |
 | | a view has the shape, strides and offset that its op gives of its operand; only a view gives a memref, any other op writes into its destination |
 | when the interpreter runs an op | what it gives has the shape its type says |
+| when the interpreter runs a dispatch | what it reads and what it writes lie apart, or are the same elements in the same order |
 | after every pass | FX's lint: values defined before use, unique names, right `users`; plus: no value used outside its region |
 | after bufferization | no `tensor` outside a dispatch |
 | after sync | every load, store and dispatch raises a counter |
@@ -184,8 +181,7 @@ func.func @model(%x: tensor<64x256xbf16>) -> tensor<64x1024xbf16> {
   %w = get_attr weight : tensor<256x1024xfp8_e4m3>
   %y = voyager.kernel {
     %c = quantized_ops.quantize(%x, %s0, qmap=%q0)         : tensor<64x256xfp8_e4m3>
-    %v = aten.permute(%w, [1, 0])                          : tensor<1024x256xfp8_e4m3>
-    %p = aten.linear(%c, %v)                               : tensor<64x1024xbf16>
+    %p = voyager.matmul(%c, %w)                            : tensor<64x1024xbf16>
     %r = quantized_ops.dequantize(%p, %s1, input_qmap=%q1) : tensor<64x1024xbf16>
     voyager.yield %r
   }
@@ -215,10 +211,9 @@ func.func @model(%x: memref<64x256xbf16, dram>) -> memref<64x1024xbf16, dram> {
         voyager.yield %c
       }
       %yi = voyager.subview(%yt, [%i, 0, 0], [1, 64, 512], [1, 1, 1], squeeze_dim=[0])
-      %vi = aten.permute(%wi, [1, 0])  : memref<512x256xfp8_e4m3, scratchpad, strides [1, 512], offset ?>
-      voyager.dispatch ins(%c = %ct, %b = %vi, %s = %s1, %q = %q1) outs(%yi)
+      voyager.dispatch ins(%c = %ct, %b = %wi, %s = %s1, %q = %q1) outs(%yi)
                        mapping={OX 64, OC 2 | IC 4, OC 4} {
-        %p = aten.linear(%c, %b)                              : tensor<64x512xbf16>
+        %p = voyager.matmul(%c, %b)                           : tensor<64x512xbf16>
         %r = quantized_ops.dequantize(%p, %s, input_qmap=%q)  : tensor<64x512xbf16>
         voyager.yield %r
       }
@@ -269,7 +264,8 @@ A compile writes these three texts to its output directory: `fused.txt`,
 
 The interpreter runs a module at any stage: Rust walks the loops and copies the
 tiles, PyTorch computes the ops. `--debug` uses it to compare the program with the
-model.
+model, kernel by kernel, each on the values that the model has there. What a
+kernel gives in an order that only the chip has is compared with its own ops.
 
 ## 9. Adding an op
 

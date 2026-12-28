@@ -8,26 +8,80 @@
 //! A search fills the same two plans again and again, the one it tries and
 //! the best so far. Lists of a tile's rank are held in place and the others
 //! keep their memory when a plan is emptied, so a tile allocates nothing.
-use crate::backend::voyager::hardware::{ceil, lcm};
-pub use crate::backend::voyager::program::{Dtype, OpId, Program, Reduction, ValueId};
-use crate::backend::voyager::refusal::Refusal;
-use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
-use std::convert::Infallible;
+use crate::codegen::ir::module::{OpId, ValueId};
+use crate::codegen::planning::refusal::Refusal;
+use std::cmp::{Ordering, Reverse};
 use std::fmt::{self, Debug, Formatter};
 use std::ops::{Deref, DerefMut};
 
-/// More dims or loops than any plan needs; a kernel with more is refused.
-pub const MAX_RANK: usize = 8;
+/// More loops than any plan needs; a kernel with more is refused.
+pub const MAX_LOOPS: usize = 8;
+/// The same for the dims of a tile: one for each loop, and one more for the rows
+/// that lie apart in a dim.
+pub const MAX_RANK: usize = MAX_LOOPS + 1;
 /// The most operands a pass's op has: those of a sparse block-scaled matmul.
 const MAX_OPERANDS: usize = 12;
 /// The most runs of the pipeline one pass has: those of a layer norm.
 const MAX_PHASES: usize = 4;
 
+pub fn ceil(n: i64, d: i64) -> i64 {
+    (n + d - 1) / d
+}
+pub fn gcd(mut a: i64, mut b: i64) -> i64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+pub fn lcm(a: i64, b: i64) -> i64 {
+    a / gcd(a, b) * b
+}
+
 pub type BufferId = usize;
 pub type PassId = usize;
 /// The index of each loop on one step, outermost first.
-pub type Position = [i64; MAX_RANK];
+pub type Position = [i64; MAX_LOOPS];
+
+/// A dtype's name and width. Held inline: a search compares and copies many.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Dtype {
+    name: [u8; Self::LONGEST],
+    length: u8,
+    pub bits: u8,
+}
+impl Dtype {
+    const LONGEST: usize = 30;
+
+    /// None for a name that is too long.
+    pub const fn new(name: &str, bits: u8) -> Option<Self> {
+        let (mut held, name) = ([0; Self::LONGEST], name.as_bytes());
+        if name.len() > held.len() {
+            return None;
+        }
+        let mut nth = 0;
+        while nth < name.len() {
+            held[nth] = name[nth];
+            nth += 1;
+        }
+        Some(Self {
+            name: held,
+            length: name.len() as u8,
+            bits,
+        })
+    }
+    /// Those that so many elements fill.
+    pub fn bytes(&self, elements: i64) -> i64 {
+        ceil(elements * i64::from(self.bits), 8)
+    }
+    pub fn name(&self) -> &str {
+        std::str::from_utf8(&self.name[..usize::from(self.length)]).unwrap_or_default()
+    }
+}
+impl Debug for Dtype {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.name(), self.bits)
+    }
+}
 
 /// A short list held in place.
 #[derive(Clone, Copy)]
@@ -44,7 +98,10 @@ pub type Order = Few<usize>;
 impl<T: Copy + Default, const N: usize> Few<T, N> {
     pub fn push(&mut self, item: T) -> Result<(), Refusal> {
         let slot = self.items.get_mut(self.length).ok_or_else(|| {
-            Refusal::unbuilt(format!("a plan with more than {N} of a kind is not built"))
+            let kind = std::any::type_name::<T>();
+            Refusal::unbuilt(format!(
+                "a plan with more than {N} of a kind ({kind}) is not built"
+            ))
         })?;
         *slot = item;
         self.length += 1;
@@ -90,26 +147,6 @@ impl<T: PartialEq, const N: usize> PartialEq for Few<T, N> {
         **self == **other
     }
 }
-impl<'a, 'py, const N: usize> FromPyObject<'a, 'py> for Few<i64, N> {
-    type Error = PyErr;
-    fn extract(x: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        Self::collect(x.extract::<Vec<i64>>()?)
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.reason))
-    }
-}
-
-impl<'py, T: Copy, const N: usize> IntoPyObject<'py> for Few<T, N>
-where
-    T: IntoPyObject<'py>,
-{
-    type Target = PyTuple;
-    type Output = Bound<'py, PyTuple>;
-    type Error = PyErr;
-    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
-        PyTuple::new(py, self.items[..self.length].iter().copied())
-    }
-}
-
 /// An item of a [`Recycled`] list, which is emptied for its next use.
 pub trait Reset {
     fn reset(&mut self);
@@ -164,22 +201,22 @@ impl<T> DerefMut for Recycled<T> {
 }
 
 /// One plan of a vector, matrix or sparse kernel. Its ids point into the
-/// kernel's rewritten program.
+/// module that was planned.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
     /// Elements per axis of the kernel's iteration space.
     pub tile: Dims,
     /// Outermost first.
-    pub loops: Few<Loop>,
+    pub loops: Few<Loop, MAX_LOOPS>,
     pub mapping: Option<Mapping>,
     pub buffers: Recycled<Buffer>,
     pub passes: Recycled<Pass>,
     /// The passes in the order they run.
     pub order: Vec<PassId>,
     pub sparse: Option<Sparse>,
-    /// How many steps a store trails the pass that made its tile: one in a
-    /// kernel with a product, whose passes overlap.
-    pub store_lag: i64,
+    /// Two tiles are in flight, not one: a store comes a step after the passes that made its
+    /// tile.
+    pub has_two_in_flight: bool,
     pub cost: Cost,
 }
 
@@ -199,7 +236,6 @@ pub struct Mapping {
     pub blocks: [[i64; 4]; 7],
     pub orders: [[i64; 4]; 7],
     pub arrays: [[i64; 4]; 7],
-    pub split_batch: bool,
 }
 
 /// A set of loops, by position. Their steps count as one index, the inner
@@ -225,26 +261,17 @@ impl Loops {
     }
     /// Those inside the loop at this position.
     fn inside(self, position: usize) -> Self {
-        Self(self.0 & !(u8::MAX >> (MAX_RANK - 1 - position)))
+        Self(self.0 & !(u8::MAX >> (MAX_LOOPS - 1 - position)))
     }
     /// Outermost first.
     pub fn iter(self) -> impl DoubleEndedIterator<Item = usize> {
-        (0..MAX_RANK).filter(move |&position| self.contains(position))
-    }
-}
-
-impl<'py> IntoPyObject<'py> for Loops {
-    type Target = PyTuple;
-    type Output = Bound<'py, PyTuple>;
-    type Error = PyErr;
-    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
-        PyTuple::new(py, self.iter().collect::<Vec<_>>())
+        (0..MAX_LOOPS).filter(move |&position| self.contains(position))
     }
 }
 
 /// One dim of a tile, and the blocks of the tensor it holds one after another:
 /// on index `i` of its loops, block `i / hold`, counted modulo `wrap`.
-#[derive(Clone, Copy, Debug, PartialEq, IntoPyObject)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dim {
     pub size: i64,
     pub loops: Loops,
@@ -279,7 +306,7 @@ pub type Tile = Few<Dim>;
 pub type Steps = Few<Condition>;
 
 /// A test of the index of some loops.
-#[derive(Clone, Copy, Debug, Default, PartialEq, IntoPyObject)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Condition {
     pub loops: Loops,
     pub test: Test,
@@ -297,20 +324,6 @@ impl Default for Test {
         Self::Starts(1)
     }
 }
-impl<'py> IntoPyObject<'py> for Test {
-    type Target = PyTuple;
-    type Output = Bound<'py, PyTuple>;
-    type Error = PyErr;
-    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
-        match self {
-            Self::Is(n) => ("==", n),
-            Self::Above(n) => (">", n),
-            Self::Below(n) => ("<", n),
-            Self::Starts(n) => ("starts", n),
-        }
-        .into_pyobject(py)
-    }
-}
 impl Test {
     pub fn holds(self, index: i64) -> bool {
         match self {
@@ -324,7 +337,7 @@ impl Test {
 
 /// A box of a tile or of a tensor: per dim, where it starts, how many elements
 /// it takes and how far apart they are.
-#[derive(Clone, Copy, Debug, Default, PartialEq, IntoPyObject)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Window {
     pub start: Few<Start>,
     pub count: Dims,
@@ -349,7 +362,7 @@ impl Window {
     }
 }
 /// `at`, moved by `by` for every step of a loop.
-#[derive(Clone, Copy, Debug, Default, PartialEq, IntoPyObject)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Start {
     pub at: i64,
     pub moves: Option<(usize, i64)>,
@@ -357,7 +370,7 @@ pub struct Start {
 
 /// How a copy moves data between a tensor in DRAM and a tile. Everything it
 /// lists by dim counts the dims of the tile it lands or stores.
-#[derive(Clone, Copy, Debug, Default, PartialEq, IntoPyObject)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Moves {
     /// The tensor's shape as the copy sees it, when that is another one.
     pub seen_as: Option<Dims>,
@@ -369,22 +382,37 @@ pub struct Moves {
     pub pad: Option<Pad>,
     /// The tile as the copy lands it, when the buffer holds it regrouped.
     pub landed: Option<Tile>,
-    /// Where a store's first block lies in the whole result.
+    /// Where the first block lies: of a store in the whole result, of a load in what
+    /// the copy takes.
     pub place: Option<Place>,
 }
 /// Elements in front of the tensor's own, how many of those there are, and
 /// what stands outside them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, IntoPyObject)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Pad {
     pub before: Dims,
     pub bounds: Dims,
     pub fill: f64,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, IntoPyObject)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Place {
-    /// Below zero for a result that starts inside its first block.
+    /// Below zero for a tensor that starts on a later step, or inside of one.
     pub start: Dims,
     pub whole: Dims,
+}
+
+/// How a tile lies on the partitions of a Trainium core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// The innermost dims, so many of them, lie along a partition. Those ahead count rows:
+    /// row `r` lies on partition `r % 128`, and a tile of `copies` all of them again and
+    /// again.
+    Rows { along: usize, copies: i64 },
+    /// Partition `p` has the `p`-th of so many equal parts of the elements.
+    Cut { parts: i64 },
+    /// In PSUM, where the rounds of a matrix op add up: in rows, each block of 128 by so
+    /// many columns in a bank.
+    Sums { along: usize, columns: i64 },
 }
 
 /// One copy between DRAM and a buffer.
@@ -393,13 +421,19 @@ pub struct DmaCopy {
     /// The kernel's input a load reads, or the result a store writes, by
     /// position.
     pub tensor: usize,
-    pub name: Name,
     pub moves: Moves,
     /// Its own tile, when that is not the buffer's.
     pub tile: Option<Tile>,
     /// The dtypes, computed as and stored as, of a cat's piece whose tile has
     /// others. The copy converts nothing.
     pub other_types: Option<(Dtype, Dtype)>,
+    /// Whether the last two dims of the tile are swapped on chip behind the load, which
+    /// lands in a staging tile with as many slots.
+    pub is_staged: bool,
+    /// How far apart in DRAM the elements of each dim of the tile it moves lie.
+    pub strides: Dims,
+    /// Of a store of a piece of a larger tensor, how many elements lie together there.
+    pub longest_run: Option<i64>,
     /// The steps the kernel's values ask for. `Plan::load_steps` and
     /// `store_steps` add those the loops ask for.
     pub on: Steps,
@@ -409,9 +443,123 @@ impl DmaCopy {
     pub fn tile<'a>(&'a self, buffer: &'a Buffer) -> &'a Tile {
         self.tile.as_ref().unwrap_or(&buffer.tile)
     }
+    /// A block of these sizes of the tile, or of the part of its buffer that it fills.
+    pub fn block(&self, buffer: &Buffer, part: Option<&Window>, sizes: &[i64]) -> Block {
+        let several = |sizes: &[i64]| -> Vec<usize> {
+            let dims = 0..sizes.len();
+            dims.filter(|&dim| sizes[dim] != 1).collect()
+        };
+        let behind = |sizes: &[i64], dim: usize| sizes[dim + 1..].iter().product::<i64>();
+        let landed = self.moves.landed.as_ref().filter(|_| part.is_none());
+        let held = landed.unwrap_or(&buffer.tile).iter().map(|dim| dim.size);
+        let held: Vec<i64> = held.collect();
+        let filled = part.map_or(sizes, |part| &part.count[..]);
+        let is_all = sizes.iter().product::<i64>() == buffer.elements();
+        let (own, dims) = (several(sizes), several(filled));
+        // The last step can have fewer elements.
+        let is_within = |(&own, &dim): (&usize, &usize)| sizes[own] <= filled[dim];
+        let is_alike = own.len() == dims.len() && own.iter().zip(&dims).all(is_within);
+        let apart = |dim: usize| behind(&held, dim) * part.map_or(1, |part| part.step[dim]);
+        let on_chip = |nth: usize| {
+            let inside = behind(sizes, own[nth]);
+            if is_all || filled.len() != held.len() {
+                return inside;
+            }
+            // Rows that a part does not fill, or that are padded, lie apart.
+            if is_alike {
+                return apart(dims[nth]);
+            }
+            // In another shape, a step goes along the dim of the tile that has as many
+            // elements inside.
+            let mut along = dims.iter().rev();
+            let along = along.find(|&&dim| inside < behind(filled, dim) * filled[dim]);
+            along.map_or(inside, |&dim| inside / behind(filled, dim) * apart(dim))
+        };
+        let dims = own.iter().enumerate();
+        let dims = dims.map(|(nth, &dim)| (sizes[dim], [self.strides[dim], on_chip(nth)]));
+        Block::new(dims, self.longest_run)
+    }
     /// The tile as the copy itself moves it.
     pub fn landed<'a>(&'a self, buffer: &'a Buffer) -> &'a Tile {
         self.moves.landed.as_ref().unwrap_or(self.tile(buffer))
+    }
+}
+
+/// The elements that a copy moves at once: how many there are of each dim, and how far apart
+/// they lie in DRAM and on chip.
+#[derive(Clone, Debug)]
+pub struct Block {
+    dims: Vec<(i64, [i64; 2])>,
+    /// Of a piece of a larger tensor, how many of them lie together in DRAM.
+    longest_run: Option<i64>,
+}
+
+/// What the DMA makes of a block: a request for each stretch that lies end to end on both
+/// sides.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cut {
+    /// Stretches of so many elements.
+    Stretches(i64),
+    /// Rows and columns change places: so many columns lie end to end in DRAM, and so many
+    /// rows on chip. `pitch` is how far one row starts from the next in DRAM, and one column
+    /// on chip.
+    Swap {
+        columns: i64,
+        rows: i64,
+        pitch: [i64; 2],
+    },
+}
+
+const IN_DRAM: usize = 0;
+const ON_CHIP: usize = 1;
+
+impl Block {
+    pub fn new(dims: impl IntoIterator<Item = (i64, [i64; 2])>, longest_run: Option<i64>) -> Self {
+        let dims = dims.into_iter().filter(|&(size, _)| size != 1);
+        Self {
+            dims: dims.collect(),
+            longest_run,
+        }
+    }
+    pub fn elements(&self) -> i64 {
+        self.dims.iter().map(|&(size, _)| size).product()
+    }
+    pub fn cut(&self) -> Cut {
+        let first = |side: usize| self.dims.iter().position(|(_, apart)| apart[side] == 1);
+        // Of a piece whose elements all lie apart none does.
+        let in_dram = first(IN_DRAM).filter(|_| self.longest_run != Some(1));
+        let on_chip = first(ON_CHIP);
+        let length = match in_dram {
+            Some(_) => self.end_to_end(IN_DRAM),
+            None => 1,
+        };
+        let length = self.longest_run.map_or(length, |run| length.min(run));
+        if let (Some(column), Some(row)) = (in_dram, on_chip) {
+            if column != row {
+                return Cut::Swap {
+                    columns: length,
+                    rows: self.end_to_end(ON_CHIP),
+                    pitch: [self.dims[row].1[IN_DRAM], self.dims[column].1[ON_CHIP]],
+                };
+            }
+        }
+        Cut::Stretches(if on_chip.is_some() { length } else { 1 })
+    }
+    /// How many elements lie end to end on one side, as long as they do on the other one too,
+    /// or at least as evenly.
+    fn end_to_end(&self, side: usize) -> i64 {
+        let mut dims = self.dims.clone();
+        // A dim that repeats the same elements stands outside of all.
+        dims.sort_by_key(|(_, apart)| (apart[side] == 0, apart[side]));
+        let (mut length, mut other) = (1, None);
+        for (size, apart) in dims {
+            let first = *other.get_or_insert(apart[1 - side]);
+            if apart[side] != length || apart[1 - side] != first * length {
+                break;
+            }
+            length *= size;
+        }
+        length
     }
 }
 
@@ -426,16 +574,21 @@ pub struct PartCopy {
 /// A tile on chip.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Buffer {
-    pub name: Name,
-    pub computed_as: Dtype,
     pub stored_as: Dtype,
     pub tile: Tile,
+    /// Of a tile that a pass goes past the end of: it lies end to end in a row of so
+    /// many elements.
+    pub row: Option<i64>,
     pub slots: i64,
     /// Buffers of one group share banks, in the order of the buffers. None in a
     /// build without banks.
     pub bank_group: Option<usize>,
-    /// The tile a running value alternates with.
-    pub twin_of: Option<BufferId>,
+    /// None in a backend whose tiles lie in one piece.
+    pub layout: Option<Layout>,
+    /// The tile it is written over. None in a backend with addresses.
+    pub over: Option<BufferId>,
+    /// What the elements are that no pass writes: they are set once, ahead of the first step.
+    pub border: Option<f64>,
     /// The copies of all of it.
     pub load: Option<DmaCopy>,
     pub store: Option<DmaCopy>,
@@ -443,13 +596,14 @@ pub struct Buffer {
 impl Default for Buffer {
     fn default() -> Self {
         Self {
-            name: Name::default(),
-            computed_as: Dtype::default(),
             stored_as: Dtype::default(),
             tile: Tile::default(),
+            row: None,
             slots: 1,
             bank_group: None,
-            twin_of: None,
+            layout: None,
+            over: None,
+            border: None,
             load: None,
             store: None,
         }
@@ -459,9 +613,12 @@ impl Reset for Buffer {
     fn reset(&mut self) {
         // Not the whole of it, which is mostly room for copies.
         self.tile.truncate(0);
+        self.row = None;
         self.slots = 1;
         self.bank_group = None;
-        self.twin_of = None;
+        self.layout = None;
+        self.over = None;
+        self.border = None;
         self.load = None;
         self.store = None;
     }
@@ -470,59 +627,9 @@ impl Buffer {
     pub fn elements(&self) -> i64 {
         self.tile.iter().map(|dim| dim.size).product()
     }
-}
-
-/// The name of a buffer or a copy, written out only for the plan that wins.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub struct Name {
-    pub stem: Stem,
-    pub suffix: Option<&'static str>,
-    /// Underscores behind a name that was taken without them.
-    pub marks: usize,
-}
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Stem {
-    Value(ValueId),
-    /// A second tile of an input, for this value.
-    For(ValueId, ValueId),
-    Word(&'static str),
-    Numbered(&'static str, usize),
-}
-impl Default for Stem {
-    fn default() -> Self {
-        Self::Word("")
-    }
-}
-impl Name {
-    /// This name, or the first free one with underscores behind it.
-    pub fn until(mut self, free: impl Fn(&Self) -> bool) -> Self {
-        while !free(&self) {
-            self.marks += 1;
-        }
-        self
-    }
-    /// Whether this is how the name is written.
-    pub fn is(&self, program: &Program, text: &str) -> bool {
-        let starts = match self.stem {
-            Stem::Value(v) | Stem::For(v, _) => text.starts_with(&*program.values[v].name),
-            Stem::Word(word) | Stem::Numbered(word, _) => text.starts_with(word),
-        };
-        starts && self.text(program) == text
-    }
-    pub fn text(&self, program: &Program) -> String {
-        let name = |v: ValueId| &*program.values[v].name;
-        let mut text = match self.stem {
-            Stem::Value(v) => name(v).to_owned(),
-            Stem::For(input, v) => format!("{}_{}", name(input), name(v)),
-            Stem::Word(word) => word.to_owned(),
-            Stem::Numbered(word, n) => format!("{word}{n}"),
-        };
-        if let Some(suffix) = self.suffix {
-            text.push('_');
-            text.push_str(suffix);
-        }
-        text.extend(std::iter::repeat_n('_', self.marks));
-        text
+    /// How many elements it has room for.
+    pub fn room(&self) -> i64 {
+        self.row.unwrap_or_else(|| self.elements())
     }
 }
 
@@ -568,13 +675,13 @@ impl Reset for Pass {
 /// The units a pass keeps busy; none is a pass the host runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Units {
-    pub product: Option<ProductUnit>,
-    /// The sparse unit, which corrects the array's product.
+    pub matrix_op: Option<MatrixOpUnit>,
+    /// The sparse unit, which corrects the array's result.
     pub sparse: bool,
     pub vector: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProductUnit {
+pub enum MatrixOpUnit {
     Array,
     MatrixVector,
 }
@@ -585,6 +692,33 @@ pub enum ProductUnit {
 pub struct Read {
     pub value: Option<ValueId>,
     pub held: Held,
+    pub padded: Option<Padded>,
+}
+/// How a pass takes whole vectors of rows that fill none: it goes on behind the end of
+/// each, whatever lies there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Padded {
+    /// The dims of the tile from this one on are a row.
+    pub from: usize,
+    /// What the pass sees: as many of each dim in front of it as it takes of the tile,
+    /// then the longer row, regrouped.
+    pub sizes: Dims,
+}
+impl Padded {
+    /// How many elements it takes of a row.
+    pub fn taken(&self) -> i64 {
+        self.sizes[self.from..].iter().product()
+    }
+}
+impl Read {
+    /// Of a buffer that holds no value of the program.
+    pub fn own(held: Held) -> Self {
+        Self {
+            value: None,
+            held,
+            padded: None,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Held {
@@ -598,6 +732,17 @@ pub struct Write {
     pub what: Operand,
     pub into: BufferId,
     pub part: Option<Window>,
+    pub padded: Option<Padded>,
+}
+impl Write {
+    pub fn new(what: Operand, into: BufferId, part: Option<Window>) -> Self {
+        Self {
+            what,
+            into,
+            part,
+            padded: None,
+        }
+    }
 }
 
 /// A value inside a pass.
@@ -628,6 +773,13 @@ pub struct PassOp {
     pub placed: Placed,
 }
 
+/// How a reduction joins two elements. A mean is a sum and a scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reduction {
+    Sum,
+    Max,
+}
+
 /// What an op of a pass computes on the tile.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TileOp {
@@ -649,6 +801,8 @@ pub enum TileOp {
         dims: Order,
         keep: bool,
     },
+    /// So many elements of each dim from some on.
+    Part(Window),
     Add,
     Multiply,
     Scale(f64),
@@ -672,8 +826,8 @@ impl TileOp {
 /// The part of the vector pipeline an op takes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Placed {
-    /// None: a view, an op of another unit, or one behind the reducer or the
-    /// accumulator, which computes on its few results.
+    /// None: a view, an op of another unit, or one that the reducer does behind
+    /// its fold.
     #[default]
     None,
     /// The transpose buffer behind the first fetch.
@@ -730,6 +884,8 @@ pub struct Sparse {
     pub blocks_per_tile: i64,
     /// The share of that room the entries are expected to fill.
     pub fill: f64,
+    /// The share of the whole matrix's elements that are entries.
+    pub outlier_rate: f64,
     pub data: BufferId,
     pub indices: BufferId,
     pub pointers: BufferId,
@@ -746,9 +902,18 @@ pub struct Cost {
     pub dram_bytes: i64,
 }
 
+impl Cost {
+    /// Which of two is better, the less: the one with the smaller sum of its traffic and its
+    /// cycles, each worth `bytes_a_cycle` (rule 5.1 of fusion). Of equal sums the faster.
+    pub fn compare(&self, other: &Self, bytes_a_cycle: f64) -> Ordering {
+        let sum = |cost: &Self| cost.cycles as f64 * bytes_a_cycle + cost.dram_bytes as f64;
+        let order = sum(self).total_cmp(&sum(other));
+        order.then(self.cycles.cmp(&other.cycles))
+    }
+}
+
 /// The time of one pass, as the estimator replays it.
-#[derive(Clone, Copy, Debug, PartialEq, FromPyObject, IntoPyObject)]
-#[pyo3(from_item_all)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Price {
     pub engine: Engine,
     pub vector: bool,
@@ -765,6 +930,8 @@ pub struct Price {
     pub resume: i64,
     /// The cycles of each run of the vector unit, for a pass that takes several.
     pub runs: Runs,
+    /// How many tiles it reads or writes at an address that changes with the step.
+    pub moving: i64,
 }
 impl Default for Price {
     /// A pass of one step that takes no time.
@@ -783,6 +950,7 @@ impl Default for Price {
             steps: 1,
             resume: 0,
             runs: Runs::default(),
+            moving: 0,
         }
     }
 }
@@ -791,10 +959,10 @@ impl Price {
     /// The units it has times for.
     pub fn units(&self) -> Units {
         Units {
-            product: match self.engine {
+            matrix_op: match self.engine {
                 Engine::None => None,
-                Engine::Array => Some(ProductUnit::Array),
-                Engine::MatrixVector => Some(ProductUnit::MatrixVector),
+                Engine::Array => Some(MatrixOpUnit::Array),
+                Engine::MatrixVector => Some(MatrixOpUnit::MatrixVector),
             },
             sparse: self.spmm,
             vector: self.vector,
@@ -802,7 +970,7 @@ impl Price {
     }
 }
 
-/// The unit whose lane a product takes in a schedule.
+/// The unit whose lane a matrix op takes in a schedule.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Engine {
     #[default]
@@ -819,28 +987,27 @@ impl Engine {
         }
     }
 }
-impl<'py> IntoPyObject<'py> for Engine {
-    type Target = PyString;
-    type Output = Bound<'py, PyString>;
-    type Error = Infallible;
-    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Infallible> {
-        self.name().into_pyobject(py)
-    }
-}
-impl<'a, 'py> FromPyObject<'a, 'py> for Engine {
-    type Error = PyErr;
-    fn extract(x: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        let name: String = x.extract()?;
-        [Self::None, Self::Array, Self::MatrixVector]
-            .into_iter()
-            .find(|engine| engine.name() == name)
-            .ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(format!("no engine is named {name}"))
-            })
-    }
-}
-
 impl Plan {
+    /// How many elements a tile has to have room for, where a pass goes past the end of
+    /// its last row; None where it does not.
+    pub fn room_past(&self, id: BufferId, part: Option<&Window>, padded: &Padded) -> Option<i64> {
+        let buffer = &self.buffers[id];
+        // Where the first row starts in its dims, at most.
+        let (mut first, mut row) = (0, 1);
+        for (nth, dim) in buffer.tile.iter().enumerate().skip(padded.from).rev() {
+            let start = part.map(|part| part.start[nth]).unwrap_or_default();
+            let moved = |(at, by): (usize, i64)| (self.loops[at].steps - 1) * by;
+            first += (start.at + start.moves.map_or(0, moved)) * row;
+            row *= dim.size;
+        }
+        let taken = padded.taken();
+        let last = if padded.from == 0 {
+            taken
+        } else {
+            buffer.elements()
+        };
+        (first + taken > row).then_some(first + last)
+    }
     pub fn clear(&mut self) {
         self.tile = Dims::default();
         self.loops = Few::default();
@@ -849,7 +1016,7 @@ impl Plan {
         self.passes.clear();
         self.order.clear();
         self.sparse = None;
-        self.store_lag = 0;
+        self.has_two_in_flight = false;
         self.cost = Cost::default();
     }
 
@@ -937,12 +1104,58 @@ impl Plan {
     /// How many blocks ahead of its pass an input is loaded: one slot holds
     /// the block in use, and one more the block of a pass still running.
     pub fn loads_ahead(&self, buffer: &Buffer) -> i64 {
-        (buffer.slots - 1 - self.store_lag).max(0)
+        (buffer.slots - 1 - i64::from(self.has_two_in_flight)).max(0)
+    }
+
+    /// Whether the loads of a buffer are those of the step behind it.
+    pub fn is_loaded_ahead(&self, buffer: BufferId) -> bool {
+        let own = &self.buffers[buffer];
+        self.loads_ahead(own) > 0 && own.tile.iter().any(|dim| self.blocks(dim) > 1)
+    }
+
+    /// Where a step issues the load of a buffer among all: first what it loads for
+    /// itself, then what the first step finds loaded, each as the passes need them. For
+    /// one pass the tiles with two slots come first, since a load into the only slot waits
+    /// until the step before has read it. Then come the operands of its matrix op ahead of
+    /// what the stages behind it read, the largest first.
+    pub fn load_rank(&self, buffer: BufferId) -> (bool, usize, bool, bool, Reverse<i64>) {
+        let own = &self.buffers[buffer];
+        let is_once = own.tile.iter().all(|dim| self.blocks(dim) == 1);
+        let mut reads = self.order.iter().enumerate().filter_map(|(nth, &id)| {
+            let pass = &self.passes[id];
+            let is_own = |read: &Read| matches!(read.held, Held::Tile(tile, _) if tile == buffer);
+            let read = pass.reads.iter().position(is_own)?;
+            let mut ops = pass
+                .ops
+                .iter()
+                .filter(|op| matches!(op.placed, Placed::Stage { fetch: Some(_) }));
+            let is_beside = |op: &PassOp| op.operands.contains(&Operand::Read(read as u8));
+            Some((nth, pass.units.matrix_op.is_some() && ops.any(is_beside)))
+        });
+        let (needed, is_beside) = reads.next().unwrap_or((self.order.len(), false));
+        (
+            is_once || self.loads_ahead(own) > 0,
+            needed,
+            own.slots == 1,
+            is_beside,
+            Reverse(own.stored_as.bytes(own.elements())),
+        )
+    }
+
+    /// The place in the order of the last pass that writes a buffer; the first
+    /// one for a buffer that a load fills.
+    pub fn made_at(&self, buffer: BufferId) -> usize {
+        let writes = |&id: &PassId| {
+            let mut writes = self.passes[id].writes.iter();
+            writes.any(|write| write.into == buffer)
+        };
+        self.order.iter().rposition(writes).unwrap_or(0)
     }
 
     /// Puts the buffers in the order the passes first name them: what a pass
-    /// reads, writes, then its scratch tables. A buffer none names is dropped.
-    pub fn number_buffers(&mut self) {
+    /// reads, writes, then its scratch tables. A buffer none names is dropped. Gives where
+    /// each one went.
+    pub fn number_buffers(&mut self) -> Vec<Option<BufferId>> {
         let mut places: Vec<Option<BufferId>> = vec![None; self.buffers.len()];
         let mut count = 0;
         for &id in &self.order {
@@ -965,9 +1178,6 @@ impl Plan {
                 });
             }
         }
-        for buffer in self.buffers.iter_mut() {
-            buffer.twin_of = buffer.twin_of.and_then(|twin| places[twin]);
-        }
         if let Some(sparse) = &mut self.sparse {
             let arrays = [
                 &mut sparse.data,
@@ -979,6 +1189,7 @@ impl Plan {
                 *buffer = places[*buffer].unwrap_or(*buffer);
             }
         }
+        let went = places.clone();
         for at in 0..places.len() {
             while let Some(place) = places[at].filter(|&place| place != at) {
                 self.buffers.swap(at, place);
@@ -986,6 +1197,7 @@ impl Plan {
             }
         }
         self.buffers.truncate(count);
+        went
     }
 
     /// After how many steps of a loop, all others standing still, a tile
@@ -1021,7 +1233,9 @@ impl Plan {
         let mut blocks = 1;
         for (position, l) in self.loops.iter().enumerate().rev() {
             // On a single step of a loop the tile stays on one block.
-            if self.times_of(Loops::one(position), &load.on) == 1 {
+            let is_single =
+                |on: &Condition| matches!(on.test, Test::Is(_)) && on.loops.contains(position);
+            if load.on.iter().any(is_single) || self.times_of(Loops::one(position), &load.on) == 1 {
                 continue;
             }
             let advance = self.advance(&buffer.tile, position);
@@ -1095,6 +1309,33 @@ pub enum Part {
 }
 
 impl Part {
+    pub const ALL: [Self; 24] = [
+        Self::Query,
+        Self::Key,
+        Self::Value,
+        Self::QueryScale,
+        Self::KeyScale,
+        Self::ValueScale,
+        Self::Mask,
+        Self::Output,
+        Self::RunningMax,
+        Self::RunningSum,
+        Self::Context,
+        Self::Scores,
+        Self::Probabilities,
+        Self::ProbabilityScale,
+        Self::RowTemporary,
+        Self::Alpha,
+        Self::ResidualQuery,
+        Self::ResidualKey,
+        Self::ResidualValue,
+        Self::ResidualMask,
+        Self::ResidualScores,
+        Self::ResidualProbabilities,
+        Self::ResidualContext,
+        Self::ResidualMax,
+    ];
+
     /// Its name in the loop nest.
     pub fn name(self) -> &'static str {
         match self {

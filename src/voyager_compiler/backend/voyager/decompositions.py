@@ -37,36 +37,32 @@ loses ``b`` beside a much larger ``a``, and a ``-inf`` ``a`` gives NaN.
 
 Beside the table, ``rewrite_for_vector_unit`` (Voyager's own rewrite of
 the graph) splits a softmax or norm whose row no tile holds into ops whose
-reductions split across tiles, gives a layer norm without a weight a
-weight of ones, which the toolchain reads, and has an op read a broadcast
-operand no fetch repeats stored repeated to whole vectors.
+reductions split across tiles, and gives a layer norm without a weight a
+weight of ones, which the toolchain reads.
 """
 
 import functools
 import math
-from dataclasses import dataclass
 
 import torch
 
-from voyager_compiler._native import stored_repeat
 from voyager_compiler.codegen.node_info import (
+    MATRIX_OPS,
     is_elementwise_node,
     is_view,
-    is_window,
     node_dtype_bits,
 )
-from voyager_compiler.codegen.tiling import build_tiler, search_tiling
-from voyager_compiler.codegen.transform import (
+from voyager_compiler.backend.hooks import HOST_UNIT
+from voyager_compiler.codegen import (
     decompose_unsupported_ops,
     pad_reduction_rows,
     pad_rms_norm_row,
     pad_softmax_lanes,
 )
 from voyager_compiler.export_utils import create_getattr_from_value
-from voyager_compiler.ops import is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value, propagate_shape
 
-from .adapter import VECTOR_UNIT, unit_of
+from .single_ops import VECTOR_UNIT, unit_of, waits_for_stores_alone
 
 aten = torch.ops.aten
 
@@ -493,6 +489,11 @@ _QUANTIZES = (
 # The reductions the vector unit folds a row with, which a softmax or norm
 # is split into; one no tile holds is cut into pieces of its dim.
 _REDUCTIONS = (aten.sum.dim_IntList, aten.mean.dim, aten.amax.default)
+# Those that fold every dim, and the same with the dims told.
+_FULL_REDUCTIONS = {
+    aten.sum.default: aten.sum.dim_IntList,
+    aten.mean.default: aten.mean.dim,
+}
 
 
 def _over_last_dim(row_op):
@@ -524,21 +525,18 @@ def _view_as_folded(model, reduction):
     model.graph.erase_node(reduction)
 
 
-def _waits_for_stores(node, found):
-    """Whether each step of softmax ``node``, tiled as ``found``, waits until
-    the row before it is stored.
+def _is_stored_as_it_is(node):
+    """Whether ``node`` is a softmax whose result is not quantized behind it.
 
-    A softmax holds the tile it writes for all of its launches, so it does
-    when the scratchpad has room for one tile of the result alone; split into
-    sweeps, only the last one waits. A tile of several rows would be a smaller
-    one instead, and a quantize behind the softmax leaves a smaller result.
+    Such a softmax holds the tile it writes for all of its launches, so each
+    step waits for the store of the one before when the scratchpad has room
+    for one tile of the result alone; split into sweeps, only the last one
+    waits. A tile of several rows would be a smaller one instead, and a
+    quantize behind the softmax leaves a smaller result.
     """
-    if node.target not in _SOFTMAXES or math.prod(found.grid) == 1:
+    if node.target not in _SOFTMAXES:
         return False
-    (result,) = found.passes[-1].out_specs
-    one_row = math.prod(result.tile_sizes[:-1]) == 1
-    quantized = all(user.target in _QUANTIZES for user in node.users)
-    return one_row and found.placement.slots[result.name] == 1 and not quantized
+    return not all(user.target in _QUANTIZES for user in node.users)
 
 
 def _readers_through(value, passes):
@@ -579,9 +577,8 @@ def _is_read_in_pieces(node, config):
         # Its results are the scales and the codes.
         for codes in [user for user in quantize.users if user.args[1] == 1]:
             fits = beside * node_dtype_bits(codes) / 8 <= config.scratchpad_size
-            if not fits and any(
-                map(is_gemm_op, _readers_through(codes, _moves))
-            ):
+            readers = _readers_through(codes, _moves)
+            if not fits and any(op.target in MATRIX_OPS for op in readers):
                 return True
     return False
 
@@ -602,12 +599,11 @@ def split_unfoldable_row_reductions(model, config, ones_weights):
     in the scratchpad, each folding the row in one reduce pass
     (``toolchain/Softmax.h``, ``LayerNorm.h``, ``RMSNorm.h``).  A softmax
     whose steps would wait for each other's stores is split too
-    (``_waits_for_stores``), and one that a GEMM reads in pieces of its row
-    (``_is_read_in_pieces``).  The tile
-    search of the op as a kernel of its own decides whether a row fits: a
-    row the scratchpad cannot hold, or one over the vectors a reduce pass
-    folds (``Planner.regions``, from the build's ``reduce_count`` and
-    ``reducer_lanes``), has no tiling.  Such an op is rewritten into its
+    (``_is_stored_as_it_is``), and one that a GEMM reads in pieces of its row
+    (``_is_read_in_pieces``).  The planner decides whether a row fits, with
+    the op as a kernel of its own: a row the scratchpad cannot hold, or one
+    over the vectors a reduce pass folds, has no plan.  Such an op is
+    rewritten into its
     reductions (a softmax's maximum and sum of exponentials, a layer norm's
     mean and variance, an RMS norm's mean square), which the search splits
     across tiles, and the elementwise map that normalizes.  Each softmax's
@@ -634,8 +630,14 @@ def split_unfoldable_row_reductions(model, config, ones_weights):
     def on_vector_unit(node):
         return unit_of(node, config).unit == VECTOR_UNIT
 
+    def on_unit(node):
+        return unit_of(node, config).unit != HOST_UNIT
+
     for module in _graph_modules(model):
         for node in list(module.graph.nodes):
+            if node.target in _FULL_REDUCTIONS and len(node.args[0].shape) > 0:
+                node.target = _FULL_REDUCTIONS[node.target]
+                node.args = (node.args[0], [*range(len(node.args[0].shape))])
             if node.target in _SOFTMAXES and _over_last_dim(node):
                 if on_vector_unit(node):
                     pad_softmax_lanes(module, node, config.vector_lanes)
@@ -650,7 +652,6 @@ def split_unfoldable_row_reductions(model, config, ones_weights):
     sweeps[aten.rms_norm.default] = _rms_norm_sweeps
     pieces = functools.partial(_reduction_pieces, lanes=config.vector_lanes)
     sweeps.update(dict.fromkeys(_REDUCTIONS, pieces))
-    tiler = build_tiler(config)
     judged = set()
 
     def unfoldable(node):
@@ -666,16 +667,16 @@ def split_unfoldable_row_reductions(model, config, ones_weights):
                 node,
                 config.vector_lanes,
                 config.reducer_lanes,
-                on_vector_unit,
+                on_unit,
             )
         elif node.target is aten.rms_norm.default:
-            pad_rms_norm_row(module, node, config.reducer_lanes, on_vector_unit)
+            pad_rms_norm_row(module, node, config.reducer_lanes, on_unit)
         if not _over_last_dim(node):
             return True
-        found = search_tiling(node, tiler)
+        waits = waits_for_stores_alone(node, config)
         return (
-            found is None
-            or _waits_for_stores(node, found)
+            waits is None
+            or (waits and _is_stored_as_it_is(node))
             or _is_read_in_pieces(node, config)
         )
 
@@ -689,6 +690,7 @@ def split_unfoldable_row_reductions(model, config, ones_weights):
         if not weight.users:
             model.graph.erase_node(weight)
             delattr(model, weight.target)
+    model.recompile()
 
 
 def supply_layer_norm_weights(model):
@@ -732,7 +734,7 @@ _SPMM_CSR = torch.ops.quantized_ops.spmm_csr.default
 def refuse_lone_spmm(model):
     """Refuse an ``spmm_csr`` no GEMM took in as its CSR operands
     (``fold_spmm_into_gemms``): the SpMM unit runs only beside the systolic
-    array's GEMM, adding its product into the GEMM's sums
+    array's GEMM, adding its result into the GEMM's sums
     (``map_matrix_operation``, ``toolchain/MatrixOps.h``).
 
     Raises:
@@ -746,303 +748,14 @@ def refuse_lone_spmm(model):
         )
 
 
-# The ops whose tensor operand a vector fetch reads beside the stream,
-# with broadcasting.
-_SIDE_BROADCAST_OPS = (
-    aten.add.Tensor,
-    aten.sub.Tensor,
-    aten.mul.Tensor,
-    aten.div.Tensor,
-)
-
-
-def store_short_row_repeats(model, config):
-    """Have each vector op read a broadcast operand a fetch cannot repeat
-    stored repeated to whole vectors (``stored_repeat``).
-
-    A fetch repeats whole vectors of consecutive elements, so an
-    operand broadcast across a dim with a run of moving elements inside it
-    that is not whole vectors is read wrong.  The op then reads the
-    operand through an ``expand`` to the copies that make the run whole
-    vectors, the op's operands and result viewed with the dim split: for
-    ``x [4, 32] * s [32]`` over 64 lanes, ``x`` viewed ``[2, 2, 32]`` times
-    ``s`` expanded to ``[1, 2, 32]``, viewed back to ``[4, 32]``.  The
-    expand repeats a short run itself, so it is stored before the kernel
-    that reads it and priced as a copy.
-
-    Args:
-        model: The graph module, rewritten in place.
-        config: The ``AcceleratorConfig``; a vector holds its
-            ``vector_lanes`` elements.
-    """
-    graph = model.graph
-    # One stored repeat per source and shape, read by every op needing it.
-    repeats = {}
-    for node in list(graph.nodes):
-        if node.target not in _SIDE_BROADCAST_OPS:
-            continue
-        if unit_of(node, config).unit != VECTOR_UNIT:
-            continue
-        shape = tuple(node.value.shape)
-        for operand in node.args[:2]:
-            if not isinstance(operand, torch.fx.Node):
-                continue
-            source = operand
-            if source.target is aten.expand.default:
-                source = source.args[0]
-            value = getattr(source, "value", None)
-            if not isinstance(value, torch.Tensor) or value.numel() == 1:
-                continue
-            plan = stored_repeat(tuple(value.shape), shape, config.vector_lanes)
-            if plan is not None:
-                _read_stored_repeat(model, node, operand, source, plan, repeats)
-                break
-    graph.lint()
-    model.recompile()
-
-
-@dataclass(frozen=True)
-class StoredRepeatRead:
-    """How an op reads a stored repeat (``store_short_row_repeats``), kept
-    in its ``meta["stored_repeat"]`` so a kernel can read the broadcast
-    again (``read_repeats_on_padded_rows``).
-
-    Attributes:
-        position: The argument that is the stored repeat.
-        stored: The stored repeat's shape with the split dims, unfolded.
-        viewed: The broadcast operand's shape in those dims: a dim where it
-            is smaller than ``stored`` holds the stored copies.
-        operand: The broadcast operand's shape, aligned to ``shape``'s rank.
-        shape: The op's result before the split.
-    """
-
-    position: int
-    stored: tuple
-    viewed: tuple
-    operand: tuple
-    shape: tuple
-
-
-def read_repeats_on_padded_rows(group):
-    """Have each op of the fused ``group`` that reads a stored repeat
-    (``StoredRepeatRead``) beside an operand regrouped from a window of a
-    value the group computes read its operands as traced instead: the
-    window and the stored repeat's first copy, broadcast.  Regrouping a
-    window of another buffer is not built (``PassPlanner.
-    _read_views_in_place``); a pass reads such a window in rows padded to
-    whole vectors, where a fetch repeats the broadcast operand's padded
-    row as a whole vector (``plan.vector._pad_rows``), so the plain
-    broadcast is read right.  The stored repeat is still read, its first
-    copy only.  Voyager's ``NormalizationConfig.restate``.
-
-    Args:
-        group: The group's ``GraphModule``, rewritten in place.
-    """
-    graph = group.graph
-    changed = False
-    for node in list(graph.nodes):
-        read = node.meta.get("stored_repeat")
-        if read is None:
-            continue
-        regrouped = {
-            index: argument
-            for index, argument in enumerate(node.args)
-            if index != read.position and isinstance(argument, torch.fx.Node)
-        }
-        if not all(
-            argument.target is aten.reshape.default
-            for argument in regrouped.values()
-        ) or not any(
-            is_window(argument.args[0])
-            and argument.args[0].args[0].op != "placeholder"
-            for argument in regrouped.values()
-        ):
-            continue
-        repeat = node.args[read.position]
-        run = _first_copy_run(read, tuple(repeat.shape))
-        if run is None:
-            continue
-
-        def made(target, args):
-            new = graph.call_function(target, args)
-            new.meta["dtype"] = node.meta.get("dtype")
-            propagate_shape(new, group)
-            return new
-
-        with graph.inserting_before(node):
-            source = _repeated_in_group(repeat)
-            if source is None:
-                # The first copy, a slice of the input its load takes.
-                source = made(aten.slice.Tensor, (repeat, -1, 0, run))
-            copy = made(aten.reshape.default, (source, list(read.operand)))
-            args = list(node.args)
-            args[read.position] = copy
-            for index, argument in regrouped.items():
-                args[index] = argument.args[0]
-            plain = made(node.target, tuple(args))
-            viewed = made(aten.reshape.default, (plain, list(node.shape)))
-        node.replace_all_uses_with(viewed)
-        graph.erase_node(node)
-        for argument in regrouped.values():
-            if not argument.users:
-                graph.erase_node(argument)
-        changed = True
-    if changed:
-        graph.eliminate_dead_code()
-        graph.lint()
-        group.recompile()
-
-
-def _repeated_in_group(repeat):
-    """The value the stored repeat ``repeat`` repeats, when the group
-    computes the repeat from it through views and one ``expand``
-    (``_read_stored_repeat``); ``None`` otherwise."""
-    node, expands = repeat, 0
-    while is_view(node) or node.target is aten.expand.default:
-        expands += node.target is aten.expand.default
-        node = node.args[0]
-    return node if expands == 1 else None
-
-
-def _first_copy_run(read, repeat_shape):
-    """How many elements from the start of the stored repeat of ``read``
-    (``StoredRepeatRead``), stored as ``repeat_shape``, hold its first
-    copy along its last dim: the copies along one dim, every dim outside
-    it of one element, so the first copy is the run that starts the stored
-    repeat.  ``None`` for another layout."""
-    copied = [
-        dim
-        for dim, (kept, stored) in enumerate(zip(read.viewed, read.stored))
-        if kept != stored
-    ]
-    if (
-        len(copied) != 1
-        or math.prod(read.stored[: copied[0]]) != 1
-        or math.prod(repeat_shape[:-1]) != 1
-    ):
-        return None
-    return math.prod(read.stored[copied[0] + 1 :])
-
-
-def _regrouped_from(node):
-    """The value ``node`` regroups through views alone (``is_view``), which
-    keep its elements in row-major order: two nodes of one shape that
-    regroup one value hold the same elements."""
-    while isinstance(node, torch.fx.Node) and is_view(node):
-        node = node.args[0]
-    return node
-
-
-def _read_stored_repeat(model, node, operand, source, plan, repeats):
-    """Have ``node`` read ``operand``, a broadcast of ``source``, through
-    the stored repeat ``plan`` (``stored_repeat``): it computes on
-    the split dims, and its readers read it viewed back.  ``repeats`` holds
-    the stored repeats made so far by the value the source regroups
-    (``_regrouped_from``) and shape: an op reading one already made reads
-    it, so the repeat is stored once and its readers share it."""
-    graph = model.graph
-    split, viewed, stored, copied = plan
-    shape = list(node.value.shape)
-
-    def make(target, args, like):
-        made = graph.call_function(target, args)
-        propagate_shape(made, model)
-        made.meta["dtype"] = like.meta.get("dtype")
-        return made
-
-    def in_split(value_shape):
-        # The value's dims in the split dims: a split dim of one element
-        # stays one element in both its parts.
-        aligned = [1] * (len(shape) - len(value_shape)) + list(value_shape)
-        sizes, position = [], 0
-        for size, full in zip(aligned, shape):
-            parts = []
-            product = 1
-            while product < full or not parts:
-                parts.append(split[position])
-                product *= split[position]
-                position += 1
-            sizes += parts if size == full else [1] * len(parts)
-        return sizes
-
-    tensors = [
-        argument
-        for argument in node.args
-        if argument is not operand
-        and isinstance(getattr(argument, "value", None), torch.Tensor)
-    ]
-    shapes = [in_split(tuple(t.value.shape)) for t in tensors] + [stored]
-    # A split adds a dim; the stored run and what reads it beside it then
-    # fold into one dim when every operand is whole or one element along
-    # all of them, so the op has no more dims than it had.
-    folds = len(split) > len(shape) and all(
-        all(d == 1 for d in s[copied:]) or s[copied:] == split[copied:]
-        for s in shapes
-    )
-
-    def fold(sizes):
-        if not folds:
-            return sizes
-        return sizes[:copied] + [math.prod(sizes[copied:])]
-
-    with graph.inserting_before(node):
-        args = []
-        for argument in node.args:
-            if argument is operand:
-                key = (
-                    _regrouped_from(source),
-                    tuple(source.value.shape),
-                    tuple(viewed),
-                    tuple(fold(stored)),
-                )
-                if key not in repeats:
-                    viewed_source = make(
-                        aten.reshape.default, (source, viewed), source
-                    )
-                    expanded = make(
-                        aten.expand.default, (viewed_source, stored), source
-                    )
-                    if fold(stored) != stored:
-                        expanded = make(
-                            aten.reshape.default,
-                            (expanded, fold(stored)),
-                            source,
-                        )
-                    repeats[key] = expanded
-                args.append(repeats[key])
-            elif argument in tensors:
-                sizes = fold(in_split(tuple(argument.value.shape)))
-                args.append(
-                    make(aten.reshape.default, (argument, sizes), argument)
-                )
-            else:
-                args.append(argument)
-    node.args = tuple(args)
-    node.meta["stored_repeat"] = StoredRepeatRead(
-        list(node.args).index(repeats[key]),
-        tuple(stored),
-        tuple(viewed),
-        (1,) * (len(shape) - source.value.dim()) + tuple(source.value.shape),
-        tuple(shape),
-    )
-    propagate_shape(node, model)
-    with graph.inserting_after(node):
-        result = make(aten.reshape.default, (node, shape), node)
-    node.replace_all_uses_with(result, delete_user_cb=lambda u: u is not result)
-    if operand.target is aten.expand.default and not operand.users:
-        graph.erase_node(operand)
-
-
 def rewrite_for_vector_unit(model, config):
     """Voyager's own rewrite of the graph (``Backend.transform``): an
     ``spmm_csr`` left apart from a GEMM refused (``refuse_lone_spmm``),
     every layer norm given the weight the toolchain reads
     (``supply_layer_norm_weights``), then the softmaxes and norms the
     vector unit cannot run as one op split into sweeps
-    (``split_unfoldable_row_reductions``), and each broadcast operand no
-    fetch repeats read stored repeated to whole vectors
-    (``store_short_row_repeats``). The branches of a ``cond`` are rewritten
-    alike.
+    (``split_unfoldable_row_reductions``), also in the branches of a
+    ``cond``.
 
     Args:
         model: The graph module, rewritten in place.
@@ -1051,6 +764,3 @@ def rewrite_for_vector_unit(model, config):
     refuse_lone_spmm(model)
     ones_weights = supply_layer_norm_weights(model)
     split_unfoldable_row_reductions(model, config, ones_weights)
-    for module in _graph_modules(model):
-        store_short_row_repeats(module, config)
-        module.recompile()

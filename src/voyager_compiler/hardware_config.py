@@ -20,7 +20,8 @@ from typing import Optional, Tuple
 
 import torch
 
-from voyager_compiler import _native
+from voyager_compiler.backend.voyager import config as voyager
+from voyager_compiler.codegen.node_info import dtype_byte_size
 from voyager_compiler.quantization import IntegerDtype, parse_dtype
 
 DEFAULT_PE_ARRAY_SIZE = (32, 32)
@@ -88,6 +89,10 @@ class AcceleratorConfig:
     accumulation_dtype: Optional[str]
     matrix_input_dtypes: Optional[Tuple[str, ...]]
     vector_input_dtypes: Optional[Tuple[str, ...]] = None
+    # The units a build may leave out.  Without the matrix-vector unit the
+    # array runs its GEMMs, without the depthwise unit the CPU its convs.
+    has_matrix_vector_unit: bool = True
+    has_depthwise_unit: bool = True
     # Compute
     pe_array_size: Tuple[int, int] = DEFAULT_PE_ARRAY_SIZE
     pe_latency: int = DEFAULT_PE_LATENCY  # cycles a sum takes from row to row
@@ -186,27 +191,27 @@ class AcceleratorConfig:
             - self.scratchpad_offset // self.scratchpad_bank_bytes
         )
 
+    @property
+    def transposed_widths(self) -> Optional[Tuple[int, ...]]:
+        """The widths in bits of the elements of which the DMA swaps rows and
+        columns: those of every dtype that the units take. None, for any
+        width, if the build does not list what a unit takes."""
+        lists = (self.matrix_input_dtypes, self.vector_input_dtypes)
+        if None in lists:
+            return None
+        units = (self.vector_unit_dtype, self.accumulation_dtype)
+        dtypes = {*lists[0], *lists[1], *units} - {None}
+        return tuple(sorted({round(8 * dtype_byte_size(d)) for d in dtypes}))
+
     def matrix_output_dtype(self) -> Optional[str]:
         """The name of the dtype the build's matrix unit accumulates and
         outputs a GEMM's result in: the accumulation dtype."""
         return self.accumulation_dtype
 
-    def runtime_model(self):
-        """The runtime model the tile search fits and prices this
-        accelerator's tilings with (``backend/voyager/config.py``)."""
-        # Imported here to break a circular import: the backend's modules
-        # import this one (``dram_cycles``, ``float_accumulator``).
-        from voyager_compiler.backend.voyager import config
-
-        return config.runtime_model(self)
-
     def backend(self):
         """This target's hooks into ``compile()``
         (``backend/voyager/config.py``)."""
-        # Imported here to break a circular import, as in ``runtime_model``.
-        from voyager_compiler.backend.voyager import config
-
-        return config.backend(self)
+        return voyager.backend(self)
 
     @classmethod
     def from_args(cls, args) -> "AcceleratorConfig":
@@ -222,6 +227,8 @@ class AcceleratorConfig:
                 if args.vector_input_dtype is not None
                 else None
             ),
+            has_matrix_vector_unit=args.matrix_vector_unit,
+            has_depthwise_unit=args.depthwise_unit,
             pe_array_size=args.pe_array_size,
             pe_latency=args.pe_latency,
             vector_lanes=args.vector_unit_width,
@@ -243,16 +250,3 @@ class AcceleratorConfig:
             dram_energy_per_bit=args.dram_energy_per_bit,
             dram_sim=args.dram_sim,
         )
-
-
-def dram_cycles(n_bytes, config):
-    """Whole cycles one DMA of ``n_bytes`` takes, as the reporting
-    estimator times it: the access latency plus the bytes at the DRAM rate,
-    rounded up.  GB/s is bytes/ns, so ``n_bytes / dram_bandwidth`` is the
-    transfer time in ns, converted to cycles with the frequency (GHz)."""
-    return _native.dram_cycles(
-        n_bytes,
-        config.dram_access_latency,
-        config.dram_bandwidth,
-        config.frequency,
-    )

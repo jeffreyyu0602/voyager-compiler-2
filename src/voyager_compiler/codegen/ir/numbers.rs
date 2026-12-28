@@ -52,10 +52,14 @@ pub fn compute(
     number: impl Fn(&Arg) -> Result<Option<Number>>,
     made: &mut Vec<Number>,
 ) -> Result<bool> {
-    let given = |name: &str| number(op.arg::<&Arg>(name)?);
+    // By place: a lookup by name takes longer than what is computed here.
+    let given = |place: usize| match op.args.get(place) {
+        Some(arg) => number(arg),
+        None => fail(format!("{} lacks an argument", op.target)),
+    };
     // Both operands of an op on two.
-    let both = || Ok((given("lhs")?, given("rhs")?));
-    let indices = || match both()? {
+    let both = |first| Ok((given(first)?, given(first + 1)?));
+    let indices = |first| match both(first)? {
         (Some(lhs), Some(rhs)) => Ok(Some((lhs.index()?, rhs.index()?))),
         _ => Ok(None),
     };
@@ -65,10 +69,10 @@ pub fn compute(
         index => Ok(index),
     };
     let number = match op.target {
-        ops::ADDI => indices()?.map(|(lhs, rhs)| Index(lhs + rhs)),
-        ops::SUBI => indices()?.map(|(lhs, rhs)| Index(lhs - rhs)),
-        ops::MULI => indices()?.map(|(lhs, rhs)| Index(lhs * rhs)),
-        ops::DIVSI | ops::REMSI => match indices()? {
+        ops::ADDI => indices(0)?.map(|(lhs, rhs)| Index(lhs + rhs)),
+        ops::SUBI => indices(0)?.map(|(lhs, rhs)| Index(lhs - rhs)),
+        ops::MULI => indices(0)?.map(|(lhs, rhs)| Index(lhs * rhs)),
+        ops::DIVSI | ops::REMSI => match indices(0)? {
             None => None,
             Some((_, 0)) => return fail("it divides by 0"),
             Some((lhs, rhs)) => {
@@ -79,7 +83,7 @@ pub fn compute(
                 }))
             }
         },
-        ops::CMPI => match indices()? {
+        ops::CMPI => match indices(1)? {
             None => None,
             Some((lhs, rhs)) => Some(Bool(match op.arg("predicate")? {
                 "eq" => lhs == rhs,
@@ -90,7 +94,7 @@ pub fn compute(
                 _ => lhs >= rhs,
             })),
         },
-        ops::ANDI | ops::ORI => match both()? {
+        ops::ANDI | ops::ORI => match both(0)? {
             (Some(lhs), Some(rhs)) => {
                 let (lhs, rhs) = (lhs.holds()?, rhs.holds()?);
                 Some(Bool(match op.target {
@@ -100,15 +104,15 @@ pub fn compute(
             }
             _ => None,
         },
-        ops::SELECT => match given("condition")? {
+        ops::SELECT => match given(0)? {
             None => None,
             Some(condition) => match condition.holds()? {
-                true => given("true_value")?,
-                false => given("false_value")?,
+                true => given(1)?,
+                false => given(2)?,
             },
         },
         ops::DELINEARIZE_INDEX => {
-            let Some(linear) = given("linear")? else {
+            let Some(linear) = given(0)? else {
                 return Ok(false);
             };
             let mut rest = is_divided(linear.index()?)?;

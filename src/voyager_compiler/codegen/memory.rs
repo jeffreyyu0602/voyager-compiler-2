@@ -1,7 +1,7 @@
 //! Where the buffers of a program lie in DRAM. Its inputs and parameters lie one
 //! behind the other and stay for the programs behind it. Behind them lies what it
 //! needs for a time.
-use super::ir::module::{fail, Module, OpId, RegionId, Result, Space, Type, ValueId};
+use super::ir::module::{fail, Dtype, Module, OpId, RegionId, Result, Space, Type, ValueId};
 use super::ir::ops::{self, is_written};
 use indexmap::IndexMap;
 use pyo3::prelude::*;
@@ -45,6 +45,19 @@ impl Widths {
             }
         }
         Ok(Self(widths))
+    }
+
+    /// Asks for more dtypes, by their names.
+    pub fn with(mut self, dtypes: &[&str], width: &Bound<'_, PyAny>) -> PyResult<Self> {
+        for &dtype in dtypes {
+            self.0
+                .insert(dtype.into(), width.call1((dtype,))?.extract()?);
+        }
+        Ok(self)
+    }
+
+    pub fn bits(&self, dtype: &Dtype) -> i64 {
+        self.0[&dtype.0]
     }
 
     pub fn of(&self, typ: &Type) -> i64 {

@@ -1,19 +1,20 @@
-"""Lower a graph to Voyager's op set: core ATen plus the kept ops.
+"""Lower a graph to the op set: core ATen plus the kept ops.
 
-``transform()`` starts here.  Each ATen op outside core ATen and
-``KEPT_OPS`` is replaced, in place, by the core ATen ops torch's default
-decomposition table traces it into (``lowering_decompositions``), or, for
-an op that table leaves whole, torch's reference decomposition of it
-(``torch._decomp.decomposition_table``: a ``linalg_vector_norm`` becomes a
-``pow``, a ``sum`` and a ``pow``); a transpose becomes a ``permute``, a
-``.to`` a ``_to_copy`` and a ``view`` a ``reshape``, so the lowered graph
-runs whatever the memory layout of its values.  An op that becomes a
-single op keeps its node, with its name and metadata; the ops before it in
-its decomposition are inserted ahead of it.  An op that writes in place is
-left as it is.  A torch prim is outside the op set too: the two a graph
-meets lower by the table (``lowering_decompositions``), and an op whose
-decomposition holds any other has no lowering.  Every other node --
-quantized ops, ``operator`` calls, control flow -- is kept.
+``transform()`` starts here.  Each ATen op outside core ATen, ``KEPT_OPS``
+and the ops the backend wants whole is replaced, in place, by the core ATen
+ops torch's default decomposition table traces it into
+(``lowering_decompositions``), or, for an op that table leaves whole, torch's
+reference decomposition of it (``torch._decomp.decomposition_table``: a
+``linalg_vector_norm`` becomes a ``pow``, a ``sum`` and a ``pow``); a
+transpose becomes a ``permute``, a ``.to`` a ``_to_copy`` and a ``view`` a
+``reshape``, so the lowered graph runs whatever the memory layout of its
+values.  An op that becomes a single op keeps its node, with its name and
+metadata; the ops before it in its decomposition are inserted ahead of it.
+An op that writes in place is left as it is.  A torch prim is outside the op
+set too: the two a graph meets lower by the table
+(``lowering_decompositions``), and an op whose decomposition holds any other
+has no lowering.  Every other node -- quantized ops, ``operator`` calls,
+control flow -- is kept.
 
 ``restate_as_strided`` does for a model's ``as_strided`` what the lowering
 does for its ``view``: it becomes the views that read the same elements on
@@ -37,7 +38,7 @@ _RESHAPE = torch.ops.aten.reshape.default
 _AS_STRIDED = torch.ops.aten.as_strided.default
 
 
-def lower_to_core_aten(model: GraphModule) -> None:
+def lower_to_core_aten(model: GraphModule, split=frozenset()) -> None:
     """Decompose each op of ``model`` outside Voyager's op set
     (``is_voyager_op``) into core ATen, in place, the ops of each graph a
     higher-order op takes (a ``cond`` branch, a ``while_loop`` body) too.
@@ -45,24 +46,27 @@ def lower_to_core_aten(model: GraphModule) -> None:
     Args:
         model: The graph module, its nodes' values propagated
             (``ShapeProp``); rewritten in place.
+        split: The ops of ``OPTIONAL_OPS`` to decompose too: those the backend
+            does not want whole.
 
     Raises:
         ValueError: An op has no decomposition into Voyager's op set.
     """
-    table = lowering_decompositions()
-    _lower(model, table)
+    _lower(model, split, lowering_decompositions(split))
 
 
-def _outside_op_set(graph) -> list:
-    """The ``call_function`` nodes of ``graph`` outside Voyager's op set."""
+def _outside_op_set(graph, split) -> list:
+    """The ``call_function`` nodes of ``graph`` outside Voyager's op set, and
+    those of an op in ``split``."""
     return [
         node
         for node in graph.nodes
-        if node.op == "call_function" and not is_voyager_op(node.target)
+        if node.op == "call_function"
+        and (node.target in split or not is_voyager_op(node.target))
     ]
 
 
-def _lower(model: GraphModule, table: dict) -> None:
+def _lower(model: GraphModule, split, table: dict) -> None:
     """``lower_to_core_aten`` with ``table``, the decomposition table of
     this one lowering (``lowering_decompositions`` makes a new one each
     call).  The reference decomposition of each op that needs one is added
@@ -77,10 +81,10 @@ def _lower(model: GraphModule, table: dict) -> None:
                 continue
             subgraph = fetch_attr(model, operand.target)
             if isinstance(subgraph, GraphModule):
-                _lower(subgraph, table)
+                _lower(subgraph, split, table)
     # A decomposition may itself hold an op outside the op set, which the
     # next round lowers; a round that lowers nothing ends the loop.
-    pending = _outside_op_set(graph)
+    pending = _outside_op_set(graph, split)
     while pending:
         for node in pending:
             target = node.target
@@ -90,7 +94,7 @@ def _lower(model: GraphModule, table: dict) -> None:
             if by_reference:
                 table[target] = reference_decompositions[target]
             decompose_node(model, node, table)
-        left = _outside_op_set(graph)
+        left = _outside_op_set(graph, split)
         if {n.target for n in left} >= {n.target for n in pending}:
             break
         pending = left

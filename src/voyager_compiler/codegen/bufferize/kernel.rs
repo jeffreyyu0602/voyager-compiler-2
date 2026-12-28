@@ -6,14 +6,14 @@
 //! runs its dispatches, and stores what it has finished. Where the units
 //! overlap it stores what the step before has.
 use super::create::ints;
-use super::dispatch::{held, note};
+use super::dispatch::{dtype, held, note};
 use super::sparse::Matrix;
-use super::{Dtypes, Hooks, Metadata, Planned};
-use crate::codegen::ir::module::{fail, Arg, Dtype, Error, Module, OpId, Result, Space, ValueId};
+use super::{Allocation, Dtypes, Lowering, Metadata, Planned};
+use crate::codegen::ir::module::{fail, Arg, Dtype, Error, Module, OpId, Result, ValueId};
 use crate::codegen::ir::ops;
 use crate::codegen::plan::{
-    Buffer, BufferId, Condition, Dim, DmaCopy, Held, Loops, Order, Plan, Steps, Table, Test, Tile,
-    Window,
+    Buffer, BufferId, Condition, Dim, DmaCopy, Held, Loops, Order, Padded, PartCopy, Plan, Read,
+    Start, Steps, Table, Test, Tile, Window,
 };
 use std::collections::HashMap;
 
@@ -25,16 +25,17 @@ pub struct Nest<'a> {
     pub held: &'a Dtypes,
     pub kernel: OpId,
     pub planned: &'a Planned,
-    pub hooks: &'a Hooks,
-    /// The buffers of what the kernel reads. None for an input whose loads name
-    /// the one it is a run of.
-    pub inputs: Vec<Option<ValueId>>,
+    pub lowering: &'a dyn Lowering,
+    /// The buffers of what the kernel reads.
+    pub inputs: Vec<ValueId>,
     /// Where its results go.
     pub results: Vec<ValueId>,
     /// The sparse matrix it packs or reads.
     pub matrix: Option<Matrix>,
     /// The tiles, by buffer of the plan.
     pub tiles: Vec<ValueId>,
+    /// Those that the backend has beside them.
+    pub own: Vec<ValueId>,
 }
 
 /// What a step of the loop is.
@@ -54,6 +55,22 @@ struct Stored<'a> {
     copy: &'a DmaCopy,
 }
 
+/// What a load brings: all of a tile, or a part of one.
+#[derive(Clone, Copy)]
+enum Loaded<'a> {
+    Whole(BufferId, &'a DmaCopy),
+    Part(&'a PartCopy),
+}
+
+impl Loaded<'_> {
+    fn buffer(self) -> BufferId {
+        match self {
+            Self::Whole(buffer, _) => buffer,
+            Self::Part(part) => part.buffer,
+        }
+    }
+}
+
 impl<'a> Nest<'a> {
     pub fn plan(&self) -> &'a Plan {
         &self.planned.plan
@@ -63,20 +80,19 @@ impl<'a> Nest<'a> {
     pub fn write(&mut self, m: &mut Module, metadata: &mut Metadata) -> Result<()> {
         self.check()?;
         self.allocate(m, metadata)?;
+        self.own = self.lowering.own_tiles(self, m, metadata)?;
         self.open_matrix(m)?;
         let steps = self.plan().steps();
         let counted = self.counted();
         let none = vec![Arg::Int(0); counted.len()];
         let first = self.at(m, &Arg::Int(0), &none)?;
-        for (buffer, load) in self.loads() {
-            if !self.moves(buffer) || self.is_ahead(buffer) {
-                self.load_tile(m, buffer, load, &first)?;
-            }
+        for load in self.loads_in_turn(true) {
+            self.load_one(m, load, &first)?;
         }
         let held = m.repeat((0, steps), none, |m, step, held| {
             self.step(m, metadata, step, held)
         })?;
-        if self.plan().store_lag > 0 {
+        if self.plan().has_two_in_flight {
             let held = one_less(m, &held)?;
             let last = self.at(m, &Arg::Int(steps - 1), &held)?;
             self.store_tiles(m, &last)?;
@@ -87,7 +103,7 @@ impl<'a> Nest<'a> {
     /// Refuses what no nest is written for.
     fn check(&self) -> Result<()> {
         let plan = self.plan();
-        if plan.store_lag > 1 || plan.buffers.iter().any(|b| plan.loads_ahead(b) > 1) {
+        if plan.buffers.iter().any(|b| plan.loads_ahead(b) > 1) {
             return fail("a copy more than one step from its dispatch is not built");
         }
         Ok(())
@@ -110,29 +126,27 @@ impl<'a> Nest<'a> {
             let more = m.arith(ops::ADDI, held, &Arg::Int(1))?;
             held_next.push(m.select(&ends, &more, held)?);
         }
-        let loads = self.loads();
-        for (place, &(buffer, load)) in loads.iter().enumerate() {
-            self.load_parts(m, &loads, place, &now)?;
-            if self.is_ahead(buffer) {
-                let next = m.arith(ops::ADDI, step, &Arg::Int(1))?;
-                let is_there = m.compare("slt", &next, &Arg::Int(plan.steps()))?;
-                m.when(&is_there, |m| {
-                    let next = self.at(m, &next, &held_next)?;
-                    self.load_tile(m, buffer, load, &next)
-                })?;
-            } else if self.moves(buffer) {
-                self.load_tile(m, buffer, load, &now)?;
-            }
+        for load in self.loads_in_turn(false) {
+            self.load_one(m, load, &now)?;
         }
-        self.load_parts(m, &loads, loads.len(), &now)?;
+        for load in self.loads_in_turn(true) {
+            if !self.is_ahead(load.buffer()) {
+                continue;
+            }
+            let next = m.arith(ops::ADDI, step, &Arg::Int(1))?;
+            let is_there = m.compare("slt", &next, &Arg::Int(plan.steps()))?;
+            m.when(&is_there, |m| {
+                let next = self.at(m, &next, &held_next)?;
+                self.load_one(m, load, &next)
+            })?;
+        }
         self.gather(m, metadata, &now)?;
         for &pass in &plan.order {
-            let pass = &plan.passes[pass];
-            let runs = self.holds(m, &pass.on, &now)?;
-            m.when(&runs, |m| self.dispatch(m, metadata, pass, &now))?;
+            let runs = self.holds(m, &plan.passes[pass].on, &now)?;
+            m.when(&runs, |m| self.lowering.pass(self, m, metadata, pass, &now))?;
         }
         self.pack(m, metadata, &now)?;
-        if plan.store_lag == 0 {
+        if !plan.has_two_in_flight {
             self.store_tiles(m, &now)?;
             return Ok(held_next);
         }
@@ -150,21 +164,50 @@ impl<'a> Nest<'a> {
 
 /// The buffers.
 impl<'a> Nest<'a> {
-    /// The tiles that are loaded whole, in the order the kernel first takes
-    /// their tensors.
+    /// The tiles that are loaded whole, in the order a step loads them.
     fn loads(&self) -> Vec<(BufferId, &'a DmaCopy)> {
-        let buffers = self.plan().buffers.iter().enumerate();
-        let mut loads: Vec<_> = buffers
+        let buffers = &self.plan().buffers;
+        let loads = buffers.iter().enumerate();
+        let mut loads: Vec<_> = loads
             .filter_map(|(id, buffer)| Some((id, buffer.load.as_ref()?)))
             .collect();
-        let inputs = &self.planned.inputs;
-        let place = |tensor: usize| inputs.iter().position(|&other| other == inputs[tensor]);
-        loads.sort_by_key(|(_, load)| place(load.tensor));
+        loads.sort_by_key(|&(id, _)| self.plan().load_rank(id));
         loads
     }
 
-    /// The stores: a result after the other, the pieces of one from the first
-    /// on.
+    /// The loads that the first step finds done, or the others, in the order a step
+    /// issues them: those into parts of tiles come, for each pass, before the first tile
+    /// that only it or a later one reads.
+    fn loads_in_turn(&self, is_early: bool) -> Vec<Loaded<'a>> {
+        let plan = self.plan();
+        let whole = self.loads().into_iter();
+        let mut whole = whole
+            .filter(|&(buffer, _)| self.starts_loaded(buffer) == is_early)
+            .peekable();
+        let mut loads = vec![];
+        for (nth, &pass) in plan.order.iter().enumerate() {
+            let parts = plan.passes[pass].loads.iter();
+            let parts = parts.filter(|part| self.is_ahead(part.buffer) == is_early);
+            let mut parts = parts.map(Loaded::Part).peekable();
+            if parts.peek().is_none() {
+                continue;
+            }
+            let before = &plan.order[..nth];
+            let is_read = |&(buffer, _): &(BufferId, _)| {
+                let mut reads = before.iter().flat_map(|&pass| &plan.passes[pass].reads);
+                reads.any(|read| matches!(read.held, Held::Tile(id, _) if id == buffer))
+            };
+            while let Some((buffer, copy)) = whole.next_if(is_read) {
+                loads.push(Loaded::Whole(buffer, copy));
+            }
+            loads.extend(parts);
+        }
+        loads.extend(whole.map(|(buffer, copy)| Loaded::Whole(buffer, copy)));
+        loads
+    }
+
+    /// The stores, in the order the passes make their tiles: a result after the
+    /// other, the pieces of one from the first on.
     fn stores(&self) -> Vec<Stored<'a>> {
         let plan = self.plan();
         let whole = plan.buffers.iter().enumerate();
@@ -188,7 +231,8 @@ impl<'a> Nest<'a> {
         let mut stores: Vec<_> = whole.chain(parts).collect();
         stores.sort_by_key(|store| {
             let start = store.copy.moves.place.map(|place| place.start.to_vec());
-            (store.copy.tensor, start.unwrap_or_default())
+            let made_at = plan.made_at(store.buffer);
+            (made_at, store.copy.tensor, start.unwrap_or_default())
         });
         stores
     }
@@ -212,14 +256,20 @@ impl<'a> Nest<'a> {
         let mut tiles = vec![None; plan.buffers.len()];
         for id in order {
             let buffer = &plan.buffers[id];
+            if buffer.over.is_some() {
+                continue;
+            }
             let source = match &buffer.load {
                 Some(load) => Some(self.input(load.tensor)?),
                 None => None,
             };
             let name = format!("{}_tile", self.name_of(m, id, source));
-            let dtype = Dtype(buffer.stored_as.name().into());
-            let shape = sizes(&buffer.tile);
-            let tile = m.alloc(&shape, &dtype, Space::Scratchpad, buffer.slots, &name)?;
+            let stored = Dtype(buffer.stored_as.name().into());
+            let own = self.lowering.allocation(buffer);
+            let Allocation {
+                shape, attributes, ..
+            } = own;
+            let tile = m.alloc_with(&shape, &stored, own.space, buffer.slots, attributes, &name)?;
             if let Some(group) = buffer.bank_group {
                 let before = plan.buffers[..id].iter();
                 let place = before.filter(|b| b.bank_group == Some(group)).count();
@@ -227,12 +277,28 @@ impl<'a> Nest<'a> {
                 metadata.banks.insert(name, (group as i64, place as i64));
             }
             // PyTorch holds a copy as it holds what is copied.
-            let keeps = match source {
-                Some(source) => held(m, &metadata.dtypes, source),
-                None => buffer.computed_as.name().to_string(),
+            // One that a move has made it stores as a result of the kernel.
+            let mut parts = plan.passes.iter().flat_map(|pass| &pass.stores);
+            let part = parts.find(|part| part.buffer == id).map(|part| part.copy);
+            let store = buffer.store.or(part);
+            let result = store.map(|copy| self.from[self.kernel].results[copy.tensor]);
+            let keeps = match (source, self.value_in(id).or(result)) {
+                (Some(source), _) => held(m, &metadata.dtypes, source),
+                (None, Some(value)) if dtype(&self.from[value].typ) == stored => {
+                    held(self.from, self.held, value)
+                }
+                (None, _) => stored.0,
             };
             note(m, &mut metadata.dtypes, tile, &keeps);
             tiles[id] = Some(tile);
+        }
+        // One that is written over another one has the tile of that.
+        for id in 0..tiles.len() {
+            let mut home = id;
+            while let Some(over) = plan.buffers[home].over {
+                home = over;
+            }
+            tiles[id] = tiles[home];
         }
         let tiles: Option<_> = tiles.into_iter().collect();
         self.tiles = tiles.ok_or_else(|| Error("a tile without a buffer".into()))?;
@@ -241,23 +307,31 @@ impl<'a> Nest<'a> {
 
     /// What a tile is called after: the tensor it holds a block of.
     fn name_of(&self, m: &Module, id: BufferId, source: Option<ValueId>) -> String {
-        if let Some(source) = source {
-            return m[source].name.clone();
+        match (source, self.value_in(id)) {
+            (Some(source), _) => m[source].name.clone(),
+            (None, Some(value)) => self.from[value].name.replace('#', "_"),
+            (None, None) => "partial".into(),
         }
-        let plan = self.plan();
-        let mut made = plan.passes.iter().flat_map(|pass| {
+    }
+
+    /// The value whose block a pass writes into a buffer, or reads from one that loads
+    /// fill; None for a table of partial results.
+    fn value_in(&self, id: BufferId) -> Option<ValueId> {
+        let mut made = self.plan().passes.iter().flat_map(|pass| {
             let into = pass.writes.iter().filter(move |write| write.into == id);
             into.filter_map(|write| self.value_of(pass, write.what))
         });
-        let named = made.next().map(|v| self.from[v].name.replace('#', "_"));
-        named.unwrap_or_else(|| "partial".into())
+        let reads = self.plan().passes.iter().flat_map(|pass| &pass.reads);
+        let held = |read: &&Read| matches!(read.held, Held::Tile(tile, _) if tile == id);
+        made.next()
+            .or_else(|| reads.filter(held).find_map(|read| read.value))
     }
 
     /// The buffer in DRAM of an input of the kernel.
     pub fn input(&self, input: usize) -> Result<ValueId> {
         match self.inputs.get(input) {
-            Some(Some(buffer)) => Ok(*buffer),
-            _ => fail("a kernel lacks an operand"),
+            Some(buffer) => Ok(*buffer),
+            None => fail("a kernel lacks an operand"),
         }
     }
 
@@ -269,6 +343,10 @@ impl<'a> Nest<'a> {
     /// Whether a tile is loaded one step ahead.
     fn is_ahead(&self, buffer: BufferId) -> bool {
         self.plan().loads_ahead(&self.plan().buffers[buffer]) > 0 && self.moves(buffer)
+    }
+    /// Whether the first step finds its block of a tile loaded.
+    fn starts_loaded(&self, buffer: BufferId) -> bool {
+        !self.moves(buffer) || self.is_ahead(buffer)
     }
 }
 
@@ -443,13 +521,11 @@ impl Nest<'_> {
     /// The tile whose blocks take turns in the slots of a buffer, and the steps
     /// that have one.
     fn visits<'b>(&'b self, buffer: &'b Buffer, id: BufferId) -> (&'b Tile, Steps) {
-        if let Some(copy) = buffer.load.as_ref().or(buffer.store.as_ref()) {
-            return (self.tile_of(id, copy), copy.on);
+        match buffer.load.as_ref().or(buffer.store.as_ref()) {
+            Some(copy) => (self.tile_of(id, copy), copy.on),
+            // A store of a part of it can skip blocks that a pass writes.
+            None => (&buffer.tile, Steps::default()),
         }
-        let stores = self.stores();
-        let part = stores.iter().find(|store| store.buffer == id);
-        let tile = part.map_or(&self.plan().buffers[id].tile, |s| self.tile_of(id, s.copy));
-        (tile, Steps::default())
     }
     fn tile_of<'b>(&'b self, id: BufferId, copy: &'b DmaCopy) -> &'b Tile {
         copy.tile(&self.plan().buffers[id])
@@ -472,31 +548,118 @@ impl Nest<'_> {
 impl Nest<'_> {
     /// The tile a buffer holds on a step.
     pub fn tile(&self, m: &mut Module, id: BufferId, at: &At) -> Result<ValueId> {
-        let slots = self.plan().buffers[id].slots;
-        if slots == 1 {
-            return Ok(self.tiles[id]);
+        let own = &self.plan().buffers[id];
+        if own.row.is_some() {
+            let sizes = sizes(&own.tile);
+            let row = self.row(m, id, Arg::Int(0), sizes.iter().product(), at)?;
+            return m.reshaped(row, &sizes);
         }
-        let mut sizes = sizes(&self.plan().buffers[id].tile);
-        sizes.insert(0, 1);
-        let mut offsets = vec![Arg::Int(0); sizes.len()];
-        offsets[0] = self.slot(m, id, at)?;
-        let strides = vec![1; sizes.len()];
-        m.subview(self.tiles[id], offsets, &sizes, &strides, &[0])
+        let slot = match own.over {
+            // Over the one that the other tile has on this step.
+            Some(over) => self.tile(m, over, at)?,
+            None if own.slots == 1 => self.tiles[id],
+            None => {
+                let mut held = m[self.tiles[id]].typ.shape().to_vec();
+                held[0] = 1;
+                let mut offsets = vec![Arg::Int(0); held.len()];
+                offsets[0] = self.slot(m, id, at)?;
+                let strides = vec![1; held.len()];
+                m.subview(self.tiles[id], offsets, &held, &strides, &[0])?
+            }
+        };
+        m.reshaped(slot, &sizes(&own.tile))
+    }
+
+    /// So many elements of a tile that is held as one row.
+    fn row(
+        &self,
+        m: &mut Module,
+        id: BufferId,
+        start: Arg,
+        count: i64,
+        at: &At,
+    ) -> Result<ValueId> {
+        match self.plan().buffers[id].slots {
+            1 => m.subview(self.tiles[id], vec![start], &[count], &[1], &[]),
+            _ => {
+                let place = vec![self.slot(m, id, at)?, start];
+                m.subview(self.tiles[id], place, &[1, count], &[1, 1], &[0])
+            }
+        }
+    }
+
+    /// What a pass reads or writes of a tile.
+    pub fn region(
+        &self,
+        m: &mut Module,
+        id: BufferId,
+        part: Option<&Window>,
+        padded: Option<&Padded>,
+        at: &At,
+    ) -> Result<ValueId> {
+        let Some(padded) = padded else {
+            let tile = self.tile(m, id, at)?;
+            return match part {
+                Some(part) => self.part(m, tile, part, at),
+                None => Ok(tile),
+            };
+        };
+        let tile = sizes(&self.plan().buffers[id].tile);
+        let (outer, inner) = tile.split_at(padded.from);
+        let mut starts = vec![];
+        for start in part.iter().flat_map(|part| part.start.iter()) {
+            starts.push(self.start(m, start, at)?);
+        }
+        starts.resize(tile.len(), Arg::Int(0));
+        // Where the first row starts in its dims.
+        let (mut first, mut stride) = (Arg::Int(0), 1);
+        for (start, size) in starts.split_off(padded.from).iter().zip(inner).rev() {
+            let own = m.arith(ops::MULI, start, &Arg::Int(stride))?;
+            first = m.arith(ops::ADDI, &first, &own)?;
+            stride *= size;
+        }
+        let mut counts = part.map_or(outer.to_vec(), |part| part.count[..padded.from].to_vec());
+        let taken = padded.taken();
+        let mut rows = [outer, &[stride]].concat();
+        let from = match self.plan().room_past(id, part, padded) {
+            None => {
+                starts.push(first);
+                self.tile(m, id, at)?
+            }
+            Some(_) => {
+                // The rows are counted from there, so each has all of its elements.
+                if padded.from == 0 {
+                    rows = vec![taken];
+                }
+                starts.push(Arg::Int(0));
+                self.row(m, id, first, rows.iter().product(), at)?
+            }
+        };
+        let from = m.reshaped(from, &rows)?;
+        counts.push(taken);
+        let mut steps = vec![1; counts.len()];
+        if let Some(part) = part {
+            steps[..padded.from].copy_from_slice(&part.step[..padded.from]);
+        }
+        let region = m.subview(from, starts, &counts, &steps, &[])?;
+        m.reshaped(region, &padded.sizes)
     }
 
     /// A part of a tile, which can move with a loop.
     pub fn part(&self, m: &mut Module, tile: ValueId, part: &Window, at: &At) -> Result<ValueId> {
         let mut offsets = vec![];
         for start in part.start.iter() {
-            offsets.push(match start.moves {
-                None => Arg::Int(start.at),
-                Some((position, by)) => {
-                    let moved = m.arith(ops::MULI, &at.loops[position], &Arg::Int(by))?;
-                    m.arith(ops::ADDI, &moved, &Arg::Int(start.at))?
-                }
-            });
+            offsets.push(self.start(m, start, at)?);
         }
         m.subview(tile, offsets, &part.count, &part.step, &[])
+    }
+
+    fn start(&self, m: &mut Module, start: &Start, at: &At) -> Result<Arg> {
+        let Some((position, by)) = start.moves else {
+            return Ok(Arg::Int(start.at));
+        };
+        let moved = m.arith(ops::MULI, &at.loops[position], &Arg::Int(by))?;
+        m.arith(ops::ADDI, &moved, &Arg::Int(start.at))
     }
 
     /// Loads the block of a step into its tile, if the step brings one.
@@ -512,48 +675,34 @@ impl Nest<'_> {
             false => Arg::Bool(true),
         };
         m.when(&runs, |m| {
-            let into = self.tile(m, id, at)?;
-            self.load(m, load, &buffer.tile, into, at)
+            let mut into = self.tile(m, id, at)?;
+            let tile = self.tile_of(id, load);
+            if load.tile.is_some() {
+                // The rest of the buffer is padding.
+                let ones = vec![1; tile.len()];
+                let front = vec![Arg::Int(0); tile.len()];
+                into = m.subview(into, front, &sizes(tile), &ones, &[])?;
+            }
+            self.load(m, load, tile, into, at)
         })
     }
 
-    /// The loads into parts of tiles that stand ahead of the load at this
-    /// place: those of a pass come before the first tile that only it or a
-    /// later one reads.
-    fn load_parts(
-        &self,
-        m: &mut Module,
-        loads: &[(BufferId, &DmaCopy)],
-        place: usize,
-        at: &At,
-    ) -> Result<()> {
-        let plan = self.plan();
-        let reads = |pass: usize, buffer| {
-            let mut reads = plan.passes[pass].reads.iter();
-            reads.any(|read| matches!(read.held, Held::Tile(id, _) if id == buffer))
-        };
-        for (nth, &pass) in plan.order.iter().enumerate() {
-            let before = &plan.order[..nth];
-            let waits = |(buffer, _): &(_, _)| !before.iter().any(|&pass| reads(pass, *buffer));
-            if loads.iter().position(waits).unwrap_or(loads.len()) != place {
-                continue;
-            }
-            for part in &plan.passes[pass].loads {
-                let runs = self.holds(m, &part.copy.on, at)?;
-                m.when(&runs, |m| {
-                    let into = self.tile(m, part.buffer, at)?;
-                    let into = self.part(m, into, &part.part, at)?;
-                    self.load(
-                        m,
-                        &part.copy,
-                        self.tile_of(part.buffer, &part.copy),
-                        into,
-                        at,
-                    )
-                })?;
-            }
+    fn load_one(&self, m: &mut Module, load: Loaded, at: &At) -> Result<()> {
+        match load {
+            Loaded::Whole(buffer, copy) => self.load_tile(m, buffer, copy, at),
+            Loaded::Part(part) => self.load_part(m, part, at),
         }
-        Ok(())
+    }
+
+    /// Loads into a part of a tile what a step needs of it.
+    fn load_part(&self, m: &mut Module, part: &PartCopy, at: &At) -> Result<()> {
+        let runs = self.holds(m, &part.copy.on, at)?;
+        m.when(&runs, |m| {
+            let into = self.tile(m, part.buffer, at)?;
+            let into = self.part(m, into, &part.part, at)?;
+            let tile = self.tile_of(part.buffer, &part.copy);
+            self.load(m, &part.copy, tile, into, at)
+        })
     }
 
     /// Copies the block of a step into a tile, or a part of one.
@@ -583,6 +732,11 @@ impl Nest<'_> {
             Some(window) => from = window_of(m, from, window)?,
             None => {}
         }
+        if let Some(place) = moves.place {
+            for (start, &first) in starts.iter_mut().zip(place.start.iter()) {
+                *start = m.arith(ops::ADDI, start, &Arg::Int(first))?;
+            }
+        }
         let mut how = vec![];
         if let Some(order) = moves.order {
             how.push(("permutation", listed(&order)));
@@ -595,7 +749,7 @@ impl Nest<'_> {
             how.push(("padding", ints(&before)));
             how.push(("value", Arg::Float(pad.fill)));
         }
-        m.load(from, into, starts, how)
+        self.lowering.load(m, from, into, starts, how)
     }
 
     /// Stores the tiles that a step has finished.
@@ -621,10 +775,13 @@ impl Nest<'_> {
                     .moves
                     .order
                     .map(|order| ("permutation", listed(&order)));
-                let into = self.results[copy.tensor];
-                let whole = self.from[self.from[self.kernel].results[copy.tensor]]
-                    .typ
-                    .shape();
+                let mut into = self.results[copy.tensor];
+                let result = self.from[self.kernel].results[copy.tensor];
+                let mut whole = self.from.shape(result);
+                if let Some(shape) = &copy.moves.seen_as {
+                    into = m.reshaped(into, shape)?;
+                    whole = shape;
+                }
                 let seen = m[into].typ.shape().to_vec();
                 if whole != seen {
                     // The program keeps the result in the shape of a view of it.
@@ -636,7 +793,8 @@ impl Nest<'_> {
                     from = m.reshaped(from, &shape)?;
                     starts = starts_seen_as(m, &block, &starts)?;
                 }
-                m.store(from, into, starts, order.into_iter().collect())
+                let how = order.into_iter().collect();
+                self.lowering.store(m, from, into, starts, how)
             })?;
         }
         Ok(())

@@ -1,5 +1,4 @@
-"""Pattern tests, category 3 of README.md: reductions inside a
-group.
+"""Pattern tests of kernel fusion: reductions inside a group.
 
 A row reduction whose value is spread back over the space or read by a
 later op, and a value read by a pointwise op and by a reduction (R3.1); a

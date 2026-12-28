@@ -191,6 +191,19 @@ impl Module {
         slots: i64,
         name: &str,
     ) -> Result<ValueId> {
+        self.alloc_with(shape, dtype, space, slots, vec![], name)
+    }
+
+    /// The same with what a backend adds.
+    pub fn alloc_with(
+        &mut self,
+        shape: &[i64],
+        dtype: &Dtype,
+        space: Space,
+        slots: i64,
+        attributes: Vec<(&str, Arg)>,
+        name: &str,
+    ) -> Result<ValueId> {
         let args = vec![
             ints(shape),
             Arg::Dtype(dtype.clone()),
@@ -201,6 +214,7 @@ impl Module {
         if slots > 1 {
             kwargs.insert("num_slots".into(), Arg::Int(slots));
         }
+        kwargs.extend(attributes.into_iter().map(|(name, arg)| (name.into(), arg)));
         let made = self.create_node(ops::ALLOC, args, kwargs, vec![], vec![], name)?;
         Ok(self[made].results[0])
     }

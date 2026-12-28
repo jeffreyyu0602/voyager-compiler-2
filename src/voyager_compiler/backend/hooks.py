@@ -1,22 +1,60 @@
-"""What a target adds to the shared ``compile()``: a ``Backend``.
-
-A config's ``backend()`` returns it.  ``compile()`` hands the grouped graph to
-its ``emit``.
+"""What a target adds to the shared ``transform()`` and ``compile()``: a
+``Backend``, which a config's ``backend()`` returns.
 """
 
 from dataclasses import dataclass, field
-from typing import Callable, Mapping, Optional, Tuple
+from typing import (
+    Any,
+    Callable,
+    FrozenSet,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
-from torch.fx import Graph, GraphModule, Node
+from torch.fx import GraphModule, Node
 
-from voyager_compiler.codegen.bufferize import BuilderRule
-from voyager_compiler.codegen.tiling import FusionGroup, OpUnit
+# How many per cent of a program's DRAM traffic one per cent of its latency is
+# worth on Voyager, when tilings and fusions are chosen.
+DEFAULT_LATENCY_WEIGHT = 5.0
+# Search and price every merge as it is tried; off, a merge stands when its
+# structural checks pass and the merged kernel has a tiling.
+DEFAULT_BENCHMARK_FUSION = True
+# The unit a backend's ``unit_of`` names for an op the control CPU runs.
+HOST_UNIT = "cpu"
 
 
-def no_fusion_groups(graph: Graph) -> Tuple[FusionGroup, ...]:
-    """The fusion groups of a target whose units pass every value through
-    memory: none for any ``graph``."""
-    return ()
+class OpUnit(NamedTuple):
+    """Which unit runs an op, as a backend's ``unit_of`` answers it.
+
+    Attributes:
+        unit: The unit's name; ``HOST_UNIT`` for the control CPU.
+        cpu_reason: Why no unit computes the op, so the CPU runs it as an
+            op of its own, outside every kernel; ``None`` when a unit
+            computes it, and for a data transfer the CPU runs between DRAM
+            buffers (a clone).
+        scalar_work: Whether the op is scalar work, the reason no unit
+            computes it: its result and every tensor operand hold one
+            element (``node_info.is_scalar_work``).
+        unsupported_dtype: Whether the op's dtype is the reason no unit
+            computes it: the unit that would does not take that dtype, so
+            the op stays the CPU's however its data is moved.
+    """
+
+    unit: str
+    cpu_reason: Optional[str] = None
+    scalar_work: bool = False
+    unsupported_dtype: bool = False
+
+    @property
+    def unsupported(self) -> bool:
+        """Is the op one a unit would compute in another form, so a
+        rewrite into ops a unit computes, or a table, takes it off the
+        CPU?  An op no unit computes (``cpu_reason``), scalar work
+        excepted: that is the CPU's in every form."""
+        return self.cpu_reason is not None and not self.scalar_work
 
 
 def no_reduction_width(op: Node) -> int:
@@ -32,42 +70,47 @@ def pads_every_matrix_op(op: Node) -> bool:
     return True
 
 
-def no_kernel_moves(op: Node) -> bool:
-    """Whether a target runs data-movement op ``op`` as a kernel of its
-    own: no, on a target whose host program moves every one."""
-    return False
+@dataclass(frozen=True)
+class CompileOptions:
+    """What ``compile()`` is asked for beside the graph, its inputs and the
+    output directory: its arguments of these names, for a target to read what
+    it has a use for."""
+
+    name: str
+    benchmark_fusion: bool
+    exact_fusion: bool
+    latency_weight: float
+    bool_mask: bool
+    check_kernels: bool
+    check_sync: bool
+    dump_tensors: bool
+    report: Any
+    planned: Sequence[Tuple[GraphModule, list]]
+    replay: Optional[Sequence[dict]]
 
 
 @dataclass(frozen=True)
 class Backend:
-    """A target's hooks into ``compile()``.
+    """A target's hooks into ``transform()`` and ``compile()``.
 
     Attributes:
-        emit: The target's output of a compiled program, everything
-            ``compile()`` does once kernels are grouped and tiled: called
-            with the grouped graph, the config, the flat inputs, the output
-            directory, ``compile()``'s output options as keywords
-            (``install_constants``, ``planned``, ``stored``,
-            ``dump_tensors``, ``check_sync``, ``report``) and ``check``, the
-            numerics check that grades each kernel's nest or None; returns
-            what ``compile()`` returns.  Voyager's builds the nests,
-            synchronizes, plans memory and writes the ``voyager`` IR
-            (``backend/voyager/emit.py``); Trainium's bufferizes the graph
-            and writes NKI (``backend/trainium/emit.py``).
+        compile: Compiles a transformed graph, its shapes propagated: called
+            with the graph, the config, the flat inputs, the output directory
+            and the ``CompileOptions``, it groups the graph into kernels,
+            writes ``kernels.json``, ``kernels.txt``, the decisions and the
+            target's own files, and returns what ``compile()`` returns.
+            Voyager's is ``backend/voyager/emit.py``, Trainium's
+            ``backend/trainium/compile.py``.
         unit_of: Which unit runs an op, as the op stands in its graph
-            (``OpUnit``): a name the target's planners record in
-            ``Pass.units``, or ``HOST_UNIT`` for the control CPU, with why
+            (``OpUnit``): the unit's name, or ``HOST_UNIT`` for the control
+            CPU, with why
             when no unit computes the op.  An op no unit computes:
             ``transform()`` rewrites it by ``decompositions`` or tabulates
             it when it can (``fold_constant_generators``), op fusion keeps
             it out of every kernel, and bufferization leaves it whole in
             DRAM.
-        fusion_groups: The groups of nodes the target must build as one
-            kernel (``FusionGroup``), in program order: a pure function of
-            a graph before grouping.  Op fusion builds each group as one
-            kernel, its views and data moves taken by its loads and
-            stores, before any merge chosen by cost and before any load
-            takes a move; a group it cannot build is an error.
+        whole_ops: The ops of ``export_utils.OPTIONAL_OPS`` that the target
+            wants whole; ``transform()`` splits the others into core ATen.
         cpu_holds_scalars: Whether the control CPU keeps a one-element
             result it computes, and only ops read, in a local variable of
             its program, which the IR names as a scalar; False for a
@@ -81,29 +124,12 @@ class Backend:
             of for the unit that runs it, beside the PE array's rows and
             the MX block; 1 when its unit adds none.
         pads_matrix_op: Whether ``transform()`` pads a matrix op's channels
-            to the PE array (``pad_matrix_op_dimensions``); every one by
-            default.
-        is_kernel_move: Whether the target runs a data-movement op as a
-            kernel of its own, beside the compute ops (``is_kernel_node``):
-            op fusion tiles it and the target's builders build it; no op
-            by default, the host program moving each.
-        builders: The rules that pick each compute node's builder in
-            ``bufferize_graph``, tried in order.  Empty for a target that
-            builds its nests itself.
-        store_lag: Steps a pipelined GEMM / conv nest's stores trail its
-            compute (``PipelinedKernel``'s ``lag``).  At 1 a tile's store
-            overlaps the next tile's compute, and a split reduction with a
-            tail may rotate its partial sum over two scratch slots; at 0
-            each step stores its own tile from one scratch slot.
-        pitched_stores: Whether a kernel stores into a window whose rows
-            lie apart in the buffer, so that it stores a piece of a ``cat``
-            along any dim straight into the joined buffer
-            (``lower_views``); False for a target that does so only when
-            the piece is one run of it, its host joining the others.
+            to the PE array, and a pool's to whole vectors
+            (``pad_matrix_op_dimensions``); every one by default.
         transform: The target's own rewrite of the graph, which
-            ``transform()`` runs in place once every GEMM's weight is in
-            its layout, before the vector ops are padded; ``None`` for
-            none.
+            ``transform()`` runs in place before the vector ops are padded;
+            ``None`` for none.  Its layout pass is a part of it: until then
+            every GEMM, conv and pool is PyTorch's, in PyTorch's order.
         reads_stepped_last_dim: Whether the target's units read a slice
             that steps along a value's last dim element by element.  When
             they do not, ``Program.transform`` computes each value so read
@@ -124,16 +150,12 @@ class Backend:
     """
 
     unit_of: Callable[[Node], OpUnit]
-    emit: Callable[..., object]
-    fusion_groups: Callable[[Graph], Tuple[FusionGroup, ...]] = no_fusion_groups
+    compile: Callable[..., object]
+    whole_ops: FrozenSet[object] = frozenset()
     cpu_holds_scalars: bool = False
     decompositions: Mapping[object, Callable] = field(default_factory=dict)
     reduction_width: Callable[[Node], int] = no_reduction_width
     pads_matrix_op: Callable[[Node], bool] = pads_every_matrix_op
-    is_kernel_move: Callable[[Node], bool] = no_kernel_moves
-    builders: tuple[BuilderRule, ...] = ()
-    store_lag: int = 1
-    pitched_stores: bool = True
     transform: Optional[Callable[[GraphModule], None]] = None
     reads_stepped_last_dim: bool = True
     transposing_weight_loads: bool = True

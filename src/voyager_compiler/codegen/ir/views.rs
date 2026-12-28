@@ -8,7 +8,7 @@ use super::ops::{self, is_written, Target};
 use indexmap::IndexMap;
 
 /// A dim of an array: how many elements it has, and how far apart they lie.
-type Dim = (i64, i64);
+pub type Dim = (i64, i64);
 
 /// Checks `given`, the type of the view that `op` gives of its argument `self`:
 /// it has the elements the op says, each where it lies in the operand.
@@ -79,6 +79,98 @@ impl Module {
     }
 }
 
+/// What an op does that moves elements and computes nothing. Its dims count from
+/// the front.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Move {
+    /// The same elements in the same order.
+    View,
+    Permute(Vec<usize>),
+    /// Every `step`-th element of a dim from `start` on, as many as the result
+    /// has.
+    Slice {
+        dim: usize,
+        start: i64,
+        step: i64,
+    },
+    /// Repeats dims of one element. New dims stand in front.
+    Expand,
+    /// `fill` around the elements: so many ahead of them, by dim.
+    Pad {
+        before: Vec<i64>,
+        fill: f64,
+    },
+}
+
+impl Module {
+    /// What `op` moves; None for an op that does something else.
+    pub fn move_of(&self, op: &Operation) -> Result<Option<Move>> {
+        let (Some(&source), 1) = (op.all_input_values().first(), op.results.len()) else {
+            return Ok(None);
+        };
+        let (shape, rank) = (self.shape(source), self.shape(source).len());
+        let is_whole = self.shape(op.results[0]) == shape;
+        let same_type = self[source].typ == self[op.results[0]].typ;
+        Ok(Some(match op.target {
+            ops::CAST if same_type => Move::View,
+            ops::VIEW | ops::RESHAPE | ops::UNSQUEEZE | ops::SQUEEZE_DIM | ops::SQUEEZE_DIMS => {
+                Move::View
+            }
+            ops::ALIAS | ops::LIFT_FRESH_COPY | ops::CLONE => Move::View,
+            ops::SLICE | ops::EXPAND | ops::PAD if is_whole => Move::View,
+            ops::PERMUTE => {
+                let order = places(op.arg("dims")?, rank)?;
+                let long = order.iter().filter(|&&dim| shape[dim] != 1);
+                match long.is_sorted() {
+                    true => Move::View,
+                    false => Move::Permute(order),
+                }
+            }
+            ops::SLICE => {
+                let dim = places(vec![op.arg("dim")?], rank)?[0];
+                let start: Option<&Arg> = op.arg("start")?;
+                let start = start.map_or(Some(0), |start| constant(start, shape[dim]));
+                let Some(start) = start else {
+                    return Ok(None);
+                };
+                Move::Slice {
+                    dim,
+                    start: start.clamp(0, shape[dim]),
+                    step: op.arg("step")?,
+                }
+            }
+            ops::EXPAND => Move::Expand,
+            ops::PAD => {
+                // Given for the last dim first, ahead of it and behind it.
+                let pads: Vec<i64> = op.arg("pad")?;
+                let ahead = |dim: usize| pads.get(2 * (rank - 1 - dim)).copied().unwrap_or(0);
+                if pads.iter().any(|&pad| pad < 0) {
+                    let to = self.shape(op.results[0]);
+                    let mut changed = (0..rank).filter(|&dim| to[dim] != shape[dim]);
+                    let (Some(dim), None) = (changed.next(), changed.next()) else {
+                        return Ok(None);
+                    };
+                    // One that crops both ends is a slice.
+                    let is_crop = ahead(dim) <= 0 && to[dim] - ahead(dim) <= shape[dim];
+                    return Ok(is_crop.then(|| Move::Slice {
+                        dim,
+                        start: -ahead(dim),
+                        step: 1,
+                    }));
+                }
+                let fill = match op.arg::<&Arg>("value")? {
+                    Arg::Int(fill) => *fill as f64,
+                    Arg::Float(fill) => *fill,
+                    _ => return Ok(None),
+                };
+                let before = (0..rank).map(ahead).collect();
+                Move::Pad { before, fill }
+            }
+            _ => return Ok(None),
+        }))
+    }
+}
+
 /// Whether an op gives a view of its first operand, and moves nothing.
 pub fn is_view(op: Target) -> bool {
     let returns = &op.schema().returns;
@@ -88,7 +180,7 @@ pub fn is_view(op: Target) -> bool {
 
 /// The type of the view that `op` gives of `operand`; None for an op that nobody
 /// has needed yet. `given` tells how long a slice between computed bounds is.
-fn type_of(op: &Operation, operand: &Type, given: &Type) -> Result<Option<Type>> {
+pub fn type_of(op: &Operation, operand: &Type, given: &Type) -> Result<Option<Type>> {
     let Some((dims, offset)) = viewed(op, operand, given)? else {
         return Ok(None);
     };
@@ -214,19 +306,18 @@ pub fn reshaped(typ: &Type, shape: &[i64]) -> Result<Type> {
     Ok(laid_out(typ, regrouped(&dims, shape.to_vec())?, offset))
 }
 
-/// The type of a buffer with its dims in another order.
-pub fn permuted(typ: &Type, order: &[i64]) -> Type {
-    let Layout { strides, offset } = layout_of(typ);
-    let dim = |&dim: &i64| (typ.shape()[dim as usize], strides[dim as usize]);
-    laid_out(typ, order.iter().map(dim).collect(), offset)
-}
-
 /// The type of `count` elements of a buffer along a dim.
 pub fn part(typ: &Type, dim: usize, count: i64) -> Type {
     let Layout { strides, .. } = layout_of(typ);
     let mut dims: Vec<Dim> = typ.shape().iter().copied().zip(strides).collect();
     dims[dim].0 = count;
     laid_out(typ, dims, None)
+}
+
+/// Whether elements that lie so, as many along each dim and so far apart, lie so evenly that
+/// they can be seen in this shape.
+pub fn has_view(dims: &[Dim], shape: &[i64]) -> bool {
+    regrouped(dims, shape.to_vec()).is_ok()
 }
 
 /// `dims` in another shape, one size of which can be -1. An error where
@@ -284,6 +375,17 @@ pub fn layout_of(typ: &Type) -> Layout {
     }
 }
 
+/// Whether the elements of an array lie one behind the other, in its order.
+pub fn is_dense(typ: &Type) -> bool {
+    let own = typ.shape().iter().zip(layout_of(typ).strides);
+    let (mut own, mut behind) = (own.rev().filter(|dim| *dim.0 != 1), 1);
+    own.all(|(size, stride)| {
+        let is_next = stride == behind;
+        behind *= size;
+        is_next
+    })
+}
+
 /// All that tells an array from another. How far apart the elements of a dim
 /// lie means nothing if it has one.
 fn place(typ: &Type) -> impl PartialEq {
@@ -299,7 +401,7 @@ fn place(typ: &Type) -> impl PartialEq {
 }
 
 /// Dims as PyTorch counts them, a negative one from the end.
-fn places(dims: Vec<i64>, rank: usize) -> Result<Vec<usize>> {
+pub(super) fn places(dims: Vec<i64>, rank: usize) -> Result<Vec<usize>> {
     let place = |dim: i64| {
         let place = if dim < 0 { dim + rank as i64 } else { dim };
         match (0..rank as i64).contains(&place) {

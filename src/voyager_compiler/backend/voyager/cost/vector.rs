@@ -1,9 +1,14 @@
 //! What a pass of the vector unit asks of the scratchpad's banks, launch by
 //! launch.
 use super::bandwidth::pool_switches;
-use super::{reads_beside, record_writes, Layout, Phase, Product};
-use crate::backend::voyager::hardware::{ceil, Hardware, VECTOR_ROUND_CYCLES};
-use crate::backend::voyager::program::{OpKind, Program, Window as Taps};
+use super::{is_block_quantize, reads_beside, record_writes, Layout, MatrixOpTile, Phase};
+use crate::backend::voyager::hardware::{
+    ceil, Hardware, ACCUMULATOR_ROUND_CYCLES, FOLD_PASS_CYCLES, REDUCER_ROUND_CYCLES,
+    SECOND_TRIP_PASS_CYCLES, STAGES_PASS_CYCLES, VECTOR_DISPATCH_CYCLES,
+};
+use crate::codegen::ir::folds::Taps;
+use crate::codegen::ir::module::Module;
+use crate::codegen::ir::ops;
 use crate::codegen::plan::*;
 
 /// How a pass uses the pipeline.
@@ -20,44 +25,40 @@ pub enum Launch {
         /// The tile it reads, as it names the dims.
         input: Dims,
         taps: Taps,
-        channels_last: bool,
     },
 }
 
 impl Launch {
-    pub fn of(program: &Program, plan: &Plan, pass: &Pass) -> Self {
+    pub fn of(module: &Module, plan: &Plan, pass: &Pass) -> Self {
         let launch = |op: &PassOp| {
             let (TileOp::Op(id) | TileOp::Pack(id) | TileOp::Unpadded(id)) = op.what else {
                 return None;
             };
-            Some(match &program[id].kind {
-                OpKind::Softmax { .. } => Self::Softmax,
-                OpKind::Norm { rms: false, .. } => Self::LayerNorm,
-                OpKind::Norm { rms: true, .. } => Self::RmsNorm,
+            Some(match module[id].target {
+                ops::SOFTMAX | ops::SOFTMAX_ | ops::LOG_SOFTMAX_ => Self::Softmax,
+                ops::LAYER_NORM => Self::LayerNorm,
+                ops::RMS_NORM => Self::RmsNorm,
                 // The last stage finds the scales of blocks along the lanes.
-                OpKind::BlockQuantize { blocks, .. } => {
-                    let codes = program[id].results.last()?;
-                    let rank = program.values[*codes].shape.len();
-                    if blocks.dims.iter().all(|&dim| dim + 1 == rank) {
-                        return None;
-                    }
-                    Self::Scale
-                }
-                OpKind::Pool(pool) => Self::Pool {
-                    input: sizes(plan, pass, *op.operands.first()?),
-                    taps: match op.what {
-                        TileOp::Unpadded(..) => Taps {
-                            padding: Default::default(),
-                            ..pool.window
+                _ if op.placed == Placed::Whole && is_block_quantize(module, id) => Self::Scale,
+                _ => {
+                    let taps = module.taps(id).ok()??;
+                    let input = *op.operands.first()?;
+                    Self::Pool {
+                        input: sizes(plan, pass, input),
+                        taps: match op.what {
+                            TileOp::Unpadded(..) => Taps {
+                                padding: Default::default(),
+                                ..taps
+                            },
+                            _ => taps,
                         },
-                        _ => pool.window,
-                    },
-                    channels_last: pool.channels_last,
-                },
-                _ => return None,
+                    }
+                }
             })
         };
-        pass.ops.iter().find_map(launch).unwrap_or(Self::Once)
+        // The windows of a conv are the matrix unit's.
+        let mut own = pass.ops.iter().filter(|op| op.placed == Placed::Whole);
+        own.find_map(launch).unwrap_or(Self::Once)
     }
     pub fn count(self) -> usize {
         match self {
@@ -108,7 +109,27 @@ struct Part {
 }
 
 impl Part {
-    fn of(buffer: &Buffer, window: Option<&Window>) -> Self {
+    fn read(buffer: &Buffer, read: &Read) -> Self {
+        let part = match &read.held {
+            Held::Tile(_, part) => part.as_ref(),
+            Held::Input(_) => None,
+        };
+        Self::of(buffer, part, read.padded.as_ref())
+    }
+
+    fn written(plan: &Plan, write: &Write) -> Self {
+        let buffer = &plan.buffers[write.into];
+        Self::of(buffer, write.part.as_ref(), write.padded.as_ref())
+    }
+
+    fn of(buffer: &Buffer, window: Option<&Window>, padded: Option<&Padded>) -> Self {
+        if let Some((&width, rows)) = padded.and_then(|padded| padded.sizes.split_last()) {
+            return Self {
+                rows: rows.iter().product(),
+                width,
+                pitch: width,
+            };
+        }
         let pitch = buffer.tile.last().map_or(1, |dim| dim.size);
         let Some(window) = window else {
             return Self {
@@ -128,7 +149,7 @@ impl Part {
         self.rows * self.width
     }
 
-    // Rows cut off longer ones are walked as whole vectors.
+    /// Rows cut off longer ones are walked as whole vectors.
     fn walked(&self, columns: i64) -> i64 {
         if self.width == self.pitch {
             self.elements()
@@ -153,6 +174,32 @@ fn last_reduction(pass: &Pass) -> Option<Placed> {
     (reduces && !to_slot).then_some(last.placed)
 }
 
+/// How long the stages stall for a vector of results on its second trip.
+fn round_cycles(fold: Placed) -> i64 {
+    match fold {
+        Placed::Reducer => REDUCER_ROUND_CYCLES,
+        _ => ACCUMULATOR_ROUND_CYCLES,
+    }
+}
+
+/// What a pass of the vector unit alone takes beside its vectors.
+pub fn pass_cycles(pass: &Pass) -> i64 {
+    match (fold_ahead(pass), last_reduction(pass)) {
+        (Some(_), _) => SECOND_TRIP_PASS_CYCLES,
+        (None, Some(_)) => FOLD_PASS_CYCLES,
+        (None, None) => STAGES_PASS_CYCLES,
+    }
+}
+
+/// Whether the ops behind a fold go on in its pass, on a second trip with so many vectors of
+/// results; `folded`: the cycles in which the pass fetches what it folds. The CPU sends the
+/// next pass while this one runs, so a pass of their own costs less unless this one is
+/// shorter than the sending.
+pub fn is_worth_a_second_trip(fold: Placed, folded: i64, results: i64) -> bool {
+    let stalls = results * round_cycles(fold);
+    folded + SECOND_TRIP_PASS_CYCLES + stalls < VECTOR_DISPATCH_CYCLES
+}
+
 /// The place of a fold whose results the stages compute on in the same pass.
 fn fold_ahead(pass: &Pass) -> Option<usize> {
     let folds = |op: &PassOp| matches!(op.placed, Placed::Reducer | Placed::Accumulator);
@@ -162,12 +209,12 @@ fn fold_ahead(pass: &Pass) -> Option<usize> {
     behind.any(computes).then_some(fold)
 }
 
-/// The stream of a matrix-vector product's results through the pipeline.
+/// The stream of the matrix-vector unit's results through the pipeline.
 pub fn stream(
     plan: &Plan,
     layout: &Layout,
     pass: PassId,
-    product: &Product,
+    matrix_op: &MatrixOpTile,
     h: &Hardware,
 ) -> Phase {
     let run = &plan.passes[pass];
@@ -175,7 +222,7 @@ pub fn stream(
     let port = h.vector_port();
     let vector = |i: BufferId| h.lanes * i64::from(plan.buffers[i].stored_as.bits);
     // The unit hands over a vector of outputs per cycle.
-    let groups = ceil(product.rows * product.columns, h.lanes);
+    let groups = ceil(matrix_op.rows * matrix_op.columns, h.lanes);
     let mut words = vec![0.; plan.buffers.len()];
     for (i, _) in reads_beside(run, work) {
         words[i] += (groups * ceil(vector(i), port)) as f64;
@@ -185,7 +232,7 @@ pub fn stream(
         words[i] += if i == work.output {
             groups as f64 * record_writes(vector(i), port / 8)
         } else {
-            Part::of(&plan.buffers[i], write.part.as_ref()).elements() as f64
+            Part::written(plan, write).elements() as f64
         };
     }
     Phase::new(groups, plan.times(&run.on), words)
@@ -209,19 +256,14 @@ pub fn vector_phases(
     let beats = |i: BufferId| ceil(h.lanes * bits(i), port);
     let runs = plan.times(&run.on);
     let reads: Vec<_> = reads_beside(run, work)
-        .map(|(i, window)| (i, Part::of(&plan.buffers[i], window)))
+        .map(|(i, read)| (i, Part::read(&plan.buffers[i], read)))
         .collect();
     let writes: Vec<_> = run
         .writes
         .iter()
-        .map(|write| Part::of(&plan.buffers[write.into], write.part.as_ref()))
+        .map(|write| Part::written(plan, write))
         .collect();
-    if let Launch::Pool {
-        input: sizes,
-        taps,
-        channels_last,
-    } = work.launch
-    {
+    if let Launch::Pool { input: sizes, taps } = work.launch {
         let elements = writes.iter().map(|part| part.walked(h.array[1])).max();
         let elements = elements.unwrap_or(0);
         let input = reads.first().map_or(dst, |&(i, _)| i);
@@ -230,7 +272,7 @@ pub fn vector_phases(
         let mut words = vec![0.; plan.buffers.len()];
         words[input] = fetch as f64;
         words[dst] += written;
-        let own = fetch + pool_switches(&sizes, bits(input), &taps, channels_last, h);
+        let own = fetch + pool_switches(&sizes, bits(input), &taps, h);
         // The fetch and the write have ports of their own, also on one buffer.
         phases.push(Phase {
             floor: written.max(own as f64),
@@ -239,7 +281,12 @@ pub fn vector_phases(
         return;
     }
     let parts = || reads.iter().map(|(_, part)| part).chain(&writes);
-    let elements = parts().map(|part| part.walked(h.array[1])).max();
+    // An op whose operands are repeated along different dims makes more than any entry has.
+    let made = run.ops.iter().map(|op| op.sizes.iter().product());
+    let elements = parts()
+        .map(|part| part.walked(h.array[1]))
+        .chain(made)
+        .max();
     let groups = ceil(elements.unwrap_or(0), h.lanes);
     // One element is fetched once and never sets the lane rate.
     let streams = reads.iter().filter(|(_, part)| part.elements() > 1);
@@ -251,9 +298,13 @@ pub fn vector_phases(
         0.
     });
     // A value broadcast along the rows is fetched once for each of them.
-    // The widest entry, the first of equals, says how long the rows are.
-    let widest = parts().min_by_key(|part| -part.elements());
-    let long_rows = widest.is_some_and(|part| part.width > 1);
+    // The widest entry says how many elements there are, and whether rows end in dims of
+    // one element. Then no entry is broadcast along them.
+    let widest = parts().max_by_key(|part| (part.elements(), part.width));
+    let is_broadcast = |part: &Part| {
+        let is_shorter = |widest: &Part| widest.width > 1 && part.elements() < widest.elements();
+        part.width == 1 && widest.is_some_and(is_shorter)
+    };
     let launches = work.launch.count();
     // Behind a fold each vector of results drains the pipeline once more.
     let fold = fold_ahead(run);
@@ -288,7 +339,7 @@ pub fn vector_phases(
             if skipped {
                 continue;
             }
-            words[i] += if long_rows && part.width == 1 {
+            words[i] += if is_broadcast(part) {
                 part.elements()
             } else if fold.is_some() && !is_ahead(i) {
                 results * beats(i)
@@ -326,7 +377,8 @@ pub fn vector_phases(
             };
         } else if fold.is_some() {
             words[dst] += results as f64 * record(dst);
-            floor += (results * VECTOR_ROUND_CYCLES) as f64;
+            let round = fold.map_or(0, |fold| round_cycles(run.ops[fold].placed));
+            floor += (results * round) as f64;
         } else if last {
             words[dst] += groups as f64 * record(dst);
         }

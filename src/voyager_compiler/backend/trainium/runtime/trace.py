@@ -14,7 +14,9 @@ rebuild it from the host's copy, and the other weights go to
 host ops XLA ops of the same graph, so one launch runs the whole step, as
 NxD Inference runs a prefill or a decode step, with its compiler flags and
 decoder-layer markers.  Weights are the module's parameters, kept out of the
-NEFF so they load once; the state the step writes stays on the device.
+NEFF so they load once; the state the step writes stays on the device.  A
+state that it writes over without reading it (the manifest's ``overwritten``)
+cannot: the trace finds no input for it, and its new value is dropped.
 """
 
 import argparse
@@ -79,7 +81,7 @@ class Step(torch.nn.Module):
     the device and updates in place.
     """
 
-    def __init__(self, program, kernels, params, state, names, scalars):
+    def __init__(self, program, kernels, params, state, names):
         super().__init__()
         self.program = program
         self.kernels = kernels
@@ -92,7 +94,6 @@ class Step(torch.nn.Module):
                 self.register_parameter(f"param{i}", parameter)
         self.state = state
         self.input_names = names
-        self.scalars = scalars
 
     def forward(self, *tensors):
         params = {
@@ -100,9 +101,7 @@ class Step(torch.nn.Module):
             for i, name in enumerate(self.param_names)
         }
         inputs = dict(zip(self.input_names, tensors))
-        outputs = self.program.run(
-            inputs, params, self.call_kernel, self.mark, self.scalars
-        )
+        outputs = self.program.run(inputs, params, self.call_kernel, self.mark)
         # Reassigning the buffers is what aliasing tracks.
         for i, name in enumerate(self.param_names):
             if name in self.state:
@@ -244,11 +243,8 @@ def main(directory, phase, target, weights_from):
         load_module(directory, "program"),
         load_module(directory, "kernels"),
         params,
-        set(manifest["state"]),
+        set(manifest["state"]) - set(manifest["overwritten"]),
         manifest["inputs"],
-        # The host scalars of the example run: the trace is specialized to
-        # them (a decode step to its position).
-        {name: tensors[name].item() for name in manifest["scalars"]},
     )
     step_dir = os.path.join(directory, "step")
     os.makedirs(step_dir, exist_ok=True)

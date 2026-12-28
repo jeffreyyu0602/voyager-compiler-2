@@ -235,6 +235,9 @@ def _map_block_axes(
             if not (regrouped or cut):
                 return None
         restated.append(d - dst.ndim)
+    if block_size is not None and axes and not restated:
+        # Each element is a block of its own there, which no axis can say.
+        return None
     return tuple(restated)
 
 
@@ -437,7 +440,8 @@ def _cache_write_below(node: Node):
     ``(None, [])``.  ``prelude`` is the ops between them, nearest ``node``
     first: a ``pad`` widening the cache to the array.  They apply to the cache
     as a whole, so they can be applied to the buffer and to the token written
-    into it instead of to every position, every step."""
+    into it instead of to every position, every step.  Not a pad along the
+    positions, which would move them."""
     prelude = []
     curr = node.args[0]
     while (
@@ -448,6 +452,11 @@ def _cache_write_below(node: Node):
         curr = curr.args[0]
 
     if not _writes_buffer(curr):
+        return None, []
+    # ``F.pad`` counts the dims from the last one.
+    written_dim = index_write(curr)[1]
+    pair = 2 * (len(_shape_of(curr)) - 1 - written_dim)
+    if any(any(op.args[1][pair : pair + 2]) for op in prelude):
         return None, []
     return curr, prelude
 

@@ -16,19 +16,22 @@ pub mod replay;
 pub mod resources;
 
 use super::accesses::{units_of, VECTOR};
+use super::addresses::plan_memory;
 use super::buffers;
 use super::clock::CPU;
-use super::copies::{moved, sides, Runs};
+use super::copies::{block, moved, sides, Runs};
 use super::hardware::{self, ceil, Hardware};
+use super::planner::matrix::is_float;
 use super::report::{self, measurements, Entry, Schedule};
+use super::synchronize::order;
 use crate::codegen::bufferize::Metadata;
 use crate::codegen::ir::module::{fail, Arg, Error, Module, OpId, Operation, RegionId, Result};
 use crate::codegen::ir::module::{Source, Space, ValueId};
 use crate::codegen::ir::numbers::{given_at_end, split, steps, Number, Numbers};
 use crate::codegen::ir::ops::{self, is_written};
-use crate::codegen::ir::views::is_view;
-use crate::codegen::memory::{is_left_out, Addresses, Widths};
-use crate::codegen::plan::Price;
+use crate::codegen::ir::views::{is_view, layout_of};
+use crate::codegen::memory::{is_left_out, Addresses, Shared, Widths};
+use crate::codegen::plan::{Block, Price};
 use indexmap::IndexMap;
 use pyo3::prelude::*;
 use recording::Recording;
@@ -56,6 +59,24 @@ pub struct Label {
     pub casts: bool,
     /// The names of the ops of the model in it.
     pub ops: Vec<String>,
+}
+
+impl Label {
+    /// That of an op of the model that the CPU runs.
+    pub fn of_cpu(module: &Module, op: OpId) -> Self {
+        let operation = &module[op];
+        let is_float = |value: &ValueId| is_float(module, *value);
+        let read = operation.all_input_values();
+        Self {
+            name: operation.name.clone(),
+            anchor: Some(operation.target.to_string()),
+            key: Some(String::new()),
+            computes: operation.target.schema().computes,
+            casts: operation.target == ops::CAST
+                && read.iter().chain(&operation.results).all(is_float),
+            ..Self::default()
+        }
+    }
 }
 
 /// What the estimator is given of a module besides its operations.
@@ -94,43 +115,45 @@ pub fn estimate<'a>(
     settings: &report::Options,
     recorded: Option<&Recorded>,
 ) -> Result<Schedule<'a>> {
-    let dram = match (&settings.dram_library, &hw.dram_sim) {
-        (Some(library), Some(config)) => Some(dram::Dram::new(config, library).map_err(Error)?),
-        (Some(_), None) => return fail("missing DRAMSim3 configuration"),
-        (None, _) => None,
-    };
-    let measurements = settings.measurements.as_deref().map(measurements::read);
-    let mut state = Resources::new();
-    state.replay = recorded.map(|_| Replay::default());
-    let mut walk = Walk {
-        module,
-        addresses,
-        widths,
-        inputs,
-        numbers: Numbers::default(),
-        path: vec![],
-        full: settings.full_walk,
-        names: HashSet::new(),
-        prices: HashMap::new(),
-        kernel: String::new(),
-        in_loop: false,
-        is_innermost: false,
-        steps: 0,
-        recorded: recorded.cloned().unwrap_or_default(),
-        schedule: Schedule {
-            state,
-            dram,
-            hw,
-            nodes: HashMap::new(),
-            details: IndexMap::new(),
-            predictions: vec![],
-            groups: report::groups(module, &inputs.labels),
-            measurements: measurements.transpose().map_err(Error)?.unwrap_or_default(),
-            warnings: vec![],
-        },
-    };
+    let mut walk = Walk::new(module, addresses, widths, inputs, hw, settings, recorded)?;
     walk.region(module.body)?;
     Ok(walk.schedule)
+}
+
+/// The cycles that a module of buffers with one kernel takes, and the bytes it moves from
+/// and to DRAM, as `estimate` counts them once its units wait for each other.
+pub fn count(
+    module: Module,
+    metadata: &Metadata,
+    widths: &Widths,
+    hw: &Hardware,
+    [read, given]: [&[Option<i64>]; 2],
+) -> Result<(i64, i64)> {
+    // The numbers of the program are simplified later, which costs it nothing.
+    let module = order(module)?;
+    let memory = plan_memory(&module, &metadata.banks, widths, &Shared::default(), hw)?;
+    let inputs = EstimateInputs {
+        labels: HashMap::new(),
+        caches: HashSet::new(),
+        metadata,
+    };
+    let options = report::Options::default();
+    let addresses = &memory.addresses;
+    let mut walk = Walk::new(&module, addresses, widths, &inputs, hw, &options, None)?;
+    walk.folds_all = true;
+    for &function in &module[module.body].operations {
+        let region = &module[module[function].regions[0]];
+        let returned = region.operations.last();
+        let returned = returned.map_or(vec![], |&op| module[op].all_input_values());
+        let arguments = region.arguments.iter().zip(read);
+        let known = arguments.chain(returned.iter().zip(given));
+        let known = known.filter_map(|(&value, run)| Some((module.buffer(value), (*run)?)));
+        walk.runs.extend(known);
+    }
+    walk.region(module.body)?;
+    let state = walk.schedule.state;
+    let [read, written, ..] = state.totals.bytes;
+    Ok((state.clock[CPU], read + written))
 }
 
 struct Walk<'a> {
@@ -143,6 +166,11 @@ struct Walk<'a> {
     path: Vec<i64>,
     /// Whether every step of a loop is walked.
     full: bool,
+    /// Whether also the steps of a loop with others in it are walked only once if they
+    /// repeat. The reports cannot show that.
+    folds_all: bool,
+    /// How many elements lie together of a buffer that is a part of a tensor.
+    runs: HashMap<ValueId, i64>,
     /// Those the reports have for a dispatch so far.
     names: HashSet<String>,
     prices: HashMap<OpId, Price>,
@@ -157,7 +185,55 @@ struct Walk<'a> {
     schedule: Schedule<'a>,
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
+    fn new(
+        module: &'a Module,
+        addresses: &'a Addresses,
+        widths: &'a Widths,
+        inputs: &'a EstimateInputs,
+        hw: &'a Hardware,
+        settings: &report::Options,
+        recorded: Option<&Recorded>,
+    ) -> Result<Self> {
+        let dram = match (&settings.dram_library, &hw.dram_sim) {
+            (Some(library), Some(config)) => Some(dram::Dram::new(config, library).map_err(Error)?),
+            (Some(_), None) => return fail("missing DRAMSim3 configuration"),
+            (None, _) => None,
+        };
+        let measurements = settings.measurements.as_deref().map(measurements::read);
+        let mut state = Resources::new();
+        state.replay = recorded.map(|_| Replay::default());
+        Ok(Self {
+            module,
+            addresses,
+            widths,
+            inputs,
+            numbers: Numbers::default(),
+            path: vec![],
+            full: settings.full_walk,
+            folds_all: false,
+            runs: HashMap::new(),
+            names: HashSet::new(),
+            prices: HashMap::new(),
+            kernel: String::new(),
+            in_loop: false,
+            is_innermost: false,
+            steps: 0,
+            recorded: recorded.cloned().unwrap_or_default(),
+            schedule: Schedule {
+                state,
+                dram,
+                hw,
+                nodes: HashMap::new(),
+                details: IndexMap::new(),
+                predictions: vec![],
+                groups: report::groups(module, &inputs.labels),
+                measurements: measurements.transpose().map_err(Error)?.unwrap_or_default(),
+                warnings: vec![],
+            },
+        })
+    }
+
     fn region(&mut self, region: RegionId) -> Result<()> {
         let module = self.module;
         for &op in &module[region].operations {
@@ -387,7 +463,10 @@ impl Walk<'_> {
         self.numbers.bind(carried, &begins)?;
         let classes = match self.full {
             true => None,
-            false => folding::Classes::of(module, operation, &self.numbers)?,
+            false => {
+                let posts = &self.schedule.state.posts;
+                folding::Classes::of(module, operation, &self.numbers, posts, self.folds_all)?
+            }
         };
         match classes {
             Some(classes) => self.folded(op, classes)?,
@@ -449,11 +528,14 @@ impl Walk<'_> {
             read: operation.target == ops::ASYNC_LOAD,
             category: self.category(buffer)?,
             post: Some(counter.index() as i64),
+            block: Some(block(
+                self.module,
+                op,
+                &sizes,
+                self.runs.get(&buffer).copied(),
+            )?),
         };
-        let runs = match self.schedule.dram.is_some() {
-            true => Runs::of_copy(self.module, op, &self.numbers, &sizes)?,
-            false => None,
-        };
+        let runs = Runs::of_copy(self.module, op, &self.numbers, &sizes)?;
         // Where only a tensor tells the place, it starts the buffer.
         let runs = runs.unwrap_or(Runs {
             first: 0,
@@ -473,6 +555,7 @@ impl Walk<'_> {
         filled: Option<f64>,
     ) -> Result<()> {
         let hw = self.schedule.hw;
+        let count = runs.count();
         let mut price = None;
         if let Some(dram) = &mut self.schedule.dram {
             let at = self.addresses.get(&buffer).map_or(0, |at| at.start);
@@ -482,7 +565,14 @@ impl Walk<'_> {
         // A simulated DRAM has its own latency in the cycles.
         let cycles = match &price {
             Some(price) => [0, price.cycles],
-            None => [hw.latency_cycles(), hw.stream_cycles(bytes)],
+            None => {
+                let moves = |block: &Block| hw.block_cycles(bytes, bits, block);
+                let cycles = copy
+                    .block
+                    .as_ref()
+                    .map_or(hw.stream_cycles(bytes, count), moves);
+                [hw.latency_cycles(), cycles]
+            }
         };
         self.schedule
             .state
@@ -523,7 +613,7 @@ impl Walk<'_> {
                 return fail(format!("{}: it has no price", operation.name));
             };
             let detail = dispatch::detail(module, op, run, self.inputs, self.schedule.hw)?;
-            let own = units_of(module, &self.inputs.metadata.units, op)?;
+            let own = units_of(module, op)?;
             let priced = run.price.units();
             if own != priced {
                 let [own, priced] = [own, priced].map(|units| buffers::units(&units).join(" and "));
@@ -585,20 +675,22 @@ impl Walk<'_> {
         let is_stored = |v: &&ValueId| in_dram(v) && !is_left_out(self.module, **v);
         for &into in written.iter().filter(is_stored) {
             let size = if written.len() == 1 { part } else { into };
-            writes.push((into, bytes(size), self.category(into)?));
+            let runs = self.runs_written(operation, into, size)?;
+            writes.push((into, runs, bytes(size), self.category(into)?));
         }
-        let total: i64 = writes.iter().map(|write| write.1).sum();
+        let total: i64 = writes.iter().map(|write| write.2).sum();
         if !writes.is_empty() {
             for read in reads
                 .into_iter()
                 .filter(|v| in_dram(v) && !written.contains(v))
             {
                 let size = bytes(read).min(total);
-                self.move_whole(node, read, size, self.category(read)?, true)?;
+                let runs = self.runs_read(operation, read, written[0])?;
+                self.move_whole(node, read, runs, size, self.category(read)?, true)?;
             }
         }
-        for (into, size, category) in writes {
-            self.move_whole(node, into, size, category, false)?;
+        for (into, runs, size, category) in writes {
+            self.move_whole(node, into, runs, size, category, false)?;
         }
         if is_number || self.computes(operation) && !is_update {
             let count = written.iter().map(elements).max().unwrap_or(1);
@@ -608,11 +700,53 @@ impl Walk<'_> {
         Ok(())
     }
 
+    /// How the elements lie that an op of the CPU reads of a value: a slice only those that
+    /// it gives.
+    fn runs_read(&self, op: &Operation, value: ValueId, given: ValueId) -> Result<Runs> {
+        let typ = &self.module[value].typ;
+        let mut first = self.numbers.offset(self.module, value).unwrap_or(0);
+        let mut sizes = typ.shape().to_vec();
+        let strides = layout_of(typ).strides;
+        if symbol(op) == "slice" {
+            let dim: i64 = op.arg("dim")?;
+            let dim = dim.rem_euclid(sizes.len() as i64) as usize;
+            let start: Option<i64> = op.arg("start")?;
+            first += start.unwrap_or(0).rem_euclid(sizes[dim].max(1)) * strides[dim];
+            let given = self.module[given].typ.shape();
+            return Ok(Runs::of_slice(first, given, strides, dim, op.arg("step")?));
+        }
+        // One that is repeated lies there once.
+        for (size, _) in sizes.iter_mut().zip(&strides).filter(|(_, &by)| by == 0) {
+            *size = 1;
+        }
+        Ok(Runs::new(first, &sizes, strides))
+    }
+
+    /// How the elements lie that an op of the CPU writes, as many as `part` has. The pieces of
+    /// a cat are written one after the other.
+    fn runs_written(&self, op: &Operation, into: ValueId, part: ValueId) -> Result<Runs> {
+        let typ = &self.module[into].typ;
+        let first = self.numbers.offset(self.module, into).unwrap_or(0);
+        let shape = typ.shape();
+        let mut sizes = shape.to_vec();
+        let mut strides = layout_of(typ).strides;
+        if part != into {
+            let elements = self.module[part].typ.shape().iter().product();
+            (sizes, strides) = (vec![elements], vec![1]);
+        } else if symbol(op) == "cat" {
+            let pieces = op.arg::<Vec<ValueId>>("tensors")?.len();
+            let dim = op.arg::<i64>("dim")?.rem_euclid(shape.len() as i64) as usize;
+            return Ok(Runs::of_cat(first, shape, dim, pieces, pieces));
+        }
+        Ok(Runs::new(first, &sizes, strides))
+    }
+
     /// Moves a whole tensor, for which the CPU waits.
     fn move_whole(
         &mut self,
         node: i64,
         value: ValueId,
+        runs: Runs,
         bytes: i64,
         category: i64,
         read: bool,
@@ -622,13 +756,10 @@ impl Walk<'_> {
             read,
             category,
             post: None,
+            block: None,
         };
-        let runs = Runs {
-            first: 0,
-            length: bytes,
-            outer: vec![],
-        };
-        self.transfer(copy, self.module.buffer(value), runs, 8, bytes, None)
+        let bits = self.widths.of(&self.module[value].typ);
+        self.transfer(copy, self.module.buffer(value), runs, bits, bytes, None)
     }
 
     /// Whether an op reads what it writes into: it changes a part of it.

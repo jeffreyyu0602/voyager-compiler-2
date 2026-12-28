@@ -20,7 +20,7 @@ The kernels and their shapes, all FP32 in the prior work:
 
 In the two RMS norm chains the norm's eps is 1e-5, ``x`` and ``res`` are
 inputs, and the norm's weight and ``W`` are parameters.  Grouping
-(``fuse_kernels``, the target's own rules) decides which of the add, the
+(op fusion, by the target's own rules) decides which of the add, the
 norm and the GEMM share a kernel.
 
 ``rmsnorm``, an RMSNorm (eps 1e-5) over ``[4096, 8192]``, is not one of

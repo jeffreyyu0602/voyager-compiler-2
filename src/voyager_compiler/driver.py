@@ -28,8 +28,7 @@ from torch.fx import GraphModule
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils._pytree import tree_flatten, tree_map
 
-from voyager_compiler.backend.trainium import TRN2, TRN3
-from voyager_compiler.cli_args import TARGETS
+from voyager_compiler.cli_args import TRAINIUM_TARGETS
 from voyager_compiler.codegen import replace_conv2d_with_im2col
 from voyager_compiler.codegen.bufferize import (
     OutputGrading,
@@ -54,9 +53,6 @@ from voyager_compiler.shape_prop import (
 )
 from voyager_compiler.timing import timed
 
-# The Trainium cores ``--target`` names; any other target is Voyager.
-TRAINIUM_TARGETS = {"trn2": TRN2, "trn3": TRN3}
-assert set(TARGETS) == {"voyager", *TRAINIUM_TARGETS}, TARGETS
 # The optimizer a training step's update program is compiled with, at its
 # default learning rate.
 OPTIMIZER = torch.optim.AdamW
@@ -68,6 +64,8 @@ def accelerator_config(args):
     under ``--row_major_activations``, recording only its inputs'
     references under ``--no_reference``."""
     if args.target in TRAINIUM_TARGETS:
+        if args.exact_fusion:
+            raise ValueError("--exact_fusion is for Voyager only")
         return replace(
             TRAINIUM_TARGETS[args.target],
             kmajor_activations=not args.row_major_activations,
@@ -79,9 +77,6 @@ def accelerator_config(args):
 def transform_options(args):
     """The ``Program.transform`` keyword arguments the command line sets."""
     return {
-        "conv2d_layout": args.conv2d_layout,
-        "gemm_layout": args.gemm_layout,
-        "gemv_layout": args.gemv_layout,
         "keep_fp32": not args.remove_fp32_casts,
     }
 
@@ -93,9 +88,10 @@ def compile_options(args):
         "output_file": args.model,
         "draw_graph": args.draw_graph,
         "dump_tensors": args.dump_tensors,
-        "runtime_tolerance": args.runtime_tolerance,
+        "latency_weight": args.latency_weight,
         "bool_mask": args.bool_mask,
         "benchmark_fusion": args.benchmark_fusion,
+        "exact_fusion": args.exact_fusion,
         # ``--debug`` grades each kernel on its reference's inputs.
         "check_kernels": args.debug,
     }
@@ -309,14 +305,17 @@ def compile_stages(program: Program, names, dirs, args) -> Dict[str, object]:
     return emitted
 
 
-def run_programs(program: Program, order: Sequence[str]):
+def run_programs(program: Program, order: Sequence[str], gradings=None):
     """Each stage's output, by name, run on its example inputs in ``order``
     (``Program.run``): a copy of each tensor, since a compiled stage may
     return the state buffer it stored its result into, which the caller
-    puts back."""
+    puts back.  The reference run gives ``gradings``, which note the state
+    each stage starts from (``OutputGrading.note_starts``)."""
     outputs = {}
     for name in order:
         stage = program.stages[name]
+        if gradings is not None:
+            gradings[name].note_starts(program.graphs[name])
         output = program.run(name, *stage.args, **(stage.kwargs or {}))
         outputs[name] = tree_map(
             lambda v: v.clone() if isinstance(v, torch.Tensor) else v, output
@@ -443,13 +442,13 @@ def compile_model(family: Family, quantizer) -> Compiled:
         return compile_training_step(family, quantizer)
     with timed("export"):
         program = family.program(quantizer, names)
-    with timed("calibrate"):
+    # The stages start from the state the model gives, a sampler's latents or
+    # an empty cache, not from what the calibration leaves.
+    with timed("calibrate"), preserved(program.state().values()):
         program.calibrate(family.calibration(names))
     program.eval()
     # The last stage compiles over the state the stages before it leave,
     # as it runs: a decode over the prompt's cache.
-    for tensor in program.state().values():
-        tensor.zero_()
     with timed("run earlier stages"):
         for name in names[:-1]:
             stage = program.stages[name]
@@ -459,15 +458,15 @@ def compile_model(family: Family, quantizer) -> Compiled:
     reference = transformed = gradings = None
     if args.debug:
         written = written_state(program)
+        gradings = {
+            name: output_grading(program.graphs[name]) for name in names
+        }
         with (
             timed("debug: reference run"),
             preserved(program.state().values()),
             rounded_once_kernels(),
         ):
-            reference = run_programs(program, names)
-        gradings = {
-            name: output_grading(program.graphs[name]) for name in names
-        }
+            reference = run_programs(program, names, gradings)
     with timed("transform"):
         program.transform(**transform_options(args))
     # Taken after the transform, which may add state (a split cache's

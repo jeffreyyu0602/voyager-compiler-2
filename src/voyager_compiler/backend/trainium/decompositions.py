@@ -723,9 +723,9 @@ def _grouped_mm(node, emit):
     makes of the offsets.
 
     The contraction and the output features are not padded: the block's
-    product unrolls each by its largest divisor up to the array's side
-    (``cost.gemm.TrainiumBlockGemm``), so the experts' weights, the bulk of
-    the kernel's DRAM traffic, move no padding.
+    product unrolls each by its largest divisor up to the array's side, so
+    the experts' weights, the bulk of the kernel's DRAM traffic, move no
+    padding.
 
     Every row is routed -- ``offs[-1] == S``, as transformers' grouped path
     guarantees: its offsets count every routed id, each an expert's -- so
@@ -896,6 +896,30 @@ def _block_schedule(node, offs, rows, emit):
 def _nonzero(node, emit):
     """How does VectorE cast floats to booleans, as torch does: ``x != 0``."""
     return emit(aten.ne.Scalar, node.args[0], 0)
+
+
+def _wide_attention(node, emit):
+    """An attention as its scores, their softmax and its product with the
+    value.  A causal one gets the mask that says so."""
+    query, key, value = node.args[:3]
+    mask = get_arg_value(node, 3, "attn_mask", None)
+    rank = key.value.dim()
+    order = [*range(rank - 2), rank - 1, rank - 2]
+    scores = emit(
+        aten.matmul.default, query, emit(aten.permute.default, key, order)
+    )
+    scale = get_arg_value(node, 6, "scale", None)
+    if scale is None:
+        scale = query.value.shape[-1] ** -0.5
+    scores = emit(aten.mul.Tensor, scores, scale)
+    if get_arg_value(node, 5, "is_causal", False):
+        rows, keys = scores.value.shape[-2:]
+        lowest = torch.finfo(scores.value.dtype).min
+        ahead = torch.full((rows, keys), lowest, dtype=scores.value.dtype)
+        mask = _constant(node, "causal", ahead.triu(1))
+    if mask is not None:
+        scores = emit(aten.add.Tensor, scores, mask)
+    return emit(aten.matmul.default, emit(aten.softmax.int, scores, -1), value)
 
 
 def _addmm(node, emit):
@@ -1075,6 +1099,7 @@ RULES = {
     "solve_unit_triangular": _solve_unit_triangular,
     "running_product_of_exp": _running_product_of_exp,
     "group_norm_rows": _group_norm_rows,
+    "wide_attention": _wide_attention,
 }
 
 
@@ -1116,5 +1141,6 @@ DECOMPOSITIONS = {
         aten.linalg_solve_triangular.default,
         aten.prod.dim_int,
         aten.group_norm.default,
+        aten.scaled_dot_product_attention.default,
     )
 }

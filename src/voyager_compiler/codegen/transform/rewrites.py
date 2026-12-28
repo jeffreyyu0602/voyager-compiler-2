@@ -10,7 +10,6 @@ from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx import Graph, GraphModule, Interpreter, Node
 from torch.fx.node import map_aggregate, map_arg
 from torch.fx.passes.utils.matcher_utils import InternalMatch, SubgraphMatcher
-from torch.library import Library, impl
 from torchao.quantization.pt2e.utils import _get_aten_graph_module_for_pattern
 from torch.nn.modules.utils import _pair
 
@@ -23,7 +22,6 @@ from voyager_compiler.codegen.node_info import (
     nested_graph_modules,
     CAST_OPS,
     FLASH_ATTENTION_OPS,
-    gemm_layout,
     is_broadcast_op,
     is_nop,
     is_per_tensor_qdq,
@@ -66,7 +64,6 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "deduplicate_nodes",
-    "replace_interpolate",
     "match_and_fuse_rms_norm",
     "replace_conv2d_with_im2col",
     "extract_input_preprocessor",
@@ -283,7 +280,7 @@ def remove_prunable_ops(model: GraphModule) -> None:
     nothing reads.  They survive fusion (identity ops have users, so
     dead-code elimination skips them; an attention is tagged
     nondeterministic for its dropout, so it skips that too); dropping them
-    shrinks the graph every later pass and the bufferizer must walk.
+    shrinks the graph every later pass must walk.
     """
     graph = model.graph
     removed = 0
@@ -309,6 +306,42 @@ def remove_prunable_ops(model: GraphModule) -> None:
     logger.debug("[transform] removed %d prunable ops", removed)
 
 
+_FOLDS = (
+    torch.ops.aten.sum.dim_IntList,
+    torch.ops.aten.mean.dim,
+    torch.ops.aten.prod.dim_int,
+    torch.ops.aten.amax.default,
+    torch.ops.aten.amin.default,
+)
+
+
+def drop_folds_of_one_element(model: GraphModule) -> None:
+    """Replace each sum, mean, product, maximum or minimum over dims of one
+    element by its operand, reshaped if these dims go.  One that also casts
+    stays."""
+    graph = model.graph
+    for node in list(graph.nodes):
+        if node.target not in _FOLDS:
+            continue
+        source = node.args[0]
+        if (
+            source.value.dtype != node.value.dtype
+            or source.value.numel() != node.value.numel()
+        ):
+            continue
+        if source.value.shape != node.value.shape:
+            with graph.inserting_before(node):
+                source = graph.call_function(
+                    torch.ops.aten.reshape.default,
+                    (source, list(node.value.shape)),
+                )
+            propagate_shape(source, model)
+        node.replace_all_uses_with(source)
+        graph.erase_node(node)
+    graph.lint()
+    model.recompile()
+
+
 _SPLIT = torch.ops.aten.split_with_sizes.default
 _SLICE = torch.ops.aten.slice.Tensor
 
@@ -318,15 +351,15 @@ def slice_split_pieces(model: GraphModule) -> None:
     ``split``), read through its ``getitem``, as the ``slice`` of the
     split's operand it is: its extent along the split dim, starting at the
     sum of the extents ahead of it.  A piece is then a data move like any
-    slice, which its reader's load does (``fuse_kernels``) or view lowering
-    folds into a window of the operand.
+    slice, which its reader's load does (op fusion) or which is a window of
+    the operand.
 
     A linear's result cut into equal pieces along its features (the last
     dim) through a per-tensor dequantize (``is_per_tensor_qdq``) the split
     alone reads has each piece cut from the linear's result and then
     dequantized, which a per-tensor dequantize allows, as it computes each
     element from its input's element alone: the linear is then read by
-    slices alone, as it must be to stack its pieces (``fuse_kernels``).
+    slices alone, as it must be to stack its pieces (op fusion).
     Any other dequantize stays whole, so the GEMM it reads may apply it to
     each partial sum along K."""
     graph = model.graph
@@ -373,26 +406,6 @@ def slice_split_pieces(model: GraphModule) -> None:
             graph.erase_node(dequantize)
     graph.lint()
     model.recompile()
-
-
-def replace_interpolate():
-    template = (
-        "interpolate(Tensor input, SymInt[] size, float[]? scale_factor = None,"
-        "str mode = 'nearest', bool? align_corners = None, "
-        "bool? recompute_scale_factor = None, bool antialias = False) -> Tensor"
-    )
-
-    global m
-    m = Library("custom", "DEF")
-    m.define(template)
-
-    orig_interpolate = torch.nn.functional.interpolate
-
-    @impl(m, "interpolate", "CompositeExplicitAutograd")
-    def interpolate(*args, **kwargs):
-        return orig_interpolate(*args, **kwargs)
-
-    torch.nn.functional.interpolate = torch.ops.custom.interpolate
 
 
 def match_and_fuse_rms_norm(
@@ -1729,7 +1742,8 @@ def normalize_attention_operands(model: GraphModule) -> GraphModule:
     under ``enable_gqa``, so the kernel folds each group of query heads onto
     its KV head.  A bool ``attn_mask`` of either op becomes the additive one,
     zero where it keeps and the minimum of the attention's output dtype
-    elsewhere.
+    elsewhere.  A mask of one row for each head of a group is repeated along the
+    rows, among which the kernel counts the heads.
 
     Args:
         model: The graph, rewritten in place.
@@ -1775,6 +1789,21 @@ def normalize_attention_operands(model: GraphModule) -> GraphModule:
             for made in (zero, lowest, additive):
                 propagate_shape(made, model)
             node.replace_input_with(mask, additive)
+            mask = additive
+            changed = True
+        if not isinstance(mask, Node) or mask.value.dim() < 3:
+            continue
+        query, key = node.args[0].value.shape, node.args[1].value.shape
+        *_, heads, rows, keys = mask.value.shape
+        if heads > 1 and rows < query[-2] and key[-3] < query[-3]:
+            size = [*mask.value.shape[:-2], query[-2], keys]
+            with graph.inserting_before(node):
+                repeated = graph.call_function(
+                    torch.ops.aten.expand.default, (mask, size)
+                )
+            propagate_shape(repeated, model)
+            repeated.meta["dtype"] = mask.meta.get("dtype")
+            node.replace_input_with(mask, repeated)
             changed = True
     if changed:
         graph.lint()
@@ -1883,6 +1912,9 @@ _CASTS = (torch.ops.aten._to_copy.default,)
 _FLOAT32_HOST_OPS = (torch.ops.aten.linalg_solve_triangular.default,)
 
 _HALF = (torch.bfloat16, torch.float16)
+# Ops of an angle, which the control CPU computes. Rounded to 16 bits, an angle
+# of 1,000 rad is off by up to 2.
+_ANGLE_OPS = (torch.ops.aten.sin.default, torch.ops.aten.cos.default)
 
 
 def _vector_fetch_broadcasts(source, shape, lanes) -> bool:
@@ -1945,24 +1977,16 @@ def _row_operands(node):
         op's main input first, and the dims of the main input each result
         element reads in full (a GEMM's contraction, a quantize's blocks,
         the dim a cut takes a part of), along which a copy is not one of
-        the result's.  None for any other op, for a GEMM that stores its
-        activation or result transposed or reads the activation's outliers
-        as a CSR, and for a quantize that rounds stochastically or reads a
-        codebook of more than one dim.  A reshape or a permute is no such
-        op: it computes nothing on the copies, and a GEMM's load reads a
-        repeat through the views behind an expand (GQA's ``unsqueeze ->
-        expand -> reshape``, ``load_moves``).
+        the result's.  None for any other op, for a GEMM that reads the
+        activation's outliers as a CSR, and for a quantize that rounds
+        stochastically or reads a codebook of more than one dim.  A reshape or
+        a permute is no such op: it computes nothing on the copies, and a
+        GEMM's load reads a repeat through the views behind an expand (GQA's
+        ``unsqueeze -> expand -> reshape``, ``load_moves``).
     """
     target = node.target
     if is_linear(node) or is_matmul(node):
-        layout = gemm_layout(node)
-        if (
-            layout.activation != "xc"
-            or layout.output != "xk"
-            or any(
-                node.kwargs.get(key) is not None for key in _GEMM_CSR_OPERANDS
-            )
-        ):
+        if any(node.kwargs.get(key) is not None for key in _GEMM_CSR_OPERANDS):
             return None
         return (0, "input_scale"), {-1}
     if target in _QUANTIZE_OPERANDS:
@@ -2269,13 +2293,15 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
     one.  A float32 buffer or graph input that meets a 16-bit tensor is
     stored as it is and read through a cast to 16-bit, one cast per op
     reading it.  An op only the control CPU runs (``_FLOAT32_HOST_OPS``)
-    computes in float32 between casts.  The casts back down then convert
-    nothing, and ``remove_prunable_ops`` drops them.  Float32 that meets no
-    16-bit tensor -- a float32 buffer, or RoPE's frequencies made from
-    integers -- stays float32, as does a 0-d tensor, which does not decide
-    the dtype of what it meets.  An op with several results (a
-    ``quantize_mx``'s scale and data) is run on fake operands of their new
-    dtypes, and each result takes the dtype it then has.
+    computes in float32 between casts.  What only sines and cosines read,
+    their angle, stays in float32, and a 16-bit tensor meets their results
+    through a cast too.  The casts back down then convert nothing, and
+    ``remove_prunable_ops`` drops them.  Float32 that meets no 16-bit tensor
+    -- a float32 buffer, or RoPE's frequencies made from integers -- stays
+    float32, as does a 0-d tensor, which does not decide the dtype of what it
+    meets.  An op with several results (a ``quantize_mx``'s scale and data) is
+    run on fake operands of their new dtypes, and each result takes the dtype
+    it then has.
 
     Args:
         model: The graph to rewrite in place.
@@ -2396,13 +2422,17 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
             take_result_dtypes(node)
 
     def read_buffers_in(node, half):
-        """Read each float32 buffer or graph input ``node`` takes through a
-        cast to ``half``: it is stored as it is, and the op reading it
-        beside a 16-bit tensor computes in ``half``.  An operand ``node``
-        writes in place stays itself: the write lands in the buffer."""
+        """Read each float32 buffer, graph input, sine or cosine ``node``
+        takes through a cast to ``half``: it is stored or computed as it is,
+        and the op reading it beside a 16-bit tensor computes in ``half``.
+        An operand ``node`` writes in place stays itself: the write lands in
+        the buffer."""
         written = written_operands(node)
         for buffer in floats(node):
-            if buffer.op not in ("get_attr", "placeholder"):
+            if (
+                buffer.op not in ("get_attr", "placeholder")
+                and buffer.target not in _ANGLE_OPS
+            ):
                 continue
             if buffer in written:
                 continue
@@ -2442,7 +2472,23 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
         narrowed[down] = half
         node.replace_all_uses_with(down, lambda user: user is not down)
 
+    # Sines, cosines and what leads to nothing else.
+    angles = set()
+    for node in reversed(graph.nodes):
+        if (
+            node.op == "call_function"
+            and dtype(node) == torch.float32
+            and (
+                node.target in _ANGLE_OPS
+                or node.users
+                and all(user in angles for user in node.users)
+            )
+        ):
+            angles.add(node)
+
     for node in list(graph.nodes):
+        if node in angles:
+            continue
         if node.target == torch.ops.aten.softmax.int:
             node.args = node.args[:2]
             narrowed[node] = dtype(node.args[0])
@@ -2494,10 +2540,6 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
 
 _SPMM_CSR = torch.ops.quantized_ops.spmm_csr.default
 _QUANTIZE_MX_OUTLIER = torch.ops.quantized_ops.quantize_mx_outlier.default
-_MX_GEMMS = (
-    torch.ops.quantized_ops.linear_mx.default,
-    torch.ops.quantized_ops.matmul_mx.default,
-)
 
 
 def _traced_dtype(node):
@@ -2509,10 +2551,9 @@ def _traced_dtype(node):
 
 
 def _gemm_beside(spmm):
-    """The MX GEMM ``spmm``'s product alone is added to, reading the same
-    weight as ``spmm`` (codes, scales, codebook, block, layout) and in the
-    sum's dtype, whose CSR operands are free; ``None`` when there is
-    none."""
+    """The MX linear ``spmm``'s product alone is added to, reading the same
+    weight as ``spmm`` (codes, scales, codebook, block) and in the sum's
+    dtype, whose CSR operands are free; ``None`` when there is none."""
     if len(spmm.users) != 1:
         return None
     (add,) = spmm.users
@@ -2521,7 +2562,7 @@ def _gemm_beside(spmm):
     gemm = next((a for a in add.args if a is not spmm), None)
     if (
         not isinstance(gemm, Node)
-        or gemm.target not in _MX_GEMMS
+        or gemm.target is not torch.ops.quantized_ops.linear_mx.default
         or len(gemm.users) != 1
         or gemm.kwargs.get("A_data") is not None
         or _traced_dtype(gemm) != _traced_dtype(add)
@@ -2532,14 +2573,12 @@ def _gemm_beside(spmm):
         gemm.kwargs.get("weight_scale"),
         gemm.kwargs.get("weight_code"),
         gemm.kwargs.get("block_size"),
-        gemm_layout(gemm).weight,
     )
     read = (
         spmm.args[3],
         get_arg_value(spmm, 4, "B_scale"),
         get_arg_value(spmm, 5, "B_code"),
         get_arg_value(spmm, 6, "block_size"),
-        get_arg_value(spmm, 7, "weight_layout", "kc"),
     )
     return gemm if weight == read else None
 

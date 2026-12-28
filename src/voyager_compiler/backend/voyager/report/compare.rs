@@ -85,7 +85,7 @@ impl<'a> Recorded<'a> {
     pub fn work(&self, node: usize, kind: Kind) -> Option<[f64; 3]> {
         let works = self.replay.state.replay.as_ref()?.works.iter();
         let is_work = |piece| match kind {
-            Kind::Compute => matches!(piece, Piece::Product | Piece::Vector),
+            Kind::Compute => matches!(piece, Piece::MatrixOp | Piece::Vector),
             Kind::Load => matches!(piece, Piece::Load(_)),
             Kind::Store => matches!(piece, Piece::Store(_)),
             Kind::Cpu => piece == Piece::Cpu,

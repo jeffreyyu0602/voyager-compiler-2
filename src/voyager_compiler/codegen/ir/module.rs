@@ -13,7 +13,7 @@
 //! Anyone can read a module: `module[op].target`, `module[value].users`. Only
 //! the functions below change it. They have FX's names, check what they make,
 //! and keep `users` right.
-use super::ops::{Read, Target};
+use super::ops::{self, Read, Target};
 use super::print;
 use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet};
@@ -52,6 +52,10 @@ pub enum Contents {
     CountsFrom(i64),
     /// Every element is this number.
     Fill(f64),
+    /// The first of its few elements that is 0: in a table of codes, the code of 0.
+    ZeroAt(i64),
+    /// Of the mask of a flash attention: every element is a finite number.
+    Finite,
     /// Tiles of a mask, `[tiles, .., rows, keys]`, in which a row sees the keys
     /// up to its own. The last row of the first tile sees `more_keys` keys, and
     /// that of each other one so many more than the tile before. The elements of
@@ -145,6 +149,8 @@ pub enum Space {
     Register,
     /// Of a scale or code table that a unit is set up with. It has no address.
     Immediate,
+    /// One of a backend's `Dialect`, by its name there.
+    Own(&'static str),
 }
 
 /// In elements of the buffer.
@@ -155,11 +161,11 @@ pub struct Layout {
     pub offset: Option<i64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OpId(u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RegionId(u32);
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ValueId(u32);
 
 impl OpId {
@@ -522,6 +528,41 @@ impl Module {
             })
     }
 
+    /// The operation whose result `value` is; None for what a region is given.
+    pub fn maker(&self, value: ValueId) -> Option<OpId> {
+        match self[value].source {
+            Source::Result(op) => Some(op),
+            Source::Argument(_) => None,
+        }
+    }
+
+    pub fn shape(&self, value: ValueId) -> &[i64] {
+        self[value].typ.shape()
+    }
+
+    /// Whether `op` computes each element of its result from those at the same
+    /// place of its operands, as a cast, a `quantize` and a `dequantize` do.
+    pub fn is_pointwise(&self, op: OpId) -> bool {
+        let target = self[op].target;
+        target == ops::CAST || target.schema().is_elementwise
+    }
+
+    /// What is known of the elements of a value that `get_attr` reads.
+    pub fn contents(&self, value: ValueId) -> Option<Contents> {
+        let read = self.maker(value).map(|op| &self[op])?;
+        match &read.args[..] {
+            [Arg::Str(path)] if read.target == ops::GET_ATTR => self.parameters[path].contents,
+            _ => None,
+        }
+    }
+
+    /// Whether `op` holds `value` in its instruction: a table of its unit, or a
+    /// value of one element.
+    pub fn is_constant(&self, op: OpId, value: ValueId) -> bool {
+        let is_one = self.shape(value).iter().product::<i64>() == 1;
+        is_one || self[op].is_table(value)
+    }
+
     /// Whether `op` is there, and not erased.
     pub fn has_op(&self, op: OpId) -> bool {
         matches!(self.operations.get(op.0 as usize), Some(Some(_)))
@@ -651,6 +692,38 @@ impl Operation {
         read.map_err(|why| Error(format!("argument {name} of {}: {why}", self.target)))
     }
 
+    /// Whether an argument that names a table of a unit, or one of which rows are gathered,
+    /// has this value.
+    pub fn is_table(&self, value: ValueId) -> bool {
+        if ops::GATHERS.contains(&self.target) {
+            return self.all_input_values().first() == Some(&value);
+        }
+        let given = self.named_values().into_iter();
+        given
+            .filter(|&(_, given)| given == value)
+            .any(|(name, _)| ops::is_table(name))
+    }
+
+    /// Every value among its arguments with the name of the argument, in order,
+    /// one that is given twice too.
+    pub fn named_values(&self) -> Vec<(&str, ValueId)> {
+        let arguments = self.target.schema().arguments.iter();
+        let by_place = arguments.map(|argument| &*argument.name).zip(&self.args);
+        let by_name = self.kwargs.iter().map(|(name, arg)| (&**name, arg));
+        let mut named = vec![];
+        for (name, arg) in by_place.chain(by_name) {
+            match arg {
+                Arg::Value(value) => named.push((name, *value)),
+                Arg::List(items) => named.extend(items.iter().filter_map(|item| match item {
+                    Arg::Value(value) => Some((name, *value)),
+                    _ => None,
+                })),
+                _ => {}
+            }
+        }
+        named
+    }
+
     /// The values among its arguments, each once.
     pub fn all_input_values(&self) -> Vec<ValueId> {
         let mut values = vec![];
@@ -677,6 +750,15 @@ impl Arg {
         }
     }
 
+    /// The same with what `stands` gives in the place of each value.
+    pub fn with(&self, stands: &impl Fn(ValueId) -> Arg) -> Self {
+        match self {
+            Arg::Value(value) => stands(*value),
+            Arg::List(items) => Arg::List(items.iter().map(|arg| arg.with(stands)).collect()),
+            other => other.clone(),
+        }
+    }
+
     /// Has `new` stand wherever `old` does.
     pub fn replace(&mut self, old: ValueId, new: &Arg) {
         match self {
@@ -693,6 +775,14 @@ impl Type {
         match self {
             Self::Tensor { shape, .. } | Self::Memref { shape, .. } => shape,
             Self::Index | Self::Bool => &[],
+        }
+    }
+
+    /// The dtype of an array's elements as the chip stores them.
+    pub fn dtype(&self) -> Option<&Dtype> {
+        match self {
+            Self::Tensor { dtype, .. } | Self::Memref { dtype, .. } => Some(dtype),
+            Self::Index | Self::Bool => None,
         }
     }
 

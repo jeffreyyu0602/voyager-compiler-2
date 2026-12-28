@@ -1,27 +1,31 @@
 """The compiler's per-graph steps, run in place on an exported FX graph.
 
 ``transform()`` runs the hardware-lowering passes up to the layout decision
-and ``finish_transform()`` the ones after it; ``compile()`` groups and tiles
-the kernels, bufferizes them and hands them to the target's output
-(``Backend.emit``).  Each leaves the graph executable, so every step
-can be checked numerically against the original.  A ``Program``
+and ``finish_transform()`` the ones after it; ``compile()`` hands the graph to
+the target (``Backend.compile``), which groups it into kernels and writes its
+output.  Each leaves the graph executable, so every step can be checked
+numerically against the original.  A ``Program``
 (``program.py``) runs them over its stages, as one connected program.
 """
 
-import json
-import logging
 import os
 
 import torch
 from torch.fx import GraphModule
 from torch.utils._pytree import tree_flatten
 
+from voyager_compiler.backend.hooks import (
+    DEFAULT_BENCHMARK_FUSION,
+    DEFAULT_LATENCY_WEIGHT,
+    CompileOptions,
+)
 from voyager_compiler.codegen import (
     cast_cat_pieces,
     clamp_slice_ends,
     decompose_unsupported_ops,
     deduplicate_nodes,
     drop_contiguous_clones,
+    drop_folds_of_one_element,
     drop_empty_cat_operands,
     eliminate_reshape_with_no_effect,
     flatten_nested_cats,
@@ -29,13 +33,11 @@ from voyager_compiler.codegen import (
     fold_constant_selects,
     fold_spmm_into_gemms,
     functionalize_buffer_writes,
-    fuse_kernels,
     fuse_quantize_dequantize_with_producer,
     gen_compute_graph,
     lower_to_core_aten,
+    move_slices_up,
     normalize_attention_operands,
-    normalize_conv2d_layout,
-    normalize_gemm_weight_layout,
     pad_matrix_op_dimensions,
     pad_vector_op_dimensions,
     permute_ahead_of_repeats,
@@ -45,6 +47,7 @@ from voyager_compiler.codegen import (
     rename_nodes_with_param_names,
     reshape_vector_activations,
     restate_as_strided,
+    restate_repeats_and_selects,
     scalarize_single_elements,
     slice_split_pieces,
     specialize_symbolic_sizes,
@@ -52,47 +55,18 @@ from voyager_compiler.codegen import (
     store_prompt_chunks,
     tabulate_unsupported_ops,
 )
-from voyager_compiler.codegen.bufferize import NumericsCheck
-from voyager_compiler.codegen.fusion.kernel_fusion import (
-    DEFAULT_BENCHMARK_FUSION,
-    groups_text,
-    passes_text,
-)
-from voyager_compiler.codegen.fusion.kernel_table import (
-    kernel_table,
-    kernel_table_text,
-)
-from voyager_compiler.codegen.fusion.replay import (
-    DECISIONS_FILE,
-    member_keys,
-    recorded_kernels,
-    write_decisions,
-)
-from voyager_compiler.codegen.tiling import build_tiler
+from voyager_compiler.export_utils import OPTIONAL_OPS
 from voyager_compiler.hardware_config import (
     AcceleratorConfig,
     float_accumulator,
-)
-from voyager_compiler.ops.layout import (
-    CHANNELS_LAST_CONV2D,
-    CONV2D_LAYOUTS,
-    DEFAULT_CONV2D_LAYOUT,
-    DEFAULT_GEMM_LAYOUT,
-    GEMM_LAYOUTS,
-    GEMV_LAYOUTS,
-    GemmLayout,
 )
 from voyager_compiler.quantization import type_gemm_results
 from voyager_compiler.shape_prop import (
     ShapeProp,
     constant_value,
     fake_like,
-    kv_cache_buffers,
     written_buffers,
 )
-from voyager_compiler.timing import print_tally, timed
-
-logger = logging.getLogger(__name__)
 
 # The config of no hardware: no padding, no tiling to a PE array, and no
 # units, so no unit dtypes.
@@ -109,9 +83,6 @@ def transform(
     example_args,
     example_kwargs=None,
     config=None,
-    conv2d_layout=DEFAULT_CONV2D_LAYOUT,
-    gemm_layout=DEFAULT_GEMM_LAYOUT,
-    gemv_layout=DEFAULT_GEMM_LAYOUT,
     keep_fp32=True,
     cache_formats=None,
     host_scalars=True,
@@ -123,7 +94,7 @@ def transform(
 
     The first lowers the graph to Voyager's op set, core ATen plus the kept
     ops (``lower_to_core_aten``).  No op is fused or merged here: grouping
-    runs in ``compile()`` (``fuse_kernels``).  The graph returned holds no
+    runs in ``compile()`` (``codegen/fusion``).  The graph returned holds no
     ``aten.view``: the lowering makes each one a ``reshape``, and the passes
     after it regroup with ``reshape``, which no memory layout makes
     illegal; ``compile()`` adds views of its own (a fused group's boundary,
@@ -138,17 +109,6 @@ def transform(
         example_kwargs: Example keyword inputs; ``None`` for none.
         config: The accelerator's ``AcceleratorConfig``; ``None`` models no
             hardware and skips padding.
-        conv2d_layout: The layout of a conv2d as input, weight -> output:
-            ``"NCHW,OIHW->NCHW"`` (PyTorch's) or ``"NHWC,HWIO->NHWC"``,
-            which stores the feature maps of the convs, the 2-D pools and
-            the ops connected to them channels-last (a grouped conv's weight
-            stays OIHW).
-        gemm_layout: The layout of a matrix-matrix GEMM in einsum form, in
-            C (contraction), K (output features) and X (tokens):
-            ``"xc,kc->xk"`` (PyTorch's) or ``"xc,ck->xk"`` (the weight
-            [contraction, out]).
-        gemv_layout: The layout of a matrix-vector GEMM (a single activation
-            row): ``"xc,kc->xk"`` or ``"xc,ck->xk"``.
         keep_fp32: ``False`` computes in 16-bit float where the model casts
             up to float32 (``remove_fp32_casts``); a GEMM that narrows to
             16-bit inputs is then typed as convert types one
@@ -192,7 +152,10 @@ def transform(
     drop_empty_cat_operands(model)
     # Functionalized first, so the lowering meets no in-place op.
     functionalize_buffer_writes(model)
-    lower_to_core_aten(model)
+    # A null config models no hardware: no unit to judge, no width to pad.
+    backend = config.backend() if config.pe_array_size is not None else None
+    split = OPTIONAL_OPS - backend.whole_ops if backend else frozenset()
+    lower_to_core_aten(model, split)
     restate_as_strided(model)
     slice_split_pieces(model)
     if not keep_fp32:
@@ -208,6 +171,7 @@ def transform(
     lanes = config.vector_lanes if config.pe_array_size is not None else 1
     split_token_blocked_caches(model, lanes)
     fold_constant_generators(model)
+    drop_folds_of_one_element(model)
     remove_prunable_ops(model)
     # A permute the model undoes, around an op that moves no element or
     # computes each element alone, is a copy no unit needs.
@@ -218,8 +182,6 @@ def transform(
     reshape_vector_activations(model)
     permute_ahead_of_repeats(model)
     read_expands_unexpanded(model, lanes)
-    # A null config models no hardware: no unit to judge, no width to pad.
-    backend = config.backend() if config.pe_array_size is not None else None
     if host_scalars:
         scalarize_single_elements(
             model, backend is None or backend.cpu_holds_scalars
@@ -249,23 +211,21 @@ def transform(
             "graph's cache_formats so its chunks are stored in that format"
         )
 
+    cond = torch.ops.higher_order.cond
+    has_branches = any(node.target is cond for node in model.graph.nodes)
+    if has_branches:
+        ShapeProp(model, recurse=True).propagate(*fake_args)
+    for graph in [m for m in model.modules() if isinstance(m, GraphModule)]:
+        restate_repeats_and_selects(graph)
+        move_slices_up(graph)
     if backend is not None:
         pad_matrix_op_dimensions(
             model,
             config.pe_array_size,
+            lanes,
             backend.reduction_width,
             backend.pads_matrix_op,
         )
-
-    assert conv2d_layout in CONV2D_LAYOUTS, conv2d_layout
-    if conv2d_layout == CHANNELS_LAST_CONV2D:
-        normalize_conv2d_layout(model)
-
-    assert gemm_layout in GEMM_LAYOUTS, gemm_layout
-    assert gemv_layout in GEMV_LAYOUTS, gemv_layout
-    gemm = GemmLayout.parse(gemm_layout)
-    gemv_weight = GemmLayout.parse(gemv_layout).weight
-    normalize_gemm_weight_layout(model, gemm.weight, gemv_weight)
 
     if backend is not None:
         # Exact on any target: a slice ends at its dim's end at the latest,
@@ -275,8 +235,7 @@ def transform(
         drop_contiguous_clones(model)
         fold_constant_selects(model)
         if backend.transform is not None:
-            cond = torch.ops.higher_order.cond
-            if any(node.target is cond for node in model.graph.nodes):
+            if has_branches:
                 # The rewrite judges the ops of a branch by their shapes too.
                 ShapeProp(model, recurse=True).propagate(*fake_args)
             backend.transform(model)
@@ -315,36 +274,31 @@ def compile(
     model: torch.fx.GraphModule,
     example_args,
     example_kwargs=None,
-    config=None,
-    output_dir=None,
+    *,
+    config,
+    output_dir,
     output_file="compute_graph",
     draw_graph=True,
     dump_tensors=True,
-    runtime_tolerance=None,
+    latency_weight=DEFAULT_LATENCY_WEIGHT,
     planned=(),
     bool_mask=False,
     benchmark_fusion=DEFAULT_BENCHMARK_FUSION,
+    exact_fusion=False,
     check_sync=True,
     report=None,
     check_kernels=False,
-    stored=None,
     replay=None,
     name=None,
 ):
-    """Compile ``model`` for ``config``'s target.
-
-    Groups its kernels, then hands the grouped graph to the target's output
-    (``Backend.emit``), which builds the loop nest of each: Voyager's sync,
-    memory plan and ``model.txt``, or Trainium's NKI.
+    """Compile ``model`` for ``config``'s target (``Backend.compile``).
 
     Writes ``<output_file>.svg`` (the compute graph), ``kernels.txt`` and
     ``kernels.json`` (each kernel op fusion and tiling decided, in program
-    order: ``kernel_table``) and ``DECISIONS_FILE`` (the same decisions as
-    a replay takes them: ``recorded_kernels``) to ``output_dir``, beside
-    what the target's output writes.  The KV-cache buffers are left as
-    ``model.meta["kv_cache_buffers"]`` (``kv_cache_buffers``) and, under
-    ``check_kernels``, the kernel check as ``model.meta["kernel_values"]``
-    (``KernelValues``).
+    order), ``DECISIONS_FILE`` (the same decisions as a replay takes them)
+    and the target's own files to ``output_dir``: Voyager's ``model.txt``, or
+    Trainium's NKI.  Under ``check_kernels`` the kernel check is left as
+    ``model.meta["kernel_values"]`` (``KernelValues``).
 
     Args:
         model: A graph ``transform`` lowered, changed in place.
@@ -353,51 +307,43 @@ def compile(
             otherwise the race check runs the program on them and puts
             back what it writes.
         example_kwargs: Keyword inputs; ``None`` for none.
-        config: The accelerator's ``AcceleratorConfig``; ``None`` models no
-            hardware.
+        config: The accelerator's ``AcceleratorConfig``.
         output_dir: The directory the files are written to.
         output_file: The compute-graph drawing's basename.
         draw_graph: Draw the compute graph, which takes minutes on a large
             one.
         dump_tensors: Voyager's output: also write every tensor's values
             under ``output_dir/tensor_files``.
-        runtime_tolerance: How much longer than the fastest modeled tiling
-            a tiling may run and still be chosen, as a fraction; ``None``
-            takes ``DEFAULT_RUNTIME_TOLERANCE``.  Unused on a backend that
-            optimizes latency alone.
+        latency_weight: How many per cent of the program's DRAM traffic one
+            per cent of its latency is worth when tilings and fusions are
+            chosen; 0 takes the least traffic, a very large number the
+            fastest.
         planned: Voyager's output: the programs of ``model``'s set compiled
-            before it, each ``(graph, flat inputs)`` (``plan_memory``);
-            empty for a program compiled alone.
+            before it, each ``(graph, flat inputs)``, whose tensors keep
+            their place in DRAM; empty for a program compiled alone.
         bool_mask: Store an ``is_causal`` flash attention's mask table as
             int1 codes plus a scale, for hardware whose vector unit reads
             int1 (MXNF4); off, as the additive fill at the accumulation
             dtype.
         benchmark_fusion: Search and price every merge grouping tries;
-            off, a merge stands when it is legal and fits a tiling
-            (``fuse_kernels``).
+            off, a merge stands when it is legal and fits a tiling.
+        exact_fusion: Choose Voyager's kernels all at once, by a solver; needs
+            the prices of ``benchmark_fusion``.
         check_sync: Verify Voyager counter waits and memory hazards.
         report: Optional native schedule report settings.
-        check_kernels: Grade each value fusion made and each kernel's
-            results against the values they replace (``NumericsCheck``).
-            A result beyond its limit is printed; any other error raises.
-        stored: The record of ``model``'s set (``Program.stored``): its
-            tensors in each program and what the programs compiled before
-            it store, read by ``fuse_kernels`` and ``plan_memory``; None
-            for a program compiled alone.
+        check_kernels: Grade each kernel's results against the values they
+            replace.  A result beyond its limit is printed; any other error
+            raises.
         replay: The kernels a decisions file records for ``model``
-            (``fuse_kernels``' ``replay``), or ``None``.  What the replay
-            took is printed (``ReplayLog.lines``) and written into
-            ``kernels.json`` under ``"replay"``.
+            (``load_decisions``), or ``None``.  What the replay took is
+            printed and written into ``kernels.json`` under ``"replay"``.
         name: The program's name in ``DECISIONS_FILE``; ``None`` names it
             after ``output_dir``.
 
     Returns:
-        What the target's output returns (``Backend.emit``): Voyager's
-        ``voyager`` IR ``Model``.
+        What the target returns (``Backend.compile``): Voyager's ``voyager``
+        IR ``Model``.
     """
-    if config is None:
-        config = NO_HARDWARE
-
     os.makedirs(output_dir, exist_ok=True)
 
     flatten_args, _ = tree_flatten((example_args, example_kwargs))
@@ -407,72 +353,21 @@ def compile(
     if draw_graph:
         gen_compute_graph(model, os.path.join(output_dir, output_file))
 
-    tiler = build_tiler(
-        config,
-        runtime_tolerance=runtime_tolerance,
-        bool_mask=bool_mask,
-    )
-    backend = config.backend()
-    # Read by the estimator, which sees no attention once kernels are built.
-    model.meta["kv_cache_buffers"] = kv_cache_buffers(model)
-    check = NumericsCheck(flatten_args) if check_kernels else None
-    if check is not None:
-        # The graph runs on real values: its deferred constants are
-        # computed now rather than before the emitter.
-        install_constants(model)
-        with timed("debug: kernel check before fusion"):
-            check.before_fusion(model)
-    keys = member_keys(model.graph)
-    with timed("fusion"):
-        fusion = fuse_kernels(model, tiler, benchmark_fusion, stored, replay)
-    if check is not None:
-        # Graded before the grouped run, so the two runs' values are
-        # never held together.
-        install_constants(model)
-        with timed("debug: kernel check after fusion"):
-            check.after_fusion(model, fusion.stands_for)
-    # Taken now, while every kernel still carries its ``TileResult``.
-    kernels = kernel_table(model, fusion, config.frequency)
-    table = {"kernels": kernels}
-    if fusion.replay is not None:
-        table["replay"] = fusion.replay.as_json()
-        for line in fusion.replay.lines():
-            print(line)
-    with open(os.path.join(output_dir, "kernels.json"), "w") as f:
-        json.dump(table, f, indent=1)
-    with open(os.path.join(output_dir, "kernels.txt"), "w") as f:
-        f.write(kernel_table_text(kernels))
     if name is None:
         name = os.path.basename(os.path.normpath(output_dir))
-    write_decisions(
-        os.path.join(output_dir, DECISIONS_FILE),
-        [(name, recorded_kernels(model, keys))],
+    options = CompileOptions(
+        name=name,
+        benchmark_fusion=benchmark_fusion,
+        exact_fusion=exact_fusion,
+        latency_weight=latency_weight,
+        bool_mask=bool_mask,
+        check_kernels=check_kernels,
+        check_sync=check_sync,
+        dump_tensors=dump_tensors,
+        report=report,
+        planned=planned,
+        replay=replay,
     )
-    # Building the text walks every kernel, so skip it unless it is logged.
-    if logger.isEnabledFor(logging.DEBUG):
-        logger.debug("Kernel groups:\n%s", groups_text(fusion))
-        logger.debug("Kernel passes:\n%s", passes_text(model))
-    if check is not None:
-        with timed("debug: kernel check after tiling"):
-            check.after_tiling(model)
-    # What follows is the target's own: the loop nest of each kernel, then
-    # Voyager's sync, memory plan and model.txt, or Trainium's NKI.
-    with timed("emit"):
-        output = backend.emit(
-            model,
-            config,
-            flatten_args,
-            output_dir,
-            install_constants=install_constants,
-            planned=planned,
-            stored=stored,
-            dump_tensors=dump_tensors,
-            check_sync=check_sync,
-            report=report,
-            check=check,
-        )
-    print_tally("debug: kernel check")
-    if check is not None:
-        check.release()
-        model.meta["kernel_values"] = check.values
-    return output
+    return config.backend().compile(
+        model, config, flatten_args, output_dir, options
+    )
