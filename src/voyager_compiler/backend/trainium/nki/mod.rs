@@ -20,5 +20,6 @@ mod rows;
 mod steps;
 mod tensor;
 
+pub use kernel::dtype;
 pub use program::{write, Program};
 pub use steps::Layers;

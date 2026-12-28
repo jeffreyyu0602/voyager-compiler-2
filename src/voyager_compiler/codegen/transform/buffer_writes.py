@@ -15,12 +15,13 @@ into the buffer.
 """
 
 import operator
-from typing import Dict, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import torch
 from torch.func import functionalize
 from torch.fx import GraphModule, Node
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.utils._pytree import tree_leaves
 
 from voyager_compiler.codegen.node_info import written_back
 from voyager_compiler.export_utils import lowering_decompositions
@@ -34,6 +35,7 @@ from voyager_compiler.shape_prop import (
 )
 
 _COPY = torch.ops.aten.copy_.default
+_CLONE = torch.ops.aten.clone.default
 _INDEX_PUT = torch.ops.aten.index_put.default
 _FUNCTIONAL_COPY = torch.ops.aten.copy.default
 _DETACH = torch.ops.aten.detach_.default
@@ -97,8 +99,8 @@ class _Functionalizer:
     A root is a buffer, an input or a value an op computed.  Which root a
     name reads is told by the edges this run rewrote (``renamed``), else by
     the storage the name views: a value copied whole into a root becomes
-    the root's contents without becoming a name of the root, so its own
-    readers stay its own.
+    the root's contents under a name apart (``name_apart``), so a reader of
+    both tells which of the two a later write changes.
 
     Attributes:
         roots: The root each storage belongs to, by ``_storage``.
@@ -111,6 +113,9 @@ class _Functionalizer:
             before is stale.
         renamed: The root an edge ``(node, operand)`` this run rewrote
             names.
+        apart: The nodes ``name_apart`` made, which end with the run.
+        own: The nodes of an op that may return its operand but made a
+            tensor of its own, such as a ``to`` that changes the dtype.
         step: When each node was visited or made.
     """
 
@@ -124,6 +129,13 @@ class _Functionalizer:
         self.renamed: Dict[Tuple[Node, Node], Node] = {}
         self.step: Dict[Node, int] = {}
         self.replays: Dict[Tuple[Node, Node], Node] = {}
+        self.apart: List[Node] = []
+        self.own = {
+            node
+            for node in self.graph.nodes
+            if (step := _view_step(node)) is not None
+            and _storage(_value(node)) not in (None, _storage(_value(step[1])))
+        }
         # The targets holding each of the module's own tensors' storage.
         holders: Dict[int, set] = {}
         for node in self.graph.nodes:
@@ -143,6 +155,11 @@ class _Functionalizer:
             for target in names
         }
 
+    def view_step(self, node: Node):
+        """``_view_step`` of ``node``, or ``None`` when it holds a tensor of
+        its own."""
+        return None if node in self.own else _view_step(node)
+
     def names_root(self, node: Node, operand: Node) -> Optional[Node]:
         """The root ``node`` reads (or writes) through ``operand``: the one
         a rewritten edge on the way names, else the one whose storage
@@ -150,7 +167,7 @@ class _Functionalizer:
         if (node, operand) in self.renamed:
             return self.renamed[(node, operand)]
         name = operand
-        while (step := _view_step(name)) is not None:
+        while (step := self.view_step(name)) is not None:
             views, source = step
             if (views[-1], source) in self.renamed:
                 return self.renamed[(views[-1], source)]
@@ -163,7 +180,7 @@ class _Functionalizer:
         those contents."""
         stops = self.history.get(root, {root})
         views = []
-        while name not in stops and (step := _view_step(name)) is not None:
+        while name not in stops and (step := self.view_step(name)) is not None:
             more, name = step
             views += more
         return views, name
@@ -190,6 +207,9 @@ class _Functionalizer:
             if roots:
                 self.rewrite_write(node, written, roots)
         self.write_back()
+        for name in self.apart:
+            name.replace_all_uses_with(name.args[0])
+            self.graph.erase_node(name)
         self.graph.lint()
         self.model.recompile()
 
@@ -331,7 +351,7 @@ class _Functionalizer:
                 op.args[0], op.args[1]
             ):
                 # A copy into a view of its own shape and dtype: the value.
-                env[op] = env[op.args[1]]
+                env[op] = self.name_apart(env[op.args[1]], node)
                 continue
             with self.graph.inserting_before(node):
                 copy = self.graph.node_copy(op, env.__getitem__)
@@ -345,8 +365,6 @@ class _Functionalizer:
             env[op] = copy
         (result,) = traced.output_node().args
         contents = env[result]
-        # A value copied in whole keeps its own root; only new contents
-        # are the root's storage.
         if contents is not base and contents not in operands:
             self.roots[_storage(_value(contents))] = root
             if (dtype := root.meta.get("dtype")) is not None:
@@ -361,6 +379,16 @@ class _Functionalizer:
         for user in users:
             self.renamed[(user, result)] = root
         self.graph.erase_node(node)
+
+    def name_apart(self, value: Node, before: Node) -> Node:
+        """A node of its own, made just before ``before``, that holds what
+        ``value`` holds now."""
+        with self.graph.inserting_before(before):
+            name = self.graph.call_function(_CLONE, (value,))
+        _stamp(name, self.model)
+        self.mark(name)
+        self.apart.append(name)
+        return name
 
     def write_back(self) -> None:
         """Copy each written buffer's and input's final contents into it,
@@ -402,6 +430,53 @@ def write_back(model: GraphModule, buffer: Node, contents: Node) -> Node:
     copy.meta["dtype"] = buffer.meta.get("dtype")
     _record(copy, _value(buffer))
     return copy
+
+
+def keep_overwritten_contents(model: GraphModule) -> None:
+    """Copy the old contents of a state that ``model`` still reads behind the
+    copy that overwrites them.
+
+    The passes read the graph as functional: each value holds what it was
+    computed from, whatever is written later.  So a value can end up as another
+    name of a state's old contents, such as a whole copy, a cat of one piece or
+    a pad by nothing.  The copies at the end of the graph run one after another
+    and the results are read last, so such a name would show the new contents
+    there.  It is read from the state that a copy ahead stored it into, else
+    from a ``clone`` ahead of all copies.
+
+    Args:
+        model: The graph after every other pass, rewritten in place.
+    """
+    graph = model.graph
+    copies = [
+        node
+        for node in graph.find_nodes(op="call_function", target=_COPY)
+        if _is_state(node.args[0])
+    ]
+    overwritten, holders = set(), {}
+    for reader in [*copies, graph.output_node()]:
+        is_copy = reader.target is _COPY
+        read = reader.args[1] if is_copy else reader.args
+        for value in dict.fromkeys(tree_leaves(read)):
+            if not isinstance(value, Node):
+                continue
+            if viewed_root(value).target not in overwritten:
+                continue
+            if value not in holders:
+                with graph.inserting_before(copies[0]):
+                    clone = graph.call_function(_CLONE, (value,))
+                _stamp(clone, model)
+                clone.meta["dtype"] = value.meta.get("dtype")
+                holders[value] = clone
+            reader.replace_input_with(value, holders[value])
+        if is_copy:
+            state, stored = reader.args
+            held, value = _value(state), _value(stored)
+            if (held.shape, held.dtype) == (value.shape, value.dtype):
+                holders.setdefault(stored, reader)
+            overwritten.add(state.target)
+    graph.lint()
+    model.recompile()
 
 
 def functionalize_buffer_writes(model: GraphModule) -> None:

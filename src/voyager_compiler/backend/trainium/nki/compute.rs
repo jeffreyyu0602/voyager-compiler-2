@@ -433,9 +433,10 @@ impl Kernel<'_> {
                 let part = Some((first, held.min(columns - first)));
                 operands.clear();
                 for value in &values {
+                    let is_first = operands.iter().all(|own| matches!(own, Text::Number(_)));
                     operands.push(match value {
                         Err(own) => Text::Number(*own),
-                        Ok((own, _)) if is_repeated && own.is_value() && operands.is_empty() => {
+                        Ok((own, _)) if is_repeated && own.is_value() && is_first => {
                             let count = part.map_or(1, |part| part.1);
                             Text::Tile(own.pattern(nth, &[(count, 0)], 0)?)
                         }

@@ -45,6 +45,9 @@ impl Walk<'_> {
             let there: i64 = tile.iter().product();
             let is_image = self.draft.reach(operand).is_some();
             let reading = match operand.from {
+                _ if swapped.is_some() && there != sizes.iter().product::<i64>() => {
+                    Reading::spread(open.pass, buffer, &tile, sizes, row)?
+                }
                 _ if swapped.is_some() => Reading::in_place(open.pass, buffer, sizes, row),
                 // An image has what the windows of a tile reach.
                 From::Load(_) if there > named || is_image => {

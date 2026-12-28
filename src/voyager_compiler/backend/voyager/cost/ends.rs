@@ -39,7 +39,7 @@ impl Ends<'_> {
         let units = self.plan.passes[pass].units;
         match units.matrix_op {
             Some(_) => is_matrix,
-            None => !is_matrix && units.vector && self.works[pass].host_cycles.is_none(),
+            None => !is_matrix && units.vector && self.works[pass].host.is_none(),
         }
     }
 

@@ -6,6 +6,8 @@ ops give, and its NKI what the nest gives, in the CPU simulator of the Neuron
 SDK. ``TRN_ENV`` names the script that sets up the SDK; without it a test ends
 as skipped once all else is checked."""
 
+import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -22,6 +24,7 @@ from helpers import (
     Linears,
     Scheme,
     bf16,
+    cloned,
     compile_program,
     heads,
     linear,
@@ -232,6 +235,18 @@ def test_a_group_norm_makes_no_copied_tile(tmp_path):
     check_nki(run)
 
 
+def test_a_turned_tile_is_not_spread_over_more_rows(tmp_path):
+    """Eager scores by a softmax that is turned: each of 8 rows would be read
+    with 8 others, on other partitions than the one it is written on."""
+
+    def f(x):
+        return x @ torch.softmax(torch.sigmoid(x), -1).transpose(-1, -2)
+
+    run = compiled(f, (bf16(1, 3, 8, 8),), tmp_path)
+    assert run.ops[0] == ["sigmoid", "softmax"]
+    check_nki(run)
+
+
 def test_a_copied_tile_has_its_rows_where_they_are_read(tmp_path):
     """A tile of 2 rows lies 64 times on the partitions, and one row of it is
     read on the first 64."""
@@ -275,6 +290,92 @@ def test_a_view_keeps_each_element_on_its_partition(tmp_path):
 
     run = compiled(f, (bf16(2, 40), bf16(1, 2048)), tmp_path)
     assert run.ops == [["add", "add_1"]]
+    check_nki(run)
+
+
+def test_a_dim_that_an_expand_adds_lies_ahead(tmp_path):
+    """The product is stored as the next GEMM reads it, features first. That
+    order stays one of its own two dims, behind the new one."""
+
+    def f(x, weight):
+        return (x @ weight).expand(3, 64, 64) @ weight
+
+    model = Function(f, (64, 64))
+    check_nki(compiled(model, (bf16(64, 64),), tmp_path))
+
+
+@pytest.mark.parametrize("reduce", ["sum", "mean"])
+def test_a_sum_in_a_wider_dtype_is_a_kernel(reduce, tmp_path):
+    """Its tile has the dtype that it is told, not that of what it reads."""
+
+    def f(x):
+        return getattr(x, reduce)(-1, dtype=torch.float32) * 2
+
+    run = compiled(f, (bf16(64, 64),), tmp_path)
+    (ops,) = run.ops
+    assert len(ops) == 2
+    check_nki(run)
+
+
+def test_a_program_hands_back_the_inputs_that_it_writes(tmp_path):
+    """It is traced, which follows no write in place, so it puts a new tensor
+    for each into the inputs that it was given. A kernel between two writes
+    reads what the first one left, in the simulator too."""
+
+    def step(x, y):
+        x[:, 4:20] = y[:, :16]
+        tripled = x * 3
+        x[:, 40:48] = y[:, :8]
+        return tripled, x * 2
+
+    inputs = bf16(1, 64, 64), bf16(1, 64, 64)
+    written = cloned(inputs)
+    step(*written)
+    run = compiled(step, inputs, tmp_path)
+
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    values = torch.load(tmp_path / "tensors.pt")
+    spec = importlib.util.spec_from_file_location("p", tmp_path / "program.py")
+    program = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(program)
+    results = {
+        call["kernel"]: [values[name] for name in call["outputs"]]
+        for call in manifest["steps"]
+    }
+    given = dict(zip(manifest["inputs"], cloned(inputs), strict=True))
+    params = {name: values[name] for name in manifest["params"]}
+    program.run(given, params, lambda name, *_: results[name])
+    for got, want in zip(given.values(), written, strict=True):
+        assert torch.equal(got, want)
+    check_nki(run)
+
+
+def test_a_linear_reads_the_heads_that_a_view_joins_as_they_lie(tmp_path):
+    """An attention stores them features first, and so the linear wants all of
+    them together: they are stored in the order in which the view has them so,
+    and nothing is swapped on chip."""
+
+    def f(q, weight):
+        heads = torch.softmax(q @ q.transpose(-1, -2), -1) @ q
+        return heads.transpose(1, 2).reshape(-1, 128) @ weight
+
+    model = Function(f, (128, 256))
+    run = compiled(model, (bf16(2, 2, 197, 64),), tmp_path)
+    *_, last = run.nest.split("voyager.kernel")
+    assert "matmul_2" in last and "swapped" not in last
+    check_nki(run)
+
+
+def test_a_turned_tile_goes_to_rows_that_lie_apart(tmp_path):
+    """A row stands for two dims. A tile has many elements of the outer one and
+    one of the inner one, so its rows are every second of the result."""
+
+    def f(x):
+        square = x * x
+        return square, square.permute(2, 1, 0).reshape(-1, 64)[0:64]
+
+    run = compiled(f, (bf16(64, 2, 64),), tmp_path)
+    assert run.ops == [["mul"]]
     check_nki(run)
 
 
@@ -413,6 +514,43 @@ def test_a_pad_brings_no_row_to_another_partition(tmp_path):
     check_nki(run, IN_SIMULATOR, BY_NEURONX_CC)
 
 
+@pytest.mark.parametrize("has_linear", [False, True])
+def test_a_number_can_be_spread_over_a_tile(has_linear, tmp_path):
+    """A time step that is the same for each token. The linear reads its
+    product turned: one frequency a row, times the number."""
+
+    class Times(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("step", torch.full((1, 1), 0.5))
+            self.linear = torch.nn.Linear(128, 128, bias=False)
+
+        def forward(self, x, frequencies):
+            steps = self.step.expand(1, 512).reshape(512, 1)
+            angles = steps * frequencies
+            return (self.linear(angles.cos()) if has_linear else angles) + x
+
+    run = compiled(Times(), (bf16(512, 128), bf16(128)), tmp_path)
+    (ops,) = run.ops
+    assert "mul" in ops
+    check_nki(run)
+
+
+def test_the_host_computes_in_float64(tmp_path):
+    """Rotary angles, as some models take them. NKI has no such dtype."""
+    steps = torch.arange(32, dtype=torch.float64) / 32
+
+    def f(x):
+        angles = x[:, :1].double() * 10000**-steps
+        cos, sin = angles.cos().to(x.dtype), angles.sin().to(x.dtype)
+        return x * cos + sin
+
+    run = compiled(f, (bf16(32, 32),), tmp_path)
+    (ops,) = run.ops
+    assert "cos" not in ops and "add" in ops
+    check_nki(run)
+
+
 def test_one_value_a_row_is_read_in_float32(tmp_path):
     """neuronx-cc takes no other, the simulator does."""
 
@@ -466,6 +604,38 @@ def test_a_where_converts_the_side_that_it_takes(tmp_path):
     (ops,) = run.ops
     assert "where" in ops and "masked_fill" in ops
     check_nki(run, IN_SIMULATOR, BY_NEURONX_CC)
+
+
+@pytest.mark.parametrize("is_number_first", [True, False])
+def test_a_where_beside_a_number_writes_the_dtype_of_its_cast(
+    is_number_first, tmp_path
+):
+    """Of one value a row it copies the number, or the side that it takes,
+    from a tile: that has the dtype that the cast behind it writes."""
+
+    def f(x, index):
+        holds = x.sum(-1, keepdim=True) > 0
+        sides = (0, index + 1) if is_number_first else (index + 1, 0)
+        return torch.where(holds, *sides).float() * 2
+
+    index = torch.randint(0, 50, (512, 1))
+    run = compiled(f, (bf16(512, 64), index), tmp_path)
+    (ops,) = run.ops
+    assert "where" in ops
+    check_nki(run)
+
+
+def test_a_relayout_keeps_the_dtype_of_what_it_moves(tmp_path):
+    """The ``permute`` reads the input as well, so what is turned for the linear
+    are its codes in FP8, behind the quantize."""
+
+    def body(linears, x):
+        turned = x.permute(2, 0, 1)
+        return linears[0](turned), turned.permute(2, 1, 0)
+
+    model = Linears(body, [(2, 32)])
+    run = compiled(model, (bf16(3, 2, 40),), tmp_path, FP8, priced=False)
+    check_nki(run)
 
 
 # Ops along a row

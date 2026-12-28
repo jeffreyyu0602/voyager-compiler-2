@@ -3,6 +3,7 @@ use super::access::{ap, split_alike, Access, Tile};
 use super::compute::{all, blocks, Call, Given::Lies, LOWEST};
 use super::copies::number;
 use super::kernel::Kernel;
+use super::matrix::regrouped;
 use crate::backend::trainium::dialect::PARTITIONS;
 use crate::backend::trainium::instructions::FOUND_AT_ONCE;
 use crate::codegen::ir::module::{fail, OpId, Operation, Result, ValueId};
@@ -150,9 +151,12 @@ impl Kernel<'_> {
     /// The largest of each window of a map: the taps of the window one after the other, the
     /// first two at once.
     pub fn max_pool(&mut self, id: OpId, from: ValueId, out: ValueId) -> Result<()> {
-        let sizes = self.module.shape(out).to_vec();
+        let sizes = self.module.shape(self.module[id].results[0]).to_vec();
         let columns = self.columns(out)?;
-        let into = self.access(out, &sizes, columns, 1)?;
+        let place = self.place(out)?;
+        // The tile can have it in the dims of a view.
+        let dims = regrouped(&place.dims, &sizes)?;
+        let into = Access::new(self.tile(&place)?, place.offset, &dims, &sizes, columns, 1)?;
         let Some(taps) = self.module.taps(id)? else {
             return fail("a pool without a window");
         };

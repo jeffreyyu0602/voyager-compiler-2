@@ -14,7 +14,9 @@ copy, and the other weights go to
 host ops XLA ops of the same graph, so one launch runs the whole step, as
 NxD Inference runs a prefill or a decode step, with its compiler flags and
 decoder-layer markers.  Weights are the module's parameters, kept out of the
-NEFF so they load once; the state the step writes stays on the device.  A
+NEFF so they load once; the state the step writes stays on the device.  An
+input that it writes comes back behind the model's outputs, in the order of the
+manifest's ``written_inputs``, as a trace follows no write into an input.  A
 state that it writes over without reading it (the manifest's ``overwritten``)
 cannot: the trace finds no input for it, and its new value is dropped.
 """
@@ -75,14 +77,15 @@ def load_module(directory, name):
 
 
 class Step(torch.nn.Module):
-    """One run of the program: its inputs in, its outputs out.
+    """One run of the program: its inputs in, its outputs and the inputs that
+    it writes out.
 
     Weights are parameters, which the trace keeps out of the graph; the
     state the step writes (a KV cache) is buffers, which aliasing keeps on
     the device and updates in place.
     """
 
-    def __init__(self, program, kernels, params, state, names):
+    def __init__(self, program, kernels, params, state, names, written):
         super().__init__()
         self.program = program
         self.kernels = kernels
@@ -95,6 +98,7 @@ class Step(torch.nn.Module):
                 self.register_parameter(f"param{i}", parameter)
         self.state = state
         self.input_names = names
+        self.written_inputs = written
 
     def forward(self, *tensors):
         params = {
@@ -107,7 +111,7 @@ class Step(torch.nn.Module):
         for i, name in enumerate(self.param_names):
             if name in self.state:
                 setattr(self, f"param{i}", params[name])
-        return outputs
+        return (*outputs, *(inputs[name] for name in self.written_inputs))
 
     def call_kernel(self, name, *args):
         """Kernel ``name``'s results, as a tuple even when there is one.  A
@@ -240,6 +244,7 @@ def main(directory, phase, target, weights_from):
         params,
         set(manifest["state"]) - set(manifest["overwritten"]),
         manifest["inputs"],
+        list(manifest["written_inputs"]),
     )
     step_dir = os.path.join(directory, "step")
     os.makedirs(step_dir, exist_ok=True)

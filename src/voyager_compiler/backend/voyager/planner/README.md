@@ -59,7 +59,8 @@ Example: `x [1, 50, 960] -> linear, 768 features -> dequantize -> [:, :, :720]`.
   | one row of floats, or floats the matrix units do not take, if the vector unit computes in that dtype | vector unit, as dot products, one row a tile |
   | anything else | CPU |
 
-- **Convs the array cannot run** go to the CPU: a dilation, two different strides, a 1xN or Nx1 window with a stride.
+- **Convs the array cannot run** go to the CPU: a dilation, two different strides, a 1xN or Nx1 window with a stride,
+  groups that have or give several channels.
   RTL: `Params.h`, `matrix_unit/InputController.h`.
 - **Operand order.** Each unit's op has one (`ops.py`): the array reads a weight `[reduction, features]` and images with
   the channels last, the matrix-vector unit a weight `[features, reduction]`. A load brings an operand that lies otherwise
@@ -234,6 +235,8 @@ Example: `(x * y).sum(0)` over 16 steps: each multiplies and sums, the last also
   what lies end to end on both sides, which is a request of the DMA, and what a copy swaps.
 - **A request** for less than 64 bytes takes one cycle, in a load, a store, a swap and a copy of the CPU. That is what the
   DMA itself needs. How much longer it takes hangs on the DRAM, and the planner does not assume a certain one.
+- **An op of the CPU** inside a kernel waits for what it reads itself: it can run while a unit still makes what the next
+  one reads.
 - **The winner:** the plan with the least `bytes of DRAM traffic + bytes_a_cycle x cycles`, then the fastest, then the
   first. `bytes_a_cycle` is what a cycle is worth in this program: `--latency_weight` (5) x its traffic / its cycles,
   with nothing fused. A kernel planned alone takes 5 x the bytes that the DRAM moves in a cycle.
@@ -270,5 +273,5 @@ is refused, padded or priced higher because of one of them. `soc/` lies beside `
 | **`DTYPE_INDEX_WIDTH=2` on the FP8 64x64 build,** so its vector unit reads E4M3 (index 0), E5M2 (1) and BF16 (2). | The width defaults to 1 bit, which cuts BF16's index to 0 and decodes it as E4M3. |
 | **A DMA copy swaps rows and columns of every width that the units take** (`--matrix_input_dtype`, `--vector_input_dtype`, the vector and the accumulation dtype). Any other width is priced element by element. | The DMA's transposers hold 4-, 8- and 16-bit elements (`soc/src/main/scala/VoyagerDMA.scala`); others are being added. |
 | **A conversion to E4M3 saturates** at the largest finite value (240 for `fp8_e4m3_ieee`). | The vector unit's conversion does not saturate, so the chip differs on values out of range. |
-| **A grouped or depthwise conv runs on the matrix unit.** | Only the depthwise-conv unit maps it, and the SoC is built without that unit. |
+| **A depthwise conv of any window runs on the depthwise unit.** | The unit's window is 3x3 (`DWC_KERNEL_DIM`), and the SoC is built without that unit. |
 | **The outlier filter stops at a limit.** A block of the sparse matrix has room for the share of outliers that `max_pct` allows. Outliers beyond it stay in the dense part and are quantized with it. | The filter has no limit: it writes the outliers beyond the room behind the buffer (`vector_unit/OutlierFilter.h`). |

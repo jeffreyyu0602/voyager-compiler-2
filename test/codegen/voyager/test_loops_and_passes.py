@@ -231,3 +231,22 @@ def test_a_permute_on_chip_is_a_pass(tmp_path):
         "matrix+vector: matmul | last step",
         "vector: mul_1",
     ]
+
+
+# What the CPU waits for
+
+
+def test_an_op_of_the_cpu_waits_for_what_it_reads_itself(tmp_path):
+    """It computes ``exp`` of the one element while the vector unit still
+    makes the product, for which only the ``sub`` waits. The price has to say
+    so (``helpers.py`` compares it)."""
+
+    def f(x):
+        product = x @ x.transpose(-1, -2)
+        return torch.exp(x[:, :, :1]) - product
+
+    inputs = (positive(3, 1, 1024) / 1024,)
+    run = compile_model(f, inputs, tmp_path, "BF16", priced=False)
+    (kernel,) = run.kernels
+    units = [one["units"] for one in kernel["passes"]]
+    assert units == ["vector", "host"]

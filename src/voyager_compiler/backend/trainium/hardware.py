@@ -27,12 +27,7 @@ def unit_of(op, config):
     """Which unit runs ``op`` as it stands in its graph, Trainium's
     ``Backend.unit_of``: the host for scalar work, no engine for an op that
     ``transform()`` rewrites (``rewritten.rewrite_reason``) or that no engine
-    computes, else an engine.
-
-    Raises:
-        NotImplementedError: ``op`` is one no engine computes and no rewrite
-            takes (``rewrite_reason``).
-    """
+    computes, else an engine."""
     if is_scalar_work(op):
         reason = f"{op.name} is scalar work: the host computes one element"
         return OpUnit(HOST_UNIT, reason, scalar_work=True)

@@ -50,7 +50,7 @@ from voyager_compiler.shape_prop import (
     state_buffers,
 )
 
-from .rewritten import EXACT_FLOAT32
+from .rewritten import EXACT_FLOAT32, warn_of_host
 from .hardware import PARTITIONS, SELECT_ROW_MAX, SELECTS, TOP_K
 from .ops import (
     CONV2D,
@@ -185,36 +185,84 @@ def _data_fraction(node: Node) -> float:
     return fraction
 
 
+def _strides(shape) -> List[int]:
+    """How far apart two neighbours along each axis of a row-major tensor of
+    ``shape`` lie."""
+    return [math.prod(shape[axis + 1 :]) for axis in range(len(shape))]
+
+
 def _view_perm(
     node: Node, perm: Perm, shapes: Dict[Node, tuple]
 ) -> Optional[Perm]:
     """The perm of a view's output when its input is stored in ``perm`` and
     the view is applied to that physical tensor, or ``None`` when no
-    reshape of it holds the view's elements.  Of the perms that do, the one
-    displacing the fewest unit axes, then inverting the fewest pairs."""
-    src_shape, out_shape = shapes[node.args[0]], shapes[node]
-    x = torch.arange(math.prod(src_shape), dtype=torch.int32)
-    x = x.reshape(src_shape)
-    physical = x.permute(perm)
-    logical = x.reshape(out_shape)
+    reshape of it holds the view's elements.  A unit axis can lie anywhere:
+    it follows the axis before it."""
+    in_shape, out_shape = shapes[node.args[0]], shapes[node]
+    in_strides = _strides(in_shape)
+    # No two non-unit axes share a stride, so the elements tell their order.
+    axis_at = {
+        stride: axis
+        for axis, stride in enumerate(_strides(out_shape))
+        if out_shape[axis] > 1
+    }
+    # The evenly spaced runs of the stored elements, innermost first.
+    runs = []
+    for axis in reversed(perm):
+        if in_shape[axis] == 1:
+            continue
+        start, end = in_strides[axis], in_strides[axis] * in_shape[axis]
+        if runs and runs[-1][1] == start:
+            start = runs.pop()[0]
+        runs.append((start, end))
+    out_perm = []
+    for stride, end in reversed(runs):
+        axes = []
+        while stride < end:
+            if stride not in axis_at:
+                return None
+            axes.append(axis_at[stride])
+            stride *= out_shape[axes[-1]]
+        if stride != end:
+            return None
+        out_perm += reversed(axes)
+    for axis, size in enumerate(out_shape):
+        if size == 1:
+            place = out_perm.index(axis - 1) + 1 if axis else 0
+            out_perm.insert(place, axis)
+    return tuple(out_perm)
 
-    def displaced(p):
-        pos = {a: i for i, a in enumerate(p)}
-        units = sum(
-            pos[a] != (pos[a - 1] + 1 if a else 0)
-            for a in p
-            if out_shape[a] == 1
-        )
-        return units, sum(a > b for a, b in itertools.combinations(p, 2))
 
-    candidates = sorted(
-        itertools.permutations(range(len(out_shape))), key=displaced
-    )
-    for out_perm in candidates:
-        phys_shape = [out_shape[a] for a in out_perm]
-        if torch.equal(logical.permute(out_perm), physical.reshape(phys_shape)):
-            return out_perm
-    return None
+def _nearest_order(src: Perm, runs: List[Perm]) -> Perm:
+    """The order of the axes of ``src`` that moves the fewest of them, the
+    first such one, when each of ``runs`` keeps its axes in order with no axis
+    of another run between them and the last run stays last.  An axis in no
+    run can lie anywhere."""
+
+    @functools.cache
+    def nearest(begun: Perm, runs: Tuple[Perm, ...], free: Perm):
+        left = len(begun) + sum(map(len, runs)) + len(free)
+        if not left:
+            return 0, ()
+        steps = [
+            (axis, begun, runs, free[:i] + free[i + 1 :])
+            for i, axis in enumerate(free)
+        ]
+        if begun:
+            steps.append((begun[0], begun[1:], runs, free))
+        else:
+            for i in range(max(len(runs) - 1, min(len(runs), 1))):
+                run, others = runs[i], runs[:i] + runs[i + 1 :]
+                steps.append((run[0], run[1:], others, free))
+        orders = []
+        for axis, *rest in steps:
+            moved, order = nearest(*rest)
+            moved += axis != src[len(src) - left]
+            orders.append((moved, (axis, *order)))
+        return min(orders)
+
+    free = set(src).difference(*runs)
+    return nearest((), tuple(runs), tuple(sorted(free)))[1]
 
 
 def _reordered_view(
@@ -228,20 +276,37 @@ def _reordered_view(
     axes.  A batch of K-major ``[tokens, hidden]`` matrices stored
     ``[batch, hidden, tokens]`` is read as one ``[hidden, batch *
     tokens]`` so.  ``None`` when no row reorder does."""
-    in_shape = shapes[node.args[0]]
-    kmajor = _swapped(len(shapes[node]))
-    found = []
-    for reorder in itertools.permutations(range(len(src))):
-        if reorder == src or transposed_blocks(in_shape, src, reorder):
+    in_shape, out_shape = shapes[node.args[0]], shapes[node]
+    out_strides = _strides(out_shape)
+    starts = {s for s, size in zip(out_strides, out_shape) if size > 1}
+    # The axes that stay together, by the output axis they start at: a
+    # reshape needs an axis no output axis starts at next to the one inside it.
+    runs, inner = {}, ()
+    for axis in reversed(range(len(in_shape))):
+        if in_shape[axis] == 1:
             continue
-        out = _view_perm(node, reorder, shapes)
-        if out is not None:
-            moved = sum(a != b for a, b in zip(reorder, src))
-            found.append((out != kmajor, moved, reorder, out))
-    if not found:
+        stride = _strides(in_shape)[axis]
+        if stride in starts:
+            start, inner = stride, ()
+        inner = (axis, *inner)
+        runs[start] = inner
+    innermost = _innermost(in_shape, src)
+    last = next((run for run in runs.values() if run[-1] == innermost), None)
+    if last is None:
         return None
-    _, _, reorder, out = min(found)
-    return reorder, out
+    kmajor = _swapped(len(out_shape))
+    ordered = [
+        runs[out_strides[axis]]
+        for axis in kmajor
+        if out_shape[axis] > 1 and out_strides[axis] in runs
+    ]
+    if ordered[-1] == last:
+        reorder = _nearest_order(src, [tuple(itertools.chain(*ordered))])
+        if _view_perm(node, reorder, shapes) == kmajor:
+            return reorder, kmajor
+    others = [run for run in runs.values() if run != last]
+    reorder = _nearest_order(src, [*others, last])
+    return reorder, _view_perm(node, reorder, shapes)
 
 
 def _on_partitions(dim: int, perm: Perm) -> bool:
@@ -468,7 +533,7 @@ def _plan_carried(
 
         out = None
         if node.target in SAME_LAYOUT_OPS | {aten.expand.default}:
-            out = src
+            out = _extend(src, rank)
         elif node.target in VIEW_OPS:
             out = _view_perm(node, src, shapes)
             reordered = None if out else _reordered_view(node, src, shapes)
@@ -686,15 +751,17 @@ def _insert_relayout(
     ]
     if arg.op == "get_attr" and not only_units_move:
         return constant_view(model, arg, phys, dims, arg.name + "_kmajor")
-    view = arg
-    with graph.inserting_after(arg):
-        if only_units_move:
-            out = tuple(full[a] for a in dst)
-            return graph.call_function(aten.reshape.default, (arg, out))
-        if lead:
-            view = graph.call_function(aten.reshape.default, (arg, phys))
-    with graph.inserting_after(view):
-        return graph.call_function(aten.permute.default, (view, dims))
+
+    def moved(source, target, how):
+        with graph.inserting_after(source):
+            node = graph.call_function(target, (source, how))
+        node.meta["dtype"] = arg.meta.get("dtype")
+        return node
+
+    if only_units_move:
+        return moved(arg, aten.reshape.default, tuple(full[a] for a in dst))
+    view = moved(arg, aten.reshape.default, phys) if lead else arg
+    return moved(view, aten.permute.default, dims)
 
 
 def _relay_buffer(model: GraphModule, target: str, src: Perm, dst: Perm):
@@ -1108,11 +1175,8 @@ def write_convs(model: GraphModule) -> GraphModule:
     out]``: read through a view of the constant (``constant_view``) that asks
     for it stored so, a tile of it lands with the input channels each tap
     contracts on the partitions, every tap's output channels beside them.  A
-    depthwise conv keeps its op and weight: its taps run per channel.
-
-    Raises:
-        NotImplementedError: A dense conv's weight is no constant of the
-            model.
+    depthwise conv keeps its op and weight: its taps run per channel.  So does
+    a conv of a weight that the model computes, which the CPU runs.
     """
     graph = model.graph
     for conv in list(graph.nodes):
@@ -1125,10 +1189,8 @@ def write_convs(model: GraphModule) -> GraphModule:
             continue
         read = constant_weight(conv.args[1])
         if read is None:
-            raise NotImplementedError(
-                f"{conv.name}: a conv weight {conv.args[1].name} that is no "
-                "constant of the model"
-            )
+            warn_of_host(conv, "its weight is no constant of the model")
+            continue
         constant, shape, held = read
         weight = constant_view(
             model,
@@ -1154,15 +1216,11 @@ def write_convs(model: GraphModule) -> GraphModule:
     return model
 
 
-def refuse_grouped_convs(model: GraphModule) -> GraphModule:
-    """Check that each grouped ``conv1d`` or ``conv2d`` is depthwise: one
-    group per channel, as many output channels as input ones.  VectorE runs
-    a depthwise conv (``hardware.is_depthwise``); any other grouped conv is
-    not built.
-
-    Raises:
-        NotImplementedError: A grouped conv that is not depthwise.
-    """
+def warn_of_grouped_convs(model: GraphModule) -> GraphModule:
+    """Warn of each grouped ``conv1d`` or ``conv2d`` that is not depthwise:
+    one group per channel, as many output channels as input ones.  VectorE
+    runs a depthwise conv (``hardware.is_depthwise``), the CPU any other
+    grouped one."""
     for conv in model.graph.nodes:
         if conv.op != "call_function" or conv.target not in (
             aten.conv1d.default,
@@ -1177,10 +1235,7 @@ def refuse_grouped_convs(model: GraphModule) -> GraphModule:
         channel_dim = -2 if conv.target is aten.conv1d.default else -3
         channels = conv.args[0].shape[channel_dim]
         if not groups == channels == conv.args[1].shape[0]:
-            raise NotImplementedError(
-                f"{conv.name}: a conv of {groups} groups of "
-                f"{conv.args[1].shape[1]} channels, not depthwise"
-            )
+            warn_of_host(conv, f"a conv of {groups} groups, not depthwise")
     return model
 
 
@@ -1189,12 +1244,8 @@ def conv1d_as_conv2d(model: GraphModule) -> GraphModule:
     TensorE runs it as a dense conv: its input and result viewed with a row
     dim of 1, its weight read ``[out, in, 1, kernel]`` through a view of the
     constant (``constant_view``).  A depthwise ``conv1d`` stays one: VectorE
-    runs its taps (``hardware.is_depthwise``).
-
-    Raises:
-        NotImplementedError: A dense ``conv1d``'s weight is no constant of
-            the model.
-    """
+    runs its taps (``hardware.is_depthwise``).  So does one of a weight that
+    the model computes, which the CPU runs."""
     graph = model.graph
     for conv in list(graph.nodes):
         if conv.target is not aten.conv1d.default:
@@ -1204,10 +1255,8 @@ def conv1d_as_conv2d(model: GraphModule) -> GraphModule:
         source, weight = conv.args[:2]
         constant = _regrouped_constant(weight)
         if constant is None:
-            raise NotImplementedError(
-                f"{conv.name}: a conv1d weight {weight.name} that is no "
-                "constant of the model read as stored"
-            )
+            warn_of_host(conv, "its weight is no constant read as stored")
+            continue
         shape = (*weight.shape[:2], 1, weight.shape[2])
         row_weight = constant_view(
             model,
@@ -1258,12 +1307,8 @@ def patch_convs_as_gemms(model: GraphModule) -> GraphModule:
     permute and a view, which its load moves, then a ``linear`` by its
     weight read ``[out, in * kH * kW]`` through a view of the constant
     (``constant_view``), adding its bias, its result's channels moved
-    first and viewed back as the conv's result.
-
-    Raises:
-        NotImplementedError: Such a conv's weight is no constant of the
-            model.
-    """
+    first and viewed back as the conv's result.  One of a weight that the
+    model computes stays a conv."""
     graph = model.graph
     for conv in list(graph.nodes):
         if conv.target is not aten.conv2d.default:
@@ -1286,10 +1331,8 @@ def patch_convs_as_gemms(model: GraphModule) -> GraphModule:
         source, weight = conv.args[:2]
         constant = _regrouped_constant(weight)
         if constant is None:
-            raise NotImplementedError(
-                f"{conv.name}: a conv weight {weight.name} that is no "
-                "constant of the model read as stored"
-            )
+            # ``write_convs`` tells.
+            continue
         kernel_h, kernel_w = kernel
         rows, cols = height // kernel_h, width // kernel_w
         depth = channels * kernel_h * kernel_w
@@ -1838,8 +1881,13 @@ def split_long_rows(model: GraphModule, partition_bytes: int) -> GraphModule:
             last = reduced_dims(node, rank) == [rank - 1]
         if not last:
             continue
-        chunk = _row_chunk(node, shape[-1], longest)
-        result = rewrite(node, chunk, _chunk_emitter(model, node))
+        try:
+            chunk = _row_chunk(node, shape[-1], longest)
+            result = rewrite(node, chunk, _chunk_emitter(model, node))
+        except NotImplementedError as why:
+            # Fusion finds no plan for it, and says that the CPU runs it.
+            logger.info(why)
+            continue
         if isinstance(result, tuple):
             for user in list(node.users):
                 user.replace_all_uses_with(result[user.args[1]])
@@ -2441,8 +2489,7 @@ def transform_layouts(
     reductions and softmaxes over rows longer than a partition of
     ``partition_bytes`` holds over chunks of them (``split_long_rows``),
     every reduction keeping its reduced dims, these joined right ahead of
-    the last dim (``join_folded_dims``), no grouped conv but depthwise ones,
-    every dense ``conv1d`` a ``conv2d`` of one row, every conv whose windows
+    the last dim (``join_folded_dims``), every dense ``conv1d`` a ``conv2d`` of one row, every conv whose windows
     tile its input a GEMM, every mean of a map over its positions a global
     average pool, a stem's kernel rows folded onto its channels, every dense
     conv and GEMM written as the op of Trainium that runs it, its operands
@@ -2460,7 +2507,7 @@ def transform_layouts(
     split_long_rows(model, partition_bytes)
     keep_reduced_dims(model)
     join_folded_dims(model)
-    refuse_grouped_convs(model)
+    warn_of_grouped_convs(model)
     conv1d_as_conv2d(model)
     patch_convs_as_gemms(model)
     spatial_means_as_pools(model)

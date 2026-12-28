@@ -186,6 +186,20 @@ def _attention_backward(
     )
 
 
+def _pad(x, pad, value=0.0):
+    """A pad that crops a side, as slices and a pad with what it adds; any
+    other stays whole."""
+    if min(pad) >= 0:
+        return NotImplemented
+    for place, sides in enumerate(zip(pad[::2], pad[1::2])):
+        ahead, behind = (max(-amount, 0) for amount in sides)
+        if ahead or behind:
+            dim = x.ndim - 1 - place
+            x = x.narrow(dim, ahead, x.shape[dim] - ahead - behind)
+    added = [max(amount, 0) for amount in pad]
+    return torch.nn.functional.pad(x, added, value=value) if any(added) else x
+
+
 def lowering_decompositions(split=frozenset()) -> dict:
     """The decomposition table that lowers a graph to core ATen, ``KEPT_OPS``
     and the ``OPTIONAL_OPS`` not in ``split``: torch's default table without
@@ -198,6 +212,7 @@ def lowering_decompositions(split=frozenset()) -> dict:
     for op in (KEPT_OPS | OPTIONAL_OPS) - split:
         table.pop(op, None)
     table = dict(table.items())
+    table[torch.ops.aten.constant_pad_nd.default] = _pad
     table[torch.ops.aten.cumprod.default] = _cumprod
     table[torch.ops.aten.dropout.default] = _dropout
     table[_ATTENTION_BACKWARD] = _attention_backward

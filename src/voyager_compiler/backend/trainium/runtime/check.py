@@ -365,8 +365,9 @@ def check_calls(kernels, manifest, tensors, only, distinct):
 
 def check_program(directory, kernels, manifest, tensors):
     """Run the program on its inputs and parameters, every kernel
-    simulated, and print each output's score against its reference, for
-    information only (as Voyager's CI prints its whole-program comparison):
+    simulated, and print the score of each output, and of each input that it
+    writes, against its reference, for information only (as Voyager's CI
+    prints its whole-program comparison):
     the kernels are graded on their reference inputs, so a whole-program
     score measures the chain's drift, not a kernel's error.  Returns 0."""
     program = load_module(directory, "program")
@@ -385,7 +386,10 @@ def check_program(directory, kernels, manifest, tensors):
         inputs, params, lambda name, *args: simulate(kernels, name, args)
     )
     positions = {b for call in manifest["steps"] for b in call["positions"]}
-    for value, name in zip(got, manifest["outputs"], strict=True):
+    written = manifest["written_inputs"]
+    got = [*got, *(inputs[name] for name in written)]
+    names = [*manifest["outputs"], *written.values()]
+    for value, name in zip(got, names, strict=True):
         want = tensors[name]
         if name in positions:
             result = positions_score(value, want, tensors[SELECTS])

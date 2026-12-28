@@ -150,6 +150,7 @@ def _values(program, manifest, model, inputs):
     calls = calls + [inner for call in calls for inner in call.get("inner", ())]
     asked = {name for call in calls for name in call["inputs"]}
     asked.update(name for call in calls for name in call["outputs"])
+    asked.update(manifest["written_inputs"].values())
     states = defaultdict(list)
     for op, tensor, state in program.states:
         if state in asked:
@@ -160,7 +161,8 @@ def _values(program, manifest, model, inputs):
         values[name] = parameters[path]
         if name in manifest["state"]:
             values[name] = parameters[path].clone()
-    memory, selects = {}, []
+    # The run writes into an input itself, such as a cache.
+    memory, selects = dict(zip(manifest["inputs"], inputs)), []
 
     def seen(name, op, arguments, results):
         if op == "get_attr" or arguments.get("space") == "dram":

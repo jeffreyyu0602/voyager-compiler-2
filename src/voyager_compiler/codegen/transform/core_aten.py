@@ -37,6 +37,7 @@ from voyager_compiler.shape_prop import fetch_attr, get_arg_value
 
 _VIEW = torch.ops.aten.view.default
 _RESHAPE = torch.ops.aten.reshape.default
+_PAD = torch.ops.aten.constant_pad_nd.default
 _AS_STRIDED = torch.ops.aten.as_strided.default
 
 
@@ -55,13 +56,17 @@ def lower_to_core_aten(model: GraphModule, split=frozenset()) -> None:
 
 
 def _outside_op_set(graph, split) -> list:
-    """The ``call_function`` nodes of ``graph`` outside Voyager's op set, and
-    those of an op in ``split``."""
+    """The ``call_function`` nodes of ``graph`` outside Voyager's op set, those
+    of an op in ``split``, and the pads that crop a side."""
     return [
         node
         for node in graph.nodes
         if node.op == "call_function"
-        and (node.target in split or not is_voyager_op(node.target))
+        and (
+            node.target in split
+            or not is_voyager_op(node.target)
+            or (node.target is _PAD and min(node.args[1]) < 0)
+        )
     ]
 
 

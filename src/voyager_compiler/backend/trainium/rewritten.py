@@ -8,6 +8,7 @@ op no engine, so the shared pass rewrites it.  The predicates here are
 also what the rewrites ask of the op they take.
 """
 
+import logging
 import math
 import operator
 from dataclasses import dataclass
@@ -18,6 +19,8 @@ from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx import Node
 
 from voyager_compiler.shape_prop import constant_value, get_arg_value
+
+logger = logging.getLogger(__name__)
 
 CUMSUM = torch.ops.aten.cumsum.default
 HISTC = torch.ops.aten.histc.default
@@ -338,25 +341,23 @@ def rewrite_of(op) -> Optional[Rewrite]:
     root, or squares and multiplies), a unit-triangular solve (matmuls), a
     group norm of rows (a layer norm of groups), a running product of
     ``exp`` (``exp`` of a cumsum) and an attention of very wide heads (its
-    matmuls and softmax).  An integer ``max`` whose positions are
-    read stays on the host: ``max8`` is not shown exact on integers.
-
-    Raises:
-        NotImplementedError: ``op`` is an integer ``cumsum`` of values the
-            graph does not bound, which no engine computes and the host
-            program runs no scan of; or a ``pow`` to an exponent other than
-            0, 1, a whole power of 2 or more and the root powers.
+    matmuls and softmax).  Left to the host are an integer ``max`` whose
+    positions are read, as ``max8`` is not shown exact on integers, an
+    integer ``cumsum`` of values the graph does not bound, and a ``pow`` to
+    an exponent other than 0, 1, a whole power of 2 or more and the root
+    powers.
     """
     if op.op != "call_function":
         return None
     name, target = op.name, op.target
     if target is CUMSUM:
         if not op.args[0].value.is_floating_point() and not counts_flags(op):
-            raise NotImplementedError(
+            reason = (
                 f"{name}: an integer cumsum of values the graph does not "
-                "bound: no Trainium engine computes it (a floating-point "
-                "one, or a count of boolean flags, is a TensorE matmul)"
+                "bound: only a floating-point one, or a count of boolean "
+                "flags, is a TensorE matmul"
             )
+            return Rewrite(None, reason)
         reason = f"{name}: no engine scans; a matmul computes it"
         return Rewrite("cumsum", reason, integers=True)
     if target is HISTC:
@@ -410,11 +411,11 @@ def rewrite_of(op) -> Optional[Rewrite]:
             IDENTITY_POWER,
             ZERO_POWER,
         ):
-            raise NotImplementedError(
-                f"{name}: pow to the exponent {exponent}: no Trainium "
-                "engine raises to it (the engines multiply to whole powers "
-                "from 2, ScalarE takes square roots)"
+            reason = (
+                f"{name}: pow to the exponent {exponent}: the engines "
+                "multiply to whole powers from 2, ScalarE takes square roots"
             )
+            return Rewrite(None, reason)
         reason = f"{name}: pow to {exponent} is rewritten, not raised"
         return Rewrite("pow", reason)
     if is_row_group_norm(op):
@@ -434,10 +435,13 @@ def rewrite_of(op) -> Optional[Rewrite]:
 
 def rewrite_reason(op):
     """Why no engine runs ``op`` as it stands (``rewrite_of``); ``None`` for
-    an op an engine runs.
-
-    Raises:
-        NotImplementedError: As ``rewrite_of``.
-    """
+    an op an engine runs."""
     rewrite = rewrite_of(op)
     return None if rewrite is None else rewrite.reason
+
+
+def warn_of_host(op, why) -> None:
+    """Warn that the CPU runs ``op``, which an engine would run in another
+    form: right values, but slow.  ``why`` can name the op first."""
+    why = str(why).removeprefix(f"{op.name}: ")
+    logger.warning("%s: no unit has this op, so the CPU runs it: %s", op, why)

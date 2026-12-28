@@ -53,6 +53,7 @@ Example: `rms_norm(x @ W + res)`, BF16, `x` and `res` `[4096, 2048]`, `W` `[2048
   GpSimd reads it, but an instruction reads only one operand from it: `a * b` of two GEMM results copies one out first,
   and `y + y` of one that is not stored runs in a pass of its own.
 - **Dtypes:** BF16, float32, and FP8 as `fp8_e4m3_ieee`. An int64 is held as int32, a bool as a byte. MX is not built.
+  The host computes what is in float64.
 
 **How a tile lies,** decided once for each buffer:
 
@@ -92,7 +93,8 @@ Example: `rms_norm(x @ W + res)`, BF16, `x` and `res` `[4096, 2048]`, `W` `[2048
 - **A permute that cannot get to a load,** as a layer norm stands ahead of it, stays where the elements have fewest
   bits: behind a `quantize`, not ahead of it. TensorE swaps no integers. Bools it swaps as numbers of BF16, and bools and
   integers it adds up as floats: V to copy them into a tile of their own first.
-- **A store** permutes if the last dim stays last; a swap ahead of it is a pass.
+- **A store** permutes if the last dim stays last; a swap ahead of it is a pass. Rows of the swapped tile that lie
+  apart in the result are stored apart.
 - **A row in many pieces** is copied, too, as of a weight cut in its features; each piece costs (`cost.md`). A DMA takes
   up to 5 dims on each side: the partitions, the blocks of 128 rows, and up to three along a row, or four if there is
   one block. Else the tile is refused. Example: 14 x 14 pixels stored as 7 x 7 patches of 2 x 2 take four.
@@ -162,7 +164,7 @@ Example: `rms_norm(x @ W + res)`, BF16, `x` and `res` `[4096, 2048]`, `W` `[2048
 - **Only a load pads, repeats or crops an image.** So an op stands ahead of a conv or a pool, in its kernel, only if that
   has no padding and reads the whole image of the op, each element once.
 - **Depthwise:** for each 128 channels and tap a matmul by a diagonal matrix of the weights, made on chip; the bias is
-  added in the copy out of PSUM. Ops around it are passes. `transform()` leaves no other grouped conv.
+  added in the copy out of PSUM. Ops around it are passes. Any other conv of groups runs on the CPU.
 - **Pools** are kernels alone: a maximum with a set size that rounds down, or a mean of the whole map. All else runs on
   the host.
 

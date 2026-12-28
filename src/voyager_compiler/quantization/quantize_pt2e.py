@@ -137,10 +137,15 @@ def get_obs_or_fq_map(
     group_id_to_obs_or_fq: Dict[Tuple, ObserverOrFakeQuantize] = {}
     for edge_or_node, qspec in edge_or_node_to_qspec.items():
         # torchao's union-find groups readers by its own spec attributes
-        # only; split each group by the fields it does not compare.
+        # only; split each group by the fields it does not compare, and by
+        # what a scale is derived from: a bias that two GEMMs read has the
+        # scale of each one's input.
         group_id = (edge_or_node_to_group_id[edge_or_node],) + tuple(
             getattr(qspec, field, None) for field in _SHARED_FIELDS
         )
+        if isinstance(qspec, DerivedQuantizationSpec):
+            sources = (obs_or_fq_map[edge] for edge in qspec.derived_from)
+            group_id += tuple(id(source) for source in sources)
         if group_id not in group_id_to_obs_or_fq:
             # TODO: maybe edge_or_node_to_qspec should be
             # edge_or_node_to_root_qspec, this will simplify the implementation
@@ -578,12 +583,11 @@ def _replace_observer_with_quantize_dequantize_node_decomposed(
             weight = torch.ops.quantized_ops.quantize(
                 param.data, scale, qmap=activation_post_process.qmap
             )
+            # A bias in a dtype of PyTorch is only divided by its scale.
+            suffix = activation_post_process.dtype or "scaled"
             with graph.inserting_before(node):
                 copied = create_getattr_from_value(
-                    model,
-                    graph,
-                    input_node.name + "_" + activation_post_process.dtype,
-                    weight,
+                    model, graph, f"{input_node.name}_{suffix}", weight
                 )
             _own_baked(copied, input_node, activation_post_process, "codes")
             input_node = copied
@@ -1040,8 +1044,12 @@ _GEMMS = (
 
 def _quantization(module: FakeQuantizeBase) -> str:
     """How fake-quant ``module`` quantizes what it reads: its class, dtype
-    and settings, which fix the tensors convert stores for a weight."""
-    return f"{type(module).__qualname__}({module.dtype}, {module.extra_repr()})"
+    and settings, which fix the tensors convert stores for a weight.  A bias
+    has its scale from its GEMM's input too, so that is named."""
+    settings = module.extra_repr()
+    if isinstance(module, _DerivedObserverOrFakeQuantize):
+        settings = f"scale={module.calculate_qparams().tolist()}"
+    return f"{type(module).__qualname__}({module.dtype}, {settings})"
 
 
 def _own_baked(

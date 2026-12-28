@@ -12,6 +12,7 @@ use super::ir::module::{fail, Module, OpId, Result};
 use super::ir::ops;
 use super::ir::views::Move;
 use super::plan::{Dim, Loops};
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 /// The entries, columns and pointers, ahead of the other results of an outlier
@@ -293,6 +294,12 @@ impl Factors {
             }
             (root, start)
         };
+        // The value on chip that a part lies in, if that is a part itself.
+        let inside = |axis: Factor| {
+            let around = |axis: &Factor| around.get(axis).map(|&(of, _)| of);
+            let mut parts = std::iter::successors(around(&axis), around);
+            parts.find(|of| outside.contains_key(of) && around(of).is_some())
+        };
         let mut order: Vec<Factor> = vec![];
         for axis in self.axes(&loops.concat()) {
             let (axis, _) = root(axis);
@@ -316,6 +323,8 @@ impl Factors {
         let axes = order.iter().enumerate().map(|(place, &axis)| {
             let (whole, start) = root(axis);
             let is_whole = matches!(self.nodes[axis], Node::Axis { whole: true, .. });
+            let before = around.get(&axis).map_or(0, |&(of, _)| root(of).1);
+            let again_at = again.remove(&axis).unwrap_or_default().into_iter();
             Axis {
                 length: self.length(axis),
                 whole: is_whole || whole == axis && place >= loops,
@@ -326,7 +335,8 @@ impl Factors {
                     axes.iter().map(|&axis| of[axis][0]).collect()
                 }),
                 part_of: (whole != axis).then(|| (of[whole][0], start)),
-                again_at: again.remove(&axis).unwrap_or_default(),
+                inside: inside(axis).map(|part| of[part][0]),
+                again_at: again_at.map(|at| before + at).collect(),
             }
         });
         Axes {
@@ -647,6 +657,8 @@ pub struct Axis {
     pub outside: Vec<usize>,
     /// The axis that it is a part of, and where it starts there.
     pub part_of: Option<(usize, i64)>,
+    /// The part on chip that it lies inside of: a piece of a cat that is a piece of another.
+    pub inside: Option<usize>,
     /// The other places where it starts there, if an op reads several parts together. Only a
     /// stack can be cut then.
     pub again_at: Vec<i64>,
@@ -709,7 +721,7 @@ impl Axes {
     }
 
     /// The parts of an axis that are on chip and where each starts, the first one
-    /// first.
+    /// first, and one ahead of those that lie inside of it.
     pub fn parts(&self, axis: usize) -> Vec<(usize, i64)> {
         let parts = self
             .axes
@@ -725,8 +737,22 @@ impl Axes {
             starts.map(move |start| (part, start))
         });
         let mut own: Vec<_> = own.collect();
-        own.sort_by_key(|&(_, start)| start);
+        own.sort_by_key(|&(part, start)| (start, Reverse(self.axes[part].length)));
         own
+    }
+
+    /// Whether tiles of this size cut a part evenly, and all that lies inside of it on chip.
+    fn is_cut(&self, part: usize, size: i64) -> bool {
+        let whole = &self.axes[part];
+        let start = |axis: &Axis| axis.part_of.map_or(0, |(_, start)| start);
+        let own = self.axes.iter().enumerate();
+        let mut inside = own.filter(|(_, own)| own.is_held && own.inside == Some(part));
+        !whole.whole
+            && whole.length % size == 0
+            && inside.all(|(nth, own)| {
+                let is_even = (start(own) - start(whole)) % size == 0;
+                is_even && own.again_at.is_empty() && self.is_cut(nth, size)
+            })
     }
 }
 
@@ -784,11 +810,22 @@ impl<'a> Tiled<'a> {
                 steps = 0;
             }
             for (part, start) in axes.parts(axis) {
-                // One that a tile does not cut evenly takes a single step.
-                let Axis { length, whole, .. } = axes.axes[part];
-                let is_cut = !whole && length % tile[axis] == 0;
+                // One that a tile does not cut evenly takes a single step, and so does what
+                // lies inside of it.
+                let length = axes.axes[part].length;
+                let around = axes.axes[part].inside.filter(|_| !own.is_held);
+                let is_around_whole = around.is_some_and(|around| tiled.loops[around].is_empty());
+                let is_cut = !is_around_whole && axes.is_cut(part, tile[axis]);
                 let size = if is_cut { tile[axis] } else { length };
-                let first = if own.is_held { start / size } else { steps };
+                let first = match around {
+                    _ if own.is_held => start / size,
+                    None => steps,
+                    Some(around) => {
+                        let ahead = start - axes.axes[around].part_of.map_or(0, |(_, at)| at);
+                        let ahead = if is_around_whole { 0 } else { ahead / size };
+                        ahead + tiled.spans[around].map_or(0, |span| span.first)
+                    }
+                };
                 let end = first + length / size;
                 tiled.sizes[part] = size;
                 if end - first > 1 {
@@ -799,7 +836,7 @@ impl<'a> Tiled<'a> {
                     first,
                     end,
                 });
-                if !own.is_held {
+                if !own.is_held && around.is_none() {
                     steps = end;
                 }
             }

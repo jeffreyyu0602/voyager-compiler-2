@@ -390,7 +390,7 @@ impl Kernel<'_> {
     /// group norm a matrix with the share of each channel in its group.
     pub fn set_once(&mut self, tile: ValueId) -> Result<()> {
         let module = self.module;
-        for id in module.walk(module.body) {
+        for &id in &module[tile].users {
             if module[id].target != ops::DISPATCH {
                 continue;
             }

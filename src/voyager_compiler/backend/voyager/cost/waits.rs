@@ -65,7 +65,7 @@ pub fn waits_by_pass(
         }
     }
     // The CPU raises no counter.
-    let on_units = |pass: &PassId| works[*pass].host_cycles.is_none();
+    let on_units = |pass: &PassId| works[*pass].host.is_none();
     let passes: Vec<_> = plan.order.iter().copied().filter(on_units).collect();
     let mut raised = Raised::new(plan.buffers.len());
     raised.note(&loads);

@@ -44,6 +44,11 @@ impl Units for Hardware {
                 let dim: i64 = operation.arg("dim").map_err(invalid)?;
                 [-1, last].contains(&dim)
             }
+            // Any other power is no product.
+            ops::POW_SCALAR => {
+                let power = operation.arg::<&Arg>("exponent").map_err(invalid)?;
+                [&Arg::Int(2), &Arg::Float(2.)].contains(&power)
+            }
             // An engine casts what it reads, and only to a float.
             ops::CAST => instructions::gives_float(module, op),
             // Of whole numbers, by a power of 2 and rounded down: a shift.

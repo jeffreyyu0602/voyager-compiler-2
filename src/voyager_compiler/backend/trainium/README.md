@@ -59,7 +59,8 @@ exist: change the page first, then the code.
   long for a partition is cut, as a softmax over a whole vocabulary.
 - **Rewrites** (`decompositions.py`): what no engine computes as it stands
   becomes ops that one does: a `cumsum` a matmul by a triangle of ones, a
-  `sort` a counting sort, a grouped matmul a `block_gemm`.
+  `sort` a counting sort, a grouped matmul a `block_gemm`. One that has no rule,
+  such as a sort of floats, runs on the CPU, with a warning.
 
 ## Files
 
@@ -87,7 +88,7 @@ backend through the traits `Units`, `Lowering` and `Backend`.
 | File | Holds |
 |---|---|
 | `kernels.py` | a function for each distinct NKI kernel, each a run of neighbouring kernels of the program |
-| `program.py`, `manifest.json` | the program that calls them, and its steps, shapes and dtypes |
+| `program.py`, `manifest.json` | the program that calls them and gives back the state and the inputs that it writes; its steps, shapes and dtypes |
 | `fused.txt`, `bufferized.txt` | the program behind fusion, and with its loop nests |
 | `kernels.txt`, `kernels.json` | each kernel's ops, tile, passes, time and traffic, and why it does not merge with the next |
 | `decisions.json` | the grouping and the tiles, to be replayed |

@@ -2,6 +2,7 @@
 use super::cost::host;
 use super::dialect::targets;
 use super::hardware::Hardware;
+use super::nki::dtype;
 use super::planner::{self, Options};
 use crate::codegen::backend::{Backend, PlanOptions, Planned};
 use crate::codegen::ir::interpret::Dtypes;
@@ -129,14 +130,19 @@ impl Backend for Trainium<'_> {
     }
 }
 
-/// Whether an engine computes an op. Scalars are the host's.
+/// Whether an engine computes an op. Scalars are the host's, and what NKI has no dtype for, as
+/// float64.
 pub fn has_engine(program: &Module, op: OpId, hardware: &Hardware) -> bool {
     let (operation, own) = (&program[op], targets());
     let is_alone = [own.sdpa, own.block_gemm].contains(&operation.target);
     let read = operation.all_input_values();
     let mut values = operation.results.iter().chain(&read);
-    let is_scalar = !values.any(|&value| count(program, value) > 1);
-    !is_scalar && (is_alone || hardware.check(program, op).is_ok())
+    let is_scalar = !values.clone().any(|&value| count(program, value) > 1);
+    let has_dtypes = values.all(|&value| {
+        let own = program[value].typ.dtype();
+        own.is_none_or(|own| dtype(own).is_ok())
+    });
+    !is_scalar && has_dtypes && (is_alone || hardware.check(program, op).is_ok())
 }
 
 fn count(program: &Module, value: ValueId) -> i64 {

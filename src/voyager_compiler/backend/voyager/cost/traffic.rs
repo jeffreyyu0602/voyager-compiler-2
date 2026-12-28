@@ -77,6 +77,7 @@ impl Clipped {
         plan: &Plan,
         buffer: &Buffer,
         load: &DmaCopy,
+        part: Option<&Window>,
         stored: Dtype,
         hardware: &Hardware,
     ) -> Option<Self> {
@@ -129,7 +130,7 @@ impl Clipped {
             .map(|(own, tiles)| {
                 let bytes = stored.bytes(own.iter().product());
                 // A tile of padding alone still costs its copy.
-                let block = load.block(buffer, None, own);
+                let block = load.block(buffer, part, own);
                 let bits = i64::from(stored.bits);
                 let cycles = hardware.block_cycles(bytes, bits, &block);
                 total.0 += bytes * tiles;
@@ -310,7 +311,7 @@ impl Traffic {
     ) -> Load {
         let buffer = &plan.buffers[id];
         let stored = load.other_types.map_or(buffer.stored_as, |types| types.1);
-        let clipped = Clipped::new(plan, buffer, load, stored, hardware);
+        let clipped = Clipped::new(plan, buffer, load, part, stored, hardware);
         let mut entry = Load {
             buffer: id,
             on,

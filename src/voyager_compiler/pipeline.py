@@ -36,6 +36,7 @@ from voyager_compiler.codegen import (
     fuse_quantize_dequantize_with_producer,
     fuse_rms_norms,
     gen_compute_graph,
+    keep_overwritten_contents,
     lower_to_core_aten,
     move_slices_up,
     normalize_attention_operands,
@@ -248,7 +249,8 @@ def finish_transform(model: GraphModule, config=None) -> None:
     """Run the passes that follow the layout decision on ``model``, a graph
     ``transform`` lowered, in place: the vector ops padded to the vector
     lanes, also in the branches of a ``cond``, then the nodes named after the
-    parameters and deduplicated.
+    parameters and deduplicated, and what is read of a state behind the copy
+    that overwrites it kept.
 
     Args:
         model: The graph, rewritten in place.
@@ -260,6 +262,7 @@ def finish_transform(model: GraphModule, config=None) -> None:
                 pad_vector_op_dimensions(module, config.vector_lanes)
     rename_nodes_with_param_names(model)
     deduplicate_nodes(model)
+    keep_overwritten_contents(model)
 
 
 def install_constants(graph: GraphModule) -> None:

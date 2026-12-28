@@ -548,7 +548,16 @@ impl Kernel<'_> {
         if self.module[value].typ.space() != Some(Space::Immediate) {
             return Ok(None);
         }
-        match self.module.contents(value) {
+        // One element that is spread, or seen in another shape.
+        let mut held = value;
+        let is_same = |op: &OpId| {
+            let target = self.module[*op].target;
+            is_view(target) || target == ops::EXPAND
+        };
+        while let Some(op) = self.module.maker(held).filter(is_same) {
+            held = self.module[op].all_input_values()[0];
+        }
+        match self.module.contents(held) {
             Some(Contents::Fill(number)) => Ok(Some(number)),
             Some(Contents::CountsFrom(only)) => Ok(Some(only as f64)),
             _ => fail(format!(

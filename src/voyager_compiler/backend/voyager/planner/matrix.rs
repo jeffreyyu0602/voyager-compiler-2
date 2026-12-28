@@ -342,7 +342,10 @@ pub fn choose_unit(
         let [rows, columns] = taps.size;
         let is_flat = (rows == 1) != (columns == 1) && taps.stride != [1; 2];
         let groups = matrix.groups(module);
-        let is_depthwise = groups > 1 && module.shape(input)[1] == groups;
+        // RTL: one counter of channels addresses the input and the output,
+        // `src/dwc_unit/DwCUnit.h`.
+        let channels = [module.shape(input)[1], module.shape(weight)[0]];
+        let is_depthwise = groups > 1 && channels == [groups; 2];
         if groups > 1 && !(is_depthwise && hardware.has_depthwise_unit) {
             return none("no unit takes its groups");
         }

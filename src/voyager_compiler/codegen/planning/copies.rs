@@ -122,15 +122,11 @@ impl Draft<'_> {
     ) -> Result<(), Refusal> {
         let result = &self.kernel.results[tensor];
         let shape = self.kernel.module.shape(result.value);
-        let copy = Copy {
-            strides: Few::collect(strides(shape))?,
-            ..Copy::default()
-        };
-        let mut copy = DmaCopy {
+        let copy = result.access.in_tile().store(shape, None)?;
+        let copy = DmaCopy {
             tensor,
             ..self.stored(buffer, copy)?
         };
-        self.start_at_first(&result.dims, &mut copy.moves)?;
         self.add_store(buffer, Some(pass), copy, None)
     }
 

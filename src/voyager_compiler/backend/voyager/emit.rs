@@ -775,8 +775,21 @@ fn compose(
             let inside = shape[c + 1..j].iter().product::<i64>();
             // The buffer can end inside the last row of all.
             let is_outermost = extent[banks..a.max(banks)].iter().all(|&size| size == 1);
-            if inside == 0 || span % inside != 0 && !is_outermost {
+            if inside == 0 {
                 return Err(err.into());
+            }
+            if span % inside != 0 && !is_outermost {
+                // The dim cannot be cut so, but a step along it takes one element of each row.
+                if size[c + 1..j].iter().any(|&size| size != 1) {
+                    return Err(err.into());
+                }
+                let (mut own, mut row) = (start, inside);
+                for k in c + 1..j {
+                    row /= shape[k];
+                    own += off[k].number().ok_or(err)? * row;
+                }
+                dims.push((span, ScalarValue::index(own), shape[c], inside, Some(c)));
+                continue;
             }
             dims.push((
                 ceil(span, inside),

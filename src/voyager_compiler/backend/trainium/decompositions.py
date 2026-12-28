@@ -9,9 +9,7 @@ TensorE accumulates the products in float32 PSUM and rounds the sum once,
 where a scan rounds every partial sum.  A cumsum casting integer values
 to an integer dtype (transformers' expert offsets), or counting boolean
 flags (a padding mask's positions), scans in float32, exact below
-``2**24``.  Every other ``cumsum`` raises
-``NotImplementedError`` naming its case (an integer one in
-``rewritten.rewrite_reason``): the host program runs none.
+``2**24``.  Every other ``cumsum`` runs on the CPU.
 
 An ``index`` by constant index tensors over its source's leading dims
 (a mask function's ``mask[batch, kv]``) reads its source's rows at
@@ -98,6 +96,7 @@ from .rewritten import (
     positions_run,
     rewrite_of,
     running_product_of_exp,
+    warn_of_host,
     whole_power,
 )
 
@@ -178,18 +177,17 @@ def _cumsum(node, emit):
     integer ``x`` (``counts_flags``).
 
     Raises:
-        NotImplementedError: the cumsum casts its result to another
-            floating-point dtype, or to an integer dtype from values the
-            graph does not show to be integers.
+        NotImplementedError: the cumsum casts its result to an integer
+            dtype from values the graph does not show to be integers.
     """
     source, dim = node.args[:2]
     value = source.value
     dtype = node.value.dtype
     casts = dtype != value.dtype
-    if casts and (dtype.is_floating_point or not _holds_integers(source)):
+    if not dtype.is_floating_point and casts and not _holds_integers(source):
         raise NotImplementedError(
-            f"{node.name}: a cumsum casting {value.dtype} to {dtype}: "
-            "Trainium casts a scan only of integers, to an integer dtype"
+            f"{node.name}: a cumsum casting {value.dtype} to {dtype}: a scan "
+            "in float32 does not cut each value to an integer first"
         )
     in_float32 = casts or not value.is_floating_point()
     if in_float32 and value.dtype != torch.float32:
@@ -1108,14 +1106,23 @@ def _rewrite(node, emit):
     ``node``, built by its rule (``RULES``); ``None`` for an op it leaves,
     or of integer operands its rule does not compute exactly.  Every
     entry of the table is marked ``ExactOnIntegers``: the decision says
-    which integer ops a rule takes."""
+    which integer ops a rule takes.  An op that its rule has not built stays
+    for the CPU, with a warning; index arithmetic belongs there anyway."""
     rewrite = rewrite_of(node)
-    if rewrite is None or rewrite.rule is None:
+    if rewrite is None:
         return None
-    source = node.args[0].value
-    if not rewrite.integers and not source.is_floating_point():
+    is_float = node.args[0].value.is_floating_point()
+    if rewrite.rule is None:
+        if is_float:
+            warn_of_host(node, rewrite.reason)
         return None
-    return RULES[rewrite.rule](node, emit)
+    if not rewrite.integers and not is_float:
+        return None
+    try:
+        return RULES[rewrite.rule](node, emit)
+    except NotImplementedError as why:
+        warn_of_host(node, why)
+        return None
 
 
 DECOMPOSITIONS = {

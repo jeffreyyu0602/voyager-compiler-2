@@ -754,8 +754,13 @@ impl<'a> Table<'a> {
         }
         if slices.is_none() && self.is_number_copied(id, elements) {
             self.work.vector(times, 1, Rate::Set);
+            // Of the tile that it is copied into, which can have a cast of the result.
+            let is_float = match self.stored_as(op) {
+                Some(into) => width(into.name()).is_some(),
+                None => gives_float(self.kernel.module, id),
+            };
             let own = match self.bits_made(op) {
-                _ if !gives_float(self.kernel.module, id) => Own::of_integers("number", 1),
+                _ if !is_float => Own::of_integers("number", 1),
                 32 => Own::new("number", 1),
                 _ => Own {
                     dtype: BFLOAT16,
@@ -1454,13 +1459,16 @@ impl Table<'_> {
     }
 
     /// The dtype that the tile of a `where` has, if the side of it that the instruction takes
-    /// from a tile has another: neither a select nor a predicated copy converts.
+    /// from a tile has another: neither a select nor a predicated copy converts. A single
+    /// column is one value a row, and copied all the same.
     fn converted_side(&self, op: &PassOp, id: OpId, elements: i64) -> Option<Dtype> {
         if !SELECTS.contains(&self.kernel.module[id].target) {
             return None;
         }
         let tile = |own: Operand| match self.read(own) {
-            Some(Held::Tile(buffer, _)) if !self.is_value(own) => Some(&self.plan.buffers[buffer]),
+            Some(Held::Tile(buffer, _)) if elements == 1 || !self.is_value(own) => {
+                Some(&self.plan.buffers[buffer])
+            }
             _ => None,
         };
         let has_yes =

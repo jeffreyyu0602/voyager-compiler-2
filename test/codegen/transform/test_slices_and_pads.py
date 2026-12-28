@@ -9,7 +9,7 @@ near to a store as can be."""
 import pytest
 import torch
 import torch.nn.functional as F
-from fusion_record import assert_pattern, ops_of_kind
+from fusion_record import assert_pattern, host_copies, ops_of_kind
 from helpers import (
     BF16,
     STAGE,
@@ -206,6 +206,21 @@ def test_a_row_that_is_padded_for_one_reader_stays_for_others(tmp_path):
     assert run.ops == [["mul", "sigmoid", "amax"]]
 
 
+def test_a_pad_of_a_part_that_is_padded_for_one_reader_stays_for_others(
+    tmp_path,
+):
+    """The sum reads whole vectors of the scores' rows, which the crop behind
+    the GEMM gives if it goes; the view reads the 6 columns that they have."""
+
+    def f(x):
+        scores = scores_of(x)
+        padded = F.pad(scores[:, :5], (0, 0, 0, 1))
+        total = padded.sum(1, keepdim=True)
+        return scores, total, padded.reshape(-1, 6)[0:14]
+
+    compile_model(f, (bf16(3, 6, 64),), tmp_path)
+
+
 def test_a_pad_does_not_part_a_gemm_from_its_dequantize(tmp_path):
     """No store takes the integer sums."""
 
@@ -259,6 +274,18 @@ def test_an_operand_that_two_gemms_share_is_padded_for_both(tmp_path):
     compile_program(program, {GRADIENT: tmp_path}, priced=False)
 
 
+def test_a_pad_meets_its_crop_behind_the_slice_of_another_dim(tmp_path):
+    """The mean is taken of the last row alone, and that row padded again for
+    it. INT8's sums do not leave their pass, and no pass pads them."""
+
+    def f(x):
+        return (x @ x.transpose(-1, -2)).mean(0)[3:4]
+
+    run = compile_model(f, (positive(4, 4, 16),), tmp_path, "INT8")
+    gemm = next(ops for ops in run.ops if "matmul" in ops)
+    assert "mean" in gemm
+
+
 # Crops
 
 
@@ -304,3 +331,18 @@ def test_a_crop_passes_only_operands_of_the_same_width(tmp_path):
         return F.rms_norm(first, [1]) - first
 
     compile_model(f, (positive(2, 128) / 8,), tmp_path)
+
+
+@pytest.mark.parametrize("pad", [F.pad, torch.constant_pad_nd])
+@pytest.mark.parametrize("padding", [(-2, 2), (2, -2), (-1, 3)])
+def test_a_pad_that_crops_shifts_its_rows(tmp_path, padding, pad):
+    """It may leave as many rows as it read, and is no view of them. It is
+    done where the next kernel loads them."""
+
+    def f(x, weight):
+        rows = pad(x @ weight, (0, 0, *padding))
+        return F.relu(rows)
+
+    inputs = (bf16(32, 64), bf16(64, 64))
+    run = compile_model(f, inputs, tmp_path, "BF16")
+    assert not host_copies(run)

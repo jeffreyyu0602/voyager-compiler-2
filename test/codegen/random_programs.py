@@ -505,7 +505,7 @@ class RandomProgram:
             _, body = self.run(steps, shape, ZeroTensors())
             lines += [f"v0 = input{shape}", *body]
         if self.trains:
-            lines.append("trained on the mean square of each result")
+            lines.append("trained on the distance of each result to a ramp")
         return lines
 
 
@@ -612,8 +612,10 @@ class StageModule(torch.nn.Module):
         return results
 
 
-class MeanSquareLoss(torch.nn.Module):
-    """The mean square of each result of a stage, whose weights it trains."""
+class DistanceToRamp(torch.nn.Module):
+    """How far each result of a stage, whose weights it trains, is from numbers
+    that rise evenly, as a mean square. That of the result alone is the same for
+    all weights behind a norm: their gradient would be rounding and no more."""
 
     def __init__(self, stage):
         super().__init__()
@@ -622,7 +624,13 @@ class MeanSquareLoss(torch.nn.Module):
             weight.requires_grad_(True)
 
     def forward(self, *inputs):
-        return sum(torch.mean(r * r) for r in self.stage(*inputs))
+        results = self.stage(*inputs)
+        return sum(torch.mean((r - self.ramp(r)) ** 2) for r in results)
+
+    @staticmethod
+    def ramp(result):
+        ramp = torch.linspace(-1, 1, result.numel(), dtype=result.dtype)
+        return ramp.reshape(result.shape)
 
 
 # The checks
@@ -641,7 +649,7 @@ def check_training_step(program, stage, folder):
     if next(stage.parameters(), None) is None:
         return
     lowered = lower_training_step(
-        MeanSquareLoss(stage), stage.inputs, program.build
+        DistanceToRamp(stage), stage.inputs, program.build
     )
     compile_program(
         lowered,

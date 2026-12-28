@@ -16,14 +16,16 @@ layers (a classifier head) stay so.  Each build is an NKI program
 (``kernels.py`` and ``manifest.json`` per program).  The checks
 ``--check`` names:
 
-- ``numerics`` (the default): the build compiles, its ``--debug`` check
-  holds, the NKI CPU simulator (``runtime/check.py``, in the Neuron SDK env
-  ``--trn_env`` sets up) grades each distinct kernel against the grouped
-  graph's values (each on its reference inputs) and compiles it to a NEFF,
-  and its programs hold one copy of each tensor they share (the connected
-  rules 1 and 2 on their manifests, ``check_manifests``); the whole program
-  is run too and each output's score printed for information only, as
-  Voyager's CI prints its whole-program comparison.
+- ``numerics`` (the default): the build compiles, and its ``--debug`` check
+  holds, which runs each kernel's loop nest and grades it against its ops.
+  The NKI CPU simulator (``runtime/check.py``, in the Neuron SDK env
+  ``--trn_env`` sets up) grades each distinct kernel against what its loop
+  nest gave on the same values, so it finds what the NKI gets wrong, not
+  the nest, and compiles it to a NEFF.  The programs hold one copy of each
+  tensor they share (the connected rules 1 and 2 on their manifests,
+  ``check_manifests``); the whole program is run too and each output's
+  score printed for information only, as Voyager's CI prints its
+  whole-program comparison.
 - ``baseline``: the entry is compiled again with the fusion and tiling
   decisions recorded for it in ``--decisions`` replayed, and the two builds
   are compared: whether ``kernels.json``'s kernels or ``kernels.py``
@@ -167,7 +169,7 @@ COMMANDS = [
 
 # The NKI CPU simulator check, which runs in the Neuron SDK env and cannot
 # import the compiler; its modes, and the findings each grades: every
-# distinct kernel against the grouped graph's values, then the whole
+# distinct kernel against its loop nest's values, then the whole
 # program on its inputs and parameters.
 CHECK = REPO_ROOT / "src/voyager_compiler/backend/trainium/runtime/check.py"
 SIMULATOR_MODES = {"--distinct": "kernels", "--program": "outputs"}
@@ -327,7 +329,7 @@ def simulator_findings(build, target, args):
 
     Returns:
         ``kernels`` (``[passing, total]`` of each program's distinct kernels
-        against the grouped graph's values), ``outputs`` (``[within the
+        against its loop nest's values), ``outputs`` (``[within the
         limit, total]`` of its outputs, the whole program simulated:
         information only), ``neff`` (``[compiled, total]`` of its distinct
         kernels compiled to a NEFF), ``errors`` (``[folder, mode, last

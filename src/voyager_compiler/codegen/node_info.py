@@ -256,7 +256,21 @@ def require_allocation(node: torch.fx.Node) -> bool:
 
 
 def is_depthwise_conv(node: Node) -> bool:
-    return is_conv2d(node) and get_arg_value(node, 6, "groups", 1) != 1
+    """Whether each channel of a conv is a group of its own, and gives one."""
+    groups = _groups(node)
+    if groups == 1:
+        return False
+    return {node.args[0].shape[-3], node.shape[-3]} == {groups}
+
+
+def is_grouped_conv(node: Node) -> bool:
+    """Whether a conv has groups of several channels, or that give several:
+    no unit takes these."""
+    return _groups(node) != 1 and not is_depthwise_conv(node)
+
+
+def _groups(node: Node) -> int:
+    return get_arg_value(node, 6, "groups", 1) if is_conv2d(node) else 1
 
 
 def operand_kwargs(node: Node, position: int):

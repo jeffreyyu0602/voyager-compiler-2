@@ -617,10 +617,19 @@ def _attr_value(module, node: Node):
 
 
 def propagate_shape(node: Node, model: GraphModule = None):
-    """Run a single ``node`` on its operands' recorded values and stamp it."""
+    """Run a single ``node`` on its operands' recorded values and stamp it.
+    The module's own state is left as found: what ``node`` writes in place
+    is a fake stand-in."""
+    written = written_operands(node)
+
+    def load_value(operand):
+        value = getattr(operand, "value", operand.meta.get("val"))
+        if operand in written and not isinstance(value, FakeTensor):
+            return recorded_fake_mode(node.graph).from_tensor(value)
+        return value
 
     def load_arg(a):
-        return map_arg(a, lambda n: getattr(n, "value", n.meta.get("val")))
+        return map_arg(a, load_value)
 
     modules = dict(model.named_modules()) if model is not None else {}
 

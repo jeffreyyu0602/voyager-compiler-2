@@ -61,8 +61,8 @@ struct Work {
     follows: bool,
     /// Its end shows on the counter of the matrix units.
     ends_on_matrix: bool,
-    /// The cycles of a pass the host runs.
-    host_cycles: Option<i64>,
+    /// The cycles of a pass the host runs, by op.
+    host: Option<Vec<i64>>,
     /// Where its result goes: of a block quantize, the codes.
     output: BufferId,
     /// The scales of a block quantize.
@@ -150,7 +150,7 @@ impl Work {
             shared_reads,
             follows: false,
             ends_on_matrix: false,
-            host_cycles: None,
+            host: None,
             output: pass.writes.first().map_or(0, |write| write.into),
             scale: None,
             entries: Few::default(),
@@ -187,9 +187,15 @@ impl Work {
                 TileOp::Op(id) => host_rate(module[id].target.symbol()),
                 _ => host_rate(""),
             };
-            work.host_cycles = Some(elements * pass.ops.iter().map(rate).sum::<i64>());
+            let cycles = pass.ops.iter().map(|op| elements * rate(op));
+            work.host = Some(cycles.collect());
         }
         work
+    }
+
+    /// The cycles of a pass the host runs.
+    fn host_cycles(&self) -> Option<i64> {
+        self.host.as_ref().map(|cycles| cycles.iter().sum())
     }
 }
 
@@ -399,12 +405,12 @@ fn moving(plan: &Plan, pass: &Pass) -> i64 {
 fn busiest(plan: &Plan, works: &[Work], prices: &[Price]) -> i64 {
     let [mut array, mut vector, mut host] = [0; 3];
     for (pass, (work, price)) in plan.passes.iter().zip(works.iter().zip(prices)) {
-        let engine = match (work.host_cycles, pass.units.matrix_op) {
+        let engine = match (work.host_cycles(), pass.units.matrix_op) {
             (Some(_), _) => &mut host,
             (_, Some(_)) => &mut array,
             _ => &mut vector,
         };
-        *engine += plan.times(&pass.on) * work.host_cycles.unwrap_or(price.span);
+        *engine += plan.times(&pass.on) * work.host_cycles().unwrap_or(price.span);
     }
     array.max(vector).max(host)
 }

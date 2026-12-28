@@ -37,9 +37,9 @@ def run(
 
     Args:
         inputs: The model's inputs, by name.
-        params: Its parameters, by name.  Its state, such as a KV cache, is
-            put back into it as new tensors: a trace follows no write in
-            place.
+        params: Its parameters, by name.  What the model writes, its state such
+            as a KV cache or an input, is put back into these two as new
+            tensors: a trace follows no write in place.
         call_kernel: ``(name, *tensors) -> results`` of a kernel.
         mark: ``(kind, *tensors) -> tensors``, called between the layers of
             the model: ``"end"`` with what a layer passes on, ``"start"`` with
@@ -80,6 +80,8 @@ struct Manifest {
     params: Vec<String>,
     /// The parameters that the program writes.
     state: Vec<String>,
+    /// The inputs that it writes, each with the name of what it holds at the end.
+    written_inputs: BTreeMap<String, String>,
     /// What it writes over, of its inputs and parameters, and has not read before.
     overwritten: Vec<String>,
     outputs: Vec<String>,
@@ -254,6 +256,13 @@ impl Writer<'_> {
         }
         for name in self.manifest.state.clone() {
             self.line(format!("params['{name}'] = t['{name}']"));
+        }
+        for &value in &function.arguments {
+            if self.written.contains_key(&value) {
+                let (name, last) = (self.names[&value].clone(), self.state(value));
+                self.line(format!("inputs['{name}'] = t['{name}']"));
+                self.manifest.written_inputs.insert(name, last);
+            }
         }
         self.line(format!("return ({},)", results.join(", ")));
         Ok(())

@@ -90,6 +90,7 @@ def main():
         latencies.append(time.perf_counter() - start)
 
     outputs = outputs if isinstance(outputs, (list, tuple)) else [outputs]
+    names = [*manifest["outputs"], *manifest["written_inputs"].values()]
     result = {
         "latencies_s": latencies,
         "p50_s": statistics.median(latencies),
@@ -97,7 +98,7 @@ def main():
         "mean_s": statistics.mean(latencies),
         "outputs": {
             name: compare(got.cpu(), tensors[name])
-            for got, name in zip(outputs, manifest["outputs"])
+            for got, name in zip(outputs, names)
             if name in tensors
         },
     }

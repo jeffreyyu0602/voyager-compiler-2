@@ -2,7 +2,9 @@
 use super::create::{ints, values};
 use super::kernel::{sizes, At, Nest};
 use super::{tile_and_grid, Dtypes, Lowering, Metadata, Run};
-use crate::codegen::ir::module::{fail, Arg, Dtype, Module, OpId, Result, Space, Type, ValueId};
+use crate::codegen::ir::module::{
+    fail, Arg, Dtype, Module, OpId, Result, Source, Space, Type, ValueId,
+};
 use crate::codegen::ir::ops::{self, Target};
 use crate::codegen::ir::views;
 use crate::codegen::plan::{
@@ -397,7 +399,14 @@ impl Nest<'_> {
         let widest = arrays
             .filter(|name| width(name).is_some())
             .max_by_key(|name| width(name));
-        let told = target == ops::CAST || target.is_matrix();
+        let has_dtype = match self.from[own].source {
+            Source::Result(op) => {
+                let dtype = self.from[op].arg::<Option<&Dtype>>("dtype");
+                matches!(dtype, Ok(Some(_)))
+            }
+            Source::Argument(_) => false,
+        };
+        let told = target == ops::CAST || target.is_matrix() || has_dtype;
         match widest.filter(|_| !told && width(&keeps).is_some()) {
             Some(widest) if stored.0 == keeps => (Dtype(widest.clone()), widest),
             Some(widest) => (stored, widest),

@@ -19,6 +19,7 @@ from voyager_compiler.codegen.node_info import (
     is_depthwise_conv,
     is_elementwise_node,
     is_float_cast,
+    is_grouped_conv,
     is_view,
     operand_kwargs,
     written_back,
@@ -85,13 +86,15 @@ def slicing_and_padding_cancel_out(shape, slice_dim, start, end, pad):
 # Relayout ops a pad is immune to: each leaves the padded dim's extent -- and
 # its position from the end -- alone, so a slice above them cancels a pad below
 # them exactly as an adjacent one would.  ``repeat_kv`` is why this earns its
-# keep: its unsqueeze / expand / reshape sit between the two.
+# keep: its unsqueeze / expand / reshape sit between the two.  So does the slice
+# of another dim that ``move_slices_up`` has moved there.
 _PAD_IMMUNE_OPS = (
     torch.ops.aten.reshape.default,
     torch.ops.aten.view.default,
     torch.ops.aten.expand.default,
     torch.ops.aten.unsqueeze.default,
     torch.ops.aten.permute.default,
+    torch.ops.aten.slice.Tensor,
 )
 
 # The immune ops that *name* their output extents, so the padded dim's size has
@@ -155,6 +158,12 @@ def _dim_above(node, dim):
     out, inp = tuple(node.value.shape), tuple(src.value.shape)
     rank = len(out)
 
+    if (
+        node.target is torch.ops.aten.slice.Tensor
+        and get_arg_value(node, 1, "dim", 0) % rank == dim + rank
+    ):
+        # One that takes the whole dim cuts what the dim grows by.
+        return None
     if node.target is torch.ops.aten.permute.default:
         perm = [int(p) % rank for p in node.args[1]]
         above = perm[dim + rank] - rank
@@ -851,6 +860,8 @@ def pad_matrix_op_dimensions(
             _pad_pool_channels(model, node, vector_lanes, fold_cache)
         if not is_gemm_op(node) or not pads(node):
             continue
+        if is_grouped_conv(node):
+            continue
 
         is_dw = is_depthwise_conv(node)
         is_conv = is_conv2d(node)
@@ -1444,16 +1455,16 @@ def _pad_row(model, value, reader, dim, pad, fill, on_unit):
         propagate_shape(value)
         return value
     if _pads_with(value, fill):
-        source, pads = value.args[:2]
-        # The old pad goes on reading its own rows if others read it.
-        is_read_elsewhere = any(user is not reader for user in value.users)
-        above = None if is_read_elsewhere else value
-        rows = _pad_row(model, source, above, dim, pad, fill, on_unit)
-        with model.graph.inserting_after(value):
-            padded = model.graph.call_function(value.target, (rows, pads, fill))
-        propagate_shape(padded)
-        padded.meta["dtype"] = value.meta.get("dtype")
-        return padded
+        if any(user is not reader for user in value.users):
+            # The others keep the pad, and with it their rows of its source.
+            with model.graph.inserting_after(value):
+                value = model.graph.node_copy(value)
+            propagate_shape(value)
+        source = value.args[0]
+        padded = _pad_row(model, source, value, dim, pad, fill, on_unit)
+        value.replace_input_with(source, padded)
+        propagate_shape(value)
+        return value
     fills = _operand_fills(model, value, dim, pad, fill, on_unit)
     if fills is None:
         rank = len(value.shape)

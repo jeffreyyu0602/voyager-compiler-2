@@ -104,9 +104,8 @@ impl Kernel<'_> {
             let Source::Argument(region) = module[offset].source else {
                 return fail("an index of no loop");
             };
-            let loops = module.walk(module.body).into_iter().map(|op| &module[op]);
-            let mut loops = loops.filter(|op| op.target == ops::FOR && op.regions == [region]);
-            return match loops.next() {
+            let around = module[region].parent.map(|op| &module[op]);
+            return match around.filter(|op| op.target == ops::FOR) {
                 Some(own) => Ok((own.arg::<i64>("upper")? - 1, 1)),
                 None => fail("an index of no loop"),
             };

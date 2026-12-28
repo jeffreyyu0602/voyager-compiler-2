@@ -9,6 +9,7 @@ from voyager_compiler.codegen.transform.core_aten import (
 )
 from voyager_compiler.codegen.transform.buffer_writes import (
     functionalize_buffer_writes,
+    keep_overwritten_contents,
 )
 from voyager_compiler.codegen.transform.data_layout import (
     STORED_AS,
@@ -102,6 +103,7 @@ __all__ = [
     "read_expands_unexpanded",
     "tabulate_unsupported_ops",
     "functionalize_buffer_writes",
+    "keep_overwritten_contents",
     "fuse_quantize_dequantize_with_producer",
     "main_cache_reads",
     "gen_compute_graph",

@@ -31,8 +31,10 @@ pub struct Module {
     /// The parameters and buffers of the model, among them the scales, code
     /// tables and caches, by their path.
     parameters: IndexMap<String, Parameter>,
-    /// Every name given so far, with the last number put behind it.
-    names: HashMap<String, usize>,
+    /// Every name given so far.
+    names: HashSet<String>,
+    /// By name, the last number put behind it.
+    numbers: HashMap<String, usize>,
     /// Names that nobody gets until they are claimed.
     reserved: HashSet<String>,
     insert_point: InsertPoint,
@@ -203,7 +205,8 @@ impl Default for Module {
             regions: vec![Region::default()],
             values: vec![],
             parameters: IndexMap::new(),
-            names: HashMap::new(),
+            names: HashSet::new(),
+            numbers: HashMap::new(),
             reserved: HashSet::new(),
             insert_point: InsertPoint::AtEnd(body),
         }
@@ -626,15 +629,13 @@ impl Module {
     /// `candidate`, or with a number behind it if it is taken.
     fn create_name(&mut self, candidate: &str) -> String {
         let mut name = candidate.to_string();
-        let mut number = self.names.get(candidate).copied().unwrap_or(0);
-        while self.names.contains_key(&name) || self.reserved.contains(&name) {
+        let mut number = self.numbers.get(candidate).copied().unwrap_or(0);
+        while self.names.contains(&name) || self.reserved.contains(&name) {
             number += 1;
             name = format!("{candidate}_{number}");
         }
-        if !self.reserved.contains(candidate) {
-            self.names.insert(candidate.to_string(), number);
-        }
-        self.names.entry(name.clone()).or_insert(0);
+        self.numbers.insert(candidate.to_string(), number);
+        self.names.insert(name.clone());
         name
     }
 

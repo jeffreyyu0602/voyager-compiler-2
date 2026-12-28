@@ -96,6 +96,7 @@ from voyager_compiler.quantization.quantizer.quantizer import (
 )
 from voyager_compiler.quantization.quantizer.xnnpack_quantizer import (
     XNNPACKQuantizer,
+    separate_operands,
 )
 from voyager_compiler.quantization.quantizer.xnnpack_quantizer_utils import (
     FUSED_SDPA,
@@ -330,6 +331,27 @@ def _unflatten_gemms(joint: GraphModule) -> None:
         view.replace_all_uses_with(gemm)
         graph.erase_node(view)
     graph.eliminate_dead_code()
+    joint.recompile()
+
+
+def _reshape_in_backward(joint: GraphModule) -> None:
+    """Make each view of the backward pass a reshape.
+
+    Autograd adds gradients in place and the joint graph out of place, so the
+    sum, and what is computed of it, can lie otherwise than in the trace, where
+    a view cannot take it.  A tensor with one dim of several elements lies in
+    one way only, and its view stays.
+
+    Args:
+        joint: AOTAutograd's joint graph, rewritten in place.
+    """
+    for node in joint.graph.nodes:
+        if (
+            node.target is aten.view.default
+            and node.meta.get("partitioner_tag") == "is_backward"
+            and sum(size != 1 for size in node.args[0].meta["val"].shape) > 1
+        ):
+            node.target = aten.reshape.default
     joint.recompile()
 
 
@@ -573,6 +595,18 @@ def _undo_view(graph: Graph, view: Node, x: Node, tag: str) -> Node:
     return added[-1]
 
 
+def _forward_gemms(graph: Graph) -> Dict[int, Node]:
+    """The forward GEMM of each ``seq_nr``, which its backward GEMMs carry.
+
+    An op that takes no gradient carries the number of the last one ahead of it
+    that does, so the first GEMM with a number is the one."""
+    forward = {}
+    for node in graph.nodes:
+        if node.meta.get("gemm_kind") == "fprop":
+            forward.setdefault(node.meta["seq_nr"], node)
+    return forward
+
+
 def _read_forward_quantized(joint: GraphModule, backward_override: str) -> None:
     """Make each backward GEMM without an error spec read its forward GEMM's
     operands as ``backward_override`` says.
@@ -595,12 +629,7 @@ def _read_forward_quantized(joint: GraphModule, backward_override: str) -> None:
             undone.
     """
     graph = joint.graph
-    forward = {
-        gemm.meta["seq_nr"]: gemm
-        for gemm in graph.nodes
-        if gemm.meta.get("gemm_kind") == "fprop"
-        and "quantization_annotation" in gemm.meta
-    }
+    forward = _forward_gemms(graph)
     for gemm in list(graph.nodes):
         annotation = gemm.meta.get("quantization_annotation")
         if (
@@ -623,6 +652,7 @@ def _read_forward_quantized(joint: GraphModule, backward_override: str) -> None:
                 backward_override == "high_precision"
                 or kind == "error"
                 or fprop is None
+                or "quantization_annotation" not in fprop.meta
             ):
                 continue
             below = _view_chain(operand)
@@ -745,6 +775,7 @@ def capture_training(
         _rename_gemms(joint, gm)
         _unflatten_gemms(joint)
         _fold_permutes(joint)
+        _reshape_in_backward(joint)
         graphs["joint"] = joint if transform is None else transform(joint)
         return default_partition(graphs["joint"], joint_inputs, **kwargs)
 
@@ -961,6 +992,7 @@ def prepare_training(
 
         def transform(joint):
             _merge_duplicate_views(joint)
+            separate_operands(joint)
             errors = _tag_operands(joint)
             quantizer.annotate(joint)
             _read_forward_quantized(joint, backward_override)
@@ -2329,6 +2361,8 @@ def operand_gradient(gemm: Node, position: int) -> Optional[Node]:
     Raises:
         ValueError: Several backward GEMMs match.
     """
+    if _forward_gemms(gemm.graph)[gemm.meta["seq_nr"]] is not gemm:
+        return None
     matches = [
         node
         for node in gemm.graph.nodes

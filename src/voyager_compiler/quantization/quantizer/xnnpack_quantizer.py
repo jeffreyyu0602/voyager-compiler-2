@@ -188,7 +188,7 @@ def _get_not_module_type_or_name_filter(
     return not_module_type_or_name_filter
 
 
-def _separate_operands(model: torch.fx.GraphModule) -> None:
+def separate_operands(model: torch.fx.GraphModule) -> None:
     """Have each matmul and attention of ``model`` that reads one value at
     several places read it through an ``alias`` at each place behind the
     first.  An annotation holds one spec for each node an op reads, and the
@@ -321,10 +321,10 @@ class XNNPACKQuantizer(Quantizer):
     ) -> torch.fx.GraphModule:
         """Run the pre-annotation rewrite, if any, turn scalar arguments into
         tensor attributes, and give each operand of a matmul or an attention
-        a node of its own (``_separate_operands``)."""
+        a node of its own (``separate_operands``)."""
         if self.pre_annotation_rewrite is not None:
             self.pre_annotation_rewrite(model)
-        _separate_operands(model)
+        separate_operands(model)
         return convert_scalar_args_to_attrs(model)
 
     def annotate(self, model: torch.fx.GraphModule) -> torch.fx.GraphModule:

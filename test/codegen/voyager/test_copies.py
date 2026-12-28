@@ -1,6 +1,10 @@
 """What one copy of the DMA does, and what it costs
 (``backend/voyager/planner/README.md``, sections 3 and 7)."""
 
+import math
+import re
+
+import pytest
 import torch
 import torch.nn.functional as F
 from fusion_record import assert_pattern, host_copies
@@ -98,6 +102,21 @@ def test_a_tile_whose_rows_lie_apart_in_a_cat_keeps_its_shape(tmp_path):
     compile_model(f, (positive(3, 16, 64) / 8,), tmp_path, "BF16")
 
 
+def test_a_stack_can_lie_in_rows_of_an_odd_width(tmp_path):
+    """A time step's sines and cosines by turns, and a column that fills up the
+    odd width: a row of 129 cannot be seen as pairs. ``model.txt``, which
+    nothing runs, names every second element of it from where a half starts."""
+
+    def f(x):
+        turns = torch.stack([torch.sin(x), torch.cos(x)], -1).flatten(-2)
+        return torch.cat([turns, torch.zeros_like(x[:, :1])], 1)
+
+    compile_model(f, (positive(32, 64),), tmp_path, "BF16")
+    model = " ".join((tmp_path / "model.txt").read_text().split())
+    window = r"{ int_value: (\d+) } sizes: 32 sizes: 64 strides: 1 strides: 2 "
+    assert re.findall(window, model) == ["0", "1"]
+
+
 # What short pieces cost
 
 
@@ -112,6 +131,53 @@ def test_a_load_takes_a_cycle_for_each_short_piece(tmp_path):
     run = compile_model(f, (positive(2 * pieces),), tmp_path)
     (kernel,) = run.kernels
     assert pieces <= round(1e6 * kernel["pred_ms"]) < 1.2 * pieces
+
+
+def rows_ahead_of_a_stack(x):
+    """Two loads bring each element to two neighbours on chip, and pad the rows
+    below."""
+    padded = F.pad(x, (0, 0, 0, 8))
+    own = torch.exp(torch.sigmoid(padded))
+    return own, torch.stack([padded, padded], -1).flatten(-2) * 2
+
+
+def column_in_a_cat(x):
+    """The load fills one column of the 63 that the first piece has."""
+    return torch.cat([F.pad(x, (0, 62)), x], 1) * 2
+
+
+@pytest.mark.parametrize(
+    "f, shape",
+    [(rows_ahead_of_a_stack, (32, 1024)), (column_in_a_cat, (1280, 1))],
+)
+def test_a_padded_load_of_short_pieces_takes_as_long(f, shape, tmp_path):
+    """The price is that of the pieces, not of a tile end to end (``helpers.py``
+    compares it with the count)."""
+    run = compile_model(f, (positive(*shape),), tmp_path, "BF16")
+    (kernel,) = run.kernels
+    assert 1e6 * kernel["pred_ms"] > 2 * math.prod(shape)
+
+
+@pytest.mark.parametrize(
+    "pieces",
+    [
+        lambda x, y, scale: (torch.cat([x, y], 2) * scale, x + 1),
+        lambda x, y, scale: (x + 1, torch.cat([x, y], 2) * scale),
+        lambda x, y, scale: (torch.cat([x, x], 2) * scale, x),
+    ],
+    ids=["first", "last", "one_tensor"],
+)
+def test_a_cat_in_a_cat_is_there_on_its_own_steps(pieces, tmp_path):
+    """The outer cat is only a result, whose pieces have steps of their own;
+    the pieces of the inner one, which is on chip, share the steps of that."""
+    width = 256
+
+    def f(x, y, scale, scales):
+        return torch.cat(pieces(x, y, scale), 2) * scales
+
+    map_shape = (4, 32, width)
+    operands = bf16(*map_shape), bf16(*map_shape), bf16(4, 1, 2 * width)
+    compile_model(f, (*operands, bf16(4, 32, 3 * width)), tmp_path, "BF16")
 
 
 def test_a_slice_out_of_a_stack_takes_a_cycle_for_each_element(tmp_path):

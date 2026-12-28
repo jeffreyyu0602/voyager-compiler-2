@@ -123,7 +123,8 @@ A move computes nothing. A load or a store does it while it copies, so it should
 **What may not merge**
 - **2.12 No cycle:** no value may leave the kernel and come back through another kernel, op or move. Outside, a kernel
   is one step: its results wait for all it reads. **No read crosses a write** to its buffer, an update in place
-  included.
+  included. So a `clone` that something reads behind a write to what it copies is a copy, made where it stands; any
+  other one is a view.
 - **2.14 One matrix op per kernel.** Ahead of it only pointwise ops, reductions and a block quantize; ahead of a conv
   larger than 1x1 nothing.
 - **2.15 A reduction to one element** is read by nothing in its kernel: it is ready only on the last tile.

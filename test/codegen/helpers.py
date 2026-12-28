@@ -10,6 +10,8 @@ Both compare on the way:
 - each of Voyager's kernels is priced at what the estimator counts for it.
 """
 
+import logging
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,8 +48,10 @@ from voyager_compiler.shape_prop import ShapeProp, constant_value, fake_like
 BF16 = torch.bfloat16
 # The name of the one stage of a ``Program`` that a test lowers.
 STAGE = "model"
-# What a warning of fusion says behind the ops that it leaves to the CPU.
+# What a warning of fusion says behind the ops that it leaves to the CPU, and one
+# of ``transform()`` behind an op that no unit takes.
 NO_PLAN = ": no kernel has a plan"
+NO_UNIT = ": no unit has this op"
 # A per-tensor scale is set from the maxima seen before a run, so the second
 # run is the first that quantizes with one.
 CALIBRATION_RUNS = 2
@@ -302,6 +306,30 @@ def lower_training_step(model, batch, scheme="BF16"):
     return program
 
 
+class OpsInWarnings(logging.Handler):
+    """Notes the op, by short name, of each warning that the CPU runs a node."""
+
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.ops = []
+
+    def emit(self, record):
+        if NO_UNIT in record.msg and isinstance(record.args[0], torch.fx.Node):
+            self.ops.append(short_name(record.args[0].target))
+
+
+@contextmanager
+def left_to_the_cpu():
+    """The ops that ``transform()`` meanwhile leaves to the CPU, because a
+    backend that knows the op does not take this one."""
+    logger, handler = logging.getLogger("voyager_compiler"), OpsInWarnings()
+    logger.addHandler(handler)
+    try:
+        yield handler.ops
+    finally:
+        logger.removeHandler(handler)
+
+
 def transform_and_compare(program, **options):
     """``program.transform``, and each stage's results against those of the
     graph ahead of it: a compiled program is compared with the transformed
@@ -327,7 +355,9 @@ def transform_and_compare(program, **options):
         return {n: kernel_check.output_grading(g).limit for n, g in graphs}
 
     expected, before = run_all(), limits()
-    program.transform(**options)
+    with left_to_the_cpu() as ops:
+        program.transform(**options)
+    program.left_to_the_cpu = ops
     got, after = run_all(), limits()
     for name, results in expected.items():
         # A pass may round to bf16 what the graph computes in float32.
@@ -427,8 +457,8 @@ def compile_program(
     """Compiles stages of a lowered program, one after the other, and compares
     a run through them with one through the uncompiled ones.
 
-    The CPU runs an op that no backend knows and a kernel that has no plan, with
-    a warning and right values.  A test has to name them, or it fails: it would
+    The CPU runs an op that no unit takes and a kernel that has no plan, with a
+    warning and right values.  A test has to name them, or it fails: it would
     not notice a planner that refuses its case.
 
     Args:
@@ -447,7 +477,9 @@ def compile_program(
     folders = {name: Path(folder) for name, folder in folders.items()}
     graphs = {name: program.graphs[name] for name in folders}
     is_voyager = not isinstance(program.config, TrainiumConfig)
-    views, gradings, taken = {}, {}, []
+    views, gradings = {}, {}
+    # Of a program that another way than ``lower`` has transformed: none known.
+    taken = [*getattr(program, "left_to_the_cpu", ())]
     for name, graph in graphs.items():
         install_deferred_constants(graph)
         gradings[name] = kernel_check.output_grading(graph)

@@ -455,6 +455,9 @@ impl DmaCopy {
         let held: Vec<i64> = held.collect();
         let filled = part.map_or(sizes, |part| &part.count[..]);
         let is_all = sizes.iter().product::<i64>() == buffer.elements();
+        // A padded piece can have one element of a dim that the part has several of.
+        let has_its_dims =
+            sizes.len() == filled.len() && sizes.iter().zip(filled).all(|(own, all)| own <= all);
         let (own, dims) = (several(sizes), several(filled));
         // The last step can have fewer elements.
         let is_within = |(&own, &dim): (&usize, &usize)| sizes[own] <= filled[dim];
@@ -466,6 +469,9 @@ impl DmaCopy {
                 return inside;
             }
             // Rows that a part does not fill, or that are padded, lie apart.
+            if has_its_dims {
+                return apart(own[nth]);
+            }
             if is_alike {
                 return apart(dims[nth]);
             }

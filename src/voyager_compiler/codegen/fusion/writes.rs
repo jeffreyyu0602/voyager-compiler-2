@@ -38,6 +38,50 @@ pub fn crossed(
     crossed
 }
 
+/// The clones that something reads behind a write to what they copy: these have to be made
+/// where they stand. Any other one is read as a view of what it copies.
+pub fn clones_to_make(program: &Module, ops: &[OpId]) -> Vec<OpId> {
+    let is_clone = |op: &OpId| program[*op].target == ops::CLONE;
+    if !ops.iter().any(is_clone) {
+        return vec![];
+    }
+    let buffers = Buffers::new(program, ops);
+    let is_read_late = |clone: usize| {
+        let copied = buffers.of(program[ops[clone]].all_input_values()[0]);
+        // An update such as an `index_put` leaves what it is made of as it was, up to the copy
+        // back into the buffer.
+        let writes = |op: &OpId| {
+            let operation = &program[*op];
+            operation.target == ops::COPY_ && buffers.of(operation.all_input_values()[0]) == copied
+        };
+        let behind = &ops[clone + 1..];
+        let Some(write) = behind.iter().position(writes) else {
+            return false;
+        };
+        // The clone and the views of it.
+        let mut names = HashSet::from([program[ops[clone]].results[0]]);
+        behind.iter().enumerate().any(|(place, &op)| {
+            if !read_by(program, op)
+                .iter()
+                .any(|value| names.contains(value))
+            {
+                return false;
+            }
+            if matches!(program.move_of(&program[op]), Ok(Some(Move::View))) {
+                names.extend(&program[op].results);
+                return false;
+            }
+            // The write has what it reads before it writes.
+            place > write
+        })
+    };
+    let places = (0..ops.len()).filter(|&place| is_clone(&ops[place]));
+    places
+        .filter(|&clone| is_read_late(clone))
+        .map(|clone| ops[clone])
+        .collect()
+}
+
 /// What holds elements that are read in place: a parameter, by its path, an input,
 /// or what an op gives.
 #[derive(PartialEq, Eq, Hash)]

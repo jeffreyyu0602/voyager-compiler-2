@@ -9,7 +9,7 @@ PYTHONPATH=test/models python test/codegen/random_programs.py OUT --seconds 300 
 A test compiles a small model from its own ops to the emitted program. [`helpers.py`](helpers.py) compares the values of
 each step and every price with the count, so a test states only what else has to come out: kernels, passes, tiles, copies.
 
-The CPU runs an op that no backend knows and a kernel without a plan, with right values. A test in which that happens fails,
+The CPU runs an op that no unit takes and a kernel without a plan, with right values. A test in which that happens fails,
 unless it names the op (`on_cpu`).
 
 **What goes in.** A test protects a rule that is easy to break, that nothing else shows (the CI compares values and
@@ -48,9 +48,12 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `rows_that_a_mask_hides_whole_stay_finite` | edge case | the softmax starts from the lowest finite number; a mask with minus infinity is bounded where it is made, and by the CPU only if it is an input |
 | `an_attention_of_one_token_fills_the_matrix_vector_unit` | edge case | a flash attention of a decode sums over whole widths of the unit |
 | `a_row_that_is_padded_for_one_reader_stays_for_others` | edge case | a pad for one reader changes nothing for another; a merge that loses is tried again with the moves given back (2.19) |
+| `a_pad_of_a_part_that_is_padded_for_one_reader_stays_for_others` | edge case | a slice of another dim lies between the pad and the crop of its GEMM, which nobody may take from the others |
 | `a_pad_does_not_part_a_gemm_from_its_dequantize` | rule | a pad goes behind the dequantize, as no store takes integer sums |
+| `a_pad_that_crops_shifts_its_rows` | edge case | one that adds as many rows as it crops keeps the shape, and is no view |
 | `a_pad_goes_through_a_view_only_along_its_own_dim` | edge case | a pad passes a view only along the dim that it grows |
 | `the_statistic_of_an_uneven_row_stays_with_its_linear` | rule | a linear with a mean over 720 features is one kernel |
+| `a_pad_meets_its_crop_behind_the_slice_of_another_dim` | edge case | they cancel, and INT8's sums stay in their pass |
 | `an_operand_that_two_gemms_share_is_padded_for_both` | edge case | a pad for the first GEMM is known to the second |
 | `a_crop_goes_behind_the_ops_of_its_gemm` | edge case | what padding added is cropped behind the ops, not ahead of them (voyager 3) |
 | `a_crop_goes_behind_what_reads_the_gemm` | rule | else a kernel is cut in two, with a store in bf16 (0.2) |
@@ -76,6 +79,34 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_weights_block_scales_are_stored_by_block` | rule | prefill and decode read one copy of the scales, a decode in long runs |
 | `sines_of_a_float32_angle_meet_16_bit_values` | rule | a rotary's angles stay in float32 |
 | `a_norm_beside_float32_weights_has_the_dtype_of_its_input` | rule | the ops that a norm is written as stay in its input's dtype, else three of them leave their kernel without a warning |
+
+## What runs on the CPU, and how groups and biases are kept
+
+`codegen/transform/test_ops_for_the_cpu.py`, `codegen/transform/test_shared_bias.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `an_op_without_a_rule_runs_on_the_cpu` | rule | Trainium's rewrites stop at no op that they do not know (1.4) |
+| `a_conv_of_groups_is_padded_as_its_unit_wants` | edge case | channels that are added are whole groups; a conv of other groups gets none |
+| `a_bias_has_the_scale_of_each_input` | rule | compared with the model before it was quantized, as the numerics checks compare with the converted one |
+
+## What is captured of a training step
+
+`codegen/transform/test_training_steps.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `a_square_quantizes_each_operand_along_its_own_axis` | edge case | as in inference; else the input has the weight's scales |
+| `a_gemm_without_a_gradient_is_not_taken_for_the_one_ahead` | edge case | a backward GEMM finds its forward one |
+| `gradients_that_are_added_up_can_lie_in_any_order` | edge case | the backward pass has no view that asks for one order |
+
+## What a program reads of a state that it writes
+
+`codegen/transform/test_state_moves.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `a_state_is_read_as_it_was_before_a_later_write` | rule | a copy, a conversion or a returned value keeps what the state held (2.12); compared with the module, as a graph pass can be at fault, on both backends |
 
 ## What loads and stores take from the CPU, and where a move goes
 
@@ -229,7 +260,9 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_pass_writes_no_cut_vector_into_a_cat` | edge case | half a vector is refused (voyager 3) |
 | `one_value_in_two_places_of_a_cat_is_written_to_both` | edge case | also if nothing else changes between the steps (voyager 3) |
 | `a_tile_whose_rows_lie_apart_in_a_cat_keeps_its_shape` | edge case | a copy brings one box (voyager 3) |
+| `a_stack_can_lie_in_rows_of_an_odd_width` | edge case | a window of `model.txt` steps over what it cannot cut |
 | `a_load_takes_a_cycle_for_each_short_piece` | rule | as the DMA asks for each (voyager 7) |
+| `a_padded_load_of_short_pieces_takes_as_long` | edge case | the price sees which part of a tile it fills (voyager 7) |
 | `a_slice_out_of_a_stack_takes_a_cycle_for_each_element` | edge case | a value is read in the stack that holds it (4.1) |
 
 ## Tiles, loops, and the steps on which a pass runs
@@ -242,6 +275,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `padded_rows_are_not_joined_by_a_store` | edge case | the padding would lie between them (voyager 2) |
 | `the_first_row_stays_for_the_steps_of_the_others` | edge case | a part that comes on the first step alone (voyager 4) |
 | `a_piece_of_a_cat_is_there_on_its_own_steps` | rule | and a cat on those of all its pieces (voyager 4) |
+| `a_cat_in_a_cat_is_there_on_its_own_steps` | edge case | the inner one is on chip, the outer one only a result (voyager 4) |
 | `a_cat_holds_the_sum_of_all_rounds` | edge case | a GEMM's piece is written on the last round (voyager 1, 3) |
 | `a_sum_over_a_part_runs_on_the_steps_of_the_part` | edge case | also in several rounds (voyager 4) |
 | `no_step_has_the_first_row_and_the_mean_of_all` | edge case | refused (voyager 4) |
@@ -252,6 +286,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `what_reads_a_finished_sum_has_all_steps_of_it` | edge case | `y * (y @ w)` does not cut the reduction (voyager 5) |
 | `a_cheap_value_is_computed_for_each_reader` | rule | not kept in a tile (voyager 8a) |
 | `a_permute_on_chip_is_a_pass` | rule | `y @ y.t()` in one kernel (voyager 8c) |
+| `an_op_of_the_cpu_waits_for_what_it_reads_itself` | rule | in the price as in the program (voyager 7) |
 
 ## Slots, room and counters, and kernels against the RTL
 
@@ -282,12 +317,16 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_value_that_rides_goes_to_one_tile` | edge case | its cast is a copy of that tile (trainium 3) |
 | `narrow_slices_share_a_bank` | rule | the sums of a cut reduction stay in PSUM: 11 slices fit into its 8 banks, two side by side in one (trainium 3) |
 | `two_linears_on_one_input_are_one_matmul` | rule | stacks are shared code (2.4) |
+| `a_linear_reads_the_heads_that_a_view_joins_as_they_lie` | critical kernel | a view of a stored value takes the order along that its reader wants, here of an eager attention's result (trainium 2) |
+| `a_dim_that_an_expand_adds_lies_ahead` | edge case | a view behind it needs the order of all dims, else `transform()` stops |
 | `a_matmul_makes_no_copied_tile` | rule | TensorE writes each row once (trainium 1) |
 | `a_group_norm_makes_no_copied_tile` | edge case | for the same reason (trainium 1) |
+| `a_turned_tile_is_not_spread_over_more_rows` | edge case | TensorE writes each of its rows once (trainium 1) |
 | `a_copied_tile_has_its_rows_where_they_are_read` | edge case | else it is refused (trainium 1) |
 | `a_tile_of_one_row_is_cut_over_the_partitions` | rule | 131,072 values fit only so (trainium 1) |
 | `an_instruction_reads_one_operand_from_psum` | edge case | `y + y` is a pass of its own (trainium 1) |
 | `a_view_keeps_each_element_on_its_partition` | rule | else the tile is refused (trainium 1) |
+| `a_turned_tile_goes_to_rows_that_lie_apart` | edge case | a row of the result stands for two dims, of which the loops cut the inner one (trainium 2) |
 | `a_copy_does_not_spread_one_value_over_a_row` | edge case | it would fill the first column (trainium 1) |
 | `each_image_of_a_batch_reads_the_same_weights` | edge case | the channels of two images lie one below another, also under a norm with a scale and no shift (trainium 1) |
 | `one_element_is_a_tile_where_no_number_fits` | edge case | only some instructions take a number (trainium 2) |
@@ -298,10 +337,16 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_copy_counts_its_place_by_the_loops_of_its_dim` | rule | the reduction's loop runs inside (trainium 2) |
 | `a_padded_piece_of_a_cat_has_a_tile_of_its_own` | edge case | the fill is set for a whole tile (trainium 2) |
 | `a_pad_brings_no_row_to_another_partition` | edge case | three rows ahead do (trainium 3) |
+| `a_number_can_be_spread_over_a_tile` | edge case | an instruction holds a constant of one element, also behind an `expand` (trainium 4) |
+| `the_host_computes_in_float64` | edge case | NKI does not have it (trainium 1) |
 | `one_value_a_row_is_read_in_float32` | rule | any other is copied first (trainium 2) |
 | `a_gather_is_a_kernel_of_its_own` | rule | an embedding joins nothing, and the CPU gathers along any but the first dim (trainium 2) |
 | `a_gathers_table_can_be_a_part_of_a_tensor` | edge case | its rows count from its own start (trainium 2) |
+| `a_program_hands_back_the_inputs_that_it_writes` | rule | a trace follows no write in place; and a kernel reads what the last write left |
+| `a_sum_in_a_wider_dtype_is_a_kernel` | edge case | a tile has the dtype that the op is told |
 | `a_where_converts_the_side_that_it_takes` | rule | neither of its instructions does (trainium 4) |
+| `a_where_beside_a_number_writes_the_dtype_of_its_cast` | edge case | one value a row is copied, and a copy has the dtype of the tile that it writes (trainium 4) |
+| `a_relayout_keeps_the_dtype_of_what_it_moves` | edge case | codes in FP8 that are turned for one reader |
 | `a_softmax_runs_along_whole_rows` | edge case | not behind a conv, whose rows are maps (trainium 4) |
 | `a_variance_is_never_below_0` | edge case | a group norm of equal values gave NaN (trainium 4) |
 | `a_norm_takes_all_of_its_dims_as_a_row` | edge case | else its values are wrong, without an error; and it has the dtype of its input beside a float32 weight (trainium 4) |

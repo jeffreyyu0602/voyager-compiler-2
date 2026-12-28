@@ -338,6 +338,28 @@ pub(super) fn touches(pass: &Pass, work: &Work) -> Vec<Touch> {
     touched
 }
 
+/// The ops of a pass that the host runs, each with its cycles and the buffers that it waits
+/// for: it can run while a unit still makes what a later op reads.
+fn host_ops(pass: &Pass, work: &Work) -> Vec<(i64, Vec<Touch>)> {
+    let read = |operand: &Operand| match operand {
+        Operand::Read(nth) => match pass.reads[usize::from(*nth)].held {
+            Held::Tile(buffer, _) => Some((buffer, VEC, false)),
+            Held::Input(_) => None,
+        },
+        _ => None,
+    };
+    let cycles = work.host.iter().flatten();
+    let ops = pass.ops.iter().zip(cycles).enumerate();
+    ops.map(|(nth, (own, &cycles))| {
+        let is_own = |what| matches!(what, Operand::Made { op, .. } if usize::from(op) == nth);
+        let writes = pass.writes.iter().filter(|write| is_own(write.what));
+        let writes = writes.map(|write| (write.into, VEC, true));
+        let reads = own.operands.iter().filter_map(read);
+        (cycles, reads.chain(writes).collect())
+    })
+    .collect()
+}
+
 // Repeats of a run to look for a steady state in, repeats of one step not
 // worth looking, and runs of a loop too few to look for a period among.
 const STEADY_PROBE: i64 = 4;
@@ -617,6 +639,8 @@ impl Schedule {
             .zip(works)
             .map(|(pass, work)| touches(pass, work))
             .collect();
+        let hosted = plan.passes.iter().zip(works);
+        let hosted: Vec<_> = hosted.map(|(pass, work)| host_ops(pass, work)).collect();
         let mut table = vec![0; spans.len()];
         let mut kinds = Vec::with_capacity(spans.iter().map(|s| s.table).product());
         let sweep = spans.last().map_or(1, |span| span.table);
@@ -702,15 +726,14 @@ impl Schedule {
                 if !plan.runs(&plan.passes[pass].on, &position) {
                     continue;
                 }
-                let action = match works[pass].host_cycles {
-                    Some(cycles) => Action::Host { cycles },
-                    None => Action::Issue { pass },
-                };
-                let touched = touched[pass].iter();
-                step.push((
-                    action,
-                    touched.map(|&(buffer, agent, write)| (slot(buffer, &position), agent, write)),
-                ));
+                let here =
+                    |&(buffer, agent, write): &Touch| (slot(buffer, &position), agent, write);
+                if works[pass].host.is_none() {
+                    step.push((Action::Issue { pass }, touched[pass].iter().map(here)));
+                }
+                for &(cycles, ref touched) in &hosted[pass] {
+                    step.push((Action::Host { cycles }, touched.iter().map(here)));
+                }
             }
             if let Some(sparse) = &pack {
                 // The CPU copies the last row pointer back into the running
