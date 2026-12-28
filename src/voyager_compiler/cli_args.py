@@ -496,7 +496,7 @@ def add_compile_args(parser=None):
         "--exact_fusion",
         action="store_true",
         help="Choose the kernels of a program all at once, by a solver, not "
-        "one merge after another.  Takes longer; Voyager only, and only with "
+        "one merge after another.  Takes longer; only with "
         "--benchmark_fusion.",
     )
     parser.add_argument(

@@ -463,10 +463,10 @@ Four steps, in this order:
    ```
 
 2. **Random programs** find combinations of ops that nobody wrote a test for
-   ([how](test/codegen/fusion/README.md#random-programs)).
+   ([how](test/codegen/random_programs.py)).
 
    ```bash
-   PYTHONPATH=test/models python test/codegen/fusion/random_programs.py \
+   PYTHONPATH=test/models python test/codegen/random_programs.py \
        random_runs --seconds 300 --workers 16
    ```
 

@@ -117,6 +117,24 @@ impl Nest<'_> {
         Ok((read, outs))
     }
 
+    /// Takes dims from a number that has more of them than what an op makes with it, else the op
+    /// would give as many.
+    fn take_dims(&self, m: &mut Module, pass: &Pass, read: &mut [Arg]) -> Result<()> {
+        for (nth, given) in pass.reads.iter().enumerate() {
+            let (Held::Input(_), &Arg::Value(number)) = (&given.held, &read[nth]) else {
+                continue;
+            };
+            let reads = |op: &&PassOp| op.operands.contains(&Operand::Read(nth as u8));
+            let dims = pass.ops.iter().filter(reads).map(|op| op.sizes.len());
+            let shape = m.shape(number);
+            let is_one = shape.iter().all(|&size| size == 1);
+            if let Some(dims) = dims.min().filter(|&dims| is_one && dims < shape.len()) {
+                read[nth] = Arg::Value(m.reshaped(number, &vec![1; dims])?);
+            }
+        }
+        Ok(())
+    }
+
     /// Writes a pass at the indices of a step.
     pub fn dispatch(
         &self,
@@ -125,7 +143,8 @@ impl Nest<'_> {
         pass: &Pass,
         at: &At,
     ) -> Result<()> {
-        let (read, outs) = self.tiles_of(m, pass, at)?;
+        let (mut read, outs) = self.tiles_of(m, pass, at)?;
+        self.take_dims(m, pass, &mut read)?;
         // By op, the number that it has the CPU read.
         let mut ahead = vec![None; pass.ops.len()];
         for (nth, op) in pass.ops.iter().enumerate() {

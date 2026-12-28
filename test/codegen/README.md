@@ -1,0 +1,328 @@
+# The compiler's tests
+
+```bash
+python -m pytest test                      # the fast ones; --run-slow adds those that compile and generate
+TRN_ENV=<script> python -m pytest test/codegen/trainium      # with the Neuron SDK: checks the NKI too
+PYTHONPATH=test/models python test/codegen/random_programs.py OUT --seconds 300 --workers 16
+```
+
+A test compiles a small model from its own ops to the emitted program. [`helpers.py`](helpers.py) compares the values of
+each step and every price with the count, so a test states only what else has to come out: kernels, passes, tiles, copies.
+
+**What goes in.** A test protects a rule that is easy to break, that nothing else shows (the CI compares values and
+prices), and that stands for a group of cases, not for one odd shape. It is one of four kinds: a *rule*, an *edge case* of
+one, a *critical kernel* that takes much of the time, or what broke before. It must fail once its rule is switched off.
+Its row below says what it protects. A bug that the random programs find gets a test only if there is a rule behind it.
+
+Numbers are those of [fusion's rules](../../src/voyager_compiler/codegen/fusion/RULES.md); `voyager 5` and `trainium 3` are
+sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/planner/RULES.md),
+[Trainium](../../src/voyager_compiler/backend/trainium/planner/RULES.md)).
+
+
+## What `transform()` makes of slices, softmaxes, quantizes and short rows
+
+`codegen/transform/test_slices_and_pads.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `only_the_last_row_of_a_norm_is_computed` | rule | a slice of a norm's rows goes ahead of the norm (0.1) |
+| `a_softmax_over_a_leading_dim_is_rewritten` | rule | the vector unit has a softmax over the last dim only |
+| `a_quantize_with_a_scale_for_each_element_stays_behind_a_view` | edge case | a block quantize goes ahead of a view only if every block stays whole |
+| `short_rows_are_padded_where_they_are_loaded` | rule | nothing is padded between two ops of a kernel |
+| `short_rows_are_turned` | rule | the vectors of short rows run along the batch |
+| `a_mask_hides_padded_keys` | edge case | a mask of one column has to hide the keys that padding adds |
+| `an_attention_of_one_token_fills_the_matrix_vector_unit` | edge case | a flash attention of a decode sums over whole widths of the unit |
+| `a_row_that_is_padded_for_one_reader_stays_for_others` | edge case | a pad for one reader changes nothing for another |
+| `a_pad_does_not_part_a_gemm_from_its_dequantize` | rule | a pad goes behind the dequantize, as no store takes integer sums |
+| `a_pad_goes_through_a_view_only_along_its_own_dim` | edge case | a pad passes a view only along the dim that it grows |
+| `the_statistic_of_an_uneven_row_stays_with_its_linear` | rule | a linear with a mean over 720 features is one kernel |
+| `an_operand_that_two_gemms_share_is_padded_for_both` | edge case | a pad for the first GEMM is known to the second |
+| `a_crop_goes_behind_the_ops_of_its_gemm` | edge case | what padding added is cropped behind the ops, not ahead of them (voyager 3) |
+| `a_crop_goes_behind_what_reads_the_gemm` | rule | else a kernel is cut in two, with a store in bf16 (0.2) |
+| `a_crop_passes_only_operands_of_the_same_width` | edge case | a crop passes an op only if all operands are as wide (0.2) |
+
+## The order and dtype of stored weights, tables and caches
+
+`codegen/transform/test_order_and_storage.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `a_linear_writes_the_even_features_of_a_rotary_first` | critical kernel | no copy takes the pairs of a rotary element by element |
+| `an_order_stays_in_a_block` | edge case | an element does not leave the block whose scale it has |
+| `a_table_with_two_readers_is_made_once` | edge case | two layers read one table in the new order |
+| `a_cache_keeps_the_order_that_a_result_has` | edge case | a cache is ordered only if all that read it have the order |
+| `the_gate_and_up_of_experts_are_stored_apart` | critical kernel | a weight with gate and up in turn is stored as two halves |
+| `a_stack_that_a_linear_reads_becomes_a_cat` | rule | the linear's weight takes the pieces side by side |
+| `a_step_over_a_stack_reads_one_piece` | rule | every second element of a stack is one of its pieces |
+| `a_stack_in_blocks_takes_as_many_ops_at_any_width` | rule | blocks are ordered by views, not one by one |
+| `a_table_joined_along_its_rows_is_not_cut` | edge case | a cat along another dim is ordered as a whole |
+| `a_weights_block_scales_are_stored_by_block` | rule | prefill and decode read one copy of the scales, a decode in long runs |
+| `sines_of_a_float32_angle_meet_16_bit_values` | rule | a rotary's angles stay in float32 |
+
+## What loads and stores take from the CPU, and where a move goes
+
+`codegen/fusion/test_moves.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `a_load_takes_a_slice_with_a_step` | edge case | a load slices (1.8) |
+| `a_load_takes_a_chain_of_moves` | rule | a permute and a view are one copy (1.8) |
+| `a_load_takes_a_pad` | rule | a load pads (1.8) |
+| `a_load_pads_with_one_value` | edge case | else it takes a shorter chain, and the CPU the rest (1.9) |
+| `two_equal_ops_are_one` | rule | two equal moves of a kernel are one (1.10) |
+| `a_cats_reader_merges_with_the_kernels_of_its_pieces` | rule | a cat goes to a kernel with all its pieces (1.11, 1.12); moves are given back if that is better (2.19) |
+| `a_transposed_result_that_the_program_returns_is_stored_once` | rule | a move that several want is stored once (1.14) |
+| `of_a_result_only_the_slices_that_are_read_are_stored` | rule | the rest is not stored (1.15) |
+| `a_part_of_a_result_that_is_stored_whole_is_not_stored_again` | edge case | a slice of what is stored is read there (1.15) |
+| `a_computed_half_of_a_stack_is_stored_into_it` | rule | a kernel stores into the cat that the CPU makes, at the price of the short pieces (5.2) |
+| `a_permute_passes_pointwise_ops` | rule | a permute goes to the inputs (6.1) |
+| `a_permute_passes_a_block_quantize` | rule | with its axis renamed (6.1) |
+| `a_pad_passes_no_op_that_changes_the_fill` | rule | zeros stay zeros (6.3) |
+
+## What may merge, and which option wins
+
+`codegen/fusion/test_merges.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `two_readers_of_a_value_share_a_kernel` | rule | also through a view (2.1, 2.2) |
+| `a_permute_between_two_kernels_does_not_part_them` | rule | one of them reads the value in another order (2.2, 7.5) |
+| `a_producer_of_two_gemms_is_stored_by_the_first_one` | rule | what others read too is stored by the kernel that computes it (2.1) |
+| `a_small_producer_is_computed_in_each_kernel_that_reads_it` | rule | a cheap op is computed again in each reader (2.8) |
+| `a_copy_behind_a_move_computes_what_its_reader_needs` | rule | of 1,024 rows the 32 that are read (2.9) |
+| `chained_gemms_are_two_kernels` | rule | one matrix op a kernel (2.14) |
+| `a_norm_never_stands_ahead_of_a_gemm` | rule | only pointwise ops, reductions and block quantizes do (2.14) |
+| `a_quantize_stands_ahead_of_a_1x1_conv` | edge case | such a conv counts as a GEMM (2.14) |
+| `an_outlier_quantize_never_joins_a_matrix_op` | rule | but the kernel of what is ahead of it (2.16) |
+| `a_merge_closing_a_cycle_is_refused` | rule | no value leaves a kernel and comes back (2.12) |
+| `no_read_crosses_a_write` | rule | of a cache that is written in place (2.12) |
+| `nothing_reads_a_full_reduction_in_its_kernel` | rule | it is ready on the last tile (2.15) |
+| `what_no_unit_computes_joins_nothing` | edge case | a root behind no reduction stays with the CPU (1.4) |
+| `without_prices_no_merge_moves_more_dram` | rule | `--no-benchmark_fusion` (5.3) |
+| `each_cond_branch_is_grouped_on_its_own` | rule | and the program priced at the slower one (1.2) |
+| `a_cond_that_writes_a_cache_stands_behind_its_readers` | rule | so that no copy of the cache is needed (3.4) |
+| `a_program_replays_its_decisions` | rule | the CI's comparisons rest on it (4.1) |
+
+## Linears that become one, and what the programs of a model share
+
+`codegen/fusion/test_stacks.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `a_stack_takes_a_third_linear` | rule | beside a gate and its up (2.5) |
+| `gate_and_up_share_a_kernel_for_one_token` | edge case | the vector unit's linears are not stacked (2.4) |
+| `only_linears_of_one_unit_stack` | edge case | one in another dtype has a pass of its own (2.4) |
+| `a_linear_without_a_bias_stacks_with_one_that_has_one` | edge case | it counts as zeros (2.4) |
+| `a_weight_that_a_linear_on_another_input_reads_is_not_stacked` | rule | it would be stored twice (2.7) |
+| `a_linear_that_is_read_in_halves_stores_them_by_turns` | rule | GeGLU's linear counts as two (2.6) |
+| `images_that_pass_the_same_linears_read_one_stack` | rule | equal stacks store one weight (2.7) |
+| `a_second_stage_reads_the_stack_of_the_first` | rule | a decode stores no weight of its own (1.1) |
+| `a_weight_that_an_earlier_stage_stores_alone_is_not_stacked` | edge case | the other way round (2.7) |
+| `a_weight_that_two_stages_pad_otherwise_is_two_constants` | edge case | fusion knows a stored weight by its attribute (1.1) |
+| `equal_biases_of_two_layers_are_not_stored_again` | edge case | equal constants are one, whatever their names (2.7) |
+
+## The one loop that the ops of a kernel follow
+
+`codegen/fusion/test_loop_shape.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `an_op_goes_ahead_of_a_reshape_that_does_not_nest` | rule | views move out of the kernel (7.8) |
+| `an_op_rides_behind_a_head_split` | rule | the ops run in the order of the GEMM, and the store permutes (7.6) |
+| `an_operand_that_is_repeated_splits_the_loop` | rule | every op's dims are loops (7.1) |
+| `dims_of_one_element_are_no_loops` | edge case | eleven dims, of which four say something (7.1) |
+| `views_that_cut_a_dim_in_two_ways_stay_outside` | edge case | 3 x 4 and 4 x 3 are no loops of one kernel (7.9) |
+| `a_block_scale_keeps_its_shape_where_a_repeat_cuts_the_block` | edge case | an op that no loop fits keeps its shape (7.8) |
+
+## `--exact_fusion`
+
+`codegen/fusion/test_solver.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `the_solver_finds_a_better_set_of_kernels` | rule | than greedy, which takes the best merge first (2.21) |
+| `kernels_of_the_solver_do_not_wait_for_each_other` | edge case | the kernels that it takes together close no cycle (2.12, 2.21) |
+| `the_solver_never_ends_worse_than_greedy` | edge case | its set is priced as a whole (2.22), with the first cut of an outlier matrix (3.3) |
+| `the_solver_prices_a_kernel_beside_those_around_it` | edge case | else each run could give other kernels (2.21) |
+
+## The kernels that take most of the time, each with its passes
+
+`codegen/fusion/test_critical_kernels.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `linear_with_residual_relu_and_quantize` | critical kernel | a quantize ahead; add, relu and quantize ride |
+| `o_proj_with_residual_norm_and_quantize` | critical kernel | the norm has a pass of its own |
+| `linear_in_rounds_with_quantizes` | critical kernel | a cut reduction, quantized on the last round |
+| `o_proj_of_one_token` | critical kernel | the matrix-vector unit, in rounds |
+| `dot_product_in_rounds` | critical kernel | one token in bf16 on the vector unit |
+| `qkv_stacked_into_heads` | critical kernel | three linears are one GEMM (2.4), and the stores make the heads (1.13) |
+| `gate_and_up_by_turns` | critical kernel | the two weights take turns in blocks of a vector (2.5) |
+| `eager_attention_scores` | critical kernel | scale and mask ride, the softmax has a pass |
+| `scores_of_one_token` | critical kernel | the matrix-vector unit, with scale and mask |
+| `scores_of_repeated_key_heads` | critical kernel | the load repeats the heads, not the CPU |
+| `flash_attention_with_an_int1_causal_mask` | critical kernel | a kernel alone, its mask read as bits (1.5) |
+| `rotary_with_quantize` | critical kernel | a cat of computed halves in one kernel |
+| `rotary_behind_its_projection` | critical kernel | in the kernel of its linear, on halves of half a vector |
+| `v_proj_with_cache_and_quantize` | critical kernel | the store splits the heads, the quantize reads them |
+| `norm_with_add_mul_and_quantize` | critical kernel | three passes in one kernel |
+| `conv_with_relu_and_quantize` | critical kernel | decode, relu and quantize ride; nothing stands ahead (2.14) |
+| `conv_with_residual` | critical kernel | the add goes where it saves a store (2.3) |
+| `linear_with_norm_statistics` | critical kernel | training: a norm's mean stays with the linear ahead (2.3) |
+| `linear_with_the_amax_of_its_scale` | critical kernel | FP8 training: a maximum folded over the steps of a GEMM |
+| `softmax_backward` | critical kernel | training: a row's sum goes back to its row |
+| `softmax_backward_ahead_of_a_gemm` | critical kernel | training: four ops ahead of the key's gradient |
+| `an_optimizers_update` | critical kernel | training: AdamW as two kernels that load everything once |
+
+## The matrix unit and the stages of the vector unit
+
+`codegen/voyager/test_units.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `a_bias_is_added_on_the_first_round` | edge case | once, not in each (voyager 1) |
+| `integer_sums_are_decoded_in_each_round` | rule | they do not leave the pass (voyager 1) |
+| `the_sparse_part_is_added_in_each_round` | rule | at stage 0, so a residual has a pass behind (voyager 1) |
+| `subtracting_a_dequantized_side_operand_is_one_stage` | rule | it multiplies and adds (voyager 2) |
+| `an_activation_takes_stages_0_to_2` | rule | an op ahead of it has a pass of its own (voyager 2) |
+| `three_fetches_and_a_scale_fit_one_pass` | rule | a dot product, a bias and a number (voyager 2) |
+| `a_relu_behind_a_norm_is_a_pass_of_its_own` | rule | an op takes the first free place (voyager 2) |
+| `a_fetch_reads_the_dtypes_of_the_build` | rule | and the CPU decodes any other (voyager 2) |
+| `rows_too_far_apart_for_a_stride_are_padded` | edge case | a stride counts 255 elements (voyager 2) |
+| `a_load_repeats_the_batch_of_a_gemm` | edge case | the array's fetches do not (voyager 1) |
+| `a_load_repeats_the_rows_of_an_image` | edge case | nor do those of a pool (voyager 2) |
+| `a_load_takes_a_pad_with_the_convs_fill` | edge case | one copy does the model's pad and the conv's (voyager 1) |
+| `a_patch_conv_is_a_gemm` | rule | `--conv2d_im2col`; the reshape and the add ride |
+| `a_pool_is_a_pass_of_its_conv` | rule | the mean of a map (voyager 2) |
+| `a_pool_across_a_cut_tile_stays_apart` | edge case | its windows need whole images (voyager 2) |
+| `a_flash_attentions_store_moves_nothing` | edge case | a permute of its result is a copy behind, and it stores the result once (`attention.md`) |
+
+## What one copy of the DMA does, and what it costs
+
+`codegen/voyager/test_copies.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `an_input_read_in_two_orders_is_loaded_twice` | rule | no pass permutes it (voyager 3) |
+| `a_stored_value_that_is_repeated_is_repeated_by_its_load` | rule | a store does not repeat (voyager 3) |
+| `a_repeat_stands_behind_the_op_it_repeats` | rule | both places are priced (voyager 3) |
+| `a_padded_element_is_a_tile` | edge case | not a number of the instruction; and a repeated number repeats the row beside it (voyager 3) |
+| `a_pass_writes_no_cut_vector_into_a_cat` | edge case | half a vector is refused (voyager 3) |
+| `one_value_in_two_places_of_a_cat_is_written_to_both` | edge case | also if nothing else changes between the steps (voyager 3) |
+| `a_tile_whose_rows_lie_apart_in_a_cat_keeps_its_shape` | edge case | a copy brings one box (voyager 3) |
+| `a_load_takes_a_cycle_for_each_short_piece` | rule | as the DMA asks for each (voyager 7) |
+| `a_slice_out_of_a_stack_takes_a_cycle_for_each_element` | edge case | a value is read in the stack that holds it (4.1) |
+
+## Tiles, loops, and the steps on which a pass runs
+
+`codegen/voyager/test_loops_and_passes.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `short_rows_fill_whole_vectors` | rule | padded, or read end to end (voyager 2) |
+| `padded_rows_are_not_joined_by_a_store` | edge case | the padding would lie between them (voyager 2) |
+| `the_first_row_stays_for_the_steps_of_the_others` | edge case | a part that comes on the first step alone (voyager 4) |
+| `a_piece_of_a_cat_is_there_on_its_own_steps` | rule | and a cat on those of all its pieces (voyager 4) |
+| `a_cat_holds_the_sum_of_all_rounds` | edge case | a GEMM's piece is written on the last round (voyager 1, 3) |
+| `a_sum_over_a_part_runs_on_the_steps_of_the_part` | edge case | also in several rounds (voyager 4) |
+| `no_step_has_the_first_row_and_the_mean_of_all` | edge case | refused (voyager 4) |
+| `a_pass_runs_on_the_steps_that_bring_it_something_new` | rule | on the last of those that share its tile (voyager 5) |
+| `a_pass_whose_tiles_stay_the_same_runs_once` | rule | on the first step (voyager 5) |
+| `a_fold_that_the_loops_cut_keeps_a_slot_for_each_step` | rule | the last step folds them (voyager 5); two folds of one input share its loads (voyager 4) |
+| `a_fold_over_a_repeat_counts_its_copies` | edge case | each copy is a part of the sum (voyager 5) |
+| `what_reads_a_finished_sum_has_all_steps_of_it` | edge case | `y * (y @ w)` does not cut the reduction (voyager 5) |
+| `a_cheap_value_is_computed_for_each_reader` | rule | not kept in a tile (voyager 8a) |
+| `a_permute_on_chip_is_a_pass` | rule | `y @ y.t()` in one kernel (voyager 8c) |
+
+## Slots, room and counters, and kernels against the RTL
+
+`codegen/voyager/test_buffers.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `one_or_two_tiles_in_flight` | rule | two for a step of one pass (voyager 6) |
+| `a_result_takes_the_place_of_a_tile_with_little_room` | edge case | one kernel instead of two (voyager 6) |
+| `a_tile_that_a_later_step_reads_keeps_its_place` | edge case | no result is written over it (voyager 6) |
+| `a_tile_that_an_op_is_computed_from_again_keeps_its_place` | edge case | nor if a later pass computes its reader again (voyager 6) |
+| `a_merge_without_a_tile_that_fits_is_refused` | edge case | a whole row of 128 KiB (voyager 6) |
+| `a_kernel_has_31_counters` | edge case | 32 loads are too many (voyager 6) |
+| `a_conv_kernel_takes_as_long_as_on_the_soc` | other | the price of three passes against the RTL (voyager 7) |
+| `a_riding_pass_pays_the_launch` | other | the price of what rides against the RTL (voyager 7) |
+
+## What Trainium's planner and writer do otherwise
+
+`codegen/trainium/test_kernels.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `ops_ride_a_matmul` | critical kernel | a residual add and a gate's `silu`, as the sums leave PSUM (trainium 3) |
+| `scale_and_mask_of_eager_scores_ride_their_matmul` | critical kernel | ScalarE takes the scores out of PSUM, and VectorE has the softmax, along whole rows (trainium 3, 4) |
+| `an_op_on_a_part_of_a_result_shares_its_kernel` | critical kernel | modernbert's queries, of one linear with keys and values (trainium 3) |
+| `an_op_on_some_rows_of_a_gemm_ends_the_ride` | edge case | a classifier on the first token (trainium 3) |
+| `a_value_that_rides_goes_to_one_tile` | edge case | its cast is a copy of that tile (trainium 3) |
+| `two_linears_on_one_input_are_one_matmul` | rule | stacks are shared code (2.4) |
+| `a_matmul_makes_no_copied_tile` | rule | TensorE writes each row once (trainium 1) |
+| `a_group_norm_makes_no_copied_tile` | edge case | for the same reason (trainium 1) |
+| `a_copied_tile_has_its_rows_where_they_are_read` | edge case | else it is refused (trainium 1) |
+| `a_tile_of_one_row_is_cut_over_the_partitions` | rule | 131,072 values fit only so (trainium 1) |
+| `an_instruction_reads_one_operand_from_psum` | edge case | `y + y` is a pass of its own (trainium 1) |
+| `a_view_keeps_each_element_on_its_partition` | rule | else the tile is refused (trainium 1) |
+| `a_copy_does_not_spread_one_value_over_a_row` | edge case | it would fill the first column (trainium 1) |
+| `several_matrices_are_swapped_in_whole_128s_only` | rule | 4 heads of 96 are not (trainium 2) |
+| `bools_are_swapped_as_numbers` | rule | TensorE flushes a small float to 0 (trainium 2) |
+| `bools_are_added_up_as_numbers` | rule | TensorE adds floats (trainium 2) |
+| `rows_that_lie_apart_are_stored_in_several_copies` | edge case | one copy has one stride (trainium 2) |
+| `a_copy_counts_its_place_by_the_loops_of_its_dim` | rule | the reduction's loop runs inside (trainium 2) |
+| `a_padded_piece_of_a_cat_has_a_tile_of_its_own` | edge case | the fill is set for a whole tile (trainium 2) |
+| `a_pad_brings_no_row_to_another_partition` | edge case | three rows ahead do (trainium 3) |
+| `one_value_a_row_is_read_in_float32` | rule | any other is copied first (trainium 2) |
+| `a_gather_is_a_kernel_of_its_own` | rule | an embedding joins nothing (trainium 2) |
+| `a_gathers_table_can_be_a_part_of_a_tensor` | edge case | its rows count from its own start (trainium 2) |
+| `a_softmax_runs_along_whole_rows` | edge case | not behind a conv, whose rows are maps (trainium 4) |
+| `a_variance_is_never_below_0` | edge case | a group norm of equal values gave NaN (trainium 4) |
+| `a_topk_of_fewer_than_eight_writes_no_more` | edge case | `max8` finds eight (trainium 4) |
+| `a_kernel_without_room_for_two_slots_has_one_each` | edge case | a layer norm of 16,384 (trainium 5) |
+| `a_slice_of_a_cut_dim_lies_in_one_tile` | edge case | or is whole tiles (trainium 5) |
+
+## The `Program` class
+
+`program/test_program.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `generate_gives_the_tokens_of_hf` | edge case | and its logits, for a prompt below a block, of one, and with a tail |
+| `stages_share_the_fake_quant_of_an_operand` | rule | calibrating one stage calibrates the others |
+| `eval_stops_all_observers_but_the_gradients` | rule | what each mode observes |
+| `prefill_writes_the_split_cache` | edge case | whole chunks to the main cache, the tail to the residual |
+| `freeze_bakes_the_weights_once` | rule | and quantizes them no more |
+| `frozen_split_cache_generates_alike` | edge case | frozen reads of a cache are computed anew behind a completed chunk, and for a prompt that runs no prefill |
+| `prefill_alone_returns_every_logit` | rule | a program may have one stage |
+| `state_dict_keeps_the_model_names` | rule | a checkpoint loads into the program |
+| `stages_may_quantize_differently` | rule | only what is alike is shared |
+| `derived_fake_quants_follow_the_shared_ones` | rule | a bias's scale comes from the shared ones |
+| `convert_bakes_the_inference_graphs` | rule | a converted program does not train |
+| `convert_shares_block_quantized_weights` | rule | two stages read one set of codes and scales |
+
+## Train, convert, compile, generate (slow; two need a GPU)
+
+`program/test_compiled_generation.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `a_trained_program_generates_alike_in_each_form` | rule | prepared, converted or frozen, and compiled; under six schemes, KIVI's cache in 2 bits among them |
+| `decode_of_several_tokens` | rule | a step of four fills four slots of the residual |
+| `a_prompt_longer_than_the_window_is_stored` | rule | in the decode's codes |
+| `the_index_of_a_sparse_attention_is_stored` | rule | beside its latent keys |
+| `a_prefill_attends_its_own_keys_through_the_window` | rule | not the cache |
+| `gpu_replay_generates_the_cpu_tokens` | rule | a decode step replayed as a CUDA graph |
+| `lowered_kivi_cache_runs_on_gpu` | rule | a decode over a cache in 2 bits |
+
+## How `--debug` grades a stage that keeps a state
+
+`program/test_starting_state.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `stages_start_from_the_state_the_model_gives` | rule | not from what calibration left |
+| `a_small_step_on_a_large_state_is_graded_itself` | rule | a wrong step on right latents is found |
+| `a_state_that_is_made_anew_is_graded_whole` | edge case | its change says nothing |

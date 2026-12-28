@@ -36,3 +36,9 @@ def grad_mode(request):
     and on otherwise, so no module's grad mode reaches another's."""
     with torch.set_grad_enabled(getattr(request.module, "GRAD_ENABLED", True)):
         yield
+
+
+@pytest.fixture(autouse=True)
+def seed():
+    """Has every test draw the same weights and inputs in each run."""
+    torch.manual_seed(0)

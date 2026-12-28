@@ -268,12 +268,45 @@ impl<'a> Walk<'a> {
             let is_fold = matches!(work, Work::Fold(_));
             self.plan.passes[open.pass].units.vector = !is_one || is_fold;
             open.last = self.read(&mut open, stream)?;
+            self.repeat_beside_number(&mut open, step, &tiles)?;
             return self.append(open, step, stream, work, placed);
         }
         Err(Refusal::limit(format!(
             "no pass of the vector unit computes {} ({})",
             op.name, op.target
         )))
+    }
+
+    /// Has the fetch of a pass repeat what it reads along the dims in which only a single
+    /// number is repeated, `x.sum().expand(2, 64) * y` for a `y` of one row: no fetch walks a
+    /// number, and the pass writes both rows.
+    fn repeat_beside_number(
+        &mut self,
+        open: &mut Open,
+        step: &Step,
+        tiles: &[&Operand],
+    ) -> Result<(), Refusal> {
+        if !self.is_elementwise(step) {
+            return Ok(());
+        }
+        let all = self.sizes(&self.kernel.dims[&step.results[0]]);
+        let sizes = tiles.iter().map(|operand| self.sizes(&operand.dims));
+        let sizes: Vec<_> = sizes.collect();
+        let is_read = |(dim, size): (usize, &i64)| {
+            let behind = all.len() - dim;
+            sizes.iter().any(|own| {
+                let own = own.len().checked_sub(behind).map(|dim| own[dim]);
+                own.unwrap_or(1) == *size
+            })
+        };
+        if all.iter().enumerate().all(is_read) {
+            return Ok(());
+        }
+        let Some(expand) = step.operands.iter().find_map(|operand| operand.expand) else {
+            return Err(Refusal::unbuilt("rows that no operand of an op has"));
+        };
+        let repeat = TileOp::Resize(expand, Few::collect(all.iter().copied())?);
+        self.push_one(open, repeat, &all, Placed::None)
     }
 
     fn open_pass(&mut self, trip: Trip, value: ValueId) -> Open {

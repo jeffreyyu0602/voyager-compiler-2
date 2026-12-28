@@ -5,8 +5,8 @@ Runs on a Trainium host in the ``trn`` env, by path:
     python run.py <dir> [--iterations N] [--warmup N]
 
 A step traced with ``--weights-from`` gets its weights back first: each
-from the host's copy of the checkpoint ``weights.json`` names (in the
-Hugging Face cache), transposed where it says, the rest from
+from the rows of the host's copy of the checkpoint that ``weights.json``
+names (in the Hugging Face cache), the rest from
 ``extra.safetensors``.  Moves the step's parameters to NeuronCore 0 once,
 runs the warm-up, then times each run with the host clock until the outputs
 are back.  Writes ``<dir>/step/run.json``: every run's latency, their
@@ -25,11 +25,10 @@ import time
 import torch
 import torch_neuronx
 from huggingface_hub import snapshot_download
-from safetensors import safe_open
 from safetensors.torch import load_file
 
 # The module beside this script, which runs by path.
-from weights import weight_files
+from weights import assemble, checkpoint_reader
 
 
 def compare(got, want):
@@ -57,21 +56,11 @@ def restore_weights(step, step_dir):
     path = snapshot_download(
         recipe["model"], revision=recipe["revision"], local_files_only=True
     )
-    files = weight_files(path)
-    extra = load_file(os.path.join(step_dir, "extra.safetensors"))
-    weights = {}
+    read = checkpoint_reader(path)
+    weights = load_file(os.path.join(step_dir, "extra.safetensors"))
     for slot, source in recipe["slots"].items():
-        if source.get("extra"):
-            weights[slot] = extra[slot]
-            continue
-        # A stacked weight is its keys' tensors along the rows.
-        keys = source.get("keys") or [source["key"]]
-        values = []
-        for key in keys:
-            with safe_open(os.path.join(path, files[key]), "pt") as f:
-                values.append(f.get_tensor(key))
-        value = torch.cat(values)
-        weights[slot] = value.T.contiguous() if source["transposed"] else value
+        if "runs" in source:
+            weights[slot] = assemble(source, read)
     torch_neuronx.replace_weights(step, weights)
 
 

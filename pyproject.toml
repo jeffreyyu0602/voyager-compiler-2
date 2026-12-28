@@ -94,12 +94,11 @@ where = ["src"]
 "*" = ["*.txt", "*.json", "*.proto", "*.ini"]
 
 [tool.pytest.ini_options]
-# The test directories are not packages: the end-to-end fusion tests in
-# test/codegen import the shared helpers and models from the first, a check
-# they share with the model checks from the second, and a KIVI decode's
-# quantizer settings from the third.
+# The test directories are not packages: the compiler's tests import their
+# helpers from the first, a check they share with the model checks from the
+# second, and a KIVI decode's quantizer settings from the third.
 pythonpath = [
-    "test/codegen/fusion",
+    "test/codegen",
     "test/models",
     "examples/language_modeling",
 ]

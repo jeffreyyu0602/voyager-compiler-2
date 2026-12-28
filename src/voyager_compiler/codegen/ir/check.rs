@@ -21,6 +21,10 @@ pub fn check(module: &Module, stage: Stage) -> Result<()> {
     for op in module.walk(module.body) {
         let operation = &module[op];
         module.check_changed(operation, operation)?;
+        // A graph that a pass of Python is still rewriting may have old shapes.
+        if stage != Stage::Fused {
+            check_broadcast(module, op)?;
+        }
         let counter: Option<ValueId> = match operation.target {
             ops::ASYNC_LOAD | ops::ASYNC_STORE => operation.arg("counter")?,
             ops::DISPATCH => operation.arg("post")?,
@@ -31,6 +35,32 @@ pub fn check(module: &Module, stage: Stage) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What an elementwise op gives has the shape that its operands broadcast to, which are all
+/// that a unit walks.
+fn check_broadcast(module: &Module, op: OpId) -> Result<()> {
+    let operation = &module[op];
+    let (true, &[result]) = (module.is_pointwise(op), &operation.results[..]) else {
+        return Ok(());
+    };
+    let mut shape: Vec<i64> = vec![];
+    for value in operation.all_input_values() {
+        if operation.is_table(value) {
+            continue;
+        }
+        let own = module.shape(value);
+        let more = own.len().saturating_sub(shape.len());
+        shape.splice(0..0, vec![1; more]);
+        let ahead = shape.len() - own.len();
+        for (all, &size) in shape[ahead..].iter_mut().zip(own) {
+            *all = size.max(*all);
+        }
+    }
+    match shape == module.shape(result) {
+        true => Ok(()),
+        false => module.refuse(operation, &format!("its operands broadcast to {shape:?}")),
+    }
 }
 
 /// Before bufferization every array is a tensor. After it, tensors stand only

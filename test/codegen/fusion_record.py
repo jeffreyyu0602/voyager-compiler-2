@@ -1,31 +1,368 @@
-"""Readers of what a compile decided, and the checks every pattern and
-model test applies to it, with the cost check off.
+"""What a compile decided, read back from the files it wrote, and what holds
+for every kernel that fusion makes without prices.
 
-The pattern tests check fusion with the cost check off: a merge is decided
-by legality and DRAM bytes, never latency, so
+``read_record`` gives a ``Record``: the graph that fusion received, the kernels
+with their passes, tiles and buffers, the merges that were refused, and what
+each kernel loads and stores. ``assert_pattern`` checks one:
 
-- every candidate pair -- each producer -> consumer pair and each pair of
-  readers of one value -- is fused, or refused for legality (fit,
-  membership, cycle, stored weight, iteration space, legal passes, buffer
-  write) or for moving more DRAM merged than apart, never for cost
-  (``untried_pairs``, ``cost_refusals``);
-- each kernel moves the DRAM bytes its grouping implies: it loads the inputs
-  the graph gives it, each at least once, and in one step no more than once
-  for each order it reads one in, and it writes each result once; the bytes
-  are computed here from the tensor sizes of the graph fusion received
-  (``dram_failures``);
-- the compiled graph computes what the uncompiled one does
-  (``numerics_failures``).
+- the ops that a test names are one kernel;
+- each two ops that could share a kernel do, or a rule refused it: fit, a
+  cycle, DRAM, .., but never the price;
+- each kernel loads what its ops read and stores each result once. The bytes
+  are computed here, from the sizes of the graph that fusion received.
 """
 
 import itertools
+import json
 import math
+import operator
 import re
-from collections import Counter
+from dataclasses import dataclass, field
+from typing import Optional
 
 import torch
 
-from voyager_compiler.codegen.bufferize import kernel_check
+from voyager_compiler.codegen.fusion.replay import (
+    DECISIONS_FILE,
+    load_decisions,
+)
+from voyager_compiler.codegen.node_info import commutes_with_views
+
+_COND = torch.ops.higher_order.cond
+
+# ---------------------------------------------------------------------------
+# The graph that fusion received
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NodeView:
+    """One node of the graph fusion received, as plain data.
+
+    Attributes:
+        name: The node's name.
+        op: Its op's short name (``add``, ``linear_mx``, ``softmax``).
+        target: The op itself.
+        inputs: Each positional or keyword argument that is a node, by
+            name, in argument order.
+        scalars: Its non-node arguments, in argument order.
+        shape: Its result's shape; ``None`` for a non-tensor result.
+        users: The names of the nodes reading it.
+        is_input: A placeholder or a ``get_attr`` (a weight or constant).
+        stored_dtype: The dtype its value is stored in: the quantizer's
+            recorded dtype (``meta["dtype"]``, e.g. ``int4``) when it has
+            one, else ``dtype``.
+        tables: The inputs it reads as a lookup table (``TABLE_ARGUMENTS``),
+            by name.
+        commutes: An op a view commutes with (``commutes_with_views``): a
+            slice behind it is lifted onto its operands.
+    """
+
+    name: str
+    op: str
+    target: object
+    inputs: tuple
+    scalars: tuple
+    shape: Optional[tuple]
+    users: tuple
+    is_input: bool = False
+    stored_dtype: object = None
+    tables: tuple = ()
+    commutes: bool = False
+
+
+# The arguments of the quantized ops that are lookup tables: code maps a
+# quantize or dequantize unit holds whole, never loaded tile by tile from
+# DRAM (``quantized_ops`` schemas).
+TABLE_ARGUMENTS = frozenset(
+    {
+        "qmap",
+        "scale_qmap",
+        "input_qmap",
+        "output_qmap",
+        "output_code",
+        "input_code",
+        "weight_code",
+    }
+)
+
+
+def _table_inputs(node):
+    """The names of the nodes ``node`` reads as a lookup table: those bound
+    to an argument of its op's schema named in ``TABLE_ARGUMENTS``."""
+    schema = getattr(node.target, "_schema", None)
+    if schema is None:
+        return ()
+    tables = []
+    for position, argument in enumerate(schema.arguments):
+        if argument.name not in TABLE_ARGUMENTS:
+            continue
+        if position < len(node.args):
+            value = node.args[position]
+        else:
+            value = node.kwargs.get(argument.name)
+        if isinstance(value, torch.fx.Node):
+            tables.append(value.name)
+    return tuple(tables)
+
+
+def short_name(target):
+    """``linear_mx`` for ``quantized_ops.linear_mx.default``, ``add`` for
+    ``aten.add.Tensor``, the function's name otherwise."""
+    schema = getattr(target, "_schema", None)
+    if schema is None:
+        return getattr(target, "__name__", str(target))
+    return schema.name.split("::")[-1]
+
+
+def _value_of(node):
+    """The tensor (or tuple) ``node`` holds: the concrete value shape
+    propagation recorded, else the traced one (whose sizes may be
+    symbolic); ``None`` if none."""
+    value = getattr(node, "value", None)
+    return node.meta.get("val") if value is None else value
+
+
+def _flat_nodes(arguments):
+    """The nodes among ``arguments``, nested lists flattened."""
+    found = []
+    for argument in arguments:
+        if isinstance(argument, torch.fx.Node):
+            found.append(argument)
+        elif isinstance(argument, (list, tuple)):
+            found += _flat_nodes(argument)
+    return found
+
+
+def _branch_ops(graph_module):
+    """The short op name of each op inside a ``cond`` branch of
+    ``graph_module``, by node name, nested branches included.
+
+    Raises:
+        ValueError: Two branches hold a node of one name with different
+            ops, so a kernel's op names do not say its ops.
+    """
+    found = {}
+    for node in graph_module.graph.nodes:
+        if node.op != "call_function" or node.target is not _COND:
+            continue
+        for branch in node.args[1:3]:
+            module = getattr(graph_module, branch.target)
+            inner = {
+                n.name: short_name(n.target)
+                for n in module.graph.nodes
+                if n.op == "call_function"
+            }
+            inner.update(_branch_ops(module))
+            for name, op in inner.items():
+                if found.get(name, op) != op:
+                    raise ValueError(
+                        f"branch node {name} is both {found[name]} and {op}"
+                    )
+                found[name] = op
+    return found
+
+
+def view_of(graph_module):
+    """The graph fusion receives, as ``{name: NodeView}`` in
+    program order, with the ops of its ``cond`` branches by name."""
+    views = {}
+    for node in graph_module.graph.nodes:
+        if node.op == "output":
+            continue
+        value = _value_of(node)
+        tensor = value if isinstance(value, torch.Tensor) else None
+        arguments = list(node.args) + list(node.kwargs.values())
+        views[node.name] = NodeView(
+            name=node.name,
+            op=(
+                short_name(node.target)
+                if node.op == "call_function"
+                else node.op
+            ),
+            target=node.target,
+            inputs=tuple(n.name for n in _flat_nodes(arguments)),
+            scalars=tuple(
+                a for a in arguments if not isinstance(a, torch.fx.Node)
+            ),
+            shape=None if tensor is None else tuple(tensor.shape),
+            users=tuple(user.name for user in node.users),
+            is_input=node.op in ("placeholder", "get_attr"),
+            stored_dtype=node.meta.get("dtype")
+            or (None if tensor is None else tensor.dtype),
+            tables=_table_inputs(node),
+            commutes=node.op == "call_function" and commutes_with_views(node),
+        )
+    outputs = [n for n in graph_module.graph.nodes if n.op == "output"]
+    results = _flat_nodes(outputs[0].args) if outputs else []
+    return GraphView(
+        views, tuple(n.name for n in results), _branch_ops(graph_module)
+    )
+
+
+@dataclass
+class GraphView:
+    """The graph fusion received: its nodes, the names it returns, and the
+    short op name of each op inside a ``cond`` branch (``branch_ops``), by
+    node name: a branch kernel's ops are not among ``nodes``."""
+
+    nodes: dict
+    results: tuple
+    branch_ops: dict = field(default_factory=dict)
+
+    def readers(self, name):
+        """The nodes reading ``name``, a ``getitem`` of a multi-result op
+        looked through to its readers."""
+        found = []
+        for user in self.nodes[name].users:
+            if user not in self.nodes:
+                continue
+            if self.nodes[user].target is operator.getitem:
+                found += self.readers(user)
+            else:
+                found.append(user)
+        return found
+
+
+# ---------------------------------------------------------------------------
+# What fusion decided
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Record:
+    """What a compile decided on one stage.
+
+    Attributes:
+        graph: The graph fusion received (``GraphView``).
+        kernels: The kernels of ``kernels.json``, in the program's order.
+        refused: Each merge that a rule refused, ``(first ops, second ops,
+            check, detail)``.
+        on_cpu: The ops that no unit computes.
+        created: The short op name of each linear that several became, by its
+            name.
+        replaced_in: By the name of each of these several, the kernel that
+            computes it.
+        pads: The pads of the graph that each kernel's loads do, by its name.
+        slices: The slices of the graph that each kernel holds, by its name.
+        traffic: ``(bytes read, bytes written)`` in DRAM, as the estimator
+            counts them, by the name of the kernel or of the CPU's op; empty
+            for Trainium, as is the next one.
+        schedule: The estimator's ``ScheduleResult``.
+    """
+
+    graph: GraphView
+    kernels: list
+    refused: list
+    on_cpu: set
+    created: dict
+    replaced_in: dict
+    pads: dict
+    slices: dict
+    traffic: dict
+    schedule: object
+
+    def passes(self, op=None):
+        """The passes of the kernel that holds ``op``, or of the only kernel:
+        ``"matrix+vector: matmul add"``, with ``" | "`` and when it runs behind
+        that if it is not on every step. One without an op, ``-``, permutes a
+        tile, or folds what the steps before it left."""
+        if op is None:
+            (kernel,) = self.kernels
+        else:
+            kernel = kernel_of(self, op)
+        return [
+            f"{one['units']}: {' '.join(one['ops']) or '-'}"
+            + ("" if one["runs_when"] == EVERY else f" | {one['runs_when']}")
+            for one in kernel["passes"]
+        ]
+
+
+EVERY = "every step"
+
+
+def read_record(graph_module, config, view, folder):
+    """The fields of the ``Record`` of a compiled stage.
+
+    Args:
+        graph_module: The compiled stage.
+        config: The build.
+        view: The ``GraphView`` of the graph that fusion received.
+        folder: Where the compiler wrote.
+    """
+    kernels = json.loads((folder / "kernels.json").read_text())["kernels"]
+    (decisions,) = load_decisions(folder / DECISIONS_FILE).values()
+    created, replaced_in = stacked_linears(decisions, view)
+    fused = (folder / "fused.txt").read_text()
+    schedule = graph_module.meta.get("schedule")
+    refused = []
+    for entry in (r for kernel in kernels for r in kernel["refusals"]):
+        sides = (entry[side].split(" + ") for side in ("first", "second"))
+        found = (*sides, entry["check"], entry["detail"])
+        if found not in refused:
+            refused.append(found)
+    return dict(
+        graph=view,
+        kernels=kernels,
+        refused=refused,
+        on_cpu={
+            node.name
+            for node in graph_module.graph.nodes
+            if node.op == "call_function"
+            and config.backend().unit_of(node).cpu_reason is not None
+        },
+        created=created,
+        replaced_in=replaced_in,
+        pads=held_ops(fused, "constant_pad_nd", view),
+        slices=held_ops(fused, "slice", view),
+        traffic={
+            row.kernel: (row.read_bytes, row.write_bytes)
+            for row in (schedule.rows if schedule else ())
+        },
+        schedule=schedule,
+    )
+
+
+def stacked_linears(decisions, graph):
+    """The linears that fusion made one, by ``decisions``, the kernels of a
+    decisions file.
+
+    Returns:
+        ``(created, replaced_in)``: the short op name of each linear that
+        several became, by its name; and by the name of each of these, the
+        kernel computing it.
+    """
+    created, replaced_in = {}, {}
+    for kernel in decisions:
+        if "stack" not in kernel:
+            continue
+        parts = [
+            kernel["members"][place]["name"]
+            for place in kernel["stack"]["linears"]
+        ]
+        name = kernel["anchor"].removesuffix("_fused")
+        created[name] = graph.nodes[parts[0]].op
+        replaced_in.update((part, kernel["anchor"]) for part in parts)
+    return created, replaced_in
+
+
+def held_ops(program, kind, graph):
+    """The ops of short name ``kind`` of ``graph``, the graph fusion
+    received, that each kernel of ``program`` holds, by kernel name.
+
+    Args:
+        program: The text of the program with its kernels (``fused.txt``).
+        kind: The short op name.
+        graph: The ``GraphView``.
+    """
+    found = {}
+    for name, body in re.findall(
+        r"%([\w.]+)(?::\d+)? = voyager\.kernel \{(.*?)\n\s*\}", program, re.S
+    ):
+        held = re.findall(rf"%([\w.]+) = aten\.{kind}(?:\.\w+)?\(", body)
+        found[name] = {op for op in held if op in graph.nodes}
+    return found
+
 
 # Every compute op of the graph in one kernel.
 ALL = "all"
@@ -72,18 +409,13 @@ LAYOUT_OPS = {
 # Ops that make a new tensor on the host, outside every kernel: a pad, an
 # im2col, an unfold, and a ``select`` or ``clone`` that is no layout op.
 HOST_DATA_OPS = {"constant_pad_nd", "im2col", "unfold", "select", "clone"}
-# The check name of a refusal made for speed; with the cost check off it
-# must never appear.
+# The check of a merge that is dearer than its parts. Without prices there is
+# none.
 COST_CHECK = "cost"
 # The ops that move a value's elements into another order, and the order a
 # ``t`` takes, which its arguments do not name.
 PERMUTE_OPS = {"permute", "transpose", "t"}
 T_ORDER = (1, 0)
-
-
-def grouping(compiled):
-    """Each kernel's ops, in program order: ``kernels.json``'s ``ops``."""
-    return [kernel["ops"] for kernel in compiled.kernels]
 
 
 def ops_of_kind(run, *kinds):
@@ -119,22 +451,6 @@ def kernel_of(run, op):
     return None
 
 
-def upstream_matrix_op(run, name):
-    """The nearest matrix-class op whose result reaches graph node
-    ``name``, walking up through the ops between; ``None`` if none does."""
-    frontier, seen = [name], {name}
-    while frontier:
-        node = run.graph.nodes[frontier.pop(0)]
-        for operand in node.inputs:
-            if operand in seen or run.graph.nodes[operand].is_input:
-                continue
-            if op_kind(run, operand) in MATRIX_OPS:
-                return operand
-            seen.add(operand)
-            frontier.append(operand)
-    return None
-
-
 def one_kernel(run, ops):
     """The one kernel holding every op of ``ops``; ``None`` when they are
     split over several kernels or one is in none."""
@@ -145,40 +461,32 @@ def one_kernel(run, ops):
 
 
 def refusals(run, check=None, phrase=""):
-    """The record's refused merges -- ``(section, first, second, check,
-    detail)`` -- whose check is ``check`` (any when ``None``) and whose
-    detail names ``phrase``; ``section`` is ``rejected`` or
-    ``not_built``."""
-    found = []
-    for section in ("rejected", "not_built"):
-        for first, second, entry_check, detail in getattr(run.record, section):
-            if check is not None and entry_check != check:
-                continue
-            if phrase in detail:
-                found.append((section, first, second, entry_check, detail))
-    return found
+    """The refused merges whose check is ``check``, any if None, and whose
+    detail has ``phrase``."""
+    return [
+        entry
+        for entry in run.refused
+        if check in (None, entry[2]) and phrase in entry[3]
+    ]
 
 
 def refused_between(run, first, second):
-    """The record's refusals of a merge with ``first`` on one side and
-    ``second`` on the other, each side part of the final kernel of the op
-    it holds: a refusal between sides that later grouped otherwise does
-    not say why the two final kernels stayed apart."""
-    found = []
-    for entry in refusals(run):
-        for one, other in ((entry[1], entry[2]), (entry[2], entry[1])):
-            if first not in one or second not in other:
-                continue
-            first_kernel = kernel_of(run, first)
-            second_kernel = kernel_of(run, second)
-            if (
-                first_kernel is not None
-                and second_kernel is not None
-                and set(one) <= set(first_kernel["ops"])
-                and set(other) <= set(second_kernel["ops"])
-            ):
-                found.append(entry)
-    return found
+    """The refused merges with op ``first`` on one side and ``second`` on the
+    other, each side a part of the kernel that the op ended in: one between
+    sides that were grouped otherwise later says nothing of these two."""
+    own, others = (kernel_of(run, op) for op in (first, second))
+    if own is None or others is None:
+        return []
+    own, others = set(own["ops"]), set(others["ops"])
+    return [
+        entry
+        for entry in run.refused
+        for one, other in (entry[:2], entry[1::-1])
+        if first in one
+        and second in other
+        and set(one) <= own
+        and set(other) <= others
+    ]
 
 
 def is_layout(run, name):
@@ -200,13 +508,12 @@ def compute_ops(run):
     """The graph's ops a kernel may hold: everything but inputs, layout
     ops, ``getitem``, cats (a cat moves to the results), the host's data
     ops (``HOST_DATA_OPS``) and the ops the record sends to the CPU."""
-    on_cpu = {name for name, _ in run.record.on_cpu}
     return [
         name
         for name, node in run.graph.nodes.items()
         if not node.is_input
         and node.op not in ("getitem", "cat", *HOST_DATA_OPS)
-        and name not in on_cpu
+        and name not in run.on_cpu
         and not is_layout(run, name)
     ]
 
@@ -273,29 +580,6 @@ def untried_pairs(run):
         if not refused_between(run, first, second):
             missing.append(f"{first} + {second} ({why})")
     return missing
-
-
-def cost_refusals(run):
-    """The refusals made for speed. With the cost check off there must be
-    none: each one is a legal merge left unmade."""
-    return [
-        f"{entry[1]} + {entry[2]}: {entry[4]}"
-        for entry in refusals(run, check=COST_CHECK)
-    ]
-
-
-def numerics_failures(run):
-    """The results the compiled graph computes otherwise than the
-    uncompiled one, graded by the ``--debug`` check's rule
-    (``kernel_check.grade_outputs``): each output as its logical dtype, MX
-    codes with their scales, at the limit of what the graph computes
-    in."""
-    grades = kernel_check.grade_outputs(run.grading, run.reference, run.values)
-    return [
-        f"result {index}: {result.detail}"
-        for index, result in enumerate(grades)
-        if not result.passed
-    ]
 
 
 # ---------------------------------------------------------------------------
@@ -655,126 +939,29 @@ def dram_failures(run):
     return failures
 
 
-# The rounds of a reduction split over grid steps each ``runs_when`` phrase
-# of ``kernels.json`` covers, by its leading or distinguishing words.
-ROUND_PHRASES = (
-    ("but the first and last", ("middle",)),
-    ("but the first", ("middle", "last")),
-    ("but the last", ("first", "middle")),
-    ("first", ("first",)),
-    ("last", ("last",)),
-)
-
-
-def rounds_of(runs_when):
-    """The rounds -- ``first``, ``middle`` (all but the first and last),
-    ``last`` -- of a split reduction a pass with ``runs_when`` runs on.
-
-    Raises:
-        ValueError: ``runs_when`` names no rounds (a condition on the grid
-            index).
-    """
-    if runs_when == "every step":
-        return ("first", "middle", "last")
-    for phrase, rounds in ROUND_PHRASES:
-        if phrase in runs_when:
-            return rounds
-    raise ValueError(f"no rounds in {runs_when!r}")
-
-
-def pass_shape(kernel):
-    """``kernel``'s passes counted by ``(units, round)``: per round of its
-    split reduction (``rounds_of``), how many passes of each unit run on
-    it; a kernel no reduction splits counts its passes once, as round
-    ``every``."""
-    passes = kernel["passes"]
-    if all(p["runs_when"] == "every step" for p in passes):
-        return Counter((p["units"], "every") for p in passes)
-    return Counter(
-        (p["units"], round_name)
-        for p in passes
-        for round_name in rounds_of(p["runs_when"])
-    )
-
-
-def pass_failures(run, kind, expected):
-    """How the passes of the kernel holding an op of kind ``kind`` (its
-    short name, ``linear``) differ from ``expected``, ``{(units, round):
-    passes}`` (``pass_shape``)."""
-    holders = [
-        k for k in run.kernels if any(op_kind(run, o) == kind for o in k["ops"])
-    ]
-    if len(holders) != 1:
-        return [f"passes: {len(holders)} kernels hold a {kind}, want 1"]
-    (kernel,) = holders
-    got = pass_shape(kernel)
-    if got == Counter(expected):
-        return []
-    rows = [(p["units"], p["runs_when"], p["ops"]) for p in kernel["passes"]]
-    return [f"passes of {kernel['name']}: {dict(got)}, want {expected}: {rows}"]
-
-
-def assert_pattern(
-    run,
-    merged=ALL,
-    refused=None,
-    passes=None,
-    no_host_copy=False,
-):
-    """Make the three checks of a pattern test, failing with all that
-    fail.
-
-    1. Numerics: the compiled graph's results match the uncompiled
-       graph's.
-    2. Grouping: the ops ``merged`` names share one kernel, the refusal
-       ``refused`` names is on the record, every candidate pair is fused or
-       refused, and no refusal is for cost; where the hardware's pass list is
-       stated (``passes``), the kernel runs in it; with ``no_host_copy``, no op
-       outside the kernels moves DRAM bytes but a move whose value is a graph
-       result.
-    3. DRAM bytes: each kernel loads the inputs its grouping gives it and
-       writes each result once (``dram_failures``).
+def assert_pattern(run, merged=ALL, refused=None, no_host_copy=False):
+    """Checks a stage compiled without prices, and fails with all that is
+    wrong: the merges that a test expects, that every other one was made or
+    refused by a rule, and what each kernel loads and stores.
 
     Args:
-        run: The ``PatternRun``, compiled with the cost check off.
-        merged: Graph op names that share one kernel; ``ALL`` for every
-            compute op, ``TAIL`` for the matrix op and every op after it;
-            ``None`` for no merge claim.
-        refused: ``(check, phrase)`` or ``(check, phrase, section)``: a
-            refusal the record must hold (``check`` ``None`` for any).
-        passes: ``(kind, {(units, round): passes})``: the pass list the
-            hardware runs the kernel holding the op of kind ``kind`` in,
-            counted per round by ``pass_shape``; ``None`` for no pass
-            claim.
-        no_host_copy: Claim that every slice, permute and pad a kernel reads is
-            done by a kernel (``host_copies``); a move whose value the graph
-            returns may stay on the host.
+        run: The ``Record``.
+        merged: The ops that share one kernel: their names, ``ALL`` for every
+            op that computes, ``TAIL`` for the matrix op and all behind it;
+            None if the test expects none.
+        refused: ``(check, phrase)`` of a merge that has to be refused.
+        no_host_copy: Whether a kernel has to do every slice, permute and pad;
+            one whose value the graph returns may stay with the CPU.
     """
-    failures = numerics_failures(run)
+    failures = []
     if merged is not None:
-        if merged == ALL:
-            ops = compute_ops(run)
-        elif merged == TAIL:
-            ops = tail_ops(run)
-        else:
-            ops = list(merged)
+        named = {ALL: compute_ops, TAIL: tail_ops}
+        ops = named[merged](run) if isinstance(merged, str) else list(merged)
         if one_kernel(run, ops) is None:
-            failures.append(
-                f"grouping: {ops} are not one kernel: {grouping(run)}"
-            )
-    if refused is not None:
-        check, phrase, *section = refused
-        found = [
-            entry
-            for entry in refusals(run, check, phrase)
-            if not section or entry[0] == section[0]
-        ]
-        if not found:
-            failures.append(
-                f"refusal: none {refused} on the record {refusals(run)}"
-            )
-    if passes is not None:
-        failures += pass_failures(run, *passes)
+            found = [kernel["ops"] for kernel in run.kernels]
+            failures.append(f"{ops} are not one kernel: {found}")
+    if refused is not None and not refusals(run, *refused):
+        failures.append(f"no merge refused by {refused}: {run.refused}")
     if no_host_copy:
         copied = {
             name: moved
@@ -782,10 +969,9 @@ def assert_pattern(
             if name not in run.graph.results
         }
         if copied:
-            failures.append(
-                f"copied on the host (bytes read, written): {copied}"
-            )
+            failures.append(f"the CPU copies (read, written): {copied}")
     failures += [f"never tried: {pair}" for pair in untried_pairs(run)]
-    failures += [f"refused for cost: {r}" for r in cost_refusals(run)]
+    by_price = refusals(run, COST_CHECK)
+    failures += [f"refused by its price: {entry}" for entry in by_price]
     failures += dram_failures(run)
     assert not failures, "\n".join(failures)

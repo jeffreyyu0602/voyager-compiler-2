@@ -327,8 +327,8 @@ def compile(
             dtype.
         benchmark_fusion: Search and price every merge grouping tries;
             off, a merge stands when it is legal and fits a tiling.
-        exact_fusion: Choose Voyager's kernels all at once, by a solver; needs
-            the prices of ``benchmark_fusion``.
+        exact_fusion: Choose the kernels all at once, by a solver; needs the
+            prices of ``benchmark_fusion``.
         check_sync: Verify Voyager counter waits and memory hazards.
         report: Optional native schedule report settings.
         check_kernels: Grade each kernel's results against the values they

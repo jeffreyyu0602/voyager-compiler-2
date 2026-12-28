@@ -52,7 +52,7 @@ python test/models/voyager.py --list            # print the argv of each command
 **Unit tests** (pytest, CPU only; each compiles end to end through `compile()`):
 ```
 python -m pytest test/codegen
-python -m pytest test/codegen/fusion/test_fusion_2_anchor.py -k <name> -s
+python -m pytest test/codegen/fusion/test_critical_kernels.py -k <name> -s
 ```
 
 **Benchmark sweep** (37 prefill + 37 decode Llama design points; the measure for

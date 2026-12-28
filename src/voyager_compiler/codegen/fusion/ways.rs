@@ -12,7 +12,7 @@ use crate::codegen::plan::Cost;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::Mutex;
 use std::thread;
 
 /// How many of the kernels with the same op grow at once. Those that read parts of a value can be
@@ -124,7 +124,7 @@ impl<'a> Context<'a> {
     }
 }
 
-/// A group, and what it stores: both tell its price, but for outliers.
+/// A group, and what it stores, which tell one way from another.
 type Name = (Group, Vec<ValueId>);
 
 pub struct Ways<'l, 'a> {
@@ -137,8 +137,6 @@ pub struct Ways<'l, 'a> {
     places: Vec<Option<Place>>,
     /// By name of a kernel, which way it is.
     listed: HashMap<Name, usize>,
-    /// The answers so far.
-    known: RwLock<HashMap<Name, Result<Cost, Check>>>,
 }
 
 impl<'l, 'a> Ways<'l, 'a> {
@@ -151,7 +149,6 @@ impl<'l, 'a> Ways<'l, 'a> {
             limit: usize::MAX,
             places: vec![],
             listed: HashMap::new(),
-            known: RwLock::default(),
         };
         let ops = first.ops().iter().copied().filter(|&op| !first.is_view(op));
         let on_cpu = ops.filter(|&op| first.is_move(op) || first.holders(op).is_empty());
@@ -445,25 +442,9 @@ impl<'l, 'a> Ways<'l, 'a> {
         Some((name, place, way))
     }
 
-    /// The price of a kernel, or what refuses it. What packs or reads outliers is planned for
-    /// the kernels at the other end, so its price holds for these only.
+    /// The price of a kernel as it stands there, or what refuses it.
     fn price(&self, groups: &Groups, kernel: KernelId) -> Result<Cost, Check> {
-        let key = (groups.group(kernel).clone(), groups.gives(kernel));
-        let known = self
-            .known
-            .read()
-            .expect("no plan panics")
-            .get(&key)
-            .copied();
-        if let Some(known) = known.filter(|_| groups.outliers(kernel).is_none()) {
-            return known;
-        }
-        let cost = self.prices.of(groups, kernel).map_err(|why| why.check);
-        self.known
-            .write()
-            .expect("no plan panics")
-            .insert(key, cost);
-        cost
+        self.prices.of(groups, kernel).map_err(|why| why.check)
     }
 
     fn name(&self, groups: &Groups, kernel: KernelId) -> Name {

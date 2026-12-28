@@ -7,9 +7,9 @@ Runs in the ``trn`` env, by path, on a CPU-only machine:
 
 Writes ``<dir>/step/``: ``step.pt``, the traced module a NeuronCore runs
 (``run.py``), and its NEFF.  With ``--weights-from <HF model>``, every
-weight that is a tensor of that checkpoint, as stored or transposed, is left
-out of ``step.pt``: ``weights.json`` names its source for ``run.py`` to
-rebuild it from the host's copy, and the other weights go to
+weight made of rows of that checkpoint's tensors is left out of ``step.pt``:
+``weights.json`` names them for ``run.py`` to rebuild it from the host's
+copy, and the other weights go to
 ``extra.safetensors``.  The kernels become NKI custom calls and the
 host ops XLA ops of the same graph, so one launch runs the whole step, as
 NxD Inference runs a prefill or a decode step, with its compiler flags and
@@ -31,12 +31,13 @@ from neuronx_distributed_inference.models.layer_boundary_marker import (
     ModuleMarkerEndWrapper,
     ModuleMarkerStartWrapper,
 )
-from safetensors import safe_open
 from safetensors.torch import save_file
 
 # The module beside this script, which runs by path.
-from weights import SINGLE_FILE, weight_files
+from weights import as_rows, assemble, checkpoint_reader, weight_files
 
+# The integer type of each element size, a tensor's bits are viewed as.
+BITS = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 MARKERS = {"start": ModuleMarkerStartWrapper(), "end": ModuleMarkerEndWrapper()}
 
 # The torch type a kernel takes a weight of each IR type as (``check.py``).
@@ -123,95 +124,89 @@ class Step(torch.nn.Module):
         return (marked,) if isinstance(marked, torch.Tensor) else tuple(marked)
 
 
-def stacked_keys(stem, keys):
-    """The checkpoint keys whose weights ``stem`` stacks, in row order, or
-    ``None``: ``merge_sibling_linears`` names a stacked weight after its
-    linears joined by ``_`` under their common module
-    (``layers_0_self_attn_q_proj_k_proj_v_proj_weight``)."""
-    suffix = "_weight"
-    if not stem.endswith(suffix):
-        return None
-    for cut in (i + 1 for i, c in enumerate(stem) if c == "_"):
-        scope, rest = stem[:cut], stem[cut : -len(suffix)]
-        names = {
-            k[cut : -len(suffix)]: key
-            for k, key in keys.items()
-            if k.startswith(scope) and k.endswith(suffix)
-        }
-        parts = []
-        while rest:
-            name = next((n for n in names if rest.startswith(n + "_")), None)
-            name = name or (rest if rest in names else None)
-            if name is None:
-                break
-            parts.append(names[name])
-            rest = rest[len(name) + 1 :]
-        if not rest and len(parts) > 1:
-            return parts
-    return None
+def row_sums(rows):
+    """A number for each of ``rows``, equal for equal rows."""
+    bits = rows.contiguous().view(BITS[rows.element_size()]).long()
+    generator = torch.Generator().manual_seed(0)
+    factors = torch.randint(2**62, (bits.shape[1],), generator=generator)
+    return (bits @ factors).tolist()
+
+
+def find_runs(sums, places, checkpoint):
+    """The runs of evenly spaced rows of checkpoint tensors that have
+    ``sums``, ``[key, start, stop, step]`` each, or ``None``.
+
+    Args:
+        sums: ``row_sums`` of a weight.
+        places: By sum, a tensor's key and the row that has it.
+        checkpoint: By key, the ``row_sums`` of the tensor.
+    """
+    runs = []
+    for own in sums:
+        if runs:
+            key, start, stop, step = runs[-1]
+            is_single = stop == start + 1
+            after = checkpoint[key][stop - 1 + step : stop + step]
+            if after == [own]:
+                runs[-1][2] = stop + step
+                continue
+        if own not in places:
+            return None
+        key, row = places[own]
+        # The second row of a run tells how far apart its rows lie.
+        if runs and is_single and key == runs[-1][0] and row > start:
+            runs[-1][2:] = row + 1, row - start
+            continue
+        runs.append([key, row, row + 1, 1])
+    return runs
 
 
 def checkpoint_sources(params, model):
-    """Each of ``params`` that is a tensor of HF checkpoint ``model``, or a
-    stack of its tensors along the rows (``stacked_keys``), as ``{name:
-    (keys, transposed)}``, checked bit for bit: same shape, dtype and
-    values.
-
-    A parameter's name is the checkpoint key with ``.`` as ``_``, behind any
-    number of ``model_`` scopes, and a ``_t`` suffix when it is that tensor
-    transposed (``model_layers_0_self_attn_q_proj_weight_t`` is
-    ``model.layers.0.self_attn.q_proj.weight``, transposed); ``lm_head``
-    is the input embedding in a checkpoint storing only that.
-    """
-    # The index of a sharded checkpoint, or an unsharded one's one file.
-    path = snapshot_download(model, allow_patterns=["*.json", SINGLE_FILE])
-    files = weight_files(path)
-    keys = {key.replace(".", "_"): key for key in files}
-    # A checkpoint tying its output projection to the input embedding
-    # stores only the embedding.
-    embedding = [k for k in files if k.endswith("embed_tokens.weight")]
-    if "lm_head_weight" not in keys and embedding:
-        keys["lm_head_weight"] = embedding[0]
+    """Each of ``params`` that consists of rows of tensors of HF checkpoint
+    ``model``, as it is or transposed, by name with what ``assemble`` makes
+    it of, checked bit for bit.  So a weight is found however the compiler
+    has transposed, stacked or reordered it."""
+    path = snapshot_download(model, allow_patterns=["*.json", "*.safetensors"])
+    read = checkpoint_reader(path)
+    checkpoint, places = {}, {}
+    for key in weight_files(path):
+        checkpoint[key] = row_sums(read(key))
+        for row, own in enumerate(checkpoint[key]):
+            places.setdefault(own, (key, row))
     sources = {}
     for name, tensor in params.items():
-        transposed = name.endswith("_t")
-        stem = name[:-2] if transposed else name
-        parts = [keys[stem]] if stem in keys else stacked_keys(stem, keys)
-        while parts is None and stem.startswith("model_"):
-            stem = stem[len("model_") :]
-            parts = [keys[stem]] if stem in keys else stacked_keys(stem, keys)
-        if parts is None:
-            continue
-        values = []
-        for key in parts:
-            file = snapshot_download(model, allow_patterns=[files[key]])
-            with safe_open(os.path.join(file, files[key]), "pt") as f:
-                values.append(f.get_tensor(key))
-        value = torch.cat(values)
-        if transposed:
-            value = value.T
-        if value.dtype == tensor.dtype and torch.equal(value, tensor):
-            sources[name] = (parts, transposed)
+        for transposed in (False, True):
+            rows = as_rows(tensor)
+            rows = rows.T if transposed else rows
+            runs = find_runs(row_sums(rows), places, checkpoint)
+            if runs is None:
+                continue
+            source = {
+                "runs": runs,
+                "transposed": transposed,
+                "shape": list(tensor.shape),
+            }
+            value = assemble(source, read)
+            if value.dtype == tensor.dtype and torch.equal(value, tensor):
+                sources[name] = source
+                break
     return sources
 
 
 def strip_weights(traced, step, params, model, step_dir):
     """Leave out of ``traced`` every weight of checkpoint ``model``.
 
-    Writes ``weights.json`` -- each weight slot's parameter, and its
-    checkpoint key and orientation or else ``extra`` -- and
-    ``extra.safetensors``, the slots ``model`` does not hold.  The slots
+    Writes ``weights.json`` -- each weight slot's parameter, and what
+    ``assemble`` makes it of -- and ``extra.safetensors``, the slots that
+    ``model`` does not hold.  The slots
     keep zero-strided placeholders, so ``step.pt`` holds no weight bytes.
     """
     sources = checkpoint_sources(params, model)
     slots, extra, placeholders = {}, {}, {}
     for slot, value in traced.weights._parameters.items():
         name = step.param_names[int(slot[len("param") :])]
-        if name in sources:
-            keys, transposed = sources[name]
-            slots[slot] = {"name": name, "keys": keys, "transposed": transposed}
-        else:
-            slots[slot] = {"name": name, "extra": True}
+        slots[slot] = {"name": name, **sources.get(name, {})}
+        if name not in sources:
             extra[slot] = value.contiguous()
         placeholders[slot] = torch.zeros(1, dtype=value.dtype).expand(
             value.shape

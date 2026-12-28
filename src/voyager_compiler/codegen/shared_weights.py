@@ -303,6 +303,26 @@ def _name_reads(reads: Dict[GraphModule, Node], name: str, avoid=()):
     return name
 
 
+def _rename(module: GraphModule, node: Node, name: str, avoid) -> Node:
+    """``get_attr`` ``node`` of ``module`` under the first name from ``name``
+    on that is not in ``avoid`` (``_name_reads``).  A constant's attribute is
+    renamed with it: fusion knows a weight that an earlier program stores by
+    its attribute.
+
+    Returns:
+        The node that now reads the tensor.
+    """
+    is_state = node.target in state_buffers(module)
+    reads = {module: node}
+    _name_reads(reads, name, avoid)
+    read = reads[module]
+    if not is_state:
+        old = read.target
+        read.target = _register(module, read.name, fetch_attr(module, old))
+        _drop_unread(module, old)
+    return read
+
+
 def _named_exactly(module: GraphModule, node: Node, name: str) -> Node:
     """``get_attr`` ``node`` of ``module`` named ``name``: the node itself,
     a node already reading its tensor under that name, which takes its
@@ -546,12 +566,10 @@ def _name_one_tensor_each(
                 key = _buffer_key(module, node, keys, written)
                 held = named.get(node.name)
                 if held is not None and held != key:
-                    reads = {module: node}
                     taken = {n.name for n in module.graph.nodes}
                     avoid = {node.name} | set(named) | set(own) | taken
                     name = f"{program}_{node.name}" if state else node.name
-                    _name_reads(reads, name, avoid)
-                    node = reads[module]
+                    node = _rename(module, node, name, avoid)
                 own.setdefault(node.name, key)
         for name, key in own.items():
             named.setdefault(name, key)
@@ -671,9 +689,7 @@ class StoredWeights:
                         name = f"{program}_{name}"
                     taken = {n.name for n in module.graph.nodes}
                     avoid = {node.name} | set(self.named) | taken
-                    reads = {module: node}
-                    _name_reads(reads, name, avoid)
-                    node = reads[module]
+                    node = _rename(module, node, name, avoid)
                 self.named.setdefault(node.name, key)
             module.graph.lint()
             module.recompile()

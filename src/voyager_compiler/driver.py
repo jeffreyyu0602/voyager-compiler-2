@@ -64,8 +64,6 @@ def accelerator_config(args):
     under ``--row_major_activations``, recording only its inputs'
     references under ``--no_reference``."""
     if args.target in TRAINIUM_TARGETS:
-        if args.exact_fusion:
-            raise ValueError("--exact_fusion is for Voyager only")
         return replace(
             TRAINIUM_TARGETS[args.target],
             kmajor_activations=not args.row_major_activations,

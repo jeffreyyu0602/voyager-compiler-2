@@ -169,6 +169,6 @@ comparing two states of the compiler on the same kernels.
 | [report.rs](report.rs), [plan_table.rs](plan_table.rs), [history.rs](history.rs) | the reports |
 | [handover.py](handover.py), [replay.py](replay.py) | what Python does around it |
 
-The tests are in [test/codegen/fusion](../../../../test/codegen/fusion/README.md). After a
+The tests are in [test/codegen](../../../../test/codegen/README.md). After a
 change, also run `random_programs.py` there: it compiles random small programs and reports
 the ones that fail.

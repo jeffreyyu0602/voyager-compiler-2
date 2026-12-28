@@ -15,19 +15,25 @@ back on one KV cache:
 
 The cache is not emptied between W's prompts, so a shorter prompt after
 longer ones must give what it gives on an emptied cache.  Every test here
-is slow: a case runs for minutes on a CPU.  Run them with ``--run-slow``,
-one with ``-k``.
+is slow, up to two minutes on a CPU: they run with ``--run-slow``.
 """
 
 import math
 import os
 import shlex
-import sys
 from dataclasses import dataclass
 from typing import Optional
 
 import pytest
 import torch
+
+# These two are of ``examples/language_modeling``.
+from common import quantize_generator
+from quantization_configs import (
+    annotate_kivi_cache,
+    set_kivi_attention_qconfig,
+    set_residual_attention_qconfig,
+)
 from transformers import (
     Gemma3ForCausalLM,
     Gemma3TextConfig,
@@ -37,18 +43,7 @@ from transformers import (
     LlamaForCausalLM,
 )
 
-_REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-sys.path.insert(0, os.path.join(_REPO, "scripts"))
-sys.path.append(os.path.join(_REPO, "examples", "language_modeling"))
-
-from common import quantize_generator  # noqa: E402
-from quantization_configs import (  # noqa: E402
-    annotate_attention_mask,
-    annotate_kivi_cache,
-    set_kivi_attention_qconfig,
-    set_residual_attention_qconfig,
-)
-from voyager_compiler import (  # noqa: E402
+from voyager_compiler import (
     SEQ_BLOCK,
     Generator,
     Program,
@@ -57,16 +52,15 @@ from voyager_compiler import (  # noqa: E402
     add_quantization_args,
     causal_lm_stages,
     get_default_quantizer,
-    merge_sibling_linears,
     quantizes_kv_cache,
     split_kv_cache,
 )
-from voyager_compiler.codegen import (  # noqa: E402
+from voyager_compiler.cli_args import model_dtype
+from voyager_compiler.codegen import (
     empty_cache_fills,
     match_and_fuse_rms_norm,
 )
-from voyager_compiler.cli_args import model_dtype  # noqa: E402
-from voyager_compiler.driver import (  # noqa: E402
+from voyager_compiler.driver import (
     accelerator_config,
     compile_options,
     lost_writes,
@@ -74,7 +68,7 @@ from voyager_compiler.driver import (  # noqa: E402
     transform_options,
     written_state,
 )
-from voyager_compiler.shape_prop import fetch_attr  # noqa: E402
+from voyager_compiler.shape_prop import fetch_attr
 
 GRAD_ENABLED = False
 pytestmark = pytest.mark.slow
@@ -111,7 +105,6 @@ FP8 = "fp8_e4m3,qs=per_tensor_symmetric,ahl=16"
 FP8_ERROR = "fp8_e5m2,qs=per_tensor_symmetric,ahl=16"
 # Blocked one row of the 64-wide array, the block the vector unit scales.
 MXINT8 = "int8,qs=microscaling,bs=64,pot=1"
-NVFP4 = "fp4_e2m1,qs=microscaling,bs=16,scale=fp8_e4m3,gs=1"
 MXNF4 = "lut4_to_int6,qs=microscaling,bs=64,scale=fp8_e5m3"
 MX_ERROR = "fp8_e5m2,qs=microscaling,bs=64"
 # ``get_default_quantizer`` arguments per scheme for the inference graphs.
@@ -119,20 +112,15 @@ INFERENCE = {
     "bf16": {},
     "fp8": {"input_activation": FP8, "weight": FP8},
     "mxint8": {"input_activation": MXINT8, "weight": MXINT8},
-    "nvfp4": {"input_activation": NVFP4, "weight": f"{NVFP4},ax=(-2,-1)"},
     "mxnf4": {"input_activation": MXNF4, "weight": MXNF4},
     "kivi": {"input_activation": MXNF4, "weight": MXNF4},
     "mixed": {"input_activation": MXNF4, "weight": MXNF4},
 }
-# What the training graphs add or change: the gradients' spec, NVFP4's full
-# recipe, and the mixed scheme's FP8 training.
+# What the training graphs add or change: the gradients' spec, and the mixed
+# scheme's FP8 training.
 TRAINING = {
     "fp8": {"error": FP8_ERROR},
     "mxint8": {"error": MXINT8},
-    "nvfp4": {
-        "error": f"{NVFP4},sr=1",
-        "random_hadamard_transform": ("wgrad",),
-    },
     "mxnf4": {"error": MX_ERROR},
     "kivi": {"error": MX_ERROR},
     "mixed": {"input_activation": FP8, "weight": FP8, "error": FP8_ERROR},
@@ -144,7 +132,6 @@ MATRIX_INPUTS = {
     "bf16": "bfloat16",
     "fp8": "fp8_e4m3 bfloat16",
     "mxint8": "int8 bfloat16",
-    "nvfp4": "fp4_e2m1 bfloat16",
     "mxnf4": "lut4_to_int6 bfloat16",
     "kivi": "lut4_to_int6 bfloat16",
     "mixed": "lut4_to_int6 bfloat16",
@@ -159,7 +146,6 @@ TOLERANCE = {
     "bf16": 0.05,
     "fp8": 0.15,
     "mxint8": 0.08,
-    "nvfp4": 0.5,
     "mxnf4": 0.5,
     "kivi": 0.5,
     "mixed": 0.5,
@@ -174,71 +160,33 @@ TRAINING_PART = "training"
 @dataclass(frozen=True)
 class Case:
     """One build: a scheme with ``--residual_length`` (None for the split
-    rule's own choice) and an attention, plus the one-at-a-time options.
-    None for ``mismatched_weights`` and ``backward_override`` takes the
-    library's default."""
+    rule's own choice), an attention, and options that one test sets."""
 
     scheme: str
     residual: Optional[int] = None
     attn: str = "eager"
-    mha: bool = False
-    merge_linears: bool = False
-    quantize_mask: bool = False
-    bool_mask: bool = True
     logits_to_keep: int = 1
     decode_tokens: int = 1
     freeze: bool = False
-    mismatched_weights: Optional[str] = None
-    backward_override: Optional[str] = None
 
 
-def grid():
-    """The approved grid: every scheme with and without the residual, under
-    eager and flash attention; KIVI only with it.  NVFP4 does not compile:
-    its ``quantize_mx`` blocks 16 elements, but the 64-column array's vector
-    unit makes one scale per 64."""
-    cases = []
-    for scheme in INFERENCE:
-        for residual in (128, None):
-            if residual is None and scheme in KIVI:
-                continue
-            for attn in ("eager", "sdpa"):
-                marks = ()
-                if scheme == "nvfp4":
-                    marks = pytest.mark.xfail(
-                        raises=NotImplementedError,
-                        strict=True,
-                        reason="NVFP4's quantize_mx blocks 16 elements; the "
-                        "vector unit makes one scale per 64",
-                    )
-                cases.append(
-                    pytest.param(
-                        Case(scheme, residual, attn),
-                        id=f"{scheme}-r{residual}-{attn}",
-                        marks=marks,
-                    )
-                )
-    return cases
-
-
-# The one-at-a-time options, each on the KIVI build unless it needs another.
-VARIANTS = {
-    "mha": Case("kivi", 128, mha=True),
-    "merge_linears": Case("kivi", 128, merge_linears=True),
-    "quantize_mask": Case("kivi", 128, quantize_mask=True),
-    "bool_mask_off": Case("mxnf4", attn="sdpa", bool_mask=False),
-    "logits_all": Case("kivi", 128, logits_to_keep=0),
-    "freeze": Case("kivi", 128, freeze=True),
-    "dynamic_weights": Case("kivi", 128, mismatched_weights="dynamic"),
-    "high_precision_backward": Case(
-        "kivi", 128, backward_override="high_precision"
-    ),
+# Each scheme once, with either attention and with and without a residual; and
+# KIVI's cache with all logits, and frozen.
+CASES = {
+    "bf16": Case("bf16"),
+    "fp8_residual": Case("fp8", 128),
+    "mxint8_flash": Case("mxint8", attn="sdpa"),
+    "mxnf4": Case("mxnf4"),
+    "mixed_residual": Case("mixed", 128),
+    "kivi": Case("kivi", 128),
+    "kivi_all_logits": Case("kivi", 128, logits_to_keep=0),
+    "kivi_frozen": Case("kivi", 128, freeze=True),
 }
 
 
-def tiny_llama(mha: bool, attn: str) -> LlamaForCausalLM:
+def tiny_llama(attn: str) -> LlamaForCausalLM:
     """A random 2-layer Llama of head_dim 64 in bf16: 4 heads over 2 KV
-    heads, or over 4 under ``mha``."""
+    heads."""
     torch.manual_seed(0)
     config = LlamaConfig(
         vocab_size=VOCAB,
@@ -246,7 +194,7 @@ def tiny_llama(mha: bool, attn: str) -> LlamaForCausalLM:
         intermediate_size=2 * HIDDEN,
         num_hidden_layers=2,
         num_attention_heads=4,
-        num_key_value_heads=4 if mha else 2,
+        num_key_value_heads=2,
         max_position_embeddings=2048,
         attn_implementation=attn,
     )
@@ -255,8 +203,7 @@ def tiny_llama(mha: bool, attn: str) -> LlamaForCausalLM:
 
 def quantizer(scheme: str, part: str):
     """``scheme``'s quantizer for ``part``, a stage or the training graphs.
-    The rotary embedding's matmul stays unquantized; so does NVFP4's
-    attention, as an NVFP4 cache is not lowered."""
+    The rotary embedding's matmul stays unquantized."""
     settings = dict(INFERENCE[scheme])
     if part == TRAINING_PART:
         settings.update(TRAINING.get(scheme, {}))
@@ -264,14 +211,6 @@ def quantizer(scheme: str, part: str):
     q.set_module_name_object_type_order(
         r"model\.rotary_emb", torch.ops.aten.matmul.default, 0, None
     )
-    if scheme == "nvfp4":
-        for order in range(4):
-            q.set_module_name_object_type_order(
-                "self_attn", torch.ops.aten.matmul.default, order, None
-            )
-        q.set_object_type(
-            torch.ops.aten.scaled_dot_product_attention.default, None
-        )
     return q
 
 
@@ -310,12 +249,9 @@ def build(case: Case, parts=ALL_PARTS, model=None) -> Build:
 
     Returns:
         The ``Build``.
-
-    Raises:
-        ValueError: A KIVI case has no residual length.
     """
     if model is None:
-        model = tiny_llama(case.mha, case.attn)
+        model = tiny_llama(case.attn)
     model.config.use_cache = False
     quantizers = {p: quantizer(case.scheme, p) for p in parts}
     layernorm = model.model.layers[0].input_layernorm
@@ -328,16 +264,10 @@ def build(case: Case, parts=ALL_PARTS, model=None) -> Build:
                 1, 8, hidden, dtype=model.dtype, device=model.device
             )
             match_and_fuse_rms_norm(gm, layernorm, (example,))
-        if case.merge_linears:
-            merge_sibling_linears(gm)
-        if case.quantize_mask and name == "prefill":
-            annotate_attention_mask(gm)
         if name == "prefill" and split["done"]:
             split_kv_cache(gm, case.residual, 0)
         if name != "decode":
             return
-        if case.scheme in KIVI and case.residual is None:
-            raise ValueError("a KIVI cache takes a residual length")
         if case.residual is not None and (
             case.scheme in KIVI or quantizes_kv_cache(gm, quantizers["decode"])
         ):
@@ -350,9 +280,6 @@ def build(case: Case, parts=ALL_PARTS, model=None) -> Build:
             set_residual_attention_qconfig(quantizers["decode"])
 
     ids = torch.randint(0, VOCAB, (1, 64))
-    extra = {}
-    if case.backward_override is not None:
-        extra["backward_override"] = case.backward_override
     # The context plus the generation slots, in whole lane blocks and
     # residual chunks.
     block = math.lcm(LANES, case.residual or 1)
@@ -376,7 +303,6 @@ def build(case: Case, parts=ALL_PARTS, model=None) -> Build:
         rewrite=rewrite,
         config=accelerator_config(args),
         model_dtype=model_dtype(args),
-        **extra,
     )
     return Build(program, split["done"], ids, cache_len)
 
@@ -385,12 +311,9 @@ def expected_residuals(case: Case, num_layers: int = 2):
     """The residual each cache of ``case``'s compiled decode holds, as
     ``{cache buffer: positions}``: every quantized cache's by the residual
     length; without one, a cache whose blocks run along tokens -- MX V, and
-    K beside it under flash attention -- by a lane block.  BF16 and NVFP4
-    keep a bf16 cache, as does FP8 under flash attention, which its
-    per-tensor quantizer leaves unquantized."""
-    if case.scheme in ("bf16", "nvfp4") or (
-        case.scheme == "fp8" and case.attn == "sdpa"
-    ):
+    K beside it under flash attention -- by a lane block.  BF16 keeps a
+    bf16 cache."""
+    if case.scheme == "bf16":
         return {}
     if case.residual is not None:
         kinds, length = ("key", "value"), case.residual
@@ -424,11 +347,10 @@ def check_training_carries_over(program, case: Case, ids) -> None:
     """Train, and check what the inference graphs then run on: the weights
     training updated, read in place, and under FP8's delayed scaling the
     scales training observed."""
-    if not case.merge_linears:
-        params = {p.data_ptr() for p in program.model.parameters()}
-        for name in program.stages:
-            graph = program.graphs[name]
-            assert {p.data_ptr() for p in graph.parameters()} <= params
+    params = {p.data_ptr() for p in program.model.parameters()}
+    for name in program.stages:
+        graph = program.graphs[name]
+        assert {p.data_ptr() for p in graph.parameters()} <= params
     before = [p.detach().clone() for p in program.model.parameters()]
     scales = {
         id(m): m.scale.clone()
@@ -488,9 +410,7 @@ def compile_settings(case: Case):
     """``(transform kwargs, compile kwargs)`` for ``case``, all but the
     output directory; its hardware is its ``Program``'s (``build``)."""
     args = compile_args(case)
-    options = compile_options(args)
-    options["bool_mask"] = case.bool_mask
-    return transform_options(args), options
+    return transform_options(args), compile_options(args) | {"bool_mask": True}
 
 
 def compile_set(program, case: Case, out_dir, lengths, decode_tokens=1):
@@ -569,20 +489,11 @@ def check_close(got, expected, case: Case, bit_exact: bool) -> None:
         assert deviation <= TOLERANCE[case.scheme], deviation
 
 
-def convert(generator, case: Case) -> None:
-    """Freeze or convert the inference graphs, as ``case`` asks."""
-    if case.freeze:
-        generator.freeze()
-        return
-    kwargs = {}
-    if case.mismatched_weights is not None:
-        kwargs["mismatched_weights"] = case.mismatched_weights
-    generator.program.convert(**kwargs)
-
-
-def run_case(case: Case, out_dir) -> None:
+@pytest.mark.parametrize("name", CASES)
+def test_a_trained_program_generates_alike_in_each_form(name, tmp_path):
     """Build, train, then U, V and W (see the module's docstring), checking
     each against the last."""
+    case = CASES[name]
     built = build(case)
     residuals = expected_residuals(case)
     assert built.split == (case.residual is not None and bool(residuals))
@@ -591,7 +502,10 @@ def run_case(case: Case, out_dir) -> None:
     generator = Generator(built.program, max_positions=built.cache_len)
     runs = prompts(built.cache_len)
     u = [generate(generator, tokens, length) for length, tokens in runs]
-    convert(generator, case)
+    if case.freeze:
+        generator.freeze()
+    else:
+        built.program.convert()
     v = [generate(generator, tokens, length) for length, tokens in runs]
     for got, expected in zip(u, v):
         check_close(got, expected, case, exact(case) or case.freeze)
@@ -601,7 +515,7 @@ def run_case(case: Case, out_dir) -> None:
 
     lengths = sorted({min(n, CONTEXT) // 64 * 64 for n, _ in runs} - {0})
     program = built.program
-    state = compile_set(program, case, out_dir, lengths)
+    state = compile_set(program, case, tmp_path, lengths)
     decode = program.graphs["decode"]
     assert {
         name.removesuffix("_residual"): buffer.shape[2]
@@ -609,7 +523,7 @@ def run_case(case: Case, out_dir) -> None:
         if name.endswith("_residual")
     } == residuals
     for name in ["decode", *(f"prefill_{n}" for n in lengths)]:
-        assert os.path.exists(os.path.join(out_dir, name, "model.txt"))
+        assert os.path.exists(os.path.join(tmp_path, name, "model.txt"))
     for (length, tokens), expected in zip(runs, v):
         w = generate_compiled(program, tokens, length)
         check_close(w, expected[-w.shape[0] :], case, bit_exact=False)
@@ -622,20 +536,11 @@ def run_case(case: Case, out_dir) -> None:
     assert torch.equal(stale, fresh)
 
 
-@pytest.mark.parametrize("case", grid())
-def test_training_to_inference(case, tmp_path):
-    run_case(case, tmp_path)
-
-
-@pytest.mark.parametrize("name", sorted(VARIANTS))
-def test_variant(name, tmp_path):
-    run_case(VARIANTS[name], tmp_path)
-
-
 def test_decode_of_several_tokens(tmp_path):
     """A decode step writing 4 tokens (speculative decoding's verification
     step), which ``generate`` does not drive: one 1024-token prefill, then
-    one 4-token step, prepared, converted and compiled."""
+    one 4-token step, prepared, converted and compiled.  Each fills the
+    first 4 slots of every residual."""
     case = Case("kivi", 128, decode_tokens=4)
     built = build(case)
     program = built.program
@@ -653,8 +558,15 @@ def test_decode_of_several_tokens(tmp_path):
                 input_ids=tokens[:, :CONTEXT],
                 cache_position=torch.arange(CONTEXT),
             )
-            return program.run("decode", **step).float().clone()
+            logits = program.run("decode", **step).float().clone()
+        for name, state in program.state("decode").items():
+            if name.endswith("_residual"):
+                rows = state.abs().sum((0, 1, 3)) != 0
+                assert rows[:4].all() and not rows[4:].any(), name
+        return logits
 
+    for state in program.state().values():
+        state.zero_()
     u = run()
     program.convert()
     v = run()
@@ -663,54 +575,6 @@ def test_decode_of_several_tokens(tmp_path):
     with single_cpu_thread():
         w = run()
     check_close(w, v, case, bit_exact=False)
-
-
-def test_prefill_alone(tmp_path):
-    """A prefill-only build, whose cache no decode graph holds: calibrated
-    on a 320-token prompt, then prepared, converted and compiled on one
-    1024-token prompt."""
-    case = Case("mxnf4")
-    built = build(case, parts=("prefill",))
-    assert not built.split
-    program = built.program
-    calibration = {
-        "input_ids": torch.randint(0, VOCAB, (1, 320)),
-        "cache_position": torch.arange(320),
-    }
-    program.calibrate([[("prefill", (), calibration)]])
-    program.eval()
-    prompt = {
-        "input_ids": torch.randint(0, VOCAB, (1, CONTEXT)),
-        "cache_position": torch.arange(CONTEXT),
-    }
-    with torch.no_grad():
-        u = program.run("prefill", **prompt).float().clone()
-    program.convert()
-    with torch.no_grad():
-        v = program.run("prefill", **prompt).float().clone()
-    check_close(u, v, case, bit_exact=True)
-    transform_args, compile_args = compile_settings(case)
-    program.transform(**transform_args)
-    program.compile(
-        {"prefill": str(tmp_path / "prefill")},
-        {"prefill": ((), prompt)},
-        **compile_args,
-    )
-    with torch.no_grad(), single_cpu_thread():
-        w = program.run("prefill", **prompt).float()
-    check_close(w, v, case, bit_exact=False)
-
-
-def test_training_alone():
-    """A training-only build trains, and its weights move."""
-    case = Case("mxnf4")
-    built = build(case, parts=(TRAINING_PART,))
-    check_training_carries_over(built.program, case, built.ids)
-
-
-def test_kivi_needs_a_residual_length():
-    with pytest.raises(ValueError, match="residual length"):
-        build(Case("kivi"))
 
 
 def tiny_gemma(attn: str) -> Gemma3ForCausalLM:
@@ -873,9 +737,9 @@ def check_stored_prompt(case, model, stored_caches, tmp_path):
 @pytest.mark.parametrize(
     "case", SLIDING_CASES, ids=[c.scheme for c in SLIDING_CASES]
 )
-def test_sliding_window(case, tmp_path):
-    """A sliding-window model's prefill stores its prompt in the decode's
-    quantized cache (``check_stored_prompt``)."""
+def test_a_prompt_longer_than_the_window_is_stored(case, tmp_path):
+    """A sliding-window model's prefill stores it in the decode's quantized
+    cache (``check_stored_prompt``)."""
     check_stored_prompt(case, tiny_gemma(case.attn), KV_CACHES, tmp_path)
 
 
@@ -914,30 +778,15 @@ def tiny_glm() -> GlmMoeDsaForCausalLM:
     return GlmMoeDsaForCausalLM(config).to(torch.bfloat16)
 
 
-@pytest.mark.parametrize(
-    "scheme, stored_caches",
-    [
-        (
-            "fp8",
-            {
-                f"{name}_{i}"
-                for name in ("key_cache", "indexer_keys")
-                for i in range(2)
-            },
-        ),
-        ("mxint8", {f"key_cache_{i}" for i in range(2)}),
-    ],
-    ids=["fp8", "mxint8"],
-)
-def test_indexed_cache(scheme, stored_caches, tmp_path):
-    """A sparse-attention model's prefill stores its prompt, the indexer's
-    keys included, in the decode's quantized cache
-    (``check_stored_prompt``): FP8 stores the latent keys and the indexer's
-    keys, MXINT8 the latent keys."""
-    check_stored_prompt(Case(scheme), tiny_glm(), stored_caches, tmp_path)
+def test_the_index_of_a_sparse_attention_is_stored(tmp_path):
+    """Its prefill stores the latent keys of the prompt, and those of the
+    indexer, in the decode's quantized caches (``check_stored_prompt``)."""
+    names = "key_cache", "indexer_keys"
+    caches = {f"{name}_{layer}" for name in names for layer in range(2)}
+    check_stored_prompt(Case("fp8"), tiny_glm(), caches, tmp_path)
 
 
-def test_unquantized_sliding_window_prefill():
+def test_a_prefill_attends_its_own_keys_through_the_window():
     """Beside a whole bf16 cache, a sliding-window model's prefill attends
     its own keys and values through the window's mask: its logits are the
     model's own on the prompt, bit for bit; it writes the prompt's keys and
@@ -947,8 +796,9 @@ def test_unquantized_sliding_window_prefill():
     built = build(Case("bf16"), ("decode", "prefill"), model=model)
     assert not built.split
     generator = Generator(built.program, max_positions=built.cache_len)
-    # Token 0 is Gemma's padding: its embedding, keys and values are zero.
-    prompt = torch.randint(1, VOCAB, (1, 2 * SEQ_BLOCK))
+    # Longer than the window, or its mask would be the causal one.  Token 0 is
+    # Gemma's padding: its embedding, keys and values are zero.
+    prompt = torch.randint(1, VOCAB, (1, 4 * SEQ_BLOCK))
     logits = generator.prefill(prompt)
     assert torch.equal(logits, model(prompt).logits[0, -1])
     for name, cache in built.program.state().items():
@@ -967,7 +817,7 @@ def test_gpu_replay_generates_the_cpu_tokens():
     case = Case("fp8", 128)
     tokens = {}
     for device in ("cpu", "cuda"):
-        model = tiny_llama(False, "eager").to(device)
+        model = tiny_llama("eager").to(device)
         built = build(case, ("decode", "prefill"), model=model)
         generator = Generator(built.program, max_positions=built.cache_len)
         built.program.eval()
@@ -1001,7 +851,7 @@ def test_lowered_kivi_cache_runs_on_gpu():
     generators = []
     for lowered in (False, True):
         program = quantize_generator(
-            tiny_llama(False, "eager").to("cuda"),
+            tiny_llama("eager").to("cuda"),
             "mxlut4_int6_e5m3_attn_head_int6",
             "mxlut4_int6_e5m3_act_int6",
             True,

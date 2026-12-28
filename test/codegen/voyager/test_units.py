@@ -1,0 +1,286 @@
+"""What the matrix unit and the stages of the vector unit can do
+(``backend/voyager/planner/RULES.md``, sections 1 and 2)."""
+
+import torch
+import torch.nn.functional as F
+from fusion_record import (
+    TAIL,
+    assert_pattern,
+    host_copies,
+    kernel_of,
+    ops_of_kind,
+)
+from helpers import (
+    SMALL_SCRATCHPAD_BYTES,
+    Layer,
+    accelerator,
+    bf16,
+    compile_model,
+    conv,
+    heads,
+    linear,
+    positive,
+)
+
+ROWS, WIDTH = 64, 256
+# A reduction that the small scratchpad cuts into rounds.
+CUT_REDUCTION = 2048
+
+
+def cramped(scheme):
+    """The scheme's build with a scratchpad on which its GEMMs are cut."""
+    return accelerator(scheme, scratchpad_size=SMALL_SCRATCHPAD_BYTES)
+
+
+# A cut reduction
+
+
+def test_a_bias_is_added_on_the_first_round(tmp_path):
+    inputs = (bf16(ROWS, CUT_REDUCTION),)
+    model = linear(CUT_REDUCTION, 64, bias=True)
+    run = compile_model(
+        model, inputs, tmp_path, "BF16", cramped("BF16"), priced=False
+    )
+    assert_pattern(run)
+    assert run.passes() == [
+        "matrix: linear | first step",
+        "matrix+vector: linear | every step but the first",
+    ]
+
+
+def test_integer_sums_are_decoded_in_each_round(tmp_path):
+    """They do not leave the pass, so the vector unit adds up numbers of
+    bf16."""
+    model = Layer(linear(CUT_REDUCTION, 16), lambda layer, x, r: layer(x) + r)
+    inputs = bf16(ROWS, CUT_REDUCTION), bf16(ROWS, 16)
+    run = compile_model(
+        model, inputs, tmp_path, "INT8", cramped("INT8"), priced=False
+    )
+    assert_pattern(run)
+    assert run.passes() == [
+        "vector: quantize_default",
+        "matrix+vector: layer dequantize_default | first step",
+        "matrix+vector: layer dequantize_default "
+        "| every step but the first and last",
+        "matrix+vector: layer dequantize_default add | last step",
+    ]
+
+
+def test_the_sparse_part_is_added_in_each_round(tmp_path):
+    """At stage 0, and the sum so far at stage 2: the residual has a pass of its
+    own behind the last round."""
+    model = Layer(linear(CUT_REDUCTION, 64), lambda layer, x, r: layer(x) + r)
+    inputs = bf16(ROWS, CUT_REDUCTION), bf16(ROWS, 64)
+    config = cramped("OUTLIERS")
+    run = compile_model(
+        model, inputs, tmp_path, "OUTLIERS", config, priced=False
+    )
+    assert_pattern(run, merged=None)
+    assert run.passes("add") == [
+        "matrix+spmm+vector: layer | first step",
+        "matrix+spmm+vector: layer | every step but the first",
+        "vector: add | last step",
+    ]
+
+
+# The stages of the vector unit
+
+
+def test_subtracting_a_dequantized_side_operand_is_one_stage(tmp_path):
+    """``y - scale * r`` multiplies and adds."""
+
+    def body(layer, x, codes, scale):
+        return layer(x) - torch.ops.quantized_ops.dequantize(codes, scale)
+
+    model = Layer(linear(WIDTH, 128), body)
+    inputs = bf16(ROWS, WIDTH), bf16(ROWS, 128), positive(1)
+    run = compile_model(model, inputs, tmp_path, "MXNF4", priced=False)
+    assert_pattern(run)
+    assert run.passes() == [
+        "vector: quantize_mx_default",
+        "matrix+vector: layer dequantize sub",
+    ]
+
+
+def test_an_activation_takes_stages_0_to_2(tmp_path):
+    """An add ahead of it has a pass of its own, where ``relu`` would follow in
+    the same."""
+
+    def f(x, y):
+        return torch.tanh(x + y)
+
+    inputs = bf16(ROWS, WIDTH), bf16(ROWS, WIDTH)
+    run = compile_model(f, inputs, tmp_path, "BF16", priced=False)
+    assert_pattern(run)
+    assert run.passes() == ["vector: add", "vector: tanh"]
+
+
+def test_three_fetches_and_a_scale_fit_one_pass(tmp_path):
+    """A dot product, a bias and a number, and the heads of one row, which lie
+    as the row does."""
+    model = Layer(
+        linear(WIDTH, 128), lambda layer, x, b: heads((layer(x) + b) * 0.5, 4)
+    )
+    inputs = bf16(1, 1, WIDTH), bf16(1, 1, 128)
+    run = compile_model(model, inputs, tmp_path, "BF16", priced=False)
+    assert_pattern(run)
+    assert run.passes() == [
+        "vector: mul_tensor sum_dim_int_list add mul",
+    ]
+
+
+def test_a_relu_behind_a_norm_is_a_pass_of_its_own(tmp_path):
+    """sdxl moves the channels last behind its norm: fetch 0 swaps 128 rows of
+    64."""
+
+    def f(x):
+        return F.relu(F.layer_norm(x, (64,)).permute(0, 2, 3, 1))
+
+    inputs = (bf16(1, 128, 1, 64),)
+    run = compile_model(f, inputs, tmp_path, "BF16", priced=False)
+    assert_pattern(run)
+    assert run.passes() == [
+        "vector: layer_norm",
+        "vector: relu",
+    ]
+
+
+# What a fetch reads
+
+
+def test_a_fetch_reads_the_dtypes_of_the_build(tmp_path):
+    """Without int8 among them (``--vector_input_dtype``) the CPU decodes the
+    codes."""
+
+    def f(codes, scale):
+        return F.relu(torch.ops.quantized_ops.dequantize(codes, scale))
+
+    codes = torch.randint(-8, 8, (ROWS, WIDTH), dtype=torch.int8)
+    with_int8, without = (
+        compile_model(
+            f,
+            (codes, positive(1)),
+            tmp_path / dtypes[-1],
+            "MXINT8",
+            accelerator("MXINT8", vector_input_dtypes=dtypes),
+            priced=False,
+        )
+        for dtypes in (("bfloat16", "int8"), ("bfloat16",))
+    )
+    assert with_int8.ops == [["dequantize", "relu"]]
+    assert without.ops == [["relu"]]
+
+
+def test_rows_too_far_apart_for_a_stride_are_padded(tmp_path):
+    """``relu`` reads one vector of each row. A stride counts 255 elements at
+    most, so rows of 264 have to end on a vector of 16."""
+
+    def f(x):
+        y = torch.abs(x)
+        return y, torch.relu(y[:, :16])
+
+    run = compile_model(f, (positive(64, 264),), tmp_path)
+    assert len(run.kernels) == 1
+    assert "[64, 272], bf16, scratchpad" in run.nest
+
+
+def test_a_load_repeats_the_batch_of_a_gemm(tmp_path):
+    """Each row of the product has the one element."""
+
+    def f(x, weight):
+        return x.repeat_interleave(3, 0)[:, 15:16] @ weight
+
+    run = compile_model(f, (positive(1, 16), positive(1, 32)), tmp_path)
+    assert not host_copies(run)
+
+
+def test_a_load_repeats_the_rows_of_an_image(tmp_path):
+    """A pool reads its windows as the image lies in the tile."""
+
+    def f(x):
+        return F.avg_pool2d(x.repeat_interleave(2, 2), 2)
+
+    run = compile_model(f, (positive(1, 32, 6, 64),), tmp_path)
+    assert not host_copies(run)
+
+
+# Convs, pools, attentions
+
+
+def test_a_load_takes_a_pad_with_the_convs_fill(tmp_path):
+    model = Layer(
+        conv(64, 64, 3), lambda layer, x: layer(F.pad(x, (1, 1, 1, 1)))
+    )
+    inputs = (bf16(1, 64, 16, 16),)
+    run = compile_model(model, inputs, tmp_path, "BF16", priced=False)
+    assert_pattern(run, no_host_copy=True)
+
+
+def test_a_patch_conv_is_a_gemm(tmp_path):
+    """vit's, under ``--conv2d_im2col``. The reshape and the add of the
+    positions ride it."""
+
+    class PatchEmbedding(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv2d(3, 64, 16, 16)
+            self.position = torch.nn.Parameter(bf16(1, 16, 64))
+
+        def forward(self, x):
+            return self.conv(x).flatten(2).transpose(1, 2) + self.position
+
+    run = compile_model(
+        PatchEmbedding(),
+        (bf16(1, 3, 64, 64),),
+        tmp_path,
+        "MXNF4",
+        priced=False,
+        im2col=True,
+    )
+    assert_pattern(run, merged=TAIL)
+    assert run.passes("add") == [
+        "vector: quantize_mx_default",
+        "matrix+vector: conv_1 add",
+    ]
+
+
+def test_a_pool_is_a_pass_of_its_conv(tmp_path):
+    model = Layer(
+        conv(16, 16, 1),
+        lambda layer, x: F.adaptive_avg_pool2d(F.relu(layer(x)), 1),
+    )
+    inputs = (bf16(1, 16, 8, 8),)
+    run = compile_model(model, inputs, tmp_path, "MXINT8", priced=False)
+    assert_pattern(run)
+
+
+def test_a_pool_across_a_cut_tile_stays_apart(tmp_path):
+    """The conv's tile has some of the 32 rows, and windows of 3 reach over its
+    edge."""
+    side = 32
+    model = Layer(
+        conv(16, 16, 3),
+        lambda layer, x: F.max_pool2d(F.relu(layer(x)), 3, 2, 1),
+    )
+    config = accelerator("BF16", scratchpad_size=128 * 1024)
+    inputs = (bf16(1, 16, side, side),)
+    run = compile_model(model, inputs, tmp_path, "BF16", config, priced=False)
+    (own,) = ops_of_kind(run, "conv2d")
+    # The rows of the result, ``[batch, rows, columns, channels]``.
+    assert kernel_of(run, own)["tile_sizes"]["out"][1] < side
+    assert_pattern(run, merged=None, refused=("fit", ""))
+
+
+def test_a_flash_attentions_store_moves_nothing(tmp_path):
+    """The slice of padded rows and the permutes run behind it, also if one
+    undoes the other and the kernel would give its result twice."""
+
+    def f(x, short):
+        turned = F.scaled_dot_product_attention(x, x, x)[0].permute(2, 0, 1)
+        padded = F.scaled_dot_product_attention(short, short, short)
+        back = turned.permute(1, 2, 0)
+        return turned[10:11] * 2, back, padded.permute(2, 0, 1)
+
+    inputs = positive(1, 6, 32, 32), positive(8, 6, 64)
+    run = compile_model(f, inputs, tmp_path)
+    assert {*host_copies(run)} == {"permute", "permute_1", "permute_2"}

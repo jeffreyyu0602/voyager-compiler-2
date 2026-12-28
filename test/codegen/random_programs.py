@@ -1,6 +1,6 @@
 """Compiles random small programs and reports the ones that fail.
 
-    PYTHONPATH=test/models python test/codegen/fusion/random_programs.py OUT \\
+    PYTHONPATH=test/models python test/codegen/random_programs.py OUT \\
         [--seed 0] [--seconds 60] [--workers 1] [--only SEED]
 
 A program is a few model-level ops on small tensors, drawn from its seed: in
@@ -11,15 +11,14 @@ result differs from the graph's ahead of ``transform()`` or ``compile()``, if a
 kernel gives other values than its ops, which the results can hide, or if a
 kernel's price is not what the estimator counts.
 
-``OUT/failures.jsonl`` gets a line for each kind of failure: a seed, the
-message, how often it came, and the program without the ops that the failure
-does not need. ``--only`` runs one seed and prints its program. The exit status
-is 1 if a program fails.
+``OUT/failures.jsonl`` gets a line for each kind of failure, and for each wrong
+value: a seed, the message, how often it came, and the program without the ops
+that the failure does not need. ``--only`` runs one seed and prints its
+program. The exit status is 1 if a program fails.
 """
 
 import argparse
 import collections
-import contextlib
 import dataclasses
 import faulthandler
 import json
@@ -37,30 +36,22 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from fusion_common import (
+from helpers import (
     CONFIG,
-    KERNEL_ROWS,
-    _cloned,
-    _restore,
-    as_tuple,
-    assert_costs_agree,
-    assert_graded_outputs,
-    compile_and_read,
-    compile_lowered_and_read,
-    held_values,
-)
-from pattern_templates import (
     SCHEMES,
     accelerator,
-    install_deferred_constants,
-    kernel_check,
-    lower_for,
+    cloned,
+    compile_model,
+    compile_program,
+    held_values,
+    lower_training_step,
     quantizer_for,
-    run_training_step,
+    restore,
+    transform_and_compare,
 )
 
 from voyager_compiler import Program, Stage
-from voyager_compiler.codegen.bufferize.kernel_check import findings
+from voyager_compiler.program import GRADIENT
 
 DIMS = (1, 2, 3, 4, 6, 8, 16, 32)
 # The last one is a reduction that has to be cut.
@@ -84,8 +75,8 @@ SMALL_BUILDS = {
     "small": CONFIG,
     "tight": dataclasses.replace(CONFIG, scratchpad_size=1 << 15),
 }
-BUILDS = ["BF", "BF", "BF", "MI8", "I8", "small", "small", "tight", "tight"]
-TRAINING_SCHEMES = ["BF", "F8", "MF4"]
+BUILDS = [*["BF16"] * 3, "MXINT8", "INT8", "small", "small", "tight", "tight"]
+TRAINING_SCHEMES = ["BF16", "FP8", "MXFP4"]
 
 POINTWISE = {
     # Of no large number: rounding would tell whether it overflows.
@@ -106,6 +97,7 @@ REFUSED = re.compile(
     # A training step without a weight has no joint graph.
     "|'joint'"
 )
+WRONG_VALUE = re.compile("AssertionError: (kernel|result) ")
 PRICE_GAP = re.compile(
     r"priced at (\d+) cycles and (\d+) DRAM bytes, "
     r"the estimator counts (\d+) and (\d+)"
@@ -162,7 +154,7 @@ class Step:
 
     def sums_too_long(self):
         """Whether a sum along the last dim overflows under INT8."""
-        is_int8 = self.program.build == "I8"
+        is_int8 = self.program.build == "INT8"
         return is_int8 and self.shape[-1] > LONGEST_INT8_SUM
 
 
@@ -330,7 +322,7 @@ def conv(step):
     # The import takes no backward of a conv without a bias.
     if len(step.shape) != 3 or step.program.trains:
         return None
-    if step.program.build == "I8":
+    if step.program.build == "INT8":
         return None
     size, stride = step.rng.choice([(1, 1), (1, 2), (3, 1), (3, 2)])
     is_depthwise = step.rng.random() < 0.3
@@ -614,153 +606,61 @@ class MeanSquareLoss(torch.nn.Module):
 # The checks
 
 
-def transform_and_compare(program, **options):
-    """``program.transform``, and each stage's results against those of the
-    graph ahead of it: the transformed one is what a compiled program is
-    compared with, which hides a fault in a transform.
-
-    Args:
-        program: The converted ``Program``.
-        **options: ``Program.transform``'s.
-    """
-
-    def run_all():
-        snapshot = [(b, b.clone()) for b in program.state().values()]
-        results = {}
-        for name, stage in program.stages.items():
-            inputs = _cloned(stage.args)
-            given = as_tuple(program.run(name, *inputs))
-            # A training step writes the gradients into its inputs.
-            written = [x for x in inputs if x.is_floating_point()]
-            results[name] = [x.clone() for x in (*written, *given)]
-        for buffer, values in snapshot:
-            buffer.copy_(values)
-        return results
-
-    limits = {
-        name: kernel_check.output_grading(graph).limit
-        for name, graph in program.graphs.items()
-    }
-    expected = run_all()
-    program.transform(**options)
-    got = run_all()
-    for name, results in expected.items():
-        for nth, (want, value) in enumerate(zip(results, got[name])):
-            found = kernel_check.grade(want, value, want.dtype, limits[name])
-            assert found.passed, f"transform: {name} {nth}: {found.detail}"
-
-
-def compile_and_compare(program, folders, **options):
-    """``program.compile``, and each kernel's results against those of its
-    ops: a wrong kernel can stand ahead of an op that hides it."""
-    emitted = program.compile(folders, check_kernels=True, **options)
-    for name in folders:
-        found = findings(program.graphs[name].meta["kernel_values"])
-        assert not found, f"{found[0].what}: {found[0].detail}"
-    return emitted
-
-
 def check_training_step(program, stage, folder):
     if next(stage.parameters(), None) is None:
         return
-    with torch.enable_grad():
-        run_training_step(
-            MeanSquareLoss(stage),
-            stage.inputs,
-            program.build,
-            folder,
-            compile_options={"benchmark_fusion": program.is_priced},
-        )
-
-
-@contextlib.contextmanager
-def each_step_compared():
-    """Has each ``Program.transform`` and ``Program.compile`` go through
-    ``transform_and_compare`` and ``compile_and_compare``, also in the helpers
-    of the tests."""
-    transform, compile_ = Program.transform, Program.compile
-
-    def with_the_real_ones(function):
-        def run(program, *args, **options):
-            compared = Program.transform, Program.compile
-            Program.transform, Program.compile = transform, compile_
-            try:
-                return function(program, *args, **options)
-            finally:
-                Program.transform, Program.compile = compared
-
-        return run
-
-    Program.transform = with_the_real_ones(transform_and_compare)
-    Program.compile = with_the_real_ones(compile_and_compare)
-    try:
-        yield
-    finally:
-        Program.transform, Program.compile = transform, compile_
+    lowered = lower_training_step(
+        MeanSquareLoss(stage), stage.inputs, program.build
+    )
+    compile_program(
+        lowered,
+        {GRADIENT: folder},
+        priced=program.is_priced,
+        check_kernels=True,
+    )
 
 
 def check_one_stage(program, stage, folder):
-    options = dict(output_dir=folder, benchmark_fusion=program.is_priced)
-    if program.build in SMALL_BUILDS:
-        config = SMALL_BUILDS[program.build]
-        compile_and_read(stage, stage.inputs, config, **options)
-        return
-    scheme = SCHEMES[program.build]
-    lowered = lower_for(scheme, stage, stage.inputs, accelerator(scheme))
-    compile_lowered_and_read(lowered, stage.inputs, **options)
+    config = SMALL_BUILDS.get(program.build)
+    compile_model(
+        stage,
+        stage.inputs,
+        folder,
+        program.build if config is None else None,
+        config,
+        priced=program.is_priced,
+        check_kernels=True,
+    )
 
 
 def check_stages(program, shared, stages, folder):
     """Compiles the stages in order, as the driver does, and compares a run
     through all of them with one through the uncompiled graphs."""
-    config, quantizer = SMALL_BUILDS.get(program.build), None
-    if config is None:
-        scheme = SCHEMES[program.build]
-        config = accelerator(scheme)
-        quantizer = scheme.spec and quantizer_for(scheme)
-    examples = {name: Stage(m, m.inputs) for name, m in stages.items()}
-    compiled = Program(shared, quantizer, examples, config=config)
+    scheme = program.build if program.build in SCHEMES else None
+    config = SMALL_BUILDS.get(program.build) or accelerator(scheme)
+    lowered = Program(
+        shared,
+        quantizer_for(scheme, config),
+        {name: Stage(m, m.inputs) for name, m in stages.items()},
+        config=config,
+    )
     initial = held_values(shared)
-    batch = [(name, _cloned(m.inputs), {}) for name, m in stages.items()]
-    compiled.calibrate([batch, batch])
-    _restore(shared, initial)
-    compiled.convert()
-    compiled.transform(keep_fp32=False)
-
-    graphs = compiled.graphs
-    for graph in graphs.values():
-        install_deferred_constants(graph)
-    gradings = {n: kernel_check.output_grading(g) for n, g in graphs.items()}
-    before = {name: held_values(graph) for name, graph in graphs.items()}
-
-    def run_all():
-        return {
-            name: as_tuple(graphs[name](*_cloned(stage.inputs)))
-            for name, stage in stages.items()
-        }
-
-    expected = run_all()
-    for name, values in before.items():
-        _restore(graphs[name], values)
-    for name in stages:
-        own = Path(folder) / name
-        rows = (str(own / KERNEL_ROWS), name)
-        compiled.compile(
-            {name: str(own)},
-            dump_tensors=False,
-            benchmark_fusion=program.is_priced,
-            report=argparse.Namespace(path=None, kernel_rows=rows),
-        )
-    got = run_all()
-    for name in stages:
-        assert_costs_agree(Path(folder) / name)
-        assert_graded_outputs(gradings[name], expected[name], got[name])
+    batch = [(name, cloned(m.inputs), {}) for name, m in stages.items()]
+    lowered.calibrate([batch, batch])
+    restore(shared, initial)
+    lowered.convert()
+    transform_and_compare(lowered, keep_fp32=False)
+    compile_program(
+        lowered,
+        {name: Path(folder) / name for name in stages},
+        priced=program.is_priced,
+        check_kernels=True,
+    )
 
 
 def check(program, steps):
     """Compiles ``program`` with ``steps``; raises what goes wrong."""
-    folders = tempfile.TemporaryDirectory()
-    with folders as folder, torch.no_grad(), each_step_compared():
+    with tempfile.TemporaryDirectory() as folder, torch.no_grad():
         shared = Shared(program.seed)
         prefill = StageModule(program, steps, shared, 0)
         if program.has_decode:
@@ -851,6 +751,9 @@ def search(worker, first_seed, seed_step, end, found):
         record = None
         if message is not None:
             record = dict(kind=kind_of(message), seed=seed)
+            if WRONG_VALUE.match(message):
+                # Rounding says the same as a fault, so each is reported.
+                record["kind"] += f", seed {seed}"
             if record["kind"] not in seen:
                 seen.add(record["kind"])
                 steps, message = without_needless_steps(program, message)

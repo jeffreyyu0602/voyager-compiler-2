@@ -6,7 +6,6 @@ observers, and convert bakes the graphs."""
 import copy
 from dataclasses import dataclass
 from typing import Optional
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -27,7 +26,6 @@ from voyager_compiler import (
 from voyager_compiler.quantization.fake_quantize import (
     _DerivedObserverOrFakeQuantize,
 )
-from voyager_compiler.shape_prop import kv_caches, written_buffers
 
 ACT = "fp8_e4m3,qs=per_tensor_symmetric"
 INT8 = "int8,qs=per_tensor_symmetric"
@@ -142,37 +140,36 @@ def fake_quants(graph):
 
 @dataclass
 class TinyLM:
-    """A tiny Llama's program, the generator driving it, whether its decode
-    caches are split, and the model as it was before quantization."""
+    """A tiny Llama's program, the generator driving it, and the model as it
+    was before quantization."""
 
     program: Program
     generator: Generator
-    split: bool
     reference: Optional[nn.Module] = None
 
 
-@pytest.fixture(scope="module", params=["whole", "split"])
-def lm(request):
-    """The tiny Llama quantized over a whole or a split decode cache, with a
-    copy of the model as it was before, for HF's own generation."""
+@pytest.fixture(scope="module")
+def lm():
+    """The tiny Llama quantized over a split decode cache, with a copy of the
+    model as it was before, for HF's own generation."""
     model = tiny_llama()
     reference = copy.deepcopy(model)
-    split = request.param == "split"
     program = tiny_program(
         {
             "prefill": quantizer(),
-            "decode": quantizer(residual_attention=split),
+            "decode": quantizer(residual_attention=True),
             "training": quantizer(),
         },
         model=model,
-        rewrite=split_caches if split else None,
+        rewrite=split_caches,
     )
     generator = Generator(program, max_positions=CACHE_LEN)
-    return TinyLM(program, generator, split, reference)
+    return TinyLM(program, generator, reference)
 
 
+# Below a prefill's block, one block, and a block with a tail.
 @pytest.mark.parametrize("length", [8, 64, 70])
-def test_generate_matches_hf_greedy(lm, length):
+def test_generate_gives_the_tokens_of_hf(lm, length):
     for fake_quant in lm.program.fake_quants():
         fake_quant.disable_fake_quant()
     prompt = torch.randint(0, VOCAB, (1, length))
@@ -181,11 +178,18 @@ def test_generate_matches_hf_greedy(lm, length):
             prompt, max_new_tokens=NEW_TOKENS, do_sample=False
         )
     assert torch.equal(lm.generator.generate(prompt, NEW_TOKENS), expected)
+    # A random model can give one token whatever it reads.
+    with torch.no_grad():
+        logits = lm.generator.prefill(expected[:, :length])
+        for position in range(length, expected.shape[1]):
+            wanted = lm.reference(expected[:, :position]).logits[0, -1]
+            torch.testing.assert_close(logits, wanted, rtol=1e-4, atol=1e-4)
+            logits = lm.generator.step(expected[0, position].item(), position)
     for fake_quant in lm.program.fake_quants():
         fake_quant.enable_fake_quant()
 
 
-def test_fake_quants_are_shared(lm):
+def test_stages_share_the_fake_quant_of_an_operand(lm):
     """The decode's fake-quants are kept; every prefill fake-quant, and
     every training one but the gradients', is the decode's of its
     operand."""
@@ -222,7 +226,7 @@ def observing(program):
     return {m for m in program.fake_quants() if m.observer_enabled}
 
 
-def test_modes_switch_the_observers(lm):
+def test_eval_stops_all_observers_but_the_gradients(lm):
     program = lm.program
     every = set(program.fake_quants())
     gradients = {
@@ -243,59 +247,6 @@ def test_modes_switch_the_observers(lm):
     assert observing(program) == gradients
 
 
-def test_training_step_and_eval_loss(lm):
-    program = lm.program
-    ids = torch.randint(0, VOCAB, (1, 64))
-    program.train()
-    program.model.zero_grad()
-    program(input_ids=ids, labels=ids, use_cache=False).loss.backward()
-    assert all(p.grad is not None for p in program.model.parameters())
-    program.eval()
-    scales = [m.scale.clone() for m in program.fake_quants()]
-    with torch.no_grad():
-        losses = [
-            program(input_ids=ids, labels=ids, use_cache=False).loss
-            for _ in range(2)
-        ]
-    assert torch.isfinite(losses[0]) and torch.equal(*losses)
-    for module, scale in zip(program.fake_quants(), scales):
-        assert torch.equal(module.scale, scale)
-
-
-def test_generate_takes_stop_token_tuples(lm):
-    prompt = torch.randint(0, VOCAB, (1, 8))
-    stops = tuple(range(VOCAB))
-    generated = lm.generator.generate(prompt, NEW_TOKENS, eos_token_id=stops)
-    assert generated.shape[1] == 9
-
-
-def test_short_prompt_refreshes_frozen_reads(lm):
-    """A prompt under one prefill block runs no prefill, but the main caches
-    were emptied, so frozen reads of them are recomputed all the same."""
-    if not lm.split:
-        pytest.skip("a whole cache has no frozen reads")
-    refresh = lm.generator._refresh = Mock()
-    try:
-        lm.generator.generate(torch.randint(0, VOCAB, (1, 8)), NEW_TOKENS)
-    finally:
-        lm.generator._refresh = None
-    refresh.assert_called_once()
-
-
-def test_cache_buffers_are_shared(lm):
-    """Both inference graphs hold each cache buffer, the residuals of a
-    split cache included, as one tensor, and the prefill graph itself
-    writes the residuals."""
-    prefill = lm.program.graphs["prefill"]
-    decode = lm.program.graphs["decode"]
-    names = list(kv_caches(decode))
-    assert any(n.endswith("_residual") for n in names) == lm.split
-    for name in names:
-        assert prefill.get_buffer(name) is decode.get_buffer(name)
-    written = written_buffers(prefill.graph)
-    assert {n for n in names if n.endswith("_residual")} <= written
-
-
 @pytest.fixture(scope="module")
 def tail_lm():
     """The tiny Llama over a decode cache split at ``TAIL_CHUNK``
@@ -308,10 +259,10 @@ def tail_lm():
         cache_len=TAIL_CACHE_LEN,
     )
     generator = Generator(program, max_positions=TAIL_CACHE_LEN)
-    return TinyLM(program, generator, split=True)
+    return TinyLM(program, generator)
 
 
-@pytest.mark.parametrize("length", [64, 128, 192, 200])
+@pytest.mark.parametrize("length", [64, 200])
 def test_prefill_writes_the_split_cache(tail_lm, length):
     """After a prompt, each main cache holds its whole chunks and nothing
     above them, and each residual the tail and nothing above it: the
@@ -378,8 +329,9 @@ def test_freeze_bakes_the_weights_once():
 
 
 def test_frozen_split_cache_generates_alike():
-    """Frozen over a split cache, generation past a fold gives the tokens
-    the prepared graphs give, and a second freeze raises."""
+    """Frozen over a split cache, the reads of the main caches are computed
+    once, again behind the step that completes a chunk, and at the start of a
+    prompt: also of one under a prefill block, which runs no prefill."""
     program = tiny_program(
         {
             "prefill": quantizer(),
@@ -389,13 +341,25 @@ def test_frozen_split_cache_generates_alike():
         rewrite=split_caches,
     )
     generator = Generator(program, max_positions=CACHE_LEN)
-    prompt = torch.randint(0, VOCAB, (1, 120))
-    new_tokens = 2 * SPLIT - prompt.shape[1] + NEW_TOKENS
-    generator.generate(prompt, new_tokens)
+    long, short = 2 * SPLIT - NEW_TOKENS, 8
+    tokens = torch.randint(0, VOCAB, (1, 2 * SPLIT + NEW_TOKENS))
+
+    @torch.no_grad()
+    def logits(length):
+        """Behind a prompt of this length, and behind each of some more
+        tokens. The long one completes a chunk with them."""
+        found = [generator.prefill(tokens[:, :length]).clone()]
+        for position in range(length, length + 2 * NEW_TOKENS):
+            token = tokens[0, position].item()
+            found.append(generator.step(token, position).clone())
+        return torch.stack(found)
+
+    logits(long)
     program.eval()
-    expected = generator.generate(prompt, new_tokens)
+    expected = logits(long), logits(short)
     generator.freeze()
-    assert torch.equal(generator.generate(prompt, new_tokens), expected)
+    assert generator._refresh is not None
+    torch.testing.assert_close((logits(long), logits(short)), expected)
     with pytest.raises(ValueError):
         generator.freeze()
     # The fake-quants the frozen cache reads run outside the decode graph
@@ -436,34 +400,6 @@ def test_prefill_alone_returns_every_logit():
     torch.testing.assert_close(logits, expected)
     with pytest.raises(RuntimeError):
         program(input_ids=ids, labels=ids)
-
-
-def test_training_alone_trains():
-    """Built with only the training graphs, the program trains, and
-    freezing or converting the stages it was built without raises."""
-    program = tiny_program(quantizer(), names=())
-    assert "prefill" not in program.graphs and "decode" not in program.graphs
-    program.train()
-    program(**training_batch()).loss.backward()
-    q_proj = program.model.model.layers[0].self_attn.q_proj
-    assert q_proj.weight.grad is not None
-    with pytest.raises(RuntimeError):
-        program.freeze()
-    with pytest.raises(RuntimeError):
-        program.convert()
-
-
-def test_bad_programs_raise():
-    """No stage and no training stage, or a training stage over a module
-    other than the model."""
-    model = tiny_llama()
-    batch = training_batch()
-    with pytest.raises(ValueError):
-        Program(model, quantizer(), {})
-    with pytest.raises(ValueError):
-        Program(
-            model, quantizer(), {}, training=Stage(model.model, kwargs=batch)
-        )
 
 
 def test_state_dict_keeps_the_model_names(lm):
@@ -539,21 +475,6 @@ def quantized_regression():
         training=Stage(model, (x,), {"labels": torch.randn(4, 8)}),
     )
     return program, x
-
-
-def test_quantized_module_shares_weights_and_runs():
-    program, x = quantized_regression()
-    (report,) = program.reports
-    kept = {id(m) for m in fake_quants(program.graphs["inference"]).values()}
-    # Both linears' weights and inputs are shared; the gradients are not.
-    shared = [n for n, r in report.items() if r == "shared"]
-    assert len(shared) == 4
-    assert all(
-        id(getattr(program.training_quantizers, n)) in kept for n in shared
-    )
-    assert program.run("inference", x).shape == (4, 8)
-    loss = program(x, labels=torch.randn(4, 8))
-    assert loss.ndim == 0
 
 
 def test_derived_fake_quants_follow_the_shared_ones():

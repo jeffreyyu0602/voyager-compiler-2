@@ -1,0 +1,128 @@
+"""What one copy of the DMA does, and what it costs
+(``backend/voyager/planner/RULES.md``, sections 3 and 7)."""
+
+import torch
+import torch.nn.functional as F
+from fusion_record import assert_pattern, host_copies
+from helpers import Linears, bf16, compile_model, positive
+
+ROWS, WIDTH = 64, 256
+
+
+def test_an_input_read_in_two_orders_is_loaded_twice(tmp_path):
+    def f(x):
+        return F.relu(x) + x.t()
+
+    inputs = (bf16(WIDTH, WIDTH),)
+    run = compile_model(f, inputs, tmp_path, "BF16", priced=False)
+    assert_pattern(run, no_host_copy=True)
+    assert run.dram_bytes == 3 * WIDTH * WIDTH * 2
+
+
+def test_a_stored_value_that_is_repeated_is_repeated_by_its_load(tmp_path):
+    """``exp`` of each head once would do, but no store repeats it."""
+
+    def f(x):
+        heads = x.unsqueeze(2).expand(4, 8, 2, 64)
+        return torch.exp(heads.reshape(4, 16, 64))
+
+    run = compile_model(f, (positive(4, 8, 64),), tmp_path)
+    assert len(run.kernels) == 1
+    (line,) = run.lines("aten.exp")
+    assert "tensor<4x8x2x64xbf16>" in line
+
+
+def test_a_repeat_stands_behind_the_op_it_repeats(tmp_path):
+    """Ahead of it ``silu`` would compute each element of the heads twelve
+    times, and the two ops would be cheaper apart."""
+
+    def f(x, scales):
+        rows = F.silu(x).permute(0, 2, 1)[:, :, 256:512]
+        heads = rows.reshape(1, 128, 2, 1, 128).expand(1, 128, 2, 12, 128)
+        return heads.reshape(1, 128, 24, 128) * scales
+
+    inputs = positive(1, 768, 128), positive(1, 128, 24, 1)
+    run = compile_model(f, inputs, tmp_path)
+    assert len(run.kernels) == 1
+    (silu,) = run.lines("aten.silu", run.nest)
+    assert "x12x" not in silu.split(" : ")[1]
+
+
+def test_a_padded_element_is_a_tile(tmp_path):
+    """One element is a number of the instruction, but not with zeros around it.
+    A number has no rows: a pass that repeats it repeats the row beside it."""
+
+    def f(x, y):
+        repeated = y.repeat_interleave(64, 1).repeat_interleave(2, 0)
+        return x + F.pad(y, (0, 63)), repeated * x[:1]
+
+    run = compile_model(f, (positive(16, 64), positive(1, 1)), tmp_path)
+    assert run.ops == [["add", "mul"]]
+    assert not host_copies(run)
+
+
+# Cats
+
+
+def test_a_pass_writes_no_cut_vector_into_a_cat(tmp_path):
+    """The halves of a rotary on 64 elements are half a vector each."""
+
+    def rotary(linears, x, cos, sin):
+        turned = torch.cat((-x[..., 32:], x[..., :32]), dim=-1)
+        return linears[0](x * cos + turned * sin)
+
+    inputs = tuple(bf16(ROWS, 64) for _ in range(3))
+    model = Linears(rotary, [(64, 64)])
+    run = compile_model(model, inputs, tmp_path, "MXNF4", priced=False)
+    refused = "legal passes", "a pass writes a piece of a cat"
+    assert_pattern(run, merged=None, refused=refused)
+
+
+def test_one_value_in_two_places_of_a_cat_is_written_to_both(tmp_path):
+    def f(x, weight):
+        twice = torch.relu(x).repeat_interleave(2, 0)
+        return torch.cat([twice, twice], 1) @ weight
+
+    run = compile_model(f, (positive(2, 16, 128), positive(128, 144)), tmp_path)
+    assert run.ops == [["relu", "matmul"]]
+
+
+def test_a_tile_whose_rows_lie_apart_in_a_cat_keeps_its_shape(tmp_path):
+    """A copy brings one box: a tile is stored in another shape than it has
+    only where its rows follow each other."""
+
+    def f(x):
+        scores = (x @ x.transpose(-1, -2)).reshape(6, 4, 32)
+        return torch.cat([scores, scores], 1)
+
+    compile_model(f, (positive(3, 16, 64) / 8,), tmp_path, "BF16")
+
+
+# What short pieces cost
+
+
+def test_a_load_takes_a_cycle_for_each_short_piece(tmp_path):
+    """The DMA asks for every second element alone, one a cycle. How much
+    longer that takes depends on the DRAM, so the prediction leaves it out."""
+    pieces = 16384
+
+    def f(x):
+        return torch.exp(x[1::2])
+
+    run = compile_model(f, (positive(2 * pieces),), tmp_path)
+    (kernel,) = run.kernels
+    assert pieces <= round(1e6 * kernel["pred_ms"]) < 1.2 * pieces
+
+
+def test_a_slice_out_of_a_stack_takes_a_cycle_for_each_element(tmp_path):
+    """``y`` is every second element of the stack and stored nowhere else."""
+    rows = slice(166, 441)
+
+    def f(x, u):
+        y = torch.exp(x)
+        stack = torch.stack([x, y], -1).flatten(-2)
+        return y.reshape(-1, 96)[rows] * u, stack
+
+    run = compile_model(f, (positive(64, 8, 96), positive(1, 96)), tmp_path)
+    (product,) = [one for one in run.kernels if one["ops"] == ["mul"]]
+    assert product["pred_ms"] * 1e6 > (rows.stop - rows.start) * 96

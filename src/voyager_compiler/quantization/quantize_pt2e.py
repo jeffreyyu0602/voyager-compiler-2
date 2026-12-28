@@ -1947,36 +1947,44 @@ def _written_buffer(node: Node) -> Optional[str]:
     return None
 
 
-def _fold_writes(model: GraphModule) -> List[Node]:
-    """The writes of ``model`` that fold one buffer into another: a write
-    to a buffer whose value is a ``where`` taking, where its predicate
-    holds, the value another buffer's write just wrote, as a split KV
-    cache's main half takes its residual's chunk (``split_kv_cache``)."""
-    folds = []
-    for node in model.graph.nodes:
-        target = _written_buffer(node)
-        value = node.args[-1] if target is not None else None
+def _fold_writes(model: GraphModule) -> Dict[Node, Node]:
+    """The writes of ``model`` that fold one buffer into another, each with
+    the predicate it folds under: a write to a buffer of its own contents
+    with an ``index_put`` of a ``where`` that takes, where its predicate
+    holds, the value another buffer is given, as a split KV cache's main
+    half takes its residual's chunk (``split_kv_cache``)."""
+    writes = {node: _written_buffer(node) for node in model.graph.nodes}
+    given = {
+        node.args[-1]: target
+        for node, target in writes.items()
+        if target is not None and isinstance(node.args[-1], Node)
+    }
+    folds = {}
+    for node, target in writes.items():
+        contents = node.args[-1] if target is not None else None
         if (
-            isinstance(value, Node)
-            and value.target is torch.ops.aten.where.self
-            and isinstance(value.args[1], Node)
-            and _written_buffer(value.args[1]) not in (None, target)
+            not isinstance(contents, Node)
+            or contents.target is not torch.ops.aten.index_put.default
         ):
-            folds.append(node)
+            continue
+        chunk = contents.args[2]
+        if (
+            chunk.target is torch.ops.aten.where.self
+            and given.get(chunk.args[1], target) != target
+        ):
+            folds[node] = chunk.args[0]
     return folds
 
 
-def _record_folds(model: GraphModule, folds: List[Node]) -> torch.Tensor:
+def _record_folds(model: GraphModule, predicates: List[Node]) -> torch.Tensor:
     """Make ``model`` record, in a 0-d bool buffer it writes every call,
-    whether a predicate of ``folds`` held; returns the buffer."""
+    whether one of ``predicates`` held; returns the buffer."""
     graph = model.graph
-    device = folds[0].args[-1].args[0].meta["val"].device
+    device = predicates[0].meta["val"].device
     with graph.inserting_before(graph.output_node()):
         each = [
-            graph.call_function(
-                torch.ops.aten.any.default, (node.args[-1].args[0],)
-            )
-            for node in folds
+            graph.call_function(torch.ops.aten.any.default, (predicate,))
+            for predicate in predicates
         ]
         stacked = graph.call_function(torch.ops.aten.stack.default, (each,))
         holds = graph.call_function(torch.ops.aten.any.default, (stacked,))
@@ -2023,7 +2031,7 @@ def freeze_cache_reads(
         return None
     graph = model.graph
     caches = {_written_buffer(node) for node in folds}
-    folded = _record_folds(model, folds)
+    folded = _record_folds(model, list(folds.values()))
     written = {
         _written_buffer(node)
         for node in graph.nodes
