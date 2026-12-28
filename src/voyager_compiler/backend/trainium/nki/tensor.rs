@@ -16,7 +16,7 @@ use std::collections::HashMap;
 /// each.
 pub fn part(tile: &Tile, rows: i64, dims: &[Dim], first: i64) -> String {
     let pattern = [&[(tile.width(), rows)], dims].concat();
-    ap(&tile.name, &pattern, &first.into())
+    ap(&tile.name, &pattern, &(tile.first + first).into())
 }
 
 /// A matmul that adds to what its tile holds, but for the first one.
@@ -50,7 +50,7 @@ impl Kernel<'_> {
         let (rows, columns) = (*rows, *columns);
         let bits = match self.dtype_of(out)? {
             "nl.float32" => 32,
-            "nl.bfloat16" | "nl.uint8" => 16,
+            "nl.bfloat16" | "nl.float16" | "nl.uint8" => 16,
             "nl.float8_e4m3" => 8,
             other => return fail(format!("a swap of {other}")),
         };
@@ -359,19 +359,22 @@ impl Kernel<'_> {
             "nisa.activation(dst={factor}, op=nl.rsqrt, data={factor}, scale=-1.0, bias={eps})"
         ));
         let (into, data) = (call.into.text(0, None)?, data.text(0, None)?);
-        let [weight, shift] = weights else {
+        if let Some(weight) = weights.first() {
+            let weight = weight.text(0, None)?;
+            self.line(format!(
+                "nisa.tensor_scalar(dst={factor}, data={weight}, op0=nl.multiply, \
+                 operand0={factor}, engine=nisa.vector_engine)"
+            ));
+        }
+        let Some(shift) = weights.get(1) else {
             self.line(format!(
                 "nisa.tensor_scalar(dst={into}, data={data}, op0=nl.subtract, \
                  operand0={mean}, op1=nl.multiply, operand1={factor})"
             ));
             return Ok(());
         };
-        // One scale, and one shift: what the mean comes to, less the bias.
-        let (weight, bias) = (weight.text(0, None)?, shift.text(0, None)?);
-        self.line(format!(
-            "nisa.tensor_scalar(dst={factor}, data={weight}, op0=nl.multiply, \
-             operand0={factor}, engine=nisa.vector_engine)"
-        ));
+        // One shift: what the mean comes to, less the bias.
+        let bias = shift.text(0, None)?;
         self.line(format!(
             "nisa.scalar_tensor_tensor(dst={mean}, data={factor}, op0=nl.multiply, \
              operand0={mean}, op1=nl.subtract, operand1={bias})"
@@ -410,8 +413,10 @@ impl Kernel<'_> {
                         return fail("groups without a norm");
                     };
                     let count: i64 = norm.arg("num_groups")?;
-                    let channels = module.shape(norm.results[0])[1];
-                    let size = channels / count;
+                    let sizes = module.shape(norm.results[0]);
+                    let size = sizes[1] / count;
+                    // The images of a batch lie one below another.
+                    let channels = sizes[0] * sizes[1];
                     self.set_groups(&own, channels, size, 1. / size as f64);
                 }
                 _ => {}

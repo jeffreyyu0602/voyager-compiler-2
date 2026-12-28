@@ -70,11 +70,6 @@ alpamayo = [
     "colorlog==6.12.0",
     "hydra-core==1.3.8",
 ]
-# Octo's PyTorch port (scripts/models/vla), which imports jax and flax.  Its
-# setup.py names only the top-level package: install it editable,
-#   pip install --no-deps -e "git+https://github.com/emb-ai/octo-pytorch@5ee3e87f1b16e281015aee8fd9074f11bd0d2f1e#egg=octo"
-# and flax with --no-deps: its dependencies take an fsspec datasets refuses.
-octo = ["jax[cpu]==0.12.1", "flax==0.12.12"]
 
 [[tool.setuptools-rust.ext-modules]]
 target = "voyager_compiler._native"

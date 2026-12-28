@@ -12,8 +12,8 @@ values.  An op that becomes a single op keeps its node, with its name and
 metadata; the ops before it in its decomposition are inserted ahead of it.
 An op that writes in place is left as it is.  A torch prim is outside the op
 set too: the two a graph meets lower by the table
-(``lowering_decompositions``), and an op whose decomposition holds any other
-has no lowering.  Every other node -- quantized ops, ``operator`` calls,
+(``lowering_decompositions``).  An op that neither table lowers stays whole, and
+the CPU runs it.  Every other node -- quantized ops, ``operator`` calls,
 control flow -- is kept.
 
 ``restate_as_strided`` does for a model's ``as_strided`` what the lowering
@@ -21,13 +21,15 @@ does for its ``view``: it becomes the views that read the same elements on
 any layout, or is refused when none do.
 """
 
+import operator
+
 import torch
 from torch._decomp import decomposition_table as reference_decompositions
+from torch._ops import OpOverload
 from torch.fx import GraphModule
 
 from voyager_compiler.codegen.aten_classifier import is_voyager_op
 from voyager_compiler.export_utils import (
-    DECOMPOSED_FROM_META,
     decompose_node,
     lowering_decompositions,
 )
@@ -48,9 +50,6 @@ def lower_to_core_aten(model: GraphModule, split=frozenset()) -> None:
             (``ShapeProp``); rewritten in place.
         split: The ops of ``OPTIONAL_OPS`` to decompose too: those the backend
             does not want whole.
-
-    Raises:
-        ValueError: An op has no decomposition into Voyager's op set.
     """
     _lower(model, split, lowering_decompositions(split))
 
@@ -82,6 +81,19 @@ def _lower(model: GraphModule, split, table: dict) -> None:
             subgraph = fetch_attr(model, operand.target)
             if isinstance(subgraph, GraphModule):
                 _lower(subgraph, split, table)
+
+    def is_known(target) -> bool:
+        """Whether an op may stand in the graph, or a later round lowers
+        it: no torch prim, and no function that is no op."""
+        return target is operator.getitem or (
+            isinstance(target, OpOverload)
+            and (
+                is_voyager_op(target)
+                or target in table
+                or target in reference_decompositions
+            )
+        )
+
     # A decomposition may itself hold an op outside the op set, which the
     # next round lowers; a round that lowers nothing ends the loop.
     pending = _outside_op_set(graph, split)
@@ -93,7 +105,7 @@ def _lower(model: GraphModule, split, table: dict) -> None:
             )
             if by_reference:
                 table[target] = reference_decompositions[target]
-            decompose_node(model, node, table)
+            decompose_node(model, node, table, is_known)
         left = _outside_op_set(graph, split)
         if {n.target for n in left} >= {n.target for n in pending}:
             break
@@ -103,16 +115,6 @@ def _lower(model: GraphModule, split, table: dict) -> None:
     # not have: every one becomes the ``reshape`` of the same values.
     for node in graph.find_nodes(op="call_function", target=_VIEW):
         node.target = _RESHAPE
-    for node in graph.nodes:
-        if node.op == "call_function" and not is_voyager_op(node.target):
-            origin = ""
-            if DECOMPOSED_FROM_META in node.meta:
-                target, name = node.meta[DECOMPOSED_FROM_META]
-                origin = f" (from {target} in node {name})"
-            raise ValueError(
-                f"transform: {node.target}{origin} is not in Voyager's op "
-                "set (core ATen + kept ops)"
-            )
     graph.lint()
     model.recompile()
 

@@ -1,5 +1,5 @@
 //! Cats: their pieces are stored to their places in a result, or land in one buffer
-//! (`RULES.md`, section 2).
+//! (`planner/README.md`, section 2).
 use super::{Given, Walk, ONE_VALUE};
 use crate::backend::trainium::planner::layouts::Reading;
 use crate::codegen::ir::module::OpId;
@@ -50,7 +50,7 @@ impl<'a> Walk<'a> {
                 let mut open = self.draft.open_pass(piece.value);
                 let sizes = self.draft.sizes(&piece.dims);
                 let row = self.last_dims(&sizes);
-                open.last = self.read(&mut open, piece, &sizes, row)?;
+                open.last = self.read(&mut open, step.op, piece, &sizes, row)?;
                 if self.readings.reads.last().is_some_and(Reading::is_value) {
                     return Err(Refusal::unbuilt(ONE_VALUE));
                 }

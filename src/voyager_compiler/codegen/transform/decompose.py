@@ -95,6 +95,7 @@ def _decompose_graph(model: GraphModule, decompositions, unsupported):
             propagate_shape(made, model)
             return made
 
+        _narrow_operands(node, emit)
         result = rule(node, emit)
         if result is None:
             continue
@@ -107,6 +108,31 @@ def _decompose_graph(model: GraphModule, decompositions, unsupported):
         graph.erase_node(node)
     graph.lint()
     model.recompile()
+
+
+def _narrow_operands(node: Node, emit) -> None:
+    """Have ``node`` read what is wider than its input through a cast, if its
+    result has the input's dtype.
+
+    PyTorch takes a norm's float32 weights beside a 16-bit input and gives 16
+    bits; the chain of its steps would give float32."""
+    value = node.value
+    result = value[0] if isinstance(value, (tuple, list)) else value
+    source = getattr(node.args[0], "value", None)
+    if getattr(source, "dtype", None) != result.dtype:
+        return
+    for operand in node.all_input_nodes:
+        held = operand.value
+        if (
+            isinstance(held, torch.Tensor)
+            and held.is_floating_point()
+            and held.ndim
+            and torch.promote_types(held.dtype, result.dtype) != result.dtype
+        ):
+            cast = emit(
+                torch.ops.aten._to_copy.default, operand, dtype=result.dtype
+            )
+            node.replace_input_with(operand, cast)
 
 
 def _reads_floating_point(node: Node) -> bool:

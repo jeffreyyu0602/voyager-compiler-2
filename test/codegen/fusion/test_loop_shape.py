@@ -1,4 +1,4 @@
-"""The one loop that all ops of a kernel follow (``codegen/fusion/RULES.md``,
+"""The one loop that all ops of a kernel follow (``codegen/fusion/README.md``,
 section 7)."""
 
 import torch

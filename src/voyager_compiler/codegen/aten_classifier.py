@@ -379,6 +379,17 @@ def accepted_ops() -> frozenset:
     return _OP_SET | _SCALAR_WHERE | scalars | _quantized(names)
 
 
+def is_unmapped_op(target) -> bool:
+    """Whether ``target`` is an op of PyTorch or of a model's library that no
+    backend knows, which the CPU runs."""
+    return (
+        isinstance(target, OpOverload)
+        and target.namespace != "quantized_ops"
+        and not is_registered_op(target)
+        and target not in accepted_ops()
+    )
+
+
 def is_registered_op(target) -> bool:
     """Whether ``target`` is a compute op of a backend's own library."""
     return target in _REGISTERED_COMPUTE_OPS

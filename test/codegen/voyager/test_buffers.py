@@ -1,5 +1,5 @@
 """Slots, room and counters, and the time of a kernel on the RTL
-(``backend/voyager/planner/RULES.md``, sections 6 and 7)."""
+(``backend/voyager/planner/README.md``, sections 6 and 7)."""
 
 import pytest
 import torch
@@ -92,6 +92,24 @@ def test_a_kernel_has_31_counters(tmp_path):
     inputs = tuple(bf16(64, 256) for _ in range(32))
     run = compile_model(f, inputs, tmp_path, "BF16", priced=False)
     assert_pattern(run, merged=None, refused=("legal passes", "counters"))
+
+
+def test_a_new_state_waits_for_the_load_of_the_old_one(tmp_path):
+    """The new state is stored where a part of the old one is loaded from, and
+    is not computed from it: only a wait of its own keeps their order."""
+
+    def f(state, x):
+        new = torch.relu(x)
+        out = torch.sigmoid(state[:, :128]) + new[:, :128]
+        state.copy_(new)
+        return out
+
+    inputs = positive(64, 256), positive(64, 256)
+    run = compile_model(f, inputs, tmp_path, "BF16", priced=False)
+    assert len(run.kernels) == 1
+    text = (run.folder / "synchronized.txt").read_text()
+    ahead, _ = text.split("voyager.async_store(%relu_tile, %inputs_0,")
+    assert "voyager.async_wait(%inputs_0_tile_loaded, 1)" in ahead
 
 
 # Time

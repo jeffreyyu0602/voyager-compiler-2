@@ -119,8 +119,9 @@ def _trainium_extra(command):
     return shlex.join(flag for flag in flags if flag not in _VOYAGER_SWITCHES)
 
 
-# The 25 inference networks of the Voyager CI.
+# The inference networks of the Voyager CI.
 NETWORKS = (
+    "alpamayo",
     "bert",
     "convnextv2-large",
     "deepseek-r1",
@@ -129,19 +130,25 @@ NETWORKS = (
     "gemma-4-e4b",
     "glm-5",
     "gpt-oss-20b",
+    "gr00t-n1.7",
     "lfm3-1.7b",
     "llama",
     "llama_sdpa",
     "mobilebert_encoder",
     "mobilenet_v2",
     "modernbert-large",
+    "molmoact2",
     "nanowhale-100m",
     "nemotron-3-nano-4b",
     "nemotron-asr-0.6b",
+    "openvla-7b",
+    "pi0",
+    "pi0.5",
     "qwen3.5-9b",
     "resnet18",
     "resnet50",
     "rwkv7-g1l",
+    "sam3",
     "sdxl-base-1.0",
     "smolvla",
     "vit",

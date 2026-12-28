@@ -1,5 +1,5 @@
 //! The passes of a matrix op: one, or a round for each step of its reduction
-//! (`RULES.md`, sections 1 and 5).
+//! (`planner/README.md`, sections 1 and 5).
 use super::{Open, Rounds, Walk};
 use crate::backend::voyager::planner::matrix::Matrix;
 use crate::backend::voyager::planner::units::{self, Trip};

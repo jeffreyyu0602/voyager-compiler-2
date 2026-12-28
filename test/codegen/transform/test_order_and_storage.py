@@ -78,11 +78,19 @@ def ops_of(lowered):
     return count
 
 
-def check(make, inputs, folder, monkeypatch, scheme="BF16", has_long_runs=True):
+def check(
+    make,
+    inputs,
+    folder,
+    monkeypatch,
+    scheme="BF16",
+    has_long_runs=True,
+    on_cpu=(),
+):
     """Compiles ``make()``, lowered with and without the pass that orders the
     elements: both give the same, up to the rounding of sums. With
     ``has_long_runs`` some copy takes elements that lie apart without the pass,
-    and none with it.
+    and none with it. ``on_cpu`` is as ``compile_program`` takes it.
 
     Returns:
         How many of each op the program has without the pass and with it.
@@ -102,8 +110,9 @@ def check(make, inputs, folder, monkeypatch, scheme="BF16", has_long_runs=True):
         error = (old.float() - new.float()).norm() / old.float().norm()
         assert error < ROUNDING, f"the order changes a value: {error}"
     counts = ops_of(plain), ops_of(ordered)
+    options = dict(priced=False, on_cpu=on_cpu)
     before, after = (
-        lone_elements(compile_program(own, {STAGE: to}, priced=False)[STAGE])
+        lone_elements(compile_program(own, {STAGE: to}, **options)[STAGE])
         for own, to in ((plain, folder / "before"), (ordered, folder / "after"))
     )
     if has_long_runs:
@@ -234,7 +243,8 @@ def test_the_gate_and_up_of_experts_are_stored_apart(tmp_path, monkeypatch):
     picked = torch.arange(experts).repeat_interleave(rows // experts)
     ends = torch.arange(1, experts + 1, dtype=torch.int32) * (rows // experts)
     inputs = bf16(rows, FEATURES), picked, ends
-    check(make, inputs, tmp_path, monkeypatch)
+    on_cpu = ["grouped_mm_fallback"]
+    check(make, inputs, tmp_path, monkeypatch, on_cpu=on_cpu)
 
 
 def test_a_stack_that_a_linear_reads_becomes_a_cat(tmp_path, monkeypatch):
@@ -307,6 +317,64 @@ def test_a_table_joined_along_its_rows_is_not_cut(tmp_path, monkeypatch):
 # Scales and angles
 
 
+def test_one_tensor_at_two_places_has_the_scales_of_each(tmp_path):
+    """A GEMM reads the blocks of its first operand along the rows, and those
+    of its second along the columns. A state is one tensor like any other."""
+
+    class Attends(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("state", bf16(1, 2, WIDTH, FEATURES))
+            self.linear = linear(FEATURES, FEATURES)
+
+        def forward(self, x):
+            y = F.scaled_dot_product_attention(x, x, x)
+            return self.linear(self.state) @ y.transpose(-1, -2)
+
+    inputs = (bf16(1, 2, WIDTH, FEATURES),)
+    run = compile_model(Attends(), inputs, tmp_path, "MXINT8")
+    # Of 128 rows and 64 columns, in blocks of 16.
+    assert "2x128x4xfp8_e8m0" in run.fused and "2x8x64xfp8_e8m0" in run.fused
+
+
+class AttendsCaches(torch.nn.Module):
+    """Writes its tokens into two caches and attends all that they hold."""
+
+    def __init__(self):
+        super().__init__()
+        shape = 1, HEADS, 3 * ROWS, WIDTH // HEADS
+        self.register_buffer("keys", torch.zeros(shape, dtype=BF16))
+        self.register_buffer("values", torch.zeros(shape, dtype=BF16))
+        self.linear = linear(WIDTH, WIDTH)
+
+    def forward(self, x, at):
+        y = heads(self.linear(x), HEADS)
+        self.keys.index_copy_(2, at, y)
+        self.values.index_copy_(2, at, y * 2)
+        seen = torch.arange(3 * ROWS) <= at[:, None]
+        return F.scaled_dot_product_attention(y, self.keys, self.values, seen)
+
+
+def test_a_cache_that_two_stages_attend_stays_in_bf16(tmp_path):
+    """Each stage quantizes what it attends with scales of its own, so neither
+    can read what the other quantized."""
+    model = AttendsCaches().to(BF16).eval()
+    stages = {
+        "prefill": Stage(model, (bf16(1, ROWS, WIDTH), torch.arange(ROWS))),
+        "decode": Stage(model, (bf16(1, 1, WIDTH), torch.tensor([ROWS]))),
+    }
+    config = accelerator("MXINT8")
+    quantizer = quantizer_for("MXINT8", config)
+    own = Program(model, quantizer, stages, config=config)
+    with torch.no_grad():
+        calls = [(name, stage.args, {}) for name, stage in stages.items()]
+        own.calibrate([calls] * 2)
+        own.convert()
+        transform_and_compare(own, keep_fp32=False)
+    compile_program(own, {stage: tmp_path / stage for stage in stages})
+    assert own.state()["keys"].dtype == own.state()["values"].dtype == BF16
+
+
 def test_a_weights_block_scales_are_stored_by_block(tmp_path):
     """``[blocks, features]``, once for prefill and decode. The tile of a decode
     has few blocks of many features, and loads long runs of them."""
@@ -368,3 +436,24 @@ def test_sines_of_a_float32_angle_meet_16_bit_values(tmp_path):
         rotary, (bf16(32, FEATURES), positions, frequencies), tmp_path
     )
     assert run.ops == [["mul_1", "mul_2", "sub"]]
+
+
+def test_a_norm_beside_float32_weights_has_the_dtype_of_its_input(tmp_path):
+    """As a model has them under autocast. The norm is written as single ops,
+    of which none may turn to float32: no unit takes that beside bf16."""
+    scale, shift = torch.rand(2, FEATURES)
+
+    def f(x):
+        return F.relu(F.group_norm(x, 4, scale, shift))
+
+    run = compile_model(f, (bf16(1, FEATURES, 16, 16),), tmp_path, "BF16")
+    assert run.ops == [
+        ["mean_dim", "sub_tensor", "mul_tensor", "mean_dim_1", "add_tensor"],
+        [
+            "sub_tensor",
+            "mul_tensor_1",
+            "mul_tensor_2",
+            "add_tensor_1",
+            "relu",
+        ],
+    ]

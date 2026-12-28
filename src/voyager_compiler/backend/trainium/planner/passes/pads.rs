@@ -1,5 +1,5 @@
 //! Pads of what the kernel computes: the pass ahead writes into the padded tile, whose border is
-//! set once (`RULES.md`, section 4).
+//! set once (`planner/README.md`, section 4).
 use super::{Given, Walk};
 use crate::backend::trainium::planner::layouts::Reading;
 use crate::codegen::ir::module::ValueId;

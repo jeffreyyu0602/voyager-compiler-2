@@ -1,5 +1,5 @@
 //! The planner: takes one kernel and gives its best plan, or the reasons why it has none.
-//! Its rules are in `RULES.md`.
+//! Its rules are in `planner/README.md`.
 //!
 //! | Module | Step |
 //! |---|---|

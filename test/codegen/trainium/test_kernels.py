@@ -1,5 +1,5 @@
 """What Trainium's planner and the writer of its NKI do otherwise than
-Voyager's (``backend/trainium/planner/RULES.md``, sections 1 to 5).
+Voyager's (``backend/trainium/planner/README.md``, sections 1 to 5).
 
 Each test compiles for a Trn2 core. Each kernel's loop nest has to give what its
 ops give, and its NKI what the nest gives, in the CPU simulator of the Neuron
@@ -7,6 +7,7 @@ SDK. ``TRN_ENV`` names the script that sets up the SDK; without it a test ends
 as skipped once all else is checked."""
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -297,6 +298,36 @@ def test_a_copy_does_not_spread_one_value_over_a_row(tmp_path):
     check_nki(run)
 
 
+def test_each_image_of_a_batch_reads_the_same_weights(tmp_path):
+    """The channels of two images lie one below another in one tile, and the
+    weights of a norm and of a depthwise conv lie there once for each image. One
+    norm has a scale and no shift."""
+
+    def f(x, scale, shift, taps, bias):
+        normed = torch.relu(F.group_norm(x, 4, scale, shift))
+        scaled = F.group_norm(x, 4, scale)
+        return F.conv2d(normed, taps, bias, padding=1, groups=32), scaled
+
+    model = Function(f, (32,), (32,), (32, 1, 3, 3), (32,))
+    run = compiled(model, (bf16(2, 32, 32, 32),), tmp_path)
+    norms = ["group_norm", "relu", "group_norm_1"]
+    assert run.ops == [norms, ["weights_2_1"]]
+    for nth in range(4):
+        assert re.search(rf"%weights_{nth}_tile = .*copies=2", run.nest)
+    check_nki(run)
+
+
+def test_one_element_is_a_tile_where_no_number_fits(tmp_path):
+    """TensorE adds no number to its sums, so the bias of the one channel has a
+    tile."""
+
+    def f(x, weight, bias, factor):
+        return F.conv2d(x * factor, weight, bias)
+
+    model = Function(f, (1, 64, 1, 1), (1,), (1,))
+    check_nki(compiled(model, (bf16(1, 64, 32, 32),), tmp_path))
+
+
 # Loads, stores and swaps
 
 
@@ -395,17 +426,21 @@ def test_one_value_a_row_is_read_in_float32(tmp_path):
 
 
 def test_a_gather_is_a_kernel_of_its_own(tmp_path):
+    """Along another dim than the first the CPU gathers."""
+
     class Embedded(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.table = torch.nn.Embedding(1000, 256)
             self.linear = linear(256, 256, True)
 
-        def forward(self, tokens):
-            return self.linear(self.table(tokens))
+        def forward(self, tokens, rows, columns):
+            x = self.linear(self.table(tokens))
+            return x[0][rows], x[:, columns]
 
-    run = compiled(Embedded(), (torch.arange(128)[None],), tmp_path)
-    assert run.ops == [["embedding"], ["linear"]]
+    positions = torch.arange(128)[None], *torch.randint(128, (2, 40))
+    run = compiled(Embedded(), positions, tmp_path)
+    assert run.ops == [["embedding"], ["linear"], ["index"]]
     check_nki(run)
 
 
@@ -416,6 +451,21 @@ def test_a_gathers_table_can_be_a_part_of_a_tensor(tmp_path):
         return x[2][torch.arange(300) * 7 % 256]
 
     check_nki(compiled(f, (bf16(4, 256, 2048),), tmp_path))
+
+
+def test_a_where_converts_the_side_that_it_takes(tmp_path):
+    """Neither of its two instructions does: a predicated copy between two
+    tiles, and a select beside a number. neuronx-cc refuses such a select, the
+    simulator does not."""
+
+    def f(wide, x):
+        chosen = torch.where(wide > 0.1, wide, x)
+        return chosen.to(BF16), wide.masked_fill(x > 0.1, 2.0).to(BF16)
+
+    run = compiled(f, (torch.randn(64, 96), bf16(64, 96)), tmp_path)
+    (ops,) = run.ops
+    assert "where" in ops and "masked_fill" in ops
+    check_nki(run, IN_SIMULATOR, BY_NEURONX_CC)
 
 
 # Ops along a row
@@ -444,6 +494,19 @@ def test_a_variance_is_never_below_0(tmp_path):
     check_nki(compiled(f, (bf16(1, 96, 16, 16),), tmp_path))
 
 
+def test_a_norm_takes_all_of_its_dims_as_a_row(tmp_path):
+    """Along the last dim alone its values are wrong, without an error. It has
+    the dtype of its input, also beside a float32 weight."""
+    weight = torch.randn(16, 16)
+
+    def f(x):
+        return F.layer_norm(x, (16, 16), weight) * 2
+
+    run = compiled(f, (bf16(2, 8, 16, 16),), tmp_path)
+    assert run.ops == [["lifted_tensor_0_1", "mul"]]
+    check_nki(run)
+
+
 def test_a_topk_of_fewer_than_eight_writes_no_more(tmp_path):
     """``max8`` finds eight."""
 
@@ -454,6 +517,36 @@ def test_a_topk_of_fewer_than_eight_writes_no_more(tmp_path):
 
     run = compiled(f, (bf16(1, 8),), tmp_path)
     assert run.ops == [["topk", "to", "softmax"]]
+    check_nki(run)
+
+
+# Attention
+
+
+def test_a_row_with_no_open_key_stays_finite(tmp_path):
+    """The mask is added ahead of the scale: the lowest number of bf16 would
+    become minus infinity, and the row NaN."""
+    mask = torch.zeros(1, 1, 256, 256, dtype=BF16)
+    mask[..., 200:, :] = torch.finfo(BF16).min
+
+    def f(q, k, v):
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+
+    inputs = tuple(bf16(1, 1, 256, 128) for _ in range(3))
+    check_nki(compiled(f, inputs, tmp_path))
+
+
+def test_an_attention_of_one_query_can_have_a_mask_for_each_window(tmp_path):
+    """The kernel with all ops of an attention has one mask for its tile, so
+    this one is taken apart."""
+
+    def f(q, k, v, mask):
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+
+    windows = [bf16(8, 4, size, 32) for size in (1, 4, 4)]
+    run = compiled(f, (*windows, bf16(8, 1, 1, 4)), tmp_path)
+    scores, softmax, values = run.ops
+    assert "matmul_default" in scores and "softmax_int" in softmax
     check_nki(run)
 
 
@@ -486,4 +579,39 @@ def test_a_slice_of_a_cut_dim_lies_in_one_tile(tmp_path):
             "dequantize_default",
         ]
     ]
+    check_nki(run)
+
+
+@pytest.mark.parametrize("counts_rows", ["tokens", "features"])
+def test_narrow_slices_share_a_bank(tmp_path, counts_rows):
+    """The sums of a cut reduction stay in PSUM. A tile of 1,408 rows is 11
+    slices of 128, more than there are banks, but two of 256 columns fit into
+    one. Else the tile is refused, and smaller ones take longer."""
+    reduction = 2048
+
+    def f(x, weight):
+        y = x @ weight
+        if counts_rows == "tokens":
+            return y + x[..., :256]
+        return y.transpose(-1, -2)
+
+    tokens, features = (1408, 256) if counts_rows == "tokens" else (256, 1408)
+    model = Function(f, (reduction, features))
+    run = compiled(model, (bf16(1, tokens, reduction),), tmp_path)
+    (kernel,) = run.kernels
+    batch, rows, columns, rounds = kernel["grid"]
+    assert (rows, columns) == (1, 1) and rounds > 1
+    check_nki(run, IN_SIMULATOR, BY_NEURONX_CC)
+
+
+def test_an_op_that_fits_no_tile_runs_on_the_cpu(tmp_path, caplog):
+    """A norm over a million values needs them all on one partition."""
+
+    def f(x):
+        return F.layer_norm(x, (256, 64, 64)) * 2
+
+    inputs = (bf16(1, 256, 64, 64),)
+    run = compiled(f, inputs, tmp_path, on_cpu=["layer_norm"])
+    assert run.ops == [["mul"]]
+    assert "layer_norm: no kernel has a plan, so the CPU runs it" in caplog.text
     check_nki(run)

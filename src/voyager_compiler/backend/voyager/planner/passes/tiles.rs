@@ -1,4 +1,4 @@
-//! The buffers that hold a tile each, and how fetches read them (`RULES.md`,
+//! The buffers that hold a tile each, and how fetches read them (`planner/README.md`,
 //! sections 2 and 6).
 use super::{Open, Walk};
 use crate::backend::voyager::hardware::{

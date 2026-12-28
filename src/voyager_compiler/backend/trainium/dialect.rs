@@ -125,8 +125,8 @@ pub const DIALECT: Dialect = Dialect {
         ),
         (
             "trainium.tensor_scalar(Tensor data, Tensor? operand0, Tensor? operand1, *, \
-             str op0, str op1, float number0=0., float number1=0., bool reverse0=False, \
-             bool reverse1=False) -> Tensor",
+             str op0, str op1, ScalarType dtype, float number0=0., float number1=0., \
+             bool reverse0=False, bool reverse1=False) -> Tensor",
             None,
         ),
         (

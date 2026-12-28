@@ -1,6 +1,6 @@
 //! From ops to passes: a walk over the ops of a kernel puts each into the trip
 //! of a pass that is still open, or opens one, and makes a buffer for every
-//! value that goes from pass to pass (`RULES.md`, sections 5 and 6).
+//! value that goes from pass to pass (`planner/README.md`, sections 5 and 6).
 mod copies;
 mod folds;
 mod matrix_ops;

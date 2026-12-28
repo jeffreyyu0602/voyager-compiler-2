@@ -246,19 +246,24 @@ impl Kernel<'_> {
             row,
             copies,
             pitch: columns.unwrap_or(row),
+            first: 0,
         };
         let memory = match typ.space() {
             Some(PSUM) => "nl.psum",
             _ => "nl.sbuf",
         };
-        // The sums of several rounds: a bank for each slice.
-        let banks = match (typ.space(), columns) {
-            (Some(PSUM), Some(_)) => ceil(rows, PARTITIONS) * ceil(row, tile.pitch),
-            _ => slots,
+        // The sums of several rounds: each slice in its place.
+        let (banks, in_one) = match (typ.space(), columns) {
+            (Some(PSUM), Some(_)) => {
+                let slices = ceil(rows, PARTITIONS) * ceil(row, tile.pitch);
+                let in_one = self.hardware.slices_in_bank(slices, tile.pitch);
+                (ceil(slices, in_one), in_one)
+            }
+            _ => (slots, 1),
         };
         let is_banks = banks > slots;
         let shape = match is_banks || typ.space() == Some(PSUM) {
-            true => [tile.partitions(), tile.pitch],
+            true => [tile.partitions(), in_one * tile.pitch],
             false => [tile.partitions(), tile.width()],
         };
         // VectorE gives positions as uint32.

@@ -359,16 +359,36 @@ _DEFAULT_VECTOR_DTYPE = "bfloat16"
 # delayed scaling takes its scales from the calibration calls before, so at
 # least two of them.
 _PROBE_SCHEME_EXTRA = {"FP8": " " + _CALIBRATE}
-# What one end-to-end entry adds, by (model, scheme).  The stem as an im2col
-# GEMM: smolvla's 16x16 patch conv over 3 channels is no whole number of MX
-# blocks (as a GEMM its reduction is 3 x 16 x 16 = 768, twelve blocks of 64),
-# and a 3-channel stem that does not fit whole is not replicated.  smolvla's
-# vision tower as flash attention where the scheme has one: per-tensor FP8
-# has no flash attention, so that entry keeps the eager default.
+# The end-to-end models that act or segment by images and a prompt: robot and
+# driving policies, and SAM 3.
+_VISION_LANGUAGE_MODELS = (
+    "smolvla",
+    "pi0",
+    "pi0.5",
+    "gr00t-n1.7",
+    "molmoact2",
+    "openvla-7b",
+    "alpamayo",
+    "sam3",
+)
+# What each of them adds, by scheme.  The stem as an im2col GEMM: smolvla's
+# 16x16 patch conv over 3 channels is no whole number of MX blocks (as a GEMM
+# its reduction is 3 x 16 x 16 = 768, twelve blocks of 64), and a 3-channel
+# stem that does not fit whole is not replicated.  The vision tower as flash
+# attention where the scheme has one: per-tensor FP8 has no flash attention,
+# so that entry keeps the eager default.
+_VISION_LANGUAGE_EXTRA = {
+    "BF16": " " + _IM2COL + _SDPA,
+    "FP8": " " + _IM2COL,
+    "MXINT8": " " + _IM2COL + _SDPA,
+}
+# What one end-to-end entry adds, by (model, scheme).
 _PROBE_ENTRY_EXTRA = {
-    ("smolvla", "BF16"): " " + _IM2COL + _SDPA,
-    ("smolvla", "FP8"): " " + _IM2COL,
-    ("smolvla", "MXINT8"): " " + _IM2COL + _SDPA,
+    **{
+        (model, scheme): extra
+        for model in _VISION_LANGUAGE_MODELS
+        for scheme, extra in _VISION_LANGUAGE_EXTRA.items()
+    },
     ("convnextv2-large", "BF16"): " " + _IM2COL,
     ("convnextv2-large", "FP8"): " " + _IM2COL,
 }
@@ -390,7 +410,7 @@ _PROBES = (
     ("sdxl-base-1.0", ""),
     ("flux-3-klein", ""),
     ("diffusiongemma-26b-a4b", ""),
-    ("smolvla", ""),
+    *((model, "") for model in _VISION_LANGUAGE_MODELS),
     ("gpt-oss-20b", _PROBE_LM),
     ("gemma-4-e4b", _PROBE_LM),
     ("deepseek-r1", _PROBE_LM),
@@ -566,6 +586,16 @@ KERNELS_LINE = re.compile(
 )
 # A finding, printed under ``kernel_check.BEYOND_LIMIT``.
 FINDING_LINE = re.compile(r"^  (BEYOND LIMIT .*)$", re.M)
+# An op that the CPU runs, with a warning, as no unit has it or no kernel of it
+# has a plan: the values are right, and the program can be far slower.
+ON_CPU_LINE = re.compile(
+    r"((?:[^\s:]+, )*[^\s:]+: no (?:unit has this op|kernel has a plan), "
+    r"so the CPU runs it.*)$",
+    re.M,
+)
+# An op of which that is known: the GEMMs of experts, each on the rows that chose
+# it. No unit takes them yet.
+KNOWN_ON_CPU = "transformers.grouped_mm_fallback"
 VERDICT_LINE = re.compile(r"^Numerics check: (match|warnings|failed)", re.M)
 OUTPUT_LINE = re.compile(
     r"^INFO transformed \S+ output \d+ \((within|beyond) limit\)", re.M
@@ -960,8 +990,9 @@ def numeric_findings(build, expected_failure="", accepted=None):
         aside), ``checked`` (``[checked, total]`` of the compiled
         kernels), ``kernels`` (``[passing, total]`` of their results),
         ``findings`` (each result beyond its limit, each kernel that was
-        not checked, and each output of a compiled program that is over
-        ``MOST_GROWTH`` times as far off as accepted), ``scores`` (of the
+        not checked, each op that the CPU takes over with a warning, and
+        each output of a compiled program that is over ``MOST_GROWTH``
+        times as far off as accepted), ``scores`` (of the
         compiled programs' outputs beyond their limit), ``outputs``
         (``[within, total]``: the transformed programs' outputs within the
         limit, information only), ``lost_writes`` (each state a
@@ -986,7 +1017,12 @@ def numeric_findings(build, expected_failure="", accepted=None):
     found["verified"] = build.status in ("ok", "warnings")
     found["checked"] = [checked, kernels]
     found["kernels"] = [results - failing, results]
-    found["findings"] = FINDING_LINE.findall(build.log)
+    on_cpu = [
+        line
+        for line in dict.fromkeys(ON_CPU_LINE.findall(build.log))
+        if not line.startswith(KNOWN_ON_CPU)
+    ]
+    found["findings"] = [*FINDING_LINE.findall(build.log), *on_cpu]
     found["scores"] = {}
     for output, score, limit in SCORE_LINE.findall(build.log):
         score, limit = float(score), float(limit)

@@ -1,24 +1,29 @@
 """What ``transform()`` makes of slices, softmaxes, block quantizes and rows
-that are no whole vectors (``codegen/fusion/RULES.md``, section 0, and
+that are no whole vectors (``codegen/fusion/README.md``, section 0, and
 ``codegen/transform``).
 
 The units compute whole vectors, so short rows are padded: where they are
 loaded, and not between two ops of a kernel. What was added is cropped again as
 near to a store as can be."""
 
+import pytest
 import torch
 import torch.nn.functional as F
 from fusion_record import assert_pattern, ops_of_kind
 from helpers import (
     BF16,
+    STAGE,
     Function,
+    assert_graded,
     bf16,
     compile_model,
     compile_program,
+    lower,
     lower_training_step,
     positive,
 )
 
+from voyager_compiler.codegen.bufferize.kernel_check import ROUNDED_LIMIT
 from voyager_compiler.program import GRADIENT
 
 
@@ -63,6 +68,30 @@ def test_a_softmax_over_a_leading_dim_is_rewritten(tmp_path):
         ]
     ]
     assert_pattern(run)
+
+
+@pytest.mark.parametrize("scheme", ["BF16", "MXINT8"])
+@pytest.mark.parametrize("has_scale", [False, True])
+def test_a_norm_of_single_ops_is_one_op(tmp_path, has_scale, scheme):
+    """As gemma-4 writes it, for an attention's values without a scale. The
+    root stands behind an add, where only the CPU takes it. The schemes write
+    that add in two ways."""
+
+    class Norm(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(positive(256))
+
+        def forward(self, x):
+            mean = x.float().pow(2).mean(-1, keepdim=True) + 1e-6
+            normed = x.float() * torch.pow(mean, -0.5)
+            if has_scale:
+                normed = normed * self.scale.float()
+            return normed.type_as(x)
+
+    run = compile_model(Norm(), (bf16(1, 64, 256),), tmp_path, scheme)
+    (ops,) = run.ops
+    assert len(ops) == len(run.lines("aten.rms_norm")) == 1, ops
 
 
 def test_a_quantize_with_a_scale_for_each_element_stays_behind_a_view(tmp_path):
@@ -113,6 +142,44 @@ def test_a_mask_hides_padded_keys(tmp_path):
     inputs = query, key, value, positive(1, 1, 256, 1)
     run = compile_model(f, inputs, tmp_path)
     assert len(run.kernels) == 1
+
+
+@pytest.mark.parametrize("scheme", ["BF16", "MXINT8"])
+def test_rows_that_a_mask_hides_whole_stay_finite(tmp_path, scheme):
+    """The rows of padding attend nothing. PyTorch gives them 0, and so does a
+    mask that the model holds. One that a run computes or is given gives them
+    the mean of the values, as the softmax starts from the lowest number."""
+    seen = torch.ones(1, 1, 128, 128, dtype=torch.bool).tril()
+    seen[:, :, 96:] = False
+    mask = torch.zeros(seen.shape).masked_fill(~seen, -torch.inf)
+
+    def attend(x, mask):
+        return F.scaled_dot_product_attention(x + 1, x * 2, x * 3, mask)
+
+    def holds_mask(x):
+        return attend(x, mask)
+
+    def computes_mask(x, seen):
+        return attend(x, torch.where(seen, 0.0, -torch.inf))
+
+    # The mean of positive values is far from 0.
+    inputs = (positive(1, 2, 128, 64),)
+    compile_model(holds_mask, inputs, tmp_path / "held", scheme)
+
+    x = bf16(1, 2, 128, 64)
+    has_clamp = {}
+    for function, given in ((computes_mask, seen), (attend, mask.to(BF16))):
+        name = function.__name__
+        program = lower(Function(function), (x, given), scheme)
+        run = compile_program(program, {STAGE: tmp_path / name})[STAGE]
+        want = function(x, given)
+        want[:, :, 96:] = (x * 3).mean(-2, keepdim=True)
+        got = program.run(STAGE, x, given)
+        assert_graded(want, got, ROUNDED_LIMIT, name)
+        has_clamp[name] = bool(run.lines("aten.clamp"))
+    # A computed mask takes the lowest number where it is made. Only one that
+    # is given needs an op of the CPU.
+    assert has_clamp == {"computes_mask": False, "attend": True}
 
 
 def test_an_attention_of_one_token_fills_the_matrix_vector_unit(tmp_path):

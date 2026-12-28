@@ -4,7 +4,7 @@ Takes one kernel, a region of the IR chosen by fusion. Gives its best *plan*: ti
 cost; or the reason why there is none.
 
 **A rule that is not here does not exist.** Change the rule first, then the code. What both planners do alike stands in
-[Voyager's rules](../../voyager/planner/RULES.md); section 8 lists those that hold. This file says what differs. AWS's
+[Voyager's rules](../../voyager/planner/README.md); section 8 lists those that hold. This file says what differs. AWS's
 Trainium2 guide for NKI and the pages of the `nki.isa` instructions are the authority on the hardware.
 [`attention.md`](attention.md) is flash attention, [`cost.md`](../cost/cost.md) the price of a plan.
 
@@ -60,7 +60,7 @@ Example: `rms_norm(x @ W + res)`, BF16, `x` and `res` `[4096, 2048]`, `W` `[2048
 |---|---|---|
 | *in rows* | any other than those below | rows `p`, `p + 128`, ..; the last dim is one row, the dims before it count rows |
 | *channels* | maps `[batch, channels, rows, columns]` of a conv, pool or group norm | channel `p`, `p + 128`, ..: the first two dims count rows, the positions lie along them |
-| | a value for each channel; the positions of a gather | one element |
+| | a value for each channel, again for each image of a batch; the positions of a gather | one element |
 | | a loaded tile that is reduced over its second to last dim | that dim and the last lie along the row |
 | *cut* | all tiles of a kernel of pointwise ops, cats and RMS norms of a tile of one row, each as large as the result or of one element | the `p`-th even part of the elements |
 | *copied* | a tile of fewer rows than those it is read with | row `p % rows` |
@@ -108,10 +108,10 @@ Example: `rms_norm(x @ W + res)`, BF16, `x` and `res` `[4096, 2048]`, `W` `[2048
 - **Every result is stored.** A plan without a store for one is refused, as of a result that only moves make of an input.
 - **A piece of a cat** whose rows lie on partitions apart, as those of `cat(.., 2)` seen as `[1, 3 * 7, ..]`, takes a copy
   for each row.
-- **A gather** (`embedding`, an index along the first dim) is a kernel alone: load up to 128 positions, one a partition;
-  count negative ones from the end; one copy brings row `positions[p]` of the table to partition `p`; store. The table
-  can be a part of a tensor: some of its rows, or some columns of each. The copy reads it in DRAM, so a table that the
-  kernel moves or makes is refused.
+- **A gather** (`embedding`, an index along the first dim; along another the host does it) is a kernel alone: load up to
+  128 positions, one a partition; count negative ones from the end; one copy brings row `positions[p]` of the table to
+  partition `p`; store. The table can be a part of a tensor: some of its rows, or some columns of each. The copy reads
+  it in DRAM, so a table that the kernel moves or makes is refused.
 - **One element:** a constant is a number in the instruction; anything else is loaded once, onto every partition. An
   operand of one value a row is read in float32, so any other is copied into an own tile first; but the condition of a
   `where` is read where it lies, again and again.
@@ -126,8 +126,10 @@ Example: `rms_norm(x @ W + res)`, BF16, `x` and `res` `[4096, 2048]`, `W` `[2048
   these at once, if both are whole; not two taps of a conv, whose elements lie too near. Several matrices in one tile
   have whole 128 rows each. If an op behind views the result split, a slice holds whole blocks of the view. A bias is
   one more matmul of each slice, on the first round.
-- **A cut reduction is summed in PSUM:** one bank for each slice of the tile, from the first round to the last. So the
-  tile has at most 8 slices. Else four banks take turns.
+- **A cut reduction is summed in PSUM:** each slice of the tile keeps its place from the first round to the last, a bank
+  of its own, or if there are more than 8 slices one beside others in a bank, as many as fit. Example: 1,408 features
+  that count rows, by 256 tokens, are 11 slices in 6 banks. A tile that needs more than 8 is refused. If the reduction
+  is not cut, four banks take turns.
 - **What rides.** Pointwise ops behind the matrix op run on each slice as it leaves PSUM, on the last round, in the same
   pass, but no `where`, which writes only the dtype that it reads. An op that needs a whole row, a reduction or a swap
   ends the ride: it and all behind it run on the finished tile in passes of their own, on the last round. So does one that
@@ -176,13 +178,13 @@ pointwise ops have the row's columns, up to 4,096.
 | two of `+`, `-`, `*` in a row, of as many elements, each with a number or one value a row beside its tile, the first read by the second alone | 1 V, in one pass; on ScalarE only `*`, then `+`, with numbers | |
 | divide | reciprocal V, multiply V | the reciprocal |
 | `quantize` to FP8 | V times the reciprocal, V clamp | the quotient |
-| `sin`, `cos`; `where` | 5 V to come into one turn, S; 2 V, or 1 V if one side is a number or one value a row, but not for a single column | 3 of its size; - |
+| `sin`, `cos`; `where` | 5 V to come into one turn, S; 2 V, or 1 V if one side is a number or one value a row, but not for a single column; 1 V more if the side that holds has another dtype | 3 of its size; that side |
 | cast, view | none; a copy V if nothing else is in the pass | |
 | softmax; `log_softmax` | V maximum, S `exp` with its sum, V scale; S `log` as well | 2 columns, the row |
-| layer norm; RMS norm along the row | V moments, S `rsqrt`, V scale, V shift; no shift | 6 columns for each 512, 3 more |
+| layer norm; RMS norm along the row, which has all dims that it normalizes | V moments, S `rsqrt`, V scale, V shift; no shift | 6 columns for each 512, 3 more |
 | RMS norm down the partitions, for each 512 columns | S squares, 1,024 rows at once; T sum; V mean; S `rsqrt`; V scale for each 128 rows | the squares, the factor, 128 columns of ones, 4 banks |
 | RMS norm of one row, cut | S squares and sums, T sum over the partitions, V, S `rsqrt`, V scale; one after the other | the squares, 3 columns |
-| group norm: a tile is one whole image, up to 128 channels in whole groups | V moments of each channel, T mean over its group, V variance, not below 0, S `rsqrt`, V scale | moments, 2 matrices of 128 x 128 |
+| group norm: a tile is whole images, up to 128 channels of them together, in whole groups | V moments of each channel, T mean over its group, V variance, not below 0, S `rsqrt`, V scale | moments, 2 matrices of 128 x 128 |
 | sum, mean of all rows into one | T by a column of ones for each 512 columns, V copy | the ones, 2 banks |
 | sum, mean, maximum, minimum over the second to last dim, loaded: along a row the folded dims lie ahead of the kept ones | V for each step of that dim | |
 | `topk`, `max` with positions | V `max8` and V replace for each 8 values | the row, values and positions |

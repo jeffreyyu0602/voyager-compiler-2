@@ -1,4 +1,4 @@
-//! Whether the tiles of a plan fit (`RULES.md`, section 5).
+//! Whether the tiles of a plan fit (`planner/README.md`, section 5).
 use super::layouts::Readings;
 use crate::backend::trainium::cost::{copies, copies_of};
 use crate::backend::trainium::hardware::{bits, Hardware};

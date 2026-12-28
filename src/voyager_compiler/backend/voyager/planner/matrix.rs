@@ -1,5 +1,5 @@
 //! The matrix units: where the one matrix op of a kernel runs, which tiles it takes,
-//! and how the array splits them (`RULES.md`, section 1).
+//! and how the array splits them (`planner/README.md`, section 1).
 use super::Outliers;
 use crate::backend::voyager::dialect;
 use crate::backend::voyager::hardware::{

@@ -30,6 +30,7 @@ import matplotlib
 matplotlib.use("Agg")
 
 import matplotlib.patheffects as patheffects
+import matplotlib.transforms as transforms
 import matplotlib.pyplot as plt
 import numpy as np
 from openpyxl import load_workbook
@@ -84,6 +85,22 @@ MAX_WIDTH = 20.0
 # enough to run into their neighbors.
 VALUE_PT = 14
 CROWDED_VALUE_PT = 12
+# The bar-to-bar factor's arrow: an arc across the gap, starting and ending
+# this far (in category units) beside the bars and this far (in points) above
+# their tops, bulging up (and outward on a steep step) by SCALE_ARROW_RAD.
+SCALE_ARROW_PAD = 0.02
+SCALE_ARROW_RISE = 3
+SCALE_ARROW_RAD = -0.35
+SCALE_ARROW = dict(
+    arrowstyle="-|>,head_length=0.55,head_width=0.28",
+    connectionstyle=f"arc3,rad={SCALE_ARROW_RAD}",
+    color="#404040",
+    linewidth=1.6,
+    mutation_scale=14,
+    shrinkA=0,
+    shrinkB=0,
+    capstyle="round",
+)
 # Gap under a value label, and the line-height multiple used to stack one
 # label clear of another (both in points).
 LABEL_PAD = 4
@@ -109,16 +126,17 @@ DRAM_SERIES = (
     ("KV Cache", "dram_kv"),
 )
 # The stacked per-module breakdown, in stack order under the compute series --
-# which is named for the unit that runs it, and so differs by mode.
-MODULE_COMPUTE = {
-    "prefill": "Matrix Unit (64x64)",
-    "decode": "Vector Unit (64 wide)",
-}
+# which the shared legend names for the unit that runs it in each mode.
+MODULE_COMPUTE = "Matrix Unit (Prefill) / Vector Unit (Decode)"
 MODULE_SERIES = (
     ("Overlap", "compute memory overlap"),
     ("Memory (64 GB/s)", "memory"),
     ("Stall", "stall"),
 )
+
+# Figures whose bars also carry the factor from each bar to the next, written
+# in the gap between them (by figure stem).
+SCALED_FIGURES = {"quant_dram_breakdown", "hardware_pe_latency_dram"}
 
 BASELINE_SHEETS = ("baseline_prefill", "baseline_decode")
 MODES = ("prefill", "decode")
@@ -203,6 +221,89 @@ def _label_bars(ax, bars, values, pt, color, rot=0):
     )
 
 
+def _arc_points(to_display, start, end):
+    """The bar-to-bar arrow's arc in display units, as sampled points.  arc3
+    is a quadratic Bezier whose control point sits ``rad * (dy, -dx)`` off the
+    chord's midpoint."""
+    (x0, y0), (x1, y1) = to_display.transform([start, end])
+    dx, dy = x1 - x0, y1 - y0
+    control = np.array(
+        [
+            (x0 + x1) / 2 + SCALE_ARROW_RAD * dy,
+            (y0 + y1) / 2 - SCALE_ARROW_RAD * dx,
+        ]
+    )
+    t = np.linspace(0, 1, 41)[:, None]
+    return (
+        (1 - t) ** 2 * np.array([x0, y0])
+        + 2 * (1 - t) * t * control
+        + t**2 * np.array([x1, y1])
+    )
+
+
+def _scale_anchor(to_display, start, end, steep):
+    """A draw-time anchor for a factor label (an ``annotate`` ``xycoords``):
+    the arc's crest for a steep step, else the arc's highest point above the
+    middle of the gap.  Computed when drawn, so the final layout places it."""
+
+    def anchor(renderer):
+        points = _arc_points(to_display, start, end)
+        if steep:
+            x, y = points[len(points) // 2]
+        else:
+            x, y = points[:, 0].mean(), points[:, 1].max()
+        return transforms.Bbox.from_bounds(x, y, 0, 0)
+
+    return anchor
+
+
+def _label_scales(ax, x, heights, pt):
+    """The factor from each bar to the next (``0.64x`` = the next bar is 0.64
+    times this one): a curved arrow across the gap from one bar's top to the
+    next bar's top, with the factor at ``pt`` outside the arc -- beside it on
+    a steep step, above it otherwise.  A pair with a zero bar has no
+    factor."""
+    fig = ax.figure
+    # Steep or not is decided on the laid-out axes; the label itself is placed
+    # at draw time (_scale_anchor).
+    fig.canvas.draw()
+    to_display = ax.transData + transforms.ScaledTranslation(
+        0, SCALE_ARROW_RISE / 72, fig.dpi_scale_trans
+    )
+    for left, right, a, b in zip(x, x[1:], heights, heights[1:]):
+        if a == 0 or b == 0:
+            continue
+        start = (left + BAR_WIDTH + SCALE_ARROW_PAD, a)
+        end = (right - BAR_WIDTH - SCALE_ARROW_PAD, b)
+        ax.annotate(
+            "",
+            xy=end,
+            xytext=start,
+            xycoords=to_display,
+            arrowprops=SCALE_ARROW,
+            zorder=5,
+        )
+        (x0, y0), (x1, y1) = to_display.transform([start, end])
+        steep = abs(y1 - y0) > abs(x1 - x0)
+        # A steep arc bulges away from the step: right going down, left up.
+        side = "left" if y1 < y0 else "right"
+        offset = (LABEL_PAD if y1 < y0 else -LABEL_PAD, 0)
+        ax.annotate(
+            f"{b / a:.2f}×",
+            (0, 0),
+            xycoords=_scale_anchor(to_display, start, end, steep),
+            textcoords="offset points",
+            xytext=offset if steep else (0, LABEL_PAD),
+            ha=side if steep else "center",
+            va="center" if steep else "bottom",
+            fontsize=pt,
+            fontweight="bold",
+            color="black",
+            path_effects=HALO,
+            zorder=5,
+        )
+
+
 def _legend(fig, handles, labels, ncol):
     """A frameless legend in its own band under the figure -- with the values
     labeled there is no room left inside the axes."""
@@ -238,10 +339,13 @@ def _save(fig, out_dir, stem):
     return [path]
 
 
-def _axis_latency_dram(fig, ax, labels, latency, dram, title, log, xlabel=None):
+def _axis_latency_dram(
+    fig, ax, labels, latency, dram, title, log, xlabel=None, scales=False
+):
     """Draw latency (bars, left/seconds) + total DRAM traffic (line, right/GB)
-    onto ``ax`` and its twinx.  Returns ``(handles, names)`` for a shared
-    legend; the caller owns the figure, so this neither legends nor saves."""
+    onto ``ax`` and its twinx, with ``scales`` the factor between successive
+    bars.  Returns ``(handles, names)`` for a shared legend; the caller owns
+    the figure, so this neither legends nor saves."""
     x = np.arange(len(labels))
     seconds = np.array(latency, dtype=float) / CYCLES_PER_SECOND
     gigabytes = np.array(dram, dtype=float) / BYTES_PER_GB
@@ -265,6 +369,8 @@ def _axis_latency_dram(fig, ax, labels, latency, dram, title, log, xlabel=None):
     if xlabel:
         ax.set_xlabel(xlabel, fontsize=HEADER_PT, fontweight="bold")
     _label_bars(ax, bars, seconds, vpt, COLORS[0])
+    if scales:
+        _label_scales(ax, x, seconds, vpt)
 
     right = ax.twinx()
     line = right.plot(
@@ -308,9 +414,12 @@ def _axis_latency_dram(fig, ax, labels, latency, dram, title, log, xlabel=None):
     return [bars, line], ["Latency", "DRAM Traffic"]
 
 
-def _axis_stacked(fig, ax, labels, series, ylabel, title, log, xlabel=None):
+def _axis_stacked(
+    fig, ax, labels, series, ylabel, title, log, xlabel=None, scales=False
+):
     """Draw a stacked bar per category onto ``ax``; ``series`` is ordered
-    ``(name, values)``.  Returns ``(handles, names)`` for a shared legend."""
+    ``(name, values)``, and ``scales`` adds the factor between successive
+    stack totals.  Returns ``(handles, names)`` for a shared legend."""
     x = np.arange(len(labels))
     _, pt, vpt, crowded = _layout(labels)
     _grid(ax)
@@ -344,6 +453,8 @@ def _axis_stacked(fig, ax, labels, series, ylabel, title, log, xlabel=None):
     if xlabel:
         ax.set_xlabel(xlabel, fontsize=HEADER_PT, fontweight="bold")
     _label_bars(ax, bars, bottom, vpt, "black", rot=90 if crowded else 0)
+    if scales:
+        _label_scales(ax, x, bottom, vpt)
     ax.set_title(title, fontsize=HEADER_PT, fontweight="bold")
     return handles, [n for n, _ in series]
 
@@ -404,7 +515,7 @@ def draw_pair(
     return _save(fig, out_dir, stem)
 
 
-def _latency_axis(fig, ax, entry, log):
+def _latency_axis(fig, ax, entry, log, scales):
     """Adapt a metric-sheet ``(block, mode, lat, brk, labels, xlabel)`` entry to
     :func:`_axis_latency_dram` -- one ``draw_pair`` panel, titled by its mode.
     """
@@ -418,10 +529,11 @@ def _latency_axis(fig, ax, entry, log):
         mode.capitalize(),
         log,
         xlabel,
+        scales,
     )
 
 
-def _breakdown_axis(fig, ax, entry, log):
+def _breakdown_axis(fig, ax, entry, log, scales):
     """Adapt a metric-sheet entry to the DRAM Weight/Activation/KV stack."""
     block, mode, _lat, _brk, labels, xlabel = entry
     series = [
@@ -429,7 +541,15 @@ def _breakdown_axis(fig, ax, entry, log):
         for name, field in DRAM_SERIES
     ]
     return _axis_stacked(
-        fig, ax, labels, series, "DRAM (GB)", mode.capitalize(), log, xlabel
+        fig,
+        ax,
+        labels,
+        series,
+        "DRAM (GB)",
+        mode.capitalize(),
+        log,
+        xlabel,
+        scales,
     )
 
 
@@ -522,22 +642,23 @@ def plot_metric_sheet(ws, log, out_dir):
         base = _layout(entries[0][4])[0]
         # Share one x-axis only when both panels label it the same way.
         sharex = len({(tuple(e[4]), e[5]) for e in entries}) == 1
-        written += draw_pair(
-            [partial(_latency_axis, entry=e, log=log) for e in entries],
-            _shared_title(entries[0][2]),
-            base,
-            out_dir,
-            _stem(ws.title, group, "latency_dram"),
-            sharex,
-        )
-        written += draw_pair(
-            [partial(_breakdown_axis, entry=e, log=log) for e in entries],
-            _shared_title(entries[0][3]),
-            base,
-            out_dir,
-            _stem(ws.title, group, "dram_breakdown"),
-            sharex,
-        )
+        for axis, kind, title in (
+            (_latency_axis, "latency_dram", entries[0][2]),
+            (_breakdown_axis, "dram_breakdown", entries[0][3]),
+        ):
+            stem = _stem(ws.title, group, kind)
+            scales = stem in SCALED_FIGURES
+            written += draw_pair(
+                [
+                    partial(axis, entry=e, log=log, scales=scales)
+                    for e in entries
+                ],
+                _shared_title(title),
+                base,
+                out_dir,
+                stem,
+                sharex,
+            )
     return written
 
 
@@ -594,7 +715,7 @@ def _module_axis(fig, ax, labels, rows, mode, log):
                 for r in rows
             ],
         )
-        for name, field in ((MODULE_COMPUTE[mode], "compute"),) + MODULE_SERIES
+        for name, field in ((MODULE_COMPUTE, "compute"),) + MODULE_SERIES
     ]
     return _axis_stacked(
         fig,
@@ -610,8 +731,7 @@ def _module_axis(fig, ax, labels, rows, mode, log):
 def plot_baseline_pair(sheets, log, out_dir):
     """The baseline sheets' per-module runtime breakdowns as one figure,
     prefill above decode under a single shared title, over one shared module
-    axis labeled once at the bottom.  Each panel legends itself, since the
-    compute series is named for the unit that ran it."""
+    axis labeled once at the bottom, with one legend under the figure."""
     modes = [ws.title.split("_")[-1] for ws in sheets]
     labels, aligned = _align_modules([_rows(ws) for ws in sheets])
     titles = _chart_titles(sheets[0])
@@ -624,7 +744,6 @@ def plot_baseline_pair(sheets, log, out_dir):
         _layout(labels)[0],
         out_dir,
         _stem("baseline", "breakdown"),
-        legend_right=True,
     )
 
 

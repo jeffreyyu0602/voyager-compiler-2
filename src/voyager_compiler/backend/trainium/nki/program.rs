@@ -15,17 +15,15 @@ use crate::codegen::ir::PyIr;
 use indexmap::IndexMap;
 use pyo3::prelude::*;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-/// The first lines of a file of kernels.
-const KERNELS: &str = "\"\"\"Written by the Voyager compiler: do not edit.\"\"\"\n\n\
-    import nki\nimport nki.isa as nisa\nimport nki.language as nl\n";
+const DOCSTRING: &str = "\"\"\"Written by the Voyager compiler: do not edit.\"\"\"\n\n";
 
-/// `program.py` up to its first statement.
-const HEAD: &str = r#""""Written by the Voyager compiler: do not edit."""
+/// The imports of a file of kernels.
+const KERNELS: &str = "import nki\nimport nki.isa as nisa\nimport nki.language as nl\n";
 
-import torch
-
+/// `program.py` up to its first statement, behind the imports.
+const HEAD: &str = r#"
 aten = torch.ops.aten
 
 
@@ -133,10 +131,12 @@ pub fn write(
         manifest: Manifest::default(),
         states: vec![],
         paths: HashMap::new(),
+        libraries: BTreeSet::from(["torch".into()]),
     };
     writer.function(&steps)?;
     let Writer {
         lines,
+        libraries,
         kernels,
         alone,
         manifest,
@@ -149,7 +149,7 @@ pub fn write(
             .into_values()
             .map(|text| format!("\n\n{text}"))
             .collect();
-        format!("{KERNELS}{}", kernels.concat())
+        format!("{DOCSTRING}{KERNELS}{}", kernels.concat())
     };
     let manifest = serde_json::to_string_pretty(&manifest);
     let Ok(manifest) = manifest else {
@@ -158,20 +158,25 @@ pub fn write(
     let Ok(module) = Py::new(py, PyIr(module)) else {
         return fail("a module that Python cannot hold");
     };
+    let imports: String = libraries
+        .iter()
+        .map(|own| format!("import {own}\n"))
+        .collect();
+    let program = format!("{DOCSTRING}{imports}{HEAD}{}\n", lines.join("\n"));
     Ok(Program {
         module,
         dtypes,
         kernels: file(kernels),
         alone: file(alone),
-        program: format!("{HEAD}{}\n", lines.join("\n")),
+        program,
         manifest,
         states,
         paths,
     })
 }
 
-/// The buffers in DRAM by their names in the program: a parameter by its path in the model,
-/// which all programs of the model know it by.
+/// The buffers in DRAM by their names in the program: a parameter by the first name it has
+/// in the module, the same in all programs of the model (`share_weights`).
 fn names_of(module: &Module) -> HashMap<ValueId, String> {
     let mut names = HashMap::new();
     let mut taken = HashSet::new();
@@ -183,11 +188,13 @@ fn names_of(module: &Module) -> HashMap<ValueId, String> {
     }
     let all: Vec<_> = module.walk(function);
     let is = |target| move |op: &&OpId| module[**op].target == target;
+    let mut parameters = HashMap::new();
     for &op in all.iter().filter(is(ops::GET_ATTR)) {
         if let Some(Arg::Str(path)) = module[op].args.first() {
-            let name = path.replace('.', "_");
-            taken.insert(name.clone());
-            names.insert(module[op].results[0], name);
+            let value = module[op].results[0];
+            let name = parameters.entry(path).or_insert(&module[value].name);
+            taken.insert(name.to_string());
+            names.insert(value, name.to_string());
         }
     }
     for &op in all.iter().filter(is(ops::ALLOC)) {
@@ -220,6 +227,8 @@ struct Writer<'a> {
     manifest: Manifest,
     states: Vec<(String, String, String)>,
     paths: HashMap<String, String>,
+    /// The Python packages whose ops the program calls.
+    libraries: BTreeSet<String>,
 }
 
 impl Writer<'_> {
@@ -641,7 +650,8 @@ impl Writer<'_> {
         self.call_text(target, target.symbol(), args, kwargs)
     }
 
-    /// The call of the op `op` of PyTorch, in the overload of `target`.
+    /// The call of the op `op` of PyTorch, or of a package that adds ops to it, in the overload
+    /// of `target`. The host does not have those of the compiler.
     fn call_text<'a>(
         &mut self,
         target: Target,
@@ -651,16 +661,24 @@ impl Writer<'_> {
     ) -> Result<String> {
         let name = target.to_string();
         let parts: Vec<_> = name.split('.').collect();
-        let overload = match parts[..] {
-            ["aten", _] => "default",
-            ["aten", _, overload] => overload,
+        let (library, overload) = match parts[..] {
+            [library, _] => (library, "default"),
+            [library, _, overload] => (library, overload),
+            _ => return fail(format!("the host has no {name}")),
+        };
+        let library = match library {
+            "aten" => "aten".into(),
+            "torchvision" => {
+                self.libraries.insert(library.into());
+                format!("torch.ops.{library}")
+            }
             _ => return fail(format!("the host has no {name}")),
         };
         let mut given = args.map(|arg| self.arg(arg)).collect::<Result<Vec<_>>>()?;
         for (name, arg) in kwargs {
             given.push(format!("{name}={}", self.arg(arg)?));
         }
-        Ok(format!("aten.{op}.{overload}({})", given.join(", ")))
+        Ok(format!("{library}.{op}.{overload}({})", given.join(", ")))
     }
 
     fn arg(&mut self, arg: &Arg) -> Result<String> {

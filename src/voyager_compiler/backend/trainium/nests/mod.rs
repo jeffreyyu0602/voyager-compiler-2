@@ -35,7 +35,6 @@ mod staging;
 fn one_instruction(
     nest: &Nest<'_>,
     m: &mut Module,
-    metadata: &mut Metadata,
     ops: [&PassOp; 2],
     pair: &Pair,
     find: impl Fn(&Operand) -> Arg,
@@ -76,18 +75,19 @@ fn one_instruction(
         }
         name.clone_from(&own.name);
     }
-    let Arg::Value(data) = args[0] else {
-        return fail("two ops on no tile");
+    // The instruction computes in float32, whatever it reads, and gives what the graph says.
+    let Some(second) = ops[1].what.op().map(|id| nest.from[id].results[0]) else {
+        return fail("a pair of what is no op");
     };
-    let keeps = held(m, &metadata.dtypes, data);
+    let dtype = dtype(&nest.from[second].typ);
+    kwargs.insert("dtype".into(), Arg::Dtype(dtype.clone()));
     let typ = Type::Tensor {
         shape: ops[1].sizes.to_vec(),
-        dtype: dtype(&m[data].typ),
+        dtype,
     };
     let target = targets().tensor_scalar;
     let made = m.create_node(target, args, kwargs, vec![], vec![typ], &name)?;
     let made = m[made].results[0];
-    note(m, &mut metadata.dtypes, made, &keeps);
     Ok(Arg::Value(made))
 }
 
@@ -318,7 +318,7 @@ impl Lowering for Core<'_> {
                     if let Some(pair) = pair {
                         let both = [pair.first, pair.second].map(|nth| &pass.ops[nth]);
                         let find = |own: &Operand| find(own, &made);
-                        let own = one_instruction(nest, m, metadata, both, pair, find)?;
+                        let own = one_instruction(nest, m, both, pair, find)?;
                         made.push(vec![own]);
                         continue;
                     }

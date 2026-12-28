@@ -1,5 +1,5 @@
 //! How each tile lies on the partitions, and whether every pass finds its operands on the
-//! partitions that it computes on (`RULES.md`, section 1).
+//! partitions that it computes on (`planner/README.md`, section 1).
 use crate::backend::trainium::cost::copies;
 use crate::backend::trainium::hardware::Hardware;
 use crate::backend::trainium::instructions;

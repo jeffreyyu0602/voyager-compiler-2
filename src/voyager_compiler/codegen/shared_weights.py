@@ -48,6 +48,7 @@ from voyager_compiler.codegen.node_info import (
 )
 from voyager_compiler.shape_prop import (
     OWNER,
+    constant_value,
     fetch_attr,
     materialized_values,
     propagate_shape,
@@ -434,7 +435,8 @@ def _share(group: Sequence[_Member]) -> None:
     first = plain[0] if plain else group[0]
     name = first.node.name
     if plain:
-        stored = first.value
+        # Computed here, once: each program would compute a deferred one.
+        stored = constant_value(first.module, first.node)
         facts = {
             key: first.node.meta[key]
             for key in (OWNER, "producer")

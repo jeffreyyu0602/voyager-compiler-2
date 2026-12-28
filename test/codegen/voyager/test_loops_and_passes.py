@@ -1,5 +1,5 @@
 """Tiles, loops, and the steps on which a pass runs
-(``backend/voyager/planner/RULES.md``, sections 4, 5 and 8)."""
+(``backend/voyager/planner/README.md``, sections 4, 5 and 8)."""
 
 import torch
 from fusion_record import (

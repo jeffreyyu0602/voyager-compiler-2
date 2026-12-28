@@ -86,8 +86,8 @@ _LIBRARY.define(
 _LIBRARY.define("scale_add(Tensor data, Tensor scale, Tensor other) -> Tensor")
 _LIBRARY.define(
     "tensor_scalar(Tensor data, Tensor? operand0, Tensor? operand1, *, "
-    "str op0, str op1, float number0=0., float number1=0., "
-    "bool reverse0=False, bool reverse1=False) -> Tensor"
+    "str op0, str op1, ScalarType dtype, float number0=0., "
+    "float number1=0., bool reverse0=False, bool reverse1=False) -> Tensor"
 )
 _LIBRARY.define("diagonal(int size, float value, ScalarType dtype) -> Tensor")
 
@@ -202,6 +202,7 @@ def _tensor_scalar(
     *,
     op0,
     op1,
+    dtype,
     number0=0.0,
     number1=0.0,
     reverse0=False,
@@ -215,7 +216,7 @@ def _tensor_scalar(
         beside = number if operand is None else operand.float()
         compute = getattr(torch, op)
         made = compute(beside, made) if is_reversed else compute(made, beside)
-    return made.to(data.dtype)
+    return made.to(dtype)
 
 
 @torch.library.impl(_LIBRARY, "diagonal", "BackendSelect")

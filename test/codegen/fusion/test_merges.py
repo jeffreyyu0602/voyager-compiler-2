@@ -1,4 +1,4 @@
-"""What may merge, and which option wins (``codegen/fusion/RULES.md``, sections
+"""What may merge, and which option wins (``codegen/fusion/README.md``, sections
 1 to 3)."""
 
 import json
@@ -194,6 +194,24 @@ def test_what_no_unit_computes_joins_nothing(tmp_path):
     run = compile_model(f, inputs, tmp_path, "BF16", priced=False)
     assert run.ops == [["relu"], ["exp"]]
     assert_pattern(run, merged=None)
+
+
+def test_an_op_that_no_rule_names_runs_on_the_cpu(tmp_path, caplog):
+    """The table of positions is resized as the model does it, in float32."""
+    table = torch.randn(1, 64, 16, 16)
+
+    def f(x, table):
+        size = dict(size=(8, 12), mode="bilinear", antialias=True)
+        resized = F.interpolate(table.float(), **size).to(x.dtype)
+        return F.relu(x) + resized.flatten(2).transpose(1, 2)
+
+    inputs = bf16(1, 96, 64), table.to(torch.bfloat16)
+    on_cpu = ["_upsample_bilinear2d_aa"]
+    run = compile_model(f, inputs, tmp_path, "BF16", on_cpu=on_cpu)
+    assert "_upsample_bilinear2d_aa.vec: no unit has this op" in caplog.text
+    (line,) = run.lines("aten._upsample_bilinear2d_aa.vec")
+    assert "xf32>" in line
+    assert run.ops == [["relu", "add"]]
 
 
 def test_without_prices_no_merge_moves_more_dram(tmp_path):

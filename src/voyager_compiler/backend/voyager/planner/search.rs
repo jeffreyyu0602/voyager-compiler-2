@@ -1,5 +1,5 @@
 //! Which tile and which slots: every one is priced, the best wins
-//! (`RULES.md`, section 7).
+//! (`planner/README.md`, section 7).
 use super::bound::Bound;
 use super::matrix::Kernel;
 use super::passes::{self, Form, Room};

@@ -473,7 +473,24 @@ impl Writer<'_> {
             let user = &self.from[user];
             user.target == ops::COPY_ && user.args[0] == Arg::Value(value)
         });
-        !is_written && (elements == 1 || users.iter().any(named))
+        let is_number = elements == 1 && !self.is_loaded(value);
+        !is_written && (is_number || users.iter().any(named))
+    }
+
+    /// Whether a kernel has a tile of a parameter, as its plan says.
+    fn is_loaded(&self, value: ValueId) -> bool {
+        let mut plans = self.kernels.values().filter_map(|kernel| match kernel {
+            Kernel::Nest(planned) => Some(planned),
+            _ => None,
+        });
+        plans.any(|planned| {
+            let mut loads = planned
+                .plan
+                .buffers
+                .iter()
+                .filter_map(|own| own.load.as_ref());
+            loads.any(|load| planned.inputs[load.tensor] == value)
+        })
     }
 
     /// The buffer in which a value of the old module lies, or will.

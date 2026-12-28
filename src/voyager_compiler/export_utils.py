@@ -14,14 +14,21 @@ provenance capture stamps on every node.  ``WHOLE_CACHE_OP`` is the
 import logging
 import operator
 from collections import defaultdict
+from contextlib import contextmanager
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
-from torch._export.utils import _disable_aten_to_metadata_assertions
+from torch._dispatch.python import enable_python_dispatcher
+from torch._export.utils import (
+    _disable_aten_to_metadata_assertions,
+    _is_preservable_cia_op,
+    _special_op_to_preserve_cia,
+)
 from torch.ao.quantization.fx.utils import (
     assert_and_get_unique_device,
     get_new_attr_name_with_prefix,
 )
+from torch.export.exported_program import _override_composite_implicit_decomp
 from torch.fx import Graph, GraphModule, Interpreter, Node, map_arg
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.traceback import preserve_node_meta
@@ -142,20 +149,58 @@ def _convert_element_type(a, dtype):
     return torch.ops.aten._to_copy.default(a, dtype=dtype)
 
 
+_ATTENTION_BACKWARD = (
+    torch.ops.aten._scaled_dot_product_flash_attention_for_cpu_backward.default
+)
+
+
+def _attention_backward(
+    grad,
+    query,
+    key,
+    value,
+    out,
+    row_sums,
+    dropout_p,
+    is_causal,
+    *,
+    attn_mask=None,
+    scale=None,
+):
+    """The gradients of an attention's query, key and value, from ``grad``,
+    that of its result.  The scores are computed as its forward does: the op
+    takes only their ``row_sums``, which with ``out`` and ``dropout_p``, always
+    0 here, are not needed."""
+    _, scores = torch.ops.aten._scaled_dot_product_attention_math.default(
+        query, key, value, attn_mask, 0.0, is_causal, scale=scale
+    )
+    if scale is None:
+        scale = query.shape[-1] ** -0.5
+    by_score = grad @ value.transpose(-1, -2)
+    mean = (scores * by_score).sum(-1, keepdim=True)
+    by_product = scores * (by_score - mean) * scale
+    return (
+        by_product @ key,
+        by_product.transpose(-1, -2) @ query,
+        scores.transpose(-1, -2) @ grad,
+    )
+
+
 def lowering_decompositions(split=frozenset()) -> dict:
     """The decomposition table that lowers a graph to core ATen, ``KEPT_OPS``
     and the ``OPTIONAL_OPS`` not in ``split``: torch's default table without
     the kept ops, ``cumprod``, which torch only lowers into a prim,
-    ``dropout``, which it has no entry for, and the two torch prims a graph
-    meets (``fma``, which a reference decomposition writes, and
-    ``convert_element_type``, a training graph's cast), which no op set
-    holds."""
+    ``dropout`` and an attention's backward, which it has no entries for, and
+    the two torch prims a graph meets (``fma``, which a reference
+    decomposition writes, and ``convert_element_type``, a training graph's
+    cast), which no op set holds."""
     table = torch.export.default_decompositions()
     for op in (KEPT_OPS | OPTIONAL_OPS) - split:
         table.pop(op, None)
     table = dict(table.items())
     table[torch.ops.aten.cumprod.default] = _cumprod
     table[torch.ops.aten.dropout.default] = _dropout
+    table[_ATTENTION_BACKWARD] = _attention_backward
     table[torch.ops.prims.fma.default] = _fma
     table[torch.ops.prims.convert_element_type.default] = _convert_element_type
     return table
@@ -184,7 +229,22 @@ def _stamp(made: Node, replaced: Node, model: GraphModule) -> None:
     made.meta["val"] = made.value
 
 
-def decompose_node(model: GraphModule, node: Node, table: dict) -> None:
+def _views_as_reshapes(traced: Graph) -> None:
+    """Make each ``view`` of ``traced`` a ``reshape``: a ``view`` is legal only
+    for the layout that its operand had in the trace, a ``reshape`` gives the
+    same values on any."""
+    for made in traced.find_nodes(
+        op="call_function", target=torch.ops.aten.view.default
+    ):
+        made.target = torch.ops.aten.reshape.default
+
+
+def decompose_node(
+    model: GraphModule,
+    node: Node,
+    table: dict,
+    is_known: Optional[Callable[[Any], bool]] = None,
+) -> None:
     """Replace ``node`` by the ops its decomposition traces into.
 
     The op is traced alone, through its decomposition in ``table``, with
@@ -201,6 +261,8 @@ def decompose_node(model: GraphModule, node: Node, table: dict) -> None:
             (``ShapeProp`` or capture); rewritten in place.
         node: The ``call_function`` node to decompose.
         table: The decomposition table to trace with.
+        is_known: Whether an op may stand in ``model``; ``node`` stays whole
+            if its decomposition holds another.  None takes any.
 
     Raises:
         NotImplementedError: An operand is not a tensor, the decomposition
@@ -248,12 +310,10 @@ def decompose_node(model: GraphModule, node: Node, table: dict) -> None:
     ):
         traced.graph.erase_node(check)
     traced.graph.eliminate_dead_code()
-    # A ``view`` the trace made is legal for the stand-in's layout only;
-    # ``reshape`` gives the same values on any layout.
-    for made in traced.graph.find_nodes(
-        op="call_function", target=torch.ops.aten.view.default
-    ):
-        made.target = torch.ops.aten.reshape.default
+    made = [op.target for op in traced.graph.nodes if op.op == "call_function"]
+    if is_known is not None and not all(map(is_known, made)):
+        return
+    _views_as_reshapes(traced.graph)
     if traced.graph.find_nodes(op="get_attr"):
         raise NotImplementedError(
             f"{node.name}: the decomposition of {node.target} makes a constant"
@@ -524,6 +584,17 @@ def _transform_regions(graph: Graph) -> List[List[Node]]:
     return regions
 
 
+@contextmanager
+def _kept_whole():
+    """A context in which a trace records the composite ops of ``KEPT_OPS``
+    whole, as capture does, and not the kernels the host runs them with."""
+    composite = filter(_is_preservable_cia_op, KEPT_OPS)
+    kept = dict.fromkeys(composite, _special_op_to_preserve_cia)
+    # Only the Python dispatcher looks up what stands in for a composite op.
+    with enable_python_dispatcher(), _override_composite_implicit_decomp(kept):
+        yield
+
+
 def _expand_transform(model: GraphModule, region: List[Node]) -> None:
     """Replace the nodes of one region in ``model`` by the ATen ops
     tracing them gives, in place.
@@ -552,7 +623,7 @@ def _expand_transform(model: GraphModule, region: List[Node]) -> None:
         env[node] = replay.node_copy(node, env.__getitem__)
     replay.output(tuple(env[node] for node in results))
     stand_ins = [fake_like(_value(operand)) for operand in reads]
-    with preserve_node_meta():
+    with preserve_node_meta(), torch.no_grad(), _kept_whole():
         traced = make_fx(
             Interpreter(GraphModule(model, replay)).run, tracing_mode="fake"
         )(*stand_ins)
@@ -666,6 +737,148 @@ def _expand_function_transforms(model: GraphModule) -> None:
     model.recompile()
 
 
+def _computed(model: GraphModule, nodes: List[Node], inputs: Dict) -> List:
+    """The values of ``nodes``, computed from the constants of ``model`` and
+    the example ``inputs``, by placeholder."""
+    needed, pending = set(), list(nodes)
+    while pending:
+        node = pending.pop()
+        if node not in needed:
+            needed.add(node)
+            pending.extend(node.all_input_nodes)
+    values = {}
+    with torch.no_grad():
+        for node in model.graph.nodes:
+            if node not in needed:
+                continue
+            if node.op == "placeholder":
+                values[node] = inputs[node]
+            elif node.op == "get_attr":
+                values[node] = _attribute(model, node)
+            else:
+                args, kwargs = map_arg(
+                    (node.args, node.kwargs), values.__getitem__
+                )
+                values[node] = node.target(*args, **kwargs)
+    return [values[node] for node in nodes]
+
+
+def _inputs_of(node: Node) -> List[str]:
+    """The names of the graph inputs that reach ``node``."""
+    seen, pending = set(), [node]
+    while pending:
+        node = pending.pop()
+        if node not in seen:
+            seen.add(node)
+            pending.extend(node.all_input_nodes)
+    return sorted(node.name for node in seen if node.op == "placeholder")
+
+
+def _settle_numbers(model: GraphModule) -> None:
+    """Take the numbers that ``model`` reads from its tensors (``item``) out
+    of it: one read from constants is written as the number it is, and one
+    that a graph input decides, which only selects along a dim, becomes the
+    index of an ``index_select``."""
+    graph = model.graph
+    for item in graph.find_nodes(op="call_function", target=_aten.item.default):
+        if not _inputs_of(item):
+            (number,) = _computed(model, [item], {})
+            item.replace_all_uses_with(number)
+            graph.erase_node(item)
+            continue
+        for select in list(item.users):
+            if select.target is not _aten.select.int or select.args[2] != item:
+                continue
+            source, dim, _ = select.args
+            with graph.inserting_before(select):
+                index = graph.call_function(
+                    _aten.reshape.default, (item.args[0], [1])
+                )
+                rows = graph.call_function(
+                    _aten.index_select.default, (source, dim, index)
+                )
+                row = graph.call_function(_aten.squeeze.dim, (rows, dim))
+            select.replace_all_uses_with(row)
+            graph.erase_node(select)
+        if not item.users:
+            graph.erase_node(item)
+
+
+def _settle_shapes(model: GraphModule, inputs: Dict) -> None:
+    """Give each ``index`` of ``model`` by a boolean mask that a graph input
+    decides as many rows as the example ``inputs`` pick: it reads them by
+    their places (``nonzero_static``).  Inputs that pick another number need
+    a compile of their own, which a warning says."""
+    graph = model.graph
+    for node in graph.find_nodes(op="call_function", target=_aten.index.Tensor):
+        source, indices = node.args
+        masks = [
+            index
+            for index in indices
+            if index is not None
+            and _value(index).dtype == torch.bool
+            and _inputs_of(index)
+        ]
+        if not masks:
+            continue
+        settled = []
+        for index in indices:
+            if index not in masks:
+                settled.append(index)
+                continue
+            (mask,) = _computed(model, [index], inputs)
+            count = int(mask.sum())
+            logger.warning(
+                "%s: the values of %s decide how many rows it picks. The "
+                "program holds only for inputs that pick %d, as the example",
+                node.name,
+                " and ".join(_inputs_of(index)),
+                count,
+            )
+            with graph.inserting_before(node):
+                places = graph.call_function(
+                    _aten.nonzero_static.default, (index,), {"size": count}
+                )
+                settled += [
+                    graph.call_function(_aten.select.int, (places, 1, dim))
+                    for dim in range(mask.ndim)
+                ]
+        node.update_arg(1, settled)
+
+
+def _drop_checks(graph: Graph) -> None:
+    """Erase the assertions that export puts into ``graph`` where it cannot
+    know a size, and what only they read: a compiled program raises
+    nothing."""
+    unread = graph.find_nodes(
+        op="call_function", target=_aten._assert_scalar.default
+    )
+    while unread:
+        node = unread.pop()
+        operands = node.all_input_nodes
+        graph.erase_node(node)
+        unread += [
+            operand
+            for operand in operands
+            if operand.op == "call_function"
+            and not operand.users
+            and not operand.is_impure()
+        ]
+
+
+def _settle_values(model: GraphModule, args, kwargs) -> None:
+    """Make ``model``, exported on ``args`` and ``kwargs``, a graph in which no
+    value decides a shape (``_settle_numbers``, ``_settle_shapes``)."""
+    graph = model.graph
+    placeholders = graph.find_nodes(op="placeholder")
+    leaves = tree_flatten((args, kwargs or {}))[0]
+    _drop_checks(graph)
+    _settle_numbers(model)
+    _settle_shapes(model, dict(zip(placeholders, leaves)))
+    graph.lint()
+    model.recompile()
+
+
 def export_model(
     model: torch.nn.Module,
     args: Tuple[Any, ...],
@@ -680,7 +893,9 @@ def export_model(
     Suppresses the ``_assert_tensor_metadata`` nodes that each ``.to(dtype)``
     would otherwise pin to the dtype seen at trace time.  A function
     transform the model applies (``torch.vmap``) is expanded into the
-    batched ATen ops it stands for, so the graph runs as it is.
+    batched ATen ops it stands for, so the graph runs as it is, and each
+    ``view`` becomes a ``reshape``, so it runs whatever the memory layout of
+    its values.
 
     Args:
         model: Module to export.
@@ -711,6 +926,11 @@ def export_model(
         )
     gm = exported.module(check_guards=False)
     _expand_function_transforms(gm)
+    _settle_values(gm, args, kwargs)
+    for module in gm.modules():
+        if isinstance(module, GraphModule):
+            _views_as_reshapes(module.graph)
+            module.recompile()
     if merge_linears:
         merge_sibling_linears(gm)
     return gm

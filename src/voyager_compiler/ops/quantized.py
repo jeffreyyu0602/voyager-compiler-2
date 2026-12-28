@@ -879,7 +879,9 @@ def sdpa_mx(
         residual_scores = query_residual @ key_residual.transpose(-1, -2)
         residual_scores = _masked(residual_scores * scale, residual_mask)
         scores = torch.cat([scores, residual_scores], dim=-1)
-    probs = torch.softmax(scores, dim=-1)
+    # As PyTorch's attention: a row whose keys the mask hides all attends
+    # nothing, and a wider mask leaves the probabilities in the query's dtype.
+    probs = torch._safe_softmax(scores, dim=-1).to(query.dtype)
     probs, residual_probs = probs[..., :keys], probs[..., keys:]
     if probs_qmap is not None:
         probs_scale, probs = torch.ops.quantized_ops.quantize_mx(

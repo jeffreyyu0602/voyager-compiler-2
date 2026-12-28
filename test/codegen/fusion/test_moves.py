@@ -1,5 +1,5 @@
 """What loads and stores take over from the CPU, and where a move goes
-(``codegen/fusion/RULES.md``, sections 1, 5.2 and 6)."""
+(``codegen/fusion/README.md``, sections 1, 5.2 and 6)."""
 
 import torch
 import torch.nn.functional as F
@@ -74,7 +74,7 @@ def test_two_equal_ops_are_one(tmp_path):
 
 
 def test_a_cats_reader_merges_with_the_kernels_of_its_pieces(tmp_path):
-    """The statistic of the joined value takes the cat and all its pieces.
+    """The norm of the joined value takes the cat and all its pieces.
     With one piece alone it would move more DRAM than apart, as its kernel
     stores the whole cat for the other readers."""
     pieces, width = 4, 960
@@ -88,8 +88,8 @@ def test_a_cats_reader_merges_with_the_kernels_of_its_pieces(tmp_path):
     inputs = tuple(bf16(1, ROWS, width) for _ in range(pieces))
     run = compile_model(model, inputs, tmp_path, "BF16", priced=False)
     assert run.ops == [
-        ["mul", "mul_1", "mul_2", "mul_3", "pow_1", "mean", "add"],
-        ["mul_4", "linears_0", "add_1"],
+        ["mul", "mul_1", "mul_2", "mul_3", "rms_norm_default"],
+        ["linears_0", "add_1"],
     ]
     assert_pattern(run, merged=None)
 

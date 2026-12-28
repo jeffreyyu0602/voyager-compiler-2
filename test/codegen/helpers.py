@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from typing import Optional
 
 import torch
-from fusion_record import Record, read_record, view_of
+from fusion_record import Record, read_record, short_name, view_of
 from kernel_costs import KERNEL_ROWS, cost_mismatches
 from torch._subclasses.fake_tensor import FakeTensor
 
@@ -28,7 +28,9 @@ from voyager_compiler import (
     get_default_quantizer,
 )
 from voyager_compiler.backend.trainium.config import TrainiumConfig
+from voyager_compiler.codegen.aten_classifier import is_unmapped_op
 from voyager_compiler.codegen.bufferize import kernel_check
+from voyager_compiler.codegen.fusion.handover import FUSED
 from voyager_compiler.codegen.transform.rewrites import (
     replace_conv2d_with_im2col,
 )
@@ -44,6 +46,8 @@ from voyager_compiler.shape_prop import ShapeProp, constant_value, fake_like
 BF16 = torch.bfloat16
 # The name of the one stage of a ``Program`` that a test lowers.
 STAGE = "model"
+# What a warning of fusion says behind the ops that it leaves to the CPU.
+NO_PLAN = ": no kernel has a plan"
 # A per-tensor scale is set from the maxima seen before a run, so the second
 # run is the first that quantizes with one.
 CALIBRATION_RUNS = 2
@@ -417,10 +421,15 @@ def compile_program(
     priced=True,
     check_kernels=False,
     expected=None,
+    on_cpu=(),
     **options,
 ):
     """Compiles stages of a lowered program, one after the other, and compares
     a run through them with one through the uncompiled ones.
+
+    The CPU runs an op that no backend knows and a kernel that has no plan, with
+    a warning and right values.  A test has to name them, or it fails: it would
+    not notice a planner that refuses its case.
 
     Args:
         program: The ``Program``, compiled in place.
@@ -429,6 +438,7 @@ def compile_program(
         check_kernels: Whether each kernel is also compared with its ops: a
             wrong one can stand ahead of an op that hides it.
         expected: What the module itself gives, for a program of one stage.
+        on_cpu: The names of the ops that the CPU has to take over so.
         **options: Of ``Program.compile``.
 
     Returns:
@@ -437,13 +447,14 @@ def compile_program(
     folders = {name: Path(folder) for name, folder in folders.items()}
     graphs = {name: program.graphs[name] for name in folders}
     is_voyager = not isinstance(program.config, TrainiumConfig)
-    views, gradings = {}, {}
+    views, gradings, taken = {}, {}, []
     for name, graph in graphs.items():
         install_deferred_constants(graph)
         gradings[name] = kernel_check.output_grading(graph)
         args = map(fake_like, program.stages[name].args)
         ShapeProp(graph, recurse=True).propagate(*args)
         views[name] = view_of(graph)
+        taken += unknown_ops(graph)
 
     def run_all():
         """Each stage's results and its inputs behind it; then all buffers."""
@@ -474,6 +485,10 @@ def compile_program(
             values = graphs[name].meta["kernel_values"]
             found = kernel_check.findings(values)
             assert not found, f"{found[0].what}: {found[0].detail}"
+    for name, graph in graphs.items():
+        taken += without_plan(graph, views[name])
+    taken, wanted = sorted(taken), sorted(on_cpu)
+    assert taken == wanted, f"the CPU takes over {taken}, not {wanted}"
     compiled, held = run_all()
     for name, (want, inputs) in reference.items():
         got, own_inputs = compiled[name]
@@ -498,6 +513,26 @@ def compile_program(
         )
         for name, graph in graphs.items()
     }
+
+
+def without_plan(graph_module, view):
+    """The ops of a compiled graph, by short name, of which no kernel has a
+    plan, so that the CPU runs them."""
+    warnings = graph_module.meta[FUSED].warnings
+    refused = [
+        w.split(NO_PLAN)[0].split(", ") for w in warnings if NO_PLAN in w
+    ]
+    kinds = {name: node.op for name, node in view.nodes.items()}
+    kinds |= view.branch_ops
+    return [kinds.get(name, name) for ops in refused for name in ops]
+
+
+def unknown_ops(graph_module):
+    """The ops of a graph, by short name, that no backend knows, so that the CPU
+    runs them."""
+    graphs = [m.graph for m in graph_module.modules() if hasattr(m, "graph")]
+    nodes = [node for graph in graphs for node in graph.nodes]
+    return [short_name(n.target) for n in nodes if is_unmapped_op(n.target)]
 
 
 def install_deferred_constants(graph_module):

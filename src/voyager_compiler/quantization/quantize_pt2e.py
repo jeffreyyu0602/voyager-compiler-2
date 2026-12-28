@@ -1411,9 +1411,17 @@ def replace_observer_with_quantize_mx_node_decomposed(
             # query and the probabilities share a codebook, the key and the
             # value the other.  The probabilities are quantized inside the
             # attention kernel with the query's parameters.
-            position = user.args.index(operand)
-            kwargs.setdefault(_ATTENTION_SCALES[position], kwarg2)
-            if position == 0:
+            positions = [i for i, a in enumerate(user.args) if a is operand]
+            for position in positions:
+                kwargs.setdefault(_ATTENTION_SCALES[position], kwarg2)
+            if 0 in positions:
+                if get_attr_node is None:
+                    # A parameter was quantized here and now; the
+                    # probabilities still are in the kernel.
+                    with graph.inserting_before(user):
+                        get_attr_node = create_getattr_from_value(
+                            model, graph, "qmap", qmap
+                        )
                 kwargs.setdefault("input_code", kwarg1)
                 kwargs.setdefault("probs_qmap", get_attr_node)
                 kwargs.setdefault(
@@ -1425,14 +1433,15 @@ def replace_observer_with_quantize_mx_node_decomposed(
                     "force_scale_power_of_two",
                     activation_post_process.power_2_scale,
                 )
-            else:
+            if positions != [0]:
                 kwargs.setdefault("weight_code", kwarg1)
-        elif is_weight or id(quantized_node) == id(user.args[1]):
-            kwargs.setdefault("weight_code", kwarg1)
-            kwargs.setdefault("weight_scale", kwarg2)
         else:
-            kwargs.setdefault("input_code", kwarg1)
-            kwargs.setdefault("input_scale", kwarg2)
+            if user.args[0] is operand:
+                kwargs.setdefault("input_code", kwarg1)
+                kwargs.setdefault("input_scale", kwarg2)
+            if user.args[1] is operand:
+                kwargs.setdefault("weight_code", kwarg1)
+                kwargs.setdefault("weight_scale", kwarg2)
 
         if global_scale_arg is not None:
             if user.target not in _GEMMS:

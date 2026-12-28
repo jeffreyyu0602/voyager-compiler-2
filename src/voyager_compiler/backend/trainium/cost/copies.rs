@@ -395,7 +395,7 @@ fn sides(tile: Rows, sizes: &[i64], inside: &[Inside], partitions: i64) -> Optio
 const MOST_DIMS: usize = 4;
 
 /// The partitions from `start` to `end`, with those ahead of them that an instruction has to
-/// begin at (`RULES.md`, section 1): the first one and how many.
+/// begin at (`planner/README.md`, section 1): the first one and how many.
 fn aligned(start: i64, end: i64) -> (i64, i64) {
     let begins = [(96, 32), (64, 64), (32, 32)];
     let fits = |&&(first, most): &&(i64, i64)| first <= start && end - first <= most;

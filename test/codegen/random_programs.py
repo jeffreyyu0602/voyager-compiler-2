@@ -1,7 +1,8 @@
 """Compiles random small programs and reports the ones that fail.
 
     PYTHONPATH=test/models python test/codegen/random_programs.py OUT \\
-        [--seed 0] [--seconds 60] [--workers 1] [--only SEED]
+        [--target voyager] [--seed 0] [--seconds 60] [--workers 1] \\
+        [--only SEED]
 
 A program is a few model-level ops on small tensors, drawn from its seed: in
 bf16 or quantized, priced or not, on three scratchpads. Some have a second
@@ -9,7 +10,8 @@ stage of one row that shares the weights and caches, some are training steps.
 Each goes through the whole compilation. It fails if the compiler raises, if a
 result differs from the graph's ahead of ``transform()`` or ``compile()``, if a
 kernel gives other values than its ops, which the results can hide, or if a
-kernel's price is not what the estimator counts.
+kernel's price is not what the estimator counts.  With ``--target trn2`` they
+are compiled for a Trn2 core, which has no estimator, without training steps.
 
 ``OUT/failures.jsonl`` gets a line for each kind of failure, and for each wrong
 value: a seed, the message, how often it came, and the program without the ops
@@ -39,6 +41,7 @@ import torch.nn.functional as F
 from helpers import (
     CONFIG,
     SCHEMES,
+    Scheme,
     accelerator,
     cloned,
     compile_model,
@@ -51,11 +54,14 @@ from helpers import (
 )
 
 from voyager_compiler import Program, Stage
+from voyager_compiler.backend.trainium import TRN2
 from voyager_compiler.program import GRADIENT
 
 DIMS = (1, 2, 3, 4, 6, 8, 16, 32)
 # The last one is a reduction that has to be cut.
 LAST_DIMS = (16, 40, 64, 64, 96, 128, 128, 256, 1024)
+# By target, of the first input; a Trn2 core has 128 partitions.
+FIRST_DIMS = {"voyager": DIMS, "trn2": (*DIMS, 64, 128, 197)}
 # One of a GEMM can meet the values it was made of again.
 FEATURES = [1, 32, 64, 128]
 MOST_ELEMENTS = 1 << 17
@@ -75,7 +81,18 @@ SMALL_BUILDS = {
     "small": CONFIG,
     "tight": dataclasses.replace(CONFIG, scratchpad_size=1 << 15),
 }
-BUILDS = [*["BF16"] * 3, "MXINT8", "INT8", "small", "small", "tight", "tight"]
+TRN2_FP8 = Scheme(
+    128, "fp8_e4m3_ieee,qs=per_tensor_symmetric", 1, ("fp8_e4m3_ieee",)
+)
+TRN2_BUILDS = {"trn2 BF16": None, "trn2 FP8": TRN2_FP8}
+# By target.
+BUILDS = {
+    "voyager": [
+        *["BF16"] * 3,
+        *["MXINT8", "INT8", "small", "small", "tight", "tight"],
+    ],
+    "trn2": [*["trn2 BF16"] * 2, "trn2 FP8"],
+}
 TRAINING_SCHEMES = ["BF16", "FP8", "MXFP4"]
 
 POINTWISE = {
@@ -284,7 +301,9 @@ def fold(step):
 
 
 def norm(step):
-    if step.rng.choice(["softmax", "rms_norm"]) == "softmax":
+    drawn = step.rng.choice(["softmax", "rms_norm"])
+    # The RMS norm of one element is its sign, whose gradient is rounding only.
+    if drawn == "softmax" or step.shape[-1] == 1:
         # Of no large numbers: rounding would tell which one wins.
         made = torch.softmax(torch.sigmoid(step.x), -1)
         return made, f"softmax(sigmoid(v{step.nth}), -1)"
@@ -418,7 +437,7 @@ class RandomProgram:
 
     Attributes:
         seed: The seed.
-        build: A key of ``SMALL_BUILDS`` or of ``SCHEMES``.
+        build: A key of ``SMALL_BUILDS``, ``TRN2_BUILDS`` or ``SCHEMES``.
         is_priced: Whether fusion goes by prices.
         shape: The shape of the first input.
         has_decode: Whether a second stage runs the same steps on one row.
@@ -426,15 +445,18 @@ class RandomProgram:
         steps: Each ``(kind, which value it reads, the seed of its draws)``.
     """
 
-    def __init__(self, seed):
+    def __init__(self, seed, target):
         rng = random.Random(seed)
         self.seed = seed
-        self.build = rng.choice(BUILDS)
+        self.build = rng.choice(BUILDS[target])
         self.is_priced = rng.random() < 0.7
-        ahead = [rng.choice(DIMS) for _ in range(rng.randint(1, 2))]
+        ahead = [
+            rng.choice(FIRST_DIMS[target]) for _ in range(rng.randint(1, 2))
+        ]
         self.shape = (*ahead, rng.choice(LAST_DIMS))
         self.has_decode = rng.random() < 0.35 and self.shape[-2] > 1
         self.trains = not self.has_decode and rng.random() < 0.2
+        self.trains &= target == "voyager"
         if self.trains:
             self.build = rng.choice(TRAINING_SCHEMES)
         self.steps = [
@@ -606,6 +628,15 @@ class MeanSquareLoss(torch.nn.Module):
 # The checks
 
 
+def scheme_and_config(build):
+    """The scheme of a build, as ``quantizer_for`` takes it, and its config."""
+    if build in TRN2_BUILDS:
+        return TRN2_BUILDS[build], TRN2
+    if build in SMALL_BUILDS:
+        return None, SMALL_BUILDS[build]
+    return build, accelerator(build)
+
+
 def check_training_step(program, stage, folder):
     if next(stage.parameters(), None) is None:
         return
@@ -621,13 +652,11 @@ def check_training_step(program, stage, folder):
 
 
 def check_one_stage(program, stage, folder):
-    config = SMALL_BUILDS.get(program.build)
     compile_model(
         stage,
         stage.inputs,
         folder,
-        program.build if config is None else None,
-        config,
+        *scheme_and_config(program.build),
         priced=program.is_priced,
         check_kernels=True,
     )
@@ -636,8 +665,7 @@ def check_one_stage(program, stage, folder):
 def check_stages(program, shared, stages, folder):
     """Compiles the stages in order, as the driver does, and compares a run
     through all of them with one through the uncompiled graphs."""
-    scheme = program.build if program.build in SCHEMES else None
-    config = SMALL_BUILDS.get(program.build) or accelerator(scheme)
+    scheme, config = scheme_and_config(program.build)
     lowered = Program(
         shared,
         quantizer_for(scheme, config),
@@ -733,7 +761,7 @@ def raise_timeout(signum, frame):
     raise TimeoutError(f"longer than {MOST_SECONDS} s")
 
 
-def search(worker, first_seed, seed_step, end, found):
+def search(worker, first_seed, seed_step, end, found, target):
     """Runs programs until the time ``end``.  The queue ``found`` gets
     ``(worker, seed)`` ahead of each, ``(worker, its failure or None)`` behind
     it, and at last ``(worker, StopIteration)``."""
@@ -746,7 +774,7 @@ def search(worker, first_seed, seed_step, end, found):
     seed, seen = first_seed, set()
     while time.time() < end:
         found.put((worker, seed))
-        program = RandomProgram(seed)
+        program = RandomProgram(seed, target)
         message = failure(program, program.steps)
         record = None
         if message is not None:
@@ -764,14 +792,15 @@ def search(worker, first_seed, seed_step, end, found):
     found.put((worker, StopIteration))
 
 
-def stuck(seed):
+def stuck(seed, target):
     """The failure of a program that the compiler does not come back from."""
-    program, message = RandomProgram(seed), f"longer than {STUCK_SECONDS} s"
+    program = RandomProgram(seed, target)
+    message = f"longer than {STUCK_SECONDS} s"
     text = program.text(program.steps)
     return dict(kind="stuck", seed=seed, message=message, program=text)
 
 
-def search_all(first_seed, workers, seconds):
+def search_all(first_seed, workers, seconds, target):
     """Runs programs in some processes for ``seconds``.
 
     Returns:
@@ -781,7 +810,7 @@ def search_all(first_seed, workers, seconds):
     running, seeds, count, records = {}, {}, 0, []
 
     def start(worker, seed):
-        job = (worker, seed, workers, end, found)
+        job = (worker, seed, workers, end, found, target)
         running[worker] = multiprocessing.Process(target=search, args=job)
         running[worker].start()
 
@@ -794,7 +823,7 @@ def search_all(first_seed, workers, seconds):
             for worker, process in [*running.items()]:
                 if not process.is_alive():
                     count += 1
-                    records.append(stuck(seeds[worker]))
+                    records.append(stuck(seeds[worker], target))
                     start(worker, seeds[worker] + workers)
             continue
         if told is StopIteration:
@@ -833,6 +862,7 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("out", type=Path)
+    parser.add_argument("--target", choices=BUILDS, default="voyager")
     parser.add_argument("--seed", type=int, default=0, help="the first seed")
     parser.add_argument("--seconds", type=float, default=60)
     parser.add_argument("--workers", type=int, default=1)
@@ -840,14 +870,16 @@ def main():
     args = parser.parse_args()
     if args.only is not None:
         signal.signal(signal.SIGALRM, raise_timeout)
-        program = RandomProgram(args.only)
+        program = RandomProgram(args.only, args.target)
         print(*program.text(program.steps), sep="\n  ")
         found = failure(program, program.steps)
         print(found or "passes")
         return int(bool(found))
 
     args.out.mkdir(parents=True, exist_ok=True)
-    count, records = search_all(args.seed, args.workers, args.seconds)
+    count, records = search_all(
+        args.seed, args.workers, args.seconds, args.target
+    )
     kinds = report(records, args.out)
     print(
         f"{count} programs from seed {args.seed}: {len(records)} fail, "

@@ -1,5 +1,5 @@
 """Linears that become one, and what the programs of a model share
-(``codegen/fusion/RULES.md``, 1.1 and 2.4 to 2.7)."""
+(``codegen/fusion/README.md``, 1.1 and 2.4 to 2.7)."""
 
 import torch
 import torch.nn.functional as F

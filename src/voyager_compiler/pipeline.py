@@ -34,6 +34,7 @@ from voyager_compiler.codegen import (
     fold_spmm_into_gemms,
     functionalize_buffer_writes,
     fuse_quantize_dequantize_with_producer,
+    fuse_rms_norms,
     gen_compute_graph,
     lower_to_core_aten,
     move_slices_up,
@@ -133,8 +134,7 @@ def transform(
         ``model``.
 
     Raises:
-        ValueError: ``model`` has an op with no decomposition into Voyager's
-            op set, or writes a split cache's residual but no
+        ValueError: ``model`` writes a split cache's residual but no
             ``cache_formats`` say how its chunks are stored.
         NotImplementedError: ``model`` has an ``as_strided`` that reads
             elements no views name (``restate_as_strided``).
@@ -186,6 +186,7 @@ def transform(
         scalarize_single_elements(
             model, backend is None or backend.cpu_holds_scalars
         )
+    fuse_rms_norms(model)
     if backend is not None:
         # An op no unit computes is rewritten into ops one does when the
         # target's table says how, else folded into a table over the one

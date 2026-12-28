@@ -5,7 +5,7 @@ use super::kernel::Kernel;
 use super::matrix::{regrouped, Body};
 use super::tensor::part;
 use crate::backend::trainium::dialect::{targets, ENGINE, PARTITIONS};
-use crate::backend::trainium::instructions::SELECTS;
+use crate::backend::trainium::instructions::{CHOSEN, SELECTS};
 use crate::codegen::bufferize::dispatch::{dtype as dtype_of, width};
 use crate::codegen::ir::module::{fail, Arg, OpId, Operation, Result, ValueId};
 use crate::codegen::ir::ops::{self, Target};
@@ -262,9 +262,9 @@ impl Kernel<'_> {
                             let row = own.iter().product::<i64>() * again / into.count();
                             self.access(buffer, own, row, again)?
                         }
-                        // One weight for each channel.
+                        // One weight for each channel, which every image reads.
                         false if op.target == ops::GROUP_NORM && place > 0 => {
-                            self.access(buffer, own, 1, again)?
+                            self.access(buffer, &sizes[..2], 1, again)?
                         }
                         false => self.access(buffer, &sizes, written, again)?,
                     })
@@ -485,6 +485,13 @@ impl Kernel<'_> {
             .collect())
     }
 
+    /// The side of a `where` in the dtype of its result.
+    fn converted(&mut self, call: &Call<'_>, side: &str, nth: i64, columns: i64) -> Result<String> {
+        let chosen = self.own(call, CHOSEN, nth, columns)?;
+        self.line(format!("nisa.tensor_copy(dst={chosen}, src={side})"));
+        Ok(chosen)
+    }
+
     /// The instructions of an op on so many columns of 128 rows.
     pub fn elementwise(
         &mut self,
@@ -633,6 +640,17 @@ impl Kernel<'_> {
                     format!(
                         "nisa.tensor_copy_predicated(dst={into}, src={tile}, predicate={holds})"
                     )
+                };
+                // Neither a select nor a predicated copy converts the side that it takes.
+                let has_other = call.own.contains_key(CHOSEN);
+                let (yes, no) = match (yes, no) {
+                    (Text::Tile(yes), no) if has_other => {
+                        (Text::Tile(self.converted(call, &yes, nth, columns)?), no)
+                    }
+                    (yes, Text::Tile(no)) if has_other => {
+                        (yes, Text::Tile(self.converted(call, &no, nth, columns)?))
+                    }
+                    sides => sides,
                 };
                 const IS_REVERSED: &str = ", reverse_pred=True";
                 let is_float = width(&dtype_of(&self.module[op.results[0]].typ).0).is_some();

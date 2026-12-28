@@ -249,7 +249,7 @@ class SweepConfig:
 
     @classmethod
     def baseline(cls, **overrides) -> "SweepConfig":
-        return replace(cls(bool_mask=True), **overrides)
+        return replace(cls(bool_mask=False), **overrides)
 
 
 def add_config_args(parser: argparse.ArgumentParser, defaults=None, exclude=()):

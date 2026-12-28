@@ -92,11 +92,13 @@ struct Work {
     count: i64,
 }
 
-/// Slots of a buffer, or elements in DRAM, up to `end`: who wrote them last, and
-/// who has read them since. The CPU is done before anything else starts.
+/// Slots of a buffer, or elements in DRAM: from where to where along each dim. Slots have one.
+type Part = Vec<(i64, i64)>;
+
+/// Who wrote a part last, and who has read it since. The CPU is done before anything else
+/// starts.
 #[derive(Clone, Default)]
 struct Span {
-    end: i64,
     writer: Option<Work>,
     readers: Vec<Work>,
 }
@@ -107,49 +109,153 @@ impl Span {
         let readers = self.readers.iter().filter(move |_| writes);
         self.writer.iter().chain(readers).copied()
     }
+
+    fn touch(&mut self, writes: bool, work: Option<Work>) {
+        if writes {
+            self.writer = work;
+            self.readers.clear();
+        } else {
+            self.readers.extend(work);
+        }
+    }
 }
 
-/// By its first element.
+/// By part. No two of them overlap.
 #[derive(Clone, Default)]
-struct Spans(BTreeMap<i64, Span>);
+struct Spans {
+    parts: BTreeMap<Part, Span>,
+    /// The most that a part takes along the first dim.
+    longest: i64,
+}
 
 impl Spans {
-    fn split(&mut self, at: i64) {
-        if let Some((_, span)) = self.0.range_mut(..at).next_back() {
-            if span.end > at {
-                let behind = span.clone();
-                span.end = at;
-                self.0.insert(at, behind);
+    fn insert(&mut self, part: Part, span: Span) {
+        self.longest = self.longest.max(part[0].1 - part[0].0);
+        self.parts.insert(part, span);
+    }
+
+    fn record(&mut self, part: &Part, writes: bool, work: Option<Work>) {
+        let meeting = self.meeting(part).into_iter();
+        let meeting: Vec<Part> = meeting.map(|(other, _)| other.clone()).collect();
+        let mut new = vec![part.clone()];
+        for other in meeting {
+            let rest = |new: Part| match overlap(&new, &other) {
+                true => cut(&new, &other).1,
+                false => vec![new],
+            };
+            new = new.into_iter().flat_map(rest).collect();
+            let (inside, outside) = cut(&other, part);
+            if !outside.is_empty() {
+                let span = self.parts.remove(&other).expect("it was found");
+                for piece in outside.into_iter().chain([inside.clone()]) {
+                    self.insert(piece, span.clone());
+                }
             }
+            let span = self.parts.get_mut(&inside).expect("it is there");
+            span.touch(writes, work);
+        }
+        for part in new {
+            let mut span = Span::default();
+            span.touch(writes, work);
+            self.insert(part, span);
         }
     }
 
-    fn record(&mut self, start: i64, end: i64, writes: bool, work: Option<Work>) {
-        self.split(start);
-        self.split(end);
-        let mut at = start;
-        while at < end {
-            let next = self.0.range(at..end).next().map_or(end, |(&next, _)| next);
-            let span = self.0.entry(at).or_insert_with(|| Span {
-                end: next,
-                ..Span::default()
-            });
-            if writes {
-                span.writer = work;
-                span.readers.clear();
-            } else {
-                span.readers.extend(work);
-            }
-            at = span.end;
+    /// The parts that overlap with one, in the order of the first elements they share with it.
+    fn meeting(&self, part: &Part) -> Vec<(&Part, &Span)> {
+        if let Some(same) = self.parts.get_key_value(part) {
+            return vec![same];
+        }
+        let (start, end) = part[0];
+        let near = vec![(start - self.longest, i64::MAX)]..vec![(end, i64::MIN)];
+        let near = self.parts.range(near);
+        let mut found: Vec<_> = near.filter(|(other, _)| overlap(part, other)).collect();
+        let first = |other: &Part| {
+            let dims = part.iter().zip(other);
+            dims.map(|(own, other)| own.0.max(other.0))
+                .collect::<Vec<_>>()
+        };
+        found.sort_by_cached_key(|(other, _)| first(other));
+        found
+    }
+}
+
+fn overlap(part: &Part, other: &Part) -> bool {
+    let mut dims = part.iter().zip(other);
+    dims.all(|(own, other)| own.0 < other.1 && other.0 < own.1)
+}
+
+/// What of a part lies in another one, which overlaps with it, and the rest in pieces.
+fn cut(part: &Part, other: &Part) -> (Part, Vec<Part>) {
+    let (mut inside, mut outside) = (part.clone(), vec![]);
+    for (dim, &(start, end)) in other.iter().enumerate() {
+        if inside[dim].0 < start {
+            let mut before = inside.clone();
+            before[dim].1 = start;
+            outside.push(before);
+            inside[dim].0 = start;
+        }
+        if end < inside[dim].1 {
+            let mut behind = inside.clone();
+            behind[dim].0 = end;
+            outside.push(behind);
+            inside[dim].1 = end;
         }
     }
+    (inside, outside)
+}
 
-    fn meeting(&self, start: i64, end: i64) -> impl Iterator<Item = &Span> {
-        let before = self.0.range(..start).next_back();
-        let before = before.filter(|(_, span)| span.end > start);
-        let spans = before.into_iter().chain(self.0.range(start..end));
-        spans.map(|(_, span)| span)
+/// The parts of a tensor of this shape that some runs of its elements are: one if they are a
+/// tile of it, whose rows would be a run each.
+fn parts(runs: &Runs, shape: &[i64]) -> Vec<Part> {
+    let mut strides = vec![1];
+    for &size in shape.iter().skip(1).rev().filter(|&&size| size > 1) {
+        strides.push(strides[strides.len() - 1] * size);
     }
+    strides.reverse();
+    if runs.count() == 0 || runs.length == 0 {
+        return vec![];
+    }
+    let mut tile = parts_of_run(runs.first, runs.first + runs.length, &strides);
+    let is_ordered = runs.outer.is_sorted_by(|one, next| one.1 > next.1);
+    let mut takes = |&(count, stride): &(i64, i64)| {
+        let Some(dim) = strides.iter().position(|&own| own == stride) else {
+            return false;
+        };
+        let (start, end) = tile[0][dim];
+        tile[0][dim].1 = start + count;
+        end - start == 1 && (dim == 0 || (start + count) * stride <= strides[dim - 1])
+    };
+    if is_ordered && runs.outer.iter().all(&mut takes) && tile.len() == 1 {
+        return tile;
+    }
+    let mut all = vec![];
+    runs.each(|start, end| all.extend(parts_of_run(start, end, &strides)));
+    all
+}
+
+/// The same of elements that lie next to each other: the end of a row, whole rows and the
+/// beginning of one.
+fn parts_of_run(start: i64, end: i64, strides: &[i64]) -> Vec<Part> {
+    let (&row, inner) = strides.split_first().expect("a tensor has a dim");
+    if inner.is_empty() {
+        return vec![vec![(start, end)]];
+    }
+    let mut parts = vec![];
+    let mut at = start;
+    while at < end {
+        let nth = at / row;
+        let rows = if at % row == 0 { (end - at) / row } else { 0 };
+        let (steps, behind) = match rows {
+            0 => (1, end.min((nth + 1) * row)),
+            _ => (rows, at + row),
+        };
+        for own in parts_of_run(at - nth * row, behind - nth * row, inner) {
+            parts.push([vec![(nth, nth + steps)], own].concat());
+        }
+        at = if rows > 0 { at + rows * row } else { behind };
+    }
+    parts
 }
 
 #[derive(Clone, Default)]
@@ -373,12 +479,12 @@ impl Check<'_> {
         state: &State,
     ) -> Result<()> {
         for access in accesses {
-            let (start, end) = slots(access, state)?;
+            let slots = slots(access, state)?;
             let known = &known[usize::from(access.agent == Agent::Vector)];
             let Some(spans) = state.spans.get(&access.buffer) else {
                 continue;
             };
-            for span in spans.meeting(start, end) {
+            for (_, span) in spans.meeting(&slots) {
                 for before in span.needed(access.writes) {
                     let waited = |&(counter, count): &(ValueId, i64)| {
                         counter == before.counter && count >= before.count
@@ -392,8 +498,9 @@ impl Check<'_> {
                     let does = if access.writes { "writes" } else { "reads" };
                     let name = |op: OpId| &self.module[op].name;
                     return fail(format!(
-                        "{} {does} slot {start} of %{} without waiting for {}, number {} of %{}",
+                        "{} {does} slot {} of %{} without waiting for {}, number {} of %{}",
                         name(op),
+                        slots[0].0,
                         self.module[access.buffer].name,
                         name(before.op),
                         before.count,
@@ -414,21 +521,16 @@ impl Check<'_> {
         }
         let own: Option<ValueId> = self.module[op].arg("counter")?;
         let writes = self.module[op].target == ops::ASYNC_STORE;
-        let (buffer, runs) = self.in_dram(op, state)?;
+        let (buffer, parts) = self.in_dram(op, state)?;
         let mut needed: Vec<Work> = vec![];
-        if let Some(spans) = state.spans.get(&buffer) {
-            runs.each(|start, end| {
-                for before in spans
-                    .meeting(start, end)
-                    .flat_map(|span| span.needed(writes))
-                {
-                    let is_seen = state.counters[&before.counter].seen >= before.count;
-                    let is_listed = needed.iter().any(|other| other.counter == before.counter);
-                    if !is_seen && own != Some(before.counter) && !is_listed {
-                        needed.push(before);
-                    }
-                }
-            });
+        let spans = state.spans.get(&buffer).into_iter();
+        let meeting = spans.flat_map(|spans| parts.iter().flat_map(|part| spans.meeting(part)));
+        for before in meeting.flat_map(|(_, span)| span.needed(writes)) {
+            let is_seen = state.counters[&before.counter].seen >= before.count;
+            let is_listed = needed.iter().any(|other| other.counter == before.counter);
+            if !is_seen && own != Some(before.counter) && !is_listed {
+                needed.push(before);
+            }
         }
         for before in needed {
             if self.checks {
@@ -448,46 +550,49 @@ impl Check<'_> {
 
     fn record_in_dram(&self, op: OpId, work: Work, state: &mut State) -> Result<()> {
         let writes = self.module[op].target == ops::ASYNC_STORE;
-        let (buffer, runs) = self.in_dram(op, state)?;
+        let (buffer, parts) = self.in_dram(op, state)?;
         let spans = state.spans.entry(buffer).or_default();
-        runs.each(|start, end| spans.record(start, end, writes, Some(work)));
+        for part in &parts {
+            spans.record(part, writes, Some(work));
+        }
         Ok(())
     }
 
-    /// The buffer in DRAM that a copy reaches, and which elements: all of them if
+    /// The buffer in DRAM that a copy reaches, and which parts of it: all of it if
     /// that follows from what a tensor holds.
-    fn in_dram(&self, op: OpId, state: &State) -> Result<(ValueId, Runs)> {
+    fn in_dram(&self, op: OpId, state: &State) -> Result<(ValueId, Vec<Part>)> {
         let module = self.module;
         let buffer = module.buffer(sides(module, op)?.0);
         let sizes = moved(module, op, &state.numbers)?;
         let runs = Runs::of_copy(module, op, &state.numbers, &sizes)?;
+        let shape = module[buffer].typ.shape();
         let whole = Runs {
             first: 0,
-            length: module[buffer].typ.shape().iter().product(),
+            length: shape.iter().product(),
             outer: vec![],
         };
-        Ok((buffer, runs.unwrap_or(whole)))
+        Ok((buffer, parts(&runs.unwrap_or(whole), shape)))
     }
 }
 
 /// Notes who has touched these slots last.
 fn record(accesses: &[Access], work: Option<Work>, state: &mut State) -> Result<()> {
     for access in accesses {
-        let (start, end) = slots(access, state)?;
+        let slots = slots(access, state)?;
         let spans = state.spans.entry(access.buffer).or_default();
-        spans.record(start, end, access.writes, work);
+        spans.record(&slots, access.writes, work);
     }
     Ok(())
 }
 
 /// The slots that an access touches.
-fn slots(access: &Access, state: &State) -> Result<(i64, i64)> {
+fn slots(access: &Access, state: &State) -> Result<Part> {
     let Some(slot) = &access.slot else {
-        return Ok((0, access.slots));
+        return Ok(vec![(0, access.slots)]);
     };
     let slot = state.numbers.index(slot)?;
     match (0..access.slots).contains(&slot) {
-        true => Ok((slot, slot + 1)),
+        true => Ok(vec![(slot, slot + 1)]),
         false => fail(format!("slot {slot} of {}", access.slots)),
     }
 }

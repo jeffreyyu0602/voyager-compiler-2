@@ -55,6 +55,15 @@ impl Hardware {
         (ns * self.frequency).round() as i64
     }
 
+    /// How many of so many slices, each of so many columns, lie side by side in a bank of PSUM:
+    /// as many as fit if there are fewer banks than slices, else one.
+    pub fn slices_in_bank(&self, slices: i64, columns: i64) -> i64 {
+        match slices > self.psum_banks {
+            true => (self.bank_columns() / columns).max(1),
+            false => 1,
+        }
+    }
+
     /// The columns of one bank of PSUM, float32: the most that one matmul gives.
     pub fn bank_columns(&self) -> i64 {
         self.psum_bank_bytes / 4

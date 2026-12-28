@@ -93,6 +93,8 @@ pub struct Tile {
     pub copies: i64,
     /// From a row to the one 128 further on, which lies behind it on its partition.
     pub pitch: i64,
+    /// Where it starts on each partition, if it is a part of a bank of PSUM.
+    pub first: i64,
 }
 
 impl Tile {
@@ -286,7 +288,7 @@ impl Access {
         };
         let columns = columns.iter().map(|&(count, step)| (step, count));
         let pattern: Vec<Dim> = [(held.width(), rows)].into_iter().chain(columns).collect();
-        let offset = self.offset.constant % self.tile.row + ahead - from;
+        let offset = held.first + self.offset.constant % self.tile.row + ahead - from;
         Ok(ap(&held.name, &pattern, &offset.into()))
     }
 

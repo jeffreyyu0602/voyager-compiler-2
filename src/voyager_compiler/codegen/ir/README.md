@@ -53,7 +53,8 @@ There are only **operations** and **regions**.
 
 ## 3. The ops
 
-Nothing else is accepted. An op outside this list stops the compile by name.
+An op of PyTorch or of a model's library that is not on this list is added when a
+graph holds it. No unit has such an op, so the CPU runs it; a warning names it.
 
 **ATen: 229 ops**, core ATen and the ones `transform()` keeps whole
 (`aten_classifier.py`; listed at the end). The schema is read from PyTorch.

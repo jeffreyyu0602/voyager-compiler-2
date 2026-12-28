@@ -1,6 +1,5 @@
-"""SAM 3.1 family (``compile_model.py sam3.1``): transformers' ``Sam3Model``
-on the default ``Sam3Config`` (standing in for SAM 3.1, whose code and
-config are not public), random weights, cut to a few layers of each kind.
+"""SAM 3 family (``compile_model.py sam3``): transformers' ``Sam3Model`` on
+the default ``Sam3Config``, random weights, cut to a few layers of each kind.
 
 One text-prompted image runs four programs, handing state through buffers:
 ``image_encoder`` (once per image) writes the FPN levels and their

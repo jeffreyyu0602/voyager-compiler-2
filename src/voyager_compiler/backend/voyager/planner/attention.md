@@ -11,7 +11,8 @@ buffers (`backend/voyager/attention.rs`); the planner chooses the tile, the plan
   the dtype their GEMM reads.
 - **Slots:** two; the running maximum three; the output, a row and the shrink factor one.
 - **A mask** has the tile's shape, or 1 along a dim it has only once, which the fetch repeats. A causal mask is one bit
-  an element or the scores' dtype, as the build says.
+  an element or the scores' dtype, as the build says. The running maximum starts at the lowest finite number, so a row
+  whose keys a mask hides all, with any finite number, gives the mean of the values and not 0 / 0.
 - **Its GEMMs** (scores with scale and mask, context, and the same for a split cache) are planned as kernels of their
   own, whole.
 - **Price:** the estimator's count of the nest. Tiles are counted in the order of a lower bound, the busiest unit's

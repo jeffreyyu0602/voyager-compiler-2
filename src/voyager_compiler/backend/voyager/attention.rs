@@ -45,7 +45,7 @@ const PADDED: [(Part, &str, usize); 3] = [
 /// one that holds bits, and what a running maximum starts from.
 const CAUSAL_MASK: &str = "causal_mask";
 const MASK_SCALE: &str = "mask_scale";
-const LOWEST: &str = "max_fill";
+const LEAST: &str = "max_fill";
 
 pub struct Nest<'a> {
     /// Of the kernel.
@@ -288,11 +288,11 @@ impl Nest<'_> {
         }
         let into = self.slot(m, Part::RunningMax, &Arg::Int(FRESH))?;
         let start = vec![Arg::Int(0); m[into].typ.shape().len()];
-        let least = Contents::Fill(lowest(&self.walk.plan.scores));
+        let least = Contents::Fill(least(&self.walk.plan.scores));
         let typ = m[into].typ.clone();
         let scores = self.walk.plan.scores.0.clone();
-        let lowest = self.bring(m, metadata, LOWEST, &typ, &scores, least)?;
-        m.load(lowest, into, start, vec![])
+        let least = self.bring(m, metadata, LEAST, &typ, &scores, least)?;
+        m.load(least, into, start, vec![])
     }
 
     /// Adds the tiles of a causal mask to the operands: one for each distance
@@ -1389,8 +1389,18 @@ fn as_value(arg: &Arg) -> Option<ValueId> {
     }
 }
 
-/// The number that a masked score gets and a running maximum starts from. It
-/// leaves room for a score to be added to it.
+/// What a running maximum starts from: the lowest finite number. If it started higher, a row
+/// whose keys a mask of the model hides all would have a sum of zero to divide by.
+fn least(scores: &Dtype) -> f64 {
+    match &*scores.0 {
+        "float16" => -65504.,
+        "bfloat16" => f32::from_bits(f32::MIN.to_bits() >> 16 << 16).into(),
+        _ => f32::MIN.into(),
+    }
+}
+
+/// The number that a score gets which a causal mask hides. It leaves room for a score to be
+/// added to it.
 fn lowest(scores: &Dtype) -> f64 {
     let fill = (-0.7 * f64::from(f32::MAX)) as f32;
     match &*scores.0 {

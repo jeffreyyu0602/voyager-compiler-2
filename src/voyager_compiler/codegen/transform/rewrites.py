@@ -7,6 +7,7 @@ from typing import Dict, List, Optional, Tuple, Union
 import torch
 import torch.nn.functional as F
 from torch._subclasses.fake_tensor import FakeTensor
+from torch.utils._pytree import tree_flatten
 from torch.fx import Graph, GraphModule, Interpreter, Node
 from torch.fx.node import map_aggregate, map_arg
 from torch.fx.passes.utils.matcher_utils import InternalMatch, SubgraphMatcher
@@ -17,12 +18,14 @@ from voyager_compiler.codegen.aten_classifier import (
     CORE_ELEMENTWISE,
     KEPT_ELEMENTWISE,
     is_elementwise_op,
+    is_unmapped_op,
 )
 from voyager_compiler.codegen.node_info import (
     nested_graph_modules,
     CAST_OPS,
     FLASH_ATTENTION_OPS,
     is_broadcast_op,
+    is_float_cast,
     is_nop,
     is_per_tensor_qdq,
     is_prunable_op,
@@ -46,6 +49,7 @@ from voyager_compiler.shape_prop import (
     OWNER,
     RUN_TIME_WEIGHT_QUANTIZE,
     VALUE_DEPENDENT_SHAPE,
+    ShapeProp,
     constant_value,
     fake_like,
     fetch_attr,
@@ -65,6 +69,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "deduplicate_nodes",
     "match_and_fuse_rms_norm",
+    "fuse_rms_norms",
     "replace_conv2d_with_im2col",
     "extract_input_preprocessor",
     "fold_constant_generators",
@@ -488,6 +493,104 @@ def match_and_fuse_rms_norm(
     model.recompile()
 
 
+def _maker(node, *targets):
+    """The op that makes ``node``, casts between floats skipped, if it is one
+    of ``targets`` and nothing else reads what it gives; else None."""
+    while isinstance(node, Node) and len(node.users) == 1:
+        if node.target in targets:
+            return node
+        if not is_float_cast(node):
+            return None
+        node = node.args[0]
+    return None
+
+
+def _uncast(node):
+    """What ``node`` is a cast between floats of, else ``node``."""
+    while is_float_cast(node):
+        node = node.args[0]
+    return node
+
+
+def _normalized_shape(source, factor):
+    """``(normalized shape, eps)`` if ``factor`` is
+    ``(mean(source ** 2) + eps) ** -0.5`` over the last dims, else None."""
+    root = _maker(
+        factor,
+        torch.ops.aten.rsqrt.default,
+        torch.ops.aten.pow.Tensor_Scalar,
+    )
+    # A power has its exponent behind its base.
+    if root is None or root.args[1:] not in ((), (-0.5,)):
+        return None
+    shifted = _maker(
+        root.args[0],
+        torch.ops.aten.add.Tensor,
+        torch.ops.aten.add.Scalar,
+    )
+    if shifted is None or isinstance(shifted.args[1], Node):
+        return None
+    mean = _maker(shifted.args[0], torch.ops.aten.mean.dim)
+    if mean is None or not get_arg_value(mean, 2, "keepdim", False):
+        return None
+    square = _maker(mean.args[0], torch.ops.aten.pow.Tensor_Scalar)
+    if square is None or square.args[1] != 2:
+        return None
+    if _uncast(square.args[0]) is not _uncast(source):
+        return None
+    shape = source.value.shape
+    dims = sorted(dim % len(shape) for dim in mean.args[1])
+    if not dims or dims != list(range(len(shape) - len(dims), len(shape))):
+        return None
+    return list(shape[-len(dims) :]), shifted.args[1]
+
+
+def _scale_behind(product, shape):
+    """``(multiply, scale)`` if all that reads ``product`` is a multiply with
+    a stored tensor of ``shape``, else None."""
+    if len(product.users) != 1:
+        return None
+    (reader,) = product.users
+    if reader.target is not torch.ops.aten.mul.Tensor:
+        return None
+    scale = next((arg for arg in reader.args if arg is not product), None)
+    if not isinstance(scale, Node) or _uncast(scale).op != "get_attr":
+        return None
+    if [*scale.shape] != shape or reader.value.dtype != product.value.dtype:
+        return None
+    return reader, scale
+
+
+def fuse_rms_norms(model: GraphModule) -> None:
+    """Write each ``x * (mean(x ** 2) + eps) ** -0.5`` over the last dims of
+    ``x`` as one ``aten.rms_norm``, with the stored tensor that scales it as
+    its weight, also with casts between floats in it.  One whose parts
+    something else reads stays, such as a training step's, whose backward
+    reads them."""
+    graph = model.graph
+    for product in graph.find_nodes(
+        op="call_function", target=torch.ops.aten.mul.Tensor
+    ):
+        for source, factor in (product.args, product.args[::-1]):
+            if not (isinstance(source, Node) and isinstance(factor, Node)):
+                continue
+            found = _normalized_shape(source, factor)
+            if found is None or source.value.dtype != product.value.dtype:
+                continue
+            shape, eps = found
+            last, scale = _scale_behind(product, shape) or (product, None)
+            with graph.inserting_before(last):
+                norm = graph.call_function(
+                    torch.ops.aten.rms_norm.default, (source, shape, scale, eps)
+                )
+            propagate_shape(norm, model)
+            last.replace_all_uses_with(norm)
+            break
+    graph.eliminate_dead_code()
+    graph.lint()
+    model.recompile()
+
+
 def _get_im2col_gemm_pattern(
     output_shape: Tuple[int],
     stride: Union[int, Tuple[int]] = 1,
@@ -519,7 +622,8 @@ def replace_conv2d_with_im2col(
     array's rows (``pe_array_size[0]``; its columns take the output
     channels), so a conv with fewer input channels leaves rows idle, while
     the GEMM reduces over ``channels x kernel height x kernel width``.  The
-    GEMM's weight is the conv's, reshaped once to ``[out, in x kh x kw]``.
+    GEMM's weight is the conv's, reshaped to ``[out, in x kh x kw]``: once if
+    it is a parameter, by the graph if the model computes it.
     The chain of single-input elementwise ops the conv's output alone feeds
     moves ahead of the reshape back to the conv's layout, onto the GEMM's
     output, so it can ride the GEMM.  A grouped conv is kept: its groups'
@@ -533,10 +637,6 @@ def replace_conv2d_with_im2col(
 
     Returns:
         ``model``.
-
-    Raises:
-        NotImplementedError: A conv to rewrite whose weight is no constant
-            of ``model``.
     """
     graph = model.graph
     array_rows = pe_array_size[0]
@@ -577,12 +677,6 @@ def replace_conv2d_with_im2col(
             or group != 1
         ):
             continue
-        if weight_node.op != "get_attr":
-            raise NotImplementedError(
-                f"im2col of {node.name}: its weight {weight_node.name} is no "
-                "constant to reshape"
-            )
-
         logger.info(f"Replacing Conv2d node {node} with Im2col + GEMM")
 
         # The pattern is traced on operands of the conv's own dtypes, so each
@@ -611,21 +705,24 @@ def replace_conv2d_with_im2col(
         )[0]
         graph.erase_node(node)
 
-        # Fold the weight's view into a reshaped copy of the parameter.
-        linear_node = next((n for n in val_maps.values() if is_gemm_op(n)))
-        view_node = linear_node.args[1]
-        assert view_node.target == torch.ops.aten.view.default
+        # The pattern's bias stands for nothing where the conv has none.
+        made = [n for n in val_maps.values() if n is not None]
+        linear_node = next(filter(is_gemm_op, made))
+        if weight_node.op == "get_attr":
+            # Fold the weight's view into a reshaped copy of the parameter.
+            view_node = linear_node.args[1]
+            assert view_node.target == torch.ops.aten.view.default
 
-        val = fetch_attr(model, weight_node.target).detach()
-        val = val.reshape(val.size(0), -1)
+            val = fetch_attr(model, weight_node.target).detach()
+            val = val.reshape(val.size(0), -1)
 
-        with graph.inserting_before(view_node):
-            new_weight = create_getattr_from_value(
-                model, graph, f"{weight_node.target}_im2col", val
-            )
+            with graph.inserting_before(view_node):
+                new_weight = create_getattr_from_value(
+                    model, graph, f"{weight_node.target}_im2col", val
+                )
 
-        propagate_shape(new_weight, model)
-        view_node.replace_all_uses_with(new_weight)
+            propagate_shape(new_weight, model)
+            view_node.replace_all_uses_with(new_weight)
 
         # The chain moves while each op reads nothing but the one before it
         # (another operand is in the conv's layout) and each op but the last
@@ -1193,12 +1290,13 @@ _VALUE_KEEPING_OPS = frozenset(
 # The integers a cast keeps an integer's value in.
 _WIDE_INTEGERS = (torch.int32, torch.int64)
 # Ops whose operand indexes a buffer dim: the position of the buffer, of
-# the dim and of the index among their arguments.
+# the dim and of the index among their arguments.  Not ``embedding``: a
+# token has a range too, but a table of what follows from it would hold a
+# row for each word of the vocabulary.
 _INDEXING_OPS = {
     "index_select": (0, 1, 2),
     "gather": (0, 1, 2),
     "select": (0, 1, 2),
-    "embedding": (0, None, 1),
 }
 # The core ATen ``arange``, which starts at its first argument.
 _ARANGE = torch.ops.aten.arange.start_step
@@ -1509,7 +1607,7 @@ def _index_bounds(node):
     index = node.args[position]
     if not isinstance(index, Node):
         return []
-    size = node.args[buffer].value.shape[0 if dim is None else node.args[dim]]
+    size = node.args[buffer].value.shape[node.args[dim]]
     low = -size if name == "select" else 0
     return [(index, low, size - 1)]
 
@@ -1733,6 +1831,158 @@ def _repeated_heads(node: Node):
     return x, g
 
 
+# Ops behind which a mask holds only numbers that it held ahead of them.
+_MASK_MOVES = (
+    torch.ops.aten._to_copy.default,
+    torch.ops.aten.expand.default,
+    torch.ops.aten.permute.default,
+    torch.ops.aten.slice.Tensor,
+)
+
+
+# Ops that build a mask out of others.
+_MASK_OPS = (
+    torch.ops.aten.add.Tensor,
+    torch.ops.aten.cat.default,
+    torch.ops.aten.mul.Tensor,
+    torch.ops.aten.where.self,
+)
+
+
+def _made_from(node: Node) -> set:
+    """``node`` and every node that it is computed from."""
+    seen, pending = set(), [node]
+    while pending:
+        node = pending.pop()
+        if node not in seen:
+            seen.add(node)
+            pending.extend(node.all_input_nodes)
+    return seen
+
+
+def _may_be_below(model: GraphModule, value: Node, lowest: float) -> bool:
+    """Whether an additive mask ``value`` can hold a number below ``lowest``,
+    such as minus infinity: a stored one that does, a graph input, or a value
+    that takes such a number over.  What any other op computes is finite."""
+    if not value.value.is_floating_point():
+        return False
+    if value.op == "placeholder":
+        return True
+    if value.op == "get_attr":
+        return bool((constant_value(model, value) < lowest).any())
+    numbers = tree_flatten((value.args, value.kwargs))[0]
+    if any(isinstance(n, float) and n < lowest for n in numbers):
+        return True
+    passes_on = value.target in (*_MASK_MOVES, *_MASK_OPS) or is_view(value)
+    return passes_on and any(
+        _may_be_below(model, operand, lowest)
+        for operand in value.all_input_nodes
+    )
+
+
+def _bound_at_source(
+    model: GraphModule, reader: Node, value: Node, lowest: float
+) -> bool:
+    """Raise to ``lowest`` what ``reader`` reads of ``value`` below it, in the
+    constants that the numbers come from: a mask's own, or one that a
+    ``where`` picks, also behind moves.
+
+    Returns:
+        False if an op would have to do it.
+    """
+    if not _may_be_below(model, value, lowest):
+        return True
+    if value.op == "get_attr" and value.target not in state_buffers(model):
+        bounded = constant_value(model, value).clamp(min=lowest)
+        with model.graph.inserting_before(reader):
+            constant = create_getattr_from_value(
+                model, model.graph, "attention_mask_value", bounded
+            )
+        propagate_shape(constant, model)
+        reader.replace_input_with(value, constant)
+        return True
+    if len(value.users) > 1:
+        return False
+    if value.target is torch.ops.aten.where.self:
+        sources = value.args[1:]
+    elif value.target in _MASK_MOVES or is_view(value):
+        sources = value.args[:1]
+    else:
+        return False
+    return all([_bound_at_source(model, value, own, lowest) for own in sources])
+
+
+def _finite_mask(model: GraphModule, node: Node, mask: Node) -> Node:
+    """What attention ``node`` adds to its scores for ``mask``, in the dtype of
+    its output and finite: the lowest number of that dtype where a bool mask
+    hides a key or an additive one holds less.  The kernels subtract a row's
+    maximum, which would be infinite too if the mask hides every key of the
+    row."""
+    graph, dtype = model.graph, node.value.dtype
+    lowest = torch.finfo(dtype).min
+    made = []
+    if mask.value.dtype == torch.bool:
+        with graph.inserting_before(node):
+            fills = {"attention_zero": 0, "attention_lowest": lowest}
+            made += [
+                create_getattr_from_value(
+                    model, graph, name, torch.tensor(fill, dtype=dtype)
+                )
+                for name, fill in fills.items()
+            ]
+            made.append(
+                graph.call_function(torch.ops.aten.where.self, (mask, *made))
+            )
+    else:
+        is_bounded = _bound_at_source(model, node, mask, lowest)
+        mask = get_arg_value(node, 3, "attn_mask")
+        with graph.inserting_before(node):
+            if not is_bounded:
+                made.append(
+                    graph.call_function(
+                        torch.ops.aten.clamp.default, (mask, lowest)
+                    )
+                )
+            if mask.value.dtype != dtype:
+                held = made[-1] if made else mask
+                made.append(
+                    graph.call_function(_CASTS[0], (held,), {"dtype": dtype})
+                )
+    for one in made:
+        propagate_shape(one, model)
+    return made[-1] if made else mask
+
+
+def _clear_hidden_rows(model: GraphModule, node: Node, mask: Node) -> None:
+    """Have attention ``node`` give zeros, as PyTorch does, in the rows whose
+    keys a constant ``mask`` hides all, by False or by minus infinity; the
+    kernels give the mean of the values there."""
+    origins, state = _made_from(mask), state_buffers(model)
+    if any(
+        n.op == "placeholder" or n.op == "get_attr" and n.target in state
+        for n in origins
+    ):
+        return
+    with materialized_values():
+        value = ShapeProp(model).computed_from_constants(mask)
+    hides = ~value if value.dtype == torch.bool else value.isneginf()
+    hidden = hides.all(-1, keepdim=True)
+    if not hidden.any():
+        return
+    graph = model.graph
+    with graph.inserting_after(node):
+        seen = create_getattr_from_value(
+            model, graph, "attention_seen_rows", (~hidden).to(node.value.dtype)
+        )
+        cleared = graph.create_node(
+            "call_function", torch.ops.aten.mul.Tensor, (node, seen)
+        )
+        seen.append(cleared)
+    propagate_shape(seen, model)
+    propagate_shape(cleared, model)
+    node.replace_all_uses_with(cleared, lambda user: user is not cleared)
+
+
 def normalize_attention_operands(model: GraphModule) -> GraphModule:
     """Hand each ``scaled_dot_product_attention`` and ``sdpa_mx`` its
     operands as the flash attention kernel takes them.
@@ -1740,10 +1990,11 @@ def normalize_attention_operands(model: GraphModule) -> GraphModule:
     A ``scaled_dot_product_attention`` key and value whose heads a GQA repeat
     (``_repeated_heads``) multiplies by the same group are read unrepeated
     under ``enable_gqa``, so the kernel folds each group of query heads onto
-    its KV head.  A bool ``attn_mask`` of either op becomes the additive one,
-    zero where it keeps and the minimum of the attention's output dtype
-    elsewhere.  A mask of one row for each head of a group is repeated along the
-    rows, among which the kernel counts the heads.
+    its KV head.  An ``attn_mask`` of either op becomes an additive, finite one
+    in the dtype of the attention's output (``_finite_mask``), and the rows
+    that a constant one hides whole are cleared (``_clear_hidden_rows``).  A
+    mask of one row for each head of a group is repeated along the rows,
+    among which the kernel counts the heads.
 
     Args:
         model: The graph, rewritten in place.
@@ -1771,26 +2022,12 @@ def normalize_attention_operands(model: GraphModule) -> GraphModule:
             node.update_kwarg("enable_gqa", True)
             changed = True
         mask = get_arg_value(node, 3, "attn_mask", None)
-        if isinstance(mask, Node) and mask.value.dtype == torch.bool:
-            dtype = node.value.dtype
-            with graph.inserting_before(node):
-                zero = create_getattr_from_value(
-                    model, graph, "attention_zero", torch.tensor(0, dtype=dtype)
-                )
-                lowest = create_getattr_from_value(
-                    model,
-                    graph,
-                    "attention_lowest",
-                    torch.tensor(torch.finfo(dtype).min, dtype=dtype),
-                )
-                additive = graph.call_function(
-                    torch.ops.aten.where.self, (mask, zero, lowest)
-                )
-            for made in (zero, lowest, additive):
-                propagate_shape(made, model)
-            node.replace_input_with(mask, additive)
-            mask = additive
+        if isinstance(mask, Node):
+            _clear_hidden_rows(model, node, mask)
+            finite = _finite_mask(model, node, mask)
             changed = True
+            node.replace_input_with(get_arg_value(node, 3, "attn_mask"), finite)
+            mask = finite
         if not isinstance(mask, Node) or mask.value.dim() < 3:
             continue
         query, key = node.args[0].value.shape, node.args[1].value.shape
@@ -2292,8 +2529,9 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
     gradient starts as one, and an embedding's backward accumulates into
     one.  A float32 buffer or graph input that meets a 16-bit tensor is
     stored as it is and read through a cast to 16-bit, one cast per op
-    reading it.  An op only the control CPU runs (``_FLOAT32_HOST_OPS``)
-    computes in float32 between casts.  What only sines and cosines read,
+    reading it.  An op only the control CPU runs (``_FLOAT32_HOST_OPS``, and
+    one that no backend knows and the model computes in float32) computes in
+    float32 between casts.  What only sines and cosines read,
     their angle, stays in float32, and a 16-bit tensor meets their results
     through a cast too.  The casts back down then convert nothing, and
     ``remove_prunable_ops`` drops them.  Float32 that meets no 16-bit tensor
@@ -2450,9 +2688,9 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
             node.replace_input_with(buffer, cast)
 
     def keep_in_float32(node):
-        """Compute ``node``, an op of ``_FLOAT32_HOST_OPS``, in float32
-        between casts: its 16-bit operands are cast up and its result is
-        cast back down to their dtype."""
+        """Compute ``node``, an op of the control CPU, in float32 between
+        casts: its 16-bit operands are cast up and its results are cast back
+        down to their dtype."""
         halves = {dtype(a) for a in floats(node)} & set(_HALF)
         if len(halves) != 1:
             return
@@ -2466,11 +2704,17 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
                 )
             up.meta = dict(node.meta)
             node.replace_input_with(operand, up)
-        with graph.inserting_after(node):
-            down = graph.call_function(_CASTS[0], (node,), {"dtype": half})
-        down.meta = dict(node.meta)
-        narrowed[down] = half
-        node.replace_all_uses_with(down, lambda user: user is not down)
+        results = list(node.users) if has_results(node) else [node]
+        for result in results:
+            if value(result).dtype != torch.float32:
+                continue
+            with graph.inserting_after(result):
+                down = graph.call_function(
+                    _CASTS[0], (result,), {"dtype": half}
+                )
+            down.meta = dict(result.meta)
+            narrowed[down] = half
+            result.replace_all_uses_with(down, lambda user: user is not down)
 
     # Sines, cosines and what leads to nothing else.
     angles = set()
@@ -2493,7 +2737,9 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
             node.args = node.args[:2]
             narrowed[node] = dtype(node.args[0])
             continue
-        if node.target in _FLOAT32_HOST_OPS:
+        if node.target in _FLOAT32_HOST_OPS or (
+            is_unmapped_op(node.target) and dtype(node) == torch.float32
+        ):
             keep_in_float32(node)
             continue
         if (

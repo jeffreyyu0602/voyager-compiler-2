@@ -1,13 +1,15 @@
 //! How a pass reads its operands: where each element lies in the tile, and the swaps that
-//! bring a tile onto other partitions (`RULES.md`, sections 1 and 2).
+//! bring a tile onto other partitions (`planner/README.md`, sections 1 and 2).
 use super::{count_rows, Walk};
+use crate::backend::trainium::instructions;
 use crate::backend::trainium::planner::layouts::{Reading, Run};
 use crate::backend::trainium::planner::units::swapped;
 use crate::codegen::axes::{Dims, Factor};
-use crate::codegen::ir::module::ValueId;
+use crate::codegen::ir::module::{OpId, ValueId};
+use crate::codegen::ir::ops;
 use crate::codegen::ir::views::has_view;
 use crate::codegen::plan::{
-    self, BufferId, DmaCopy, Dtype, Few, Held, Loops, Moves, Pad, Placed, Read, TileOp, Write,
+    self, BufferId, DmaCopy, Few, Held, Loops, Moves, Pad, Placed, Read, TileOp, Write,
 };
 use crate::codegen::planning::draft::Open;
 use crate::codegen::planning::kernel::{invalid, From, Operand, Step};
@@ -17,16 +19,13 @@ use crate::codegen::planning::refusal::Refusal;
 /// TensorE would take some integers, such as -1, for a NaN of float32, which it does not keep.
 const INTEGERS: &str = "a swap of integers";
 
-fn is_integer(dtype: Dtype) -> bool {
-    dtype.name().starts_with("int")
-}
-
 impl Walk<'_> {
-    /// Reads an operand into a pass whose op sees it in these sizes, with `row` elements
-    /// along a partition.
+    /// Reads an operand of `reader` into a pass whose op sees it in these sizes, with `row`
+    /// elements along a partition.
     pub(super) fn read(
         &mut self,
         open: &mut Open,
+        reader: OpId,
         operand: &Operand,
         sizes: &[i64],
         row: i64,
@@ -34,7 +33,7 @@ impl Walk<'_> {
         let swapped = self.swapped_tile(operand);
         let held = match (swapped, operand.from) {
             (Some(buffer), _) => self.draft.held(buffer),
-            (_, From::Constant(input)) if !self.is_held(self.kernel.inputs[input]) => {
+            (_, From::Constant(input)) if !self.is_held(reader, self.kernel.inputs[input]) => {
                 Held::Tile(self.load_element(input)?, None)
             }
             _ => self.draft.held_of(operand)?,
@@ -93,10 +92,14 @@ impl Walk<'_> {
         }
     }
 
-    /// Whether an instruction holds a value: a constant, or a table.
-    fn is_held(&self, value: ValueId) -> bool {
+    /// Whether the instructions of `reader` hold a value: a table, or a constant of one element,
+    /// for which only those of a pointwise op and the copy of a cat have a place.
+    fn is_held(&self, reader: OpId, value: ValueId) -> bool {
         let module = self.kernel.module;
-        module.contents(value).is_some() || module.shape(value).iter().product::<i64>() > 1
+        let target = module[reader].target;
+        let takes_numbers = instructions::is_pointwise(target) || target == ops::CAT;
+        module.shape(value).iter().product::<i64>() > 1
+            || takes_numbers && module.contents(value).is_some()
     }
 
     /// The tile of an input of one element, which is loaded once.
@@ -174,7 +177,7 @@ impl Walk<'_> {
         if has_several && !(is_even(sizes[last].size) && is_even(rows)) {
             return Err(Refusal::limit("a swap of matrices of no whole 128s"));
         }
-        if is_integer(tile.stored_as) {
+        if instructions::is_integer(tile.stored_as.name()) {
             return Err(Refusal::limit(INTEGERS));
         }
         if let Some(load) = &mut tile.load {
@@ -333,7 +336,7 @@ impl Walk<'_> {
                 return Err(Refusal::unbuilt("a swap of elements that lie apart"));
             }
         }
-        if is_integer(self.draft.plan.buffers[buffer].stored_as) {
+        if instructions::is_integer(self.draft.plan.buffers[buffer].stored_as.name()) {
             return Err(Refusal::limit(INTEGERS));
         }
         let reading = match &part {

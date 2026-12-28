@@ -100,7 +100,7 @@ package, not the module inside it.
   neither `transform()` nor `compile()`.
 
 READMEs explain the algorithms. The rules of fusion and of each planner are in
-their `RULES.md`: a rule that is not there does not exist, so change it there
+their `README.md`: a rule that is not there does not exist, so change it there
 first, then the code.
 
 **Invariants:**

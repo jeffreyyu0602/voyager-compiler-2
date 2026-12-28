@@ -39,6 +39,7 @@ from torch.utils._pytree import tree_flatten
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "FULL_PRECISION_STATE",
     "FUNCTIONAL_WRITES",
     "OWNER",
     "RUN_TIME_WEIGHT_QUANTIZE",
@@ -255,6 +256,7 @@ def buffers_written_by(node) -> set:
         operands = [viewed_root(n) for n in written_operands(node)]
     elif (
         isinstance(target, torch._ops.OpOverload)
+        and target.namespace != "aten"
         and target._schema.name.endswith("_")
         and node.args
     ):
@@ -281,6 +283,10 @@ STATE_BUFFERS = "state_buffers"
 # ``GraphModule.meta`` key: those of the graph's state buffers another
 # program of its set holds too.
 SHARED_STATE_BUFFERS = "shared_state_buffers"
+# ``GraphModule.meta`` key: those of its state buffers that no graph pass
+# stores quantized, since several programs of its set read what they write
+# into them (``share_state``).
+FULL_PRECISION_STATE = "full_precision_state"
 # ``GraphModule.meta`` key: the order (a permutation of its logical dims)
 # each state buffer the graph holds is stored in, by target; the logical
 # order when absent.  A ``Program`` gives each graph the layouts the stages
@@ -303,6 +309,27 @@ RUN_TIME_WEIGHT_QUANTIZE = "run_time_weight_quantize"
 OWNER = "owner"
 
 
+def _read_behind_write(graph) -> set:
+    """Targets of the buffers that ``graph`` writes in place and then reads,
+    by name or as the result of the write."""
+    written, results, found = set(), {}, set()
+    for node in graph.nodes:
+        targets = buffers_written_by(node)
+        for operand in node.all_input_nodes:
+            target = (
+                operand.target
+                if operand.op == "get_attr"
+                else results.get(operand)
+            )
+            is_write = targets and operand is node.args[0]
+            if target in written and not is_write and node.op != "output":
+                found.add(target)
+        for target in targets:
+            written.add(target)
+            results[node] = target
+    return found
+
+
 def share_state(models) -> None:
     """Record on each graph module of ``models``, the programs of one set,
     the buffers any of them writes in place (``meta[STATE_BUFFERS]``): a
@@ -310,7 +337,13 @@ def share_state(models) -> None:
     prefill fills for a decode step, changes between calls in both.  Of
     those, also the ones another program holds too
     (``meta[SHARED_STATE_BUFFERS]``).  Matched by tensor, as graphs exported
-    from one model hold the same buffers, under names that may differ."""
+    from one model hold the same buffers, under names that may differ.
+
+    A cache that one program attends behind its write is stored quantized in
+    a format of that program's choice, which one that only writes it follows.
+    Two that both attend it, such as a prefill and a decode step over one
+    static cache, would choose apart, so it stays in full precision
+    (``meta[FULL_PRECISION_STATE]``)."""
     written = {
         id(fetch_attr(model, target))
         for model in models
@@ -324,6 +357,11 @@ def share_state(models) -> None:
             for node in model.graph.find_nodes(op="get_attr")
         }
     )
+    attending = Counter(
+        id(fetch_attr(model, target))
+        for model in models
+        for target in _read_behind_write(model.graph)
+    )
     for model in models:
         state = {
             node.target: id(fetch_attr(model, node.target))
@@ -333,6 +371,9 @@ def share_state(models) -> None:
         model.meta[STATE_BUFFERS] = set(state)
         model.meta[SHARED_STATE_BUFFERS] = {
             target for target, tensor in state.items() if holders[tensor] > 1
+        }
+        model.meta[FULL_PRECISION_STATE] = {
+            target for target, tensor in state.items() if attending[tensor] > 1
         }
 
 
@@ -672,9 +713,9 @@ class ShapeProp:
         if node.target is _INDEX:
             data = env[node.args[0].name]
             computed[node.args[0]] = torch.zeros(data.shape, dtype=data.dtype)
-        return self._computed_from_constants(node, computed)
+        return self.computed_from_constants(node, computed)
 
-    def _computed_from_constants(self, node, computed=None):
+    def computed_from_constants(self, node, computed=None):
         """The real value of ``node``, an op no graph input reaches,
         computed from the generators and buffers it depends on.
 
@@ -696,7 +737,7 @@ class ShapeProp:
         elif node.op == "call_function":
             args, kwargs = map_arg(
                 (node.args, node.kwargs),
-                lambda n: self._computed_from_constants(n, computed),
+                lambda n: self.computed_from_constants(n, computed),
             )
             with materialized_values():
                 value = node.target(*args, **kwargs)

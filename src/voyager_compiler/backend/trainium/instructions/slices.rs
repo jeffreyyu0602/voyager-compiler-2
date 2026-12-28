@@ -1,4 +1,4 @@
-//! The matmuls of a matrix op, and what rides on its slices (`RULES.md`, section 3).
+//! The matmuls of a matrix op, and what rides on its slices (`planner/README.md`, section 3).
 use super::{in_pieces, is_move, pointwise, Own, Rate, Table, TURNS};
 use crate::backend::trainium::hardware::{bits, Hardware};
 use crate::backend::trainium::planner::is_turned;
@@ -216,8 +216,11 @@ impl Table<'_> {
         self.work.is_matrix_op = true;
         let is_sums = |buffer: &Buffer| matches!(buffer.layout, Some(Layout::Sums { .. }));
         match self.plan.buffers.iter().any(is_sums) {
-            // One for each slice, from the first round to the last.
-            true => self.work.banks = slices.count(),
+            // Each slice keeps its place from the first round to the last.
+            true => {
+                let in_one = self.hardware.slices_in_bank(slices.count(), slices.width);
+                self.work.banks = ceil(slices.count(), in_one);
+            }
             false => {
                 let own = Own::in_psum("sums", slices.width, TURNS);
                 self.work.own.push(own);

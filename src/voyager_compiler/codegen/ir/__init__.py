@@ -1,13 +1,15 @@
 """The compiler's IR: a module of operations and regions, in Rust.
 
 ``_native.import_fx`` reads an FX graph into it, and ``interpret`` runs it on
-tensors.  The op list is closed: the ATen ops of ``aten_classifier`` and our
+tensors.  Its ops are the ATen ops of ``aten_classifier`` and our
 ``quantized_ops``, whose schemas are PyTorch's and are handed over here, and
-the ops of our own that ``ops.rs`` lists.  Our copies of
+the ops of our own that ``ops.rs`` lists.  Any other op of a graph is taken
+too, and the CPU runs it (``host_op``).  Our copies of
 PyTorch's ops that take the dtype of their result are not on the list: here the
 type of the result says it.
 """
 
+import logging
 import re
 from types import SimpleNamespace as Record
 
@@ -20,6 +22,8 @@ from voyager_compiler.codegen.aten_classifier import (
     elementwise_ops,
     is_compute_op,
 )
+
+logger = logging.getLogger(__name__)
 
 # What an ``out`` overload can lack: ``out`` itself has them.
 _TOLD_BY_OUT = {"dtype", "layout", "device", "pin_memory"}
@@ -78,41 +82,33 @@ def interpret_kernel(module, kernel, given, wanted, parameter, dtypes):
         )
 
 
-# What a model library adds to PyTorch's ops, and the form that writes into
-# ``out``.  It registers them when it is imported, which may be later.  They run
-# on the CPU.
-_LIBRARY_OPS = {
-    "transformers::grouped_mm_fallback("
-    "Tensor input, Tensor weight, Tensor offs) -> Tensor": (
-        "transformers::grouped_mm_fallback.out(Tensor input, Tensor weight, "
-        "Tensor offs, *, Tensor(a!) out) -> Tensor(a!)"
-    ),
-}
+def host_op(op):
+    """What ``_schemas`` tells of an op that is not on the list, which no unit
+    computes."""
+    logger.warning("%s: no unit has this op, so the CPU runs it", op)
+    schema, out, random, *_ = _told_of(op)
+    return schema, out, random, False, True
 
 
 def _schemas():
-    """Yields the schema of each op of the list but ours; that of its ``out``
-    overload, None for an op that gives no tensor or writes one; whether it
-    takes random numbers; whether it computes element by element; and whether
-    it computes at all."""
+    """Yields what the IR is told of each op of the list but ours."""
     for op in sorted(accepted_ops(), key=str):
-        if str(op).removesuffix(".default") in _native.COPIES:
-            continue
-        returns = op._schema.returns
-        out = None
-        if not any(r.alias_info and r.alias_info.is_write for r in returns):
-            overload = _out_overload(op)
-            out = _with_out(op) if overload is None else str(overload._schema)
-        random = torch.Tag.nondeterministic_seeded in op.tags
-        yield (
-            _schema(op),
-            out,
-            random,
-            op in elementwise_ops(),
-            is_compute_op(Record(target=op)),
-        )
-    for schema, out in _LIBRARY_OPS.items():
-        yield schema, out, False, False, True
+        if str(op).removesuffix(".default") not in _native.COPIES:
+            yield _told_of(op)
+
+
+def _told_of(op):
+    """The schema of ``op``; that of its ``out`` overload, None for an op that
+    gives no tensor or writes one; whether it takes random numbers; whether it
+    computes element by element; and whether it computes at all."""
+    returns = op._schema.returns
+    out = None
+    if not any(r.alias_info and r.alias_info.is_write for r in returns):
+        overload = _out_overload(op)
+        out = _with_out(op) if overload is None else str(overload._schema)
+    random = torch.Tag.nondeterministic_seeded in op.tags
+    computes = is_compute_op(Record(target=op))
+    return _schema(op), out, random, op in elementwise_ops(), computes
 
 
 def _schema(op):

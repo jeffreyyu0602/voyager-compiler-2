@@ -898,7 +898,7 @@ def _nonzero(node, emit):
     return emit(aten.ne.Scalar, node.args[0], 0)
 
 
-def _wide_attention(node, emit):
+def _single_op_attention(node, emit):
     """An attention as its scores, their softmax and its product with the
     value.  A causal one gets the mask that says so."""
     query, key, value = node.args[:3]
@@ -1099,7 +1099,7 @@ RULES = {
     "solve_unit_triangular": _solve_unit_triangular,
     "running_product_of_exp": _running_product_of_exp,
     "group_norm_rows": _group_norm_rows,
-    "wide_attention": _wide_attention,
+    "single_op_attention": _single_op_attention,
 }
 
 

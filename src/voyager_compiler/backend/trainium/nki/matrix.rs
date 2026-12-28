@@ -192,7 +192,7 @@ impl Kernel<'_> {
                 };
                 nth += 1;
                 let bank = match &sums {
-                    Some(tile) => bank_of(tile, slice.nth),
+                    Some(tile) => self.bank_of(tile, slice.nth),
                     None => self.own_tile(body.own["sums"], slice.nth)?,
                 };
                 self.multiply(&factors, &slice, &bank, before.is_some(), body)?;
@@ -348,18 +348,19 @@ impl Kernel<'_> {
         let op = &module[id];
         let values = op.all_input_values();
         let shapes: Vec<_> = values.iter().map(|&value| module.shape(value)).collect();
+        // The images of a batch lie one below another, and each reads the same weights.
         let access = |nth: usize| -> Result<Access> {
-            let along = if nth < 2 { 2 } else { 1 };
-            let columns = match nth {
-                2 => 1,
-                _ => shapes[nth][along..].iter().product(),
+            let own = match nth {
+                0 => shapes[0].to_vec(),
+                _ => [&shapes[0][..1], shapes[nth]].concat(),
             };
-            self.access(lies[&self.uncast(values[nth])], shapes[nth], columns, 1)
+            let columns = own[2..].iter().product();
+            self.access(lies[&self.uncast(values[nth])], &own, columns, 1)
         };
         let (image, weights) = (access(0)?, access(1)?);
         // A view behind the conv can have the tile in other dims.
         let sizes = module.shape(op.results[0]);
-        let (channels, positions) = (sizes[1], sizes[2..].iter().product::<i64>());
+        let (channels, positions) = (sizes[0] * sizes[1], sizes[2..].iter().product::<i64>());
         let strides = layout_of(&reshaped(&module[out].typ, sizes)?).strides;
         let dims: Vec<Dim> = sizes.iter().copied().zip(strides).collect();
         let place = self.place(out)?;
@@ -430,6 +431,23 @@ impl Kernel<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The place of a slice in PSUM, of sums that stay over the rounds.
+    fn bank_of(&self, sums: &Tile, nth: i64) -> Tile {
+        let slices = blocks_of(sums) * ceil(sums.row, sums.pitch);
+        let in_one = self.hardware.slices_in_bank(slices, sums.pitch);
+        Tile {
+            name: match ceil(slices, in_one) {
+                1 => sums.name.clone(),
+                _ => format!("{}[{}]", sums.name, nth / in_one),
+            },
+            rows: PARTITIONS,
+            row: sums.pitch,
+            pitch: in_one * sums.pitch,
+            first: nth % in_one * sums.pitch,
+            ..sums.clone()
+        }
     }
 
     /// An op that rides, with its operands on the whole tile.
@@ -767,20 +785,6 @@ fn taps_along(op: &Operation, count: i64) -> Result<Taps> {
     })
 }
 
-/// The bank of a slice, of sums that stay over the rounds.
-fn bank_of(sums: &Tile, nth: i64) -> Tile {
-    let banks = blocks_of(sums) * ceil(sums.row, sums.pitch);
-    Tile {
-        name: match banks {
-            1 => sums.name.clone(),
-            _ => format!("{}[{nth}]", sums.name),
-        },
-        rows: PARTITIONS,
-        row: sums.pitch,
-        ..sums.clone()
-    }
-}
-
 fn blocks_of(tile: &Tile) -> i64 {
     ceil(tile.rows, PARTITIONS)
 }
@@ -801,6 +805,7 @@ fn lies_in(
         row,
         copies: 1,
         pitch: row,
+        first: 0,
     };
     Access::new(tile, Sum::from(offset), dims, sizes, columns, 1)
 }

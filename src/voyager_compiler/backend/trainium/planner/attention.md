@@ -24,7 +24,8 @@ there.
   Behind the first key tile also `alpha = exp(scale * old maximum + bias)` on ScalarE and the running sum on VectorE.
 - **Overlap:** step 1 of a unit is issued before step 5 of the unit before it. The next query tile, key and value load
   beside.
-- **Masks** count `1 / scale` times ahead of the scaling. Causal: step 2 drops the keys behind each row
+- **Masks** count `1 / scale` times ahead of the scaling, so `transform()` raises their values to the lowest that stays
+  finite then: with minus infinity a row whose keys are all masked would give NaN. Causal: step 2 drops the keys behind each row
   (`range_select`). Another mask has one row for all, or a row for each query, loaded with its tile: step 2 adds it, and
   takes the maximum in an instruction of its own. If it is a finite constant of BF16 and `1 / scale` is exact in BF16, a
   matmul by the identity adds it in PSUM instead.
@@ -33,8 +34,8 @@ there.
   bank. The first matmul of a unit stands ahead of steps 5 to 7 of the one before, across heads too.
 - **Refused:** a mask of its own for each head if a head has one token; a pad of heads; a slice of the output; other ops
   in the kernel; ahead of an operand a repeat, and behind a pad anything but a permute.
-- **A head of more than 512 elements** is wider than a bank: `transform()` writes the attention as two GEMMs and a
-  softmax, if it is not quantized.
+- **Two GEMMs and a softmax** make up, by `transform()`, an attention with a head of more than 512 elements, which is wider
+  than a bank, and the first of the refused ones, if they are not quantized.
 - **An output wanted as `[head size, tokens]`** is swapped before its store.
 - **Buffers,** two slots unless noted. Float32: scores, a column each for maximum, bias, sum and alpha (one slot if
   there is one key tile), `o` (1, if there are several). In the value's dtype: P and its swap, and `o / sum` ahead of

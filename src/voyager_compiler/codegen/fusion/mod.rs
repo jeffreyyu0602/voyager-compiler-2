@@ -138,6 +138,7 @@ pub fn fuse(
                 }
                 let taken = taken(single, &prices);
                 let (groups, mut history) = merged(taken, &prices, options.exact);
+                let groups = planned(groups, &prices, &mut history.warnings);
                 history.note_moves(&groups, &prices);
                 warnings.append(&mut history.warnings);
                 regions.insert(region, (groups, history));
@@ -168,6 +169,29 @@ fn merged<'a>(groups: Groups<'a>, prices: &Prices, exact: bool) -> (Groups<'a>, 
         Rule::Price if exact => exact::choose(groups, prices),
         _ => merge_all(groups, prices),
     }
+}
+
+/// The groups without the kernels that have no plan: the CPU runs their ops, if it can.
+fn planned<'a>(mut groups: Groups<'a>, prices: &Prices, warnings: &mut Vec<String>) -> Groups<'a> {
+    for kernel in groups.kernels() {
+        let Err(why) = prices.of(&groups, kernel) else {
+            continue;
+        };
+        let computed = groups.group(kernel).iter().map(|&op| &groups.program[op]);
+        if computed
+            .clone()
+            .any(|op| !prices.backend.cpu_has(op.target))
+        {
+            continue;
+        }
+        let names: Vec<_> = computed.map(|op| &*op.name).collect();
+        let (names, why) = (names.join(", "), why.detail);
+        warnings.push(format!(
+            "{names}: no kernel has a plan, so the CPU runs it: {why}"
+        ));
+        groups = groups.with(&[kernel], vec![]).0;
+    }
+    groups
 }
 
 /// The plan of an op as a kernel of its own, without the moves around it.

@@ -68,7 +68,10 @@ impl Units for Hardware {
             // Of bools: an engine compares them with 0.
             ops::BITWISE_NOT => dtype(&module[operation.results[0]].typ).0 == "bool",
             // One tensor of positions, along the first dim.
-            ops::INDEX => operation.all_input_values().len() == 2,
+            ops::INDEX => {
+                let by: Vec<Option<ValueId>> = operation.arg("indices").map_err(invalid)?;
+                matches!(by[..], [Some(_)])
+            }
             _ => true,
         };
         let has_gaps = |taps: Taps| taps.dilation != [1; 2];
@@ -113,10 +116,7 @@ impl Units for Hardware {
 
     /// TensorE has no integers.
     fn permutes(&self, typ: &Type) -> bool {
-        let is_whole = |name: &str| {
-            let mut whole = ["bool", "int", "uint"].iter();
-            whole.any(|own| name.starts_with(own))
-        };
+        let is_whole = |name: &str| name == "bool" || instructions::is_integer(name);
         !matches!(typ, Type::Tensor { dtype, .. } if is_whole(&dtype.0))
     }
 

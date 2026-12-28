@@ -24,6 +24,12 @@ __all__ = [
     "XNNPACKQuantizer",
 ]
 
+# The ops of which each operand is quantized along an axis of its own.
+_SEPARATE_OPERANDS = (
+    torch.ops.aten.matmul.default,
+    torch.ops.aten.scaled_dot_product_attention.default,
+)
+
 
 def _get_module_name_filter(module_name: str):
     """Get the module_name_filter function for a given module name, the filter accepts
@@ -182,6 +188,25 @@ def _get_not_module_type_or_name_filter(
     return not_module_type_or_name_filter
 
 
+def _separate_operands(model: torch.fx.GraphModule) -> None:
+    """Have each matmul and attention of ``model`` that reads one value at
+    several places read it through an ``alias`` at each place behind the
+    first.  An annotation holds one spec for each node an op reads, and the
+    places are quantized along different axes."""
+    graph = model.graph
+    for node in list(graph.nodes):
+        if node.target not in _SEPARATE_OPERANDS:
+            continue
+        for place, operand in enumerate(node.args[:3]):
+            if isinstance(operand, Node) and operand in node.args[:place]:
+                with graph.inserting_before(node):
+                    own = graph.call_function(
+                        torch.ops.aten.alias.default, (operand,)
+                    )
+                own.meta = dict(operand.meta)
+                node.update_arg(place, own)
+
+
 class XNNPACKQuantizer(Quantizer):
     # static quantization ops (both PTQ and QAT)
     # Preserve the order that fusions come before singular ops
@@ -294,10 +319,12 @@ class XNNPACKQuantizer(Quantizer):
     def transform_for_annotation(
         self, model: torch.fx.GraphModule
     ) -> torch.fx.GraphModule:
-        """Run the pre-annotation rewrite, if any, then turn scalar
-        arguments into tensor attributes."""
+        """Run the pre-annotation rewrite, if any, turn scalar arguments into
+        tensor attributes, and give each operand of a matmul or an attention
+        a node of its own (``_separate_operands``)."""
         if self.pre_annotation_rewrite is not None:
             self.pre_annotation_rewrite(model)
+        _separate_operands(model)
         return convert_scalar_args_to_attrs(model)
 
     def annotate(self, model: torch.fx.GraphModule) -> torch.fx.GraphModule:

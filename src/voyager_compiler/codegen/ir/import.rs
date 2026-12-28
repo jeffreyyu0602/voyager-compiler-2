@@ -184,7 +184,14 @@ impl<'py> Reader<'py> {
         let target = target.trim_end_matches(".default");
         let mut target = match COPIES.contains(&target) {
             true => Target::find(&target.replace("quantized_ops.", "aten."))?,
-            false => Target::find(target)?,
+            false => match Target::find(target) {
+                Ok(target) => target,
+                Err(_) => {
+                    let ir = node.py().import("voyager_compiler.codegen.ir")?;
+                    let op = ir.call_method1("host_op", (node.getattr("target")?,))?;
+                    ops::add(op.extract()?)?
+                }
+            },
         };
         let is_number = |arg: &Arg| matches!(arg, Arg::Int(_) | Arg::Float(_));
         let mut pairs = target.schema().arguments.iter().zip(&args);

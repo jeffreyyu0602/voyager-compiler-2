@@ -1,5 +1,5 @@
 //! Rows of a table by their positions: one copy brings each to its partition
-//! (`RULES.md`, section 2).
+//! (`planner/README.md`, section 2).
 use super::Walk;
 use crate::codegen::plan::{Few, Placed, TileOp};
 use crate::codegen::planning::kernel::{From, Step};
@@ -25,7 +25,7 @@ impl<'a> Walk<'a> {
             .draft
             .held_of(table)
             .and_then(|held| self.draft.read(&mut open, table, held))?;
-        let positions = self.read(&mut open, positions, &places, 1)?;
+        let positions = self.read(&mut open, step.op, positions, &places, 1)?;
         let operands = Few::collect([table, positions])?;
         let sizes = self.sizes_of(value);
         self.draft.push(

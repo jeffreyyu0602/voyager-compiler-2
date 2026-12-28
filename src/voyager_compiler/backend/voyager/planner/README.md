@@ -20,7 +20,7 @@ cost; or the reason why there is none.
 | [`attention.md`](attention.md), [`outliers.md`](outliers.md) | flash attention; outlier quantize and sparse GEMMs |
 
 *Matrix op, view, move, pointwise op, simple quantize* are defined in [fusion's
-rules](../../../codegen/fusion/RULES.md). `R`, `C`: rows and columns of the array. `V`: lanes of the vector unit. All 64
+rules](../../../codegen/fusion/README.md). `R`, `C`: rows and columns of the array. `V`: lanes of the vector unit. All 64
 in the examples. A *constant* is what the instruction holds: a value of one element, or a table. A *pass* is one
 dispatch. A *fold* is a sum, mean or maximum. *Refused* means this tile; a kernel whose tiles are all refused has no
 plan. A case that is not built is refused with its reason and never crashes.

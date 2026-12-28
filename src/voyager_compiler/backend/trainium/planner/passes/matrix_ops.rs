@@ -1,11 +1,11 @@
 //! The passes of a matrix op: one, or a round for each step of its reduction; and what rides
-//! them (`RULES.md`, section 3).
+//! them (`planner/README.md`, section 3).
 use super::{count_rows, Given, Walk, APART};
 use crate::backend::trainium::instructions::{self, feature_block, slice_columns};
 use crate::backend::trainium::planner::layouts::{Reading, Run};
 use crate::backend::trainium::planner::units::is_turned;
 use crate::codegen::axes::Span;
-use crate::codegen::ir::module::ValueId;
+use crate::codegen::ir::module::{OpId, ValueId};
 use crate::codegen::ir::ops;
 use crate::codegen::plan::{
     self, BufferId, Dtype, Few, Held, Layout, Loops, Placed, Read, TileOp, Write,
@@ -92,7 +92,7 @@ impl<'a> Walk<'a> {
         for (operand, (name, _)) in step.operands.iter().zip(op.named_values()) {
             operands.push(match (name, sums) {
                 ("bias", Some(_)) => plan::Operand::None,
-                _ => self.read_factor(&mut open, operand, name)?,
+                _ => self.read_factor(&mut open, step.op, operand, name)?,
             })?;
         }
         let (what, sizes) = (self.on_tile(step)?, self.sizes_of(op.results[0]));
@@ -115,6 +115,7 @@ impl<'a> Walk<'a> {
     fn read_factor(
         &mut self,
         open: &mut Open,
+        reader: OpId,
         operand: &Operand,
         name: &str,
     ) -> Result<plan::Operand, Refusal> {
@@ -127,7 +128,7 @@ impl<'a> Walk<'a> {
         };
         let From::Load(load) = operand.from else {
             let (sizes, nth) = (self.draft.sizes(&operand.dims), self.readings.reads.len());
-            let read = self.read(open, operand, &sizes, row(&sizes))?;
+            let read = self.read(open, reader, operand, &sizes, row(&sizes))?;
             if self.has_maps && self.readings.reads[nth].is_apart() {
                 return Err(Refusal::unbuilt(APART));
             }
@@ -184,7 +185,7 @@ impl<'a> Walk<'a> {
                 let riding = operand.from.made().and_then(|value| made.get(&value));
                 operands.push(match riding {
                     Some(&what) => self.take_part(&mut open, operand, what)?,
-                    None => self.read(&mut open, operand, &sizes, row)?,
+                    None => self.read(&mut open, own.op, operand, &sizes, row)?,
                 })?;
             }
             let what = TileOp::Op(own.op);

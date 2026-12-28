@@ -12,6 +12,11 @@ pub trait Backend: Sync {
     /// Whether a unit computes an op as a kernel; else the CPU does (1.3, 1.4).
     fn has_unit(&self, program: &Module, dtypes: &Dtypes, op: OpId) -> Result<bool, Refusal>;
 
+    /// Whether the CPU can run an op that a unit computes, if no kernel of it has a plan.
+    fn cpu_has(&self, target: Target) -> bool {
+        target.schema().out.is_some()
+    }
+
     /// The ops that have to be in one kernel, since what goes between them cannot
     /// be stored or fetched (1.6).
     fn must_share(&self, program: &Module, dtypes: &Dtypes) -> Vec<Vec<OpId>>;

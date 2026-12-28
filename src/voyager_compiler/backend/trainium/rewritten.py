@@ -146,15 +146,17 @@ def small_batched_matmul(op):
     return batches > 1 and a.shape[-1] <= VECTOR_CONTRACTION_MAX
 
 
-def is_wide_attention(op):
-    """Whether ``op`` is an attention with heads of more than
-    ``WIDEST_HEAD`` elements, of values that are not quantized."""
-    if op.target is not SDPA:
+def is_attention_of_single_ops(op):
+    """Whether ``op`` is an attention that its kernel does not take: with
+    heads of more than ``WIDEST_HEAD`` elements, or with one query token and
+    a mask of its own for each head or batch.  One of quantized values stays,
+    as its operands are codes."""
+    if op.target is not SDPA or op.args[0].meta.get("dtype") is not None:
         return False
-    query = op.args[0]
-    return (
-        query.value.shape[-1] > WIDEST_HEAD and query.meta.get("dtype") is None
-    )
+    *_, tokens, width = op.args[0].value.shape
+    mask = get_arg_value(op, 3, "attn_mask", None)
+    has_own_masks = mask is not None and math.prod(mask.value.shape[:-2]) > 1
+    return width > WIDEST_HEAD or tokens == 1 and has_own_masks
 
 
 def float_to_bool(op):
@@ -421,9 +423,9 @@ def rewrite_of(op) -> Optional[Rewrite]:
     if running_product_of_exp(op) is not None:
         reason = f"{name}: a running product of exp is exp of a cumsum"
         return Rewrite("running_product_of_exp", reason)
-    if is_wide_attention(op):
-        reason = f"{name}: heads wider than a bank of PSUM, as single ops"
-        return Rewrite("wide_attention", reason)
+    if is_attention_of_single_ops(op):
+        reason = f"{name}: an attention that no kernel takes, as single ops"
+        return Rewrite("single_op_attention", reason)
     if target is GROUPED_MM:
         reason = f"{name}: a grouped GEMM runs as a block_gemm"
         return Rewrite("grouped_mm", reason)

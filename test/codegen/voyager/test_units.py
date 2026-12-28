@@ -1,5 +1,5 @@
 """What the matrix unit and the stages of the vector unit can do
-(``backend/voyager/planner/RULES.md``, sections 1 and 2)."""
+(``backend/voyager/planner/README.md``, sections 1 and 2)."""
 
 import torch
 import torch.nn.functional as F

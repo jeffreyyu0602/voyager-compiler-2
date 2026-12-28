@@ -1,4 +1,4 @@
-//! Whole vectors for the passes that compute each element alone (`RULES.md`, section 2):
+//! Whole vectors for the passes that compute each element alone (`planner/README.md`, section 2):
 //! they go on behind the end of rows that fill none. A copy moves the elements of a value
 //! alone, so nothing takes over what is made of the others.
 use super::tiles::Rows;

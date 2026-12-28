@@ -62,6 +62,7 @@ from voyager_compiler.export_utils import (
 )
 from voyager_compiler.ops import is_gemm_op, repeat_per_block
 from voyager_compiler.shape_prop import (
+    FULL_PRECISION_STATE,
     STATE_LAYOUTS,
     constant_value,
     fake_like,
@@ -1295,6 +1296,11 @@ def _token_blocked(write: Node, q: Node) -> bool:
     return any(a % rank == dim for a in axes) and tokens < q.args[3]
 
 
+def _stays_full_precision(model: GraphModule, cache: Node) -> bool:
+    """Whether no pass may store ``cache`` quantized (``share_state``)."""
+    return cache.target in model.meta.get(FULL_PRECISION_STATE, ())
+
+
 def split_token_blocked_caches(model: GraphModule, lanes: int) -> int:
     """Split each KV cache of a quantized decode graph whose quantize needs
     whole blocks of positions into its completed chunks and a full-precision
@@ -1342,7 +1348,12 @@ def split_token_blocked_caches(model: GraphModule, lanes: int) -> int:
         else:
             continue
         reads = [_quantized_cache_read(caches, a) for a in operands]
-        reads = [r for r in reads if r is not None]
+        reads = [
+            read
+            for read in reads
+            if read is not None
+            and not _stays_full_precision(model, written_buffer(read[0]))
+        ]
         for write, q, path in reads:
             reads_of.setdefault(write, []).append((consumer, q, path))
         blocked = [
@@ -1506,6 +1517,9 @@ def _fold_quantize_into_cache(
             f"than the cache's own ({base.name}, a refill before it) is not "
             "folded into the cache"
         )
+    if _stays_full_precision(model, cache):
+        logger.debug(f"Skip folding {node}: several programs read the cache.")
+        return None
     if any(a % rank == dim for a in blocked):
         # Blocked along the written axis a token lands mid-block, so the
         # cache cannot be baked whole.

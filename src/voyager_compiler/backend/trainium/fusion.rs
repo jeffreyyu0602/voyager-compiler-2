@@ -22,6 +22,11 @@ impl Backend for Trainium<'_> {
         Ok(has_engine(program, op, self.hardware))
     }
 
+    /// The program writer calls PyTorch for them.
+    fn cpu_has(&self, target: Target) -> bool {
+        target.to_string().starts_with("aten.") && target.schema().out.is_some()
+    }
+
     /// Every value can be stored and loaded again.
     fn must_share(&self, _: &Module, _: &Dtypes) -> Vec<Vec<OpId>> {
         vec![]

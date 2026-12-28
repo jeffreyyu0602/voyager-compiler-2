@@ -1,10 +1,10 @@
-//! The list of ops the IR accepts, each with its schema. Nothing else can be
-//! made.
+//! The list of ops the IR accepts, each with its schema.
 //!
 //! Python hands over PyTorch's part once ([`load`]): the ATen ops of
 //! `codegen/aten_classifier.py` and our `quantized_ops`, with the schemas
 //! PyTorch has. Ours are written below in the same notation and read by the
-//! same parser.
+//! same parser. An op that a program holds beside them is added when it is read
+//! ([`add`]): no unit has it, so the CPU runs it.
 use super::folds::{self, Pool};
 use super::matrix::{self, MatrixOp};
 use super::module::{fail, Arg, Dtype, Error, Module, Operation, Result, Space, ValueId};
@@ -12,7 +12,7 @@ use super::rules::{self, Rule};
 use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 /// An op, by its place in the list. [`Target::find`] and the constants below are
 /// the only ways to one.
@@ -403,6 +403,8 @@ const TYPES: &[(&str, ArgType)] = &[
 ];
 
 static SCHEMAS: OnceLock<IndexMap<String, Schema>> = OnceLock::new();
+/// What programs added. Their places follow those of the list.
+static ADDED: RwLock<Vec<&'static (String, Schema)>> = RwLock::new(vec![]);
 
 /// Those of PyTorch's ops that fold each row first, and then compute it element by element.
 const SCALED_BY_ROW: [&str; 6] = [
@@ -419,20 +421,36 @@ const SCALED_BY_ROW: [&str; 6] = [
 /// computes at all.
 pub type TorchOp = (String, Option<String>, bool, bool, bool);
 
+/// The schemas of an op of PyTorch: its own, and that of its `out` overload.
+fn read((op, out, is_random, is_elementwise, computes): TorchOp) -> Result<Vec<(String, Schema)>> {
+    let (name, mut schema) = parse(&op)?;
+    (schema.is_random, schema.is_elementwise) = (is_random, is_elementwise);
+    schema.computes = computes;
+    let mut schemas = vec![];
+    if let Some(out) = out {
+        let (out, mut writing) = parse(&out)?;
+        writing.writes_of = Some(name.clone());
+        schema.out = Some(out.clone());
+        schemas.push((out, writing));
+    }
+    schemas.push((name, schema));
+    Ok(schemas)
+}
+
+/// Adds an op of PyTorch or of a library that is not on the list.
+pub fn add(op: TorchOp) -> Result<Target> {
+    let schemas = read(op)?;
+    let mut added = ADDED.write().expect("no one panics while adding an op");
+    added.extend(schemas.into_iter().map(|one| &*Box::leak(Box::new(one))));
+    let count = SCHEMAS.get().map_or(0, IndexMap::len) + added.len();
+    Ok(Target(count as u16 - 1))
+}
+
 /// Takes PyTorch's part of the list.
 pub fn load(torch: Vec<TorchOp>) -> Result<()> {
     let mut schemas = HashMap::new();
-    for (op, out, is_random, is_elementwise, computes) in torch {
-        let (name, mut schema) = parse(&op)?;
-        (schema.is_random, schema.is_elementwise) = (is_random, is_elementwise);
-        schema.computes = computes;
-        if let Some(out) = out {
-            let (out, mut writing) = parse(&out)?;
-            writing.writes_of = Some(name.clone());
-            schema.out = Some(out.clone());
-            schemas.insert(out, writing);
-        }
-        schemas.insert(name, schema);
+    for op in torch {
+        schemas.extend(read(op)?);
     }
     let own = crate::DIALECTS.iter().flat_map(|dialect| dialect.ops);
     let own = own.map(|&(op, rule)| (op, NONE, rule));
@@ -484,7 +502,11 @@ pub fn load(torch: Vec<TorchOp>) -> Result<()> {
 impl Target {
     /// The op `name`, as `aten.add.Tensor`. An error if it is not on the list.
     pub fn find(name: &str) -> Result<Self> {
-        match SCHEMAS.get().and_then(|list| list.get_index_of(name)) {
+        let list = SCHEMAS.get().expect("the list of ops is loaded");
+        let added = ADDED.read().expect("no one panics while adding an op");
+        let behind = || added.iter().position(|(own, _)| own == name);
+        let place = list.get_index_of(name);
+        match place.or_else(|| Some(list.len() + behind()?)) {
             Some(place) => Ok(Self(place as u16)),
             None => fail(format!("{name} is not on the list of ops")),
         }
@@ -502,8 +524,12 @@ impl Target {
 
     fn entry(self) -> (&'static String, &'static Schema) {
         let list = SCHEMAS.get().expect("the list of ops is loaded");
-        let entry = list.get_index(self.0.into());
-        entry.expect("a target is a place in the list")
+        let place = usize::from(self.0);
+        list.get_index(place).unwrap_or_else(|| {
+            let added = ADDED.read().expect("no one panics while adding an op");
+            let (name, schema) = added[place - list.len()];
+            (name, schema)
+        })
     }
 }
 

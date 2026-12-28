@@ -1,5 +1,5 @@
 //! What goes between DRAM and the tiles: images, and the pieces of cats
-//! (`RULES.md`, sections 3 and 6).
+//! (`planner/README.md`, sections 3 and 6).
 use super::{Open, Walk};
 use crate::backend::voyager::planner::units::Trip;
 use crate::codegen::plan::{BufferId, Few, Moves, Pad, Placed, TileOp, Window};

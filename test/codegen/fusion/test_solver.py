@@ -1,5 +1,5 @@
-"""Fusion with the solver, ``--exact_fusion`` (``codegen/fusion/RULES.md``, 2.21
-to 2.23)."""
+"""Fusion with the solver, ``--exact_fusion`` (``codegen/fusion/README.md``,
+2.21 to 2.23)."""
 
 import torch
 import torch.nn.functional as F

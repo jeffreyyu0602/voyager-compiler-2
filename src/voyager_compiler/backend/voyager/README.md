@@ -28,7 +28,7 @@ https://github.com/jeffreyyu0602/sphinx (its `sims/vcs/run_soc.py`).
 
 The [planner](planner/mod.rs) takes one kernel and returns its best
 [plan](../../codegen/plan.rs), or the reason why it has none. Every rule it
-follows is in [planner/RULES.md](planner/RULES.md), with those of
+follows is in [planner/README.md](planner/README.md), with those of
 [flash attention](planner/attention.md) and [outliers](planner/outliers.md);
 this section shows the idea.
 
@@ -180,7 +180,7 @@ backend/voyager/
 ├── hardware.rs         # What the build can do: capacities, dtypes, rates
 ├── clock.rs            # When each unit is free: the rules of time
 ├── planner/
-│   ├── RULES.md        # What it decides, and why; attention.md and outliers.md too
+│   ├── README.md       # What it decides, and why; attention.md and outliers.md too
 │   ├── mod.rs          # Plan one kernel
 │   ├── units.rs        # Which stage runs an op
 │   ├── matrix.rs       # The unit of a matrix op and the array's own loops
@@ -245,7 +245,7 @@ Neither participates in the search.
 ## Hardware assumptions
 
 What the compiler plans as if the hardware had it, and what today's hardware
-does instead, is listed in section 9 of [planner/RULES.md](planner/RULES.md).
+does instead, is listed in section 9 of [planner/README.md](planner/README.md).
 None of it is a reason to refuse a plan, pad a tile or charge more for it.
 
 ## Units

@@ -1,6 +1,6 @@
 //! From ops to passes: each op is a pass of its own, but for the pointwise ops that ride
 //! a matrix op and the casts, which run in the pass that makes or reads their value
-//! (`RULES.md`, sections 3 and 4).
+//! (`planner/README.md`, sections 3 and 4).
 use super::layouts::Readings;
 use super::units::is_norm_down;
 use crate::backend::trainium::dialect::targets;
@@ -173,7 +173,7 @@ impl<'a> Walk<'a> {
             false => self.draft.sizes(&step.operands[0].dims),
         };
         let row = self.row_read(step, &seen)?;
-        if RUN_ALONG_ROWS.contains(&target) && seen.last().is_some_and(|&last| row > last) {
+        if RUN_ALONG_ROWS.contains(&target) && row > self.normalized(step, &seen)? {
             return Err(Refusal::limit(
                 "an op along a dim that has only a part of a row",
             ));
@@ -183,14 +183,17 @@ impl<'a> Walk<'a> {
         let first = self.readings.reads.len();
         for (nth, operand) in step.operands.iter().enumerate() {
             let own = self.draft.sizes(&operand.dims);
+            // Each image of a batch reads the same weights.
+            let by_image: Vec<i64> = seen.iter().take(1).chain(&own).copied().collect();
             // The weights of these have something for each row, or each channel.
             let (sizes, row) = match target {
-                _ if nth > 0 && is_norm_down(module, step.op) => (&own, 1),
-                ops::GROUP_NORM if nth > 0 => (&own, 1),
-                ops::CONV1D | ops::CONV2D if nth > 0 => (&own, own[1..].iter().product()),
-                _ => (&seen, row),
+                _ if nth > 0 && is_norm_down(module, step.op) => (&own[..], 1),
+                ops::GROUP_NORM | ops::CONV1D | ops::CONV2D if nth > 0 => {
+                    (&by_image[..], own[1..].iter().product())
+                }
+                _ => (&seen[..], row),
             };
-            operands.push(self.read(&mut open, operand, sizes, row)?)?;
+            operands.push(self.read(&mut open, step.op, operand, sizes, row)?)?;
         }
         self.check_reading(step, first)?;
         self.place_pad(step, &seen, row)?;
@@ -349,7 +352,7 @@ impl<'a> Walk<'a> {
         for operand in &step.operands {
             let own = match operand.from == From::Made(value) {
                 true => what,
-                false => self.read(open, operand, &sizes, row)?,
+                false => self.read(open, step.op, operand, &sizes, row)?,
             };
             operands.push(own)?;
         }
@@ -449,6 +452,9 @@ impl Walk<'_> {
     /// loaded tile that is folded over the dim ahead of the last, both lie there; but the rows
     /// of one sum count the partitions, since TensorE adds them.
     fn row_read(&self, step: &Step, sizes: &[i64]) -> Result<i64, Refusal> {
+        if [ops::LAYER_NORM, ops::RMS_NORM].contains(&self.kernel.module[step.op].target) {
+            return self.normalized(step, sizes);
+        }
         let elements: i64 = sizes.iter().product();
         let fold = self.kernel.module.fold_of(step.op).map_err(invalid)?;
         let is_pointwise = instructions::is_pointwise(self.kernel.module[step.op].target);
@@ -478,12 +484,28 @@ impl Walk<'_> {
         })
     }
 
+    /// How many elements an op along the rows takes at once: a norm all of the dims that it
+    /// normalizes, any other the last one.
+    fn normalized(&self, step: &Step, sizes: &[i64]) -> Result<i64, Refusal> {
+        let op = &self.kernel.module[step.op];
+        let dims = match op.target {
+            ops::LAYER_NORM | ops::RMS_NORM => {
+                let own: Vec<i64> = op.arg("normalized_shape").map_err(invalid)?;
+                own.len()
+            }
+            _ => 1,
+        };
+        Ok(sizes[sizes.len().saturating_sub(dims)..].iter().product())
+    }
+
     /// Of an op's results, if it reads `row` of values of these sizes. None if each has its
     /// last dims there.
     fn row_given(&self, step: &Step, sizes: &[i64], row: i64) -> Result<Option<i64>, Refusal> {
         let module = self.kernel.module;
         let Some(fold) = module.fold_of(step.op).map_err(invalid)? else {
-            let is_kept = instructions::is_pointwise(module[step.op].target);
+            let target = module[step.op].target;
+            let is_kept = instructions::is_pointwise(target)
+                || [ops::LAYER_NORM, ops::RMS_NORM].contains(&target);
             return Ok((is_kept || is_norm_down(module, step.op)).then_some(row));
         };
         let (mut left, mut inside) = (row, 1);

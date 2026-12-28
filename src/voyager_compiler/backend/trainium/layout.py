@@ -1992,6 +1992,46 @@ def float64_as_float32(model: GraphModule) -> None:
     model.recompile()
 
 
+def bound_attention_masks(model: GraphModule) -> None:
+    """Raise what an attention's mask adds to the lowest number that stays
+    finite, in place.  The kernel adds the mask ahead of the scale, so
+    divided by it, in float32: minus infinity in a row whose keys are all
+    masked would give NaN, where the row has equal probabilities."""
+    graph, state, bounded = model.graph, state_buffers(model), {}
+    for node in graph.find_nodes(op="call_function", target=SDPA):
+        mask = get_arg_value(node, 3, "attn_mask", None)
+        if mask is None or not mask.value.is_floating_point():
+            continue
+        width = node.args[0].value.shape[-1]
+        scale = get_arg_value(node, 6, "scale", None) or width**-0.5
+        lowest = torch.finfo(torch.bfloat16).min * min(scale, 1.0)
+        is_constant = mask.op == "get_attr" and mask.target not in state
+        value = constant_value(model, mask) if is_constant else None
+        if is_constant and value.numel() and value.min() >= lowest:
+            continue
+        if (mask, lowest) not in bounded:
+            with graph.inserting_after(mask):
+                if is_constant:
+                    made = create_getattr_from_value(
+                        model,
+                        graph,
+                        f"{mask.name}_bounded",
+                        value.clamp(min=lowest),
+                    )
+                else:
+                    made = graph.call_function(
+                        aten.clamp.default, (mask, lowest)
+                    )
+            propagate_shape(made, model)
+            made.meta["dtype"] = mask.meta.get("dtype")
+            bounded[mask, lowest] = made
+        node.replace_input_with(mask, bounded[mask, lowest])
+    if bounded:
+        graph.eliminate_dead_code()
+        graph.lint()
+        model.recompile()
+
+
 def _group_swap(dims: Perm) -> Optional[Tuple[int, int, int]]:
     """``(lead, cut, rank)`` when permute ``dims`` keeps its first ``lead``
     dims and swaps the two groups of source dims ``lead:cut`` and
@@ -2392,7 +2432,8 @@ def transform_layouts(
     model: GraphModule, kmajor: bool, partition_bytes: int
 ) -> GraphModule:
     """Trainium's ``Backend.transform``: its float64 constants stored as
-    float32, a pad moved below the quantize reading it, a softmax over a
+    float32, the values of an attention's mask kept finite
+    (``bound_attention_masks``), a pad moved below the quantize reading it, a softmax over a
     cat read back on its first piece restated without the cat, a decode
     step's matmul by a transposed joined key a sum over its pieces, a cast
     of an integer tensor read only by GEMMs a product by one, a maximum down
@@ -2410,6 +2451,7 @@ def transform_layouts(
     between them, and each permute swapping two groups of dims a swap of the
     last two (``permutes_as_swaps``)."""
     float64_as_float32(model)
+    bound_attention_masks(model)
     pads_after_quantizes(model)
     fold_softmax_cats(model)
     split_matmuls_over_cats(model)

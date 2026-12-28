@@ -1,4 +1,4 @@
-//! Folds, and ops that take a whole trip (`RULES.md`, section 5).
+//! Folds, and ops that take a whole trip (`planner/README.md`, section 5).
 use super::{Open, Room, Walk};
 use crate::backend::voyager::cost::is_worth_a_second_trip;
 use crate::backend::voyager::hardware::{ceil, MAX_FETCH_LOOP};

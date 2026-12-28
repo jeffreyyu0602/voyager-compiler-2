@@ -1,5 +1,5 @@
 //! What an op becomes: the one table of its instructions and of the tiles that they need
-//! for themselves (`RULES.md`, section 4). The planner, the price and the writer read it.
+//! for themselves (`planner/README.md`, section 4). The planner, the price and the writer read it.
 use super::dialect::{targets, PSUM};
 use super::hardware::{bits, Hardware};
 use crate::backend::trainium::dialect::PARTITIONS;
@@ -284,6 +284,8 @@ const IN_PAIRS: [Target; 8] = [
     ops::MUL_SCALAR,
     ops::DEQUANTIZE,
 ];
+/// The side of a `where` that holds, in the dtype of the result.
+pub const CHOSEN: &str = "chosen";
 /// Of these, what ScalarE computes first of two, and what second.
 const BY_SCALAR: [&[Target]; 2] = [
     &[ops::MUL, ops::MUL_SCALAR, ops::DEQUANTIZE],
@@ -411,6 +413,11 @@ pub fn gives_float(module: &Module, id: OpId) -> bool {
 pub fn reads_float(module: &Module, id: OpId) -> bool {
     let read = module[id].all_input_values()[0];
     width(&dtype(&module[read].typ).0).is_some()
+}
+
+/// Whether a dtype, by its name, has whole numbers; a bool is none.
+pub fn is_integer(dtype: &str) -> bool {
+    dtype.starts_with("int") || dtype.starts_with("uint")
 }
 
 /// Whether an op of a pass only says how a value is seen.
@@ -757,6 +764,13 @@ impl<'a> Table<'a> {
             };
             self.hold(own);
         }
+        if let Some(dtype) = self.converted_side(op, id, elements) {
+            self.work.vector(times, elements, Rate::Single);
+            self.hold(Own {
+                dtype,
+                ..Own::new(CHOSEN, elements)
+            });
+        }
         let (rate, columns) = self.rate_of(op, target, elements);
         // An own tile holds a part of a long row.
         let held = match own.own.is_empty() || slices.is_some() {
@@ -938,9 +952,8 @@ impl<'a> Table<'a> {
                 work.vector(blocks, 2, Rate::Single);
                 work.vector_by(1, 2 * blocks, 1, Rate::Single);
                 work.scalar(blocks, 1);
-                if op.operands.len() > 1 {
-                    work.vector_by(1, 2 * blocks, 1, Rate::Single);
-                }
+                let weights = op.operands.len() as i64 - 1;
+                work.vector_by(1, weights * blocks, 1, Rate::Single);
                 // By two values a row.
                 work.vector_by(2, blocks, row, Rate::of_one(from, into));
                 work.own.extend([
@@ -1168,7 +1181,7 @@ impl<'a> Table<'a> {
         let holds_floats = match self.read(op.operands[0]) {
             Some(Held::Tile(buffer, _)) => {
                 let dtype = self.plan.buffers[buffer].stored_as;
-                dtype.name() != "bool" && !dtype.name().starts_with("int")
+                dtype.name() != "bool" && !is_integer(dtype.name())
             }
             _ => true,
         };
@@ -1386,8 +1399,8 @@ impl Table<'_> {
         }
     }
 
-    /// The bits that an op writes: those of the tile that it goes to, else of an own tile.
-    fn bits_made(&self, op: &PassOp) -> i64 {
+    /// The dtype of the tile that an op's result goes to; none if it stays between ops.
+    fn stored_as(&self, op: &PassOp) -> Option<Dtype> {
         let is_made_by = |mut value: Operand| loop {
             let Operand::Made { op: nth, .. } = value else {
                 return false;
@@ -1402,8 +1415,13 @@ impl Table<'_> {
             value = own.operands[0];
         };
         let mut writes = self.pass.writes.iter();
-        let own = writes.find(|write| is_made_by(write.what));
-        own.map_or(32, |write| bits(self.plan.buffers[write.into].stored_as))
+        let own = writes.find(|write| is_made_by(write.what))?;
+        Some(self.plan.buffers[own.into].stored_as)
+    }
+
+    /// The bits that an op writes: those of the tile that it goes to, else of an own tile.
+    fn bits_made(&self, op: &PassOp) -> i64 {
+        self.stored_as(op).map_or(32, bits)
     }
 
     /// The bits of the widest tile that the pass reads.
@@ -1433,6 +1451,26 @@ impl Table<'_> {
         let target = &self.kernel.module[id].target;
         [ops::WHERE_SCALAR, ops::WHERE_SCALAR_SELF].contains(target)
             && !self.takes_select(id, elements)
+    }
+
+    /// The dtype that the tile of a `where` has, if the side of it that the instruction takes
+    /// from a tile has another: neither a select nor a predicated copy converts.
+    fn converted_side(&self, op: &PassOp, id: OpId, elements: i64) -> Option<Dtype> {
+        if !SELECTS.contains(&self.kernel.module[id].target) {
+            return None;
+        }
+        let tile = |own: Operand| match self.read(own) {
+            Some(Held::Tile(buffer, _)) if !self.is_value(own) => Some(&self.plan.buffers[buffer]),
+            _ => None,
+        };
+        let has_yes =
+            [ops::WHERE, ops::WHERE_SCALAR_OTHER].contains(&self.kernel.module[id].target);
+        let yes = has_yes.then(|| tile(op.operands[1])).flatten();
+        // The other side alone is copied, which converts, unless a select takes it.
+        let no = op.operands.last().and_then(|&own| tile(own));
+        let side = yes.or(no.filter(|_| self.takes_select(id, elements)))?;
+        let into = self.stored_as(op)?;
+        (side.stored_as != into).then_some(into)
     }
 
     /// The tile that an operand has one value a row of.

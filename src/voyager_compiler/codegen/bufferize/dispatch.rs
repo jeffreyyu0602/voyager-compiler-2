@@ -387,7 +387,10 @@ impl Nest<'_> {
             return widest.map_or((Dtype(String::new()), String::new()), of);
         };
         let (stored, keeps) = (dtype(&self.from[own].typ), held(self.from, self.held, own));
-        let arrays = operands.iter().filter_map(|arg| match arg {
+        // PyTorch's norms give the dtype of their input, whatever their weights have.
+        let is_norm = [ops::RMS_NORM, ops::LAYER_NORM, ops::GROUP_NORM].contains(&target);
+        let count = if is_norm { 1 } else { operands.len() };
+        let arrays = operands[..count].iter().filter_map(|arg| match arg {
             Arg::Value(v) if !m[*v].typ.shape().is_empty() => Some(held(m, dtypes, *v)),
             _ => None,
         });

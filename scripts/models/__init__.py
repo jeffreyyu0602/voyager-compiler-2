@@ -5,7 +5,7 @@ The family modules are in one folder per kind of model (``clm``, ``mlm``,
 families built from committed configs share.  Each family module defines
 ``FAMILY``, a ``voyager_compiler.driver.Family``.  A module is imported only
 when its model is named, since families carry optional dependencies
-(diffusers, lerobot, mamba-ssm, alpamayo2-edge, octo) the others do not need.
+(diffusers, lerobot, mamba-ssm, alpamayo2-edge) the others do not need.
 """
 
 import importlib
@@ -47,7 +47,7 @@ FAMILIES = {
     "convnextv2-large": "vision.convnextv2",
     "vit": "vision.vit",
     # Segmentation.
-    "sam3.1": "vision.sam3",
+    "sam3": "vision.sam3",
     # Diffusion.
     "sdxl-base-1.0": "diffusion.sdxl",
     "flux-3-klein": "diffusion.flux3",
@@ -63,8 +63,6 @@ FAMILIES = {
     "molmoact2": "vla.molmoact2",
     "openvla-7b": "vla.openvla",
     "alpamayo": "vla.alpamayo",
-    "xiaomi-robotics": "vla.xiaomi_robotics",
-    "octo-base-1.5": "vla.octo",
     # The kernels of earlier papers' benchmarks.
     "kernels": "kernels",
 }

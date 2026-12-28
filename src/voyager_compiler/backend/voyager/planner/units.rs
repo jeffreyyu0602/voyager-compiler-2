@@ -1,5 +1,5 @@
 //! The vector unit: which ops one trip through its pipeline does, and where
-//! (`RULES.md`, section 2).
+//! (`planner/README.md`, section 2).
 use super::attention;
 use super::matrix::{self, is_float, Matrix};
 use crate::backend::voyager::dialect;

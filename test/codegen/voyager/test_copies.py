@@ -1,5 +1,5 @@
 """What one copy of the DMA does, and what it costs
-(``backend/voyager/planner/RULES.md``, sections 3 and 7)."""
+(``backend/voyager/planner/README.md``, sections 3 and 7)."""
 
 import torch
 import torch.nn.functional as F

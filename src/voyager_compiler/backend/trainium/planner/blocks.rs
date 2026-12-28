@@ -1,5 +1,5 @@
 //! A `block_gemm`, the experts of a layer: blocks of rows, each times the weight of one
-//! expert (`RULES.md`, section 3). It is planned as the matrix op of one block, which the
+//! expert (`planner/README.md`, section 3). It is planned as the matrix op of one block, which the
 //! program runs as often as there are blocks.
 use super::{search, Options};
 use crate::backend::trainium::cost;

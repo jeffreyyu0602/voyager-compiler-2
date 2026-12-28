@@ -21,7 +21,7 @@ Example: `rms_norm(x @ W + res)`, `x` and `res` `[4096, 2048]`, `W`
 | 6. [NKI](nki/mod.rs) | writes each kernel and the program around them; decides nothing | `kernels.py`, `program.py` |
 
 Each step follows the rules of its page:
-[planner](planner/RULES.md), [flash attention](planner/attention.md),
+[planner](planner/README.md), [flash attention](planner/attention.md),
 [price](cost/cost.md), [NKI](nki/nki.md). A rule that is not there does not
 exist: change the page first, then the code.
 
