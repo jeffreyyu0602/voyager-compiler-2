@@ -684,12 +684,13 @@ impl Nest<'_> {
         Ok(())
     }
 
-    /// Loads the block of a mask that changes with the step.
+    /// Loads the block of a mask that changes with the step, if the step reads it.
     fn load_changing_mask(&self, m: &mut Module, slot: &Arg, at: &Place) -> Result<()> {
-        match self.walk.loads_mask_once() {
-            true => Ok(()),
-            false => self.load_mask(m, slot, at),
+        if self.walk.loads_mask_once() {
+            return Ok(());
         }
+        let hides = self.hides(m, at)?;
+        m.when(&hides, |m| self.load_mask(m, slot, at))
     }
 
     /// Loads the block of values of a step.
