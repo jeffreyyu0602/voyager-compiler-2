@@ -1464,6 +1464,19 @@ def _same_quantize(model: GraphModule, a: Node, b: Node) -> bool:
     return True
 
 
+def _pick_each_output_once(node: Node) -> None:
+    """Merges the ``getitem`` readers of ``node`` that take the same output, as
+    another quantize merged into it leaves, into the first one."""
+    if node.target not in _OUTPUT_NAMES:
+        return
+    first = {}
+    for pick in sorted(node.users):
+        kept = first.setdefault(pick.args[1], pick)
+        if kept is not pick:
+            pick.replace_all_uses_with(kept)
+            node.graph.erase_node(pick)
+
+
 def _fold_quantize_into_cache(
     model: GraphModule, node: Node, formats: dict
 ) -> Optional[Node]:
@@ -1510,6 +1523,7 @@ def _fold_quantize_into_cache(
         if other is not node and _same_quantize(model, other, node):
             other.replace_all_uses_with(node)
             graph.erase_node(other)
+            _pick_each_output_once(node)
     chain = [idx, *reversed(prelude), node]
     if any(
         contents_readers(value) != [reader]

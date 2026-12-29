@@ -421,6 +421,61 @@ def test_a_prompt_fills_the_cache_that_a_later_stage_quantizes(tmp_path):
     compile_program(own, {stage: tmp_path / stage for stage in stages})
 
 
+class LayersShareCaches(AttendsCaches):
+    """Two layers attend one pair of caches, whose single head of keys and of
+    values two heads of queries share."""
+
+    def __init__(self):
+        super().__init__()
+        self.keys, self.values = self.keys[:, :1], self.values[:, :1]
+        self.second = linear(WIDTH, WIDTH)
+
+    def write(self, x, at):
+        y = heads(self.linear(x), HEADS)
+        self.keys.index_copy_(2, at, y[:, :1])
+        self.values.index_copy_(2, at, y[:, :1] * 2)
+        return y
+
+    def forward(self, x, at, mask):
+        y = self.write(x, at)
+        for layer in (self.second, None):
+            keys, values = (
+                cache[:, :, None].expand(-1, -1, HEADS, -1, -1).flatten(1, 2)
+                for cache in (self.keys, self.values)
+            )
+            scores = y @ keys.transpose(-1, -2) + mask
+            y = scores.softmax(-1) @ values
+            if layer is not None:
+                y = heads(layer(y.transpose(1, 2).flatten(2)), HEADS)
+        return y
+
+
+class WritesPrompt(LayersShareCaches):
+    def forward(self, x):
+        return self.write(x, torch.arange(x.shape[1]))
+
+
+def test_layers_that_share_a_cache_read_what_is_stored(tmp_path):
+    """Both layers quantize the keys alike, so the cache is stored as codes and
+    no longer in bf16. Neither layer may still read it so."""
+    decode, prefill = LayersShareCaches(), WritesPrompt()
+    # One set of weights and caches.
+    prefill.__dict__.update(decode.__dict__)
+    mask = torch.where(torch.arange(3 * ROWS) > ROWS, -1e30, 0.0).to(BF16)
+    token = bf16(1, 1, WIDTH), torch.tensor([ROWS]), mask
+    stages = {
+        "prefill": Stage(prefill.to(BF16).eval(), (bf16(1, ROWS, WIDTH),)),
+        "decode": Stage(decode.to(BF16).eval(), token),
+    }
+    config = accelerator("MXINT8")
+    quantizer = quantizer_for("MXINT8", config)
+    own = Program(decode, quantizer, stages, config=config)
+    with torch.no_grad():
+        own.convert()
+        transform_and_compare(own, keep_fp32=False)
+    compile_program(own, {stage: tmp_path / stage for stage in stages})
+
+
 class QueriesAttend(torch.nn.Module):
     """Queries that the model learned attend the tokens of a prompt."""
 
