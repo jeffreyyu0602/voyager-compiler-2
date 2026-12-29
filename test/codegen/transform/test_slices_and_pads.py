@@ -16,6 +16,7 @@ from helpers import (
     BF16,
     STAGE,
     Function,
+    Linears,
     accelerator,
     assert_graded,
     bf16,
@@ -372,6 +373,19 @@ def test_the_rows_of_a_norm_are_padded_for_large_blocks(tmp_path, op, build):
         pads[rows] = len(run.lines("aten.constant_pad_nd"))
         assert all(kernel["steps"] < 30 for kernel in run.kernels)
     assert pads == {kept: 0, padded: 1}
+
+
+def test_a_padded_norm_keeps_its_quantize(tmp_path):
+    """278 rows get one of zeros. It is cut off behind the quantize, whose blocks
+    lie along the rows: a cut between the two would have all rows stored."""
+
+    def body(linears, x):
+        return linears[0](F.rms_norm(x, x.shape[-1:]))
+
+    model = Linears(body, [(4096, 64)])
+    run = compile_model(model, (bf16(278, 4096),), tmp_path, "MXINT8")
+    assert len(run.lines("aten.constant_pad_nd")) == 1
+    assert run.ops[0] == ["rms_norm", "quantize_mx_default"]
 
 
 @pytest.mark.parametrize("build", ["voyager", "trn2"])

@@ -45,6 +45,7 @@ logger = logging.getLogger(__name__)
 _PAD = torch.ops.aten.constant_pad_nd.default
 _SDPA = torch.ops.aten.scaled_dot_product_attention.default
 _SDPA_MX = torch.ops.quantized_ops.sdpa_mx.default
+_QUANTIZE_MX = torch.ops.quantized_ops.quantize_mx.default
 _QUANTIZE_MX_OUTLIER = torch.ops.quantized_ops.quantize_mx_outlier.default
 _POOLS_2D = (
     torch.ops.aten.max_pool2d.default,
@@ -554,12 +555,22 @@ def _crossable(node, user, slice_args):
 
     An op that keeps every lane to itself does not care that the pad left extra
     ones, so the slice can sink past it and be spent nearer a pad that cancels
-    it.  A per-tensor quantize is such an op; a blocked one is not, a slice
-    below it cutting the blocks it scaled.  A second operand agrees only if it
-    is already sliced the same way -- and stripping those slices is what widens
-    the op.
+    it.  A per-tensor quantize is such an op; a blocked one only if its blocks
+    lie along another dim, as a slice below it would cut those it scaled.  A
+    second operand agrees only if it is already sliced the same way -- and
+    stripping those slices is what widens the op.
     """
-    # Only support non-MX quantization
+    if user.target is _QUANTIZE_MX:
+        along = [axis % len(node.shape) for axis in user.args[2]]
+        if slice_args[0] in along:
+            return False
+        propagate_shape(user)
+        return True
+
+    if user.target is operator.getitem:
+        propagate_shape(user)
+        return True
+
     if user.target in CALIBRATED_QDQ_OPS:
         if get_arg_value(user, 4, "block_size") is not None:
             return False
@@ -671,7 +682,10 @@ def slice_output(model, node, slice_args, dropped, sinks=True):
         needs_slice = []
         for user in list(node.users.keys()):
             padded = _padded_inputs(node, dropped, user, slice_args)
-            if sinks and _crossable(node, user, slice_args):
+            # A pad behind a blocked quantize stands ahead of it, where it can
+            # cancel a slice that drops one known value.
+            stays = user.target is _QUANTIZE_MX and dropped is not None
+            if sinks and not stays and _crossable(node, user, slice_args):
                 dropped_value = _value_in_dropped(user, padded, slice_args)
                 frontier.append((user, dropped_value))
             else:

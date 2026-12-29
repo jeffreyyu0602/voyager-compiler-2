@@ -69,6 +69,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `the_rows_of_a_long_gemm_are_padded` | critical kernel | else the array takes 2,062 rows two at a time (0.4) |
 | `a_crop_of_padded_rows_keeps_that_of_the_columns` | edge case | an op that takes the padded rows still gets its one column alone |
 | `the_rows_of_a_norm_are_padded_for_large_blocks` | rule | a prime number of rows goes one at a time (0.4) |
+| `a_padded_norm_keeps_its_quantize` | critical kernel | the row that is added is cut off behind the quantize, else all rows are stored (0.2) |
 | `the_tokens_of_an_attention_are_padded_for_large_tiles` | critical kernel | a prime number of sides goes one side at a time (0.4) |
 
 ## The order and dtype of stored weights, tables and caches

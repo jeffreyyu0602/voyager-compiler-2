@@ -51,7 +51,8 @@ Example: `silu(x @ w) * u`, `x [1, 256, 512]`, `w [512, 1024]`, `u [1, 256, 1024
   leads to an input, a constant or a value with several readers; behind a norm, softmax or reduction it may end
   anywhere. So only the rows that are read are computed. Example: `norm(x + r)[:, -1:]` → `norm(x[:, -1:] + r[:, -1:])`.
 - **0.2 A crop of what padding added** moves down over the ops that keep the rows, nearer to a store. One to less than a
-  vector stays right behind its matrix op.
+  vector stays right behind its matrix op. A quantize by blocks keeps the rows if its blocks lie along them; a crop of
+  zeros stays ahead of it, where a pad for the next GEMM can undo it.
 - **0.3 A `repeat`** becomes an `expand` between views, a `select` a slice and a view.
 - **0.4 Rows are padded to the next number that the unit takes well** (`Backend.takes_rows`): those of a GEMM and the
   tokens of a self-attention in whole array sides, those of a norm or softmax one by one. A loop takes equal blocks,
