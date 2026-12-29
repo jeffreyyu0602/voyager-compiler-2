@@ -299,6 +299,44 @@ def test_a_gemm_reads_a_sparse_input_without_outliers(tmp_path):
     compile_model(model, (bf16(32, 256),), tmp_path, "OUTLIERS")
 
 
+def test_a_batch_with_outliers_is_one_matrix(tmp_path):
+    """The table of the outliers counts the rows of each matrix, so the rows of
+    a batch are joined ahead of the quantize that makes it."""
+    model = Layer(linear(256, 128), lambda layer, x: layer(x))
+    run = compile_model(model, (bf16(2, 40, 256),), tmp_path, "OUTLIERS")
+    assert kernel_of(run, "layer")["tile_sizes"]["out"] == [80, 128]
+
+
+def test_a_sparse_input_has_room_for_an_outlier(tmp_path):
+    """A hundredth of its 64 elements would be none. And a table with one entry
+    is still a table, not a number."""
+    x = bf16(2, 32).clamp(-1, 1)
+    model = Layer(linear(32, 512), lambda layer, x: layer(x))
+    run = compile_model(model, (x,), tmp_path, "OUTLIERS")
+    assert ops_of_kind(run, "quantize_mx_outlier")
+
+
+@pytest.mark.parametrize(
+    "f, shapes, filtered",
+    [
+        (lambda x, y: x @ y, [(64, 128), (128, 64)], 1),
+        (lambda x, y: x @ y, [(1, 128), (128, 64)], 0),
+        (lambda x, y: x @ y, [(4, 64, 128), (4, 128, 64)], 0),
+        (F.scaled_dot_product_attention, [(1, 4, 64, 64)] * 3, 0),
+    ],
+    ids=["one_operand", "one_row", "a_batch_on_both_sides", "an_attention"],
+)
+def test_outliers_are_filtered_where_a_sparse_unit_reads_them(
+    f, shapes, filtered, tmp_path
+):
+    """It multiplies one sparse matrix with a dense one, and a single row goes
+    to a unit that reads none. What such ops read is quantized with its
+    outliers."""
+    inputs = tuple(bf16(*shape) for shape in shapes)
+    run = compile_model(f, inputs, tmp_path, "OUTLIERS")
+    assert len(ops_of_kind(run, "quantize_mx_outlier")) == filtered
+
+
 def test_an_attention_computes_whole_vectors(tmp_path):
     """Its passes on one value a query, for 5 queries, and on heads of 48. It is
     not quantized, so the vector unit of a build for FP8 takes it."""

@@ -1303,6 +1303,12 @@ quantized_ops_lib.define(
 )
 
 
+def _outlier_capacity(shape, max_pct) -> int:
+    """How many outliers the CSR of a matrix of ``shape`` holds: the share
+    ``max_pct`` of its elements, but one at least."""
+    return max(1, int(math.prod(shape) * max_pct))
+
+
 def _pad_csr(
     values: torch.Tensor,
     col_indices: torch.Tensor,
@@ -1341,7 +1347,7 @@ def filter_outlier(
     The matrix is the last two dims; leading dims are a batch, each element
     with its own CSR.  An outlier is an element whose magnitude exceeds
     ``threshold``, as the vector unit's outlier filter tests it.  A
-    matrix's CSR holds ``int(rows * cols * max_pct)`` entries: its first
+    matrix's CSR holds ``_outlier_capacity`` entries: its first
     outliers in row-major order go there and are zeroed in the dense
     part.  Once the CSR is full, filtering stops: the later
     outliers stay in the dense part, which the caller quantizes with them.
@@ -1358,7 +1364,7 @@ def filter_outlier(
     """
     batch_shape = input.shape[:-2]
     mat_shape = input.shape[-2:]
-    max_nnz = int(math.prod(mat_shape) * max_pct)
+    max_nnz = _outlier_capacity(mat_shape, max_pct)
     num_batches = int(math.prod(batch_shape))
 
     # The compiler's rule, which a tiled kernel applies per block with the
@@ -1418,7 +1424,7 @@ def _(
 ):
     batch_shape = input.shape[:-2]
     mat_shape = input.shape[-2:]
-    max_nnz = int(math.prod(mat_shape) * max_pct)
+    max_nnz = _outlier_capacity(mat_shape, max_pct)
 
     indptr = input.new_empty(
         (*batch_shape, mat_shape[0] + 1), dtype=torch.int32
@@ -1511,7 +1517,7 @@ def _(
 ):
     batch_shape = input.shape[:-2]
     mat_shape = input.shape[-2:]
-    max_nnz = int(math.prod(mat_shape) * max_pct)
+    max_nnz = _outlier_capacity(mat_shape, max_pct)
 
     indptr = input.new_empty(
         (*batch_shape, mat_shape[0] + 1), dtype=torch.int32

@@ -40,6 +40,7 @@ from voyager_compiler.ops import (
     is_conv2d,
     is_gemm_op,
     is_grouped_mm,
+    is_linear,
     is_matmul,
 )
 from voyager_compiler.quantization import ops
@@ -411,7 +412,9 @@ def prepare_pt2e(model, quantizer, args=None, kwargs=None, dynamic_shapes=None):
     # An observer of a buffer the graph writes stands at its get_attr, ahead
     # of the writes; at its first reader it sees what that reader reads.
     _check_written_buffer_observers(model)
-    return sink_obs_or_fq(model)
+    model = sink_obs_or_fq(model)
+    _drop_unsupported_outlier_filters(model)
+    return model
 
 
 def _is_obs_or_fq(node: Node) -> bool:
@@ -420,6 +423,62 @@ def _is_obs_or_fq(node: Node) -> bool:
     return node.op == "call_module" and "activation_post_process" in str(
         node.target
     )
+
+
+def _drop_unsupported_outlier_filters(model: GraphModule) -> None:
+    """Have what no sparse unit can read quantized with its outliers.
+
+    The outliers of an operand are a sparse matrix, which the unit multiplies
+    with a dense one.  So a linear or a matmul has one operand with a filter,
+    the first one that asks for it, and what any other op reads has none, nor
+    has a batch of matrices that each meet another one.  A single row goes to
+    the matrix-vector unit, which reads no sparse matrix.  A warning names each
+    value whose filter is dropped.
+
+    Args:
+        model: The prepared graph, not calibrated yet.
+    """
+
+    def filter_of(node):
+        if not isinstance(node, Node) or not _is_obs_or_fq(node):
+            return None
+        fake_quant = model.get_submodule(node.target)
+        is_mx = isinstance(fake_quant, MXFakeQuantize)
+        has_filter = is_mx and fake_quant.outlier_threshold is not None
+        return fake_quant if has_filter else None
+
+    def shape_of(node):
+        while _is_obs_or_fq(node):
+            node = node.args[0]
+        return node.meta["val"].shape
+
+    def has_batch(node):
+        return math.prod(shape_of(node)[:-2]) > 1
+
+    def cannot_read_sparse(user, node):
+        if not (is_linear(user) or is_matmul(user)):
+            return True
+        first, second = user.args[:2]
+        if second is node and filter_of(first) is not None:
+            return True
+        if math.prod(shape_of(first)[:-1]) == 1:
+            return True
+        return is_matmul(user) and has_batch(first) and has_batch(second)
+
+    for node in model.graph.find_nodes(op="call_module"):
+        fake_quant = filter_of(node)
+        if fake_quant is None:
+            continue
+        readers = [u.name for u in node.users if cannot_read_sparse(u, node)]
+        if not readers:
+            continue
+        logger.warning(
+            f"{node.args[0].name} is quantized with its outliers: "
+            f"{', '.join(readers)} cannot read them as a sparse matrix, which "
+            "only a linear or a matmul of several rows does, of one operand "
+            "and one matrix"
+        )
+        fake_quant.outlier_pct = fake_quant.outlier_threshold = None
 
 
 def _check_written_buffer_observers(model: GraphModule) -> None:

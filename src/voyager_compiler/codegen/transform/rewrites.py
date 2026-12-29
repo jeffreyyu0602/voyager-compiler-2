@@ -2299,6 +2299,21 @@ def _matrix_shape(node: Node, position: int, shape) -> Optional[List[int]]:
     return None
 
 
+def _join_rows_ahead(model: GraphModule, quantize: Node, size) -> None:
+    """Have ``quantize_mx_outlier`` node ``quantize`` read its input as one
+    matrix of shape ``size``.  Its table of outliers counts the rows of each
+    matrix, so no reshape behind it joins them; only GEMMs read it."""
+    input = quantize.args[0]
+    with model.graph.inserting_before(quantize):
+        joined = model.graph.call_function(
+            torch.ops.aten.reshape.default, (input, size)
+        )
+    joined.meta["dtype"] = input.meta.get("dtype")
+    quantize.update_arg(0, joined)
+    for node in (joined, quantize, *quantize.users):
+        propagate_shape(node, model)
+
+
 def reshape_vector_activations(model: GraphModule) -> GraphModule:
     """Read each linear's and matmul's operands as matrices.
 
@@ -2306,40 +2321,35 @@ def reshape_vector_activations(model: GraphModule) -> GraphModule:
     whose rows span several dims) is reshaped to its matrix shape, with its
     microscaling scale (``input_scale``, ``weight_scale``) along, and the
     result is reshaped back to its own shape.  Every matrix op thus reaches
-    the planners with one row dim and one column dim beside its batch.
+    the planners with one row dim and one column dim beside its batch.  An
+    activation whose outliers are set aside is reshaped ahead of its quantize,
+    for all GEMMs that read it.
 
     Args:
         model: The graph, rewritten in place.
 
     Returns:
         ``model``.
-
-    Raises:
-        NotImplementedError: A 1-D first operand carries an outlier CSR
-            (``A_data``), whose rows the rewrite does not regroup.
     """
     graph = model.graph
     changed = False
     reshape = torch.ops.aten.reshape.default
     # Each operand's position and its scale's keyword.
     operands = ((0, "input_scale"), (1, "weight_scale"))
-    for node in list(graph.nodes):
-        if not (is_linear(node) or is_matmul(node)):
-            continue
-        shape = list(node.value.shape)
-        reshaped = False
+    shapes = {
+        node: list(node.value.shape)
+        for node in graph.nodes
+        if is_linear(node) or is_matmul(node)
+    }
+    for node, shape in shapes.items():
         for position, scale_key in operands:
             operand = node.args[position]
-            if _matrix_shape(node, position, operand.value.shape) is None:
+            joined = _matrix_shape(node, position, operand.value.shape)
+            if joined is None:
                 continue
-            if (
-                operand.value.dim() == 1
-                and position == 0
-                and node.kwargs.get("A_data") is not None
-            ):
-                raise NotImplementedError(
-                    f"{node.name}: a 1-D activation with an outlier CSR"
-                )
+            if position == 0 and node.kwargs.get("A_data") is not None:
+                _join_rows_ahead(model, operand.args[0], joined)
+                continue
             scale = node.kwargs.get(scale_key)
             for tensor in (operand, scale):
                 # A scale of one element per tensor is read as it is.
@@ -2354,10 +2364,9 @@ def reshape_vector_activations(model: GraphModule) -> GraphModule:
                     node.update_arg(position, made)
                 else:
                     node.update_kwarg(scale_key, made)
-            reshaped = True
-        if not reshaped:
-            continue
         propagate_shape(node, model)
+        if list(node.value.shape) == shape:
+            continue
         with graph.inserting_after(node):
             result = graph.call_function(reshape, (node, shape))
         node.replace_all_uses_with(result, lambda user: user is not result)

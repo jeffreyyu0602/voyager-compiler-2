@@ -189,7 +189,6 @@ impl Work {
                 traffic::elements(&plan.buffers[write.into], write.part.as_ref())
             });
             let rate = |op: &PassOp| match op.what {
-                TileOp::Clone => 0,
                 // An expand that repeats is work, also for a tile of one element.
                 TileOp::Resize(id, _) if module[id].target == ops::EXPAND => host_rate(""),
                 what if renames(module, &what) => 0,

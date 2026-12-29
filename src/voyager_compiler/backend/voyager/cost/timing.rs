@@ -752,15 +752,8 @@ impl Schedule {
                 }
             }
             if let Some(sparse) = &pack {
-                // The CPU copies the last row pointer back into the running
-                // count, issues the packed stores, then advances the table.
+                // The CPU issues the packed stores, then advances the table.
                 let pointers = slot(sparse.pointers, &position);
-                step.push((
-                    Action::Host {
-                        cycles: HOST_ELEMENT,
-                    },
-                    Some((pointers, VEC, false)),
-                ));
                 step.push(copy(STORE, pointers, packed.pointers, 0));
                 step.push(copy(STORE, slot(sparse.data, &position), packed.data, 0));
                 step.push(copy(

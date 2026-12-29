@@ -293,6 +293,9 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `an_attentions_values_have_features_of_their_own` | edge case | else the output is as wide as a key, and wrong (`attention.md`) |
 | `a_causal_attention_of_few_tokens_is_computed_row_by_row` | edge case | rows of zeros would have no keys; each row is read with its own block scales (voyager 1) |
 | `a_gemm_reads_a_sparse_input_without_outliers` | edge case | the size of a block does not follow from the outliers that were seen (voyager, outliers) |
+| `a_batch_with_outliers_is_one_matrix` | rule | the pointers count the rows of each matrix (voyager, outliers) |
+| `a_sparse_input_has_room_for_an_outlier` | edge case | small inputs have room for one, and it is loaded as a table (voyager, outliers) |
+| `outliers_are_filtered_where_a_sparse_unit_reads_them` | rule | one operand of a matmul of several rows, one matrix; what else asks for a filter gets none (voyager, outliers) |
 | `an_attention_computes_whole_vectors` | edge case | the vector unit cannot step 5 values or rows of 48 (voyager 2) |
 | `subtracting_a_dequantized_side_operand_is_one_stage` | rule | it multiplies and adds (voyager 2) |
 | `a_square_root_is_stage_1` | rule | the root of each element, with an add in its pass (voyager 2) |
