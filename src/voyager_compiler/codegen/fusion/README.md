@@ -68,9 +68,10 @@ Example: `silu(x @ w) * u`, `x [1, 256, 512]`, `w [512, 1024]`, `u [1, 256, 1024
   - **Self-attention:** a step needs scores enough to outlast the CPU, too. 8,740 tokens get 8,832 = 23 x 384, not
     8,768 = 137 x 64.
   The pad stands ahead of the first GEMM, the crop behind the last (0.2).
-- **0.5 An op on constants alone** is computed at compile time. An `expand` is not, as its copies would have to be
-  stored, nor what a unit computes behind it; what no unit computes is, else the CPU would do it in every run.
-  Example: the cosines of a grid's rotary angles.
+- **0.5 An op on constants alone** is computed at compile time, in the dtype that the model computes it in, and rounded
+  once, where an op of the program reads it. Example: between which pixels each pixel of a resized image lies. An
+  `expand` is not computed, as its copies would have to be stored, nor what a unit computes behind it; what no unit
+  computes is, else the CPU would do it in every run. Example: the cosines of a grid's rotary angles.
 - **0.6 An attention with too little work for the array** (`Backend.takes_attention`) is written out as products and
   sums: `(q * k).sum`, softmax, `(p * v).sum`. The array needs a step for each set of keys, however few its queries and
   keys are; the vector unit takes many sets in a tile. Example on Voyager: 100,096 sets of 25 keys, one query each, take

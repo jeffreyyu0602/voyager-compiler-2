@@ -113,6 +113,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_loop_over_rows_writes_each_alone` | rule | qwen3.5's: PyTorch's own rule for a write of one row selects over the whole tensor |
 | `a_mask_that_the_model_holds_is_multiplied` | rule | Voyager's fetch reads no mask, but numbers 0 and 1 |
 | `a_prompts_mask_and_rotary_are_constants` | rule | a prompt starts at 0; a call with other positions stops |
+| `a_constant_is_rounded_once` | rule | the places in a resized image or a grid are computed in float32 at compile time, also without casts to it (0.5) |
 | `the_patches_of_an_image_are_a_view` | critical kernel | a ViT's `unfold`s, which PyTorch gives as an `as_strided`; nothing is picked |
 | `windows_can_overlap` | edge case | picked by constant places; those side by side are a view, also with a rest |
 | `a_gemm_of_integers_is_the_cpus` | rule | no array has whole numbers |

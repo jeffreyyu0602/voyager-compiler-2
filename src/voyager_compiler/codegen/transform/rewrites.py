@@ -2765,11 +2765,14 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
     gradient starts as one, and an embedding's backward accumulates into
     one.  A float32 buffer or graph input that meets a 16-bit tensor is
     stored as it is and read through a cast to 16-bit, one cast per op
-    reading it.  An op that no backend knows and the model computes in
-    float32, but for a ``var_mean``, whose sums are float32 anyway, computes
-    in float32 between casts.  What only sines and cosines read,
-    their angle, stays in float32, and a 16-bit tensor meets their results
-    through a cast too.  The casts back down then convert nothing, and
+    reading it.  What is computed from numbers and integers alone is computed
+    in float32 even so, as the compile does that, and rounded where an op of
+    the program reads it: the positions between which a resize interpolates
+    are too close together for 16 bits.  An op that no backend knows and the
+    model computes in float32, but for a ``var_mean``, whose sums are float32
+    anyway, computes in float32 between casts.  What only sines and cosines
+    read, their angle, stays in float32, and a 16-bit tensor meets their
+    results through a cast too.  The casts back down then convert nothing, and
     ``remove_prunable_ops`` drops them.  Float32 that meets no 16-bit tensor
     -- a float32 buffer, or RoPE's frequencies made from integers -- stays
     float32, as does a 0-d tensor, which does not decide the dtype of what it
@@ -2884,7 +2887,12 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
             compute_in(node, half)
             if has_results(node):
                 with_results.append(node)
-            if "dtype" in node.kwargs:
+            if node in constants:
+                # Its own operands stay as they are, a sine's angle whole.
+                stack.extend(
+                    a for a in floats(node) if a.target not in _ANGLE_OPS
+                )
+            elif "dtype" in node.kwargs:
                 node.update_kwarg("dtype", half)
             elif node.target in _CASTS:
                 node.update_arg(1, half)
@@ -2952,6 +2960,19 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
             narrowed[down] = half
             result.replace_all_uses_with(down, lambda user: user is not down)
 
+    # What is computed from numbers, integers and float32 buffers alone.
+    constants = set()
+    state = state_buffers(model)
+    for node in graph.nodes:
+        is_computed = (
+            node.op == "call_function"
+            and constants.issuperset(node.all_input_nodes)
+            and not _written_in_place(node)
+        )
+        is_stored = node.op == "get_attr" and node.target not in state
+        if (is_computed or is_stored) and dtype(node) not in _HALF:
+            constants.add(node)
+
     # Sines, cosines and what leads to nothing else.
     angles = set()
     for node in reversed(graph.nodes):
@@ -2975,6 +2996,7 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
             continue
         if (
             is_unmapped_op(node.target)
+            and node not in constants
             and node.target is not _VAR_MEAN
             and dtype(node) == torch.float32
         ):
@@ -3008,14 +3030,42 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
         if len(half) != 1:
             continue
         (half,) = half
-        read_buffers_in(node, half)
+        if node not in constants:
+            read_buffers_in(node, half)
         inputs = [a for a in floats(node) if value(a).ndim]
         for a in inputs:
-            narrow(a, half)
-        if all(dtype(a) == half for a in inputs):
+            if node not in constants or a.target not in _ANGLE_OPS:
+                narrow(a, half)
+        if node in constants or all(dtype(a) == half for a in inputs):
             compute_in(node, half)
         if has_results(node):
             take_result_dtypes(node)
+
+    for node in list(graph.nodes):
+        if node not in constants or node not in narrowed or has_results(node):
+            continue
+        readers = [
+            user
+            for user in node.users
+            if user not in constants and user not in angles
+        ]
+        if not readers:
+            continue
+        half = narrowed[node]
+        with graph.inserting_after(node):
+            if "dtype" in node.kwargs:
+                rounded = graph.node_copy(node, lambda source: source)
+                rounded.update_kwarg("dtype", half)
+            else:
+                rounded = graph.call_function(
+                    _CASTS[0], (node,), {"dtype": half}
+                )
+        rounded.meta = dict(node.meta)
+        set_node_value(rounded, value(node).to(half))
+        for reader in readers:
+            reader.replace_input_with(node, rounded)
+        if not node.users:
+            graph.erase_node(node)
 
     graph.lint()
     model.recompile()

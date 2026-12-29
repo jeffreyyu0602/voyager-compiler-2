@@ -274,6 +274,27 @@ def test_a_prompts_mask_and_rotary_are_constants(tmp_path):
         program.run("prefill", *stage.args, cache_position=torch.arange(8, 72))
 
 
+def _weigh_by_place(image):
+    y, x = torch.meshgrid(
+        torch.arange(64) * 0.7 + 100, torch.arange(200) * 0.7, indexing="ij"
+    )
+    place = y * 0.3 + x
+    return image * (place - place.floor())
+
+
+PLACES = {
+    "a resize": lambda image: F.interpolate(image, (224, 224), mode="bicubic"),
+    "a grid": _weigh_by_place,
+}
+
+
+@pytest.mark.parametrize("name", PLACES)
+def test_a_constant_is_rounded_once(tmp_path, name):
+    """A model computes places in an image in float32, which the accelerator
+    does not have. In bfloat16 at each step they are off by over a pixel."""
+    compile_model(PLACES[name], (bf16(1, 3, 64, 200),), tmp_path)
+
+
 def test_the_patches_of_an_image_are_a_view(tmp_path, config):
     """A ViT cuts them out with two ``unfold``s. PyTorch tells of such a view
     how it lies in the memory of the model that was traced."""
