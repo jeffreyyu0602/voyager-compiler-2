@@ -177,7 +177,11 @@ impl<'a> Walk<'a> {
                 "an op along a dim that has only a part of a row",
             ));
         }
-        let second = second.filter(|own| [step, own].iter().all(|own| self.has_one_tile(own, row)));
+        let second = second.filter(|own| {
+            let made = From::Made(step.results[0]);
+            let is_made = |tile: &Operand| tile.from == made;
+            self.one_tile(step, row).is_some() && self.one_tile(own, row).is_some_and(is_made)
+        });
         let mut operands = Few::default();
         let first = self.readings.reads.len();
         for (nth, operand) in step.operands.iter().enumerate() {
@@ -319,9 +323,9 @@ impl<'a> Walk<'a> {
         })
     }
 
-    /// Whether an op reads one tile, and beside it numbers or one value for each `row` of
-    /// elements.
-    fn has_one_tile(&self, step: &Step, row: i64) -> bool {
+    /// The tile that an op reads if it reads one, and beside it numbers or one value for each
+    /// `row` of elements.
+    fn one_tile<'s>(&self, step: &'s Step, row: i64) -> Option<&'s Operand> {
         let steps: Vec<i64> = strides(&self.sizes_of(step.results[0])).collect();
         let is_beside = |own: &&Operand| {
             let tile = own
@@ -334,7 +338,8 @@ impl<'a> Walk<'a> {
             let is_value = row > 1 && dims.all(|(&size, &step)| step >= row || size == 1);
             is_alone && (is_value || own.iter().all(|&size| size == 1))
         };
-        step.operands.iter().filter(|own| !is_beside(own)).count() == 1
+        let mut tiles = step.operands.iter().filter(|own| !is_beside(own));
+        tiles.next().filter(|_| tiles.next().is_none())
     }
 
     /// Has an op run in the pass whose result it reads, and give its own instead.

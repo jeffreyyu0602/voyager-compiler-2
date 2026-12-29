@@ -619,9 +619,10 @@ impl Places<'_> {
         };
         let is_movable = match self.module[op].target {
             ops::CAT => self.is_uniform(op)?,
-            // Its branches or its blocks lie there.
-            ops::GET_ATTR | ops::IF | ops::SCATTER_BLOCKS => false,
-            _ => !matches!(self.module[made].typ, Type::Index | Type::Bool),
+            _ => {
+                let is_scalar = matches!(self.module[made].typ, Type::Index | Type::Bool);
+                self.module[op].makes_anew() && !is_scalar
+            }
         };
         let is_free = !self.places.contains_key(&made);
         Ok((is_movable && is_free && elements(made) == elements(value)).then_some(made))

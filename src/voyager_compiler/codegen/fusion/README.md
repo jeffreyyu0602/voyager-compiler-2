@@ -111,8 +111,9 @@ A move computes nothing. A load or a store does it while it copies, so it should
   This is tried first, and also inside a merge.
 - **1.15 If only slices of a value are read,** only they are stored, if that is cheaper; if it is stored whole, they are
   read in it. So are the results of stacked linears (2.4) that are all stored: none of them lies in a cat.
-- **1.16 A value lies in a cat of the CPU,** where its kernel stores it: in the first one that takes all of it and whose
-  pieces have one dtype, if each view of the value is one window there. Its price and the loop nests take the same cat.
+- **1.16 A value lies in a cat of the CPU,** where its kernel or the CPU stores it: in the first one that takes all of it
+  and whose pieces have one dtype, if each view of the value is one window there. The prices of the kernels that store
+  and read it, and the loop nests, take the same cat. What is held already, as a parameter, stays where it is.
 
 ## 2. Fuse
 

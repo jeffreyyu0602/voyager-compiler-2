@@ -385,17 +385,18 @@ impl<'a> Groups<'a> {
         values.filter(|&value| self.is_stored(value)).collect()
     }
 
-    /// The cat of the CPU in whose memory a value lies that a kernel or another such cat
-    /// makes, and which piece of it that is: the first cat that takes all of the value, in one
-    /// dtype with its other pieces, and there each view of the value is one of the memory
-    /// too. The loop nests put it there (`bufferize::places`).
+    /// The cat of the CPU in whose memory a value lies, whether a kernel or the CPU makes it, and
+    /// which piece of it that is: the first cat that takes all of the value, in one dtype with
+    /// its other pieces, and there each view of the value is one of the memory too. The loop
+    /// nests put it there (`bufferize::places`).
     ///
     /// None for the result of a linear that its kernel stores as one with others' (2.4).
     pub fn cat_of(&self, value: ValueId) -> Option<(OpId, usize)> {
         let readers = self.readers(value).iter().copied();
         let is_cat = |&op: &OpId| self.program[op].target == ops::CAT && self.is_hosted(op);
         let mut cats = readers.filter(is_cat).peekable();
-        if cats.peek().is_some() && self.is_stored_with_others(value) {
+        if cats.peek().is_some() && (!self.is_made_anew(value) || self.is_stored_with_others(value))
+        {
             return None;
         }
         cats.find_map(|op| {
@@ -409,6 +410,16 @@ impl<'a> Groups<'a> {
             let whole = self.alone(self.program[op].results[0]);
             let there = self.part_of(op, nth, &whole)?;
             self.fits(value, pieces[nth], &there).then_some((op, nth))
+        })
+    }
+    /// Whether a value is made anew, or replaces a part of one that is.
+    fn is_made_anew(&self, value: ValueId) -> bool {
+        self.program.maker(value).is_some_and(|op| {
+            let op = &self.program[op];
+            match op.is_update() {
+                true => self.is_made_anew(self.ahead_of_views(op.all_input_values()[0])),
+                false => op.makes_anew(),
+            }
         })
     }
     /// Whether a value is the result of a linear that its kernel stores as one with others'.
@@ -487,10 +498,7 @@ impl<'a> Groups<'a> {
         while let Some(op) = self.program.maker(made).filter(|&op| self.is_in_place(op)) {
             made = self.ahead_of_views(self.program[op].all_input_values()[0]);
         }
-        // What a kernel or a cat makes lies in the cat that it is a piece of.
-        let moves = |&op: &OpId| self.makes(op).is_some() || self.program[op].target == ops::CAT;
-        let maker = self.program.maker(made).filter(moves);
-        let in_cat = maker.and_then(|_| self.longest_run(made));
+        let in_cat = self.longest_run(made);
         let typ = self.in_dram(value);
         let dims = typ.shape().iter().copied().zip(layout_of(&typ).strides);
         let mut dims: Vec<(i64, i64)> = dims.filter(|&(size, _)| size != 1).collect();

@@ -33,6 +33,12 @@ impl Operation {
         let updates = [ops::INDEX_PUT, ops::SLICE_SCATTER, ops::SELECT_SCATTER];
         updates.contains(&self.target)
     }
+
+    /// Whether it gives a tensor that can lie in the memory of another one: not one that is held
+    /// already, as a parameter, nor what the branches of a `cond` or a scatter of blocks give.
+    pub fn makes_anew(&self) -> bool {
+        ![ops::GET_ATTR, ops::IF, ops::SCATTER_BLOCKS].contains(&self.target)
+    }
 }
 
 /// The part of its operand that a slice or select shows, if its elements lie
