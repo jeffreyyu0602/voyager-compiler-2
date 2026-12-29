@@ -8,6 +8,7 @@ it by path:
     python check.py <dir> --distinct   # one call of each distinct kernel
     python check.py <dir> --program    # run program.py end to end
     python check.py <dir> --neff --target trn2   # compile each distinct one
+    python check.py <dir> --neff --target trn2 --kept <folder>
 
 ``<dir>`` holds the compiled program (``kernels.py``, ``program.py`` and
 ``manifest.json``) beside ``tensors.pt``: the value of each tensor in HBM --
@@ -19,6 +20,8 @@ several of the compiler's kernels (``inner``) is over the limit, each of
 them is run alone on the reference's inputs to it (``INNER_KERNELS``), and
 their grades count.  The program runs on the inputs and parameters
 alone, every kernel as the program calls it, and is graded on its outputs.
+``--kept`` names a folder of NEFFs that outlives ``<dir>``: a kernel that it has
+is not compiled again (``neff_keys``).
 Every result is graded by the compiler's numerics check metric
 (``codegen/bufferize/kernel_check.grade``, restated in ``score``): an
 integer or boolean one must equal its reference, any other's worst
@@ -28,13 +31,18 @@ call's ``positions``) are graded by the scores they pick
 """
 
 import argparse
+import ast
+import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import math
 import os
 import subprocess
 import sys
+import tempfile
 import traceback
+from pathlib import Path
 
 import ml_dtypes
 import nki
@@ -52,6 +60,10 @@ TILE_SIDE = 16
 BITS = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 # The manifest dtypes whose results must equal their references.
 EXACT_DTYPES = ("bool", "int32", "int64")
+# The packages of the Neuron SDK that make a NEFF.
+NEFF_MAKERS = ("nki", "neuronx-cc")
+# The file that NKI writes a kernel's NEFF to.
+NEFF = "kernel.neff"
 # The key of what each select of the reference run read and picked, ``[(scores
 # [.., n], positions [.., k])]``, a tile at a time, by which a result of
 # positions is graded.
@@ -400,36 +412,89 @@ def check_program(directory, kernels, manifest, tensors):
     return 0
 
 
-def build_neffs(directory, manifest, target):
+def neff_keys(directory, manifest, target):
+    """By kernel, a digest of all that its NEFF is made from: its code with
+    what else ``kernels.py`` has but other kernels, the shapes and dtypes of its
+    arguments, the target, what the environment sets for the Neuron tools, such
+    as flags of neuronx-cc, and their versions."""
+    calls = {call["kernel"]: call for call in manifest["steps"]}
+    code = {name: [] for name in calls}
+    for node in ast.parse(Path(directory, "kernels.py").read_text()).body:
+        name = getattr(node, "name", None)
+        for own in [name] if name in calls else calls:
+            code[own].append(ast.dump(node))
+    settings = sorted(
+        item
+        for item in os.environ.items()
+        if item[0].startswith(("NEURON_", "NKI_"))
+    )
+    versions = [importlib.metadata.version(package) for package in NEFF_MAKERS]
+    keys = {}
+    for name, call in calls.items():
+        shapes = [manifest["shapes"][tensor] for tensor in call["inputs"]]
+        dtypes = [manifest["dtypes"][tensor] for tensor in call["inputs"]]
+        types = [str(KERNEL_TYPES.get(dtype, dtype)) for dtype in dtypes]
+        parts = [code[name], shapes, types, target, settings, versions]
+        keys[name] = hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+    return keys
+
+
+def kept_neff(kept, key):
+    """The NEFF that folder ``kept`` has under ``key`` (``keep_neff``), or None.
+    A file that has other bytes than were written is deleted."""
+    for path in Path(kept).glob(f"{key}.*.neff"):
+        _, digest, _ = path.name.split(".")
+        neff = path.read_bytes()
+        if hashlib.sha256(neff).hexdigest() == digest:
+            return neff
+        path.unlink(missing_ok=True)
+    return None
+
+
+def keep_neff(kept, key, neff):
+    """Writes ``neff`` into folder ``kept`` under ``key`` and a digest of its
+    bytes.  It gets this name when it is whole: other checks may look for it at
+    the same time, and this one may be stopped."""
+    digest = hashlib.sha256(neff).hexdigest()
+    with tempfile.NamedTemporaryFile(dir=kept, delete=False) as file:
+        file.write(neff)
+    os.replace(file.name, Path(kept, f"{key}.{digest}.neff"))
+
+
+def build_neffs(directory, manifest, target, kept=None):
     """Compile each distinct kernel for ``target`` to a NEFF under
     ``<dir>/neff/<target>/<kernel>``, each in its own process, unless one is
-    there; returns how many failed."""
+    there or in folder ``kept``, which gets the new ones; returns how many
+    failed."""
     failed = 0
-    for call in {c["kernel"]: c for c in manifest["steps"]}.values():
-        out = os.path.join(directory, "neff", target, call["kernel"])
-        os.makedirs(out, exist_ok=True)
+    for name, key in neff_keys(directory, manifest, target).items():
+        out = Path(directory, "neff", target, name)
+        out.mkdir(parents=True, exist_ok=True)
+        neff = out / NEFF
         # A kernel's name is a digest of its source: a NEFF there is its.
-        if any(f.endswith(".neff") for f in os.listdir(out)):
-            print(f"ok {call['kernel']}", flush=True)
-            continue
-        env = dict(
-            os.environ,
-            NKI_ARTIFACTS_DIR=out,
-            NEURON_PLATFORM_TARGET_OVERRIDE=target,
-        )
-        command = [
-            sys.executable,
-            __file__,
-            directory,
-            "--compile",
-            call["kernel"],
-        ]
-        with open(os.path.join(out, "compile.log"), "w") as log:
-            subprocess.run(command, env=env, stdout=log, stderr=log)
-        neffs = [f for f in os.listdir(out) if f.endswith(".neff")]
-        failed += not neffs
-        print(f"{'ok' if neffs else 'MISSING'} {call['kernel']}", flush=True)
+        if not neff.exists():
+            if kept and (held := kept_neff(kept, key)):
+                neff.write_bytes(held)
+            else:
+                _build_neff(directory, name, target, out)
+                if kept and neff.exists():
+                    keep_neff(kept, key, neff.read_bytes())
+        failed += not neff.exists()
+        print(f"{'ok' if neff.exists() else 'MISSING'} {name}", flush=True)
     return failed
+
+
+def _build_neff(directory, name, target, out):
+    """Compiles kernel ``name`` in a process of its own, its NEFF and log in
+    folder ``out``."""
+    env = dict(
+        os.environ,
+        NKI_ARTIFACTS_DIR=str(out),
+        NEURON_PLATFORM_TARGET_OVERRIDE=target,
+    )
+    command = [sys.executable, __file__, directory, "--compile", name]
+    with open(out / "compile.log", "w") as log:
+        subprocess.run(command, env=env, stdout=log, stderr=log)
 
 
 def compile_one(directory, manifest, name):
@@ -450,12 +515,15 @@ def main():
     parser.add_argument("--program", action="store_true")
     parser.add_argument("--neff", action="store_true")
     parser.add_argument("--target", choices=("trn2", "trn3"), default=None)
+    parser.add_argument("--kept", default=None)
     parser.add_argument("--compile", default=None)
     parser.add_argument("--only", type=int, action="append", default=None)
     parser.add_argument("--distinct", action="store_true")
     args = parser.parse_args()
     if args.neff and args.target is None:
         parser.error("--neff needs --target")
+    if args.kept is not None:
+        os.makedirs(args.kept, exist_ok=True)
 
     with open(os.path.join(args.directory, "manifest.json")) as f:
         manifest = json.load(f)
@@ -463,7 +531,7 @@ def main():
         compile_one(args.directory, manifest, args.compile)
         return
     if args.neff:
-        failed = build_neffs(args.directory, manifest, args.target)
+        failed = build_neffs(args.directory, manifest, args.target, args.kept)
         sys.exit(1 if failed else 0)
     kernels = load_kernels(args.directory)
     tensors = torch.load(os.path.join(args.directory, "tensors.pt"))

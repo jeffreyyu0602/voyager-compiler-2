@@ -21,7 +21,8 @@ layers (a classifier head) stay so.  Each build is an NKI program
   The NKI CPU simulator (``runtime/check.py``, in the Neuron SDK env
   ``--trn_env`` sets up) grades each distinct kernel against what its loop
   nest gave on the same values, so it finds what the NKI gets wrong, not
-  the nest, and compiles it to a NEFF.  The programs hold one copy of each
+  the nest, and compiles it to a NEFF, unless an earlier run has compiled the
+  same (``--neffs``).  The programs hold one copy of each
   tensor they share (the connected rules 1 and 2 on their manifests,
   ``check_manifests``); the whole program is run too and each output's
   score printed for information only.  What ``--debug`` compares of whole
@@ -40,7 +41,7 @@ Usage (from the repo root, with the conda env active)::
 
     python test/models/trainium.py <output_dir> --trn_env SCRIPT
         [--check numerics baseline] [--decisions DIR] [--jobs N]
-        [--threads T] [--only LABEL]
+        [--threads T] [--only LABEL] [--neffs DIR]
     python test/models/trainium.py --list
 """
 
@@ -182,10 +183,11 @@ _SIMULATOR_SCRIPT = (
     'exec python "$2" "$3" "$4"'
 )
 # Compiles each distinct kernel to a NEFF in the env a script sets up:
-# ``$1`` the env script, then the check, its folder and the target.
+# ``$1`` the env script, then the check, its folder, the target and the folder
+# of the NEFFs that are kept.
 _NEFF_SCRIPT = (
     'source "$1" && NEURON_PLATFORM_TARGET_OVERRIDE="$4" '
-    'exec python "$2" "$3" --neff --target "$4"'
+    'exec python "$2" "$3" --neff --target "$4" --kept "$5"'
 )
 # The cores that no check runs on, in parts of ``--threads``: the simulator
 # starts a thread for each core that it may run on, and they wait actively.
@@ -379,7 +381,7 @@ def simulator_findings(build, target, args):
                 found["errors"].append([str(folder), mode, tail])
         log_path = folder / "simulator_neff.log"
         argv = ["bash", "-c", _NEFF_SCRIPT, "bash", args.trn_env]
-        argv += [str(CHECK), str(folder), target]
+        argv += [str(CHECK), str(folder), target, args.neffs]
         _run_check(argv, args, env, log_path)
         compiled = NEFF_LINE.findall(log_path.read_text())
         found["neff"][0] += compiled.count("ok")
@@ -615,6 +617,12 @@ def main():
         "runs in (neuronx-cc and NKI); required unless --list.",
     )
     parser.add_argument(
+        "--neffs",
+        metavar="DIR",
+        help="Folder that keeps the compiled kernels for later runs "
+        "(default: neffs in output_dir). It can be deleted between two runs.",
+    )
+    parser.add_argument(
         "--only",
         action="append",
         metavar="SUBSTR",
@@ -664,6 +672,7 @@ def main():
             signal.signal(sig, voyager_ci.stop_on_signal)
     out = Path(args.output_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    args.neffs = os.path.abspath(args.neffs or out / "neffs")
     # The compiles write no bytecode into this tree.
     os.environ.setdefault("PYTHONPYCACHEPREFIX", str(out / "pycache"))
     with voyager_ci.locked(out):

@@ -106,9 +106,18 @@ In the Neuron SDK's Python, on the CPU:
   kernels.
 - `--neff --target trn2`: neuronx-cc compiles each kernel. The simulator takes
   forms that this refuses.
+  - With `--kept <folder>`, a kernel that was compiled before is taken from
+    there. It counts as the same if nothing has changed that the NEFF is made
+    from: the kernel's code, the shapes and dtypes of its arguments, the
+    target, the settings of the Neuron tools in the environment, such as
+    `NEURON_CC_FLAGS`, and the versions of NKI and neuronx-cc.
+  - The folder is never cleaned up. The kernels of a whole CI take less than
+    300 MB, and a run adds those that have changed. It can be deleted between
+    two runs.
 
 `test/models/trainium.py` runs these for every inference network of the CI, in
-BF16 and FP8. `runtime/trace.py` and `runtime/run.py` trace a program into one
+BF16 and FP8, and keeps the NEFFs in its output folder or in that of
+`--neffs`. `runtime/trace.py` and `runtime/run.py` trace a program into one
 NEFF and time it on a Trn2.
 
 ## Dtypes
