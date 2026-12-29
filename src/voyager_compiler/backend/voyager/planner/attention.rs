@@ -129,7 +129,7 @@ fn read(
     if !last.is_some_and(gives_it_once) {
         return Err(Refusal::unbuilt("a flash attention whose store moves"));
     }
-    let mut operands = HashMap::new();
+    let mut operands = BTreeMap::new();
     for (name, value) in attention.named_values() {
         operands.insert(name.to_string(), moved(module, kernel, name, value)?);
     }

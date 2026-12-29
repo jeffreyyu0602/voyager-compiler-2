@@ -21,7 +21,6 @@ use crate::codegen::plan::*;
 use ends::Ends;
 pub use matrix_op::{matrix_op_place, read_of};
 use matrix_op::{MatrixOpTile, Unit};
-use placement::Room;
 pub use placement::Solved;
 use std::cell::OnceCell;
 use std::ops::Range;
@@ -44,9 +43,9 @@ pub struct Layout {
     groups: Vec<Vec<BufferId>>,
     /// Counted once the first price or shared bank needs them.
     beside: OnceCell<Beside>,
-    /// The array's phases before its block order is chosen, which decide what
-    /// shares banks.
-    placing: OnceCell<[Phase; 3]>,
+    /// The place of the tile among those that asked for banks. Of the array its
+    /// phases before its block order is chosen decide what shares banks.
+    asked: OnceCell<usize>,
 }
 
 /// What the price needs of one pass.
@@ -433,7 +432,7 @@ impl Layout {
             works,
             groups: vec![],
             beside: OnceCell::new(),
-            placing: OnceCell::new(),
+            asked: OnceCell::new(),
         }
     }
 
@@ -460,7 +459,7 @@ impl Layout {
         };
         // The order of the blocks does not decide what shares banks.
         if matrix_op.map(mapping) {
-            self.placing.take();
+            self.asked.take();
         }
     }
 
@@ -472,7 +471,7 @@ impl Layout {
     /// Whether the buffers may fit with the slots they have now.
     pub fn may_fit(&self, plan: &Plan, h: &Hardware) -> bool {
         let slots = plan.buffers.iter().map(|buffer| buffer.slots);
-        Room::of(slots, &self.sizes, &self.tails, h) != Room::None
+        placement::may_fit(slots, &self.sizes, &self.tails, h)
     }
 
     /// Gives every buffer its banks, for the slots it has now; false when they
@@ -480,16 +479,17 @@ impl Layout {
     pub fn place(&mut self, plan: &mut Plan, h: &Hardware, solved: &mut Solved) -> bool {
         self.groups.clear();
         let slots = plan.buffers.iter().map(|buffer| buffer.slots);
-        let phases = || {
-            let matrix_op = self.matrix_op.as_ref().filter(|p| p.unit == Unit::Array);
-            let array = matrix_op.map(|matrix_op| {
-                let phases = || matrix_op::matrix_phases(plan, self, matrix_op, h, true);
-                self.placing.get_or_init(phases)
-            });
-            let beside = &self.beside(plan, h).list;
-            array.into_iter().flatten().chain(beside).collect()
+        let ask = |solved: &mut Solved| {
+            let tile = || {
+                let matrix_op = self.matrix_op.as_ref().filter(|p| p.unit == Unit::Array);
+                let phases = |matrix_op| matrix_op::matrix_phases(plan, self, matrix_op, h, true);
+                let array = matrix_op.map(phases);
+                let phases = array.iter().flatten().chain(&self.beside(plan, h).list);
+                solved.tile(&self.sizes, &self.tails, &phases.collect::<Vec<_>>())
+            };
+            *self.asked.get_or_init(tile)
         };
-        let groups = placement::place(slots, &self.sizes, &self.tails, h, phases, solved);
+        let groups = placement::place(slots, &self.sizes, &self.tails, h, ask, solved);
         let Some(groups) = groups else { return false };
         for (id, group) in groups.iter().enumerate() {
             for &buffer in group {

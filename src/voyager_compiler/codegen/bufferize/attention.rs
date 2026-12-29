@@ -5,7 +5,7 @@ use super::Run;
 use crate::codegen::ir::module::{fail, Dtype, Module, OpId, Operation, Result, ValueId};
 use crate::codegen::ir::ops::Target;
 use crate::codegen::plan::{Mapping, Moves, Part, Price};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// A flash attention with its plan.
 #[derive(Clone, Debug)]
@@ -33,7 +33,7 @@ pub struct Attention {
     pub prices: Vec<((i64, bool), Price)>,
     /// By the name of the argument: the tensor its loads read, from around the
     /// region, and what they do on the way.
-    pub operands: HashMap<String, (ValueId, Option<Moves>)>,
+    pub operands: BTreeMap<String, (ValueId, Option<Moves>)>,
 }
 
 #[derive(Clone, Copy, Debug)]

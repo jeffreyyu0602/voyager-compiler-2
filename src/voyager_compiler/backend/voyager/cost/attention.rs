@@ -91,13 +91,13 @@ impl Step<'_> {
         let sizes = sizes.collect::<Result<Vec<_>>>()?;
         let slots = tiles.iter().map(|tile| tile.slots);
         let tails = vec![0; sizes.len()];
-        let phases = || vec![&phase];
+        let ask = |solved: &mut placement::Solved| solved.tile(&sizes, &tails, &[&phase]);
         Ok(placement::place(
             slots,
             &sizes,
             &tails,
             self.hardware,
-            phases,
+            ask,
             &mut placement::Solved::default(),
         ))
     }

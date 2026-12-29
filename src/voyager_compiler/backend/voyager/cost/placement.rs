@@ -7,25 +7,42 @@ use super::{Hardware, Phase};
 use crate::backend::voyager::hardware::{ceil, tensor_alloc_bytes};
 use crate::codegen::ir::module::IdMap;
 use crate::codegen::plan::{BufferId, Held, Padded, Plan, Tile, Window};
+use std::collections::HashMap;
 type Placement = Vec<Vec<BufferId>>;
 
-/// The groups that were found for the tiles of a kernel. Many tiles ask for the same: those
+/// The placements that were found for the tiles of a kernel. Many tiles ask for the same: those
 /// that have as many elements in other dims, and the same tile with one step in flight and
 /// with two.
 #[derive(Default)]
 pub struct Solved {
-    /// By all that the groups follow from: how many buffers, their slots, sizes and tails, and
-    /// what each phase asks of them, as bits.
-    known: IdMap<Vec<u64>, Option<Placement>>,
+    asked: Vec<Asked>,
+    /// By all of `Asked`, as bits, its place there.
+    known: IdMap<Vec<u64>, usize>,
 }
 
+/// All that the placements of a tile follow from but the slots of its buffers.
+struct Asked {
+    /// By buffer.
+    sizes: Vec<i64>,
+    /// How far each is read past its last slot.
+    tails: Vec<i64>,
+    /// By phase, the cycles it takes at least and how often it runs.
+    phases: Vec<(f64, i64)>,
+    /// By buffer.
+    loads: Vec<Load>,
+    /// By two buffers, the first one first, what they lose if they share a bank.
+    costs: Vec<u64>,
+    /// By the slots of the buffers.
+    placements: HashMap<Vec<i64>, Option<Placement>>,
+}
+
+/// What a buffer, or a group of them, asks of the banks.
 #[derive(Clone)]
-struct Group {
-    members: Vec<BufferId>,
-    bytes: i64,
-    depth: i64,
-    banks: i64,
-    loads: Vec<f64>,
+struct Load {
+    /// By phase, how many requests.
+    requests: Vec<f64>,
+    /// The phases in which it has any, as bits.
+    busy: Vec<u64>,
 }
 
 /// How far a vector fetch of a window reads past each buffer's last slot. It
@@ -104,49 +121,119 @@ fn price_key(value: f64) -> u64 {
     (rounded as f64 / 1_000_000.0).to_bits()
 }
 
+impl Load {
+    fn new(requests: Vec<f64>) -> Self {
+        let bits = |requests: &[f64]| {
+            let bits = requests.iter().enumerate();
+            bits.fold(0, |all, (at, &own)| all | u64::from(own > 0.) << at)
+        };
+        Self {
+            busy: requests.chunks(u64::BITS as usize).map(bits).collect(),
+            requests,
+        }
+    }
+
+    /// What two that share banks ask for together.
+    fn with(&self, other: &Self) -> Self {
+        let requests = self.requests.iter().zip(&other.requests);
+        let busy = self.busy.iter().zip(&other.busy);
+        Self {
+            requests: requests.map(|(x, y)| x + y).collect(),
+            busy: busy.map(|(x, y)| x | y).collect(),
+        }
+    }
+
+    /// The cycles that two lose in these phases if they share a bank, as a price that sorts.
+    fn cost(&self, other: &Self, phases: &[(f64, i64)]) -> u64 {
+        let mut lost = 0.0;
+        for (word, (x, y)) in self.busy.iter().zip(&other.busy).enumerate() {
+            // A phase in which only one of them asks for something costs nothing.
+            let mut both = x & y;
+            while both != 0 {
+                let at = word * u64::BITS as usize + both.trailing_zeros() as usize;
+                both &= both - 1;
+                let (x, y, (floor, runs)) = (self.requests[at], other.requests[at], phases[at]);
+                let extra = x + y - floor.max(x).max(y);
+                if extra > 0. {
+                    lost += runs as f64 * extra;
+                }
+            }
+        }
+        price_key(lost)
+    }
+}
+
 /// Nonnegative binary64 prices sort like their bits. Lowering merges
 /// always precede non-lowering ones. The final two indices break ties in
 /// the same order as the original buffer list.
 type Edge = (bool, u64, i64, i64, usize, usize);
-struct Problem<'a> {
-    phases: &'a [&'a Phase],
-    width: i64,
-    deepening: bool,
-    /// The buffers, each in a group of its own.
-    buffers: &'a [Group],
-    /// How far each is read past its last slot.
-    tails: Option<&'a [i64]>,
+
+/// Some buffers that share banks.
+struct Group {
+    bytes: i64,
+    depth: i64,
+    banks: i64,
+    /// The longest read past the last slot of one.
+    tail: i64,
+    /// Of several buffers, what they ask for together.
+    load: Option<Load>,
 }
 
-impl Problem<'_> {
+/// The groups that are left. One goes by the index of its first buffer.
+struct Groups<'a> {
+    asked: &'a Asked,
+    slots: &'a [i64],
+    width: i64,
+    /// Whether the cycles that a merge loses count, or only the banks.
+    is_priced: bool,
+    /// Whether one with a single slot may join one with two if that takes more banks.
+    deepening: bool,
+    /// By buffer, the group that it is in.
+    of: Vec<usize>,
+    all: Vec<Group>,
+    left: Vec<usize>,
+}
+
+impl Groups<'_> {
     /// A slot region holds the members side by side in whole banks. A read
     /// past a member's last slot can run on into the banks behind it.
-    fn banks(&self, a: &Group, b: &Group) -> i64 {
-        let region = ceil(a.bytes + b.bytes, self.width);
+    fn banks(&self, i: usize, j: usize) -> i64 {
+        let (a, b) = (&self.all[i], &self.all[j]);
+        let bytes = a.bytes + b.bytes;
+        let region = ceil(bytes, self.width);
         let banks = a.depth.max(b.depth) * region;
-        let Some(tails) = self.tails else {
+        let tail = a.tail.max(b.tail);
+        if tail == 0 || bytes + tail <= region * self.width {
             return banks;
-        };
-        // Both lists are sorted.
-        let (mut a, mut b) = (a.members.iter().peekable(), b.members.iter().peekable());
-        let members = std::iter::from_fn(|| match (a.peek(), b.peek()) {
-            (Some(x), Some(y)) if x > y => b.next(),
-            (None, _) => b.next(),
-            _ => a.next(),
-        });
+        }
+        let members = (0..self.of.len()).filter(|&id| [i, j].contains(&self.of[id]));
         let mut offset = 0;
-        members.fold(banks, |banks, &i| {
-            offset += self.buffers[i].bytes;
-            let last = (self.buffers[i].depth - 1) * region;
-            banks.max(last + ceil(offset + tails[i], self.width))
+        members.fold(banks, |banks, id| {
+            offset += self.asked.sizes[id];
+            let last = (self.slots[id] - 1) * region;
+            banks.max(last + ceil(offset + self.asked.tails[id], self.width))
         })
     }
 
+    /// What two groups lose if they share a bank.
+    fn cost(&self, i: usize, j: usize) -> u64 {
+        if !self.is_priced {
+            return 0;
+        }
+        let load = |group: usize| self.all[group].load.as_ref();
+        match (load(i), load(j)) {
+            (None, None) => self.asked.costs[i * self.of.len() + j],
+            (one, other) => {
+                let one = one.unwrap_or(&self.asked.loads[i]);
+                one.cost(other.unwrap_or(&self.asked.loads[j]), &self.asked.phases)
+            }
+        }
+    }
+
     /// The merge of two groups, if it is better than the `best` so far.
-    fn edge(&self, groups: &[Group], i: usize, j: usize, best: Option<Edge>) -> Option<Edge> {
-        let (a, b) = (&groups[i], &groups[j]);
-        let bytes = a.bytes + b.bytes;
-        let need = self.banks(a, b);
+    fn edge(&self, i: usize, j: usize, best: Option<&Edge>) -> Option<Edge> {
+        let (a, b) = (&self.all[i], &self.all[j]);
+        let need = self.banks(i, j);
         if !self.deepening
             && a.depth != b.depth
             && need > if a.depth > b.depth { a.banks } else { b.banks }
@@ -157,140 +244,134 @@ impl Problem<'_> {
         if best.is_some_and(|best| lost >= 0 && !best.0) {
             return None;
         }
-        let mut add = 0.0;
-        for ((&x, &y), phase) in a.loads.iter().zip(&b.loads).zip(self.phases) {
-            let extra = x + y - phase.floor.max(x).max(y);
-            if extra > 0. {
-                add += phase.runs as f64 * extra;
+        let edge = (lost >= 0, self.cost(i, j), lost, a.bytes + b.bytes, i, j);
+        best.is_none_or(|best| edge < *best).then_some(edge)
+    }
+
+    /// The best merge of a group with a later one.
+    fn best(&self, i: usize) -> Option<Edge> {
+        let behind = self.left.partition_point(|&group| group <= i);
+        let mut best = None;
+        for &j in &self.left[behind..] {
+            // Most are not better, and an edge is long to copy.
+            if let Some(edge) = self.edge(i, j, best.as_ref()) {
+                best = Some(edge);
             }
         }
-        let edge = (lost >= 0, price_key(add), lost, bytes, i, j);
-        Some(edge).filter(|edge| best.is_none_or(|best| *edge < best))
+        best
     }
 
-    fn best(&self, groups: &[Group], i: usize) -> Option<Edge> {
-        let others = (i + 1..groups.len()).filter(|&j| !groups[j].members.is_empty());
-        others.fold(None, |best, j| self.edge(groups, i, j, best).or(best))
+    /// Has group `i` take the members of group `j`, which needs `lost` banks more.
+    fn merge(&mut self, i: usize, j: usize, lost: i64) {
+        let load = |group: usize| {
+            let own = self.all[group].load.as_ref();
+            own.unwrap_or(&self.asked.loads[group])
+        };
+        let (a, b) = (&self.all[i], &self.all[j]);
+        self.all[i] = Group {
+            bytes: a.bytes + b.bytes,
+            depth: a.depth.max(b.depth),
+            banks: a.banks + b.banks + lost,
+            tail: a.tail.max(b.tail),
+            load: self.is_priced.then(|| load(i).with(load(j))),
+        };
+        for group in self.of.iter_mut().filter(|group| **group == j) {
+            *group = i;
+        }
+        self.left.retain(|&group| group != j);
     }
 
-    fn solve(&self, mut need: i64, banks: i64) -> Option<Placement> {
-        let initial = self.buffers;
+    /// Merges them until they fit, the merge that costs least first.
+    fn solve(mut self, banks: i64) -> Option<Placement> {
+        let all = || self.all.iter();
+        let mut need: i64 = all().map(|group| group.banks).sum();
         // Merges can only increase the amount that needs two slots.
         // If it exceeds the free space above the first slot, no later
         // merge in this order can fit. Other merge orders still run.
-        let base: i64 = initial.iter().map(|g| g.bytes).sum();
-        let available = (banks - (base + self.width - 1) / self.width) * self.width;
-        let mut deep: i64 = initial
-            .iter()
-            .filter(|g| g.depth > 1)
-            .map(|g| g.bytes)
-            .sum();
-        let mut groups = initial.to_vec();
+        let base = all().map(|group| group.bytes).sum();
+        let available = (banks - ceil(base, self.width)) * self.width;
+        let doubled = all().filter(|group| group.depth > 1);
+        let mut deep: i64 = doubled.map(|group| group.bytes).sum();
         // Each row keeps the cheapest merge with a later buffer.
-        let mut best: Vec<_> = (0..groups.len()).map(|i| self.best(&groups, i)).collect();
+        let mut best: Vec<_> = (0..self.all.len()).map(|i| self.best(i)).collect();
         while need > banks {
-            let &(_, _, lost, bytes, i, j) = best.iter().flatten().min()?;
-
+            let &(_, _, lost, _, i, j) = best.iter().flatten().min()?;
             need += lost;
-            let (left, right) = groups.split_at_mut(j);
-            let (a, b) = (&mut left[i], &mut right[0]);
+            let (a, b) = (&self.all[i], &self.all[j]);
             if (a.depth > 1) != (b.depth > 1) {
                 deep += if a.depth == 1 { a.bytes } else { b.bytes };
                 if deep > available {
                     return None;
                 }
             }
-            a.banks += b.banks + lost;
-            a.members.append(&mut b.members);
-            a.members.sort_unstable();
-            a.depth = a.depth.max(b.depth);
-            a.bytes = bytes;
-
+            self.merge(i, j, lost);
             if need <= banks {
                 break;
-            }
-            for (x, y) in a.loads.iter_mut().zip(&b.loads) {
-                *x += y;
             }
             // A row can gain only the merged group or lose its
             // previous minimum. Rescan only when that minimum changed.
             best[j] = None;
-            for k in 0..j {
-                if groups[k].members.is_empty() {
-                    continue;
-                }
+            for &k in self.left.iter().take_while(|&&k| k < j) {
                 if k == i || best[k].is_some_and(|edge| edge.5 == i || edge.5 == j) {
-                    best[k] = self.best(&groups, k);
+                    best[k] = self.best(k);
                 } else if k < i {
-                    best[k] = self.edge(&groups, k, i, best[k]).or(best[k]);
+                    let edge = self.edge(k, i, best[k].as_ref());
+                    best[k] = edge.or(best[k]);
                 }
             }
         }
-        Some(
-            groups
-                .into_iter()
-                .filter(|g| !g.members.is_empty())
-                .map(|g| g.members)
-                .collect(),
-        )
+        let mut members = vec![vec![]; self.of.len()];
+        for (id, &group) in self.of.iter().enumerate() {
+            members[group].push(id);
+        }
+        members.retain(|members| !members.is_empty());
+        Some(members)
     }
 }
 
-/// Whether buffers fit on chip, as far as their sizes tell.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Room {
-    None,
-    /// If enough of them can share banks.
-    Shared,
-    /// Each in banks of its own; without banks, side by side.
-    Apart,
-}
-impl Room {
-    pub fn of(
-        slots: impl Iterator<Item = i64> + Clone,
-        sizes: &[i64],
-        tails: &[i64],
-        h: &Hardware,
-    ) -> Self {
-        let bytes: i64 = slots.clone().zip(sizes).map(|(n, size)| n * size).sum();
-        let bank = h.bank_bytes;
-        if bank == 0 {
-            let fits = bytes + tails.iter().sum::<i64>() <= h.scratch;
-            return if fits { Self::Apart } else { Self::None };
-        }
-        // The second slots start on a bank of their own.
-        let first = ceil(sizes.iter().sum(), bank) * bank;
-        let doubled = slots.clone().zip(sizes).filter(|&(n, _)| n > 1);
-        let second: i64 = doubled.map(|(_, size)| size).sum();
-        if bytes > h.scratch || first + second > h.banks * bank {
-            return Self::None;
-        }
-        let alone = slots.zip(sizes.iter().zip(tails));
-        let alone = alone.map(|(n, (&size, &tail))| banks_alone(size, tail, n, bank));
-        if alone.sum::<i64>() <= h.banks {
-            Self::Apart
-        } else {
-            Self::Shared
-        }
-    }
-}
-
-/// The buffers that share banks, in groups, which are none in a build without
-/// banks; None when the buffers do not fit. The phases tell what sharing costs.
-pub(super) fn place<'a>(
+/// Whether buffers may fit on chip if enough of them can share banks.
+pub(super) fn may_fit(
     slots: impl Iterator<Item = i64> + Clone,
     sizes: &[i64],
     tails: &[i64],
     h: &Hardware,
-    phases: impl FnOnce() -> Vec<&'a Phase>,
+) -> bool {
+    let bytes: i64 = slots.clone().zip(sizes).map(|(n, size)| n * size).sum();
+    let bank = h.bank_bytes;
+    if bank == 0 {
+        return bytes + tails.iter().sum::<i64>() <= h.scratch;
+    }
+    // The second slots start on a bank of their own.
+    let first = ceil(sizes.iter().sum(), bank) * bank;
+    let doubled = slots.zip(sizes).filter(|&(n, _)| n > 1);
+    let second: i64 = doubled.map(|(_, size)| size).sum();
+    bytes <= h.scratch && first + second <= h.banks * bank
+}
+
+/// The buffers that share banks, in groups, which are none in a build without
+/// banks; None when the buffers do not fit. `ask` gives the place of the tile in
+/// `solved`.
+pub(super) fn place(
+    slots: impl Iterator<Item = i64> + Clone,
+    sizes: &[i64],
+    tails: &[i64],
+    h: &Hardware,
+    ask: impl FnOnce(&mut Solved) -> usize,
     solved: &mut Solved,
 ) -> Option<Placement> {
-    match Room::of(slots.clone(), sizes, tails, h) {
-        Room::None => None,
-        Room::Apart if h.bank_bytes == 0 => Some(vec![]),
-        Room::Apart => Some((0..sizes.len()).map(|i| vec![i]).collect()),
-        Room::Shared => solved.group(slots, sizes, tails, &phases(), h),
+    if !may_fit(slots.clone(), sizes, tails, h) {
+        return None;
     }
+    if h.bank_bytes == 0 {
+        return Some(vec![]);
+    }
+    let alone = slots.clone().zip(sizes.iter().zip(tails));
+    let alone = alone.map(|(n, (&size, &tail))| banks_alone(size, tail, n, h.bank_bytes));
+    if alone.sum::<i64>() <= h.banks {
+        return Some((0..sizes.len()).map(|id| vec![id]).collect());
+    }
+    let tile = ask(solved);
+    solved.asked[tile].place(slots.collect(), h)
 }
 
 /// Banks of a buffer in a group of its own, with the read past its last slot.
@@ -300,81 +381,76 @@ fn banks_alone(size: i64, tail: i64, slots: i64, bank: i64) -> i64 {
 }
 
 impl Solved {
-    fn group(
-        &mut self,
-        slots: impl Iterator<Item = i64> + Clone,
-        sizes: &[i64],
-        tails: &[i64],
-        phases: &[&Phase],
-        h: &Hardware,
-    ) -> Option<Placement> {
-        let count = std::iter::once(sizes.len() as i64);
-        let buffers = count.chain(slots.clone());
-        let buffers = buffers.chain(sizes.iter().chain(tails).copied());
-        let asked = phases.iter().flat_map(|phase| {
+    /// The place of a tile whose buffers have these sizes and tails. The phases tell what
+    /// sharing costs.
+    pub fn tile(&mut self, sizes: &[i64], tails: &[i64], phases: &[&Phase]) -> usize {
+        let numbers = std::iter::once(sizes.len() as i64);
+        let numbers = numbers.chain(sizes.iter().chain(tails).copied());
+        let own = phases.iter().flat_map(|phase| {
             let words = phase.words.iter().map(|words| words.to_bits());
             [phase.floor.to_bits(), phase.runs as u64]
                 .into_iter()
                 .chain(words)
         });
-        let key: Vec<u64> = buffers.map(|number| number as u64).chain(asked).collect();
-        if let Some(known) = self.known.get(&key) {
-            return known.clone();
-        }
-        let groups = group(slots, sizes, tails, phases, h);
-        self.known.insert(key, groups.clone());
-        groups
+        let key: Vec<u64> = numbers.map(|number| number as u64).chain(own).collect();
+        *self.known.entry(key).or_insert_with(|| {
+            self.asked.push(Asked::new(sizes, tails, phases));
+            self.asked.len() - 1
+        })
     }
 }
 
-/// Prefer a transfer-aware merge, then allow a capacity-only merge.
-fn group(
-    slots: impl Iterator<Item = i64>,
-    sizes: &[i64],
-    tails: &[i64],
-    phases: &[&Phase],
-    h: &Hardware,
-) -> Option<Placement> {
-    let buffers = groups(slots, sizes, tails, phases, h);
-    let mut orders = [(phases, true), (phases, false), (&[][..], false)].into_iter();
-    orders.find_map(|(phases, deepening)| merged(&buffers, tails, phases, deepening, h))
-}
+impl Asked {
+    fn new(sizes: &[i64], tails: &[i64], phases: &[&Phase]) -> Self {
+        let load = |id: usize| Load::new(phases.iter().map(|phase| phase.words[id]).collect());
+        let loads: Vec<Load> = (0..sizes.len()).map(load).collect();
+        let phases = phases.iter().map(|phase| (phase.floor, phase.runs));
+        let phases: Vec<(f64, i64)> = phases.collect();
+        let costs = loads.iter().enumerate().flat_map(|(nth, one)| {
+            let phases = &phases;
+            let others = loads.iter().enumerate();
+            others.map(move |(other, load)| match nth < other {
+                true => one.cost(load, phases),
+                false => 0,
+            })
+        });
+        Self {
+            costs: costs.collect(),
+            sizes: sizes.to_vec(),
+            tails: tails.to_vec(),
+            phases,
+            loads,
+            placements: HashMap::new(),
+        }
+    }
 
-/// Each buffer in a group of its own.
-fn groups(
-    slots: impl Iterator<Item = i64>,
-    sizes: &[i64],
-    tails: &[i64],
-    phases: &[&Phase],
-    h: &Hardware,
-) -> Vec<Group> {
-    slots
-        .enumerate()
-        .map(|(i, depth)| Group {
-            members: vec![i],
-            bytes: sizes[i],
-            depth,
-            banks: banks_alone(sizes[i], tails[i], depth, h.bank_bytes),
-            loads: phases.iter().map(|p| p.words[i]).collect(),
-        })
-        .collect()
-}
-
-/// Merges the groups until they fit, the merge that costs least in these phases
-/// first.
-fn merged(
-    buffers: &[Group],
-    tails: &[i64],
-    phases: &[&Phase],
-    deepening: bool,
-    h: &Hardware,
-) -> Option<Placement> {
-    let problem = Problem {
-        phases,
-        width: h.bank_bytes,
-        deepening,
-        buffers,
-        tails: tails.iter().any(|&n| n > 0).then_some(tails),
-    };
-    problem.solve(buffers.iter().map(|b| b.banks).sum(), h.banks)
+    /// Prefer a transfer-aware merge, then allow a capacity-only merge.
+    fn place(&mut self, slots: Vec<i64>, h: &Hardware) -> Option<Placement> {
+        if let Some(known) = self.placements.get(&slots) {
+            return known.clone();
+        }
+        let mut orders = [(true, true), (true, false), (false, false)].into_iter();
+        let found = orders.find_map(|(is_priced, deepening)| {
+            let group = |id: usize| Group {
+                bytes: self.sizes[id],
+                depth: slots[id],
+                banks: banks_alone(self.sizes[id], self.tails[id], slots[id], h.bank_bytes),
+                tail: self.tails[id],
+                load: None,
+            };
+            let groups = Groups {
+                asked: self,
+                slots: &slots,
+                width: h.bank_bytes,
+                is_priced,
+                deepening,
+                of: (0..slots.len()).collect(),
+                all: (0..slots.len()).map(group).collect(),
+                left: (0..slots.len()).collect(),
+            };
+            groups.solve(h.banks)
+        });
+        self.placements.insert(slots, found.clone());
+        found
+    }
 }
