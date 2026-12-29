@@ -6,13 +6,15 @@
 //! | `edges` | moves go to the edges, a cat in front of the results is computed piece by piece |
 //! | `moves` | chains of moves become loads and stores |
 //! | `kernel` | what each op reads and which loops the dims follow |
-//! | `tiles` | every tile and every order of the loops, and which plan wins |
+//! | `tiles` | every tile and every order of the loops, which is tried next, and which plan wins |
+//! | `bound` | the fewest bytes that a tile moves |
 //! | `draft`, `copies` | the plan of one tile while it is made: buffers, steps, loads and stores |
 //! | `refusal` | why a kernel or a tile has no plan |
 use super::ir::module::{Module, OpId, Type};
 use super::ir::ops::Target;
 use refusal::Refusal;
 
+pub mod bound;
 pub mod copies;
 pub mod draft;
 pub mod edges;

@@ -14,7 +14,7 @@ use crate::codegen::planning::kernel::{invalid, Kernel};
 use crate::codegen::planning::refusal::Refusal;
 use slices::Slices;
 
-pub use slices::{columns_within, feature_block, slice_columns, BETWEEN};
+pub use slices::{columns_within, feature_block, slice_columns, Matmuls, BETWEEN};
 
 pub mod attention;
 mod slices;

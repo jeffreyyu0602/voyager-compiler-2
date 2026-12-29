@@ -10,10 +10,10 @@ use crate::backend::voyager::hardware::{Hardware, INTRA_OP_COUNTER};
 use crate::codegen::axes::Tiled;
 use crate::codegen::ir::module::Module;
 use crate::codegen::plan::{
-    BufferId, Cost, Held, Loops, Mapping, PartCopy, Pass, Plan, Position, Steps, Test,
+    BufferId, Held, Loops, Mapping, PartCopy, Pass, Plan, Position, Steps, Test,
 };
 use crate::codegen::planning::refusal::{Refusal, RefusalKind};
-use crate::codegen::planning::tiles::{self, Best, Order};
+use crate::codegen::planning::tiles::{self, Best, Candidate, Candidates, Order};
 use indexmap::IndexMap;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
@@ -45,17 +45,6 @@ struct Filled {
 /// By `Room`.
 type FilledTile = [Filled; 3];
 
-/// A tile and an order of its loops.
-struct Candidate {
-    /// The least that it can cost.
-    least: Cost,
-    /// Its place among all.
-    place: usize,
-    /// By axis.
-    tile: Vec<i64>,
-    order: Vec<usize>,
-}
-
 impl<'a> Search<'a> {
     pub fn new(
         kernel: &'a Kernel<'a>,
@@ -84,16 +73,12 @@ impl<'a> Search<'a> {
                 .for_each(|tile| self.add_candidates(tile, &mut candidates)),
             Err(refusal) => return self.refuse(refusal),
         }
-        // The one that can be the best first: the others may not be worth a plan.
-        candidates.sort_by(|one, other| self.best.compare(&one.least, &other.least));
+        let mut candidates = Candidates::new(candidates, &self.best);
         let mut filled = FilledTile::default();
-        for candidate in &candidates {
-            if self.best.beats(&candidate.least) {
-                return;
-            }
+        while let Some(candidate) = candidates.next(&self.best) {
             let Candidate {
                 least, tile, order, ..
-            } = candidate;
+            } = &candidate;
             // The order stays that of the first bound, so that the same plan wins.
             if self
                 .best
@@ -102,7 +87,7 @@ impl<'a> Search<'a> {
                 continue;
             }
             self.place = candidate.place;
-            if let Err(refusal) = self.try_tile(candidate, &mut filled) {
+            if let Err(refusal) = self.try_tile(&candidate, &mut filled) {
                 self.refuse(refusal);
             }
         }

@@ -8,6 +8,7 @@
 //! | `attention` | a flash attention: its tile, room and copies |
 //! | `blocks` | the experts of a layer: the matrix op of one block |
 //! | `layouts` | how each tile lies on the partitions |
+//! | `bound` | the least that a tile can cost |
 //! | `room` | slots, on-chip memory and PSUM |
 use super::cost;
 use super::dialect::targets;
@@ -23,11 +24,13 @@ use crate::codegen::planning::edges::Edits;
 use crate::codegen::planning::kernel::Kernel;
 use crate::codegen::planning::planned::{self, Found, PlannedKernel, Refused};
 use crate::codegen::planning::refusal::Refusal;
-use crate::codegen::planning::tiles::{orders, tiles, Best};
+use crate::codegen::planning::tiles::{orders, tiles, Best, Candidate, Candidates};
+use bound::Bound;
 use std::collections::{BTreeMap, HashMap};
 
 pub mod attention;
 mod blocks;
+mod bound;
 mod layouts;
 mod passes;
 mod room;
@@ -123,8 +126,8 @@ fn search_with(
 ) -> Result<(Option<Plan>, Refused), Refusal> {
     let mut best = Best::new(options.bytes_a_cycle);
     let mut refused: BTreeMap<Refusal, usize> = BTreeMap::new();
-    let mut plan = Plan::default();
-    let mut place = 0;
+    let bound = Bound::new(kernel)?;
+    let mut candidates = vec![];
     let batch = kernel
         .matrix_op
         .as_ref()
@@ -140,21 +143,33 @@ fn search_with(
             *refused.entry(refusal).or_default() += 1;
             continue;
         }
+        let step = bound.step(kernel, &tile, hardware);
         for order in orders(kernel, &tile) {
-            let tiled = Tiled::new(&kernel.axes, &tile, &order.all());
-            let ways: &[bool] = match layouts::can_be_cut(kernel, &tiled) {
-                true => &[true, false],
-                false => &[false],
-            };
-            for &cuts in ways {
-                place += 1;
-                match fill(kernel, hardware, &tiled, cuts, slots, &mut plan) {
-                    Ok(()) if plan.cost.cycles <= best.limit(place, plan.cost.dram_bytes) => {
-                        best.add(place, &plan);
-                    }
-                    Ok(()) => {}
-                    Err(refusal) => *refused.entry(refusal).or_default() += 1,
+            let order = order.all();
+            candidates.push(Candidate {
+                least: bound.least(kernel, hardware, &step, &tile, &order),
+                place: candidates.len(),
+                tile: tile.clone(),
+                order,
+            });
+        }
+    }
+    let mut plan = Plan::default();
+    let mut candidates = Candidates::new(candidates, &best);
+    while let Some(candidate) = candidates.next(&best) {
+        let tiled = Tiled::new(&kernel.axes, &candidate.tile, &candidate.order);
+        let ways: &[bool] = match layouts::can_be_cut(kernel, &tiled) {
+            true => &[true, false],
+            false => &[false],
+        };
+        for (way, &cuts) in ways.iter().enumerate() {
+            let place = 2 * candidate.place + way;
+            match fill(kernel, hardware, &tiled, cuts, slots, &mut plan) {
+                Ok(()) if plan.cost.cycles <= best.limit(place, plan.cost.dram_bytes) => {
+                    best.add(place, &plan);
                 }
+                Ok(()) => {}
+                Err(refusal) => *refused.entry(refusal).or_default() += 1,
             }
         }
     }

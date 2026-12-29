@@ -91,8 +91,11 @@ pub fn orders(kernel: &Kernel<'_>, tile: &[i64]) -> Vec<Order> {
         dims.filter(|dim: &Vec<usize>| !dim.is_empty()).collect()
     };
     let last = kernel.shape.len() - 1;
-    let orders = interleaved(cut(matrix_op.batch..last)).into_iter();
-    let orders = orders.map(|between| Order {
+    let between = cut(matrix_op.batch..last);
+    let mut lists: Vec<&[usize]> = between.iter().map(|dim| &dim[..]).collect();
+    let mut orders = vec![];
+    interleave(&mut lists, &mut vec![], &mut orders);
+    let orders = orders.into_iter().map(|between| Order {
         batch: cut(0..matrix_op.batch).concat(),
         between,
         reduction: cut(last..last + 1).concat(),
@@ -100,23 +103,48 @@ pub fn orders(kernel: &Kernel<'_>, tile: &[i64]) -> Vec<Order> {
     orders.collect()
 }
 
-/// Every order of all items in which those of one list keep theirs.
-fn interleaved(lists: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
+/// Adds every order of all items to `orders`, each behind `order`, in which those of one list
+/// keep theirs.
+fn interleave(lists: &mut [&[usize]], order: &mut Vec<usize>, orders: &mut Vec<Vec<usize>>) {
     if lists.iter().all(|list| list.is_empty()) {
-        return vec![vec![]];
+        orders.push(order.clone());
     }
-    let mut orders = vec![];
     for nth in 0..lists.len() {
-        let mut left = lists.clone();
-        if left[nth].is_empty() {
-            continue;
-        }
-        let first = left[nth].remove(0);
-        for order in interleaved(left) {
-            orders.push([&[first], &order[..]].concat());
+        let list = lists[nth];
+        if let [first, left @ ..] = list {
+            order.push(*first);
+            lists[nth] = left;
+            interleave(lists, order, orders);
+            lists[nth] = list;
+            order.pop();
         }
     }
-    orders
+}
+
+/// A tile and an order of its loops.
+pub struct Candidate {
+    /// The least that it can cost.
+    pub least: Cost,
+    /// Its place among all.
+    pub place: usize,
+    /// By axis.
+    pub tile: Vec<i64>,
+    pub order: Vec<usize>,
+}
+
+/// The candidates that are not tried yet, the one that can be the best first.
+pub struct Candidates(std::vec::IntoIter<Candidate>);
+
+impl Candidates {
+    pub fn new(mut candidates: Vec<Candidate>, best: &Best) -> Self {
+        candidates.sort_by(|one, other| best.compare(&one.least, &other.least));
+        Self(candidates.into_iter())
+    }
+
+    /// The next one, unless the best plan beats it and so all that follow.
+    pub fn next(&mut self, best: &Best) -> Option<Candidate> {
+        self.0.next().filter(|own| !best.beats(&own.least))
+    }
 }
 
 /// The best plan so far, and the place of its tile among all.

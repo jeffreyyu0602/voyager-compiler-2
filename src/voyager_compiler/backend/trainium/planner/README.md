@@ -239,9 +239,19 @@ pointwise ops have the row's columns, up to 4,096.
 
 ## 6. The pick
 
-Every tile that fits is priced, then Voyager's rule picks. There is no lower bound. The plan says each pass's ops and
-tiles, each buffer's slots and layout, each copy's staging tile. The rest follows from `instructions::of`. Neuron's
-compiler places buffers and waits, so there is no address, bank or counter.
+Voyager's rule picks among the tiles that fit. They are tried from the lowest bound on their cost up, and the search ends
+when the best plan beats the next bound.
+
+- **What the bound counts.** Its bytes: each result and each other op's input once, and an operand of the matrix op
+  again each time a loop outside of its own goes on, if its own bring more than two blocks. Of a conv's image that is a
+  row for each window, less those that are padded. Its time: the first access, and the matmuls of all steps with one copy
+  of each tensor beside them, or all copies if these take longer. A GEMM of one row counts all matmuls but the last or
+  half of the copies, as two of its copies can run at once.
+- **Why no plan costs less.** A tile has at most two slots, so a third block replaces one that is needed again. What
+  else a plan does (vector work, copies that wait for each other, halos) only adds to this.
+
+The plan says each pass's ops and tiles, each buffer's slots and layout, each copy's staging tile. The rest follows from
+`instructions::of`. Neuron's compiler places buffers and waits, so there is no address, bank or counter.
 
 ## 7. Optional
 

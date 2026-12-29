@@ -1,11 +1,12 @@
 //! The matmuls of a matrix op, and what rides on its slices (`planner/README.md`, section 3).
-use super::{in_pieces, is_move, pointwise, Own, Rate, Table, TURNS};
+use super::{in_pieces, is_move, pointwise, Instruction, Own, Rate, Table, TURNS};
+use crate::backend::trainium::cost::ns;
 use crate::backend::trainium::hardware::{bits, Hardware};
 use crate::backend::trainium::planner::is_turned;
 use crate::codegen::ir::module::OpId;
 use crate::codegen::ir::ops::{self, Target};
-use crate::codegen::plan::{ceil, Buffer, Held, Layout, Operand, PassOp, TileOp, Write};
-use crate::codegen::planning::kernel::{invalid, Kernel};
+use crate::codegen::plan::{ceil, Buffer, Dtype, Held, Layout, Operand, PassOp, TileOp, Write};
+use crate::codegen::planning::kernel::{invalid, Kernel, MatrixOp};
 use crate::codegen::planning::refusal::Refusal;
 
 /// The values between riding ops: as many as are held at once, and at least two.
@@ -144,6 +145,40 @@ impl Slices {
     fn count(&self) -> i64 {
         self.blocks * ceil(self.columns, self.width)
     }
+
+    /// For each tap and 128 of the reduction a matmul, and one more for a bias. In FP8 one takes
+    /// two of these, as the rows of such a tile take whole 16 elements.
+    fn matmuls(
+        &self,
+        factors: [Dtype; 2],
+        taps: i64,
+        reduction: i64,
+        has_bias: bool,
+        hardware: &Hardware,
+    ) -> impl Iterator<Item = (i64, Instruction)> + '_ {
+        let blocks = ceil(reduction, self.partitions);
+        // Two whole blocks of one tap: other taps of an image lie no 16 elements apart.
+        let pairs = match factors.iter().all(|own| own.name().starts_with("fp8")) {
+            true => reduction / self.partitions / 2,
+            false => 0,
+        };
+        let rate = match factors.iter().any(|&own| bits(own) == 32) {
+            true => hardware.fp32_matmul_rate,
+            false => 1.,
+        };
+        let single = taps * (blocks - 2 * pairs) + i64::from(has_bias);
+        let speed = hardware.fp8_matmul_speedup;
+        let pieces = in_pieces(self.columns, self.width).into_iter();
+        pieces.flat_map(move |(pieces, columns)| {
+            let times = self.blocks * pieces;
+            let of_pairs = Instruction::Tensor {
+                columns: 2 * columns,
+                rate: speed,
+            };
+            let of_one = Instruction::Tensor { columns, rate };
+            [(times * taps * pairs, of_pairs), (times * single, of_one)]
+        })
+    }
 }
 
 /// The columns of a slice of the kernel's matrix op.
@@ -153,6 +188,46 @@ pub fn slice_columns(
     hardware: &Hardware,
 ) -> Result<i64, Refusal> {
     Ok(Slices::of_tile(kernel, sizes, hardware)?.width)
+}
+
+/// What the matmuls of a kernel's matrix op have in common on all tiles.
+pub struct Matmuls {
+    factors: [Dtype; 2],
+    taps: i64,
+    /// Whether the features of a GEMM count the rows.
+    is_turned: bool,
+}
+
+impl Matmuls {
+    pub fn new(kernel: &Kernel<'_>, matrix_op: &MatrixOp) -> Result<Self, Refusal> {
+        let mut steps = kernel.steps.iter();
+        let step = steps.find(|step| step.op == matrix_op.op);
+        let step = step.ok_or_else(|| Refusal::invalid("a matrix op that is no step"))?;
+        let factor = |nth: usize| kernel.stored(step.operands[nth].value);
+        let taps = matrix_op.window.as_ref();
+        Ok(Self {
+            factors: [factor(0)?, factor(1)?],
+            taps: taps.map_or(1, |taps| taps.size.iter().product()),
+            is_turned: taps.is_none() && is_turned(kernel, matrix_op.op),
+        })
+    }
+
+    /// How many ns they take on a step, of a tile that has so many elements of each dim of the
+    /// loop, without that of a bias. None if TensorE takes no such tile.
+    pub fn time(&self, kernel: &Kernel<'_>, sizes: &[i64], hardware: &Hardware) -> Option<f64> {
+        let (&reduction, made) = sizes.split_last()?;
+        let mut made = made.to_vec();
+        if self.is_turned {
+            let last = made.len() - 1;
+            made.swap(last - 1, last);
+        }
+        let slices = Slices::of_tile(kernel, &made, hardware).ok()?;
+        let all = slices.matmuls(self.factors, self.taps, reduction, false, hardware);
+        Some(
+            all.map(|(times, own)| times as f64 * ns(own, hardware))
+                .sum(),
+        )
+    }
 }
 
 impl Table<'_> {
@@ -172,42 +247,23 @@ impl Table<'_> {
         }
         let (input, weight) = (self.factor(op, 0)?, self.factor(op, 1)?);
         let taps = self.kernel.module.taps(id).map_err(invalid)?;
-        let block = self.hardware.partitions;
         let slices = Slices::of_tile(self.kernel, &op.sizes, self.hardware)?;
         let (taps, reduction) = match taps {
             Some(taps) => (taps.size.iter().product::<i64>(), input.tile[1].size),
             None => (1, weight.tile[weight.tile.len() - 2].size),
         };
-        // For each tap and 128 of the reduction a matmul. In FP8 one takes two of these, as
-        // the rows of such a tile take whole 16 elements.
-        let is_fp8 = |buffer: &&Buffer| buffer.stored_as.name().starts_with("fp8");
-        let is_wide = |buffer: &&Buffer| bits(buffer.stored_as) == 32;
-        let factors = [input, weight];
-        let blocks = ceil(reduction, block);
-        // Two whole blocks of one tap: other taps of an image lie no 16 elements apart.
-        let pairs = match factors.iter().all(is_fp8) {
-            true => reduction / block / 2,
-            false => 0,
-        };
-        let rate = match factors.iter().any(is_wide) {
-            true => self.hardware.fp32_matmul_rate,
-            false => 1.,
-        };
+        let factors = [input, weight].map(|factor| factor.stored_as);
         // A bias is one more, by ones on one partition.
         let bias = match op.operands.get(2) {
             Some(Operand::None) | None => None,
             Some(_) => Some(self.factor(op, 2)?.stored_as),
         };
-        let single = taps * (blocks - 2 * pairs) + i64::from(bias.is_some());
-        let pairs = taps * pairs;
-        for (pieces, columns) in in_pieces(slices.columns, slices.width) {
-            let times = slices.blocks * pieces;
-            let speed = self.hardware.fp8_matmul_speedup;
-            self.work.tensor(times * pairs, 2 * columns, speed);
-            self.work.tensor(times * single, columns, rate);
+        for (times, own) in slices.matmuls(factors, taps, reduction, bias.is_some(), self.hardware)
+        {
+            self.work.add(times, own);
         }
         if let Some(dtype) = bias {
-            let columns = slices.width.max(block);
+            let columns = slices.width.max(self.hardware.partitions);
             self.work.own.push(Own {
                 dtype,
                 ..Own::once("ones", columns)
