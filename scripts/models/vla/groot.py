@@ -333,7 +333,7 @@ class Groot(BuiltFamily):
             )
         )
         vision_inputs = (
-            pixel_values,
+            pixel_values.to(self.dtype),
             get_vision_position_ids(grid, merge),
             interp_indices,
             interp_weights.to(self.dtype),

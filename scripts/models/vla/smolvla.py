@@ -61,7 +61,7 @@ class PolicyState(nn.Module):
                 tokens,
                 observation["lang_tokens"],
                 observation["lang_masks"],
-                observation["state"],
+                observation["state"].float(),
             )
         for index, value in enumerate(tokens):
             self.register_buffer(f"image_tokens_{index}", value.clone(), False)
@@ -135,7 +135,10 @@ class Prefix(nn.Module):
 
     def forward(self, lang_tokens, lang_masks, robot_state):
         pad_masks, keys, values = self.state.prefix_cache(
-            self.state.image_tokens(), lang_tokens, lang_masks, robot_state
+            self.state.image_tokens(),
+            lang_tokens,
+            lang_masks,
+            robot_state.float(),
         )
         written = [store(self.state.prefix_pad_masks, pad_masks)]
         for (key_buffer, value_buffer), key, value in zip(
@@ -160,7 +163,7 @@ class Denoise(nn.Module):
         velocity = self.state.model.denoise_step(
             prefix_pad_masks=self.state.prefix_pad_masks,
             past_key_values=cache,
-            x_t=self.state.actions,
+            x_t=self.state.actions.float(),
             timestep=timestep,
         )
         return store(self.state.actions, self.state.actions + dt * velocity)
@@ -189,9 +192,10 @@ class SmolVla(BuiltFamily):
         backbones.vlm.set_attn_implementation(self.args.attn_implementation)
         vision = backbones.get_vlm_model().vision_model.encoder
         vision.layers = vision.layers[:VISION_LAYERS]
-        # The backbones alone compute in the compile's dtype: lerobot feeds
-        # float32 into the state, action and time projections itself
-        # (``modeling_smolvla.py:476, 771, 861``), so they stay float32.
+        # The backbones alone have weights in the compile's dtype: in
+        # lerobot's code the state, action and time projections read float32.
+        # With ``--remove_fp32_casts`` they compute in the compile's dtype
+        # too.
         backbones.to(model_dtype(self.args))
         vocab_size = backbones.config.text_config.vocab_size
         observation = self.observation(config, vocab_size)
@@ -212,7 +216,7 @@ class SmolVla(BuiltFamily):
     def observation(self, config, vocab_size):
         """A random observation at the checkpoint's shapes: one image per
         camera, the padded task of tokens below ``vocab_size``, the padded
-        robot state and the noise."""
+        robot state and the noise.  Its floats are in the compile's dtype."""
         generator = seeded()
         width, height = config.resize_imgs_with_padding
         images = [
@@ -234,11 +238,11 @@ class SmolVla(BuiltFamily):
             1, config.chunk_size, config.max_action_dim, generator=generator
         )
         return {
-            "images": images,
+            "images": [image.to(self.dtype) for image in images],
             "lang_tokens": lang_tokens,
             "lang_masks": lang_masks,
-            "state": state,
-            "noise": noise,
+            "state": state.to(self.dtype),
+            "noise": noise.to(self.dtype),
         }
 
 

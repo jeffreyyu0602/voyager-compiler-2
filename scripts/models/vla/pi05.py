@@ -35,7 +35,7 @@ class Denoise(nn.Module):
         velocity = self.state.model.denoise_step(
             prefix_pad_masks=self.state.prefix_pad_masks,
             past_key_values=self.state.prefix_kv_cache(),
-            x_t=self.state.actions,
+            x_t=self.state.actions.float(),
             timestep=timestep,
         )
         return store(self.state.actions, self.state.actions + dt * velocity)

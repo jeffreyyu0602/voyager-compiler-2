@@ -170,10 +170,10 @@ class Denoise(nn.Module):
 
     def forward(self, robot_state, timestep, dt):
         velocity = self.state.model.denoise_step(
-            state=robot_state,
+            state=robot_state.float(),
             prefix_pad_masks=self.state.prefix_pad_masks,
             past_key_values=self.state.prefix_kv_cache(),
-            x_t=self.state.actions,
+            x_t=self.state.actions.float(),
             timestep=timestep,
         )
         return store(self.state.actions, self.state.actions + dt * velocity)
@@ -216,10 +216,10 @@ class Pi0(BuiltFamily):
         language = backbones.paligemma.model.language_model
         language.config._attn_implementation = "eager"
         backbones.gemma_expert.model.config._attn_implementation = "eager"
-        # The backbones alone compute in the compile's dtype: lerobot feeds
-        # float32 into the state, action and time projections itself, so
-        # they stay float32, as do the adaptive norms' conditioning layers
-        # the time projection feeds (pi0.5).
+        # The backbones alone have weights in the compile's dtype: in
+        # lerobot's code the state, action and time projections read float32,
+        # and so do the adaptive norms' conditioning layers (pi0.5).  With
+        # ``--remove_fp32_casts`` they compute in the compile's dtype too.
         backbones.to(model_dtype(self.args))
         for module in backbones.modules():
             if isinstance(module, PiGemmaRMSNorm) and module.dense is not None:
@@ -244,7 +244,8 @@ class Pi0(BuiltFamily):
     def observation(self, config, vocab_size):
         """A random observation at the checkpoint's shapes: one image per
         camera in [-1, 1], the padded prompt of tokens below
-        ``vocab_size``, the padded robot state and the noise."""
+        ``vocab_size``, the padded robot state and the noise.  Its floats are
+        in the compile's dtype."""
         generator = seeded()
         height, width = config.image_resolution
         images = [
@@ -265,11 +266,11 @@ class Pi0(BuiltFamily):
             1, config.chunk_size, config.max_action_dim, generator=generator
         )
         return {
-            "images": images,
+            "images": [image.to(self.dtype) for image in images],
             "lang_tokens": lang_tokens,
             "lang_masks": lang_masks,
-            "state": state,
-            "noise": noise,
+            "state": state.to(self.dtype),
+            "noise": noise.to(self.dtype),
         }
 
 
