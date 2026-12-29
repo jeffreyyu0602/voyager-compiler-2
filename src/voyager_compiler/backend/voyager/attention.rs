@@ -78,6 +78,8 @@ struct Softmax {
     /// The running maximum ahead of the block and behind it.
     before: ValueId,
     after: ValueId,
+    /// The tile that holds the one ahead, with room for the block's own beside it.
+    beside: ValueId,
     sum: ValueId,
     /// The block scales of quantized probabilities.
     scale: Option<ValueId>,
@@ -427,6 +429,18 @@ impl Nest<'_> {
             Some(&operand) => Ok(operand),
             None => fail(format!("an attention without {name}")),
         }
+    }
+
+    /// The running maximum of a slot: the first half of its tile. The other half takes
+    /// the maximum of a block beside it.
+    fn maximum(&self, m: &mut Module, slot: &Arg) -> Result<ValueId> {
+        let tile = self.slot(m, Part::RunningMax, slot)?;
+        let rows = self.walk.plan.rows;
+        if rows == 1 {
+            return Ok(tile);
+        }
+        let dim = m[tile].typ.shape().len() - 2;
+        m.along(tile, dim, &Arg::Int(0), rows)
     }
 
     /// One slot of a buffer.
@@ -1134,8 +1148,9 @@ impl Nest<'_> {
         let tiles = Softmax {
             scores: self.slot(m, Part::Scores, &slot)?,
             probabilities: self.slot(m, self.walk.probabilities(), &slot)?,
-            before: self.slot(m, Part::RunningMax, &before)?,
-            after: self.slot(m, Part::RunningMax, &other)?,
+            before: self.maximum(m, &before)?,
+            beside: self.slot(m, Part::RunningMax, &before)?,
+            after: self.maximum(m, &other)?,
             sum: self.slot(m, Part::RunningSum, &sweep)?,
             scale: match self.walk.is_quantized() {
                 true => Some(self.slot(m, Part::ProbabilityScale, &slot)?),
@@ -1161,6 +1176,7 @@ impl Nest<'_> {
             probabilities,
             before,
             after,
+            beside,
             sum,
             scale,
         } = tiles;
@@ -1168,16 +1184,30 @@ impl Nest<'_> {
             let keep = Fixed(Arg::Bool(true));
             (op, vec![from, Fixed(ints(&[-1])), keep])
         };
-        let maximum = vec![fold(ops::AMAX, Read(scores))];
-        self.compute(m, metadata, maximum, row)?;
-        // The larger of both, as `row + relu(before - row)`: exact when
-        // `before` is the lowest number.
-        let larger = vec![
-            (ops::SUB, vec![Read(before), Read(row)]),
-            (ops::RELU, vec![Made(0)]),
-            (ops::ADD, vec![Read(row), Made(1)]),
-        ];
-        self.compute(m, metadata, larger, after)?;
+        // The first block of a sweep has its own maximum. A later one writes its own
+        // beside that so far, into the other half of its tile, and the accumulator folds
+        // the two: the larger of both, exactly, whatever a mask hides. The CPU has it
+        // for a single row.
+        m.either(is_first, |m, is_first| {
+            let maximum = vec![fold(ops::AMAX, Read(scores))];
+            if is_first {
+                return self.compute(m, metadata, maximum, after);
+            }
+            let rows = self.walk.plan.rows;
+            if rows == 1 {
+                self.compute(m, metadata, maximum, row)?;
+                let larger = vec![(ops::MAXIMUM, vec![Read(before), Read(row)])];
+                return self.compute(m, metadata, larger, after);
+            }
+            let dim = m[beside].typ.shape().len() - 2;
+            let own = m.along(beside, dim, &Arg::Int(rows), rows)?;
+            self.compute(m, metadata, maximum, own)?;
+            let both = m.reshaped(beside, &[2, rows])?;
+            let into = m.reshaped(after, &[1, rows])?;
+            let keep = Fixed(Arg::Bool(true));
+            let larger = vec![(ops::AMAX, vec![Read(both), Fixed(ints(&[0])), keep])];
+            self.compute(m, metadata, larger, into)
+        })?;
         let raised = |a, b| {
             let sub = (ops::SUB, vec![Read(a), Read(b)]);
             vec![sub, (ops::EXP, vec![Made(0)])]
@@ -1305,10 +1335,18 @@ impl Nest<'_> {
         m: &mut Module,
         metadata: &mut Metadata,
         sweep: &Arg,
-        before: ValueId,
+        beside: ValueId,
         sum: ValueId,
         output: ValueId,
     ) -> Result<ValueId> {
+        let rows = self.walk.plan.rows;
+        let before = match rows {
+            1 => beside,
+            _ => {
+                let dim = m[beside].typ.shape().len() - 2;
+                m.along(beside, dim, &Arg::Int(0), rows)?
+            }
+        };
         let mut pick = |part| self.slot(m, part, sweep);
         let queries = [pick(Part::ResidualQuery)?, pick(Part::ResidualKey)?];
         let (mask, value) = (pick(Part::ResidualMask)?, pick(Part::ResidualValue)?);
@@ -1318,6 +1356,7 @@ impl Nest<'_> {
             scores,
             probabilities: own.copied().unwrap_or(scores),
             before,
+            beside,
             after: self.tiles[&Part::ResidualMax],
             sum,
             scale: None,

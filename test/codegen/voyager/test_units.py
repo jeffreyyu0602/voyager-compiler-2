@@ -1,6 +1,7 @@
 """What the matrix unit and the stages of the vector unit can do
 (``backend/voyager/planner/README.md``, sections 1 and 2)."""
 
+import pytest
 import torch
 import torch.nn.functional as F
 from fusion_record import (
@@ -11,6 +12,7 @@ from fusion_record import (
     ops_of_kind,
 )
 from helpers import (
+    BF16,
     SMALL_SCRATCHPAD_BYTES,
     Layer,
     accelerator,
@@ -81,6 +83,44 @@ def test_the_sparse_part_is_added_in_each_round(tmp_path):
         "matrix+spmm+vector: layer | every step but the first",
         "vector: add | last step",
     ]
+
+
+# The rows and keys of an attention, and which keys each row sees; without a
+# mask those up to its own.
+SEEN_KEYS = {
+    "causal": (1024, 1024, None),
+    "a causal window": (
+        1024,
+        1024,
+        lambda row, key: (key <= row) & (key > row - 128),
+    ),
+    "a token of a half filled cache": (1, 4096, lambda row, key: key < 2048),
+}
+
+
+@pytest.mark.parametrize("name", SEEN_KEYS)
+def test_a_row_keeps_its_maximum_through_a_hidden_block(tmp_path, name):
+    """A row meets several blocks of keys, and some hide all their keys from it:
+    behind those that it sees, and under a window ahead of them too. Its scores
+    reach some hundreds, whose exponentials leave bf16 unless its largest is
+    subtracted first."""
+    rows, keys, is_seen = SEEN_KEYS[name]
+    mask = None
+    if is_seen is not None:
+        seen = is_seen(torch.arange(rows)[:, None], torch.arange(keys))
+        mask = torch.where(seen, 0.0, -torch.inf).to(BF16).expand(rows, keys)
+
+    def attend(query, key, value):
+        return F.scaled_dot_product_attention(
+            query * 60, key, value, mask, is_causal=mask is None
+        )
+
+    inputs = tuple(bf16(1, 2, size, 64) for size in (rows, keys, keys))
+    config = accelerator("BF16", scratchpad_size=1 << 18)
+    run = compile_model(
+        attend, inputs, tmp_path, "BF16", config, check_kernels=True
+    )
+    assert run.kernels[-1]["grid"][-1] > 1
 
 
 # The stages of the vector unit

@@ -9,6 +9,10 @@ buffers (`backend/voyager/attention.rs`); the planner chooses the tile, the plan
 - **Grouped queries** count as more rows: 32 query heads on 8 key heads of 1,024 rows are 8 heads of 4,096.
 - **Dtypes.** Scores, running maximum and sum are kept in the accumulation dtype if that is a float; probabilities in
   the dtype their GEMM reads.
+- **The running maximum** of a row is the first block's own maximum. A later block writes its own beside that so far,
+  into the other half of the same tile, and the accumulator folds the two columns: the larger of both, exactly, as the
+  op has it. So a row keeps its maximum through a block that hides all its keys, whatever its scores, and takes that of
+  the first block that shows it one. A single row has the larger of two numbers from the CPU.
 - **Slots:** two; the running maximum three; the output, a row and the shrink factor one.
 - **A mask** has the tile's shape, or 1 along a dim it has only once, which the fetch repeats. A causal mask is one bit
   an element or the scores' dtype, as the build says. The running maximum starts at the lowest finite number, so a row

@@ -248,6 +248,8 @@ impl<'a> Walk<'a> {
             Part::Mask | Part::Scores | Part::Probabilities => [rows, keys],
             Part::ProbabilityScale => [rows, blocks(keys)],
             Part::Output => [rows, self.head()?],
+            // Beside the maximum so far, that of a block: the accumulator folds the two.
+            Part::RunningMax if rows > 1 => [2 * rows, 1],
             Part::RunningMax
             | Part::RunningSum
             | Part::RowTemporary

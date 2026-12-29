@@ -50,6 +50,8 @@ struct VectorPasses {
     /// One over all scores, over one column, and over the output.
     scores: i64,
     column: i64,
+    /// The one that folds two columns, the maximum so far and a block's own.
+    maxima: i64,
     output: i64,
     /// The one that quantizes the probabilities.
     quantize: i64,
@@ -222,6 +224,7 @@ impl Step<'_> {
         Ok(VectorPasses {
             scores: pass(scores)?,
             column: pass(plan.rows)?,
+            maxima: pass(2 * plan.rows)?,
             output: pass(plan.rows * self.walk.head()?)?,
             quantize,
             residual: pass(plan.rows * self.walk.residual_rows()?)?,
@@ -366,6 +369,8 @@ impl Step<'_> {
             }
         };
         add((plan.rows, false), passes.column, 0, 0);
+        // The fold of the maximum so far and a block's own.
+        add((2 * plan.rows, false), passes.maxima, 0, 0);
         let streamed = self.streamed(scores)?;
         add((scores, false), passes.scores, 4 * streamed, 3 * steps);
         // The sweeps of one block add nothing to a running output.
@@ -407,7 +412,7 @@ impl VectorPasses {
     /// The passes that make probabilities of the scores of a step and keep the
     /// running maximum and sum.
     fn softmax(&self) -> i64 {
-        3 * self.scores + 3 * self.column + self.quantize
+        3 * self.scores + 2 * self.column + self.maxima + self.quantize
     }
 }
 

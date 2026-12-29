@@ -237,6 +237,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_bias_is_added_on_the_first_round` | edge case | once, not in each (voyager 1) |
 | `integer_sums_are_decoded_in_each_round` | rule | they do not leave the pass (voyager 1) |
 | `the_sparse_part_is_added_in_each_round` | rule | at stage 0, so a residual has a pass behind (voyager 1) |
+| `a_row_keeps_its_maximum_through_a_hidden_block` | rule | a block of keys that hides all its keys from a row changes nothing for it, with scores of some hundreds: causal, a window, one token over a half filled cache (`attention.md`) |
 | `subtracting_a_dequantized_side_operand_is_one_stage` | rule | it multiplies and adds (voyager 2) |
 | `an_activation_takes_stages_0_to_2` | rule | an op ahead of it has a pass of its own (voyager 2) |
 | `three_fetches_and_a_scale_fit_one_pass` | rule | a dot product, a bias and a number (voyager 2) |
