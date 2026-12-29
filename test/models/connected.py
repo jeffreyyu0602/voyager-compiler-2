@@ -14,8 +14,13 @@ addresses alone:
 2. no two programs each hold their own copy of one module's weights: two
    weight boxes (named ``<module>_weight...``, or ``<module>_stacked_...``
    for sibling linears stacked into one) of one module, each held by one
-   program alone, are two copies;
-3. no box of one program -- input, parameter or intermediate -- overlaps a
+   program alone, are two copies.  Not so two biases divided by a scale,
+   which is that of the layer's input in each program: the programs name a
+   bias of one scale alike, and one of another scale by another number;
+3. a cache that one program keeps in parts -- whole blocks of codes, their
+   scales, and the tokens of the open block -- is not kept whole by another
+   one: what that one writes, the first would not see;
+4. no box of one program -- input, parameter or intermediate -- overlaps a
    parameter box of another, other than the box they share: no program
    overwrites what another keeps in DRAM.
 
@@ -45,6 +50,11 @@ BOOL_BYTES = dtype_byte_size(torch.bool)
 # A weight box's name: its module's path, then the parameter and any
 # quantized form of it (``_weight_lut4_to_int6``, ``_weight_scale``).
 WEIGHT = re.compile(r"(?P<module>.+?)(_stacked)?_(weight|bias)(_.*)?$")
+# That of a bias divided by a scale, which ends in the form it is stored in
+# (``_bias_scaled_padded``), with a number for each further scale.
+SCALED_BIAS = re.compile(r".+?_bias_(scaled|int\d+)(?P<form>.*)$")
+# That of a part of a cache that is quantized in blocks of tokens.
+CACHE_PART = re.compile(r"(?P<cache>.+)_(full|scale|residual)")
 # The names of the state the programs of a model hand each other: KV and
 # cross-attention caches, recurrent states, latents, encoder outputs.
 STATE = (
@@ -202,6 +212,58 @@ def classify(name, state, written=()):
     return "constant"
 
 
+def copied_caches(held_alone):
+    """The caches that one program keeps in parts and another one whole.
+
+    Args:
+        held_alone: ``{name: program}`` of each box one program holds alone.
+
+    Returns:
+        A line for each.
+    """
+    lines = set()
+    for name, owner in held_alone.items():
+        part = CACHE_PART.fullmatch(name)
+        other = part and held_alone.get(part["cache"])
+        if other not in (None, owner):
+            lines.add(
+                f"{owner} keeps {part['cache']} in parts, but {other} writes "
+                "it whole"
+            )
+    return sorted(lines)
+
+
+def copied_weights(held_alone):
+    """The modules of whose weights several programs each hold a copy.
+
+    Args:
+        held_alone: ``{name: program}`` of each box one program holds alone.
+
+    Returns:
+        A line for each.
+    """
+    owners = defaultdict(set)
+    forms = defaultdict(lambda: defaultdict(set))
+    for name, program in held_alone.items():
+        weight = WEIGHT.fullmatch(name)
+        bias = SCALED_BIAS.fullmatch(name)
+        if bias:
+            form = re.sub(r"_\d+(?=_|$)", "", bias["form"])
+            forms[weight["module"]][program].add(form)
+        elif weight:
+            owners[weight["module"]].add(program)
+    for module, by_program in forms.items():
+        # Alike but for their numbers, they are of other scales.
+        first, *others = by_program.values()
+        if any(other != first for other in others):
+            owners[f"{module}_bias"].update(by_program)
+    return [
+        f"{module}'s weights are copied into {sorted(programs)}"
+        for module, programs in sorted(owners.items())
+        if len(programs) > 1
+    ]
+
+
 @dataclass
 class Result:
     """What ``check`` found.
@@ -240,7 +302,7 @@ def check(programs, state=None):
             holders[name][program.name] = box
     violations = []
     boxes = {"weight": [], "state": [], "constant": []}
-    private_modules = defaultdict(set)
+    held_alone = {}
     for name in sorted(holders):
         held = holders[name]
         cells = {p: (b.memory.address, box_bytes(b)) for p, b in held.items()}
@@ -254,14 +316,9 @@ def check(programs, state=None):
             violations.append(
                 f"{kind} {name} differs between programs: {cells}"
             )
-        weight = WEIGHT.fullmatch(name)
-        if weight and len(held) == 1:
-            private_modules[weight["module"]].add(next(iter(held)))
-    for module, owners in sorted(private_modules.items()):
-        if len(owners) > 1:
-            violations.append(
-                f"{module}'s weights are copied into {sorted(owners)}"
-            )
+        if len(held) == 1:
+            held_alone[name] = next(iter(held))
+    violations += copied_weights(held_alone) + copied_caches(held_alone)
     persistent = sorted(
         (start, end, program.name, name)
         for program in programs.values()

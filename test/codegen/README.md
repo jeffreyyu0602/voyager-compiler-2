@@ -92,6 +92,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_token_attends_the_open_block_of_its_cache` | edge case | a small attention is written out only if nothing of it is lost (0.6) |
 | `a_prompt_fills_the_cache_that_a_later_stage_quantizes` | rule | of the programs of a model, the one that attends a cache chooses its form, wherever it stands |
 | `layers_that_share_a_cache_read_what_is_stored` | rule | one of two equal quantizes is folded into the cache, and all that read either read the codes |
+| `a_cache_with_two_names_is_warned_of` | edge case | what the prompt writes under another name is lost, and is said to be |
 | `a_constant_that_two_stages_pad_is_stored_once` | edge case | two programs pad one constant for kernels of different units: it is stored without either pad |
 | `a_weights_block_scales_are_stored_by_block` | rule | prefill and decode read one copy of the scales, a decode in long runs |
 | `sines_of_a_float32_angle_meet_16_bit_values` | rule | a rotary's angles stay in float32 |
@@ -128,6 +129,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `an_attention_of_few_scores_is_not_the_arrays` | critical kernel | the array takes one set of keys a step, however few (0.6) |
 | `the_cpu_computes_no_constant` | rule | an `expand` of a constant is not stored, but what the CPU would compute behind it is (0.5) |
 | `a_bias_has_the_scale_of_each_input` | rule | compared with the model before it was quantized, as the numerics checks compare with the converted one |
+| `the_conversion_check_finds_a_bias_of_another_scale` | rule | `--debug` compares each converted GEMM alone |
 
 ## What is captured of a training step
 
@@ -534,3 +536,4 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `stages_start_from_the_state_the_model_gives` | rule | not from what calibration left |
 | `a_small_step_on_a_large_state_is_graded_itself` | rule | a wrong step on right latents is found |
 | `a_state_that_is_made_anew_is_graded_whole` | edge case | its change says nothing |
+| `what_a_program_leaves_in_its_state_is_graded` | rule | a missing write, or one too many, that no output shows |

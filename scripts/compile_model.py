@@ -7,9 +7,10 @@
 name is the torchvision family).  The family loads and quantizes the model;
 ``voyager_compiler.driver`` calibrates, converts, transforms and compiles
 its programs.  This script prints the estimator's ``[report]`` lines under
-``--report`` and, under ``--debug``, grades the compile: the transformed
-programs against the converted ones (``check_transform``) and every compiled
-kernel against its grouped kernel (``check_kernels``).
+``--report`` and, under ``--debug``, grades the compile: every converted GEMM
+against its prepared one (``check_conversion``), every compiled kernel against
+its grouped kernel (``check_kernels``), and what each compiled program gives and
+leaves in its states against the converted one (``check_results``).
 """
 
 import argparse
@@ -28,8 +29,10 @@ from voyager_compiler import (
 )
 from voyager_compiler.codegen.bufferize import (
     BEYOND_LIMIT,
+    FAR_OFF,
     findings,
     grade_output,
+    grade_state,
 )
 from voyager_compiler.driver import (
     TRAINIUM_TARGETS,
@@ -50,13 +53,17 @@ logger = logging.getLogger()
 # compile; any other error in the check raises.  A state a transformed
 # program no longer writes fails it.  The last line says which:
 # ``Numerics check: match | warnings (N findings) | failed (...)``.
-# Whole programs' outputs -- each transformed program's against the
-# converted one's, each grouped graph's against the graph's before fusion,
-# each compiled program's against the reference -- are graded the same way,
-# each output as its program's logical dtype at its program's limit, but
-# only printed, never a finding: tiling reassociates a reduction, so a
-# bfloat16 accumulation lands a few mantissa bits from the reference, and
-# every requantization after it turns such a difference into flipped codes.
+# What whole programs give and leave in their states -- each transformed
+# program against the converted one, each grouped graph against the graph
+# before fusion, each compiled program against the reference -- is graded the
+# same way, each output as its program's logical dtype at its program's limit,
+# but only printed: tiling reassociates a reduction, so a bfloat16 accumulation
+# lands a few mantissa bits from the reference, and every requantization after
+# it turns such a difference into flipped codes.  Only where a compiled program
+# is off by as much as the values themselves (``FAR_OFF``), or by a NaN, is it a
+# finding.
+# A quantized program's GEMMs are also compared before and after the conversion
+# (``conversion_check.py``), each alone on the same values.
 
 
 def top1_agreement(old, new):
@@ -123,11 +130,13 @@ def make_parser():
         "--debug",
         action="store_true",
         help=(
-            "Grade the compile: the transformed programs against the "
-            "converted ones, and every compiled kernel on the values its "
-            "grouped kernel read; the compiled programs' outputs are "
-            "printed.  Re-running is expensive on a large model, so this "
-            "verification is off by default."
+            "Grade the compile: every converted GEMM against its prepared "
+            "one, every compiled kernel on the values its grouped kernel "
+            "read, and what the compiled programs give and leave in their "
+            "states against the converted ones, where only an error as large "
+            "as the values counts, since rounding adds up over a program.  "
+            "Re-running is expensive on a large model, so this verification "
+            "is off by default."
         ),
     )
     parser.add_argument(
@@ -270,36 +279,43 @@ def print_reports(compiled, args, config):
         )
 
 
-def compare_outputs(reference, lowered, gradings):
-    """Compare every output of every compiled program with its reference.
+def compare_results(reference, lowered, gradings):
+    """Compare every output of every compiled program, and every state that it
+    writes, with its reference.
 
     Args:
-        reference: Each program's reference outputs, by program name.
-        lowered: Each compiled program's outputs, by program name.
+        reference: Each program's reference ``Results``, by program name.
+        lowered: Each compiled program's ``Results``, by program name.
         gradings: How each program's outputs are graded, by program name
             (``Compiled.output_gradings``).
 
     Returns:
-        One ``(program, output index, Grade, detail)`` per output, in
-        program order, graded as its program grades it (``grade_output``:
-        its logical dtype, MX codes with their scales when those are an
-        output too, at the program's limit); the grade is None for an
-        output that cannot be compared (a different output count, a
-        non-tensor that differs), which ``detail`` explains.
+        One ``(program, what, Grade, detail)`` for each, in program order,
+        ``what`` being ``output <index>`` or ``state <target>``, graded as its
+        program grades it (``grade_output``: its logical dtype, MX codes with
+        their scales when those are an output too, at the program's limit;
+        ``grade_state``); the grade is None for what cannot be compared (a
+        different output count, a non-tensor that differs), which ``detail``
+        explains.  A state in another format is left out.
     """
     rows = []
-    for name, old_output in reference.items():
-        old_flat, _ = tree_flatten(old_output)
-        new_flat, _ = tree_flatten(lowered[name])
+    for name, wanted in reference.items():
+        for target, old in wanted.states.items():
+            new = lowered[name].states[target]
+            if new is not None:
+                result = grade_state(gradings[name], target, old, new)
+                rows.append((name, f"state {target}", result, result.detail))
+        old_flat, _ = tree_flatten(wanted.outputs)
+        new_flat, _ = tree_flatten(lowered[name].outputs)
         if len(old_flat) != len(new_flat):
             detail = f"{len(old_flat)} outputs became {len(new_flat)}"
-            rows.append((name, 0, None, detail))
+            rows.append((name, "output 0", None, detail))
             continue
         for index, (old, new) in enumerate(zip(old_flat, new_flat)):
             if not isinstance(old, torch.Tensor):
                 if old != new:
                     detail = f"non-tensor output {old!r} != {new!r}"
-                    rows.append((name, index, None, detail))
+                    rows.append((name, f"output {index}", None, detail))
                 continue
             result = grade_output(gradings[name], index, old_flat, new_flat)
             detail = result.detail
@@ -307,48 +323,93 @@ def compare_outputs(reference, lowered, gradings):
                 detail = f"shape {tuple(old.shape)} became {tuple(new.shape)}"
             elif top1_agreement(old, new):
                 detail += f" {top1_agreement(old, new)}"
-            rows.append((name, index, result, detail))
+            rows.append((name, f"output {index}", result, detail))
     return rows
 
 
-def show_outputs(reference, outputs, gradings):
-    """Print how closely every program's ``outputs`` match the
-    reference's, as information: a compiled program's output is never a
-    finding.
+def check_results(reference, results, gradings):
+    """Print how closely what every compiled program gives and leaves in its
+    states matches the reference's.  Rounding adds up over a program, so what
+    is beyond its limit is information; from a score of ``FAR_OFF`` on it is a
+    finding, marked ``WARN``.
 
     Args:
-        reference: Each program's reference outputs, by program name.
-        outputs: Each program's outputs to compare, by program name.
-        gradings: How each program's outputs are graded, by program name
-            (``Compiled.output_gradings``).
-    """
-    rows = compare_outputs(reference, outputs, gradings)
-    for name, index, _, detail in rows:
-        print(f"INFO {name} output {index}: {detail}")
-
-
-def show_transform(reference, transformed, gradings):
-    """Print every output of every transformed program, which no tile loop
-    computes yet, against the reference's, as information, each marked
-    within or beyond its program's limit.
-
-    Args:
-        reference: Each program's reference outputs, by program name.
-        transformed: Each transformed program's outputs, by program name.
+        reference: Each program's reference ``Results``, by program name.
+        results: Each program's ``Results`` to compare, by program name.
         gradings: How each program's outputs are graded, by program name
             (``Compiled.output_gradings``).
 
     Returns:
-        ``compare_outputs``'s rows.
+        The number of findings.
     """
-    rows = compare_outputs(reference, transformed, gradings)
-    for name, index, result, detail in rows:
+    count = 0
+    for name, what, result, detail in compare_results(
+        reference, results, gradings
+    ):
+        is_far = result is None or result.score >= FAR_OFF
+        count += is_far
+        print(f"{'WARN' if is_far else 'INFO'} {name} {what}: {detail}")
+    for name, own in results.items():
+        for target in (t for t, held in own.states.items() if held is None):
+            print(
+                f"INFO {name} state {target}: not compared, the program "
+                "stores it in another format"
+            )
+    return count
+
+
+def show_transform(reference, transformed, gradings):
+    """Print what every transformed program, which no tile loop computes yet,
+    gives and leaves in its states against the reference's, each marked within
+    or beyond its program's limit.  The kernels are compared with this graph,
+    so none of them shows a fault of it.  From a score of ``FAR_OFF`` on it is
+    a finding, marked ``WARN``.
+
+    Args:
+        reference: Each program's reference ``Results``, by program name.
+        transformed: Each transformed program's ``Results``, by program name.
+        gradings: How each program's outputs are graded, by program name
+            (``Compiled.output_gradings``).
+
+    Returns:
+        ``(rows, count)``: ``compare_results``'s rows, and the number of
+        findings.
+    """
+    rows = compare_results(reference, transformed, gradings)
+    count = 0
+    for name, what, result, detail in rows:
         within = result is not None and result.passed
+        is_far = result is None or result.score >= FAR_OFF
+        count += is_far
         print(
-            f"INFO transformed {name} output {index} "
+            f"{'WARN' if is_far else 'INFO'} transformed {name} {what} "
             f"({'within' if within else 'beyond'} limit): {detail}"
         )
-    return rows
+    return rows, count
+
+
+def check_conversion(conversion):
+    """Print the conversion check of each quantized program: how many of its
+    GEMMs were compared, the largest score, and each one beyond the limit.
+
+    Args:
+        conversion: ``Compiled.conversion``.
+
+    Returns:
+        The number of findings.
+    """
+    count = 0
+    for name, grades in (conversion or {}).items():
+        failing = [(gemm, g) for gemm, g in grades if not g.passed]
+        count += len(failing)
+        worst = max((g.score for _, g in grades), default=0.0)
+        print(
+            f"{'WARN' if failing else 'PASS'} {name}: {len(grades)} converted "
+            f"GEMMs compared, {len(failing)} failing, worst score {worst:.3g}"
+        )
+        for gemm, result in failing:
+            print(f"  {BEYOND_LIMIT} {name} converted {gemm}: {result.detail}")
+    return count
 
 
 def check_kernels(kernels):
@@ -449,11 +510,13 @@ def main(argv=None):
         print("Skipping output verification (pass --debug to run it)")
         return compiled, None
     reference = compiled.reference
-    found = check_kernels(compiled.kernels)
+    found = check_conversion(compiled.conversion)
+    found += check_kernels(compiled.kernels)
     if compiled.transformed is not None:
-        compiled.transformed_grades = show_transform(
+        compiled.transformed_grades, count = show_transform(
             reference, compiled.transformed, compiled.output_gradings
         )
+        found += count
     lost = 0
     for name, buffers in (compiled.lost_writes or {}).items():
         for buffer in buffers:
@@ -462,8 +525,10 @@ def main(argv=None):
                 f"FAIL transformed {name} no longer writes the state "
                 f"{buffer} its converted program writes"
             )
-    print("Compiled programs against the reference (information only):")
-    show_outputs(reference, compiled.lowered, compiled.output_gradings)
+    print("Compiled programs against the reference:")
+    found += check_results(
+        reference, compiled.lowered, compiled.output_gradings
+    )
     if lost:
         verdict, detail = "failed", f" ({lost} lost writes)"
     elif found:

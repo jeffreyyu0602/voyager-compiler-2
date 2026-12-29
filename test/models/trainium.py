@@ -24,8 +24,9 @@ layers (a classifier head) stay so.  Each build is an NKI program
   the nest, and compiles it to a NEFF.  The programs hold one copy of each
   tensor they share (the connected rules 1 and 2 on their manifests,
   ``check_manifests``); the whole program is run too and each output's
-  score printed for information only, as Voyager's CI prints its
-  whole-program comparison.
+  score printed for information only.  What ``--debug`` compares of whole
+  programs is a finding where it is as far off as the values are large
+  (``kernel_check.FAR_OFF``), unless ``accepted_scores.json`` has it.
 - ``baseline``: the entry is compiled again with the fusion and tiling
   decisions recorded for it in ``--decisions`` replayed, and the two builds
   are compared: whether ``kernels.json``'s kernels or ``kernels.py``
@@ -46,6 +47,7 @@ Usage (from the repo root, with the conda env active)::
 import argparse
 import json
 import os
+import queue
 import re
 import shlex
 import signal
@@ -185,6 +187,9 @@ _NEFF_SCRIPT = (
     'source "$1" && NEURON_PLATFORM_TARGET_OVERRIDE="$4" '
     'exec python "$2" "$3" --neff --target "$4"'
 )
+# The cores that no check runs on, in parts of ``--threads``: the simulator
+# starts a thread for each core that it may run on, and they wait actively.
+_FREE_CORES = queue.SimpleQueue()
 # What the check prints per kernel it compiled to a NEFF, or could not.
 NEFF_LINE = re.compile(r"^(ok|MISSING) \S+$", re.M)
 # What the check prints per graded kernel call.
@@ -294,21 +299,14 @@ def check_manifests(programs):
         for name, kept in program.held.items():
             holders.setdefault(name, {})[program.name] = kept
     violations = []
-    private_modules = {}
+    held_alone = {}
     for name in sorted(holders):
         held = holders[name]
         if len(set(held.values())) > 1:
             violations.append(f"{name} differs between programs: {held}")
-        weight = connected.WEIGHT.fullmatch(name)
-        if weight and len(held) == 1:
-            owners = private_modules.setdefault(weight["module"], set())
-            owners.add(next(iter(held)))
-    for module, owners in sorted(private_modules.items()):
-        if len(owners) > 1:
-            violations.append(
-                f"{module}'s weights are copied into {sorted(owners)}"
-            )
-    return violations
+        if len(held) == 1:
+            held_alone[name] = next(iter(held))
+    return violations + connected.copied_weights(held_alone)
 
 
 def connected_violations(dest):
@@ -321,6 +319,22 @@ def connected_violations(dest):
     if len(programs) < 2:
         return []
     return check_manifests(programs)
+
+
+def _run_check(argv, args, env, log_path):
+    """Runs a check on cores of its own if ``--threads`` says how many, its
+    output in ``log_path``, and returns its exit code."""
+    cores = _FREE_CORES.get() if args.threads else None
+    if cores:
+        argv = ["taskset", "-c", ",".join(map(str, cores)), *argv]
+    try:
+        with open(log_path, "w") as log:
+            return voyager_ci.COMPILES.run(
+                argv, env=env, stdout=log, stderr=subprocess.STDOUT
+            )
+    finally:
+        if cores:
+            _FREE_CORES.put(cores)
 
 
 def simulator_findings(build, target, args):
@@ -348,10 +362,7 @@ def simulator_findings(build, target, args):
             log_path = folder / f"simulator_{mode.removeprefix('--')}.log"
             argv = ["bash", "-c", _SIMULATOR_SCRIPT, "bash", args.trn_env]
             argv += [str(CHECK), str(folder), mode, target]
-            with open(log_path, "w") as log:
-                code = voyager_ci.COMPILES.run(
-                    argv, env=env, stdout=log, stderr=subprocess.STDOUT
-                )
+            code = _run_check(argv, args, env, log_path)
             log = log_path.read_text()
             if key == "outputs":
                 grades = OUTPUT_LINE.findall(log)
@@ -366,16 +377,13 @@ def simulator_findings(build, target, args):
         log_path = folder / "simulator_neff.log"
         argv = ["bash", "-c", _NEFF_SCRIPT, "bash", args.trn_env]
         argv += [str(CHECK), str(folder), target]
-        with open(log_path, "w") as log:
-            voyager_ci.COMPILES.run(
-                argv, env=env, stdout=log, stderr=subprocess.STDOUT
-            )
+        _run_check(argv, args, env, log_path)
         compiled = NEFF_LINE.findall(log_path.read_text())
         found["neff"][0] += compiled.count("ok")
         found["neff"][1] += len(compiled)
     graded = bool(manifests) and not found["errors"]
-    # A program output's score is information only (as in Voyager's CI):
-    # the kernels, graded on their reference inputs, and the NEFFs decide.
+    # A program output's score is information only: the kernels, graded on
+    # their reference inputs, and the NEFFs decide.
     passed = all(p == t for p, t in (found["kernels"], found["neff"]))
     found["verified"] = graded and passed
     return found
@@ -386,7 +394,10 @@ def numeric_findings(command, build, args):
     connected check made on its manifests, and the simulator's findings
     on the Trn2 core (``simulator_findings``): FAILED when the simulator
     fails."""
-    found = voyager_ci.numeric_findings(build, command.expected_failure)
+    accepted = voyager_ci.accepted_scores().get(_label(command))
+    found = voyager_ci.numeric_findings(
+        build, command.expected_failure, accepted, is_strict=False
+    )
     if build.broken:
         return found
     found["connected"] = connected_violations(build.dest)
@@ -523,6 +534,10 @@ def run(args, out, commands):
     run_dir.mkdir()
     print(f"trainium checks ({', '.join(args.check)}) -> {run_dir}")
     results = {}
+    if args.threads:
+        cores = sorted(os.sched_getaffinity(0))
+        for first in range(0, len(cores), args.threads):
+            _FREE_CORES.put(cores[first : first + args.threads])
     pool = ThreadPoolExecutor(args.jobs)
     try:
         futures = {

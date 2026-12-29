@@ -23,7 +23,7 @@ import itertools
 import math
 import operator
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 import torch
 from torch.fx import GraphModule, Interpreter, Node
@@ -51,6 +51,10 @@ _STEPS = (torch.ops.aten.add.Tensor, torch.ops.aten.sub.Tensor)
 # column or scale scores about 1.
 ROUNDED_LIMIT = 0.2
 FLOAT32_LIMIT = 1e-3
+# The score from which an output of a whole program is a finding too.  Rounding
+# adds up over a program, but an error as large as the values is a fault until
+# it is shown to be rounding.
+FAR_OFF = 1.0
 # The side of the square tiles a result is scored on.
 TILE_SIDE = 16
 # The widest integer whose values are rounded codes, scored as values; a
@@ -268,27 +272,33 @@ class OutputGrading:
             ``ROUNDED_LIMIT`` (``_kernel_limit``'s rule over the graph).
         states: Each output that is graded by what the program changes in a
             state -> that buffer's target (``_changed_state``).
-        starts: What those buffers hold before the reference run, by output
-            (``note_starts``).
+        written: The buffers that the program writes, by target, and whether it
+            only adds a step to each (``grade_state``).
+        starts: What the buffers of ``states`` hold before the reference run, by
+            output, and those of ``written``, by target (``note_starts``).
     """
 
     dtypes: list
     scales: dict
     limit: float
     states: Dict[int, str] = field(default_factory=dict)
-    starts: Dict[int, torch.Tensor] = field(default_factory=dict)
+    written: Dict[str, bool] = field(default_factory=dict)
+    starts: Dict[Union[int, str], torch.Tensor] = field(default_factory=dict)
 
     def note_starts(self, model: GraphModule) -> None:
-        """Keep what each of ``states`` holds now in ``model``, the graph
-        that ``output_grading`` read."""
-        self.starts = {
-            index: fetch_attr(model, target).clone()
-            for index, target in self.states.items()
+        """Keep what each of ``states`` and ``written`` holds now in ``model``,
+        the graph that ``output_grading`` read."""
+        keys = {**self.states, **{target: target for target in self.written}}
+        held = {
+            target: fetch_attr(model, target).clone()
+            for target in {*keys.values()}
         }
+        self.starts = {key: held[target] for key, target in keys.items()}
 
 
-def output_grading(model: GraphModule) -> OutputGrading:
-    """How each flat output of ``model`` is graded."""
+def output_grading(model: GraphModule, written=()) -> OutputGrading:
+    """How each flat output of ``model`` is graded, and each of the buffers
+    ``written``, by target, once the program has run."""
     output = next(iter(model.graph.find_nodes(op="output")))
     produced, _ = tree_flatten(output.args)
     produced = [node for node in produced if node is not None]
@@ -309,7 +319,15 @@ def output_grading(model: GraphModule) -> OutputGrading:
         if i not in scales
         and (target := _changed_state(model, node)) is not None
     }
-    return OutputGrading(dtypes, scales, _graph_limit(model), states)
+    writes = {target: [] for target in written}
+    for node in model.graph.nodes:
+        for target in {*buffers_written_by(node)} & writes.keys():
+            writes[target].append(
+                node.target is torch.ops.aten.copy_.default
+                and _changed_state(model, node) == target
+            )
+    are_steps = {target: all(steps) for target, steps in writes.items()}
+    return OutputGrading(dtypes, scales, _graph_limit(model), states, are_steps)
 
 
 def _changed_state(model: GraphModule, node: Node) -> Optional[str]:
@@ -402,14 +420,33 @@ def grade_output(grading: OutputGrading, index: int, wanted, got) -> Grade:
             f"output {index}: its dtype is unknown, so the numerics check "
             "cannot grade it"
         )
-    start = grading.starts.get(index)
-    if start is not None and got[index].shape == want.shape:
-        changes = (_change(start, value) for value in (want, got[index]))
-        result = grade(*changes, dtype, grading.limit)
-        detail = f"{result.detail} of the change in its state"
-        return replace(result, detail=detail)
+    if index in grading.starts and got[index].shape == want.shape:
+        return _grade_change(grading, index, want, got[index], dtype)
     paired = _paired_scales(index, grading.scales, wanted, got)
     return grade(want, got[index], dtype, grading.limit, paired)
+
+
+def grade_state(grading: OutputGrading, target: str, want, got) -> Grade:
+    """``grade`` of what a program leaves in the buffer ``target`` against
+    ``want``, both as the model has the buffer.  If the program only adds steps
+    to it, the change counts; else the contents of the elements that either run
+    changed, so that a small part is not lost among the others."""
+    start = grading.starts[target]
+    if want.shape != got.shape:
+        return grade(want, got, want.dtype, grading.limit)
+    if grading.written[target]:
+        return _grade_change(grading, target, want, got, want.dtype)
+    is_same = (want == start) & (got == start)
+    contents = (value.masked_fill(is_same, 0) for value in (want, got))
+    return grade(*contents, want.dtype, grading.limit)
+
+
+def _grade_change(grading: OutputGrading, key, want, got, dtype) -> Grade:
+    """``grade`` of what a program changes in the state that ``grading`` has
+    under ``key``."""
+    changes = (_change(grading.starts[key], value) for value in (want, got))
+    result = grade(*changes, dtype, grading.limit)
+    return replace(result, detail=f"{result.detail} of the change in its state")
 
 
 def _change(start: torch.Tensor, value: torch.Tensor) -> torch.Tensor:

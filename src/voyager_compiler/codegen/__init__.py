@@ -37,6 +37,7 @@ from voyager_compiler.codegen.transform.padding import (
 from voyager_compiler.codegen.transform.quant_folding import (
     CacheFormat,
     empty_cache_fills,
+    format_buffers,
     fuse_quantize_dequantize_with_producer,
     main_cache_reads,
     move_folds_out,
@@ -103,6 +104,7 @@ __all__ = [
     "drop_empty_cat_operands",
     "fold_constant_selects",
     "decide_stored_layouts",
+    "format_buffers",
     "reorder_stepped_reads",
     "eliminate_reshape_with_no_effect",
     "empty_cache_fills",

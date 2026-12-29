@@ -18,6 +18,7 @@ anything that drives the stages in a loop is a runner's
 import copy
 import inspect
 import itertools
+import logging
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -40,6 +41,7 @@ from torchao.quantization.pt2e import FakeQuantizeBase
 from voyager_compiler.codegen import (
     decide_stored_layouts,
     extract_input_preprocessor,
+    format_buffers,
     reorder_stepped_reads,
     replace_unrun_convs,
 )
@@ -76,9 +78,12 @@ from voyager_compiler.shape_prop import (
     STATE_LAYOUTS,
     chooses_cache_format,
     fetch_attr,
+    read_buffers,
     share_state,
     written_buffers,
 )
+
+logger = logging.getLogger(__name__)
 
 Rewrite = Callable[[GraphModule, str], None]
 
@@ -618,11 +623,18 @@ class Program(nn.Module):
 
     def run(self, name: str, *args, **kwargs):
         """Run stage ``name`` on ``args`` and ``kwargs`` in the form it is
-        in.  A lowered stage runs the graph lowered for the inputs'
-        shapes, lowered now the first time a shape comes (``transform``'s
-        settings, the decisions the program holds), with its deferred
-        constants installed; the host preprocesses its input first when
-        the stage asks it to (``preprocess``).
+        in (``graph_to_run``)."""
+        graph, args = self.graph_to_run(name, args, kwargs)
+        return graph(*args, **kwargs)
+
+    def graph_to_run(self, name: str, args, kwargs):
+        """The graph that runs stage ``name`` on ``args`` and ``kwargs`` in
+        the form it is in, and the ``args`` that it takes.  A lowered stage
+        runs the graph lowered for the inputs' shapes, lowered now the first
+        time a shape comes (``transform``'s settings, the decisions the
+        program holds), with its deferred constants installed; the host
+        preprocesses its input first when the stage asks it to
+        (``preprocess``).
 
         Raises:
             TypeError: The stage has no input of a name in ``kwargs``.
@@ -637,14 +649,14 @@ class Program(nn.Module):
                 f"not {', '.join(unknown)}"
             )
         if name not in self._lowered:
-            return self.graphs[name](*args, **kwargs)
+            return self.graphs[name], args
         if name in self._preprocessors:
             args = (self._preprocessors[name](args[0]), *args[1:])
         graph = self._lowered_graph(name, args, kwargs)
         if graph not in self._installed:
             install_constants(graph)
             self._installed.add(graph)
-        return graph(*args, **kwargs)
+        return graph, args
 
     def example_inputs(self, name: str) -> Inputs:
         """The inputs, ``(args, kwargs)``, stage ``name``'s graph takes at
@@ -875,6 +887,7 @@ class Program(nn.Module):
             raise RuntimeError("The program is transformed already")
         names = list(self.stages)
         share_state([self.graphs[name] for name in names])
+        handed = self._handed_over()
         self._options = dict(options)
         self._stage_options = {
             name: dict(own) for name, own in (stage_options or {}).items()
@@ -907,10 +920,58 @@ class Program(nn.Module):
             if self.stages[name].host_preprocessing:
                 self._move_preprocessing_out(name)
         share_weights({name: self.graphs[name] for name in names}, self.stored)
+        self._warn_of_lost_states(handed)
         for name in names:
             args, kwargs = self._examples[name]
             self._lowered[name] = {_shapes(args, kwargs): self.graphs[name]}
         self.transformed = True
+
+    def _handed_over(self) -> list:
+        """What the converted stages leave for each other: ``(writer, reader,
+        target)`` of each state that one writes and another one reads,
+        ``target`` its name in the reader."""
+        written = {
+            name: self._tensors(name, written_buffers(graph.graph))
+            for name, graph in self.graphs.items()
+        }
+        return [
+            (writer, reader, target)
+            for reader, graph in self.graphs.items()
+            for target in sorted(read_buffers(graph.graph))
+            for writer, tensors in written.items()
+            if writer != reader and self._tensors(reader, [target]) <= tensors
+        ]
+
+    def _tensors(self, stage: str, targets) -> set:
+        """The identities of stage ``stage``'s buffers ``targets``."""
+        return {id(fetch_attr(self.graphs[stage], t)) for t in targets}
+
+    def _warn_of_lost_states(self, handed) -> None:
+        """Warn of each state that a stage does not see as another one leaves
+        it: of the buffers that it reads for it now, the other one writes none,
+        or no stage writes one of them.
+
+        Args:
+            handed: ``_handed_over`` of the converted stages.
+        """
+        written = {
+            name: self._tensors(name, written_buffers(graph.graph))
+            for name, graph in self.graphs.items()
+        }
+        for writer, reader, target in handed:
+            graph = self.graphs[reader].graph
+            formats = self._formats.get(target, StoredState()).formats or ()
+            parts = {target}.union(*map(format_buffers, formats))
+            parts &= {node.target for node in graph.find_nodes(op="get_attr")}
+            tensors = self._tensors(reader, parts)
+            is_seen = tensors & written[writer]
+            if tensors and not (
+                is_seen and tensors <= set().union(*written.values())
+            ):
+                logger.warning(
+                    f"{reader} does not see what {writer} writes into its "
+                    f"state {target}: it reads {', '.join(sorted(parts))}"
+                )
 
     def _reorder_stepped_reads(self, graphs, decided) -> dict:
         """Run ``reorder_stepped_reads`` on ``graphs`` with ``decided`` for
@@ -1026,6 +1087,22 @@ class Program(nn.Module):
             for record in self._formats.values()
             if record.source is not None and record.held is not None
         }
+
+    def held_state(self, target: str, tensor) -> Optional[torch.Tensor]:
+        """What the lowered stages hold in the place of the model's state
+        ``tensor``, the buffer ``target``, in the model's own order; None for
+        a cache they store in another format (``meta["cache_formats"]``)."""
+        record = self._formats.get(target, StoredState())
+        if record.formats is not None:
+            return None
+        held = tensor if record.held is None else record.held
+        order = self.stored.state_orders.get(id(held))
+        if order is not None:
+            places = torch.tensor(order.order, device=held.device).argsort()
+            held = held.index_select(order.dim, places)
+        if record.held is not None:
+            held = held.permute(*torch.tensor(record.layout).argsort().tolist())
+        return held
 
     def _move_preprocessing_out(self, name: str) -> None:
         """Move the ops stage ``name``'s first input goes through before its

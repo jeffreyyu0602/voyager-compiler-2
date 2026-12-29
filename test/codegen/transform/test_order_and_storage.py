@@ -476,6 +476,32 @@ def test_layers_that_share_a_cache_read_what_is_stored(tmp_path):
     compile_program(own, {stage: tmp_path / stage for stage in stages})
 
 
+def test_a_cache_with_two_names_is_warned_of(caplog):
+    """The prompt's stage finds the form of a cache by its name. One that has
+    another name for it writes tokens that the later stage does not see."""
+
+    class Prompt(torch.nn.Module):
+        def __init__(self, model):
+            super().__init__()
+            self.model = model
+
+        def forward(self, x):
+            return self.model.write(x, torch.arange(x.shape[1]))
+
+    model = AttendsCaches().to(BF16).eval()
+    stages = {
+        "prefill": Stage(Prompt(model), (bf16(1, ROWS, WIDTH),)),
+        "decode": Stage(model, (bf16(1, 1, WIDTH), torch.tensor([ROWS]))),
+    }
+    config = accelerator("MXINT8")
+    quantizer = quantizer_for("MXINT8", config)
+    own = Program(model, quantizer, stages, config=config)
+    with torch.no_grad():
+        own.convert()
+        own.transform(keep_fp32=False)
+    assert "decode does not see what prefill writes" in caplog.text
+
+
 class QueriesAttend(torch.nn.Module):
     """Queries that the model learned attend the tokens of a prompt."""
 

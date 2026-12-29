@@ -56,6 +56,7 @@ __all__ = [
     "kv_caches",
     "materialized_values",
     "propagate_shape",
+    "read_buffers",
     "recorded_fake_mode",
     "run_op",
     "set_node_value",
@@ -339,6 +340,18 @@ def _read_behind_write(graph) -> set:
             written.add(target)
             results[node] = target
     return found
+
+
+def read_buffers(graph) -> set:
+    """Targets of the buffers whose contents ``graph`` reads: ahead of a write,
+    behind it, or without one."""
+    ahead = {
+        node.target
+        for node in graph.find_nodes(op="get_attr")
+        for user in node.users
+        if node.target not in buffers_written_by(user)
+    }
+    return ahead | _read_behind_write(graph)
 
 
 def share_state(models) -> None:

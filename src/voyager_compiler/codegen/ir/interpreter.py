@@ -25,7 +25,7 @@ def _overload(target):
     return op, _native.OUT_DTYPE in names
 
 
-def _only_rounds(table):
+def only_rounds(table):
     """Whether an argument is the table that gives each bfloat16 number
     itself, by which a ``dequantize`` rounds its result."""
     if not isinstance(table, torch.Tensor) or table.shape != (1 << 16,):
@@ -49,7 +49,7 @@ def compute(target, args, kwargs, dtype):
         Its results, as a list.
     """
     if is_wide := dtype == torch.float64:
-        args = [None if _only_rounds(a) else a for a in args]
+        args = [None if only_rounds(a) else a for a in args]
         if target == "aten._grouped_mm":
             # PyTorch has none in float64: that of the model library.
             target, args = "transformers.grouped_mm_fallback", args[:3]

@@ -586,10 +586,10 @@ CPU_LINE = re.compile(
 )
 # What ``compile_model.py --debug`` prints per program: how many of its
 # kernels were checked, their results and how many fail, each finding (a
-# result beyond its limit, or a kernel that was not checked), whether each
-# transformed output is within the limit
-# (information), and each state a transformed program no longer writes;
-# then its verdict.
+# result beyond its limit, a kernel that was not checked, or a converted GEMM
+# that is off its prepared one), whether each output and state of a transformed
+# program is within the limit, and each state it no longer writes; then its
+# verdict.
 KERNELS_LINE = re.compile(
     r"^(?:PASS|WARN) \S+: (\d+) of (\d+) kernels checked, (\d+) results, "
     r"(\d+) failing$",
@@ -607,18 +607,34 @@ FALLBACK_LINE = re.compile(
     r"so the CPU runs it|this kernel cannot be written).*)$",
     re.M,
 )
+# A state that one program does not see as another one leaves it.
+LOST_STATE_LINE = re.compile(
+    r"(\S+ does not see what \S+ writes into its state .*)$", re.M
+)
 VERDICT_LINE = re.compile(r"^Numerics check: (match|warnings|failed)", re.M)
 OUTPUT_LINE = re.compile(
-    r"^INFO transformed \S+ output \d+ \((within|beyond) limit\)", re.M
+    r"^(?:INFO|WARN) transformed \S+ (?:output \d+|state \S+) "
+    r"\((within|beyond) limit\)",
+    re.M,
 )
-# An output of a compiled program: rounding adds up over a whole program, so
-# one beyond its limit is printed as information.
+# An output of a transformed or a compiled program, or what it leaves in a
+# state: rounding adds up over a whole program, so one beyond its limit is
+# printed as information, and marked ``WARN`` from ``kernel_check.FAR_OFF`` on.
+# Without a score, it has a NaN or another shape, or it had to be exact.
 SCORE_LINE = re.compile(
-    r"^INFO (\S+ output \d+): score (\S+) \(limit (\S+)\)", re.M
+    r"^(INFO|WARN) ((?:transformed )?\S+ (?:output \d+|state \S+))"
+    r"(?: \(\w+ limit\))?: score (\S+) \(limit (\S+)\)",
+    re.M,
+)
+NO_SCORE_LINE = re.compile(
+    r"^WARN ((?:transformed )?\S+ (?:output \d+|state \S+)"
+    r"(?: \(\w+ limit\))?: (?!score ).*)$",
+    re.M,
 )
 # The scores of such outputs that were looked at, by entry (written by
-# ``--accept_scores``) with their cause (written by hand), and how much one
-# may grow until it is a finding.
+# ``--accept_scores``) with a proof (written by hand): the cause, the largest
+# score that ``rounding_check.py`` gives in 64 bits, and when and on which commit
+# it ran.  And how much a score may grow until it is a finding.
 ACCEPTED_SCORES = Path(__file__).with_name("accepted_scores.json")
 MOST_GROWTH = 1.5
 LOST_WRITE_LINE = re.compile(
@@ -982,7 +998,14 @@ def compare_costs(dest):
     return compared, lines
 
 
-def numeric_findings(build, expected_failure="", accepted=None):
+def accepted_scores():
+    """The entries of ``ACCEPTED_SCORES``, by label."""
+    if not ACCEPTED_SCORES.exists():
+        return {}
+    return json.loads(ACCEPTED_SCORES.read_text())
+
+
+def numeric_findings(build, expected_failure="", accepted=None, is_strict=True):
     """What the numeric check found on a build.
 
     Args:
@@ -992,23 +1015,26 @@ def numeric_findings(build, expected_failure="", accepted=None):
             passes its check (PASS or WARN) is XPASS.  Empty for a command
             expected to compile.
         accepted: The entry's accepted ``scores`` and their ``cause``
-            (``ACCEPTED_SCORES``), the limit for an output that has none;
-            None checks no output of a compiled program.
+            (``ACCEPTED_SCORES``); None for none.
+        is_strict: Whether an output that has no accepted score may be only
+            ``MOST_GROWTH`` times as far off as its limit; else it is a finding
+            where ``compile_model.py`` marks it.
 
     Returns:
         ``compiled``; ``error`` (the end of its run.log) when it did not
         compile; else ``verified`` (its ``--debug`` check held, findings
         aside), ``checked`` (``[checked, total]`` of the compiled
         kernels), ``kernels`` (``[passing, total]`` of their results),
-        ``findings`` (each result beyond its limit, each kernel that was
-        not checked, each warning of ``FALLBACK_LINE``, and
-        each output of a compiled program that is over ``MOST_GROWTH``
-        times as far off as accepted), ``scores`` (of the
-        compiled programs' outputs beyond their limit), ``outputs``
-        (``[within, total]``: the transformed programs' outputs within the
-        limit, information only), ``lost_writes`` (each state a
-        transformed program no longer writes), ``connected`` (the
-        connected check's violations), ``costs_compared`` (the number of
+        ``findings`` (each result beyond its limit, each kernel that was not
+        checked, each converted GEMM that is off its prepared one, each warning
+        of ``FALLBACK_LINE`` and ``LOST_STATE_LINE``, and each output and final
+        state of a transformed or a compiled program that is over
+        ``MOST_GROWTH`` times as far off as accepted, or has no score),
+        ``scores`` (of the outputs and states beyond their limit), ``outputs``
+        (``[within, total]``: those of the transformed programs within the
+        limit), ``lost_writes`` (each state a transformed program no longer
+        writes), ``connected`` (the connected check's violations),
+        ``costs_compared`` (the number of
         kernels) and ``cost_mismatches``; and its ``verdict``: PASS when
         it compiled, verified with no finding, connected and its costs
         agree, WARN (passed with warnings) when
@@ -1030,15 +1056,19 @@ def numeric_findings(build, expected_failure="", accepted=None):
     found["kernels"] = [results - failing, results]
     fallbacks = dict.fromkeys(FALLBACK_LINE.findall(build.log))
     found["findings"] = [*FINDING_LINE.findall(build.log), *fallbacks]
+    found["findings"] += LOST_STATE_LINE.findall(build.log)
+    found["findings"] += NO_SCORE_LINE.findall(build.log)
     found["scores"] = {}
-    for output, score, limit in SCORE_LINE.findall(build.log):
+    accepted = accepted or {}
+    for mark, output, score, limit in SCORE_LINE.findall(build.log):
         score, limit = float(score), float(limit)
         if score <= limit:
             continue
         found["scores"][output] = score
-        if accepted is None:
+        known = accepted.get("scores", {}).get(output)
+        if known is None and not is_strict and mark == "INFO":
             continue
-        known = accepted.get("scores", {}).get(output, limit)
+        known = limit if known is None else known
         if not score <= MOST_GROWTH * known:
             cause = accepted.get("cause", "")
             found["findings"].append(
@@ -1056,8 +1086,8 @@ def numeric_findings(build, expected_failure="", accepted=None):
     if not found["verified"] or not checked or broken:
         found["verdict"] = "FAILED"
     else:
-        warned = build.status == "warnings" or found["findings"]
-        found["verdict"] = "WARN" if warned else "PASS"
+        # The compile also counts what is accepted here.
+        found["verdict"] = "WARN" if found["findings"] else "PASS"
     if expected_failure and found["verdict"] != "FAILED":
         found["verdict"] = "XPASS"
     return found
@@ -1131,11 +1161,8 @@ def check_entry(command, run_dir, args):
         },
     }
     if "numerics" in args.check:
-        accepted = {}
-        if ACCEPTED_SCORES.exists():
-            accepted = json.loads(ACCEPTED_SCORES.read_text())
         entry["numerics"] = numeric_findings(
-            own, command.expected_failure, accepted.get(label, {})
+            own, command.expected_failure, accepted_scores().get(label)
         )
     if "baseline" in args.check:
         decisions = Path(args.decisions or "") / label / DECISIONS_FILE
@@ -1207,19 +1234,14 @@ def failed(entry):
 
 def accept_scores(results):
     """Writes the scores of a run's entries into ``ACCEPTED_SCORES``, each
-    with the cause that was noted for the entry."""
-    accepted = {}
-    if ACCEPTED_SCORES.exists():
-        accepted = json.loads(ACCEPTED_SCORES.read_text())
+    with what was noted for the entry."""
+    accepted = accepted_scores()
     for label, entry in results.items():
         if "scores" not in entry.get("numerics", {}):
             continue
-        cause = accepted.pop(label, {}).get("cause", "")
-        if entry["numerics"]["scores"]:
-            accepted[label] = {
-                "cause": cause,
-                "scores": entry["numerics"]["scores"],
-            }
+        noted = accepted.pop(label, {})
+        if scores := entry["numerics"]["scores"]:
+            accepted[label] = {"cause": "", **noted, "scores": scores}
     accepted = {label: accepted[label] for label in sorted(accepted)}
     ACCEPTED_SCORES.write_text(json.dumps(accepted, indent=1) + "\n")
 

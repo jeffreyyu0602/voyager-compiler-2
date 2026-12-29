@@ -116,6 +116,10 @@ unchanged. Host rounding can change calibration scales and values saved by
 `--debug` runs the quantized programs as converted (the reference) and
 grades the compile against them.
 
+- **Each GEMM's conversion** is checked first: the converted GEMM runs on what
+  the prepared one read, and its score against that one's result must stay
+  within 0.02. Both have the same scales, so this finds a wrong one, which whole
+  outputs do not show.
 - **Each kernel** is run on the values its operands held in a run of the
   grouped graph (`record_kernel_values`), and each result is compared
   with that run's, both read in float64 (MX codes times their block
@@ -140,13 +144,26 @@ grades the compile against them.
 
 A result over its limit never stops the compile: it prints `BEYOND LIMIT`
 with the score, the worst tile, its largest error and the result's RMS.
-Any other error in the check raises. Whole programs' outputs (each
-transformed, grouped and compiled program against its reference) are
-graded the same way, each as its logical dtype, MX codes with their scales
-when those are an output too, at the program's limit, and printed for
-information only. The last line is `Numerics check: match`,
-`warnings (N findings)`, or `failed` when a program loses a write to its
-state. Without the flag the check is skipped.
+Any other error in the check raises.
+
+**Whole programs** (each transformed, grouped and compiled one against its
+reference) are graded the same way, each output as its logical dtype, MX codes
+with their scales when those are an output too, and each state that the program
+writes by what it holds in the end, in the model's own order. A cache that the
+program stores in another format is named and not compared. All of them start
+from the state that the model gives: a cache is empty until the prompt's program
+fills it.
+
+- Rounding adds up over a program, so these scores are printed for information.
+- **A score of 1 or more** is a finding, and so is a NaN, another shape, or a
+  difference where the values have to be exact: the error is as large as the
+  values. The CI accepts one only with a proof that it is
+  rounding: it is gone when both programs run in 64 bits
+  (`test/models/rounding_check.py`, `accepted_scores.json`).
+
+The last line is `Numerics check: match`, `warnings (N findings)`, or `failed`
+when a program loses a write to its state. Without the flag the check is
+skipped.
 
 ### Models
 
@@ -504,8 +521,8 @@ python test/models/rounding_check.py <run> gpt-oss-20b/FP8/64x64
 ```
 
 It takes from half a minute (vit) to a few minutes (gpt-oss), a training step
-half an hour. Step 1 takes about half an hour, or a few minutes with its files
-side by side, step 3 two hours on 128 cores, step 4 a few seconds.
+half an hour. Step 1 takes about ten minutes, or four with its files side by
+side, step 3 two hours on 128 cores, step 4 a few seconds.
 
 ## Regression testing and model tests
 

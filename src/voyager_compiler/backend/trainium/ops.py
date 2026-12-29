@@ -106,11 +106,17 @@ _LIBRARY.define(
 )
 
 
+def _in_float32(tensor):
+    """``tensor`` in float32; a float64 one stays, as the check of rounding
+    computes in it."""
+    return tensor.to(torch.promote_types(tensor.dtype, torch.float32))
+
+
 def _summed_in_float32(aten_op, out_dtype, operands, *args):
     """``aten_op`` on ``operands``, given in ``out_dtype`` if that is set."""
     if out_dtype is None:
         return aten_op(*operands, *args)
-    operands = [x if x is None else x.float() for x in operands]
+    operands = [x if x is None else _in_float32(x) for x in operands]
     return aten_op(*operands, *args).to(out_dtype)
 
 
@@ -208,12 +214,12 @@ def _tensor_scalar(
     reverse0=False,
     reverse1=False,
 ):
-    made = data.float()
+    made = _in_float32(data)
     for op, operand, number, is_reversed in (
         (op0, operand0, number0, reverse0),
         (op1, operand1, number1, reverse1),
     ):
-        beside = number if operand is None else operand.float()
+        beside = number if operand is None else _in_float32(operand)
         compute = getattr(torch, op)
         made = compute(beside, made) if is_reversed else compute(made, beside)
     return made.to(dtype)

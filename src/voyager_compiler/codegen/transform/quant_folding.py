@@ -3043,6 +3043,13 @@ def fuse_quantize_dequantize_with_producer(model: GraphModule):
     return model
 
 
+def format_buffers(fmt: CacheFormat) -> set:
+    """The targets of all buffers that a cache in format ``fmt`` is kept in,
+    that of its open block too."""
+    buffers = [*_stored_buffers(fmt), fmt.residual_buffer]
+    return {buffer.target for buffer in buffers if buffer is not None}
+
+
 def _stored_buffers(fmt: CacheFormat) -> List[Node]:
     """The buffers the attention reads a cache stored in ``fmt`` from:
     the codes and qparams, or with a re-encode the codes and the re-encoded

@@ -234,11 +234,11 @@ pub fn boundaries(
 
 /// Which result of a block quantize the `nth` one of a kernel is, if only views and
 /// permutes stand between. A cat whose pieces are quantized one by one counts as one
-/// quantize.
+/// quantize, also with the same permutes ahead of each piece.
 fn quantized(module: &Module, kernel: OpId, nth: usize) -> Option<Quantized> {
     let last = *module[module[kernel].regions[0]].operations.last()?;
     let given: Vec<&Arg> = module[last].arg("values").ok()?;
-    let Arg::Value(mut value) = *given.get(nth)? else {
+    let Arg::Value(value) = *given.get(nth)? else {
         return None;
     };
     // The quantize that gives a value, and which of its results it is.
@@ -248,34 +248,53 @@ fn quantized(module: &Module, kernel: OpId, nth: usize) -> Option<Quantized> {
         let result = op.results.iter().position(|&result| result == value)?;
         is_quantize.then_some((op, result))
     };
-    let mut moves = vec![];
+    // The value, or behind a cat its pieces and the dim that they are joined along.
+    let (mut pieces, mut joined, mut moves) = (vec![*value], None, vec![]);
     loop {
-        let op = &module[module.maker(value)?];
-        let pieces = match op.target {
-            ops::CAT => op.all_input_values(),
-            _ => vec![value],
-        };
-        let mut makers = pieces.iter().map(|&piece| given_by(piece));
-        if let Some((quantize, result)) = makers.next()? {
-            let is_alike = |maker: Option<(_, usize)>| maker.is_some_and(|(_, nth)| nth == result);
-            if !makers.all(is_alike) {
+        if let Some((quantize, result)) = given_by(pieces[0]) {
+            let is_alike = |&piece: &ValueId| given_by(piece).is_some_and(|(_, nth)| nth == result);
+            if !pieces.iter().all(is_alike) {
                 return None;
+            }
+            let mut shape = module.shape(pieces[0]).to_vec();
+            if let Some(dim) = joined {
+                shape[dim] = pieces.iter().map(|&piece| module.shape(piece)[dim]).sum();
             }
             moves.reverse();
             return Some(Quantized {
                 op: quantize.name.clone(),
                 result,
                 block_size: quantize.arg("block_size").ok()?,
-                shape: module.shape(value).to_vec(),
+                shape,
                 moves,
             });
         }
-        moves.push(match module.move_of(op).ok()?? {
-            Move::View => (Some(module.shape(value).to_vec()), None),
-            Move::Permute(order) => (None, Some(order)),
+        let makers: Option<Vec<OpId>> = pieces.iter().map(|&piece| module.maker(piece)).collect();
+        let makers = makers?;
+        let op = &module[makers[0]];
+        if op.target == ops::CAT && joined.is_none() {
+            joined = Some(op.arg::<i64>("dim").ok()? as usize);
+            pieces = op.all_input_values();
+            continue;
+        }
+        let what = module.move_of(op).ok()??;
+        let is_same =
+            |&maker: &OpId| module.move_of(&module[maker]).ok().flatten().as_ref() == Some(&what);
+        if !makers.iter().all(is_same) {
+            return None;
+        }
+        moves.push(match what {
+            Move::View if joined.is_none() => (Some(module.shape(pieces[0]).to_vec()), None),
+            Move::Permute(order) => {
+                joined = joined.map(|dim| order[dim]);
+                (None, Some(order))
+            }
             _ => return None,
         });
-        value = *op.all_input_values().first()?;
+        let sources = makers
+            .iter()
+            .map(|&maker| module[maker].all_input_values().first().copied());
+        pieces = sources.collect::<Option<Vec<ValueId>>>()?;
     }
 }
 

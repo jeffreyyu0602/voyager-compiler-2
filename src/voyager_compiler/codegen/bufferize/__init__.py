@@ -4,6 +4,7 @@ grading of values that ``--debug`` compares.
 
 from voyager_compiler.codegen.bufferize.kernel_check import (
     BEYOND_LIMIT,
+    FAR_OFF,
     OUTLIER_MATRIX,
     ROUNDED_LIMIT,
     Finding,
@@ -13,6 +14,7 @@ from voyager_compiler.codegen.bufferize.kernel_check import (
     findings,
     grade,
     grade_output,
+    grade_state,
     output_grading,
 )
 from voyager_compiler.codegen.bufferize.rounded_once import (
@@ -22,6 +24,7 @@ from voyager_compiler.codegen.bufferize.rounded_once import (
 
 __all__ = [
     "BEYOND_LIMIT",
+    "FAR_OFF",
     "OUTLIER_MATRIX",
     "ROUNDED_LIMIT",
     "ROUNDED_ONCE",
@@ -32,6 +35,7 @@ __all__ = [
     "findings",
     "grade",
     "grade_output",
+    "grade_state",
     "output_grading",
     "rounded_once_kernels",
 ]
