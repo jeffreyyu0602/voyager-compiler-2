@@ -52,6 +52,21 @@ def test_an_op_without_a_rule_runs_on_the_cpu(step, on_cpu, tmp_path):
 
 
 @pytest.mark.parametrize(
+    "op",
+    [
+        lambda x, y: torch.linalg.matrix_power(x, 0),
+        lambda x, y: F.hinge_embedding_loss(x, y.sign(), reduction="none"),
+    ],
+    ids=["a power of 0", "a hinge loss"],
+)
+def test_a_composite_op_writes_only_what_it_made(tmp_path, op):
+    """PyTorch makes the power 0 of a matrix by writing into its clone, which
+    is the program's own input behind ``transform()``."""
+    x, y = bf16(FEATURES, FEATURES), bf16(FEATURES, FEATURES)
+    compile_model(lambda x, y: op(x, y) + x, (x, y), tmp_path)
+
+
+@pytest.mark.parametrize(
     "channels, made, groups, has_unit",
     [
         (4, 8, 2, False),

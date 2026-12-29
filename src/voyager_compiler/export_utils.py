@@ -26,11 +26,13 @@ from torch._export.utils import (
     _is_preservable_cia_op,
     _special_op_to_preserve_cia,
 )
+from torch._ops import OpOverload
 from torch.ao.quantization.fx.utils import (
     assert_and_get_unique_device,
     get_new_attr_name_with_prefix,
 )
 from torch.export.exported_program import _override_composite_implicit_decomp
+from torch.func import functionalize
 from torch.fx import Graph, GraphModule, Interpreter, Node, map_arg
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.traceback import preserve_node_meta
@@ -357,9 +359,10 @@ def decompose_node(
     # accelerator: while it is on, an LSTM's decomposition takes
     # ``mkldnn_rnn_layer``.
     with torch.backends.mkldnn.flags(enabled=False):
-        traced = make_fx(call, decomposition_table=table, tracing_mode="fake")(
-            *fakes
+        trace = functools.partial(
+            make_fx, decomposition_table=table, tracing_mode="fake"
         )
+        traced = trace(call)(*fakes)
     # The op set raises nothing: a decomposition's check of its operands'
     # values (``one_hot``'s classes in range) goes, with what computes it.
     for check in traced.graph.find_nodes(
@@ -370,6 +373,13 @@ def decompose_node(
     made = [op.target for op in traced.graph.nodes if op.op == "call_function"]
     if is_known is not None and not all(map(is_known, made)):
         return
+    # A composite op's C++ may write into a tensor that it made: only its
+    # trace, not the op itself, can be functionalized.
+    if any(
+        isinstance(target, OpOverload) and target._schema.is_mutable
+        for target in made
+    ):
+        traced = trace(functionalize(traced, remove="mutations"))(*fakes)
     _views_as_reshapes(traced.graph)
     if traced.graph.find_nodes(op="get_attr"):
         raise NotImplementedError(

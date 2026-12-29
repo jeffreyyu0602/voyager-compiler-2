@@ -86,6 +86,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 
 | Test | Kind | What it protects |
 |---|---|---|
+| `a_composite_op_writes_only_what_it_made` | edge case | the power 0 of a matrix is written into a clone, which is the program's own input behind `transform()` |
 | `an_op_without_a_rule_runs_on_the_cpu` | rule | Trainium's rewrites stop at no op that they do not know (1.4) |
 | `a_conv_of_groups_is_padded_as_its_unit_wants` | edge case | channels that are added are whole groups; a conv of other groups gets none |
 | `a_triangular_solve_takes_no_power_of_its_matrix` | rule | the powers of a well-conditioned matrix can reach 1e12, and cancel to noise; text gives such ones, random weights do not |
