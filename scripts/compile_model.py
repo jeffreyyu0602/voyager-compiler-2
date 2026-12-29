@@ -18,6 +18,10 @@ import logging
 import os
 import sys
 
+# PyTorch takes large arrays in pages of 2 MB: the system clears each page, and
+# in pages of 4 KB that takes longer than most ops on the array.
+os.environ.setdefault("THP_MEM_ALLOC_ENABLE", "1")
+
 import torch
 from models import family_class
 from torch.utils._pytree import tree_flatten

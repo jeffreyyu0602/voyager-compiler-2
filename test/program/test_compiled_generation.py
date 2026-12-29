@@ -62,9 +62,9 @@ from voyager_compiler.codegen import (
 )
 from voyager_compiler.driver import (
     accelerator_config,
+    at_most_threads,
     compile_options,
     lost_writes,
-    single_cpu_thread,
     transform_options,
     written_state,
 )
@@ -450,7 +450,7 @@ def generate_compiled(program, tokens, length):
     multiple of 64 it accepts, the decode the rest token by token."""
     done = min(length, CONTEXT) // 64 * 64
     logits = []
-    with single_cpu_thread():
+    with at_most_threads(1):
         if done:
             out = program.run("prefill", input_ids=tokens[:, :done])[0, -1]
             if done == length:
@@ -561,7 +561,7 @@ def test_decode_of_several_tokens(tmp_path):
     v = run()
     check_close(u, v, case, bit_exact=True)
     compile_set(program, case, tmp_path, [CONTEXT], decode_tokens=4)
-    with single_cpu_thread():
+    with at_most_threads(1):
         w = run()
     check_close(w, v, case, bit_exact=False)
 

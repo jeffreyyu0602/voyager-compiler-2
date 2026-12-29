@@ -53,8 +53,11 @@ pub struct Interpreter<'a, 'py> {
 }
 
 impl<'a, 'py> Interpreter<'a, 'py> {
+    /// `run_in` is the region that it will run: the module's, or that of the
+    /// one kernel.
     pub fn new(
         module: &'a Module,
+        run_in: RegionId,
         dtypes: &'a Dtypes,
         is_wide: bool,
         parameter: Object<'py>,
@@ -62,7 +65,7 @@ impl<'a, 'py> Interpreter<'a, 'py> {
     ) -> PyResult<Self> {
         let py = parameter.py();
         let mut done = HashMap::new();
-        let mut regions = vec![module.body];
+        let mut regions = vec![run_in];
         while let Some(region) = regions.pop() {
             last_uses(module, region, &mut done);
             let inside = module[region].operations.iter();
@@ -724,7 +727,7 @@ fn held(object: Object<'_>) -> PyResult<Held<'_>> {
     Ok(Held::Array(Array::new(object)?))
 }
 
-fn find_kernel<'a>(module: &'a Module, name: &str) -> Result<&'a Operation> {
+pub fn find_kernel<'a>(module: &'a Module, name: &str) -> Result<&'a Operation> {
     let mut operations = module.walk(module.body).into_iter().map(|op| &module[op]);
     match operations.find(|op| op.target == ops::KERNEL && op.name == name) {
         Some(kernel) => Ok(kernel),

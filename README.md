@@ -123,7 +123,8 @@ grades the compile against them.
 - **Each kernel** is run on the values its operands held in a run of the
   grouped graph (`record_kernel_values`), and each result is compared
   with that run's, both read in float64 (MX codes times their block
-  scales).
+  scales). The run also gives the results of the transformed program: each
+  stage goes on from the state that the one before it leaves.
 - **Score:** the result is viewed as rows of its last dim and cut into
   16 x 16 tiles (edge tiles smaller). Each tile's RMS error is divided by
   its RMS value, or by the whole result's RMS when that is larger. The
@@ -164,6 +165,16 @@ fills it.
 The last line is `Numerics check: match`, `warnings (N findings)`, or `failed`
 when a program loses a write to its state. Without the flag the check is
 skipped.
+
+**Speed** depends on two settings; a value of your own in the environment wins.
+
+- `THP_MEM_ALLOC_ENABLE=1`, set by `compile_model.py`: PyTorch takes large
+  arrays in pages of 2 MB. The system clears each page, and in pages of 4 KB
+  that takes longer than most ops on the array.
+- `OMP_WAIT_POLICY=PASSIVE`, set by the CI scripts: a thread that waits for the
+  others sleeps. If it spins on a busy machine, it takes the core of the one it
+  waits for, and small ops take many times as long. On a quiet machine they are
+  faster with it, so a compile by hand keeps it.
 
 ### Models
 

@@ -57,6 +57,9 @@ FLOAT32_LIMIT = 1e-3
 FAR_OFF = 1.0
 # The side of the square tiles a result is scored on.
 TILE_SIDE = 16
+# How many elements of a result are read at once: few enough that they stay in
+# the CPU's cache, and whole tiles.
+BLOCK_ELEMENTS = 1 << 17
 # The widest integer whose values are rounded codes, scored as values; a
 # wider integer (an accumulator, an index) must be exact.
 CODE_BITS = 16
@@ -124,16 +127,74 @@ def _first_nonfinite(want, got) -> Optional[str]:
     return None
 
 
+class _Rows:
+    """A result as ``[rows, last dim]``, a 0-d or 1-d one as one row, whose
+    parts are read in float64.
+
+    Args:
+        values: The result.
+        scales: Of codes, the scale of each block, by which they are
+            multiplied; None for values.
+        block_size: The elements of a block.
+    """
+
+    def __init__(self, values, scales=None, block_size=None):
+        as_rows = (-1, values.shape[-1]) if values.dim() else (1, 1)
+        self.shape = values.reshape(as_rows).shape
+        self._values = values.reshape(as_rows)
+        self._scales = None
+        if scales is not None:
+            repeated = repeat_per_block(scales, values, block_size)
+            self._scales = repeated.reshape(as_rows)
+
+    def read(self, rows=slice(None), columns=slice(None)):
+        """These rows and columns, which may be the result's own memory."""
+        values = self._values[rows, columns].to(torch.float64)
+        if self._scales is None:
+            return values
+        return values * self._scales[rows, columns].to(torch.float64)
+
+
+def _tiles(size: int) -> int:
+    """How many tiles ``size`` rows or columns lie in."""
+    return -(-size // TILE_SIDE)
+
+
 def _tile_sums(values: torch.Tensor) -> torch.Tensor:
     """The sum of ``values``, ``[rows, columns]``, over each ``TILE_SIDE``
     square tile, ``[row tiles, column tiles]``; edge tiles are smaller."""
     rows, columns = values.shape
-    padded = torch.nn.functional.pad(
-        values, (0, -columns % TILE_SIDE, 0, -rows % TILE_SIDE)
-    )
-    bands = padded.shape[0] // TILE_SIDE
-    spans = padded.shape[1] // TILE_SIDE
-    return padded.reshape(bands, TILE_SIDE, spans, TILE_SIDE).sum((1, 3))
+    if rows % TILE_SIDE or columns % TILE_SIDE:
+        edges = (0, -columns % TILE_SIDE, 0, -rows % TILE_SIDE)
+        values = torch.nn.functional.pad(values, edges)
+    shape = (_tiles(rows), TILE_SIDE, _tiles(columns), TILE_SIDE)
+    return values.reshape(shape).sum(3).sum(1)
+
+
+def _squares(want: _Rows, got: _Rows) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The sums of the squares of ``want``, and of ``got - want``, over each
+    tile (``_tile_sums``).  Both are read block by block: arrays as large as a
+    result cost more time than the sums."""
+    rows, columns = want.shape
+    width = min(columns, BLOCK_ELEMENTS)
+    height = max(TILE_SIDE, BLOCK_ELEMENTS // width // TILE_SIDE * TILE_SIDE)
+    bands = []
+    for top in range(0, rows, height):
+        spans = []
+        for left in range(0, columns, width):
+            part = slice(top, top + height), slice(left, left + width)
+            wanted = want.read(*part)
+            error = got.read(*part) - wanted
+            spans.append([_tile_sums(v.square()) for v in (wanted, error)])
+        bands.append([torch.cat(sums, dim=1) for sums in zip(*spans)])
+    return tuple(torch.cat(sums) for sums in zip(*bands))
+
+
+def _tile_sizes(size: int) -> torch.Tensor:
+    """How many of ``size`` rows or columns each tile has."""
+    sizes = torch.full((_tiles(size),), TILE_SIDE, dtype=torch.float64)
+    sizes[-1] = size - TILE_SIDE * (len(sizes) - 1)
+    return sizes
 
 
 def _span(name: str, first: int, last: int) -> str:
@@ -141,13 +202,13 @@ def _span(name: str, first: int, last: int) -> str:
     return f"{name} {first}" if first == last else f"{name}s {first}-{last}"
 
 
-def _tile_grade(want, error, limit) -> Grade:
-    """``grade`` of a result whose difference from its reference ``want``
-    is ``error``, both finite ``[rows, columns]`` float64."""
-    counts = _tile_sums(torch.ones_like(want))
-    error_rms = (_tile_sums(error.square()) / counts).sqrt()
-    want_rms = (_tile_sums(want.square()) / counts).sqrt()
-    result_rms = want.square().mean().sqrt()
+def _tile_grade(want: _Rows, got: _Rows, squares, limit) -> Grade:
+    """``grade`` of ``got`` against ``want``, both finite, from the
+    ``_squares`` of the two."""
+    rows, columns = want.shape
+    counts = _tile_sizes(rows).unsqueeze(1) * _tile_sizes(columns)
+    want_rms, error_rms = ((sums / counts).sqrt() for sums in squares)
+    result_rms = (squares[0].sum() / (rows * columns)).sqrt()
     # 0 / 0 is a tile with no error; x / 0 a result whose reference is all
     # zeros, which only an all-zero result matches.
     scores = torch.where(
@@ -156,14 +217,15 @@ def _tile_grade(want, error, limit) -> Grade:
     band, span = divmod(int(scores.argmax()), scores.shape[1])
     score = scores[band, span].item()
     first_row, first_column = band * TILE_SIDE, span * TILE_SIDE
-    last_row = min(first_row + TILE_SIDE, want.shape[0]) - 1
-    last_column = min(first_column + TILE_SIDE, want.shape[1]) - 1
-    tile = error[first_row : last_row + 1, first_column : last_column + 1]
+    last_row = min(first_row + TILE_SIDE, rows) - 1
+    last_column = min(first_column + TILE_SIDE, columns) - 1
+    tile = slice(first_row, last_row + 1), slice(first_column, last_column + 1)
+    largest = (got.read(*tile) - want.read(*tile)).abs().max().item()
     detail = (
         f"score {score:.3g} (limit {limit:g}) at "
         f"{_span('row', first_row, last_row)}, "
         f"{_span('column', first_column, last_column)}; largest error "
-        f"{tile.abs().max().item():.3g}, result RMS {result_rms.item():.3g}"
+        f"{largest:.3g}, result RMS {result_rms.item():.3g}"
     )
     return Grade(score <= limit, score, detail)
 
@@ -206,34 +268,32 @@ def grade(
     if want.shape != got.shape:
         detail = f"shape {tuple(got.shape)}, not {tuple(want.shape)}"
         return Grade(False, math.inf, detail)
-    want = want.to(torch.float64)
-    got = got.to(torch.float64)
     if want.numel() == 0:
         return Grade(True, 0.0, "no elements")
-    if scales is not None:
+    if scales is None:
+        want, got = _Rows(want), _Rows(got)
+    else:
         want_scales, got_scales, block_size = scales
-        want = want * repeat_per_block(
-            want_scales.to(torch.float64), want, block_size
-        )
-        got = got * repeat_per_block(
-            got_scales.to(torch.float64), got, block_size
-        )
-    as_rows = (-1, want.shape[-1]) if want.dim() else (1, 1)
-    want, got = want.reshape(as_rows), got.reshape(as_rows)
-    nonfinite = _first_nonfinite(want, got)
+        want = _Rows(want, want_scales, block_size)
+        got = _Rows(got, got_scales, block_size)
+    if not _must_be_exact(dtype):
+        squares = _squares(want, got)
+        if all(sums.isfinite().all() for sums in squares):
+            return _tile_grade(want, got, squares, limit)
+    wanted, given = want.read(), got.read()
+    nonfinite = _first_nonfinite(wanted, given)
     if nonfinite is not None:
         return Grade(False, math.inf, nonfinite)
     if _must_be_exact(dtype):
-        differing = int((want != got).sum())
+        differing = int((wanted != given).sum())
         detail = (
-            f"{differing} of {want.numel()} elements differ (must be exact)"
+            f"{differing} of {wanted.numel()} elements differ (must be exact)"
         )
         return Grade(differing == 0, math.inf if differing else 0.0, detail)
     # Matched infinities are equal: zeroed, they add no error.
-    finite = want.isfinite()
-    want = torch.where(finite, want, 0.0)
-    got = torch.where(finite, got, 0.0)
-    return _tile_grade(want, got - want, limit)
+    finite = wanted.isfinite()
+    want, got = (_Rows(v.where(finite, 0.0)) for v in (wanted, given))
+    return _tile_grade(want, got, _squares(want, got), limit)
 
 
 def _recorded_value(node: Node):
@@ -477,6 +537,8 @@ class KernelValues:
         before_writes: A copy, taken before the run, of each buffer or
             input the run wrote in place and that was put back since:
             ``values`` holds the tensor itself.
+        after_writes: Each of these buffers and inputs with a copy of what
+            the run left in it (``leave_writes``).
         outputs: The graph's outputs.
         grades: ``(kernel, result index, Grade)`` of every kernel result
             compared so far, in program order.  An outlier quantize's CSR
@@ -501,6 +563,7 @@ class KernelValues:
 
     values: Dict[Node, object]
     before_writes: Dict[Node, torch.Tensor]
+    after_writes: List[Tuple[torch.Tensor, torch.Tensor]]
     outputs: object
     grades: List[Tuple[str, int, Grade]] = field(default_factory=list)
     unchecked: List[Tuple[str, str]] = field(default_factory=list)
@@ -511,6 +574,13 @@ class KernelValues:
     )
     mx_scales: Dict[Node, Tuple[Node, int]] = field(default_factory=dict)
     block_tables: Dict[str, torch.Tensor] = field(default_factory=dict)
+
+    def leave_writes(self) -> None:
+        """Have the buffers and inputs hold what the run left in them, as if
+        nobody had put them back; the copies are dropped."""
+        for buffer, contents in self.after_writes:
+            buffer.copy_(contents)
+        self.after_writes.clear()
 
 
 def _as_stored(value):
@@ -590,7 +660,7 @@ def record_kernel_values(model: GraphModule, args) -> KernelValues:
     )
     before = {node: value.clone() for node, value in buffers.items()}
     values = {}
-    before_writes = {}
+    before_writes, after_writes = {}, []
     try:
         with torch.no_grad(), rounded_once_kernels():
             outputs = _Recorder(model, values).run(*args)
@@ -604,10 +674,15 @@ def record_kernel_values(model: GraphModule, args) -> KernelValues:
         # the compile goes on from the state it started with.
         for node, value in buffers.items():
             if not torch.equal(value, before[node]):
+                after_writes.append((value, value.clone()))
                 value.copy_(before[node])
                 before_writes[node] = before[node]
     return KernelValues(
-        values, before_writes, outputs, mx_scales=_mx_pairs(values)
+        values,
+        before_writes,
+        after_writes,
+        outputs,
+        mx_scales=_mx_pairs(values),
     )
 
 

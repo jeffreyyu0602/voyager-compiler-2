@@ -927,6 +927,9 @@ def compile_command(command, run_dir, args, extra=()):
             argv += ["--model_name_or_path", str(config)]
     argv += extra
     env = dict(os.environ, PYTHONHASHSEED=HASH_SEED)
+    # A thread that waits for the others sleeps: spinning, it takes the core of
+    # the one it waits for when the machine is busy.
+    env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
     if args.threads is not None:
         for var in (
             "OMP_NUM_THREADS",

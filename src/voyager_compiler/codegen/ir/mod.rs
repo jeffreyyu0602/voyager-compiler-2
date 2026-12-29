@@ -97,7 +97,8 @@ fn run_module<'py>(
     seen: Option<Bound<'py, PyAny>>,
     is_wide: bool,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    interpret::Interpreter::new(&module.0, &dtypes, is_wide, parameter, seen)?.run(inputs)
+    interpret::Interpreter::new(&module.0, module.0.body, &dtypes, is_wide, parameter, seen)?
+        .run(inputs)
 }
 
 /// The block tables that a kernel reads, and those it writes, by name.
@@ -120,6 +121,8 @@ fn run_kernel<'py>(
     parameter: Bound<'py, PyAny>,
     dtypes: interpret::Dtypes,
 ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let mut interpreter = interpret::Interpreter::new(&module.0, &dtypes, false, parameter, None)?;
+    let region = interpret::find_kernel(&module.0, kernel)?.regions[0];
+    let mut interpreter =
+        interpret::Interpreter::new(&module.0, region, &dtypes, false, parameter, None)?;
     interpreter.run_kernel(kernel, given, wanted)
 }

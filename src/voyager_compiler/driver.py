@@ -62,6 +62,10 @@ from voyager_compiler.timing import timed
 # default learning rate.
 OPTIMIZER = torch.optim.AdamW
 
+# The most CPU threads that run a compiled program: most of its ops compute one
+# tile.  On a busy machine many threads wait for the slowest at each of them.
+COMPILED_RUN_THREADS = 4
+
 _MATMUL = torch.ops.aten.matmul.default
 _ATTENTION = torch.ops.aten.scaled_dot_product_attention.default
 
@@ -112,10 +116,11 @@ def replay_decisions(args):
 
 
 @contextmanager
-def single_cpu_thread():
-    """Run the enclosed code on one CPU thread, then restore the old count."""
+def at_most_threads(count: int):
+    """Run the enclosed code on at most ``count`` CPU threads, then restore
+    the old count."""
     threads = torch.get_num_threads()
-    torch.set_num_threads(1)
+    torch.set_num_threads(min(count, threads))
     try:
         yield
     finally:
@@ -286,15 +291,27 @@ def preserved(tensors: Iterable[torch.Tensor]):
             tensor.copy_(contents)
 
 
-def compile_stages(program: Program, names, dirs, args) -> Dict[str, object]:
+def compile_stages(program: Program, names, dirs, args, written):
     """Compile the stages ``names`` of ``program`` in order, each into its
     directory of ``dirs`` (``Program.compile``), each replaying its kernels
     of ``--replay_decisions`` (``program_decisions``).  The decisions each
     stage's compile writes are gathered into one file in
-    ``--model_output_dir``, which ``--replay_decisions`` takes. Return the
-    backend results for reporting when requested."""
+    ``--model_output_dir``, which ``--replay_decisions`` takes.
+
+    Args:
+        program: The program, transformed.
+        names: The stages.
+        dirs: The directory of each stage.
+        args: The parsed command line.
+        written: Under ``--debug`` that of ``run_programs``, else None.
+
+    Returns:
+        ``(emitted, transformed)``: the backend results for reporting when
+        requested, and each stage's ``Results`` as transformed
+        (``_transformed_results``), or None if no kernel check ran.
+    """
     decisions = replay_decisions(args)
-    emitted = {}
+    emitted, transformed = {}, {}
     for name in names:
         replay = {}
         if decisions is not None:
@@ -332,6 +349,10 @@ def compile_stages(program: Program, names, dirs, args) -> Dict[str, object]:
             if getattr(args, "report", False):
                 emitted.update(result)
             del result
+        if "kernel_values" in program.graphs[name].meta:
+            transformed[name] = _transformed_results(
+                program, name, written[name]
+            )
     programs = []
     for name in names:
         with open(os.path.join(dirs[name], DECISIONS_FILE)) as f:
@@ -340,7 +361,26 @@ def compile_stages(program: Program, names, dirs, args) -> Dict[str, object]:
         os.path.join(args.model_output_dir, DECISIONS_FILE),
         [(recorded["name"], recorded["kernels"]) for recorded in programs],
     )
-    return emitted
+    return emitted, transformed or None
+
+
+def _transformed_results(program: Program, name: str, written) -> Results:
+    """The ``Results`` of stage ``name`` as transformed, from the run of that
+    graph that its kernel check has made.  Its buffers and inputs are left as
+    that run left them, for the stage behind it.
+
+    Args:
+        program: The program, whose stage is compiled.
+        name: The stage.
+        written: The states that it writes (``written_state``).
+    """
+    values = program.graphs[name].meta["kernel_values"]
+    values.leave_writes()
+    outputs = values.outputs
+    if name in (GRADIENT, UPDATE):
+        inputs = [value.clone() for value in program.stages[name].args]
+        outputs = _floats([*inputs, *outputs])
+    return Results(outputs, _states_left(program, written))
 
 
 def _state_ahead(program: Program, first) -> Dict[str, torch.Tensor]:
@@ -574,10 +614,10 @@ def compile_model(family: Family, quantizer) -> Compiled:
     ``quantizer`` rewrites each stage graph that it prepares first
     (``rewrite_for_quantizer``).  Under ``--debug`` each GEMM of a quantized
     program is compared with its prepared one (``PreparedGemms``), and the
-    converted stages run in run order, the reference, then as transformed and
-    as compiled, each run from the state that the model gives and under
-    ``rounded_once_kernels``.  The transform and the compile themselves run the
-    stock kernels.
+    converted stages run in run order, the reference, then as transformed, by
+    the kernel check of each, and as compiled, each run from the state that the
+    model gives and under ``rounded_once_kernels``.  The transform and the
+    compile themselves run the stock kernels.
     """
     args, config = family.args, family.config
     quantizer.set_pre_annotation_rewrite(
@@ -621,7 +661,7 @@ def compile_model(family: Family, quantizer) -> Compiled:
     if gemms is not None:
         with timed("debug: conversion check"):
             conversion = gemms.compare()
-    reference = transformed = gradings = None
+    reference = gradings = written = None
     if args.debug:
         written = written_state(program)
         gradings = {
@@ -638,18 +678,16 @@ def compile_model(family: Family, quantizer) -> Compiled:
         program.transform(**transform_options(args))
     # Taken after the transform, which may add state (a split cache's
     # residual).
-    state = program.state()
+    start = preserved(program.state().values())
     if args.debug:
         lost = lost_writes(written, program)
-        with (
-            timed("debug: transformed run"),
-            _from_the_start(program, ahead),
-            rounded_once_kernels(),
-        ):
-            transformed = run_programs(program, names, written)
+        # The kernel check runs each transformed stage, one after the other.
+        start = _from_the_start(program, ahead)
     dirs = output_dirs(args.model_output_dir, names, args.stage)
-    with preserved(state.values()):
-        emitted = compile_stages(program, names, dirs, args)
+    with start:
+        emitted, transformed = compile_stages(
+            program, names, dirs, args, written
+        )
     for name in names:
         program.graphs[name].graph.print_tabular()
     compiled = Compiled(
@@ -667,7 +705,7 @@ def compile_model(family: Family, quantizer) -> Compiled:
         with (
             timed("debug: compiled run"),
             _from_the_start(program, ahead),
-            single_cpu_thread(),
+            at_most_threads(COMPILED_RUN_THREADS),
             rounded_once_kernels(),
         ):
             compiled.lowered = run_programs(program, names, written)
@@ -680,11 +718,13 @@ def _run_training(program: Program, written, gradings=None):
     the floating-point inputs after the run, then what it returns.  The buffers
     a stage writes are put back.  ``written`` and ``gradings`` are those of
     ``run_programs``."""
-    copies = {}
+    # By input, what the stages so far have left in it.
+    left = {}
     results = {}
     for name in (GRADIENT, UPDATE):
         inputs = program.stages[name].args
-        args = [copies.setdefault(id(a), a.clone()) for a in inputs]
+        copies = {id(a): left.get(id(a), a).clone() for a in inputs}
+        args = [copies[id(a)] for a in inputs]
         if gradings is not None:
             gradings[name].note_starts(program.graphs[name])
         state = preserved(program.state(name).values())
@@ -692,10 +732,16 @@ def _run_training(program: Program, written, gradings=None):
             result = program.run(name, *args)
             result = [t.clone() for t in result or ()]
             states = _states_left(program, written[name])
-        # The masks and token ids are only read.
-        outputs = [t for t in [*args, *result] if t.is_floating_point()]
-        results[name] = Results(outputs, states)
+        left.update(copies)
+        results[name] = Results(_floats([*args, *result]), states)
     return results
+
+
+def _floats(values) -> list:
+    """The floating-point tensors among what a stage of a training step takes
+    and gives: the masks and token ids are only read."""
+    tensors = (v for v in values if isinstance(v, torch.Tensor))
+    return [tensor for tensor in tensors if tensor.is_floating_point()]
 
 
 def compile_training_step(family: Family, quantizer) -> Compiled:
@@ -711,9 +757,9 @@ def compile_training_step(family: Family, quantizer) -> Compiled:
     quantization specs the step trains through the fake-quants -- the
     backward too with ``--error``, else as ``--backward_override`` says.
     Under ``--debug`` the reference is the converted stages run in order,
-    and the check runs them again as transformed and as compiled.  A
-    dropout draws its mask per tile once compiled, so with dropout the
-    compiled program's results differ from the reference.
+    and they run again as transformed, by the kernel check of each, and as
+    compiled.  A dropout draws its mask per tile once compiled, so with dropout
+    the compiled program's results differ from the reference.
     """
     args = family.args
     program = _exported(family, quantizer, (TRAINING,))
@@ -722,7 +768,7 @@ def compile_training_step(family: Family, quantizer) -> Compiled:
     with timed("convert"):
         program.convert(optimizer=OPTIMIZER)
     names = (GRADIENT, UPDATE)
-    reference = gradings = None
+    reference = gradings = written = None
     if args.debug:
         written = written_state(program)
         # A training run's lists are each stage's floating inputs, then its
@@ -738,16 +784,14 @@ def compile_training_step(family: Family, quantizer) -> Compiled:
             reference = _run_training(program, written, gradings)
     with timed("transform"):
         program.transform(**transform_options(args))
-    transformed = None
-    if args.debug:
-        with timed("debug: transformed run"):
-            transformed = _run_training(program, written)
     dirs = output_dirs(args.model_output_dir, names, args.stage)
     # A compile that runs the stages (a tensor dump, a recorded step)
     # updates the model's own parameters and state: put them back.
     tensors = {id(t): t for name in names for t in program.stages[name].args}
-    with preserved(tensors.values()):
-        emitted = compile_stages(program, names, dirs, args)
+    with preserved([*tensors.values(), *program.state().values()]):
+        emitted, transformed = compile_stages(
+            program, names, dirs, args, written
+        )
     for name in names:
         program.graphs[name].graph.print_tabular()
     graphs = {name: program.graphs[name] for name in names}
@@ -756,6 +800,9 @@ def compile_training_step(family: Family, quantizer) -> Compiled:
     compiled.kernels = _kernel_checks(program, names)
     family.after_compile(compiled)
     if args.debug:
-        with timed("debug: compiled run"), single_cpu_thread():
+        with (
+            timed("debug: compiled run"),
+            at_most_threads(COMPILED_RUN_THREADS),
+        ):
             compiled.lowered = _run_training(program, written)
     return compiled
