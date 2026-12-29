@@ -75,6 +75,7 @@ from voyager_compiler.codegen.transform.rewrites import (
     replace_conv2d_with_im2col,
     replace_unrun_convs,
     specialize_symbolic_sizes,
+    write_out_attentions,
     write_out_small_attentions,
 )
 from voyager_compiler.codegen.transform.scalarize import (
@@ -152,5 +153,6 @@ __all__ = [
     "split_token_blocked_caches",
     "store_prompt_chunks",
     "values_alone",
+    "write_out_attentions",
     "write_out_small_attentions",
 ]

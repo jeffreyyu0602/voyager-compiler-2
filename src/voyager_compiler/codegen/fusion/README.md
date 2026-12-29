@@ -58,6 +58,9 @@ Example: `silu(x @ w) * u`, `x [1, 256, 512]`, `w [512, 1024]`, `u [1, 256, 1024
   so with some numbers only blocks remain in which the unit waits. Examples on Voyager, 64 x 64:
   - **GEMM:** a block shorter than the side waits for the next weights, and the sums of more than 1,024 rows do not
     fit. 3,093 = 3 x 1,031 rows get 3,136; 1,500 = 2 x 750 stay.
+  - **A GEMM whose rows a softmax reads** can share a kernel with it if whole rows fit on chip, so its blocks have
+    few. 4,336 = 16 x 271 rows of 4,336 numbers get 4,352 = 64 x 68. The columns it is padded by get minus infinity
+    from a mask that is added: a kernel cannot pad what it computes.
   - **Norm, softmax:** the row is needed whole, so a tile cuts only the rows, and a step with few of them waits for
     the CPU. 281 rows of 2,048 numbers in bf16 get 282, 3 x 94. On Trainium 3,482 = 2 x 1,741 rows of 3,072 do not
     all fit, and get 3,584 = 28 x 128, as in the GEMMs beside them.

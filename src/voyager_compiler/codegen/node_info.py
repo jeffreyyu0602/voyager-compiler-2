@@ -471,6 +471,31 @@ def is_elementwise_node(node: Node) -> bool:
     return is_elementwise_op(node) or is_float_cast(node)
 
 
+def ops_to_softmax(gemm: Node) -> list:
+    """The ops from what reads ``gemm``'s result on to a softmax of its rows,
+    that one too, each of which computes a row from the same row of its
+    operands; an empty list if there is no such softmax."""
+    ops, op = [], gemm
+    while len(op.users) == 1:
+        (op,) = op.users
+        ops.append(op)
+        last = len(gemm.shape) - 1
+        if op.target is torch.ops.aten.softmax.int:
+            return ops if op.args[1] % (last + 1) == last else []
+        cuts_columns = (
+            op.target is torch.ops.aten.slice.Tensor
+            and op.args[1] % (last + 1) == last
+        )
+        keeps_rows = (
+            is_elementwise_node(op)
+            and op.shape[:-1] == gemm.shape[:-1]
+            and all(n.value.is_floating_point() for n in op.all_input_nodes)
+        )
+        if not cuts_columns and not keeps_rows:
+            return []
+    return []
+
+
 def kernel_inputs(node: Node) -> list:
     """The values kernel ``node`` takes, one per input it reads, in order: a
     group's ``call_module`` one per argument, as its submodule's placeholders

@@ -18,6 +18,7 @@ from voyager_compiler.codegen.node_info import (
     divisors,
     dtype_byte_size,
     largest_block,
+    ops_to_softmax,
     whole_row_dims,
 )
 from voyager_compiler.export_utils import OPTIONAL_OPS
@@ -153,7 +154,8 @@ def _takes_rows(op, rows, config):
     unit for as long as the CPU takes to send a step.
 
     - A GEMM's block has as many rows as the array waits for the next weights,
-      and as the input buffer and the accumulation buffer have entries.
+      and as the input buffer and the accumulation buffer have entries.  If a
+      softmax reads its rows, whole ones also have to fit on chip.
     - An attention's has scores enough (``_takes_tokens``).
     - A norm or a softmax takes whole rows, which the DMA loads and stores.
     """
@@ -165,6 +167,10 @@ def _takes_rows(op, rows, config):
     if is_gemm_op(op):
         sizes, least = (rows,), side
         most = min(config.input_buffer_size, config.accum_buffer_size)
+        if ops_to_softmax(op):
+            row_bytes = op.shape[-1] * dtype_byte_size(op.value.dtype)
+            # What the product reads, its rows and those of the softmax.
+            most = min(most, config.scratchpad_size // 3 // row_bytes)
     else:
         whole = whole_row_dims(op)
         value = op.args[0]

@@ -11,6 +11,7 @@ from fusion_record import (
     refusals,
 )
 from helpers import (
+    BF16,
     SMALL_SCRATCHPAD_BYTES,
     STAGE,
     Layer,
@@ -61,6 +62,33 @@ def test_a_producer_of_two_gemms_is_stored_by_the_first_one(tmp_path):
     run = compile_model(model, (bf16(64, 64),), tmp_path, "BF16", priced=False)
     assert run.ops == [["mul", "linears_0"], ["linears_1"]]
     assert_pattern(run, merged=None)
+
+
+@pytest.mark.parametrize(
+    "tokens, between", [(271, None), (271, "mask"), (300, "view")]
+)
+def test_a_softmax_joins_the_product_whose_rows_it_reads(
+    tokens, between, tmp_path
+):
+    """Few whole rows of the product fit on chip, and 271 is a prime: it gets
+    more rows, and columns that a mask hides from the softmax, the model's own
+    if it adds one. 300 rows have blocks, and get columns only."""
+
+    def f(x, mask):
+        scores = x @ x.transpose(-1, -2) * 0.125
+        if between == "mask":
+            scores = scores + mask
+        elif between == "view":
+            scores = scores.reshape(1, 2, tokens, tokens)
+        return scores.softmax(-1)
+
+    lowest = torch.finfo(BF16).min
+    mask = torch.full((tokens, tokens), lowest, dtype=BF16).triu(1)
+    config = accelerator("BF16", scratchpad_size=1 << 18)
+    inputs = bf16(2, tokens, 64), mask
+    run = compile_model(f, inputs, tmp_path, "BF16", config)
+    ((product, *_, softmax),) = run.ops
+    assert "matmul" in product and "softmax" in softmax
 
 
 def test_a_small_producer_is_computed_in_each_kernel_that_reads_it(tmp_path):

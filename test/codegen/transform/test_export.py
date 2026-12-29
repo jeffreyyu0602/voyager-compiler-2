@@ -351,3 +351,31 @@ def test_a_conv_over_tokens_runs_on_a_unit(tmp_path, kind, scheme):
     if kind == "causal, by channel":
         # Its padding is no copy of the tokens.
         assert not host_copies(run)
+
+
+@pytest.mark.parametrize("form", ["plain", "causal", "masked", "grouped"])
+def test_a_scheme_of_matmuls_quantizes_a_fused_attention(tmp_path, form):
+    """It is written as its products and the softmax ahead of the quantizer: the
+    query, the key, the value and the probabilities have a scale each. The
+    numerics checks start behind that, so this compares with the model."""
+
+    def attend(query, key, value, mask=None):
+        return F.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            mask,
+            is_causal=form == "causal",
+            enable_gqa=form == "grouped",
+        )
+
+    key_heads = 2 if form == "grouped" else 4
+    inputs = [bf16(1, count, TOKENS, 128) for count in (4, *[key_heads] * 2)]
+    if form == "masked":
+        later = torch.full((TOKENS, TOKENS), -torch.inf, dtype=BF16)
+        inputs.append(later.triu(1)[None, None])
+    run = compile_model(attend, tuple(inputs), tmp_path, "FP8")
+    assert len(run.lines("voyager.matmul")) == 2
+    assert len(run.lines("quantized_ops.quantize")) == 4
+    want, got = attend(*inputs).float(), run.graph_module(*inputs).float()
+    assert (got - want).norm() < 0.2 * want.norm()

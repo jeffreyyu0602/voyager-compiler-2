@@ -84,6 +84,7 @@ __all__ = [
     "write_out_small_attentions",
     "reshape_vector_activations",
     "read_expands_unexpanded",
+    "write_out_attentions",
 ]
 
 
@@ -2210,6 +2211,69 @@ def _products_of_attention(model: GraphModule, node: Node) -> Node:
         aten.sum.dim_IntList, insert(aten.mul.Tensor, shares, value), [-2]
     )
     return insert(aten.reshape.default, result, list(node.shape))
+
+
+def write_out_attentions(model: GraphModule, takes_attention) -> None:
+    """Write each ``scaled_dot_product_attention`` as its two matmuls and the
+    softmax between them, so that a quantizer whose scheme has no fused
+    attention gives the products the scheme of any matmul.  A causal or a bool
+    mask becomes an additive one (``normalize_attention_operands``).
+
+    Args:
+        model: The graph, rewritten in place, before it is annotated.
+        takes_attention: The target's ``Backend.takes_attention``.  One that
+            the array does not take stays, for ``write_out_small_attentions``.
+    """
+    graph, aten = model.graph, torch.ops.aten
+    attentions = graph.find_nodes(op="call_function", target=_SDPA)
+    if not attentions:
+        return
+    inputs = graph.find_nodes(op="placeholder")
+    ShapeProp(model).propagate(*(fake_like(n.meta["val"]) for n in inputs))
+    normalize_attention_operands(model)
+
+    for node in attentions:
+        sizes = [size for n in node.args[:2] for size in n.shape]
+        # The number of tokens can be a symbol still.
+        is_known = all(isinstance(size, int) for size in sizes)
+        if is_known and not takes_attention(node):
+            continue
+
+        def call(target, *args, **kwargs):
+            with graph.inserting_before(node):
+                called = graph.call_function(target, args, kwargs)
+            propagate_shape(called, model)
+            called.meta["nn_module_stack"] = node.meta.get("nn_module_stack")
+            called.meta["val"] = called.value
+            return called
+
+        query, key, value = node.args[:3]
+        mask = get_arg_value(node, 3, "attn_mask")
+        if get_arg_value(node, 5, "is_causal", False):
+            sizes = [call(aten.sym_size.int, n, -2) for n in (query, key)]
+            dtype = node.value.dtype
+            lowest = torch.finfo(dtype).min
+            hidden = call(aten.full.default, sizes, lowest, dtype=dtype)
+            mask = call(aten.triu.default, hidden, 1)
+        if get_arg_value(node, 7, "enable_gqa", False):
+            repeats = query.shape[-3] // key.shape[-3]
+            key, value = (
+                call(aten.repeat_interleave.self_int, n, repeats, -3)
+                for n in (key, value)
+            )
+        scale = get_arg_value(node, 6, "scale")
+        if scale is None:
+            scale = query.shape[-1] ** -0.5
+        turned = call(aten.transpose.int, key, -1, -2)
+        product = call(aten.matmul.default, query, turned)
+        scores = call(aten.mul.Scalar, product, scale)
+        if mask is not None:
+            scores = call(aten.add.Tensor, scores, mask)
+        shares = call(aten.softmax.int, scores, -1)
+        node.replace_all_uses_with(call(aten.matmul.default, shares, value))
+        graph.erase_node(node)
+    graph.lint()
+    model.recompile()
 
 
 def _matrix_shape(node: Node, position: int, shape) -> Optional[List[int]]:

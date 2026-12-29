@@ -53,8 +53,11 @@ A quantizer decides which operands get which spec. `get_default_quantizer`
 builds one from spec strings for activations, weights, biases and errors
 (gradients); it annotates conv2d, linear, matmul and attention, and under
 microscaling it sets each operand's blocks along its GEMM's contraction
-axis. The quantizer (`quantizer/xnnpack_quantizer.py`) can also select
-nodes by module type, module name, or module name and call order.
+axis. PyTorch's fused attention has a scheme under microscaling only; under
+any other, the driver first writes it as its two matmuls and the softmax,
+which get theirs, unless it is too small for the array. The quantizer
+(`quantizer/xnnpack_quantizer.py`) can also select nodes by module type,
+module name, or module name and call order.
 
 `prepare_pt2e` exports the model if needed and inserts a fake-quant module
 on each annotated edge; readers of one tensor with equal specs share one.

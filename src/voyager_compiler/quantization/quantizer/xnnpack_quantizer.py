@@ -256,6 +256,11 @@ class XNNPACKQuantizer(Quantizer):
         self.object_type_config[object_type] = quantization_config
         return self
 
+    def quantizes(self, object_type: Union[Callable, str]) -> bool:
+        """Whether a scheme is set for the inputs of every ``object_type``."""
+        config = self.object_type_config.get(object_type)
+        return config is not None and config.input_activation is not None
+
     def set_module_type(
         self, module_type: Callable, quantization_config: QuantizationConfig
     ):

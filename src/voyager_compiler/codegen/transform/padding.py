@@ -22,6 +22,7 @@ from voyager_compiler.codegen.node_info import (
     is_grouped_conv,
     is_view,
     operand_kwargs,
+    ops_to_softmax,
     whole_row_dims,
     written_back,
     written_buffer,
@@ -205,6 +206,15 @@ def _find_cancelling_slice(node, pad, pad_value):
     filling with ``pad_value`` exactly undoes: same dim and amounts, and
     every element the slice dropped holds ``pad_value``
     (``DROPPED_VALUE``).  ``(None, [], [])`` when there is none."""
+    cancel, chain, dims = _find_slice_behind_pad(node, pad)
+    if cancel is None or cancel.meta[DROPPED_VALUE] != pad_value:
+        return None, [], []
+    return cancel, chain, dims
+
+
+def _find_slice_behind_pad(node, pad):
+    """``_find_cancelling_slice`` of whatever value the slice dropped, if it is
+    known."""
     dim = _padded_dim(pad)
     if dim is None:
         return None, [], []
@@ -216,7 +226,7 @@ def _find_cancelling_slice(node, pad, pad_value):
         return None, [], []
     if curr.target is not torch.ops.aten.slice.Tensor:
         return None, [], []
-    if DROPPED_VALUE not in curr.meta or curr.meta[DROPPED_VALUE] != pad_value:
+    if curr.meta.get(DROPPED_VALUE) is None:
         return None, [], []
     if not slicing_and_padding_cancel_out(
         curr.args[0].value.shape, *curr.args[1:], pad
@@ -866,6 +876,7 @@ def _pad_rows(model, node, side, takes_rows, fold_cache):
         )
         return
     logger.info(f"Padding GEMM {node} with {row_pad} rows")
+    to_softmax = ops_to_softmax(node)
     # Another GEMM that reads the same quantized input may have padded it.
     if input.shape[-2] == rows:
         # An MX input has scales for each row.
@@ -876,10 +887,30 @@ def _pad_rows(model, node, side, takes_rows, fold_cache):
     dropped = 0 if get_arg_value(node, 2, "bias") is None else None
     # A crop of the channels stays right behind the GEMM.
     output, reader = node, next(iter(node.users), None)
-    if len(node.users) == 1 and DROPPED_VALUE in reader.meta:
+    if to_softmax:
+        _widen_rows(model, node, to_softmax, rows, row_pad)
+        output, dropped = to_softmax[-1], None
+    elif len(node.users) == 1 and DROPPED_VALUE in reader.meta:
         propagate_shape(reader)
         output = reader
     slice_output(model, output, (len(node.shape) - 2, 0, rows), dropped)
+
+
+def _widen_rows(model, gemm, ops, rows, pad):
+    """Have ``ops``, those from ``gemm`` to a softmax (``ops_to_softmax``),
+    compute on its ``pad`` new rows too.  Another operand with ``rows`` rows,
+    such as a mask, gets as many of zeros."""
+    widened = {gemm}
+    for op in ops:
+        for operand in op.all_input_nodes:
+            shape = operand.shape
+            if operand in widened or len(shape) < 2 or shape[-2] != rows:
+                continue
+            longer = _end_padding(len(shape), {len(shape) - 2: pad})
+            longer = insert_pad(model, operand, longer, 0)
+            op.replace_input_with(operand, longer)
+        propagate_shape(op)
+        widened.add(op)
 
 
 def _pad_pool_channels(model, node, vector_lanes, fold_cache):
@@ -1197,6 +1228,52 @@ def _operand_keeping_fill(model, op, fill):
     return data if adds and math.isinf(fill) else None
 
 
+def _mask_instead_of_pad(model, reader, input, pad):
+    """``input``, which op ``reader`` takes to a softmax, with ``pad`` elements
+    more in each row that count for nothing: those that a slice above cut off,
+    under a mask.  A kernel that computes ``input`` can go on with the softmax
+    then, as it cannot pad what it computes.
+
+    Returns:
+        The wider ``input``: the sum of it and a mask (``_key_pad_mask``), or,
+        if it adds a mask already, that sum with the mask padded.  None if no
+        slice cut off as many elements, all of one finite value.
+    """
+    add, size = torch.ops.aten.add.Tensor, input.shape[-1]
+    if (wide := _without_slice(input, pad)) is not None:
+        mask = _key_pad_mask(model, reader, size, pad)
+        with model.graph.inserting_before(reader):
+            masked = model.graph.call_function(add, (wide, mask))
+        propagate_shape(masked)
+        return masked
+    if input.target is not add or len(input.users) != 1:
+        return None
+    for place, other in ((0, 1), (1, 0)):
+        mask = input.args[other]
+        if not isinstance(mask, Node) or mask.shape[-1:] != (size,):
+            continue
+        if (wide := _without_slice(input.args[place], pad)) is not None:
+            input.update_arg(place, wide)
+            hides = insert_pad(model, mask, [0, pad], float("-inf"))
+            input.update_arg(other, hides)
+            propagate_shape(input)
+            return input
+    return None
+
+
+def _without_slice(value, pad):
+    """``value`` with the last ``pad`` elements of each row that a slice above
+    cut off, all of one finite value; None if there is no such slice.  If views
+    lie between, ``value`` itself is widened."""
+    cancel, chain, dims = _find_slice_behind_pad(value, [0, pad])
+    if cancel is None or not math.isfinite(cancel.meta[DROPPED_VALUE]):
+        return None
+    if not chain:
+        return cancel.args[0]
+    _drop_slice_through_chain(cancel, chain, dims)
+    return value
+
+
 def pad_softmax_lanes(model, node, vector_lanes):
     """Pad the last dim of softmax or log-softmax ``node``'s input to whole
     ``vector_lanes`` with ``-inf`` and slice its result back: the hardware
@@ -1230,7 +1307,9 @@ def pad_softmax_lanes(model, node, vector_lanes):
         crossed.insert(0, input)
         reader, input = input, data
 
-    new_input = insert_pad(model, input, [0, pad_k], fill)
+    new_input = _mask_instead_of_pad(model, reader, input, pad_k)
+    if new_input is None:
+        new_input = insert_pad(model, input, [0, pad_k], fill)
     reader.replace_input_with(input, new_input)
     for op in [*crossed, node]:
         propagate_shape(op)

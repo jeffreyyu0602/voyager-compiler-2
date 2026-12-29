@@ -30,6 +30,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 |---|---|---|
 | `a_region_under_autocast_has_the_gradients_of_the_model` | edge case | the region is traced again, which must cut no gradient; `--debug` compares with the exported graph, which would lack it too |
 | `an_attention_under_autocast_stays_whole` | rule | an op that a backend wants whole is not taken apart by the second trace |
+| `a_scheme_of_matmuls_quantizes_a_fused_attention` | rule | a scheme by tensor has none for the fused op, which would stay in bf16 on the vector unit |
 | `what_values_decide_is_settled_by_the_example` | rule | a program has fixed shapes: a mask by values picks as many rows as in the example, which a warning says; a step that picks a row stays an input |
 | `a_step_of_convs_has_the_gradients_of_the_model` | rule | a conv's gradients are convs and GEMMs, and none is made of the image |
 | `a_step_of_a_conv_of_groups_is_quantized` | edge case | a quantize that moves ahead of views takes its computed scale along |
@@ -171,6 +172,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `two_readers_of_a_value_share_a_kernel` | rule | also through a view (2.1, 2.2) |
 | `a_permute_between_two_kernels_does_not_part_them` | rule | one of them reads the value in another order (2.2, 7.5) |
 | `a_producer_of_two_gemms_is_stored_by_the_first_one` | rule | what others read too is stored by the kernel that computes it (2.1) |
+| `a_softmax_joins_the_product_whose_rows_it_reads` | rule | else all its rows go through DRAM; needs rows and columns of padding (0.4) |
 | `a_small_producer_is_computed_in_each_kernel_that_reads_it` | rule | a cheap op is computed again in each reader (2.8) |
 | `a_copy_behind_a_move_computes_what_its_reader_needs` | rule | of 1,024 rows the 32 that are read (2.9) |
 | `chained_gemms_are_two_kernels` | rule | one matrix op a kernel (2.14) |

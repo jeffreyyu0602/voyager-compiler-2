@@ -300,10 +300,12 @@ def test_a_gemm_reads_a_sparse_input_without_outliers(tmp_path):
 
 
 def test_an_attention_computes_whole_vectors(tmp_path):
-    """Its passes on one value a query, for 5 queries, and on heads of 48."""
+    """Its passes on one value a query, for 5 queries, and on heads of 48. It is
+    not quantized, so the vector unit of a build for FP8 takes it."""
     attend = F.scaled_dot_product_attention
     operands = bf16(1, 2, 5, 48), bf16(1, 2, 512, 48), bf16(1, 2, 512, 48)
-    run = compile_model(attend, operands, tmp_path, "FP8")
+    config = accelerator("FP8")
+    run = compile_model(attend, operands, tmp_path, None, config)
     (kernel,) = run.kernels
     tiles = kernel["tile_sizes"]
     assert (tiles["l"], tiles["out"]) == ([64, 1], [5, 64])

@@ -29,7 +29,10 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils._pytree import tree_flatten, tree_map
 
 from voyager_compiler.cli_args import TRAINIUM_TARGETS, model_dtype
-from voyager_compiler.codegen import replace_conv2d_with_im2col
+from voyager_compiler.codegen import (
+    replace_conv2d_with_im2col,
+    write_out_attentions,
+)
 from voyager_compiler.codegen.bufferize import (
     OutputGrading,
     output_grading,
@@ -56,6 +59,9 @@ from voyager_compiler.timing import timed
 # The optimizer a training step's update program is compiled with, at its
 # default learning rate.
 OPTIMIZER = torch.optim.AdamW
+
+_MATMUL = torch.ops.aten.matmul.default
+_ATTENTION = torch.ops.aten.scaled_dot_product_attention.default
 
 
 def accelerator_config(args):
@@ -427,27 +433,48 @@ def lost_writes(before, program: Program) -> Dict[str, list]:
     return lost
 
 
+def rewrite_for_quantizer(
+    model: GraphModule, quantizer, config, im2col: bool
+) -> None:
+    """Write ops of ``model`` as those that ``quantizer`` has a scheme for, or
+    that the array takes.
+
+    Args:
+        model: The graph, rewritten in place, before it is annotated.
+        quantizer: The quantizer.  With a scheme for matmuls but none for a
+            fused attention, as any but a block-scaled one, each attention that
+            the array takes becomes matmuls (``write_out_attentions``).
+        config: The ``AcceleratorConfig``.
+        im2col: Whether each conv with fewer input channels than the array has
+            rows becomes a GEMM (``replace_conv2d_with_im2col``).
+    """
+    if im2col:
+        replace_conv2d_with_im2col(model, config.pe_array_size)
+    if quantizer.quantizes(_MATMUL) and not quantizer.quantizes(_ATTENTION):
+        write_out_attentions(model, config.backend().takes_attention)
+
+
 def compile_model(family: Family, quantizer) -> Compiled:
     """Quantize, calibrate and convert the family's program, then
     transform and compile its stages as one connected program, or compile
     its training step.
 
-    Under ``--conv2d_im2col`` every stage graph has its convs with fewer
-    input channels than the PE array has rows rewritten into im2col and a
-    GEMM (``replace_conv2d_with_im2col``) before it is quantized: ``quantizer``
-    runs the rewrite on each graph it prepares.  Under ``--debug`` the
-    converted stages run in run order, the reference, then as transformed
-    and as compiled, each run from the state the stages hold before it and
-    under ``rounded_once_kernels``; the transform and the compile themselves
-    run the stock kernels.
+    ``quantizer`` rewrites each stage graph that it prepares first
+    (``rewrite_for_quantizer``).  Under ``--debug`` the converted stages run in
+    run order, the reference, then as transformed and as compiled, each run
+    from the state the stages hold before it and under
+    ``rounded_once_kernels``.  The transform and the compile themselves run the
+    stock kernels.
     """
     args, config = family.args, family.config
-    if args.conv2d_im2col:
-        quantizer.set_pre_annotation_rewrite(
-            partial(
-                replace_conv2d_with_im2col, pe_array_size=config.pe_array_size
-            )
+    quantizer.set_pre_annotation_rewrite(
+        partial(
+            rewrite_for_quantizer,
+            quantizer=quantizer,
+            config=config,
+            im2col=args.conv2d_im2col,
         )
+    )
     names = family.selected(args.stage)
     if names == (TRAINING,):
         return compile_training_step(family, quantizer)

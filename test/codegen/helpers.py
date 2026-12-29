@@ -36,6 +36,7 @@ from voyager_compiler.codegen.fusion.handover import FUSED
 from voyager_compiler.codegen.transform.rewrites import (
     replace_conv2d_with_im2col,
 )
+from voyager_compiler.driver import rewrite_for_quantizer
 from voyager_compiler.hardware_config import (
     DEFAULT_DRAM_ACCESS_LATENCY_NS,
     DEFAULT_DRAM_BANDWIDTH_GBS,
@@ -258,13 +259,16 @@ def lower(
     quantizer = quantizer_for(scheme, config, residual, unquantized)
 
     def rewrite(graph, _):
-        replace_conv2d_with_im2col(graph, config.pe_array_size)
+        if quantizer is not None:
+            rewrite_for_quantizer(graph, quantizer, config, im2col)
+        elif im2col:
+            replace_conv2d_with_im2col(graph, config.pe_array_size)
 
     program = Program(
         model,
         quantizer,
         {STAGE: Stage(model, inputs)},
-        rewrite=rewrite if im2col else None,
+        rewrite=rewrite,
         config=config,
     )
     with torch.no_grad():
