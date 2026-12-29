@@ -82,7 +82,8 @@ with FP8 (E4M3) for a 16×16 PE array:
 
 ```bash
 python scripts/compile_model.py resnet18 \
-    --activation fp8_e4m3 --weight fp8_e4m3 --matrix_input_dtype fp8_e4m3 \
+    --activation fp8_e4m3_ieee --weight fp8_e4m3_ieee \
+    --matrix_input_dtype fp8_e4m3_ieee \
     --pe_array_size 16,16 \
     --scratchpad_size 2097152 --scratchpad_banks 16 --scratchpad_word_bytes 16 \
     --model_output_dir out/resnet18 --debug
@@ -201,11 +202,11 @@ change:
 
 | Scheme | Flags |
 |---|---|
-| FP8 E4M3 | `--activation fp8_e4m3 --weight fp8_e4m3 --matrix_input_dtype fp8_e4m3` |
+| FP8 E4M3 | `--activation fp8_e4m3_ieee --weight fp8_e4m3_ieee --matrix_input_dtype fp8_e4m3_ieee` |
 | Posit8 | `--activation posit8_1 --weight posit8_1 --matrix_input_dtype posit8_1` |
 | INT8 | `--activation int8,qs=per_tensor_symmetric --weight int8,qs=per_tensor_symmetric --accumulation_dtype int24 --calibration_steps 3 --matrix_input_dtype int8` |
 | MXINT8 | `--activation int8,qs=microscaling,bs=16,pot=1 --weight int8,qs=microscaling,bs=16,pot=1 --matrix_input_dtype int8` |
-| MXNF4 | `--activation lut4_to_int6,qs=microscaling,bs=64,scale=fp8_e5m3 --weight lut4_to_int6,qs=microscaling,bs=64,scale=fp8_e5m3 --residual fp8_e4m3 --quantize_fc --conv2d_im2col --matrix_input_dtype lut4_to_int6` |
+| MXNF4 | `--activation lut4_to_int6,qs=microscaling,bs=64,scale=fp8_e5m3 --weight lut4_to_int6,qs=microscaling,bs=64,scale=fp8_e5m3 --residual fp8_e4m3_ieee --quantize_fc --conv2d_im2col --matrix_input_dtype lut4_to_int6` |
 | BF16 | `--matrix_input_dtype bfloat16` |
 
 `--vector_unit_dtype` (`bfloat16` by default; `float16`, `float32`) is the
@@ -384,8 +385,9 @@ scratchpad, and DRAM. On the command line the same fields are flags:
 `python scripts/compile_model.py --help`). `pe_latency` is the cycles a sum
 takes from one row of the array to the next: 2 for integer PEs, 3 for
 `fp8_e4m3` and posit8.
-The tile search needs `scratchpad_size` and `scratchpad_banks`. Every
-scratchpad buffer the sweep moves is double-buffered: it takes two slots.
+The tile search needs `scratchpad_size` and `scratchpad_banks`. A scratchpad
+buffer that the sweep moves has two slots where they fit, so that one is copied
+while the other is in use.
 
 ## The `voyager` IR
 
@@ -502,8 +504,8 @@ python test/models/rounding_check.py <run> gpt-oss-20b/FP8/64x64
 ```
 
 It takes from half a minute (vit) to a few minutes (gpt-oss), a training step
-half an hour. Step 1 takes 4 minutes, step 3 two hours on 128 cores, step 4 a
-few seconds.
+half an hour. Step 1 takes about half an hour, or a few minutes with its files
+side by side, step 3 two hours on 128 cores, step 4 a few seconds.
 
 ## Regression testing and model tests
 

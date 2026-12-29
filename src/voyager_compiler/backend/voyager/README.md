@@ -177,6 +177,7 @@ backend/voyager/
 ├── grouped_gemms.py    # Rewrite the GEMMs of experts as a batch of blocks
 ├── layout.py           # Write each GEMM, conv and pool as an op of a unit, in its order
 ├── ops.py              # Its own ops
+├── padding.py          # Pad rows, images and queries to what the array takes
 ├── single_ops.py       # Which unit runs an op as it stands
 ├── mod.rs              # What Python calls
 ├── hardware.rs         # What the build can do: capacities, dtypes, rates
@@ -204,6 +205,7 @@ backend/voyager/
 │   ├── waits.rs        # How many waits a pass gets
 │   └── attention.rs    # Price flash attention
 ├── fusion.rs           # What it decides about the kernels that fusion makes
+├── host.rs             # What the CPU computes, and how long it takes
 ├── dialect.rs          # Its own ops, and which unit runs each
 ├── buffers.rs          # The units and the array's loops of a nest
 ├── attention.rs        # The loop nest of flash attention
@@ -354,15 +356,15 @@ They are handled in this order:
    integer of known range, such as the position of a decode step.
 3. **Run on the host,** in no kernel.
 
-- Each rewrite does PyTorch's own arithmetic in the same order, with three
-  exceptions. A power above 3 multiplies step by step, so it rounds more often.
-  A clamp with one bound gets the largest finite number on the open side, so an
-  infinity there becomes that number.
-  `maximum` is `a + relu(b - a)`, which rounds `b` away beside a much larger `a`
-  and gives NaN for `a = -inf`. A `relu`'s backward, `where(y <= 0, 0, g)`, is
-  `g` times a mask of 0 and 1: `1 - relu(1 - c * relu(y))`, with a `c` that
-  brings every positive number to 1 or more. It gives NaN for an infinite `g`
-  that the mask drops.
+- Each rewrite does PyTorch's own arithmetic in the same order, but for these:
+  - A power above 3 multiplies step by step, so it rounds more often.
+  - A clamp with one bound gets the largest finite number on the open side, so an
+    infinity there becomes that number.
+  - `maximum` is `a + relu(b - a)`, which rounds `b` away beside a much larger `a`
+    and gives NaN for `a = -inf`.
+  - A `relu`'s backward, `where(y <= 0, 0, g)`, is `g` times a mask of 0 and 1:
+    `1 - relu(1 - c * relu(y))`, with a `c` that brings every positive number to
+    1 or more. It gives NaN for an infinite `g` that the mask drops.
 - A `where(mask, x, y)` is `x * m + y * (1 - m)` with an `m` of 0 and 1; beside an
   infinite number `x` is only added to it. An infinite element that the mask drops
   gives NaN, as one does in the sums of a `cumsum` ahead of it.

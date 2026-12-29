@@ -282,7 +282,7 @@ compiler on the same kernels.
 | Module | Does |
 |---|---|
 | [mod.rs](mod.rs) | `fuse`: runs the steps |
-| [groups.rs](groups.rs), [writes.rs](writes.rs) | which kernel holds which op, and what must run ahead of what |
+| [groups.rs](groups.rs), [writes.rs](writes.rs), [check.rs](check.rs) | which kernel holds which op, what must run ahead of what, and what may be one kernel |
 | [take.rs](take.rs) | moves for loads and stores |
 | [merges.rs](merges.rs), [greedy.rs](greedy.rs) | the options, and which wins |
 | [exact.rs](exact.rs), [ways.rs](ways.rs), [cover.rs](cover.rs) | the solver: its list and its choice |
@@ -292,8 +292,8 @@ compiler on the same kernels.
 | [stack.rs](stack.rs), [earlier.rs](earlier.rs) | stacked linears, and weights that an earlier program stored |
 | [commit.rs](commit.rs), [names.rs](names.rs), [placed.rs](placed.rs) | the kernels in the program |
 | [replay.rs](replay.rs) | the kernels that a record names |
-| [report.rs](report.rs), [plan_table.rs](plan_table.rs), [history.rs](history.rs) | the reports |
-| [handover.py](handover.py), [replay.py](replay.py) | what Python does around it |
+| [report.rs](report.rs), [report_text.rs](report_text.rs), [plan_table.rs](plan_table.rs), [history.rs](history.rs) | the reports |
+| [handover.py](handover.py), [replay.py](replay.py), [python.rs](python.rs) | what Python does around it, and what it holds of the result |
 
 The tests are in [test/codegen](../../../../test/codegen/README.md). After a change, also run `random_programs.py` there:
 it compiles random small programs and reports the ones that fail.

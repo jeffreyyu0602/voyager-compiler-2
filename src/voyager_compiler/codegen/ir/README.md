@@ -60,7 +60,7 @@ There are only **operations** and **regions**.
 An op of PyTorch or of a model's library that is not on this list is added when a
 graph holds it. No unit has such an op, so the CPU runs it; a warning names it.
 
-**ATen: 229 ops**, core ATen and the ones `transform()` keeps whole
+**ATen: 227 ops**, core ATen and the ones `transform()` keeps whole
 (`aten_classifier.py`; listed at the end). The schema is read from PyTorch.
 
 **`quantized_ops`**, what PyTorch has no op for: `linear_mx`, `matmul_mx`,
@@ -304,7 +304,7 @@ sub.Scalar  sub.Tensor  tan  tanh  trunc  where.Scalar  where.ScalarOther
 where.ScalarSelf  where.self
 ```
 
-**Other math** (67)
+**Other math** (66)
 
 ```
 _adaptive_avg_pool2d  _adaptive_avg_pool2d_backward  _adaptive_avg_pool3d

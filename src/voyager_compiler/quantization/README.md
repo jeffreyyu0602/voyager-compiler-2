@@ -49,15 +49,16 @@ point per block).
 
 ### Prepare and calibrate
 
-A quantizer decides which operands get which spec. `get_default_quantizer`
-builds one from spec strings for activations, weights, biases and errors
-(gradients); it annotates conv2d, linear, matmul and attention, and under
+A quantizer decides which operands get which spec.
+`get_default_quantizer` builds one from spec strings for activations,
+weights, biases and errors (gradients); it annotates conv2d, linear,
+matmul, the GEMMs of a mixture's experts and attention, and under
 microscaling it sets each operand's blocks along its GEMM's contraction
-axis. PyTorch's fused attention has a scheme under microscaling only; under
-any other, the driver first writes it as its two matmuls and the softmax,
-which get theirs, unless it is too small for the array. The quantizer
-(`quantizer/xnnpack_quantizer.py`) can also select nodes by module type,
-module name, or module name and call order.
+axis. PyTorch's fused attention has a scheme under microscaling only;
+under any other, the driver first writes it as its two matmuls and the
+softmax, which get theirs, unless it is too small for the array. The
+quantizer (`quantizer/xnnpack_quantizer.py`) can also select nodes by
+module type, module name, or module name and call order.
 
 `prepare_pt2e` exports the model if needed and inserts a fake-quant module
 on each annotated edge; readers of one tensor with equal specs share one.
@@ -227,15 +228,16 @@ speedup touches only a kernel, which is checked against the reference.
 
 `voyager_compiler/ops/` defines the `quantized_ops` library: the ops
 Voyager and Trainium run. They are `quantize`, `dequantize`,
-`quantize_affine`, `quantize_mx`, `quantize_mx_outlier` (microscaling with
-outliers split off into a sparse matrix), the GEMM and attention twins
-that read microscaling operands (`linear_mx`, `matmul_mx`, `conv2d_mx`,
-`sdpa_mx`) and the sparse product `spmm_csr`. `convert_pt2e` and the
-training lowering emit them in place of the fake quants. Each has a torch
-implementation, so a converted graph runs on CPU or GPU and can be
-compared with the prepared graph. The fake quants' references call the
-same functions (`quantize_mx`, `calculate_mx_qparam`, `hadamard_rotate`),
-so simulation and deployment round alike.
+`quantize_affine`, `quantize_mx`, `quantize_mx_outlier` (microscaling
+with outliers split off into a sparse matrix), the GEMM and attention
+twins that read microscaling operands (`linear_mx`, `matmul_mx`,
+`conv2d_mx`, `grouped_mm_mx`, `sdpa_mx`) and the sparse product
+`spmm_csr`. `convert_pt2e` and the training lowering emit them in place
+of the fake quants. Each has a torch implementation, so a converted
+graph runs on CPU or GPU and can be compared with the prepared graph.
+The fake quants' references call the same functions (`quantize_mx`,
+`calculate_mx_qparam`, `hadamard_rotate`), so simulation and deployment
+round alike.
 
 ## Files
 
@@ -249,7 +251,7 @@ so simulation and deployment round alike.
 | `dtypes.py` | The dtype classes and their rounding (minifloat, posit, NormalFloat) |
 | `quantize_pt2e.py` | Prepare, convert, QAT, weight freezing |
 | `training.py` | Quantized training on the joint graph |
-| `program.py` | `Program` and `Stage` |
+| `../program.py` | `Program` and `Stage` |
 | `sharing.py` | Matching fake quants across graphs |
 | `codebook_optimizer.py` | Lookup-table fitting |
 | `gptq.py` | GPTQ on the microscaling grid |

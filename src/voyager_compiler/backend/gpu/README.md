@@ -106,8 +106,7 @@ per GEMM node, `"fp8"`, `"nvfp4"` or why it was left alone:
 ## Numerics
 
 - Voyager's `fp8_e4m3` / `fp8_e5m2` are torch's `float8_e4m3fn` /
-  `float8_e5m2`: the cast picks Voyager's code for every bfloat16 value
-  (`test_cast_rounds_as_voyager`).
+  `float8_e5m2`: the cast picks Voyager's code for every bfloat16 value.
 - A GEMM is not bit-exact with the fake-quant graph: that graph rounds the
   GEMM output to bfloat16 and then to the bias's stored dtype before scaling,
   while the FP8 GEMM scales the float32 sum and rounds once.

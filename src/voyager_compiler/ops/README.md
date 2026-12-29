@@ -1,11 +1,12 @@
 # The GEMMs of `quantized_ops` that say the dtype of their result
 
-`conv2d`, `linear` and `matmul` in [`layout.py`](./layout.py) are the ATen ops
-of the same names with one more argument, `out_dtype`: the dtype in which the
-product, summed in float32, is returned. Quantization retargets an ATen GEMM to
-one of them to set it: a matrix-unit GEMM whose float32 accumulation widens its
-16-bit result (`type_gemm_results`). `conv2d_mx`, `linear_mx` and `matmul_mx`
-read codes with a scale for each block, and take `out_dtype` too.
+`conv2d`, `linear`, `matmul` and `grouped_mm` in [`layout.py`](./layout.py) are
+the ATen ops of the same names (`_grouped_mm`) with one more argument,
+`out_dtype`: the dtype in which the product, summed in float32, is returned.
+Quantization retargets an ATen GEMM to one of them to set it: a matrix-unit GEMM
+whose float32 accumulation widens its 16-bit result (`type_gemm_results`).
+`conv2d_mx`, `linear_mx`, `matmul_mx` and `grouped_mm_mx` read codes with a
+scale for each block, and take `out_dtype` too.
 
 They read their operands in PyTorch's order. A backend's layout pass then writes
 each as an op of its own library, which says the unit and the order

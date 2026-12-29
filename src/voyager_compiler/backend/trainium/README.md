@@ -68,7 +68,7 @@ exist: change the page first, then the code.
 |---|---|
 | `config.py` | the numbers of a core, as measured on a Trn2; the hooks into `transform()` |
 | `compile.py` | the rest of the compiler for Trainium, from fusion to the files |
-| `hardware.py`, `layout.py`, `decompositions.py`, `rewritten.py`, `ops.py` | which unit runs an op, and `transform()`'s part |
+| `hardware.py`, `layout.py`, `decompositions.py`, `rewritten.py`, `attention_form.py`, `ops.py` | which unit runs an op, and `transform()`'s part |
 | `mod.rs` | what Python calls |
 | `hardware.rs`, `dialect.rs` | the core's numbers; our ops in the IR |
 | `fusion.rs` | what fusion asks: may ops share a kernel, its plan and price |

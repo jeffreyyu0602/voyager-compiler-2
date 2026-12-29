@@ -268,7 +268,7 @@ Example: `(x * y).sum(0)` over 16 steps: each multiplies and sums, the last also
   array's rows, its copies, and for a vector kernel the dispatches that the CPU sends, one a step at least) and on the
   bytes, come to a larger sum than the best plan so far is not priced.
 - **A given tile** can be asked for: to replay a decision, or to match another kernel's cut.
-- **Not built, so on the CPU:** group and batch norm, 1-D and 3-D pools, a dilated pool.
+- **Not built, so on the CPU:** the statistics of a batch norm in training, 1-D and 3-D pools, a dilated pool.
 
 ## 8. Optional
 
