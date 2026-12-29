@@ -17,6 +17,10 @@ buffers (`backend/voyager/attention.rs`); the planner chooses the tile, the plan
   op has it. So a row keeps its maximum through a block that hides all its keys, whatever its scores, and takes that of
   the first block that shows it one. A single row has the larger of two numbers from the CPU.
 - **Slots:** two; the running maximum three; the output, a row and the shrink factor one.
+- **The keys and values of a head** are priced both ways: two slots that every step loads anew, or a slot for each
+  block of keys, loaded once for the first rows of the head that see it. The second moves less and needs room for the
+  head; it is not tried where the rows of a head are one block. Kept in one block, they are loaded when their head
+  starts, not ahead: the step before still reads the slot.
 - **A mask** has the tile's shape, or 1 along a dim it has only once, which the fetch repeats. A causal mask is one bit
   an element or the scores' dtype, as the build says. The running maximum starts at the lowest finite number, so a row
   whose keys a mask hides all, with any finite number, gives the mean of the values and not 0 / 0.

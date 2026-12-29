@@ -74,9 +74,11 @@ pub fn plan(
     let mut refused: BTreeMap<Refusal, usize> = BTreeMap::new();
     let mut plans = vec![];
     for tile in request.tiles(options.tile.as_deref()) {
-        match request.with_tile(tile) {
-            Ok((plan, least)) => plans.push((least, plans.len(), plan)),
-            Err(refusal) => *refused.entry(refusal).or_default() += 1,
+        for holds in request.ways_to_hold(tile) {
+            match request.with_tile(tile, holds) {
+                Ok((plan, least)) => plans.push((least, plans.len(), plan)),
+                Err(refusal) => *refused.entry(refusal).or_default() += 1,
+            }
         }
     }
     // The one that can be the best first: the others may not be worth a count.
@@ -169,6 +171,7 @@ fn read(
         gemms: vec![],
         scores: Dtype(scores),
         causal_mask: causal_mask.map(Dtype),
+        holds_keys: false,
         key_zero,
         prices: vec![],
         operands,
@@ -314,13 +317,31 @@ impl Request<'_> {
         tiles
     }
 
+    /// The ways to keep the keys and the values of a head for a tile: loaded by every
+    /// step, or on chip for all the rows of the head. Rows that are one block see each
+    /// block of keys once, so there is nothing to keep.
+    fn ways_to_hold(&self, [rows, _]: [i64; 2]) -> Vec<bool> {
+        let shape = |name| self.walk(&self.whole).shape_of(name).unwrap_or(&[0; 3]);
+        let (query, key) = (shape("query"), shape("key"));
+        let heads = |shape: &[i64]| shape[..shape.len() - 2].iter().product::<i64>().max(1);
+        let rows_of_head = query[query.len() - 2] * heads(query) / heads(key);
+        match rows_of_head > rows {
+            true => vec![false, true],
+            false => vec![false],
+        }
+    }
+
     /// The plan of a tile, and what it costs at least.
+    ///
+    /// * `holds_keys`: whether the keys and the values of a head stay on chip.
     fn with_tile(
         &mut self,
         [rows, keys]: [i64; 2],
+        holds_keys: bool,
     ) -> std::result::Result<(Attention, Cost), Refusal> {
         let mut plan = self.whole.clone();
         (plan.rows, plan.keys) = (rows, keys);
+        plan.holds_keys = holds_keys;
         let walk = self.walk(&plan);
         let (query, key) = (walk.shape_of("query"), walk.shape_of("key"));
         let (query, key) = (query.map_err(invalid)?, key.map_err(invalid)?);
@@ -376,6 +397,14 @@ impl Request<'_> {
     fn slots(&self, plan: &Attention, part: Part, is_split: bool) -> Result<i64> {
         let walk = self.walk(plan);
         Ok(match part {
+            Part::Key if plan.holds_keys => walk.blocks_of_keys(),
+            Part::Value if plan.holds_keys => walk.blocks_of_keys(),
+            Part::KeyScale if plan.holds_keys => {
+                walk.blocks_of_keys() * i64::from(walk.is_quantized())
+            }
+            Part::ValueScale if plan.holds_keys => {
+                walk.blocks_of_keys() * i64::from(walk.is_quantized())
+            }
             Part::Query | Part::Key | Part::Value => 2,
             Part::QueryScale | Part::KeyScale | Part::ValueScale | Part::ProbabilityScale => {
                 2 * i64::from(walk.is_quantized())

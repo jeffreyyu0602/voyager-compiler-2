@@ -319,6 +319,15 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `the_backward_of_a_relu_is_a_pass_of_the_vector_unit` | rule | no fetch reads a mask |
 | `a_tile_that_two_units_read_is_waited_for_by_both` | edge case | the price waits as the program does (voyager 7) |
 
+## The keys and values of a head that stay on chip
+
+`codegen/voyager/test_attention_held_keys.py`
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `the_keys_of_a_head_are_loaded_once` | critical kernel | they stay for all rows of a head, and the next head's wait for their slot (`attention.md`) |
+| `a_causal_block_of_keys_is_loaded_for_the_first_rows_that_see_it` | edge case | not with the head's first rows, and with its scales (`attention.md`) |
+
 ## What one copy of the DMA does, and what it costs
 
 `codegen/voyager/test_copies.py`

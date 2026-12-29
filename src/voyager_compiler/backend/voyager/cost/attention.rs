@@ -172,10 +172,16 @@ impl Step<'_> {
         let plan = self.walk.plan;
         let head = [self.walk.head()?, plan.head];
         let columns = [self.walk.columns()?, plan.columns];
+        // Keys or values that stay on chip are loaded once for each head.
+        let heads: i64 = plan.grid[..self.walk.batch()].iter().product();
+        let loads = |held: bool| match held {
+            true => heads * self.walk.blocks_of_keys(),
+            false => steps,
+        };
         let copies = [
             (Part::Query, "query", sweeps, head),
-            (Part::Key, "key", steps, head),
-            (Part::Value, "value", steps, columns),
+            (Part::Key, "key", loads(plan.holds_keys), head),
+            (Part::Value, "value", loads(plan.holds_keys), columns),
         ];
         let output = self.bytes(Part::Output)?;
         let mut all = Cost {

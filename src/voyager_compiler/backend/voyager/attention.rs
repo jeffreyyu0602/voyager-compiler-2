@@ -102,21 +102,26 @@ impl Nest<'_> {
         if self.walk.loads_mask_once() {
             self.load_mask(m, &zero, &place)?;
         }
-        self.load_key(m, &zero, &place)?;
-        let second = self.step(m, metadata, &first, steps)?;
-        m.repeat((1, steps), second, |m, number, carried| {
+        if self.loads_keys_ahead() {
+            self.load_key(m, &zero, &place)?;
+        }
+        self.load_changing_mask(m, &zero, &place)?;
+        let second = self.step(m, metadata, &first, &zero, steps)?;
+        let last = m.repeat((1, steps), second, |m, number, carried| {
             let [sweep, block] = [carried[0].clone(), carried[1].clone()];
             let step = Step {
                 number: number.clone(),
                 sweep,
                 block,
             };
-            self.step(m, metadata, &step, steps)
+            // Only values that stay on chip are found by the block of the step before.
+            let before = carried.get(2).unwrap_or(&zero);
+            self.step(m, metadata, &step, before, steps)
         })?;
         // The last sweep ends with the last step.
         let step = Arg::Int(steps);
         let sweep = Arg::Int(self.walk.sweeps().iter().product::<i64>() - 1);
-        self.attend(m, metadata, &step)?;
+        self.attend(m, metadata, &step, last.get(2).unwrap_or(&zero))?;
         let had_more = self.has_more(m, &sweep)?;
         let from = if had_more == Arg::Bool(true) {
             OUTPUT
@@ -130,12 +135,15 @@ impl Nest<'_> {
         self.store(m, &place)
     }
 
-    /// A step. Returns the sweep and the block of keys of the next one.
+    /// A step. `before` is the block of keys of the step before it. Returns the sweep
+    /// and the block of keys of the next one and, if the values stay on chip, its own
+    /// block.
     fn step(
         &self,
         m: &mut Module,
         metadata: &mut Metadata,
         step: &Step,
+        before: &Arg,
         steps: i64,
     ) -> Result<Vec<Arg>> {
         let (zero, one) = (Arg::Int(0), Arg::Int(1));
@@ -149,10 +157,28 @@ impl Nest<'_> {
         let next_step = m.arith(ops::ADDI, &step.number, &one)?;
         let next_slot = turn(m, &next_step)?;
         let is_more = m.compare("slt", &next_step, &Arg::Int(steps))?;
+        let plan = self.walk.plan;
         m.when(&is_more, |m| {
             let next = self.place(m, &next_sweep, &next_block)?;
-            self.load_key(m, &next_slot, &next)
+            if self.loads_keys_ahead() {
+                let slot = slot_of(plan.holds_keys, &next_slot, &next_block);
+                let is_due = self.is_due(m, plan.holds_keys, &next)?;
+                m.when(&is_due, |m| self.load_key(m, &slot, &next))?;
+            }
+            self.load_changing_mask(m, &next_slot, &next)
         })?;
+        if !self.loads_keys_ahead() {
+            let is_due = self.is_due(m, true, &now)?;
+            m.when(&is_due, |m| self.load_key(m, &step.block, &now))?;
+        }
+        // Values that stay on chip in one block wait for the context of the step
+        // before, which reads the slot they go to.
+        let values_wait = plan.holds_keys && self.walk.blocks_of_keys() == 1;
+        let load_value = |m: &mut Module| {
+            let slot = slot_of(plan.holds_keys, &next_slot, &step.block);
+            let is_due = self.is_due(m, plan.holds_keys, &now)?;
+            m.when(&is_due, |m| self.load_value(m, &slot, &now))
+        };
         let starts_another = m.arith(ops::ANDI, &ends, &is_more)?;
         let load_next_query = |m: &mut Module| {
             m.when(&starts_another, |m| {
@@ -162,28 +188,33 @@ impl Nest<'_> {
             })
         };
         let is_first = step.number == zero;
-        if is_first {
-            load_next_query(m)?;
-        } else {
-            self.load_value(m, &next_slot, &now)?;
-            load_next_query(m)?;
+        if !is_first && !values_wait {
+            load_value(m)?;
         }
+        load_next_query(m)?;
         let sweep_slot = turn(m, &step.sweep)?;
         if self.operands.contains_key("key_residual") {
             m.when(&ends, |m| self.load_residual(m, &sweep_slot, &now))?;
         }
         if is_first {
-            self.load_value(m, &next_slot, &now)?;
+            load_value(m)?;
         }
 
         let hides = self.hides(m, &now)?;
         self.score(m, metadata, step, &hides)?;
         if !is_first {
-            self.attend(m, metadata, &step.number)?;
+            self.attend(m, metadata, &step.number, before)?;
+            if values_wait {
+                load_value(m)?;
+            }
         }
         self.normalize(m, metadata, step)?;
+        let mut carried = vec![next_sweep, next_block];
+        if plan.holds_keys {
+            carried.push(step.block.clone());
+        }
         if is_first {
-            return Ok(vec![next_sweep, next_block]);
+            return Ok(carried);
         }
         let starts = m.compare("eq", &step.block, &zero)?;
         m.when(&starts, |m| {
@@ -203,7 +234,31 @@ impl Nest<'_> {
         m.when(&is_second, |m| self.start_output(m, metadata))?;
         let is_later = m.compare("sgt", &step.block, &one)?;
         m.when(&is_later, |m| self.grow_output(m, metadata))?;
-        Ok(vec![next_sweep, next_block])
+        Ok(carried)
+    }
+
+    /// Whether a step loads its block of keys or of values: always, or, if a head's stay
+    /// on chip, for the first rows of the head that see the block.
+    fn is_due(&self, m: &mut Module, held: bool, at: &Place) -> Result<Arg> {
+        if !held {
+            return Ok(Arg::Bool(true));
+        }
+        let rows_of = self.walk.batch();
+        let first = match self.walk.plan.causal_mask {
+            Some(_) => {
+                let key = m.arith(ops::MULI, &at[rows_of + 1], &Arg::Int(self.walk.plan.keys))?;
+                m.arith(ops::DIVSI, &key, &Arg::Int(self.walk.plan.rows))?
+            }
+            None => Arg::Int(0),
+        };
+        m.compare("eq", &at[rows_of], &first)
+    }
+
+    /// Whether a step loads the keys of the next one beside its passes. Not into the slot
+    /// that it reads itself: keys that stay on chip in one block are loaded by the first
+    /// step of their head.
+    fn loads_keys_ahead(&self) -> bool {
+        !self.walk.plan.holds_keys || self.walk.blocks_of_keys() > 1
     }
 }
 
@@ -616,8 +671,7 @@ impl Nest<'_> {
         )
     }
 
-    /// Loads the block of keys of a step, and that of a mask that changes with
-    /// it.
+    /// Loads the block of keys of a step.
     fn load_key(&self, m: &mut Module, slot: &Arg, at: &Place) -> Result<()> {
         let swaps = !self.walk.plan.gemms[SCORES].by_dots();
         let along = self.walk.batch() + 1;
@@ -627,6 +681,11 @@ impl Nest<'_> {
         if self.walk.is_quantized() {
             self.load_factor(m, (Part::KeyScale, "key_scale"), slot, start, swaps, 0)?;
         }
+        Ok(())
+    }
+
+    /// Loads the block of a mask that changes with the step.
+    fn load_changing_mask(&self, m: &mut Module, slot: &Arg, at: &Place) -> Result<()> {
         match self.walk.loads_mask_once() {
             true => Ok(()),
             false => self.load_mask(m, slot, at),
@@ -1117,11 +1176,12 @@ impl Nest<'_> {
         hides: &Arg,
     ) -> Result<()> {
         let (sweep, slot) = (turn(m, &step.sweep)?, turn(m, &step.number)?);
+        let key = slot_of(self.walk.plan.holds_keys, &slot, &step.block);
         m.either(hides, |m, hides| {
             let query = self.slot(m, Part::Query, &sweep)?;
-            let factors = [query, self.slot(m, Part::Key, &slot)?];
+            let factors = [query, self.slot(m, Part::Key, &key)?];
             let scales = [Part::QueryScale, Part::KeyScale];
-            let scales = self.scales(m, scales, [&sweep, &slot])?;
+            let scales = self.scales(m, scales, [&sweep, &key])?;
             let mask = match hides && self.tiles.contains_key(&Part::Mask) {
                 true if self.walk.loads_mask_once() => Some(self.slot(m, Part::Mask, &ONLY)?),
                 true => Some(self.slot(m, Part::Mask, &slot)?),
@@ -1132,10 +1192,17 @@ impl Nest<'_> {
         })
     }
 
-    /// Writes the context of the block of the step before `step`.
-    fn attend(&self, m: &mut Module, metadata: &mut Metadata, step: &Arg) -> Result<()> {
+    /// Writes the context of the step before `step`, whose block of keys was `block`.
+    fn attend(
+        &self,
+        m: &mut Module,
+        metadata: &mut Metadata,
+        step: &Arg,
+        block: &Arg,
+    ) -> Result<()> {
         let before = m.arith(ops::SUBI, step, &Arg::Int(1))?;
         let (before, value) = (turn(m, &before)?, turn(m, step)?);
+        let value = slot_of(self.walk.plan.holds_keys, &value, block);
         let left = self.slot(m, self.walk.probabilities(), &before)?;
         let factors = [left, self.slot(m, Part::Value, &value)?];
         let scales = [Part::ProbabilityScale, Part::ValueScale];
@@ -1397,6 +1464,15 @@ impl Nest<'_> {
         let into = self.context(m, &OUTPUT)?;
         self.compute(m, metadata, both, into)?;
         Ok(into)
+    }
+}
+
+/// The slot of a block of keys or of values in a step: its own if a head's stay on chip
+/// (`held`), else the one of two that the step has by turns.
+fn slot_of(held: bool, turned: &Arg, block: &Arg) -> Arg {
+    match held {
+        true => block.clone(),
+        false => turned.clone(),
     }
 }
 

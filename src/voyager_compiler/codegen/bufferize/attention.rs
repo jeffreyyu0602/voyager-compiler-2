@@ -30,6 +30,9 @@ pub struct Attention {
     pub scores: Dtype,
     /// The dtype of a mask that hides the keys behind a row, None without one.
     pub causal_mask: Option<Dtype>,
+    /// Whether the keys and the values of a head stay on chip, a slot for each block,
+    /// which is then loaded once for all the rows of the head that see it.
+    pub holds_keys: bool,
     /// What stands for zero in the key.
     pub key_zero: i64,
     /// Of its vector passes, by the elements of the largest tile and whether
