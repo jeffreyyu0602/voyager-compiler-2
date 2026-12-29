@@ -315,7 +315,7 @@ OVER_TOKENS = {
     ),
     "every second token": (
         torch.nn.Conv1d(64, 64, 3, 2, 1),
-        {"BF16": "voyager.matmul", "MXINT8": "voyager.matmul_mx"},
+        {"BF16": "voyager.conv2d", "MXINT8": "voyager.conv2d_mx"},
     ),
     "causal, by channel": (
         torch.nn.Conv1d(64, 64, 4, padding=3, groups=64),
@@ -340,9 +340,9 @@ class OverTokens(torch.nn.Module):
 @pytest.mark.parametrize("scheme", ["BF16", "MXINT8"])
 @pytest.mark.parametrize("kind", list(OVER_TOKENS))
 def test_a_conv_over_tokens_runs_on_a_unit(tmp_path, kind, scheme):
-    """The array runs no window of one row that steps by two: a GEMM does, with
-    a row for each window. The depthwise unit takes the dtypes of the array, and
-    a conv by channel is not quantized: the vector unit adds up its steps."""
+    """The array runs it over an image of one row. The depthwise unit takes the
+    dtypes of the array, and a conv by channel is not quantized: the vector unit
+    adds up its steps."""
     conv, ops = OVER_TOKENS[kind]
     model = OverTokens(copy.deepcopy(conv))
     run = compile_model(model, (bf16(1, 128, 64),), tmp_path, scheme)

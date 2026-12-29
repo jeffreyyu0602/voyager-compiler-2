@@ -375,12 +375,23 @@ pub fn buffered_rows(outputs: i64, window: i64, stride: i64) -> i64 {
     }
 }
 
-/// Whether the array runs a window: not one with gaps, with two strides, or of one row or
-/// column that steps by more than one.
+/// The stride with which the array steps a window over an `image` of so many rows and
+/// columns: it has one for both, and along a dim of one window any gives the same. None if
+/// the array does not run the window: one with gaps, or of two strides.
 #[pyfunction]
-pub fn runs_window(size: [i64; 2], stride: [i64; 2], dilation: [i64; 2]) -> bool {
-    let is_flat = (size[0] == 1) != (size[1] == 1);
-    dilation == [1; 2] && stride[0] == stride[1] && !(is_flat && stride != [1; 2])
+pub fn array_stride(
+    image: [i64; 2],
+    window: [i64; 2],
+    stride: [i64; 2],
+    padding: [i64; 2],
+    dilation: [i64; 2],
+) -> Option<i64> {
+    let is_same = |both: i64, side: usize| {
+        let room = image[side] + 2 * padding[side] - window[side];
+        both == stride[side] || room < both.min(stride[side])
+    };
+    let runs = |both: &i64| dilation == [1; 2] && (0..2).all(|side| is_same(*both, side));
+    stride.into_iter().find(runs)
 }
 
 /// The unit for a GEMM or a conv of PyTorch, None for the vector unit: `layout.py` writes it
@@ -406,15 +417,20 @@ pub fn choose_unit(
         if groups > 1 && !(is_depthwise && hardware.has_depthwise_unit) {
             return none("no unit takes its groups");
         }
-        return match runs_window(taps.size, taps.stride, taps.dilation) {
-            false => none("the array has no such window"),
-            true if [input, weight]
-                .iter()
-                .all(|&own| array_takes(dtype(own), hardware)) =>
+        let &[_, _, rows, columns] = &module.shape(input)[..] else {
+            return none("its image is of another rank");
+        };
+        let image = [rows, columns];
+        return match array_stride(image, taps.size, taps.stride, taps.padding, taps.dilation) {
+            None => none("the array has no such window"),
+            Some(_)
+                if [input, weight]
+                    .iter()
+                    .all(|&own| array_takes(dtype(own), hardware)) =>
             {
                 Ok(Some(MatrixOpUnit::Array))
             }
-            true => none("the array does not take its dtypes"),
+            Some(_) => none("the array does not take its dtypes"),
         };
     }
     let shape = module.shape(input);

@@ -10,7 +10,6 @@ import itertools
 import math
 
 import torch
-from torch.nn.modules.utils import _pair
 
 from voyager_compiler import _native
 from voyager_compiler.backend.hooks import Backend
@@ -32,6 +31,7 @@ from .layout import write_unit_ops
 from .padding import pad_small_matmuls, padded_alone
 from .single_ops import (
     MATRIX_VECTOR_UNIT,
+    conv_windows,
     has_conv_plan,
     recorded_shape,
     unit_of,
@@ -73,18 +73,12 @@ def _runs_conv(conv, config):
     groups = get_arg_value(conv, 6, "groups", 1)
     if groups > 1:
         return weight[0] == groups and weight[1] == 1
-    stride, padding, dilation = (
-        _pair(get_arg_value(conv, place, name, default))
-        for place, name, default in (
-            (3, "stride", 1),
-            (4, "padding", 0),
-            (5, "dilation", 1),
-        )
-    )
-    window = list(weight[2:])
-    if not _native.runs_window(window, stride, dilation):
+    windows = conv_windows(conv)
+    _, window, _, padding, _ = windows
+    stride = _native.array_stride(*windows)
+    if stride is None:
         return False
-    is_patch = window == list(stride) and not any(padding)
+    is_patch = window == [stride, stride] and not any(padding)
     if weight[1] == IMAGE_CHANNELS and is_patch:
         return False
     taken = config.matrix_input_dtypes[0]

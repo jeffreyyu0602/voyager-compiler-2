@@ -37,7 +37,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_step_of_an_attention_has_the_gradients_of_the_model` | rule | the backward reads the forward's scores; a row that sees no key gives 0 |
 | `a_conv_over_time_runs_on_the_matrix_unit` | rule | as do a transposed conv and one of several groups; frames of padding are not summed |
 | `an_image_needs_no_batch` | edge case | PyTorch takes a conv or a pool without one |
-| `a_conv_over_tokens_runs_on_a_unit` | rule | each window of one row has a unit |
+| `a_conv_over_tokens_runs_on_a_unit` | rule | as the conv of one row that it is, also with a stride |
 
 ## What `transform()` makes of slices, softmaxes, quantizes and short rows
 
@@ -289,6 +289,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_gemm_of_few_rows_gets_rows_of_zeros` | edge case | one with fewer outputs than the array needs between two sums; its input can have other readers, and the model can slice its rows (voyager 1) |
 | `an_image_without_a_block_gets_a_row` | edge case | a 3x3 conv on 31 x 31 pixels, whose only block is too large for the buffers (voyager 1) |
 | `a_strided_conv_fits_the_pixels_that_the_array_keeps` | edge case | the buffer needs `stride - 1` more rows and columns than the windows read; without them the array writes past it (voyager 1) |
+| `a_flat_window_steps_with_the_stride_of_the_array` | rule | a 1xN window has one stride for both dims, given to it ahead of a row of zeros; two strides over several rows make it a GEMM (voyager 1) |
 | `a_conv_behind_a_padded_one_reads_zeros` | edge case | rows that are cut off again are zeros behind a GEMM, not behind a window (voyager 1) |
 | `rows_of_zeros_hold_the_bias_of_their_gemm` | edge case | no pad of the model may take them for its zeros (voyager 1) |
 | `an_attention_of_few_queries_gets_rows_of_zeros` | edge case | its two GEMMs need as many; the queries are padded and the result sliced back |

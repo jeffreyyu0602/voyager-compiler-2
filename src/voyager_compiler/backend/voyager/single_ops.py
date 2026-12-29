@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import torch
 from torch.fx import Graph
+from torch.nn.modules.utils import _pair
 
 from voyager_compiler import _native
 from voyager_compiler.codegen.ir.single_op import is_on_list, with_neighbours
@@ -101,6 +102,21 @@ def price(model, config):
 def recorded_shape(node):
     """The shape of a node's value, as the export or a pass behind it has it."""
     return tuple(getattr(node, "value", node.meta.get("val")).shape)
+
+
+def conv_windows(conv):
+    """How conv2d ``conv`` steps over its images: their size, the window's, the
+    stride, the padding and the dilation, each of the rows and the columns."""
+    sizes = (list(recorded_shape(node)[2:]) for node in conv.args[:2])
+    steps = (
+        list(_pair(get_arg_value(conv, place, name, default)))
+        for place, name, default in (
+            (3, "stride", 1),
+            (4, "padding", 0),
+            (5, "dilation", 1),
+        )
+    )
+    return (*sizes, *steps)
 
 
 def has_conv_plan(conv, config, channels, dtypes):

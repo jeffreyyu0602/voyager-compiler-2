@@ -28,7 +28,7 @@ from voyager_compiler.shape_prop import (
     set_node_value,
 )
 
-from .single_ops import least_outputs, recorded_shape
+from .single_ops import conv_windows, least_outputs, recorded_shape
 
 logger = logging.getLogger(__name__)
 
@@ -226,6 +226,11 @@ def pad_small_matmuls(model, config):
         config: The ``AcceleratorConfig``.
     """
     gemms = [node for node in model.graph.nodes if is_gemm_op(node)]
+    for node in filter(is_conv2d, gemms):
+        # Ahead of any row added to an image, along which it then steps.
+        stride = _native.array_stride(*conv_windows(node))
+        if stride is not None and len(node.args) > 3:
+            node.update_arg(3, [stride, stride])
     # Asked and noted ahead of all padding, which other readers can share.
     shapes = {node: tuple(node.shape) for node in gemms}
     least = {node: least_outputs(node, config) for node in gemms}

@@ -34,7 +34,7 @@ pub use dialect::DIALECT;
 /// Adds what Python calls to its module.
 pub fn add_to(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<fusion::VoyagerProgram>()?;
-    m.add_function(wrap_pyfunction!(planner::matrix::runs_window, m)?)?;
+    m.add_function(wrap_pyfunction!(planner::matrix::array_stride, m)?)?;
     m.add_function(wrap_pyfunction!(planner::matrix::buffered_rows, m)?)?;
     Ok(())
 }

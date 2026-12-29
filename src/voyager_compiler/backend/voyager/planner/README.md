@@ -61,8 +61,10 @@ Example: `x [1, 50, 960] -> linear, 768 features -> dequantize -> [:, :, :720]`.
   | one row of floats, or floats the matrix units do not take, if the vector unit computes in that dtype | vector unit, as dot products, one row a tile |
   | anything else | CPU |
 
-- **Convs the array cannot run:** a dilation, two different strides, a 1xN or Nx1 window with a stride, or a window
-  whose smallest weight tile (window x `R` x `C`) has no room in the scratchpad, or several groups of several channels.
+- **One stride.** The array has one for the rows and the columns of an image. Along a dim of one window any gives the
+  same, so a conv gets that of the other dim there, ahead of any row of zeros.
+- **Convs the array cannot run:** a dilation, two different strides, or a window whose smallest weight tile
+  (window x `R` x `C`) has no room in the scratchpad, or several groups of several channels.
   Ahead of the quantizer such a conv becomes a GEMM with a row for each window (`im2col`), one for each group. So do the
   patches of an image, windows of three channels that do not overlap, as the GEMM sums a whole patch at once. RTL:
   `Params.h`, `matrix_unit/InputController.h`.

@@ -210,6 +210,30 @@ def test_a_strided_conv_fits_the_pixels_that_the_array_keeps(tmp_path):
     assert kept <= accelerator("BF16").input_buffer_size
 
 
+# A window of three pixels along one dim: its size, stride and padding, the
+# image, and the op of the array.
+FLAT_WINDOWS = {
+    "along the rows": (((1, 3), 2, (0, 1)), (32, 32), "conv2d"),
+    "along the columns": (((3, 1), 2, (1, 0)), (32, 32), "conv2d"),
+    "over one short row": (((1, 3), (1, 2), (0, 1)), (1, 32), "conv2d"),
+    "with two strides": (((1, 3), (1, 2), (0, 1)), (32, 32), "matmul"),
+}
+
+
+@pytest.mark.parametrize("scheme", ["BF16", "MXINT8"])
+@pytest.mark.parametrize("case", list(FLAT_WINDOWS))
+def test_a_flat_window_steps_with_the_stride_of_the_array(
+    tmp_path, case, scheme
+):
+    """The array has one stride for the rows and the columns. Along a single row
+    any will do, also once that has a row of zeros behind it."""
+    (size, stride, padding), image, op = FLAT_WINDOWS[case]
+    model = torch.nn.Conv2d(64, 64, size, stride, padding)
+    run = compile_model(model, (bf16(1, 64, *image),), tmp_path, scheme)
+    twin = "_mx" if scheme == "MXINT8" else ""
+    assert run.lines(f"voyager.{op}{twin}")
+
+
 def test_a_conv_behind_a_padded_one_reads_zeros(tmp_path):
     """An image of one row gets a second one, which is cut off again behind the
     first conv: it is no zero there, as the window still reaches the image. And

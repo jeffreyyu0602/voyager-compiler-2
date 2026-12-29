@@ -661,12 +661,14 @@ def _depthwise_conv(node, emit, config):
         return None
     if node.target is aten.conv1d.default:
         dtype = str(source.value.dtype).removeprefix("torch.")
-        window = ([1, *node.args[place]] for place in (3, 5))
-        kernel, (stride, dilation) = [1, weight.value.shape[2]], window
+        stride, dilation = ([1, *node.args[place]] for place in (3, 5))
+        padding = [0, *node.args[4]]
+        sizes = ([1, value.value.shape[2]] for value in (source, weight))
+        own = _native.array_stride(*sizes, stride, padding, dilation)
         if (
             config.has_depthwise_unit
             and dtype in config.matrix_input_dtypes
-            and _native.runs_window(kernel, stride, dilation)
+            and own is not None
         ):
             result = emit(
                 aten.conv2d.default,
@@ -674,7 +676,7 @@ def _depthwise_conv(node, emit, config):
                 emit(aten.unsqueeze.default, weight, 2),
                 node.args[2],
                 stride,
-                [0, *node.args[4]],
+                padding,
                 dilation,
                 node.args[6],
             )
