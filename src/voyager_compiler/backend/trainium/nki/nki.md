@@ -86,4 +86,5 @@ rounded to BF16, as in PyTorch; any other stays as it is. Operands of one value 
 | numbers made on chip | `iota`; a diagonal, or the groups of a norm: `memset` and `affine_select`, which compares with `greater_equal` or `equal` only. Set once, ahead of the first load |
 
 Every kernel must pass neuronx-cc: the CPU simulator takes forms that it refuses, such as reading partitions of a bank
-that nothing has written.
+that nothing has written. The writer itself stops, with the instruction, if an access pattern leaves its tile or
+goes on from one partition to the next.

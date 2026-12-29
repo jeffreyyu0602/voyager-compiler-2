@@ -36,7 +36,12 @@ from voyager_compiler.export_utils import (
     export_model,
     rewrite_gemms,
 )
-from voyager_compiler.ops import is_conv2d, is_gemm_op, is_matmul
+from voyager_compiler.ops import (
+    is_conv2d,
+    is_gemm_op,
+    is_grouped_mm,
+    is_matmul,
+)
 from voyager_compiler.quantization import ops
 from voyager_compiler.quantization.fake_quantize import (
     DirectCastFakeQuantize,
@@ -158,6 +163,8 @@ def get_obs_or_fq_map(
 
 
 _SDPA = torch.ops.aten.scaled_dot_product_attention.default
+_GROUPED_MM = torch.ops.aten._grouped_mm.default
+_GROUPED_MM_FP32 = torch.ops.quantized_ops.grouped_mm.default
 # Dropouts, each taking ``(input, p, train)``.
 _DROPOUTS = (
     torch.ops.aten.dropout.default,
@@ -203,6 +210,9 @@ def get_microscaling_quantizer(
         error=error,
         random_hadamard_transform=random_hadamard_transform,
     )
+    qconfig_grouped = QuantizationConfig(
+        act_qspec, None, _set_ch_axis(weight, -2), None, error=error
+    )
     # Attention's key and value are activations, whatever the error spec.
     qconfig_sdpa = QuantizationConfig(act0_qspec, None, act1_qspec, None)
 
@@ -211,6 +221,8 @@ def get_microscaling_quantizer(
         .set_object_type(torch.ops.aten.conv2d.default, qconfig_conv2d)
         .set_object_type(torch.ops.aten.linear.default, qconfig_linear)
         .set_object_type(torch.ops.aten.matmul.default, qconfig_matmul)
+        .set_object_type(_GROUPED_MM, qconfig_grouped)
+        .set_object_type(_GROUPED_MM_FP32, qconfig_grouped)
         .set_object_type(_SDPA, qconfig_sdpa)
         .set_object_type(MX_OP_MAPPING[_SDPA], qconfig_sdpa)
     )
@@ -239,13 +251,26 @@ def get_per_channel_act_quantizer(
     qconfig_matmul = QuantizationConfig(
         act0_qspec, output_activation, act1_qspec, None
     )
+    # Nor do experts: which token is in a row changes from run to run.
+    qconfig_grouped = _grouped_config(qconfig_conv2d)
 
     return (
         XNNPACKQuantizer()
         .set_object_type(torch.ops.aten.conv2d.default, qconfig_conv2d)
         .set_object_type(torch.ops.aten.linear.default, qconfig_linear)
         .set_object_type(torch.ops.aten.matmul.default, qconfig_matmul)
+        .set_object_type(_GROUPED_MM, qconfig_grouped)
+        .set_object_type(_GROUPED_MM_FP32, qconfig_grouped)
     )
+
+
+def _grouped_config(linear: QuantizationConfig) -> QuantizationConfig:
+    """How the experts of a mixture are quantized: as a linear, whose weight
+    has its features first.  Theirs has them last, and they have no bias."""
+    weight = linear.weight
+    if weight is not None and weight.qscheme == QScheme.PER_CHANNEL_SYMMETRIC:
+        weight = replace(weight, ch_axis=-1)
+    return replace(linear, weight=weight, bias=None)
 
 
 def derive_bias_qparams_fn(
@@ -359,6 +384,8 @@ def get_default_quantizer(
         .set_object_type(torch.ops.aten.conv2d.default, qconfig)
         .set_object_type(torch.ops.aten.linear.default, qconfig)
         .set_object_type(torch.ops.aten.matmul.default, qconfig_matmul)
+        .set_object_type(_GROUPED_MM, _grouped_config(qconfig))
+        .set_object_type(_GROUPED_MM_FP32, _grouped_config(qconfig))
     )
 
 
@@ -622,10 +649,10 @@ def _replace_observer_with_quantize_dequantize_node_decomposed(
         quantized = quantized_node
     if input_node.op == "get_attr":
         # A per-channel scale is a column for the quantize but a row for
-        # the GEMM's dequantize.
+        # the GEMM's dequantize; that of a mixture's experts is a row already.
         if scale.ndim == 4:
             scale = scale.view(-1, 1, 1)
-        elif scale.ndim == 2:
+        elif scale.ndim == 2 or scale.shape[-1:] == (scale.numel(),):
             scale = scale.view(-1)
     graph.erase_node(node)
 
@@ -637,7 +664,7 @@ def _replace_observer_with_quantize_dequantize_node_decomposed(
         return
 
     for user_node in orig_fq_users:
-        if is_gemm_op(user_node):
+        if is_gemm_op(user_node) or is_grouped_mm(user_node):
             user_node.meta["dtype"] = output_dtype
             # A GEMM reading the value at both operands (``x @ x``) takes
             # its scale once per operand.
@@ -737,6 +764,7 @@ _OUT_DTYPE_TWINS = {
     torch.ops.aten.conv2d.default: torch.ops.quantized_ops.conv2d.default,
     torch.ops.aten.linear.default: torch.ops.quantized_ops.linear.default,
     torch.ops.aten.matmul.default: torch.ops.quantized_ops.matmul.default,
+    _GROUPED_MM: torch.ops.quantized_ops.grouped_mm.default,
 }
 # The quantizes whose codes a GEMM reads, each giving its codes in the float
 # dtype of its input.
@@ -768,9 +796,10 @@ def type_gemm_results(
     and let the ops after it compute in what they read.
 
     A matrix-unit GEMM reads the matrix unit's inputs: quantized operands,
-    or floats in ``model_dtype``.  A GEMM on other floats, which the host
-    runs, and an unquantized GEMV, which the vector unit runs in its own
-    dtype, keep the dtype of the op the model wrote, as does a GEMM typed
+    or floats in ``model_dtype``, to which it casts down the operands that
+    a GEMM ahead of it widened.  A GEMM the model wrote on other floats, which
+    the host runs, and an unquantized GEMV, which the vector unit runs in its
+    own dtype, keep the dtype of the op the model wrote, as does a GEMM typed
     with an integer accumulation (its ``meta["dtype"]``).  A retyped GEMM
     computes as its form that takes an ``out_dtype`` (``_OUT_DTYPE_TWINS``,
     or its own for a ``quantized_ops`` GEMM).  The ops after it compute in
@@ -820,9 +849,23 @@ def _retype(
     values, or None for the recorded ones."""
     walk = _ValueWalk(module, inputs)
     for node in walk.ops():
+        is_gemm = is_gemm_op(node) or is_grouped_mm(node)
+        # Its recorded value, if it has one, is still what the model computes.
+        written = getattr(walk.value(node), "dtype", None)
+        if (
+            is_gemm
+            and written == model_dtype
+            and not _is_gemv(node, walk.value)
+        ):
+            floats = [
+                operand
+                for operand in node.args[:2]
+                if not isinstance(operand.meta.get("dtype"), str)
+            ]
+            walk.cast_down(node, floats, model_dtype)
         walk.settle_operands(node)
         walk.compute(node)
-        if not is_gemm_op(node) or node.meta.get("dtype") is not None:
+        if node.meta.get("dtype") is not None or not is_gemm:
             continue
         result = walk.value(node).dtype
         dtype = matrix_result_dtype(result, torch.float32)
@@ -914,7 +957,8 @@ class _ValueWalk:
         than another's when PyTorch refuses ``node`` on their mix.  An
         operand holding codes (a quantized ``meta["dtype"]``) is narrowed
         where they are made instead (``narrow_codes``), so ``node`` reads
-        the codes themselves."""
+        the codes themselves.  A ``_grouped_mm`` in float32, which PyTorch
+        refuses too, becomes the form of it that takes any float."""
         floats = [
             n
             for n in node.all_input_nodes
@@ -922,14 +966,25 @@ class _ValueWalk:
             and self.value(n).is_floating_point()
         ]
         dtypes = {self.value(n).dtype for n in floats}
+        if node.target is _GROUPED_MM and dtypes == {torch.float32}:
+            node.target = _GROUPED_MM_FP32
         args, kwargs = map_arg((node.args, node.kwargs), self.value)
         if len(dtypes) < 2 or not _refuses_mixed_floats(
             node.target, args, kwargs
         ):
             return
-        narrow = min(dtypes, key=lambda dtype: dtype.itemsize)
+        self.cast_down(
+            node, floats, min(dtypes, key=lambda dtype: dtype.itemsize)
+        )
+
+    def cast_down(
+        self, node: Node, operands: Sequence[Node], narrow: torch.dtype
+    ) -> None:
+        """Have ``node`` read those of its ``operands`` that are in another
+        float than ``narrow`` through a cast to it, and codes as
+        ``narrow_codes`` makes them."""
         graph = self.module.graph
-        for operand in floats:
+        for operand in operands:
             if self.value(operand).dtype == narrow:
                 continue
             if isinstance(operand.meta.get("dtype"), str):
@@ -1013,19 +1068,26 @@ def _on_matrix_inputs(gemm: Node, model_dtype: torch.dtype, value) -> bool:
         q or value(n).dtype == model_dtype for q, n in zip(quantized, operands)
     ):
         return False
-    if any(quantized) or is_conv2d(gemm):
-        return True
-    activation, other = (value(n).shape for n in operands)
+    return any(quantized) or not _is_gemv(gemm, value)
+
+
+def _is_gemv(gemm: Node, value) -> bool:
+    """Has ``gemm`` one activation row?  ``value`` gives a node's value."""
+    if is_conv2d(gemm):
+        return False
+    activation, other = (value(n).shape for n in gemm.args[:2])
     # A batched matmul steps its batch dims one element at a time.
     if is_matmul(gemm) and max(len(activation), len(other)) > 2:
-        return activation[-2] != 1
-    return math.prod(activation[:-1]) != 1
+        return activation[-2] == 1
+    return math.prod(activation[:-1]) == 1
 
 
 MX_OP_MAPPING = {
     torch.ops.aten.conv2d.default: torch.ops.quantized_ops.conv2d_mx.default,
     torch.ops.aten.linear.default: torch.ops.quantized_ops.linear_mx.default,
     torch.ops.aten.matmul.default: torch.ops.quantized_ops.matmul_mx.default,
+    _GROUPED_MM: torch.ops.quantized_ops.grouped_mm_mx.default,
+    _GROUPED_MM_FP32: torch.ops.quantized_ops.grouped_mm_mx.default,
     _SDPA: torch.ops.quantized_ops.sdpa_mx.default,
 }
 
@@ -1037,8 +1099,11 @@ _ATTENTION_SCALES = ("query_scale", "key_scale", "value_scale")
 _GEMMS = (
     torch.ops.aten.linear.default,
     torch.ops.aten.matmul.default,
+    _GROUPED_MM,
+    _GROUPED_MM_FP32,
     torch.ops.quantized_ops.linear_mx.default,
     torch.ops.quantized_ops.matmul_mx.default,
+    torch.ops.quantized_ops.grouped_mm_mx.default,
 )
 
 

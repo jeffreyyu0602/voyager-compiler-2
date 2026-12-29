@@ -154,7 +154,7 @@ impl Kernel<'_> {
         let sizes = self.module.shape(self.module[id].results[0]).to_vec();
         let columns = self.columns(out)?;
         let place = self.place(out)?;
-        // The tile can have it in the dims of a view.
+        // The tiles can be views of what the op gives and reads.
         let dims = regrouped(&place.dims, &sizes)?;
         let into = Access::new(self.tile(&place)?, place.offset, &dims, &sizes, columns, 1)?;
         let Some(taps) = self.module.taps(id)? else {
@@ -162,14 +162,16 @@ impl Kernel<'_> {
         };
         let place = self.place(from)?;
         let tile = self.tile(&place)?;
-        let map = place.dims.len() - 2;
+        let read = self.module[id].all_input_values()[0];
+        let lies = regrouped(&place.dims, self.module.shape(read))?;
+        let map = lies.len() - 2;
         let mut reads = vec![];
         for row in 0..taps.size[0] {
             for column in 0..taps.size[1] {
                 let mut offset = place.offset.clone();
-                let mut dims = place.dims.clone();
+                let mut dims = lies.clone();
                 for (nth, tap) in [row, column].into_iter().enumerate() {
-                    let (count, step) = (&mut dims[map + nth], place.dims[map + nth].1);
+                    let (count, step) = (&mut dims[map + nth], lies[map + nth].1);
                     offset = offset.plus(tap * taps.dilation[nth] * step);
                     *count = (sizes[map + nth], step * taps.stride[nth]);
                 }

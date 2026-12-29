@@ -214,6 +214,8 @@ pub struct Plan {
     /// The passes in the order they run.
     pub order: Vec<PassId>,
     pub sparse: Option<Sparse>,
+    /// Of the inputs and results that are blocks of rows of a tensor, where these start.
+    pub tables: Vec<RowTable>,
     /// Two tiles are in flight, not one: a store comes a step after the passes that made its
     /// tile.
     pub has_two_in_flight: bool,
@@ -440,6 +442,30 @@ pub struct DmaCopy {
 }
 
 impl DmaCopy {
+    /// Whether it moves one block of a tensor, whose first dim counts blocks, and all of its
+    /// moves stay within that. `ahead`: the dims that a view of the blocks keeps.
+    pub fn takes_one_block(&self, buffer: &Buffer, ahead: &[i64]) -> bool {
+        if ahead.is_empty() {
+            return true;
+        }
+        let moves = &self.moves;
+        let tile = moves.landed.as_ref().unwrap_or(self.tile(buffer));
+        let first = |order: Order| order.iter().position(|&dim| dim == 0);
+        let Some(place) = moves.order.map_or(Some(0), first) else {
+            return false;
+        };
+        let seen = moves.seen_as;
+        let keeps_dims = seen.is_none_or(|seen| seen.starts_with(ahead));
+        let is_uncut = moves.window.is_none_or(|window| {
+            let start = window.start.first();
+            let from_front = start.is_some_and(|start| *start == Start::default());
+            from_front && window.step.iter().all(|&step| step == 1)
+        });
+        let is_unpadded = moves.pad.is_none_or(|pad| pad.before[place] == 0);
+        let is_whole = moves.place.is_none_or(|own| own.start[0] == 0);
+        tile[place].size == 1 && keeps_dims && is_uncut && is_unpadded && is_whole
+    }
+
     pub fn tile<'a>(&'a self, buffer: &'a Buffer) -> &'a Tile {
         self.tile.as_ref().unwrap_or(&buffer.tile)
     }
@@ -942,6 +968,21 @@ pub struct Sparse {
     pub on: Steps,
 }
 
+/// An input or a result that is blocks of rows of a tensor, one a step, and the tile with the first
+/// row of each. The tile is loaded once, ahead of all others.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowTable {
+    pub end: End,
+    pub buffer: BufferId,
+}
+
+/// An input or a result of a kernel, by position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    Input(usize),
+    Result(usize),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Cost {
     pub cycles: i64,
@@ -1062,8 +1103,15 @@ impl Plan {
         self.passes.clear();
         self.order.clear();
         self.sparse = None;
+        self.tables.clear();
         self.has_two_in_flight = false;
         self.cost = Cost::default();
+    }
+
+    /// The tile that says where the blocks of an input or a result start, if it is blocks of rows.
+    pub fn table_of(&self, end: End) -> Option<BufferId> {
+        let table = self.tables.iter().find(|table| table.end == end)?;
+        Some(table.buffer)
     }
 
     /// Forgets what was chosen for the plan since its passes and buffers were made: the slots,
@@ -1246,6 +1294,12 @@ impl Plan {
             for buffer in arrays.into_iter().chain(&mut sparse.counts) {
                 *buffer = places[*buffer].unwrap_or(*buffer);
             }
+        }
+        for table in &mut self.tables {
+            table.buffer = *places[table.buffer].get_or_insert_with(|| {
+                count += 1;
+                count - 1
+            });
         }
         let went = places.clone();
         for at in 0..places.len() {

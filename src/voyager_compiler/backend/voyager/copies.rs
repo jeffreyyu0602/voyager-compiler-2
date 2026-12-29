@@ -15,7 +15,7 @@ pub fn sides(module: &Module, op: OpId) -> Result<(ValueId, ValueId)> {
     })
 }
 
-/// How many elements it moves along each dim of the buffer. A count that follows
+/// How many elements it moves along each dim of the buffer. A count or a start that follows
 /// from what a tensor holds is taken for the whole tile.
 pub fn moved(module: &Module, op: OpId, numbers: &Numbers) -> Result<Vec<i64>> {
     let copy = &module[op];
@@ -30,7 +30,11 @@ pub fn moved(module: &Module, op: OpId, numbers: &Numbers) -> Result<Vec<i64>> {
     for (dim, pad) in padding(module, op)?.into_iter().enumerate() {
         // Only what lies in the buffer is moved.
         let bound = module[outside].typ.shape()[dim];
-        let first = numbers.index(offsets[dim])? - numbers.index(pad)?;
+        let Some(first) = numbers.get(offsets[dim])? else {
+            sizes[dim] = sizes[dim].min(bound);
+            continue;
+        };
+        let first = first.index()? - numbers.index(pad)?;
         sizes[dim] = (first + sizes[dim]).clamp(0, bound) - first.clamp(0, bound);
     }
     for (size, count) in sizes

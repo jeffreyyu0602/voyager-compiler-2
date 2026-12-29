@@ -61,6 +61,12 @@ impl PyFused {
         });
         named.collect()
     }
+
+    /// The ops of a kernel with its moves, as the program before fusion calls them.
+    fn ops_of(&self, kernel: &str) -> Option<Vec<String>> {
+        let own = self.kernels.iter().find(|own| own.name == kernel)?;
+        Some(own.group.clone())
+    }
 }
 
 impl PyFused {

@@ -114,6 +114,7 @@ def compiled_cuda_kernel(fn):
 
 # Registers ``conv2d``, ``linear`` and ``matmul`` into the namespace just
 # created, before any importer references them.
+import voyager_compiler.ops.blocks  # noqa: E402, F401
 import voyager_compiler.ops.layout  # noqa: E402, F401
 
 
@@ -787,6 +788,57 @@ def _(
         self,
         other,
         out_dtype=kwargs.get("out_dtype") or self.dtype,
+    )
+
+
+quantized_ops_lib.define(
+    "grouped_mm_mx(Tensor input, Tensor weight, Tensor offs, *, "
+    "Tensor? input_scale=None, Tensor? weight_scale=None, "
+    "int? block_size=None, Tensor? input_code=None, Tensor? weight_code=None, "
+    "Tensor? alpha=None, ScalarType? out_dtype=None) -> Tensor"
+)
+
+
+@impl(quantized_ops_lib, "grouped_mm_mx", "CompositeExplicitAutograd")
+def grouped_mm_mx(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    offs: torch.Tensor,
+    *,
+    input_scale: Optional[torch.Tensor] = None,
+    weight_scale: Optional[torch.Tensor] = None,
+    block_size: Optional[int] = None,
+    input_code: Optional[torch.Tensor] = None,
+    weight_code: Optional[torch.Tensor] = None,
+    alpha: Optional[torch.Tensor] = None,
+    out_dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    decoded_input = _dequantize_mx(input, input_scale, input_code, block_size)
+    decoded_weight = _dequantize_mx(
+        weight, weight_scale, weight_code, block_size
+    )
+    # Summed, scaled and rounded as in ``linear_mx``.
+    dtype = decoded_input.dtype if out_dtype is None else out_dtype
+    out = torch.ops.quantized_ops.grouped_mm(
+        decoded_input,
+        decoded_weight,
+        offs,
+        out_dtype=torch.promote_types(dtype, torch.float32),
+    )
+    if alpha is not None:
+        out = out * alpha
+    return out.to(dtype)
+
+
+@torch.library.register_fake("quantized_ops::grouped_mm_mx")
+def _(input: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, **kwargs):
+    # As the op, in its input's dtype unless given one, whatever float
+    # stores its weight's codes.
+    return torch.ops.quantized_ops.grouped_mm(
+        input,
+        weight,
+        offs,
+        out_dtype=kwargs.get("out_dtype") or input.dtype,
     )
 
 

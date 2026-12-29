@@ -152,18 +152,22 @@ pub fn unit_of(
     if unit != Some(Unit::Vector) {
         return Ok(unit);
     }
+    if gives_single_elements(module, op)? {
+        return Ok(None);
+    }
+    let is_run = (module[op].target != ops::RSQRT || is_behind_reducer(module, op)?)
+        && takes_dtypes(module, dtypes, op, hardware);
+    Ok(unit.filter(|_| is_run))
+}
+
+/// Whether an op gives one element and folds nothing: the CPU computes these.
+pub fn gives_single_elements(module: &Module, op: OpId) -> Result<bool, Refusal> {
     let operation = &module[op];
-    // The CPU computes single elements.
     let count = |value: ValueId| module.shape(value).iter().product::<i64>();
     let is_fold = module.fold_of(op).map_err(invalid)?.is_some();
     let mut made = operation.results.iter().copied();
     let is_single = made.all(|value| count(value) == 1);
-    if is_single && !(is_fold && count(operation.all_input_values()[0]) > 1) {
-        return Ok(None);
-    }
-    let is_run = (operation.target != ops::RSQRT || is_behind_reducer(module, op)?)
-        && takes_dtypes(module, dtypes, op, hardware);
-    Ok(unit.filter(|_| is_run))
+    Ok(is_single && !(is_fold && count(operation.all_input_values()[0]) > 1))
 }
 
 /// Whether an op gives the codes of a weight that the matrix-vector unit reads, which
@@ -237,7 +241,7 @@ fn takes_dtypes(module: &Module, dtypes: &Dtypes, op: OpId, hardware: &Hardware)
 
 /// The unit that has an op at all. A GEMM, a conv or a pool that is still PyTorch's has
 /// none: `layout.py` has written each that a unit runs as the op of that.
-pub(super) fn unit_for(module: &Module, op: OpId) -> Result<Option<Unit>, Refusal> {
+pub fn unit_for(module: &Module, op: OpId) -> Result<Option<Unit>, Refusal> {
     let operation = &module[op];
     let target = operation.target;
     if target.is_matrix() {

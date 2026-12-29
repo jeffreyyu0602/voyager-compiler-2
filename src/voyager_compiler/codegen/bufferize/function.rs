@@ -1,10 +1,10 @@
 //! The function around the nests: every op of the model on whole tensors, on
 //! the buffers that `places` has decided on.
-use super::kernel::Nest;
+use super::kernel::{Blocks, Nest};
 use super::parts::{buffer_type, given_by, place_of};
 use super::places::Places;
 use super::sparse::{arrays_of, packs, slices_and_blocks, Matrix};
-use super::{under, Dtypes, Kernel, Kernels, Lowering, Metadata, Planned};
+use super::{Dtypes, Kernel, Kernels, Lowering, Metadata, Planned};
 use crate::codegen::ir::module::{
     fail, Arg, Module, OpId, Operation, RegionId, Result, Source, Space, Type, Value, ValueId,
 };
@@ -29,6 +29,8 @@ pub struct Writer<'a> {
     /// By these pointers in the new module: the table of where its blocks
     /// start.
     pub tables: HashMap<ValueId, ValueId>,
+    /// By value whose buffer has rows behind its own, all of that.
+    pub wider: HashMap<ValueId, ValueId>,
 }
 
 impl Writer<'_> {
@@ -96,6 +98,15 @@ impl Writer<'_> {
             (_, Some(result)) if self.places.get(result).is_some() && operation.is_update() => {
                 self.write_update(op, result)
             }
+            // The kernel that makes the blocks has stored them there.
+            (ops::SCATTER_BLOCKS, _)
+                if self
+                    .places
+                    .blocks_of(operation.all_input_values()[0])
+                    .is_some() =>
+            {
+                Ok(())
+            }
             _ => self.write_op(operation),
         }
     }
@@ -149,7 +160,7 @@ impl Writer<'_> {
         };
         let matrix = self
             .write_matrix(op, planned)
-            .map_err(|why| under(name, why))?;
+            .map_err(|why| why.of_kernel(name))?;
         // The buffer that a result shares with others comes ahead of the
         // kernel's own.
         let given = &self.from[op].results;
@@ -162,9 +173,17 @@ impl Writer<'_> {
         for &result in given {
             results.push(self.buffer(result)?);
         }
-        let mut inputs = vec![];
-        for input in &planned.inputs {
-            inputs.push(self.buffer(*input)?);
+        let (mut inputs, mut blocks) = (vec![], Blocks::default());
+        for &value in &planned.inputs {
+            inputs.push(self.buffer(value)?);
+            let first = self.table_of(value).map(|first| self.buffer(first));
+            blocks.inputs.push(first.transpose()?);
+        }
+        for &value in given {
+            let first = self.table_of(value);
+            blocks
+                .results
+                .push(first.map(|first| self.buffer(first)).transpose()?);
         }
         let mut nest = Nest {
             from: self.from,
@@ -175,8 +194,10 @@ impl Writer<'_> {
             inputs,
             results,
             matrix,
+            blocks,
             tiles: vec![],
             own: vec![],
+            steps: Arg::Int(planned.plan.steps()),
         };
         self.write_region(name, |m, metadata| nest.write(m, metadata))
     }
@@ -213,7 +234,7 @@ impl Writer<'_> {
             nest(m, metadata)?;
             m.end(ops::YIELD, vec![])
         });
-        let region = region.map_err(|why| under(name, why))?;
+        let region = region.map_err(|why| why.of_kernel(name))?;
         let none = IndexMap::new();
         self.to.claim_name(name);
         let made = self
@@ -498,6 +519,15 @@ impl Writer<'_> {
         if let Some(Arg::Value(buffer)) = self.stands.get(&value) {
             return Ok(*buffer);
         }
+        if let Some(rows) = self.places.blocks_of(value).map(|place| place.of) {
+            // The load of a block fills the rows behind the last one; a store needs room there.
+            let buffer = match self.places.is_view(value) {
+                true => self.buffer(rows)?,
+                false => self.with_spare(rows)?,
+            };
+            self.stand(value, buffer);
+            return Ok(buffer);
+        }
         let shape = self.kept_shape(value);
         let buffer = match self.places.get(value).cloned() {
             Some(place) => {
@@ -521,15 +551,35 @@ impl Writer<'_> {
                     true => Space::Immediate,
                     false => Space::Dram,
                 };
-                self.to.alloc(&shape, dtype, space, 1, &name)?
+                match self.places.spare.get(&value) {
+                    None => self.to.alloc(&shape, dtype, space, 1, &name)?,
+                    Some(spare) => {
+                        let rows = shape[0];
+                        let more = [&[rows + spare], &shape[1..]].concat();
+                        let whole = self.to.alloc(&more, dtype, space, 1, &name)?;
+                        self.wider.insert(value, whole);
+                        self.to.along(whole, 0, &Arg::Int(0), rows)?
+                    }
+                }
             }
         };
         self.stand(value, buffer);
         Ok(buffer)
     }
 
+    /// The buffer of a value with the rows behind its own.
+    fn with_spare(&mut self, value: ValueId) -> Result<ValueId> {
+        self.buffer(value)?;
+        Ok(self.wider[&value])
+    }
+
+    /// The table of where the blocks start that a value is, if it lies in rows.
+    fn table_of(&self, value: ValueId) -> Option<ValueId> {
+        self.places.blocks_of(value)?.blocks
+    }
+
     /// Whether a value is one element that the CPU computes from others and
-    /// keeps itself: no kernel loads it.
+    /// keeps itself: no kernel loads it, also not to tell where blocks lie.
     fn stays_on_cpu(&self, value: ValueId) -> bool {
         let one = |v: &ValueId| self.from[*v].typ.shape().iter().product::<i64>() == 1;
         let Source::Result(op) = self.from[value].source else {
@@ -543,6 +593,7 @@ impl Writer<'_> {
             && op.all_input_values().iter().all(one)
             && !self.is_returned(value)
             && !self.places.is_copied(value)
+            && !self.places.is_table_of_blocks(value)
     }
     /// Whether the function gives a value, or a view of it, back.
     fn is_returned(&self, value: ValueId) -> bool {

@@ -29,7 +29,8 @@ https://github.com/jeffreyyu0602/sphinx (its `sims/vcs/run_soc.py`).
 The [planner](planner/mod.rs) takes one kernel and returns its best
 [plan](../../codegen/plan.rs), or the reason why it has none. Every rule it
 follows is in [planner/README.md](planner/README.md), with those of
-[flash attention](planner/attention.md) and [outliers](planner/outliers.md);
+[flash attention](planner/attention.md), [outliers](planner/outliers.md) and
+the [experts](planner/experts.md) of a mixture;
 this section shows the idea.
 
 Example: `x [1, 15, 50, 64] -> permute, reshape to [1, 50, 960] -> linear with
@@ -173,6 +174,7 @@ backend/voyager/
 ├── config.py           # Its hooks into the shared compiler
 ├── emit.py             # Compile a graph
 ├── decompositions.py   # Rewrite FX operations before fusion
+├── grouped_gemms.py    # Rewrite the GEMMs of experts as a batch of blocks
 ├── layout.py           # Write each GEMM, conv and pool as an op of a unit, in its order
 ├── ops.py              # Its own ops
 ├── single_ops.py       # Which unit runs an op as it stands
@@ -180,7 +182,7 @@ backend/voyager/
 ├── hardware.rs         # What the build can do: capacities, dtypes, rates
 ├── clock.rs            # When each unit is free: the rules of time
 ├── planner/
-│   ├── README.md       # What it decides, and why; attention.md and outliers.md too
+│   ├── README.md       # What it decides, and why; attention.md, outliers.md and experts.md too
 │   ├── mod.rs          # Plan one kernel
 │   ├── units.rs        # Which stage runs an op
 │   ├── matrix.rs       # The unit of a matrix op and the array's own loops
@@ -341,20 +343,23 @@ These are one op of a pass, and several launches on the vector unit:
 They are handled in this order:
 
 1. **Rewritten** into ops of the stage table: `rsub`, whole powers, `addcmul`,
-   `addcdiv`, `lerp` with a scalar weight, a clamp at zero, `maximum`, `amin`
-   (as `-amax(-x)`), `var`, and layer, group and inference batch norms.
+   `addcdiv`, `lerp` with a scalar weight, `clamp`, `maximum`, `amin`
+   (as `-amax(-x)`), `max` and `min` over a dim whose positions nothing reads,
+   `x[i]` by one position (`index_select`, which a kernel can load itself),
+   `var`, layer, group and inference batch norms, and the GEMMs of
+   [experts](planner/experts.md).
 2. **Read from a constant table,** if they depend only on constants and one
    integer of known range, such as the position of a decode step.
 3. **Run on the host,** in no kernel.
 
 - Each rewrite does PyTorch's own arithmetic in the same order, with two
   exceptions. A power above 3 multiplies step by step, so it rounds more often.
+  A clamp with one bound gets the largest finite number on the open side, so an
+  infinity there becomes that number.
   `maximum` is `a + relu(b - a)`, which rounds `b` away beside a much larger `a`
   and gives NaN for `a = -inf`.
 - **Not rewritten:** comparisons (BF16 is exact on integers only up to 256),
-  `where` and logical ops on masks (most builds fetch no mask), a clamp at
-  another bound (it would round the input) and `hardtanh` (an infinite input
-  would give NaN).
+  `where` and logical ops on masks (most builds fetch no mask).
 
 ### The widths
 
@@ -384,8 +389,12 @@ program with the same ones.
     25 for each tile whose address changes with the step, and then sends the pass
     its settings: about 650 cycles for a vector pass, 260 for a matrix pass.
   - It stands still while the queue of a unit is full.
-  - An op it computes takes 10 cycles per result element, 100 for a function
-    such as `sin`.
+  - An op it computes takes 10 cycles for each element that it gives, or that it
+    reads if these are more, as those of a sum; of a GEMM or a conv for each
+    product, which is assumed and not measured. A function such as `sin` takes
+    100.
+  - It loads all that such an op reads, but of an op that picks some elements,
+    such as `index`, only as many as that gives.
 - **DMA**
   - Loads and stores have a queue each and share the DRAM. Loads go first: a
     store stands still while the data of a load move, and what waits for the

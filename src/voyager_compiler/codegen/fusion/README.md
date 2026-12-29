@@ -65,7 +65,9 @@ A move computes nothing. A load or a store does it while it copies, so it should
 - **1.2 A branch of a `cond`** is fused on its own.
 - **1.3 Every op a unit computes** starts as a kernel, a float cast too. Views and moves do not.
 - **1.4 Everything else runs on the CPU** and joins no kernel, a cache write too. Example: an integer `add`. An op that
-  no backend knows, such as `roi_align` of torchvision, is one of these; a warning names it.
+  no backend knows, such as `roi_align` of torchvision, is one of these; a warning names it. A warning also names an op
+  whose kind a unit computes, only not in this form, if it takes 1 % of the program's cycles or more. Example: a GEMM in
+  float32.
 - **1.5 A flash attention** is a kernel alone; its loads take moves.
 - **1.6 What cannot be stored stays together,** made first and without a price: a matrix op with integer sums and its
   readers; a `dequantize` of codes the vector unit cannot fetch and the matrix op that reads it; a `mul` and the sum
@@ -176,6 +178,9 @@ better for `[1024, 4, 4]`.
   and a warning names them. The compile stops only if the CPU cannot run one of them, as an op of a backend's own.
 - **3.6 The result:** a `voyager.kernel` for each, its plan beside it, a name and its cost as labels, stacked weights as
   new parameters.
+- **3.7 A kernel with a plan that cannot be written** is a case that the compiler has not built. Fusion then starts again
+  and makes no kernel that holds its ops, or their like in other layers. A warning names them, and 3.5 holds for what is
+  left alone.
 
 ## 4. What fusion asks the backend
 

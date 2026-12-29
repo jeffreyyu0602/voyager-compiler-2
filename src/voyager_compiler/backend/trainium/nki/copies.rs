@@ -214,33 +214,36 @@ impl Kernel<'_> {
         Ok(())
     }
 
-    /// A tile, and the rows of a tensor whose positions another one has: of each the elements
+    /// A tile, and the rows of a tensor whose positions another one has: of each the block
     /// from the offsets on that the tile has.
     fn by_position(&self, op: &Operation, tile: ValueId, table: Place) -> Result<(String, String)> {
         let positions: ValueId = op.arg("positions")?;
-        let row: i64 = table.dims[1..].iter().map(|dim| dim.0).product();
         let sizes = self.module.shape(tile);
-        let taken: i64 = sizes[sizes.len() - (table.dims.len() - 1)..]
-            .iter()
-            .product();
+        let block = &sizes[sizes.len() + 1 - table.dims.len()..];
         let mut offset = table.offset;
         let offsets: Vec<&Arg> = op.arg("offsets")?;
         for (own, dim) in offsets.into_iter().zip(&table.dims[1..]) {
             offset.add(&self.sum(own)?, dim.1);
         }
+        let dims = block.iter().zip(strides(block)).zip(&table.dims[1..]);
+        let dims = dims.map(|((&count, on_chip), dim)| Moved {
+            count,
+            on_chip,
+            in_dram: dim.1,
+        });
+        let dims = joined(dims.filter(|dim| dim.count > 1).collect());
+        if 1 + dims.len() > DMA_DIMS {
+            return fail("a gather of more dims than a DMA takes");
+        }
         let shape = self.module.shape(table.buffer);
         let elements: i64 = shape.iter().product();
-        // How far one row starts from the next, which can be a part of a longer one.
-        let pitch = if table.dims[0].0 == 1 {
-            row
-        } else {
-            table.dims[0].1
+        // How far one row starts from the next: only position 0 is inside if there is one.
+        let pitch = match table.dims[0] {
+            (1, _) => elements,
+            (_, step) => step,
         };
-        let inner: Vec<i64> = table.dims[1..].iter().map(|dim| dim.0).collect();
-        let mut dense = table.dims[1..].iter().zip(strides(&inner));
-        let is_dense = dense.all(|(dim, step)| dim.0 == 1 || dim.1 == step);
-        if !is_dense || elements % pitch != 0 || taken < row && table.dims.len() != 2 {
-            return fail("a gather of parts of rows");
+        if elements % pitch != 0 {
+            return fail("a gather of rows that lie unevenly in their tensor");
         }
         // The positions count along the first dim of the tensor itself.
         let rows = [elements / pitch, pitch];
@@ -248,6 +251,7 @@ impl Kernel<'_> {
             true => table.name,
             false => format!("{}.reshape(({}, {pitch}))", table.name, rows[0]),
         };
+        let taken = block.iter().product();
         let own = self.access(tile, sizes, taken, 1)?;
         let shape = self.module.shape(positions);
         let positions = self.access(positions, shape, 1, 1)?;
@@ -255,12 +259,24 @@ impl Kernel<'_> {
         if own.count() != count || count > PARTITIONS {
             return fail("a gather of more rows than partitions");
         }
-        let (own, places) = (own.text(0, None)?, positions.text(0, None)?);
+        let mut on_chip = own.text(0, None)?;
+        if dims.len() > 1 {
+            if on_chip != own.pattern(0, &[(taken, 1)], 0)? {
+                return fail("a gather into a part of each row of a tile");
+            }
+            let dims = dims.iter().map(|dim| (dim.count, dim.on_chip));
+            on_chip = own.pattern(0, &dims.collect::<Vec<_>>(), 0)?;
+        }
+        let in_dram = dims.iter().map(|dim| (dim.in_dram, dim.count));
+        let one = dims.is_empty().then_some((1, 1));
+        let in_dram = [(pitch, count)].into_iter().chain(in_dram).chain(one);
+        let in_dram = in_dram.map(|(step, count)| format!("[{step}, {count}]"));
         let tensor = format!(
-            "{name}.ap(pattern=[[{pitch}, {count}], [1, {taken}]], offset={offset}, \
-             vector_offset={places}, indirect_dim=0)"
+            "{name}.ap(pattern=[{}], offset={offset}, vector_offset={}, indirect_dim=0)",
+            in_dram.collect::<Vec<_>>().join(", "),
+            positions.text(0, None)?
         );
-        Ok((own, tensor))
+        Ok((on_chip, tensor))
     }
 
     pub fn store(&mut self, op: &Operation) -> Result<()> {
@@ -329,6 +345,9 @@ impl Kernel<'_> {
     /// those behind the last whole 128, one for each repeat of several rows; a long load in
     /// pieces.
     fn move_rows(&mut self, copy: &Copy) -> Result<()> {
+        if let Some(pieces) = copy.cut_at_rows() {
+            return pieces.iter().try_for_each(|piece| self.move_rows(piece));
+        }
         let tile = &copy.tile;
         let (rows, columns) = copy.split()?;
         let mut run = rows.last().copied().unwrap_or(Moved {
@@ -451,6 +470,59 @@ impl Kernel<'_> {
 }
 
 impl Copy {
+    /// The copy in pieces, if a run of its elements goes over several rows of the tile and
+    /// starts or ends inside one: for each run its part of the first row, the whole rows and
+    /// its part of the last. Example: 5 rows of 512 as 2 of 1,280.
+    fn cut_at_rows(&self) -> Option<Vec<Copy>> {
+        let row = self.tile.row;
+        let dims = self.dims.iter().copied().filter(|dim| dim.count > 1);
+        let dims = joined(dims.collect());
+        let is_over_rows = |dim: &Moved| {
+            dim.on_chip < row && dim.on_chip * dim.count > row && row % dim.on_chip == 0
+        };
+        let at = dims.iter().position(is_over_rows)?;
+        let ([outer @ .., run], inner) = dims.split_at(at + 1) else {
+            return None;
+        };
+        let inside = row / run.on_chip;
+        // It can start a few columns into the row, if these are ahead of its first step.
+        let starts_whole =
+            self.first % row < run.on_chip && outer.iter().all(|dim| dim.on_chip % row == 0);
+        if starts_whole && run.count % inside == 0 {
+            return None;
+        }
+        let mut pieces = vec![];
+        for nth in 0..outer.iter().map(|dim| dim.count).product() {
+            let (mut first, mut start, mut left) = (self.first, self.start.clone(), nth);
+            for dim in outer.iter().rev() {
+                first += left % dim.count * dim.on_chip;
+                start.add(&Sum::from(left % dim.count), dim.in_dram);
+                left /= dim.count;
+            }
+            let ahead = (inside - first % row / run.on_chip) % inside;
+            let ahead = ahead.min(run.count);
+            let whole = (run.count - ahead) / inside * inside;
+            let mut done = 0;
+            for count in [ahead, whole, run.count - ahead - whole] {
+                if count == 0 {
+                    continue;
+                }
+                let dims = [&[Moved { count, ..*run }], inner].concat();
+                pieces.push(Copy {
+                    tile: self.tile.clone(),
+                    first: first + done * run.on_chip,
+                    tensor: self.tensor.clone(),
+                    start: start.plus(done * run.in_dram),
+                    sizes: dims.iter().map(|dim| dim.count).collect(),
+                    dims,
+                    ..*self
+                });
+                done += count;
+            }
+        }
+        Some(pieces)
+    }
+
     /// The dims that count rows of the tile, and those that lie along one; neighbours that go
     /// on in each other are one.
     fn split(&self) -> Result<(Vec<Moved>, Vec<Moved>)> {

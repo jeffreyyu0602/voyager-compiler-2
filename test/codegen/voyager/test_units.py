@@ -424,6 +424,7 @@ def test_a_fetch_reads_the_dtypes_of_the_build(tmp_path):
             "MXINT8",
             accelerator("MXINT8", vector_input_dtypes=dtypes),
             priced=False,
+            on_cpu=[] if "int8" in dtypes else ["dequantize"],
         )
         for dtypes in (("bfloat16", "int8"), ("bfloat16",))
     )
@@ -588,3 +589,16 @@ def test_a_flash_attentions_store_moves_nothing(tmp_path):
     inputs = positive(1, 6, 32, 32), positive(8, 6, 64)
     run = compile_model(f, inputs, tmp_path)
     assert {*host_copies(run)} == {"permute", "permute_1", "permute_2"}
+
+
+def test_extremes_whose_positions_nobody_reads_join_a_kernel(tmp_path):
+    """``min`` and ``max`` give positions too, which no unit does."""
+
+    def f(x):
+        low, high = (
+            find(x, -1, keepdim=True).values for find in (torch.min, torch.max)
+        )
+        return (x - low) * (high - low)
+
+    run = compile_model(f, (bf16(8, 128, 129),), tmp_path)
+    assert host_copies(run) == {}

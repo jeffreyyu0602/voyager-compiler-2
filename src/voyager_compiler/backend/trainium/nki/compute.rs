@@ -156,7 +156,9 @@ impl Kernel<'_> {
 
     /// Sets a tile, and copies another one into it.
     fn pad(&mut self, op: &Operation, from: ValueId, out: ValueId) -> Result<()> {
-        let sizes = [out, from].map(|value| self.module.shape(value).to_vec());
+        // The tiles can be views of what the op gives and reads.
+        let sizes = [op.results[0], op.all_input_values()[0]];
+        let sizes = sizes.map(|value| self.module.shape(value).to_vec());
         let row = self.columns(out)?;
         let ends = (1..=sizes[0].len()).map(|along| sizes[0].len() - along);
         let mut ends = ends.filter(|&dim| sizes[0][dim..].iter().product::<i64>() == row);
@@ -180,10 +182,11 @@ impl Kernel<'_> {
         let pad: Vec<i64> = op.arg("pad")?;
         let ahead = pad.chunks(2).map(|both| both[0]).chain(repeat(0));
         let mut offset = place.offset;
-        for (own, ahead) in place.dims.iter().rev().zip(ahead) {
+        let lies = regrouped(&place.dims, &sizes[0])?;
+        for (own, ahead) in lies.iter().rev().zip(ahead) {
             offset.add(&own.1.into(), ahead);
         }
-        let dims = place.dims.iter().zip(&sizes[1]);
+        let dims = lies.iter().zip(&sizes[1]);
         let dims: Vec<_> = dims.map(|(own, &size)| (size, own.1)).collect();
         let row = sizes[1][dim..].iter().product();
         let into = Access::new(tile, offset, &dims, &sizes[1], row, again)?;
@@ -211,6 +214,8 @@ impl Kernel<'_> {
         Ok(columns)
     }
 
+    /// A tile as an operand of an op with these `sizes` (`Access::new`). It can have the same
+    /// elements in the dims of a view.
     pub fn access(
         &self,
         value: ValueId,
@@ -220,7 +225,14 @@ impl Kernel<'_> {
     ) -> Result<Access> {
         let place = self.place(value)?;
         let tile = self.tile(&place)?;
-        Access::new(tile, place.offset, &place.dims, sizes, columns, again)
+        let own = place.dims.iter().map(|dim| dim.0);
+        let is_view = own.clone().ne(sizes.iter().copied())
+            && own.product::<i64>() == sizes.iter().product::<i64>();
+        let dims = match is_view {
+            true => regrouped(&place.dims, sizes)?,
+            false => place.dims,
+        };
+        Access::new(tile, place.offset, &dims, sizes, columns, again)
     }
 
     /// An op with what it reads, each on the partitions of its result. One that folds the row
@@ -234,12 +246,8 @@ impl Kernel<'_> {
     ) -> Result<Call<'a>> {
         let sizes = self.module.shape(op.results[0]).to_vec();
         let written = self.columns(out)?;
-        let place = self.place(out)?;
-        let tile = self.tile(&place)?;
-        let again = tile.copies;
-        // The tile can have it in the dims of a view.
-        let dims = regrouped(&place.dims, &sizes)?;
-        let into = Access::new(tile, place.offset, &dims, &sizes, written, again)?;
+        let again = self.tile(&self.place(out)?)?.copies;
+        let into = self.access(out, &sizes, written, again)?;
         let mut given = vec![];
         // By place: a value can be both. The core computes with no table of codes.
         let operands = op.named_values().into_iter().map(|(_, value)| value);
@@ -505,8 +513,14 @@ impl Kernel<'_> {
         let op = call.op;
         let own = |name: &str| self.own(call, name, nth, columns);
         let scalar = |name: &str| scalar_of(op, name);
+        // neuronx-cc multiplies integers by integers alone.
+        let is_whole = self.dtype_of(op.results[0])? == "nl.int32";
+        let numeral = |by: f64| match is_whole {
+            true => Text::Whole(by as i64),
+            false => Text::Number(by),
+        };
         let with = |name: &str| -> Result<Vec<Text>> {
-            Ok(vec![given[0].clone(), Text::Number(scalar(name)?)])
+            Ok(vec![given[0].clone(), numeral(scalar(name)?)])
         };
         // PyTorch compares with the number as the tensor's dtype has it.
         let is_short = self.dtype_of(op.all_input_values()[0])? == "nl.bfloat16";
@@ -549,6 +563,7 @@ impl Kernel<'_> {
                 };
                 let by = match by {
                     Text::Number(by) => Text::Number(1. / by),
+                    Text::Whole(by) => Text::Number(1. / by as f64),
                     // Its reciprocal has been taken.
                     Text::Value(by) => Text::Value(by),
                     Text::Reciprocal(by) => Text::Tile(by),
@@ -722,7 +737,7 @@ impl Kernel<'_> {
                 ));
                 Ok(())
             }
-            ops::NEG => self.binary("nl.multiply", into, &[given[0].clone(), Text::Number(-1.)]),
+            ops::NEG => self.binary("nl.multiply", into, &[given[0].clone(), numeral(-1.)]),
             ops::LOGICAL_NOT | ops::BITWISE_NOT => {
                 if self.dtype_of(op.results[0])? != "nl.uint8" {
                     return fail("the bits of a number turned");
@@ -972,6 +987,7 @@ impl Kernel<'_> {
 #[derive(Clone)]
 pub enum Text {
     Number(f64),
+    Whole(i64),
     /// One value for each row.
     Value(String),
     Tile(String),
@@ -983,6 +999,7 @@ impl Text {
     fn text(&self) -> String {
         match self {
             Self::Number(own) => number(*own),
+            Self::Whole(own) => own.to_string(),
             Self::Value(own) | Self::Tile(own) | Self::Reciprocal(own) => own.clone(),
         }
     }

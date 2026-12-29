@@ -133,7 +133,8 @@ def test_short_rows_are_turned(tmp_path):
 
 
 def test_a_mask_hides_padded_keys(tmp_path):
-    """The 120 keys are padded. The mask has one column for all of them."""
+    """The 120 keys are padded. The mask has one column for all of them, and a
+    kernel of its own that keeps it finite."""
 
     def f(q, k, v, mask):
         return F.scaled_dot_product_attention(q, k, v, mask)
@@ -141,7 +142,7 @@ def test_a_mask_hides_padded_keys(tmp_path):
     query, key, value = (positive(2, 4, n, 64) for n in (256, 120, 120))
     inputs = query, key, value, positive(1, 1, 256, 1)
     run = compile_model(f, inputs, tmp_path)
-    assert len(run.kernels) == 1
+    assert len(run.kernels) == 2
 
 
 @pytest.mark.parametrize("scheme", ["BF16", "MXINT8"])
@@ -176,9 +177,9 @@ def test_rows_that_a_mask_hides_whole_stay_finite(tmp_path, scheme):
         want[:, :, 96:] = (x * 3).mean(-2, keepdim=True)
         got = program.run(STAGE, x, given)
         assert_graded(want, got, ROUNDED_LIMIT, name)
-        has_clamp[name] = bool(run.lines("aten.clamp"))
+        has_clamp[name] = bool(run.lines("aten.hardtanh"))
     # A computed mask takes the lowest number where it is made. Only one that
-    # is given needs an op of the CPU.
+    # is given needs an op for it.
     assert has_clamp == {"computes_mask": False, "attend": True}
 
 

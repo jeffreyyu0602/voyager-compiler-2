@@ -80,6 +80,9 @@ targets! {
     SUM = "aten.sum.dim_IntList";
     LINEAR = "aten.linear";
     LINEAR_MX = "quantized_ops.linear_mx";
+    GATHER_BLOCKS = "quantized_ops.gather_blocks";
+    SCATTER_BLOCKS = "quantized_ops.scatter_blocks";
+    INDEX_SELECT = "aten.index_select";
     ALIAS = "aten.alias";
     LIFT_FRESH_COPY = "aten.lift_fresh_copy";
     PAD = "aten.constant_pad_nd";
@@ -193,7 +196,7 @@ const OURS: &[(&str, &[usize], Rule)] = &[
     ("func.func(str name) -> ()", &[1], rules::func),
     ("func.return(Any[] values) -> ()", NONE, rules::no_results),
     (
-        "scf.for(SymInt lower, SymInt upper, SymInt step, Any[] init_args=[]) -> Any[]",
+        "scf.for(SymInt lower, SymInt upper, SymInt step, Any[] init_args=[], *, int? most=None) -> Any[]",
         &[1],
         rules::scf_for,
     ),
@@ -696,7 +699,7 @@ fn parse(text: &str) -> Result<(String, Schema)> {
     let mut parser = Parser { rest: text };
     parser.schema().map_err(|why| {
         let rest = parser.rest;
-        Error(format!("schema {text}: {}, at {rest:?}", why.0))
+        Error::new(format!("schema {text}: {}, at {rest:?}", why.reason))
     })
 }
 

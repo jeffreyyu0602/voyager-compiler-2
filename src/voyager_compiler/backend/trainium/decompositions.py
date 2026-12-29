@@ -65,13 +65,14 @@ of each row's groups (``[N, G, C / G]``), then the per-channel affine: the
 same moments, so the same values.
 """
 
+import functools
 import math
 import operator
 from dataclasses import dataclass
 
 import torch
 
-from voyager_compiler.codegen import ExactOnIntegers
+from voyager_compiler.codegen import ExactOnIntegers, values_alone
 from voyager_compiler.export_utils import _product, create_getattr_from_value
 from voyager_compiler.shape_prop import (
     constant_value,
@@ -100,6 +101,9 @@ aten = torch.ops.aten
 # grows with the square of the length (2048 -> 8 MiB in BF16).  A longer
 # scan is cut into blocks of this length.
 MAX_MATMUL_SCAN = 2048
+# How many compares a pick by two digits has to save: it takes two kernels
+# more than one by a whole one-hot matrix, about the time of so many.
+LEAST_SAVED_COMPARES = 1 << 21
 # Ops whose result holds integers when their operands do: views, casts,
 # copies, sums and products.
 INTEGER_PRESERVING = frozenset(
@@ -307,17 +311,10 @@ def _holds_integers(node):
 
 def _max_values(node, emit):
     """``max`` along a dim whose positions nothing reads
-    (``rewritten.positions_read``) as the ``amax`` over the dim."""
-    return _reduced_values(node, emit, aten.amax.default)
-
-
-def _reduced_values(node, emit, reduction):
-    """``max`` or ``min`` along a dim whose positions nothing reads as the
-    ``reduction`` (``amax``, ``amin``) over the dim, which VectorE reduces
-    exactly for any dtype; the values alone."""
-    source, dim = node.args[0], node.args[1]
-    keepdim = get_arg_value(node, 2, "keepdim", False)
-    return emit(reduction, source, [dim], keepdim), None
+    (``positions_read``) as the ``amax`` over the dim, which VectorE reduces
+    exactly for any dtype."""
+    amax = functools.partial(emit, aten.amax.default)
+    return values_alone(node, amax)
 
 
 def _max_keeping_dim(node, emit):
@@ -367,8 +364,10 @@ def _vector_matmul(node, emit):
 
 def _min_values(node, emit):
     """``min`` along a dim whose positions nothing reads
-    (``rewritten.positions_read``) as the ``amin`` over the dim."""
-    return _reduced_values(node, emit, aten.amin.default)
+    (``positions_read``) as the ``amin`` over the dim, which VectorE reduces
+    exactly for any dtype."""
+    amin = functools.partial(emit, aten.amin.default)
+    return values_alone(node, amin)
 
 
 def _histc(node, emit):
@@ -506,7 +505,7 @@ def _sort(node, emit):
     - ``values[j] = sum_e (ends[e] <= j)``, the sorted keys from the counts
       alone;
     - ``perm[j] = sum_s (pos[s] == j) * s``, a matmul whose one-hot operand
-      is built tile by tile as it is read.
+      is built tile by tile as it is read (``_inverse``).
 
     The one neighbour the rule looks at: an ``index_put`` writing
     ``arange(S)`` at ``perm`` (the inverse permutation) is ``pos``, which
@@ -561,13 +560,7 @@ def _sort(node, emit):
         _constant(node, "experts_ones", ones),
         emit(aten._to_copy.default, passed, dtype=f32),
     )
-    slot_column = _constant(node, "slots", slots.reshape(length, 1))
-    placed = emit(aten.eq.Tensor, slot_column, pos)
-    perm = emit(
-        aten.matmul.default,
-        emit(aten._to_copy.default, placed, dtype=f32),
-        slot_column,
-    )
+    perm = _inverse(node, pos, slots, emit)
     positions = emit(
         aten._to_copy.default,
         emit(aten.reshape.default, pos, [-1]),
@@ -586,6 +579,30 @@ def _sort(node, emit):
             dtype=value.dtype,
         ),
     )
+
+
+def _inverse(node, places, slots, emit):
+    """The permutation that ``places`` ``[1, S]`` is the inverse of:
+    ``perm[places[s]] = s``, for the sort ``node``; ``slots`` are 0 to S-1.
+
+    Of many it is ``perm[q, r] = sum_s high[q, s] * s * low[r, s]``, a matmul
+    by the one-hot matrices of the digits of each place."""
+    length = len(slots)
+    f32 = torch.float32
+    base = _digit_base(length, length)
+    if base is None:
+        column = _constant(node, "slots", slots.reshape(length, 1))
+        placed = emit(aten.eq.Tensor, column, places)
+        placed = emit(aten._to_copy.default, placed, dtype=f32)
+        return emit(aten.matmul.default, placed, column)
+    high, low = _digit_one_hots(node, places, length, base, 0, emit)
+    high = emit(aten._to_copy.default, high, dtype=f32)
+    high = emit(aten.mul.Tensor, high, _constant(node, "slots_row", slots))
+    low = emit(aten._to_copy.default, low, dtype=f32)
+    low = emit(aten.permute.default, low, [1, 0])
+    perm = emit(aten.matmul.default, high, low)
+    perm = emit(aten.reshape.default, perm, [-1])
+    return emit(aten.slice.Tensor, perm, 0, 0, length)
 
 
 def _key_bound(keys):
@@ -687,7 +704,11 @@ def _one_hot_rows(node, source, index, emit):
     rows, in float32 compares; then ``one_hot @ rows`` in the source's
     dtype, each result a product by one summed with zeros: exact for any
     index below ``2**24`` and a 16-bit source; a float32 source's rows round
-    as TensorE's float32 matmul does."""
+    as TensorE's float32 matmul does.
+
+    Many single numbers are picked by the two digits of their position
+    (``_digit_one_hots``): the high one picks a block of them, by a matmul as
+    above, the low one a number of the block, by a sum of products."""
     value = source.value
     count = value.shape[0]
     f32 = torch.float32
@@ -699,13 +720,72 @@ def _one_hot_rows(node, source, index, emit):
     wrapped = emit(
         aten.add.Tensor, column, emit(aten.mul.Tensor, negative, float(count))
     )
-    levels = torch.arange(count, dtype=f32)
-    hits = emit(aten.eq.Tensor, wrapped, _constant(node, "levels", levels))
-    one_hot = emit(aten._to_copy.default, hits, dtype=value.dtype)
-    rows = emit(aten.reshape.default, source, [count, -1])
-    picked = emit(aten.matmul.default, one_hot, rows)
     shape = list(index.value.shape) + list(value.shape[1:])
+    base = _digit_base(count, index.value.numel())
+    if value.numel() > count or base is None:
+        levels = torch.arange(count, dtype=f32)
+        hits = emit(aten.eq.Tensor, wrapped, _constant(node, "levels", levels))
+        one_hot = emit(aten._to_copy.default, hits, dtype=value.dtype)
+        rows = emit(aten.reshape.default, source, [count, -1])
+        picked = emit(aten.matmul.default, one_hot, rows)
+        return emit(aten.reshape.default, picked, shape)
+    high, low = _digit_one_hots(node, wrapped, count, base, 1, emit)
+    blocks = high.value.shape[1]
+    numbers = emit(aten.reshape.default, source, [count])
+    if blocks * base != count:
+        padding = [0, blocks * base - count]
+        numbers = emit(aten.constant_pad_nd.default, numbers, padding, 0.0)
+    numbers = emit(aten.reshape.default, numbers, [blocks, base])
+    high = emit(aten._to_copy.default, high, dtype=value.dtype)
+    block = emit(aten.matmul.default, high, numbers)
+    low = emit(aten._to_copy.default, low, dtype=value.dtype)
+    picked = emit(aten.mul.Tensor, block, low)
+    picked = emit(aten.sum.dim_IntList, picked, [1], True)
     return emit(aten.reshape.default, picked, shape)
+
+
+def _digit_base(count, picks):
+    """The base of the two digits by which ``picks`` numbers are picked out of
+    ``count``, or ``None`` if one compare of each pick with each position is
+    as fast.  Both digits have about ``sqrt(count)`` values, and take three
+    compares, products and sums for each."""
+    base = 2 ** round(math.log2(count) / 2)
+    saved = count - 3 * math.ceil(count / base) - 3 * base
+    return base if picks * saved >= LEAST_SAVED_COMPARES else None
+
+
+def _digit_one_hots(node, places, count, base, dim, emit):
+    """The one-hot matrices of the two digits, to ``base``, of positions.
+
+    Args:
+        node: The op that they are for.
+        places: Whole numbers below ``count`` in float32, of two dims.
+        count: How many positions there are.
+        base: Of the digits, a power of two.
+        dim: The dim of ``places`` of one element, along which the digits lie.
+        emit: As a decomposition gets it.
+
+    Returns:
+        That of the high digit and that of the low one, in bool.
+    """
+    f32 = torch.float32
+
+    def levels(suffix, values):
+        shape = [-1, 1] if dim == 0 else [1, -1]
+        return _constant(node, suffix, values.to(f32).reshape(shape))
+
+    # As many blocks of rows as start at or ahead of a position.
+    starts = torch.arange(0, count, base)
+    passed = emit(aten.ge.Tensor, places, levels("block_starts", starts))
+    passed = emit(aten._to_copy.default, passed, dtype=f32)
+    digit = emit(aten.sum.dim_IntList, passed, [dim], True)
+    digit = emit(aten.sub.Tensor, digit, 1.0)
+    blocks = levels("blocks", torch.arange(len(starts)))
+    high = emit(aten.eq.Tensor, digit, blocks)
+    ahead = emit(aten.mul.Tensor, digit, float(base))
+    inside = emit(aten.sub.Tensor, places, ahead)
+    low = emit(aten.eq.Tensor, inside, levels("rows", torch.arange(base)))
+    return high, low
 
 
 def _grouped_mm(node, emit):

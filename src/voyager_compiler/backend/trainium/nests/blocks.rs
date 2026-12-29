@@ -5,7 +5,7 @@ use super::{works_of, Core};
 use crate::backend::trainium::dialect::targets;
 use crate::backend::trainium::hardware::Hardware;
 use crate::codegen::bufferize::create::ints;
-use crate::codegen::bufferize::{self, Block, Dtypes, Metadata};
+use crate::codegen::bufferize::{self, Block, Metadata};
 use crate::codegen::ir::module::{fail, Arg, Dtype, Module, OpId, Result, Space, Type, ValueId};
 use crate::codegen::ir::ops::{self, Target};
 use crate::codegen::memory::Widths;
@@ -41,10 +41,9 @@ impl<'a> Nest<'a> {
     ) -> std::result::Result<Self, Refusal> {
         let mut block = block.clone();
         let own = &mut block.planned;
-        let dtypes = Dtypes::new();
         let (plan, works) = works_of(
             &block.module,
-            &dtypes,
+            &block.dtypes,
             widths,
             block.kernel,
             &own.plan,
@@ -144,15 +143,17 @@ impl<'a> Nest<'a> {
         };
         let mut nest = bufferize::Nest {
             from: &self.block.module,
-            held: &Dtypes::new(),
+            held: &self.block.dtypes,
             kernel: self.block.kernel,
             planned: &self.block.planned,
             lowering,
             inputs: vec![rows.input, weight],
             results: vec![rows.output],
             matrix: None,
+            blocks: Default::default(),
             tiles: vec![],
             own: vec![],
+            steps: Arg::Int(self.block.planned.plan.steps()),
         };
         nest.write(m, metadata)
     }

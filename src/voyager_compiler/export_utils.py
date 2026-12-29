@@ -54,7 +54,7 @@ WHOLE_CACHE_OP = "whole_cache_op"
 # core ATen decomposes into core ATen.
 KEPT_OPS = frozenset(
     {
-        # No core decomposition; the control CPU runs it.
+        # No core decomposition; each backend cuts it into blocks of rows.
         torch.ops.aten._grouped_mm.default,
         # Its 1x1 form lowers to a mean, losing the pool mapping.
         torch.ops.aten.adaptive_avg_pool2d.default,
@@ -539,6 +539,15 @@ def _rewrite_convolution(node: Node) -> None:
     node.args = (x, weight, bias, stride, padding, dilation, groups)
 
 
+def name_grouped_gemms(model: GraphModule) -> None:
+    """Have each GEMM of the experts of a mixture be one op, whatever its
+    dtype: ``transformers`` calls one of its own where ``torch.compile`` does
+    not take PyTorch's.  Not ahead of a gradient, which only these two have."""
+    for node in model.graph.nodes:
+        if str(node.target) == "transformers.grouped_mm_fallback.default":
+            node.target = torch.ops.quantized_ops.grouped_mm.default
+
+
 def rewrite_gemms(model: GraphModule) -> None:
     """Rewrite every GEMM and convolution of an export graph into the ops
     the quantizer and the planners take: ``linear``, ``matmul``,
@@ -550,8 +559,9 @@ def rewrite_gemms(model: GraphModule) -> None:
     constant matrix transposed (a weight), else a ``matmul``; an ``addmm``
     or ``baddbmm`` becomes that GEMM with its addend added
     (``_rewrite_scaled_sum``); a ``convolution`` that is not transposed
-    becomes ``conv1d`` or ``conv2d``.  The permutes and reshapes around a
-    GEMM stay as views on its operands.
+    becomes ``conv1d`` or ``conv2d``; a grouped one gets its name
+    (``name_grouped_gemms``).  The permutes and reshapes around a GEMM stay as
+    views on its operands.
 
     Args:
         model: The export graph module, its values recorded in
@@ -571,6 +581,7 @@ def rewrite_gemms(model: GraphModule) -> None:
             _rewrite_scaled_sum(model, node)
         elif node.target is _aten.convolution.default:
             _rewrite_convolution(node)
+    name_grouped_gemms(model)
     graph.eliminate_dead_code()
     graph.lint()
     model.recompile()
@@ -591,6 +602,7 @@ __all__ = [
     "get_node_name_to_scope",
     "lowering_decompositions",
     "merge_sibling_linears",
+    "name_grouped_gemms",
     "print_node_scope_tabular",
     "rewrite_gemms",
 ]

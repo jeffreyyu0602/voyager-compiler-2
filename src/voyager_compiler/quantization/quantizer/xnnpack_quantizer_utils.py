@@ -11,6 +11,7 @@ from torchao.quantization.pt2e.quantizer.utils import (
     annotate_output_qspec as _annotate_output_qspec,
 )
 
+from voyager_compiler.ops import is_grouped_mm
 from voyager_compiler.quantization.quantizer.quantizer import (
     DerivedQuantizationSpec,
     QScheme,
@@ -348,6 +349,37 @@ def _annotate_matmul(
             _annotated=True,
         )
         annotated_partitions.append(node)
+    return annotated_partitions
+
+
+@register_annotator("grouped_mm")
+def _annotate_grouped_mm(
+    gm: torch.fx.GraphModule,
+    quantization_config: Optional[QuantizationConfig],
+    filter_fn: Optional[Callable[[Node], bool]] = None,
+) -> Optional[List[List[Node]]]:
+    """The rows and the weights of a mixture's experts. A GEMM by one matrix,
+    which groups its reduction instead, stays as it is."""
+    annotated_partitions = []
+    for node in gm.graph.nodes:
+        if (
+            not is_grouped_mm(node)
+            or node.args[1].meta["val"].dim() != 3
+            or _is_annotated([node])
+            or filter_fn
+            and not filter_fn(node)
+        ):
+            continue
+        rows = quantization_config.input_activation
+        if rows is not None and rows.outlier_threshold is not None:
+            # No unit takes a sparse part by group: it stays in the codes.
+            rows = replace(rows, outlier_threshold=None)
+        input_node, weight_node = node.args[:2]
+        _annotate_input_qspec_map(node, input_node, rows)
+        _annotate_input_qspec_map(node, weight_node, quantization_config.weight)
+        _annotate_output_qspec(node, quantization_config.output_activation)
+        _mark_nodes_as_annotated([node, weight_node])
+        annotated_partitions.append([node, weight_node])
     return annotated_partitions
 
 

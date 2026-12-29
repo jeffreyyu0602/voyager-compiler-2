@@ -362,10 +362,15 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// Has the cast that alone reads what a pass gives run in it, and give its value instead.
+    /// Has the cast that alone reads what a pass gives run in it, and give its value instead. A
+    /// shift writes integers only.
     fn cast(&mut self, open: &mut Open, given: &mut Given) -> Result<(), Refusal> {
         let kernel = self.kernel;
         let (value, what) = *given;
+        let maker = kernel.module.maker(value);
+        if maker.is_some_and(|op| kernel.module[op].target == ops::DIV_SCALAR_MODE) {
+            return Ok(());
+        }
         let is_cast = |step: &&Step| {
             kernel.module[step.op].target == ops::CAST
                 && step.operands[0].from == From::Made(value)

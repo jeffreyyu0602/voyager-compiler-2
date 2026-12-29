@@ -8,7 +8,7 @@ use crate::codegen::ir::module::{Arg, Module, OpId, Operation, Space};
 use crate::codegen::ir::ops::{self, Target};
 use crate::codegen::plan::{
     ceil, Buffer, Dtype, Held, Layout, MatrixOpUnit, Operand, Pass, PassOp, Placed, Plan, TileOp,
-    Units,
+    Units, Write,
 };
 use crate::codegen::planning::kernel::{invalid, Kernel};
 use crate::codegen::planning::refusal::Refusal;
@@ -837,12 +837,13 @@ impl<'a> Table<'a> {
         }
     }
 
-    /// Adds an own tile, but for one of the name that is there: what rides reads them one op
-    /// after the other, and the first slices are the widest.
+    /// Adds an own tile, or widens the one of its name: what rides reads them one op after the
+    /// other.
     fn hold(&mut self, own: Own) {
-        let mut others = self.work.own.iter();
-        if others.all(|other| other.name != own.name) {
-            self.work.own.push(own);
+        let mut others = self.work.own.iter_mut();
+        match others.find(|other| other.name == own.name) {
+            Some(other) => other.columns = other.columns.max(own.columns),
+            None => self.work.own.push(own),
         }
     }
 
@@ -1419,7 +1420,8 @@ impl Table<'_> {
             value = own.operands[0];
         };
         let mut writes = self.pass.writes.iter();
-        let own = writes.find(|write| is_made_by(write.what))?;
+        let is_copied = |write: &Write| self.work.is_matrix_op && self.is_copied(write);
+        let own = writes.find(|write| is_made_by(write.what) && !is_copied(write))?;
         Some(self.plan.buffers[own.into].stored_as)
     }
 
@@ -1482,13 +1484,18 @@ impl Table<'_> {
 
     /// The tile that an operand has one value a row of.
     fn value(&self, operand: Operand) -> Option<&Buffer> {
-        let Some(Held::Tile(buffer, _)) = self.read(operand) else {
+        let Some(Held::Tile(buffer, part)) = self.read(operand) else {
             return None;
         };
         let buffer = &self.plan.buffers[buffer];
         let is_rows = matches!(buffer.layout, Some(Layout::Rows { .. }));
-        // Of longer rows it can be one column.
-        let rows = buffer.elements() / row_elements(buffer);
+        // Of longer rows it can be one column, and it can take some of the rows alone.
+        let rows = match part {
+            Some(part) => part.count[..part.count.len() - row_dims(buffer)]
+                .iter()
+                .product(),
+            None => buffer.elements() / row_elements(buffer),
+        };
         let is_one = self.sizes(operand).iter().product::<i64>() == rows;
         (is_rows && (row_elements(buffer) == 1 || is_one)).then_some(buffer)
     }

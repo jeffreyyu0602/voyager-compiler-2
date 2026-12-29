@@ -9,10 +9,10 @@ reciprocal and a scale; ``planner/units.rs`` places them.  Each entry
 rewrites one op it has no stage for into those ops, with the arithmetic of
 ATen's own CPU kernel in the same order, so the result is the op's within
 rounding of the intermediates, for every input, infinities included.  An
-entry returns ``None`` for an instance it cannot rewrite so (a nonzero
-clamp bound, a batch norm in training); that op stays unsupported, to be
-tabulated or run on the CPU.  An op of several results returns one node per
-result, ``None`` for a result no op reads.
+entry returns ``None`` for an instance it cannot rewrite so (a batch norm
+in training); that op stays unsupported, to be tabulated or run on the CPU.
+An op of several results returns one node per result, ``None`` for a result
+no op reads.
 
 What is left out, and why, is the hardware's.  The vector unit computes in
 bfloat16 (``VECTOR_DATATYPE``, ``src/ArchitectureParams.h``, for every build
@@ -21,12 +21,15 @@ comparison built from subtracts and relus is wrong on the positions and
 indices the graphs compare.  Only the MXNF4 build's fetch reads a mask
 (``VU_INPUT_TYPES`` holds ``int1``: -1 or 0, scaled by one constant); the
 others read no ``bool`` tensor, so ``where``, ``masked_fill`` and the
-logical ops have no operand stream there.  A clamp at a nonzero bound has
-no exact chain: a relu shifted by the bound rounds the input away beside a
-large bound, and ``hardtanh``'s polynomial gives NaN on an infinite input
-(``0 * inf`` in ``vepoly``, ``src/vector_unit/ApproximationUnit.h``).
+logical ops have no operand stream there.
 
-Two entries break the rule, by the owner's choice.  A whole power
+A clamp is ``hardtanh``, a polynomial of the vector unit, which first brings
+its input to the outer bounds (``clamp_min`` and ``clamp_max`` of ``vepoly``,
+``src/vector_unit/ApproximationUnit.h``), so an infinite one is exact too.
+
+Three entries break the rule.  A clamp with one bound needs another one for
+the open side, the largest finite number: an infinity there becomes that
+number.  A whole power
 ``x ** n`` is ``x`` itself for ``n = 1`` and a chain of multiplies by
 repeated squaring above 2: ATen's own ``x * x * x`` for ``n = 3``, but
 above that ATen calls ``std::pow``, which rounds once where the chain
@@ -58,6 +61,7 @@ from voyager_compiler.codegen import (
     pad_reduction_rows,
     pad_rms_norm_row,
     pad_softmax_lanes,
+    values_alone,
 )
 from voyager_compiler.export_utils import create_getattr_from_value
 from voyager_compiler.shape_prop import get_arg_value, propagate_shape
@@ -173,9 +177,10 @@ def _lerp(node, emit):
 
 
 def _clamp(node, emit):
-    """A clamp at zero from one side: ``relu(x)`` from below, ``-relu(-x)``
-    from above; ``None`` for any other bound (see the module docstring) and
-    for a clamp from both sides."""
+    """A clamp at zero from one side as ``relu(x)`` or ``-relu(-x)``, any
+    other as ``hardtanh``.  A side without a bound gets the largest finite
+    number, so an infinity there becomes that number.  ``None`` for bounds that
+    leave nothing between them."""
     source = node.args[0]
     low = get_arg_value(node, 1, "min", None)
     high = get_arg_value(node, 2, "max", None)
@@ -184,7 +189,12 @@ def _clamp(node, emit):
     if low is None and high == 0:
         negated = emit(aten.neg.default, source)
         return emit(aten.neg.default, emit(aten.relu.default, negated))
-    return None
+    largest = torch.finfo(source.value.dtype).max
+    low = -largest if low is None else max(low, -largest)
+    high = largest if high is None else min(high, largest)
+    if low > high:
+        return None
+    return emit(aten.hardtanh.default, source, low, high)
 
 
 def _maximum(node, emit):
@@ -197,14 +207,46 @@ def _maximum(node, emit):
 
 
 def _amin(node, emit):
-    """``-amax(-x)``: the reducer's maximum of the negated input, negated
-    back, exact as a negation is."""
-    source = node.args[0]
+    """``amin`` as ``_smallest``."""
     dims = get_arg_value(node, 1, "dim", [])
     keepdim = get_arg_value(node, 2, "keepdim", False)
+    return _smallest(emit, node.args[0], dims, keepdim)
+
+
+def _smallest(emit, source, dims, keepdim):
+    """``-amax(-x)``: the reducer's maximum of the negated input, negated
+    back, exact as a negation is."""
     negated = emit(aten.neg.default, source)
     maximum = emit(aten.amax.default, negated, dims, keepdim)
     return emit(aten.neg.default, maximum)
+
+
+def _max_values(node, emit):
+    """``max`` along a dim, whose positions nothing reads, as ``amax``."""
+    return values_alone(node, functools.partial(emit, aten.amax.default))
+
+
+def _min_values(node, emit):
+    """``min`` along a dim, whose positions nothing reads, as ``_smallest``."""
+    return values_alone(node, functools.partial(_smallest, emit))
+
+
+def _pick_one(node, emit):
+    """``x[i]`` by one position that is computed, as ``index_select``: a
+    kernel can load what that picks from where it starts
+    (``planner/experts.md``).  A negative position counts from the end.
+    ``None`` for any other index."""
+    source, positions = node.args
+    first, *others = positions
+    if (
+        first is None
+        or any(other is not None for other in others)
+        or first.value.shape != (1,)
+        or first.value.dtype not in (torch.int32, torch.int64)
+    ):
+        return None
+    first = emit(aten.remainder.Scalar, first, source.value.shape[0])
+    return emit(aten.index_select.default, source, 0, first)
 
 
 def _reduced_dims(dims, rank):
@@ -396,6 +438,9 @@ DECOMPOSITIONS = {
     aten.clamp.default: _clamp,
     aten.maximum.default: _maximum,
     aten.amin.default: _amin,
+    aten.max.dim: _max_values,
+    aten.min.dim: _min_values,
+    aten.index.Tensor: _pick_one,
     aten.var.dim: _var,
     aten.var.correction: _var,
     aten.native_layer_norm.default: _native_layer_norm,

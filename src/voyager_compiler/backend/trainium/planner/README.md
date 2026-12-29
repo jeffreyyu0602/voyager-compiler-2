@@ -107,13 +107,16 @@ Example: `rms_norm(x @ W + res)`, BF16, `x` and `res` `[4096, 2048]`, `W` `[2048
   section 1, if their pass has them in the rows of the piece. It is there on the steps on which all its pieces are, and
   refused if they have none together. Only if one buffer is refused, it is computed piece by piece. A piece that its
   load pads is refused in the one buffer: what lies outside is set for the whole tile.
+- **A result can lie in a cat in other rows** than its tile has, with a copy for each part of a row: 5 rows of 512 as 2
+  of 1,280. Not if the cat's rows are shorter and do not divide the tile's, as 64 of 3 and 6 of 32: the host joins them.
 - **Every result is stored.** A plan without a store for one is refused, as of a result that only moves make of an input.
 - **A piece of a cat** whose rows lie on partitions apart, as those of `cat(.., 2)` seen as `[1, 3 * 7, ..]`, takes a copy
   for each row.
 - **A gather** (`embedding`, an index along the first dim; along another the host does it) is a kernel alone: load up to
   128 positions, one a partition; count negative ones from the end; one copy brings row `positions[p]` of the table to
-  partition `p`; store. The table can be a part of a tensor: some of its rows, or some columns of each. The copy reads
-  it in DRAM, so a table that the kernel moves or makes is refused.
+  partition `p`; store. The table can be a part of a tensor: some of its rows, or of each row some columns, also with a
+  step, as a value has that lies in a `stack`. The copy reads it in DRAM, so a table that the kernel moves, repeats or
+  makes is refused.
 - **One element:** a constant is a number in the instruction; anything else is loaded once, onto every partition. An
   operand of one value a row is read in float32, so any other is copied into an own tile first; but the condition of a
   `where` is read where it lies, again and again.
@@ -136,8 +139,10 @@ Example: `rms_norm(x @ W + res)`, BF16, `x` and `res` `[4096, 2048]`, `W` `[2048
   pass, but no `where`, which writes only the dtype that it reads. An op that needs a whole row, a reduction or a swap
   ends the ride: it and all behind it run on the finished tile in passes of their own, on the last round. So does one that
   takes only some rows, as of `y[:, 0]`, needs a row on other partitions, or reads a column several times. If nothing
-  rides, each slice is copied out. A value that rides goes to one tile: a cast of what is stored itself copies that tile
-  behind.
+  rides, each slice is copied out. An op that rides writes straight to the tile that alone takes all of its result. Else
+  each tile gets a copy of the slice, or of its part. A cast of what is stored itself copies that tile behind.
+  An instruction reads one operand from PSUM: an op that reads the sums twice, as `y + y`, `y * y` or a square, which
+  is written as that product, rides only if the sums go to a tile too, where it reads them.
 - **If the features count rows,** the slices cut the rows of the GEMM anywhere. A tile with more of these than a bank has
   columns rides only with operands that have all of them, not with one that repeats some.
 - **What reads nothing of the matrix op** runs ahead of the last round, so that it does not end the ride. Example:
@@ -205,6 +210,9 @@ pointwise ops have the row's columns, up to 4,096.
   then their results.
 - **A fold along a row** takes its first dims, or all: of `[8, 64]` in a row the 8. With another dim ahead of it, as in the
   `[2, 8, 64]` that a conv reads as one image, it is refused.
+- **Ahead of the planner,** `transform()` joins the folded dims, cuts a reduction of a few long rows so that every
+  partition has a part, and writes a group norm of more than 128 channels a group, or of images longer than a
+  partition holds, as reductions and a scale and shift of each channel.
 - **Any other reduction across rows** of a value the kernel computes is refused; fusion then gives it a kernel, where it
   is loaded in an order that fits.
 
@@ -213,7 +221,7 @@ pointwise ops have the row's columns, up to 4,096.
 - **A tile's size** divides its loop. The reduction of a matrix op, and the dim that counts its rows, are cut in whole
   128s if the loop has them; anything else as it likes, since the price shows that a few rows cost as much as 128. Of
   folds only the reduction of a matrix op is cut. At most eight dims are cut at once. A gather's tile has up to 128
-  positions along their last dim, one along the others, and whole rows of the table, if these have more than one dim.
+  positions along their last dim, one along the others, and whole rows of the table.
 - **A slice of a dim that the loops cut** is whole tiles or lies in one. Only a store takes parts of several.
 - **A tile is written over** by an op that reads it for the last time, if the loads and passes that use it all run on the
   same steps.

@@ -154,7 +154,7 @@ fn check_kernel(
 ) -> Result<(), String> {
     check(groups, kernel).map_err(|why| format!("{}: {}", why.check, why.detail))?;
     let (trial, stood) =
-        extract(groups, kernel, prices.dtypes, prices.backend).map_err(|error| error.0)?;
+        extract(groups, kernel, prices.dtypes, prices.backend).map_err(|error| error.reason)?;
     let options = prices.options(groups, kernel);
     let text = text(&trial, &options);
     let made = match known.get(&text) {

@@ -2,7 +2,7 @@
 use super::groups::{Groups, KernelId, Step};
 use super::history::computed;
 use super::{Check, Refusal};
-use crate::codegen::ir::module::{IdSet, Module, OpId, ValueId};
+use crate::codegen::ir::module::{Arg, IdSet, Module, OpId, ValueId};
 use crate::codegen::ir::ops;
 
 /// Checks one of the kernels beside the others.
@@ -14,6 +14,7 @@ use crate::codegen::ir::ops;
 ///   op stood (3.1).
 /// * Ops that have to share a kernel are in it together (1.6).
 /// * A flash attention is a kernel alone, but for the moves (1.5).
+/// * It does not hold the ops of a kernel that could not be written, or their like (3.7).
 /// * What a reduction to one element gives is ready on the last tile only, so
 ///   nothing in the kernel reads it (2.15).
 pub fn check(groups: &Groups, kernel: KernelId) -> Result<(), Refusal> {
@@ -21,6 +22,7 @@ pub fn check(groups: &Groups, kernel: KernelId) -> Result<(), Refusal> {
     check_writes(groups, kernel)?;
     check_together(groups, kernel)?;
     check_attention(groups, kernel)?;
+    check_written(groups, kernel)?;
     check_single_elements(groups, kernel)
 }
 
@@ -91,6 +93,33 @@ fn check_attention(groups: &Groups, kernel: KernelId) -> Result<(), Refusal> {
         }
         None => Ok(()),
     }
+}
+
+fn check_written(groups: &Groups, kernel: KernelId) -> Result<(), Refusal> {
+    if groups.unwritten.is_empty() {
+        return Ok(());
+    }
+    let own = groups.group(kernel).iter();
+    let own: Vec<_> = own.map(|&op| form_of(groups.program, op)).collect();
+    let count = |forms: &[String], form: &String| forms.iter().filter(|own| *own == form).count();
+    let mut unwritten = groups.unwritten.iter();
+    let held = unwritten.find(|one| {
+        let mut forms = one.forms.iter();
+        forms.all(|form| count(&own, form) >= count(&one.forms, form))
+    });
+    match held {
+        Some(one) => Err(Refusal::new(Check::NotBuilt, &*one.reason)),
+        None => Ok(()),
+    }
+}
+
+/// An op with types in the place of its values, so that those of equal layers are alike.
+pub fn form_of(program: &Module, op: OpId) -> String {
+    let own = &program[op];
+    let typed = |value: ValueId| Arg::Str(program[value].typ.to_string());
+    let args = own.args.iter().chain(own.kwargs.values());
+    let args: Vec<_> = args.map(|arg| arg.with(&typed)).collect();
+    format!("{} {args:?}", own.target)
 }
 
 fn check_single_elements(groups: &Groups, kernel: KernelId) -> Result<(), Refusal> {

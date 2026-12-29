@@ -182,6 +182,14 @@ impl Numbers {
         Ok(())
     }
 
+    /// Has a loop whose end only a run knows end behind the most steps there can be.
+    pub fn end_last(&mut self, op: &Operation) -> Result<()> {
+        if let Arg::Value(upper) = op.arg::<&Arg>("upper")? {
+            self.set(*upper, Some(Index(most(op)?)));
+        }
+        Ok(())
+    }
+
     /// Follows the CPU through a region. `at` is told each operation in it that
     /// runs, ahead of it. Where a condition is not known, both its branches run.
     pub fn follow(
@@ -204,8 +212,11 @@ impl Numbers {
                         self.follow(module, body, at)?;
                         self.bind(carried, &given_at_end(module, body)?)?;
                     }
+                    // It can end ahead of the last step that it is followed to.
+                    let is_known = matches!(operation.arg::<&Arg>("upper")?, Arg::Int(_));
                     for (&result, &last) in operation.results.iter().zip(carried) {
-                        self.set(result, self.get(&Arg::Value(last))?);
+                        let last = self.get(&Arg::Value(last))?;
+                        self.set(result, last.filter(|_| is_known));
                     }
                 }
                 ops::IF => {
@@ -282,9 +293,17 @@ impl Numbers {
 
 /// The steps of a loop whose bounds are constants, as those of a nest are.
 pub fn steps(op: &Operation) -> Result<impl Iterator<Item = i64>> {
-    let (lower, upper): (i64, i64) = (op.arg("lower")?, op.arg("upper")?);
+    let (lower, upper): (i64, i64) = (op.arg("lower")?, most(op)?);
     let step: i64 = op.arg("step")?;
     Ok((lower..upper).step_by(step as usize))
+}
+
+/// Where a loop ends at the latest.
+fn most(op: &Operation) -> Result<i64> {
+    match (op.arg("upper")?, op.arg("most")?) {
+        (&Arg::Int(upper), _) | (_, Some(upper)) => Ok(upper),
+        _ => fail("a loop that can take any number of steps"),
+    }
 }
 
 /// What a region gives to the operation around it.

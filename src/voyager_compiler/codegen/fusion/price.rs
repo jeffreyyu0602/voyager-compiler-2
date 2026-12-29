@@ -8,9 +8,9 @@ use super::lift::lift;
 use super::shape::shape;
 use super::stack::stack;
 use super::{Check, Refusal};
-use crate::codegen::backend::{Backend, Block, Outliers, PlanOptions, Planned};
+use crate::codegen::backend::{Backend, Block, Outliers, PlanOptions, Planned, Rows};
 use crate::codegen::ir::interpret::Dtypes;
-use crate::codegen::ir::module::{Contents, Module, OpId};
+use crate::codegen::ir::module::{Contents, Module, OpId, ValueId};
 use crate::codegen::ir::ops;
 use crate::codegen::plan::Cost;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -193,13 +193,24 @@ impl<'a> Prices<'a> {
     /// that read it get the blocks that are packed (3.3).
     pub fn options(&self, groups: &Groups, kernel: KernelId) -> PlanOptions {
         let run = |value| groups.longest_run(value);
-        let input_run = |value| groups.input_run(value);
-        let options = |kernel, outliers| PlanOptions {
-            bytes_a_cycle: self.bytes_a_cycle,
-            tile: groups.tile_of(kernel).cloned(),
-            outliers,
-            longest_runs: groups.gives(kernel).into_iter().map(run).collect(),
-            input_runs: groups.reads(kernel).into_iter().map(input_run).collect(),
+        let options = |kernel, outliers| {
+            let [result_tables, input_tables] = tables_of(groups, kernel);
+            // Blocks of rows that a kernel picks itself lie where the rows do.
+            let input_run = |(value, table): (ValueId, &Option<Rows>)| {
+                let rows = table.as_ref().and_then(|_| groups.program.rows_of(value));
+                groups.input_run(rows.unwrap_or(value))
+            };
+            let reads = groups.reads(kernel).into_iter().zip(&input_tables);
+            let input_runs = reads.map(input_run).collect();
+            PlanOptions {
+                bytes_a_cycle: self.bytes_a_cycle,
+                tile: groups.tile_of(kernel).cloned(),
+                outliers,
+                longest_runs: groups.gives(kernel).into_iter().map(run).collect(),
+                input_runs,
+                result_tables,
+                input_tables,
+            }
         };
         let Some(packs) = groups.outliers(kernel) else {
             return options(kernel, None);
@@ -305,6 +316,8 @@ impl<'a> Prices<'a> {
         if let Some(stack) = &way.stack {
             let runs = |nth: &Option<usize>| options.longest_runs.get((*nth)?).copied()?;
             options.longest_runs = stack.results.iter().map(runs).collect();
+            let table = |nth: &Option<usize>| options.result_tables.get((*nth)?).cloned()?;
+            options.result_tables = stack.results.iter().map(table).collect();
         }
         let mut shaped = shape(&way, self.backend)?;
         shaped.read_known(known)?;
@@ -526,4 +539,52 @@ impl Sum for Cost {
     fn sum<I: Iterator<Item = Self>>(costs: I) -> Self {
         costs.fold(Self::default(), Self::add)
     }
+}
+
+/// By result and by input of a kernel, the table of where its blocks of rows start.
+fn tables_of(groups: &Groups, kernel: KernelId) -> [Vec<Option<Rows>>; 2] {
+    let program = groups.program;
+    let mut known = vec![];
+    let mut rows = |dims: usize, first: ValueId| {
+        let table = known.iter().position(|&other| other == first);
+        let table = table.unwrap_or_else(|| {
+            known.push(first);
+            known.len() - 1
+        });
+        Rows {
+            table,
+            dims,
+            typ: program[first].typ.clone(),
+        }
+    };
+    let given = groups.gives(kernel).into_iter().map(|value| {
+        let (_, first) = program.rows_given(value)?;
+        Some(rows(2, first))
+    });
+    let given = given.collect();
+    let read = groups.reads(kernel).into_iter().map(|value| {
+        let (dims, first) = program.table_of_blocks(value)?;
+        is_only_loaded(groups, program.first_form(value)).then(|| rows(dims, first))
+    });
+    let read = read.collect();
+    [given, read]
+}
+
+/// Whether kernels load blocks of rows where the rows lie, so that no one needs them in a buffer
+/// of their own. The table has them taken one by one, as suits matrices and one row alone; of
+/// several rows a kernel takes many at once, and one number the CPU hands to it.
+fn is_only_loaded(groups: &Groups, blocks: ValueId) -> bool {
+    let program = groups.program;
+    let shape = program.shape(blocks);
+    let suits = match program.table_of_blocks(blocks) {
+        Some((0, _)) => shape.iter().product::<i64>() > 1,
+        Some(_) => shape.len() > 2,
+        None => false,
+    };
+    let mut users = program[blocks].users.iter();
+    suits
+        && users.all(|&user| match groups.is_view(user) {
+            true => is_only_loaded(groups, program[user].results[0]),
+            false => !groups.is_hosted(user),
+        })
 }

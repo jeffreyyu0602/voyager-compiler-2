@@ -109,7 +109,7 @@ impl Module {
             return self.refuse(operation, "its region belongs to another operation");
         }
         let types = self.result_types(operation, given);
-        types.or_else(|why| self.refuse(operation, &why.0))
+        types.or_else(|why| self.refuse(operation, &why.reason))
     }
 
     /// Checks `changed`, which is `old` with other arguments. The types of its
@@ -125,7 +125,7 @@ impl Module {
         match self.result_types(changed, given) {
             Ok(results) if results == types(&old.results) => Ok(()),
             Ok(_) => self.refuse(changed, "its results would have other types"),
-            Err(why) => self.refuse(changed, &why.0),
+            Err(why) => self.refuse(changed, &why.reason),
         }
     }
 

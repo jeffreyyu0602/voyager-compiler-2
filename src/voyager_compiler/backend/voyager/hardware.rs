@@ -84,6 +84,8 @@ const BLOCK_SCALES: [&str; 2] = ["fp8_e8m0", "fp8_e5m3"];
 
 // Arithmetic costs about ten scalar-core cycles per result element.
 // Transcendentals call libm and take about a hundred.
+// The same ten stand for a product of a GEMM or a conv with its sum. That is an assumption: no
+// run on the SoC has measured it.
 pub const CPU_CYCLES_PER_ARITHMETIC_ELEMENT: i64 = 10;
 
 pub fn host_rate(name: &str) -> i64 {

@@ -74,6 +74,12 @@ LEAST_FLOAT32 = torch.finfo(FLOAT32).min
 # The slots a kernel holds each of a row op's rows in: one loading or
 # storing while the other computes.
 ROW_SLOTS = 2
+# From how many elements on a reduction of few rows is spread over the
+# partitions (``_spread_chunk``): the fold of so many on one takes as long as
+# the kernel that it can cost more.
+SPREAD_ROW = 2400
+# The fewest elements of a chunk then: a fold of fewer takes no less time.
+SHORTEST_CHUNK = 64
 # The reductions a row too long for a partition is reduced in chunks of
 # (``split_long_rows``): each combines its chunks' results by itself.
 CHUNKED_REDUCTIONS = frozenset(
@@ -84,6 +90,13 @@ CHUNKED_REDUCTIONS = frozenset(
         aten.amin.default,
     }
 )
+# The reductions of every element, which name no dim, by the one that does.
+REDUCTIONS_OF_ALL = {
+    aten.sum.default: aten.sum.dim_IntList,
+    aten.mean.default: aten.mean.dim,
+    aten.max.default: aten.amax.default,
+    aten.min.default: aten.amin.default,
+}
 # Those of them that add their elements, which a low-precision row adds in
 # float32.
 SUMMING_REDUCTIONS = frozenset({aten.sum.dim_IntList, aten.mean.dim})
@@ -1610,6 +1623,19 @@ def _row_chunk(node: Node, cols: int, longest: int) -> int:
     return chunk
 
 
+def _spread_chunk(rows: int, cols: int, longest: int) -> Optional[int]:
+    """How many elements does each chunk take when a reduction of ``rows``
+    rows of ``cols`` elements, fewer than there are partitions, is spread
+    over these?  The smallest divisor of ``cols`` with which no partition has
+    two chunks; ``None`` if that is a whole row, or more than ``longest``, or
+    if the rows are too short for it to pay (``SPREAD_ROW``)."""
+    if cols < SPREAD_ROW:
+        return None
+    share = max(-(-rows * cols // PARTITIONS), SHORTEST_CHUNK)
+    chunk = next((d for d in range(share, cols) if cols % d == 0), None)
+    return chunk if chunk is not None and chunk <= longest else None
+
+
 def _chunk_emitter(model: GraphModule, node: Node):
     """``emit(target, *args, **kwargs)``: a node inserted before ``node``,
     with ``node``'s meta but its own value."""
@@ -1806,10 +1832,10 @@ EXTREMES = (aten.amax.default, aten.amin.default, aten.any.dim)
 
 def swap_long_columns(model: GraphModule, partition_bytes: int) -> None:
     """Restate each ``amax``, ``amin`` and ``any`` over dims ahead of the last
-    one as one along the last dim, if these dims and the last one are more than a
-    partition of ``partition_bytes`` holds (``longest_row``): ``amax(x, 0)``
-    of ``[4096, 197]`` is ``amax(x.t(), -1)``.  A sum stays, since TensorE
-    adds up any number of rows."""
+    one as one along the last dim, if these dims and the last one are more than
+    a partition of ``partition_bytes`` holds (``longest_row``): ``amax(x, 0)``
+    of ``[4096, 197]`` is ``amax(x.t(), -1)``.  A sum stays, since TensorE adds
+    up any number of rows."""
     graph = model.graph
     for node in list(graph.nodes):
         if node.target not in EXTREMES:
@@ -1841,12 +1867,116 @@ def swap_long_columns(model: GraphModule, partition_bytes: int) -> None:
     model.recompile()
 
 
+def gather_large_members_by_row(
+    model: GraphModule, partition_bytes: int
+) -> None:
+    """Write each pick of members of a stack that no partition holds as a gather
+    of their rows: member ``m`` of ``[E, R, C]`` is ``R`` rows, from ``m * R``
+    on, of ``[E * R, C]``.  Few long rows are cut, so that each partition gets a
+    part (``_spread_chunk``)."""
+    graph = model.graph
+    for node in graph.find_nodes(op="call_function", target=aten.index.Tensor):
+        source, positions = node.args[:2]
+        if len(positions) != 1 or positions[0].value.dim() != 1:
+            continue
+        members, elements = len(source.value), source.value[0].numel()
+        longest = partition_bytes // (ROW_SLOTS * source.value.element_size())
+        if elements <= longest:
+            continue
+        cols = source.shape[-1]
+        cols = _spread_chunk(elements // cols, cols, longest) or cols
+        if cols > longest:
+            continue
+        rows = elements // cols
+        emit = _chunk_emitter(model, node)
+        place = positions[0]
+        with graph.inserting_before(node):
+            numbers = create_getattr_from_value(
+                model, graph, f"{node.name}_rows", torch.arange(rows)
+            )
+        set_node_value(numbers, torch.arange(rows))
+        # One counted from the end too.
+        place = emit(aten.remainder.Scalar, place, members)
+        start = emit(aten.mul.Scalar, place, rows)
+        start = emit(aten.unsqueeze.default, start, 1)
+        places = emit(aten.add.Tensor, start, numbers)
+        places = emit(aten.reshape.default, places, [-1])
+        table = emit(aten.reshape.default, source, [members * rows, cols])
+        gathered = emit(aten.index.Tensor, table, [places])
+        result = emit(aten.reshape.default, gathered, list(node.shape))
+        for made in (table, gathered, result):
+            made.meta["dtype"] = source.meta.get("dtype")
+        node.replace_all_uses_with(result)
+        graph.erase_node(node)
+    graph.lint()
+    model.recompile()
+
+
+def pad_undivided_gathers(model: GraphModule, partition_bytes: int) -> None:
+    """Pad the positions of each gather of rows that would have a row or a few
+    in a step: the rows are more than the partitions hold, and no part of them
+    from one a partition on divides their number, as for 3,463, a prime.  The
+    first row is gathered again up to whole ``PARTITIONS``, and cropped."""
+    graph = model.graph
+    for node in graph.find_nodes(op="call_function", target=aten.index.Tensor):
+        source, positions = node.args[:2]
+        if len(positions) != 1 or positions[0].value.dim() != 1:
+            continue
+        count, *row = node.shape
+        row_bytes = math.prod(row) * source.value.dtype.itemsize
+        held = PARTITIONS * (partition_bytes // (ROW_SLOTS * row_bytes))
+        if count <= held:
+            continue
+        if any(count % rows == 0 for rows in range(PARTITIONS, held + 1)):
+            continue
+        emit = _chunk_emitter(model, node)
+        padding = [0, -count % PARTITIONS]
+        padded = emit(aten.constant_pad_nd.default, positions[0], padding, 0)
+        result = emit(aten.index.Tensor, source, [padded])
+        result.meta["dtype"] = node.meta.get("dtype")
+        result = emit(aten.slice.Tensor, result, 0, 0, count)
+        result.meta["dtype"] = node.meta.get("dtype")
+        node.replace_all_uses_with(result)
+        graph.erase_node(node)
+    graph.lint()
+    model.recompile()
+
+
+def pad_undivided_softmaxes(model: GraphModule, partition_bytes: int) -> None:
+    """Pad each row of a softmax that ``split_long_rows`` could cut into chunks
+    of a few elements only, as its length has no other divisors: 51,866, the
+    vocabulary of Whisper, is twice a prime.  Up to whole ``PARTITIONS`` it
+    gets the least number, whose share is zero, and the result is cropped."""
+    graph = model.graph
+    for node in list(graph.nodes):
+        if node.target not in SOFTMAX_OPS:
+            continue
+        source, dim = node.args[0], node.args[1]
+        rank, cols = source.value.dim(), source.shape[-1]
+        longest = longest_row(node, partition_bytes)
+        if dim % rank != rank - 1 or cols <= longest:
+            continue
+        if any(cols % chunk == 0 for chunk in range(PARTITIONS, longest + 1)):
+            continue
+        emit = _chunk_emitter(model, node)
+        padding = [0, -cols % PARTITIONS]
+        padded = emit(aten.constant_pad_nd.default, source, padding, -math.inf)
+        result = emit(node.target, padded, *node.args[1:], **node.kwargs)
+        result = emit(aten.slice.Tensor, result, rank - 1, 0, cols)
+        result.meta["dtype"] = node.meta.get("dtype")
+        node.replace_all_uses_with(result)
+        graph.erase_node(node)
+    graph.lint()
+    model.recompile()
+
+
 def split_long_rows(model: GraphModule, partition_bytes: int) -> GraphModule:
     """Restate each reduction over the last dim (a sum, mean, max or min,
     ``CHUNKED_REDUCTIONS``) and each softmax or log-softmax whose rows are
     longer than a partition of ``partition_bytes`` holds (``longest_row``)
     -- a language model's loss over its vocabulary -- over its rows cut
-    into equal chunks of at most that many (``_row_chunk``): a reduction
+    into equal chunks of at most that many (``_row_chunk``), and a reduction
+    of few rows over chunks for all partitions (``_spread_chunk``): it
     reduces each chunk, then the chunks' results (``_reduce_in_chunks``);
     a softmax reads its row twice and writes it once
     (``_softmax_in_chunks``); a select of the largest along the last dim
@@ -1868,7 +1998,12 @@ def split_long_rows(model: GraphModule, partition_bytes: int) -> GraphModule:
         shape = tuple(node.args[0].shape)
         rank = len(shape)
         longest = longest_row(node, partition_bytes)
-        if not shape or shape[-1] <= longest:
+        if not shape:
+            continue
+        chunk = None
+        if node.target in CHUNKED_REDUCTIONS:
+            chunk = _spread_chunk(math.prod(shape[:-1]), shape[-1], longest)
+        if chunk is None and shape[-1] <= longest:
             continue
         if node.target in SOFTMAX_OPS:
             last = node.args[1] % rank == rank - 1
@@ -1879,7 +2014,7 @@ def split_long_rows(model: GraphModule, partition_bytes: int) -> GraphModule:
         if not last:
             continue
         try:
-            chunk = _row_chunk(node, shape[-1], longest)
+            chunk = chunk or _row_chunk(node, shape[-1], longest)
             result = rewrite(node, chunk, _chunk_emitter(model, node))
         except NotImplementedError as why:
             # Fusion finds no plan for it, and says that the CPU runs it.
@@ -1899,13 +2034,102 @@ def split_long_rows(model: GraphModule, partition_bytes: int) -> GraphModule:
     return model
 
 
+def split_large_group_norms(model: GraphModule, partition_bytes: int) -> None:
+    """Restate each group norm that no tile holds as reductions and a scale
+    and shift of each channel.  Its kernel has a channel on each partition,
+    so a group of more channels than there are does not fit, nor one whose
+    positions are longer than a partition of ``partition_bytes`` holds
+    (``longest_row``)."""
+    graph = model.graph
+    for node in list(graph.nodes):
+        if node.target is not aten.group_norm.default:
+            continue
+        source, groups = node.args[:2]
+        batch, channels, *positions = source.shape
+        if channels // groups <= PARTITIONS and math.prod(
+            positions
+        ) <= longest_row(node, partition_bytes):
+            continue
+        result = _group_norm_by_reductions(node, _chunk_emitter(model, node))
+        node.replace_all_uses_with(result)
+        graph.erase_node(node)
+    graph.lint()
+    model.recompile()
+
+
+def _group_norm_by_reductions(node: Node, emit) -> Node:
+    """Group norm ``node`` in float32, rounded once to its dtype: the mean
+    and the mean of the squares of each group, then each channel less its
+    group's mean, by the inverse root of the variance."""
+    source, groups = node.args[:2]
+    weight, bias = (
+        get_arg_value(node, n, name) for n, name in ((2, "weight"), (3, "bias"))
+    )
+    eps = get_arg_value(node, 4, "eps", 1e-5)
+    batch, channels, *positions = source.shape
+    ones = [1] * len(positions)
+
+    def of_channels(value):
+        """One value a group as one a channel."""
+        value = emit(aten.reshape.default, value, [batch, groups, 1])
+        value = emit(
+            aten.expand.default, value, [batch, groups, channels // groups]
+        )
+        return emit(aten.reshape.default, value, [batch, channels, *ones])
+
+    wide = emit(aten._to_copy.default, source, dtype=FLOAT32)
+    rows = emit(aten.reshape.default, wide, [batch, groups, -1])
+    mean = emit(aten.mean.dim, rows, [-1], True)
+    squares = emit(aten.mul.Tensor, rows, rows)
+    squares = emit(aten.mean.dim, squares, [-1], True)
+    variance = emit(aten.sub.Tensor, squares, emit(aten.mul.Tensor, mean, mean))
+    # Rounded, that of equal values can lie below zero.
+    variance = emit(aten.clamp.default, variance, 0)
+    scale = emit(aten.rsqrt.default, emit(aten.add.Scalar, variance, eps))
+    result = emit(aten.sub.Tensor, wide, of_channels(mean))
+    result = emit(aten.mul.Tensor, result, of_channels(scale))
+    for target, value in (aten.mul.Tensor, weight), (aten.add.Tensor, bias):
+        if value is not None:
+            value = emit(aten.reshape.default, value, [1, channels, *ones])
+            result = emit(target, result, value)
+    result = emit(aten._to_copy.default, result, dtype=node.value.dtype)
+    result.meta["dtype"] = node.meta.get("dtype")
+    return result
+
+
+def name_folded_dims(model: GraphModule) -> None:
+    """Restate each reduction of every element (``x.mean()``) as the one
+    that names all dims."""
+    graph = model.graph
+    for node in list(graph.nodes):
+        named = REDUCTIONS_OF_ALL.get(node.target, node.target)
+        if (
+            named not in CHUNKED_REDUCTIONS
+            or not node.args[0].shape
+            or named is node.target
+            and get_arg_value(node, 1, "dim", None)
+        ):
+            continue
+        dims = list(range(len(node.args[0].shape)))
+        kwargs = {k: v for k, v in node.kwargs.items() if k != "dim"}
+        with graph.inserting_before(node):
+            result = graph.call_function(
+                named, (node.args[0], dims, *node.args[2:]), kwargs
+            )
+            result.meta.update(node.meta)
+            propagate_shape(result, model)
+        node.replace_all_uses_with(result)
+        graph.erase_node(node)
+    graph.lint()
+    model.recompile()
+
+
 def keep_reduced_dims(model: GraphModule) -> GraphModule:
     """Restate each reduction that drops the dims it reduces (a sum, mean,
     max, min, product or ``any`` with ``keepdim`` false) as the one keeping
     them, at size 1, viewed as the result without them: VectorE writes one
     value per row of its operand, so the kept dims lay the result out as it
-    is computed, and the view moves no element in HBM.  A reduction of
-    every element, which names no dim, is left as it is."""
+    is computed, and the view moves no element in HBM."""
     graph = model.graph
     for node in list(graph.nodes):
         if node.op != "call_function" or node.target is SDPA:
@@ -1943,9 +2167,10 @@ def keep_reduced_dims(model: GraphModule) -> GraphModule:
 def join_folded_dims(model: GraphModule) -> GraphModule:
     """Restate each reduction over dims that no kernel folds as they lie as
     one over a single dim: these joined, right ahead of the last dim, or in
-    its place if it is one of them.  A kernel folds the last dims, or the
-    one ahead of the last; ``amax(x, 0)`` of ``[3, 197, 512]`` is one over
-    dim 1 of ``[197, 3, 512]``, which its load permutes."""
+    its place if it is one of them.  A kernel folds the last dim, the last
+    two if one is ahead of them, or the one ahead of the last; ``amax(x, 0)``
+    of ``[3, 197, 512]`` is one over dim 1 of ``[197, 3, 512]``, which its
+    load permutes."""
     graph = model.graph
     for node in list(graph.nodes):
         if (
@@ -1960,7 +2185,13 @@ def join_folded_dims(model: GraphModule) -> GraphModule:
         folded = reduced_dims(node, len(shape))
         long = [dim for dim, size in enumerate(shape) if size > 1]
         own = [dim for dim in long if dim in folded]
-        if not own or own in (long[-len(own) :], long[-2:-1]):
+        is_last = own == long[-len(own) :]
+        if (
+            not own
+            or own == long[-2:-1]
+            or is_last
+            and (len(own) == 1 or len(own) == 2 < len(long))
+        ):
             continue
         last = [dim for dim in long[-1:] if dim not in own]
         lead = [d for d in range(len(shape)) if d not in own + last]
@@ -2473,22 +2704,28 @@ def transform_layouts(
 ) -> GraphModule:
     """Trainium's ``Backend.transform``: its float64 constants stored as
     float32, the values of an attention's mask kept finite
-    (``bound_attention_masks``), a pad moved below the quantize reading it, a softmax over a
-    cat read back on its first piece restated without the cat, a decode
-    step's matmul by a transposed joined key a sum over its pieces, a cast
-    of an integer tensor read only by GEMMs a product by one, a maximum down
-    long columns one along the last dim (``swap_long_columns``), its
-    reductions and softmaxes over rows longer than a partition of
-    ``partition_bytes`` holds over chunks of them (``split_long_rows``),
-    every reduction keeping its reduced dims, these joined right ahead of
-    the last dim (``join_folded_dims``), every dense ``conv1d`` a ``conv2d`` of one row, every conv whose windows
-    tile its input a GEMM, every mean of a map over its positions a global
-    average pool, a stem's kernel rows folded onto its channels, every dense
-    conv and GEMM written as the op of Trainium that runs it, its operands
-    contraction-major (``write_convs``, ``write_tensor_ops``), given
-    ``kmajor`` (``TrainiumConfig.kmajor_activations``) also the activations
-    between them, and each permute swapping two groups of dims a swap of the
-    last two (``permutes_as_swaps``)."""
+    (``bound_attention_masks``), a pad moved below the quantize reading it, a
+    softmax over a cat read back on its first piece restated without the cat, a
+    decode step's matmul by a transposed joined key a sum over its pieces, a
+    cast of an integer tensor read only by GEMMs a product by one, a maximum
+    down long columns one along the last dim (``swap_long_columns``), a pick of
+    large matrices one of their rows (``gather_large_members_by_row``), a gather
+    of rows padded if a tile would hold a few (``pad_undivided_gathers``), a
+    group norm that no tile holds one by reductions
+    (``split_large_group_norms``), every reduction naming and keeping its
+    reduced dims, these joined right ahead of the last dim or in its place
+    (``join_folded_dims``), its reductions and softmaxes over rows longer than a
+    partition of ``partition_bytes`` holds over chunks of them
+    (``split_long_rows``), a softmax padded for it if its length has no divisors
+    (``pad_undivided_softmaxes``), every dense ``conv1d`` a ``conv2d`` of one
+    row, every conv whose windows tile its input a GEMM, every mean of a map
+    over its positions a global average pool, a stem's kernel rows folded onto
+    its channels, every dense conv and GEMM written as the op of Trainium that
+    runs it, its operands contraction-major (``write_convs``,
+    ``write_tensor_ops``), given ``kmajor``
+    (``TrainiumConfig.kmajor_activations``) also the activations between them,
+    and each permute swapping two groups of dims a swap of the last two
+    (``permutes_as_swaps``)."""
     float64_as_float32(model)
     bound_attention_masks(model)
     pads_after_quantizes(model)
@@ -2496,9 +2733,14 @@ def transform_layouts(
     split_matmuls_over_cats(model)
     casts_as_products(model)
     swap_long_columns(model, partition_bytes)
-    split_long_rows(model, partition_bytes)
+    gather_large_members_by_row(model, partition_bytes)
+    pad_undivided_gathers(model, partition_bytes)
+    split_large_group_norms(model, partition_bytes)
+    name_folded_dims(model)
     keep_reduced_dims(model)
     join_folded_dims(model)
+    pad_undivided_softmaxes(model, partition_bytes)
+    split_long_rows(model, partition_bytes)
     warn_of_grouped_convs(model)
     conv1d_as_conv2d(model)
     patch_convs_as_gemms(model)

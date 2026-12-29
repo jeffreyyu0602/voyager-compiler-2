@@ -148,13 +148,13 @@ _ATTENTION_OPERANDS = {
     (7,): "tk",
     (8,): "tn",
 }
-# Products of each group of rows by a weight of its own, ``g``. The second is
-# what ``transformers`` calls where the first does not take the dtype.
-_GROUPED_PRODUCTS = (
-    "aten._grouped_mm.default",
-    "transformers.grouped_mm_fallback.default",
-)
-_GROUPED_OPERANDS = {(0,): "rk", (1,): "gkn"}
+# Moves of whole rows, or of blocks of them: how many dims the source has for
+# the rows, and the result.
+_ROW_MOVES = {
+    aten.index_select.default: (1, 1),
+    quantized_ops.gather_blocks.default: (1, 2),
+    quantized_ops.scatter_blocks.default: (2, 1),
+}
 # The operands a quantize or dequantize combines elementwise; its tables
 # (a ``qmap`` of one entry per bit pattern) are read per element value.
 _QUANTIZE_OPERANDS = {
@@ -498,8 +498,6 @@ def _gemm_roles(node):
     if node.target in _ATTENTIONS:
         scales = "query_scale", "key_scale", "value_scale"
         operands, result = _ATTENTION_OPERANDS, "rn"
-    elif str(node.target) in _GROUPED_PRODUCTS:
-        operands, result = _GROUPED_OPERANDS, "rn"
     elif stored is not None:
         keys = _schema_key(node, "input"), _schema_key(node, "weight")
         operands, result = dict(zip(keys, stored)), stored.result
@@ -529,15 +527,13 @@ def _gemm_roles(node):
 
 def _gemm(node, key, order):
     """A GEMM: the contraction ends the order when both operands carry it;
-    rows, output features and batch dims carry it to the result.  The rows of
-    a grouped product and all of an attention but the features have a place of
-    their own: a group, a mask."""
+    rows, output features and batch dims carry it to the result.  All of an
+    attention but the features has a place of its own, in the mask."""
     roles = _gemm_roles(node)
     if key not in roles:
         raise _Stop(f"{node.name}: an order of operand {key}")
     role = roles[key][order.dim]
     is_placed = node.target in _ATTENTIONS
-    is_placed |= str(node.target) in _GROUPED_PRODUCTS
     if role == "block" or is_placed and role not in ("k", "n"):
         raise _Stop(f"{node.name}: an order of {role}")
     block = node.kwargs.get("block_size")
@@ -606,6 +602,23 @@ def _indexed(node, key, order):
     return orders
 
 
+def _row_move(node, key, order):
+    """A move of whole rows carries an order of any dim behind these."""
+    source, result = _ROW_MOVES[node.target]
+    if key == _RESULT:
+        source, result = result, source
+    selects = node.target is aten.index_select.default
+    if key not in ((0,), _RESULT) or order.dim < source:
+        raise _Stop(f"{node.name}: an order of the rows")
+    if selects and node.args[1] != 0:
+        raise _Stop(f"{node.name}: a selection of other elements than rows")
+    orders = {each: None for each in (_RESULT, *dict(_keys(node)))}
+    other = (0,) if key == _RESULT else _RESULT
+    orders[key] = order
+    orders[other] = DimOrder(order.dim - source + result, order.order)
+    return orders
+
+
 def _quantize_keys(node: Node) -> set:
     """The keys (``_keys``) of the operands quantize, dequantize or vmap
     ``node`` combines elementwise (``_QUANTIZE_OPERANDS``)."""
@@ -651,15 +664,12 @@ def _relate(node: Node, key, order: DimOrder, relation=None) -> dict:
         return _norm(node, key, order)
     if target in _SOFTMAXES:
         return {_RESULT: order, (0,): order}
-    if (
-        target in _GEMMS
-        or target in MATRIX_OPS
-        or target in _ATTENTIONS
-        or str(target) in _GROUPED_PRODUCTS
-    ):
+    if target in _GEMMS or target in MATRIX_OPS or target in _ATTENTIONS:
         return _gemm(node, key, order)
     if target in (aten.index.Tensor, aten.index_put.default):
         return _indexed(node, key, order)
+    if target in _ROW_MOVES:
+        return _row_move(node, key, order)
     if target in (quantized_ops.quantize_mx.default, operator.getitem):
         return _block_quantize(node, key, order)
     if target is aten.copy_.default:

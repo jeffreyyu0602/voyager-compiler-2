@@ -39,7 +39,7 @@ def unit_of(op, config):
         return OpUnit(HOST_UNIT)
     unit = None
     if is_on_list(op.target):
-        unit = _planner_with(op, config).unit_of(op.name)
+        unit = _planner_of(with_neighbours(op), config).unit_of(op.name)
     if unit is None:
         return OpUnit(HOST_UNIT, f"no unit computes {op.name}")
     return OpUnit(unit)
@@ -53,7 +53,7 @@ def least_outputs(op, config):
         op: The node.
         config: The ``AcceleratorConfig``.
     """
-    return _planner_with(op, config).least_outputs(op.name)
+    return _planner_of(with_neighbours(op), config).least_outputs(op.name)
 
 
 def waits_for_stores_alone(op, config):
@@ -68,12 +68,30 @@ def waits_for_stores_alone(op, config):
     Returns:
         That, or ``None`` when it has no plan as a kernel of its own.
     """
-    return _planner_with(op, config).waits_for_stores_alone(op.name)
-
-
-def _planner_with(op, config):
-    """The planner on a program of ``op`` and its neighbours."""
     model = with_neighbours(op)
+    return _planner_of(model, config).waits_for_stores_alone(op.name)
+
+
+def price(model, config):
+    """What the kernels of a small program cost, in bytes of DRAM traffic, with
+    each cycle worth those that the DRAM moves in it.
+
+    Args:
+        model: A graph module, its values propagated, with the ops of the
+            units (``write_unit_ops``).
+        config: The ``AcceleratorConfig``.
+
+    Returns:
+        The price.
+    """
+    fused = _planner_of(model, config).fuse(True, {}, None, [])
+    costs = [cost for _, cost in fused.kernels]
+    bytes_a_cycle = config.dram_bandwidth / config.frequency
+    return sum(cycles * bytes_a_cycle + moved for cycles, moved in costs)
+
+
+def _planner_of(model, config):
+    """The planner on a program that holds a ``graph``."""
     module, _, dtypes = _native.import_fx(model)
     return _native.VoyagerProgram(
         module,

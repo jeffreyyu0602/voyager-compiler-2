@@ -9,6 +9,7 @@
 //! | `search` | every tile is planned and priced, the best wins |
 //! | `attention` | a flash attention: its tile, its GEMMs, and the count of its nest |
 use super::hardware::Hardware;
+use crate::codegen::backend::Rows;
 use crate::codegen::bufferize::Dtypes;
 use crate::codegen::ir::module::{Module, OpId, ValueId};
 use crate::codegen::ir::views::Move;
@@ -42,6 +43,9 @@ pub struct Options {
     pub longest_runs: Vec<Option<Stretch>>,
     /// The same by argument of the function that the kernel is in.
     pub input_runs: Vec<Option<Stretch>>,
+    /// By result, and by argument, the table of where its blocks of rows start, if it is such.
+    pub result_tables: Vec<Option<Rows>>,
+    pub input_tables: Vec<Option<Rows>>,
 }
 
 /// The sparse matrix that a quantize packs in blocks and matrix ops read.
@@ -81,6 +85,8 @@ pub fn plan(
         planned::plan(module, dtypes, widths, hardware, op, edits, |mut read| {
             read.longest_runs.clone_from(&options.longest_runs);
             read.input_runs = input_runs(read.module, op, &read.inputs, options);
+            read.result_tables.clone_from(&options.result_tables);
+            read.input_tables = input_tables(read.module, op, &read.inputs, options);
             let kernel = Kernel::new(read, hardware, options.outliers)?;
             let mut search = Search::new(&kernel, hardware, options.bytes_a_cycle)?;
             search.run(options.tile.as_deref());
@@ -108,6 +114,26 @@ pub fn plan(
     }
 }
 
+/// By input of a kernel, the table of where its blocks of rows start, if it is such.
+fn input_tables(
+    module: &Module,
+    kernel: OpId,
+    inputs: &[ValueId],
+    options: &Options,
+) -> Vec<Option<Rows>> {
+    let arguments = &module[module[kernel].parent].arguments;
+    let table_of = |&input: &ValueId| {
+        let value = ahead_of_views(module, input);
+        let at = arguments.iter().position(|&argument| argument == value)?;
+        let rows = options.input_tables.get(at).cloned().flatten()?;
+        let is_kept = module
+            .shape(input)
+            .starts_with(&module.shape(value)[..rows.dims]);
+        is_kept.then_some(rows)
+    };
+    inputs.iter().map(table_of).collect()
+}
+
 /// By input of a kernel, how it lies in DRAM; None: in one piece.
 fn input_runs(
     module: &Module,
@@ -117,13 +143,21 @@ fn input_runs(
 ) -> Vec<Option<Stretch>> {
     let arguments = &module[module[kernel].parent].arguments;
     let run_of = |&input: &ValueId| {
-        let mut value = input;
-        while let Some(op) = module.maker(value) {
-            let is_view = matches!(module.move_of(&module[op]), Ok(Some(Move::View)));
-            value = *module[op].all_input_values().first().filter(|_| is_view)?;
-        }
+        let value = ahead_of_views(module, input);
         let at = arguments.iter().position(|&argument| argument == value)?;
         options.input_runs.get(at).copied().flatten()
     };
     inputs.iter().map(run_of).collect()
+}
+
+/// The value that an input of a kernel is, or is a view of.
+fn ahead_of_views(module: &Module, mut value: ValueId) -> ValueId {
+    while let Some(op) = module.maker(value) {
+        let is_view = matches!(module.move_of(&module[op]), Ok(Some(Move::View)));
+        let Some(&of) = module[op].all_input_values().first().filter(|_| is_view) else {
+            break;
+        };
+        value = of;
+    }
+    value
 }

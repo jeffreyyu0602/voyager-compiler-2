@@ -30,9 +30,10 @@ use greedy::merge_all;
 use groups::Groups;
 use history::History;
 use price::Prices;
+use pyo3::FromPyObject;
 use replay::replay;
 use report::{decisions, kernel_entries, members, Decision};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
 
 mod check;
@@ -63,6 +64,9 @@ mod take;
 mod ways;
 mod writes;
 
+/// The share of a program's cycles from which on an op of the CPU is named.
+const SLOW_SHARE: f64 = 0.01;
+
 pub struct Options {
     pub rule: Rule,
     /// How many per cent of the program's DRAM traffic one per cent of its latency is worth.
@@ -86,6 +90,20 @@ pub struct Options {
     pub replay: Option<Vec<Decision>>,
     /// What the programs of the model that were fused before store (1.1).
     pub earlier: Earlier,
+    pub unwritable: Vec<Unwritable>,
+}
+
+/// The ops, by name, of a kernel that has a plan but could not be written, and why.
+#[derive(FromPyObject)]
+pub struct Unwritable {
+    ops: Vec<String>,
+    reason: String,
+}
+
+/// The forms of such ops (`check::form_of`): no kernel holds as many of each (3.7).
+pub struct Unwritten {
+    forms: Vec<String>,
+    reason: String,
 }
 
 /// The program with its kernels: each op a unit computes starts as one, with the moves
@@ -106,6 +124,7 @@ pub fn fuse(
     let mut contents = options.contents.clone();
     let joined = options.earlier.joined.iter().map(|joined| &joined.path);
     contents.extend(joined.map(|path| (path.clone(), path.clone())));
+    let unwritten = unwritten(program, &options.unwritable);
     let main = program[program[program.body].operations[0]].regions[0];
     let groups_of = |region| {
         Groups::new(
@@ -115,6 +134,7 @@ pub fn fuse(
             backend,
             &contents,
             &options.earlier,
+            &unwritten,
         )
     };
     let prices = Prices::new(
@@ -126,7 +146,9 @@ pub fn fuse(
         &options.outlier_rates,
     );
     let prices = prices.of_program(&groups_of(main)?, options.latency_weight);
-    let (mut regions, mut replayed, mut warnings) = (HashMap::new(), None, vec![]);
+    let (mut regions, mut replayed) = (HashMap::new(), None);
+    let mut warnings: Vec<String> = options.unwritable.iter().map(told).collect();
+    let mut named = HashSet::new();
     for op in program.walk(program.body) {
         if let ops::FUNC | ops::IF = program[op].target {
             for &region in &program[op].regions {
@@ -138,7 +160,7 @@ pub fn fuse(
                 }
                 let taken = taken(single, &prices);
                 let (groups, mut history) = merged(taken, &prices, options.exact);
-                let groups = planned(groups, &prices, &mut history.warnings);
+                let groups = planned(groups, &prices, &mut history.warnings, &mut named);
                 history.note_moves(&groups, &prices);
                 warnings.append(&mut history.warnings);
                 regions.insert(region, (groups, history));
@@ -157,8 +179,28 @@ pub fn fuse(
     let (groups, _) = &regions[&main];
     fused.decisions = decisions(program, main, groups, &fused, &options.scopes);
     fused.replay = replayed;
+    warnings.extend(slow_ops(&fused, backend, &named));
     fused.warnings = warnings;
     Ok(fused)
+}
+
+fn unwritten(program: &Module, unwritable: &[Unwritable]) -> Vec<Unwritten> {
+    let ops = program.walk(program.body).into_iter();
+    let named: HashMap<_, _> = ops.map(|op| (&*program[op].name, op)).collect();
+    let forms = |one: &Unwritable| {
+        let ops = one.ops.iter().map(|name| named[&**name]);
+        ops.map(|op| check::form_of(program, op)).collect()
+    };
+    let unwritten = unwritable.iter().map(|one| Unwritten {
+        forms: forms(one),
+        reason: one.reason.clone(),
+    });
+    unwritten.collect()
+}
+
+fn told(one: &Unwritable) -> String {
+    let (ops, reason) = (one.ops.join(", "), &one.reason);
+    format!("{ops}: this kernel cannot be written, so its ops are fused otherwise: {reason}")
 }
 
 /// The kernels that some become, and what was not done.
@@ -171,8 +213,14 @@ fn merged<'a>(groups: Groups<'a>, prices: &Prices, exact: bool) -> (Groups<'a>, 
     }
 }
 
-/// The groups without the kernels that have no plan: the CPU runs their ops, if it can.
-fn planned<'a>(mut groups: Groups<'a>, prices: &Prices, warnings: &mut Vec<String>) -> Groups<'a> {
+/// The groups without the kernels that have no plan: the CPU runs their ops, if it can. A warning
+/// names these ops, and `named` holds them.
+fn planned<'a>(
+    mut groups: Groups<'a>,
+    prices: &Prices,
+    warnings: &mut Vec<String>,
+    named: &mut HashSet<String>,
+) -> Groups<'a> {
     for kernel in groups.kernels() {
         let Err(why) = prices.of(&groups, kernel) else {
             continue;
@@ -185,6 +233,7 @@ fn planned<'a>(mut groups: Groups<'a>, prices: &Prices, warnings: &mut Vec<Strin
             continue;
         }
         let names: Vec<_> = computed.map(|op| &*op.name).collect();
+        named.extend(names.iter().map(|name| name.to_string()));
         let (names, why) = (names.join(", "), why.detail);
         warnings.push(format!(
             "{names}: no kernel has a plan, so the CPU runs it: {why}"
@@ -192,6 +241,38 @@ fn planned<'a>(mut groups: Groups<'a>, prices: &Prices, warnings: &mut Vec<Strin
         groups = groups.with(&[kernel], vec![]).0;
     }
     groups
+}
+
+/// The ops that the CPU computes although a unit does so with their kind, only not in this
+/// form, and that take a real share of the program: a unit would be faster by far. Not those
+/// that a warning has `named`.
+fn slow_ops(fused: &Fused, backend: &dyn Backend, named: &HashSet<String>) -> Vec<String> {
+    let module = &fused.module;
+    let is_inside = |op: OpId| {
+        let around = module[module[op].parent].parent;
+        around.is_some_and(|around| module[around].target == ops::KERNEL)
+    };
+    let outside = module.walk(module.body).into_iter();
+    let outside = outside.filter(|&op| module[op].regions.is_empty() && !is_inside(op));
+    let on_host: Vec<_> = outside
+        .map(|op| (op, backend.on_host(module, op)))
+        .collect();
+    let kernels = fused.kernels.iter();
+    let kernels: i64 = kernels.map(|kernel| kernel.made.planned.cost.cycles).sum();
+    let all = kernels + on_host.iter().map(|(_, (cycles, _))| cycles).sum::<i64>();
+    let slow = on_host.iter().filter_map(|&(op, (cycles, is_kind))| {
+        let share = cycles as f64 / all as f64;
+        let is_named = named.contains(&*module[op].name);
+        (is_kind && !is_named && share >= SLOW_SHARE).then(|| {
+            let (name, target) = (&module[op].name, module[op].target);
+            let percent = 100. * share;
+            format!(
+                "{name}: no unit has this op in its form, so the CPU runs it: {target}, about \
+                 {cycles} cycles, {percent:.0} % of the program"
+            )
+        })
+    });
+    slow.collect()
 }
 
 /// The plan of an op as a kernel of its own, without the moves around it.
@@ -204,6 +285,7 @@ pub fn plan_alone(program: &Module, op: OpId, prices: &Prices) -> Result<Planned
         prices.backend,
         &HashMap::new(),
         &Earlier::default(),
+        &[],
     )?;
     let Some(&kernel) = groups.holders(op).first() else {
         let why = format!("no unit computes {}", program[op].name);
@@ -257,7 +339,7 @@ impl Refusal {
 /// An op that cannot be made or read is a case that is not built.
 impl From<Error> for Refusal {
     fn from(error: Error) -> Self {
-        Self::new(Check::NotBuilt, error.0)
+        Self::new(Check::NotBuilt, error.reason)
     }
 }
 

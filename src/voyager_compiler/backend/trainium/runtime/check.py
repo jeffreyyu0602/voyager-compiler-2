@@ -434,19 +434,14 @@ def build_neffs(directory, manifest, target):
 
 def compile_one(directory, manifest, name):
     """Compile kernel ``name`` on zero arguments of its inputs' shapes."""
-    kernels = load_module(directory, "kernels")
-    tensors = torch.load(os.path.join(directory, "tensors.pt"))
     call = next(s for s in manifest["steps"] if s["kernel"] == name)
-    dtypes = manifest["dtypes"]
-    args = [
-        to_numpy(
-            as_kernel_argument(
-                to_kernel(torch.zeros_like(tensors[b]), dtypes.get(b))
-            )
-        )
-        for b in call["inputs"]
-    ]
-    getattr(kernels, name)(*args)
+    args = []
+    for tensor in call["inputs"]:
+        dtype = manifest["dtypes"][tensor]
+        dtype = KERNEL_TYPES.get(dtype) or getattr(torch, dtype)
+        zeros = torch.zeros(manifest["shapes"][tensor], dtype=dtype)
+        args.append(to_numpy(as_kernel_argument(zeros)))
+    getattr(load_module(directory, "kernels"), name)(*args)
 
 
 def main():

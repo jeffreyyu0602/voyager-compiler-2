@@ -2,6 +2,7 @@
 the waits of the units, memory, ``model.txt`` and the reports.  All of it is
 Rust; here it is handed the graph, and its files are written."""
 
+import functools
 import json
 import logging
 from pathlib import Path
@@ -13,6 +14,7 @@ from voyager_compiler import _native
 from voyager_compiler.codegen.fusion.handover import (
     FUSED,
     constant_contents,
+    fuse_until_written,
     hold_joined_weights,
     materialize_constants,
     search_threads,
@@ -53,22 +55,26 @@ def compile_graph(model, config, inputs, output_dir, options):
     directory = Path(output_dir)
     materialize_constants(model)
     check = KernelCheck(model, inputs) if options.check_kernels else None
-    with timed("fusion"):
-        planner, fused, nodes = _fuse(model, config, options)
-    hold_joined_weights(model, fused, options.planned)
-    write_kernels(fused, directory, options)
+    planner, nodes = _planner(model, config, options)
 
-    with timed("emit"):
-        module, dtypes, boundaries, places, result = planner.compile(
-            fused,
-            model.meta[KV_CACHES],
-            get_dtype_width,
-            _shared_places(_tensors(model, inputs, fused), options.planned),
-            config,
-            directory,
-            options.check_sync or options.dump_tensors,
-            _report_options(options.report, config),
-        )
+    def write(fused):
+        hold_joined_weights(model, fused, options.planned)
+        write_kernels(fused, directory, options)
+        with timed("emit"):
+            return planner.compile(
+                fused,
+                model.meta[KV_CACHES],
+                get_dtype_width,
+                _shared_places(_tensors(model, inputs, fused), options.planned),
+                config,
+                directory,
+                options.check_sync or options.dump_tensors,
+                _report_options(options.report, config),
+            )
+
+    fuse = functools.partial(_fuse, planner, model, options)
+    fused, written = fuse_until_written(fuse, write, options.name)
+    module, dtypes, boundaries, places, result = written
     logger.info(
         "Memory plan: DRAM=%d bytes, Scratchpad=%d/%s bytes",
         result.dram_bytes,
@@ -104,14 +110,9 @@ def compile_graph(model, config, inputs, output_dir, options):
     return Model.FromString(bytes(result.model))
 
 
-def _fuse(model, config, options):
-    """Groups ``model`` into kernels and plans each.
-
-    Returns:
-        The planner (``VoyagerProgram``), the program with its kernels
-        (``Fused``), and by name of a value of the program before, the node it
-        stands for.
-    """
+def _planner(model, config, options):
+    """The planner of ``model`` (``VoyagerProgram``), and by name of a value of
+    the program that it has, the node that this stands for."""
     module, nodes, dtypes = _native.import_fx(model)
     rates = {
         node.name: node.meta["outlier_rate"]
@@ -129,20 +130,24 @@ def _fuse(model, config, options):
         rates,
         search_threads(),
     )
+    return planner, nodes
+
+
+def _fuse(planner, model, options, unwritable):
+    """Groups ``model`` into kernels and plans each (``Fused``)."""
     keys = member_keys(model.graph)
     scopes = {name: scope for name, (scope, *_) in keys.items()}
     replay = None if options.replay is None else json.dumps(options.replay)
     earlier = [graph.meta[FUSED] for graph, _ in options.planned]
-    fused = planner.fuse(
-        options.benchmark_fusion,
-        scopes,
-        replay,
-        earlier,
-        options.exact_fusion,
-    )
-    for warning in fused.warnings:
-        logger.warning("%s: %s", options.name, warning)
-    return planner, fused, nodes
+    with timed("fusion"):
+        return planner.fuse(
+            options.benchmark_fusion,
+            scopes,
+            replay,
+            earlier,
+            options.exact_fusion,
+            unwritable,
+        )
 
 
 def _tensors(model, inputs, fused):

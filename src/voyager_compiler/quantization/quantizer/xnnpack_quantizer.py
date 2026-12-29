@@ -214,6 +214,7 @@ class XNNPACKQuantizer(Quantizer):
         "linear",
         "conv",
         "matmul",
+        "grouped_mm",
         "sdpa",
         "residual",
         "activation",

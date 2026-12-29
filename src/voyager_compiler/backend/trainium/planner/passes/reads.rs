@@ -45,10 +45,13 @@ impl Walk<'_> {
             let there: i64 = tile.iter().product();
             let is_image = self.draft.reach(operand).is_some();
             let reading = match operand.from {
-                _ if swapped.is_some() && there != sizes.iter().product::<i64>() => {
-                    Reading::spread(open.pass, buffer, &tile, sizes, row)?
-                }
-                _ if swapped.is_some() => Reading::in_place(open.pass, buffer, sizes, row),
+                _ if swapped.is_some() => Reading {
+                    pass: open.pass,
+                    buffer,
+                    rows: count_rows(sizes, row),
+                    runs: runs_of(self.held_as_read(operand), sizes, row)?,
+                    start: 0,
+                },
                 // An image has what the windows of a tile reach.
                 From::Load(_) if there > named || is_image => {
                     is_row = !is_image;
@@ -201,30 +204,7 @@ impl Walk<'_> {
             Some(value) => self.held_in(value, operand),
             None => (self.held_as_read(operand), 0),
         };
-        let mut runs = vec![];
-        let mut dims = held.into_iter().rev();
-        // A dim that it lacks is repeated.
-        for (&size, unit) in sizes.iter().zip(strides(sizes)).rev() {
-            let own = dims.next().unwrap_or_default();
-            let long = || own.iter().filter(|run| run.0 > 1);
-            if long().count() > 1 && long().any(|run| run.1 == 0) {
-                return Err(Refusal::limit(
-                    "a view that joins a repeat with another dim",
-                ));
-            }
-            let mut elements = 1;
-            for &(count, step) in own.iter().rev() {
-                runs.extend(Run::by_rows(count, unit * elements, step, row));
-                elements *= count;
-            }
-            if elements == 1 {
-                runs.extend(Run::by_rows(size, unit, 0, row));
-            } else if elements != size {
-                return Err(Refusal::unbuilt("an operand of other sizes than its op"));
-            }
-        }
-        runs.retain(|run| run.count > 1);
-        Ok((runs, start))
+        Ok((runs_of(held, sizes, row)?, start))
     }
 
     /// The runs of each dim of an operand, with how far apart their elements lie in the tile
@@ -433,4 +413,33 @@ fn joined((dims, order): (Dims, Vec<usize>)) -> (Dims, Vec<usize>) {
     kept.into_iter()
         .map(|(dim, from)| (dim, place(from)))
         .unzip()
+}
+
+/// The runs of an operand that its op sees in these sizes, from those of each dim that `held`
+/// has: how many elements, and how far apart they lie in its tile.
+fn runs_of(held: Vec<Vec<(i64, i64)>>, sizes: &[i64], row: i64) -> Result<Vec<Run>, Refusal> {
+    let mut runs = vec![];
+    let mut dims = held.into_iter().rev();
+    // A dim that it lacks is repeated.
+    for (&size, unit) in sizes.iter().zip(strides(sizes)).rev() {
+        let own = dims.next().unwrap_or_default();
+        let long = || own.iter().filter(|run| run.0 > 1);
+        if long().count() > 1 && long().any(|run| run.1 == 0) {
+            return Err(Refusal::limit(
+                "a view that joins a repeat with another dim",
+            ));
+        }
+        let mut elements = 1;
+        for &(count, step) in own.iter().rev() {
+            runs.extend(Run::by_rows(count, unit * elements, step, row));
+            elements *= count;
+        }
+        if elements == 1 {
+            runs.extend(Run::by_rows(size, unit, 0, row));
+        } else if elements != size {
+            return Err(Refusal::unbuilt("an operand of other sizes than its op"));
+        }
+    }
+    runs.retain(|run| run.count > 1);
+    Ok(runs)
 }

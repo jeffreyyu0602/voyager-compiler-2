@@ -13,6 +13,7 @@
 //! * `print`: the text.
 //! * `import`: from an FX graph.
 //! * `matrix`: which operand of a GEMM or a conv is the weight, and how each lies.
+use pyo3::create_exception;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -33,6 +34,7 @@ pub mod views;
 /// Adds what Python calls to its module.
 pub fn add_to(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("COPIES", import::COPIES)?;
+    m.add("KernelError", m.py().get_type::<KernelError>())?;
     m.add("OUT_DTYPE", import::OUT_DTYPE)?;
     m.add_function(wrap_pyfunction!(load_ops, m)?)?;
     m.add_function(wrap_pyfunction!(import_fx, m)?)?;
@@ -41,9 +43,19 @@ pub fn add_to(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(block_tables, m)?)
 }
 
+create_exception!(
+    _native,
+    KernelError,
+    PyValueError,
+    "A kernel that cannot be written: why, and its name."
+);
+
 impl From<module::Error> for PyErr {
     fn from(error: module::Error) -> Self {
-        PyValueError::new_err(error.0)
+        match error.kernel {
+            Some(kernel) => KernelError::new_err((error.reason, kernel)),
+            None => PyValueError::new_err(error.reason),
+        }
     }
 }
 

@@ -4,7 +4,7 @@ use crate::backend::trainium::hardware::{bits, Hardware};
 use crate::backend::trainium::planner::is_turned;
 use crate::codegen::ir::module::OpId;
 use crate::codegen::ir::ops::{self, Target};
-use crate::codegen::plan::{ceil, Buffer, Held, Layout, Operand, PassOp, TileOp};
+use crate::codegen::plan::{ceil, Buffer, Held, Layout, Operand, PassOp, TileOp, Write};
 use crate::codegen::planning::kernel::{invalid, Kernel};
 use crate::codegen::planning::refusal::Refusal;
 
@@ -248,11 +248,13 @@ impl Table<'_> {
         });
         let riding = riding.filter(|own| own.vector + own.scalar > 0).count();
         let riding = riding - self.work.pairs.len();
+        let mut has_copies = false;
         for write in self.pass.writes.iter() {
             let Operand::Made { op, .. } = write.what else {
                 continue;
             };
-            if self.is_summed(write.what) {
+            has_copies |= self.is_copied(write);
+            if self.is_summed(write.what) || self.is_copied(write) {
                 let op = &self.pass.ops[usize::from(op)];
                 for (times, columns) in slices.of(&op.sizes, &self.part_read(op, slices))? {
                     match self.work.leaves_by_scalar {
@@ -262,7 +264,7 @@ impl Table<'_> {
                 }
             }
         }
-        if riding > 1 {
+        if riding > 1 || has_copies {
             let count = self.most_held().max(2);
             let Some(names) = BETWEEN.get(..count) else {
                 return Err(Refusal::unbuilt("more values held between ops that ride"));
@@ -277,17 +279,7 @@ impl Table<'_> {
     /// op to come reads them.
     fn most_held(&self) -> usize {
         let ops = &self.pass.ops;
-        // The op that computes an operand, seen through views and casts.
-        let made_by = |mut operand: Operand| loop {
-            let Operand::Made { op, .. } = operand else {
-                return None;
-            };
-            let own = &ops[usize::from(op)];
-            if !self.is_seen_through(own) {
-                return Some(usize::from(op));
-            }
-            operand = own.operands[0];
-        };
+        let made_by = |operand: Operand| self.maker_of(operand);
         let mut last_read = vec![0; ops.len()];
         for (nth, op) in ops.iter().enumerate() {
             let is_view = self.is_seen_through(op);
@@ -295,13 +287,46 @@ impl Table<'_> {
             read.filter(|_| !is_view)
                 .for_each(|own| last_read[own] = nth);
         }
-        let writes = self.pass.writes.iter();
-        writes
-            .filter_map(|write| made_by(write.what))
-            .for_each(|own| last_read[own] = 0);
+        for write in self.pass.writes.iter() {
+            if let Some(own) = made_by(write.what) {
+                // A copy is taken out of the tile between ops.
+                last_read[own] = match self.is_copied(write) {
+                    true => last_read[own].max(own + 1),
+                    false => 0,
+                };
+            }
+        }
         // The first one is the matrix op, whose result is in PSUM.
         let held = |nth: usize| (1..=nth).filter(|&own| last_read[own] > nth).count();
         (1..ops.len()).map(held).max().unwrap_or(0)
+    }
+
+    /// The op that computes an operand, seen through views and casts.
+    pub(super) fn maker_of(&self, mut operand: Operand) -> Option<usize> {
+        loop {
+            let Operand::Made { op, .. } = operand else {
+                return None;
+            };
+            let own = &self.pass.ops[usize::from(op)];
+            if !self.is_seen_through(own) {
+                return Some(usize::from(op));
+            }
+            operand = own.operands[0];
+        }
+    }
+
+    /// Whether a tile gets a copy of what an op computes that rides: if it takes only a part
+    /// of that, or if another tile takes some of it too.
+    pub(super) fn is_copied(&self, write: &Write) -> bool {
+        let (Operand::Made { op: given, .. }, Some(made)) = (write.what, self.maker_of(write.what))
+        else {
+            return false;
+        };
+        let elements = |nth: usize| self.pass.ops[nth].sizes.iter().product::<i64>();
+        let writes = self.pass.writes.iter();
+        let takers = writes.filter(|other| self.maker_of(other.what) == Some(made));
+        !self.is_summed(write.what)
+            && (elements(usize::from(given)) < elements(made) || takers.count() > 1)
     }
 
     /// Whether ScalarE takes the sums out of PSUM: every op that reads them has only a number

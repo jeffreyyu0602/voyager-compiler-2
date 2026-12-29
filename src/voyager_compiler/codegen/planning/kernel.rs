@@ -4,10 +4,11 @@ use super::moves::{Access, Copy, Run, Taken};
 use super::refusal::Refusal;
 use super::Units;
 use crate::codegen::axes::{relate, Axes, Dims, Factor, Factors, Tiled};
+use crate::codegen::backend::Rows;
 use crate::codegen::bufferize::Dtypes;
 use crate::codegen::ir::folds::{sides, Join, Taps};
 use crate::codegen::ir::matrix::place;
-use crate::codegen::ir::module::{Contents, Error, IdMap, IdSet, Module, OpId, ValueId};
+use crate::codegen::ir::module::{Contents, Error, IdMap, IdSet, Module, OpId, Type, ValueId};
 use crate::codegen::ir::ops;
 use crate::codegen::ir::views::Move;
 use crate::codegen::memory::Widths;
@@ -48,6 +49,9 @@ pub struct Kernel<'a> {
     pub longest_runs: Vec<Option<Stretch>>,
     /// The same of its inputs.
     pub input_runs: Vec<Option<Stretch>>,
+    /// By result and by input, the table of where its blocks of rows start, if it is such.
+    pub result_tables: Vec<Option<Rows>>,
+    pub input_tables: Vec<Option<Rows>>,
 }
 
 /// The matrix op of a kernel.
@@ -185,7 +189,7 @@ impl From {
 }
 
 pub fn invalid(error: Error) -> Refusal {
-    Refusal::invalid(error.0)
+    Refusal::invalid(error.reason)
 }
 
 impl<'a> Kernel<'a> {
@@ -349,6 +353,8 @@ impl<'a> Kernel<'a> {
             matrix_op,
             longest_runs: vec![],
             input_runs: vec![],
+            result_tables: vec![],
+            input_tables: vec![],
         };
         kernel.merge_loads();
         kernel.hold_folds()?;
@@ -391,7 +397,10 @@ impl<'a> Kernel<'a> {
 
     /// The dtype a value is stored in.
     pub fn stored(&self, value: ValueId) -> Result<Dtype, Refusal> {
-        let typ = &self.module[value].typ;
+        self.stored_as(&self.module[value].typ)
+    }
+    /// The dtype a tensor of this type is stored in.
+    pub fn stored_as(&self, typ: &Type) -> Result<Dtype, Refusal> {
         let name = typ.dtype().map_or("", |dtype| &dtype.0);
         let bits = self.widths.of(typ) as u8;
         Dtype::new(name, bits).ok_or_else(|| Refusal::unbuilt("a dtype with a longer name"))

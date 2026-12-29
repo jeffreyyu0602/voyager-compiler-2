@@ -22,6 +22,7 @@ use crate::codegen::plan::{
     Buffer, DmaCopy, Few, Layout, Mapping, Operand, Pass, PassId, PassOp, Placed, Plan, TileOp,
     Window,
 };
+use crate::codegen::planning::moves::strides;
 use crate::codegen::planning::{self, refusal::Refusal};
 use indexmap::IndexMap;
 use std::collections::HashMap;
@@ -102,7 +103,7 @@ pub fn bufferize(
 ) -> Result<(Module, Metadata)> {
     let mut core = Core::default();
     let mut kernels = kernels.clone();
-    let failed = |refusal: Refusal| Error(refusal.reason);
+    let failed = |refusal: Refusal| Error::new(refusal.reason);
     for (&kernel, planned) in &mut kernels {
         match planned {
             Kernel::Nest(planned) => {
@@ -193,6 +194,16 @@ impl Lowering for Core<'_> {
             return false;
         }
         let place = |dim: usize| copy.moves.order.map_or(dim, |order| order[dim]);
+        let own: Vec<i64> = strides(there.shape()).collect();
+        let mut dims = copy
+            .landed(buffer)
+            .iter()
+            .zip(copy.strides.iter())
+            .enumerate();
+        if !dims.all(|(dim, (own_dim, &step))| own_dim.size == 1 || step == own[place(dim)]) {
+            // It lies there in other dims than the copy counts by.
+            return cost::copies::is_copied_as(buffer, copy, there.shape(), &steps);
+        }
         let steps = Few::collect((0..steps.len()).map(|dim| steps[place(dim)]));
         let moved = steps.map(|strides| DmaCopy { strides, ..*copy });
         moved.is_ok_and(|copy| cost::copies::is_copied(buffer, buffer.layout, &copy, PARTITIONS))

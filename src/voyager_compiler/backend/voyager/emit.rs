@@ -86,7 +86,10 @@ impl Emitter<'_> {
     fn operation(&self, op: OpId) -> Result<Vec<Operation>> {
         let operation = &self.module[op];
         let message = match operation.target {
-            ops::KERNEL => return self.region(operation.regions[0]),
+            ops::KERNEL => {
+                let messages = self.region(operation.regions[0]);
+                return messages.map_err(|why| why.of_kernel(&operation.name));
+            }
             ops::FOR => self.counted(operation)?,
             ops::IF => self.conditional(operation)?,
             ops::DISPATCH => self.dispatch(operation)?,

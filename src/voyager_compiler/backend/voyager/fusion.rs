@@ -4,8 +4,9 @@ use super::copies::Runs;
 use super::dialect;
 use super::estimate::{EstimateInputs, Label};
 use super::hardware::{Hardware, CPU_COPY_CYCLES};
+use super::host;
 use super::planner::matrix::choose_gemm_unit;
-use super::planner::units::{choose_unit, unit_of, Unit};
+use super::planner::units::{choose_unit, gives_single_elements, unit_for, unit_of, Unit};
 use super::planner::{self, attention};
 use super::{compile_nests, report, Compiled, Files};
 use crate::codegen::backend::{Backend, PlanOptions, Planned};
@@ -14,7 +15,7 @@ use crate::codegen::fusion::choose::Rule;
 use crate::codegen::fusion::commit::{boundaries, Boundary};
 use crate::codegen::fusion::price::Prices;
 use crate::codegen::fusion::python::{raise, replayed, stored_by, PyFused};
-use crate::codegen::fusion::{plan_alone, Options};
+use crate::codegen::fusion::{plan_alone, Options, Unwritable};
 use crate::codegen::ir::interpret::Dtypes;
 use crate::codegen::ir::module::{Contents, Module, OpId, ValueId};
 use crate::codegen::ir::ops::{self, Target};
@@ -138,7 +139,7 @@ impl Backend for Voyager {
         };
         let window = trial
             .taps(matrix_op)
-            .map_err(|error| Refusal::invalid(error.0))?;
+            .map_err(|error| Refusal::invalid(error.reason))?;
         let is_wide = window.is_some_and(|window| window.size != [1, 1]);
         let ahead = ahead(trial, body, matrix_op);
         for &op in body.iter().filter(|op| ahead.contains(op)) {
@@ -184,6 +185,8 @@ impl Backend for Voyager {
             bool_mask: self.bool_mask,
             longest_runs: options.longest_runs.clone(),
             input_runs: options.input_runs.clone(),
+            result_tables: options.result_tables.clone(),
+            input_tables: options.input_tables.clone(),
         };
         let (found, reasons) = planner::plan(trial, dtypes, &self.widths, &self.hardware, &options);
         let most_met = reasons.into_iter().max_by_key(|&(_, times)| times);
@@ -201,6 +204,13 @@ impl Backend for Voyager {
     /// One vector.
     fn block(&self) -> i64 {
         self.hardware.lanes
+    }
+
+    fn on_host(&self, program: &Module, op: OpId) -> (i64, bool) {
+        let is_kind = matches!(unit_for(program, op), Ok(Some(_)));
+        let is_kind = is_kind || host::is_matrix_op(&program[op]);
+        let is_single = matches!(gives_single_elements(program, op), Ok(true));
+        (host::cycles_of(program, op), is_kind && !is_single)
     }
 
     /// The CPU has the DMA read and write each part once, as `estimate` counts it. A slice is
@@ -442,8 +452,8 @@ impl VoyagerProgram {
     /// * `scopes`: as `codegen::fusion::Options` has them.
     /// * `replay`: the kernels of `decisions.json` to make again.
     /// * `earlier`: the programs of the model that were fused before it.
-    /// * `exact`: as `codegen::fusion::Options` has it.
-    #[pyo3(signature = (priced, scopes, replay, earlier, exact=false))]
+    /// * `exact`, `unwritable`: as `codegen::fusion::Options` has them.
+    #[pyo3(signature = (priced, scopes, replay, earlier, exact=false, unwritable=vec![]))]
     fn fuse(
         &self,
         py: Python<'_>,
@@ -452,6 +462,7 @@ impl VoyagerProgram {
         replay: Option<&str>,
         earlier: Vec<PyRef<'_, PyFused>>,
         exact: bool,
+        unwritable: Vec<Unwritable>,
     ) -> PyResult<PyFused> {
         let hardware = &self.backend.hardware;
         let options = Options {
@@ -469,6 +480,7 @@ impl VoyagerProgram {
             outlier_rates: self.outlier_rates.clone(),
             replay: replayed(replay)?,
             earlier: stored_by(&earlier),
+            unwritable,
         };
         PyFused::new(py, &self.module, &self.dtypes, &self.backend, &options)
     }
@@ -514,7 +526,7 @@ impl VoyagerProgram {
         };
         let (compiled_module, compiled) =
             compile_nests(py, nested, inputs, width, &earlier, &config, files)?;
-        let boundaries = boundaries(module, &fused.origins, &metadata.stands);
+        let boundaries = boundaries(module, &fused.origins, &metadata.stands, &metadata.blocks);
         let places = metadata.stands.into_values().collect();
         Ok((
             compiled_module,

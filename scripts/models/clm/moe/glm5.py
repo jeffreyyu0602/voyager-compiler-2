@@ -20,6 +20,10 @@ class Glm5(CausalLM):
     def reduce_config(text_config):
         text_config.num_hidden_layers = LAYERS
         text_config.first_k_dense_replace = DENSE_LAYERS
+        # The config has listed its layers already.
+        text_config.mlp_layer_types = ["dense"] * DENSE_LAYERS + ["sparse"] * (
+            LAYERS - DENSE_LAYERS
+        )
         text_config.n_routed_experts = EXPERTS
         text_config.n_group = 1
         text_config.topk_group = 1

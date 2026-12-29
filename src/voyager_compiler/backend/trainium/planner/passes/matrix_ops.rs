@@ -208,13 +208,6 @@ impl<'a> Walk<'a> {
         let given: Vec<Given> = given
             .filter_map(|value| Some((*value, *made.get(value)?)))
             .collect();
-        // An instruction writes what it computes to one tile; a copy of the sums is one each.
-        let sources: Vec<ValueId> = given.iter().map(|(value, _)| self.uncast(*value)).collect();
-        let is_twice =
-            |(nth, own): (usize, &ValueId)| *own != value && sources[..nth].contains(own);
-        if sources.iter().enumerate().any(is_twice) {
-            return Err(Refusal::unbuilt("a value that leaves in two dtypes"));
-        }
         self.close(&mut open, &given, row_of)
     }
 
@@ -283,8 +276,13 @@ impl<'a> Walk<'a> {
         // An instruction reads one operand from PSUM. What is stored lies in a tile too.
         let sums = self.kernel.module[matrix_op.op].results[0];
         let is_sums = |own: &&Operand| own.from.made().map(|own| self.uncast(own)) == Some(sums);
-        let read = step.operands.iter().filter(is_sums);
-        if read.count() > 1 && !self.kernel.results.iter().any(|own| is_sums(&own)) {
+        // A square is written as the product of its operand with itself.
+        let times = match target {
+            ops::POW_SCALAR => 2,
+            _ => 1,
+        };
+        let read = times * step.operands.iter().filter(is_sums).count();
+        if read > 1 && !self.kernel.results.iter().any(|own| is_sums(&own)) {
             return Ok(None);
         }
         // A cast of what goes to a tile itself is a copy of that tile.

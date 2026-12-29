@@ -14,6 +14,8 @@ pub struct Load {
     pub once: bool,
     /// It runs one step before the step that reads its tile.
     pub ahead: bool,
+    /// The tile that the CPU reads its place in DRAM from.
+    pub table: Option<BufferId>,
     cycles: i64,
     clipped: Option<Clipped>,
 }
@@ -35,6 +37,7 @@ pub struct Store {
     pub buffer: BufferId,
     pub on: Steps,
     pub cycles: i64,
+    pub table: Option<BufferId>,
     /// Which result, and where the piece starts in it.
     place: (usize, Dims),
 }
@@ -63,6 +66,8 @@ pub struct Traffic {
     pub loads: Vec<Load>,
     pub stores: Vec<Store>,
     pub packed: Packed,
+    /// The tables of where blocks of rows start, each with the cycles of its load.
+    pub tables: Vec<(BufferId, i64)>,
     pub bytes: i64,
     /// The cycles in which the data of all copies come, one copy behind the other.
     pub cycles: i64,
@@ -246,6 +251,7 @@ impl Traffic {
             loads: vec![],
             stores: vec![],
             packed: Packed::default(),
+            tables: vec![],
             bytes: 0,
             cycles: 0,
             latency: hardware.latency_cycles(),
@@ -278,6 +284,15 @@ impl Traffic {
             (plan.made_at(store.buffer), *tensor, start.to_vec())
         });
         traffic.load_parts(plan, hardware);
+        for table in &plan.tables {
+            let id = table.buffer;
+            if traffic.tables.iter().all(|&(known, _)| known != id) {
+                let buffer = &plan.buffers[id];
+                let bytes = buffer.stored_as.bytes(buffer.elements());
+                let cycles = traffic.moves(bytes, 1, hardware);
+                traffic.tables.push((id, cycles));
+            }
+        }
         if let Some(sparse) = &plan.sparse {
             traffic.pack(plan, sparse, hardware)?;
         }
@@ -317,6 +332,7 @@ impl Traffic {
             on,
             once: buffer.tile.iter().all(|dim| plan.blocks(dim) == 1),
             ahead: plan.loads_ahead(buffer) > 0,
+            table: plan.table_of(End::Input(load.tensor)),
             cycles: 0,
             clipped,
         };
@@ -365,6 +381,7 @@ impl Traffic {
             buffer: id,
             on,
             cycles,
+            table: plan.table_of(End::Result(store.tensor)),
             place: (
                 store.tensor,
                 place.map_or_else(Dims::default, |place| place.start),

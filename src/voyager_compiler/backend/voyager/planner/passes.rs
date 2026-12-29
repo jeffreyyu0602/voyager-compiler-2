@@ -148,6 +148,7 @@ impl<'a> Walk<'a> {
         }
         self.end_stores()?;
         padding::pad(self.draft.plan, module, self.hardware.lanes)?;
+        self.add_row_tables()?;
         self.end_tiles()?;
         Ok(())
     }

@@ -56,6 +56,8 @@ pub struct FusedKernel {
     pub main: Target,
     /// What the program calls its ops but the moves, first to last.
     pub ops: Vec<String>,
+    /// All it holds, as the program before fusion calls them.
+    pub group: Vec<String>,
     /// By name of one in the module it was planned in, what the program calls an op, and
     /// what this module calls a value from outside.
     pub names: HashMap<String, String>,
@@ -124,11 +126,14 @@ pub struct Quantized {
 /// * `origins`: as `Fused` has them.
 /// * `places`: by name of a value of the program, that of its place in the compiled one.
 ///
+/// * `blocks`: as `Metadata` has them.
+///
 /// What a kernel gives in an order that no value of the program has goes by its own name.
 pub fn boundaries(
     module: &Module,
     origins: &HashMap<String, String>,
     places: &HashMap<String, String>,
+    blocks: &HashSet<String>,
 ) -> Vec<Boundary> {
     let place_of = |value: ValueId| {
         let place = places.get(&module[value].name)?;
@@ -148,12 +153,20 @@ pub fn boundaries(
         quantized: None,
     };
     let is_view = |op: OpId| matches!(module.move_of(&module[op]), Ok(Some(Move::View)));
+    // Blocks without a place of their own lie in the rows they give: these, and the table of
+    // where each starts.
+    let rows_given = |value: ValueId| {
+        let given = module.rows_given(value)?;
+        blocks.contains(&module[value].name).then_some(given)
+    };
     let boundary = |op: OpId| {
         // A value can be told and its place be that of a view of it, or the other way
         // round. What is behind an op that moves elements has a place of its own.
         let mut reads = BTreeSet::new();
         let read = reads_from_outside(module, module[op].regions[0]).into_iter();
-        let mut open: Vec<_> = read.map(|value| (value, None)).collect();
+        let results = module[op].results.iter();
+        let tables = results.filter_map(|&result| Some(rows_given(result)?.1));
+        let mut open: Vec<_> = read.chain(tables).map(|value| (value, None)).collect();
         while let Some((value, place)) = open.pop() {
             let place = place.or_else(|| place_of(value));
             if let (Some(origin), Some(place)) = (origin_of(value), place.clone()) {
@@ -166,6 +179,10 @@ pub fn boundaries(
             if !is_move(module, maker) {
                 if let (ops::KERNEL, Some(place)) = (module[maker].target, place) {
                     reads.insert(shared(value, module[value].name.clone(), place));
+                } else if blocks.contains(&module[value].name) {
+                    // The kernel reads these blocks where the rows lie, by the table.
+                    let operands = module[maker].all_input_values().into_iter();
+                    open.extend(operands.map(|value| (value, None)));
                 }
                 continue;
             }
@@ -184,6 +201,7 @@ pub fn boundaries(
                 });
             };
             let mut is_told = false;
+            let result = rows_given(result).map_or(result, |(rows, _)| rows);
             let mut open = vec![(result, None, None)];
             while let Some((value, origin, place)) = open.pop() {
                 let (own_origin, own_place) = (origin_of(value), place_of(value));
@@ -492,6 +510,10 @@ impl Writer<'_> {
                 let computed = ops.iter().filter(is_computed);
                 let once: IndexSet<String> = computed.map(|(_, name)| name.clone()).collect();
                 once.into_iter().collect()
+            },
+            group: {
+                let group = groups.group(kernel).iter();
+                group.map(|&op| groups.program[op].name.clone()).collect()
             },
             names: values
                 .chain(

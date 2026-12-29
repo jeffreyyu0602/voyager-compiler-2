@@ -327,6 +327,13 @@ def _attention(
     )
 
 
+def _topk(source, k, dim=-1, largest=True, sorted=True):
+    """``topk`` with equal scores in the order of their positions, which
+    PyTorch leaves open: else two right programs differ in what they pick."""
+    ranked = torch.sort(source, dim=dim, stable=True, descending=largest)
+    return tuple(ranks.narrow(dim, 0, k).contiguous() for ranks in ranked)
+
+
 # The CPU kernels the check replaces, by aten op name.
 ROUNDED_ONCE = {
     "rsqrt": _rsqrt,
@@ -336,6 +343,7 @@ ROUNDED_ONCE = {
     "mul.Tensor": _mul,
     "native_group_norm": _native_group_norm,
     "native_layer_norm": _native_layer_norm,
+    "topk": _topk,
     "_scaled_dot_product_flash_attention_for_cpu": _attention,
     **{
         name: _gemm(getattr(torch.ops.aten, name).out)

@@ -3,7 +3,7 @@
 //!
 //! The type of a view comes with the op, as that of any op of PyTorch. A wrong
 //! one on a memref would silently read other elements, so it is checked.
-use super::module::{fail, Arg, Layout, Module, Operation, Result, Source, Type, ValueId};
+use super::module::{fail, Arg, Layout, Module, OpId, Operation, Result, Source, Type, ValueId};
 use super::ops::{self, is_written, Target};
 use indexmap::IndexMap;
 
@@ -24,6 +24,65 @@ pub fn check(module: &Module, op: &Operation, given: &Type) -> Result<()> {
 }
 
 impl Module {
+    /// How many dims ahead count the blocks of rows that a value is, and the table of the first
+    /// row of each. Rows that are picked have no dim for the rows of a block, and one that is
+    /// picked alone has none at all: it lies in one piece, so it can be read in any dims.
+    pub fn table_of_blocks(&self, value: ValueId) -> Option<(usize, ValueId)> {
+        let blocks = self.first_form(value);
+        let op = &self[self.maker(blocks)?];
+        let dims = match op.target {
+            ops::GATHER_BLOCKS => 2,
+            ops::INDEX_SELECT
+                if op.arg::<i64>("dim").is_ok_and(|dim| dim == 0) && self.shape(blocks)[0] == 1 =>
+            {
+                0
+            }
+            ops::INDEX_SELECT if op.arg::<i64>("dim").is_ok_and(|dim| dim == 0) => 1,
+            _ => return None,
+        };
+        let is_kept = self.shape(value).starts_with(&self.shape(blocks)[..dims]);
+        let first = *op.all_input_values().get(1)?;
+        is_kept.then_some((dims, first))
+    }
+    /// The rows that blocks of rows are picked from.
+    pub fn rows_of(&self, blocks: ValueId) -> Option<ValueId> {
+        let op = self.maker(self.first_form(blocks))?;
+        self[op].all_input_values().first().copied()
+    }
+    /// The value that others only show in other dims, as `value` may.
+    pub fn first_form(&self, value: ValueId) -> ValueId {
+        match self.maker(value).filter(|&op| self.regroups(op)) {
+            Some(op) => self.first_form(self[op].all_input_values()[0]),
+            None => value,
+        }
+    }
+    /// The rows that a value gives, if it is blocks that are only written over these, and the
+    /// table of the first row of each.
+    pub fn rows_given(&self, value: ValueId) -> Option<(ValueId, ValueId)> {
+        let mut blocks = value;
+        loop {
+            let &[user] = &self[blocks].users[..] else {
+                return None;
+            };
+            let op = &self[user];
+            if self.regroups(user) {
+                blocks = op.results[0];
+                continue;
+            }
+            if op.target != ops::SCATTER_BLOCKS || op.args[0] != Arg::Value(blocks) {
+                return None;
+            }
+            let is_kept = self.shape(value).starts_with(&self.shape(blocks)[..2]);
+            let first = op.all_input_values()[1];
+            return is_kept.then_some((op.results[0], first));
+        }
+    }
+    /// Whether an op gives its operand in other dims.
+    fn regroups(&self, op: OpId) -> bool {
+        let op = &self[op];
+        !op.results.is_empty() && matches!(self.move_of(op), Ok(Some(Move::View)))
+    }
+
     /// Makes a view of a buffer. Its type follows from that of its operand; an
     /// error if the buffer has no such view.
     pub fn create_view(&mut self, target: Target, args: Vec<Arg>, name: &str) -> Result<ValueId> {

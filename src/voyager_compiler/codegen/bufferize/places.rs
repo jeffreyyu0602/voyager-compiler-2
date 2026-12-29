@@ -12,8 +12,8 @@ use crate::codegen::ir::module::{
     Arg, Module, OpId, Operation, RegionId, Result, Source, Type, ValueId,
 };
 use crate::codegen::ir::ops;
-use crate::codegen::ir::views::{self, has_view};
-use crate::codegen::plan::{Buffer, DmaCopy, Moves};
+use crate::codegen::ir::views::{self, has_view, Move};
+use crate::codegen::plan::{Buffer, DmaCopy, End, Moves};
 use std::collections::{HashMap, HashSet};
 
 /// A value that has no buffer of its own.
@@ -25,12 +25,20 @@ pub struct Place {
     pub part: Option<(usize, Arg)>,
     /// The shape of the part, which the value can see in another one.
     pub shape: Vec<i64>,
+    /// Blocks of rows of it, by the first dim of the value: the first row of each, in a table
+    /// that the program computes.
+    pub blocks: Option<ValueId>,
 }
 
 impl Place {
     /// All of `of`, or a part of it, in this shape.
     pub fn new(of: ValueId, part: Option<(usize, Arg)>, shape: Vec<i64>) -> Self {
-        Self { of, part, shape }
+        Self {
+            of,
+            part,
+            shape,
+            blocks: None,
+        }
     }
 }
 
@@ -59,6 +67,8 @@ pub struct Places<'a> {
     pub(super) reads: HashMap<OpId, Vec<ValueId>>,
     /// By the update, the part it replaces.
     pub(super) replaced: HashMap<OpId, Replaced>,
+    /// By value, how many rows its buffer has behind its own, which the last blocks reach into.
+    pub(super) spare: HashMap<ValueId, i64>,
 }
 
 impl<'a> Places<'a> {
@@ -86,6 +96,7 @@ impl<'a> Places<'a> {
             touching: HashMap::new(),
             reads: HashMap::new(),
             replaced: HashMap::new(),
+            spare: HashMap::new(),
         };
         let all = places.operations(function);
         for &op in &all {
@@ -111,6 +122,8 @@ impl<'a> Places<'a> {
         }
         for &op in &all {
             match module[op].target {
+                ops::GATHER_BLOCKS | ops::INDEX_SELECT => places.gather(op),
+                ops::SCATTER_BLOCKS => places.scatter(op)?,
                 ops::CAT => places.join(op)?,
                 ops::COPY_ => places.keep(op)?,
                 ops::IF => places.give(op)?,
@@ -255,6 +268,82 @@ impl Places<'_> {
         if !self.put(value, Place::new(of, None, shape)) {
             self.views.remove(&value);
         }
+    }
+
+    /// Has blocks of rows that only kernels load, one a step, be a view of these rows.
+    fn gather(&mut self, op: OpId) {
+        let value = self.module[op].results[0];
+        let Some((_, first)) = self.module.table_of_blocks(value) else {
+            return;
+        };
+        let rows = self.module[op].all_input_values()[0];
+        if self.is_changed(first) {
+            return;
+        }
+        if !self.has_table(value) {
+            return;
+        }
+        self.views.insert(value);
+        let place = Place {
+            blocks: Some(first),
+            ..Place::new(rows, None, self.shape(value).to_vec())
+        };
+        if !self.put(value, place) {
+            self.views.remove(&value);
+        }
+    }
+
+    /// Has the blocks that a kernel makes, one a step, lie in the rows that they give.
+    fn scatter(&mut self, op: OpId) -> Result<()> {
+        let blocks = self.module[op].all_input_values()[0];
+        let Some(made) = self.movable(blocks)? else {
+            return Ok(());
+        };
+        let Some((rows, first)) = self.module.rows_given(made) else {
+            return Ok(());
+        };
+        let is_stored = self.has_table(made) && !self.is_changed(first);
+        if !is_stored || self.held(made) != self.held(rows) {
+            return Ok(());
+        }
+        let place = Place {
+            blocks: Some(first),
+            ..Place::new(rows, None, self.shape(made).to_vec())
+        };
+        if self.put(made, place) {
+            self.spare.insert(rows, self.shape(blocks)[1]);
+        }
+        Ok(())
+    }
+
+    /// Whether kernels move a value, or a view of it, by a table of where its blocks lie. Fusion
+    /// gives that to all of them or to none.
+    fn has_table(&self, value: ValueId) -> bool {
+        let is_told = self.kernels.iter().any(|(&op, kernel)| {
+            let Kernel::Nest(planned) = kernel else {
+                return false;
+            };
+            let inputs = planned.inputs.iter().enumerate();
+            let inputs = inputs.map(|(nth, &input)| (input, End::Input(nth)));
+            let results = self.module[op].results.iter().enumerate();
+            let results = results.map(|(nth, &result)| (result, End::Result(nth)));
+            let mut ends = inputs.chain(results).filter(|&(own, _)| own == value);
+            ends.any(|(_, end)| planned.plan.table_of(end).is_some())
+        });
+        let mut users = self.module[value]
+            .users
+            .iter()
+            .map(|&user| &self.module[user]);
+        is_told
+            || users.any(|user| {
+                let is_view = matches!(self.module.move_of(user), Ok(Some(Move::View)));
+                is_view && self.has_table(user.results[0])
+            })
+    }
+
+    fn is_changed(&self, value: ValueId) -> bool {
+        let mut users = self.module[value].users.iter();
+        users.any(|&user| self.module[user].is_update())
     }
 
     /// Has a tensor with a part of it replaced lie where the tensor does.
@@ -550,6 +639,33 @@ fn copies_of<'a>(
 
 /// What the module says of a value or an op.
 impl Places<'_> {
+    /// The place of the blocks of rows that a value is, or is a view of.
+    pub fn blocks_of(&self, mut value: ValueId) -> Option<&Place> {
+        loop {
+            let place = self.places.get(&value)?;
+            if place.blocks.is_some() {
+                return Some(place);
+            }
+            if !self.is_view(value) {
+                return None;
+            }
+            value = place.of;
+        }
+    }
+
+    /// The values that lie in blocks of rows.
+    pub fn in_blocks(&self) -> HashSet<ValueId> {
+        let placed = self.places.keys().copied();
+        placed.filter(|&v| self.blocks_of(v).is_some()).collect()
+    }
+
+    /// Whether kernels load a value to know where the blocks of another one lie.
+    pub fn is_table_of_blocks(&self, value: ValueId) -> bool {
+        self.places
+            .values()
+            .any(|place| place.blocks == Some(value))
+    }
+
     /// Whether a kernel loads or stores a value, or one that lies in it.
     pub fn is_copied(&self, value: ValueId) -> bool {
         let there = self.all_in(value);

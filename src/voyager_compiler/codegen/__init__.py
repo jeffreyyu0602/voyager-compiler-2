@@ -79,6 +79,8 @@ from voyager_compiler.codegen.transform.scalarize import (
 from voyager_compiler.codegen.transform.decompose import (
     ExactOnIntegers,
     decompose_unsupported_ops,
+    positions_read,
+    values_alone,
 )
 
 __all__ = [
@@ -124,6 +126,7 @@ __all__ = [
     "pad_reduction_rows",
     "pad_rms_norm_row",
     "pad_softmax_lanes",
+    "positions_read",
     "pad_vector_op_dimensions",
     "quantizes_kv_cache",
     "remove_fp32_casts",
@@ -141,4 +144,5 @@ __all__ = [
     "split_kv_cache",
     "split_token_blocked_caches",
     "store_prompt_chunks",
+    "values_alone",
 ]

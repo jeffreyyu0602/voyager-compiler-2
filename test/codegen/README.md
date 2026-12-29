@@ -78,6 +78,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_cache_that_two_stages_attend_stays_in_bf16` | edge case | prefill and decode each quantize what they read, as each has scales of its own |
 | `a_weights_block_scales_are_stored_by_block` | rule | prefill and decode read one copy of the scales, a decode in long runs |
 | `sines_of_a_float32_angle_meet_16_bit_values` | rule | a rotary's angles stay in float32 |
+| `the_array_multiplies_two_results_of_it` | rule | with float32 sums: a GEMM reads its operands in the dtype that the model wrote it in |
 | `a_norm_beside_float32_weights_has_the_dtype_of_its_input` | rule | the ops that a norm is written as stay in its input's dtype, else three of them leave their kernel without a warning |
 
 ## What runs on the CPU, and how groups and biases are kept
@@ -202,6 +203,15 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `the_solver_never_ends_worse_than_greedy` | edge case | its set is priced as a whole (2.22), with the first cut of an outlier matrix (3.3) |
 | `the_solver_prices_a_kernel_beside_those_around_it` | edge case | else each run could give other kernels (2.21) |
 
+## Kernels that have a plan but cannot be written
+
+`codegen/fusion/test_kernels_not_written.py`; the test has a backend stop at them, as each real one is mended.
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `ops_of_an_unwritable_kernel_are_fused_otherwise` | rule | right values and one warning, instead of a stop; equal kernels are refused together (3.7) |
+| `the_cpu_runs_an_op_that_no_kernel_can_be_written_for` | rule | its last resort (3.7) |
+
 ## The kernels that take most of the time, each with its passes
 
 `codegen/fusion/test_critical_kernels.py`
@@ -271,6 +281,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_pool_is_a_pass_of_its_conv` | rule | the mean of a map (voyager 2) |
 | `a_pool_across_a_cut_tile_stays_apart` | edge case | its windows need whole images (voyager 2) |
 | `a_flash_attentions_store_moves_nothing` | edge case | a permute of its result is a copy behind, and it stores the result once (`attention.md`) |
+| `extremes_whose_positions_nobody_reads_join_a_kernel` | rule | a `min` and a `max` along a dim give positions too, which no unit does |
 
 ## What one copy of the DMA does, and what it costs
 
@@ -319,6 +330,26 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_permute_on_chip_is_a_pass` | rule | `y @ y.t()` in one kernel (voyager 8c) |
 | `an_op_of_the_cpu_waits_for_what_it_reads_itself` | rule | in the price as in the program (voyager 7) |
 
+## The experts of a mixture, and what an input picks
+
+`codegen/voyager/test_experts.py`; `experts 4` is a rule of [these](../../src/voyager_compiler/backend/voyager/planner/experts.md).
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `experts_run_on_the_array` | critical kernel | `transformers`' mixture: the CPU sorts the rows, but copies no matrix, nor blocks of rows |
+| `the_model_ci_quantizes_experts` | rule | the CI's flags for FP8 have a spec for gradients too, which hid the experts from the quantizer; bf16 has right values as well |
+| `a_block_has_as_many_rows_as_an_expert_is_likely_to_fill` | rule | one row a block takes 38 times as long, all rows 2.5 times (experts 7) |
+| `experts_with_few_rows_get_small_blocks` | rule | the size is chosen for the blocks that are likely to hold a row, not for the most there can be (experts 7) |
+| `blocks_without_rows_are_not_computed` | rule | how many there are is known in a run only (experts 3) |
+| `rows_of_experts_lie_in_a_stack` | rule | the price of loading a block where its rows lie apart (voyager 7) |
+| `the_gradient_of_the_matrices_runs_on_a_unit` | critical kernel | a GEMM for each expert with the rows of the others masked; a training step has its experts in bf16 |
+| `picked_rows_are_computed_many_at_once` | rule | a table has blocks loaded one by one, so the CPU copies picked rows ahead (experts 4) |
+| `kernels_read_a_picked_row_in_other_dims` | critical kernel | a decode step's row of the rotary table, once as a column (experts 4) |
+| `a_kernel_loads_the_matrix_that_an_input_picks` | critical kernel | gr00t's weight and bias for a kind of robot, by a number from the end |
+| `a_picked_matrix_ends_where_the_next_begins` | rule | what pads it, or a window on it, reads no other matrix of the stack |
+| `a_pad_that_the_program_returns_reads_one_picked_matrix` | edge case | a kernel and the CPU both do the pad, so the picked matrix needs a buffer |
+| `a_part_of_each_of_several_picked_matrices` | rule | the window is one of each matrix, not of the stack |
+
 ## Slots, room and counters, and kernels against the RTL
 
 `codegen/voyager/test_buffers.py`
@@ -345,7 +376,9 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `scale_and_mask_of_eager_scores_ride_their_matmul` | critical kernel | ScalarE takes the scores out of PSUM, and VectorE has the softmax, along whole rows (trainium 3, 4) |
 | `an_op_on_a_part_of_a_result_shares_its_kernel` | critical kernel | modernbert's queries, of one linear with keys and values (trainium 3) |
 | `an_op_on_some_rows_of_a_gemm_ends_the_ride` | edge case | a classifier on the first token (trainium 3) |
-| `a_value_that_rides_goes_to_one_tile` | edge case | its cast is a copy of that tile (trainium 3) |
+| `a_cast_of_a_stored_result_copies_its_tile` | edge case | the numbers of a mask are a copy of the tile of its bools (trainium 3) |
+| `a_result_that_rides_goes_to_several_tiles` | rule | whole, in part, as a sum, a mask and in another dtype: each tile gets a copy (trainium 3) |
+| `own_tiles_are_as_wide_as_their_widest_op` | edge case | two quantizes of one GEMM, the first of a single column |
 | `narrow_slices_share_a_bank` | rule | the sums of a cut reduction stay in PSUM: 11 slices fit into its 8 banks, two side by side in one (trainium 3) |
 | `two_linears_on_one_input_are_one_matmul` | rule | stacks are shared code (2.4) |
 | `a_view_can_have_more_dims_than_a_nest_has_loops` | edge case | the planner takes no tile that needs a ninth loop (trainium 5) |
@@ -353,10 +386,11 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_dim_that_an_expand_adds_lies_ahead` | edge case | a view behind it needs the order of all dims, else `transform()` stops |
 | `a_matmul_makes_no_copied_tile` | rule | TensorE writes each row once (trainium 1) |
 | `a_group_norm_makes_no_copied_tile` | edge case | for the same reason (trainium 1) |
+| `a_group_norm_that_no_tile_holds` | rule | it is reductions spread over the partitions, then a scale for each channel (trainium 4) |
 | `a_turned_tile_is_not_spread_over_more_rows` | edge case | TensorE writes each of its rows once (trainium 1) |
 | `a_copied_tile_has_its_rows_where_they_are_read` | edge case | else it is refused (trainium 1) |
 | `a_tile_of_one_row_is_cut_over_the_partitions` | rule | 131,072 values fit only so (trainium 1) |
-| `an_instruction_reads_one_operand_from_psum` | edge case | `y + y` is a pass of its own (trainium 1) |
+| `an_instruction_reads_one_operand_from_psum` | edge case | `y + y`, and a square, which is written as a product, read the tile (trainium 1) |
 | `a_view_keeps_each_element_on_its_partition` | rule | else the tile is refused (trainium 1) |
 | `a_turned_tile_goes_to_rows_that_lie_apart` | edge case | a row of the result stands for two dims, of which the loops cut the inner one (trainium 2) |
 | `a_copy_does_not_spread_one_value_over_a_row` | edge case | it would fill the first column (trainium 1) |
@@ -368,22 +402,33 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `rows_that_lie_apart_are_stored_in_several_copies` | edge case | one copy has one stride (trainium 2) |
 | `a_copy_counts_its_place_by_the_loops_of_its_dim` | rule | the reduction's loop runs inside (trainium 2) |
 | `a_padded_piece_of_a_cat_has_a_tile_of_its_own` | edge case | the fill is set for a whole tile (trainium 2) |
+| `a_result_lies_in_a_cat_in_other_rows` | rule | a copy for each part of a row, or the CPU joins the pieces (trainium 2) |
 | `a_pad_brings_no_row_to_another_partition` | edge case | three rows ahead do (trainium 3) |
 | `some_rows_of_a_repeated_tile_are_loaded` | edge case | the others are padding; a copy goes to partitions side by side (trainium 1) |
 | `a_number_can_be_spread_over_a_tile` | edge case | an instruction holds a constant of one element, also behind an `expand` (trainium 4) |
+| `a_number_beside_integers_is_an_integer` | rule | neuronx-cc multiplies and shifts them by no other, which the simulator does not show |
 | `the_host_computes_in_float64` | edge case | NKI does not have it (trainium 1) |
 | `one_value_a_row_is_read_in_float32` | rule | any other is copied first (trainium 2) |
 | `a_gather_is_a_kernel_of_its_own` | rule | an embedding joins nothing, and the CPU gathers along any but the first dim (trainium 2) |
 | `a_gathers_table_can_be_a_part_of_a_tensor` | edge case | its rows count from its own start (trainium 2) |
+| `a_gather_reads_its_table_as_it_lies` | edge case | here every second element of a stack (trainium 2) |
+| `a_part_of_each_picked_row` | edge case | the copy writes rows as the table has them, whatever view follows (trainium 2) |
+| `a_gather_of_a_prime_number_of_rows_takes_many_at_once` | edge case | the positions are padded, else it takes one row a step (trainium 2) |
+| `what_no_partition_holds_is_gathered_in_parts` | critical kernel | gr00t's weights for a kind of robot, by their rows, and a long row as shorter ones: else the CPU copies them (trainium 2) |
+| `many_numbers_are_picked_by_two_digits` | critical kernel | a mixture sorts its rows and puts them back: two small one-hot matrices, not one of all pairs |
+| `the_rows_of_an_expert_are_computed_in_blocks` | critical kernel | a mixture on Trainium: the blocks have the dtypes of the whole |
 | `a_program_hands_back_the_inputs_that_it_writes` | rule | a trace follows no write in place; and a kernel reads what the last write left |
 | `a_sum_in_a_wider_dtype_is_a_kernel` | edge case | a tile has the dtype that the op is told |
+| `a_reduction_of_few_rows_is_spread` | critical kernel | else its one row lies on one partition: 9.6 times as long (trainium 4) |
 | `a_where_converts_the_side_that_it_takes` | rule | neither of its instructions does (trainium 4) |
 | `a_where_beside_a_number_writes_the_dtype_of_its_cast` | edge case | one value a row is copied, and a copy has the dtype of the tile that it writes (trainium 4) |
 | `a_relayout_keeps_the_dtype_of_what_it_moves` | edge case | codes in FP8 that are turned for one reader |
 | `a_softmax_runs_along_whole_rows` | edge case | not behind a conv, whose rows are maps (trainium 4) |
+| `a_softmax_over_a_length_without_divisors` | edge case | whisper's 51,866 entries are padded to a length that chunks divide (trainium 4) |
 | `a_variance_is_never_below_0` | edge case | a group norm of equal values gave NaN (trainium 4) |
 | `a_norm_takes_all_of_its_dims_as_a_row` | edge case | else its values are wrong, without an error; and it has the dtype of its input beside a float32 weight (trainium 4) |
 | `a_topk_of_fewer_than_eight_writes_no_more` | edge case | `max8` finds eight (trainium 4) |
+| `equal_scores_are_ranked_by_their_position` | other | a rule of the check: PyTorch leaves open which one comes first |
 | `a_row_with_no_open_key_stays_finite` | edge case | a mask is added ahead of the scale, which made it infinite ([attention](../../src/voyager_compiler/backend/trainium/planner/attention.md)) |
 | `values_can_have_other_features_than_keys` | edge case | two GEMMs and a softmax, as the attention's kernel has one size of head (`attention.md`) |
 | `an_attention_of_one_query_can_have_a_mask_for_each_window` | edge case | no kernel takes it, so it is taken apart (attention) |

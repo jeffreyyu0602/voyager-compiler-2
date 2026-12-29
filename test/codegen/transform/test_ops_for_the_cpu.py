@@ -81,7 +81,9 @@ def test_a_conv_of_groups_is_padded_as_its_unit_wants(
     of other groups is the CPU's and stays as it is."""
     conv = torch.nn.Conv2d(channels, made, 3, padding=1, groups=groups)
     model = torch.nn.Sequential(conv, torch.nn.ReLU()).to(BF16)
-    run = compile_model(model, (bf16(1, channels, 14, 14),), tmp_path, "BF16")
+    inputs = (bf16(1, channels, 14, 14),)
+    on_cpu = [] if has_unit else ["conv2d"]
+    run = compile_model(model, inputs, tmp_path, "BF16", on_cpu=on_cpu)
     assert run.ops == [["_0", "relu"] if has_unit else ["relu"]]
 
 

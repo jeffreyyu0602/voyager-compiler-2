@@ -18,6 +18,7 @@ cost; or the reason why there is none.
 | 8 | Optional: what only saves time |
 | 9 | Assumed hardware |
 | [`attention.md`](attention.md), [`outliers.md`](outliers.md) | flash attention; outlier quantize and sparse GEMMs |
+| [`experts.md`](experts.md) | the experts of a mixture: GEMMs of rows by the matrix of each |
 
 *Matrix op, view, move, pointwise op, simple quantize* are defined in [fusion's
 rules](../../../codegen/fusion/README.md). `R`, `C`: rows and columns of the array. `V`: lanes of the vector unit. All

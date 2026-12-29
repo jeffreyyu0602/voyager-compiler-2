@@ -41,10 +41,14 @@ impl Core<'_> {
             let rows = m.shape(table)[0];
             positions = from_the_end(m, metadata, positions, tile, rows)?;
         }
+        // The ops behind it may see a row in another shape.
+        let own = m.shape(table)[1..].to_vec();
+        let rows = [m.shape(positions).to_vec(), own].concat();
+        let into = m.reshaped(outs[0], &rows)?;
         let first = vec![Arg::Int(0); m.shape(table).len() - 1];
         let args = vec![
             Arg::Value(table),
-            Arg::Value(outs[0]),
+            Arg::Value(into),
             Arg::List(first),
             Arg::Value(positions),
         ];

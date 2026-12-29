@@ -10,7 +10,7 @@ use crate::codegen::ir::module::{Contents, Module, OpId, ValueId};
 use crate::codegen::ir::ops::{self, Target};
 use crate::codegen::memory::Widths;
 use crate::codegen::plan::Cost;
-use crate::codegen::planning::refusal::Refusal;
+use crate::codegen::planning::refusal::{Refusal, RefusalKind};
 use crate::codegen::planning::Units;
 
 pub struct Trainium<'a> {
@@ -20,7 +20,7 @@ pub struct Trainium<'a> {
 
 impl Backend for Trainium<'_> {
     fn has_unit(&self, program: &Module, _: &Dtypes, op: OpId) -> Result<bool, Refusal> {
-        Ok(has_engine(program, op, self.hardware))
+        has_engine(program, op, self.hardware)
     }
 
     /// The program writer calls PyTorch for them.
@@ -131,8 +131,8 @@ impl Backend for Trainium<'_> {
 }
 
 /// Whether an engine computes an op. Scalars are the host's, and what NKI has no dtype for, as
-/// float64.
-pub fn has_engine(program: &Module, op: OpId, hardware: &Hardware) -> bool {
+/// float64. An op that cannot be read is an error, not one that no engine computes.
+pub fn has_engine(program: &Module, op: OpId, hardware: &Hardware) -> Result<bool, Refusal> {
     let (operation, own) = (&program[op], targets());
     let is_alone = [own.sdpa, own.block_gemm].contains(&operation.target);
     let read = operation.all_input_values();
@@ -142,7 +142,13 @@ pub fn has_engine(program: &Module, op: OpId, hardware: &Hardware) -> bool {
         let own = program[value].typ.dtype();
         own.is_none_or(|own| dtype(own).is_ok())
     });
-    !is_scalar && has_dtypes && (is_alone || hardware.check(program, op).is_ok())
+    if is_scalar || !has_dtypes || is_alone {
+        return Ok(!is_scalar && has_dtypes);
+    }
+    match hardware.check(program, op) {
+        Err(why) if why.kind == RefusalKind::Invalid => Err(why),
+        checked => Ok(checked.is_ok()),
+    }
 }
 
 fn count(program: &Module, value: ValueId) -> i64 {

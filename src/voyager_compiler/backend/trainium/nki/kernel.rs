@@ -50,6 +50,10 @@ pub struct Kernel<'a> {
     /// The engine that is named for a number on a tile; None leaves it to neuronx-cc.
     pub engine: Option<&'static str>,
     lines: Vec<String>,
+    /// By variable, the rows and the columns of a tile as it is declared.
+    declared: HashMap<String, (i64, i64)>,
+    /// The first instruction that reaches outside a tile.
+    stray: Option<String>,
     depth: usize,
     count: usize,
     buffers: HashMap<ValueId, Buffer>,
@@ -71,6 +75,8 @@ pub fn write(module: &Module, kernels: &[OpId], hardware: &Hardware) -> Result<F
         hardware,
         engine: None,
         lines: vec![],
+        declared: HashMap::new(),
+        stray: None,
         depth: 1,
         count: 0,
         buffers: HashMap::new(),
@@ -93,9 +99,12 @@ pub fn write(module: &Module, kernels: &[OpId], hardware: &Hardware) -> Result<F
                 positions.insert(module.buffer(op.arg("dst")?));
             }
         }
-        let written_by = |why: Error| Error(format!("{}: {}", module[kernel].name, why.0));
+        let written_by = |why: Error| why.of_kernel(&module[kernel].name);
         own.region(module[kernel].regions[0], &[])
-            .map_err(written_by)?;
+            .map_err(&written_by)?;
+        if let Some(why) = own.stray.take() {
+            return fail(why).map_err(written_by);
+        }
         for value in written {
             own.buffers.insert(value, own.made[&value].clone());
         }
@@ -156,8 +165,40 @@ fn dtype_of(typ: &Type) -> Result<&'static str> {
 /// Text.
 impl Kernel<'_> {
     pub fn line(&mut self, text: String) {
+        if self.stray.is_none() && self.is_stray(&text) {
+            self.stray = Some(format!("an instruction reaches outside its tile: {text}"));
+        }
         self.lines
             .push(format!("{}{text}", "    ".repeat(self.depth)));
+    }
+
+    /// Whether an access pattern of an instruction leaves its tile, or the elements that a
+    /// partition holds of it. NKI does not say so, and only some of `neuronx-cc`'s checks do.
+    fn is_stray(&self, text: &str) -> bool {
+        const PATTERN: &str = ".ap(pattern=[[";
+        let mut accesses = text.match_indices(PATTERN);
+        accesses.any(|(at, _)| {
+            let name = text[..at].rsplit(['=', ' ', '(']).next();
+            let name = name.and_then(|name| name.split('[').next());
+            let Some(&(rows, columns)) = name.and_then(|name| self.declared.get(name)) else {
+                return false;
+            };
+            let (dims, behind) = text[at + PATTERN.len()..]
+                .split_once("]]")
+                .unwrap_or_default();
+            let furthest = dims.split("], [").map(|dim| {
+                let (step, count) = dim.split_once(", ").unwrap_or_default();
+                let number = |text: &str| text.parse::<i64>().unwrap_or_default();
+                number(step) * (number(count) - 1)
+            });
+            let furthest: Vec<_> = furthest.collect();
+            // One that a loop counts is not known here.
+            let offset = behind.trim_start_matches(", offset=");
+            let offset = offset.split([',', ')']).next().unwrap_or_default();
+            let offset = offset.parse::<i64>().unwrap_or_default();
+            let along: i64 = furthest[1..].iter().sum();
+            offset % columns + along >= columns || offset + furthest[0] + along >= rows * columns
+        })
     }
 
     fn name(&mut self, letter: char) -> String {
@@ -266,6 +307,7 @@ impl Kernel<'_> {
             true => [tile.partitions(), in_one * tile.pitch],
             false => [tile.partitions(), tile.width()],
         };
+        self.declared.insert(name.clone(), (shape[0], shape[1]));
         // VectorE gives positions as uint32.
         let dtype = match self.positions.contains(&value) {
             true => "nl.uint32",

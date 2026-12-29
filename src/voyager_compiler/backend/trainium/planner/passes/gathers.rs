@@ -11,7 +11,7 @@ impl<'a> Walk<'a> {
             return Err(Refusal::unbuilt("a gather by several positions"));
         };
         // The copy reads the table in DRAM, as it lies there: no tile holds it.
-        if !matches!(table.from, From::Constant(_)) {
+        if !matches!(table.from, From::Constant(_)) || table.expand.is_some() {
             return Err(Refusal::unbuilt("rows of what the kernel moves or makes"));
         }
         let places = self.draft.sizes(&positions.dims);
@@ -20,6 +20,11 @@ impl<'a> Walk<'a> {
             return Err(Refusal::limit("more positions than partitions"));
         }
         let value = step.results[0];
+        let row = |sizes: &[i64]| sizes[places.len()..].iter().product::<i64>();
+        let sizes = self.sizes_of(value);
+        if row(&sizes) != row(self.kernel.module.shape(value)) {
+            return Err(Refusal::limit("a part of each row of a table"));
+        }
         let mut open = self.draft.open_pass(value);
         let table = self
             .draft
@@ -27,7 +32,6 @@ impl<'a> Walk<'a> {
             .and_then(|held| self.draft.read(&mut open, table, held))?;
         let positions = self.read(&mut open, step.op, positions, &places, 1)?;
         let operands = Few::collect([table, positions])?;
-        let sizes = self.sizes_of(value);
         self.draft.push(
             &mut open,
             TileOp::Op(step.op),
@@ -35,8 +39,7 @@ impl<'a> Walk<'a> {
             &sizes,
             Placed::None,
         )?;
-        let row = sizes[places.len()..].iter().product();
         let given = [(value, open.last)];
-        self.close(&mut open, &given, |_, _| row)
+        self.close(&mut open, &given, |_, _| row(&sizes))
     }
 }

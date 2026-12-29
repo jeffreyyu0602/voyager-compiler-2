@@ -344,6 +344,7 @@ impl Check<'_> {
                     let (step, carried) = split(&module[body].arguments)?;
                     let begins: Vec<&Arg> = operation.arg("init_args")?;
                     for state in states.iter_mut() {
+                        state.numbers.end_last(operation)?;
                         state.numbers.bind(carried, &begins)?;
                     }
                     for index in steps(operation)? {

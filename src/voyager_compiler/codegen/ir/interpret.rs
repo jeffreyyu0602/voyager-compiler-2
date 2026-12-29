@@ -166,7 +166,9 @@ impl<'a, 'py> Interpreter<'a, 'py> {
             Source::Result(op)
                 if is_view
                     || numbers::is_arithmetic(&module[op])
-                    || module.move_of(&module[op])?.is_some() =>
+                    || module.move_of(&module[op])?.is_some()
+                    // A kernel that picks its rows itself is given those they are of.
+                    || [ops::GATHER_BLOCKS, ops::INDEX_SELECT].contains(&module[op].target) =>
             {
                 for operand in module[op].all_input_values() {
                     self.reach(operand)?;

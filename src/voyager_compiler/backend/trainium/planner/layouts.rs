@@ -70,41 +70,6 @@ impl Reading {
         }
     }
 
-    /// Reads a tile for an op of these sizes, which repeats its dims of one element.
-    pub fn spread(
-        pass: PassId,
-        buffer: BufferId,
-        tile: &[i64],
-        sizes: &[i64],
-        row: i64,
-    ) -> Result<Self, Refusal> {
-        let own = tile.iter().copied().zip(strides(tile)).rev();
-        let mut own = own.chain(std::iter::repeat((1, 0)));
-        let mut runs = vec![];
-        for (&count, unit) in sizes.iter().zip(strides(sizes)).rev() {
-            match own.next() {
-                _ if count == 1 => {}
-                Some((1, _)) => runs.extend(Run::by_rows(count, unit, 0, row)),
-                Some((size, step)) if size == count => {
-                    runs.extend(Run::by_rows(count, unit, step, row));
-                }
-                _ => {
-                    return Err(Refusal::unbuilt(
-                        "a swapped tile that is seen in other dims",
-                    ))
-                }
-            }
-        }
-        runs.reverse();
-        Ok(Self {
-            pass,
-            buffer,
-            rows: sizes.iter().product::<i64>() / row.max(1),
-            runs,
-            start: 0,
-        })
-    }
-
     /// Reads or writes a part of a tile of these sizes, with so many of its elements a row.
     pub fn of_part(pass: PassId, buffer: BufferId, sizes: &[i64], part: &Window, row: i64) -> Self {
         let units = part.count.iter().zip(strides(&part.count));

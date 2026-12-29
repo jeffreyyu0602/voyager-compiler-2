@@ -52,6 +52,8 @@ STAGE = "model"
 # of ``transform()`` behind an op that no unit takes.
 NO_PLAN = ": no kernel has a plan"
 NO_UNIT = ": no unit has this op"
+# And behind the ops of a kernel that fusion does not make after all.
+NOT_WRITTEN = ": this kernel cannot be written"
 # A per-tensor scale is set from the maxima seen before a run, so the second
 # run is the first that quantizes with one.
 CALIBRATION_RUNS = 2
@@ -452,14 +454,16 @@ def compile_program(
     check_kernels=False,
     expected=None,
     on_cpu=(),
+    otherwise=False,
     **options,
 ):
     """Compiles stages of a lowered program, one after the other, and compares
     a run through them with one through the uncompiled ones.
 
-    The CPU runs an op that no unit takes and a kernel that has no plan, with a
-    warning and right values.  A test has to name them, or it fails: it would
-    not notice a planner that refuses its case.
+    The CPU runs an op that no unit takes and a kernel that has no plan, and a
+    kernel that cannot be written is fused otherwise, with a warning and right
+    values.  A test has to name them, or it fails: it would not notice a
+    planner that refuses its case.
 
     Args:
         program: The ``Program``, compiled in place.
@@ -469,6 +473,7 @@ def compile_program(
             wrong one can stand ahead of an op that hides it.
         expected: What the module itself gives, for a program of one stage.
         on_cpu: The names of the ops that the CPU has to take over so.
+        otherwise: Whether it has to fuse a kernel otherwise.
         **options: Of ``Program.compile``.
 
     Returns:
@@ -521,6 +526,9 @@ def compile_program(
         taken += without_plan(graph, views[name])
     taken, wanted = sorted(taken), sorted(on_cpu)
     assert taken == wanted, f"the CPU takes over {taken}, not {wanted}"
+    warnings = [w for g in graphs.values() for w in g.meta[FUSED].warnings]
+    refused = [w for w in warnings if NOT_WRITTEN in w]
+    assert bool(refused) == otherwise, "\n".join(refused)
     compiled, held = run_all()
     for name, (want, inputs) in reference.items():
         got, own_inputs = compiled[name]
@@ -548,15 +556,19 @@ def compile_program(
 
 
 def without_plan(graph_module, view):
-    """The ops of a compiled graph, by short name, of which no kernel has a
-    plan, so that the CPU runs them."""
-    warnings = graph_module.meta[FUSED].warnings
+    """The ops of a compiled graph, by short name, that the CPU runs with a
+    warning: no kernel of them has a plan, or a unit has their kind, only not
+    in this form."""
     refused = [
-        w.split(NO_PLAN)[0].split(", ") for w in warnings if NO_PLAN in w
+        name
+        for warning in graph_module.meta[FUSED].warnings
+        for why in (NO_PLAN, NO_UNIT)
+        if why in warning
+        for name in warning.split(why)[0].split(", ")
     ]
     kinds = {name: node.op for name, node in view.nodes.items()}
     kinds |= view.branch_ops
-    return [kinds.get(name, name) for ops in refused for name in ops]
+    return [kinds.get(name, name) for name in refused]
 
 
 def unknown_ops(graph_module):

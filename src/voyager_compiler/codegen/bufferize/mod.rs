@@ -10,13 +10,14 @@
 //! * `create`: short functions that make one operation each.
 //! * `cleanup`: equal operations merged, dead ones erased.
 use super::ir::check::{check, Stage};
-use super::ir::module::{fail, Arg, Error, Module, OpId, Result, Space, Type, ValueId};
+use super::ir::module::{fail, Arg, Module, OpId, Result, Space, Type, ValueId};
 use super::plan::{Buffer, DmaCopy, Mapping, PassId, Plan, Price};
 use attention::Attention;
 use function::Writer;
 pub use kernel::{sizes, At, Nest};
 use places::Places;
 use std::collections::{HashMap, HashSet};
+pub use walk::{loads_of, stores_of};
 
 pub mod attention;
 pub mod cleanup;
@@ -53,6 +54,8 @@ pub struct Metadata {
     /// By the name of a value of the module of tensors, that of the buffer it
     /// lies in or of its number.
     pub stands: HashMap<String, String>,
+    /// The names of those that have no place of their own: blocks of rows, which lie in these.
+    pub blocks: HashSet<String>,
 }
 
 /// What reports say of a dispatch.
@@ -89,6 +92,7 @@ pub enum Kernel {
 #[derive(Clone, Debug)]
 pub struct Block {
     pub module: Module,
+    pub dtypes: Dtypes,
     pub kernel: OpId,
     pub planned: Planned,
 }
@@ -214,30 +218,31 @@ pub fn bufferize(
         stands: HashMap::new(),
         slices: HashMap::new(),
         tables: HashMap::new(),
+        wider: HashMap::new(),
     };
     writer.write_function()?;
     let Writer {
         mut to,
         mut metadata,
         stands,
+        places,
         ..
     } = writer;
     let merged = cleanup::clean(&mut to)?;
+    let in_blocks = places.in_blocks();
     for (old, new) in stands {
         if let Arg::Value(new) = new {
             let new = *merged.get(&new).unwrap_or(&new);
             // A part that nobody reads is gone.
-            if to.has(new) {
+            if to.has(new) && !in_blocks.contains(&old) {
                 metadata
                     .stands
                     .insert(module[old].name.clone(), to[new].name.clone());
             }
         }
     }
+    let names = in_blocks.iter().map(|&value| module[value].name.clone());
+    metadata.blocks = names.collect();
     check(&to, Stage::Bufferized)?;
     Ok((to, metadata))
-}
-
-fn under(name: &str, why: Error) -> Error {
-    Error(format!("{name}: {}", why.0))
 }

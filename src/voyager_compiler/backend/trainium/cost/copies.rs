@@ -143,6 +143,43 @@ fn row_of(buffer: &Buffer, copy: &DmaCopy, along: usize, sizes: &[i64]) -> i64 {
     sizes.iter().rev().filter(is_long).take(along).product()
 }
 
+/// The same if the tensor lies in other dims than the copy counts by, with these `steps`.
+/// Each partition then has whole runs, or few rows are cut: 5 rows of 512 lie as 2 of 1,280
+/// by a copy for each part of a row, 6 rows of 32 as 64 of 3 do not.
+pub fn is_copied_as(buffer: &Buffer, copy: &DmaCopy, shape: &[i64], steps: &[i64]) -> bool {
+    let sizes = sizes_of(buffer, copy);
+    let elements: i64 = sizes.iter().product();
+    let inside: i64 = shape[1..].iter().product();
+    let own = strides(&sizes).zip(copy.strides.iter()).zip(&sizes);
+    let is_one_run = own
+        .into_iter()
+        .all(|((own, step), &size)| size == 1 || own == *step);
+    let moves = &copy.moves;
+    let is_plain = moves.order.is_none() && moves.pad.is_none() && moves.window.is_none();
+    let is_whole = is_plain && !copy.is_staged && elements == buffer.elements();
+    if !is_whole || !is_one_run || elements % inside != 0 {
+        return false;
+    }
+    let sizes = [&[elements / inside], &shape[1..]].concat();
+    let dims = joined(&sizes, steps);
+    match buffer.layout {
+        Some(Layout::Rows { along, copies: 1 }) => {
+            let own = &buffer.tile[buffer.tile.len() - along..];
+            let row: i64 = own.iter().map(|dim| dim.size).product();
+            let mut inside = 1;
+            dims.iter().rev().all(|&(size, _)| {
+                let step = inside;
+                inside *= size;
+                step >= row || inside <= row || row % step == 0
+            })
+        }
+        Some(Layout::Cut { parts }) => {
+            elements % parts == 0 && is_cut_evenly(elements / parts, &dims)
+        }
+        _ => false,
+    }
+}
+
 /// Whether so many elements a partition take whole steps of each dim of a tile.
 fn is_cut_evenly(row: i64, dims: &[(i64, i64)]) -> bool {
     let mut left = row;

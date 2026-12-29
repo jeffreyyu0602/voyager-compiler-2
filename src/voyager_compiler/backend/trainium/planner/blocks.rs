@@ -32,7 +32,7 @@ pub fn plan(
             "rows are gathered and scattered as they lie",
         ));
     }
-    let (block, own) = match block_of(module, op) {
+    let (block, held, own) = match block_of(module, dtypes, op) {
         Ok(block) => block,
         Err(error) => return planned::refused(invalid(error)),
     };
@@ -41,8 +41,7 @@ pub fn plan(
         cuts_cats: false,
         repeats_ahead: true,
     };
-    let none = Dtypes::new();
-    let (found, refused) = planned::plan(&block, &none, widths, hardware, own, edits, search);
+    let (found, refused) = planned::plan(&block, &held, widths, hardware, own, edits, search);
     let Some(PlannedKernel {
         module: block,
         kernel: own,
@@ -77,6 +76,7 @@ pub fn plan(
         grid: vec![blocks.ceil() as i64],
         block: Some(Box::new(Block {
             module: block,
+            dtypes: held,
             kernel: own,
             planned,
         })),
@@ -92,8 +92,9 @@ pub fn plan(
     (Some(planned), refused)
 }
 
-/// The module of one block, and its kernel: the rows of the block times a weight.
-fn block_of(module: &Module, op: OpId) -> Result<(Module, OpId)> {
+/// The module of one block, what holds its values in PyTorch, and its kernel: the rows of the
+/// block times a weight.
+fn block_of(module: &Module, dtypes: &Dtypes, op: OpId) -> Result<(Module, Dtypes, OpId)> {
     let shape_of = |name| Ok(module.shape(module[op].arg(name)?).to_vec());
     let dtype_of =
         |name| -> Result<Type> { Ok(module[module[op].arg::<ValueId>(name)?].typ.clone()) };
@@ -114,16 +115,26 @@ fn block_of(module: &Module, op: OpId) -> Result<(Module, OpId)> {
             of_shape(dtype_of("weight")?, weight[1..].to_vec()),
         ),
     ];
-    let result = of_shape(dtype_of("input")?, vec![rows[1], weight[2]]);
+    let result = module[module[op].results[0]].typ.clone();
+    let result = of_shape(result, vec![rows[1], weight[2]]);
 
     let mut m = Module::default();
     let region = m.create_region(vec![]);
     let outer = m.inserting_at_end(region);
     let mut factors = vec![];
-    for (name, typ) in types {
+    let mut held = Dtypes::new();
+    let mut holds = |m: &Module, value: ValueId, input: &str| -> Result<()> {
+        let given: ValueId = module[op].arg(input)?;
+        if let Some(own) = dtypes.get(&module[given].name) {
+            held.insert(m[value].name.clone(), own.clone());
+        }
+        Ok(())
+    };
+    for ((name, typ), input) in types.into_iter().zip(["input", "weight"]) {
         m.add_parameter(name, typ, None)?;
         let args = vec![Arg::Str(name.into())];
         let made = m.create_node(ops::GET_ATTR, args, IndexMap::new(), vec![], vec![], name)?;
+        holds(&m, m[made].results[0], input)?;
         factors.push(Arg::Value(m[made].results[0]));
     }
     let body = m.fill(vec![], |m, _| {
@@ -136,6 +147,7 @@ fn block_of(module: &Module, op: OpId) -> Result<(Module, OpId)> {
         }
         let none = IndexMap::new();
         let made = m.create_node(ops::PERMUTE, args, none.clone(), vec![], turned, "turned")?;
+        holds(m, m[made].results[0], "input")?;
         let factors = vec![Arg::Value(m[made].results[0]), factors[1].clone()];
         let target = targets().matmul;
         let made = m.create_node(target, factors, none, vec![], vec![result], "matrix_op")?;
@@ -160,7 +172,7 @@ fn block_of(module: &Module, op: OpId) -> Result<(Module, OpId)> {
         vec![],
         "model",
     )?;
-    Ok((m, kernel))
+    Ok((m, held, kernel))
 }
 
 /// How many blocks of so many rows are expected: those that random routing gives, but no

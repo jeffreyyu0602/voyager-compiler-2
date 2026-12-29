@@ -20,7 +20,8 @@ use super::addresses::plan_memory;
 use super::buffers;
 use super::clock::CPU;
 use super::copies::{block, moved, sides, Runs};
-use super::hardware::{self, ceil, Hardware};
+use super::hardware::{ceil, Hardware};
+use super::host::{self, symbol};
 use super::planner::matrix::is_float;
 use super::report::{self, measurements, Entry, Schedule};
 use super::synchronize::order;
@@ -196,7 +197,9 @@ impl<'a> Walk<'a> {
         recorded: Option<&Recorded>,
     ) -> Result<Self> {
         let dram = match (&settings.dram_library, &hw.dram_sim) {
-            (Some(library), Some(config)) => Some(dram::Dram::new(config, library).map_err(Error)?),
+            (Some(library), Some(config)) => {
+                Some(dram::Dram::new(config, library).map_err(Error::new)?)
+            }
             (Some(_), None) => return fail("missing DRAMSim3 configuration"),
             (None, _) => None,
         };
@@ -228,7 +231,10 @@ impl<'a> Walk<'a> {
                 details: IndexMap::new(),
                 predictions: vec![],
                 groups: report::groups(module, &inputs.labels),
-                measurements: measurements.transpose().map_err(Error)?.unwrap_or_default(),
+                measurements: measurements
+                    .transpose()
+                    .map_err(Error::new)?
+                    .unwrap_or_default(),
                 warnings: vec![],
             },
         })
@@ -460,6 +466,7 @@ impl<'a> Walk<'a> {
         stats.walked += trips;
         let (_, carried) = split(&module[operation.regions[0]].arguments)?;
         let begins: Vec<&Arg> = operation.arg("init_args")?;
+        self.numbers.end_last(operation)?;
         self.numbers.bind(carried, &begins)?;
         let classes = match self.full {
             true => None,
@@ -560,7 +567,7 @@ impl<'a> Walk<'a> {
         if let Some(dram) = &mut self.schedule.dram {
             let at = self.addresses.get(&buffer).map_or(0, |at| at.start);
             let charged = dram.price(at, runs, bits, copy.read, filled, hw.frequency);
-            price = Some(charged.map_err(Error)?);
+            price = Some(charged.map_err(Error::new)?);
         }
         // A simulated DRAM has its own latency in the cycles.
         let cycles = match &price {
@@ -684,7 +691,10 @@ impl<'a> Walk<'a> {
                 .into_iter()
                 .filter(|v| in_dram(v) && !written.contains(v))
             {
-                let size = bytes(read).min(total);
+                let size = match host::picks(operation) || operation.is_table(read) {
+                    true => bytes(read).min(total),
+                    false => bytes(read),
+                };
                 let runs = self.runs_read(operation, read, written[0])?;
                 self.move_whole(node, read, runs, size, self.category(read)?, true)?;
             }
@@ -693,8 +703,8 @@ impl<'a> Walk<'a> {
             self.move_whole(node, into, runs, size, category, false)?;
         }
         if is_number || self.computes(operation) && !is_update {
-            let count = written.iter().map(elements).max().unwrap_or(1);
-            let cycles = count * hardware::host_rate(&symbol(operation));
+            let given = written.iter().map(elements).max().unwrap_or(1);
+            let cycles = host::cycles(self.module, operation, given);
             self.schedule.state.cpu(node, cycles, &self.path);
         }
         Ok(())
@@ -774,7 +784,7 @@ impl<'a> Walk<'a> {
     fn computes(&self, op: &Operation) -> bool {
         match self.inputs.labels.get(&op.name) {
             Some(label) => label.computes || label.casts,
-            None => !MOVES.contains(&&*symbol(op)),
+            None => !host::moves(op),
         }
     }
 
@@ -826,27 +836,4 @@ pub fn does_work(op: &Operation) -> bool {
         ops::LOCAL_SCALAR_DENSE,
     ];
     !does_nothing.contains(&op.target) && !is_view(op.target)
-}
-
-/// The ops of PyTorch that only move elements.
-const MOVES: [&str; 12] = [
-    "alias",
-    "as_strided",
-    "cat",
-    "clone",
-    "constant_pad_nd",
-    "copy_",
-    "expand",
-    "permute",
-    "repeat",
-    "select",
-    "slice",
-    "_to_copy",
-];
-
-/// The name of an op without its namespace and overload.
-fn symbol(op: &Operation) -> String {
-    let name = op.target.schema().writes_of.clone();
-    let name = name.unwrap_or_else(|| op.target.to_string());
-    name.split('.').nth(1).unwrap_or(&name).to_string()
 }

@@ -12,8 +12,8 @@ use super::{Allocation, Dtypes, Lowering, Metadata, Planned};
 use crate::codegen::ir::module::{fail, Arg, Dtype, Error, Module, OpId, Result, ValueId};
 use crate::codegen::ir::ops;
 use crate::codegen::plan::{
-    Buffer, BufferId, Condition, Dim, DmaCopy, Held, Loops, Order, Padded, PartCopy, Plan, Read,
-    Start, Steps, Table, Test, Tile, Window,
+    Buffer, BufferId, Condition, Dim, DmaCopy, End, Held, Loops, Order, Padded, PartCopy, Plan,
+    Read, Start, Steps, Table, Test, Tile, Window,
 };
 use std::collections::HashMap;
 
@@ -32,10 +32,22 @@ pub struct Nest<'a> {
     pub results: Vec<ValueId>,
     /// The sparse matrix it packs or reads.
     pub matrix: Option<Matrix>,
+    /// Of its inputs and results, those that are blocks of rows of a buffer.
+    pub blocks: Blocks,
     /// The tiles, by buffer of the plan.
     pub tiles: Vec<ValueId>,
     /// Those that the backend has beside them.
     pub own: Vec<ValueId>,
+    /// How many steps it takes: those of the plan, or a number that a run knows.
+    pub steps: Arg,
+}
+
+/// By input and result of a kernel that is blocks of rows: the table with the first row of each.
+/// It lies in DRAM; the nest loads it once.
+#[derive(Default)]
+pub struct Blocks {
+    pub inputs: Vec<Option<ValueId>>,
+    pub results: Vec<Option<ValueId>>,
 }
 
 /// What a step of the loop is.
@@ -82,22 +94,101 @@ impl<'a> Nest<'a> {
         self.allocate(m, metadata)?;
         self.own = self.lowering.own_tiles(self, m, metadata)?;
         self.open_matrix(m)?;
-        let steps = self.plan().steps();
+        self.load_tables(m)?;
+        self.steps = self.steps_with_rows(m)?;
+        let steps = (0, &self.steps, self.plan().steps());
         let counted = self.counted();
         let none = vec![Arg::Int(0); counted.len()];
         let first = self.at(m, &Arg::Int(0), &none)?;
         for load in self.loads_in_turn(true) {
             self.load_one(m, load, &first)?;
         }
-        let held = m.repeat((0, steps), none, |m, step, held| {
+        let held = m.repeat_until(steps, none, |m, step, held| {
             self.step(m, metadata, step, held)
         })?;
         if self.plan().has_two_in_flight {
             let held = one_less(m, &held)?;
-            let last = self.at(m, &Arg::Int(steps - 1), &held)?;
+            let last = m.arith(ops::SUBI, &self.steps, &Arg::Int(1))?;
+            let last = self.at(m, &last, &held)?;
             self.store_tiles(m, &last)?;
         }
         self.close_matrix(m)
+    }
+
+    /// Loads the tables of where blocks lie, each once.
+    fn load_tables(&mut self, m: &mut Module) -> Result<()> {
+        let mut loaded = vec![];
+        for table in &self.plan().tables {
+            let own = match table.end {
+                End::Input(nth) => &mut self.blocks.inputs[nth],
+                End::Result(nth) => &mut self.blocks.results[nth],
+            };
+            let Some(from) = *own else {
+                continue;
+            };
+            let tile = self.tiles[table.buffer];
+            if !loaded.contains(&table.buffer) {
+                loaded.push(table.buffer);
+                let starts = vec![Arg::Int(0); m.shape(from).len()];
+                m.load(from, tile, starts, vec![])?;
+            }
+            *own = Some(tile);
+        }
+        Ok(())
+    }
+
+    /// How many steps the nest takes. The blocks that hold no row come last, and start behind the
+    /// last row: a nest that steps the blocks ends ahead of them.
+    fn steps_with_rows(&self, m: &mut Module) -> Result<Arg> {
+        let all = self.plan().steps();
+        let Some((table, rows)) = self.blocks_stepped(m)? else {
+            return Ok(Arg::Int(all));
+        };
+        let blocks = m.shape(table)[0];
+        // The first one always runs, so that there is a last step.
+        let used = m.repeat((1, blocks), vec![Arg::Int(1)], |m, block, used| {
+            let first = m.element_at(table, vec![block.clone()])?;
+            let first = m.read_number(first)?;
+            let has_rows = m.compare("slt", &first, &Arg::Int(rows))?;
+            let more = m.arith(ops::ADDI, &used[0], &Arg::Int(1))?;
+            Ok(vec![m.select(&has_rows, &more, &used[0])?])
+        })?;
+        m.arith(ops::MULI, &used[0], &Arg::Int(all / blocks))
+    }
+
+    /// The table with the first row of each block, and how many rows there are. None without
+    /// blocks of several rows, or if there is one block, which always holds a row.
+    fn blocks_stepped(&self, m: &Module) -> Result<Option<(ValueId, i64)>> {
+        let plan = self.plan();
+        let mut tables = self.blocks.inputs.iter().enumerate();
+        let found = tables.find_map(|(nth, table)| {
+            let picked = self.from.table_of_blocks(self.planned.inputs[nth]);
+            let is_run = matches!(picked, Some((2, _)));
+            let table = table.filter(|&table| is_run && m.shape(table)[0] > 1)?;
+            let loops = plan.buffers.iter().find_map(|buffer| {
+                let load = buffer.load.as_ref().filter(|load| load.tensor == nth)?;
+                Some(load.tile(buffer)[0].loops)
+            });
+            Some((table, m.shape(self.inputs[nth])[0], loops?))
+        });
+        let Some((table, rows, loops)) = found else {
+            return Ok(None);
+        };
+        let is_outer = loops == Loops::one(0) && plan.loops[0].steps == m.shape(table)[0];
+        let waits = |steps: &Steps| {
+            let mut conditions = steps.iter();
+            conditions.any(|on| on.loops.iter().any(|at| at == 0) && on.test != Test::default())
+        };
+        let mut buffers = plan.buffers.iter();
+        let is_waited_for = plan.passes.iter().any(|pass| waits(&pass.on))
+            || buffers.any(|buffer| {
+                let mut copies = buffer.load.iter().chain(&buffer.store);
+                copies.any(|copy| waits(&copy.on))
+            });
+        if !is_outer || is_waited_for {
+            return fail("blocks without rows that would be computed");
+        }
+        Ok(Some((table, rows)))
     }
 
     /// Refuses what no nest is written for.
@@ -134,7 +225,7 @@ impl<'a> Nest<'a> {
                 continue;
             }
             let next = m.arith(ops::ADDI, step, &Arg::Int(1))?;
-            let is_there = m.compare("slt", &next, &Arg::Int(plan.steps()))?;
+            let is_there = m.compare("slt", &next, &self.steps)?;
             m.when(&is_there, |m| {
                 let next = self.at(m, &next, &held_next)?;
                 self.load_one(m, load, &next)
@@ -301,7 +392,7 @@ impl<'a> Nest<'a> {
             tiles[id] = tiles[home];
         }
         let tiles: Option<_> = tiles.into_iter().collect();
-        self.tiles = tiles.ok_or_else(|| Error("a tile without a buffer".into()))?;
+        self.tiles = tiles.ok_or_else(|| Error::new("a tile without a buffer"))?;
         Ok(())
     }
 
@@ -503,7 +594,7 @@ impl Nest<'_> {
     fn ends(&self, m: &mut Module, id: BufferId, step: &Arg, now: &At) -> Result<Arg> {
         let (tile, on) = self.visits(&self.plan().buffers[id], id);
         let next = m.arith(ops::ADDI, step, &Arg::Int(1))?;
-        let mut ends = m.compare("sge", &next, &Arg::Int(self.plan().steps()))?;
+        let mut ends = m.compare("sge", &next, &self.steps)?;
         let lengths: Vec<_> = self.plan().loops.iter().map(|l| l.steps).collect();
         let next = At {
             loops: m.delinearize(&next, &lengths)?,
@@ -670,7 +761,7 @@ impl Nest<'_> {
         let runs = match self.moves(id) {
             true => {
                 let steps = plan.load_steps(buffer, load);
-                self.holds(m, &steps.map_err(|e| Error(e.reason))?, at)?
+                self.holds(m, &steps.map_err(|e| Error::new(e.reason))?, at)?
             }
             false => Arg::Bool(true),
         };
@@ -718,8 +809,14 @@ impl Nest<'_> {
         let mut from = self.input(load.tensor)?;
         let landed = moves.landed.as_ref().unwrap_or(tile);
         into = m.reshaped(into, &sizes(landed))?;
-        if let Some(shape) = moves.seen_as {
-            from = m.reshaped(from, &shape)?;
+        let first = self.blocks.inputs.get(load.tensor).copied().flatten();
+        let own = self.from.shape(self.planned.inputs[load.tensor]);
+        let shape = moves.seen_as.as_ref().map_or(own, |shape| shape);
+        let mut lie = Lie::Rows;
+        if first.is_some() {
+            (from, lie) = rows_seen_as(m, from, shape)?;
+        } else if moves.seen_as.is_some() {
+            from = m.reshaped(from, shape)?;
         }
         let mut starts = self.starts(m, load, landed, at)?;
         let own = |window: &Window| window.step.iter().all(|&step| step == 1);
@@ -729,7 +826,14 @@ impl Nest<'_> {
                     *start = m.arith(ops::ADDI, start, &Arg::Int(first.at))?;
                 }
             }
-            Some(window) => from = window_of(m, from, window)?,
+            Some(window) => {
+                let whole = match lie {
+                    _ if first.is_none() => 0,
+                    Lie::Rows | Lie::Alone => 1,
+                    Lie::Runs => 2,
+                };
+                from = window_of(m, from, window, whole)?;
+            }
             None => {}
         }
         if let Some(place) = moves.place {
@@ -737,17 +841,28 @@ impl Nest<'_> {
                 *start = m.arith(ops::ADDI, start, &Arg::Int(first))?;
             }
         }
+        if let Some(first) = first {
+            starts = starts_in_rows(m, first, lie, starts)?;
+        }
+        let ahead = usize::from(lie == Lie::Alone);
+        if ahead > 0 {
+            into = with_a_dim_ahead(m, into)?;
+        }
         let mut how = vec![];
         if let Some(order) = moves.order {
-            how.push(("permutation", listed(&order)));
+            how.push(("permutation", behind(ahead, &order)));
         }
         if let Some(pad) = moves.pad {
-            let mut before = vec![0; pad.before.len()];
-            for (place, &ahead) in pad.before.iter().enumerate() {
-                before[moves.order.map_or(place, |order| order[place])] = ahead;
+            let mut before = vec![0; ahead + pad.before.len()];
+            for (place, &size) in pad.before.iter().enumerate() {
+                before[ahead + moves.order.map_or(place, |order| order[place])] = size;
             }
             how.push(("padding", ints(&before)));
             how.push(("value", Arg::Float(pad.fill)));
+        } else if first.is_some() && lie == Lie::Runs {
+            // A block can reach behind the last row.
+            how.push(("padding", ints(&vec![0; m.shape(from).len()])));
+            how.push(("value", Arg::Float(0.)));
         }
         self.lowering.load(m, from, into, starts, how)
     }
@@ -757,7 +872,7 @@ impl Nest<'_> {
         let plan = self.plan();
         for Stored { buffer, part, copy } in self.stores() {
             let steps = plan.store_steps(&plan.buffers[buffer], copy);
-            let ends = self.holds(m, &steps.map_err(|e| Error(e.reason))?, at)?;
+            let ends = self.holds(m, &steps.map_err(|e| Error::new(e.reason))?, at)?;
             m.when(&ends, |m| {
                 let mut from = self.tile(m, buffer, at)?;
                 if let Some(part) = part {
@@ -771,19 +886,28 @@ impl Nest<'_> {
                         *start = m.arith(ops::ADDI, start, &Arg::Int(first))?;
                     }
                 }
-                let order = copy
-                    .moves
-                    .order
-                    .map(|order| ("permutation", listed(&order)));
                 let mut into = self.results[copy.tensor];
                 let result = self.from[self.kernel].results[copy.tensor];
                 let mut whole = self.from.shape(result);
+                let first = self.blocks.results.get(copy.tensor).copied().flatten();
                 if let Some(shape) = &copy.moves.seen_as {
-                    into = m.reshaped(into, shape)?;
+                    if first.is_none() {
+                        into = m.reshaped(into, shape)?;
+                    }
                     whole = shape;
                 }
+                let mut lie = Lie::Rows;
+                if first.is_some() {
+                    (into, lie) = rows_seen_as(m, into, whole)?;
+                }
                 let seen = m[into].typ.shape().to_vec();
-                if whole != seen {
+                let ahead = usize::from(lie == Lie::Alone);
+                if ahead > 0 {
+                    from = with_a_dim_ahead(m, from)?;
+                }
+                if let Some(first) = first {
+                    starts = starts_in_rows(m, first, lie, starts)?;
+                } else if whole != seen {
                     // The program keeps the result in the shape of a view of it.
                     let block = block_seen_as(&sizes(tile), whole, &seen);
                     let Some(block) = block else {
@@ -793,8 +917,10 @@ impl Nest<'_> {
                     from = m.reshaped(from, &shape)?;
                     starts = starts_seen_as(m, &block, &starts)?;
                 }
-                let how = order.into_iter().collect();
-                self.lowering.store(m, from, into, starts, how)
+                let order = copy.moves.order;
+                let order = order.map(|order| ("permutation", behind(ahead, &order)));
+                self.lowering
+                    .store(m, from, into, starts, order.into_iter().collect())
             })?;
         }
         Ok(())
@@ -859,6 +985,64 @@ fn starts_seen_as(m: &mut Module, block: &[SeenDim], own: &[Arg]) -> Result<Vec<
     Ok(starts)
 }
 
+/// How blocks lie in a buffer of rows.
+#[derive(Clone, Copy, PartialEq)]
+enum Lie {
+    /// Each is one row, so that it has no dim for the rows.
+    Rows,
+    /// Each is some rows that follow each other: all rows lie in one block.
+    Runs,
+    /// There is one row only, in any dims: the rows have a dim ahead of these.
+    Alone,
+}
+
+/// The rows of a buffer in the dims of `blocks`, blocks of these rows, and how they lie there.
+fn rows_seen_as(m: &mut Module, buffer: ValueId, blocks: &[i64]) -> Result<(ValueId, Lie)> {
+    let (rows, row) = m.shape(buffer).split_at(1);
+    let size: i64 = row.iter().product();
+    let (lie, shape) = if blocks.iter().product::<i64>() == size {
+        (Lie::Alone, [rows, blocks].concat())
+    } else if blocks[1..].iter().product::<i64>() == size {
+        (Lie::Rows, [rows, &blocks[1..]].concat())
+    } else {
+        (Lie::Runs, [&[1], rows, &blocks[2..]].concat())
+    };
+    Ok((m.reshaped(buffer, &shape)?, lie))
+}
+
+/// Where a copy starts in such a buffer, if `starts` is where it starts in the blocks.
+fn starts_in_rows(
+    m: &mut Module,
+    first: ValueId,
+    lie: Lie,
+    mut starts: Vec<Arg>,
+) -> Result<Vec<Arg>> {
+    let block = match lie {
+        Lie::Alone => Arg::Int(0),
+        _ => std::mem::replace(&mut starts[0], Arg::Int(0)),
+    };
+    let first = m.element_at(first, vec![block])?;
+    let first = m.read_number(first)?;
+    match lie {
+        Lie::Rows => starts[0] = first,
+        Lie::Runs => starts[1] = m.arith(ops::ADDI, &first, &starts[1])?,
+        Lie::Alone => starts.insert(0, first),
+    }
+    Ok(starts)
+}
+
+/// A tile with one more dim ahead, of one element.
+fn with_a_dim_ahead(m: &mut Module, tile: ValueId) -> Result<ValueId> {
+    let shape = [&[1], m.shape(tile)].concat();
+    m.reshaped(tile, &shape)
+}
+
+/// An order of dims that lie behind so many others, which stay ahead.
+fn behind(ahead: usize, order: &Order) -> Arg {
+    let own = order.iter().map(|&dim| (ahead + dim) as i64);
+    ints(&(0..ahead as i64).chain(own).collect::<Vec<_>>())
+}
+
 /// The number of each count ahead of it.
 fn one_less(m: &mut Module, counts: &[Arg]) -> Result<Vec<Arg>> {
     let less = counts
@@ -867,34 +1051,37 @@ fn one_less(m: &mut Module, counts: &[Arg]) -> Result<Vec<Arg>> {
     less.collect()
 }
 
-/// The part of a buffer that a window shows. One element can stand for many.
-fn window_of(m: &mut Module, from: ValueId, window: &Window) -> Result<ValueId> {
-    let starts = window.start.iter().map(|start| Arg::Int(start.at));
-    let strides: Vec<_> = window.step.iter().map(|&step| step.max(1)).collect();
-    let counts = window.count.iter().zip(window.step.iter());
-    let counts = counts.map(|(&count, &step)| if step == 0 { 1 } else { count });
-    let own = m.subview(
-        from,
-        starts.collect(),
-        &counts.collect::<Vec<_>>(),
-        &strides,
-        &[],
-    )?;
-    if m[own].typ.shape() == &window.count[..] {
+/// The part of a buffer that a window shows, of whose dims the first `whole` stay as they
+/// are. One element can stand for many.
+fn window_of(m: &mut Module, from: ValueId, window: &Window, whole: usize) -> Result<ValueId> {
+    let mut counts = m.shape(from).to_vec();
+    let mut given = counts.clone();
+    let mut starts = vec![Arg::Int(0); counts.len()];
+    let mut steps = vec![1; counts.len()];
+    let ahead = counts.len() - window.count.len();
+    for (own, start) in window.start.iter().enumerate() {
+        let dim = ahead + own;
+        if dim < whole {
+            if start.at != 0 || window.step[own] != 1 {
+                return fail("a window over blocks of rows");
+            }
+            continue;
+        }
+        // A step of 0 repeats one element.
+        let step = window.step[own];
+        given[dim] = window.count[own];
+        starts[dim] = Arg::Int(start.at);
+        steps[dim] = step.max(1);
+        counts[dim] = if step == 0 { 1 } else { given[dim] };
+    }
+    let own = m.subview(from, starts, &counts, &steps, &[])?;
+    if counts == given {
         return Ok(own);
     }
     let name = format!("{}_repeated", m[from].name);
-    m.create_view(
-        ops::EXPAND,
-        vec![Arg::Value(own), ints(&window.count)],
-        &name,
-    )
+    m.create_view(ops::EXPAND, vec![Arg::Value(own), ints(&given)], &name)
 }
 
 pub fn sizes(tile: &Tile) -> Vec<i64> {
     tile.iter().map(|dim| dim.size).collect()
-}
-
-fn listed(order: &Order) -> Arg {
-    Arg::List(order.iter().map(|&dim| Arg::Int(dim as i64)).collect())
 }

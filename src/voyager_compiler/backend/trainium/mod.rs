@@ -4,7 +4,7 @@ use crate::codegen::bufferize::Dtypes;
 use crate::codegen::fusion::choose::Rule;
 use crate::codegen::fusion::commit::{boundaries, Boundary};
 use crate::codegen::fusion::python::{replayed, stored_by, PyFused};
-use crate::codegen::fusion::Options;
+use crate::codegen::fusion::{Options, Unwritable};
 use crate::codegen::ir::PyIr;
 use crate::codegen::memory::Widths;
 use fusion::Trainium;
@@ -40,6 +40,7 @@ struct Asked {
     contents: HashMap<String, String>,
     scopes: HashMap<String, Option<String>>,
     replay: Option<String>,
+    unwritable: Vec<Unwritable>,
 }
 
 #[pyclass(frozen)]
@@ -60,7 +61,8 @@ impl TrainiumBackend {
         let mut ops = module.walk(module.body).into_iter();
         let own = ops.find(|&own| module[own].name == op);
         let own = own.ok_or_else(|| PyValueError::new_err(format!("no op is named {op}")))?;
-        Ok(fusion::has_engine(module, own, &self.hardware))
+        fusion::has_engine(module, own, &self.hardware)
+            .map_err(|refusal| PyValueError::new_err(refusal.reason))
     }
 
     /// The program with its kernels, each with its plan.
@@ -92,6 +94,7 @@ impl TrainiumBackend {
             outlier_rates: HashMap::new(),
             replay: replayed(asked.replay.as_deref())?,
             earlier: stored_by(&earlier),
+            unwritable: asked.unwritable,
         };
         let backend = Trainium {
             hardware,
@@ -119,7 +122,7 @@ impl TrainiumBackend {
             &fused.pieces,
             hardware,
         )?;
-        let boundaries = boundaries(module, &fused.origins, &metadata.stands);
+        let boundaries = boundaries(module, &fused.origins, &metadata.stands, &metadata.blocks);
         let places = metadata.stands.into_values().collect();
         Ok((PyIr(nested), metadata.dtypes, boundaries, places))
     }

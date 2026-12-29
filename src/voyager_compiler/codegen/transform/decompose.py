@@ -21,7 +21,7 @@ import torch
 from torch.fx import GraphModule, Node
 
 from voyager_compiler.codegen.node_info import nested_graph_modules
-from voyager_compiler.shape_prop import propagate_shape
+from voyager_compiler.shape_prop import get_arg_value, propagate_shape
 
 # Meta a chain's ops do not inherit from the op they replace: the value is
 # their own, and the stored dtype is the result's only.
@@ -165,3 +165,32 @@ def _replace_results(node: Node, results: tuple):
         replacement.meta["dtype"] = user.meta.get("dtype")
         user.replace_all_uses_with(replacement)
         node.graph.erase_node(user)
+
+
+def positions_read(select) -> bool:
+    """Does an op read the positions (the second result) of ``select``, a
+    ``max`` or ``min`` along a dim?"""
+    return any(
+        user.target is operator.getitem and user.args[1] == 1
+        for user in select.users
+    )
+
+
+def values_alone(node, reduction):
+    """A ``max`` or ``min`` along a dim as the ``reduction`` (``amax``,
+    ``amin``) over it, which has no positions.
+
+    Args:
+        node: The ``max.dim`` or ``min.dim``.
+        reduction: Makes the node of the values from the source, the dims and
+            ``keepdim``.
+
+    Returns:
+        The values and ``None`` for the positions; ``None`` if an op reads
+        these.
+    """
+    if positions_read(node):
+        return None
+    source, dim = node.args[:2]
+    keepdim = get_arg_value(node, 2, "keepdim", False)
+    return reduction(source, [dim], keepdim), None

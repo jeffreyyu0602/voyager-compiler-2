@@ -5,10 +5,11 @@ use super::moves::{self, Taken};
 use super::refusal::Refusal;
 use super::Units;
 use crate::codegen::axes::{Dims, Factor, Span, Tiled};
-use crate::codegen::ir::module::{IdMap, ValueId};
+use crate::codegen::bufferize::{loads_of, stores_of};
+use crate::codegen::ir::module::{IdMap, Type, ValueId};
 use crate::codegen::plan::{
-    self, ceil, BufferId, Condition, Dim, Few, Held, Loop, Loops, PartCopy, PassId, PassOp, Placed,
-    Plan, Read, Steps, Test, Tile, TileOp, Window, Write,
+    self, ceil, Buffer, BufferId, Condition, Dim, DmaCopy, End, Few, Held, Loop, Loops, PartCopy,
+    PassId, PassOp, Placed, Plan, Read, RowTable, Steps, Test, Tile, TileOp, Window, Write,
 };
 use std::collections::HashMap;
 
@@ -268,6 +269,60 @@ impl<'a> Draft<'a> {
             self.plan.passes[pass.unwrap_or(last)].stores.push(store);
         }
         Ok(())
+    }
+
+    /// Adds the tables of where blocks of rows start, of each input and result that is such. The
+    /// loops have to take the blocks one by one.
+    pub fn add_row_tables(&mut self) -> Result<(), Refusal> {
+        let (kernel, module) = (self.kernel, self.kernel.module);
+        let inputs = kernel.input_tables.iter().enumerate();
+        let inputs = inputs.map(|(nth, rows)| (End::Input(nth), rows));
+        let results = kernel.result_tables.iter().enumerate();
+        let results = results.map(|(nth, rows)| (End::Result(nth), rows));
+        let mut known: HashMap<usize, BufferId> = HashMap::new();
+        for (end, rows) in inputs.chain(results) {
+            let Some(rows) = rows else {
+                continue;
+            };
+            let (tensor, shape) = match end {
+                End::Input(nth) => (nth, module.shape(kernel.inputs[nth])),
+                End::Result(nth) => (nth, module.shape(kernel.results[nth].value)),
+            };
+            let takes_one = |(buffer, copy): (&Buffer, &DmaCopy)| {
+                copy.tensor != tensor || copy.takes_one_block(buffer, &shape[..rows.dims])
+            };
+            let takes_one = match end {
+                End::Input(_) => loads_of(self.plan).all(takes_one),
+                End::Result(_) => stores_of(self.plan).all(takes_one),
+            };
+            let count: i64 = rows.typ.shape().iter().product();
+            if rows.dims > 0 && shape[0] != count {
+                return Err(Refusal::unbuilt("blocks of rows in other dims"));
+            }
+            if !takes_one {
+                return Err(Refusal::unbuilt("several blocks of rows at once"));
+            }
+            let buffer = match known.get(&rows.table) {
+                Some(&buffer) => buffer,
+                None => self.add_table(&rows.typ)?,
+            };
+            known.insert(rows.table, buffer);
+            self.plan.tables.push(RowTable { end, buffer });
+        }
+        Ok(())
+    }
+
+    fn add_table(&mut self, typ: &Type) -> Result<BufferId, Refusal> {
+        let dims = typ.shape().iter().map(|&size| Dim {
+            size,
+            ..Dim::default()
+        });
+        let (stored_as, tile) = (self.kernel.stored_as(typ)?, Few::collect(dims)?);
+        let (id, buffer) = self.plan.buffers.add();
+        (buffer.stored_as, buffer.tile) = (stored_as, tile);
+        self.ready.push(Loops::default());
+        self.spans.push(Spans::default());
+        Ok(id)
     }
 
     /// Settles when the tiles are loaded and stored, and in which order they stand. Gives where

@@ -64,6 +64,8 @@ LAST_DIMS = (16, 40, 64, 64, 96, 128, 128, 256, 1024)
 FIRST_DIMS = {"voyager": DIMS, "trn2": (*DIMS, 64, 128, 197)}
 # One of a GEMM can meet the values it was made of again.
 FEATURES = [1, 32, 64, 128]
+# How many members a stack has that a step picks from.
+STACK_SIZES = (2, 5, 8, 32)
 MOST_ELEMENTS = 1 << 17
 MOST_SECONDS = 90
 # The compiler hears no alarm while it runs: a worker is ended after so long.
@@ -113,6 +115,8 @@ REFUSED = re.compile(
     "|a split cache cannot hand"
     # A training step without a weight has no joint graph.
     "|'joint'"
+    # PyTorch's own GEMM of groups takes contiguous rows of whole 16 bytes.
+    "|Invalid strides/sizes|to be multiple of 16 bytes"
 )
 WRONG_VALUE = re.compile("AssertionError: (kernel|result) ")
 PRICE_GAP = re.compile(
@@ -393,6 +397,34 @@ def attention(step):
     return made, text
 
 
+def pick(step):
+    """Members of a stack of weights, by numbers that the program is given."""
+    size = step.rng.choice(STACK_SIZES)
+    if size * math.prod(step.shape) > MOST_ELEMENTS:
+        return None
+    count = step.rng.choice([1, 1, 1, 3])
+    stack = step.tensors.weight(step.place, (size, *step.shape))
+    made = stack[step.tensors.numbers_below(size, count)]
+    return made, f"weight{tuple(stack.shape)}[{count} given]"
+
+
+def experts(step):
+    """Groups of rows, each by a matrix of its own, as a mixture does."""
+    *ahead, inner = step.shape
+    rows, count = math.prod(ahead), step.rng.choice((2, 4, 8))
+    outer = step.rng.choice(FEATURES)
+    # PyTorch takes strides of whole 16 bytes only.
+    is_whole = inner % 8 == 0 and outer % 8 == 0
+    if not is_whole or count * inner * outer > MOST_ELEMENTS:
+        return None
+    weight = step.tensors.weight(step.place, (count, inner, outer))
+    ends = step.tensors.ends(rows, count)
+    x = step.x.reshape(rows, inner).contiguous()
+    made = torch._grouped_mm(x, weight, offs=ends)
+    text = f"_grouped_mm(v{step.nth}, weight{(count, inner, outer)}, given)"
+    return made.reshape(*ahead, outer), text
+
+
 def cache_write(step):
     if len(step.shape) < 2 or step.program.trains:
         return None
@@ -421,6 +453,8 @@ SHARES = {
     linear: 2,
     scores: 1,
     cache_write: 1,
+    pick: 1,
+    experts: 1,
     cpu_op: 1,
     conv: 1,
     pool: 1,
@@ -515,6 +549,12 @@ class ZeroTensors:
     def input(self, shape):
         return torch.zeros(shape)
 
+    def ends(self, rows, count):
+        return torch.full((count,), rows, dtype=torch.int32)
+
+    def numbers_below(self, size, count):
+        return torch.zeros(count, dtype=torch.int64)
+
     def weight(self, place, shape):
         return torch.zeros(shape)
 
@@ -530,6 +570,9 @@ class Shared(torch.nn.Module):
     def __init__(self, seed):
         super().__init__()
         self.random = torch.Generator().manual_seed(seed)
+
+    def below(self, size, count):
+        return torch.randint(size, (count,), generator=self.random)
 
     def numbers(self, shape, scale=1.0):
         values = torch.rand(shape, generator=self.random) - 0.3
@@ -557,6 +600,20 @@ class StageTensors:
 
     def input(self, shape):
         return self._next_input(lambda: self.shared.numbers(shape))
+
+    def ends(self, rows, count):
+        """Where each of ``count`` groups of the ``rows`` ends."""
+        return self._next_input(
+            lambda: torch.cat(
+                [self.shared.below(rows + 1, count - 1), torch.tensor([rows])]
+            )
+            .sort()[0]
+            .to(torch.int32)
+        )
+
+    def numbers_below(self, size, count):
+        """So many numbers of members of a stack of ``size``."""
+        return self._next_input(lambda: self.shared.below(size, count))
 
     def weight(self, place, shape):
         name = f"weight{place}"

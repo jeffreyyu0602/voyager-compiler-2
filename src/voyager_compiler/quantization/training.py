@@ -75,7 +75,7 @@ from voyager_compiler.export_utils import (
     rewrite_gemms,
     merge_sibling_linears,
 )
-from voyager_compiler.ops import EAGER_NUMERICS, HADAMARD_SIZE
+from voyager_compiler.ops import EAGER_NUMERICS, HADAMARD_SIZE, is_grouped_mm
 from voyager_compiler.quantization.fake_quantize import (
     SEED_BOUND,
     FusedAmaxObsFakeQuantize,
@@ -353,6 +353,17 @@ def _reshape_in_backward(joint: GraphModule) -> None:
         ):
             node.target = aten.reshape.default
     joint.recompile()
+
+
+def _leave_out_experts(model: GraphModule) -> None:
+    """Annotate the GEMMs of a mixture's experts with no specs, so that no
+    quantizer gives them any: the backward ones would need specs by operand
+    type, which only a linear and a matmul have (``_tag_operands``)."""
+    for node in model.graph.nodes:
+        if is_grouped_mm(node):
+            node.meta["quantization_annotation"] = QuantizationAnnotation(
+                _annotated=True
+            )
 
 
 def _tag_operands(joint: GraphModule) -> Set[Node]:
@@ -973,6 +984,7 @@ def prepare_training(
     model.training_quantizers = quantizers = TrainingQuantizers()
 
     def make_transform(export):
+        _leave_out_experts(export)
         quantizer.annotate(export)
         if merge_linears:
             merge_sibling_linears(export, model, _same_annotation)
@@ -994,6 +1006,7 @@ def prepare_training(
             _merge_duplicate_views(joint)
             separate_operands(joint)
             errors = _tag_operands(joint)
+            _leave_out_experts(joint)
             quantizer.annotate(joint)
             _read_forward_quantized(joint, backward_override)
             for node in joint.graph.nodes:

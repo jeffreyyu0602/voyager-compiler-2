@@ -18,6 +18,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx import Node
 
+from voyager_compiler.codegen import positions_read
 from voyager_compiler.shape_prop import constant_value, get_arg_value
 
 logger = logging.getLogger(__name__)
@@ -178,15 +179,6 @@ def counts_flags(op):
         source = source.args[0]
     value = source.value
     return value.dtype == torch.bool and value.shape[dim] < EXACT_FLOAT32
-
-
-def positions_read(select):
-    """Does an op read the positions (the second result) of ``select``, a
-    ``max`` or ``min`` along a dim?"""
-    return any(
-        user.target is operator.getitem and user.args[1] == 1
-        for user in select.users
-    )
 
 
 def constant_index_positions(op):

@@ -6,7 +6,7 @@
 use super::earlier::Earlier;
 use super::stack::are_stored_as_one;
 use super::writes::{clones_to_make, crossed, read_by};
-use super::Refusal;
+use super::{Refusal, Unwritten};
 use crate::codegen::backend::Backend;
 use crate::codegen::bufferize::parts::shown;
 use crate::codegen::ir::interpret::Dtypes;
@@ -37,6 +37,7 @@ pub struct Groups<'a> {
     order: Arc<Order>,
     /// The kernels that stay as they are, and the tile each has to have.
     fixed: Arc<IdMap<KernelId, Option<Vec<i64>>>>,
+    pub unwritten: &'a [Unwritten],
 }
 
 /// The steps of some groups in an order in which each waits for earlier ones only. It
@@ -99,6 +100,7 @@ impl<'a> Groups<'a> {
         backend: &dyn Backend,
         contents: &HashMap<String, String>,
         earlier: &Earlier,
+        unwritten: &'a [Unwritten],
     ) -> std::result::Result<Self, Refusal> {
         let ops = &program[region].operations;
         let mut moves = IdMap::default();
@@ -161,6 +163,7 @@ impl<'a> Groups<'a> {
             holders: vec![Arc::new([]); ops.len()],
             order: Arc::default(),
             fixed: Arc::default(),
+            unwritten,
         };
         let mut single = vec![];
         for &op in ops {

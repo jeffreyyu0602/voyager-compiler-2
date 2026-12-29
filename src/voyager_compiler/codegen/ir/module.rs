@@ -227,7 +227,31 @@ pub enum InsertPoint {
 
 /// Names the operation and the rule it breaks.
 #[derive(Clone, Debug)]
-pub struct Error(pub String);
+pub struct Error {
+    pub reason: String,
+    /// The kernel that cannot be written, if it is one.
+    pub kernel: Option<String>,
+}
+
+impl Error {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            kernel: None,
+        }
+    }
+    /// The same of a kernel, unless it names one already.
+    pub fn of_kernel(self, name: &str) -> Self {
+        match self.kernel {
+            Some(_) => self,
+            None => Self {
+                reason: format!("{name}: {}", self.reason),
+                kernel: Some(name.to_string()),
+            },
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Default for Module {
@@ -725,7 +749,7 @@ impl Operation {
             Some(arg) => T::read(&argument.typ, arg),
             None => fail("it is missing"),
         };
-        read.map_err(|why| Error(format!("argument {name} of {}: {why}", self.target)))
+        read.map_err(|why| Error::new(format!("argument {name} of {}: {why}", self.target)))
     }
 
     /// Whether an argument that names a table of a unit, or one of which rows are gathered,
@@ -840,5 +864,5 @@ impl Type {
 }
 
 pub fn fail<T>(why: impl Into<String>) -> Result<T> {
-    Err(Error(why.into()))
+    Err(Error::new(why))
 }

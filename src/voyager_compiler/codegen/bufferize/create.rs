@@ -138,7 +138,17 @@ impl Module {
         carried: Vec<Arg>,
         body: impl FnOnce(&mut Self, &Arg, &[Arg]) -> Result<Vec<Arg>>,
     ) -> Result<Vec<Arg>> {
-        match upper - lower {
+        self.repeat_until((lower, &Arg::Int(upper), upper), carried, body)
+    }
+
+    /// The same up to a step that can be known in a run only, and is at most `most`.
+    pub fn repeat_until(
+        &mut self,
+        (lower, upper, most): (i64, &Arg, i64),
+        carried: Vec<Arg>,
+        body: impl FnOnce(&mut Self, &Arg, &[Arg]) -> Result<Vec<Arg>>,
+    ) -> Result<Vec<Arg>> {
+        match most - lower {
             0 => return Ok(carried),
             1 => return body(self, &Arg::Int(lower), &carried),
             _ => {}
@@ -150,11 +160,15 @@ impl Module {
             let next = body(module, &given[0], &given[1..])?;
             module.end(ops::SCF_YIELD, next)
         })?;
-        let mut args = vec![Arg::Int(lower), Arg::Int(upper), Arg::Int(1)];
+        let mut args = vec![Arg::Int(lower), upper.clone(), Arg::Int(1)];
+        let mut kwargs = none();
+        if !matches!(upper, Arg::Int(_)) {
+            kwargs.insert("most".into(), Arg::Int(most));
+        }
         if !carried.is_empty() {
             args.push(Arg::List(carried));
         }
-        let made = self.create_node(ops::FOR, args, none(), vec![region], vec![], "loop")?;
+        let made = self.create_node(ops::FOR, args, kwargs, vec![region], vec![], "loop")?;
         let results = self[made].results.iter();
         Ok(results.map(|&v| Arg::Value(v)).collect())
     }

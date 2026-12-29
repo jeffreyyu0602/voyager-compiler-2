@@ -312,6 +312,7 @@ impl Teller<'_> {
                 }
                 ops::FOR => {
                     let (_, carried) = split(&module[operation.regions[0]].arguments)?;
+                    numbers.end_last(operation)?;
                     numbers.bind(carried, &operation.arg::<Vec<&Arg>>("init_args")?)?;
                     let Some(told) = self.tell_steps(operation, numbers)? else {
                         return Ok(false);

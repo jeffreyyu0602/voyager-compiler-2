@@ -4,11 +4,14 @@ directory show what fusion made."""
 
 import hashlib
 import json
+import logging
 import os
+from types import SimpleNamespace as Record
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
+from voyager_compiler import _native
 from voyager_compiler.codegen.fusion.replay import (
     DECISIONS_FILE,
     write_decisions,
@@ -21,6 +24,8 @@ from voyager_compiler.shape_prop import (
     set_node_value,
     state_buffers,
 )
+
+logger = logging.getLogger(__name__)
 
 # The ``GraphModule.meta`` key of a compiled graph with its kernels
 # (``Fused``), for the programs behind it.
@@ -87,6 +92,40 @@ def hold_joined_weights(model, fused, planned):
             }
             if is_joined and not hasattr(model, path):
                 model.register_buffer(path, getattr(graph, path))
+
+
+def fuse_until_written(fuse, write, name):
+    """Fuses a graph and writes its kernels.  One that cannot be written is a
+    case that is not built: it is not made, and fusion chooses again.
+
+    Args:
+        fuse: Gives the program with its kernels (``Fused``), of which none
+            holds the ops of a kernel that could not be written.  It takes
+            these, as ``Unwritable`` in ``mod.rs`` reads them.
+        write: Takes that program, and gives what it wrote.
+        name: What the warnings call the graph.
+
+    Returns:
+        What both give in the end.
+
+    Raises:
+        KernelError: An op has no other kernel, nor can the CPU run it.
+    """
+    unwritable = []
+    while True:
+        fused = fuse(unwritable)
+        try:
+            written = write(fused)
+            break
+        except _native.KernelError as error:
+            reason, kernel = error.args
+            ops = fused.ops_of(kernel)
+            if ops is None or any(ops == known.ops for known in unwritable):
+                raise
+            unwritable.append(Record(ops=ops, reason=reason))
+    for warning in fused.warnings:
+        logger.warning("%s: %s", name, warning)
+    return fused, written
 
 
 def write_kernels(fused, directory, options):

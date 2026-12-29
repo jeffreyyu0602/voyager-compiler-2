@@ -184,7 +184,7 @@ def test_an_op_on_some_rows_of_a_gemm_ends_the_ride(tmp_path):
     check_nki(run)
 
 
-def test_a_value_that_rides_goes_to_one_tile(tmp_path):
+def test_a_cast_of_a_stored_result_copies_its_tile(tmp_path):
     """The mask leaves as bools and as numbers. The numbers are a copy of the
     tile of the bools."""
 
@@ -194,6 +194,36 @@ def test_a_value_that_rides_goes_to_one_tile(tmp_path):
 
     run = compiled(f, (bf16(128, 8),), tmp_path)
     assert run.ops == [["matmul", "gt", "to"]]
+    check_nki(run)
+
+
+def test_a_result_that_rides_goes_to_several_tiles(tmp_path):
+    """Whole, in part and in another dtype: each tile gets a copy of the
+    slice. The padded columns of the GEMM belong to none."""
+
+    def f(x, weight):
+        y = (x @ weight).tanh()
+        is_large = y > 0.5
+        return y[:, :40], y.sum(-1), is_large.to(BF16), y.float()
+
+    model = Function(f, (64, 100))
+    run = compiled(model, (bf16(200, 64),), tmp_path, FP8)
+    assert len(run.ops) == 1
+    check_nki(run, IN_SIMULATOR, BY_NEURONX_CC)
+
+
+def test_own_tiles_are_as_wide_as_their_widest_op(tmp_path):
+    """Two quantizes ride one GEMM: that of a single column first, then that
+    of the padded row."""
+
+    def f(x, shift, weight, other):
+        y = x @ weight
+        shifted = y + shift
+        return shifted @ y.t(), shifted @ other
+
+    model = Function(f, (197, 1), (1, 32))
+    inputs = bf16(16, 197), bf16(1, 1)
+    run = compiled(model, inputs, tmp_path, FP8, priced=False)
     check_nki(run)
 
 
@@ -235,6 +265,20 @@ def test_a_group_norm_makes_no_copied_tile(tmp_path):
     check_nki(run)
 
 
+@pytest.mark.parametrize("channels, groups, side", [(256, 1, 16), (32, 8, 512)])
+def test_a_group_norm_that_no_tile_holds(tmp_path, channels, groups, side):
+    """A group has more channels than there are partitions, or a channel is
+    longer than one holds. The mean and that of the squares are reductions;
+    then each channel is scaled and shifted."""
+
+    def f(x, weight, bias):
+        return F.group_norm(x + 0.5, groups, weight, bias)
+
+    model = Function(f, (channels,), (channels,))
+    image = bf16(1, channels, side, side)
+    check_nki(compiled(model, (image,), tmp_path))
+
+
 def test_a_turned_tile_is_not_spread_over_more_rows(tmp_path):
     """Eager scores by a softmax that is turned: each of 8 rows would be read
     with 8 others, on other partitions than the one it is written on."""
@@ -269,14 +313,17 @@ def test_a_tile_of_one_row_is_cut_over_the_partitions(tmp_path):
     check_nki(compiled(f, (bf16(2, 131072),), tmp_path))
 
 
-def test_an_instruction_reads_one_operand_from_psum(tmp_path):
-    def body(linears, x):
-        y = linears[0](x)
-        return y + y
-
-    model = Linears(body, [(768, 128)])
+@pytest.mark.parametrize(
+    "op, name",
+    [(lambda y: y + y, "add"), (lambda y: y**2, "pow_1")],
+    ids=["a_sum", "a_square"],
+)
+def test_an_instruction_reads_one_operand_from_psum(tmp_path, op, name):
+    """What reads the sums of a matmul twice takes them from their tile. A
+    square does too, as it is written as the product of a value with itself."""
+    model = Linears(lambda linears, x: op(linears[0](x)), [(768, 128)])
     run = compiled(model, (bf16(8, 768),), tmp_path)
-    assert run.ops == [["linears_0", "add"]]
+    assert run.ops == [["linears_0", name]]
     check_nki(run)
 
 
@@ -315,6 +362,29 @@ def test_a_sum_in_a_wider_dtype_is_a_kernel(reduce, tmp_path):
     (ops,) = run.ops
     assert len(ops) == 2
     check_nki(run)
+
+
+def mean_of_all(x):
+    return x.mean()
+
+
+def mean_of_the_last_three_dims(x):
+    return x.view(4, 16, 32, 64).mean((1, 2, 3))
+
+
+@pytest.mark.parametrize("mean", [mean_of_all, mean_of_the_last_three_dims])
+def test_a_reduction_of_few_rows_is_spread(tmp_path, mean):
+    """Its folded dims are joined into one row, which would lie on one
+    partition. Cut into chunks, all 128 have a part: it takes no longer than
+    twice the mean of each of 128 rows."""
+
+    def time_of(reduce, folder):
+        run = compiled(reduce, (bf16(128, 1024),), tmp_path / folder)
+        check_nki(run)
+        return sum(kernel["pred_ms"] for kernel in run.kernels)
+
+    of_rows = time_of(lambda x: x.mean(-1), "rows")
+    assert time_of(mean, "few") < 2 * of_rows
 
 
 def test_a_program_hands_back_the_inputs_that_it_writes(tmp_path):
@@ -512,6 +582,23 @@ def test_a_padded_piece_of_a_cat_has_a_tile_of_its_own(tmp_path):
     check_nki(compiled(f, (bf16(256, 40),), tmp_path))
 
 
+@pytest.mark.parametrize(
+    "tile, rows, is_joined",
+    [((5, 512), (2, 1280), True), ((6, 32), (64, 3), False)],
+)
+def test_a_result_lies_in_a_cat_in_other_rows(tmp_path, tile, rows, is_joined):
+    """With a copy for each part of a row, if a row of the cat is no shorter
+    than that of the tile, or divides it. Else the host joins them."""
+
+    def f(x):
+        y = x + x
+        return y.t(), torch.cat([y.view(rows), y.view(rows) * 2], 1)
+
+    run = compiled(f, (bf16(*tile),), tmp_path)
+    assert ("aten.cat.out" in run.nest) != is_joined
+    check_nki(run, IN_SIMULATOR, BY_NEURONX_CC)
+
+
 def test_a_pad_brings_no_row_to_another_partition(tmp_path):
     """Three rows ahead do, and no instruction starts on partition 3: neuronx-cc
     refuses it, the simulator does not."""
@@ -562,6 +649,18 @@ def test_a_number_can_be_spread_over_a_tile(has_linear, tmp_path):
     (ops,) = run.ops
     assert "mul" in ops
     check_nki(run)
+
+
+def test_a_number_beside_integers_is_an_integer(tmp_path):
+    """neuronx-cc shifts and multiplies them by no other; the simulator does."""
+
+    def f(positions):
+        return (positions * 3 // 8).to(BF16)
+
+    positions = torch.arange(64 * 96, dtype=torch.int32).view(64, 96)
+    run = compiled(f, (positions,), tmp_path)
+    assert run.ops == [["mul", "floor_divide", "to"]]
+    check_nki(run, IN_SIMULATOR, BY_NEURONX_CC)
 
 
 def test_the_host_computes_in_float64(tmp_path):
@@ -617,6 +716,101 @@ def test_a_gathers_table_can_be_a_part_of_a_tensor(tmp_path):
         return x[2][torch.arange(300) * 7 % 256]
 
     check_nki(compiled(f, (bf16(4, 256, 2048),), tmp_path))
+
+
+def test_a_gather_reads_its_table_as_it_lies(tmp_path):
+    """The table is every second element of a stack."""
+
+    def f(x, y, places):
+        table = F.scaled_dot_product_attention(x.sigmoid(), x.sigmoid(), y)
+        stack = torch.stack([table, x], -1).flatten(-2)
+        return stack, F.embedding(places, table[0])
+
+    places = torch.arange(130) * 37 % 100
+    inputs = bf16(1, 128, 128), bf16(1, 128, 128), places
+    check_nki(compiled(f, inputs, tmp_path))
+
+
+def test_a_part_of_each_picked_row(tmp_path):
+    """The copy that picks rows brings them as the table has them, whatever
+    shape the slice behind it sees."""
+
+    def f(table, positions):
+        return table[positions].view(20, 16, 32)[:, 4:]
+
+    inputs = bf16(64, 512), torch.randint(0, 64, (20,))
+    run = compiled(f, inputs, tmp_path)
+    assert run.ops == [["index"]]
+    check_nki(run)
+
+
+def test_a_gather_of_a_prime_number_of_rows_takes_many_at_once(tmp_path):
+    """3,463 rows of 21 MB are more than a tile, and no part of them divides
+    their number: one a step would take 50 times as long as 3,584 rows."""
+
+    def time_of(count):
+        places = torch.randint(0, 100, (count,))
+        run = compiled(
+            lambda x, places: x[places],
+            (bf16(100, 3072), places),
+            tmp_path / str(count),
+        )
+        return sum(kernel["pred_ms"] for kernel in run.kernels)
+
+    assert time_of(3463) < 1.5 * time_of(3584)
+
+
+@pytest.mark.parametrize(
+    "f, x, table",
+    [
+        (lambda x, table, i: x @ table[i], (1, 4, 512), (8, 512, 1024)),
+        (lambda x, table, i: x + table[i], (1, 1 << 18), (4, 1 << 18)),
+    ],
+    ids=["a_matrix", "a_long_row"],
+)
+def test_what_no_partition_holds_is_gathered_in_parts(tmp_path, f, x, table):
+    """Each partition gets some of the picked matrix's rows, or a part of the
+    picked row."""
+    inputs = bf16(*x), bf16(*table), torch.tensor([3])
+    run = compiled(f, inputs, tmp_path)
+    assert ["index_tensor"] in run.ops
+    check_nki(run)
+
+
+def test_many_numbers_are_picked_by_two_digits(tmp_path):
+    """As a mixture sorts its rows and puts them back. One compare of each pick
+    with each position makes 16 times the compares for 4 times as many."""
+
+    def f(numbers):
+        scores = numbers.view(-1, 8) @ numbers[:64].view(8, 8)
+        experts, order = scores.topk(8).indices.view(-1).sort(stable=True)
+        back = torch.empty_like(order)
+        back[order] = torch.arange(len(order))
+        return experts, numbers[order], numbers[order][back]
+
+    few, many = (
+        compiled(f, (bf16(count),), tmp_path / str(count))
+        for count in (2048, 8192)
+    )
+    times = [sum(k["pred_ms"] for k in run.kernels) for run in (few, many)]
+    assert times[1] < 4 * times[0]
+    check_nki(few)
+
+
+@pytest.mark.parametrize("scheme", [None, FP8])
+def test_the_rows_of_an_expert_are_computed_in_blocks(tmp_path, scheme):
+    """How many it gets is read at run time. A block has the dtypes of the
+    whole, as the codes of its rows and of the matrix."""
+
+    def f(x, ends, weight):
+        return torch._grouped_mm(x, weight, offs=ends)
+
+    ends = torch.tensor([170, 170, 298, 300], dtype=torch.int32)
+    model, inputs = Function(f, (4, 64, 64)), (bf16(300, 64), ends)
+    run = compiled(model, inputs, tmp_path, scheme)
+    assert len(run.lines("trainium.block_gemm")) == 1
+    assert ("fp8" in run.nest) == (scheme is FP8)
+    check_nki(run)
 
 
 def test_a_where_converts_the_side_that_it_takes(tmp_path):
@@ -681,6 +875,17 @@ def test_a_softmax_runs_along_whole_rows(tmp_path):
     check_nki(run)
 
 
+@pytest.mark.parametrize("softmax", [torch.softmax, torch.log_softmax])
+def test_a_softmax_over_a_length_without_divisors(tmp_path, softmax):
+    """Whisper's vocabulary has 51,866 entries, twice a prime: no partition
+    holds the row, and no chunks of it fit."""
+
+    def f(x):
+        return softmax(x, -1)
+
+    check_nki(compiled(f, (bf16(4, 51866),), tmp_path))
+
+
 def test_a_variance_is_never_below_0(tmp_path):
     """The square of a mean over 3 channels can round to more than the mean of
     their squares."""
@@ -716,6 +921,19 @@ def test_a_topk_of_fewer_than_eight_writes_no_more(tmp_path):
     run = compiled(f, (bf16(1, 8),), tmp_path)
     assert run.ops == [["topk", "to", "softmax"]]
     check_nki(run)
+
+
+def test_equal_scores_are_ranked_by_their_position(tmp_path):
+    """PyTorch leaves open which comes first. What a kernel computes of the
+    ranks is compared as well."""
+
+    def f(x, levels):
+        ranks = x.topk(8).indices
+        return ranks, (ranks.float() == levels).float()
+
+    x = torch.tensor([[4, 4, 3, 0, 3, 4, 2, 3]], dtype=torch.bfloat16)
+    levels = torch.arange(8.0).view(8, 1)
+    check_nki(compiled(f, (x, levels), tmp_path))
 
 
 # Attention

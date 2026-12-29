@@ -57,7 +57,7 @@ from voyager_compiler.codegen import (
     store_prompt_chunks,
     tabulate_unsupported_ops,
 )
-from voyager_compiler.export_utils import OPTIONAL_OPS
+from voyager_compiler.export_utils import OPTIONAL_OPS, name_grouped_gemms
 from voyager_compiler.hardware_config import (
     AcceleratorConfig,
     float_accumulator,
@@ -151,6 +151,7 @@ def transform(
     ShapeProp(model).propagate(*fake_args)
     specialize_symbolic_sizes(model)
     drop_empty_cat_operands(model)
+    name_grouped_gemms(model)
     # Functionalized first, so the lowering meets no in-place op.
     functionalize_buffer_writes(model)
     # A null config models no hardware: no unit to judge, no width to pad.

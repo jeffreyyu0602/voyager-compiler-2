@@ -14,6 +14,7 @@ from voyager_compiler.export_utils import OPTIONAL_OPS
 from voyager_compiler.ops import is_conv2d
 
 from .decompositions import DECOMPOSITIONS, rewrite_for_vector_unit
+from .grouped_gemms import GROUPED_GEMMS, as_batch
 from .emit import compile_graph
 from .layout import write_unit_ops
 from .padding import pad_small_matmuls
@@ -64,7 +65,10 @@ def backend(config):
         # the others as chains of its stages, which are shorter than torch's.
         whole_ops=OPTIONAL_OPS,
         cpu_holds_scalars=True,
-        decompositions=DECOMPOSITIONS,
+        decompositions=DECOMPOSITIONS
+        | dict.fromkeys(
+            GROUPED_GEMMS, functools.partial(as_batch, config=config)
+        ),
         reduction_width=functools.partial(_reduction_width, config=config),
         pads_matrix_op=_pads_matrix_op,
         transform=functools.partial(_transform, config=config),

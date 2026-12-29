@@ -617,6 +617,10 @@ impl Schedule {
             let (bytes, cycles) = load.moved(plan, at);
             copy(LOAD, slot(load.buffer, at), cycles, bytes)
         };
+        // The CPU waits for the place of a copy.
+        let place = |table: Option<BufferId>, at: &Position| {
+            table.map(|table| (Action::Host { cycles: 0 }, [(slot(table, at), VEC, false)]))
+        };
         let packed = &traffic.packed;
         let gather = plan.sparse.filter(|sparse| sparse.counts.is_none());
         let pack = plan.sparse.filter(|sparse| sparse.counts.is_some());
@@ -628,8 +632,14 @@ impl Schedule {
         if let Some(sparse) = &gather {
             prologue.push(copy(LOAD, slot(sparse.table, &position), packed.table, 0));
         }
+        for &(table, cycles) in &traffic.tables {
+            prologue.push(copy(LOAD, slot(table, &position), cycles, 0));
+        }
         for entry in &traffic.loads {
             if entry.once || entry.ahead && plan.runs(&entry.on, &position) {
+                if let Some(read) = place(entry.table, &position) {
+                    prologue.push(read);
+                }
                 prologue.push(load(entry, &position));
             }
         }
@@ -707,6 +717,9 @@ impl Schedule {
             for entry in traffic.loads.iter().filter(|entry| !entry.once) {
                 let reader = if entry.ahead { next } else { Some(position) };
                 if let Some(at) = reader.filter(|at| plan.runs(&entry.on, at)) {
+                    if let Some(read) = place(entry.table, &at) {
+                        step.push(read);
+                    }
                     step.push(load(entry, &at));
                 }
             }
@@ -763,6 +776,7 @@ impl Schedule {
             for (stream, store) in traffic.stores.iter().enumerate() {
                 if plan.runs(&store.on, &position) {
                     let slot = slot(store.buffer, &position);
+                    finished.extend(place(store.table, &position));
                     finished.push(copy(STORE, slot, store.cycles, stream as i64));
                 }
             }

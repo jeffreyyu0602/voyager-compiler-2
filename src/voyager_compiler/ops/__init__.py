@@ -16,6 +16,7 @@ from voyager_compiler.ops.layout import (
     OIHW_TO_HWIO,
     is_conv2d,
     is_gemm_op,
+    is_grouped_mm,
     is_linear,
     is_matmul,
 )
@@ -57,6 +58,7 @@ __all__ = [
     "hadamard_rotate",
     "is_conv2d",
     "is_gemm_op",
+    "is_grouped_mm",
     "is_linear",
     "is_matmul",
     "qmap_levels",

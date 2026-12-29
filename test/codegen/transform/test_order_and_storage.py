@@ -85,12 +85,11 @@ def check(
     monkeypatch,
     scheme="BF16",
     has_long_runs=True,
-    on_cpu=(),
 ):
     """Compiles ``make()``, lowered with and without the pass that orders the
     elements: both give the same, up to the rounding of sums. With
     ``has_long_runs`` some copy takes elements that lie apart without the pass,
-    and none with it. ``on_cpu`` is as ``compile_program`` takes it.
+    and none with it.
 
     Returns:
         How many of each op the program has without the pass and with it.
@@ -110,9 +109,8 @@ def check(
         error = (old.float() - new.float()).norm() / old.float().norm()
         assert error < ROUNDING, f"the order changes a value: {error}"
     counts = ops_of(plain), ops_of(ordered)
-    options = dict(priced=False, on_cpu=on_cpu)
     before, after = (
-        lone_elements(compile_program(own, {STAGE: to}, **options)[STAGE])
+        lone_elements(compile_program(own, {STAGE: to}, priced=False)[STAGE])
         for own, to in ((plain, folder / "before"), (ordered, folder / "after"))
     )
     if has_long_runs:
@@ -228,7 +226,7 @@ def test_a_cache_keeps_the_order_that_a_result_has(tmp_path, monkeypatch):
 
 def test_the_gate_and_up_of_experts_are_stored_apart(tmp_path, monkeypatch):
     """gpt-oss has both in turn in one weight: every group of rows is multiplied
-    by the weight of its expert, on the CPU."""
+    by the weight of its expert."""
     experts, rows, hidden = 4, 64, 128
 
     def f(x, picked, ends, weight, bias):
@@ -243,8 +241,7 @@ def test_the_gate_and_up_of_experts_are_stored_apart(tmp_path, monkeypatch):
     picked = torch.arange(experts).repeat_interleave(rows // experts)
     ends = torch.arange(1, experts + 1, dtype=torch.int32) * (rows // experts)
     inputs = bf16(rows, FEATURES), picked, ends
-    on_cpu = ["grouped_mm_fallback"]
-    check(make, inputs, tmp_path, monkeypatch, on_cpu=on_cpu)
+    check(make, inputs, tmp_path, monkeypatch)
 
 
 def test_a_stack_that_a_linear_reads_becomes_a_cat(tmp_path, monkeypatch):
@@ -432,10 +429,22 @@ def test_sines_of_a_float32_angle_meet_16_bit_values(tmp_path):
 
     positions = torch.arange(32, dtype=BF16) * 32
     frequencies = torch.linspace(0.1, 1, FEATURES // 2, dtype=BF16)
-    run = compile_model(
-        rotary, (bf16(32, FEATURES), positions, frequencies), tmp_path
-    )
+    inputs = bf16(32, FEATURES), positions, frequencies
+    run = compile_model(rotary, inputs, tmp_path, on_cpu=["mul"])
     assert run.ops == [["mul_1", "mul_2", "sub"]]
+
+
+def test_the_array_multiplies_two_results_of_it(tmp_path):
+    """The model wrote every GEMM in 16 bits, so the results that the array
+    gives in float32 are cast down for a GEMM of two of them."""
+    first, second = bf16(64, 128), bf16(64, 96)
+
+    def f(x):
+        return F.silu(x @ first).transpose(-1, -2) @ F.silu(x @ second)
+
+    config = accelerator("BF16", accumulation_dtype="float32")
+    run = compile_model(f, (bf16(256, 64),), tmp_path, "BF16", config)
+    assert len(run.lines("voyager.matmul")) == 3
 
 
 def test_a_norm_beside_float32_weights_has_the_dtype_of_its_input(tmp_path):

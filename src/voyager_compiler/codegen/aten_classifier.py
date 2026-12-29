@@ -293,6 +293,9 @@ _SCALAR_WHERE = frozenset(
 _QUANTIZED_COMPUTE_OPS = (
     "conv2d",
     "conv2d_mx",
+    "gather_blocks",
+    "grouped_mm",
+    "grouped_mm_mx",
     "linear",
     "linear_mx",
     "matmul",
@@ -300,6 +303,7 @@ _QUANTIZED_COMPUTE_OPS = (
     "quantize_affine",
     "quantize_mx",
     "quantize_mx_outlier",
+    "scatter_blocks",
     "sdpa_mx",
     "spmm_csr",
 )

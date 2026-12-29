@@ -21,6 +21,7 @@ mod emit;
 mod estimate;
 mod fusion;
 pub mod hardware;
+mod host;
 mod layers;
 mod planner;
 mod protobuf;
@@ -48,7 +49,7 @@ struct Files {
 impl Files {
     fn write(&self, name: &str, text: String) -> Result<(), Error> {
         let path = self.directory.join(name);
-        std::fs::write(&path, text).map_err(|e| Error(format!("{}: {e}", path.display())))
+        std::fs::write(&path, text).map_err(|e| Error::new(format!("{}: {e}", path.display())))
     }
 }
 
@@ -81,7 +82,7 @@ fn compile_nests(
         files.write("synchronized.txt", module.to_string())?;
         let rows = layers::rows(&module, &inputs.labels, &messages, &model);
         files.write("layers.txt", layers::table(&model, &rows))?;
-        files.write("model.txt", protobuf::text(&model).map_err(Error)?)?;
+        files.write("model.txt", protobuf::text(&model).map_err(Error::new)?)?;
         let schedule = files.options.map(|options| {
             let places = &memory.addresses;
             let walk = |options: &report::Options, recorded: Option<&estimate::Recorded>| {
@@ -91,9 +92,9 @@ fn compile_nests(
             let recordings = options.recording.as_deref().map(|path| {
                 let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
                 let recordings = Recordings::read(&text)?;
-                Ok(recordings.of_program(&schedule.state.recorder.recordings))
+                Ok::<_, String>(recordings.of_program(&schedule.state.recorder.recordings))
             });
-            let recordings = recordings.transpose().map_err(Error)?;
+            let recordings = recordings.transpose().map_err(Error::new)?;
             let (recorded, mut warnings) = recordings.unwrap_or_default();
             // A recording that does not fit takes no part, but fails no compile.
             let replay = match recorded.is_empty() {
@@ -103,7 +104,7 @@ fn compile_nests(
                     .ok(),
             };
             let mut summary =
-                report::finish(&schedule, replay.as_ref(), &options).map_err(Error)?;
+                report::finish(&schedule, replay.as_ref(), &options).map_err(Error::new)?;
             summary.warnings.extend(warnings);
             drop(replay);
             if schedule.dram.is_some() && options.compare_analytic {

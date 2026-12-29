@@ -1,7 +1,7 @@
 //! What a target decides about kernels.
 use crate::codegen::bufferize::Kernel;
 use crate::codegen::ir::interpret::Dtypes;
-use crate::codegen::ir::module::{Contents, Module, OpId, ValueId};
+use crate::codegen::ir::module::{Contents, Module, OpId, Type, ValueId};
 use crate::codegen::ir::ops::Target;
 use crate::codegen::plan::{Cost, Stretch};
 use crate::codegen::planning::refusal::Refusal;
@@ -46,6 +46,12 @@ pub trait Backend: Sync {
     /// together (2.5).
     fn block(&self) -> i64;
 
+    /// How long the CPU computes an op, and whether a unit computes its kind, only not in this
+    /// form: in another dtype, or a conv of other dims.
+    fn on_host(&self, _program: &Module, _op: OpId) -> (i64, bool) {
+        (0, false)
+    }
+
     /// What the CPU takes for an op that moves elements. Of a cat, `computed` has
     /// the pieces that kernels compute, which can store them into their places.
     fn host_cost(&self, program: &Module, op: OpId, computed: &[ValueId]) -> Cost;
@@ -66,6 +72,20 @@ pub struct PlanOptions {
     /// The same by input, in the order of the function's arguments, if it is a part of a tensor
     /// that is read in place.
     pub input_runs: Vec<Option<Stretch>>,
+    /// By result, and by input in that order, which table says where its blocks of rows start,
+    /// if it is such blocks.
+    pub result_tables: Vec<Option<Rows>>,
+    pub input_tables: Vec<Option<Rows>>,
+}
+
+/// The table of where blocks of rows start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rows {
+    /// Which of the tables of the kernel it is.
+    pub table: usize,
+    /// How many dims ahead of a block tell which it is and which row.
+    pub dims: usize,
+    pub typ: Type,
 }
 
 #[derive(Clone, Debug, PartialEq)]

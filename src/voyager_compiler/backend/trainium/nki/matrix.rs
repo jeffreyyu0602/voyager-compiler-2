@@ -9,7 +9,7 @@ use crate::backend::trainium::instructions::BETWEEN;
 use crate::codegen::ir::folds::Taps;
 use crate::codegen::ir::module::{fail, OpId, Operation, Result, ValueId};
 use crate::codegen::ir::ops;
-use crate::codegen::ir::views::{layout_of, reshaped, Move};
+use crate::codegen::ir::views::Move;
 use crate::codegen::plan::ceil;
 use std::collections::{HashMap, HashSet};
 
@@ -358,13 +358,9 @@ impl Kernel<'_> {
             self.access(lies[&self.uncast(values[nth])], &own, columns, 1)
         };
         let (image, weights) = (access(0)?, access(1)?);
-        // A view behind the conv can have the tile in other dims.
         let sizes = module.shape(op.results[0]);
         let (channels, positions) = (sizes[0] * sizes[1], sizes[2..].iter().product::<i64>());
-        let strides = layout_of(&reshaped(&module[out].typ, sizes)?).strides;
-        let dims: Vec<Dim> = sizes.iter().copied().zip(strides).collect();
-        let place = self.place(out)?;
-        let into = Access::new(self.tile(&place)?, place.offset, &dims, sizes, positions, 1)?;
+        let into = self.access(out, sizes, positions, 1)?;
         let window = Window {
             taps: match module.taps(id)? {
                 Some(taps) => taps,
@@ -458,17 +454,18 @@ impl Kernel<'_> {
         let columns = shape.columns_of(elements);
         let rows = elements / columns;
         let own = body.given.iter();
-        let mut own = own.filter(|(value, _)| self.unviewed(*value) == result);
-        let out = own.next().map(|own| own.1);
-        if own.next().is_some() {
-            return fail("a value that rides and goes to two tiles");
-        }
+        let own = own.filter(|(value, _)| self.unviewed(*value) == result);
+        // It goes straight to a tile that alone takes all of it. Else each gets a copy (`give`).
+        let out = match own.collect::<Vec<_>>()[..] {
+            [&(value, out)] => {
+                let taken: i64 = self.module.shape(value).iter().product();
+                (taken == elements).then_some(out)
+            }
+            _ => None,
+        };
         let into = match out {
             Some(out) => {
                 let sizes = self.module.shape(out);
-                if sizes.iter().product::<i64>() != elements {
-                    return fail("a part of what rides goes to a tile");
-                }
                 self.access(out, sizes, columns, 1)?
             }
             None => lies_in(rows, columns, &dense(&sizes), &sizes, 0, columns)?,
@@ -557,6 +554,49 @@ impl Kernel<'_> {
         Ok((from, offset, dims))
     }
 
+    /// Copies what the tiles of the dispatch take of a value, a part of it or all, out of the
+    /// one that holds a slice of it. Gives whether any does.
+    fn give(
+        &mut self,
+        value: ValueId,
+        tile: &Tile,
+        slice: &Slice,
+        body: &Body<'_>,
+        shape: &Shape,
+        engine: Option<&'static str>,
+    ) -> Result<bool> {
+        let whole: i64 = self.module.shape(value).iter().product();
+        let row = shape.columns_of(whole);
+        let mut is_written = false;
+        for &(given, out) in &body.given {
+            let (from, offset, dims) = self.moved(given)?;
+            if from != value {
+                continue;
+            }
+            let sizes = self.module.shape(out);
+            let columns = shape.columns_of(sizes.iter().product());
+            let from = lies_in(whole / row, row, &dims, sizes, offset, columns)?;
+            let mut both = [self.access(out, sizes, columns, 1)?, from];
+            split_alike(&mut both)?;
+            let [into, from] = both;
+            let Some(part) = from.columns_from(slice.first, slice.count)? else {
+                continue;
+            };
+            let Some((block, rows)) = from.rows_from(slice.block)? else {
+                continue;
+            };
+            let from = from.in_slice(tile, rows, slice.first, part)?;
+            let into = into.text(block, Some(part))?;
+            self.on_engine(engine, |own| {
+                let engine = own.engine_text();
+                own.line(format!("nisa.tensor_copy(dst={into}, src={from}{engine})"));
+                Ok(())
+            })?;
+            is_written = true;
+        }
+        Ok(is_written)
+    }
+
     /// Has the ops that ride run on a slice, or copies it. `held`: what the slice before has
     /// left between ops; an op can read a part from each of the two.
     #[allow(clippy::too_many_arguments)]
@@ -570,34 +610,8 @@ impl Kernel<'_> {
         shape: &Shape,
         held: &mut HashMap<ValueId, Held>,
     ) -> Result<()> {
-        let mut is_written = false;
         let leaving = body.leaves_by_scalar.then_some("scalar");
-        for &(value, out) in &body.given {
-            let (from, offset, dims) = self.moved(value)?;
-            if from != summed {
-                continue;
-            }
-            let sizes = self.module.shape(out);
-            let columns = shape.columns_of(sizes.iter().product());
-            let from = lies_in(shape.rows, shape.columns, &dims, sizes, offset, columns)?;
-            let mut both = [self.access(out, sizes, columns, 1)?, from];
-            split_alike(&mut both)?;
-            let [into, from] = both;
-            let Some(part) = from.columns_from(slice.first, slice.count)? else {
-                continue;
-            };
-            let Some((block, rows)) = from.rows_from(slice.block)? else {
-                continue;
-            };
-            let from = from.in_slice(&bank, rows, slice.first, part)?;
-            let into = into.text(block, Some(part))?;
-            self.on_engine(leaving, |own| {
-                let engine = own.engine_text();
-                own.line(format!("nisa.tensor_copy(dst={into}, src={from}{engine})"));
-                Ok(())
-            })?;
-            is_written = true;
-        }
+        let is_written = self.give(summed, &bank, slice, body, shape, leaving)?;
         let own = Held {
             block: slice.block,
             first: slice.first,
@@ -683,6 +697,14 @@ impl Kernel<'_> {
                 kernel.elementwise(&own.call, slice.block, part.1, &into, &given)
             })?;
             let (first, count) = part;
+            if let Some(tile) = &tile {
+                let slice = &Slice {
+                    first,
+                    count,
+                    ..*slice
+                };
+                self.give(result, tile, slice, body, shape, None)?;
+            }
             let own = Held {
                 block,
                 first,

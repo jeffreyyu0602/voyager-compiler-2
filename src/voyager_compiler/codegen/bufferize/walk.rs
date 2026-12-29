@@ -65,6 +65,9 @@ impl Places<'_> {
         let Some(place) = self.places.get(&value) else {
             return Ok(buffer_type(&self.module[value].typ, Space::Dram));
         };
+        if place.blocks.is_some() {
+            return Ok(buffer_type(&self.module[value].typ, Space::Dram));
+        }
         let whole = self.typed(place.of)?;
         let part = match &place.part {
             Some((dim, _)) => views::part(&whole, *dim, place.shape[*dim]),
@@ -130,11 +133,12 @@ impl Places<'_> {
         for &result in &operation.results {
             if !is_empty {
                 let room = self.room(result);
-                // A cat leaves the pieces that lie in it already.
+                // A cat leaves the pieces that lie in it already, and so do rows their blocks.
+                let is_kept_by = [ops::CAT, ops::SCATTER_BLOCKS].contains(&operation.target);
                 let keeps = |v: ValueId| {
                     let around = |v: &ValueId| self.places.get(v).map(|place| place.of);
                     let mut around = std::iter::successors(around(&v), around);
-                    operation.target == ops::CAT && around.any(|of| of == result)
+                    is_kept_by && around.any(|of| of == result)
                 };
                 let is_lost = |v: ValueId| !keeps(self.held_by(v)) && !self.lines_up(op, v, result);
                 let mut reads = reads.iter();

@@ -18,6 +18,7 @@ from voyager_compiler.codegen.bufferize.rounded_once import (
 from voyager_compiler.codegen.fusion.handover import (
     FUSED,
     constant_contents,
+    fuse_until_written,
     hold_joined_weights,
     materialize_constants,
     search_threads,
@@ -67,30 +68,36 @@ def compile_graph(model, config, inputs, output_dir, options):
     scopes = {name: scope for name, (scope, *_) in keys.items()}
     backend = _native.TrainiumBackend(config)
     replay = None if options.replay is None else json.dumps(options.replay)
-    asked = Record(
-        priced=options.benchmark_fusion,
-        exact=options.exact_fusion,
-        latency_weight=options.latency_weight,
-        threads=search_threads(),
-        contents=constant_contents(model),
-        scopes=scopes,
-        replay=replay,
-    )
     earlier = [graph.meta[FUSED] for graph, _ in options.planned]
-    with timed("fusion"):
-        fused = backend.fuse(module, dtypes, get_dtype_width, asked, earlier)
-    for warning in fused.warnings:
-        logger.warning("%s: %s", options.name, warning)
-    hold_joined_weights(model, fused, options.planned)
-    write_kernels(fused, directory, options)
 
-    (directory / "fused.txt").write_text(str(fused.module))
-    with timed("emit"):
-        nests, nest_dtypes, boundaries, places = backend.bufferize(
-            fused, get_dtype_width
+    def fuse(unwritable):
+        asked = Record(
+            priced=options.benchmark_fusion,
+            exact=options.exact_fusion,
+            latency_weight=options.latency_weight,
+            threads=search_threads(),
+            contents=constant_contents(model),
+            scopes=scopes,
+            replay=replay,
+            unwritable=unwritable,
         )
-        (directory / "bufferized.txt").write_text(str(nests))
-        program = backend.write(nests, nest_dtypes, _layers(fused, scopes))
+        with timed("fusion"):
+            return backend.fuse(module, dtypes, get_dtype_width, asked, earlier)
+
+    def write(fused):
+        hold_joined_weights(model, fused, options.planned)
+        write_kernels(fused, directory, options)
+        (directory / "fused.txt").write_text(str(fused.module))
+        with timed("emit"):
+            bufferized = backend.bufferize(fused, get_dtype_width)
+            nests, nest_dtypes, *_ = bufferized
+            (directory / "bufferized.txt").write_text(str(nests))
+            layers = _layers(fused, scopes)
+            return bufferized, backend.write(nests, nest_dtypes, layers)
+
+    fused, written = fuse_until_written(fuse, write, options.name)
+    (nests, nest_dtypes, boundaries, places), program = written
+    with timed("emit"):
         manifest = _write_program(program, fused, config, directory)
         values = _values(
             program, manifest, model, inputs, config.record_references
