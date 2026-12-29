@@ -48,6 +48,7 @@ __all__ = [
     "STATE_LAYOUTS",
     "ShapeProp",
     "buffers_written_by",
+    "chooses_cache_format",
     "constant_value",
     "fake_like",
     "fetch_attr",
@@ -385,6 +386,14 @@ def share_state(models) -> None:
         model.meta[FULL_PRECISION_STATE] = {
             target for target, tensor in state.items() if attending[tensor] > 1
         }
+
+
+def chooses_cache_format(model) -> bool:
+    """Whether ``model`` attends a cache that another program of its set only
+    writes (``share_state``), so that this one has to follow it."""
+    chosen = model.meta[SHARED_STATE_BUFFERS] - model.meta[FULL_PRECISION_STATE]
+    attended = _read_behind_write(model.graph).intersection(kv_caches(model))
+    return not attended.isdisjoint(chosen)
 
 
 def state_buffers(model) -> set:

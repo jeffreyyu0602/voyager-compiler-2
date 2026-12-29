@@ -74,6 +74,7 @@ from voyager_compiler.shape_prop import (
     OWNER,
     STATE_BUFFERS,
     STATE_LAYOUTS,
+    chooses_cache_format,
     fetch_attr,
     share_state,
     written_buffers,
@@ -838,7 +839,8 @@ class Program(nn.Module):
         cache formats the stages before it stored the buffers it writes in
         (``cache_formats``), so the first stage to transform a shared state
         sets its format, and an op reading a constant in another form asks
-        for it through a view.  Over all the stages at once, a value read
+        for it through a view.  A stage that attends a cache goes ahead of
+        one that only writes it.  Over all the stages at once, a value read
         by slices stepping along its last dim is then computed in the order
         that makes them contiguous, its producers' weights and the state
         buffers it reaches reordered with it (``reorder_stepped_reads``),
@@ -884,6 +886,10 @@ class Program(nn.Module):
         for name in names:
             stage = self.stages[name]
             self._examples[name] = (stage.args, stage.kwargs or {})
+        followers_last = sorted(
+            names, key=lambda name: not chooses_cache_format(self.graphs[name])
+        )
+        for name in followers_last:
             self._transform_graph(
                 name, self.graphs[name], *self._examples[name]
             )

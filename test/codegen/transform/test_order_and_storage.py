@@ -345,10 +345,14 @@ class AttendsCaches(torch.nn.Module):
         self.register_buffer("values", torch.zeros(shape, dtype=BF16))
         self.linear = linear(WIDTH, WIDTH)
 
-    def forward(self, x, at):
+    def write(self, x, at):
         y = heads(self.linear(x), HEADS)
         self.keys.index_copy_(2, at, y)
         self.values.index_copy_(2, at, y * 2)
+        return y
+
+    def forward(self, x, at):
+        y = self.write(x, at)
         seen = torch.arange(3 * ROWS) <= at[:, None]
         return F.scaled_dot_product_attention(y, self.keys, self.values, seen)
 
@@ -384,6 +388,37 @@ def test_a_token_attends_the_open_block_of_its_cache(tmp_path, at):
         cache[:, :, :closed] = bf16(1, HEADS, closed, WIDTH // HEADS)
     inputs = bf16(1, 1, WIDTH), torch.tensor([at])
     compile_model(model, inputs, tmp_path, "MXINT8")
+
+
+class ReadsPrompt(AttendsCaches):
+    """Writes the tokens of a prompt into the caches, but attends them as they
+    are."""
+
+    def forward(self, x):
+        y = self.write(x, torch.arange(x.shape[1]))
+        return F.scaled_dot_product_attention(y, y, y * 2, is_causal=True)
+
+
+def test_a_prompt_fills_the_cache_that_a_later_stage_quantizes(tmp_path):
+    """The stage that attends a cache chooses its form, here whole blocks and
+    the open one. The prompt's stage stands ahead of it and writes both."""
+    prefill, decode = ReadsPrompt(), AttendsCaches()
+    # One set of weights and caches.
+    prefill.__dict__.update(decode.__dict__)
+    tokens = ROWS + 6
+    stages = {
+        "prefill": Stage(prefill.to(BF16).eval(), (bf16(1, tokens, WIDTH),)),
+        "decode": Stage(
+            decode.to(BF16).eval(), (bf16(1, 1, WIDTH), torch.tensor([tokens]))
+        ),
+    }
+    config = accelerator("MXINT8")
+    quantizer = quantizer_for("MXINT8", config)
+    own = Program(decode, quantizer, stages, config=config)
+    with torch.no_grad():
+        own.convert()
+        transform_and_compare(own, keep_fp32=False)
+    compile_program(own, {stage: tmp_path / stage for stage in stages})
 
 
 class QueriesAttend(torch.nn.Module):
