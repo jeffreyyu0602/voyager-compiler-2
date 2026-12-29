@@ -7,6 +7,7 @@ embedding. They are computed in the order that keeps such elements side by side
 
 import re
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -370,6 +371,19 @@ def test_a_cache_that_two_stages_attend_stays_in_bf16(tmp_path):
         transform_and_compare(own, keep_fp32=False)
     compile_program(own, {stage: tmp_path / stage for stage in stages})
     assert own.state()["keys"].dtype == own.state()["values"].dtype == BF16
+
+
+@pytest.mark.parametrize("at", [0, ROWS + 6])
+def test_a_token_attends_the_open_block_of_its_cache(tmp_path, at):
+    """The newest tokens are kept apart in bf16 until they fill a block, which
+    is quantized then. An attention of one query has little work, but is not
+    written out as products of the whole blocks alone."""
+    model = AttendsCaches()
+    closed = at // ROWS * ROWS
+    for cache in (model.keys, model.values):
+        cache[:, :, :closed] = bf16(1, HEADS, closed, WIDTH // HEADS)
+    inputs = bf16(1, 1, WIDTH), torch.tensor([at])
+    compile_model(model, inputs, tmp_path, "MXINT8")
 
 
 class QueriesAttend(torch.nn.Module):

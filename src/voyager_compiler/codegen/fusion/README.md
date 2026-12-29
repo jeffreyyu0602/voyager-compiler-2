@@ -73,10 +73,10 @@ Example: `silu(x @ w) * u`, `x [1, 256, 512]`, `w [512, 1024]`, `u [1, 256, 1024
   Example: the cosines of a grid's rotary angles.
 - **0.6 An attention with too little work for the array** (`Backend.takes_attention`) is written out as products and
   sums: `(q * k).sum`, softmax, `(p * v).sum`. The array needs a step for each set of keys, however few its queries and
-  keys are; the vector unit takes many sets in a tile. Example on Voyager: 100,096 sets of 25 keys, one query each,
-  take 100,096 steps of the array. One query for each of 4 heads over the 1,024 keys of a decode stays an attention.
-  Voyager compares the time of the products with that of the CPU for one step; Trainium asks its planner for the price
-  of both forms.
+  keys are; the vector unit takes many sets in a tile. Example on Voyager: 100,096 sets of 25 keys, one query each, take
+  100,096 steps of the array. One query for each of 4 heads over the 1,024 keys of a decode stays an attention, as does
+  one with a causal mask, codebooks or a cache whose newest tokens are kept apart. Voyager compares the time of the
+  products with that of the CPU for one step; Trainium asks its planner for the price of both forms.
 
 ## 1. Take
 

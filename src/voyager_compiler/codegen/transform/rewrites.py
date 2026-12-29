@@ -2145,10 +2145,11 @@ def write_out_small_attentions(model: GraphModule, takes_attention) -> None:
         if node.target not in (_SDPA, _SDPA_MX) or takes_attention(node):
             continue
         is_causal = get_arg_value(node, 5, "is_causal", False)
-        if is_causal or any(map(node.kwargs.get, _MX_ONLY)):
+        has_open_block = get_arg_value(node, 7, "key_residual") is not None
+        if is_causal or has_open_block or any(map(node.kwargs.get, _CODEBOOKS)):
             logger.warning(
                 f"{node} is too small for the array and stays there: its "
-                f"causal mask or codebooks are not written out"
+                f"causal mask, codebooks or open block are not written out"
             )
             continue
         logger.info(f"Writing {node} out as products")
@@ -2159,8 +2160,7 @@ def write_out_small_attentions(model: GraphModule, takes_attention) -> None:
     model.recompile()
 
 
-# What only an attention of codes has: a codebook, or a split cache.
-_MX_ONLY = ("input_code", "weight_code", "key_residual", "value_residual")
+_CODEBOOKS = ("input_code", "weight_code")
 
 
 def _products_of_attention(model: GraphModule, node: Node) -> Node:
