@@ -253,7 +253,6 @@ impl Matrix {
         let (columns, rows) = (all(COLUMNS, tile), all(ROWS, tile));
         let [window_rows, window_columns] = matrix_op.window.map_or([1; 2], |window| window.size);
         let stride = matrix_op.window.map_or(1, |window| window.stride[0]);
-        let reach = |outputs: i64, size: i64| (outputs - 1) * stride + size;
         let taps = window_rows * window_columns;
         // The window of a block whose weights fill more than their buffer steps row by
         // row around it.
@@ -279,14 +278,15 @@ impl Matrix {
         let sizes = [columns, rows, features, depth].map(divisors);
         for &x in &sizes[0] {
             for &y in sizes[1].iter().filter(|&y| x * y <= hardware.accum_rows) {
-                let reached = reach(x, window_columns) * reach(y, held_rows);
+                let kept =
+                    buffered_rows(x, window_columns, stride) * buffered_rows(y, held_rows, stride);
                 for &c in sizes[2]
                     .iter()
                     .filter(|&c| x * y * c <= hardware.accum_rows)
                 {
                     for &k in &sizes[3] {
                         let weights = window_columns * held_rows * inputs * k * c;
-                        if reached * k > hardware.input_rows || weights > hardware.weight_rows {
+                        if kept * k > hardware.input_rows || weights > hardware.weight_rows {
                             continue;
                         }
                         let scales = c * ceil(k * inputs, self.scale_block);
@@ -361,6 +361,18 @@ fn array_takes(dtype: &str, hardware: &Hardware) -> bool {
 pub fn is_float(module: &Module, value: ValueId) -> bool {
     let dtype = module[value].typ.dtype();
     dtype.is_some_and(|dtype| FLOATS.contains(&&*dtype.0))
+}
+
+/// How many rows, or columns, of its images the array's input buffer keeps for so many
+/// outputs of a block: the stride for each of them, and what the window reaches past the
+/// last one, so `stride - 1` more than the windows read. Under a window of one it keeps
+/// only those that are read. RTL: `matrix_unit/InputController.h`, `loop_bounds`.
+#[pyfunction]
+pub fn buffered_rows(outputs: i64, window: i64, stride: i64) -> i64 {
+    match window {
+        1 => outputs,
+        _ => outputs * stride + window - 1,
+    }
 }
 
 /// Whether the array runs a window: not one with gaps, with two strides, or of one row or

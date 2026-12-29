@@ -14,6 +14,7 @@ import math
 import torch
 from torch.fx import Graph, GraphModule
 
+from voyager_compiler import _native
 from voyager_compiler.codegen import (
     insert_pad,
     pad_input_node,
@@ -81,8 +82,8 @@ def _has_block(node, shape, least, config):
     inputs = config.input_buffer_size or math.inf
     sums = config.accum_buffer_size or math.inf
     for block in itertools.product(*(_divisors(shape[dim]) for dim in dims)):
-        reached = map(lambda n, k, s: (n - 1) * s + k, block, window, stride)
-        if math.prod(reached) > inputs:
+        kept = map(_native.buffered_rows, block, window, stride)
+        if math.prod(kept) > inputs:
             continue
         outputs = (math.prod(block) * part for part in _divisors(features))
         if any(least <= count <= sums for count in outputs):

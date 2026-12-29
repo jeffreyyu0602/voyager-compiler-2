@@ -198,6 +198,18 @@ def test_an_image_without_a_block_gets_a_row(tmp_path):
     assert columns[1] * rows[1] >= 32
 
 
+def test_a_strided_conv_fits_the_pixels_that_the_array_keeps(tmp_path):
+    """The input buffer keeps the stride for each output, and what the window
+    reaches past it. For 16 x 4 outputs of windows of 4, 4 apart, those are
+    67 x 19 pixels, too many, not the 64 x 16 that the windows read."""
+    images = bf16(1, 64, 64, 64)
+    model = torch.nn.Conv2d(64, 64, 4, 4)
+    run = compile_model(model, (images,), tmp_path, "BF16")
+    ((columns, rows, _, _),) = loops_of_the_array(run)
+    kept = (columns[1] * 4 + 3) * (rows[1] * 4 + 3)
+    assert kept <= accelerator("BF16").input_buffer_size
+
+
 def test_a_conv_behind_a_padded_one_reads_zeros(tmp_path):
     """An image of one row gets a second one, which is cut off again behind the
     first conv: it is no zero there, as the window still reaches the image. And

@@ -80,12 +80,13 @@ Example: `x [1, 50, 960] -> linear, 768 features -> dequantize -> [:, :, :720]`.
   size, on the matrix-vector unit the reduction in whole `matrix_vector_lanes`. A tile of several rows has at most
   65,535 features. Batch dims step one by one, outside. A GEMM's tile of one row does not run on the array, but with a
   sparse part.
-- **Blocks.** The array works on blocks of a tile that fit its input buffer (rows and columns reached x reduction),
+- **Blocks.** The array works on blocks of a tile that fit its input buffer (rows and columns kept x reduction),
   weight buffer (window x `R` x reduction x features) and accumulation buffer (rows x columns x features), with the
-  reduction in `R`s and the features in `C`s. Every divisor is tried. Loops inside a block, from the inside: columns,
-  rows, window, features, reduction; around it: reduction, columns, rows, features. If a conv's window is larger than
-  the weight buffer, its rows step outside the block. RTL: `matrix_unit/InputController.h`,
-  `matrix_unit/WeightController.h`.
+  reduction in `R`s and the features in `C`s. The input buffer keeps the stride for each output and what the window
+  reaches past it, `stride - 1` more than the windows read: 8 outputs of a window of 4 with a stride of 4 take 8 x 4 + 3
+  = 35 rows, not 32. Every divisor is tried. Loops inside a block, from the inside: columns, rows, window, features,
+  reduction; around it: reduction, columns, rows, features. If a conv's window is larger than the weight buffer, its rows
+  step outside the block. RTL: `matrix_unit/InputController.h`, `matrix_unit/WeightController.h`.
 - **A row is not summed twice in a short time.** The array reads a sum without waiting until the last one into this row is
   written. So where a tile takes more than one step (window x reduction above 1), at least `accumulation_distance` outputs
   lie between two sums into a row: rows x columns x features of a block, or rows x columns under a window, whose loops

@@ -283,6 +283,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_row_is_not_summed_again_before_its_sum_is_written` | edge case | the array would read the old sum when the vector unit is slow, and lose a part of the reduction (voyager 1) |
 | `a_gemm_of_few_rows_gets_rows_of_zeros` | edge case | one with fewer outputs than the array needs between two sums; its input can have other readers, and the model can slice its rows (voyager 1) |
 | `an_image_without_a_block_gets_a_row` | edge case | a 3x3 conv on 31 x 31 pixels, whose only block is too large for the buffers (voyager 1) |
+| `a_strided_conv_fits_the_pixels_that_the_array_keeps` | edge case | the buffer needs `stride - 1` more rows and columns than the windows read; without them the array writes past it (voyager 1) |
 | `a_conv_behind_a_padded_one_reads_zeros` | edge case | rows that are cut off again are zeros behind a GEMM, not behind a window (voyager 1) |
 | `rows_of_zeros_hold_the_bias_of_their_gemm` | edge case | no pad of the model may take them for its zeros (voyager 1) |
 | `an_attention_of_few_queries_gets_rows_of_zeros` | edge case | its two GEMMs need as many; the queries are padded and the result sliced back |
