@@ -123,6 +123,10 @@ runs, with correct numbers, on the unmodified hardware's simulation (SystemC for
 function, RTL for cycles). Whether to model a hardware effect in the runtime
 model or the estimator is the user's call.
 
+**A hardware bug is never worked around in the compiler.** A bug found in the
+RTL or the toolchain goes to the user with the options, and the compiler keeps
+writing what is right.
+
 ## Coding style
 
 - Use descriptive names for functions and modules. Prefer retry_count over rc;
