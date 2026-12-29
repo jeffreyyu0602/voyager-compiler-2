@@ -31,7 +31,7 @@ use crate::codegen::ir::numbers::{given_at_end, split, steps, Number, Numbers};
 use crate::codegen::ir::ops::{self, is_written};
 use crate::codegen::ir::views::{is_view, layout_of};
 use crate::codegen::memory::{is_left_out, Addresses, Shared, Widths};
-use crate::codegen::plan::{Block, Price};
+use crate::codegen::plan::{Block, Price, Stretch};
 use indexmap::IndexMap;
 use pyo3::prelude::*;
 use recording::Recording;
@@ -127,7 +127,7 @@ pub fn count(
     metadata: &Metadata,
     widths: &Widths,
     hw: &Hardware,
-    [read, given]: [&[Option<i64>]; 2],
+    [read, given]: [&[Option<Stretch>]; 2],
 ) -> Result<(i64, i64)> {
     // The numbers of the program are simplified later, which costs it nothing.
     let module = order(module)?;
@@ -170,7 +170,7 @@ struct Walk<'a> {
     /// repeat. The reports cannot show that.
     folds_all: bool,
     /// How many elements lie together of a buffer that is a part of a tensor.
-    runs: HashMap<ValueId, i64>,
+    runs: HashMap<ValueId, Stretch>,
     /// Those the reports have for a dispatch so far.
     names: HashSet<String>,
     prices: HashMap<OpId, Price>,

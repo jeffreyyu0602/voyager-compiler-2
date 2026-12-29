@@ -174,9 +174,19 @@ impl Join {
             pieces.push(Arg::Value(piece));
         }
         let mut whole = pieces[0].values()[0];
+        let mut shape = self.typ.shape().to_vec();
+        shape[self.dim] = windows.iter().map(|window| window.length).sum();
+        if let Some(turn) = self.turn {
+            shape[self.dim] *= self.typ.shape()[self.dim] / turn;
+        }
         if pieces.len() > 1 {
             let args = vec![Arg::List(pieces), Arg::Int(self.dim as i64)];
-            whole = create(ops::CAT, args, Some(own_shape))?;
+            whole = create(ops::CAT, args, Some(shape.clone()))?;
+        }
+        if shape != own_shape {
+            // A constant of another shape can have the same contents, as zeros do.
+            let args = vec![Arg::Value(whole), ints(&own_shape)];
+            whole = create(ops::RESHAPE, args, Some(own_shape))?;
         }
         program.replace_all_uses_with(old, whole)?;
         program.erase_node(op)?;

@@ -4,6 +4,7 @@
 //! The program is not changed. A group says no more than which ops are in one
 //! kernel, so any set of them can be asked about.
 use super::earlier::Earlier;
+use super::stack::are_stored_as_one;
 use super::writes::{clones_to_make, crossed, read_by};
 use super::Refusal;
 use crate::codegen::backend::Backend;
@@ -11,7 +12,8 @@ use crate::codegen::bufferize::parts::shown;
 use crate::codegen::ir::interpret::Dtypes;
 use crate::codegen::ir::module::{Arg, IdMap, IdSet, Module, OpId, RegionId, Space, Type, ValueId};
 use crate::codegen::ir::ops;
-use crate::codegen::ir::views::{layout_of, type_of, Move};
+use crate::codegen::ir::views::{layout_of, part, reshaped, type_of, Move};
+use crate::codegen::plan::Stretch;
 use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -77,6 +79,8 @@ struct Region {
     windows: IdSet<OpId>,
     /// By matrix op that reads outliers, the quantize that packs them.
     outliers: IdMap<OpId, OpId>,
+    /// `Backend::block`.
+    block: i64,
 }
 
 /// The operands of a linear that hold its features, which a stack joins.
@@ -139,6 +143,7 @@ impl<'a> Groups<'a> {
             windows,
             id: region,
             places: ops.iter().enumerate().map(|(at, &op)| (op, at)).collect(),
+            block: backend.block(),
             crossed: crossed(program, ops, &moves),
             together,
             equal,
@@ -374,33 +379,104 @@ impl<'a> Groups<'a> {
         values.filter(|&value| self.is_stored(value)).collect()
     }
 
-    /// How many elements of a value that a kernel stores lie together in its place: that of a
-    /// piece of a cat that the CPU makes is in the cat, which can be a piece itself. None if
-    /// all do.
-    pub fn longest_run(&self, value: ValueId) -> Option<i64> {
-        let mut readers = self.readers(value).iter();
-        let cat = readers.find(|&&op| self.program[op].target == ops::CAT && self.is_hosted(op))?;
-        let cat = &self.program[*cat];
-        let pieces: Vec<ValueId> = cat.arg("tensors").ok()?;
-        let dtype = |value: ValueId| self.program[value].typ.dtype();
-        if pieces.iter().any(|&piece| dtype(piece) != dtype(pieces[0])) {
+    /// The cat of the CPU in whose memory a value lies that a kernel or another such cat
+    /// makes, and which piece of it that is: the first cat that takes all of the value, in one
+    /// dtype with its other pieces, and there each view of the value is one of the memory
+    /// too. The loop nests put it there (`bufferize::places`).
+    ///
+    /// None for the result of a linear that its kernel stores as one with others' (2.4).
+    pub fn cat_of(&self, value: ValueId) -> Option<(OpId, usize)> {
+        let readers = self.readers(value).iter().copied();
+        let is_cat = |&op: &OpId| self.program[op].target == ops::CAT && self.is_hosted(op);
+        let mut cats = readers.filter(is_cat).peekable();
+        if cats.peek().is_some() && self.is_stored_with_others(value) {
             return None;
         }
-        let mut pieces = pieces.into_iter();
-        let piece = pieces.find(|&piece| self.ahead_of_views(piece) == value)?;
-        let shape = self.program[piece].typ.shape();
+        cats.find_map(|op| {
+            let pieces: Vec<ValueId> = self.program[op].arg("tensors").ok()?;
+            let dtype = |value: ValueId| self.program[value].typ.dtype();
+            if pieces.iter().any(|&one| dtype(one) != dtype(pieces[0])) {
+                return None;
+            }
+            let is_it = |&piece: &ValueId| self.ahead_of_views(piece) == value;
+            let nth = pieces.iter().position(is_it)?;
+            let whole = self.alone(self.program[op].results[0]);
+            let there = self.part_of(op, nth, &whole)?;
+            self.fits(value, pieces[nth], &there).then_some((op, nth))
+        })
+    }
+    /// Whether a value is the result of a linear that its kernel stores as one with others'.
+    fn is_stored_with_others(&self, value: ValueId) -> bool {
+        let is_matrix = |op: &OpId| self.program[*op].target.is_matrix();
+        let maker = self.program.maker(value).filter(is_matrix);
+        let Some(kernel) = maker.and_then(|op| self.makes(op)) else {
+            return false;
+        };
+        let body = self.group(kernel);
+        let linears: Vec<OpId> = body.iter().copied().filter(is_matrix).collect();
+        let is_given = |&op: &OpId| self.is_stored(self.program[op].results[0]);
+        linears.iter().all(is_given)
+            && are_stored_as_one(self.program, body, &linears, self.region.block)
+    }
+    /// Whether a value can lie where its view `piece` lies as `there`: in its own shape, or
+    /// if all that reads it goes through this view, in that one.
+    fn fits(&self, value: ValueId, piece: ValueId, there: &Type) -> bool {
+        match reshaped(there, self.program[value].typ.shape()) {
+            Ok(there) => self.is_seen_in(value, &there),
+            Err(_) => self.is_read_as(value, piece) && self.is_seen_in(piece, there),
+        }
+    }
+    /// The type of a piece of a cat that lies as `whole`.
+    fn part_of(&self, cat: OpId, nth: usize, whole: &Type) -> Option<Type> {
+        let cat = &self.program[cat];
+        let pieces: Vec<ValueId> = cat.arg("tensors").ok()?;
+        let shape = self.program[pieces[nth]].typ.shape();
         let dim: i64 = cat.arg("dim").ok()?;
         let dim = dim.rem_euclid(shape.len() as i64) as usize;
-        let run: i64 = shape[dim..].iter().product();
-        let own = (run < shape.iter().product()).then_some(run);
-        own.into_iter()
-            .chain(self.longest_run(cat.results[0]))
-            .min()
+        Some(part(whole, dim, shape[dim]))
+    }
+    /// Whether each view of a value that lies as `there` is a view of this memory.
+    fn is_seen_in(&self, value: ValueId, there: &Type) -> bool {
+        let mut views = self.program[value].users.iter().copied();
+        let sees = |op: OpId| {
+            let result = self.program[op].results[0];
+            let seen = type_of(&self.program[op], there, &self.program[result].typ);
+            matches!(seen, Ok(Some(seen)) if self.is_seen_in(result, &seen))
+        };
+        let is_view = |op: OpId| self.program[op].results.len() == 1 && self.is_in_place(op);
+        views.all(|op| !is_view(op) || sees(op))
+    }
+    /// Whether all that reads a value are views that end in `view`.
+    fn is_read_as(&self, value: ValueId, view: ValueId) -> bool {
+        self.program[value].users.iter().all(|&op| {
+            let seen = self.program[op].results.first();
+            let is_end = |&seen: &ValueId| seen == view || self.is_read_as(seen, view);
+            self.is_view(op) && seen.is_some_and(is_end)
+        })
     }
 
-    /// How many elements of a value that a kernel reads lie together in DRAM: a slice is read
-    /// where the whole value lies. None if all do.
-    pub fn input_run(&self, value: ValueId) -> Option<i64> {
+    /// How a value that a kernel stores lies in its place: that of a piece of a cat that the
+    /// CPU makes is in the cat, which can be a piece itself. None if it lies in one piece.
+    pub fn longest_run(&self, value: ValueId) -> Option<Stretch> {
+        let (op, nth) = self.cat_of(value)?;
+        let cat = &self.program[op];
+        let pieces: Vec<ValueId> = cat.arg("tensors").ok()?;
+        let shape = self.program[pieces[nth]].typ.shape();
+        let dim: i64 = cat.arg("dim").ok()?;
+        let dim = dim.rem_euclid(shape.len() as i64) as usize;
+        let whole = cat.results[0];
+        let behind = |shape: &[i64]| shape[dim..].iter().product();
+        let own = Stretch {
+            length: behind(shape),
+            pitch: behind(self.program[whole].typ.shape()),
+        };
+        let own = (own.length < shape.iter().product()).then_some(own);
+        Stretch::nested(own, self.longest_run(whole))
+    }
+
+    /// How a value that a kernel reads lies in DRAM: a slice is read where the whole value
+    /// lies. None if it lies in one piece.
+    pub fn input_run(&self, value: ValueId) -> Option<Stretch> {
         let mut made = self.ahead_of_views(value);
         while let Some(op) = self.program.maker(made).filter(|&op| self.is_in_place(op)) {
             made = self.ahead_of_views(self.program[op].all_input_values()[0]);
@@ -413,15 +489,14 @@ impl<'a> Groups<'a> {
         let dims = typ.shape().iter().copied().zip(layout_of(&typ).strides);
         let mut dims: Vec<(i64, i64)> = dims.filter(|&(size, _)| size != 1).collect();
         dims.sort_by_key(|&(_, stride)| stride);
-        let mut run = 1;
-        for (size, stride) in dims {
-            if stride != run {
-                break;
-            }
-            run *= size;
-        }
-        let own = (run < typ.shape().iter().product()).then_some(run);
-        own.into_iter().chain(in_cat).min()
+        let mut length = 1;
+        let mut dims = dims.into_iter();
+        let own = dims.find_map(|(size, pitch)| {
+            let own = (pitch != length).then_some(Stretch { length, pitch });
+            length *= size;
+            own
+        });
+        Stretch::nested(own, in_cat)
     }
     /// Whether what an op gives is read where its operand lies: that of a view, or of a slice
     /// that no kernel stores.
@@ -429,18 +504,22 @@ impl<'a> Groups<'a> {
         let is_shown = matches!(shown(self.program, &self.program[op]), Ok(Some(_)));
         self.is_view(op) || (is_shown && self.makes(op).is_none())
     }
-    /// The type of a value as it lies in DRAM.
-    fn in_dram(&self, value: ValueId) -> Type {
-        let typ = &self.program[value].typ;
-        let Type::Tensor { shape, dtype } = typ.clone() else {
-            return typ.clone();
+    /// The type of a value in a buffer of its own.
+    fn alone(&self, value: ValueId) -> Type {
+        let typ = self.program[value].typ.clone();
+        let Type::Tensor { shape, dtype } = typ else {
+            return typ;
         };
-        let whole = Type::Memref {
+        Type::Memref {
             shape,
             dtype,
             space: Space::Dram,
             layout: None,
-        };
+        }
+    }
+    /// The type of a value as it lies in DRAM.
+    fn in_dram(&self, value: ValueId) -> Type {
+        let (typ, whole) = (&self.program[value].typ, self.alone(value));
         let Some(op) = self.program.maker(value) else {
             return whole;
         };

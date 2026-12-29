@@ -11,7 +11,7 @@ use crate::codegen::ir::module::{Contents, Error, IdMap, IdSet, Module, OpId, Va
 use crate::codegen::ir::ops;
 use crate::codegen::ir::views::Move;
 use crate::codegen::memory::Widths;
-use crate::codegen::plan::{gcd, Dtype};
+use crate::codegen::plan::{gcd, Dtype, Stretch};
 use std::collections::HashSet;
 
 pub struct Kernel<'a> {
@@ -43,11 +43,11 @@ pub struct Kernel<'a> {
     /// The axes of each dim of the loop: of the matrix op's, or each axis on its own.
     pub shape: Vec<Vec<usize>>,
     pub matrix_op: Option<MatrixOp>,
-    /// By result, how many of its elements lie together where it is stored, if it is a piece
-    /// of a tensor that another op makes.
-    pub longest_runs: Vec<Option<i64>>,
+    /// By result, how it lies where it is stored, if it is a piece of a tensor that another
+    /// op makes.
+    pub longest_runs: Vec<Option<Stretch>>,
     /// The same of its inputs.
-    pub input_runs: Vec<Option<i64>>,
+    pub input_runs: Vec<Option<Stretch>>,
 }
 
 /// The matrix op of a kernel.

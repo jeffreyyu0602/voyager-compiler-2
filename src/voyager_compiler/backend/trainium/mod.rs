@@ -111,8 +111,14 @@ impl TrainiumBackend {
         let module = &fused.module.get().0;
         let widths = Widths::ask(module, width)?;
         let (nests, hardware) = (fused.nests(), &self.hardware);
-        let (nested, metadata) =
-            nests::bufferize(module, &fused.dtypes, &widths, &nests, hardware)?;
+        let (nested, metadata) = nests::bufferize(
+            module,
+            &fused.dtypes,
+            &widths,
+            &nests,
+            &fused.pieces,
+            hardware,
+        )?;
         let boundaries = boundaries(module, &fused.origins, &metadata.stands);
         let places = metadata.stands.into_values().collect();
         Ok((PyIr(nested), metadata.dtypes, boundaries, places))

@@ -7,7 +7,7 @@
 use super::kernel::{block_seen_as, sizes};
 use super::parts::{given_by, place_of, reads_of, replaced, shown, Replaced};
 use super::walk::{loads_of, stores_of};
-use super::{Dtypes, Kernel, Kernels, Lowering};
+use super::{Dtypes, Kernel, Kernels, Lowering, Pieces};
 use crate::codegen::ir::module::{
     Arg, Module, OpId, Operation, RegionId, Result, Source, Type, ValueId,
 };
@@ -38,6 +38,7 @@ pub struct Places<'a> {
     pub(super) module: &'a Module,
     dtypes: &'a Dtypes,
     pub(super) kernels: &'a Kernels,
+    pieces: &'a Pieces,
     lowering: &'a dyn Lowering,
     /// The loads and stores of the kernels, by what they load or store.
     copies: HashMap<ValueId, Vec<(&'a Buffer, &'a DmaCopy)>>,
@@ -65,6 +66,7 @@ impl<'a> Places<'a> {
         module: &'a Module,
         dtypes: &'a Dtypes,
         kernels: &'a Kernels,
+        pieces: &'a Pieces,
         lowering: &'a dyn Lowering,
         function: RegionId,
     ) -> Result<Self> {
@@ -72,6 +74,7 @@ impl<'a> Places<'a> {
             module,
             dtypes,
             kernels,
+            pieces,
             lowering,
             copies: copies_of(module, kernels),
             function,
@@ -262,7 +265,7 @@ impl Places<'_> {
         self.put(result, Place::new(of, None, shape));
     }
 
-    /// Has the pieces of a cat that kernels or other cats make lie in it.
+    /// Has the pieces of a cat lie in it that fusion has decided to.
     fn join(&mut self, op: OpId) -> Result<()> {
         let operation = &self.module[op];
         let whole = operation.results[0];
@@ -270,11 +273,12 @@ impl Places<'_> {
         let dim = place_of(operation.arg("dim")?, self.shape(whole).len());
         let alike = self.is_uniform(op)?;
         let mut start = 0;
-        for piece in pieces {
+        for (nth, piece) in pieces.into_iter().enumerate() {
             let shape = self.shape(piece).to_vec();
             let part = Some((dim, Arg::Int(start)));
             start += shape[dim];
-            if let Some(made) = self.movable(piece)?.filter(|_| alike) {
+            let is_told = alike && self.pieces.contains(&(op, nth));
+            if let Some(made) = self.movable(piece)?.filter(|_| is_told) {
                 let place = Place::new(whole, part, shape);
                 if !self.put(made, place.clone()) && self.can_store_as(made, piece) {
                     self.regrouped.insert(made);

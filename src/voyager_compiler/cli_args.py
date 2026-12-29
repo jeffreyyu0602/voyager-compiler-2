@@ -358,6 +358,14 @@ def add_compile_args(parser=None):
         help="Use a double-buffered accumulation buffer (matrix tiling).",
     )
     parser.add_argument(
+        "--accumulation_distance",
+        type=int,
+        help="Outputs of the array between two sums into one row of the "
+        "accumulation buffer, which it reads without waiting for the last "
+        "write. Default: 32 for a build with block scales, else 16; at "
+        "0.9 ns the hardware needs 19 and 8.",
+    )
+    parser.add_argument(
         "--dram_size",
         type=float,
         default=DEFAULT_DRAM_SIZE_GB,

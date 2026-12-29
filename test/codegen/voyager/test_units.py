@@ -1,6 +1,8 @@
 """What the matrix unit and the stages of the vector unit can do
 (``backend/voyager/planner/README.md``, sections 1 and 2)."""
 
+import json
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -15,6 +17,7 @@ from helpers import (
     BF16,
     SMALL_SCRATCHPAD_BYTES,
     Layer,
+    Linears,
     accelerator,
     bf16,
     compile_model,
@@ -123,6 +126,162 @@ def test_a_row_keeps_its_maximum_through_a_hidden_block(tmp_path, name):
     assert run.kernels[-1]["grid"][-1] > 1
 
 
+# The blocks of the array
+
+
+def loops_of_the_array(run):
+    """Of each kernel with a matrix op, by loop of the array (columns, rows,
+    features, reduction) its steps inside a block, inside a tile, and of the
+    tiles."""
+    (program,) = json.loads((run.folder / "decisions.json").read_text())[
+        "programs"
+    ]
+    tilings = [kernel["tiling"] for kernel in program["kernels"]]
+    return [
+        tiling["loop_blockings"][2:6]
+        for tiling in tilings
+        if tiling["kind"] == "matrix"
+    ]
+
+
+@pytest.mark.parametrize(
+    "scheme, fetched, distance",
+    [("MXNF4", None, 32), ("FP8", ("bfloat16", "fp8_e4m3"), 16)],
+    ids=["block_scales", "no_scales"],
+)
+def test_a_row_is_not_summed_again_before_its_sum_is_written(
+    tmp_path, scheme, fetched, distance
+):
+    """The array gets so many outputs between two sums into one row, fewer on
+    a build whose vector unit fetches no block scales. Smaller blocks are
+    faster."""
+    model = Layer(linear(128, 1024), lambda layer, x: F.silu(layer(x)))
+    config = accelerator(scheme, vector_input_dtypes=fetched)
+    run = compile_model(model, (bf16(4, 128),), tmp_path, scheme, config)
+    ((columns, rows, features, reduction),) = loops_of_the_array(run)
+    assert reduction[2] > 1
+    assert columns[1] * rows[1] * features[1] >= distance
+
+
+@pytest.mark.parametrize("scheme", ["BF16", "MXINT8"])
+def test_a_gemm_of_few_rows_gets_rows_of_zeros(tmp_path, scheme):
+    """Else it has too few outputs for that. Two linears share an input of 2
+    rows, which MXINT8 quantizes once, and the model slices features of one
+    result and rows of the other."""
+
+    class TwoLinears(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wide, self.narrow = linear(256, 128), linear(256, 60)
+
+        def forward(self, x):
+            wide = self.wide(x)
+            return F.silu(wide), wide[:, :32], F.silu(self.narrow(x)[1:])
+
+    run = compile_model(TwoLinears(), (bf16(2, 256),), tmp_path, scheme)
+    for columns, rows, features, reduction in loops_of_the_array(run):
+        assert reduction[2] > 1
+        assert columns[1] * rows[1] * features[1] >= 32
+
+
+def test_an_image_without_a_block_gets_a_row(tmp_path):
+    """Of 31 x 31 pixels a block would have 31, too few between two sums, or
+    all, too many for the input buffer."""
+    images = bf16(1, 64, 31, 31)
+    run = compile_model(conv(64, 64, 3), (images,), tmp_path, "BF16")
+    ((columns, rows, _, _),) = loops_of_the_array(run)
+    assert columns[1] * rows[1] >= 32
+
+
+def test_a_conv_behind_a_padded_one_reads_zeros(tmp_path):
+    """An image of one row gets a second one, which is cut off again behind the
+    first conv: it is no zero there, as the window still reaches the image. And
+    the second conv pads its own row, not that one."""
+    first, second = conv(6, 64, 3), conv(64, 32, 3)
+    first.bias = second.bias = None
+    model = torch.nn.Sequential(first, second)
+    run = compile_model(model, (bf16(1, 6, 1, 16),), tmp_path, "BF16")
+    blocks = loops_of_the_array(run)
+    assert len(blocks) == 2
+    for columns, rows, _, _ in blocks:
+        assert columns[1] * rows[1] >= 32
+
+
+def test_rows_of_zeros_hold_the_bias_of_their_gemm(tmp_path):
+    """So a pad of the model, of 14 rows behind the 2 of the GEMM, does not take
+    them for its own zeros."""
+    model = Layer(
+        linear(256, 128, bias=True),
+        lambda layer, x: F.pad(layer(x), (0, 0, 0, 14)).sum(0),
+    )
+    compile_model(model, (bf16(2, 256),), tmp_path, "BF16")
+
+
+@pytest.mark.parametrize(
+    "scheme, array, head",
+    [("BF16", 64, 128), ("MXINT8", 16, 128), ("BF16", 64, 48)],
+)
+def test_an_attention_of_few_queries_gets_rows_of_zeros(
+    tmp_path, scheme, array, head
+):
+    """The context sums over the keys, for a head of 128 features or of less
+    than the array has. The array holds the keys as it does for many
+    queries."""
+    attend = F.scaled_dot_product_attention
+    query, keys = bf16(1, 4, 2, head), bf16(1, 4, 2304, head)
+    mask = bf16(1, 1, 2, 2304)
+    run = compile_model(attend, (query, keys, keys, mask), tmp_path, scheme)
+    (tiles,) = [k["tile_sizes"] for k in run.kernels if "q" in k["tile_sizes"]]
+    keys, features = tiles["v"]
+    assert keys > features
+    assert tiles["q"][0] * features // array >= 32
+
+
+def test_an_attention_of_one_query_gets_no_rows(tmp_path):
+    """The array does not compute a GEMM of one row in BF16."""
+    operands = bf16(1, 4, 1, 128), bf16(1, 4, 2304, 128), bf16(1, 4, 2304, 128)
+    attend = F.scaled_dot_product_attention
+    (kernel,) = compile_model(attend, operands, tmp_path, "BF16").kernels
+    assert kernel["tile_sizes"]["q"][0] == 1
+
+
+def test_a_causal_attention_of_few_tokens_is_computed_row_by_row(tmp_path):
+    """Rows of zeros would be more than it has keys. The unit that takes a
+    single row reads the block scales of that row."""
+
+    def attend(query, key, value):
+        return F.scaled_dot_product_attention(query, key, value, is_causal=True)
+
+    operands = tuple(bf16(1, 1, 16, 128) for _ in range(3))
+    run = compile_model(attend, operands, tmp_path, "MXINT8")
+    (tiles,) = [k["tile_sizes"] for k in run.kernels if "q" in k["tile_sizes"]]
+    assert tiles["q"] == [16, 128]
+
+
+@pytest.mark.parametrize("rows, features", [(32, 256), (3, 64)])
+def test_a_gemm_reads_a_sparse_input_without_outliers(tmp_path, rows, features):
+    """Calibration sees none behind the first linear, so their share says
+    nothing of the size of a block. That of 3 rows has room for one."""
+
+    def body(linears, x):
+        return linears[1](F.silu(linears[0](x) / 64)[:rows])
+
+    model = Linears(body, [(256, 256), (256, features)])
+    compile_model(model, (bf16(rows + 1, 256),), tmp_path, "OUTLIERS")
+
+
+def test_an_attention_computes_whole_vectors(tmp_path):
+    """Its passes on one value a query, for 5 queries, and on heads of 48."""
+    attend = F.scaled_dot_product_attention
+    operands = bf16(1, 2, 5, 48), bf16(1, 2, 512, 48), bf16(1, 2, 512, 48)
+    run = compile_model(attend, operands, tmp_path, "FP8")
+    (kernel,) = run.kernels
+    tiles = kernel["tile_sizes"]
+    assert (tiles["l"], tiles["out"]) == ([64, 1], [5, 64])
+    # Two columns: the maximum so far, and a block's beside it.
+    assert tiles["m"] == [2 * 64, 1]
+
+
 # The stages of the vector unit
 
 
@@ -140,6 +299,18 @@ def test_subtracting_a_dequantized_side_operand_is_one_stage(tmp_path):
         "vector: quantize_mx_default",
         "matrix+vector: layer dequantize sub",
     ]
+
+
+def test_a_square_root_is_stage_1(tmp_path):
+    """Of each element, so a step of Adam is one kernel. The add shares its
+    pass."""
+
+    def step(mean, square):
+        return mean / (square.sqrt() + 1e-3)
+
+    inputs = bf16(ROWS, WIDTH), positive(ROWS, WIDTH)
+    run = compile_model(step, inputs, tmp_path, "BF16")
+    assert run.passes() == ["vector: sqrt add", "vector: div"]
 
 
 def test_an_activation_takes_stages_0_to_2(tmp_path):
@@ -224,6 +395,49 @@ def test_rows_too_far_apart_for_a_stride_are_padded(tmp_path):
     assert "[64, 272], bf16, scratchpad" in run.nest
 
 
+def test_one_value_is_spread_over_whole_vectors(tmp_path):
+    """Each row of a gate has a value of its own, so the rows are padded."""
+
+    def gate(x, factors):
+        return x * factors
+
+    inputs = positive(1024, 96), positive(1024, 1)
+    run = compile_model(gate, inputs, tmp_path, "BF16")
+    (line,) = run.lines("aten.mul.Tensor", run.nest)
+    assert "x128xbf16" in line
+
+
+def test_a_group_norm_has_a_value_for_each_channel(tmp_path):
+    """One for each of its 32 groups would be a row of 10 channels between
+    convs, whose maps lie channels last, and so could not join the second
+    conv."""
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.widen, self.narrow = conv(64, 320, 1), conv(320, 64, 1)
+            self.norm = torch.nn.GroupNorm(32, 320)
+
+        def forward(self, x):
+            return self.narrow(F.silu(self.norm(self.widen(x))))
+
+    run = compile_model(Block(), (bf16(2, 64, 64, 64),), tmp_path, "BF16")
+    normalize = ["sub_tensor", "mul_tensor_1", "mul_tensor_2", "add_tensor_1"]
+    assert run.ops[-1] == [*normalize, "silu", "narrow_1"]
+
+
+def test_a_conv_is_stored_in_one_layout_for_its_group_norm(tmp_path):
+    """Mean, variance and map each read all of it, too large to merge: a
+    permute that one of them could not load would store it twice."""
+    groups, channels, side = 8, 256, 288
+    norm = torch.nn.GroupNorm(groups, channels)
+    block = torch.nn.Sequential(conv(64, channels, 1), norm, torch.nn.ReLU())
+    run = compile_model(block, (bf16(1, 64, side, side),), tmp_path, "BF16")
+    assert len(run.kernels) == 4
+    stored = channels * side**2 * 2 / 1e6
+    assert run.kernels[0]["dram_mb"] < 1.5 * stored
+
+
 def test_a_load_repeats_the_batch_of_a_gemm(tmp_path):
     """Each row of the product has the one element."""
 
@@ -257,8 +471,8 @@ def test_a_load_takes_a_pad_with_the_convs_fill(tmp_path):
 
 
 def test_a_patch_conv_is_a_gemm(tmp_path):
-    """vit's, under ``--conv2d_im2col``. The reshape and the add of the
-    positions ride it."""
+    """vit's, under ``--conv2d_im2col``. The reshape rides it. Its 16 rows are
+    padded to 32, so the positions are added behind the slice of them."""
 
     class PatchEmbedding(torch.nn.Module):
         def __init__(self):
@@ -280,7 +494,8 @@ def test_a_patch_conv_is_a_gemm(tmp_path):
     assert_pattern(run, merged=TAIL)
     assert run.passes("add") == [
         "vector: quantize_mx_default",
-        "matrix+vector: conv_1 add",
+        "matrix: conv_1",
+        "vector: add",
     ]
 
 

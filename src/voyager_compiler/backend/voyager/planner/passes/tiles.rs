@@ -240,8 +240,7 @@ impl Walk<'_> {
     }
 
     /// Notes the rows that no fetch gives an elementwise op end to end: parts of
-    /// longer ones, or short ones that are repeated. One element fills a row of any
-    /// width (README, Hardware assumptions).
+    /// longer ones, and short ones that are repeated or that one element is spread along.
     pub(super) fn note_rows(&mut self, step: &Step) -> Result<(), Refusal> {
         let op = &self.kernel.module[step.op];
         if op.target.is_pool() {
@@ -262,12 +261,8 @@ impl Walk<'_> {
             }
             match groups.first() {
                 Some(&(false, width)) => {
-                    // Rows that lie apart and fill no vector: each element gets its own.
-                    let rows = self
-                        .rows(operand, true)?
-                        .filter(|rows| rows.pitch.is_some());
-                    let is_short = |rows: &Rows| rows.length * width % self.hardware.lanes != 0;
-                    if rows.as_ref().is_some_and(is_short) {
+                    let has_several = groups.len() > 1;
+                    if has_several && width % self.hardware.lanes != 0 {
                         self.note_short(&self.computed(step).clone(), width);
                     }
                 }

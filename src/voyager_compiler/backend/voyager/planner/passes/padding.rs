@@ -2,7 +2,7 @@
 //! they go on behind the end of rows that fill none. A copy moves the elements of a value
 //! alone, so nothing takes over what is made of the others.
 use super::tiles::Rows;
-use crate::backend::voyager::hardware::{ceil, lcm};
+use crate::backend::voyager::hardware::ceil;
 use crate::backend::voyager::planner::units;
 use crate::codegen::ir::module::Module;
 use crate::codegen::ir::ops;
@@ -89,45 +89,29 @@ fn is_pointwise(module: &Module, op: &PassOp) -> bool {
     }
 }
 
-/// Has a pass over so many elements end to end go on to the end of a vector.
-///
-/// It sees them as rows as long as what it spreads one element along, or as one row, and
-/// as many rows more as end on a vector.
+/// Has a pass over so many elements end to end, one long row, go on to the end of a vector.
 fn pad_run(plan: &mut Plan, pass: &mut Pass, own: i64, lanes: i64) -> Result<(), Refusal> {
-    let mut width = None;
-    for nth in 0..pass.reads.len() {
-        let count = elements(&sizes_of(plan, pass, Operand::Read(nth as u8)));
-        if count == 1 {
+    for read in &pass.reads {
+        let Held::Tile(buffer, part) = read.held else {
             continue;
-        }
-        if let Held::Tile(buffer, part) = pass.reads[nth].held {
-            let rows = Rows::of(&plan.buffers[buffer].tile, part, lanes)?;
-            if rows.pitch.is_some() {
-                return Err(Refusal::unbuilt(
-                    "rows that lie apart where they are read alone",
-                ));
-            }
-        }
-        if count == own {
-            continue;
-        }
-        if own % count != 0 || width.is_some_and(|width| width != own / count) {
-            return Err(Refusal::unbuilt("a short run of rows of several lengths"));
-        }
-        width = Some(own / count);
-    }
-    let whole = lcm(lanes, width.unwrap_or(1));
-    let padded = ceil(own, whole) * whole;
-    let longer = |sizes: &[i64]| -> Result<Option<Dims>, Refusal> {
-        let row = match (elements(sizes), width) {
-            (1, _) => return Ok(None),
-            (count, None) if count == own => vec![padded],
-            (count, Some(width)) if count == own => vec![padded / width, width],
-            (count, Some(width)) if count == own / width => vec![padded / width, 1],
-            _ => return Err(Refusal::unbuilt("a short run that is regrouped")),
         };
-        let ones = repeat_n(1, sizes.len().saturating_sub(row.len()));
-        Few::collect(ones.chain(row)).map(Some)
+        let rows = Rows::of(&plan.buffers[buffer].tile, part, lanes)?;
+        if elements(&sizes_in(plan, buffer, part.as_ref())) > 1 && rows.pitch.is_some() {
+            return Err(Refusal::unbuilt(
+                "rows that lie apart where they are read alone",
+            ));
+        }
+    }
+    let padded = ceil(own, lanes) * lanes;
+    let longer = |sizes: &[i64]| -> Result<Option<Dims>, Refusal> {
+        match elements(sizes) {
+            1 => Ok(None),
+            count if count == own => {
+                let ones = repeat_n(1, sizes.len() - 1);
+                Few::collect(ones.chain([padded])).map(Some)
+            }
+            _ => Err(Refusal::unbuilt("a short run that is regrouped")),
+        }
     };
     for op in &mut pass.ops {
         if let Some(sizes) = longer(&op.sizes)? {

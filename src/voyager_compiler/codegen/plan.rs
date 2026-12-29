@@ -432,8 +432,8 @@ pub struct DmaCopy {
     pub is_staged: bool,
     /// How far apart in DRAM the elements of each dim of the tile it moves lie.
     pub strides: Dims,
-    /// Of a store of a piece of a larger tensor, how many elements lie together there.
-    pub longest_run: Option<i64>,
+    /// Of a piece of a larger tensor, how it lies there.
+    pub longest_run: Option<Stretch>,
     /// The steps the kernel's values ask for. `Plan::load_steps` and
     /// `store_steps` add those the loops ask for.
     pub on: Steps,
@@ -445,6 +445,10 @@ impl DmaCopy {
     }
     /// A block of these sizes of the tile, or of the part of its buffer that it fills.
     pub fn block(&self, buffer: &Buffer, part: Option<&Window>, sizes: &[i64]) -> Block {
+        if sizes.contains(&0) {
+            // Nothing but padding.
+            return Block::new([(0, [1, 1])], None);
+        }
         let several = |sizes: &[i64]| -> Vec<usize> {
             let dims = 0..sizes.len();
             dims.filter(|&dim| sizes[dim] != 1).collect()
@@ -458,13 +462,20 @@ impl DmaCopy {
         // A padded piece can have one element of a dim that the part has several of.
         let has_its_dims =
             sizes.len() == filled.len() && sizes.iter().zip(filled).all(|(own, all)| own <= all);
-        let (own, dims) = (several(sizes), several(filled));
-        // The last step can have fewer elements.
-        let is_within = |(&own, &dim): (&usize, &usize)| sizes[own] <= filled[dim];
+        // The tile keeps the room of the padding and of what the last step leaves out.
+        let tile = self.landed(buffer).iter().map(|dim| dim.size);
+        let tile: Vec<i64> = tile.collect();
+        let room = if tile.len() == sizes.len() {
+            &tile[..]
+        } else {
+            sizes
+        };
+        let (own, dims) = (several(room), several(filled));
+        let is_within = |(&own, &dim): (&usize, &usize)| room[own] <= filled[dim];
         let is_alike = own.len() == dims.len() && own.iter().zip(&dims).all(is_within);
         let apart = |dim: usize| behind(&held, dim) * part.map_or(1, |part| part.step[dim]);
         let on_chip = |nth: usize| {
-            let inside = behind(sizes, own[nth]);
+            let inside = behind(room, own[nth]);
             if is_all || filled.len() != held.len() {
                 return inside;
             }
@@ -488,6 +499,32 @@ impl DmaCopy {
     /// The tile as the copy itself moves it.
     pub fn landed<'a>(&'a self, buffer: &'a Buffer) -> &'a Tile {
         self.moves.landed.as_ref().unwrap_or(self.tile(buffer))
+    }
+}
+
+/// How a piece of a larger tensor lies in it: so many of its elements next to each other,
+/// and the first of the next ones so far behind the first of these.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stretch {
+    pub length: i64,
+    pub pitch: i64,
+}
+
+impl Stretch {
+    /// How far apart two elements of the piece lie that are so far apart in its own order.
+    pub fn apart(&self, own: i64) -> i64 {
+        own / self.length * self.pitch + own % self.length
+    }
+    /// How a piece lies that lies as `own` in a tensor, which lies as `around` in a larger one.
+    pub fn nested(own: Option<Self>, around: Option<Self>) -> Option<Self> {
+        let (Some(own), Some(around)) = (own, around) else {
+            return own.or(around);
+        };
+        if around.length < own.length {
+            return Some(around);
+        }
+        let pitch = around.apart(own.pitch);
+        Some(Self { pitch, ..own })
     }
 }
 
@@ -520,11 +557,14 @@ const IN_DRAM: usize = 0;
 const ON_CHIP: usize = 1;
 
 impl Block {
-    pub fn new(dims: impl IntoIterator<Item = (i64, [i64; 2])>, longest_run: Option<i64>) -> Self {
+    /// `piece`: how the tensor lies in a larger one, in whose own order the dims are given.
+    pub fn new(dims: impl IntoIterator<Item = (i64, [i64; 2])>, piece: Option<Stretch>) -> Self {
         let dims = dims.into_iter().filter(|&(size, _)| size != 1);
+        let in_place = |own| piece.map_or(own, |piece| piece.apart(own));
+        let dims = dims.map(|(size, [in_dram, on_chip])| (size, [in_place(in_dram), on_chip]));
         Self {
             dims: dims.collect(),
-            longest_run,
+            longest_run: piece.map(|piece| piece.length),
         }
     }
     pub fn elements(&self) -> i64 {
@@ -532,9 +572,7 @@ impl Block {
     }
     pub fn cut(&self) -> Cut {
         let first = |side: usize| self.dims.iter().position(|(_, apart)| apart[side] == 1);
-        // Of a piece whose elements all lie apart none does.
-        let in_dram = first(IN_DRAM).filter(|_| self.longest_run != Some(1));
-        let on_chip = first(ON_CHIP);
+        let (in_dram, on_chip) = (first(IN_DRAM), first(ON_CHIP));
         let length = match in_dram {
             Some(_) => self.end_to_end(IN_DRAM),
             None => 1,
@@ -885,6 +923,8 @@ impl Table {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sparse {
     pub rows_per_block: i64,
+    /// The elements of each row that a block has.
+    pub columns_per_block: i64,
     /// The entries one block has room for.
     pub entries_per_block: i64,
     pub blocks_per_tile: i64,

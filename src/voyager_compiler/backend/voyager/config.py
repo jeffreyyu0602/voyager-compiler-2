@@ -16,6 +16,7 @@ from voyager_compiler.ops import is_conv2d
 from .decompositions import DECOMPOSITIONS, rewrite_for_vector_unit
 from .emit import compile_graph
 from .layout import write_unit_ops
+from .padding import pad_small_matmuls
 from .single_ops import MATRIX_VECTOR_UNIT, unit_of
 
 # Input channels of an image network's first conv, and the windows under which
@@ -49,6 +50,7 @@ def _reduction_width(op, config):
 
 
 def _transform(model, config):
+    pad_small_matmuls(model, config)
     write_unit_ops(model, config)
     rewrite_for_vector_unit(model, config)
 

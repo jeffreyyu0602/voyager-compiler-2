@@ -16,7 +16,7 @@ use attention::Attention;
 use function::Writer;
 pub use kernel::{sizes, At, Nest};
 use places::Places;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub mod attention;
 pub mod cleanup;
@@ -68,6 +68,8 @@ pub struct Run {
 
 /// How each kernel of a module runs.
 pub type Kernels = HashMap<OpId, Kernel>;
+/// The pieces that lie in the memory of their cat: the cat, and which piece of it.
+pub type Pieces = HashSet<(OpId, usize)>;
 
 #[derive(Clone, Debug)]
 pub enum Kernel {
@@ -197,6 +199,7 @@ pub fn bufferize(
     module: &Module,
     dtypes: &Dtypes,
     kernels: &Kernels,
+    pieces: &Pieces,
     lowering: &dyn Lowering,
 ) -> Result<(Module, Metadata)> {
     let function = module[module[module.body].operations[0]].regions[0];
@@ -205,7 +208,7 @@ pub fn bufferize(
         held: dtypes,
         kernels,
         lowering,
-        places: Places::decide(module, dtypes, kernels, lowering, function)?,
+        places: Places::decide(module, dtypes, kernels, pieces, lowering, function)?,
         to: Module::default(),
         metadata: Metadata::default(),
         stands: HashMap::new(),

@@ -33,16 +33,13 @@ pub fn stack(trial: &Trial, block: i64) -> std::result::Result<Option<Trial>, Re
         return Ok(None);
     }
     let parts = parts_of(module, &matrix_ops);
-    let width = parts[0].features.end;
-    let equal = parts.iter().all(|part| part.features.len() == width);
-    let by_turns = parts.len() > 1 && equal && width as i64 % block == 0;
     let stacker = Stacker {
         trial,
         body,
         matrix_ops: &matrix_ops,
     };
     let whole = matrix_ops.iter().map(|&op| Part::whole(module, op));
-    let stacked = match by_turns && meet(module, body, &parts) {
+    let stacked = match come_by_turns(module, body, &parts, block) {
         true => stacker.write(&parts, Some(block))?,
         false if matrix_ops.len() == 1 => None,
         false => stacker.write(&whole.collect::<Vec<_>>(), None)?,
@@ -52,6 +49,25 @@ pub fn stack(trial: &Trial, block: i64) -> std::result::Result<Option<Trial>, Re
         return Err(Refusal::new(Check::StoredWeight, detail));
     }
     Ok(stacked)
+}
+
+/// Whether the results of several linears of one kernel, each of which it stores, are
+/// stored as one: the features of one linear behind those of the other.
+///
+/// * `body`: the ops of the kernel, first to last.
+pub fn are_stored_as_one(module: &Module, body: &[OpId], linears: &[OpId], block: i64) -> bool {
+    let parts: Vec<Part> = linears.iter().map(|&op| Part::whole(module, op)).collect();
+    linears.len() > 1
+        && linears.iter().all(|&op| is_alike(module, linears[0], op))
+        && !come_by_turns(module, body, &parts, block)
+}
+
+/// Whether the features of the parts come by turns (2.5).
+fn come_by_turns(module: &Module, body: &[OpId], parts: &[Part], block: i64) -> bool {
+    let width = parts[0].features.end;
+    let equal = parts.iter().all(|part| part.features.len() == width);
+    let is_even = parts.len() > 1 && equal && width as i64 % block == 0;
+    is_even && meet(module, body, parts)
 }
 
 /// What a linear gives, or a slice of it.

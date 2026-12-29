@@ -83,7 +83,9 @@ A move computes nothing. A load or a store does it while it copies, so it should
 - **1.14 A move that several readers want** is stored once by the kernel that computes the value, if that is cheaper.
   This is tried first, and also inside a merge.
 - **1.15 If only slices of a value are read,** only they are stored, if that is cheaper; if it is stored whole, they are
-  read in it.
+  read in it. So are the results of stacked linears (2.4) that are all stored: none of them lies in a cat.
+- **1.16 A value lies in a cat of the CPU,** where its kernel stores it: in the first one that takes all of it and whose
+  pieces have one dtype, if each view of the value is one window there. Its price and the loop nests take the same cat.
 
 ## 2. Fuse
 
@@ -137,7 +139,8 @@ A move computes nothing. A load or a store does it while it copies, so it should
 - **2.18 An option must beat its kernels apart** (5.1), the host's copies included. A kernel beside them counts too if
   it then stores something else: a move that the option gives back, or a value in another place.
 - **2.19 A merge that is refused or loses** is tried again with moves given back to the host: each chain, those that
-  both kernels read, or all.
+  both kernels read, or all. Chains that read parts of one value alike count as one chain. Example: a kernel that
+  reads 32 chunks of `x` gives back all of these slices or none, not each of them alone.
 - **2.13 A move that both kernels read** goes inside; if that is refused, it stays outside.
 - **2.20 After every change** the kernels around it are offered moves again.
 
@@ -186,8 +189,8 @@ better for `[1024, 4, 4]`.
 | What does the host take for this op? | `host_cost(op)` | 5.2 |
 | In which block do weights interleave? | a constant | 2.5 |
 
-- **4.1 The options:** a given tiling or cut; how many elements lie together in DRAM, for a part of a larger tensor;
-  what a cycle is worth (5.1); and the share of outliers that calibration saw.
+- **4.1 The options:** a given tiling or cut; for a part of a larger tensor, how many elements lie together in DRAM and
+  how far on the next ones start; what a cycle is worth (5.1); and the share of outliers that calibration saw.
 - **4.4 A case that is not built** is not merged, and its reason is recorded ([reports.md](reports.md)). It never crashes.
 
 ## 5. Price

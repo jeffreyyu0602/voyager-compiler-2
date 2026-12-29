@@ -10,7 +10,7 @@ use super::instructions::{self, Pair, Work};
 use super::planner::{free_banks, own_tiles, padded_row};
 use crate::codegen::bufferize::dispatch::{dispatch, dtype, held, note, width};
 use crate::codegen::bufferize::{
-    self, sizes, Allocation, At, Dtypes, Kernel, Kernels, Lowering, Metadata, Nest,
+    self, sizes, Allocation, At, Dtypes, Kernel, Kernels, Lowering, Metadata, Nest, Pieces,
 };
 use crate::codegen::ir::module::{
     fail, Arg, Dtype, Error, Module, OpId, Result, Space, Type, ValueId,
@@ -97,6 +97,7 @@ pub fn bufferize(
     dtypes: &Dtypes,
     widths: &Widths,
     kernels: &Kernels,
+    pieces: &Pieces,
     hardware: &Hardware,
 ) -> Result<(Module, Metadata)> {
     let mut core = Core::default();
@@ -125,7 +126,7 @@ pub fn bufferize(
             Kernel::Attention(_) => return fail("an attention of another backend"),
         }
     }
-    bufferize::bufferize(module, dtypes, &kernels, &core)
+    bufferize::bufferize(module, dtypes, &kernels, pieces, &core)
 }
 
 /// The plan as the program has it, and what each of its passes comes to.

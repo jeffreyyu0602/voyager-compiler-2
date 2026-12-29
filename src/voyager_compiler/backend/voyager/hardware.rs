@@ -48,11 +48,13 @@ pub const CPU_ADDRESS_CYCLES: i64 = 25;
 pub const MVM_BUFFERED_BLOCKS: i64 = 3;
 // SpMMUnit.h weight_scale_buffer has 32 rows.
 pub const SPMM_SCALE_ROWS: i64 = 32;
-// MatrixProcessor.h reads a partial sum in process_accumulation and writes it
-// in write_back, with no check that the last write landed. A result that waits
-// for the SpMM unit holds the writes up, so the reads of one sum stay this many
-// steps apart, more than the 12 cycles from a read to its write.
-pub const SPMM_SUM_STEPS: i64 = 16;
+// MatrixProcessor.h reads a partial sum in process_accumulation and writes it in
+// write_back, and nothing holds the next read of the row until then. So many outputs lie
+// between two sums into one row, which leaves a margin: at 0.9 ns, in the RTL simulation
+// of a slow vector unit, sums get lost with 7 and none with 8, or with 18 and 19 in a
+// build with block scales.
+const SUM_DISTANCE: i64 = 16;
+const SUM_DISTANCE_WITH_SCALES: i64 = 32;
 // SpMMUnit.h takes a cycle per outlier and one per row. A row with few of them
 // waits for the CSR and the gathered weights: 12.1 cycles on the SoC RTL of
 // Sphinx, 3,105 from tile to tile of 128 x 256 -> 128 with 1 % outliers.
@@ -200,6 +202,8 @@ pub struct Hardware {
     pub weight_rows: i64,
     #[pyo3(attribute("accum_buffer_size"), from_py_with = size)]
     pub accum_rows: i64,
+    #[pyo3(default)]
+    pub accumulation_distance: Option<i64>,
     #[pyo3(attribute("double_buffered_accum_buffer"))]
     pub double_buffered: bool,
     /// The units a build may leave out. Without the matrix-vector unit the array
@@ -282,6 +286,15 @@ impl Hardware {
     pub fn scale_dtype(&self) -> Option<&str> {
         let known = self.vector_inputs.iter().flatten().map(String::as_str);
         known.into_iter().find(|name| BLOCK_SCALES.contains(name))
+    }
+    /// The fewest outputs of the array between two sums into one row of the accumulation
+    /// buffer. A build that does not list what its vector unit reads can have block scales.
+    pub fn sum_distance(&self) -> i64 {
+        let has_scales = self.vector_inputs.is_none() || self.scale_dtype().is_some();
+        self.accumulation_distance.unwrap_or(match has_scales {
+            true => SUM_DISTANCE_WITH_SCALES,
+            false => SUM_DISTANCE,
+        })
     }
     pub fn vector_takes(&self, dtype: &str) -> bool {
         unit_takes(&self.vector_dtype, dtype)

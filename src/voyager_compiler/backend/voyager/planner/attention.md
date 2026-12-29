@@ -6,6 +6,8 @@ buffers (`backend/voyager/attention.rs`); the planner chooses the tile, the plan
 - **Tile:** rows x keys, in whole `R` and `C`. With a causal mask the rows of a tile lie in one head. Batch dims step
   one by one outside, then rows, then keys.
 - **Loads** permute, slice and pad query, key and value. Heads are padded to whole `R` and `C`.
+- **Passes** of the vector unit take whole vectors: one value for each of 5 rows is held as 64, and 5 rows of a head of
+  48 are computed as 5 of 64. The store takes the head's own.
 - **Grouped queries** count as more rows: 32 query heads on 8 key heads of 1,024 rows are 8 heads of 4,096.
 - **Dtypes.** Scores, running maximum and sum are kept in the accumulation dtype if that is a float; probabilities in
   the dtype their GEMM reads.

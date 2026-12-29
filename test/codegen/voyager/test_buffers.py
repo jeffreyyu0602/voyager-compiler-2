@@ -49,7 +49,10 @@ def test_a_tile_that_a_later_step_reads_keeps_its_place(tmp_path):
         y = x + x
         return torch.relu(x), y @ weight, y - y
 
-    config = accelerator(None, scratchpad_size=SMALL_SCRATCHPAD_BYTES)
+    # The array may cut the features of 4 rows.
+    config = accelerator(
+        None, scratchpad_size=SMALL_SCRATCHPAD_BYTES, accumulation_distance=4
+    )
     inputs = positive(4, 256), positive(256, 144)
     run = compile_model(f, inputs, tmp_path, config=config)
     assert run.ops == [["relu"], ["add", "matmul", "sub"]]

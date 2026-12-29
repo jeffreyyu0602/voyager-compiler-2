@@ -12,12 +12,12 @@ use crate::backend::voyager::hardware::{ceil, lcm, Hardware};
 use crate::codegen::bufferize::attention::{
     reads_dots, Attention, Gemm, Tile, Walk, CONTEXT, RESIDUAL_CONTEXT, RESIDUAL_SCORES, SCORES,
 };
-use crate::codegen::bufferize::{self, Dtypes, Kernel, Kernels, Run};
+use crate::codegen::bufferize::{self, Dtypes, Kernel, Kernels, Pieces, Run};
 use crate::codegen::ir::module::{Arg, Contents, Dtype, Module, OpId, Result, Type, ValueId};
 use crate::codegen::ir::ops::{self, Target};
 use crate::codegen::ir::views::Move;
 use crate::codegen::memory::Widths;
-use crate::codegen::plan::{Cost, Few, MatrixOpUnit, Moves, Pad, Part};
+use crate::codegen::plan::{Cost, Few, MatrixOpUnit, Moves, Pad, Part, Stretch};
 use crate::codegen::planning::kernel::invalid;
 use crate::codegen::planning::moves::{window, Taken};
 use crate::codegen::planning::planned::{Found, PlannedKernel};
@@ -41,7 +41,7 @@ struct Request<'a> {
     hardware: &'a Hardware,
     kernel: OpId,
     /// How many elements of an input and of a result lie together in DRAM (`Options`).
-    runs: [&'a [Option<i64>]; 2],
+    runs: [&'a [Option<Stretch>]; 2],
     /// Without a tile.
     whole: Attention,
     /// By which GEMM, its rows and its keys.
@@ -164,6 +164,7 @@ fn read(
         keys: 1,
         grid: vec![],
         head: 0,
+        lanes: hardware.lanes,
         tiles: vec![],
         gemms: vec![],
         scores: Dtype(scores),
@@ -685,7 +686,7 @@ impl Request<'_> {
             module: self.module,
             kernels: &kernels,
         };
-        let nest = bufferize::bufferize(self.module, self.dtypes, &kernels, &array);
+        let nest = bufferize::bufferize(self.module, self.dtypes, &kernels, &Pieces::new(), &array);
         let (nest, metadata) = nest.map_err(invalid)?;
         let counted = count(nest, &metadata, self.widths, self.hardware, self.runs);
         let (cycles, dram_bytes) = counted.map_err(invalid)?;

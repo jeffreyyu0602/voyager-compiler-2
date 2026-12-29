@@ -223,9 +223,9 @@ impl Step<'_> {
         };
         Ok(VectorPasses {
             scores: pass(scores)?,
-            column: pass(plan.rows)?,
-            maxima: pass(2 * plan.rows)?,
-            output: pass(plan.rows * self.walk.head()?)?,
+            column: pass(self.walk.row_values())?,
+            maxima: pass(2 * self.walk.row_values())?,
+            output: pass(plan.rows * plan.head)?,
             quantize,
             residual: pass(plan.rows * self.walk.residual_rows()?)?,
         })
@@ -356,7 +356,7 @@ impl Step<'_> {
         }
         let (walk, passes) = (self.walk, self.vector_passes()?);
         let plan = walk.plan;
-        let (scores, output) = (plan.rows * plan.keys, plan.rows * walk.head()?);
+        let (scores, output) = (plan.rows * plan.keys, plan.rows * plan.head);
         let residual = plan.rows * walk.residual_rows()?;
         let mut rows: BTreeMap<(i64, bool), Row> = BTreeMap::new();
         let mut add = |key, cycles, words, runs| {
@@ -368,9 +368,9 @@ impl Step<'_> {
                 row.words = words;
             }
         };
-        add((plan.rows, false), passes.column, 0, 0);
+        add((walk.row_values(), false), passes.column, 0, 0);
         // The fold of the maximum so far and a block's own.
-        add((2 * plan.rows, false), passes.maxima, 0, 0);
+        add((2 * walk.row_values(), false), passes.maxima, 0, 0);
         let streamed = self.streamed(scores)?;
         add((scores, false), passes.scores, 4 * streamed, 3 * steps);
         // The sweeps of one block add nothing to a running output.

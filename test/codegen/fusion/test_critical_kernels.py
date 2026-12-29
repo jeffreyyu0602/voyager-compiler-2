@@ -374,7 +374,7 @@ def test_conv_with_residual(tmp_path):
 
 def test_linear_with_norm_statistics(tmp_path):
     """The mean of Llama's norm over each row goes with the linear ahead of
-    it, not with the ops of the norm."""
+    it, and so does the rest of the norm, forward and backward."""
 
     class NormedLoss(torch.nn.Module):
         def __init__(self):
@@ -392,12 +392,16 @@ def test_linear_with_norm_statistics(tmp_path):
         op for op in ops_of_kind(run, "mean") if run.graph.nodes[op].shape
     ]
     assert_pattern(run, merged=None)
-    assert run.passes(mean)[-5:] == [
-        "matrix+vector: linear_default dequantize_default add",
-        "vector: pow_1 mean add_1",
-        "vector: mul_2",
-        "vector: mul_3 sum_1 mul_5",
-        "vector: mul_7",
+    first = run.passes(mean).index(
+        "matrix+vector: linear_default dequantize_default add"
+    )
+    assert run.passes(mean)[first + 1 : first + 7] == [
+        "vector: pow_1 mean add_1 sqrt_default",
+        "vector: reciprocal_default",
+        "vector: mul mul_1 mean_1",
+        "vector: mul_tensor_2 mul_tensor_3",
+        "vector: mul_2 mul_3 sum_1 mul_5 mul_6 div_1",
+        "vector: mul_2 mul_4",
     ]
 
 
@@ -463,9 +467,8 @@ def test_softmax_backward_ahead_of_a_gemm(tmp_path):
 
 
 def test_an_optimizers_update(tmp_path):
-    """AdamW's: one kernel makes both moments and loads the gradient once, the
-    other one the weight. Between them the CPU takes the root of the second
-    moment, which the vector unit computes behind a reduction only."""
+    """AdamW's: one kernel makes both moments and the weight and loads the
+    gradient, the moments and the weight once."""
     side = 256
     model = Linears(lambda linears, x: linears[0](x).mean(), [(side, side)])
     program = lower_training_step(model, (bf16(64, side),))
@@ -475,11 +478,10 @@ def test_an_optimizers_update(tmp_path):
         "vector: add_tensor",
         "vector: mul_3 mul_6",
         "vector: mul_2 fma",
-    ]
-    assert run.passes("div_1") == [
-        "vector: div_1 add_1",
+        "vector: sqrt_1 div_1",
+        "vector: add_1",
         "vector: div_tensor",
         "vector: mul_1 add_tensor_1",
     ]
-    loaded, stored = run.traffic["sub_tensor_fused"]
-    assert (loaded, stored) == (3 * 2 * side * side, 2 * 2 * side * side)
+    loaded, stored = run.traffic["mul_1_fused"]
+    assert (loaded, stored) == (4 * 2 * side * side, 3 * 2 * side * side)

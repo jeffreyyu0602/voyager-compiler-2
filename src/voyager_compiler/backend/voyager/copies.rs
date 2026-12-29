@@ -3,7 +3,7 @@ use crate::codegen::ir::module::{Arg, Module, OpId, Result, ValueId};
 use crate::codegen::ir::numbers::Numbers;
 use crate::codegen::ir::ops;
 use crate::codegen::ir::views::layout_of;
-use crate::codegen::plan::Block;
+use crate::codegen::plan::{Block, Stretch};
 
 /// The part of a buffer in DRAM that a copy moves, and the tile.
 pub fn sides(module: &Module, op: OpId) -> Result<(ValueId, ValueId)> {
@@ -53,8 +53,8 @@ fn padding(module: &Module, op: OpId) -> Result<Vec<&Arg>> {
 }
 
 /// The block that a copy moves, so many elements along each dim of the buffer in DRAM.
-/// `longest_run`: how many of the buffer lie together there, if not all do.
-pub fn block(module: &Module, op: OpId, sizes: &[i64], longest_run: Option<i64>) -> Result<Block> {
+/// `piece`: how the buffer lies in a larger tensor that its type does not tell of.
+pub fn block(module: &Module, op: OpId, sizes: &[i64], piece: Option<Stretch>) -> Result<Block> {
     let (outside, tile) = sides(module, op)?;
     let order: Option<Vec<i64>> = module[op].arg("permutation")?;
     let order = order.unwrap_or_else(|| (0..sizes.len() as i64).collect());
@@ -63,7 +63,7 @@ pub fn block(module: &Module, op: OpId, sizes: &[i64], longest_run: Option<i64>)
     let on_chip = layout_of(&module[tile].typ).strides;
     let dims = order.iter().zip(on_chip);
     let dims = dims.map(|(&dim, on_chip)| (sizes[dim], [in_dram[dim], on_chip]));
-    Ok(Block::new(dims, longest_run))
+    Ok(Block::new(dims, piece))
 }
 
 /// Elements of a buffer: `length` of them that lie next to each other, again

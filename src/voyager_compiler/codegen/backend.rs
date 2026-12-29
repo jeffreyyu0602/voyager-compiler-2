@@ -3,7 +3,7 @@ use crate::codegen::bufferize::Kernel;
 use crate::codegen::ir::interpret::Dtypes;
 use crate::codegen::ir::module::{Contents, Module, OpId, ValueId};
 use crate::codegen::ir::ops::Target;
-use crate::codegen::plan::Cost;
+use crate::codegen::plan::{Cost, Stretch};
 use crate::codegen::planning::refusal::Refusal;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -60,12 +60,12 @@ pub struct PlanOptions {
     pub tile: Option<Vec<i64>>,
     /// Of a kernel that packs or reads the outliers of a quantize.
     pub outliers: Option<Outliers>,
-    /// By result, how many of its elements lie together where it is stored, if it is a piece
-    /// of a tensor that another op makes.
-    pub longest_runs: Vec<Option<i64>>,
+    /// By result, how it lies where it is stored, if it is a piece of a tensor that another
+    /// op makes.
+    pub longest_runs: Vec<Option<Stretch>>,
     /// The same by input, in the order of the function's arguments, if it is a part of a tensor
     /// that is read in place.
-    pub input_runs: Vec<Option<i64>>,
+    pub input_runs: Vec<Option<Stretch>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -98,10 +98,8 @@ impl Planned {
             return None;
         };
         let sparse = nest.plan.sparse.as_ref()?;
-        let expected = sparse.fill * sparse.entries_per_block as f64;
-        let elements = (expected / sparse.outlier_rate).round() as i64;
-        let rows = sparse.rows_per_block;
-        Some((rows * sparse.blocks_per_tile, elements / rows))
+        let rows = sparse.rows_per_block * sparse.blocks_per_tile;
+        Some((rows, sparse.columns_per_block))
     }
 }
 

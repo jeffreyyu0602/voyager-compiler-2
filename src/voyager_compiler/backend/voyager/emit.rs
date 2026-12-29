@@ -732,7 +732,9 @@ fn compose(
     let (mut i, mut j) = (0, 0);
     let mut dims = Vec::new();
     while i < t.sizes.len() || j < shape.len() {
-        if i < t.sizes.len() && j < shape.len() && t.sizes[i] == shape[j] {
+        // The slot that was taken is no dim of the part, also if that has one element.
+        let is_slot = i < banks && t.sizes[i] == 1;
+        if !is_slot && i < t.sizes.len() && j < shape.len() && t.sizes[i] == shape[j] {
             dims.push((
                 extent[i],
                 t.offsets[i].clone(),
@@ -764,7 +766,8 @@ fn compose(
                     j += 1
                 }
             }
-            if t.strides[a..i].iter().any(|&s| s != 1)
+            let is_stepped = t.strides[a..i].iter().any(|&s| s != 1);
+            if is_stepped && i > a + 1
                 || (a + 1..i).any(|k| t.offsets[k].number() != Some(0) || t.sizes[k] != extent[k])
             {
                 return Err(err.into());
@@ -778,17 +781,19 @@ fn compose(
             if inside == 0 {
                 return Err(err.into());
             }
-            if span % inside != 0 && !is_outermost {
+            if is_stepped || span % inside != 0 && !is_outermost {
                 // The dim cannot be cut so, but a step along it takes one element of each row.
                 if size[c + 1..j].iter().any(|&size| size != 1) {
                     return Err(err.into());
                 }
+                let step = if is_stepped { t.strides[a] } else { 1 };
                 let (mut own, mut row) = (start, inside);
                 for k in c + 1..j {
                     row /= shape[k];
-                    own += off[k].number().ok_or(err)? * row;
+                    own += off[k].number().ok_or(err)? * row * step;
                 }
-                dims.push((span, ScalarValue::index(own), shape[c], inside, Some(c)));
+                let step = inside * step;
+                dims.push((span, ScalarValue::index(own), shape[c], step, Some(c)));
                 continue;
             }
             dims.push((

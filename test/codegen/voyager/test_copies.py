@@ -114,19 +114,80 @@ def test_a_tile_whose_rows_lie_apart_in_a_cat_keeps_its_shape(tmp_path):
     compile_model(f, (positive(3, 16, 64) / 8,), tmp_path, "BF16")
 
 
-def test_a_stack_can_lie_in_rows_of_an_odd_width(tmp_path):
-    """A time step's sines and cosines by turns, and a column that fills up the
-    odd width: a row of 129 cannot be seen as pairs. ``model.txt``, which
-    nothing runs, names every second element of it from where a half starts."""
+def by_turns(first, second):
+    return torch.stack([first, second], -1).flatten(-2)
+
+
+def sines_and_cosines(x):
+    return by_turns(torch.sin(x), torch.cos(x))
+
+
+def four_times(x):
+    twice = by_turns(x, x)
+    return by_turns(twice, twice)
+
+
+@pytest.mark.parametrize(
+    "stack, windows",
+    [
+        (sines_and_cosines, [("0", "2"), ("1", "2")]),
+        (four_times, [("0", "4"), ("2", "4")]),
+    ],
+)
+def test_a_stack_can_lie_in_rows_of_an_odd_width(stack, windows, tmp_path):
+    """A time step's sines and cosines by turns, or a stack in a stack, and a
+    column that fills up the odd width: a row of 129 cannot be seen as pairs.
+    ``model.txt``, which nothing runs, names every second or fourth element of
+    it from where a piece starts."""
 
     def f(x):
-        turns = torch.stack([torch.sin(x), torch.cos(x)], -1).flatten(-2)
-        return torch.cat([turns, torch.zeros_like(x[:, :1])], 1)
+        return torch.cat([stack(x), torch.zeros_like(x[:, :1])], 1)
 
     compile_model(f, (positive(32, 64),), tmp_path, "BF16")
     model = " ".join((tmp_path / "model.txt").read_text().split())
-    window = r"{ int_value: (\d+) } sizes: 32 sizes: 64 strides: 1 strides: 2 "
-    assert re.findall(window, model) == ["0", "1"]
+    window = (
+        r"{ int_value: (\d+) } sizes: 32 sizes: 64 strides: 1 strides: (\d) "
+    )
+    assert re.findall(window, model) == windows
+
+
+def in_the_second_cat(x):
+    """The first one cannot hold it: the rows of a batch would have a gap
+    behind them, and the program returns them in another shape."""
+    y = torch.sigmoid(x)
+    joined = torch.cat([y, y], 1)
+    return y.reshape(-1, 32), joined, by_turns(x, y)
+
+
+def in_no_cat(x):
+    """The same, for a value that the cat sees through a view."""
+    y = torch.sigmoid(x.reshape(-1, 128)).reshape(x.shape)
+    joined = torch.cat([y, y], 1)
+    return y.reshape(-1, 32), by_turns(joined, joined)
+
+
+def in_a_stack_in_a_stack(x):
+    y = torch.sigmoid(x)
+    twice = by_turns(y, y)
+    return y.reshape(-1, 128)[:8], by_turns(twice, twice), twice.mean(2)
+
+
+@pytest.mark.parametrize(
+    "f, lies_apart",
+    [
+        (in_the_second_cat, True),
+        (in_no_cat, False),
+        (in_a_stack_in_a_stack, True),
+    ],
+)
+def test_a_value_is_priced_in_the_cat_that_holds_it(f, lies_apart, tmp_path):
+    """In a stack each element lies on its own and takes a cycle. Fusion and
+    the loop nests have to agree on the cat (``helpers.py`` compares the price
+    with the count)."""
+    x = bf16(4, 3, 128)
+    run = compile_model(f, (x,), tmp_path, "BF16")
+    cycles = 1e6 * run.kernels[0]["pred_ms"]
+    assert (cycles > x.numel()) == lies_apart
 
 
 # What short pieces cost
@@ -190,6 +251,47 @@ def test_a_cat_in_a_cat_is_there_on_its_own_steps(pieces, tmp_path):
     map_shape = (4, 32, width)
     operands = bf16(*map_shape), bf16(*map_shape), bf16(4, 1, 2 * width)
     compile_model(f, (*operands, bf16(4, 32, 3 * width)), tmp_path, "BF16")
+
+
+def padded_rows(x):
+    return F.pad(x, (0, 16)).reshape(256, 64)
+
+
+def padded_and_repeated(x):
+    return F.pad(x[:32], (0, 40)).repeat_interleave(3, 1)
+
+
+@pytest.mark.parametrize("piece", [padded_rows, padded_and_repeated])
+def test_a_load_behind_padding_is_priced_for_the_rows_of_its_tile(
+    piece, tmp_path
+):
+    """The rows of a padded piece of a cat lie apart on chip by the padding,
+    too, not by the elements that are loaded of each (``helpers.py`` compares
+    the price with the count)."""
+
+    def f(x, y):
+        v = piece(x)
+        return torch.cat([v, v], 1) + y
+
+    x = bf16(512, 16)
+    y = bf16(1, 2 * piece(x).shape[1])
+    run = compile_model(f, (x, y), tmp_path, "BF16")
+    assert not host_copies(run)
+
+
+def test_a_swap_into_a_cat_is_priced_for_the_rows_there(tmp_path):
+    """The store swaps rows and columns, and what a swap takes depends on how
+    far apart the rows start: 240 elements in the cat, not 120 (``helpers.py``
+    compares the price with the count)."""
+    rows, columns = 15, 8
+
+    def f(image, other):
+        pooled = F.max_pool2d(image[None], 2)[0]
+        return torch.cat([pooled, other], 1)
+
+    image = bf16(64, 2 * rows, 2 * columns)
+    run = compile_model(f, (image, bf16(64, rows, columns)), tmp_path, "BF16")
+    assert run.ops == [["max_pool2d"]]
 
 
 def test_a_slice_out_of_a_stack_takes_a_cycle_for_each_element(tmp_path):

@@ -320,15 +320,14 @@ impl Access {
         !self.dims.iter().flatten().any(Run::is_repeated)
     }
 
-    /// Whether a fetch would have to repeat runs that are no whole vectors. One
-    /// element fills a row of any width.
+    /// Whether a fetch would have to repeat runs that are no whole vectors, or to spread
+    /// each of several elements along rows of none.
     pub fn repeats_short_runs(&self, lanes: i64) -> bool {
         let runs: Vec<&Run> = self.dims.iter().flatten().rev().collect();
-        let around = |nth: &usize| runs[*nth].is_repeated() && !runs[nth - 1].is_repeated();
-        let around = (1..runs.len()).find(around);
-        around.is_some_and(|nth| {
-            runs[..nth].iter().map(|run| run.count).product::<i64>() % lanes != 0
-        })
+        let mut ends =
+            (1..runs.len()).filter(|&nth| runs[nth].is_repeated() != runs[nth - 1].is_repeated());
+        let is_short = |nth| runs[..nth].iter().map(|run| run.count).product::<i64>() % lanes != 0;
+        ends.next().is_some_and(is_short)
     }
 
     /// The same elements, as they lie in a tile that holds them all.

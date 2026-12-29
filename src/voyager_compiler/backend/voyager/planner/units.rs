@@ -167,7 +167,7 @@ pub fn unit_of(
     if is_single && !(is_fold && count(operation.all_input_values()[0]) > 1) {
         return Ok(None);
     }
-    let is_run = (!is_root(operation)? || is_behind_reducer(module, op)?)
+    let is_run = (!is_inverse_root(operation)? || is_behind_reducer(module, op)?)
         && takes_dtypes(module, dtypes, op, hardware);
     Ok(unit.filter(|_| is_run))
 }
@@ -192,11 +192,11 @@ fn decodes_weight(module: &Module, op: OpId) -> Result<bool, Refusal> {
     Ok(false)
 }
 
-/// Whether an op takes a root, which only the reducer does.
-fn is_root(op: &Operation) -> Result<bool, Refusal> {
+/// Whether an op divides by a root, which only the reducer does in one op.
+fn is_inverse_root(op: &Operation) -> Result<bool, Refusal> {
     Ok(match op.target {
-        ops::SQRT | ops::RSQRT => true,
-        ops::POW_SCALAR => exponent(op)?.abs() == 0.5,
+        ops::RSQRT => true,
+        ops::POW_SCALAR => exponent(op)? == -0.5,
         _ => false,
     })
 }
@@ -307,9 +307,8 @@ pub enum Work {
     Stages(Vec<Part>),
     Activation,
     Fold(Fold),
-    /// Behind the reducer only.
     Root {
-        /// One divided by it.
+        /// One divided by it, behind the reducer only.
         reciprocal: bool,
     },
     /// A trip of its own.
@@ -330,6 +329,8 @@ const SCALE: &[usize] = &[INPUT_SCALE, 1, 3, 4];
 const MULTIPLY: &[usize] = &[1, 3, 4];
 const DEQUANTIZE: &[usize] = &[INPUT_SCALE, 1, 3];
 const LAST: &[usize] = &[4];
+/// `exp`, `abs`, `relu` and a root.
+const FUNCTION: &[usize] = &[2];
 
 /// What the op of a step asks when it streams the operand `stream`. None if the
 /// vector unit does not compute it so.
@@ -376,7 +377,7 @@ pub fn work(module: &Module, step: &Step, stream: &Operand) -> Result<Option<Wor
         ops::DIV if stream == 1 => whole(false),
         ops::DIV if is_side => one(LAST, true),
         ops::MUL | ops::DIV | ops::MUL_SCALAR | ops::DIV_SCALAR | ops::NEG => one(SCALE, false),
-        ops::EXP | ops::ABS | ops::RELU => one(&[2], false),
+        ops::EXP | ops::ABS | ops::RELU => one(FUNCTION, false),
         ops::POW_SCALAR => match exponent(op)? {
             2. => one(&[3], false),
             0.5 => root(false),
@@ -559,14 +560,16 @@ impl Trip {
             (Behind::Reducer { goes_on, .. }, work) => {
                 match (trip.follow_reducer(op, work), work) {
                     (Some(placed), _) => placed,
-                    (None, Work::Stages(_) | Work::Activation) if goes_on => {
+                    (None, Work::Stages(_) | Work::Activation | Work::Root { .. }) if goes_on => {
                         trip.behind = Behind::Fold;
                         trip.enter(op, work)?
                     }
                     _ => return None,
                 }
             }
-            (Behind::Fold, Work::Stages(_) | Work::Activation) => trip.enter(op, work)?,
+            (Behind::Fold, Work::Stages(_) | Work::Activation | Work::Root { .. }) => {
+                trip.enter(op, work)?
+            }
             (Behind::Fold | Behind::End, _) => return None,
         };
         trip.only_relu &= [ops::RELU, ops::CAST].contains(&op.target);
@@ -598,7 +601,11 @@ impl Trip {
                 self.fetches = [true; 2];
                 Some(Placed::Whole)
             }
-            Work::Root { .. } => None,
+            Work::Root { reciprocal: false } => self.stages(&[Part {
+                places: FUNCTION,
+                side: false,
+            }]),
+            Work::Root { reciprocal: true } => None,
         }
     }
 

@@ -16,7 +16,7 @@ use super::report::{Decision, KernelEntry};
 use super::writes::read_by;
 use super::Refusal;
 use crate::codegen::backend::PlanOptions;
-use crate::codegen::bufferize::Kernel;
+use crate::codegen::bufferize::{Kernel, Pieces};
 use crate::codegen::ir::interpret::{reads_from_outside, Dtypes};
 use crate::codegen::ir::module::{fail, Arg, IdMap, Module, OpId, RegionId, Result, ValueId};
 use crate::codegen::ir::ops::{self, Target};
@@ -40,6 +40,8 @@ pub struct Fused {
     /// By name of a value here that stands for one of the program, the name of that. Two
     /// can stand for the same one, which two kernels compute.
     pub origins: HashMap<String, String>,
+    /// The pieces that lie in the cat they belong to (`Groups::cat_of`).
+    pub pieces: Pieces,
     pub warnings: Vec<String>,
 }
 
@@ -294,6 +296,7 @@ pub fn commit(
             decisions: vec![],
             replay: None,
             origins: HashMap::new(),
+            pieces: Pieces::new(),
             warnings: vec![],
         },
     };
@@ -403,6 +406,24 @@ impl Writer<'_> {
         let made = copy_op(program, op, to, &self.stands, regions, name)?;
         for (&old, new) in program[op].results.iter().zip(made) {
             self.stand_for(old, new);
+        }
+        self.note_pieces(op)
+    }
+
+    /// Notes which pieces of a cat lie in it, if `op` is one.
+    fn note_pieces(&mut self, op: OpId) -> Result<()> {
+        let cat = &self.program[op];
+        if cat.target != ops::CAT {
+            return Ok(());
+        }
+        let (groups, _) = &self.regions[&cat.parent];
+        let new = self.fused.module.maker(self.stands[&cat.results[0]]);
+        let new = new.expect("an op makes its result");
+        let pieces: Vec<ValueId> = cat.arg("tensors")?;
+        for (nth, piece) in pieces.into_iter().enumerate() {
+            if groups.cat_of(groups.ahead_of_views(piece)) == Some((op, nth)) {
+                self.fused.pieces.insert((new, nth));
+            }
         }
         Ok(())
     }

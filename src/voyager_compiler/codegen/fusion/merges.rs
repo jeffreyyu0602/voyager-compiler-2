@@ -51,7 +51,7 @@ pub fn with_less<'a>(
     }
     let kernel = whole.new[0];
     let group = whole.groups.group(kernel);
-    let mut chains = whole.groups.chains(kernel);
+    let mut chains = alike_as_one(groups, whole.groups.chains(kernel));
     let all = chains.concat();
     chains.push(shared_moves(groups, &candidate.kernels));
     chains.push(all);
@@ -65,6 +65,37 @@ pub fn with_less<'a>(
     }
     let change = |group| Change::new(groups, &whole.gone, vec![group]);
     less.into_iter().map(change).collect()
+}
+
+/// Joins the chains that read parts of one value alike, as the slices of a value that is
+/// read chunk by chunk.
+fn alike_as_one(groups: &Groups, chains: Vec<Vec<OpId>>) -> Vec<Vec<OpId>> {
+    let program = groups.program;
+    let look = |chain: &[OpId]| {
+        let moves = chain.iter().map(|&op| {
+            let shape = program.shape(program[op].results[0]).to_vec();
+            let moved = match groups.move_of(op).cloned() {
+                Some(Move::Slice { dim, step, .. }) => Some(Move::Slice {
+                    dim,
+                    step,
+                    start: 0,
+                }),
+                moved => moved,
+            };
+            (moved, shape)
+        });
+        let read = chain.last().map(|&op| program[op].all_input_values());
+        (read, moves.collect::<Vec<_>>())
+    };
+    let mut joined: Vec<(_, Vec<OpId>)> = vec![];
+    for chain in chains {
+        let own = look(&chain);
+        match joined.iter_mut().find(|(other, _)| *other == own) {
+            Some((_, ops)) => ops.extend(chain),
+            None => joined.push((own, chain)),
+        }
+    }
+    joined.into_iter().map(|(_, ops)| ops).collect()
 }
 
 /// What a kernel takes part in: its merges, and the copies of a pointwise kernel into all

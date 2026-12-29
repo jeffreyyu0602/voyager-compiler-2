@@ -106,6 +106,10 @@ class AcceleratorConfig:
     weight_buffer_size: Optional[int] = DEFAULT_WEIGHT_BUFFER_SIZE
     accum_buffer_size: Optional[int] = DEFAULT_ACCUM_BUFFER_SIZE
     double_buffered_accum_buffer: bool = False
+    # Outputs of the array between two sums into one row of the accumulation
+    # buffer, which it reads without waiting for the last write.  None -> what
+    # is safe with or without block scales (``Hardware::sum_distance``)
+    accumulation_distance: Optional[int] = None
     # L2 scratchpad
     scratchpad_size: Optional[int] = None
     scratchpad_offset: int = DEFAULT_SCRATCHPAD_OFFSET  # bytes at the base
@@ -240,6 +244,7 @@ class AcceleratorConfig:
             weight_buffer_size=args.weight_buffer_size,
             accum_buffer_size=args.accum_buffer_size,
             double_buffered_accum_buffer=args.double_buffered_accum_buffer,
+            accumulation_distance=args.accumulation_distance,
             scratchpad_size=args.scratchpad_size,
             scratchpad_offset=args.scratchpad_offset,
             scratchpad_banks=args.scratchpad_banks,

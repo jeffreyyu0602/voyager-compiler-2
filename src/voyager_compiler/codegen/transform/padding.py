@@ -40,6 +40,7 @@ from voyager_compiler.shape_prop import (
 
 logger = logging.getLogger(__name__)
 
+_PAD = torch.ops.aten.constant_pad_nd.default
 _SDPA = torch.ops.aten.scaled_dot_product_attention.default
 _SDPA_MX = torch.ops.quantized_ops.sdpa_mx.default
 _POOLS_2D = (
@@ -291,7 +292,7 @@ def _fold_pad_into_cache(model, idx, pad, pad_value, fold_cache):
         propagate_shape(wide, model)
 
     # The token has to arrive wide, one position's worth.
-    token = _insert_pad(model, token, pad, pad_value, fold_cache)
+    token = insert_pad(model, token, pad, pad_value, fold_cache)
 
     wide.meta["dtype"] = cache.meta.get("dtype")
     back = written_back(model.graph, cache.target)
@@ -304,21 +305,31 @@ def _fold_pad_into_cache(model, idx, pad, pad_value, fold_cache):
     return True
 
 
-def _insert_pad(model, node, pad, pad_value, fold_cache=False):
+def insert_pad(model, node, pad, pad_value, fold_cache=False):
     """``node`` grown by ``pad``: a pad node, or -- where a slice above it left
     exactly what the pad puts back -- what that slice was hiding, with neither
     op left behind.
 
     Every pad goes in through here, so each way of not paying for one is tried
-    in turn: a slice above that already left room, then a cache write that can
-    take the pad into its buffer (only when the pad's requester is the write's
-    sole reader -- widening the write would change what its other readers
-    see), then a buffer that is simply padded as it stands.  A buffer the
-    graph writes is not padded in place: its padded copy would go stale.
+    in turn: a pad above, whose tensor is padded by both at once, a slice
+    above that already left room, then a cache write that can take the pad
+    into its buffer (only when the pad's requester is the write's sole reader
+    -- widening the write would change what its other readers see), then a
+    buffer that is simply padded as it stands.  A buffer the graph writes is
+    not padded in place: its padded copy would go stale.
     The round-trip sweep would reach the same graph on its own, but only
     after L2 tiling and the layout pass have read a pad that was never
     needed, and tiling is what it would mislead.
     """
+    if (
+        node.target is _PAD
+        and get_arg_value(node, 2, "value", 0) == pad_value
+        and min(*node.args[1], *pad) >= 0
+    ):
+        pads = itertools.zip_longest(node.args[1], pad, fillvalue=0)
+        node, pad = node.args[0], [first + second for first, second in pads]
+        # A cache write below is still read by the pad above, as it was.
+        fold_cache = False
     cancel, chain, dims = _find_cancelling_slice(node, pad, pad_value)
     if cancel is not None:
         logger.info(f"Padding {node} cancels the slice {cancel}")
@@ -354,9 +365,7 @@ def _insert_pad(model, node, pad, pad_value, fold_cache=False):
         return wide
 
     with model.graph.inserting_after(node):
-        padded = model.graph.call_function(
-            torch.ops.aten.constant_pad_nd.default, (node, pad, pad_value)
-        )
+        padded = model.graph.call_function(_PAD, (node, pad, pad_value))
     propagate_shape(padded)
     padded.meta["dtype"] = node.meta.get("dtype")
     return padded
@@ -380,13 +389,13 @@ def _hoist_pad_above_repeat(model, node, pad, pad_value, fold_cache):
     """
     dim = _padded_dim(pad)
     if dim is None:
-        return _insert_pad(model, node, pad, pad_value, fold_cache)
+        return insert_pad(model, node, pad, pad_value, fold_cache)
 
     chain, src, src_dim, dims = _relayout_chain_above(node, dim)
     if not any(n.target in _BROADCAST_OPS for n in chain):
-        return _insert_pad(model, node, pad, pad_value, fold_cache)
+        return insert_pad(model, node, pad, pad_value, fold_cache)
 
-    padded = _insert_pad(
+    padded = insert_pad(
         model, src, _pad_for_dim(pad, dim, src_dim), pad_value, fold_cache
     )
     chain[-1].replace_input_with(src, padded)
@@ -540,7 +549,7 @@ def _crossable(node, user, slice_args):
             return False
 
         for n in user.all_input_nodes:
-            if n.target == torch.ops.aten.slice.Tensor:
+            if n != node:
                 user.replace_input_with(n, n.args[0])
 
     propagate_shape(user)
@@ -781,7 +790,7 @@ def _pad_attention(model, node, multiple, reduction_width, fold_cache):
             node.replace_input_with(mask, repeated)
             mask = repeated
         grown = {-1: key_pad, -2: query_pad if rows == queries else 0}
-        padded = _insert_pad(model, mask, _end_padding(rank, grown), lowest)
+        padded = insert_pad(model, mask, _end_padding(rank, grown), lowest)
         node.replace_input_with(mask, padded)
     elif key_pad and not causal:
         _set_attention_mask(
@@ -809,7 +818,7 @@ def _pad_pool_channels(model, node, vector_lanes, fold_cache):
     input = node.args[0]
     rank = len(input.shape)
     pad = _end_padding(rank, {-3: padding})
-    node.update_arg(0, _insert_pad(model, input, pad, 0, fold_cache))
+    node.update_arg(0, insert_pad(model, input, pad, 0, fold_cache))
     propagate_shape(node)
     slice_output(model, node, (rank - 3, 0, channels), 0)
 
@@ -935,7 +944,7 @@ def pad_matrix_op_dimensions(
 
         bias = get_arg_value(node, 2, "bias")
         if padding_oc and bias is not None:
-            new_bias = _insert_pad(model, bias, [0, padding_oc], 0)
+            new_bias = insert_pad(model, bias, [0, padding_oc], 0)
             node.replace_input_with(bias, new_bias)
 
         propagate_shape(node)
@@ -982,7 +991,7 @@ def _pad_quantize_mx(model, node, vector_lanes, fold_cache):
     getitems = list(node.users)
     orig_shapes = {g: tuple(g.shape) for g in getitems}
 
-    new_input = _insert_pad(
+    new_input = insert_pad(
         model, input, _end_padding(ndim, pad_dims), 0, fold_cache
     )
     node.replace_input_with(input, new_input)
@@ -1097,7 +1106,7 @@ def pad_softmax_lanes(model, node, vector_lanes):
         crossed.insert(0, input)
         reader, input = input, data
 
-    new_input = _insert_pad(model, input, [0, pad_k], fill)
+    new_input = insert_pad(model, input, [0, pad_k], fill)
     reader.replace_input_with(input, new_input)
     for op in [*crossed, node]:
         propagate_shape(op)
@@ -1417,7 +1426,7 @@ def _keeps_rows(value):
 def _pads_with(value, fill):
     """Whether ``value`` is a pad that adds nothing but ``fill``."""
     return (
-        value.target is torch.ops.aten.constant_pad_nd.default
+        value.target is _PAD
         and get_arg_value(value, 2, "value", 0) == fill
         and min(value.args[1]) >= 0
     )
@@ -1468,7 +1477,7 @@ def _pad_row(model, value, reader, dim, pad, fill, on_unit):
     fills = _operand_fills(model, value, dim, pad, fill, on_unit)
     if fills is None:
         rank = len(value.shape)
-        return _insert_pad(model, value, _end_padding(rank, {dim: pad}), fill)
+        return insert_pad(model, value, _end_padding(rank, {dim: pad}), fill)
     size = value.shape[dim]
     others = [user for user in value.users if user is not reader]
     if (
@@ -1610,7 +1619,7 @@ def _short_row_ops(fold, count, lanes, on_unit):
     def is_padded(op):
         # Another reduction may have had the rows padded.
         crops_pad = DROPPED_VALUE in op.meta and computes(op.args[0])
-        return crops_pad or op.target is torch.ops.aten.constant_pad_nd.default
+        return crops_pad or op.target is _PAD
 
     found, left = {fold}, [fold]
     while left:
@@ -1830,7 +1839,7 @@ def pad_rms_norm_row(model, node, lanes, on_unit):
                 torch.ops.aten.mul.Tensor, (weight, factor)
             )
         propagate_shape(weight, model)
-    weight = _insert_pad(model, weight, [0, pad], 0)
+    weight = insert_pad(model, weight, [0, pad], 0)
     padded = _pad_row(model, source, node, -1, pad, 0.0, on_unit)
     shape = [*normalized_shape[:-1], size + pad]
     node.args = (padded, shape, weight, eps * share)
@@ -1867,7 +1876,7 @@ def pad_vector_op_dimensions(
             torch.ops.quantized_ops.quantize_affine.default,
         ):
             _pad_quantize_mx(model, node, vector_lanes, fold_cache)
-        elif node.target is torch.ops.aten.constant_pad_nd.default:
+        elif node.target is _PAD:
             pad = get_arg_value(node, 1, "pad")
             pad_value = get_arg_value(node, 2, "value") or 0
             cancel, chain, dims = _find_cancelling_slice(

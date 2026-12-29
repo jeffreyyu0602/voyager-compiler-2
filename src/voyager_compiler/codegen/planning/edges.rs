@@ -217,7 +217,7 @@ fn expand_repeat(module: &mut Module, alike: &mut Alike, op: OpId) -> Result<()>
 /// Has a crop behind a matrix op go behind the elementwise ops that read what it leaves:
 /// they can run in the matrix op's pass then, and the store or another pass takes the
 /// crop. It must leave as many vectors of each row as there were, and the ops may read
-/// nothing else that has several elements of a row.
+/// nothing else that has several elements of a row. Slices of other dims come along.
 fn pass_crop(
     module: &mut Module,
     alike: &mut Alike,
@@ -251,18 +251,25 @@ fn pass_crop(
         });
         let result = operation.results.first().copied();
         let is_alike = result.is_some_and(|result| module.shape(result) == module.shape(value));
-        let goes_on = is_single && is_alike && units.is_elementwise(operation.target);
-        let Some(result) = result.filter(|_| goes_on) else {
+        let is_pointwise = is_single && is_alike && units.is_elementwise(operation.target);
+        let slices_rows = matches!(
+            module.move_of(operation)?,
+            Some(Move::Slice { dim, .. }) if dim != last
+        );
+        let Some(result) = result.filter(|_| is_pointwise || slices_rows) else {
             break;
         };
         readers.push(reader);
         value = result;
     }
+    let is_pointwise = |&op: &OpId| units.is_elementwise(module[op].target);
+    let ops = readers.iter().rposition(is_pointwise);
+    readers.truncate(ops.map_or(0, |place| place + 1));
     let Some(&end) = readers.last() else {
         return Ok(());
     };
     let point = module.inserting_before(end);
-    let (whole, slice) = (module.shape(made).to_vec(), module[crop].clone());
+    let (whole, slice) = (module.shape(made)[last], module[crop].clone());
     let mut computed = made;
     let mut read = cropped;
     for &reader in &readers {
@@ -270,7 +277,9 @@ fn pass_crop(
         let args = own.args.iter_mut().chain(own.kwargs.values_mut());
         args.for_each(|arg| arg.replace(read, &Arg::Value(computed)));
         read = own.results[0];
-        let typ = reshaped(&module[read].typ, whole.clone());
+        let mut shape = module.shape(read).to_vec();
+        shape[last] = whole;
+        let typ = reshaped(&module[read].typ, shape);
         let (target, kwargs) = (own.target, own.kwargs);
         let node = module.create_node(target, own.args, kwargs, vec![], vec![typ], &own.name)?;
         computed = module[node].results[0];

@@ -19,6 +19,7 @@ const POINTER_BITS: u8 = 32;
 /// How a tile is made of blocks.
 struct Blocks {
     rows: i64,
+    columns: i64,
     entries: i64,
     fill: f64,
     rate: f64,
@@ -53,6 +54,7 @@ impl Walk<'_> {
         let entries = entries * elements / (shape[0] * shape[1]);
         Ok(Blocks {
             rows,
+            columns: reduction,
             entries,
             fill: rate * elements as f64 / entries as f64,
             rate,
@@ -198,6 +200,7 @@ impl Walk<'_> {
         }
         self.plan.sparse = Some(Sparse {
             rows_per_block: blocks.rows,
+            columns_per_block: blocks.columns,
             entries_per_block: blocks.entries,
             blocks_per_tile: count,
             fill: blocks.fill,
@@ -351,6 +354,7 @@ impl Walk<'_> {
         self.end(&open)?;
         self.plan.sparse = Some(Sparse {
             rows_per_block: blocks.rows,
+            columns_per_block: blocks.columns,
             entries_per_block: blocks.entries,
             blocks_per_tile: 1,
             fill: blocks.fill,

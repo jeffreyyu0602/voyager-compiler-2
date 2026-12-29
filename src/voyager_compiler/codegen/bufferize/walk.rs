@@ -132,8 +132,9 @@ impl Places<'_> {
                 let room = self.room(result);
                 // A cat leaves the pieces that lie in it already.
                 let keeps = |v: ValueId| {
-                    let lies_in = |place: &Place| place.of == result;
-                    operation.target == ops::CAT && self.places.get(&v).is_some_and(lies_in)
+                    let around = |v: &ValueId| self.places.get(v).map(|place| place.of);
+                    let mut around = std::iter::successors(around(&v), around);
+                    operation.target == ops::CAT && around.any(|of| of == result)
                 };
                 let is_lost = |v: ValueId| !keeps(self.held_by(v)) && !self.lines_up(op, v, result);
                 let mut reads = reads.iter();

@@ -4,7 +4,7 @@ use super::earlier::Earlier;
 use super::report::Decision;
 use super::{fuse, report_text, Options, Refusal};
 use crate::codegen::backend::Backend;
-use crate::codegen::bufferize::Kernels;
+use crate::codegen::bufferize::{Kernels, Pieces};
 use crate::codegen::ir::interpret::Dtypes;
 use crate::codegen::ir::module::{Arg, Module};
 use crate::codegen::ir::{ops, PyIr};
@@ -46,6 +46,8 @@ pub struct PyFused {
     #[pyo3(get)]
     paths: HashMap<String, String>,
     pub origins: HashMap<String, String>,
+    /// The pieces that lie in the cat they belong to.
+    pub pieces: Pieces,
 }
 
 #[pymethods]
@@ -83,6 +85,7 @@ impl PyFused {
             stored: fused.module.parameters().keys().cloned().collect(),
             paths: paths(&fused.module),
             origins: fused.origins,
+            pieces: fused.pieces,
             joined: fused.parameters.clone(),
             module: Py::new(py, PyIr(fused.module))?,
             dtypes: fused.dtypes,

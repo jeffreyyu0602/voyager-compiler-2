@@ -45,6 +45,17 @@ def unit_of(op, config):
     return OpUnit(unit)
 
 
+def least_outputs(op, config):
+    """The fewest outputs, in blocks as wide as the array, that matrix op
+    ``op`` needs to sum over several steps.
+
+    Args:
+        op: The node.
+        config: The ``AcceleratorConfig``.
+    """
+    return _planner_with(op, config).least_outputs(op.name)
+
+
 def waits_for_stores_alone(op, config):
     """Whether ``op``, as a kernel of its own, waits in each step for the store
     of the step before: its tile of the result is one row, and the scratchpad

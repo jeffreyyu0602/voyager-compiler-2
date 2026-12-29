@@ -4,6 +4,7 @@ use super::copies::Runs;
 use super::dialect;
 use super::estimate::{EstimateInputs, Label};
 use super::hardware::{Hardware, CPU_COPY_CYCLES};
+use super::planner::matrix::choose_gemm_unit;
 use super::planner::units::{choose_unit, unit_of, Unit};
 use super::planner::{self, attention};
 use super::{compile_nests, report, Compiled, Files};
@@ -391,6 +392,32 @@ impl VoyagerProgram {
         }))
     }
 
+    /// The fewest outputs, in blocks as wide as the array, that a matrix op needs if its
+    /// tiles take several steps of the reduction.
+    fn least_outputs(&self, op: &str) -> PyResult<i64> {
+        let hardware = &self.backend.hardware;
+        let node = &self.module[self.named(op)?];
+        let is_attention = attention::TARGETS.contains(&node.target);
+        let is_on_array = match (is_attention, &node.all_input_values()[..]) {
+            // Other units compute the GEMMs of one row, or of dtypes that the array does
+            // not take. Heads that share a key are rows of one GEMM.
+            (true, &[query, key, ..]) => {
+                let dtype = |value: ValueId| self.module[value].typ.dtype();
+                let dtypes = [query, key].map(|value| dtype(value).map_or("", |dtype| &dtype.0));
+                let shape = |value| self.module.shape(value);
+                let ahead = |shape: &[i64]| shape[..shape.len() - 2].iter().product::<i64>();
+                let [query, key] = [shape(query), shape(key)];
+                let rows = query[query.len() - 2] * ahead(query) / ahead(key).max(1);
+                choose_gemm_unit(dtypes, rows, false, hardware) == Some(Some(MatrixOpUnit::Array))
+            }
+            _ => self.unit_of(op)? == Some("matrix"),
+        };
+        Ok(match is_on_array {
+            true => hardware.sum_distance(),
+            false => 1,
+        })
+    }
+
     /// Whether an op that is a kernel of its own waits, in each step, for the store of
     /// the step before: its tile of the result is one row and stands in the scratchpad
     /// once. None if it has no plan so.
@@ -476,7 +503,8 @@ impl VoyagerProgram {
             module,
             kernels: &kernels,
         };
-        let nests = py.detach(|| bufferize::bufferize(module, &fused.dtypes, &kernels, &array));
+        let (dtypes, pieces) = (&fused.dtypes, &fused.pieces);
+        let nests = py.detach(|| bufferize::bufferize(module, dtypes, &kernels, pieces, &array));
         let (nested, metadata) = nests?;
         files.write("bufferized.txt", nested.to_string())?;
         let inputs = EstimateInputs {

@@ -23,11 +23,14 @@ from voyager_compiler.codegen.transform.dim_order import (
     reorder_stepped_reads,
 )
 from voyager_compiler.codegen.transform.padding import (
+    insert_pad,
+    pad_input_node,
     pad_matrix_op_dimensions,
     pad_reduction_rows,
     pad_rms_norm_row,
     pad_softmax_lanes,
     pad_vector_op_dimensions,
+    slice_output,
 )
 from voyager_compiler.codegen.transform.quant_folding import (
     CacheFormat,
@@ -115,6 +118,8 @@ __all__ = [
     "move_slices_up",
     "normalize_attention_operands",
     "reshape_vector_activations",
+    "insert_pad",
+    "pad_input_node",
     "pad_matrix_op_dimensions",
     "pad_reduction_rows",
     "pad_rms_norm_row",
@@ -126,6 +131,7 @@ __all__ = [
     "restate_repeats_and_selects",
     "cast_cat_pieces",
     "flatten_nested_cats",
+    "slice_output",
     "slice_split_pieces",
     "remove_zero_attention_mask",
     "rename_nodes_with_param_names",

@@ -184,12 +184,11 @@ def test_nothing_reads_a_full_reduction_in_its_kernel(tmp_path):
 
 
 def test_what_no_unit_computes_joins_nothing(tmp_path):
-    """The vector unit takes a root behind a reduction only."""
+    """No unit takes a sine."""
 
     def f(x):
-        return torch.exp(torch.sqrt(F.relu(x)))
+        return torch.exp(torch.sin(F.relu(x)))
 
-    # Of a negative number of the graph there is no root to compare.
     inputs = (bf16(ROWS, WIDTH),)
     run = compile_model(f, inputs, tmp_path, "BF16", priced=False)
     assert run.ops == [["relu"], ["exp"]]

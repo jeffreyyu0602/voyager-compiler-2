@@ -78,6 +78,14 @@ Example: `x [1, 50, 960] -> linear, 768 features -> dequantize -> [:, :, :720]`.
   rows, window, features, reduction; around it: reduction, columns, rows, features. If a conv's window is larger than
   the weight buffer, its rows step outside the block. RTL: `matrix_unit/InputController.h`,
   `matrix_unit/WeightController.h`.
+- **A row is not summed twice in a short time.** The array reads a sum without waiting until the last one into this row is
+  written. So where a tile takes more than one step (window x reduction above 1), at least `accumulation_distance` outputs
+  lie between two sums into a row: rows x columns x features of a block, or rows x columns under a window, whose loops
+  lie inside the features. Example: 4 rows x 1,024 features, reduction 128, on a build with block scales (32): a block of
+  4 x 4 `C` gives 16 and is refused, one of 4 x 8 `C` gives 32. A matrix op with fewer outputs in all gets rows of
+  zeros ahead of the planner: 4 rows x 2 `C` become 16 (`padding.py`); not one with a sparse input, whose pointers count
+  the rows. So does an image with no divisor between that number and what the buffers hold: 31 x 31 pixels become
+  32 x 31. RTL: `matrix_unit/MatrixProcessor.h`.
 - **A conv's input tile** is what the windows of its output tile reach; the load fills what lies outside the image with
   0, for codes the code of 0, for scales 1.
 - **Images of 3 channels** under a 7x7 or 16x16 window are packed by their load, several pixels a row, as the input
@@ -99,7 +107,7 @@ stage 2. Each at most once, in this order. RTL: `vector_unit/VectorPipeline.h`, 
 |---|---|
 | input scale | multiply by a constant, `dequantize`. A divide by a constant is a multiply |
 | stage 0 | add, subtract, multiply, `dequantize`; an add of a `dequantize` with a constant scale, in one |
-| stage 1 | `exp`, `abs`, `relu` |
+| stage 1 | `exp`, `abs`, `relu`, `sqrt` |
 | stage 2 | as stage 0, and squares |
 | stage 3 | multiply, divide, `quantize`, `quantize_mx` |
 | stages 0 to 2 and all fetches of tensors | one activation: gelu, silu, tanh, sigmoid and the like; behind it nothing with a tensor |
@@ -117,7 +125,7 @@ stage 2. Each at most once, in this order. RTL: `vector_unit/VectorPipeline.h`, 
   needs none. RTL: `vector_unit/VectorFetch.h`.
 - **What a fetch reads:** the dtypes of `vector_input_dtypes` and `accumulation_dtype`; a whole tile, or a window, which
   may start anywhere in the row; one that is permuted starts and ends on a vector. Only fetch 0 reads one with gaps
-  between its rows. It repeats whole vectors, or one element along its row; never a run shorter than a vector. The
+  between its rows. It repeats whole vectors, or one element along a row of whole vectors; never a shorter run. The
   widths of strides and counters, and how many loops each fetch has, are in `Params.h`; neighbouring dims that all
   operands share count as one.
 - **A fold over the last and other dims** is one of each.
@@ -133,8 +141,9 @@ stage 2. Each at most once, in this order. RTL: `vector_unit/VectorPipeline.h`, 
   made of it.
   - Rows that lie apart (a part of longer rows, or a repeated short row) are held padded in its tiles: 64 rows of 129
     as `[64, 192]`.
-  - Rows that lie end to end are one long row: 5 rows of 48 are `[1, 256]`. If an operand has one element for each row,
-    there are more rows instead: 50 rows of 20 are `[64, 20]`.
+  - Rows that lie end to end are one long row: 5 rows of 48 are `[1, 256]`.
+  - If an operand has one element for each row, the tiles hold each row padded: 50 rows of 20 as `[50, 64]`. A group norm
+    has one for each channel, not for each group: 320 for all pixels of an image, not 32 for rows of 10 channels.
 - **A pool's load** brings all that the windows reach, outside the image -inf for a maximum and 0 for a mean. Behind a
   computed value rows and columns stay whole. Windows must all divide by the same number; else it runs on the CPU.
 - **Single elements** are computed by the CPU, its only work inside a kernel.
@@ -265,7 +274,8 @@ is refused, padded or priced higher because of one of them. `soc/` lies beside `
 
 | The compiler assumes | Today's hardware |
 |---|---|
-| **Broadcast along the last dim.** A vector fetch spreads one element per row over consecutive lanes: a `[rows, 1]` value is read as `[rows, width]`, of any width, with no expanded copy loaded, also where these rows do not lie end to end, as 4 of each 64. | A fetch fills the lanes from consecutive elements. |
+| **Broadcast along the last dim.** A vector fetch spreads one element per row over consecutive lanes: a `[rows, 1]` value is read as `[rows, width]`, in whole vectors, with no expanded copy loaded, also where the rows are cut out of longer ones, as 4 of each 64. | A fetch fills the lanes from consecutive elements. |
+| **A square root in stage 1.** The vector unit takes the root of each element, as `sqrt(v) + c` in one pass. | Only the reducer has a root, of a fold's results. |
 | **Any number of reduction results.** `amax` over the rows of a `[547, 448]` tile gives 547 results, with no row added. A row itself must still be whole vectors of `reducer_lanes`. | The reducer writes only full vectors of results: at 64 lanes it waits for 29 more rows and stalls. |
 | **A dot product of any length.** One pass multiplies and sums a row of any number of vectors, such as 129,280 elements (2,020 vectors of 64). | The reducer counts at most 1,023 vectors; a longer pass never ends. |
 | **Every loop counter has 16 bits,** so a loop takes up to 65,535 steps, such as a permuted tile of 4,096 rows. | Older RTLs count the loops of a vector fetch with 11 bits: at most 2,047 steps. |

@@ -19,6 +19,8 @@ pub struct Attention {
     pub grid: Vec<i64>,
     /// The size of a head on chip, padded to whole units of the array.
     pub head: i64,
+    /// The elements that the vector unit computes at once.
+    pub lanes: i64,
     pub tiles: Vec<Tile>,
     /// The GEMMs of a step, by `SCORES` and the like.
     pub gemms: Vec<Gemm>,
@@ -223,6 +225,15 @@ impl<'a> Walk<'a> {
         Ok([0, 1].map(|i| if own[ahead + i] == 1 { 1 } else { tile[i] }))
     }
 
+    /// The size of a tile with one value for each row: whole vectors, as a unit computes them.
+    /// The CPU computes a single one.
+    pub fn row_values(&self) -> i64 {
+        match self.plan.rows {
+            1 => 1,
+            rows => (rows + self.plan.lanes - 1) / self.plan.lanes * self.plan.lanes,
+        }
+    }
+
     /// The last two dims of a tile; the others are of one element.
     pub fn tile_size(&self, part: Part) -> Result<[i64; 2]> {
         let (rows, keys, head) = (self.plan.rows, self.plan.keys, self.plan.head);
@@ -247,14 +258,14 @@ impl<'a> Walk<'a> {
             }
             Part::Mask | Part::Scores | Part::Probabilities => [rows, keys],
             Part::ProbabilityScale => [rows, blocks(keys)],
-            Part::Output => [rows, self.head()?],
+            Part::Output => [rows, head],
             // Beside the maximum so far, that of a block: the accumulator folds the two.
-            Part::RunningMax if rows > 1 => [2 * rows, 1],
+            Part::RunningMax if self.row_values() > 1 => [2 * self.row_values(), 1],
             Part::RunningMax
             | Part::RunningSum
             | Part::RowTemporary
             | Part::Alpha
-            | Part::ResidualMax => [rows, 1],
+            | Part::ResidualMax => [self.row_values(), 1],
             Part::ResidualKey => factor(RESIDUAL_SCORES, [head, residual]),
             Part::ResidualValue => factor(RESIDUAL_CONTEXT, [residual, head]),
             Part::ResidualMask => self.mask_tile("residual_mask", [rows, residual])?,

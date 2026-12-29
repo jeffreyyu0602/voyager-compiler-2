@@ -13,6 +13,7 @@ use crate::codegen::bufferize::Dtypes;
 use crate::codegen::ir::module::{Module, OpId, ValueId};
 use crate::codegen::ir::views::Move;
 use crate::codegen::memory::Widths;
+use crate::codegen::plan::Stretch;
 use crate::codegen::planning::edges::{self, Edits};
 use crate::codegen::planning::planned::{self, Found};
 use matrix::Kernel;
@@ -38,9 +39,9 @@ pub struct Options {
     /// Whether the mask of a causal attention holds bits.
     pub bool_mask: bool,
     /// By result, how many elements lie together where it is stored; None: all.
-    pub longest_runs: Vec<Option<i64>>,
+    pub longest_runs: Vec<Option<Stretch>>,
     /// The same by argument of the function that the kernel is in.
-    pub input_runs: Vec<Option<i64>>,
+    pub input_runs: Vec<Option<Stretch>>,
 }
 
 /// The sparse matrix that a quantize packs in blocks and matrix ops read.
@@ -107,13 +108,13 @@ pub fn plan(
     }
 }
 
-/// By input of a kernel, how many of its elements lie together in DRAM; None: all.
+/// By input of a kernel, how it lies in DRAM; None: in one piece.
 fn input_runs(
     module: &Module,
     kernel: OpId,
     inputs: &[ValueId],
     options: &Options,
-) -> Vec<Option<i64>> {
+) -> Vec<Option<Stretch>> {
     let arguments = &module[module[kernel].parent].arguments;
     let run_of = |&input: &ValueId| {
         let mut value = input;

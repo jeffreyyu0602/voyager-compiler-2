@@ -435,12 +435,12 @@ impl Nest<'_> {
     /// the maximum of a block beside it.
     fn maximum(&self, m: &mut Module, slot: &Arg) -> Result<ValueId> {
         let tile = self.slot(m, Part::RunningMax, slot)?;
-        let rows = self.walk.plan.rows;
-        if rows == 1 {
+        let values = self.walk.row_values();
+        if values == 1 {
             return Ok(tile);
         }
-        let dim = m[tile].typ.shape().len() - 2;
-        m.along(tile, dim, &Arg::Int(0), rows)
+        let rows = m[tile].typ.shape().len() - 2;
+        m.along(tile, rows, &Arg::Int(0), values)
     }
 
     /// One slot of a buffer.
@@ -464,10 +464,14 @@ impl Nest<'_> {
         let last = m[tile].typ.shape().len() - 1;
         m.along(tile, last, &Arg::Int(0), self.walk.head()?)
     }
-    /// The running output or the last GEMM's result, the columns a head has of them.
+    /// The values that the rows have themselves in a tile of whole vectors.
+    fn own_rows(&self, m: &mut Module, tile: ValueId) -> Result<ValueId> {
+        let first = m[tile].typ.shape().len() - 2;
+        m.along(tile, first, &Arg::Int(0), self.walk.plan.rows)
+    }
+    /// The running output or the last GEMM's result.
     fn context(&self, m: &mut Module, slot: &Arg) -> Result<ValueId> {
-        let tile = self.slot(m, Part::Context, slot)?;
-        self.own_columns(m, tile)
+        self.slot(m, Part::Context, slot)
     }
 }
 
@@ -769,7 +773,8 @@ impl Nest<'_> {
     /// Stores the output of the sweep at these indices.
     fn store(&self, m: &mut Module, at: &Place) -> Result<()> {
         let start = self.start(m, at, self.walk.batch(), self.walk.plan.rows)?;
-        m.store(self.tiles[&Part::Output], self.output, start, vec![])
+        let output = self.own_columns(m, self.tiles[&Part::Output])?;
+        m.store(output, self.output, start, vec![])
     }
 }
 
@@ -1025,6 +1030,9 @@ impl Nest<'_> {
         };
         m.repeat((0, rows), vec![], |m, row, _| {
             let factors = [row_of(m, factors[0], row)?, factors[1]];
+            let scales = scales
+                .map(|[rows, whole]| Ok([row_of(m, rows, row)?, whole]))
+                .transpose()?;
             let into = row_of(m, into, row)?;
             let mask = mask.map(|mask| row_of(m, mask, row)).transpose()?;
             self.multiply_tiles(m, metadata, nth, factors, scales, mask, into)?;
@@ -1184,6 +1192,11 @@ impl Nest<'_> {
             let keep = Fixed(Arg::Bool(true));
             (op, vec![from, Fixed(ints(&[-1])), keep])
         };
+        // A fold writes the rows' own values, and so are those read that a row shares.
+        let [own_row, own_after, own_sum] = {
+            let mut own = |tile| self.own_rows(m, tile);
+            [own(row)?, own(after)?, own(sum)?]
+        };
         // The first block of a sweep has its own maximum. A later one writes its own
         // beside that so far, into the other half of its tile, and the accumulator folds
         // the two: the larger of both, exactly, whatever a mask hides. The CPU has it
@@ -1191,19 +1204,20 @@ impl Nest<'_> {
         m.either(is_first, |m, is_first| {
             let maximum = vec![fold(ops::AMAX, Read(scores))];
             if is_first {
-                return self.compute(m, metadata, maximum, after);
+                return self.compute(m, metadata, maximum, own_after);
             }
-            let rows = self.walk.plan.rows;
-            if rows == 1 {
-                self.compute(m, metadata, maximum, row)?;
+            let values = self.walk.row_values();
+            if values == 1 {
+                self.compute(m, metadata, maximum, own_row)?;
                 let larger = vec![(ops::MAXIMUM, vec![Read(before), Read(row)])];
                 return self.compute(m, metadata, larger, after);
             }
-            let dim = m[beside].typ.shape().len() - 2;
-            let own = m.along(beside, dim, &Arg::Int(rows), rows)?;
+            let rows = m[beside].typ.shape().len() - 2;
+            let own = m.along(beside, rows, &Arg::Int(values), values)?;
+            let own = self.own_rows(m, own)?;
             self.compute(m, metadata, maximum, own)?;
-            let both = m.reshaped(beside, &[2, rows])?;
-            let into = m.reshaped(after, &[1, rows])?;
+            let both = m.reshaped(beside, &[2, values])?;
+            let into = m.reshaped(after, &[1, values])?;
             let keep = Fixed(Arg::Bool(true));
             let larger = vec![(ops::AMAX, vec![Read(both), Fixed(ints(&[0])), keep])];
             self.compute(m, metadata, larger, into)
@@ -1218,7 +1232,7 @@ impl Nest<'_> {
         } else {
             probabilities
         };
-        let mut exponentials = raised(scores, after);
+        let mut exponentials = raised(scores, own_after);
         let mut total = vec![fold(ops::SUM, Read(exact))];
         // Kept as the value is for their GEMM, they are summed as scores.
         let kept_as = held(m, &metadata.dtypes, exact);
@@ -1234,9 +1248,9 @@ impl Nest<'_> {
         self.compute(m, metadata, exponentials, exact)?;
         m.either(is_first, |m, is_first| {
             if is_first {
-                return self.compute(m, metadata, total.clone(), sum);
+                return self.compute(m, metadata, total.clone(), own_sum);
             }
-            self.compute(m, metadata, total.clone(), row)?;
+            self.compute(m, metadata, total.clone(), own_row)?;
             let kept = (ops::MUL, vec![Read(alpha), Read(sum)]);
             let grown = vec![kept, (ops::ADD, vec![Made(0), Read(row)])];
             self.compute(m, metadata, grown, sum)
@@ -1280,7 +1294,8 @@ impl Nest<'_> {
     /// Starts the running output with the first context of a sweep.
     fn start_output(&self, m: &mut Module, metadata: &mut Metadata) -> Result<()> {
         let (output, gemm) = (self.context(m, &OUTPUT)?, self.context(m, &GEMM)?);
-        let scaled = vec![(ops::MUL, vec![Read(self.tiles[&Part::Alpha]), Read(gemm)])];
+        let alpha = self.own_rows(m, self.tiles[&Part::Alpha])?;
+        let scaled = vec![(ops::MUL, vec![Read(alpha), Read(gemm)])];
         self.compute(m, metadata, scaled, output)
     }
 
@@ -1288,8 +1303,9 @@ impl Nest<'_> {
     /// had, and scales them to the new one.
     fn grow_output(&self, m: &mut Module, metadata: &mut Metadata) -> Result<()> {
         let (output, gemm) = (self.context(m, &OUTPUT)?, self.context(m, &GEMM)?);
+        let alpha = self.own_rows(m, self.tiles[&Part::Alpha])?;
         let both = (ops::ADD, vec![Read(output), Read(gemm)]);
-        let scaled = (ops::MUL, vec![Read(self.tiles[&Part::Alpha]), Made(0)]);
+        let scaled = (ops::MUL, vec![Read(alpha), Made(0)]);
         self.compute(m, metadata, vec![both, scaled], output)
     }
 
@@ -1320,6 +1336,7 @@ impl Nest<'_> {
             output = self.add_residual(m, metadata, &sweep, before, sum, output)?;
         }
         let into = self.tiles[&Part::Output];
+        let sum = self.own_rows(m, sum)?;
         let mut finished = vec![(ops::DIV, vec![Read(output), Read(sum)])];
         let dtype = held(m, &metadata.dtypes, into);
         if dtype != self.walk.plan.scores.0 {
@@ -1339,12 +1356,12 @@ impl Nest<'_> {
         sum: ValueId,
         output: ValueId,
     ) -> Result<ValueId> {
-        let rows = self.walk.plan.rows;
-        let before = match rows {
+        let values = self.walk.row_values();
+        let before = match values {
             1 => beside,
             _ => {
-                let dim = m[beside].typ.shape().len() - 2;
-                m.along(beside, dim, &Arg::Int(0), rows)?
+                let rows = m[beside].typ.shape().len() - 2;
+                m.along(beside, rows, &Arg::Int(0), values)?
             }
         };
         let mut pick = |part| self.slot(m, part, sweep);
@@ -1374,8 +1391,8 @@ impl Nest<'_> {
         self.softmax(m, metadata, &tiles, &Arg::Bool(false))?;
         let factors = [tiles.probabilities, value];
         self.multiply(m, metadata, RESIDUAL_CONTEXT, factors, None, None, gemm)?;
-        let gemm = self.own_columns(m, gemm)?;
-        let scaled = (ops::MUL, vec![Read(self.tiles[&Part::Alpha]), Read(output)]);
+        let alpha = self.own_rows(m, self.tiles[&Part::Alpha])?;
+        let scaled = (ops::MUL, vec![Read(alpha), Read(output)]);
         let both = vec![scaled, (ops::ADD, vec![Made(0), Read(gemm)])];
         let into = self.context(m, &OUTPUT)?;
         self.compute(m, metadata, both, into)?;

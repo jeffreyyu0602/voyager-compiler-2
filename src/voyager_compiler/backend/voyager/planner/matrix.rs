@@ -4,7 +4,6 @@ use super::Outliers;
 use crate::backend::voyager::dialect;
 use crate::backend::voyager::hardware::{
     ceil, lcm, Hardware, MOST_PIXELS, PACKED_WINDOWS, PIXEL_CHANNELS, SPMM_SCALE_ROWS,
-    SPMM_SUM_STEPS,
 };
 use crate::codegen::ir::module::{Module, OpId, ValueId};
 use crate::codegen::ir::ops::{self, OUTLIERS};
@@ -244,6 +243,13 @@ impl Matrix {
                 place += 1;
             }
         }
+        // How many outputs lie between two sums into one row of the accumulation buffer: the
+        // loops of a window lie inside those of the features.
+        let apart = |[x, y, c]: [i64; 3]| match window_columns * held_rows > 1 {
+            true => x * y,
+            false => x * y * c,
+        };
+        let is_summed = taps * depth > 1;
         let mut found = vec![];
         let sizes = [columns, rows, features, depth].map(divisors);
         for &x in &sizes[0] {
@@ -259,8 +265,10 @@ impl Matrix {
                             continue;
                         }
                         let scales = c * ceil(k * inputs, self.scale_block);
-                        let is_slow = scales > SPMM_SCALE_ROWS || x * y * c < SPMM_SUM_STEPS;
-                        if self.is_sparse && is_slow {
+                        if self.is_sparse && scales > SPMM_SCALE_ROWS {
+                            continue;
+                        }
+                        if is_summed && apart([x, y, c]) < hardware.sum_distance() {
                             continue;
                         }
                         let block = [window_columns, held_rows, x, y, c, k, 1];

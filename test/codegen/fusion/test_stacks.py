@@ -18,6 +18,7 @@ from helpers import (
     bf16,
     compile_model,
     compile_program,
+    linear,
     positive,
     quantizer_for,
     transform_and_compare,
@@ -136,6 +137,22 @@ def test_images_that_pass_the_same_linears_read_one_stack(tmp_path):
     assert sum("weight" in line for line in reads) == 1
 
 
+def test_what_a_stacked_linear_gives_lies_in_no_cat(tmp_path):
+    """The kernel stores both results as one, and the CPU makes the cat of a
+    copy. A price that has every second element of the first one in the cat
+    lets the GEMM that reads it take a slower plan (``helpers.py`` compares the
+    price with the count)."""
+
+    def body(linears, x):
+        first, second = each(linears, x)
+        doubled = torch.stack([first, first], -1).flatten(-2)
+        return doubled, first @ first.transpose(-1, -2), second
+
+    model = Linears(body, [(96, 128), (96, 64)])
+    run = compile_model(model, (positive(32, 96),), tmp_path, "BF16")
+    assert len(stacked_kernels(run)) == 1 and len(run.kernels) == 2
+
+
 # Programs of one model
 
 
@@ -152,6 +169,32 @@ def compile_stages(module, stages, folder, scheme=None):
     folders = {name: folder / name for name in stages}
     compiled = compile_program(program, folders)
     return {n: run.graph_module.meta["fused"] for n, run in compiled.items()}
+
+
+def test_a_second_stage_reads_zeros_of_another_shape_from_a_stack(tmp_path):
+    """The shift of its group norm has the contents of the linears' biases,
+    which the first stage stores joined, but is one value a channel."""
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.query = linear(WIDTH, 64, True)
+            self.key = linear(WIDTH, 64, True)
+            self.norm = torch.nn.GroupNorm(8, 64)
+            for zeros in (self.query.bias, self.key.bias):
+                torch.nn.init.zeros_(zeros)
+
+        def forward(self, x, image=None):
+            heads = self.query(x), self.key(x)
+            return (
+                heads if image is None else (*heads, F.relu(self.norm(image)))
+            )
+
+    model = Model()
+    x, image = positive(16, WIDTH), positive(1, 64, 16, 16)
+    stages = {"encode": (model, (x,)), "decode": (model, (x, image))}
+    made = compile_stages(model, stages, tmp_path)
+    assert not any("norm_bias" in path for path in made["decode"].stored)
 
 
 def test_a_second_stage_reads_the_stack_of_the_first(tmp_path):

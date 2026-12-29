@@ -2,7 +2,7 @@
 chain of the ops it has.
 
 The vector pipeline has an add, a subtract, a multiply, a divide, a negate,
-``exp``, ``abs``, ``relu``, a square, the quantizes, the polynomial
+``exp``, ``abs``, ``relu``, ``sqrt``, a square, the quantizes, the polynomial
 activations (``toolchain/Common.h``'s ``vector_unit_ops`` and ``poly_ops``),
 and a reducer with a sum and a maximum followed by a square root, a
 reciprocal and a scale; ``planner/units.rs`` places them.  Each entry
@@ -90,6 +90,20 @@ def _rsub(node, emit):
     else:
         scaled = emit(aten.mul.Tensor, source, -alpha)
     return emit(aten.add.Tensor, scaled, other)
+
+
+def _inverse_root(node, emit):
+    """``1 / sqrt(x)`` as its two ops.  Only the reducer has both in one, of a
+    fold's results."""
+    return emit(aten.reciprocal.default, emit(aten.sqrt.default, node.args[0]))
+
+
+def _power(node, emit):
+    """``x ** n`` for ``n = -0.5`` (``_inverse_root``) and for a whole ``n``
+    (``_whole_power``)."""
+    if node.args[1] == -0.5:
+        return _inverse_root(node, emit)
+    return _whole_power(node, emit)
 
 
 def _whole_power(node, emit):
@@ -315,15 +329,30 @@ def _batch_norm_no_training(node, emit):
 
 def _group_norm_chain(source, groups, weight, bias, eps, emit):
     """A group norm of ``source`` [N, C, *] in ``groups`` groups of
-    channels: ``(result, mean, rstd)``, the statistics [N, groups]."""
-    shape = list(source.value.shape)
-    grouped = emit(aten.reshape.default, source, [shape[0], groups, -1])
-    centered, mean = _centered(grouped, [2], emit)
-    rstd = _reciprocal_std(centered, [2], eps, emit)
-    normalized = emit(aten.mul.Tensor, centered, rstd)
-    normalized = emit(aten.reshape.default, normalized, shape)
+    channels: ``(result, mean, rstd)``, the statistics [N, groups].
+
+    The map is normalized by one value for each channel, not for each group: a
+    fetch spreads a value over whole vectors only, which the channels of a
+    group are not where they lie next to each other."""
+    batch, channels, *sides = source.value.shape
+    statistics = [batch, groups]
+    # Each dim by itself, so that a load can still permute them.
+    grouped_shape = [*statistics, channels // groups, *sides]
+    reduced = list(range(2, len(grouped_shape)))
+
+    def of_channels(statistic):
+        size = [*statistics, channels // groups, *(1 for _ in sides)]
+        repeated = emit(aten.expand.default, statistic, size)
+        size = [batch, channels, *(1 for _ in sides)]
+        return emit(aten.reshape.default, repeated, size)
+
+    grouped = emit(aten.reshape.default, source, grouped_shape)
+    mean = emit(aten.mean.dim, grouped, reduced, True)
+    centered = emit(aten.sub.Tensor, source, of_channels(mean))
+    grouped = emit(aten.reshape.default, centered, grouped_shape)
+    rstd = _reciprocal_std(grouped, reduced, eps, emit)
+    normalized = emit(aten.mul.Tensor, centered, of_channels(rstd))
     result = _affine(normalized, weight, bias, emit)
-    statistics = [shape[0], groups]
     mean = emit(aten.reshape.default, mean, statistics)
     rstd = emit(aten.reshape.default, rstd, statistics)
     return result, mean, rstd
@@ -348,7 +377,8 @@ def _native_group_norm(node, emit):
 DECOMPOSITIONS = {
     aten.rsub.Scalar: _rsub,
     aten.rsub.Tensor: _rsub,
-    aten.pow.Tensor_Scalar: _whole_power,
+    aten.pow.Tensor_Scalar: _power,
+    aten.rsqrt.default: _inverse_root,
     aten.addcmul.default: _addcmul,
     aten.addcdiv.default: _addcdiv,
     aten.lerp.Scalar: _lerp,
