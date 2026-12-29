@@ -298,7 +298,7 @@ sub.Scalar  sub.Tensor  tan  tanh  trunc  where.Scalar  where.ScalarOther
 where.ScalarSelf  where.self
 ```
 
-**Other math** (68)
+**Other math** (67)
 
 ```
 _adaptive_avg_pool2d  _adaptive_avg_pool2d_backward  _adaptive_avg_pool3d
@@ -309,7 +309,7 @@ adaptive_avg_pool1d  adaptive_avg_pool2d  addmm  amax  amin  any  any.dim
 any.dims  argmax  argmin  avg_pool1d  avg_pool2d  avg_pool2d_backward
 avg_pool3d  batch_norm  bmm  conv1d  conv2d  convolution  convolution_backward
 cumsum  embedding_dense_backward  grid_sampler_2d  group_norm  histc  layer_norm
-linalg_solve_triangular  linear  matmul  max.dim  max_pool2d
+linear  matmul  max.dim  max_pool2d
 max_pool2d_with_indices  max_pool2d_with_indices_backward
 max_pool3d_with_indices  mean  mean.dim  min  min.dim  mm  native_group_norm
 native_group_norm_backward  native_layer_norm  native_layer_norm_backward  prod

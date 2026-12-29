@@ -2144,9 +2144,6 @@ def reshape_vector_activations(model: GraphModule) -> GraphModule:
 
 # Ops that cast a tensor to another dtype.
 _CASTS = (torch.ops.aten._to_copy.default,)
-# Ops the control CPU runs, which computes them in float32: no unit of the
-# 16-bit datapath computes them, and torch has no 16-bit kernel of them.
-_FLOAT32_HOST_OPS = (torch.ops.aten.linalg_solve_triangular.default,)
 
 _HALF = (torch.bfloat16, torch.float16)
 # Ops of an angle, which the control CPU computes. Rounded to 16 bits, an angle
@@ -2529,9 +2526,8 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
     gradient starts as one, and an embedding's backward accumulates into
     one.  A float32 buffer or graph input that meets a 16-bit tensor is
     stored as it is and read through a cast to 16-bit, one cast per op
-    reading it.  An op only the control CPU runs (``_FLOAT32_HOST_OPS``, and
-    one that no backend knows and the model computes in float32) computes in
-    float32 between casts.  What only sines and cosines read,
+    reading it.  An op that no backend knows and the model computes in
+    float32 computes in float32 between casts.  What only sines and cosines read,
     their angle, stays in float32, and a 16-bit tensor meets their results
     through a cast too.  The casts back down then convert nothing, and
     ``remove_prunable_ops`` drops them.  Float32 that meets no 16-bit tensor
@@ -2737,9 +2733,7 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
             node.args = node.args[:2]
             narrowed[node] = dtype(node.args[0])
             continue
-        if node.target in _FLOAT32_HOST_OPS or (
-            is_unmapped_op(node.target) and dtype(node) == torch.float32
-        ):
+        if is_unmapped_op(node.target) and dtype(node) == torch.float32:
             keep_in_float32(node)
             continue
         if (

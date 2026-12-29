@@ -31,14 +31,22 @@ from torch.fx import GraphModule
 from voyager_compiler.codegen.aten_classifier import is_voyager_op
 from voyager_compiler.export_utils import (
     decompose_node,
+    inverse_of_triangle,
     lowering_decompositions,
+    rewrite_gemms,
 )
-from voyager_compiler.shape_prop import fetch_attr, get_arg_value
+from voyager_compiler.shape_prop import (
+    fetch_attr,
+    get_arg_value,
+    set_node_value,
+)
 
 _VIEW = torch.ops.aten.view.default
 _RESHAPE = torch.ops.aten.reshape.default
 _PAD = torch.ops.aten.constant_pad_nd.default
 _AS_STRIDED = torch.ops.aten.as_strided.default
+_TRIANGULAR_SOLVE = torch.ops.aten.linalg_solve_triangular.default
+_SELECT = torch.ops.aten.select.int
 
 
 def lower_to_core_aten(model: GraphModule, split=frozenset()) -> None:
@@ -98,6 +106,7 @@ def _lower(model: GraphModule, split, table: dict) -> None:
             )
         )
 
+    _invert_batches_once(model)
     # A decomposition may itself hold an op outside the op set, which the
     # next round lowers; a round that lowers nothing ends the loop.
     pending = _outside_op_set(graph, split)
@@ -114,6 +123,8 @@ def _lower(model: GraphModule, split, table: dict) -> None:
         if {n.target for n in left} >= {n.target for n in pending}:
             break
         pending = left
+    # Core ATen has a GEMM as ``bmm`` or ``mm``, which no unit takes.
+    rewrite_gemms(model)
     # A ``view`` is legal only for the memory layout its operand had when
     # the model was traced, which no pass keeps and the accelerator does
     # not have: every one becomes the ``reshape`` of the same values.
@@ -121,6 +132,43 @@ def _lower(model: GraphModule, split, table: dict) -> None:
         node.target = _RESHAPE
     graph.lint()
     model.recompile()
+
+
+def _invert_batches_once(model: GraphModule) -> None:
+    """Have the triangular solves whose matrices a model picks one by one out of
+    a batch, as a loop over chunks does, read one inverse of the batch."""
+    graph = model.graph
+    picks = {}
+    for node in graph.find_nodes(op="call_function", target=_TRIANGULAR_SOLVE):
+        pick, options = node.args[0], node.kwargs
+        if pick.target is not _SELECT or not options.get("left", True):
+            continue
+        batch, dim, place = pick.args
+        rank, size = batch.value.dim(), batch.value.shape[-1]
+        if dim % rank < rank - 2 and size > 1:
+            key = batch, dim % rank, tuple(sorted(options.items()))
+            picks.setdefault(key, {})[node] = place
+    for (batch, dim, options), solves in picks.items():
+        # An inverse that nobody reads is not worth its time.
+        if len({*solves.values()}) < batch.value.shape[dim]:
+            continue
+
+        def inverse_of(a, _, *, upper, unitriangular=False, **left):
+            return inverse_of_triangle(a, upper, unitriangular)
+
+        with graph.inserting_before(next(iter(solves))):
+            inverse = graph.call_function(
+                _TRIANGULAR_SOLVE, (batch, batch), dict(options)
+            )
+        set_node_value(inverse, batch.value)
+        decompose_node(model, inverse, {_TRIANGULAR_SOLVE: inverse_of})
+        for node, place in solves.items():
+
+            def multiply(a, b, place=place, **options):
+                return a.select(dim, place) @ b
+
+            node.update_arg(0, inverse)
+            decompose_node(model, node, {_TRIANGULAR_SOLVE: multiply})
 
 
 def restate_as_strided(model: GraphModule) -> None:

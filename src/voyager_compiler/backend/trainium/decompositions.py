@@ -63,11 +63,6 @@ the cumsum TensorE's matmul by a triangle of ones in float32 PSUM.
 A group norm of rows (``[N, C]``, rwkv7's per-head norm) is a layer norm
 of each row's groups (``[N, G, C / G]``), then the per-channel affine: the
 same moments, so the same values.
-
-No engine substitutes either, so a unit-triangular solve ``A X = B`` is
-``A^-1 B`` on TensorE, the inverse a product of matmuls: with ``A = I + N``,
-``N`` strictly triangular, ``A^-1 = (I - N)(I + N^2)(I + N^4)...``, exact
-once the powers reach the size, as ``N^n = 0``.
 """
 
 import math
@@ -1017,66 +1012,6 @@ def _group_norm_rows(node, emit):
     return result
 
 
-def _solve_unit_triangular(node, emit):
-    """How does TensorE solve ``A X = B`` for ``X``, ``A`` unit triangular
-    (``linalg_solve_triangular(A, B, upper=, unitriangular=True)``)?  As
-    ``A^-1 @ B``, the inverse of ``A = I + N`` -- ``N`` the strictly
-    triangular part of ``A`` its solve reads, the diagonal taken as ones --
-    the product ``(I + P)(I + P^2)(I + P^4)...`` of ``P = -N`` up to the
-    power reaching the size n, which is ``sum_k P^k`` exactly, as ``P^n =
-    0``: ``log2 n`` squarings and as many products, each matmul accumulating
-    in float32.  The chain runs in float32 whatever ``A``'s dtype (rounding
-    every product to 16 bits loses about 1e-2 at n = 64), its result cast
-    back to ``X``'s.
-
-    Raises:
-        NotImplementedError: The diagonal is not ones, or ``A`` multiplies
-            ``X`` from the right (``left=False``: ``X A = B``).
-    """
-    matrix, right = node.args[:2]
-    options = dict(zip(("upper", "left", "unitriangular"), node.args[2:]))
-    options |= node.kwargs
-    if not options.get("unitriangular", False):
-        raise NotImplementedError(
-            f"{node.name}: a triangular solve of a non-unit diagonal: "
-            "Trainium inverts only unit-triangular matrices"
-        )
-    if not options.get("left", True):
-        raise NotImplementedError(f"{node.name}: a triangular solve X A = B")
-    dtype = node.value.dtype
-    if matrix.value.dtype != torch.float32:
-        matrix = emit(aten._to_copy.default, matrix, dtype=torch.float32)
-    if right.value.dtype != torch.float32:
-        right = emit(aten._to_copy.default, right, dtype=torch.float32)
-    size = matrix.value.shape[-1]
-    strict = torch.ones(size, size, dtype=torch.float32)
-    strict = strict.triu(1) if options["upper"] else strict.tril(-1)
-    graph = node.graph
-    with graph.inserting_before(node):
-        negated = create_getattr_from_value(
-            graph.owning_module, graph, f"{node.name}_strict", -strict
-        )
-        identity = create_getattr_from_value(
-            graph.owning_module,
-            graph,
-            f"{node.name}_identity",
-            torch.eye(size, dtype=torch.float32),
-        )
-    set_node_value(negated, -strict)
-    set_node_value(identity, torch.eye(size, dtype=torch.float32))
-    power = emit(aten.mul.Tensor, matrix, negated)
-    inverse = emit(aten.add.Tensor, power, identity)
-    for _ in range(math.ceil(math.log2(size)) - 1):
-        power = emit(aten.matmul.default, power, power)
-        inverse = emit(
-            aten.add.Tensor, inverse, emit(aten.matmul.default, inverse, power)
-        )
-    solved = emit(aten.matmul.default, inverse, right)
-    if dtype == torch.float32:
-        return solved
-    return emit(aten._to_copy.default, solved, dtype=dtype)
-
-
 # The chain each rewrite ``rewritten.rewrite_of`` names is built by.
 RULES = {
     "cumsum": _cumsum,
@@ -1094,7 +1029,6 @@ RULES = {
     "sorted_topk": _sorted_topk,
     "vector_matmul": _vector_matmul,
     "pow": _pow,
-    "solve_unit_triangular": _solve_unit_triangular,
     "running_product_of_exp": _running_product_of_exp,
     "group_norm_rows": _group_norm_rows,
     "single_op_attention": _single_op_attention,
@@ -1145,7 +1079,6 @@ DECOMPOSITIONS = {
         aten.bmm.default,
         torch.ops.quantized_ops.matmul.default,
         aten.pow.Tensor_Scalar,
-        aten.linalg_solve_triangular.default,
         aten.prod.dim_int,
         aten.group_norm.default,
         aten.scaled_dot_product_attention.default,

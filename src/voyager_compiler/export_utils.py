@@ -74,8 +74,6 @@ KEPT_OPS = frozenset(
         torch.ops.aten.im2col.default,
         # The norm mapping.
         torch.ops.aten.layer_norm.default,
-        # No core decomposition; the control CPU runs it.
-        torch.ops.aten.linalg_solve_triangular.default,
         # No core decomposition.
         torch.ops.aten.lift_fresh_copy.default,
         # The quantizer and the matrix planners map them.
@@ -130,6 +128,43 @@ def _cumprod(x, dim, *, dtype=None):
     moved = x.movedim(dim, -1).unsqueeze(-2)
     kept = torch.where(upto, moved, torch.ones((), dtype=x.dtype))
     return kept.prod(-1).movedim(-1, dim)
+
+
+def _solve_triangular(a, b, *, upper, left=True, unitriangular=False):
+    """``linalg_solve_triangular`` in core ATen: the inverse of ``a`` times
+    ``b``."""
+    if not left:
+        solved = _solve_triangular(
+            a.mT, b.mT, upper=not upper, unitriangular=unitriangular
+        )
+        return solved.mT
+    if a.shape[-1] == 1:
+        return b if unitriangular else b / a
+    return inverse_of_triangle(a, upper, unitriangular) @ b
+
+
+def inverse_of_triangle(a, upper, unitriangular):
+    """The inverse of a triangular ``a``.
+
+    The inverses of the diagonal blocks of ``size`` rows give those of twice the
+    size, ``inverse - inverse @ beside @ inverse``, where ``beside`` is what
+    ``a`` has beside each second block.  It takes no power of ``a``: those of a
+    well-conditioned matrix can be too large to cancel."""
+    rows = torch.arange(a.shape[-1], device=a.device)
+    ones = (rows[:, None] == rows).to(a.dtype)
+    inverse, size = ones, 1
+    if not unitriangular:
+        inverse = ones / (a * ones + (1 - ones))
+    while size < len(rows):
+        block = rows // size
+        is_beside = (block[:, None] % 2 == 1) & (block == block[:, None] - 1)
+        is_beside = is_beside.mT if upper else is_beside
+        beside = a * is_beside.to(a.dtype)
+        if size > 1 or not unitriangular:
+            beside = inverse @ (beside @ inverse)
+        inverse = inverse - beside
+        size *= 2
+    return inverse
 
 
 def _dropout(input, p, train):
@@ -221,6 +256,7 @@ def lowering_decompositions(split=frozenset()) -> Mapping:
     table[torch.ops.aten.constant_pad_nd.default] = _pad
     table[torch.ops.aten.cumprod.default] = _cumprod
     table[torch.ops.aten.dropout.default] = _dropout
+    table[torch.ops.aten.linalg_solve_triangular.default] = _solve_triangular
     table[_ATTENTION_BACKWARD] = _attention_backward
     table[torch.ops.prims.fma.default] = _fma
     table[torch.ops.prims.convert_element_type.default] = _convert_element_type

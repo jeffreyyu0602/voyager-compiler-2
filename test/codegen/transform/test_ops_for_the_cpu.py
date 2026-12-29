@@ -1,4 +1,5 @@
-"""What no unit computes runs on the CPU, with right values."""
+"""What no unit computes becomes ops that one does, or runs on the CPU, with
+right values."""
 
 import pytest
 import torch
@@ -67,3 +68,50 @@ def test_a_conv_of_groups_is_padded_as_its_unit_wants(
     model = torch.nn.Sequential(conv, torch.nn.ReLU()).to(BF16)
     run = compile_model(model, (bf16(1, channels, 14, 14),), tmp_path, "BF16")
     assert run.ops == [["_0", "relu"] if has_unit else ["relu"]]
+
+
+@pytest.mark.parametrize(
+    "config, size", [(None, 32), (TRN2, 64)], ids=["Voyager", "Trainium"]
+)
+def test_a_triangular_solve_takes_no_power_of_its_matrix(
+    tmp_path, config, size
+):
+    """The keys of a delta rule repeat, as those of a text do. So the powers of
+    the system's strict part grow with each row, up to 1e13 for 64 of them,
+    while its inverse stays below 2."""
+    heads = 1, 4
+    kinds = torch.randn(*heads, 2, 64)[:, :, torch.randint(2, (size,))]
+    keys = kinds + 0.05 * torch.randn(*heads, size, 64)
+    keys = F.normalize(keys, dim=-1)
+    system = (keys @ keys.mT).tril(-1) + torch.eye(size)
+
+    def f(system, x):
+        solved = torch.linalg.solve_triangular(
+            system.float(), x.float(), upper=False, unitriangular=True
+        )
+        return solved.to(BF16)
+
+    inputs = system.to(BF16), bf16(*heads, size, 64)
+    run = compile_model(f, inputs, tmp_path, config=config)
+    assert run.kernels
+
+
+def test_solves_by_the_matrices_of_a_batch_share_its_inverse(tmp_path):
+    """rwkv7 solves for one chunk of tokens after the other, each from the
+    state that the last one left. Only the last GEMM of each waits for it."""
+    count, size = 3, 32
+
+    def f(systems, x):
+        systems, x = systems.float(), x.float()
+        for place in range(count):
+            x = torch.linalg.solve_triangular(
+                systems[:, place], x, upper=False, unitriangular=True
+            )
+        return x.to(BF16)
+
+    systems = torch.randn(2, count, size, size).tril(-1) / size
+    inputs = (systems + torch.eye(size)).to(BF16), bf16(2, size, 64)
+    run = compile_model(f, inputs, tmp_path)
+    # Two for each doubling of the blocks, from two rows on.
+    of_the_inverse = 2 * 4
+    assert len(run.lines("voyager.matmul")) == of_the_inverse + count

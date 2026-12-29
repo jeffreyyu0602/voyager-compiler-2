@@ -257,7 +257,6 @@ KEPT_COMPUTE = frozenset(
         torch.ops.aten.conv2d.default,
         torch.ops.aten.group_norm.default,
         torch.ops.aten.histc.default,
-        torch.ops.aten.linalg_solve_triangular.default,
         torch.ops.aten.layer_norm.default,
         torch.ops.aten.linear.default,
         torch.ops.aten.matmul.default,

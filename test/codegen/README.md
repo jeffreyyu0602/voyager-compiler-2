@@ -88,6 +88,8 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 |---|---|---|
 | `an_op_without_a_rule_runs_on_the_cpu` | rule | Trainium's rewrites stop at no op that they do not know (1.4) |
 | `a_conv_of_groups_is_padded_as_its_unit_wants` | edge case | channels that are added are whole groups; a conv of other groups gets none |
+| `a_triangular_solve_takes_no_power_of_its_matrix` | rule | the powers of a well-conditioned matrix can reach 1e12, and cancel to noise; text gives such ones, random weights do not |
+| `solves_by_the_matrices_of_a_batch_share_its_inverse` | critical kernel | rwkv7's: each chunk waits for the state of the last one with one GEMM only |
 | `a_bias_has_the_scale_of_each_input` | rule | compared with the model before it was quantized, as the numerics checks compare with the converted one |
 
 ## What is captured of a training step

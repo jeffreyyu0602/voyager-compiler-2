@@ -46,7 +46,6 @@ NARROW_ROW_BYTES = 512
 INDEX_PUT = torch.ops.aten.index_put.default
 ADDMM = torch.ops.aten.addmm.default
 POW = torch.ops.aten.pow.Tensor_Scalar
-SOLVE_TRIANGULAR = torch.ops.aten.linalg_solve_triangular.default
 # The lowest whole power the engines raise to: a square.
 SQUARE_POWER = 2
 # The powers below the square, which need no arithmetic: x^1 is x, x^0
@@ -338,14 +337,13 @@ def rewrite_of(op) -> Optional[Rewrite]:
     an unsorted ``topk`` (the sorted one: the order the select makes,
     largest first), a batched matmul contracting a few elements (products
     summed on VectorE), a ``pow`` but a square (no op, a fill, ScalarE's
-    root, or squares and multiplies), a unit-triangular solve (matmuls), a
-    group norm of rows (a layer norm of groups), a running product of
-    ``exp`` (``exp`` of a cumsum) and an attention of very wide heads (its
-    matmuls and softmax).  Left to the host are an integer ``max`` whose
-    positions are read, as ``max8`` is not shown exact on integers, an
-    integer ``cumsum`` of values the graph does not bound, and a ``pow`` to
-    an exponent other than 0, 1, a whole power of 2 or more and the root
-    powers.
+    root, or squares and multiplies), a group norm of rows (a layer norm of
+    groups), a running product of ``exp`` (``exp`` of a cumsum) and an
+    attention of very wide heads (its matmuls and softmax).  Left to the host
+    are an integer ``max`` whose positions are read, as ``max8`` is not shown
+    exact on integers, an integer ``cumsum`` of values the graph does not
+    bound, and a ``pow`` to an exponent other than 0, 1, a whole power of 2 or
+    more and the root powers.
     """
     if op.op != "call_function":
         return None
@@ -401,9 +399,6 @@ def rewrite_of(op) -> Optional[Rewrite]:
     if target is TOPK and not get_arg_value(op, 4, "sorted", True):
         reason = f"{name}: an unsorted topk, in the select's order"
         return Rewrite("sorted_topk", reason)
-    if target is SOLVE_TRIANGULAR:
-        reason = f"{name}: no engine substitutes; matmuls invert it"
-        return Rewrite("solve_unit_triangular", reason)
     if target is POW and op.args[1] != SQUARE_POWER:
         exponent = op.args[1]
         if whole_power(exponent) is None and exponent not in (
