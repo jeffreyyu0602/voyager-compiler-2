@@ -51,11 +51,6 @@ SQUARE_POWER = 2
 # The powers below the square, which need no arithmetic: x^1 is x, x^0
 # ones (torch's ``0 ** 0`` is 1).
 IDENTITY_POWER, ZERO_POWER = 1, 0
-# The powers ScalarE's activation table computes, as the op computing each.
-ROOT_POWERS = {
-    0.5: torch.ops.aten.sqrt.default,
-    -0.5: torch.ops.aten.rsqrt.default,
-}
 MAX_DIM = torch.ops.aten.max.dim
 MIN_DIM = torch.ops.aten.min.dim
 TOPK = torch.ops.aten.topk.default
@@ -150,12 +145,14 @@ def small_batched_matmul(op):
 
 def is_attention_of_single_ops(op):
     """Whether ``op`` is an attention that its kernel does not take: with
-    heads of more than ``WIDEST_HEAD`` elements, or with one query token and
-    a mask of its own for each head or batch.  One of quantized values stays,
-    as its operands are codes."""
+    heads of more than ``WIDEST_HEAD`` elements, with values of other features
+    than the keys have, or with one query token and a mask of its own for each
+    head or batch.  One of quantized values stays, as its operands are codes."""
     if op.target is not SDPA or op.args[0].meta.get("dtype") is not None:
         return False
     *_, tokens, width = op.args[0].value.shape
+    if op.args[2].value.shape[-1] != width:
+        return True
     mask = get_arg_value(op, 3, "attn_mask", None)
     has_own_masks = mask is not None and math.prod(mask.value.shape[:-2]) > 1
     return width > WIDEST_HEAD or tokens == 1 and has_own_masks
@@ -401,14 +398,11 @@ def rewrite_of(op) -> Optional[Rewrite]:
         return Rewrite("sorted_topk", reason)
     if target is POW and op.args[1] != SQUARE_POWER:
         exponent = op.args[1]
-        if whole_power(exponent) is None and exponent not in (
-            *ROOT_POWERS,
-            IDENTITY_POWER,
-            ZERO_POWER,
-        ):
+        known = (IDENTITY_POWER, ZERO_POWER)
+        if whole_power(exponent) is None and exponent not in known:
             reason = (
                 f"{name}: pow to the exponent {exponent}: the engines "
-                "multiply to whole powers from 2, ScalarE takes square roots"
+                "multiply to whole powers from 2"
             )
             return Rewrite(None, reason)
         reason = f"{name}: pow to {exponent} is rewritten, not raised"

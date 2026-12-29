@@ -35,7 +35,6 @@ _NAME_THEIR_SHAPE = (
 _NORMS = (aten.rms_norm.default, aten.layer_norm.default)
 _SOFTMAXES = (
     aten.softmax.int,
-    aten._softmax.default,
     aten.log_softmax.int,
     aten._log_softmax.default,
 )

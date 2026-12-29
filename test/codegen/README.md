@@ -170,6 +170,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_weight_that_a_linear_on_another_input_reads_is_not_stacked` | rule | it would be stored twice (2.7) |
 | `a_linear_that_is_read_in_halves_stores_them_by_turns` | rule | GeGLU's linear counts as two (2.6) |
 | `images_that_pass_the_same_linears_read_one_stack` | rule | equal stacks store one weight (2.7) |
+| `a_second_stage_reads_both_halves_of_a_linear` | edge case | which the first stage stores by turns, each at its own start; read in halves they are the same stack again (1.1, 2.7) |
 | `what_a_stacked_linear_gives_lies_in_no_cat` | edge case | the kernel stores the results as one, so what reads one of them finds it end to end (1.15) |
 | `a_second_stage_reads_the_stack_of_the_first` | rule | a decode stores no weight of its own (1.1) |
 | `a_second_stage_reads_zeros_of_another_shape_from_a_stack` | edge case | sam3's: the shift of a norm and the biases of stacked linears are the same zeros (2.7) |
@@ -247,11 +248,14 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `rows_of_zeros_hold_the_bias_of_their_gemm` | edge case | no pad of the model may take them for its zeros (voyager 1) |
 | `an_attention_of_few_queries_gets_rows_of_zeros` | edge case | its two GEMMs need as many; the queries are padded and the result sliced back |
 | `an_attention_of_one_query_gets_no_rows` | critical kernel | a decode's, one token over 2,304 keys: another unit computes it, and rows would only cost |
+| `an_attentions_values_have_features_of_their_own` | edge case | else the output is as wide as a key, and wrong (`attention.md`) |
 | `a_causal_attention_of_few_tokens_is_computed_row_by_row` | edge case | rows of zeros would have no keys; each row is read with its own block scales (voyager 1) |
 | `a_gemm_reads_a_sparse_input_without_outliers` | edge case | the size of a block does not follow from the outliers that were seen (voyager, outliers) |
 | `an_attention_computes_whole_vectors` | edge case | the vector unit cannot step 5 values or rows of 48 (voyager 2) |
 | `subtracting_a_dequantized_side_operand_is_one_stage` | rule | it multiplies and adds (voyager 2) |
 | `a_square_root_is_stage_1` | rule | the root of each element, with an add in its pass (voyager 2) |
+| `an_op_is_written_as_those_that_a_stage_has` | rule | the toolchain knows an op by its name, and drops an `alpha` (voyager 2) |
+| `a_log_softmax_leaves_the_cpu_one_logarithm_a_row` | rule | no unit has a logarithm (voyager 2) |
 | `an_activation_takes_stages_0_to_2` | rule | an op ahead of it has a pass of its own (voyager 2) |
 | `three_fetches_and_a_scale_fit_one_pass` | rule | a dot product, a bias and a number (voyager 2) |
 | `a_relu_behind_a_norm_is_a_pass_of_its_own` | rule | an op takes the first free place (voyager 2) |
@@ -307,6 +311,8 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_pass_runs_on_the_steps_that_bring_it_something_new` | rule | on the last of those that share its tile (voyager 5) |
 | `a_pass_whose_tiles_stay_the_same_runs_once` | rule | on the first step (voyager 5) |
 | `a_fold_that_the_loops_cut_keeps_a_slot_for_each_step` | rule | the last step folds them (voyager 5); two folds of one input share its loads (voyager 4) |
+| `the_last_step_of_a_fold_takes_whole_vectors` | rule | the accumulator folds no part of a vector, as 4 maxima or rows of 32 (voyager 2) |
+| `a_run_of_sums_is_no_rows_that_lie_apart` | edge case | two rows of 100 sums are one run of 200, not rows 112 apart (voyager 2) |
 | `a_fold_over_a_repeat_counts_its_copies` | edge case | each copy is a part of the sum (voyager 5) |
 | `what_reads_a_finished_sum_has_all_steps_of_it` | edge case | `y * (y @ w)` does not cut the reduction (voyager 5) |
 | `a_cheap_value_is_computed_for_each_reader` | rule | not kept in a tile (voyager 8a) |
@@ -342,6 +348,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_value_that_rides_goes_to_one_tile` | edge case | its cast is a copy of that tile (trainium 3) |
 | `narrow_slices_share_a_bank` | rule | the sums of a cut reduction stay in PSUM: 11 slices fit into its 8 banks, two side by side in one (trainium 3) |
 | `two_linears_on_one_input_are_one_matmul` | rule | stacks are shared code (2.4) |
+| `a_view_can_have_more_dims_than_a_nest_has_loops` | edge case | the planner takes no tile that needs a ninth loop (trainium 5) |
 | `a_linear_reads_the_heads_that_a_view_joins_as_they_lie` | critical kernel | a view of a stored value takes the order along that its reader wants, here of an eager attention's result (trainium 2) |
 | `a_dim_that_an_expand_adds_lies_ahead` | edge case | a view behind it needs the order of all dims, else `transform()` stops |
 | `a_matmul_makes_no_copied_tile` | rule | TensorE writes each row once (trainium 1) |
@@ -362,6 +369,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_copy_counts_its_place_by_the_loops_of_its_dim` | rule | the reduction's loop runs inside (trainium 2) |
 | `a_padded_piece_of_a_cat_has_a_tile_of_its_own` | edge case | the fill is set for a whole tile (trainium 2) |
 | `a_pad_brings_no_row_to_another_partition` | edge case | three rows ahead do (trainium 3) |
+| `some_rows_of_a_repeated_tile_are_loaded` | edge case | the others are padding; a copy goes to partitions side by side (trainium 1) |
 | `a_number_can_be_spread_over_a_tile` | edge case | an instruction holds a constant of one element, also behind an `expand` (trainium 4) |
 | `the_host_computes_in_float64` | edge case | NKI does not have it (trainium 1) |
 | `one_value_a_row_is_read_in_float32` | rule | any other is copied first (trainium 2) |
@@ -377,6 +385,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_norm_takes_all_of_its_dims_as_a_row` | edge case | else its values are wrong, without an error; and it has the dtype of its input beside a float32 weight (trainium 4) |
 | `a_topk_of_fewer_than_eight_writes_no_more` | edge case | `max8` finds eight (trainium 4) |
 | `a_row_with_no_open_key_stays_finite` | edge case | a mask is added ahead of the scale, which made it infinite ([attention](../../src/voyager_compiler/backend/trainium/planner/attention.md)) |
+| `values_can_have_other_features_than_keys` | edge case | two GEMMs and a softmax, as the attention's kernel has one size of head (`attention.md`) |
 | `an_attention_of_one_query_can_have_a_mask_for_each_window` | edge case | no kernel takes it, so it is taken apart (attention) |
 | `a_kernel_without_room_for_two_slots_has_one_each` | edge case | a layer norm of 16,384 (trainium 5) |
 | `a_slice_of_a_cut_dim_lies_in_one_tile` | edge case | or is whole tiles (trainium 5) |

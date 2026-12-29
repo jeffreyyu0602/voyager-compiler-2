@@ -459,10 +459,10 @@ impl Nest<'_> {
         let strides = vec![1; sizes.len()];
         m.subview(buffer, offsets, &sizes, &strides, &[0])
     }
-    /// The columns of a tile that a padded head has itself.
+    /// The columns of a tile that a padded head of the value has itself.
     fn own_columns(&self, m: &mut Module, tile: ValueId) -> Result<ValueId> {
         let last = m[tile].typ.shape().len() - 1;
-        m.along(tile, last, &Arg::Int(0), self.walk.head()?)
+        m.along(tile, last, &Arg::Int(0), self.walk.columns()?)
     }
     /// The values that the rows have themselves in a tile of whole vectors.
     fn own_rows(&self, m: &mut Module, tile: ValueId) -> Result<ValueId> {

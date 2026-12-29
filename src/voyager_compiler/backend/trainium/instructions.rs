@@ -396,7 +396,7 @@ pub fn is_pointwise(op: Target) -> bool {
 pub fn writes_over(op: Target) -> bool {
     match op {
         ops::RMS_NORM | ops::LAYER_NORM | ops::GROUP_NORM => true,
-        ops::SOFTMAX | ops::SOFTMAX_ | ops::LOG_SOFTMAX_ => true,
+        ops::SOFTMAX | ops::LOG_SOFTMAX_ => true,
         _ if op == targets().rms_norm => true,
         // Theirs is written once for each side.
         ops::WHERE | ops::WHERE_SCALAR | ops::WHERE_SCALAR_SELF | ops::WHERE_SCALAR_OTHER => false,
@@ -427,12 +427,11 @@ pub fn is_move(module: &Module, id: OpId) -> bool {
 
 /// Whether the core computes an op. Any other runs on the host.
 pub fn is_computed(op: Target) -> bool {
-    const OTHERS: [Target; 20] = [
+    const OTHERS: [Target; 19] = [
         // Depthwise ones.
         ops::CONV2D,
         ops::CONV1D,
         ops::SOFTMAX,
-        ops::SOFTMAX_,
         ops::LOG_SOFTMAX_,
         ops::LAYER_NORM,
         ops::RMS_NORM,
@@ -877,7 +876,7 @@ impl<'a> Table<'a> {
         let (from, into) = (self.bits_of(op.operands[0]), self.most_written());
         let work = &mut self.work;
         match own.target {
-            ops::SOFTMAX | ops::SOFTMAX_ | ops::LOG_SOFTMAX_ => {
+            ops::SOFTMAX | ops::LOG_SOFTMAX_ => {
                 // The maximum, exp with its sum, the reciprocal or logarithm of that, the
                 // scale.
                 work.vector(blocks, row, Rate::Single);

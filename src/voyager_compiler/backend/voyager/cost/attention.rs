@@ -170,19 +170,20 @@ impl Step<'_> {
     /// keys and values that can hold padding.
     fn copied(&self, steps: i64, sweeps: i64) -> Result<Cost> {
         let plan = self.walk.plan;
-        let [heads, padded] = [self.walk.head()?, plan.head];
+        let head = [self.walk.head()?, plan.head];
+        let columns = [self.walk.columns()?, plan.columns];
         let copies = [
-            (Part::Query, "query", sweeps),
-            (Part::Key, "key", steps),
-            (Part::Value, "value", steps),
+            (Part::Query, "query", sweeps, head),
+            (Part::Key, "key", steps, head),
+            (Part::Value, "value", steps, columns),
         ];
         let output = self.bytes(Part::Output)?;
         let mut all = Cost {
             cycles: sweeps * self.hardware.stream_cycles(output, 1),
             dram_bytes: sweeps * output,
         };
-        for (part, name, times) in copies {
-            let bytes = self.bytes(part)? * heads / padded;
+        for (part, name, times, [own, padded]) in copies {
+            let bytes = self.bytes(part)? * own / padded;
             let (_, moves) = &plan.operands[name];
             let is_padded = moves.is_some_and(|moves| moves.pad.is_some());
             let times = match is_padded {
@@ -225,7 +226,7 @@ impl Step<'_> {
             scores: pass(scores)?,
             column: pass(self.walk.row_values())?,
             maxima: pass(2 * self.walk.row_values())?,
-            output: pass(plan.rows * plan.head)?,
+            output: pass(plan.rows * plan.columns)?,
             quantize,
             residual: pass(plan.rows * self.walk.residual_rows()?)?,
         })
@@ -259,15 +260,15 @@ impl Step<'_> {
         let [inputs, outputs] = self.hardware.array;
         // The rows of inputs that a GEMM takes.
         let fed = |reduction, columns| plan.rows * ceil(reduction, inputs) * ceil(columns, outputs);
-        let (scores, context) = (fed(plan.head, plan.keys), fed(plan.keys, plan.head));
+        let (scores, context) = (fed(plan.head, plan.keys), fed(plan.keys, plan.columns));
         let elements = plan.rows * plan.keys;
         let all_scores = self.streamed(elements)?;
-        let output = self.streamed(plan.rows * walk.head()?)?;
+        let output = self.streamed(plan.rows * walk.columns()?)?;
         let probabilities = walk.probabilities();
         let block = walk.block()?;
         // The codes that a GEMM reads, the scales beside them, or a tile.
         let row = |part| Ok(self.words(inputs, self.bits(part)?));
-        let tile = |part| Ok(self.words(plan.head * plan.keys, self.bits(part)?));
+        let tile = |part, size| Ok(self.words(size * plan.keys, self.bits(part)?));
 
         let mut streams = Vec::with_capacity(24);
         let mut add = |part, other_slot, words| {
@@ -278,14 +279,18 @@ impl Step<'_> {
             })
         };
         add(Part::Query, false, scores * row(Part::Query)?);
-        add(Part::Key, true, tile(Part::Key)?);
+        add(Part::Key, true, tile(Part::Key, plan.head)?);
         add(Part::Scores, true, all_scores);
         if self.has(Part::Mask) {
             add(Part::Mask, true, all_scores);
         }
         add(probabilities, true, context * row(probabilities)?);
-        add(Part::Value, true, tile(Part::Value)?);
-        add(Part::Context, true, self.streamed(plan.rows * plan.head)?);
+        add(Part::Value, true, tile(Part::Value, plan.columns)?);
+        add(
+            Part::Context,
+            true,
+            self.streamed(plan.rows * plan.columns)?,
+        );
         add(Part::Scores, false, 2 * all_scores);
         // What the scores are raised to lies in their place if it is quantized then.
         let exponentials = if block.is_some() {
@@ -295,12 +300,12 @@ impl Step<'_> {
         };
         add(exponentials, false, 2 * all_scores);
         if let Some(block) = block {
-            let weight = plan.head * plan.keys / block;
-            let scales = self.words(weight, self.bits(Part::QueryScale)?);
+            let bits = self.bits(Part::QueryScale)?;
+            let scales = |size| self.words(size * plan.keys / block, bits);
             add(Part::QueryScale, false, ceil(scores * inputs, block));
-            add(Part::KeyScale, true, scales);
+            add(Part::KeyScale, true, scales(plan.head));
             add(Part::ProbabilityScale, true, ceil(context * inputs, block));
-            add(Part::ValueScale, true, scales);
+            add(Part::ValueScale, true, scales(plan.columns));
             add(Part::Scores, false, all_scores);
             add(Part::Probabilities, false, all_scores);
             let vectors = ceil(elements, self.hardware.lanes);
@@ -356,7 +361,7 @@ impl Step<'_> {
         }
         let (walk, passes) = (self.walk, self.vector_passes()?);
         let plan = walk.plan;
-        let (scores, output) = (plan.rows * plan.keys, plan.rows * plan.head);
+        let (scores, output) = (plan.rows * plan.keys, plan.rows * plan.columns);
         let residual = plan.rows * walk.residual_rows()?;
         let mut rows: BTreeMap<(i64, bool), Row> = BTreeMap::new();
         let mut add = |key, cycles, words, runs| {

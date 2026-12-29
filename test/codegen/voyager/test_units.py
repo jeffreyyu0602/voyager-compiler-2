@@ -2,6 +2,7 @@
 (``backend/voyager/planner/README.md``, sections 1 and 2)."""
 
 import json
+import re
 
 import pytest
 import torch
@@ -258,6 +259,19 @@ def test_a_causal_attention_of_few_tokens_is_computed_row_by_row(tmp_path):
     assert tiles["q"] == [16, 128]
 
 
+@pytest.mark.parametrize("scheme", ["BF16", "MXINT8"])
+@pytest.mark.parametrize("features", [32, 128])
+def test_an_attentions_values_have_features_of_their_own(
+    tmp_path, features, scheme
+):
+    """Fewer than the keys, or more: the context and the output have as
+    many."""
+    attend = F.scaled_dot_product_attention
+    query = keys = bf16(2, 4, 128, 64)
+    operands = query, keys, bf16(2, 4, 128, features)
+    compile_model(attend, operands, tmp_path, scheme)
+
+
 @pytest.mark.parametrize("rows, features", [(32, 256), (3, 64)])
 def test_a_gemm_reads_a_sparse_input_without_outliers(tmp_path, rows, features):
     """Calibration sees none behind the first linear, so their share says
@@ -311,6 +325,41 @@ def test_a_square_root_is_stage_1(tmp_path):
     inputs = bf16(ROWS, WIDTH), positive(ROWS, WIDTH)
     run = compile_model(step, inputs, tmp_path, "BF16")
     assert run.passes() == ["vector: sqrt add", "vector: div"]
+
+
+@pytest.mark.parametrize(
+    "f, ops",
+    [
+        (lambda x, y: 3 - x, ["neg", "add"]),
+        (lambda x, y: torch.add(x, y, alpha=3), ["mul", "add"]),
+        (lambda x, y: torch.sub(x, y, alpha=3), ["mul", "add"]),
+        (lambda x, y: x**0.5, ["sqrt"]),
+        (lambda x, y: x**-1, ["reciprocal"]),
+    ],
+    ids=["number_minus", "scaled_add", "scaled_sub", "root", "reciprocal"],
+)
+def test_an_op_is_written_as_those_that_a_stage_has(f, ops, tmp_path):
+    """The toolchain translates each op by its name, and reads no ``alpha``."""
+    inputs = positive(ROWS, WIDTH), positive(ROWS, WIDTH)
+    run = compile_model(f, inputs, tmp_path, "BF16")
+    assert len(run.kernels) == 1
+    model = (tmp_path / "model.txt").read_text()
+    assert re.findall(r'target: "aten::([a-z_]+)"', model)[-len(ops) :] == ops
+
+
+def test_a_log_softmax_leaves_the_cpu_one_logarithm_a_row(tmp_path):
+    """No unit has a logarithm. What it is taken of is a sum on chip."""
+
+    def f(x):
+        return F.log_softmax(x, -1) * 2
+
+    run = compile_model(f, (bf16(ROWS, WIDTH),), tmp_path, "BF16")
+    assert run.ops == [
+        ["amax_default", "sub_tensor", "exp_default", "sum_dim_int_list"],
+        ["sub_tensor", "sub_tensor_1", "mul"],
+    ]
+    model = (tmp_path / "model.txt").read_text()
+    assert "aten::log" in model and "log_softmax" not in model
 
 
 def test_an_activation_takes_stages_0_to_2(tmp_path):

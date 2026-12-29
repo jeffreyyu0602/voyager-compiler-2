@@ -83,7 +83,6 @@ from .hardware import PARTITIONS
 from .ops import BLOCK_GEMM
 from .rewritten import (
     IDENTITY_POWER,
-    ROOT_POWERS,
     SQUARE_POWER,
     ZERO_POWER,
     constant_index_positions,
@@ -947,8 +946,7 @@ def _addmm(node, emit):
 def _pow(node, emit):
     """How do the engines compute ``pow(x, p)`` of a number ``p``?  ``x^1``
     is ``x`` itself, no op; ``x^0`` ones of ``x``'s shape and dtype (torch's
-    ``0 ** 0`` is 1); a root power (``ROOT_POWERS``) ScalarE's ``sqrt(x)``
-    or ``rsqrt(x)``; a whole power from 3 squares and multiplies, squaring
+    ``0 ** 0`` is 1); a whole power from 3 squares and multiplies, squaring
     left to right over its bits (``x^5 = (x^2)^2 * x``), each square a
     ``pow(., 2)`` the writer squares, each product rounded to the result's
     dtype (torch's ``pow`` rounds once).  ``rewritten.rewrite_of`` takes no
@@ -959,8 +957,6 @@ def _pow(node, emit):
         return source
     if exponent == ZERO_POWER:
         return emit(aten.full_like.default, source, 1.0)
-    if exponent in ROOT_POWERS:
-        return emit(ROOT_POWERS[exponent], source)
     result = source
     for bit in bin(whole_power(exponent))[3:]:
         result = emit(aten.pow.Tensor_Scalar, result, SQUARE_POWER)

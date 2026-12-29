@@ -114,7 +114,6 @@ targets! {
     MEAN = "aten.mean.dim";
     MEAN_OF_ALL = "aten.mean";
     SOFTMAX = "aten.softmax.int";
-    SOFTMAX_ = "aten._softmax";
     ATTENTION = "aten.scaled_dot_product_attention";
     ATTENTION_MX = "quantized_ops.sdpa_mx";
     LOG_SOFTMAX_ = "aten._log_softmax";

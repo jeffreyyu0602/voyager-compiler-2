@@ -408,12 +408,9 @@ impl Kernel<'_> {
         let tile = &copy.tile;
         let (row, column) = (on_chip / tile.row, on_chip % tile.row);
         let first = row % PARTITIONS;
-        if tile.copies > 1 && count != tile.rows {
-            return fail("a copy of some rows of a tile that every partition holds");
-        }
-        let (repeats, count, step) = match (tile.copies, count) {
+        let (repeats, count, step) = match (tile.copies, tile.rows) {
             (1, _) => (1, count, step),
-            // One row goes to all partitions at once.
+            // The one row of a tile goes to all partitions at once.
             (copies, 1) => (1, copies, 0),
             (copies, _) => (copies, count, step),
         };
@@ -421,7 +418,7 @@ impl Kernel<'_> {
             true => (count, 1),
             false => (PARTITIONS, count / PARTITIONS),
         };
-        if first + rows > PARTITIONS {
+        if first + (repeats - 1) * tile.rows + rows > PARTITIONS {
             return fail("a copy whose rows do not start on partition 0");
         }
         for repeat in 0..repeats {
@@ -439,7 +436,7 @@ impl Kernel<'_> {
                 chip.push((1, 1));
                 dram.push((1, 1));
             }
-            let on = first + repeat * count;
+            let on = first + repeat * tile.rows;
             let ahead = row / PARTITIONS * tile.pitch + column;
             let offset = Sum::from(on * tile.width() + ahead);
             let chip = ap(&tile.name, &chip, &offset);

@@ -1,6 +1,7 @@
 """Linears that become one, and what the programs of a model share
 (``codegen/fusion/README.md``, 1.1 and 2.4 to 2.7)."""
 
+import pytest
 import torch
 import torch.nn.functional as F
 from fusion_record import (
@@ -195,6 +196,34 @@ def test_a_second_stage_reads_zeros_of_another_shape_from_a_stack(tmp_path):
     stages = {"encode": (model, (x,)), "decode": (model, (x, image))}
     made = compile_stages(model, stages, tmp_path)
     assert not any("norm_bias" in path for path in made["decode"].stored)
+
+
+@pytest.mark.parametrize("is_gated", [False, True])
+def test_a_second_stage_reads_both_halves_of_a_linear(is_gated, tmp_path):
+    """The first stage stores the gate and the up of one linear by turns. The
+    second one wants the linear's whole result, or the same two halves."""
+
+    class Gated(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up = linear(WIDTH, 256)
+
+        def forward(self, x, is_gated=True):
+            both = self.gate_up(x)
+            gate, up = both.chunk(2, -1)
+            return F.silu(gate) * up if is_gated else both
+
+    model = Gated()
+    stages = {
+        "prefill": (model, (positive(16, WIDTH),)),
+        "decode": (model, (positive(32, WIDTH), is_gated)),
+    }
+    made = compile_stages(model, stages, tmp_path)
+    assert len(made["prefill"].parameters) == 1
+    assert made["decode"].parameters == []
+    if is_gated:
+        (first,), (second,) = (made[stage].kernels for stage in stages)
+        assert first[0] == second[0]
 
 
 def test_a_second_stage_reads_the_stack_of_the_first(tmp_path):

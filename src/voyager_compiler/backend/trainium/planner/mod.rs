@@ -18,7 +18,7 @@ use crate::codegen::bufferize::Dtypes;
 use crate::codegen::ir::module::Module;
 use crate::codegen::ir::ops;
 use crate::codegen::memory::Widths;
-use crate::codegen::plan::Plan;
+use crate::codegen::plan::{Plan, MAX_LOOPS};
 use crate::codegen::planning::edges::Edits;
 use crate::codegen::planning::kernel::Kernel;
 use crate::codegen::planning::planned::{self, Found, PlannedKernel, Refused};
@@ -132,6 +132,12 @@ fn search_with(
     for tile in tiles(kernel, options.tile.as_deref())? {
         if kernel.sizes(&tile)[..batch].iter().any(|&size| size > 1) {
             // The elements of a batch step one by one.
+            continue;
+        }
+        let axes = kernel.axes.axes.iter().zip(&tile);
+        if axes.filter(|(axis, &size)| size < axis.length).count() > MAX_LOOPS {
+            let refusal = Refusal::unbuilt("a tile that more loops cut than a nest has");
+            *refused.entry(refusal).or_default() += 1;
             continue;
         }
         for order in orders(kernel, &tile) {

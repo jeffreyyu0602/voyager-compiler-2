@@ -35,13 +35,12 @@ const ACTIVATIONS: [Target; 11] = [
 ];
 
 /// Other ops that compute each element from one of every operand.
-const ELEMENTWISE: [Target; 20] = [
+const ELEMENTWISE: [Target; 19] = [
     ops::CAST,
     ops::ADD,
     ops::ADD_SCALAR,
     ops::SUB,
     ops::SUB_SCALAR,
-    ops::RSUB_SCALAR,
     ops::MUL,
     ops::MUL_SCALAR,
     ops::DIV,
@@ -59,10 +58,8 @@ const ELEMENTWISE: [Target; 20] = [
 ];
 
 /// Ops that need whole rows or blocks, besides folds and pools.
-const BY_ROWS: [Target; 7] = [
+const BY_ROWS: [Target; 5] = [
     ops::SOFTMAX,
-    ops::SOFTMAX_,
-    ops::LOG_SOFTMAX_,
     ops::LAYER_NORM,
     ops::RMS_NORM,
     ops::QUANTIZE_MX,
@@ -72,9 +69,6 @@ const BY_ROWS: [Target; 7] = [
 /// Ops that give codes, and scales or a sparse matrix beside them, which are no floats
 /// that the unit computes in.
 pub const GIVE_CODES: [Target; 3] = [ops::QUANTIZE, ops::QUANTIZE_MX, ops::QUANTIZE_MX_OUTLIER];
-
-/// The powers it computes: a square, and those that a reducer or a reciprocal gives.
-const POWERS: [f64; 4] = [2., 0.5, -0.5, -1.];
 
 /// The units of the chip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,7 +161,7 @@ pub fn unit_of(
     if is_single && !(is_fold && count(operation.all_input_values()[0]) > 1) {
         return Ok(None);
     }
-    let is_run = (!is_inverse_root(operation)? || is_behind_reducer(module, op)?)
+    let is_run = (operation.target != ops::RSQRT || is_behind_reducer(module, op)?)
         && takes_dtypes(module, dtypes, op, hardware);
     Ok(unit.filter(|_| is_run))
 }
@@ -190,15 +184,6 @@ fn decodes_weight(module: &Module, op: OpId) -> Result<bool, Refusal> {
         value = module[reader].results.first().copied();
     }
     Ok(false)
-}
-
-/// Whether an op divides by a root, which only the reducer does in one op.
-fn is_inverse_root(op: &Operation) -> Result<bool, Refusal> {
-    Ok(match op.target {
-        ops::RSQRT => true,
-        ops::POW_SCALAR => exponent(op)? == -0.5,
-        _ => false,
-    })
 }
 
 /// Whether an op reads a fold over the last dims, as it is.
@@ -259,7 +244,9 @@ pub(super) fn unit_for(module: &Module, op: OpId) -> Result<Option<Unit>, Refusa
         return Ok(dialect::unit_of(target).map(|_| Unit::Matrix));
     }
     let is_computed = match target {
-        ops::POW_SCALAR => POWERS.contains(&exponent(operation)?),
+        ops::POW_SCALAR => is_square(operation)?,
+        // A stage adds its operands as they are.
+        ops::ADD | ops::SUB | ops::ADD_SCALAR | ops::SUB_SCALAR => is_plain_sum(operation)?,
         _ if target.is_pool() => dialect::has_pool(target) && is_even_pool(module, op)?,
         // The stage that divides by a tensor is the last: no zero point fits behind it.
         ops::QUANTIZE if has_zero_point(operation)? => {
@@ -359,15 +346,9 @@ pub fn work(module: &Module, step: &Step, stream: &Operand) -> Result<Option<Wor
     let root = |reciprocal| Ok(Some(Work::Root { reciprocal }));
     match op.target {
         ops::CAST => Ok(Some(Work::Stages(vec![]))),
-        ops::ADD | ops::SUB | ops::ADD_SCALAR | ops::SUB_SCALAR | ops::RSUB_SCALAR => {
-            let is_scaled = !is_plain_sum(op)?;
-            let is_scaled_one = op.target == ops::RSUB_SCALAR || stream == 1;
-            if is_scaled && is_side && !is_scaled_one {
-                return Ok(None);
-            }
-            let is_negated = [ops::RSUB_SCALAR, ops::SUB].contains(&op.target);
+        ops::ADD | ops::SUB | ops::ADD_SCALAR | ops::SUB_SCALAR => {
             let mut parts = vec![part(ADD, is_side)];
-            if is_scaled_one && (is_scaled || is_negated) {
+            if stream == 1 && op.target == ops::SUB {
                 parts.insert(0, part(SCALE, false));
             }
             Ok(Some(Work::Stages(parts)))
@@ -378,13 +359,7 @@ pub fn work(module: &Module, step: &Step, stream: &Operand) -> Result<Option<Wor
         ops::DIV if is_side => one(LAST, true),
         ops::MUL | ops::DIV | ops::MUL_SCALAR | ops::DIV_SCALAR | ops::NEG => one(SCALE, false),
         ops::EXP | ops::ABS | ops::RELU => one(FUNCTION, false),
-        ops::POW_SCALAR => match exponent(op)? {
-            2. => one(&[3], false),
-            0.5 => root(false),
-            -0.5 => root(true),
-            -1. => whole(false),
-            _ => Ok(None),
-        },
+        ops::POW_SCALAR => one(&[3], false),
         // A zero point is an add of a number: ahead of the scale of a quantize, behind
         // that of a dequantize.
         ops::QUANTIZE | ops::DEQUANTIZE if stream == 0 => match (is_side, has_zero_point(op)?) {
@@ -408,7 +383,7 @@ pub fn work(module: &Module, step: &Step, stream: &Operand) -> Result<Option<Wor
         ops::SQRT => root(false),
         ops::RSQRT => root(true),
         ops::RECIPROCAL => whole(false),
-        ops::SOFTMAX | ops::SOFTMAX_ | ops::LOG_SOFTMAX_ => whole(true),
+        ops::SOFTMAX => whole(true),
         ops::LAYER_NORM | ops::RMS_NORM if stream == 0 => whole(true),
         pool if pool.is_pool() && is_even_pool(module, step.op)? => whole(false),
         _ => Ok(None),
@@ -465,12 +440,9 @@ fn reads_twice(step: &Step) -> bool {
     one.from == other.from && one.access == other.access && !matches!(one.from, From::Constant(_))
 }
 
-fn exponent(op: &Operation) -> Result<f64, Refusal> {
-    Ok(match op.arg::<&Arg>("exponent").map_err(invalid)? {
-        Arg::Int(n) => *n as f64,
-        Arg::Float(x) => *x,
-        _ => f64::NAN,
-    })
+fn is_square(op: &Operation) -> Result<bool, Refusal> {
+    let exponent: &Arg = op.arg("exponent").map_err(invalid)?;
+    Ok(matches!(exponent, Arg::Int(2)) || *exponent == Arg::Float(2.))
 }
 
 fn has_zero_point(op: &Operation) -> Result<bool, Refusal> {
@@ -479,7 +451,7 @@ fn has_zero_point(op: &Operation) -> Result<bool, Refusal> {
 }
 
 /// Whether an add or a subtract does not scale its other operand.
-pub fn is_plain_sum(op: &Operation) -> Result<bool, Refusal> {
+fn is_plain_sum(op: &Operation) -> Result<bool, Refusal> {
     let alpha: &Arg = op.arg("alpha").map_err(invalid)?;
     Ok(matches!(alpha, Arg::Int(1)) || *alpha == Arg::Float(1.))
 }

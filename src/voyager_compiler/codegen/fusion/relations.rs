@@ -12,9 +12,8 @@ use std::collections::{HashMap, HashSet};
 type Result<T> = std::result::Result<T, Refusal>;
 
 /// The ops that work on whole rows and give a value of the same shape.
-pub const NORMS: [Target; 5] = [
+pub const NORMS: [Target; 4] = [
     ops::SOFTMAX,
-    ops::SOFTMAX_,
     ops::LOG_SOFTMAX_,
     ops::LAYER_NORM,
     ops::RMS_NORM,
@@ -378,7 +377,7 @@ impl<'a> Relations<'a> {
             return Ok(fold.dims);
         }
         let dims: Vec<i64> = match operation.target {
-            ops::SOFTMAX | ops::SOFTMAX_ | ops::LOG_SOFTMAX_ | ops::CAT => {
+            ops::SOFTMAX | ops::LOG_SOFTMAX_ | ops::CAT => {
                 vec![operation.arg("dim")?]
             }
             ops::LAYER_NORM | ops::RMS_NORM => {

@@ -73,8 +73,8 @@ Example: `rms_norm(x @ W + res)`, BF16, `x` and `res` `[4096, 2048]`, `W` `[2048
 - **Tiles of one shape in a pass** lie alike. A copied tile whose rows are not where they are read is refused. Example:
   `[16, 1, 64] * [16, 128, 64]` runs with one of the 16 a tile, not with two. TensorE writes each row of a GEMM or a
   swap once, so such a tile is never a copied one, nor is that of a group norm; a sum by ones is. Any other copied
-  tile is computed on each partition that holds it, as the `topk` of one row that 8 partitions read. A
-  copied tile is loaded with all its rows, not in pieces of some.
+  tile is computed on each partition that holds it, as the `topk` of one row that 8 partitions read. A load can bring
+  it some of its rows, as those that are no padding.
 - **One value a row,** read for a whole row, has a step of 0. Pointwise ops and reductions take it so; a softmax, a norm,
   a pad or a plain copy does not: refused. A sum of rows that are repeated is refused too.
 - **A view or permute inside the kernel** is free if every element stays on its partition; a swap is a pass; any other
@@ -212,8 +212,8 @@ pointwise ops have the row's columns, up to 4,096.
 
 - **A tile's size** divides its loop. The reduction of a matrix op, and the dim that counts its rows, are cut in whole
   128s if the loop has them; anything else as it likes, since the price shows that a few rows cost as much as 128. Of
-  folds only the reduction of a matrix op is cut. A gather's tile has up to 128 positions along their last dim, one
-  along the others, and whole rows of the table, if these have more than one dim.
+  folds only the reduction of a matrix op is cut. At most eight dims are cut at once. A gather's tile has up to 128
+  positions along their last dim, one along the others, and whole rows of the table, if these have more than one dim.
 - **A slice of a dim that the loops cut** is whole tiles or lies in one. Only a store takes parts of several.
 - **A tile is written over** by an op that reads it for the last time, if the loads and passes that use it all run on the
   same steps.

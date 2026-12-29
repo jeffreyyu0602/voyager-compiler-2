@@ -35,7 +35,7 @@ impl Backend for Trainium<'_> {
 
     /// A softmax folds a row of its partition.
     fn runs_along_last(&self, target: Target) -> bool {
-        [ops::SOFTMAX, ops::SOFTMAX_, ops::LOG_SOFTMAX_].contains(&target)
+        [ops::SOFTMAX, ops::LOG_SOFTMAX_].contains(&target)
     }
 
     /// One matrix op a kernel, and some ops alone: a gather, a `block_gemm`, an attention, a

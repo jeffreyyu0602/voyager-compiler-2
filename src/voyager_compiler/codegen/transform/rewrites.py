@@ -514,14 +514,9 @@ def _uncast(node):
 
 def _normalized_shape(source, factor):
     """``(normalized shape, eps)`` if ``factor`` is
-    ``(mean(source ** 2) + eps) ** -0.5`` over the last dims, else None."""
-    root = _maker(
-        factor,
-        torch.ops.aten.rsqrt.default,
-        torch.ops.aten.pow.Tensor_Scalar,
-    )
-    # A power has its exponent behind its base.
-    if root is None or root.args[1:] not in ((), (-0.5,)):
+    ``rsqrt(mean(source ** 2) + eps)`` over the last dims, else None."""
+    root = _maker(factor, torch.ops.aten.rsqrt.default)
+    if root is None:
         return None
     shifted = _maker(
         root.args[0],

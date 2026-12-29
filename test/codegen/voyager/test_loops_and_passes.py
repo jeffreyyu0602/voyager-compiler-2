@@ -1,6 +1,9 @@
 """Tiles, loops, and the steps on which a pass runs
 (``backend/voyager/planner/README.md``, sections 4, 5 and 8)."""
 
+import re
+
+import pytest
 import torch
 from fusion_record import (
     assert_pattern,
@@ -173,6 +176,35 @@ def test_a_fold_that_the_loops_cut_keeps_a_slot_for_each_step(tmp_path):
         "vector: sub",
         "vector: - | last step",
     ]
+
+
+@pytest.mark.parametrize(
+    "f, shape",
+    [
+        (lambda x: x.abs().amax(), (768, 2560)),
+        (lambda x: x.mean(-1), (32, 65536)),
+    ],
+    ids=["one_element", "rows_of_32"],
+)
+def test_the_last_step_of_a_fold_takes_whole_vectors(f, shape, tmp_path):
+    """The accumulator folds vector on vector, so also what lies behind the
+    results of each step, which nothing reads."""
+    run = compile_model(f, (positive(*shape) / shape[0],), tmp_path, "BF16")
+    folds = r"aten\.(?:amax|sum\.dim_IntList)\(.*tensor<(?:\d+x)*(\d+)xbf16>"
+    *_, row = re.findall(folds, run.nest)
+    assert int(row) % 64 == 0
+
+
+def test_a_run_of_sums_is_no_rows_that_lie_apart(tmp_path):
+    """The last step of a fold writes its sums end to end: two rows of 100 are
+    one run of 200, not rows with padding behind each, as what reads the second
+    half of each row wants them."""
+
+    def f(x):
+        sums = x.sum(-1)
+        return sums[:, :50] * sums[:, 50:]
+
+    compile_model(f, (positive(2, 100, 8192) / 64,), tmp_path, "INT8")
 
 
 def test_a_fold_over_a_repeat_counts_its_copies(tmp_path):

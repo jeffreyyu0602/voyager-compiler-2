@@ -111,11 +111,7 @@ _EXPAND = aten.expand.default
 # Copies that keep each element where it is, beside the classifier's
 # elementwise ops.
 _COPIES = (aten.clone.default, aten._to_copy.default, aten.alias.default)
-_SOFTMAXES = (
-    aten._softmax.default,
-    aten.softmax.int,
-    aten._log_softmax.default,
-)
+_SOFTMAXES = (aten.softmax.int, aten._log_softmax.default)
 _REDUCTIONS = (
     aten.sum.dim_IntList,
     aten.mean.dim,

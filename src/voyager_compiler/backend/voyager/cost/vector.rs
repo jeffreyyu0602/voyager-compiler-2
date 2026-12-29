@@ -35,7 +35,7 @@ impl Launch {
                 return None;
             };
             Some(match module[id].target {
-                ops::SOFTMAX | ops::SOFTMAX_ | ops::LOG_SOFTMAX_ => Self::Softmax,
+                ops::SOFTMAX => Self::Softmax,
                 ops::LAYER_NORM => Self::LayerNorm,
                 ops::RMS_NORM => Self::RmsNorm,
                 // The last stage finds the scales of blocks along the lanes.

@@ -460,12 +460,18 @@ impl<'a> Stacker<'a> {
                 orders.insert(0, order.iter().map(|&dim| dim as i64).collect());
                 value = module[op].all_input_values()[0];
             }
+            let is_whole = Part::whole(module, part.linear).features == part.features;
+            let mut slice = (!is_whole).then(|| part.features.clone());
+            let piece = slice
+                .as_ref()
+                .map(|part| piece_of(module, value, dim, part));
+            if let Some(piece) = piece.flatten() {
+                (value, slice) = (piece, None);
+            }
             let window = window_of(module, value);
             if window.is_none() && module.maker(value).is_some() {
                 return None;
             }
-            let is_whole = Part::whole(module, part.linear).features == part.features;
-            let slice = (!is_whole).then(|| part.features.clone());
             pieces.push(Some(Piece {
                 source: window.as_ref().map_or(value, |window| window.joined),
                 dim,
@@ -508,6 +514,25 @@ impl<'a> Stacker<'a> {
             widths,
         }))
     }
+}
+
+/// The piece of a cat along `dim` that has just these features of it.
+fn piece_of(
+    module: &Module,
+    value: ValueId,
+    dim: usize,
+    features: &Range<usize>,
+) -> Option<ValueId> {
+    let cat = &module[module.maker(value)?];
+    let along: i64 = cat.arg("dim").ok()?;
+    let is_joined = cat.target == ops::CAT && along as usize == dim;
+    let pieces: Vec<ValueId> = cat.arg("tensors").ok().filter(|_| is_joined)?;
+    let mut start = 0;
+    pieces.into_iter().find(|&piece| {
+        let own = start..start + module.shape(piece)[dim] as usize;
+        start = own.end;
+        own == *features
+    })
 }
 
 /// The part of a larger constant that a value is, if an earlier program stores it joined

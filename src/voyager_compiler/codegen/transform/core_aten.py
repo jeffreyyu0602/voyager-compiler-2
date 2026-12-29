@@ -6,9 +6,10 @@ ops torch's default decomposition table traces it into
 (``lowering_decompositions``), or, for an op that table leaves whole, torch's
 reference decomposition of it (``torch._decomp.decomposition_table``: a
 ``linalg_vector_norm`` becomes a ``pow``, a ``sum`` and a ``pow``); a
-transpose becomes a ``permute``, a ``.to`` a ``_to_copy`` and a ``view`` a
-``reshape``, so the lowered graph runs whatever the memory layout of its
-values.  An op that becomes a single op keeps its node, with its name and
+transpose becomes a ``permute`` and a ``.to`` a ``_to_copy``.  What torch spells
+in several ways gets one name (``_unify_spellings``): a ``view`` becomes a
+``reshape``, so the lowered graph runs whatever the memory layout of its values.
+An op that becomes a single op keeps its node, with its name and
 metadata; the ops before it in its decomposition are inserted ahead of it.
 An op that writes in place is left as it is.  A torch prim is outside the op
 set too: the two a graph meets lower by the table
@@ -47,6 +48,13 @@ _PAD = torch.ops.aten.constant_pad_nd.default
 _AS_STRIDED = torch.ops.aten.as_strided.default
 _TRIANGULAR_SOLVE = torch.ops.aten.linalg_solve_triangular.default
 _SELECT = torch.ops.aten.select.int
+_SOFTMAX_WITH_A_FLAG = torch.ops.aten._softmax.default
+_POWER = torch.ops.aten.pow.Tensor_Scalar
+_POWERS_WITH_AN_OP = {
+    0.5: torch.ops.aten.sqrt.default,
+    -0.5: torch.ops.aten.rsqrt.default,
+    -1: torch.ops.aten.reciprocal.default,
+}
 
 
 def lower_to_core_aten(model: GraphModule, split=frozenset()) -> None:
@@ -125,11 +133,7 @@ def _lower(model: GraphModule, split, table: dict) -> None:
         pending = left
     # Core ATen has a GEMM as ``bmm`` or ``mm``, which no unit takes.
     rewrite_gemms(model)
-    # A ``view`` is legal only for the memory layout its operand had when
-    # the model was traced, which no pass keeps and the accelerator does
-    # not have: every one becomes the ``reshape`` of the same values.
-    for node in graph.find_nodes(op="call_function", target=_VIEW):
-        node.target = _RESHAPE
+    _unify_spellings(graph)
     graph.lint()
     model.recompile()
 
@@ -169,6 +173,31 @@ def _invert_batches_once(model: GraphModule) -> None:
 
             node.update_arg(0, inverse)
             decompose_node(model, node, {_TRIANGULAR_SOLVE: multiply})
+
+
+def _unify_spellings(graph) -> None:
+    """Give each op of ``graph`` that torch spells in several ways the one that
+    the passes and the planners know.
+
+    A ``view`` is legal only for the memory layout its operand had when the
+    model was traced, which no pass keeps and the accelerator does not have; a
+    ``reshape`` gives the same values on any.  A training graph's ``_softmax``
+    is the ``softmax`` of an inference graph, and a power can be a root or a
+    reciprocal (``_POWERS_WITH_AN_OP``)."""
+    for node in graph.nodes:
+        if node.target is _VIEW:
+            node.target = _RESHAPE
+        elif node.target is _SOFTMAX_WITH_A_FLAG:
+            source, dim, half_to_float = node.args
+            dtype = [torch.float32] if half_to_float else []
+            node.target = torch.ops.aten.softmax.int
+            node.args = (source, dim, *dtype)
+        elif node.target is _POWER:
+            base, exponent = node.args
+            named = _POWERS_WITH_AN_OP.get(exponent)
+            if named is not None:
+                node.target = named
+                node.args = (base,)
 
 
 def restate_as_strided(model: GraphModule) -> None:

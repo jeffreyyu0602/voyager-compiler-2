@@ -1,6 +1,7 @@
-//! Whole vectors for the passes that compute each element alone (`planner/README.md`, section 2):
-//! they go on behind the end of rows that fill none. A copy moves the elements of a value
-//! alone, so nothing takes over what is made of the others.
+//! Whole vectors for the passes that compute each element alone, and for those that fold a
+//! table of partial results (`planner/README.md`, section 2): they go on behind the end of rows
+//! that fill none. A copy moves the elements of a value alone, so nothing takes over what is
+//! made of the others.
 use super::tiles::Rows;
 use crate::backend::voyager::hardware::ceil;
 use crate::backend::voyager::planner::units;
@@ -20,6 +21,22 @@ pub fn pad(plan: &mut Plan, module: &Module, lanes: i64) -> Result<(), Refusal> 
         let Some(write) = pass.writes.first() else {
             continue;
         };
+        if let Some(row) = table_row(plan, pass).filter(|row| row % lanes != 0) {
+            let is_ready = |op: &PassOp| is_reduce(op) || is_pointwise(module, op);
+            if !pass.ops.iter().all(is_ready) {
+                return Err(Refusal::unbuilt(
+                    "an op of whole blocks behind a fold of short rows",
+                ));
+            }
+            let rows = Rows::of(&plan.buffers[write.into].tile, write.part, lanes)?;
+            if rows.pitch.is_some() && rows.length != row {
+                return Err(Refusal::unbuilt(
+                    "one run of sums written into rows that lie apart",
+                ));
+            }
+            pad_pass(plan, id, |plan, pass| pad_rows(plan, pass, row, lanes))?;
+            continue;
+        }
         if !pass.ops.iter().all(|op| is_pointwise(module, op)) {
             continue;
         }
@@ -31,19 +48,41 @@ pub fn pad(plan: &mut Plan, module: &Module, lanes: i64) -> Result<(), Refusal> 
             join_rows(plan, id, lanes)?;
             continue;
         }
-        let mut pass = std::mem::take(&mut plan.passes[id]);
-        let padded = match rows.pitch {
-            Some(_) => pad_rows(plan, &mut pass, rows.length, lanes),
-            None => pad_run(plan, &mut pass, rows.length, lanes),
-        };
-        plan.passes[id] = pass;
-        padded?;
+        pad_pass(plan, id, |plan, pass| match rows.pitch {
+            Some(_) => pad_rows(plan, pass, rows.length, lanes),
+            None => pad_run(plan, pass, rows.length, lanes),
+        })?;
     }
     for buffer in plan.buffers.iter_mut() {
         // The next slot starts on a vector.
         buffer.row = buffer.row.map(|row| ceil(row, lanes) * lanes);
     }
     Ok(())
+}
+
+/// Changes a pass of a plan by the tiles of the plan.
+fn pad_pass(
+    plan: &mut Plan,
+    id: PassId,
+    change: impl FnOnce(&mut Plan, &mut Pass) -> Result<(), Refusal>,
+) -> Result<(), Refusal> {
+    let mut pass = std::mem::take(&mut plan.passes[id]);
+    let changed = change(plan, &mut pass);
+    plan.passes[id] = pass;
+    changed
+}
+
+/// How long the rows are of the table of partial results that a pass folds; None for any
+/// other pass.
+fn table_row(plan: &Plan, pass: &Pass) -> Option<i64> {
+    let is_table = pass.reads.first()?.value.is_none();
+    let folds = is_table && pass.ops.iter().any(is_reduce);
+    let sizes = folds.then(|| sizes_of(plan, pass, Operand::Read(0)))?;
+    sizes.last().copied()
+}
+
+fn is_reduce(op: &PassOp) -> bool {
+    matches!(op.what, TileOp::Reduce { .. })
 }
 
 /// Names rows that end inside a vector, but lie end to end in whole ones, as the longer
@@ -145,6 +184,11 @@ fn pad_rows(plan: &mut Plan, pass: &mut Pass, own: i64, lanes: i64) -> Result<()
             continue;
         }
         let op = pass.ops[nth];
+        if is_reduce(&op) {
+            // It keeps the rows of what it folds.
+            note(op.operands[0], &mut made);
+            continue;
+        }
         let row = row_from(&op.sizes, own)?;
         for &operand in op.operands.iter() {
             let sizes = sizes_of(plan, pass, operand);

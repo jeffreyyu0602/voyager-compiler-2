@@ -90,8 +90,6 @@ SUMMING_REDUCTIONS = frozenset({aten.sum.dim_IntList, aten.mean.dim})
 # The fewest of each chunk's largest a select cut into chunks keeps
 # (``_select_in_chunks``).
 SELECTED_PER_CHUNK = 2
-# The softmaxes taking ``half_to_float``.
-HALF_TO_FLOAT = frozenset({aten._softmax.default, aten._log_softmax.default})
 # The arguments of a quantize after its input and scale that make it more
 # than one scale per tensor: a zero point, axes, a block size, an output
 # table and a seed.
@@ -1673,9 +1671,8 @@ def _softmax_in_chunks(node: Node, chunk: int, emit) -> Node:
             float32 (``half_to_float``).
     """
     source = node.args[0]
-    # ``softmax.int`` takes a dtype there, the others ``half_to_float``.
-    half_to_float = node.target in HALF_TO_FLOAT and node.args[2]
-    if half_to_float:
+    # ``softmax.int`` takes a dtype there, ``_log_softmax`` ``half_to_float``.
+    if node.target is aten._log_softmax.default and node.args[2]:
         raise NotImplementedError(
             f"{node.name}: a softmax of a half-precision row into float32"
         )
@@ -2148,10 +2145,6 @@ def permutes_as_swaps(model: GraphModule) -> GraphModule:
     return model
 
 
-# The softmax ops ``fold_softmax_cats`` restates.
-SOFTMAXES = (aten.softmax.int, aten._softmax.default)
-
-
 def _last_dim(node: Node, dim) -> bool:
     """Whether ``dim`` of ``node``'s value is its last."""
     rank = node.value.dim()
@@ -2183,12 +2176,11 @@ def _softmax_of_cat(cat: Node):
         ):
             return None
         softmax = next(iter(sub.users))
-    if softmax is None or softmax.target not in SOFTMAXES:
+    if softmax is None or softmax.target is not aten.softmax.int:
         return None
-    # ``_softmax``'s third argument asks for a float32 result of a half
-    # input; ``softmax.int``'s is a dtype, which must keep the input's.
-    extra = softmax.args[2] if len(softmax.args) > 2 else None
-    if extra not in (None, False, softmax.args[0].value.dtype):
+    # The dtype of its result must be the input's.
+    dtype = get_arg_value(softmax, 2, "dtype", None)
+    if dtype not in (None, softmax.args[0].value.dtype):
         return None
     if not _last_dim(softmax, softmax.args[1]):
         return None

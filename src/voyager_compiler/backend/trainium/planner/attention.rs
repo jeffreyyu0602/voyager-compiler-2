@@ -163,11 +163,16 @@ impl Attention {
                 },
             ))
         };
-        let ((queries, query), (keys, key), (_, value)) =
+        let ((queries, query), (keys, key), (values, value)) =
             (read("query")?, read("key")?, read("value")?);
         let (&[ref around @ .., size, tokens], &[ref heads @ .., _, keys]) = (queries, keys) else {
             return Err(Refusal::invalid("an attention without tokens"));
         };
+        if values.last() != Some(&size) {
+            return Err(Refusal::unbuilt(
+                "values of other features than the keys have",
+            ));
+        }
         let count = |dims: &[i64]| dims.iter().product::<i64>();
         let scale: Option<f64> = own.arg("scale").map_err(invalid)?;
         let scale = scale.unwrap_or(1. / (size as f64).sqrt());

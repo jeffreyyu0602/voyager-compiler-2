@@ -113,10 +113,13 @@ stage 2. Each at most once, in this order. RTL: `vector_unit/VectorPipeline.h`, 
 | stages 0 to 2 and all fetches of tensors | one activation: gelu, silu, tanh, sigmoid and the like; behind it nothing with a tensor |
 | reducer | a fold over the last dims, with a root, a reciprocal and a scale of its own behind it. RTL: `vector_unit/Reducer.h` |
 | accumulator | a fold over other dims. RTL: `vector_unit/Accumulator.h` |
-| whole trip | softmax, layer norm, RMS norm, a pool, a reciprocal, a divide by the value, a `dequantize` with a tensor scale, a block quantize along another dim than the last. A `quantize`, or a `quantize_mx` along the last dim, may follow the first three. It reads a tile as it lies: ahead of it only views and casts, and a `relu` for a pool |
+| whole trip | softmax, layer norm, RMS norm, a pool, a reciprocal, a divide by the value, a `dequantize` with a tensor scale, a block quantize along another dim than the last. One op of stage 3 that reads no tensor may follow the first three. It reads a tile as it lies: ahead of it only views and casts, and a `relu` for a pool |
 
 - **An op takes the first free place** behind those already used. An op made of several, such as a zero point (an add)
   or `y - x` (a sign and an add), takes the places of its parts.
+- **What no place has, `transform()` writes as ops that have one:** `3 - x` as a sign and an add, `x + 3 * y` as a
+  multiply and an add, `x ** 5` as multiplies. A log-softmax becomes the maximum and the sum of a softmax and a subtract;
+  the CPU takes the logarithm of the one sum of each row.
 - **Behind a fold** ops of the stages go on in the same pass, on a second trip with the fetches that are left, only if
   that pass, its stalls included, is shorter than the CPU takes to send one more dispatch (`VECTOR_DISPATCH_CYCLES`);
   else they get a pass of their own. The CPU sends the next pass while this one runs. A second trip stalls the pipeline
@@ -142,6 +145,8 @@ stage 2. Each at most once, in this order. RTL: `vector_unit/VectorPipeline.h`, 
   - Rows that lie apart (a part of longer rows, or a repeated short row) are held padded in its tiles: 64 rows of 129
     as `[64, 192]`.
   - Rows that lie end to end are one long row: 5 rows of 48 are `[1, 256]`.
+  - The last pass of a cut fold takes its table of partial results so: 64 sums of rows of 32 as `[64, 64]`. The
+    accumulator folds each lane alone.
   - If an operand has one element for each row, the tiles hold each row padded: 50 rows of 20 as `[50, 64]`. A group norm
     has one for each channel, not for each group: 320 for all pixels of an image, not 32 for rows of 10 channels.
 - **A pool's load** brings all that the windows reach, outside the image -inf for a maximum and 0 for a mean. Behind a

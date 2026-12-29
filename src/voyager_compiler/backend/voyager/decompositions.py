@@ -92,18 +92,25 @@ def _rsub(node, emit):
     return emit(aten.add.Tensor, scaled, other)
 
 
+def _scaled_sum(node, emit):
+    """``x + alpha * y`` or ``x - alpha * y`` as a multiply and an add, each of
+    which takes a stage; ``None`` for a plain sum, which has no unit for
+    another reason."""
+    source, other = node.args[:2]
+    alpha = get_arg_value(node, 2, "alpha", 1)
+    if alpha == 1:
+        return None
+    if node.target in (aten.sub.Tensor, aten.sub.Scalar):
+        alpha = -alpha
+    if not isinstance(other, torch.fx.Node):
+        return emit(aten.add.Tensor, source, alpha * other)
+    return emit(aten.add.Tensor, emit(aten.mul.Tensor, other, alpha), source)
+
+
 def _inverse_root(node, emit):
     """``1 / sqrt(x)`` as its two ops.  Only the reducer has both in one, of a
     fold's results."""
     return emit(aten.reciprocal.default, emit(aten.sqrt.default, node.args[0]))
-
-
-def _power(node, emit):
-    """``x ** n`` for ``n = -0.5`` (``_inverse_root``) and for a whole ``n``
-    (``_whole_power``)."""
-    if node.args[1] == -0.5:
-        return _inverse_root(node, emit)
-    return _whole_power(node, emit)
 
 
 def _whole_power(node, emit):
@@ -377,7 +384,11 @@ def _native_group_norm(node, emit):
 DECOMPOSITIONS = {
     aten.rsub.Scalar: _rsub,
     aten.rsub.Tensor: _rsub,
-    aten.pow.Tensor_Scalar: _power,
+    aten.add.Tensor: _scaled_sum,
+    aten.add.Scalar: _scaled_sum,
+    aten.sub.Tensor: _scaled_sum,
+    aten.sub.Scalar: _scaled_sum,
+    aten.pow.Tensor_Scalar: _whole_power,
     aten.rsqrt.default: _inverse_root,
     aten.addcmul.default: _addcmul,
     aten.addcdiv.default: _addcdiv,
@@ -402,7 +413,8 @@ def _softmax_sweeps(node, emit):
     passes over a row (``map_softmax``, ``toolchain/Softmax.h``), each an
     op of its own so each reduction may be split across tiles: the
     maximum, the sum of the exponentials of the row less it, then the map
-    that normalizes, ``exp(x - max) / sum`` or ``x - max - log(sum)``."""
+    that normalizes, ``exp(x - max) / sum`` or ``x - max - log(sum)``.  The
+    units have no logarithm: the CPU takes that of the one sum of each row."""
     source, dim = node.args[:2]
     maximum = emit(aten.amax.default, source, [dim], True)
     shifted = emit(aten.sub.Tensor, source, maximum)
@@ -507,11 +519,6 @@ def _reduction_pieces(node, emit, lanes):
     return result
 
 
-_SOFTMAXES = (
-    aten.softmax.int,
-    aten._softmax.default,
-    aten._log_softmax.default,
-)
 _QUANTIZES = (
     torch.ops.quantized_ops.quantize.default,
     torch.ops.quantized_ops.quantize_mx.default,
@@ -530,7 +537,7 @@ def _over_last_dim(row_op):
     """Whether ``row_op``, a softmax, a norm or a reduction, reduces its
     input's last dim as its split requires: a norm's normalized dims
     always end with it, and a reduction's pieces may be of any dim."""
-    if row_op.target not in _SOFTMAXES:
+    if row_op.target is not aten.softmax.int:
         return True
     rank = len(row_op.args[0].shape)
     return row_op.args[1] % rank == rank - 1
@@ -564,7 +571,7 @@ def _is_stored_as_it_is(node):
     waits. A tile of several rows would be a smaller one instead, and a
     quantize behind the softmax leaves a smaller result.
     """
-    if node.target not in _SOFTMAXES:
+    if node.target is not aten.softmax.int:
         return False
     return not all(user.target in _QUANTIZES for user in node.users)
 
@@ -593,7 +600,7 @@ def _is_read_in_pieces(node, config):
     Split into sweeps, the last one joins that GEMM's kernel and is computed
     piece by piece of the row; whole, the result is stored and loaded again.
     """
-    if node.target not in _SOFTMAXES:
+    if node.target is not aten.softmax.int:
         return False
     # With whole rows the GEMM holds the other factor of one array of them, in
     # two slots.
@@ -668,12 +675,13 @@ def split_unfoldable_row_reductions(model, config, ones_weights):
             if node.target in _FULL_REDUCTIONS and len(node.args[0].shape) > 0:
                 node.target = _FULL_REDUCTIONS[node.target]
                 node.args = (node.args[0], [*range(len(node.args[0].shape))])
-            if node.target in _SOFTMAXES and _over_last_dim(node):
+            if node.target is aten.softmax.int and _over_last_dim(node):
                 if on_vector_unit(node):
                     pad_softmax_lanes(module, node, config.vector_lanes)
             elif node.target in _REDUCTIONS and _folds_nothing(node):
                 _view_as_folded(module, node)
-    sweeps = dict.fromkeys(_SOFTMAXES, _softmax_sweeps)
+    softmaxes = (aten.softmax.int, aten._log_softmax.default)
+    sweeps = dict.fromkeys(softmaxes, _softmax_sweeps)
     sweeps[aten.layer_norm.default] = functools.partial(
         _layer_norm_sweeps,
         ones_weights=ones_weights,
@@ -688,6 +696,8 @@ def split_unfoldable_row_reductions(model, config, ones_weights):
         if node in judged:
             return False
         judged.add(node)
+        if node.target is aten._log_softmax.default:
+            return True
         module = node.graph.owning_module
         if _over_last_dim(node) and not on_vector_unit(node):
             return False

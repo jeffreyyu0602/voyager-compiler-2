@@ -121,9 +121,8 @@ struct Walk<'a> {
 }
 
 /// The ops that take all elements of a partition's row together, those of the last dim.
-const RUN_ALONG_ROWS: [Target; 6] = [
+const RUN_ALONG_ROWS: [Target; 5] = [
     ops::SOFTMAX,
-    ops::SOFTMAX_,
     ops::LOG_SOFTMAX_,
     ops::LAYER_NORM,
     ops::RMS_NORM,

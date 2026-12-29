@@ -17,8 +17,10 @@ pub struct Attention {
     pub keys: i64,
     /// Steps over the batch dims, the blocks of rows and those of keys.
     pub grid: Vec<i64>,
-    /// The size of a head on chip, padded to whole units of the array.
+    /// The size of a head on chip, padded to whole units of the array, and that of a head of
+    /// the value, which the output has.
     pub head: i64,
+    pub columns: i64,
     /// The elements that the vector unit computes at once.
     pub lanes: i64,
     pub tiles: Vec<Tile>,
@@ -118,6 +120,12 @@ impl<'a> Walk<'a> {
     /// The size of a head in DRAM.
     pub fn head(&self) -> Result<i64> {
         let shape = self.shape_of("query")?;
+        Ok(shape[shape.len() - 1])
+    }
+
+    /// The size of a head of the value in DRAM, and of the output.
+    pub fn columns(&self) -> Result<i64> {
+        let shape = self.shape_of("value")?;
         Ok(shape[shape.len() - 1])
     }
 
@@ -237,6 +245,7 @@ impl<'a> Walk<'a> {
     /// The last two dims of a tile; the others are of one element.
     pub fn tile_size(&self, part: Part) -> Result<[i64; 2]> {
         let (rows, keys, head) = (self.plan.rows, self.plan.keys, self.plan.head);
+        let columns = self.plan.columns;
         let residual = self.residual_rows()?;
         let block = self.block()?.unwrap_or(1);
         let blocks = |elements: i64| (elements + block - 1) / block;
@@ -245,20 +254,18 @@ impl<'a> Walk<'a> {
             false => [sums, columns],
         };
         Ok(match part {
-            Part::Query | Part::Context | Part::ResidualQuery | Part::ResidualContext => {
-                [rows, head]
-            }
+            Part::Query | Part::ResidualQuery => [rows, head],
+            Part::Context | Part::ResidualContext | Part::Output => [rows, columns],
             Part::Key => factor(SCORES, [head, keys]),
-            Part::Value => factor(CONTEXT, [keys, head]),
+            Part::Value => factor(CONTEXT, [keys, columns]),
             Part::QueryScale => [rows, blocks(head)],
             Part::KeyScale => factor(SCORES, [blocks(head), keys]),
-            Part::ValueScale => factor(CONTEXT, [blocks(keys), head]),
+            Part::ValueScale => factor(CONTEXT, [blocks(keys), columns]),
             Part::Mask if self.plan.causal_mask.is_none() => {
                 self.mask_tile("attn_mask", [rows, keys])?
             }
             Part::Mask | Part::Scores | Part::Probabilities => [rows, keys],
             Part::ProbabilityScale => [rows, blocks(keys)],
-            Part::Output => [rows, head],
             // Beside the maximum so far, that of a block: the accumulator folds the two.
             Part::RunningMax if self.row_values() > 1 => [2 * self.row_values(), 1],
             Part::RunningMax
@@ -267,7 +274,7 @@ impl<'a> Walk<'a> {
             | Part::Alpha
             | Part::ResidualMax => [self.row_values(), 1],
             Part::ResidualKey => factor(RESIDUAL_SCORES, [head, residual]),
-            Part::ResidualValue => factor(RESIDUAL_CONTEXT, [residual, head]),
+            Part::ResidualValue => factor(RESIDUAL_CONTEXT, [residual, columns]),
             Part::ResidualMask => self.mask_tile("residual_mask", [rows, residual])?,
             Part::ResidualScores | Part::ResidualProbabilities => [rows, residual],
         })
@@ -288,7 +295,11 @@ impl<'a> Walk<'a> {
             _ => 1,
         };
         let blocks = |head: i64| (head + block - 1) / block;
-        Ok(blocks(self.head()?) != blocks(self.plan.head))
+        let [own, padded] = match name.starts_with("value") {
+            true => [self.columns()?, self.plan.columns],
+            false => [self.head()?, self.plan.head],
+        };
+        Ok(blocks(own) != blocks(padded))
     }
 
     /// One block of the mask serves every step.

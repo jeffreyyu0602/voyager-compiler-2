@@ -446,6 +446,7 @@ pub fn price(
     if elements == 0 {
         return Copied::default();
     }
+    let has_one_row = whole.iter().product::<i64>() == row;
     // The row has as many dims as that of the whole tile.
     let mut ends = (0..whole.len()).rev();
     let first = ends.find(|&dim| whole[dim..].iter().product::<i64>() >= row);
@@ -459,16 +460,17 @@ pub fn price(
         _ => 1,
     };
     let rows = elements / row;
-    // Each run of rows with one stride is copied apart, and each repeat of several rows.
+    // Each run of rows with one stride is copied apart, and each repeat of a tile of several
+    // rows.
     let dims = joined(&sizes, &strides);
     let piece = dims.last().filter(|dim| dim.1 == 1).map_or(1, |dim| dim.0);
     let mut run = ahead_of(row, &dims).last().map_or(1, |dim| dim.0);
     if let Some(part) = part.filter(|_| !copy.is_staged) {
         run = run.min(run_on_chip(buffer, part, row, hardware.partitions));
     }
-    let (apart, run) = match rows {
-        1 => (1, copies),
-        _ => (rows / run * copies, run),
+    let (apart, run) = match has_one_row {
+        true => (1, copies),
+        false => (rows / run * copies, run),
     };
     let is_long = is_load && is_long(elements * copies * element);
     let one = in_pieces(run, row * element, ceil(row, piece), is_long, hardware);

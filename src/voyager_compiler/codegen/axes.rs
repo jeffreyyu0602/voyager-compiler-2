@@ -455,7 +455,7 @@ pub fn relate(
             }
             return Ok(results);
         }
-        ops::SOFTMAX | ops::SOFTMAX_ | ops::LOG_SOFTMAX_ => {
+        ops::SOFTMAX | ops::LOG_SOFTMAX_ => {
             factors.keep_whole(&first[place(operation.arg("dim")?)]);
         }
         ops::TOPK => {

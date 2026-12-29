@@ -394,7 +394,7 @@ impl Walk<'_> {
             }
         }
         let tables: &[Table] = match op.target {
-            ops::SOFTMAX | ops::SOFTMAX_ | ops::LOG_SOFTMAX_ => &[Table::Max, Table::Sum],
+            ops::SOFTMAX => &[Table::Max, Table::Sum],
             ops::LAYER_NORM => &[Table::Mean, Table::Variance, Table::Normalized],
             ops::RMS_NORM => &[Table::MeanSquare],
             _ => return Ok(()),

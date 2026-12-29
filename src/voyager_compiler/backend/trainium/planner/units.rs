@@ -39,7 +39,7 @@ impl Units for Hardware {
                 reads_tiles(module, op)
             }
             // They run along a row.
-            ops::SOFTMAX | ops::SOFTMAX_ | ops::LOG_SOFTMAX_ | ops::TOPK => {
+            ops::SOFTMAX | ops::LOG_SOFTMAX_ | ops::TOPK => {
                 let last = module.shape(operation.results[0]).len() as i64 - 1;
                 let dim: i64 = operation.arg("dim").map_err(invalid)?;
                 [-1, last].contains(&dim)

@@ -135,7 +135,6 @@ NORM_OPS = LAYER_NORM_OPS | RMS_NORM_OPS
 SOFTMAX_OPS = frozenset(
     {
         torch.ops.aten.softmax.int,
-        torch.ops.aten._softmax.default,
         torch.ops.aten._log_softmax.default,
     }
 )

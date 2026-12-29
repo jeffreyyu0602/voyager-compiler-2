@@ -50,7 +50,7 @@ pub fn read_joined(
                 let mut end = 0;
                 windows.retain(|window| {
                     let is_next = window.start == end;
-                    end += if is_next { window.length } else { 0 };
+                    end += if is_next { join.elements(window) } else { 0 };
                     is_next
                 });
                 join.replace(program, dtypes, op, &joined.path, &windows)?;
@@ -125,6 +125,14 @@ impl Join {
         })
     }
 
+    /// How many elements of its parameter a window has, along the joined dim: in all turns.
+    fn elements(&self, window: &Window) -> i64 {
+        let turns = self
+            .turn
+            .map_or(1, |turn| self.typ.shape()[self.dim] / turn);
+        window.length * turns
+    }
+
     /// Has the readers of the parameter that `op` reads get these windows of the joined
     /// one, `path`.
     fn replace(
@@ -175,10 +183,7 @@ impl Join {
         }
         let mut whole = pieces[0].values()[0];
         let mut shape = self.typ.shape().to_vec();
-        shape[self.dim] = windows.iter().map(|window| window.length).sum();
-        if let Some(turn) = self.turn {
-            shape[self.dim] *= self.typ.shape()[self.dim] / turn;
-        }
+        shape[self.dim] = windows.iter().map(|window| self.elements(window)).sum();
         if pieces.len() > 1 {
             let args = vec![Arg::List(pieces), Arg::Int(self.dim as i64)];
             whole = create(ops::CAT, args, Some(shape.clone()))?;

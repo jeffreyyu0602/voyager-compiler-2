@@ -320,7 +320,7 @@ impl<'a> Walk<'a> {
         let op = &self.kernel.module[step.op];
         let is_first = step.operands[0].is_same(operand);
         let is_sum = op.target == ops::ADD || op.target == ops::SUB && !is_first;
-        if !is_sum || !matches!(units::is_plain_sum(op), Ok(true)) {
+        if !is_sum {
             return None;
         }
         let value = operand.from.made().filter(|_| self.is_in_place(operand))?;

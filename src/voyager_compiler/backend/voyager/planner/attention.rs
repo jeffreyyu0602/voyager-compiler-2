@@ -157,13 +157,13 @@ fn read(
         Some(Contents::ZeroAt(zero)) => zero,
         _ => 0,
     };
-    let shape = module.shape(attention.arg("query").map_err(invalid)?);
     let mut whole = Attention {
         op,
         rows: 1,
         keys: 1,
         grid: vec![],
         head: 0,
+        columns: 0,
         lanes: hardware.lanes,
         tiles: vec![],
         gemms: vec![],
@@ -180,7 +180,10 @@ fn read(
     let [inputs, outputs] = hardware.array;
     let block = walk.block().map_err(invalid)?.unwrap_or(1);
     let unit = lcm(lcm(inputs, outputs), block);
-    whole.head = ceil(shape[shape.len() - 1], unit) * unit;
+    let padded = |size| ceil(size, unit) * unit;
+    let own = [walk.head(), walk.columns()].map(|size| size.map(padded).map_err(invalid));
+    let [head, columns] = own;
+    (whole.head, whole.columns) = (head?, columns?);
     Ok(whole)
 }
 
@@ -449,7 +452,7 @@ impl Request<'_> {
         let (columns, reduction) = if is_scores {
             (keys, plan.head)
         } else {
-            (plan.head, keys)
+            (plan.columns, keys)
         };
         let mut tile = vec![rows, columns, reduction];
         if op.is_none() {
@@ -527,7 +530,7 @@ impl Request<'_> {
         let (sums, columns) = if is_scores {
             (plan.head, keys)
         } else {
-            (keys, plan.head)
+            (keys, plan.columns)
         };
         let (mut m, mut dtypes) = (Module::default(), Dtypes::new());
         let bring = |m: &mut Module, name: &str, shape: Vec<i64>, dtype: Dtype| {

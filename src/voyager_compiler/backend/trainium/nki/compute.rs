@@ -300,7 +300,7 @@ impl Kernel<'_> {
 
     fn compute(&mut self, call: &Call<'_>) -> Result<()> {
         match call.op.target {
-            ops::SOFTMAX | ops::SOFTMAX_ | ops::LOG_SOFTMAX_ => self.softmax(call),
+            ops::SOFTMAX | ops::LOG_SOFTMAX_ => self.softmax(call),
             ops::RMS_NORM if call.own.contains_key("ones") => self.norm_one_row(call),
             ops::LAYER_NORM | ops::RMS_NORM => self.norm(call),
             ops::GROUP_NORM => self.group_norm(call),

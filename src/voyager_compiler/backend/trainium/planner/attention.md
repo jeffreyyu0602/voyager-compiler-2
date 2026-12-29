@@ -32,10 +32,11 @@ there.
 - **One token a head** (decode): the queries are loaded as rows and swapped; the output is stored as rows.
 - **The nest:** a loop over the heads of the key, in it the units of a head one by one, a dispatch for each step and
   bank. The first matmul of a unit stands ahead of steps 5 to 7 of the one before, across heads too.
-- **Refused:** a mask of its own for each head if a head has one token; a pad of heads; a slice of the output; other ops
-  in the kernel; ahead of an operand a repeat, and behind a pad anything but a permute.
+- **Refused:** values of other features than the keys have; a mask of its own for each head if a head has one token; a
+  pad of heads; a slice of the output; other ops in the kernel; ahead of an operand a repeat, and behind a pad anything
+  but a permute.
 - **Two GEMMs and a softmax** make up, by `transform()`, an attention with a head of more than 512 elements, which is wider
-  than a bank, and the first of the refused ones, if they are not quantized.
+  than a bank, and the first two of the refused ones, if they are not quantized.
 - **An output wanted as `[head size, tokens]`** is swapped before its store.
 - **Buffers,** two slots unless noted. Float32: scores, a column each for maximum, bias, sum and alpha (one slot if
   there is one key tile), `o` (1, if there are several). In the value's dtype: P and its swap, and `o / sum` ahead of

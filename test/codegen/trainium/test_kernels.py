@@ -350,6 +350,18 @@ def test_a_program_hands_back_the_inputs_that_it_writes(tmp_path):
     check_nki(run)
 
 
+def test_a_view_can_have_more_dims_than_a_nest_has_loops(tmp_path):
+    """Nine: a tile that cuts each of them is no candidate."""
+    dims = (2, 2, 2, 2, 2, 4, 2, 16, 2)
+
+    def f(x, weight):
+        doubled = (x @ weight).reshape(dims) * 2
+        return doubled.reshape(2, 64, 64) @ weight
+
+    model = Function(f, (64, 64))
+    check_nki(compiled(model, (bf16(2, 64, 64),), tmp_path))
+
+
 def test_a_linear_reads_the_heads_that_a_view_joins_as_they_lie(tmp_path):
     """An attention stores them features first, and so the linear wants all of
     them together: they are stored in the order in which the view has them so,
@@ -512,6 +524,22 @@ def test_a_pad_brings_no_row_to_another_partition(tmp_path):
     refused = "legal passes", "a pad that brings rows to other partitions"
     assert refusals(run, *refused) and len(run.ops) == 2
     check_nki(run, IN_SIMULATOR, BY_NEURONX_CC)
+
+
+@pytest.mark.parametrize(
+    "rows, count, padding", [(3, 3, (3, 2)), (5, 1, (0, 3))]
+)
+def test_some_rows_of_a_repeated_tile_are_loaded(
+    rows, count, padding, tmp_path
+):
+    """A sum over 8 rows, or over 4, of which most are padding: a GEMM reads
+    them for each row of the result, on partitions of its own."""
+
+    def f(x):
+        padded = F.pad(x[:count], (0, 0, *padding))
+        return x - padded.sum(0, keepdim=True)
+
+    check_nki(compiled(f, (bf16(rows, 64),), tmp_path))
 
 
 @pytest.mark.parametrize("has_linear", [False, True])
@@ -704,6 +732,14 @@ def test_a_row_with_no_open_key_stays_finite(tmp_path):
 
     inputs = tuple(bf16(1, 1, 256, 128) for _ in range(3))
     check_nki(compiled(f, inputs, tmp_path))
+
+
+def test_values_can_have_other_features_than_keys(tmp_path):
+    """The kernel of an attention has one size of head, so the ops run apart."""
+    operands = bf16(2, 4, 128, 64), bf16(2, 4, 128, 64), bf16(2, 4, 128, 32)
+    run = compiled(F.scaled_dot_product_attention, operands, tmp_path)
+    assert "softmax" in str(run.ops) and "attention" not in str(run.ops)
+    check_nki(run)
 
 
 def test_an_attention_of_one_query_can_have_a_mask_for_each_window(tmp_path):
