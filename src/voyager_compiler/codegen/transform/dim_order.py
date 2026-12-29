@@ -1,17 +1,18 @@
 """Reorder a dim's elements at their producers so a stepped read of it is a
 contiguous one.
 
-A read of every ``k``-th element along a tensor's last dim (``x[..., ::2]``,
-an interleaved rotary's pairs, or ``x.unflatten(-1, (-1, 2))[..., 0]``, the
-same read through a view of pairs, which is restated as that slice) is a
-gather: its elements are not adjacent in memory.  So are the writes of a
-``stack(..., -1)``.  When every op between the producers of ``x`` and that read
-leaves the elements of the dim where they are, the producers can write the dim
-in another order at no cost, each step's elements side by side.  For a head of
-8 features, the projection writes ``x0 x2 x4 x6 x1 x3 x5 x7``, so
-``x[..., ::2]`` becomes ``x[..., :4]`` and ``x[..., 1::2]`` becomes
-``x[..., 4:]``.  ``Program.transform`` runs it for a target whose units
-cannot read such a gather (``Backend.reads_stepped_last_dim``).
+A read of every ``k``-th element along a dim (``x[..., ::2]``, an interleaved
+rotary's pairs, or ``x.unflatten(-1, (-1, 2))[..., 0]``, the same read through
+a view of pairs, which is restated as that slice) is a gather: its elements
+are not adjacent in memory.  So are the writes of a ``stack(..., -1)``.  When
+every op between the producers of ``x`` and that read leaves the elements of
+the dim where they are, the producers can write the dim in another order at no
+cost, each step's elements side by side.  For a head of 8 features, the
+projection writes ``x0 x2 x4 x6 x1 x3 x5 x7``, so ``x[..., ::2]`` becomes
+``x[..., :4]`` and ``x[..., 1::2]`` becomes ``x[..., 4:]``.  The features of a
+result that lies turned are its rows, and are written so too.
+``Program.transform`` runs it for a target whose units cannot read such a
+gather (``Backend.reads_stepped_last_dim``).
 
 The rule.  A new order of one dim (``DimOrder``) is taken by a group of
 values, grown from the source of the stepped reads, or from a stack.  Each op
@@ -691,15 +692,14 @@ def _relate(node: Node, key, order: DimOrder, relation=None) -> dict:
     raise _Stop(f"{node.name}: {target} takes no order")
 
 
-def _stepped_last_dim_slice(node: Node) -> bool:
-    """Whether ``node`` reads every ``k``-th element (``k > 1``) of its
-    operand's last dim, which has more than one."""
+def _stepped_dim(node: Node) -> Optional[int]:
+    """The dim of its operand of which ``node``, a slice, reads every ``k``-th
+    element (``k > 1``); None if it reads neighbours."""
     if not is_window(node) or window_step(node) == 1:
-        return False
+        return None
     shape = _shape(node.args[0])
-    last = len(shape) - 1
-    is_along_last = get_arg_value(node, 1, "dim", 0) % len(shape) == last
-    return is_along_last and shape[last] > 1
+    dim = get_arg_value(node, 1, "dim", 0) % len(shape)
+    return dim if shape[dim] > 1 else None
 
 
 def _is_stack(node: Node) -> bool:
@@ -708,20 +708,21 @@ def _is_stack(node: Node) -> bool:
     return pieces is not None and len(set(pieces)) > 1
 
 
-def _seed_order(source: Node) -> DimOrder:
-    """The order of ``source``'s last dim that puts the elements each of
-    its stepped slices reads side by side: the slices' picks in turn, by
+def _seed_order(source: Node, dim: int) -> DimOrder:
+    """The order of ``source``'s ``dim`` that puts the elements each of the
+    slices stepping along it reads side by side: the slices' picks in turn, by
     start, over the span they cover, the other elements of the span after
     them, and every element outside it in place.  A stack has its pieces side
     by side."""
-    *outer, size = _shape(source)
-    if _is_stack(source):
+    shape = _shape(source)
+    size = shape[dim]
+    if dim == len(shape) - 1 and _is_stack(source):
         step = len(_interleaved(source))
-        return DimOrder(len(outer), _deinterleaved(step, size // step))
+        return DimOrder(dim, _deinterleaved(step, size // step))
     picks = sorted(
         list(range(*_slice_bounds(user)[1:]))
         for user in source.users
-        if _stepped_last_dim_slice(user)
+        if _stepped_dim(user) == dim
     )
     picked = [i for pick in picks for i in pick]
     if len(set(picked)) != len(picked):
@@ -729,7 +730,7 @@ def _seed_order(source: Node) -> DimOrder:
     low, high = min(picked), max(picked) + 1
     rest = [i for i in range(low, high) if i not in set(picked)]
     order = [*range(low), *picked, *rest, *range(high, size)]
-    return DimOrder(len(_shape(source)) - 1, tuple(order))
+    return DimOrder(dim, tuple(order))
 
 
 def _interleaved(node: Node) -> Optional[Sequence[Node]]:
@@ -1281,7 +1282,7 @@ def _restore_pair_reads(restated, stateful, ordered) -> None:
     applied), and erase the others: a group passes a read by, so only its
     stepped slice reads an operand in the group's order."""
     for stepped, read, _ in restated:
-        if _stepped_last_dim_slice(stepped) and stepped not in ordered:
+        if _stepped_dim(stepped) is not None and stepped not in ordered:
             stepped.replace_all_uses_with(read)
             stepped.graph.erase_node(stepped)
     _erase_unread([read for _, read, _ in restated], stateful)
@@ -1293,9 +1294,9 @@ def reorder_stepped_reads(
     relation=None,
 ) -> Dict[int, DimOrder]:
     """Rewrite ``graphs``, the programs of one set, in place so each value
-    read by slices stepping along its last dim is computed in the order
-    that makes those slices contiguous, when the module docstring's rule
-    holds for the group of values that order spreads to.
+    read by slices stepping along a dim is computed in the order that makes
+    those slices contiguous, when the module docstring's rule holds for the
+    group of values that order spreads to.
 
     Args:
         graphs: The lowered programs.
@@ -1353,15 +1354,18 @@ def reorder_stepped_reads(
             # An erased node has no reader.
             if not node.users:
                 continue
-            is_step = _stepped_last_dim_slice(node)
-            if not is_step and not _is_stack(node):
+            dim = _stepped_dim(node)
+            if dim is not None:
+                source = node.args[0]
+            elif _is_stack(node):
+                source, dim = node, len(_shape(node)) - 1
+            else:
                 continue
-            source = node.args[0] if is_step else node
-            if source in tried:
+            if (source, dim) in tried:
                 continue
-            tried.add(source)
+            tried.add((source, dim))
             try:
-                order = _seed_order(source)
+                order = _seed_order(source, dim)
                 if _order(order.dim, order.order) is None:
                     # A dim of one element, or steps that lie so already.
                     continue

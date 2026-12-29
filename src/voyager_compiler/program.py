@@ -624,9 +624,17 @@ class Program(nn.Module):
         the stage asks it to (``preprocess``).
 
         Raises:
+            TypeError: The stage has no input of a name in ``kwargs``.
             ValueError: A lowered stage's export does not take the inputs'
                 shapes.
         """
+        taken = self.stages[name].kwargs or {}
+        unknown = [given for given in kwargs if given not in taken]
+        if unknown:
+            raise TypeError(
+                f"stage {name} takes {', '.join(taken) or 'no keywords'}, "
+                f"not {', '.join(unknown)}"
+            )
         if name not in self._lowered:
             return self.graphs[name](*args, **kwargs)
         if name in self._preprocessors:

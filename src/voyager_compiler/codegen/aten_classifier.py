@@ -147,7 +147,6 @@ CORE_COMPUTE = frozenset(
         torch.ops.aten.grid_sampler_2d.default,
         torch.ops.aten.max.dim,
         torch.ops.aten.max_pool2d_with_indices.default,
-        torch.ops.aten.max_pool2d_with_indices_backward.default,
         torch.ops.aten.max_pool3d_with_indices.default,
         torch.ops.aten.mean.default,
         torch.ops.aten.mean.dim,

@@ -436,10 +436,7 @@ def compile_set(program, case: Case, out_dir, lengths, decode_tokens=1):
         **compile_args,
     )
     for length in lengths:
-        prompt = {
-            "input_ids": torch.zeros(1, length, dtype=torch.long),
-            "cache_position": torch.arange(length),
-        }
+        prompt = {"input_ids": torch.zeros(1, length, dtype=torch.long)}
         program.compile(
             {"prefill": os.path.join(out_dir, f"prefill_{length}")},
             {"prefill": ((), prompt)},
@@ -455,11 +452,7 @@ def generate_compiled(program, tokens, length):
     logits = []
     with single_cpu_thread():
         if done:
-            out = program.run(
-                "prefill",
-                input_ids=tokens[:, :done],
-                cache_position=torch.arange(done),
-            )[0, -1]
+            out = program.run("prefill", input_ids=tokens[:, :done])[0, -1]
             if done == length:
                 logits.append(out.float().clone())
         for position in range(done, tokens.shape[1]):
@@ -553,11 +546,7 @@ def test_decode_of_several_tokens(tmp_path):
 
     def run():
         with torch.no_grad():
-            program.run(
-                "prefill",
-                input_ids=tokens[:, :CONTEXT],
-                cache_position=torch.arange(CONTEXT),
-            )
+            program.run("prefill", input_ids=tokens[:, :CONTEXT])
             logits = program.run("decode", **step).float().clone()
         for name, state in program.state("decode").items():
             if name.endswith("_residual"):
@@ -646,10 +635,7 @@ def check_stored_prompt(case, model, stored_caches, tmp_path):
     program = built.program
     torch.manual_seed(1)
     tokens = torch.randint(0, VOCAB, (1, CONTEXT + STORE_DECODE_STEPS))
-    prompt = {
-        "input_ids": tokens[:, :CONTEXT],
-        "cache_position": torch.arange(CONTEXT),
-    }
+    prompt = {"input_ids": tokens[:, :CONTEXT]}
     steps = [
         {
             "input_ids": tokens[:, position : position + 1],

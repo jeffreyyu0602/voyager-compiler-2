@@ -191,22 +191,21 @@ class Vision(nn.Module):
 
 
 class Prefill(nn.Module):
-    """The language model over the prompt at cache positions
-    ``cache_position``, its image placeholders taking the vision program's
-    tokens."""
+    """The language model over the prompt from cache position 0 on, its image
+    placeholders taking the vision program's tokens."""
 
     def __init__(self, state):
         super().__init__()
         self.state = state
 
-    def forward(self, input_ids, position_ids, cache_position):
+    def forward(self, input_ids, position_ids):
         image = BaseModelOutputWithPooling(
             pooler_output=(self.state.image_tokens,)
         )
         return self.state.language_model(
             input_ids,
             position_ids,
-            cache_position[0],
+            torch.tensor(0),
             mm_encoder_outputs={"image": image},
         )
 
@@ -324,7 +323,7 @@ class Alpamayo(BuiltFamily):
             for step in range(REASONING_TOKENS)
         ]
         prefill = Prefill(state)
-        prefill_inputs = (prompt, positions, torch.arange(prompt_length))
+        prefill_inputs = (prompt, positions)
         decode = Decode(state)
         # The prompt and the reasoning fill the cache the denoising reads.
         with torch.no_grad():
@@ -340,6 +339,7 @@ class Alpamayo(BuiltFamily):
             device=prompt.device,
             prefix_mask=torch.ones_like(prompt),
         )
+        attention_mask = attention_mask.to(self.dtype)
         timestep = torch.zeros(1, 1, 1)
         dt = torch.full((1, 1, 1), 1.0 / FLOW_STEPS)
         denoise = (timestep, dt, expert_positions, attention_mask)

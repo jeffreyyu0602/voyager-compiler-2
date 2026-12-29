@@ -42,6 +42,7 @@ from torch.utils._pytree import tree_flatten, tree_unflatten
 from voyager_compiler.conv_gradients import (
     col2im,
     convolution_backward,
+    max_pool2d_with_indices_backward,
     transposed_convolution,
 )
 from voyager_compiler.shape_prop import (
@@ -83,7 +84,7 @@ KEPT_OPS = frozenset(
         torch.ops.aten.group_norm.default,
         # No core decomposition; the control CPU runs it.
         torch.ops.aten.histc.default,
-        # Its core form is a gather; the im2col mapping takes it whole.
+        # Its core form is a gather; one of patches becomes a view.
         torch.ops.aten.im2col.default,
         # The norm mapping.
         torch.ops.aten.layer_norm.default,
@@ -130,17 +131,87 @@ OPTIONAL_OPS = frozenset(
 
 
 def _cumprod(x, dim, *, dtype=None):
-    """``cumprod`` in core ATen: element ``i`` is the product of the
-    elements up to ``i``, the later ones replaced by one.  Torch's own
-    decompositions end in a prim."""
+    """``cumprod`` in core ATen, by doubling: once each element is the product
+    of the ``reach`` elements up to it, times the one ``reach`` places ahead it
+    is that of twice as many.  Torch's own decompositions end in a prim."""
     if dtype is not None:
         x = x.to(dtype)
-    length = x.shape[dim]
-    index = torch.arange(length, device=x.device)
-    upto = index.unsqueeze(-1) >= index
-    moved = x.movedim(dim, -1).unsqueeze(-2)
-    kept = torch.where(upto, moved, torch.ones((), dtype=x.dtype))
-    return kept.prod(-1).movedim(-1, dim)
+    length, reach = x.shape[dim], 1
+    while reach < length:
+        ahead = x.narrow(dim, 0, reach)
+        products = x.narrow(dim, reach, length - reach) * x.narrow(
+            dim, 0, length - reach
+        )
+        x = torch.cat([ahead, products], dim)
+        reach *= 2
+    return x
+
+
+def _select_scatter(x, src, dim, index):
+    """``select_scatter`` in core ATen: a ``slice_scatter`` of one place.
+    Torch's own reads all of ``x`` through a mask."""
+    index %= x.shape[dim]
+    return torch.slice_scatter(x, src.unsqueeze(dim), dim, index, index + 1)
+
+
+def _unfold(x, dim, size, step):
+    """``unfold`` in core ATen: windows that follow each other are a view, any
+    others picked elements.  Torch's own is an ``as_strided``, which tells how
+    the elements lie in the model's memory."""
+    dim %= x.ndim
+    count = (x.shape[dim] - size) // step + 1
+    if step == size:
+        elements = x.narrow(dim, 0, count * size)
+    else:
+        starts = torch.arange(count, device=x.device) * step
+        places = starts[:, None] + torch.arange(size, device=x.device)
+        elements = x.index_select(dim, places.flatten())
+    return elements.unflatten(dim, (count, size)).movedim(dim + 1, -1)
+
+
+def whole_factors(shape, output_size=None, scale_factors=None):
+    """How often ``upsample_nearest2d.vec`` repeats each row and column of an
+    image ``[batch, channels, rows, columns]``; None if by no whole number."""
+    if scale_factors is None:
+        sizes = zip(output_size, shape[2:])
+        scale_factors = [out / size for out, size in sizes]
+    is_whole = all(float(factor).is_integer() for factor in scale_factors)
+    return [int(factor) for factor in scale_factors] if is_whole else None
+
+
+def _upsample_nearest(x, output_size=None, scale_factors=None):
+    """One by whole factors repeats rows and columns, which moves elements and
+    computes none; any other stays whole."""
+    factors = whole_factors(x.shape, output_size, scale_factors)
+    if factors is None:
+        return NotImplemented
+    batch, channels, rows, columns = x.shape
+    down, along = factors
+    pixels = x.reshape(batch, channels, rows, 1, columns, 1)
+    pixels = pixels.expand(batch, channels, rows, down, columns, along)
+    return pixels.reshape(batch, channels, rows * down, columns * along)
+
+
+def are_patches(kernel_size, dilation, padding, stride) -> bool:
+    """Whether the windows of an ``im2col`` lie side by side, so that no
+    element is in two of them."""
+    is_dense = all(step == 1 for step in dilation)
+    is_side_by_side = list(kernel_size) == list(stride)
+    return is_side_by_side and is_dense and not any(padding)
+
+
+def _im2col(x, kernel_size, dilation, padding, stride):
+    """One of patches moves each element once, which a view does; any other
+    stays whole."""
+    if not are_patches(kernel_size, dilation, padding, stride):
+        return NotImplemented
+    down, along = kernel_size
+    batch, channels, rows, columns = x.shape
+    rows, columns = rows // down, columns // along
+    pixels = x[:, :, : rows * down, : columns * along]
+    pixels = pixels.reshape(batch, channels, rows, down, columns, along)
+    patches = pixels.permute(0, 1, 3, 5, 2, 4)
+    return patches.reshape(batch, channels * down * along, rows * columns)
 
 
 def _solve_triangular(a, b, *, upper, left=True, unitriangular=False):
@@ -298,10 +369,10 @@ def lowering_decompositions(split=frozenset()) -> Mapping:
     and the ``OPTIONAL_OPS`` not in ``split``: torch's default table without
     the kept ops, and with our own of ``cumprod``, which torch only lowers into
     a prim, ``dropout``, an attention's backward and the attention whose scores
-    it reads, a conv's backward, a transposed conv and a sum of patches
-    (``conv_gradients.py``), and the two torch prims a graph meets (``fma``,
-    which a reference decomposition writes, and ``convert_element_type``, a
-    training graph's cast), which no op set holds.
+    it reads, a conv's and a max pool's backward, a transposed conv and a sum of
+    patches (``conv_gradients.py``), and the two torch prims a graph meets
+    (``fma``, which a reference decomposition writes, and
+    ``convert_element_type``, a training graph's cast), which no op set holds.
 
     Torch takes long to list its table, so it is made once for each ``split``
     and shared: a caller that adds to it or drops an op takes a copy."""
@@ -313,11 +384,18 @@ def lowering_decompositions(split=frozenset()) -> Mapping:
     table[torch.ops.aten.cumprod.default] = _cumprod
     table[torch.ops.aten.dropout.default] = _dropout
     table[torch.ops.aten.linalg_solve_triangular.default] = _solve_triangular
+    table[torch.ops.aten.select_scatter.default] = _select_scatter
+    table[torch.ops.aten.unfold.default] = _unfold
+    table[torch.ops.aten.upsample_nearest2d.vec] = _upsample_nearest
+    table[torch.ops.aten.im2col.default] = _im2col
     table[_ATTENTION] = _attention
     table[_ATTENTION_BACKWARD] = _attention_backward
     table[torch.ops.aten.col2im.default] = col2im
     table[torch.ops.aten.convolution.default] = transposed_convolution
     table[torch.ops.aten.convolution_backward.default] = convolution_backward
+    table[torch.ops.aten.max_pool2d_with_indices_backward.default] = (
+        max_pool2d_with_indices_backward
+    )
     table[torch.ops.prims.fma.default] = _fma
     table[torch.ops.prims.convert_element_type.default] = _convert_element_type
     return MappingProxyType(table)

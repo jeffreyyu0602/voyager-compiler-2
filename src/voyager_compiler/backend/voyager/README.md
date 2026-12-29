@@ -345,9 +345,11 @@ They are handled in this order:
 1. **Rewritten** into ops of the stage table: `rsub`, whole powers, `addcmul`,
    `addcdiv`, `lerp` with a scalar weight, `clamp`, `maximum`, `amin`
    (as `-amax(-x)`), `max` and `min` over a dim whose positions nothing reads,
-   `x[i]` by one position (`index_select`, which a kernel can load itself),
-   `var`, a `relu`'s backward, layer, group and inference batch norms, and the
-   GEMMs of [experts](planner/experts.md).
+   a max pool whose positions nothing reads, `x[i]` by one position
+   (`index_select`, which a kernel can load itself),
+   `var`, a `cumsum` (a GEMM by a triangle of ones), a `where` whose mask the
+   model holds or that repeats it, a `relu`'s backward, layer, group and
+   inference batch norms, and the GEMMs of [experts](planner/experts.md).
 2. **Read from a constant table,** if they depend only on constants and one
    integer of known range, such as the position of a decode step.
 3. **Run on the host,** in no kernel.
@@ -361,8 +363,22 @@ They are handled in this order:
   `g` times a mask of 0 and 1: `1 - relu(1 - c * relu(y))`, with a `c` that
   brings every positive number to 1 or more. It gives NaN for an infinite `g`
   that the mask drops.
+- A `where(mask, x, y)` is `x * m + y * (1 - m)` with an `m` of 0 and 1; beside an
+  infinite number `x` is only added to it. An infinite element that the mask drops
+  gives NaN, as one does in the sums of a `cumsum` ahead of it.
+  - If the model holds the mask, `m` is a constant.
+  - A mask that a run makes of others by `and`, `or` and `not` is the arithmetic of
+    their numbers, so the CPU turns only the others into 0 and 1: of `causal &
+    padding[:, None]`, a mask of n by n, the n elements of `padding`. It is done
+    if these are fewer than the elements of the `where`, as in the scores of an
+    attention.
+  - One whose condition holds a single value takes a whole side. It stays a
+    `where` for the passes behind: the fold of a quantized cache makes it a branch
+    of the step, and one with a constant condition is replaced by the side.
+- The array adds up a `cumsum` in the accumulator's dtype, so in BF16 it rounds at
+  each element, which a run in PyTorch does not show.
 - **Not rewritten:** other comparisons (BF16 holds integers only up to 256),
-  other `where` and logical ops on masks (most builds fetch no mask).
+  a `where` with a mask of its own size (most builds fetch no mask).
 
 ### The widths
 

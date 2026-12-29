@@ -126,6 +126,9 @@ grades the compile against them.
 - **Limit:** 0.2, or 1e-3 for a kernel that computes only in float32.
 - **Exact:** integers wider than 16 bits, bool and the outlier matrix
   must be equal. A NaN never passes; infinities must match.
+- **A NaN on Voyager** can come from a `where` or a `masked_fill`: it multiplies
+  by a mask of 0 and 1, so an infinite element that the mask drops gives NaN.
+  Such a model needs finite numbers there.
 - **Fused values** are graded the same way against the values they
   replace.
 - **Rounding:** the check computes the CPU kernels whose rounding

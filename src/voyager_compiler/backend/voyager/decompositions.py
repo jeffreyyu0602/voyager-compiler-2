@@ -37,9 +37,9 @@ rounds each product.  An elementwise ``maximum``, which no stage computes
 and a flash attention's running max needs, is ``a + relu(b - a)``.  It is
 exact where ``b`` is not above ``a``; elsewhere ``b - a`` rounds, which
 loses ``b`` beside a much larger ``a``, and a ``-inf`` ``a`` gives NaN.
-A third does for what is not finite: a ``relu``'s backward, the one ``where``
-the unit computes, multiplies the gradient by a mask of 0 and 1, so an
-infinite gradient that the mask drops gives NaN.
+Others do for what is not finite: the unit computes a ``relu``'s backward and a
+``where`` with a mask of 0 and 1, and the array a ``cumsum`` with a triangle of
+them, so an infinite element that the mask drops gives NaN.
 
 Beside the table, ``rewrite_for_vector_unit`` (Voyager's own rewrite of
 the graph) splits a softmax or norm whose row no tile holds into ops whose
@@ -67,14 +67,23 @@ from voyager_compiler.codegen import (
     pad_reduction_rows,
     pad_rms_norm_row,
     pad_softmax_lanes,
+    positions_read,
     values_alone,
 )
 from voyager_compiler.export_utils import create_getattr_from_value
-from voyager_compiler.shape_prop import get_arg_value, propagate_shape
+from voyager_compiler.shape_prop import (
+    constant_value,
+    get_arg_value,
+    propagate_shape,
+    set_node_value,
+)
 
 from .single_ops import VECTOR_UNIT, unit_of, waits_for_stores_alone
 
 aten = torch.ops.aten
+
+# The most elements of a running sum: their triangle of ones takes 32 MB.
+_LONGEST_SUM = 4096
 
 # ATen's ``lerp`` switches formula at this weight (``ATen/native/Lerp.h``):
 # below it ``start + w * (end - start)``, else ``end - (end - start) *
@@ -126,17 +135,63 @@ def _inverse_root(node, emit):
 
 
 def _where(node, emit):
-    """The backward of a ``relu``, ``where(y <= 0, 0, g)``: ``g`` times a mask
-    that is 1 where ``y`` is positive, else 0.  ``None`` for any other."""
-    condition, value, gradient = node.args
-    if (
-        condition.target is not aten.le.Scalar
-        or condition.args[1] != 0
-        or value != 0
-        or not condition.args[0].value.is_floating_point()
-    ):
+    """The backward of a ``relu``, or a ``where`` as multiplies by masks of 0
+    and 1, if the CPU makes fewer elements of these than the ``where`` has:
+    ``x * m + y * (1 - m)``.  ``None`` for any other, for integers, and for one
+    that takes a whole side (``_takes_a_side``)."""
+    condition, *sides = node.args
+    if not node.value.is_floating_point():
         return None
-    positive = emit(aten.relu.default, condition.args[0])
+    if _is_relu_backward(node):
+        return _relu_backward(condition.args[0], sides[1], emit)
+    module = node.graph.owning_module
+    if _takes_a_side(module, condition):
+        return None
+    if _elements_made(condition) >= node.value.numel():
+        return None
+    sides = [_number(module, side) for side in sides]
+    is_infinite = any(side in (math.inf, -math.inf) for side in sides)
+    share = _known_share if condition.op == "get_attr" else _share
+    result = None
+    for nth, side in enumerate(sides):
+        if side == 0:
+            continue
+        if not isinstance(side, torch.fx.Node):
+            side = share(condition, nth, side, node, emit)
+        elif not is_infinite:
+            # Beside an infinite number a tensor needs no mask.
+            mask = share(condition, nth, 1.0, node, emit)
+            side = emit(aten.mul.Tensor, side, mask)
+        result = side if result is None else emit(aten.add.Tensor, result, side)
+    return result
+
+
+def _takes_a_side(module, condition) -> bool:
+    """Whether a condition holds one value throughout.  Passes behind this one
+    look for such a ``where``: the fold of a quantized cache makes it a branch
+    (``quant_folding.py``), and ``fold_constant_selects`` picks the side."""
+    if condition.op == "get_attr":
+        held = constant_value(module, condition).bool()
+        return bool(held.all() or not held.any())
+    return condition.value.numel() == 1
+
+
+def _is_relu_backward(node) -> bool:
+    """Whether it is ``where(y <= 0, 0, g)`` of floats ``y``."""
+    condition, value, _ = node.args
+    return (
+        node.target is aten.where.ScalarSelf
+        and condition.target is aten.le.Scalar
+        and condition.args[1] == 0
+        and value == 0
+        and condition.args[0].value.is_floating_point()
+    )
+
+
+def _relu_backward(source, gradient, emit):
+    """``gradient`` times a mask that is 1 where ``source`` is positive, else
+    0."""
+    positive = emit(aten.relu.default, source)
     # At least 1 for any positive number, a subnormal one too.
     for _ in range(2):
         positive = emit(aten.mul.Tensor, positive, _INVERSE_OF_SMALLEST)
@@ -144,6 +199,141 @@ def _where(node, emit):
     lacks = emit(aten.relu.default, lacks)
     mask = emit(aten.add.Tensor, emit(aten.neg.default, lacks), 1.0)
     return emit(aten.mul.Tensor, mask, gradient)
+
+
+def _number(module, side):
+    """The number that a constant of one element holds, else ``side``."""
+    is_node = isinstance(side, torch.fx.Node)
+    if is_node and side.op == "get_attr" and side.value.numel() == 1:
+        return constant_value(module, side).item()
+    return side
+
+
+def _known_share(condition, nth, number, node, emit):
+    """``_share`` for a condition that the model holds: a constant."""
+    condition = constant_value(node.graph.owning_module, condition).bool()
+    taken = ~condition if nth else condition
+    share = torch.where(taken, float(number), 0.0)
+    return _constant(node, f"share_{nth}", share)
+
+
+def _share(condition, nth, number, node, emit):
+    """``number`` where ``node``, a ``where``, takes side ``nth``, else 0."""
+    if condition.target in _MASK_VIEWS and _is_made(condition):
+        # Ahead of the view, which each reader has of its own, all share one.
+        source, *args = condition.args
+        share = _share(source, nth, number, node, emit)
+        return emit(condition.target, share, *args)
+    dtype = node.value.dtype
+    if number in (math.inf, -math.inf):
+        numbers = (0.0, number) if nth else (number, 0.0)
+        share = emit(aten.where.Scalar, condition, *numbers)
+        return emit(aten._to_copy.default, share, dtype=dtype)
+    mask = _as_numbers(condition, dtype, emit)
+    if nth:
+        return _complement(mask, emit, number)
+    return mask if number == 1 else emit(aten.mul.Tensor, mask, number)
+
+
+def _complement(mask, emit, number=1.0):
+    """``number`` where ``mask`` is 0, and 0 where it is 1."""
+    return emit(aten.add.Tensor, emit(aten.mul.Tensor, mask, -number), number)
+
+
+def _is_made(condition) -> bool:
+    """Whether a mask is made of others that a run computes, or repeats one."""
+    if condition.target not in _MASK_VIEWS:
+        return condition.target in _MASK_OPS
+    source = condition.args[0]
+    repeats = source.value.numel() < condition.value.numel()
+    return repeats or _is_made(source)
+
+
+def _elements_made(condition) -> int:
+    """How many elements the CPU turns into numbers for ``_as_numbers``."""
+    if condition.op == "get_attr":
+        return 0
+    if not _is_made(condition):
+        return condition.value.numel()
+    return sum(map(_elements_made, condition.all_input_nodes))
+
+
+def _as_numbers(condition, dtype, emit):
+    """A mask as 0 and 1.  One that is made of others is the arithmetic of their
+    numbers, so the CPU makes the others alone."""
+    if not _is_made(condition):
+        return emit(aten._to_copy.default, condition, dtype=dtype)
+    if condition.target in _MASK_VIEWS:
+        source, *args = condition.args
+        return emit(condition.target, _as_numbers(source, dtype, emit), *args)
+    masks = [_as_numbers(mask, dtype, emit) for mask in condition.args]
+    return _MASK_OPS[condition.target](masks, emit)
+
+
+def _both(masks, emit):
+    return emit(aten.mul.Tensor, *masks)
+
+
+def _either(masks, emit):
+    lacks = [_complement(mask, emit) for mask in masks]
+    return _complement(_both(lacks, emit), emit)
+
+
+def _neither(masks, emit):
+    return _complement(*masks, emit)
+
+
+_MASK_VIEWS = frozenset(
+    {
+        aten.expand.default,
+        aten.permute.default,
+        aten.reshape.default,
+        aten.slice.Tensor,
+        aten.unsqueeze.default,
+    }
+)
+_MASK_OPS = {
+    aten.bitwise_and.Tensor: _both,
+    aten.mul.Tensor: _both,
+    aten.logical_and.default: _both,
+    aten.bitwise_or.Tensor: _either,
+    aten.logical_or.default: _either,
+    aten.bitwise_not.default: _neither,
+    aten.logical_not.default: _neither,
+}
+
+
+def _constant(node, suffix, value):
+    """``value``, in the dtype of ``node``'s result, as a constant of its graph
+    ahead of it."""
+    graph, value = node.graph, value.to(node.value.dtype)
+    with graph.inserting_before(node):
+        constant = create_getattr_from_value(
+            graph.owning_module, graph, f"{node.name}_{suffix}", value
+        )
+    set_node_value(constant, value)
+    return constant
+
+
+def _cumsum(node, emit):
+    """A running sum as the GEMM by a triangle of ones.  ``None`` if it changes
+    the dtype, or if the triangle is larger than ``_LONGEST_SUM``."""
+    source, dim = node.args[:2]
+    shape = source.value.shape
+    dim %= len(shape)
+    length, behind = shape[dim], math.prod(shape[dim + 1 :])
+    if length > _LONGEST_SUM or source.value.dtype != node.value.dtype:
+        return None
+    ones = torch.ones(length, length)
+    if behind > 1:
+        rows = emit(aten.reshape.default, source, [-1, length, behind])
+        ones = _constant(node, "ones", ones.tril())
+        sums = emit(aten.matmul.default, ones, rows)
+    else:
+        rows = emit(aten.reshape.default, source, [-1, length])
+        ones = _constant(node, "ones", ones.triu())
+        sums = emit(aten.matmul.default, rows, ones)
+    return emit(aten.reshape.default, sums, list(shape))
 
 
 def _whole_power(node, emit):
@@ -258,6 +448,13 @@ def _max_values(node, emit):
 def _min_values(node, emit):
     """``min`` along a dim, whose positions nothing reads, as ``_smallest``."""
     return values_alone(node, functools.partial(_smallest, emit))
+
+
+def _pool_values(node, emit):
+    """A max pool whose positions nothing reads, as the one without them."""
+    if positions_read(node):
+        return None
+    return emit(aten.max_pool2d.default, *node.args), None
 
 
 def _pick_one(node, emit):
@@ -570,8 +767,11 @@ DECOMPOSITIONS = {
     aten.sub.Scalar: _scaled_sum,
     aten.pow.Tensor_Scalar: _whole_power,
     aten.rsqrt.default: _inverse_root,
-    # It reads a mask first, and gives a gradient exactly.
+    # They read a mask first, and give floats or nothing.
     aten.where.ScalarSelf: ExactOnIntegers(_where),
+    aten.where.ScalarOther: ExactOnIntegers(_where),
+    aten.where.self: ExactOnIntegers(_where),
+    aten.cumsum.default: _cumsum,
     aten.addcmul.default: _addcmul,
     aten.addcdiv.default: _addcdiv,
     aten.lerp.Scalar: _lerp,
@@ -579,6 +779,7 @@ DECOMPOSITIONS = {
     aten.maximum.default: _maximum,
     aten.amin.default: _amin,
     aten.max.dim: _max_values,
+    aten.max_pool2d_with_indices.default: _pool_values,
     aten.min.dim: _min_values,
     aten.index.Tensor: _pick_one,
     aten.var.dim: _var,

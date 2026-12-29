@@ -31,10 +31,12 @@ from torch.fx import GraphModule
 
 from voyager_compiler.codegen.aten_classifier import is_voyager_op
 from voyager_compiler.export_utils import (
+    are_patches,
     decompose_node,
     inverse_of_triangle,
     lowering_decompositions,
     rewrite_gemms,
+    whole_factors,
 )
 from voyager_compiler.shape_prop import (
     fetch_attr,
@@ -45,7 +47,10 @@ from voyager_compiler.shape_prop import (
 _VIEW = torch.ops.aten.view.default
 _RESHAPE = torch.ops.aten.reshape.default
 _PAD = torch.ops.aten.constant_pad_nd.default
+_UPSAMPLE = torch.ops.aten.upsample_nearest2d.vec
+_PATCHES = torch.ops.aten.im2col.default
 _AS_STRIDED = torch.ops.aten.as_strided.default
+_RUNNING_PRODUCT = torch.ops.aten.cumprod.default
 _TRIANGULAR_SOLVE = torch.ops.aten.linalg_solve_triangular.default
 _SELECT = torch.ops.aten.select.int
 _SOFTMAX_WITH_A_FLAG = torch.ops.aten._softmax.default
@@ -71,9 +76,20 @@ def lower_to_core_aten(model: GraphModule, split=frozenset()) -> None:
     _lower(model, split, dict(lowering_decompositions(split)))
 
 
+def _is_view_of_pixels(node) -> bool:
+    """Whether ``node`` repeats whole pixels, or cuts an image into patches."""
+    if node.target is _PATCHES:
+        return are_patches(*node.args[1:])
+    if node.target is not _UPSAMPLE:
+        return False
+    image, *sizes = node.args
+    return whole_factors(image.value.shape, *sizes) is not None
+
+
 def _outside_op_set(graph, split) -> list:
     """The ``call_function`` nodes of ``graph`` outside Voyager's op set, those
-    of an op in ``split``, and the pads that crop a side."""
+    of an op in ``split``, the pads that crop a side, and those that only move
+    elements as a view and an ``expand`` do."""
     return [
         node
         for node in graph.nodes
@@ -82,6 +98,7 @@ def _outside_op_set(graph, split) -> list:
             node.target in split
             or not is_voyager_op(node.target)
             or (node.target is _PAD and min(node.args[1]) < 0)
+            or _is_view_of_pixels(node)
         )
     ]
 
@@ -114,6 +131,7 @@ def _lower(model: GraphModule, split, table: dict) -> None:
             )
         )
 
+    _sum_exponents(model)
     _invert_batches_once(model)
     # A decomposition may itself hold an op outside the op set, which the
     # next round lowers; a round that lowers nothing ends the loop.
@@ -136,6 +154,26 @@ def _lower(model: GraphModule, split, table: dict) -> None:
     _unify_spellings(graph)
     graph.lint()
     model.recompile()
+
+
+def _sum_exponents(model: GraphModule) -> None:
+    """Write each running product of ``exp(x)`` as the ``exp`` of the running
+    sum of ``x``: a unit adds up a row at once, and rounds it once instead of
+    at each factor."""
+
+    def exp_of_sum(x, *args, **kwargs):
+        return x.cumsum(*args, **kwargs).exp()
+
+    for node in model.graph.find_nodes(
+        op="call_function", target=_RUNNING_PRODUCT
+    ):
+        exp = node.args[0]
+        if exp.target is not torch.ops.aten.exp.default:
+            continue
+        exponents = exp.args[0]
+        if exponents.value.is_floating_point():
+            node.update_arg(0, exponents)
+            decompose_node(model, node, {_RUNNING_PRODUCT: exp_of_sum})
 
 
 def _invert_batches_once(model: GraphModule) -> None:

@@ -1,5 +1,5 @@
-"""A convolution's gradients, and a transposed convolution, as what a matrix
-unit runs: convs, GEMMs over patches (``im2col``), and sums.
+"""A convolution's gradients, a transposed convolution and a max pool's gradient
+as what the units run: convs, GEMMs over patches (``im2col``), and sums.
 
 Each function here is a decomposition (``lowering_decompositions``) of the op it
 is named after, over two spatial dims; the ops of one dim have a row in front.
@@ -7,6 +7,7 @@ is named after, over two spatial dims; the ops of one dim have a row in front.
 
 import itertools
 
+import torch
 import torch.nn.functional as F
 
 
@@ -222,3 +223,43 @@ def transposed_convolution(
     ]
     y = _transposed_conv2d(x, weight, size, stride, padding, dilation, groups)
     return y if bias is None else y + bias.reshape(-1, 1, 1)
+
+
+def max_pool2d_with_indices_backward(
+    grad,
+    x,
+    kernel_size,
+    stride,
+    padding,
+    dilation,
+    ceil_mode,
+    indices,
+):
+    """The gradient of a max pool's input: each output pixel's gradient at the
+    first largest element of its patch.  What holds the largest one is 1 in
+    ``largest``, else 0, and of these the first has none ahead of it.  One of
+    an image without a batch is not written so."""
+    if x.ndim != 4:
+        return NotImplemented
+    kernel, stride, padding, dilation = _pairs(
+        kernel_size, stride or kernel_size, padding, dilation
+    )
+    batch, channels, *counts = grad.shape
+    reach = [
+        (n - 1) * s + d * (k - 1) + 1 - p
+        for n, s, d, k, p in zip(counts, stride, dilation, kernel, padding)
+    ]
+    edges = zip(padding, reach, x.shape[2:])
+    pad = [(before, end - size) for before, end, size in edges]
+    image = F.pad(x, (*pad[1], *pad[0]), value=-torch.inf)
+    patches = F.unfold(image, kernel, dilation, 0, stride)
+    patches = patches.reshape(batch, channels, -1, *counts)
+    below = patches.amax(2, keepdim=True) - patches
+    # At least 1 for any positive number, a subnormal one too.
+    scale = 1 / torch.finfo(x.dtype).tiny
+    largest = F.relu(1 - below * scale * scale)
+    first = F.relu(2 * largest - largest.cumsum(2))
+    patches = (first * grad[:, :, None]).reshape(
+        batch, channels, *kernel, *counts
+    )
+    return _sum_patches(patches, x.shape[2:], stride, padding, dilation)

@@ -1120,6 +1120,24 @@ def _folded_name(node: Node, inputs: List[Node], results: dict) -> str:
     return re.sub(r"_folded(_\d+)?$", "", name) + suffix
 
 
+# Ops that give their first operand with a part of it replaced or added to.
+_UPDATES = (
+    torch.ops.aten.index_put.default,
+    torch.ops.aten.select_scatter.default,
+    torch.ops.aten.slice_scatter.default,
+)
+
+
+def _is_filled_in(node) -> bool:
+    """Whether ``node`` is a ``full`` that only updates start from, as an
+    embedding's gradient from zeros: it is filled where they write, where a
+    constant would be stored and copied there."""
+    return node.target is torch.ops.aten.full.default and all(
+        user.target in _UPDATES and node not in user.args[1:]
+        for user in node.users
+    )
+
+
 def fold_constant_generators(model: GraphModule, unit_of=None):
     """Constant-fold ``call_function`` nodes whose inputs are all constants:
     input-free generators (``arange`` / ``zeros`` / …) and, transitively, any op
@@ -1145,9 +1163,10 @@ def fold_constant_generators(model: GraphModule, unit_of=None):
     run (``RUN_TIME_WEIGHT_QUANTIZE``).
 
     An ``expand`` stays too, as its copies would have to be stored, and so
-    does what a unit computes from it.  An op that no unit computes is folded
-    behind it all the same: the angles of a grid's positions, say, whose
-    cosines the CPU would take in every run.
+    does what a unit computes from it, and a ``full`` that only updates start
+    from (``_is_filled_in``).  An op that no unit computes is folded behind them
+    all the same: the angles of a grid's positions, say, whose cosines the CPU
+    would take in every run.
 
     Args:
         model: The graph to fold, in place.
@@ -1253,7 +1272,7 @@ def fold_constant_generators(model: GraphModule, unit_of=None):
         is_spread = (
             node.target is torch.ops.aten.expand.default
             and node.value.shape != node.args[0].value.shape
-        )
+        ) or _is_filled_in(node)
         if is_spread or not spread.isdisjoint(inputs):
             if unit_of is None:
                 continue

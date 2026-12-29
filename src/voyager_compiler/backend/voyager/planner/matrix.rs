@@ -14,8 +14,10 @@ use crate::codegen::planning::{self, Units};
 use pyo3::prelude::*;
 use std::ops::Deref;
 
-/// The floats that PyTorch computes in; any other dtype is one of codes.
+/// The floats that PyTorch computes in.
 pub const FLOATS: [&str; 4] = ["bfloat16", "float16", "float32", "float64"];
+/// Its whole numbers, in which no unit multiplies. Any dtype of neither is one of codes.
+const WHOLE_NUMBERS: [&str; 3] = ["int32", "int64", "bool"];
 /// The most features of a tile with several rows.
 const MAX_FEATURES: i64 = (1 << 16) - 1;
 
@@ -348,6 +350,14 @@ fn divisors(of: i64) -> Vec<i64> {
     (1..=of).filter(|size| of % size == 0).collect()
 }
 
+fn is_code(dtype: &str) -> bool {
+    !FLOATS.contains(&dtype) && !WHOLE_NUMBERS.contains(&dtype)
+}
+
+fn array_takes(dtype: &str, hardware: &Hardware) -> bool {
+    is_code(dtype) || FLOATS.contains(&dtype) && hardware.matrix_takes(dtype, false)
+}
+
 pub fn is_float(module: &Module, value: ValueId) -> bool {
     let dtype = module[value].typ.dtype();
     dtype.is_some_and(|dtype| FLOATS.contains(&&*dtype.0))
@@ -375,8 +385,6 @@ pub fn choose_unit(
     };
     let (input, weight) = (matrix.input, matrix.weight);
     let dtype = |value: ValueId| module[value].typ.dtype().map_or("", |dtype| &dtype.0);
-    let is_code = |value| !is_float(module, value);
-    let takes = |value| is_code(value) || hardware.matrix_takes(dtype(value), false);
     if let Some(taps) = module.taps(op).map_err(invalid)? {
         let groups = matrix.groups(module);
         // RTL: one counter of channels addresses the input and the output,
@@ -388,7 +396,12 @@ pub fn choose_unit(
         }
         return match runs_window(taps.size, taps.stride, taps.dilation) {
             false => none("the array has no such window"),
-            true if takes(input) && takes(weight) => Ok(Some(MatrixOpUnit::Array)),
+            true if [input, weight]
+                .iter()
+                .all(|&own| array_takes(dtype(own), hardware)) =>
+            {
+                Ok(Some(MatrixOpUnit::Array))
+            }
             true => none("the array does not take its dtypes"),
         };
     }
@@ -417,9 +430,7 @@ pub fn choose_gemm_unit(
     is_sparse: bool,
     hardware: &Hardware,
 ) -> Option<Option<MatrixOpUnit>> {
-    let is_code = |dtype: &str| !FLOATS.contains(&dtype);
-    let takes = |dtype: &str| is_code(dtype) || hardware.matrix_takes(dtype, false);
-    let is_taken = dtypes.into_iter().all(takes);
+    let is_taken = dtypes.iter().all(|dtype| array_takes(dtype, hardware));
     if is_taken && (rows > 1 || is_sparse) {
         return Some(Some(MatrixOpUnit::Array));
     }

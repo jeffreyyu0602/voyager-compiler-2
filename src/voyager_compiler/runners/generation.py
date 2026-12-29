@@ -152,8 +152,10 @@ class _CachedLM(nn.Module):
         cache: The static cache, every layer initialized.
         prompt: Take a prompt written from position 0, from an empty state:
             a recurrent layer starts afresh, and the attention reads the
-            prompt's own keys and values (a ``_PROMPT_LAYERS`` layer).
-            Otherwise the tokens continue the state at their positions.
+            prompt's own keys and values (a ``_PROMPT_LAYERS`` layer).  It
+            takes no positions, so what follows from them, as the mask, is
+            a constant.  Otherwise the tokens continue the state at their
+            positions.
         logits_to_keep: As Hugging Face's argument of that name.
     """
 
@@ -178,13 +180,18 @@ class _CachedLM(nn.Module):
         for name, tensor in _cache_tensors(cache).items():
             self.register_buffer(name, tensor, persistent=False)
 
-    def forward(self, input_ids, cache_position):
+    def forward(self, input_ids, cache_position=None):
+        if self.prompt and cache_position is not None:
+            raise ValueError("a prompt starts at 0: it takes no positions")
         for layer in self.cache.layers:
             for attribute, value in vars(layer).items():
                 if attribute.endswith(_LENGTH_SUFFIX) and isinstance(
                     value, torch.Tensor
                 ):
-                    value.copy_(cache_position[0])
+                    if self.prompt:
+                        value.zero_()
+                    else:
+                        value.copy_(cache_position[0])
             previous = getattr(layer, "has_previous_state", None)
             if isinstance(previous, dict):
                 for key in previous:
@@ -277,10 +284,7 @@ def causal_lm_stages(
     dynamic = None
     if chunks > 1:
         chunk = torch.export.Dim("chunk", min=1, max=chunks)
-        dynamic = {
-            "input_ids": {1: chunk * SEQ_BLOCK},
-            "cache_position": {0: chunk * SEQ_BLOCK},
-        }
+        dynamic = {"input_ids": {1: chunk * SEQ_BLOCK}}
     length = chunks * SEQ_BLOCK
     return {
         "decode": Stage(
@@ -300,8 +304,7 @@ def causal_lm_stages(
             kwargs={
                 "input_ids": torch.zeros(
                     1, length, dtype=torch.long, device=device
-                ),
-                "cache_position": torch.arange(length, device=device),
+                )
             },
             dynamic_shapes=dynamic,
             exporter=_export_cached_lm,
@@ -310,9 +313,9 @@ def causal_lm_stages(
 
 
 class Generator:
-    """Greedy token generation over a program's ``"decode"`` and optional
-    ``"prefill"`` stage, both taking ``(input_ids, cache_position)``, as
-    ``causal_lm_stages`` builds them.
+    """Greedy token generation over a program's ``"decode"``, which takes
+    ``(input_ids, cache_position)``, and optional ``"prefill"`` stage, which
+    takes ``(input_ids)``, as ``causal_lm_stages`` builds them.
 
     The prompt lengths the prefill takes are the multiples of ``SEQ_BLOCK``
     up to its example's length, or that length alone when it was exported
@@ -430,11 +433,8 @@ class Generator:
             tensor.fill_(fill)
         logits = None
         if done:
-            logits = self.program.run(
-                "prefill",
-                input_ids=input_ids[:, :done],
-                cache_position=torch.arange(done, device=self.device),
-            )[0, -1]
+            prompt = input_ids[:, :done]
+            logits = self.program.run("prefill", input_ids=prompt)[0, -1]
         if self._refresh is not None:
             self._refresh()
         for position in range(done, length):

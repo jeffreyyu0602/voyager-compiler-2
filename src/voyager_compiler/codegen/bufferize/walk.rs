@@ -111,9 +111,7 @@ impl Places<'_> {
                 ops::GET_ATTR => true,
                 ops::IF => self.walk_branches(operation, memory),
                 ops::COPY_ => self.walk_copy(operation, memory),
-                _ if operation.is_update() && self.places.contains_key(&operation.results[0]) => {
-                    self.walk_update(op, memory)
-                }
+                _ if self.is_in_place(operation) => self.walk_update(op, memory),
                 _ => self.walk_op(op, memory),
             }
         })

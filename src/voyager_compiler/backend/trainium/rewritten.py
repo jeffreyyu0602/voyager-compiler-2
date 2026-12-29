@@ -10,13 +10,10 @@ also what the rewrites ask of the op they take.
 
 import logging
 import math
-import operator
 from dataclasses import dataclass
 from typing import Optional
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
-from torch.fx import Node
 
 from voyager_compiler.codegen import positions_read
 from voyager_compiler.shape_prop import constant_value, get_arg_value
@@ -71,55 +68,6 @@ SDPA = torch.ops.aten.scaled_dot_product_attention.default
 # The most elements of a head that a flash attention takes: a bank of PSUM
 # holds as many columns.
 WIDEST_HEAD = 512
-
-
-# The views a running product's operand reaches its ``exp`` through.
-RUNNING_PRODUCT_VIEWS = (
-    torch.ops.aten.unsqueeze.default,
-    torch.ops.aten.permute.default,
-    torch.ops.aten.view.default,
-    torch.ops.aten.reshape.default,
-)
-EXP = torch.ops.aten.exp.default
-PROD = torch.ops.aten.prod.dim_int
-
-
-def running_product_of_exp(op):
-    """The views from an ``exp`` to the operand ``x'`` of ``op`` when ``op``
-    is the running product of ``exp(w)`` as the core-ATen lowering of
-    ``cumprod`` writes it (``export_utils._cumprod``): ``prod(where(upto,
-    x', 1), -1)``, ``x'`` the running product's input with a dim of 1
-    inserted before its last and ``upto`` the constant ``L x L`` mask
-    ``i >= j``.  ``(exp node, views in order from it)``; ``None`` for any
-    other op (another ``prod``, or a running product of other values)."""
-    if op.target is not PROD:
-        return None
-    select = op.args[0]
-    rank = len(select.value.shape)
-    if get_arg_value(op, 1, "dim") % rank != rank - 1:
-        return None
-    if select.target is not torch.ops.aten.where.ScalarOther:
-        return None
-    mask, source = select.args[:2]
-    if select.args[2] != 1 or not isinstance(mask, Node):
-        return None
-    shape = tuple(source.value.shape)
-    if mask.op != "get_attr" or len(shape) < 2 or shape[-2] != 1:
-        return None
-    length = shape[-1]
-    value = constant_value(mask.graph.owning_module, mask)
-    if isinstance(value, FakeTensor) or value.numel() != length * length:
-        return None
-    lower = torch.ones(length, length, dtype=torch.bool).tril()
-    if not torch.equal(value.reshape(length, length).bool(), lower):
-        return None
-    views = []
-    while source.target in RUNNING_PRODUCT_VIEWS:
-        views.insert(0, source)
-        source = source.args[0]
-    if source.target is not EXP:
-        return None
-    return source, views
 
 
 def is_row_group_norm(op):
@@ -327,12 +275,11 @@ def rewrite_of(op) -> Optional[Rewrite]:
     largest first), a batched matmul contracting a few elements (products
     summed on VectorE), a ``pow`` but a square (no op, a fill, ScalarE's
     root, or squares and multiplies), a group norm of rows (a layer norm of
-    groups), a running product of ``exp`` (``exp`` of a cumsum) and an
-    attention of very wide heads (its matmuls and softmax).  Left to the host
-    are an integer ``max`` whose positions are read, as ``max8`` is not shown
-    exact on integers, an integer ``cumsum`` of values the graph does not
-    bound, and a ``pow`` to an exponent other than 0, 1, a whole power of 2 or
-    more and the root powers.
+    groups) and an attention of very wide heads (its matmuls and softmax).
+    Left to the host are an integer ``max`` whose positions are read, as
+    ``max8`` is not shown exact on integers, an integer ``cumsum`` of values
+    the graph does not bound, and a ``pow`` to an exponent other than 0, 1, a
+    whole power of 2 or more and the root powers.
     """
     if op.op != "call_function":
         return None
@@ -402,9 +349,6 @@ def rewrite_of(op) -> Optional[Rewrite]:
     if is_row_group_norm(op):
         reason = f"{name}: a group norm of rows is a layer norm of groups"
         return Rewrite("group_norm_rows", reason)
-    if running_product_of_exp(op) is not None:
-        reason = f"{name}: a running product of exp is exp of a cumsum"
-        return Rewrite("running_product_of_exp", reason)
     if is_attention_of_single_ops(op):
         reason = f"{name}: an attention that no kernel takes, as single ops"
         return Rewrite("single_op_attention", reason)

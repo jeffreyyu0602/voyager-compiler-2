@@ -55,11 +55,6 @@ of squares and multiplies, squaring left to right over the power's bits;
 to 1 its input, to 0 ones, and to 1/2 or -1/2 ScalarE's ``sqrt`` or
 ``rsqrt``.
 
-The core-ATen lowering of ``cumprod`` writes a running product as an
-``L x L`` masked product (L times the elements, its operand read broadcast
-along the rows); a running product of ``exp(w)`` is ``exp(cumsum(w))``,
-the cumsum TensorE's matmul by a triangle of ones in float32 PSUM.
-
 A group norm of rows (``[N, C]``, rwkv7's per-head norm) is a layer norm
 of each row's groups (``[N, G, C / G]``), then the per-channel affine: the
 same moments, so the same values.
@@ -90,7 +85,6 @@ from .rewritten import (
     narrow_rows,
     positions_run,
     rewrite_of,
-    running_product_of_exp,
     warn_of_host,
     whole_power,
 )
@@ -193,18 +187,14 @@ def _cumsum(node, emit):
     rank = value.dim()
     dim %= rank
     last = rank - 1
-    order = list(range(rank))
-    order[dim], order[last] = last, dim
-    if rank == 1:
-        # A matmul takes a row as a matrix of one row.
-        row = emit(aten.reshape.default, source, [1, value.numel()])
-        scanned = emit(aten.reshape.default, _scan_last(node, row, emit), [-1])
-    elif dim == last:
+    if dim == last:
         scanned = _scan_last(node, source, emit)
     else:
-        moved = emit(aten.permute.default, source, order)
+        moved = [*range(dim), *range(dim + 1, rank), dim]
+        back = [*range(dim), last, *range(dim, last)]
+        moved = emit(aten.permute.default, source, moved)
         scanned = _scan_last(node, moved, emit)
-        scanned = emit(aten.permute.default, scanned, order)
+        scanned = emit(aten.permute.default, scanned, back)
     if in_float32 and dtype != torch.float32:
         return emit(aten._to_copy.default, scanned, dtype=dtype)
     return scanned
@@ -226,9 +216,14 @@ def _scan_last(node, source, emit):
     """
     value = source.value
     length = value.shape[-1]
+    lead = list(value.shape[:-1])
+    rows = math.prod(lead)
     if length <= MAX_MATMUL_SCAN:
         upper = _triangle(node, "prefix_ones", length, value.dtype, 0)
-        return emit(aten.matmul.default, source, upper)
+        # As rows of one matrix, so the triangle is read once.
+        matrix = emit(aten.reshape.default, source, [rows, length])
+        scanned = emit(aten.matmul.default, matrix, upper)
+        return emit(aten.reshape.default, scanned, [*lead, length])
     blocks = math.ceil(length / MAX_MATMUL_SCAN)
     if blocks > MAX_MATMUL_SCAN:
         raise NotImplementedError(
@@ -236,8 +231,6 @@ def _scan_last(node, source, emit):
             f"at most {MAX_MATMUL_SCAN} blocks of {MAX_MATMUL_SCAN}"
         )
     padded = blocks * MAX_MATMUL_SCAN
-    lead = list(value.shape[:-1])
-    rows = math.prod(lead)
     if padded != length:
         source = emit(
             aten.constant_pad_nd.default, source, [0, padded - length], 0.0
@@ -1045,28 +1038,6 @@ def _pow(node, emit):
     return result
 
 
-def _running_product_of_exp(node, emit):
-    """How do the engines compute the running product of ``exp(w)`` that
-    ``node`` holds in the lowered form ``running_product_of_exp`` matches?
-    As ``exp(cumsum(w))``: ``w`` through the views ``exp(w)`` reaches the
-    product through, its inserted dim dropped, scanned along its last dim
-    (``_scan_last``), exponentiated, and viewed as ``node``'s result: one
-    rounding of the sum and one of the exponential, where the product
-    rounds once per factor."""
-    exp, views = running_product_of_exp(node)
-    value = exp.args[0]
-    for view in views:
-        value = emit(view.target, value, *view.args[1:])
-    value = emit(aten.squeeze.dim, value, -2)
-    if value.value.shape[-1] > 1:
-        value = _scan_last(node, value, emit)
-    result = emit(aten.exp.default, value)
-    shape = list(node.value.shape)
-    if list(result.value.shape) != shape:
-        result = emit(aten.reshape.default, result, shape)
-    return result
-
-
 def _group_norm_rows(node, emit):
     """How does a row op compute ``group_norm(x, G, weight, bias, eps)`` of
     ``x`` ``[N, C]``?  As ``layer_norm`` over the last dim of ``x`` viewed
@@ -1105,7 +1076,6 @@ RULES = {
     "sorted_topk": _sorted_topk,
     "vector_matmul": _vector_matmul,
     "pow": _pow,
-    "running_product_of_exp": _running_product_of_exp,
     "group_norm_rows": _group_norm_rows,
     "single_op_attention": _single_op_attention,
 }
@@ -1155,7 +1125,6 @@ DECOMPOSITIONS = {
         aten.bmm.default,
         torch.ops.quantized_ops.matmul.default,
         aten.pow.Tensor_Scalar,
-        aten.prod.dim_int,
         aten.group_norm.default,
         aten.scaled_dot_product_attention.default,
     )

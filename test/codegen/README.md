@@ -104,6 +104,21 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_conv_of_groups_is_padded_as_its_unit_wants` | edge case | channels added to a depthwise conv are whole groups; a conv of other groups is a GEMM for each |
 | `a_triangular_solve_takes_no_power_of_its_matrix` | rule | the powers of a well-conditioned matrix can reach 1e12, and cancel to noise; text gives such ones, random weights do not |
 | `solves_by_the_matrices_of_a_batch_share_its_inverse` | critical kernel | rwkv7's: each chunk waits for the state of the last one with one GEMM only |
+| `a_running_product_of_exponentials_is_a_gemm` | critical kernel | rwkv7's decays: `exp` of a running sum, one GEMM by a triangle of ones |
+| `a_running_product_takes_a_step_for_each_doubling` | rule | any other `cumprod`, not a product of all for each element |
+| `a_loop_over_rows_writes_each_alone` | rule | qwen3.5's: PyTorch's own rule for a write of one row selects over the whole tensor |
+| `a_mask_that_the_model_holds_is_multiplied` | rule | Voyager's fetch reads no mask, but numbers 0 and 1 |
+| `a_prompts_mask_and_rotary_are_constants` | rule | a prompt starts at 0; a call with other positions stops |
+| `the_patches_of_an_image_are_a_view` | critical kernel | a ViT's `unfold`s, which PyTorch gives as an `as_strided`; nothing is picked |
+| `windows_can_overlap` | edge case | picked by constant places; those side by side are a view, also with a rest |
+| `a_gemm_of_integers_is_the_cpus` | rule | no array has whole numbers |
+| `a_mask_of_a_run_joins_the_attention` | critical kernel | the CPU makes numbers of the padding alone; scores, mask and softmax are one kernel |
+| `a_mask_of_every_element_stays_with_the_cpu` | rule | a `where` whose mask has as many elements as it is not rewritten |
+| `a_mask_that_repeats_is_multiplied` | rule | `or`, `not` and a product of masks, one mask for several heads; the CPU makes an infinite number's `where` ahead of the repeat |
+| `upsampling_by_whole_numbers_repeats_pixels` | critical kernel | it joins the conv ahead; the CPU does one by 1.5 |
+| `the_patches_of_a_conv_are_a_view` | critical kernel | `im2col` of windows side by side |
+| `the_cpu_writes_a_gradient_where_it_is_kept` | critical kernel | an embedding's gradient: the zeros are written once and nothing is copied |
+| `the_first_largest_element_of_a_patch_gets_the_gradient` | edge case | a max pool's backward where several elements are the largest, or nearly |
 | `an_attention_of_few_scores_is_not_the_arrays` | critical kernel | the array takes one set of keys a step, however few (0.6) |
 | `the_cpu_computes_no_constant` | rule | an `expand` of a constant is not stored, but what the CPU would compute behind it is (0.5) |
 | `a_bias_has_the_scale_of_each_input` | rule | compared with the model before it was quantized, as the numerics checks compare with the converted one |
@@ -406,6 +421,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_group_norm_makes_no_copied_tile` | edge case | for the same reason (trainium 1) |
 | `a_group_norm_that_no_tile_holds` | rule | it is reductions spread over the partitions, then a scale for each channel (trainium 4) |
 | `a_turned_tile_is_not_spread_over_more_rows` | edge case | TensorE writes each of its rows once (trainium 1) |
+| `the_pairs_of_a_turned_result_lie_side_by_side` | rule | also features that lie in rows are written in the order in which they are read (trainium 1) |
 | `a_copied_tile_has_its_rows_where_they_are_read` | edge case | else it is refused (trainium 1) |
 | `a_tile_of_one_row_is_cut_over_the_partitions` | rule | 131,072 values fit only so (trainium 1) |
 | `an_instruction_reads_one_operand_from_psum` | edge case | `y + y`, and a square, which is written as a product, read the tile (trainium 1) |
@@ -465,6 +481,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `eval_stops_all_observers_but_the_gradients` | rule | what each mode observes |
 | `prefill_writes_the_split_cache` | edge case | whole chunks to the main cache, the tail to the residual |
 | `freeze_bakes_the_weights_once` | rule | and quantizes them no more |
+| `a_split_cache_is_stored_quantized` | rule | the step that completes a chunk quantizes it in a branch, right values; a rewrite of its `where` ahead of the fold stops the compile |
 | `frozen_split_cache_generates_alike` | edge case | frozen reads of a cache are computed anew behind a completed chunk, and for a prompt that runs no prefill |
 | `prefill_alone_returns_every_logit` | rule | a program may have one stage |
 | `state_dict_keeps_the_model_names` | rule | a checkpoint loads into the program |

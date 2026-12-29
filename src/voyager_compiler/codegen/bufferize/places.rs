@@ -346,6 +346,12 @@ impl Places<'_> {
         users.any(|&user| self.module[user].is_update())
     }
 
+    /// Whether an op replaces a part of its first operand where that lies.
+    pub fn is_in_place(&self, op: &Operation) -> bool {
+        let is_placed = op.is_update() && self.places.contains_key(&op.results[0]);
+        is_placed && self.lies_at(op.results[0], op.all_input_values()[0])
+    }
+
     /// Has a tensor with a part of it replaced lie where the tensor does.
     fn update(&mut self, op: OpId) {
         let operation = &self.module[op];
@@ -409,8 +415,7 @@ impl Places<'_> {
         let Some(part) = self.replaced.get(&op) else {
             return Ok(());
         };
-        let in_place = self.places.contains_key(&self.module[op].results[0]);
-        if !in_place || self.held(part.of) != self.held(part.by) {
+        if !self.is_in_place(&self.module[op]) || self.held(part.of) != self.held(part.by) {
             return Ok(());
         }
         // Rows that a kernel makes in another shape are copied there by the CPU.
@@ -594,21 +599,29 @@ impl Places<'_> {
             })
     }
 
-    /// The result of a kernel or of a cat that `value` is all of: they can be
-    /// written into any buffer. None if it has been given a place.
+    /// The result of an op that `value` is all of, if the op can write it into any buffer.
+    /// None if it has been given a place.
     fn movable(&self, value: ValueId) -> Result<Option<ValueId>> {
         let mut made = value;
-        while self.views.contains(&made) {
-            made = self.places[&made].of;
+        while let Some(place) = self.places.get(&made) {
+            let is_updated = match self.module[made].source {
+                Source::Result(op) => self.is_in_place(&self.module[op]),
+                Source::Argument(_) => false,
+            };
+            if !is_updated && !self.views.contains(&made) {
+                break;
+            }
+            made = place.of;
         }
         let elements = |v: ValueId| self.shape(v).iter().product::<i64>();
         let Source::Result(op) = self.module[made].source else {
             return Ok(None);
         };
         let is_movable = match self.module[op].target {
-            ops::KERNEL => true,
             ops::CAT => self.is_uniform(op)?,
-            _ => false,
+            // Its branches or its blocks lie there.
+            ops::GET_ATTR | ops::IF | ops::SCATTER_BLOCKS => false,
+            _ => !matches!(self.module[made].typ, Type::Index | Type::Bool),
         };
         let is_free = !self.places.contains_key(&made);
         Ok((is_movable && is_free && elements(made) == elements(value)).then_some(made))

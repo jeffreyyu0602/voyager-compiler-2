@@ -4,11 +4,17 @@ matches HF greedy decoding, the fake-quants are shared, the modes switch the
 observers, and convert bakes the graphs."""
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import pytest
 import torch
+from helpers import (
+    Scheme,
+    accelerator,
+    compile_program,
+    transform_and_compare,
+)
 from torch import nn
 from torchao.quantization.pt2e import FakeQuantizeBase
 from transformers import DynamicCache, LlamaConfig, LlamaForCausalLM
@@ -99,6 +105,7 @@ def tiny_program(
     max_prompt=CONTEXT_LENGTH,
     cache_len=CACHE_LEN,
     logits_to_keep=1,
+    config=None,
 ):
     """A ``Program`` over the tiny Llama's stages ``names`` and, with
     ``training``, its training graphs on a ``training_batch``.
@@ -113,6 +120,7 @@ def tiny_program(
         max_prompt: As ``causal_lm_stages`` takes.
         cache_len: As ``causal_lm_stages`` takes.
         logits_to_keep: As ``causal_lm_stages`` takes.
+        config: As ``Program`` takes.
     """
     model = tiny_llama() if model is None else model
     stages = causal_lm_stages(
@@ -127,6 +135,7 @@ def tiny_program(
         {name: stages[name] for name in names},
         training=Stage(model, kwargs=training_batch()) if training else None,
         rewrite=rewrite,
+        config=config,
     )
 
 
@@ -215,7 +224,7 @@ def test_stages_share_the_fake_quant_of_an_operand(lm):
     # is the first to use a calibrated scale.  The decode holds these very
     # fake-quants, so calibrating the prefill calibrates it.
     ids = torch.randint(0, VOCAB, (1, 64))
-    prompt = {"input_ids": ids, "cache_position": torch.arange(64)}
+    prompt = {"input_ids": ids}
     with torch.no_grad():
         program.calibrate([[("prefill", (), prompt)]] * 2)
     for name in shared:
@@ -309,6 +318,32 @@ def test_prefill_writes_the_split_cache(tail_lm, length):
             )
 
 
+def test_a_split_cache_is_stored_quantized(tmp_path):
+    """A step that completes a chunk, as this one, quantizes that chunk alone,
+    in a branch. The pass that writes it looks for a ``where`` that takes one
+    of two whole tensors, so no pass ahead may make a mask of its condition."""
+    program = tiny_program(
+        quantizer(MXINT8, MXINT8, residual_attention=True),
+        model=tiny_llama().to(torch.bfloat16),
+        names=("decode",),
+        training=False,
+        rewrite=split_caches,
+        config=accelerator(Scheme(32, MXINT8, 1, ("int8",))),
+    )
+    decode = program.stages["decode"]
+    step = decode.kwargs["input_ids"], torch.tensor([SPLIT - 1])
+    program.stages["decode"] = replace(decode, args=step, kwargs={})
+    with torch.no_grad():
+        program.convert()
+        transform_and_compare(program, keep_fp32=False)
+    branches = program.graphs["decode"].graph.find_nodes(
+        op="call_function", target=torch.ops.higher_order.cond
+    )
+    # The keys and the values of two layers.
+    assert len(branches) == 4
+    compile_program(program, {"decode": tmp_path})
+
+
 def test_freeze_bakes_the_weights_once():
     """Frozen, the training forward reads the baked weights raw: its loss
     is the prepared forward's, and the baked fake-quants are off."""
@@ -393,9 +428,7 @@ def test_prefill_alone_returns_every_logit():
         fake_quant.disable_fake_quant()
     ids = torch.randint(0, VOCAB, (1, 64))
     with torch.no_grad():
-        logits = program.run(
-            "prefill", input_ids=ids, cache_position=torch.arange(64)
-        )
+        logits = program.run("prefill", input_ids=ids)
         expected = reference(ids).logits
     torch.testing.assert_close(logits, expected)
     with pytest.raises(RuntimeError):

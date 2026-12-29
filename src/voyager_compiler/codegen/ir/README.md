@@ -316,7 +316,7 @@ any.dims  argmax  argmin  avg_pool1d  avg_pool2d  avg_pool2d_backward
 avg_pool3d  batch_norm  bmm  conv1d  conv2d  convolution  convolution_backward
 cumsum  embedding_dense_backward  grid_sampler_2d  group_norm  histc  layer_norm
 linear  matmul  max.dim  max_pool2d
-max_pool2d_with_indices  max_pool2d_with_indices_backward
+max_pool2d_with_indices
 max_pool3d_with_indices  mean  mean.dim  min  min.dim  mm  native_group_norm
 native_group_norm_backward  native_layer_norm  native_layer_norm_backward  prod
 prod.dim_int  rms_norm  scaled_dot_product_attention  softmax.int  sort

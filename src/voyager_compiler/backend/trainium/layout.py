@@ -944,7 +944,7 @@ def write_tensor_ops(model: GraphModule, kmajor: bool) -> GraphModule:
         for n in graph.nodes
         if n.target in GEMMS
         and min(a.value.ndim for a in n.args[:2]) > 1
-        and not _has_single_element(n)
+        and not _stays_a_torch_op(n)
     ]
     for gemm in gemms:
         if gemm.target in LINEARS:
@@ -1205,9 +1205,11 @@ def _read_relaid(model: GraphModule, value: Node, shape, dims) -> Node:
     return relaid
 
 
-def _has_single_element(op: Node) -> bool:
-    """Whether the input or the weight of a GEMM or a conv is one element:
-    TensorE takes tiles only, so the op stays PyTorch's."""
+def _stays_a_torch_op(op: Node) -> bool:
+    """Whether a GEMM or a conv stays PyTorch's: TensorE multiplies floats, and
+    takes tiles only, not an input or a weight of one element."""
+    if not op.value.is_floating_point():
+        return True
     return min(operand.value.numel() for operand in op.args[:2]) == 1
 
 
@@ -1223,7 +1225,7 @@ def write_convs(model: GraphModule) -> GraphModule:
     for conv in list(graph.nodes):
         if not is_conv2d(conv) or get_arg_value(conv, 6, "groups", 1) != 1:
             continue
-        if _has_single_element(conv):
+        if _stays_a_torch_op(conv):
             continue
         if _pair(get_arg_value(conv, 5, "dilation", 1)) != (1, 1):
             logger.warning(f"{conv.name}: a dilated conv is not built")

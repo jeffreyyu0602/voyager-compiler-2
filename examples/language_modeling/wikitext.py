@@ -109,12 +109,7 @@ def prefill_loss(program):
     vocab_size = program.model.config.get_text_config().vocab_size
 
     def loss(input_ids, labels, use_cache):
-        logits = prefill(
-            input_ids=input_ids,
-            cache_position=torch.arange(
-                input_ids.shape[1], device=input_ids.device
-            ),
-        )
+        logits = prefill(input_ids=input_ids)
         return CausalLMOutput(
             loss=program.model.loss_function(logits, labels, vocab_size)
         )

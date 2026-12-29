@@ -95,7 +95,7 @@ impl Writer<'_> {
             (ops::CAT, Some(whole)) if self.places.is_joined_in_place(whole) => {
                 self.write_joined(operation, whole)
             }
-            (_, Some(result)) if self.places.get(result).is_some() && operation.is_update() => {
+            (_, Some(result)) if self.places.is_in_place(operation) => {
                 self.write_update(op, result)
             }
             // The kernel that makes the blocks has stored them there.

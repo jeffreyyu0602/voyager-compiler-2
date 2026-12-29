@@ -291,6 +291,23 @@ def test_a_turned_tile_is_not_spread_over_more_rows(tmp_path):
     check_nki(run)
 
 
+def test_the_pairs_of_a_turned_result_lie_side_by_side(tmp_path):
+    """The next linear reads a result with its features on the partitions. An op
+    on each second one of them finds these in neighbouring rows, as the weight
+    gives them in that order."""
+
+    def body(linears, x):
+        kept, pairs = linears[0](x).split([384, 128], -1)
+        return linears[1](kept), pairs[..., 0::2] * pairs[..., 1::2]
+
+    model = Linears(body, [(256, 512), (384, 256)])
+    run = compiled(model, (bf16(1, 256, 256),), tmp_path)
+    assert "transpose_output=True" in run.fused
+    stepped = r"aten.slice.Tensor\(%\w+, \d+, \d+, \d+, \d+\)"
+    assert not re.findall(stepped, run.fused)
+    check_nki(run)
+
+
 def test_a_copied_tile_has_its_rows_where_they_are_read(tmp_path):
     """A tile of 2 rows lies 64 times on the partitions, and one row of it is
     read on the first 64."""

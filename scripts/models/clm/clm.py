@@ -403,10 +403,7 @@ class CausalLM(Family):
         tokens = self.args.decode_tokens
         prompt = prompt_ids(self.tokenizer, length + tokens, self.vocab_size)
         return {
-            "prefill": {
-                "input_ids": prompt[:, :length],
-                "cache_position": torch.arange(length),
-            },
+            "prefill": {"input_ids": prompt[:, :length]},
             "decode": {
                 "input_ids": prompt[:, length:],
                 "cache_position": torch.arange(length, length + tokens),

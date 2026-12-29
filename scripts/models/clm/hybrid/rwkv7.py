@@ -88,21 +88,19 @@ class _Recorder:
 
 
 class Prefill(nn.Module):
-    """The prompt from an empty state.  ``cache_position``, the prompt's
-    positions, is taken for ``Generator``'s stage contract: the state holds
-    no positions."""
+    """The prompt from an empty state."""
 
     def __init__(self, holder):
         super().__init__()
         self.holder = holder
 
-    def forward(self, input_ids, cache_position):
+    def forward(self, input_ids):
         return self.holder.run(input_ids, fresh=True)
 
 
 class Decode(nn.Module):
-    """The tokens after the stored state.  ``cache_position`` is taken for
-    ``Generator``'s stage contract, as ``Prefill``'s is."""
+    """The tokens after the stored state, which holds no positions:
+    ``cache_position`` is taken for ``Generator``'s stage contract."""
 
     def __init__(self, holder):
         super().__init__()
@@ -136,11 +134,7 @@ class Rwkv7(BuiltFamily):
         holder = Rwkv7States(model, ids[:, :length])
         return holder, {
             "prefill": Stage(
-                Prefill(holder),
-                kwargs={
-                    "input_ids": ids[:, :length],
-                    "cache_position": torch.arange(length),
-                },
+                Prefill(holder), kwargs={"input_ids": ids[:, :length]}
             ),
             "decode": Stage(
                 Decode(holder),
