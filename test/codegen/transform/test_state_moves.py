@@ -100,3 +100,26 @@ def test_a_state_is_read_as_it_was_before_a_later_write(step, config, tmp_path):
     held = held_values(graph)
     for name in names:
         torch.testing.assert_close(held[name], written[name], msg=name)
+
+
+def sum_below(x, weight):
+    return x + 1, x @ weight
+
+
+def product_below(x, weight):
+    return x @ weight, x + 1
+
+
+@pytest.mark.parametrize("config", [None, TRN2], ids=["voyager", "trn2"])
+@pytest.mark.parametrize("make", [sum_below, product_below])
+def test_what_is_written_over_a_value_is_stored_last(make, config, tmp_path):
+    """A kernel stores its results in the order of its passes, step by step, and
+    each step here would write over rows that the next one stores. So the new
+    value has a place of its own, and is copied over the old one."""
+
+    def model(x, weight):
+        value, over = make(x, weight)
+        return torch.slice_scatter(value, over[:-8], start=8)
+
+    inputs = bf16(4096, 1024), bf16(1024, 1024) / 8
+    compile_model(model, inputs, tmp_path, config=config, priced=False)

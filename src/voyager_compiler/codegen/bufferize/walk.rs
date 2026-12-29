@@ -140,6 +140,11 @@ impl Places<'_> {
                 if reads.any(|&v| room.overlaps(&self.room(v)) && is_lost(v)) {
                     return false;
                 }
+                // A kernel stores its results in the order of its passes, step by step.
+                let mut others = operation.results.iter().filter(|&&v| v != result);
+                if others.any(|&v| room.overlaps(&self.room(v))) {
+                    return false;
+                }
                 self.write_over(result, &room, keeps, memory);
             }
             self.make(result, HashSet::new(), memory);

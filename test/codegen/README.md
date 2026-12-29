@@ -110,6 +110,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | Test | Kind | What it protects |
 |---|---|---|
 | `a_state_is_read_as_it_was_before_a_later_write` | rule | a copy, a conversion or a returned value keeps what the state held (2.12); compared with the module, as a graph pass can be at fault, on both backends |
+| `what_is_written_over_a_value_is_stored_last` | rule | no two results of a kernel lie in one place, as the order of its stores is that of its passes and steps |
 
 ## What loads and stores take from the CPU, and where a move goes
 

@@ -187,6 +187,9 @@ impl Places<'_> {
     /// Puts a value there, if every op still reads what it should.
     fn put(&mut self, value: ValueId, place: Place) -> bool {
         let of = place.of;
+        if self.lies_in(of, value) {
+            return false;
+        }
         self.lay(value, place);
         let fits = self.views_fit(value) && self.reads_right(self.buffer_of(value));
         if !fits {
@@ -194,6 +197,14 @@ impl Places<'_> {
             self.inside.get_mut(&of).and_then(Vec::pop);
         }
         fits
+    }
+
+    /// Whether a value is another one or lies in it, as what is written into itself does.
+    fn lies_in(&self, mut value: ValueId, other: ValueId) -> bool {
+        while let Some(place) = self.places.get(&value).filter(|_| value != other) {
+            value = place.of;
+        }
+        value == other
     }
 
     fn lay(&mut self, value: ValueId, place: Place) {
