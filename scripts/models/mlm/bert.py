@@ -119,15 +119,8 @@ class Bert(Family):
         quantizer.set_module_name("pooler", None)
         quantizer.set_module_name("classifier", None)
         if names == (TRAINING,):
-            return Program(
-                self.model,
-                quantizer,
-                {},
-                training=Stage(self.model, kwargs=self.batch),
-                config=self.config,
-                model_dtype=model_dtype(self.args),
-                backward_override=self.args.backward_override,
-            )
+            stage = Stage(self.model, kwargs=self.batch)
+            return self.training_program(quantizer, stage)
         return Program(
             self.model,
             quantizer,

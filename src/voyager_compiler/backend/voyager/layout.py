@@ -38,7 +38,6 @@ from voyager_compiler.codegen import (
 from voyager_compiler.export_utils import create_getattr_from_value
 from voyager_compiler.ops import (
     NCHW_TO_NHWC,
-    NHWC_TO_NCHW,
     OIHW_TO_HWIO,
     is_conv2d,
     is_gemm_op,
@@ -155,18 +154,22 @@ def _write_maps_channels_last(model, windows) -> None:
             for operand in list(node.all_input_nodes):
                 if operand not in group and operand not in orders:
                     _relay_operand(operand, model, group, orders)
+        for node in group:
+            _restate_dims(node, orders)
             for reader in list(node.users):
-                if reader in group:
+                if reader in group or node not in orders:
                     continue
+                # Back into the order of PyTorch: a weight lies in another
+                # order than a map.
+                order = orders[node]
+                back = tuple(order.index(dim) for dim in range(len(order)))
                 with model.graph.inserting_before(reader):
                     permute = model.graph.call_function(
-                        aten.permute.default, (node, NHWC_TO_NCHW)
+                        aten.permute.default, (node, back)
                     )
                 permute.meta["dtype"] = node.meta.get("dtype")
                 reader.replace_input_with(node, permute)
                 touched.add(permute)
-        for node in group:
-            _restate_dims(node, orders)
             if node.target in _POOLS:
                 node.target = _POOLS[node.target]
             elif is_conv2d(node):

@@ -501,15 +501,8 @@ class CausalLM(Family):
         args = self.args
         quantizers = self._quantizers(quantizer)
         if names == (TRAINING,):
-            return Program(
-                self.model,
-                quantizers,
-                {},
-                training=Stage(self.model, kwargs=self.inputs[TRAINING]),
-                config=self.config,
-                model_dtype=model_dtype(self.args),
-                backward_override=args.backward_override,
-            )
+            stage = Stage(self.model, kwargs=self.inputs[TRAINING])
+            return self.training_program(quantizers, stage)
         stages = causal_lm_stages(
             self.model,
             max_prompt=args.context_length,

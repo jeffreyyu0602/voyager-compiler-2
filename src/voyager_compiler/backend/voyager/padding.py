@@ -12,6 +12,7 @@ import logging
 import math
 
 import torch
+from torch.fx import Graph, GraphModule
 
 from voyager_compiler.codegen import (
     insert_pad,
@@ -20,9 +21,13 @@ from voyager_compiler.codegen import (
     slice_output,
 )
 from voyager_compiler.ops import is_conv2d, is_gemm_op
-from voyager_compiler.shape_prop import get_arg_value, propagate_shape
+from voyager_compiler.shape_prop import (
+    get_arg_value,
+    propagate_shape,
+    set_node_value,
+)
 
-from .single_ops import least_outputs
+from .single_ops import least_outputs, recorded_shape
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +180,39 @@ def _pad_queries(model, node, least, pe_array_size):
         node.replace_input_with(mask, insert_pad(model, mask, padding, 0))
     propagate_shape(node)
     slice_output(model, node, (len(node.shape) - 2, 0, queries), None)
+
+
+def padded_alone(conv, channels, dtypes, config):
+    """Conv ``conv`` as ``pad_small_matmuls`` will leave it.
+
+    Args:
+        conv: A conv2d of one group, its shapes known, which stays as it is.
+        channels: The input and output channels it has by then.
+        dtypes: The dtypes in which its input, weight and result are stored.
+        config: The ``AcceleratorConfig``.
+
+    Returns:
+        A conv2d in a graph of its own.
+    """
+    graph = Graph()
+    image, weight = graph.placeholder("image"), graph.placeholder("weight")
+    window = [
+        get_arg_value(conv, 3, "stride", [1, 1]),
+        get_arg_value(conv, 4, "padding", [0, 0]),
+    ]
+    alone = graph.call_function(conv.target, (image, weight, None, *window))
+    graph.output(alone)
+    batch, _, *sides = recorded_shape(conv.args[0])
+    kernel = recorded_shape(conv.args[1])[2:]
+    shapes = (batch, channels[0], *sides), (*channels[::-1], *kernel)
+    for node, shape in zip((image, weight), shapes):
+        value = torch.empty(shape, dtype=torch.bfloat16, device="meta")
+        set_node_value(node, value)
+    propagate_shape(alone)
+    for node, dtype in zip((image, weight, alone), dtypes):
+        node.meta["dtype"] = dtype
+    pad_small_matmuls(GraphModule({}, graph), config)
+    return alone
 
 
 def pad_small_matmuls(model, config):

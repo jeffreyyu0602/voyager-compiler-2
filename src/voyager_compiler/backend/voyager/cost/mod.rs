@@ -57,6 +57,8 @@ struct Work {
     /// ops behind too.
     matrix_op_reads: u32,
     shared_reads: u32,
+    /// The reads that the ops behind it take, one bit each: also some of its own.
+    reads_behind: u32,
     /// Ops of its own behind the first.
     follows: bool,
     /// Its end shows on the counter of the matrix units.
@@ -143,11 +145,18 @@ impl Work {
                 }
             }
         }
+        let behind = pass.ops.iter().skip(matrix_op.map_or(0, |at| at + 1));
+        let reads_behind = behind
+            .filter(|op| !renames(module, &op.what))
+            .flat_map(|op| op.operands.iter())
+            .filter_map(|&operand| read_as_it_lies(module, pass, operand))
+            .fold(0, |all, read| all | 1 << read);
         let mut work = Self {
             launch: Launch::of(module, plan, pass),
             matrix_op: matrix_op.is_some(),
             matrix_op_reads,
             shared_reads,
+            reads_behind,
             follows: false,
             ends_on_matrix: false,
             host: None,
@@ -205,6 +214,24 @@ fn renames(module: &Module, what: &TileOp) -> bool {
         TileOp::View(_) | TileOp::Resize(..) | TileOp::Dense(_) => true,
         TileOp::Op(id) => views::is_view(module[*id].target),
         _ => false,
+    }
+}
+
+/// The read that an operand is, under whatever name; None for a value that an op of the
+/// pass computes.
+fn read_as_it_lies(module: &Module, pass: &Pass, mut operand: Operand) -> Option<u8> {
+    loop {
+        match operand {
+            Operand::Read(read) => return Some(read),
+            Operand::Made { op, .. } => {
+                let op = &pass.ops[usize::from(op)];
+                if !renames(module, &op.what) {
+                    return None;
+                }
+                operand = *op.operands.first()?;
+            }
+            Operand::None => return None,
+        }
     }
 }
 
@@ -744,7 +771,7 @@ impl Layout {
             riding: riding + i64::from(vector) * VECTOR_LAUNCH_CYCLES,
             ..Price::default()
         };
-        if matrix_op.stem() {
+        if matrix_op.replicated() {
             // Replication fills the first weight tile, then pushes it
             // through the array. The last 16x16 output tile drains once.
             let port = h.port(matrix_op.input_bits(plan));

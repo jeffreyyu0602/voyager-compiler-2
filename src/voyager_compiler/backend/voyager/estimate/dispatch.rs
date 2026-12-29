@@ -1,6 +1,6 @@
 //! What the Operations sheet says of a dispatch.
 use super::{EstimateInputs, Label};
-use crate::backend::voyager::hardware::Hardware;
+use crate::backend::voyager::hardware::{packs_pixels, replicated, Hardware};
 use crate::backend::voyager::report::Detail;
 use crate::codegen::bufferize::Run;
 use crate::codegen::ir::matrix::place;
@@ -127,13 +127,13 @@ pub fn detail(
             let of = |letter| place(&matrix.orders[1], letter, shape.len()).map(|dim| shape[dim]);
             let c = of('k').unwrap_or(1);
             let [kh, kw] = taps.size;
+            let is_stem = matrix.groups(module) == 1 && packs_pixels(c, Some(taps));
             let [n, h, w, f] = out[..] else {
                 return fail(format!("{} is no conv over two dims", main.name));
             };
             let work = count * c * kh * kw;
-            let is_stem = c == 3 && matrix.groups(module) == 1 && kh == kw && matches!(kh, 7 | 16);
             let ideal = match is_stem {
-                true => match replicated(ic, oc, kh, n, h, w, f) {
+                true => match replicated(hw, [n, h, w, f]) {
                     Ok(cycles) => cycles,
                     Err(why) => {
                         let name = &main.name;
@@ -273,60 +273,4 @@ fn largest<'a>(module: &'a Module, values: &[ValueId]) -> &'a [i64] {
     let shapes = values.iter().map(|&v| module[v].typ.shape());
     let largest = shapes.max_by_key(|shape| shape.iter().product::<i64>());
     largest.unwrap_or_default()
-}
-
-/// The cycles of a stem on an image, whose taps the input controller repeats.
-/// That of a ResNet takes whole tiles of 16x16, that of a ViT any number of
-/// patches.
-fn replicated(
-    ic: i64,
-    oc: i64,
-    kernel: i64,
-    batch: i64,
-    h: i64,
-    w: i64,
-    features: i64,
-) -> std::result::Result<i64, &'static str> {
-    let (column_passes, unroll) = match ic {
-        4 => (7, 1),
-        8 => (4, 2),
-        16 => (2, 4),
-        32 | 64 => (1, 8),
-        _ => return Err("array width"),
-    };
-    if batch != 1 {
-        return Err("batch");
-    }
-    if features % 32 != 0 {
-        return Err("output channels");
-    }
-    let cycles = if kernel == 7 {
-        if h % 16 != 0 || w % 16 != 0 {
-            return Err("output size");
-        }
-        // On larger arrays two extra cycles pop each window-buffer row.
-        let row = if ic >= 16 { 18 } else { 16 };
-        (w / 16) * (h / 16) * 7 * column_passes * 16 * row
-    } else {
-        h * 16 * (16 / unroll) * w
-    };
-    // Column expansion first shortens K1, then K0. Keep the same
-    // refusal when either loop cannot spread its features any further.
-    let mut outer = features / 32;
-    let mut inner = 2;
-    if oc < 16 {
-        outer *= 16 / oc;
-    } else {
-        let mut shrink = oc / 16;
-        for n in [&mut outer, &mut inner] {
-            while *n > 1 && *n % 2 == 0 && shrink > 1 {
-                *n /= 2;
-                shrink /= 2;
-            }
-        }
-        if shrink > 1 {
-            return Err("array height");
-        }
-    }
-    Ok(cycles * outer * inner)
 }

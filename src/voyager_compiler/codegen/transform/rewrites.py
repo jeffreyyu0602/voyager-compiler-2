@@ -71,6 +71,7 @@ __all__ = [
     "match_and_fuse_rms_norm",
     "fuse_rms_norms",
     "replace_conv2d_with_im2col",
+    "replace_unrun_convs",
     "extract_input_preprocessor",
     "fold_constant_generators",
     "tabulate_unsupported_ops",
@@ -592,6 +593,7 @@ def _get_im2col_gemm_pattern(
     stride: Union[int, Tuple[int]] = 1,
     padding: Union[int, Tuple[int]] = 0,
     dilation: Union[int, Tuple[int]] = 1,
+    groups: int = 1,
 ):
 
     def _im2col_gemm_pattern(
@@ -600,12 +602,135 @@ def _get_im2col_gemm_pattern(
         bias: torch.Tensor = None,
     ) -> Tuple[torch.Tensor]:
         inp_unf = F.unfold(input, weight.shape[-2:], dilation, padding, stride)
-        wt = weight.view(weight.size(0), -1)
+        wt = weight.reshape(weight.size(0), -1)
         out_unf = F.linear(inp_unf.transpose(-1, -2), wt, bias)
         out = out_unf.transpose(-1, -2).view(*output_shape)
         return out
 
-    return WrapperModule(_im2col_gemm_pattern)
+    def _grouped_pattern(input, weight, bias=None):
+        patches = F.unfold(input, weight.shape[-2:], dilation, padding, stride)
+        patches = patches.view(output_shape[0], groups, -1, patches.shape[-1])
+        by_group = weight.reshape(groups, weight.shape[0] // groups, -1)
+        out = patches.transpose(-1, -2) @ by_group.transpose(-1, -2)
+        out = out.transpose(-1, -2).reshape(*output_shape)
+        return out if bias is None else out + bias.view(-1, 1, 1)
+
+    return WrapperModule(
+        _im2col_gemm_pattern if groups == 1 else _grouped_pattern
+    )
+
+
+def _shape(node: Node):
+    """The shape that capture or propagation recorded; None for none."""
+    if node.meta and "val" in node.meta:
+        return node.meta["val"].shape
+    return getattr(node, "shape", None)
+
+
+def _dtype(model: GraphModule, node: Node) -> torch.dtype:
+    if node.op == "get_attr":
+        return fetch_attr(model, node.target).dtype
+    if node.meta and "val" in node.meta:
+        return node.meta["val"].dtype
+    return node.value.dtype
+
+
+def _im2col_gemm(model: GraphModule, node: Node, stores_weight: bool) -> None:
+    """Rewrite the conv2d ``node`` into im2col and a GEMM, one for each group.
+
+    The weight of a GEMM of one group is the conv's, reshaped to
+    ``[out, in x kh x kw]``: by the graph, or, with ``stores_weight``, once if
+    it is a parameter, which then takes no gradient.  The chain of single-input
+    elementwise ops the conv's output alone feeds moves ahead of the reshape
+    back to the conv's layout, onto the GEMM's output, so it can ride the GEMM.
+    """
+    graph = model.graph
+    elementwise = CORE_ELEMENTWISE | KEPT_ELEMENTWISE
+    input_node, weight_node = node.args[:2]
+    bias_node = get_arg_value(node, 2, "bias")
+    stride, padding, dilation = (
+        get_arg_value(node, 3, "stride", 1),
+        get_arg_value(node, 4, "padding", 0),
+        get_arg_value(node, 5, "dilation", 1),
+    )
+    input_shape, weight_shape = _shape(input_node), _shape(weight_node)
+    output_shape = _shape(node)
+    logger.info(f"Replacing Conv2d node {node} with Im2col + GEMM")
+
+    # The pattern is traced on operands of the conv's own dtypes, so each
+    # op it brings computes in the model's dtype as the conv did.
+    _example_inputs = (
+        torch.randn(input_shape, dtype=_dtype(model, input_node)),
+        torch.randn(weight_shape, dtype=_dtype(model, weight_node)),
+        (
+            torch.randn((weight_shape[0],), dtype=_dtype(model, bias_node))
+            if bias_node is not None
+            else None
+        ),
+    )
+
+    groups = get_arg_value(node, 6, "groups", 1)
+    match_pattern = _get_im2col_gemm_pattern(
+        output_shape, _pair(stride), _pair(padding), _pair(dilation), groups
+    )
+    match_pattern = _get_aten_graph_module_for_pattern(
+        match_pattern,
+        _example_inputs,
+    )
+
+    val_maps = {}
+    output = replace_node_with_graph_module(
+        model, node, match_pattern, val_maps
+    )[0]
+    graph.erase_node(node)
+    if groups > 1:
+        return
+
+    # The pattern's bias stands for nothing where the conv has none.
+    made = [n for n in val_maps.values() if n is not None]
+    linear_node = next(filter(is_gemm_op, made))
+    if stores_weight and weight_node.op == "get_attr":
+        # Fold the weight's view into a reshaped copy of the parameter.
+        view_node = linear_node.args[1]
+        assert is_view(view_node)
+
+        val = fetch_attr(model, weight_node.target).detach()
+        val = val.reshape(val.size(0), -1)
+
+        with graph.inserting_before(view_node):
+            new_weight = create_getattr_from_value(
+                model, graph, f"{weight_node.target}_im2col", val
+            )
+
+        propagate_shape(new_weight, model)
+        view_node.replace_all_uses_with(new_weight)
+
+    # The chain moves while each op reads nothing but the one before it
+    # (another operand is in the conv's layout) and each op but the last
+    # has one reader; the last one's readers read the result back in the
+    # conv's layout.  The graph is not lowered to Voyager's op set yet,
+    # so an activation may still be in place (``relu_``): classify its
+    # out-of-place twin.
+    chain = []
+    last = output
+    while len(last.users) == 1:
+        user = next(iter(last.users))
+        if (
+            out_of_place(user.target) not in elementwise
+            or len(user.all_input_nodes) != 1
+        ):
+            break
+        chain.append(user)
+        last = user
+
+    if not chain:
+        return
+
+    last.replace_all_uses_with(output)
+    linear_node.replace_all_uses_with(last)
+    chain[0].replace_input_with(output, linear_node)
+    for n in reversed(chain):
+        linear_node.append(n)
 
 
 def replace_conv2d_with_im2col(
@@ -617,14 +742,9 @@ def replace_conv2d_with_im2col(
     The matrix unit unrolls a conv's input channels, its reduction, over the
     array's rows (``pe_array_size[0]``; its columns take the output
     channels), so a conv with fewer input channels leaves rows idle, while
-    the GEMM reduces over ``channels x kernel height x kernel width``.  The
-    GEMM's weight is the conv's, reshaped to ``[out, in x kh x kw]``: once if
-    it is a parameter, by the graph if the model computes it.
-    The chain of single-input elementwise ops the conv's output alone feeds
-    moves ahead of the reshape back to the conv's layout, onto the GEMM's
-    output, so it can ride the GEMM.  A grouped conv is kept: its groups'
-    GEMMs are no one ``linear``.  So is a conv whose input or output shape
-    is not recorded.
+    the GEMM reduces over ``channels x kernel height x kernel width``.  A
+    grouped conv is kept: its groups' GEMMs are no one ``linear``.  So is a
+    conv whose input or output shape is not recorded.
 
     Args:
         model: The export graph module, before quantization; rewritten in
@@ -634,121 +754,46 @@ def replace_conv2d_with_im2col(
     Returns:
         ``model``.
     """
-    graph = model.graph
-    array_rows = pe_array_size[0]
-    elementwise = CORE_ELEMENTWISE | KEPT_ELEMENTWISE
+    return _replace_convs(
+        model,
+        lambda conv: get_arg_value(conv, 6, "groups", 1) == 1
+        and _shape(conv.args[0])[1] < pe_array_size[0],
+        stores_weight=True,
+    )
 
-    def get_shape(n):
-        if n.meta and "val" in n.meta:
-            return n.meta["val"].shape
-        return getattr(n, "shape", None)
 
-    def get_dtype(n):
-        if n.op == "get_attr":
-            return fetch_attr(model, n.target).dtype
-        if n.meta and "val" in n.meta:
-            return n.meta["val"].dtype
-        return getattr(n, "value").dtype
+def replace_unrun_convs(model: GraphModule, runs_conv) -> GraphModule:
+    """The same for each conv2d that the target's array does not run, one of
+    several groups too.  A parameter stays the GEMM's weight, so that a training
+    step reaches it.
 
-    for node in list(graph.nodes):
-        if node.target != torch.ops.aten.conv2d.default:
-            continue
+    Args:
+        model: The export graph module, before quantization; rewritten in
+            place.
+        runs_conv: The target's ``Backend.runs_conv``.
 
-        input_node = node.args[0]
-        weight_node = node.args[1]
-        bias_node = get_arg_value(node, 2, "bias")
-        stride = get_arg_value(node, 3, "stride", 1)
-        padding = get_arg_value(node, 4, "padding", 0)
-        dilation = get_arg_value(node, 5, "dilation", 1)
-        group = get_arg_value(node, 6, "groups", 1)
+    Returns:
+        ``model``.
+    """
+    return _replace_convs(
+        model, lambda conv: not runs_conv(conv), stores_weight=False
+    )
 
-        input_shape = get_shape(input_node)
-        weight_shape = get_shape(weight_node)
-        output_shape = get_shape(node)
 
+def _replace_convs(
+    model: GraphModule, is_chosen, stores_weight: bool
+) -> GraphModule:
+    """``_im2col_gemm`` for each conv2d that ``is_chosen``."""
+    for node in list(model.graph.nodes):
         if (
-            input_shape is None
-            or input_shape[1] >= array_rows
-            or output_shape is None
-            or group != 1
+            node.target is torch.ops.aten.conv2d.default
+            and _shape(node.args[0]) is not None
+            and _shape(node) is not None
+            and is_chosen(node)
         ):
-            continue
-        logger.info(f"Replacing Conv2d node {node} with Im2col + GEMM")
-
-        # The pattern is traced on operands of the conv's own dtypes, so each
-        # op it brings computes in the model's dtype as the conv did.
-        _example_inputs = (
-            torch.randn(input_shape, dtype=get_dtype(input_node)),
-            torch.randn(weight_shape, dtype=get_dtype(weight_node)),
-            (
-                torch.randn((weight_shape[0],), dtype=get_dtype(bias_node))
-                if bias_node is not None
-                else None
-            ),
-        )
-
-        match_pattern = _get_im2col_gemm_pattern(
-            output_shape, _pair(stride), _pair(padding), _pair(dilation)
-        )
-        match_pattern = _get_aten_graph_module_for_pattern(
-            match_pattern,
-            _example_inputs,
-        )
-
-        val_maps = {}
-        output = replace_node_with_graph_module(
-            model, node, match_pattern, val_maps
-        )[0]
-        graph.erase_node(node)
-
-        # The pattern's bias stands for nothing where the conv has none.
-        made = [n for n in val_maps.values() if n is not None]
-        linear_node = next(filter(is_gemm_op, made))
-        if weight_node.op == "get_attr":
-            # Fold the weight's view into a reshaped copy of the parameter.
-            view_node = linear_node.args[1]
-            assert view_node.target == torch.ops.aten.view.default
-
-            val = fetch_attr(model, weight_node.target).detach()
-            val = val.reshape(val.size(0), -1)
-
-            with graph.inserting_before(view_node):
-                new_weight = create_getattr_from_value(
-                    model, graph, f"{weight_node.target}_im2col", val
-                )
-
-            propagate_shape(new_weight, model)
-            view_node.replace_all_uses_with(new_weight)
-
-        # The chain moves while each op reads nothing but the one before it
-        # (another operand is in the conv's layout) and each op but the last
-        # has one reader; the last one's readers read the result back in the
-        # conv's layout.  The graph is not lowered to Voyager's op set yet,
-        # so an activation may still be in place (``relu_``): classify its
-        # out-of-place twin.
-        chain = []
-        last = output
-        while len(last.users) == 1:
-            user = next(iter(last.users))
-            if (
-                out_of_place(user.target) not in elementwise
-                or len(user.all_input_nodes) != 1
-            ):
-                break
-            chain.append(user)
-            last = user
-
-        if not chain:
-            continue
-
-        last.replace_all_uses_with(output)
-        linear_node.replace_all_uses_with(last)
-        chain[0].replace_input_with(output, linear_node)
-        for n in reversed(chain):
-            linear_node.append(n)
-
-    graph.eliminate_dead_code()
-    graph.lint()
+            _im2col_gemm(model, node, stores_weight)
+    model.graph.eliminate_dead_code()
+    model.graph.lint()
     model.recompile()
     return model
 
@@ -2244,6 +2289,8 @@ def reshape_vector_activations(model: GraphModule) -> GraphModule:
 
 # Ops that cast a tensor to another dtype.
 _CASTS = (torch.ops.aten._to_copy.default,)
+# It adds up in float32 also what it reads in 16 bits.
+_VAR_MEAN = torch.ops.aten.var_mean.correction
 
 _HALF = (torch.bfloat16, torch.float16)
 # Ops of an angle, which the control CPU computes. Rounded to 16 bits, an angle
@@ -2627,7 +2674,8 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
     one.  A float32 buffer or graph input that meets a 16-bit tensor is
     stored as it is and read through a cast to 16-bit, one cast per op
     reading it.  An op that no backend knows and the model computes in
-    float32 computes in float32 between casts.  What only sines and cosines read,
+    float32, but for a ``var_mean``, whose sums are float32 anyway, computes
+    in float32 between casts.  What only sines and cosines read,
     their angle, stays in float32, and a 16-bit tensor meets their results
     through a cast too.  The casts back down then convert nothing, and
     ``remove_prunable_ops`` drops them.  Float32 that meets no 16-bit tensor
@@ -2833,7 +2881,11 @@ def remove_fp32_casts(model: torch.fx.GraphModule):
             node.args = node.args[:2]
             narrowed[node] = dtype(node.args[0])
             continue
-        if is_unmapped_op(node.target) and dtype(node) == torch.float32:
+        if (
+            is_unmapped_op(node.target)
+            and node.target is not _VAR_MEAN
+            and dtype(node) == torch.float32
+        ):
             keep_in_float32(node)
             continue
         if (

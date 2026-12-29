@@ -17,9 +17,17 @@ pub const MAX_FETCH_GROUPS: usize = 5;
 /// The most elements from one vector to the next that a fetch reads each for itself:
 /// its stride has 8 bits (`Params.h`).
 pub const MAX_FETCH_STRIDE: i64 = (1 << 8) - 1;
-/// The windows under which the array reads several pixels of three channels in a row, a
-/// quarter as many as it has rows, and no more than eight (`toolchain/Tiling.cc`).
-pub const PACKED_WINDOWS: [[i64; 2]; 2] = [[7, 7], [16, 16]];
+/// The window under which the array reads several pixels of three channels in a row, a
+/// quarter as many as it has rows, and no more than eight (`toolchain/Tiling.cc`): the first
+/// of a ResNet, with this stride and padding only (`matrix_unit/InputController.h`: the
+/// window buffer moves by two pixels). It packs patches of 16x16 too, which are cheaper as
+/// a GEMM.
+const PACKED_WINDOW: Taps = Taps {
+    size: [7; 2],
+    stride: [2; 2],
+    padding: [3; 2],
+    dilation: [1; 2],
+};
 pub const PIXEL_CHANNELS: i64 = 3;
 pub const MOST_PIXELS: i64 = 8;
 /// How many rows, and columns, the windows of a pool may reach past its image: 4 bits
@@ -143,6 +151,7 @@ pub fn tensor_alloc_bytes(elements: i64, bits: i64, word: Option<i64>, lanes: Op
     align((ceil(elements, lanes) - 1) * beat + align(beat))
 }
 
+use crate::codegen::ir::folds::Taps;
 pub use crate::codegen::plan::{ceil, gcd, lcm};
 use crate::codegen::plan::{Block, Cut};
 use crate::codegen::planning::refusal::Refusal;
@@ -446,4 +455,57 @@ impl Hardware {
             self.word_bytes * 8
         }
     }
+}
+
+/// The cycles of a conv whose pixels the array packs, for a result of so many images,
+/// rows, columns and features, in whole tiles of 16x16. An error names what the toolchain has
+/// no loops for.
+pub fn replicated(
+    hardware: &Hardware,
+    [batch, h, w, features]: [i64; 4],
+) -> std::result::Result<i64, &'static str> {
+    let [ic, oc] = hardware.array;
+    let column_passes = match ic {
+        4 => 7,
+        8 => 4,
+        16 => 2,
+        32 | 64 => 1,
+        _ => return Err("array width"),
+    };
+    if batch != 1 {
+        return Err("batch");
+    }
+    if features % 32 != 0 {
+        return Err("output channels");
+    }
+    if h % 16 != 0 || w % 16 != 0 {
+        return Err("output size");
+    }
+    // On larger arrays two extra cycles pop each window-buffer row.
+    let row = if ic >= 16 { 18 } else { 16 };
+    let cycles = (w / 16) * (h / 16) * 7 * column_passes * 16 * row;
+    // Column expansion first shortens K1, then K0. Keep the same
+    // refusal when either loop cannot spread its features any further.
+    let mut outer = features / 32;
+    let mut inner = 2;
+    if oc < 16 {
+        outer *= 16 / oc;
+    } else {
+        let mut shrink = oc / 16;
+        for n in [&mut outer, &mut inner] {
+            while *n > 1 && *n % 2 == 0 && shrink > 1 {
+                *n /= 2;
+                shrink /= 2;
+            }
+        }
+        if shrink > 1 {
+            return Err("array height");
+        }
+    }
+    Ok(cycles * outer * inner)
+}
+
+/// Whether the array packs the pixels that a conv of one group reads.
+pub fn packs_pixels(channels: i64, window: Option<Taps>) -> bool {
+    channels == PIXEL_CHANNELS && window == Some(PACKED_WINDOW)
 }

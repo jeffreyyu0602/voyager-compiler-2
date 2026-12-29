@@ -61,9 +61,16 @@ Example: `x [1, 50, 960] -> linear, 768 features -> dequantize -> [:, :, :720]`.
   | one row of floats, or floats the matrix units do not take, if the vector unit computes in that dtype | vector unit, as dot products, one row a tile |
   | anything else | CPU |
 
-- **Convs the array cannot run** go to the CPU: a dilation, two different strides, a 1xN or Nx1 window with a stride,
-  groups that have or give several channels.
-  RTL: `Params.h`, `matrix_unit/InputController.h`.
+- **Convs the array cannot run:** a dilation, two different strides, a 1xN or Nx1 window with a stride, or a window
+  whose smallest weight tile (window x `R` x `C`) has no room in the scratchpad, or several groups of several channels.
+  Ahead of the quantizer such a conv becomes a GEMM with a row for each window (`im2col`), one for each group. So do the
+  patches of an image, windows of three channels that do not overlap, as the GEMM sums a whole patch at once. RTL:
+  `Params.h`, `matrix_unit/InputController.h`.
+- **A conv's gradients** are ops like others, ahead of the quantizer: of the input a conv over the incoming gradient,
+  its elements the stride apart and the kernel reversed, as a transposed conv is too; of the weight a GEMM of the
+  incoming gradient by the patches of the input (`im2col`), one for each group.
+- **A depthwise conv** that the depthwise unit does not take, for its dtype or because the build has none, is a sum over
+  the steps of its kernel on the vector unit: `y[t] = w0 * x[t - 3] + w1 * x[t - 2] + ..`, a pass for each step.
 - **Operand order.** Each unit's op has one (`ops.py`): the array reads a weight `[reduction, features]` and images with
   the channels last, the matrix-vector unit a weight `[features, reduction]`. A load brings an operand that lies otherwise
   into that order.
@@ -88,9 +95,10 @@ Example: `x [1, 50, 960] -> linear, 768 features -> dequantize -> [:, :, :720]`.
   number and what the buffers hold: 31 x 31 pixels become 32 x 31. RTL: `matrix_unit/MatrixProcessor.h`.
 - **A conv's input tile** is what the windows of its output tile reach; the load fills what lies outside the image with
   0, for codes the code of 0, for scales 1.
-- **Images of 3 channels** under a 7x7 or 16x16 window are packed by their load, several pixels a row, as the input
-  buffer reads them. The toolchain lays out these convs and grouped ones itself, so they have no blocks; a 7x7 one keeps
-  its own padding, and its image whole. RTL: `matrix_unit/InputController.h`, `toolchain/Tiling.cc`.
+- **Images of 3 channels** are packed by their load, several pixels a row, as the input buffer reads them, under one
+  window: 7x7 with a stride of 2 and a padding of 3. The toolchain lays out these convs and grouped ones itself, so they
+  have no blocks, and it has loops for one image, features in whole 32s and a result of whole 16x16 tiles. Any other
+  image is padded to `R` channels. RTL: `matrix_unit/InputController.h`, `toolchain/Tiling.cc`.
 - **A cut reduction is summed in rounds:** every step adds its part to a sum on chip, the ops behind run on the last
   one. A `dequantize` right behind the matrix op runs on every round, since integer sums do not leave the pass.
 - **Behind the matrix op** the same pass goes on as in section 2, without a fold, softmax, norm, pool or permute. A bias
@@ -259,7 +267,7 @@ Example: `(x * y).sum(0)` over 16 steps: each multiplies and sums, the last also
   array's rows, its copies, and for a vector kernel the dispatches that the CPU sends, one a step at least) and on the
   bytes, come to a larger sum than the best plan so far is not priced.
 - **A given tile** can be asked for: to replay a decision, or to match another kernel's cut.
-- **Not built, so on the CPU:** group and batch norm, 1-D and 3-D convs and pools, a dilated pool.
+- **Not built, so on the CPU:** group and batch norm, 1-D and 3-D pools, a dilated pool.
 
 ## 8. Optional
 

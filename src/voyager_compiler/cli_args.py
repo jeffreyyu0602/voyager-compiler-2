@@ -148,7 +148,8 @@ def add_quantization_args(parser=None):
         help=(
             "Gradient quantization spec, in the activation's format. Setting "
             "it quantizes the backward pass too: the backward GEMMs of every "
-            "quantized linear and matmul (not yet convolution)."
+            "quantized linear and matmul, and of a conv2d under per-tensor "
+            "specs."
         ),
     )
     parser.add_argument(

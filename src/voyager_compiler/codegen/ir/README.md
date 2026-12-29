@@ -46,6 +46,10 @@ There are only **operations** and **regions**.
 - The dtype is the one the chip stores: `int8`, `fp8_e4m3`, `lut4_to_int6`.
   Codes and their scales are separate values. The PyTorch dtype a value is held
   in when we run the program is a table only the interpreter reads.
+- A result that an op does not give, as `convolution_backward` gives no gradient
+  of an image or of a bias that is not there, has no elements: `tensor<0xbf16>`.
+  Nobody reads it, and like any result of several that nobody reads it gets no
+  place in memory.
 - **Before bufferization** every array is a `tensor`. **After it**, tensors are
   left only inside a `voyager.dispatch`, where results go from unit to unit
   without being stored.

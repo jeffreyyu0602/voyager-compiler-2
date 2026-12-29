@@ -275,7 +275,10 @@ impl<'py> Reader<'py> {
             return Ok(made);
         }
         for (i, &value) in values.iter().enumerate() {
-            self.note_dtype(value, &held.get_item(i)?)?;
+            let held = held.get_item(i)?;
+            if !held.is_none() {
+                self.note_dtype(value, &held)?;
+            }
         }
         // Each is compared with the graph by the `getitem` that picks it.
         let values = values.into_iter().map(Arg::Value).collect();
@@ -362,10 +365,19 @@ impl<'py> Reader<'py> {
                 stored.insert(user.getattr("args")?.get_item(1)?.extract()?, dtype);
             }
         }
-        let values = value.try_iter()?.enumerate();
-        values
-            .map(|(i, value)| typed(&value?, stored.remove(&i)))
-            .collect()
+        let values = value.try_iter()?.collect::<PyResult<Vec<_>>>()?;
+        let given = values.iter().find(|value| !value.is_none());
+        let types = values.iter().enumerate().map(|(i, value)| match given {
+            // One that the op does not give, as the gradient of an image: no
+            // elements, in the dtype of the first that it gives. Nobody reads it, so
+            // it gets no place (`is_left_out`).
+            Some(given) if value.is_none() => Ok(Type::Tensor {
+                shape: vec![0],
+                dtype: dtype(&given.getattr("dtype")?)?,
+            }),
+            _ => typed(value, stored.remove(&i)),
+        });
+        types.collect()
     }
 
     /// The type of the one value of `node`.

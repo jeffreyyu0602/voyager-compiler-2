@@ -231,9 +231,13 @@ def parse_args(argv):
     family.add_args(parser)
     args = parser.parse_args(argv)
     family.check_args(args, parser)
+    is_quantized = any((args.activation, args.weight, args.error))
     training = args.stage == "training"
-    if training and args.attn_implementation == "sdpa":
-        parser.error("training has no fused attention backward: use eager")
+    if training and args.attn_implementation == "sdpa" and is_quantized:
+        parser.error(
+            "a fused attention has no quantized lowering in a training step: "
+            "use eager"
+        )
     if args.report and args.target in TRAINIUM_TARGETS:
         parser.error("--report estimates Voyager's latency only")
     return args, family

@@ -323,15 +323,18 @@ pub(super) fn touches(pass: &Pass, work: &Work) -> Vec<Touch> {
         let Held::Tile(buffer, _) = read.held else {
             continue;
         };
-        let reader = match matrix_op && work.matrix_op_reads >> i & 1 == 1 {
-            false => VEC,
-            true if writer == VEC => RIDING,
-            true => MATRIX,
-        };
+        let is_factor = matrix_op && work.matrix_op_reads >> i & 1 == 1;
+        let on_matrix = if writer == VEC { RIDING } else { MATRIX };
         // One both units read is waited for on both.
-        let known = |&(b, agent, write): &Touch| b == buffer && (write || agent == reader);
-        if !touched.iter().any(known) {
-            touched.push((buffer, reader, false));
+        let readers = [
+            (is_factor, on_matrix),
+            (!is_factor || work.reads_behind >> i & 1 == 1, VEC),
+        ];
+        for (_, reader) in readers.into_iter().filter(|(reads, _)| *reads) {
+            let known = |&(b, agent, write): &Touch| b == buffer && (write || agent == reader);
+            if !touched.iter().any(known) {
+                touched.push((buffer, reader, false));
+            }
         }
     }
     touched.rotate_left(written);

@@ -241,6 +241,9 @@ impl<'a> Groups<'a> {
     pub fn group(&self, kernel: KernelId) -> &Group {
         self.groups[kernel].as_ref().expect("it is not gone")
     }
+    pub fn shared_group(&self, kernel: KernelId) -> Arc<Group> {
+        self.groups[kernel].clone().expect("it is not gone")
+    }
     /// A kernel stands where its last op does; of two at one place the one that
     /// starts earlier is the first.
     pub fn stand(&self, kernel: KernelId) -> (usize, usize) {

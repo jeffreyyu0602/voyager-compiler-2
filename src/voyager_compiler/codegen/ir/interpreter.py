@@ -57,13 +57,16 @@ def compute(target, args, kwargs, dtype):
     if target in _MATRIX_OPS and dtype != args[0].dtype:
         args = [a.float() if isinstance(a, torch.Tensor) else a for a in args]
         return [op(*args, **kwargs).to(dtype)]
-    if takes_dtype and dtype != args[0].dtype:
+    if takes_dtype:
         kwargs = {**kwargs, _native.OUT_DTYPE: dtype}
     results = op(*args, **kwargs)
     if results is None:
         return []
     if not isinstance(results, (tuple, list)):
         results = [results]
+    # One that the op does not give, as the import has it.
+    absent = torch.empty(0, dtype=dtype)
+    results = [absent if result is None else result for result in results]
     # The interpreter reads a result's memory.
     results = [
         result.whole() if isinstance(result, UnsummedGemm) else result

@@ -150,7 +150,7 @@ The driver's first argument picks the model:
 
 | Name | Model |
 |---|---|
-| any `torchvision.models` name (`resnet18`, `resnet50`, `mobilenet_v2`, …) | ImageNet CNNs |
+| any `torchvision.models` name (`resnet18`, `resnet50`, `mobilenet_v2`, …) | ImageNet CNNs; `test/models/voyager.py` also compiles the `resnet18` training step in BF16 and FP8 |
 | `bert`, `mobilebert` | BERT-base and MobileBERT on GLUE (`--task_name`, default `sst2`) |
 | `vit` | ViT-B/16 (`google/vit-base-patch16-224`) |
 | `clm` | A causal LM (default Llama-3.1-8B), the stage `--stage` names: `prefill`, `decode` or `training` |
@@ -184,10 +184,12 @@ A model of several programs (Whisper's encoder, cross-attention cache and
 decode step) writes each into its own subdirectory, and `--stage` compiles
 the programs that run up to the one it names.
 
-`--stage training` (`clm`, `bert`) compiles one full training step instead:
-a gradient program and an AdamW update program, written to `gradient/` and
-`update/` under the output directory. Quantized training also needs `--error`
-(the gradient spec).
+`--stage training` (`clm`, `bert`, the `torchvision.models`) compiles one full
+training step instead: a gradient program and an AdamW update program, written
+to `gradient/` and `update/` under the output directory. Quantized training also
+needs `--error` (the gradient spec). A conv trains quantized under per-tensor
+specs only. The matrix unit runs its forward and its gradients, the CPU a batch
+norm's mean and variance.
 
 ### Known-good configurations
 

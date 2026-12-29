@@ -171,13 +171,15 @@ pub fn dispatch(module: &Module, op: &Operation) -> Result<Vec<Type>> {
 pub fn alloc(_: &Module, op: &Operation) -> Result<Vec<Type>> {
     let mut shape: Vec<i64> = op.arg("size")?;
     let slots: i64 = op.arg("num_slots")?;
-    if shape.iter().any(|&n| n < 1) || slots < 0 {
+    let name: &str = op.arg("space")?;
+    // In DRAM it can be a result that its op does not give, which has no elements.
+    let fewest = i64::from(name != Space::Dram.to_string());
+    if shape.iter().any(|&n| n < fewest) || slots < 0 {
         return fail("its sizes are positive");
     }
     if slots > 0 {
         shape.insert(0, slots);
     }
-    let name: &str = op.arg("space")?;
     let own = crate::DIALECTS.iter().flat_map(|dialect| dialect.spaces);
     let mut spaces = SPACES.iter().chain(own);
     let Some(&space) = spaces.find(|space| space.to_string() == name) else {

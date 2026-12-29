@@ -1151,7 +1151,7 @@ def constant_weight(node: Node) -> Optional[Tuple[Node, tuple, tuple]]:
     """Which constant does ``node`` read, and in which form: ``(constant,
     shape, dims)``, the constant regrouped to ``shape`` and permuted by
     ``dims``.  ``node`` is the constant's ``get_attr`` itself, read as it
-    is, or the end of a ``constant_view`` of it (``conv1d_as_conv2d``'s).
+    is, or the end of a ``constant_view`` of it.
     ``None`` when ``node`` is neither."""
     if node.op == "get_attr":
         return node, tuple(node.shape), tuple(range(len(node.shape)))
@@ -1175,6 +1175,36 @@ def _regrouped_constant(weight: Node) -> Optional[Node]:
     return read[0]
 
 
+def _regrouped_weight(
+    model: GraphModule, weight: Node, shape, suffix: str
+) -> Node:
+    """A conv's ``weight`` viewed in ``shape``: stored so if it is a constant
+    of the model, whose name the view takes with ``suffix``."""
+    order = tuple(range(len(shape)))
+    constant = _regrouped_constant(weight)
+    if constant is None:
+        return _read_relaid(model, weight, shape, order)
+    return constant_view(model, constant, shape, order, constant.name + suffix)
+
+
+def _read_relaid(model: GraphModule, value: Node, shape, dims) -> Node:
+    """``value``, which the model does not store, such as a weight that a
+    training step is given: viewed in ``shape``, then its dims in the order
+    ``dims``, which its load moves."""
+    with model.graph.inserting_after(value):
+        viewed = model.graph.call_function(
+            aten.reshape.default, (value, list(shape))
+        )
+    with model.graph.inserting_after(viewed):
+        relaid = model.graph.call_function(
+            aten.permute.default, (viewed, list(dims))
+        )
+    for node in (viewed, relaid):
+        node.meta["dtype"] = value.meta.get("dtype")
+        propagate_shape(node, model)
+    return relaid
+
+
 def _has_single_element(op: Node) -> bool:
     """Whether the input or the weight of a GEMM or a conv is one element:
     TensorE takes tiles only, so the op stays PyTorch's."""
@@ -1186,8 +1216,8 @@ def write_convs(model: GraphModule) -> GraphModule:
     out]``: read through a view of the constant (``constant_view``) that asks
     for it stored so, a tile of it lands with the input channels each tap
     contracts on the partitions, every tap's output channels beside them.  A
-    depthwise conv keeps its op and weight: its taps run per channel.  So does
-    a conv of a weight that the model computes, which the CPU runs.
+    weight that is no constant of the model is permuted (``_read_relaid``).  A
+    depthwise conv keeps its op and weight: its taps run per channel.
     """
     graph = model.graph
     for conv in list(graph.nodes):
@@ -1198,18 +1228,19 @@ def write_convs(model: GraphModule) -> GraphModule:
         if _pair(get_arg_value(conv, 5, "dilation", 1)) != (1, 1):
             logger.warning(f"{conv.name}: a dilated conv is not built")
             continue
-        read = constant_weight(conv.args[1])
+        weight = conv.args[1]
+        read = constant_weight(weight)
         if read is None:
-            warn_of_host(conv, "its weight is no constant of the model")
-            continue
-        constant, shape, held = read
-        weight = constant_view(
-            model,
-            constant,
-            shape,
-            tuple(held[axis] for axis in CONV_WEIGHT_DIMS),
-            f"{constant.name}_ihwo",
-        )
+            weight = _read_relaid(model, weight, weight.shape, CONV_WEIGHT_DIMS)
+        else:
+            constant, shape, held = read
+            weight = constant_view(
+                model,
+                constant,
+                shape,
+                tuple(held[axis] for axis in CONV_WEIGHT_DIMS),
+                f"{constant.name}_ihwo",
+            )
         out_dtype = conv.kwargs.get("out_dtype")
         conv.args = (
             conv.args[0],
@@ -1250,66 +1281,6 @@ def warn_of_grouped_convs(model: GraphModule) -> GraphModule:
     return model
 
 
-def conv1d_as_conv2d(model: GraphModule) -> GraphModule:
-    """Restate each dense ``conv1d`` as the ``conv2d`` of one row it is, so
-    TensorE runs it as a dense conv: its input and result viewed with a row
-    dim of 1, its weight read ``[out, in, 1, kernel]`` through a view of the
-    constant (``constant_view``).  A depthwise ``conv1d`` stays one: VectorE
-    runs its taps (``hardware.is_depthwise``).  So does one of a weight that
-    the model computes, which the CPU runs."""
-    graph = model.graph
-    for conv in list(graph.nodes):
-        if conv.target is not aten.conv1d.default:
-            continue
-        if get_arg_value(conv, 6, "groups", 1) != 1:
-            continue
-        source, weight = conv.args[:2]
-        constant = _regrouped_constant(weight)
-        if constant is None:
-            warn_of_host(conv, "its weight is no constant read as stored")
-            continue
-        shape = (*weight.shape[:2], 1, weight.shape[2])
-        row_weight = constant_view(
-            model,
-            constant,
-            shape,
-            tuple(range(len(shape))),
-            constant.name + "_row",
-        )
-        # A row of one: stride and dilation 1, no padding, along it.
-        arguments = [
-            [along, get_arg_value(conv, position, keyword, [default])[0]]
-            for position, keyword, default, along in (
-                (3, "stride", 1, 1),
-                (4, "padding", 0, 0),
-                (5, "dilation", 1, 1),
-            )
-        ]
-        with graph.inserting_before(conv):
-            row = graph.call_function(aten.unsqueeze.default, (source, 2))
-            conv2d = graph.call_function(
-                aten.conv2d.default,
-                (
-                    row,
-                    row_weight,
-                    get_arg_value(conv, 2, "bias", None),
-                    *arguments,
-                ),
-            )
-            result = graph.call_function(aten.squeeze.dim, (conv2d, 2))
-        row.meta["dtype"] = source.meta.get("dtype")
-        for node in (conv2d, result):
-            node.meta["dtype"] = conv.meta.get("dtype")
-        for node in (row, conv2d, result):
-            propagate_shape(node, model)
-        conv.replace_all_uses_with(result)
-        graph.erase_node(conv)
-    graph.eliminate_dead_code()
-    graph.lint()
-    model.recompile()
-    return model
-
-
 def patch_convs_as_gemms(model: GraphModule) -> GraphModule:
     """Restate each dense conv whose windows tile its input -- stride its
     kernel, no padding or dilation, its input rows and columns whole
@@ -1317,9 +1288,9 @@ def patch_convs_as_gemms(model: GraphModule) -> GraphModule:
     its input regrouped ``[batch, positions, in * kH * kW]`` by a view, a
     permute and a view, which its load moves, then a ``linear`` by its
     weight read ``[out, in * kH * kW]`` through a view of the constant
-    (``constant_view``), adding its bias, its result's channels moved
-    first and viewed back as the conv's result.  One of a weight that the
-    model computes stays a conv."""
+    (``constant_view``) or, if it is none, of the value, adding its bias, its
+    result's channels moved first and viewed back as the conv's result.
+    """
     graph = model.graph
     for conv in list(graph.nodes):
         if conv.target is not aten.conv2d.default:
@@ -1340,19 +1311,11 @@ def patch_convs_as_gemms(model: GraphModule) -> GraphModule:
         ):
             continue
         source, weight = conv.args[:2]
-        constant = _regrouped_constant(weight)
-        if constant is None:
-            # ``write_convs`` tells.
-            continue
         kernel_h, kernel_w = kernel
         rows, cols = height // kernel_h, width // kernel_w
         depth = channels * kernel_h * kernel_w
-        stored = constant_view(
-            model,
-            constant,
-            (weight.shape[0], depth),
-            (0, 1),
-            f"{constant.name}_patches",
+        stored = _regrouped_weight(
+            model, weight, (weight.shape[0], depth), "_patches"
         )
         dtype = source.meta.get("dtype")
         with graph.inserting_before(conv):
@@ -2717,12 +2680,11 @@ def transform_layouts(
     (``join_folded_dims``), its reductions and softmaxes over rows longer than a
     partition of ``partition_bytes`` holds over chunks of them
     (``split_long_rows``), a softmax padded for it if its length has no divisors
-    (``pad_undivided_softmaxes``), every dense ``conv1d`` a ``conv2d`` of one
-    row, every conv whose windows tile its input a GEMM, every mean of a map
-    over its positions a global average pool, a stem's kernel rows folded onto
-    its channels, every dense conv and GEMM written as the op of Trainium that
-    runs it, its operands contraction-major (``write_convs``,
-    ``write_tensor_ops``), given ``kmajor``
+    (``pad_undivided_softmaxes``), every conv whose windows tile its input a
+    GEMM, every mean of a map over its positions a global average pool, a stem's
+    kernel rows folded onto its channels, every dense conv and GEMM written as
+    the op of Trainium that runs it, its operands contraction-major
+    (``write_convs``, ``write_tensor_ops``), given ``kmajor``
     (``TrainiumConfig.kmajor_activations``) also the activations between them,
     and each permute swapping two groups of dims a swap of the last two
     (``permutes_as_swaps``)."""
@@ -2742,7 +2704,6 @@ def transform_layouts(
     pad_undivided_softmaxes(model, partition_bytes)
     split_long_rows(model, partition_bytes)
     warn_of_grouped_convs(model)
-    conv1d_as_conv2d(model)
     patch_convs_as_gemms(model)
     spatial_means_as_pools(model)
     fold_kernel_rows(model)

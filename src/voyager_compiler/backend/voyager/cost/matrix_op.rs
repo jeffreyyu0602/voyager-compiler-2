@@ -6,8 +6,8 @@ use super::{
     follows, is_result, peaks, reads_beside, record_writes, streams_beside, Layout, Phase,
 };
 use crate::backend::voyager::hardware::{
-    ceil, gcd, Hardware, BANK_SWITCH_CYCLES, DIRECT_PATH_BUFFER_ROWS, MOST_PIXELS, PACKED_WINDOWS,
-    PIXEL_CHANNELS, SPMM_ROW_INPUT_FLOOR,
+    ceil, gcd, packs_pixels, Hardware, BANK_SWITCH_CYCLES, DIRECT_PATH_BUFFER_ROWS, MOST_PIXELS,
+    SPMM_ROW_INPUT_FLOOR,
 };
 use crate::codegen::ir::folds::Taps;
 use crate::codegen::ir::matrix::place;
@@ -214,14 +214,7 @@ impl MatrixOpTile {
     }
     /// The array repeats a filter on an image of three channels.
     pub fn replicated(&self) -> bool {
-        self.depth == PIXEL_CHANNELS
-            && self.groups == 1
-            && self
-                .window
-                .is_some_and(|w| PACKED_WINDOWS.contains(&w.size))
-    }
-    pub fn stem(&self) -> bool {
-        self.replicated() && self.window.is_some_and(|w| w.size == [7, 7])
+        self.groups == 1 && packs_pixels(self.depth, self.window)
     }
     /// The tile in rows, and in units of the array's columns and rows.
     pub fn tile(&self, [ic, oc]: [i64; 2]) -> [i64; 3] {
@@ -374,13 +367,11 @@ pub fn image(plan: &Plan, pass: PassId, matrix_op: &MatrixOpTile, h: &Hardware) 
     };
     let cycles = if !matrix_op.replicated() {
         ceil(depth * matrix_op.taps() * pixels * out, cols * feed)
-    } else if matrix_op.stem() {
+    } else {
         // Replication takes 16 positions for each window row, and two
         // reads of the window buffer on wide arrays.
         let passes = ceil(7, (rows / 4).min(MOST_PIXELS));
         pixels / 16 * 7 * passes * (if rows >= 16 { 18 } else { 16 }) * (out / cols)
-    } else {
-        pixels * 16 * (16 / (rows / 4).min(MOST_PIXELS)) * (out / cols)
     };
     let mut words = vec![0.; plan.buffers.len()];
     let run = &plan.passes[pass];

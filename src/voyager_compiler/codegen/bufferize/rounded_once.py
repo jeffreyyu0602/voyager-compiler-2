@@ -320,10 +320,12 @@ def _attention(
     scores = scores.masked_fill(masked, 0.0)
     weights = torch.softmax(scores, -1).masked_fill(masked, 0.0)
     log_sum_exp = torch.logsumexp(scores, -1).masked_fill(masked[..., 0], 0.0)
-    # The stock kernel lays the log-sum-exp out [batch, queries, heads].
-    log_sum_exp = log_sum_exp.float().transpose(1, 2).contiguous()
-    return (weights @ v).to(query.dtype).contiguous(), log_sum_exp.transpose(
-        1, 2
+    output, log_sum_exp = (weights @ v).to(query.dtype), log_sum_exp.float()
+    # The stock kernel lays both out [batch, queries, heads], which a ``view``
+    # behind it was traced for.
+    return tuple(
+        result.transpose(1, 2).contiguous().transpose(1, 2)
+        for result in (output, log_sum_exp)
     )
 
 

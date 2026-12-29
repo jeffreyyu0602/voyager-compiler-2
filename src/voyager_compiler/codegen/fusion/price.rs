@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::iter::Sum;
 use std::ops::Add;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 type Answer = Result<Cost, Refusal>;
@@ -43,6 +43,8 @@ pub struct Prices<'a> {
     outlier_rates: &'a HashMap<String, f64>,
     /// The answers so far, by the text of the kernel: layers repeat.
     kept: Mutex<HashMap<String, Result<Priced, Refusal>>>,
+    /// The same by what the text is made of, as fusion asks for a kernel many times.
+    seen: Mutex<HashMap<Seen, Result<Priced, Refusal>>>,
     /// The ops of all kernels that were planned: the time of a plan follows them.
     planned_ops: AtomicUsize,
 }
@@ -55,8 +57,25 @@ pub struct Made {
     pub stack: Option<Stack>,
 }
 
+/// All that the text of a kernel follows from: its ops, those of their values that it
+/// gives, which of its weights can be stored in another form, and its options.
+#[derive(PartialEq, Eq, Hash)]
+struct Seen {
+    group: Arc<Group>,
+    gives: Vec<ValueId>,
+    weights: Vec<(ValueId, bool)>,
+    options: String,
+}
+
 /// A kernel whose price is asked for.
-struct Asked {
+enum Asked {
+    Known(Result<Priced, Refusal>),
+    Open(Box<Open>),
+}
+
+/// One whose price is not known yet.
+struct Open {
+    seen: Seen,
     trial: Trial,
     options: PlanOptions,
     text: String,
@@ -109,6 +128,7 @@ impl<'a> Prices<'a> {
             threads,
             outlier_rates,
             kept: Mutex::new(HashMap::new()),
+            seen: Mutex::new(HashMap::new()),
             planned_ops: AtomicUsize::new(0),
         }
     }
@@ -155,19 +175,30 @@ impl<'a> Prices<'a> {
         kernel: KernelId,
         options: PlanOptions,
     ) -> Result<Asked, Refusal> {
+        let seen = Seen {
+            group: groups.shared_group(kernel),
+            gives: groups.gives(kernel),
+            weights: groups.weights(kernel),
+            options: format!("{options:?}"),
+        };
+        if let Some(priced) = self.seen.lock().expect("no plan panics").get(&seen) {
+            return Ok(Asked::Known(priced.clone()));
+        }
         let (trial, _) = extract(groups, kernel, self.dtypes, self.backend)?;
-        Ok(Asked {
+        Ok(Asked::Open(Box::new(Open {
             text: text(&trial, &options),
+            seen,
             trial,
             options,
-        })
+        })))
     }
 
     fn answers(&self, asked: Vec<Result<Asked, Refusal>>) -> Vec<Result<Priced, Refusal>> {
-        let mut open: Vec<&Asked> = vec![];
+        let mut open: Vec<&Open> = vec![];
         {
             let kept = self.kept.lock().expect("no plan panics");
             for one in asked.iter().flatten() {
+                let Asked::Open(one) = one else { continue };
                 let is_known =
                     kept.contains_key(&one.text) || open.iter().any(|other| other.text == one.text);
                 if !is_known {
@@ -177,10 +208,16 @@ impl<'a> Prices<'a> {
         }
         self.plan_all(&open);
         let kept = self.kept.lock().expect("no plan panics");
-        asked
-            .into_iter()
-            .map(|one| kept[&one?.text].clone())
-            .collect()
+        let mut seen = self.seen.lock().expect("no plan panics");
+        let mut priced = |one| match one {
+            Asked::Known(priced) => priced,
+            Asked::Open(one) => {
+                let priced = kept[&one.text].clone();
+                seen.insert(one.seen, priced.clone());
+                priced
+            }
+        };
+        asked.into_iter().map(|one| priced(one?)).collect()
     }
 
     /// How much was planned so far, in ops.
@@ -237,7 +274,7 @@ impl<'a> Prices<'a> {
         known.unwrap_or_else(|| program[packs].arg("max_pct").unwrap_or(1.))
     }
 
-    fn plan_all(&self, open: &[&Asked]) {
+    fn plan_all(&self, open: &[&Open]) {
         let next = AtomicUsize::new(0);
         let work = || {
             while let Some(one) = open.get(next.fetch_add(1, Ordering::Relaxed)) {

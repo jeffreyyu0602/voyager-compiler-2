@@ -37,6 +37,9 @@ rounds each product.  An elementwise ``maximum``, which no stage computes
 and a flash attention's running max needs, is ``a + relu(b - a)``.  It is
 exact where ``b`` is not above ``a``; elsewhere ``b - a`` rounds, which
 loses ``b`` beside a much larger ``a``, and a ``-inf`` ``a`` gives NaN.
+A third does for what is not finite: a ``relu``'s backward, the one ``where``
+the unit computes, multiplies the gradient by a mask of 0 and 1, so an
+infinite gradient that the mask drops gives NaN.
 
 Beside the table, ``rewrite_for_vector_unit`` (Voyager's own rewrite of
 the graph) splits a softmax or norm whose row no tile holds into ops whose
@@ -45,6 +48,7 @@ weight of ones, which the toolchain reads.
 """
 
 import functools
+import itertools
 import math
 
 import torch
@@ -55,8 +59,10 @@ from voyager_compiler.codegen.node_info import (
     is_view,
     node_dtype_bits,
 )
+from voyager_compiler import _native
 from voyager_compiler.backend.hooks import HOST_UNIT
 from voyager_compiler.codegen import (
+    ExactOnIntegers,
     decompose_unsupported_ops,
     pad_reduction_rows,
     pad_rms_norm_row,
@@ -80,6 +86,8 @@ _SAMPLE_CORRECTION = 1
 _CHANNEL_DIM = 1
 # ``aten.group_norm``'s default epsilon.
 _GROUP_NORM_EPS = 1e-5
+# Of the smallest normal number of bfloat16 and float32.
+_INVERSE_OF_SMALLEST = 2.0**126
 # ``aten.layer_norm``'s default epsilon.
 _LAYER_NORM_EPS = 1e-5
 
@@ -115,6 +123,27 @@ def _inverse_root(node, emit):
     """``1 / sqrt(x)`` as its two ops.  Only the reducer has both in one, of a
     fold's results."""
     return emit(aten.reciprocal.default, emit(aten.sqrt.default, node.args[0]))
+
+
+def _where(node, emit):
+    """The backward of a ``relu``, ``where(y <= 0, 0, g)``: ``g`` times a mask
+    that is 1 where ``y`` is positive, else 0.  ``None`` for any other."""
+    condition, value, gradient = node.args
+    if (
+        condition.target is not aten.le.Scalar
+        or condition.args[1] != 0
+        or value != 0
+        or not condition.args[0].value.is_floating_point()
+    ):
+        return None
+    positive = emit(aten.relu.default, condition.args[0])
+    # At least 1 for any positive number, a subnormal one too.
+    for _ in range(2):
+        positive = emit(aten.mul.Tensor, positive, _INVERSE_OF_SMALLEST)
+    lacks = emit(aten.add.Tensor, emit(aten.neg.default, positive), 1.0)
+    lacks = emit(aten.relu.default, lacks)
+    mask = emit(aten.add.Tensor, emit(aten.neg.default, lacks), 1.0)
+    return emit(aten.mul.Tensor, mask, gradient)
 
 
 def _whole_power(node, emit):
@@ -423,6 +452,115 @@ def _native_group_norm(node, emit):
     return _group_norm_chain(source, groups, weight, bias, eps, emit)
 
 
+def _depthwise_conv(node, emit, config):
+    """A depthwise conv that no unit runs as it stands: over one dim the
+    depthwise unit runs it as a ``conv2d`` of one row, if the build has the unit
+    and that takes its dtype; else the vector unit adds up its steps
+    (``_sum_over_steps``).  A conv of other groups stays."""
+    source, weight = node.args[:2]
+    if not node.args[6:] or not (
+        node.args[6] == source.value.shape[1] == weight.value.shape[0]
+    ):
+        return None
+    if node.target is aten.conv1d.default:
+        dtype = str(source.value.dtype).removeprefix("torch.")
+        window = ([1, *node.args[place]] for place in (3, 5))
+        kernel, (stride, dilation) = [1, weight.value.shape[2]], window
+        if (
+            config.has_depthwise_unit
+            and dtype in config.matrix_input_dtypes
+            and _native.runs_window(kernel, stride, dilation)
+        ):
+            result = emit(
+                aten.conv2d.default,
+                emit(aten.unsqueeze.default, source, 2),
+                emit(aten.unsqueeze.default, weight, 2),
+                node.args[2],
+                stride,
+                [0, *node.args[4]],
+                dilation,
+                node.args[6],
+            )
+            return emit(aten.squeeze.dim, result, 2)
+    return _sum_over_steps(node, emit)
+
+
+def _windows_read(conv, dim, count):
+    """How many of the ``count`` windows along ``dim``, from the first on, the
+    readers of ``conv`` read: fewer if each is a crop that drops the last ones,
+    its bounds counted from the first."""
+    ends = []
+    for reader in conv.users:
+        if (
+            reader.target is not aten.slice.Tensor
+            or get_arg_value(reader, 1, "dim", 0) % conv.value.ndim != dim
+        ):
+            return count
+        start = get_arg_value(reader, 2, "start") or 0
+        end = get_arg_value(reader, 3, "end")
+        if not all(isinstance(at, int) and at >= 0 for at in (start, end)):
+            return count
+        ends.append(end)
+    return min(count, max(ends, default=count))
+
+
+def _sum_over_steps(node, emit):
+    """A depthwise conv as a sum over the steps of its kernel: each multiplies
+    the pixels that it meets, one row of channels each, by its row of the
+    weight.  Where a step meets the padding, its pixels are filled with zeros;
+    one that meets nothing else is left out.  Windows that a crop behind the
+    conv drops, as that of a causal one, are not computed."""
+    source, weight, bias, stride, padding, dilation, channels = node.args
+    kernel = weight.value.shape[2:]
+    rank, sizes = source.value.ndim, source.value.shape[2:]
+    counts = [
+        _windows_read(node, dim, node.value.shape[dim])
+        for dim in range(2, rank)
+    ]
+    pixels = emit(aten.permute.default, source, [0, *range(2, rank), 1])
+    weight = emit(aten.reshape.default, weight, [channels, -1])
+    result = None
+    for nth, step in enumerate(itertools.product(*map(range, kernel))):
+        part, pads = pixels, [0, 0]
+        sides = zip(step, stride, padding, dilation, sizes, counts)
+        for dim, (at, by, pad, apart, size, count) in enumerate(sides, 1):
+            # What the first window reads, and the windows that read a pixel.
+            first = at * apart - pad
+            ahead = max(0, -(first // by))
+            behind = max(0, count - (size - 1 - first) // by - 1)
+            if ahead + behind >= count:
+                break
+            start = first + ahead * by
+            end = first + (count - behind - 1) * by + 1
+            if (start, end, by) != (0, size, 1):
+                part = emit(aten.slice.Tensor, part, dim, start, end, by)
+            pads = [0, 0, ahead, behind, *pads[2:]]
+        else:
+            if any(pads):
+                part = emit(aten.constant_pad_nd.default, part, pads)
+            own = emit(aten.slice.Tensor, weight, 1, nth, nth + 1)
+            own = emit(aten.reshape.default, own, [channels])
+            product = emit(aten.mul.Tensor, part, own)
+            if result is not None:
+                product = emit(aten.add.Tensor, result, product)
+            result = product
+    if result is None:
+        return None
+    if bias is not None:
+        result = emit(aten.add.Tensor, result, bias)
+    return emit(
+        aten.permute.default, result, [0, rank - 1, *range(1, rank - 1)]
+    )
+
+
+def decompositions(config):
+    """``DECOMPOSITIONS`` with the convs, of which the build says what its
+    units take."""
+    depthwise = functools.partial(_depthwise_conv, config=config)
+    convs = (aten.conv1d.default, aten.conv2d.default)
+    return {**DECOMPOSITIONS, **dict.fromkeys(convs, depthwise)}
+
+
 DECOMPOSITIONS = {
     aten.rsub.Scalar: _rsub,
     aten.rsub.Tensor: _rsub,
@@ -432,6 +570,8 @@ DECOMPOSITIONS = {
     aten.sub.Scalar: _scaled_sum,
     aten.pow.Tensor_Scalar: _whole_power,
     aten.rsqrt.default: _inverse_root,
+    # It reads a mask first, and gives a gradient exactly.
+    aten.where.ScalarSelf: ExactOnIntegers(_where),
     aten.addcmul.default: _addcmul,
     aten.addcdiv.default: _addcdiv,
     aten.lerp.Scalar: _lerp,

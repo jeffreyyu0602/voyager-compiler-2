@@ -48,6 +48,7 @@ from torch._dynamo.backends.common import aot_autograd
 from torch._functorch._aot_autograd.descriptors import (
     BufferAOTInput,
     GradAOTOutput,
+    InputMutationAOTOutput,
     ParamAOTInput,
     PlainAOTInput,
     PlainAOTOutput,
@@ -69,9 +70,11 @@ from torchao.quantization.pt2e import prepare as torchao_prepare
 from torchao.quantization.pt2e.quantizer import QuantizationAnnotation
 
 from voyager_compiler.export_utils import (
+    FUSED_ATTENTION,
     create_getattr_from_value,
     export_model,
     lowering_decompositions,
+    rewrite_convolution,
     rewrite_gemms,
     merge_sibling_linears,
 )
@@ -132,6 +135,8 @@ TRAINING_GRAPHS = ("joint", "forward", "backward")
 _GEMMS = (aten.mm.default, aten.addmm.default, aten.bmm.default)
 # The ops the quantizer annotates as GEMMs.
 _OPS = (aten.linear.default, aten.matmul.default)
+_CONV2D = aten.conv2d.default
+_CONVS = (aten.conv1d.default, _CONV2D)
 _SDPA = aten.scaled_dot_product_attention.default
 # What the backward GEMMs read without an error spec: the forward GEMMs'
 # original operands, or their quantized ones.
@@ -151,8 +156,24 @@ VIEW_TARGETS = {
     aten.unsqueeze.default,
     aten.squeeze.dim,
 }
+# Ops that only place a tensor's elements anew, as a pad with zeros does too.
+_MOVES = {
+    aten.clone.default,
+    aten.flip.default,
+    aten.im2col.default,
+    aten.slice.Tensor,
+}
 # Schemes whose scales belong to blocks along an axis.
 _BLOCKS = (QScheme.MICROSCALING, QScheme.GROUP_WISE_AFFINE)
+
+
+def _only_moves(node: Node) -> bool:
+    """Whether ``node`` gives its input's elements, elsewhere or with zeros
+    around them, so that one scale quantizes them alike ahead of it and
+    behind it."""
+    if node.target is aten.constant_pad_nd.default:
+        return len(node.args) < 3 or node.args[2] == 0
+    return node.target in VIEW_TARGETS or node.target in _MOVES
 
 
 def _quantized_once(spec: QuantizationSpec) -> bool:
@@ -229,10 +250,10 @@ def _rename_gemms(joint: GraphModule, export: GraphModule) -> None:
     """Rename the joint graph's GEMMs back to the ops the model wrote.
 
     A forward GEMM becomes the ``linear`` or ``matmul`` of the export it was
-    traced from (``rewrite_gemms`` wrote every GEMM of the export so); a
-    backward one becomes ``matmul``.  A forward GEMM traced from any other
-    op, such as an attention the export keeps whole, is left as it is, as
-    inference keeps that op whole.
+    traced from (``rewrite_gemms`` wrote every GEMM of the export so), and a
+    convolution its ``conv1d`` or ``conv2d``; a backward GEMM becomes
+    ``matmul``.  A forward GEMM traced from any other op, such as an attention
+    the export keeps whole, is left as it is, as inference keeps that op whole.
 
     Args:
         joint: AOTAutograd's joint graph, rewritten in place.
@@ -241,6 +262,8 @@ def _rename_gemms(joint: GraphModule, export: GraphModule) -> None:
     ops = {n.name: n.target for n in export.graph.nodes}
     graph = joint.graph
     for gemm in list(graph.nodes):
+        if gemm.target is aten.convolution.default:
+            rewrite_convolution(gemm)
         if gemm.op != "call_function" or gemm.target not in _GEMMS:
             continue
         op = aten.matmul.default
@@ -367,8 +390,8 @@ def _leave_out_experts(model: GraphModule) -> None:
 
 
 def _tag_operands(joint: GraphModule) -> Set[Node]:
-    """Tag each linear and matmul of the joint graph with its operand types
-    and its kind.
+    """Tag each linear, matmul and conv of the joint graph with its operand
+    types and its kind.
 
     ``meta["operand_types"]`` holds a GEMM's two operand types: an error is
     computed from an incoming gradient (a tangent input), a weight views a
@@ -403,7 +426,7 @@ def _tag_operands(joint: GraphModule) -> Set[Node]:
         elif node.target in VIEW_TARGETS or node.target is aten.add.Tensor:
             pending.extend(node.all_input_nodes)
     for gemm in joint.graph.nodes:
-        if gemm.target not in _OPS:
+        if gemm.target not in (*_OPS, *_CONVS):
             continue
         if gemm.meta.get("partitioner_tag") != "is_backward":
             gemm.meta["gemm_kind"] = "fprop"
@@ -414,7 +437,7 @@ def _tag_operands(joint: GraphModule) -> Set[Node]:
         kinds = []
         for operand in gemm.args[:2]:
             source = operand
-            while source.target in VIEW_TARGETS:
+            while _only_moves(source):
                 source = source.args[0]
             if operand in errors:
                 kinds.append("error")
@@ -492,8 +515,8 @@ def _share_quantized_views(joint: GraphModule) -> None:
     same spec quantizing once, becomes such a reader: its views are rebuilt
     to take the tensor through that fake-quant.  A per-tensor scale or a
     plain cast quantizes each element on its own, so it is shared through
-    any view; blocks spanning both axes only through transposes, which keep
-    each block whole.
+    any view and move; blocks spanning both axes only through transposes, which
+    keep each block whole.
 
     Args:
         joint: Annotated joint graph, rewritten in place.
@@ -507,7 +530,7 @@ def _share_quantized_views(joint: GraphModule) -> None:
             if spec is None or not _quantized_once(spec):
                 continue
             chain, source, shared = [], operand, False
-            while not shared and source.target in VIEW_TARGETS:
+            while not shared and _only_moves(source):
                 if spec.qscheme in _BLOCKS and not _is_transpose(source):
                     break
                 chain.append(source)
@@ -545,9 +568,10 @@ def _share_quantized_views(joint: GraphModule) -> None:
 
 
 def _view_chain(node: Node) -> List[Node]:
-    """``node``, then each tensor it views, down to the one it starts from."""
+    """``node``, then each tensor it views or moves, down to the one it starts
+    from."""
     chain = [node]
-    while chain[-1].target in VIEW_TARGETS:
+    while _only_moves(chain[-1]):
         chain.append(chain[-1].args[0])
     return chain
 
@@ -643,13 +667,14 @@ def _read_forward_quantized(joint: GraphModule, backward_override: str) -> None:
     forward = _forward_gemms(graph)
     for gemm in list(graph.nodes):
         annotation = gemm.meta.get("quantization_annotation")
+        if annotation is None:
+            continue
+        specs = annotation.input_qspec_map
         if (
-            gemm.target not in _OPS
-            or annotation is None
+            gemm.target not in (*_OPS, *_CONVS)
             or gemm.meta["gemm_kind"] == "fprop"
         ):
             continue
-        specs = annotation.input_qspec_map
         operands = list(zip(gemm.args[:2], gemm.meta["operand_types"]))
         if any(
             kind == "error" and specs.get(operand) is not None
@@ -721,6 +746,7 @@ def capture_training(
     ] = None,
     hidden: Sequence[str] = (),
     merge_linears: bool = False,
+    rewrite: Optional[Callable[[GraphModule], object]] = None,
 ) -> None:
     """Run ``model`` through the graphs AOTAutograd derives from its export.
 
@@ -738,7 +764,9 @@ def capture_training(
     is replaced to run the last two graphs.  Parameters stay the model's
     own, so optimizers, checkpoints and ``train()`` / ``eval()`` work as on
     the eager model: ``eval()`` switches the graphs' dropouts off, and under
-    ``torch.no_grad()`` the outputs come back detached.  Moving or casting
+    ``torch.no_grad()`` the outputs come back detached.  A model with a batch
+    norm or a fused attention dropout, which cannot switch in place, raises
+    ``NotImplementedError`` when it is called in eval mode.  Moving or casting
     the model, and choosing which parameters require grad, must come before
     this call.  If capture fails, ``model`` is left as it was.  A deep copy
     of a captured model still runs the original's graphs, and pickling one
@@ -755,12 +783,11 @@ def capture_training(
             so that state the forward never reads stays out of the graphs.
         merge_linears: Merge the bias-free linears that read one input into
             one (``merge_sibling_linears``).
+        rewrite: Rewrites the export, its GEMMs named, in place; None for no
+            rewrite.
 
     Raises:
         ValueError: ``model`` is in eval mode.
-        NotImplementedError: The forward graph has a batch norm or a fused
-            attention dropout, which cannot switch between training and
-            eval in place.
     """
     if not model.training:
         raise ValueError("Capture the model in training mode")
@@ -770,6 +797,8 @@ def capture_training(
     finally:
         model._modules.update(detached)
     rewrite_gemms(gm)
+    if rewrite is not None:
+        rewrite(gm)
     if merge_linears:
         merge_sibling_linears(gm, model)
     transform = None if make_transform is None else make_transform(gm)
@@ -811,12 +840,10 @@ def capture_training(
     # Backward ops break into the ops a graph is lowered to for inference:
     # core ATen and the kept ops.
     decompositions = dict(lowering_decompositions())
-    # Workaround for a PyTorch bug (2.13): the decomposition of CPU flash
-    # attention returns the attention weights where its fused backward
-    # expects the logsumexp, so the backward crashes in bf16 and computes
-    # wrong gradients in fp32.  Keep the fused op undecomposed; drop this
-    # once PyTorch fixes the decomposition.
-    decompositions.pop(aten._scaled_dot_product_flash_attention_for_cpu.default)
+    # A fused attention stays whole with its backward: ``transform()`` splits
+    # both alike, so that the backward reads the forward's scores.
+    for op in FUSED_ATTENTION:
+        decompositions.pop(op)
     # The backward is compiled now, not at the first backward call.
     with (
         torch.enable_grad(),
@@ -830,6 +857,7 @@ def capture_training(
             partition_fn=partition,
             decompositions=decompositions,
         )
+    only_trains = []
     for node in graphs["forward"].graph.nodes:
         schema = getattr(node.target, "_schema", None)
         if schema is None:
@@ -844,9 +872,7 @@ def capture_training(
                 else node.kwargs.get("dropout_p", 0.0)
             )
         if "batch_norm" in schema.name or dropout_p:
-            raise NotImplementedError(
-                f"{node.target} cannot switch between training and eval"
-            )
+            only_trains.append(node.target)
 
     def visible(name):
         return name.split(".")[0] not in hidden
@@ -864,6 +890,10 @@ def capture_training(
                 "Which parameters require grad changed after capture"
             )
         if model.training != training[0]:
+            if only_trains:
+                raise NotImplementedError(
+                    f"{only_trains[0]} cannot switch between training and eval"
+                )
             training[0] = model.training
             # Out of training a dropout passes its input through.
             for graph in graphs.values():
@@ -938,6 +968,7 @@ def prepare_training(
     dynamic_shapes,
     merge_linears: bool = False,
     backward_override: str = DEFAULT_BACKWARD_OVERRIDE,
+    rewrite: Optional[Callable[[GraphModule], object]] = None,
 ) -> nn.Module:
     """Quantize ``model``'s GEMMs in the forward and the backward pass.
 
@@ -965,14 +996,14 @@ def prepare_training(
         backward_override: What a backward GEMM without an error spec reads:
             its forward GEMM's original operands (``"high_precision"``) or
             their quantized values (``"dequantized"``).
+        rewrite: As ``capture_training`` takes it.
 
     Returns:
         ``model``.
 
     Raises:
         NotImplementedError: The quantizer would quantize an op other than
-            a linear or matmul, or a GEMM output; or the model has a batch
-            norm or a fused attention dropout.
+            a linear, matmul or conv2d, or a GEMM output.
         ValueError: A spec is per-channel, ``model`` is in eval mode, or
             ``backward_override`` is not one of ``BACKWARD_OVERRIDES``.
     """
@@ -990,14 +1021,9 @@ def prepare_training(
             merge_sibling_linears(export, model, _same_annotation)
         for node in export.graph.nodes:
             annotation = node.meta.pop("quantization_annotation", None)
-            if (
-                annotation is not None
-                and node.target not in (*_OPS, _SDPA)
-                and any(
-                    spec is not None
-                    for spec in annotation.input_qspec_map.values()
-                )
-            ):
+            if annotation is None or node.target in (*_OPS, _CONV2D, _SDPA):
+                continue
+            if any(annotation.input_qspec_map.values()):
                 raise NotImplementedError(
                     f"Quantized training does not support {node.target} yet"
                 )
@@ -1068,6 +1094,7 @@ def prepare_training(
             dynamic_shapes,
             None if quantizer is None else make_transform,
             hidden=("training_quantizers",),
+            rewrite=rewrite,
         )
     except Exception:
         del model.training_quantizers
@@ -1141,34 +1168,35 @@ def _dequantize_gemms(
     its GEMM holds the quantized values too, so it takes the quantize's
     ``meta["dtype"]``, which the backend reads to place the GEMM.  A bias
     quantized by that product stays in the GEMM, added before the result is
-    scaled back; any other bias is added after.
+    scaled back; any other bias is added after.  A reader that is no GEMM
+    reads the values scaled back.
 
     Args:
         graph: Graph rewritten in place.
         scales: Each per-tensor ``quantize`` -> the scale it divides by.
         biases: The ``quantize`` of each bias, by its GEMM's scale product.
-
-    Raises:
-        NotImplementedError: A quantized tensor is read by an op other than
-            a GEMM.
     """
-    for quantized in scales:
-        stack = list(quantized.users)
+    gemms = (*_OPS, _CONV2D)
+    for quantized, scale in scales.items():
+        stack = [(quantized, user) for user in quantized.users]
         while stack:
-            user = stack.pop()
-            if user.target in VIEW_TARGETS:
+            read, user = stack.pop()
+            if _only_moves(user):
                 user.meta["dtype"] = quantized.meta["dtype"]
-                stack.extend(user.users)
-            elif user.target not in _OPS:
-                raise NotImplementedError(
-                    f"{user.target} reads the quantized {quantized.name}"
-                )
+                stack.extend((user, reader) for reader in user.users)
+            elif user.target not in gemms:
+                with graph.inserting_before(user):
+                    value = graph.call_function(
+                        torch.ops.quantized_ops.dequantize.default,
+                        (read, scale),
+                    )
+                user.replace_input_with(read, value)
     for gemm in list(graph.nodes):
-        if gemm.target not in _OPS:
+        if gemm.target not in gemms:
             continue
         found = []
         for operand in gemm.args[:2]:
-            while operand.target in VIEW_TARGETS:
+            while _only_moves(operand):
                 operand = operand.args[0]
             if operand in scales:
                 found.append(scales[operand])
@@ -1176,7 +1204,8 @@ def _dequantize_gemms(
             continue
         bias = gemm.args[2] if len(gemm.args) > 2 else None
         if bias not in biases:
-            gemm.args = gemm.args[:2]
+            window = gemm.args[3:]
+            gemm.args = (*gemm.args[:2], *((None, *window) if window else ()))
         users = list(gemm.users)
         with graph.inserting_before(gemm.next):
             product = found[0]
@@ -1186,6 +1215,10 @@ def _dequantize_gemms(
                 torch.ops.quantized_ops.dequantize.default, (gemm, product)
             )
             if bias is not None and bias not in biases:
+                if gemm.target is _CONV2D:
+                    bias = graph.call_function(
+                        aten.reshape.default, (bias, [-1, 1, 1])
+                    )
                 result = graph.call_function(aten.add.Tensor, (result, bias))
         for user in users:
             user.replace_input_with(gemm, result)
@@ -1523,7 +1556,7 @@ def _reads_mx(program: GraphModule, gemm: Node) -> bool:
     twin already, or reading two enabled microscaling fake-quants."""
     if gemm.target in MX_OP_MAPPING.values():
         return True
-    if gemm.target not in _OPS:
+    if gemm.target not in (*_OPS, _CONV2D):
         return False
     for operand in gemm.args[:2]:
         if operand.target is not apply_fake_quant:
@@ -1567,8 +1600,7 @@ def _lower_fake_quants(program: GraphModule, names: Dict[str, str]) -> None:
 
     Raises:
         NotImplementedError: A fake-quant's scheme has no lowering yet, a
-            GEMM rotates one of its operands only, a per-tensor quantized
-            tensor is read by an op other than a GEMM, or a fused attention
+            GEMM rotates one of its operands only, or a fused attention
             reads a quantized tensor.
     """
     graph = program.graph
@@ -1758,7 +1790,8 @@ def gradient_program(
     such as the logits, are dropped, and their gradient is zero: where it is
     added to another gradient, as the logits' is to the one the loss sends
     them, the sum is just that other gradient.  Each parameter's gradient
-    is written in place into a buffer of its own.  A parameter is named
+    is written in place into a buffer of its own, and so is what the forward
+    updates, such as a batch norm's running mean.  A parameter is named
     after its module path (``fc1.weight`` becomes ``fc1_weight``), a tied
     one after its first, and its gradient buffer after it, with ``_grad``.
     The fake-quants of a model ``prepare_training`` prepared become the ops
@@ -1814,8 +1847,10 @@ def gradient_program(
         first.setdefault(tensor, name)
     canonical = {name: first[tensor] for name, tensor in tensors}
     named = {}
+    inputs = {}
     for node in placeholders:
         desc = node.meta["desc"]
+        inputs[desc] = node
         if not isinstance(desc, (ParamAOTInput, BufferAOTInput)):
             continue
         name = _parameter_name(canonical[desc.target])
@@ -1823,6 +1858,7 @@ def gradient_program(
             # The joint graph takes a tied tensor once per name.
             node.replace_all_uses_with(named[name])
             graph.erase_node(node)
+            inputs[desc] = named[name]
         else:
             named[name] = node
             node._rename(name)
@@ -1898,6 +1934,11 @@ def gradient_program(
                 total = graph.call_function(aten.add.Tensor, (total, value))
                 total.meta["val"] = values[0].meta["val"]
             graph.call_function(aten.copy_.default, (buffer, total))
+    with graph.inserting_before(output):
+        for value, desc in zip(output.args[0], output.meta["desc"]):
+            if isinstance(desc, InputMutationAOTOutput):
+                state = inputs[desc.mutated_input]
+                graph.call_function(aten.copy_.default, (state, value))
     output.args = ((loss,),)
     graph.eliminate_dead_code()
     if lower_fake_quants:

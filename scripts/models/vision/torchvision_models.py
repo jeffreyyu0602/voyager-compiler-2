@@ -1,5 +1,6 @@
 """torchvision classifier family (``compile_model.py <torchvision name>``):
-resnet, mobilenet and any other ``torchvision.models`` constructor."""
+resnet, mobilenet and any other ``torchvision.models`` constructor, compiled for
+inference or, under ``--stage training``, as one training step."""
 
 import torch
 from torchvision import models
@@ -13,6 +14,7 @@ from voyager_compiler import (
     derive_bias_qparams_fn,
 )
 from voyager_compiler.cli_args import model_dtype
+from voyager_compiler.quantization import TRAINING
 
 from .image import (
     ImageFamily,
@@ -50,6 +52,17 @@ def load_model(args):
     return model.to(model_dtype(args))
 
 
+def give_loss(model):
+    """Make ``model`` take images and their labels and give the cross entropy
+    of its logits, its modules keeping their names."""
+    logits = model.forward
+
+    def loss(image, label):
+        return torch.nn.functional.cross_entropy(logits(image), label)
+
+    model.forward = loss
+
+
 def use_maxpool_2x2(model):
     """Make every max pool of ``model`` the 2x2, stride-2 one the
     accelerator runs."""
@@ -82,19 +95,22 @@ def prepare_mobilenet(model, quantizer, activation):
 
 
 class TorchvisionClassifier(ImageFamily):
-    """A torchvision ImageNet classifier."""
+    """A torchvision ImageNet classifier.  A training step keeps its batch
+    norms, which inference fuses into the convs, and its convs as they are."""
 
     PREPROCESSING = "resnet"
+    trains = True
 
     def load(self):
         return load_model(self.args)
 
     def program(self, quantizer, names):
         args = self.args
-        model = fuse_conv_bn(self.model)
+        is_training = names == (TRAINING,)
+        model = self.model if is_training else fuse_conv_bn(self.model)
         if args.use_maxpool_2x2:
             use_maxpool_2x2(model)
-        if "mobilenet" in args.model:
+        if "mobilenet" in args.model and not is_training:
             prepare_mobilenet(model, quantizer, args.activation)
         # Some designs do not support quantized fc layers
         if not args.quantize_fc:
@@ -112,6 +128,9 @@ class TorchvisionClassifier(ImageFamily):
             quantize_first_layer_per_tensor(
                 quantizer, args.activation, "^conv1$"
             )
+        if is_training:
+            give_loss(model)
+            return self.training_program(quantizer, Stage(model, self.example))
         return Program(
             model,
             quantizer,

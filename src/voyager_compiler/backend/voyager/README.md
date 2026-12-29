@@ -346,20 +346,23 @@ They are handled in this order:
    `addcdiv`, `lerp` with a scalar weight, `clamp`, `maximum`, `amin`
    (as `-amax(-x)`), `max` and `min` over a dim whose positions nothing reads,
    `x[i]` by one position (`index_select`, which a kernel can load itself),
-   `var`, layer, group and inference batch norms, and the GEMMs of
-   [experts](planner/experts.md).
+   `var`, a `relu`'s backward, layer, group and inference batch norms, and the
+   GEMMs of [experts](planner/experts.md).
 2. **Read from a constant table,** if they depend only on constants and one
    integer of known range, such as the position of a decode step.
 3. **Run on the host,** in no kernel.
 
-- Each rewrite does PyTorch's own arithmetic in the same order, with two
+- Each rewrite does PyTorch's own arithmetic in the same order, with three
   exceptions. A power above 3 multiplies step by step, so it rounds more often.
   A clamp with one bound gets the largest finite number on the open side, so an
   infinity there becomes that number.
   `maximum` is `a + relu(b - a)`, which rounds `b` away beside a much larger `a`
-  and gives NaN for `a = -inf`.
-- **Not rewritten:** comparisons (BF16 is exact on integers only up to 256),
-  `where` and logical ops on masks (most builds fetch no mask).
+  and gives NaN for `a = -inf`. A `relu`'s backward, `where(y <= 0, 0, g)`, is
+  `g` times a mask of 0 and 1: `1 - relu(1 - c * relu(y))`, with a `c` that
+  brings every positive number to 1 or more. It gives NaN for an infinite `g`
+  that the mask drops.
+- **Not rewritten:** other comparisons (BF16 holds integers only up to 256),
+  other `where` and logical ops on masks (most builds fetch no mask).
 
 ### The widths
 

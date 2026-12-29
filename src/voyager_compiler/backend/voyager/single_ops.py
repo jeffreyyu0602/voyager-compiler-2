@@ -5,6 +5,11 @@ It is asked about the op and the few around it that have a say, not about the
 whole graph, which may still hold ops that no compiled program has.
 """
 
+from types import SimpleNamespace
+
+import torch
+from torch.fx import Graph
+
 from voyager_compiler import _native
 from voyager_compiler.codegen.ir.single_op import is_on_list, with_neighbours
 from voyager_compiler.codegen.node_info import (
@@ -17,6 +22,9 @@ from voyager_compiler.backend.hooks import (
     HOST_UNIT,
     OpUnit,
 )
+from voyager_compiler.shape_prop import get_arg_value
+
+from .ops import CONV2D
 
 VECTOR_UNIT = "vector"
 MATRIX_VECTOR_UNIT = "matrix_vector"
@@ -88,6 +96,49 @@ def price(model, config):
     costs = [cost for _, cost in fused.kernels]
     bytes_a_cycle = config.dram_bandwidth / config.frequency
     return sum(cycles * bytes_a_cycle + moved for cycles, moved in costs)
+
+
+def recorded_shape(node):
+    """The shape of a node's value, as the export or a pass behind it has it."""
+    return tuple(getattr(node, "value", node.meta.get("val")).shape)
+
+
+def has_conv_plan(conv, config, channels, dtypes):
+    """Whether the array has a plan for a conv, asked of the op that the layout
+    pass will write.
+
+    Args:
+        conv: The conv2d, its shapes known.
+        config: The ``AcceleratorConfig``.
+        channels: The input and output channels it has by then.
+        dtypes: The dtypes in which its input, weight and result are stored.
+
+    Returns:
+        That.
+    """
+    batch, _, *sides = recorded_shape(conv.args[0])
+    *_, height, width = recorded_shape(conv)
+    kernel = recorded_shape(conv.args[1])[2:]
+    inputs, outputs = channels
+    stride = get_arg_value(conv, 3, "stride", [1, 1])
+    padding = get_arg_value(conv, 4, "padding", [0, 0])
+
+    graph = Graph()
+    image, weight = graph.placeholder("image"), graph.placeholder("weight")
+    laid_out = graph.call_function(
+        CONV2D, (image, weight, None, stride, padding)
+    )
+    graph.output(laid_out)
+    shapes = (
+        (batch, *sides, inputs),
+        (*kernel, inputs, outputs),
+        (batch, height, width, outputs),
+    )
+    for node, shape, dtype in zip((image, weight, laid_out), shapes, dtypes):
+        node.value = torch.empty(shape, dtype=torch.bfloat16, device="meta")
+        node.meta["dtype"] = dtype
+    planner = _planner_of(SimpleNamespace(graph=graph), config)
+    return planner.waits_for_stores_alone(laid_out.name) is not None
 
 
 def _planner_of(model, config):

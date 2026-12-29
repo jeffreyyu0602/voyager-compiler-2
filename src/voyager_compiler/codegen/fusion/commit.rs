@@ -211,7 +211,9 @@ pub fn boundaries(
                     give(value, origin.clone(), place.clone());
                     is_told = true;
                 }
-                let views = module[value].users.iter().filter(|&&op| is_view(op));
+                // A clone holds the same values, but in a buffer that the CPU writes.
+                let names = |op: OpId| is_view(op) && module[op].target != ops::CLONE;
+                let views = module[value].users.iter().filter(|&&op| names(op));
                 let views = views.flat_map(|&op| &module[op].results);
                 open.extend(views.map(|&view| (view, origin.clone(), place.clone())));
             }

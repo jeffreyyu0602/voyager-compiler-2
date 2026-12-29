@@ -73,6 +73,12 @@ def takes_any_attention(op: Node) -> bool:
     return True
 
 
+def runs_every_conv(conv: Node) -> bool:
+    """Whether the array runs ``conv``: yes for every one, on a target whose
+    layout pass names what it does not run."""
+    return True
+
+
 def pads_every_matrix_op(op: Node) -> bool:
     """Whether ``transform()`` pads matrix op ``op``'s channels to the PE
     array: yes for every one, on a target whose array takes whole rows and
@@ -146,6 +152,9 @@ class Backend:
             each set of keys at least, however little it has to do in it.
             ``transform()`` writes any other out
             (``write_out_small_attentions``).
+        runs_conv: Whether a unit runs a conv, as the export has it, as one.
+            Any other becomes a GEMM for each group ahead of the quantizer
+            (``replace_unrun_convs``).
         transform: The target's own rewrite of the graph, which
             ``transform()`` runs in place before the vector ops are padded;
             ``None`` for none.  Its layout pass is a part of it: until then
@@ -178,6 +187,7 @@ class Backend:
     pads_matrix_op: Callable[[Node], bool] = pads_every_matrix_op
     takes_rows: Callable[[Node, int], bool] = takes_any_rows
     takes_attention: Callable[[Node], bool] = takes_any_attention
+    runs_conv: Callable[[Node], bool] = runs_every_conv
     transform: Optional[Callable[[GraphModule], None]] = None
     reads_stepped_last_dim: bool = True
     transposing_weight_loads: bool = True

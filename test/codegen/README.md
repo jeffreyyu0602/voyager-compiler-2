@@ -31,6 +31,12 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_region_under_autocast_has_the_gradients_of_the_model` | edge case | the region is traced again, which must cut no gradient; `--debug` compares with the exported graph, which would lack it too |
 | `an_attention_under_autocast_stays_whole` | rule | an op that a backend wants whole is not taken apart by the second trace |
 | `what_values_decide_is_settled_by_the_example` | rule | a program has fixed shapes: a mask by values picks as many rows as in the example, which a warning says; a step that picks a row stays an input |
+| `a_step_of_convs_has_the_gradients_of_the_model` | rule | a conv's gradients are convs and GEMMs, and none is made of the image |
+| `a_step_of_a_conv_of_groups_is_quantized` | edge case | a quantize that moves ahead of views takes its computed scale along |
+| `a_step_of_an_attention_has_the_gradients_of_the_model` | rule | the backward reads the forward's scores; a row that sees no key gives 0 |
+| `a_conv_over_time_runs_on_the_matrix_unit` | rule | as do a transposed conv and one of several groups; frames of padding are not summed |
+| `an_image_needs_no_batch` | edge case | PyTorch takes a conv or a pool without one |
+| `a_conv_over_tokens_runs_on_a_unit` | rule | each window of one row has a unit |
 
 ## What `transform()` makes of slices, softmaxes, quantizes and short rows
 
@@ -94,8 +100,8 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | Test | Kind | What it protects |
 |---|---|---|
 | `a_composite_op_writes_only_what_it_made` | edge case | the power 0 of a matrix is written into a clone, which is the program's own input behind `transform()` |
-| `an_op_without_a_rule_runs_on_the_cpu` | rule | Trainium's rewrites stop at no op that they do not know (1.4) |
-| `a_conv_of_groups_is_padded_as_its_unit_wants` | edge case | channels that are added are whole groups; a conv of other groups gets none |
+| `an_op_without_a_rule_runs_on_the_cpu` | rule | Trainium's rewrites stop at no op that they do not know (1.4), nor the lowering at one that PyTorch does not take apart |
+| `a_conv_of_groups_is_padded_as_its_unit_wants` | edge case | channels added to a depthwise conv are whole groups; a conv of other groups is a GEMM for each |
 | `a_triangular_solve_takes_no_power_of_its_matrix` | rule | the powers of a well-conditioned matrix can reach 1e12, and cancel to noise; text gives such ones, random weights do not |
 | `solves_by_the_matrices_of_a_batch_share_its_inverse` | critical kernel | rwkv7's: each chunk waits for the state of the last one with one GEMM only |
 | `an_attention_of_few_scores_is_not_the_arrays` | critical kernel | the array takes one set of keys a step, however few (0.6) |
@@ -290,6 +296,10 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_pool_across_a_cut_tile_stays_apart` | edge case | its windows need whole images (voyager 2) |
 | `a_flash_attentions_store_moves_nothing` | edge case | a permute of its result is a copy behind, and it stores the result once (`attention.md`) |
 | `extremes_whose_positions_nobody_reads_join_a_kernel` | rule | a `min` and a `max` along a dim give positions too, which no unit does |
+| `an_image_is_packed_only_as_the_array_reads_it` | edge case | one image, under the window and features that the toolchain lays out (voyager 1) |
+| `patches_of_an_image_are_a_gemm` | rule | a padded conv takes 4.5 times as long for patches of 4x4 (voyager 1) |
+| `the_backward_of_a_relu_is_a_pass_of_the_vector_unit` | rule | no fetch reads a mask |
+| `a_tile_that_two_units_read_is_waited_for_by_both` | edge case | the price waits as the program does (voyager 7) |
 
 ## What one copy of the DMA does, and what it costs
 

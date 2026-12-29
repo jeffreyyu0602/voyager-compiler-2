@@ -10,7 +10,9 @@ import itertools
 import math
 
 import torch
+from torch.nn.modules.utils import _pair
 
+from voyager_compiler import _native
 from voyager_compiler.backend.hooks import Backend
 from voyager_compiler.codegen.node_info import (
     divisors,
@@ -20,18 +22,22 @@ from voyager_compiler.codegen.node_info import (
 )
 from voyager_compiler.export_utils import OPTIONAL_OPS
 from voyager_compiler.ops import is_conv2d, is_gemm_op
+from voyager_compiler.shape_prop import get_arg_value
 
-from .decompositions import DECOMPOSITIONS, rewrite_for_vector_unit
+from .decompositions import decompositions, rewrite_for_vector_unit
 from .grouped_gemms import GROUPED_GEMMS, as_batch
 from .emit import compile_graph
 from .layout import write_unit_ops
-from .padding import pad_small_matmuls
-from .single_ops import MATRIX_VECTOR_UNIT, unit_of
+from .padding import pad_small_matmuls, padded_alone
+from .single_ops import (
+    MATRIX_VECTOR_UNIT,
+    has_conv_plan,
+    recorded_shape,
+    unit_of,
+)
 
-# Input channels of an image network's first conv, and the windows under which
-# the array packs them (``toolchain/Tiling.cc``).
+# Input channels of an image network's first conv, which the array may pack.
 IMAGE_CHANNELS = 3
-PACKED_IMAGE_WINDOWS = ((7, 7), (16, 16))
 
 # What the CPU takes to send the passes of one step: of a layer norm, the
 # longest of the norms and softmaxes, and of an attention.
@@ -43,17 +49,51 @@ _ATTENTIONS = (
 )
 
 
-def _pads_matrix_op(op):
-    """Whether ``op``'s channels pad to the array: not those of an image that
-    the array packs.  An MX conv's scale holds one entry per block of channels,
-    which packing cannot apply, so its channels do pad."""
-    if not is_conv2d(op) or op.kwargs.get("block_size") is not None:
-        return True
-    input, weight = op.args[:2]
-    return (
-        input.shape[1] != IMAGE_CHANNELS
-        or tuple(weight.shape[-2:]) not in PACKED_IMAGE_WINDOWS
+def _packs_image(op, config):
+    """Whether the array packs the channels of the image that the conv ``op``
+    reads, as they are.  It does under one window (``PACKED_WINDOW`` in
+    ``hardware.rs``), for one image that fits the scratchpad.  An MX conv's
+    scale holds one entry per block of channels, which packing cannot apply."""
+    channels = op.args[1].shape[1::-1]
+    if channels[0] != IMAGE_CHANNELS or op.kwargs.get("block_size") is not None:
+        return False
+    dtypes = [node.meta.get("dtype") for node in (*op.args[:2], op)]
+    return has_conv_plan(op, config, channels, dtypes)
+
+
+def _runs_conv(conv, config):
+    """Whether the target runs ``conv``, not quantized yet, as a conv: one of a
+    channel in each group always, one of several channels in several groups
+    never.  Of one group the array does the window, and has a plan for the conv
+    padded to whole blocks of channels and to a block of its image
+    (``pad_small_matmuls``).  Patches of an image are cheaper as a GEMM, which
+    sums a whole patch at once."""
+    weight = recorded_shape(conv.args[1])
+    groups = get_arg_value(conv, 6, "groups", 1)
+    if groups > 1:
+        return weight[0] == groups and weight[1] == 1
+    stride, padding, dilation = (
+        _pair(get_arg_value(conv, place, name, default))
+        for place, name, default in (
+            (3, "stride", 1),
+            (4, "padding", 0),
+            (5, "dilation", 1),
+        )
     )
+    window = list(weight[2:])
+    if not _native.runs_window(window, stride, dilation):
+        return False
+    is_patch = window == list(stride) and not any(padding)
+    if weight[1] == IMAGE_CHANNELS and is_patch:
+        return False
+    taken = config.matrix_input_dtypes[0]
+    dtypes = (taken, taken, str(config.vector_unit_dtype)[len("torch.") :])
+    channels = [
+        math.ceil(count / block) * block
+        for count, block in zip(weight[1::-1], config.pe_array_size)
+    ]
+    padded = padded_alone(conv, channels, dtypes, config)
+    return has_conv_plan(padded, config, channels, dtypes)
 
 
 def _reduction_width(op, config):
@@ -150,18 +190,21 @@ def backend(config):
     return Backend(
         functools.partial(unit_of, config=config),
         compile_graph,
-        # The vector unit computes the activations; ``DECOMPOSITIONS`` writes
+        # The vector unit computes the activations; ``decompositions`` writes
         # the others as chains of its stages, which are shorter than torch's.
         whole_ops=OPTIONAL_OPS,
         cpu_holds_scalars=True,
-        decompositions=DECOMPOSITIONS
+        decompositions=decompositions(config)
         | dict.fromkeys(
             GROUPED_GEMMS, functools.partial(as_batch, config=config)
         ),
         reduction_width=functools.partial(_reduction_width, config=config),
-        pads_matrix_op=_pads_matrix_op,
+        pads_matrix_op=lambda op: not (
+            is_conv2d(op) and _packs_image(op, config)
+        ),
         takes_rows=functools.partial(_takes_rows, config=config),
         takes_attention=functools.partial(_takes_attention, config=config),
+        runs_conv=functools.partial(_runs_conv, config=config),
         transform=functools.partial(_transform, config=config),
         # Fetch 0 steps a last-dim slice in whole vectors, never elements
         # (RTL src/vector_unit/VectorFetch.h, send_request_0).

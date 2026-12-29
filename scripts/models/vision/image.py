@@ -17,7 +17,7 @@ from voyager_compiler import (
 )
 from voyager_compiler.cli_args import model_dtype
 from voyager_compiler.driver import Family
-from voyager_compiler.quantization import CodebookDtype
+from voyager_compiler.quantization import TRAINING, CodebookDtype
 
 # Images ``--dump_dataset`` and ``--evaluate`` run over.
 EVALUATION_IMAGES = 1000
@@ -92,7 +92,8 @@ def evaluate(model, dataset, label, logits=lambda output: output):
 
 class ImageFamily(Family):
     """An ImageNet classifier: one stage, ``"inference"``, calibrated on
-    ImageNet images, whose input preprocessing the host runs.
+    ImageNet images, whose input preprocessing the host runs; or one training
+    step on an image and its label, for a family that trains.
 
     A subclass loads the model (``load``), names the transforms its images
     take (``PREPROCESSING``) and builds its ``Program`` (``program``) over
@@ -124,7 +125,7 @@ class ImageFamily(Family):
             )
         if args.evaluate:
             self.evaluate(self.model, self.images)
-        self.example = (self.images[0]["image"].to(self.dtype),)
+        self.example = self.inputs(0)
 
     def load(self):
         """The eager model, in eval mode and the compile's dtype."""
@@ -134,10 +135,19 @@ class ImageFamily(Family):
         """Print ``model``'s accuracy on ``dataset``."""
         evaluate(model, dataset, type(self.model).__name__)
 
+    def inputs(self, index):
+        """Image ``index``, for a training step with its label."""
+        sample = self.images[index]
+        image = sample["image"].to(self.dtype)
+        if self.args.stage != TRAINING:
+            return (image,)
+        return image, torch.tensor([sample["label"]])
+
     def calibration(self, names):
         """One image per round, ``--calibration_steps`` of them."""
+        (name,) = names
         return [
-            [("inference", (self.images[i]["image"].to(self.dtype),), {})]
+            [(name, self.inputs(i), {})]
             for i in range(self.args.calibration_steps)
         ]
 

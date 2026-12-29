@@ -41,12 +41,13 @@ from voyager_compiler.codegen import (
     decide_stored_layouts,
     extract_input_preprocessor,
     reorder_stepped_reads,
+    replace_unrun_convs,
 )
 from voyager_compiler.codegen.shared_weights import (
     StoredWeights,
     share_weights,
 )
-from voyager_compiler.export_utils import export_model
+from voyager_compiler.export_utils import export_model, rewrite_gemms
 from voyager_compiler.hardware_config import float_accumulator
 from voyager_compiler.pipeline import (
     compile,
@@ -492,6 +493,7 @@ class Program(nn.Module):
             )
             if rewrite is not None:
                 rewrite(graph, name)
+            self._replace_unrun_convs(graph)
             if quantizer is not None:
                 graph = prepare_pt2e(graph, _quantizer(quantizer, name))
             graphs[name] = graph
@@ -509,6 +511,7 @@ class Program(nn.Module):
                 training.kwargs,
                 training.dynamic_shapes,
                 backward_override=backward_override,
+                rewrite=self._replace_unrun_convs,
             )
             self.graphs.update(model.forward.graphs)
             joint = self.graphs["joint"]
@@ -534,6 +537,14 @@ class Program(nn.Module):
             }
         )
         nn.Module.train(self, False)
+
+    def _replace_unrun_convs(self, graph: GraphModule) -> None:
+        """Have an exported ``graph`` hold a GEMM for each conv that the target
+        does not run (``Backend.runs_conv``), which the quantizer then sees."""
+        if self.config is None or self.config.pe_array_size is None:
+            return
+        rewrite_gemms(graph)
+        replace_unrun_convs(graph, self.config.backend().runs_conv)
 
     @property
     def device(self) -> torch.device:

@@ -183,7 +183,9 @@ def get_microscaling_quantizer(
     # Microscaling performs quantization along the reduction dimension
     act_qspec = _set_ch_axis(activation, 1)
     weight_qspec = _set_ch_axis(weight, 1)
-    qconfig_conv2d = QuantizationConfig(act_qspec, None, weight_qspec, None)
+    qconfig_conv2d = QuantizationConfig(
+        act_qspec, None, weight_qspec, None, error=error
+    )
 
     act_qspec = _set_ch_axis(activation, -1)
     weight_qspec = _set_ch_axis(weight, -1)

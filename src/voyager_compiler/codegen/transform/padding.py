@@ -955,6 +955,9 @@ def pad_matrix_op_dimensions(
         is_dw = is_depthwise_conv(node)
         is_conv = is_conv2d(node)
         is_mm = is_matmul(node)
+        if is_conv and not is_dw and get_arg_value(node, 6, "groups", 1) != 1:
+            # More channels would be read by other groups.
+            continue
 
         input, weight = node.args[0], node.args[1]
         ic = input.shape[1] if is_conv else input.shape[-1]

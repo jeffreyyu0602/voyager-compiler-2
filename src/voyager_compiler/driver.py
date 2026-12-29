@@ -28,7 +28,7 @@ from torch.fx import GraphModule
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils._pytree import tree_flatten, tree_map
 
-from voyager_compiler.cli_args import TRAINIUM_TARGETS
+from voyager_compiler.cli_args import TRAINIUM_TARGETS, model_dtype
 from voyager_compiler.codegen import replace_conv2d_with_im2col
 from voyager_compiler.codegen.bufferize import (
     OutputGrading,
@@ -42,7 +42,7 @@ from voyager_compiler.codegen.fusion.replay import (
     write_decisions,
 )
 from voyager_compiler.hardware_config import AcceleratorConfig
-from voyager_compiler.program import GRADIENT, UPDATE, Program
+from voyager_compiler.program import GRADIENT, UPDATE, Program, Stage
 from voyager_compiler.quantization import TRAINING
 from voyager_compiler.shape_prop import (
     FUNCTIONAL_WRITES,
@@ -169,6 +169,19 @@ class Family:
         graphs for ``("training",)``, prepared with ``quantizer`` and its
         observers on."""
         raise NotImplementedError
+
+    def training_program(self, quantizer, stage: Stage) -> Program:
+        """The ``Program`` of one training step of ``stage``'s module, whose
+        forward gives the loss of the stage's inputs."""
+        return Program(
+            stage.module,
+            quantizer,
+            {},
+            training=stage,
+            config=self.config,
+            model_dtype=model_dtype(self.args),
+            backward_override=self.args.backward_override,
+        )
 
     def calibration(self, names: Sequence[str]) -> list:
         """The calibration rounds of the program of ``names``, as

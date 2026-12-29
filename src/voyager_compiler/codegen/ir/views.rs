@@ -382,6 +382,12 @@ pub fn has_view(dims: &[Dim], shape: &[i64]) -> bool {
 /// `dims` in another shape, one size of which can be -1. An error where
 /// elements that follow each other in it do not lie evenly.
 fn regrouped(dims: &[Dim], mut shape: Vec<i64>) -> Result<Vec<Dim>> {
+    let none = |shape: &[i64]| {
+        let sizes: Vec<i64> = dims.iter().map(|dim| dim.0).collect();
+        fail(format!(
+            "elements of {sizes:?} do not lie evenly in {shape:?}"
+        ))
+    };
     if let Some(open) = shape.iter().position(|&size| size == -1) {
         shape[open] = 1;
         let others: i64 = shape.iter().product();
@@ -404,7 +410,7 @@ fn regrouped(dims: &[Dim], mut shape: Vec<i64>) -> Result<Vec<Dim>> {
             (left, stride) = runs.pop().unwrap_or((1, 0));
         }
         if size < 1 || left % size != 0 {
-            return fail("its operand has no view of this shape");
+            return none(&shape);
         }
         regrouped.push((size, stride));
         (left, stride) = (left / size, stride * size);
@@ -412,7 +418,7 @@ fn regrouped(dims: &[Dim], mut shape: Vec<i64>) -> Result<Vec<Dim>> {
     regrouped.reverse();
     match left == 1 && runs.is_empty() {
         true => Ok(regrouped),
-        false => fail("its operand has no view of this shape"),
+        false => none(&shape),
     }
 }
 

@@ -222,12 +222,15 @@ _LLM_OUTLIER_FILTER = (
 _BOOL_MASK = " --bool_mask"
 # A KIVI cache: 2-bit chunks plus a 128-position full-precision residual.
 _KIVI = " --kv_cache kivi --residual_length 128"
+# A language model's training step.
 _LLM_TRAIN = (
     "--stage training --context_length 1024 --num_hidden_layers 1 " + _FP16
 )
-# The same step in mixed precision: float32 parameters and optimizer state,
-# the forward under autocast in the vector unit's dtype.  Nothing narrows
-# its float32 ops: the update stays float32.
+# A convolutional network's, on one image and its label.
+_CNN_TRAIN = "--stage training " + _FP16
+# The language model's in mixed precision: float32 parameters and optimizer
+# state, the forward under autocast in the vector unit's dtype.  Nothing
+# narrows its float32 ops: the update stays float32.
 _LLM_TRAIN_AUTOCAST = (
     "--stage training --context_length 1024 --num_hidden_layers 1 --autocast"
 )
@@ -525,6 +528,14 @@ COMMANDS = _with_float32_twins(
             _LLM_TRAIN + " " + _CALIBRATE + _TRAINING_MATRIX_INPUTS["FP8"],
         ),
         Command("clm", "MXFP4", "32,32", "llama_training", _LLM_TRAIN),
+        Command("resnet18", "BF16", "64,64", "resnet18_training", _CNN_TRAIN),
+        Command(
+            "resnet18",
+            "FP8",
+            "64,64",
+            "resnet18_training",
+            _CNN_TRAIN + " " + _CALIBRATE + _TRAINING_MATRIX_INPUTS["FP8"],
+        ),
     ]
     + [
         _probe(model, scheme, "training", _PROBE_TRAIN)

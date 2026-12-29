@@ -22,11 +22,15 @@ from helpers import (
     accelerator,
     bf16,
     compile_model,
+    compile_program,
     conv,
     heads,
     linear,
+    lower_training_step,
     positive,
 )
+
+from voyager_compiler.program import GRADIENT
 
 ROWS, WIDTH = 64, 256
 # A reduction that the small scratchpad cuts into rounds.
@@ -546,6 +550,62 @@ def test_a_patch_conv_is_a_gemm(tmp_path):
         "matrix: conv_1",
         "vector: add",
     ]
+
+
+# A window over images of 3 channels: its size, stride, padding and features,
+# the images and their side, and whether the array packs an image, reads it
+# padded to whole blocks of channels, or gets a GEMM.
+IMAGE_WINDOWS = {
+    "resnet's first": ((7, 2, 3, 64), (1, 32), "packed"),
+    "two images": ((7, 2, 3, 64), (2, 32), "padded"),
+    "no room beside the result": ((7, 2, 3, 64), (1, 224), "padded"),
+    "too few features to lay out": ((7, 2, 3, 24), (1, 96), "padded"),
+    "a stride the array does not pack": ((7, 1, 3, 64), (1, 96), "padded"),
+    "patches that reach past the image": ((16, 16, 8, 64), (1, 96), "a GEMM"),
+}
+
+
+@pytest.mark.parametrize("case", list(IMAGE_WINDOWS))
+def test_an_image_is_packed_only_as_the_array_reads_it(tmp_path, case):
+    """It has loops for one whole image under resnet's window. Padded to 64
+    channels, the weight of a 16x16 window has no room."""
+    of_window, (images, side), form = IMAGE_WINDOWS[case]
+    size, stride, padding, features = of_window
+    model = torch.nn.Conv2d(3, features, size, stride, padding, bias=False)
+    inputs = (bf16(images, 3, side, side),)
+    run = compile_model(model, inputs, tmp_path, "BF16")
+    assert bool(run.lines("voyager.matmul")) == (form == "a GEMM")
+    assert bool(run.lines("aten.constant_pad_nd")) == (form == "padded")
+
+
+@pytest.mark.parametrize("scheme", ["BF16", "MXINT8"])
+def test_patches_of_an_image_are_a_gemm(tmp_path, scheme):
+    """It sums a whole patch at once, where the array would step over the 4x4
+    pixels, their three channels padded to its rows."""
+    model = torch.nn.Conv2d(3, 64, 4, 4)
+    run = compile_model(model, (bf16(1, 3, 32, 32),), tmp_path, scheme)
+    twin = "_mx" if scheme == "MXINT8" else ""
+    assert run.lines(f"voyager.matmul{twin}")
+
+
+def test_the_backward_of_a_relu_is_a_pass_of_the_vector_unit(tmp_path):
+    """It drops the gradient where the relu gave 0, by a mask that it
+    computes: the unit reads none."""
+    model = Layer(
+        linear(64, 64), lambda layer, x: torch.mean(F.relu(layer(x)) ** 2)
+    )
+    program = lower_training_step(model, (bf16(ROWS, 64),))
+    run = compile_program(program, {GRADIENT: tmp_path})[GRADIENT]
+    assert not run.lines("aten.where.ScalarSelf")
+
+
+def test_a_tile_that_two_units_read_is_waited_for_by_both(tmp_path):
+    """The array's weight is also what the vector unit adds: the price has a
+    wait of each, as the program has."""
+    run = compile_model(
+        lambda x, y: x @ y + y, (bf16(64, 64), bf16(64, 64)), tmp_path, "BF16"
+    )
+    assert_pattern(run, merged=TAIL)
 
 
 def test_a_pool_is_a_pass_of_its_conv(tmp_path):

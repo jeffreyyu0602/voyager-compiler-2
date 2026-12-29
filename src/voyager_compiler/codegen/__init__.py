@@ -73,6 +73,7 @@ from voyager_compiler.codegen.transform.rewrites import (
     slice_split_pieces,
     remove_zero_attention_mask,
     replace_conv2d_with_im2col,
+    replace_unrun_convs,
     specialize_symbolic_sizes,
     write_out_small_attentions,
 )
@@ -144,6 +145,7 @@ __all__ = [
     "remove_zero_attention_mask",
     "rename_nodes_with_param_names",
     "replace_conv2d_with_im2col",
+    "replace_unrun_convs",
     "scalarize_single_elements",
     "specialize_symbolic_sizes",
     "split_kv_cache",

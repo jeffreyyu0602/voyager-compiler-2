@@ -280,12 +280,35 @@ def _moves_above(src, axes: Tuple[int, ...], block_size: Optional[int]):
     return src, path, axes
 
 
+def _move_behind(src: Node, values) -> Node:
+    """Moves ``values``, and what they are computed from, right behind ``src``
+    if they stand further behind it.
+
+    Returns:
+        The last node moved, or ``src``.
+    """
+    moving, pending = set(), list(values)
+    while pending:
+        node = pending.pop()
+        if node > src and node not in moving:
+            moving.add(node)
+            pending.extend(node.all_input_nodes)
+    last = src
+    for node in sorted(moving):
+        last.append(node)
+        last = node
+    return last
+
+
 def _copy_quantize_after(model: GraphModule, node: Node, src: Node, axes):
-    """A copy of quantize ``node`` reading ``src``, inserted right after it."""
+    """A copy of quantize ``node`` reading ``src``, inserted behind it.  A
+    training step computes its scale, which may stand further behind."""
 
     graph = model.graph
     remap = {node.args[0]: src}
-    with graph.inserting_before(src.next):
+    others = [n for n in node.all_input_nodes if n not in remap]
+    read = [value for n in others for value in n.all_input_nodes]
+    with graph.inserting_before(_move_behind(src, read).next):
         for n in node.all_input_nodes:
             if n not in remap:
                 remap[n] = graph.node_copy(n)

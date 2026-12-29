@@ -13,6 +13,7 @@ provenance capture stamps on every node.  ``WHOLE_CACHE_OP`` is the
 
 import functools
 import logging
+import math
 import operator
 from collections import defaultdict
 from contextlib import contextmanager
@@ -38,7 +39,17 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.traceback import preserve_node_meta
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
-from voyager_compiler.shape_prop import OWNER, fake_like, propagate_shape
+from voyager_compiler.conv_gradients import (
+    col2im,
+    convolution_backward,
+    transposed_convolution,
+)
+from voyager_compiler.shape_prop import (
+    OWNER,
+    fake_like,
+    get_arg_value,
+    propagate_shape,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -188,9 +199,54 @@ def _convert_element_type(a, dtype):
     return torch.ops.aten._to_copy.default(a, dtype=dtype)
 
 
+_ATTENTION = torch.ops.aten._scaled_dot_product_flash_attention_for_cpu.default
 _ATTENTION_BACKWARD = (
     torch.ops.aten._scaled_dot_product_flash_attention_for_cpu_backward.default
 )
+# The two ops of an attention in a training step.  The second result of the
+# first goes to the second alone, and means what both agree on: split, the
+# scores.
+FUSED_ATTENTION = (_ATTENTION, _ATTENTION_BACKWARD)
+
+
+def _attention(
+    query,
+    key,
+    value,
+    dropout_p=0.0,
+    is_causal=False,
+    *,
+    attn_mask=None,
+    scale=None,
+):
+    """An attention's result and, for its backward, its scores.
+
+    A hidden key has the lowest finite number added, which gives a score of 0.
+    So no score is NaN, as those of a row are that a mask of infinities hides
+    whole.  Such a row is 0, by a factor for each row.  ``dropout_p`` is
+    always 0 here.
+    """
+    if scale is None:
+        scale = query.shape[-1] ** -0.5
+    products = query @ key.transpose(-1, -2) * scale
+    dtype = products.dtype
+    lowest = torch.finfo(dtype).min
+    is_seen = None
+    if is_causal:
+        # Each row sees a key.
+        products = products + torch.full(
+            products.shape[-2:], lowest, dtype=dtype, device=products.device
+        ).triu(1)
+    elif attn_mask is not None and attn_mask.dtype == torch.bool:
+        products = products + torch.where(attn_mask, 0.0, lowest).to(dtype)
+        is_seen = attn_mask.to(dtype).amax(-1, keepdim=True)
+    elif attn_mask is not None:
+        products = products + attn_mask.clamp(min=lowest).to(dtype)
+        is_seen = attn_mask.amax(-1, keepdim=True) > float("-inf")
+    scores = products.softmax(-1)
+    if is_seen is not None:
+        scores = scores * is_seen.to(dtype)
+    return scores @ value, scores
 
 
 def _attention_backward(
@@ -199,7 +255,7 @@ def _attention_backward(
     key,
     value,
     out,
-    row_sums,
+    scores,
     dropout_p,
     is_causal,
     *,
@@ -207,12 +263,9 @@ def _attention_backward(
     scale=None,
 ):
     """The gradients of an attention's query, key and value, from ``grad``,
-    that of its result.  The scores are computed as its forward does: the op
-    takes only their ``row_sums``, which with ``out`` and ``dropout_p``, always
-    0 here, are not needed."""
-    _, scores = torch.ops.aten._scaled_dot_product_attention_math.default(
-        query, key, value, attn_mask, 0.0, is_causal, scale=scale
-    )
+    that of its result, and the ``scores`` that ``_attention`` gives.  They hold
+    all that ``is_causal`` and ``attn_mask`` say; ``out`` and ``dropout_p``,
+    always 0 here, are not needed."""
     if scale is None:
         scale = query.shape[-1] ** -0.5
     by_score = grad @ value.transpose(-1, -2)
@@ -243,11 +296,12 @@ def _pad(x, pad, value=0.0):
 def lowering_decompositions(split=frozenset()) -> Mapping:
     """The decomposition table that lowers a graph to core ATen, ``KEPT_OPS``
     and the ``OPTIONAL_OPS`` not in ``split``: torch's default table without
-    the kept ops, ``cumprod``, which torch only lowers into a prim,
-    ``dropout`` and an attention's backward, which it has no entries for, and
-    the two torch prims a graph meets (``fma``, which a reference
-    decomposition writes, and ``convert_element_type``, a training graph's
-    cast), which no op set holds.
+    the kept ops, and with our own of ``cumprod``, which torch only lowers into
+    a prim, ``dropout``, an attention's backward and the attention whose scores
+    it reads, a conv's backward, a transposed conv and a sum of patches
+    (``conv_gradients.py``), and the two torch prims a graph meets (``fma``,
+    which a reference decomposition writes, and ``convert_element_type``, a
+    training graph's cast), which no op set holds.
 
     Torch takes long to list its table, so it is made once for each ``split``
     and shared: a caller that adds to it or drops an op takes a copy."""
@@ -259,7 +313,11 @@ def lowering_decompositions(split=frozenset()) -> Mapping:
     table[torch.ops.aten.cumprod.default] = _cumprod
     table[torch.ops.aten.dropout.default] = _dropout
     table[torch.ops.aten.linalg_solve_triangular.default] = _solve_triangular
+    table[_ATTENTION] = _attention
     table[_ATTENTION_BACKWARD] = _attention_backward
+    table[torch.ops.aten.col2im.default] = col2im
+    table[torch.ops.aten.convolution.default] = transposed_convolution
+    table[torch.ops.aten.convolution_backward.default] = convolution_backward
     table[torch.ops.prims.fma.default] = _fma
     table[torch.ops.prims.convert_element_type.default] = _convert_element_type
     return MappingProxyType(table)
@@ -298,6 +356,10 @@ def _views_as_reshapes(traced: Graph) -> None:
         made.target = torch.ops.aten.reshape.default
 
 
+class _StaysWhole(Exception):
+    """A decomposition does not take the op with these arguments."""
+
+
 def decompose_node(
     model: GraphModule,
     node: Node,
@@ -321,7 +383,8 @@ def decompose_node(
         node: The ``call_function`` node to decompose.
         table: The decomposition table to trace with.
         is_known: Whether an op may stand in ``model``; ``node`` stays whole
-            if its decomposition holds another.  None takes any.
+            if its decomposition holds another, or gives ``NotImplemented``.
+            None takes any.
 
     Raises:
         NotImplementedError: An operand is not a tensor, the decomposition
@@ -346,7 +409,10 @@ def decompose_node(
         values = iter(tensors)
         filled = [next(values) if isinstance(x, Node) else x for x in leaves]
         args, kwargs = tree_unflatten(filled, spec)
-        return decomposition(*args, **kwargs)
+        result = decomposition(*args, **kwargs)
+        if result is NotImplemented:
+            raise _StaysWhole
+        return result
 
     # Traced on stand-ins of the operands' shapes and dtypes alone: the
     # ops a decomposition holds must not depend on how an operand happens
@@ -362,7 +428,10 @@ def decompose_node(
         trace = functools.partial(
             make_fx, decomposition_table=table, tracing_mode="fake"
         )
-        traced = trace(call)(*fakes)
+        try:
+            traced = trace(call)(*fakes)
+        except _StaysWhole:
+            return
     # The op set raises nothing: a decomposition's check of its operands'
     # values (``one_hot``'s classes in range) goes, with what computes it.
     for check in traced.graph.find_nodes(
@@ -440,12 +509,25 @@ _COMPOSITE_GEMMS = (
     _aten.einsum.default,
     _aten.conv1d.padding,
     _aten.conv2d.padding,
+    _aten.conv3d.default,
+    _aten.conv3d.padding,
+    _aten.conv_transpose2d.input,
 )
 # A GEMM, and a GEMM plus a scaled addend.
 _PRODUCTS = (_aten.mm.default, _aten.bmm.default)
+# How a pad of a constant is exported: as the model calls it, or lowered.
+_PADS = (_aten.pad.default, _aten.constant_pad_nd.default)
 # The ops a graph casts a tensor to another dtype with.
 _CASTS = (_aten._to_copy.default, _aten.to.dtype)
 _SCALED_SUMS = (_aten.addmm.default, _aten.baddbmm.default)
+# The rank of a conv's or a pool's input with its batch.
+_BATCHED_RANK = {
+    _aten.conv1d.default: 3,
+    _aten.conv2d.default: 4,
+    _aten.max_pool2d.default: 4,
+    _aten.avg_pool2d.default: 4,
+    _aten.adaptive_avg_pool2d.default: 4,
+}
 # The compiler's convolution of each input rank.
 _CONVOLUTIONS = {3: _aten.conv1d.default, 4: _aten.conv2d.default}
 
@@ -454,7 +536,7 @@ def _transposed_constant(node: Node) -> Optional[Node]:
     """The 2-D constant whose transpose ``node`` is: a ``get_attr``, or a
     cast of one (autocast reads a weight through one); ``None`` when
     ``node`` transposes no constant."""
-    if node.op != "call_function" or node.meta["val"].ndim != 2:
+    if node.op != "call_function" or _value(node).ndim != 2:
         return None
     if node.target is _aten.t.default:
         swapped = True
@@ -500,7 +582,7 @@ def _rewrite_scaled_sum(model: GraphModule, node: Node) -> None:
     if (
         op is _aten.linear.default
         and addend.op == "get_attr"
-        and addend.meta["val"].ndim == 1
+        and _value(addend).ndim == 1
         and beta == alpha == 1
     ):
         node.target, node.args, node.kwargs = op, (*args, addend), {}
@@ -523,11 +605,187 @@ def _rewrite_scaled_sum(model: GraphModule, node: Node) -> None:
     graph.erase_node(node)
 
 
-def _rewrite_convolution(node: Node) -> None:
+class _Inserter:
+    """Inserts ops ahead of ``node``, which they stand for."""
+
+    def __init__(self, model: GraphModule, node: Node):
+        self.model, self.node = model, node
+
+    def __call__(self, target, *args, **kwargs) -> Node:
+        with self.model.graph.inserting_before(self.node):
+            made = self.model.graph.call_function(target, args, kwargs)
+        _stamp(made, self.node, self.model)
+        return made
+
+    def replace(self, result: Node) -> None:
+        """Has ``result`` stand for the node, which goes."""
+        self.node.replace_all_uses_with(result)
+        self.model.graph.erase_node(self.node)
+
+
+def _give_batch(model: GraphModule, node: Node) -> None:
+    """Has a conv or a pool of ``[channels, *]``, which PyTorch takes too, read
+    a batch of one."""
+    insert = _Inserter(model, node)
+    x = insert(_aten.unsqueeze.default, node.args[0], 0)
+    result = insert(node.target, x, *node.args[1:], **node.kwargs)
+    insert.replace(insert(_aten.squeeze.dim, result, 0))
+
+
+def _rewrite_conv1d(model: GraphModule, node: Node) -> None:
+    """Rewrite a ``conv1d`` into the ``conv2d`` of one row that it is.  A
+    depthwise one stays."""
+    x, weight = node.args[:2]
+    groups = get_arg_value(node, 6, "groups", 1)
+    if groups > 1 and _value(weight).shape[:2] == (groups, 1):
+        return
+    insert = _Inserter(model, node)
+    stride, padding, dilation = (
+        get_arg_value(node, place, name, [default])[0]
+        for place, name, default in (
+            (3, "stride", 1),
+            (4, "padding", 0),
+            (5, "dilation", 1),
+        )
+    )
+    result = insert(
+        _aten.conv2d.default,
+        insert(_aten.unsqueeze.default, x, 2),
+        insert(_aten.unsqueeze.default, weight, 2),
+        get_arg_value(node, 2, "bias"),
+        [1, stride],
+        [0, padding],
+        [1, dilation],
+        groups,
+    )
+    insert.replace(insert(_aten.squeeze.dim, result, 2))
+
+
+def _linear_of_patches(insert: _Inserter, x: Node, weight: Node, bias) -> Node:
+    """A 3-D conv whose windows tile ``x``, as those of a patch embedding, as a
+    ``linear`` with a row for each patch."""
+    batch, channels, *extents = _value(x).shape
+    features, _, *patch = _value(weight).shape
+    counts = [extent // own for extent, own in zip(extents, patch)]
+    pairs = [size for pair in zip(counts, patch) for size in pair]
+    rows = insert(_aten.reshape.default, x, [batch, channels, *pairs])
+    rows = insert(_aten.permute.default, rows, [0, 2, 4, 6, 1, 3, 5, 7])
+    shape = [batch, math.prod(counts), channels * math.prod(patch)]
+    rows = insert(_aten.reshape.default, rows, shape)
+    weight = insert(_aten.reshape.default, weight, [features, -1])
+    result = insert(_aten.linear.default, rows, weight, bias)
+    result = insert(_aten.permute.default, result, [0, 2, 1])
+    return insert(_aten.reshape.default, result, [batch, features, *counts])
+
+
+def _rewrite_conv3d(model: GraphModule, node: Node) -> None:
+    """Rewrite a ``convolution`` over time, rows and columns into ``conv2d``
+    ops.
+
+    Each frame of the result is a sum over the taps, the kernel's steps in
+    time, of the 2-D conv of one frame.  Where no two windows share a frame,
+    the frames of a window lie side by side in the channels, and one
+    ``conv2d`` sums over the taps too; else there is one for each tap, over
+    the frames that it meets as a batch.  A tap that only meets the padding
+    adds nothing.  Where no two windows share a pixel either, it is a
+    ``linear`` (``_linear_of_patches``).  One of a size that the program does
+    not fix stays as it is.
+    """
+    insert = _Inserter(model, node)
+    x, weight, bias, *sizes, _, _, groups = node.args
+    if not all(isinstance(size, int) for size in _value(x).shape):
+        return
+    # A decomposition may write one size for every spatial dim.
+    (step, *stride), (ahead, *padding), (apart, *dilation) = (
+        list(size) * 3 if len(size) == 1 else list(size) for size in sizes
+    )
+    behind = ahead
+    zeros = (None, 0, "constant")
+    if x.target in _PADS and all(arg in zeros for arg in x.args[2:]):
+        # The padding in time comes last; that of rows and columns stays.
+        around, in_time, others = x.args[1][:4], x.args[1][4:6], x.args[1][6:]
+        if in_time and min(in_time) >= 0 and not any(others):
+            x = x.args[0]
+            ahead, behind = ahead + in_time[0], behind + in_time[1]
+            if any(around):
+                x = insert(_aten.constant_pad_nd.default, x, list(around))
+    batch, channels, frames, height, width = _value(x).shape
+    features, reduction, taps, *kernel = _value(weight).shape
+    if (
+        [step, *stride] == [taps, *kernel]
+        and not any((ahead, behind, *padding))
+        and not any((frames % taps, height % kernel[0], width % kernel[1]))
+        and groups == 1
+        and kernel != [1, 1]
+    ):
+        insert.replace(_linear_of_patches(insert, x, weight, bias))
+        return
+    reach = apart * (taps - 1) + 1
+    windows = (frames + ahead + behind - reach) // step + 1
+    starts = [window * step - ahead for window in range(windows)]
+    used = [
+        tap
+        for tap in range(taps)
+        if any(0 <= start + tap * apart < frames for start in starts)
+    ]
+    if not used:
+        # Only padding: the result is the bias.
+        return
+
+    def frames_from(source, first, count, by):
+        """``count`` frames of ``source``, ``by`` apart."""
+        if (first, count, by) == (0, _value(source).shape[2], 1):
+            return source
+        end = first + (count - 1) * by + 1
+        return insert(_aten.slice.Tensor, source, 2, first, end, by)
+
+    def convolve(images, tap, count, bias):
+        """The ``conv2d`` of ``images`` with ``count`` taps from ``tap`` on,
+        side by side in the input channels."""
+        own = frames_from(weight, tap, count, 1)
+        shape = [features, reduction * count, *kernel]
+        own = insert(_aten.reshape.default, own, shape)
+        window = (stride, padding, dilation, groups)
+        return insert(_aten.conv2d.default, images, own, bias, *window)
+
+    in_order = (0, 2, 1, 3, 4)
+    is_apart = windows == 1 or (
+        step == taps and apart == 1 and ahead == behind == 0
+    )
+    if is_apart and (groups == 1 or len(used) == 1):
+        count, first = len(used), starts[0] + used[0] * apart
+        images = frames_from(x, first, windows * count, apart)
+        if windows > 1:
+            shape = [batch, channels, windows, count, height, width]
+            images = insert(_aten.reshape.default, images, shape)
+            images = insert(_aten.permute.default, images, [0, 2, 1, 3, 4, 5])
+        shape = [batch * windows, channels * count, height, width]
+        images = insert(_aten.reshape.default, images, shape)
+        result = convolve(images, used[0], count, bias)
+    else:
+        if ahead or behind:
+            pads = [0, 0, 0, 0, ahead, behind]
+            x = insert(_aten.constant_pad_nd.default, x, pads)
+        result = None
+        for tap in used:
+            images = frames_from(x, tap * apart, windows, step)
+            images = insert(_aten.permute.default, images, in_order)
+            shape = [batch * windows, channels, height, width]
+            images = insert(_aten.reshape.default, images, shape)
+            own = convolve(images, tap, 1, bias if result is None else None)
+            if result is not None:
+                own = insert(_aten.add.Tensor, result, own)
+            result = own
+    shape = [batch, windows, *_value(result).shape[1:]]
+    result = insert(_aten.reshape.default, result, shape)
+    insert.replace(insert(_aten.permute.default, result, in_order))
+
+
+def rewrite_convolution(node: Node) -> None:
     """Rewrite ``convolution`` ``node`` into ``conv1d`` or ``conv2d``; a
     transposed one, or one of another rank, stays as it is."""
     x, weight, bias, *sizes, transposed, _, groups = node.args
-    rank = x.meta["val"].ndim
+    rank = _value(x).ndim
     if transposed or rank not in _CONVOLUTIONS:
         return
     # A decomposition may write one size for every spatial dim.
@@ -549,9 +807,9 @@ def name_grouped_gemms(model: GraphModule) -> None:
 
 
 def rewrite_gemms(model: GraphModule) -> None:
-    """Rewrite every GEMM and convolution of an export graph into the ops
+    """Rewrite every GEMM and convolution of a graph into the ops
     the quantizer and the planners take: ``linear``, ``matmul``,
-    ``conv1d`` and ``conv2d``.
+    ``conv2d`` and, for a depthwise conv over one dim, ``conv1d``.
 
     An ``einsum`` or a convolution with a padding string is first replaced
     by the ops its decomposition traces into (``lowering_decompositions``).
@@ -559,19 +817,26 @@ def rewrite_gemms(model: GraphModule) -> None:
     constant matrix transposed (a weight), else a ``matmul``; an ``addmm``
     or ``baddbmm`` becomes that GEMM with its addend added
     (``_rewrite_scaled_sum``); a ``convolution`` that is not transposed
-    becomes ``conv1d`` or ``conv2d``; a grouped one gets its name
-    (``name_grouped_gemms``).  The permutes and reshapes around a GEMM stay as
-    views on its operands.
+    becomes ``conv2d``, a depthwise one over one dim ``conv1d``
+    (``_rewrite_conv1d``), one that also slides over time a sum of
+    ``conv2d`` ops (``_rewrite_conv3d``), and a transposed one a ``conv2d``
+    too (``transposed_convolution``).  A conv or a pool without a batch gets one
+    of one (``_give_batch``), a grouped GEMM its name (``name_grouped_gemms``).
+    The permutes and reshapes around a GEMM stay as views on its operands.
 
     Args:
-        model: The export graph module, its values recorded in
-            ``meta["val"]``; rewritten in place.
+        model: The graph module, its values recorded (``ShapeProp`` or
+            capture); rewritten in place.
     """
     graph = model.graph
     table = lowering_decompositions()
     for node in list(graph.nodes):
         if node.op == "call_function" and node.target in _COMPOSITE_GEMMS:
             decompose_node(model, node, table)
+    for node in list(graph.nodes):
+        rank = _BATCHED_RANK.get(node.target)
+        if rank is not None and _value(node.args[0]).ndim < rank:
+            _give_batch(model, node)
     for node in list(graph.nodes):
         if node.op != "call_function":
             continue
@@ -580,7 +845,12 @@ def rewrite_gemms(model: GraphModule) -> None:
         elif node.target in _SCALED_SUMS:
             _rewrite_scaled_sum(model, node)
         elif node.target is _aten.convolution.default:
-            _rewrite_convolution(node)
+            if _value(node.args[0]).ndim == 5 and not node.args[6]:
+                _rewrite_conv3d(model, node)
+            else:
+                rewrite_convolution(node)
+        if node.target is _aten.conv1d.default:
+            _rewrite_conv1d(model, node)
     name_grouped_gemms(model)
     graph.eliminate_dead_code()
     graph.lint()
@@ -589,6 +859,7 @@ def rewrite_gemms(model: GraphModule) -> None:
 
 __all__ = [
     "DECOMPOSED_FROM_META",
+    "FUSED_ATTENTION",
     "KEPT_OPS",
     "OPTIONAL_OPS",
     "WHOLE_CACHE_OP",
@@ -604,6 +875,7 @@ __all__ = [
     "merge_sibling_linears",
     "name_grouped_gemms",
     "print_node_scope_tabular",
+    "rewrite_convolution",
     "rewrite_gemms",
 ]
 

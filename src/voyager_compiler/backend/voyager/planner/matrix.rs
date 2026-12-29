@@ -3,7 +3,7 @@
 use super::Outliers;
 use crate::backend::voyager::dialect;
 use crate::backend::voyager::hardware::{
-    ceil, lcm, Hardware, MOST_PIXELS, PACKED_WINDOWS, PIXEL_CHANNELS, SPMM_SCALE_ROWS,
+    ceil, lcm, packs_pixels, replicated, Hardware, MOST_PIXELS, PIXEL_CHANNELS, SPMM_SCALE_ROWS,
 };
 use crate::codegen::ir::module::{Module, OpId, ValueId};
 use crate::codegen::ir::ops::{self, OUTLIERS};
@@ -11,6 +11,7 @@ use crate::codegen::plan::{Mapping, MatrixOpUnit};
 use crate::codegen::planning::kernel::{invalid, MatrixOp};
 use crate::codegen::planning::refusal::Refusal;
 use crate::codegen::planning::{self, Units};
+use pyo3::prelude::*;
 use std::ops::Deref;
 
 /// The floats that PyTorch computes in; any other dtype is one of codes.
@@ -114,10 +115,8 @@ impl Matrix {
             false => None,
         };
         let is_depthwise = dialect::is_depthwise(matrix_op.target);
-        let channels = module.shape(matrix.input).last();
-        let is_packed = !is_depthwise
-            && channels == Some(&PIXEL_CHANNELS)
-            && window.is_some_and(|taps| PACKED_WINDOWS.contains(&taps.size));
+        let channels = module.shape(matrix.input).last().copied().unwrap_or(1);
+        let is_packed = !is_depthwise && packs_pixels(channels, window);
         let pixels = (hardware.array[0] / 4).min(MOST_PIXELS);
         Ok(Self {
             unit,
@@ -147,6 +146,9 @@ impl Matrix {
         };
         if tile[..matrix_op.batch].iter().any(|&size| size > 1) {
             return Err(Refusal::limit("the elements of a batch step one by one"));
+        }
+        if self.pixels.is_some() {
+            self.check_image(matrix_op, tile, hardware)?;
         }
         if self.is_laid_out() {
             return Ok(());
@@ -178,6 +180,27 @@ impl Matrix {
             ));
         }
         Ok(())
+    }
+
+    /// Whether the toolchain has loops for a tile of an image whose pixels the array packs.
+    fn check_image(
+        &self,
+        matrix_op: &MatrixOp,
+        tile: &[i64],
+        hardware: &Hardware,
+    ) -> Result<(), Refusal> {
+        let (last, features) = (tile.len() - 1, matrix_op.features);
+        if tile[last] != PIXEL_CHANNELS {
+            return Err(Refusal::limit("the array reads whole pixels of an image"));
+        }
+        let mut sides = (matrix_op.batch..last).filter(|&dim| dim != features);
+        let (Some(rows), Some(columns)) = (sides.next(), sides.next()) else {
+            return Err(Refusal::unbuilt("an image that is not of rows and columns"));
+        };
+        let result = [1, tile[rows], tile[columns], tile[features]];
+        replicated(hardware, result)
+            .map(|_| ())
+            .map_err(|what| Refusal::limit(format!("no loops for this {what} of an image")))
     }
 
     /// The fewest cycles that the array takes for a tile: one for each row of each block
@@ -330,6 +353,14 @@ pub fn is_float(module: &Module, value: ValueId) -> bool {
     dtype.is_some_and(|dtype| FLOATS.contains(&&*dtype.0))
 }
 
+/// Whether the array runs a window: not one with gaps, with two strides, or of one row or
+/// column that steps by more than one.
+#[pyfunction]
+pub fn runs_window(size: [i64; 2], stride: [i64; 2], dilation: [i64; 2]) -> bool {
+    let is_flat = (size[0] == 1) != (size[1] == 1);
+    dilation == [1; 2] && stride[0] == stride[1] && !(is_flat && stride != [1; 2])
+}
+
 /// The unit for a GEMM or a conv of PyTorch, None for the vector unit: `layout.py` writes it
 /// as the op of that unit. Refused if only the CPU computes it.
 pub fn choose_unit(
@@ -347,8 +378,6 @@ pub fn choose_unit(
     let is_code = |value| !is_float(module, value);
     let takes = |value| is_code(value) || hardware.matrix_takes(dtype(value), false);
     if let Some(taps) = module.taps(op).map_err(invalid)? {
-        let [rows, columns] = taps.size;
-        let is_flat = (rows == 1) != (columns == 1) && taps.stride != [1; 2];
         let groups = matrix.groups(module);
         // RTL: one counter of channels addresses the input and the output,
         // `src/dwc_unit/DwCUnit.h`.
@@ -357,10 +386,10 @@ pub fn choose_unit(
         if groups > 1 && !(is_depthwise && hardware.has_depthwise_unit) {
             return none("no unit takes its groups");
         }
-        return match taps.dilation != [1; 2] || taps.stride[0] != taps.stride[1] || is_flat {
-            true => none("the array has no such window"),
-            false if takes(input) && takes(weight) => Ok(Some(MatrixOpUnit::Array)),
-            false => none("the array does not take its dtypes"),
+        return match runs_window(taps.size, taps.stride, taps.dilation) {
+            false => none("the array has no such window"),
+            true if takes(input) && takes(weight) => Ok(Some(MatrixOpUnit::Array)),
+            true => none("the array does not take its dtypes"),
         };
     }
     let shape = module.shape(input);

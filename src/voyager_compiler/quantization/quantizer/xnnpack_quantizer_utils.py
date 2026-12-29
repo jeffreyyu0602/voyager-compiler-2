@@ -144,6 +144,9 @@ def _rotated(specs, axes, node: Node, config: QuantizationConfig):
     ]
 
 
+# The axis of a conv's input, and of its weight, that it contracts.
+_CONV_CHANNELS = (1, 1)
+
 OperatorPatternType = List[Callable]
 OperatorPatternType.__module__ = __name__
 
@@ -268,14 +271,21 @@ def _annotate_conv(
             continue
         conv_node = n
 
+        input_spec = quantization_config.input_activation
+        weight_spec = quantization_config.weight
+        if "operand_types" in n.meta:
+            input_spec, weight_spec = _typed_specs(
+                n, quantization_config, _CONV_CHANNELS
+            )
+
         input_qspec_map = {}
         input_act = conv_node.args[0]
         assert isinstance(input_act, Node)
-        input_qspec_map[input_act] = quantization_config.input_activation
+        input_qspec_map[input_act] = input_spec
 
         weight = conv_node.args[1]
         assert isinstance(weight, Node)
-        input_qspec_map[weight] = quantization_config.weight
+        input_qspec_map[weight] = weight_spec
 
         # adding weight node to the partition as well
         partition = [conv_node, conv_node.args[1]]

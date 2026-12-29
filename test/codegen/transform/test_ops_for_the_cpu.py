@@ -36,14 +36,20 @@ def conv_of_two_groups(x, numbers):
     return F.conv2d(image, weight.to(x.dtype), padding=1, groups=2) * 2
 
 
+def pool_of_uneven_windows(x, numbers):
+    # PyTorch takes one apart only if all its windows are alike.
+    return F.adaptive_max_pool2d(x.reshape(1, 2, 16, 16), (5, 5)) + 1
+
+
 @pytest.mark.parametrize(
     "step, on_cpu",
     [
         (running_count, []),
         (sorted_values, ["sort"]),
         (fraction_of_a_power, ["pow"]),
-        (conv_of_a_computed_weight, ["conv2d"]),
+        (conv_of_a_computed_weight, []),
         (conv_of_two_groups, ["conv2d"]),
+        (pool_of_uneven_windows, ["adaptive_max_pool2d"]),
     ],
 )
 def test_an_op_without_a_rule_runs_on_the_cpu(step, on_cpu, tmp_path):
@@ -105,7 +111,7 @@ def test_a_composite_op_writes_only_what_it_made(tmp_path, op):
 
 
 @pytest.mark.parametrize(
-    "channels, made, groups, has_unit",
+    "channels, made, groups, is_depthwise",
     [
         (4, 8, 2, False),
         (40, 80, 40, False),
@@ -113,16 +119,16 @@ def test_a_composite_op_writes_only_what_it_made(tmp_path, op):
     ],
 )
 def test_a_conv_of_groups_is_padded_as_its_unit_wants(
-    channels, made, groups, has_unit, tmp_path
+    channels, made, groups, is_depthwise, tmp_path
 ):
     """A depthwise conv gets a whole group for each channel that is added. One
-    of other groups is the CPU's and stays as it is."""
+    of other groups becomes a GEMM for each."""
     conv = torch.nn.Conv2d(channels, made, 3, padding=1, groups=groups)
     model = torch.nn.Sequential(conv, torch.nn.ReLU()).to(BF16)
-    inputs = (bf16(1, channels, 14, 14),)
-    on_cpu = [] if has_unit else ["conv2d"]
-    run = compile_model(model, inputs, tmp_path, "BF16", on_cpu=on_cpu)
-    assert run.ops == [["_0", "relu"] if has_unit else ["relu"]]
+    run = compile_model(model, (bf16(1, channels, 14, 14),), tmp_path, "BF16")
+    assert bool(run.lines("voyager.matmul")) != is_depthwise
+    if is_depthwise:
+        assert run.ops == [["_0", "relu"]]
 
 
 @pytest.mark.parametrize(
