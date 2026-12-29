@@ -735,9 +735,7 @@ fn compose(
     let (mut i, mut j) = (0, 0);
     let mut dims = Vec::new();
     while i < t.sizes.len() || j < shape.len() {
-        // The slot that was taken is no dim of the part, also if that has one element.
-        let is_slot = i < banks && t.sizes[i] == 1;
-        if !is_slot && i < t.sizes.len() && j < shape.len() && t.sizes[i] == shape[j] {
+        if i < t.sizes.len() && j < shape.len() && t.sizes[i] == shape[j] {
             dims.push((
                 extent[i],
                 t.offsets[i].clone(),

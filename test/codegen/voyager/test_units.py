@@ -164,7 +164,7 @@ def test_a_row_is_not_summed_again_before_its_sum_is_written(
     assert columns[1] * rows[1] * features[1] >= distance
 
 
-@pytest.mark.parametrize("scheme", ["BF16", "MXINT8"])
+@pytest.mark.parametrize("scheme", ["BF16", "MXINT8", "OUTLIERS"])
 def test_a_gemm_of_few_rows_gets_rows_of_zeros(tmp_path, scheme):
     """Else it has too few outputs for that. Two linears share an input of 2
     rows, which MXINT8 quantizes once, and the model slices features of one
@@ -272,16 +272,15 @@ def test_an_attentions_values_have_features_of_their_own(
     compile_model(attend, operands, tmp_path, scheme)
 
 
-@pytest.mark.parametrize("rows, features", [(32, 256), (3, 64)])
-def test_a_gemm_reads_a_sparse_input_without_outliers(tmp_path, rows, features):
+def test_a_gemm_reads_a_sparse_input_without_outliers(tmp_path):
     """Calibration sees none behind the first linear, so their share says
-    nothing of the size of a block. That of 3 rows has room for one."""
+    nothing of the size of a block."""
 
     def body(linears, x):
-        return linears[1](F.silu(linears[0](x) / 64)[:rows])
+        return linears[1](F.silu(linears[0](x) / 64))
 
-    model = Linears(body, [(256, 256), (256, features)])
-    compile_model(model, (bf16(rows + 1, 256),), tmp_path, "OUTLIERS")
+    model = Linears(body, [(256, 256)] * 2)
+    compile_model(model, (bf16(32, 256),), tmp_path, "OUTLIERS")
 
 
 def test_an_attention_computes_whole_vectors(tmp_path):
@@ -586,7 +585,7 @@ def test_a_flash_attentions_store_moves_nothing(tmp_path):
         back = turned.permute(1, 2, 0)
         return turned[10:11] * 2, back, padded.permute(2, 0, 1)
 
-    inputs = positive(1, 6, 32, 32), positive(8, 6, 64)
+    inputs = positive(1, 6, 48, 32), positive(8, 30, 64)
     run = compile_model(f, inputs, tmp_path)
     assert {*host_copies(run)} == {"permute", "permute_1", "permute_2"}
 

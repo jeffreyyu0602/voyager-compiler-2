@@ -47,6 +47,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_mask_hides_padded_keys` | edge case | a mask of one column has to hide the keys that padding adds |
 | `rows_that_a_mask_hides_whole_stay_finite` | edge case | the softmax starts from the lowest finite number; a mask with minus infinity is bounded where it is made, and by the CPU only if it is an input |
 | `an_attention_of_one_token_fills_the_matrix_vector_unit` | edge case | a flash attention of a decode sums over whole widths of the unit |
+| `a_dequantize_takes_whole_blocks` | edge case | the last of several blocks can have fewer codes than its scale is repeated for |
 | `a_row_that_is_padded_for_one_reader_stays_for_others` | edge case | a pad for one reader changes nothing for another; a merge that loses is tried again with the moves given back (2.19) |
 | `a_pad_of_a_part_that_is_padded_for_one_reader_stays_for_others` | edge case | a slice of another dim lies between the pad and the crop of its GEMM, which nobody may take from the others |
 | `a_pad_does_not_part_a_gemm_from_its_dequantize` | rule | a pad goes behind the dequantize, as no store takes integer sums |
@@ -58,6 +59,10 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_crop_goes_behind_the_ops_of_its_gemm` | edge case | what padding added is cropped behind the ops, not ahead of them (voyager 3) |
 | `a_crop_goes_behind_what_reads_the_gemm` | rule | else a kernel is cut in two, with a store in bf16 (0.2) |
 | `a_crop_passes_only_operands_of_the_same_width` | edge case | a crop passes an op only if all operands are as wide (0.2) |
+| `the_rows_of_a_long_gemm_are_padded` | critical kernel | else the array takes 2,062 rows two at a time (0.4) |
+| `a_crop_of_padded_rows_keeps_that_of_the_columns` | edge case | an op that takes the padded rows still gets its one column alone |
+| `the_rows_of_a_norm_are_padded_for_large_blocks` | rule | a prime number of rows goes one at a time (0.4) |
+| `the_tokens_of_an_attention_are_padded_for_large_tiles` | critical kernel | a prime number of sides goes one side at a time (0.4) |
 
 ## The order and dtype of stored weights, tables and caches
 
@@ -76,6 +81,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_table_joined_along_its_rows_is_not_cut` | edge case | a cat along another dim is ordered as a whole |
 | `one_tensor_at_two_places_has_the_scales_of_each` | edge case | an attention of a tensor on itself reads its blocks along the rows and along the columns |
 | `a_cache_that_two_stages_attend_stays_in_bf16` | edge case | prefill and decode each quantize what they read, as each has scales of its own |
+| `a_constant_that_two_stages_pad_is_stored_once` | edge case | two programs pad one constant for kernels of different units: it is stored without either pad |
 | `a_weights_block_scales_are_stored_by_block` | rule | prefill and decode read one copy of the scales, a decode in long runs |
 | `sines_of_a_float32_angle_meet_16_bit_values` | rule | a rotary's angles stay in float32 |
 | `the_array_multiplies_two_results_of_it` | rule | with float32 sums: a GEMM reads its operands in the dtype that the model wrote it in |
@@ -92,6 +98,8 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_conv_of_groups_is_padded_as_its_unit_wants` | edge case | channels that are added are whole groups; a conv of other groups gets none |
 | `a_triangular_solve_takes_no_power_of_its_matrix` | rule | the powers of a well-conditioned matrix can reach 1e12, and cancel to noise; text gives such ones, random weights do not |
 | `solves_by_the_matrices_of_a_batch_share_its_inverse` | critical kernel | rwkv7's: each chunk waits for the state of the last one with one GEMM only |
+| `an_attention_of_few_scores_is_not_the_arrays` | critical kernel | the array takes one set of keys a step, however few (0.6) |
+| `the_cpu_computes_no_constant` | rule | an `expand` of a constant is not stored, but what the CPU would compute behind it is (0.5) |
 | `a_bias_has_the_scale_of_each_input` | rule | compared with the model before it was quantized, as the numerics checks compare with the converted one |
 
 ## What is captured of a training step

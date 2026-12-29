@@ -80,6 +80,7 @@ __all__ = [
     "slice_split_pieces",
     "remove_zero_attention_mask",
     "normalize_attention_operands",
+    "write_out_small_attentions",
     "reshape_vector_activations",
     "read_expands_unexpanded",
 ]
@@ -1074,7 +1075,7 @@ def _folded_name(node: Node, inputs: List[Node], results: dict) -> str:
     return re.sub(r"_folded(_\d+)?$", "", name) + suffix
 
 
-def fold_constant_generators(model: GraphModule):
+def fold_constant_generators(model: GraphModule, unit_of=None):
     """Constant-fold ``call_function`` nodes whose inputs are all constants:
     input-free generators (``arange`` / ``zeros`` / …) and, transitively, any op
     fed only by already-folded constants — so a whole constant subgraph (e.g.
@@ -1098,8 +1099,15 @@ def fold_constant_generators(model: GraphModule):
     so is a quantize ``convert_pt2e`` left on a weight it quantizes every
     run (``RUN_TIME_WEIGHT_QUANTIZE``).
 
+    An ``expand`` stays too, as its copies would have to be stored, and so
+    does what a unit computes from it.  An op that no unit computes is folded
+    behind it all the same: the angles of a grid's positions, say, whose
+    cosines the CPU would take in every run.
+
     Args:
         model: The graph to fold, in place.
+        unit_of: The target's ``Backend.unit_of``; None folds nothing behind
+            an ``expand``.
 
     Returns:
         The ``get_attr`` nodes left that the graph never writes.
@@ -1122,6 +1130,8 @@ def fold_constant_generators(model: GraphModule):
     # An op of several results whose inputs are all constants -> its
     # results, computed once; each is folded where a ``getitem`` picks it.
     results: Dict[Node, tuple] = {}
+    # The expands and the ops behind them that stay: constant, but not stored.
+    spread = set()
 
     def resolve(n: Node):
         if n in results:
@@ -1189,17 +1199,26 @@ def fold_constant_generators(model: GraphModule):
         # would accumulate in the buffer that holds it.
         if _written_in_place(node):
             continue
-        # Folding a real expand materializes the replication it stands for,
-        # which bufferization would otherwise absorb into indexing; one that
-        # only fills in ``-1`` dims is a view of its input and folds through.
-        if (
-            node.target is torch.ops.aten.expand.default
-            and node.value.shape != node.args[0].value.shape
-        ):
-            continue
         args = map_arg(node.args, resolve)
         kwargs = map_arg(node.kwargs, resolve)
         inputs = node.all_input_nodes
+        # Folding a real expand materializes the replication it stands for,
+        # which bufferization would otherwise absorb into indexing; one that
+        # only fills in ``-1`` dims is a view of its input and folds through.
+        is_spread = (
+            node.target is torch.ops.aten.expand.default
+            and node.value.shape != node.args[0].value.shape
+        )
+        if is_spread or not spread.isdisjoint(inputs):
+            if unit_of is None:
+                continue
+            is_spread = is_spread or is_view(node)
+            if is_spread or not unit_of(node).unsupported:
+                results[node] = run_op(node.target, args, kwargs)
+                producers[node] = _producer_graph(node, producers)
+                constants.add(node)
+                spread.add(node)
+                continue
         producer = _producer_graph(node, producers)
         try:
             const = run_op(node.target, args, kwargs)
@@ -1224,7 +1243,7 @@ def fold_constant_generators(model: GraphModule):
     graph.eliminate_dead_code()
     graph.lint()
     model.recompile()
-    return constants
+    return constants - spread
 
 
 def tabulate_unsupported_ops(model: GraphModule, unit_of):
@@ -1244,7 +1263,7 @@ def tabulate_unsupported_ops(model: GraphModule, unit_of):
         model: The graph to fold, in place.
         unit_of: The target's ``Backend.unit_of``.
     """
-    constants = fold_constant_generators(model)
+    constants = fold_constant_generators(model, unit_of)
     free = _FreeInteger(model, constants)
     # A node the fold left though it reads only constants is no function
     # of an integer.
@@ -2041,6 +2060,92 @@ def normalize_attention_operands(model: GraphModule) -> GraphModule:
         graph.lint()
         model.recompile()
     return model
+
+
+def write_out_small_attentions(model: GraphModule, takes_attention) -> None:
+    """Write each attention that gives the array too little work out as the
+    products that a vector unit sums: those of a query and a key make a score,
+    those of the probabilities and the values the result.
+
+    The array takes the queries of one set of keys in a step, however few they
+    are, and the vector unit those of many sets.  An attention of 100,096
+    windows with one query and 25 keys each would take as many steps.
+
+    Args:
+        model: The graph, rewritten in place, its attentions as
+            ``normalize_attention_operands`` leaves them.
+        takes_attention: The target's ``Backend.takes_attention``.
+    """
+    for node in list(model.graph.nodes):
+        if node.target not in (_SDPA, _SDPA_MX) or takes_attention(node):
+            continue
+        is_causal = get_arg_value(node, 5, "is_causal", False)
+        if is_causal or any(map(node.kwargs.get, _MX_ONLY)):
+            logger.warning(
+                f"{node} is too small for the array and stays there: its "
+                f"causal mask or codebooks are not written out"
+            )
+            continue
+        logger.info(f"Writing {node} out as products")
+        node.replace_all_uses_with(_products_of_attention(model, node))
+        model.graph.erase_node(node)
+    model.graph.eliminate_dead_code()
+    model.graph.lint()
+    model.recompile()
+
+
+# What only an attention of codes has: a codebook, or a split cache.
+_MX_ONLY = ("input_code", "weight_code", "key_residual", "value_residual")
+
+
+def _products_of_attention(model: GraphModule, node: Node) -> Node:
+    """The result of attention ``node``, computed ahead of it by products and
+    sums."""
+    aten = torch.ops.aten
+
+    def insert(target, *args):
+        with model.graph.inserting_before(node):
+            made = model.graph.call_function(target, args)
+        propagate_shape(made, model)
+        return made
+
+    operands = []
+    # By operand, the axis along which its products are summed and its blocks
+    # lie.
+    axes = {"query": -1, "key": -1, "value": -2}
+    for operand, (scale, axis) in zip(node.args[:3], axes.items()):
+        if node.target is _SDPA_MX:
+            scale, block = (
+                node.kwargs[f"{scale}_scale"],
+                node.kwargs["block_size"],
+            )
+            dequantize = torch.ops.quantized_ops.dequantize.default
+            operand = insert(dequantize, operand, scale, None, (axis,), block)
+        operands.append(operand)
+    query, key, value = operands
+
+    *_, keys, size = key.shape
+    sets = list(key.shape[:-2])
+    rows = math.prod(query.shape[:-1]) // math.prod(sets)
+    query = insert(aten.reshape.default, query, [*sets, rows, 1, size])
+    key = insert(aten.reshape.default, key, [*sets, 1, keys, size])
+    scores = insert(
+        aten.sum.dim_IntList, insert(aten.mul.Tensor, query, key), [-1]
+    )
+    shape = [*node.args[0].shape[:-1], keys]
+    scores = insert(aten.reshape.default, scores, shape)
+    scale = node.kwargs.get("scale") or size**-0.5
+    scores = insert(aten.mul.Scalar, scores, scale)
+    mask = get_arg_value(node, 3, "attn_mask", None)
+    if mask is not None:
+        scores = insert(aten.add.Tensor, scores, mask)
+    shares = insert(aten.softmax.int, scores, -1)
+    shares = insert(aten.reshape.default, shares, [*sets, rows, keys, 1])
+    value = insert(aten.reshape.default, value, [*sets, 1, keys, -1])
+    result = insert(
+        aten.sum.dim_IntList, insert(aten.mul.Tensor, shares, value), [-2]
+    )
+    return insert(aten.reshape.default, result, list(node.shape))
 
 
 def _matrix_shape(node: Node, position: int, shape) -> Optional[List[int]]:

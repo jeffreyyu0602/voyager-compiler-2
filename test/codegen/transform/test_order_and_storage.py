@@ -372,6 +372,48 @@ def test_a_cache_that_two_stages_attend_stays_in_bf16(tmp_path):
     assert own.state()["keys"].dtype == own.state()["values"].dtype == BF16
 
 
+class QueriesAttend(torch.nn.Module):
+    """Queries that the model learned attend the tokens of a prompt."""
+
+    TOKENS, WIDTH, HEADS = 201, 256, 8
+
+    def __init__(self):
+        super().__init__()
+        self.queries = torch.nn.Embedding(self.TOKENS, self.WIDTH, dtype=BF16)
+
+    def forward(self, prompt):
+        queries = heads(self.queries.weight[None] * 2, self.HEADS)
+        keys = heads(prompt, self.HEADS)
+        return F.scaled_dot_product_attention(queries, keys, keys)
+
+
+def test_a_constant_that_two_stages_pad_is_stored_once(tmp_path):
+    """The vector unit takes the attention to the short prompt, whose features
+    are padded, and the array the other, whose queries are. The queries are
+    stored as they are, and each stage pads them as it loads them."""
+    model = QueriesAttend().eval()
+    stages = {
+        name: Stage(model, (bf16(1, tokens, model.WIDTH),))
+        for name, tokens in {"short": 16, "long": 128}.items()
+    }
+    own = Program(model, None, stages, config=accelerator("BF16"))
+    with torch.no_grad():
+        own.convert()
+        transform_and_compare(own, keep_fp32=False)
+    made = compile_program(own, {stage: tmp_path / stage for stage in stages})
+    stored = {
+        stage: re.findall(
+            r"%(queries\S*) = get_attr .*<([\dx]+)bf16", run.fused
+        )
+        for stage, run in made.items()
+    }
+    assert stored["short"] == stored["long"]
+    ((_, shape),) = stored["long"]
+    assert shape == "1x8x201x32x"
+    assert not made["short"].lines("aten.scaled_dot_product_attention")
+    assert made["long"].lines("aten.scaled_dot_product_attention")
+
+
 def test_a_weights_block_scales_are_stored_by_block(tmp_path):
     """``[blocks, features]``, once for prefill and decode. The tile of a decode
     has few blocks of many features, and loads long runs of them."""

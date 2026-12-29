@@ -25,7 +25,9 @@ from voyager_compiler.codegen.transform.dim_order import (
 from voyager_compiler.codegen.transform.padding import (
     insert_pad,
     pad_input_node,
+    quantize_ahead,
     pad_matrix_op_dimensions,
+    pad_whole_rows,
     pad_reduction_rows,
     pad_rms_norm_row,
     pad_softmax_lanes,
@@ -72,6 +74,7 @@ from voyager_compiler.codegen.transform.rewrites import (
     remove_zero_attention_mask,
     replace_conv2d_with_im2col,
     specialize_symbolic_sizes,
+    write_out_small_attentions,
 )
 from voyager_compiler.codegen.transform.scalarize import (
     scalarize_single_elements,
@@ -122,7 +125,9 @@ __all__ = [
     "reshape_vector_activations",
     "insert_pad",
     "pad_input_node",
+    "quantize_ahead",
     "pad_matrix_op_dimensions",
+    "pad_whole_rows",
     "pad_reduction_rows",
     "pad_rms_norm_row",
     "pad_softmax_lanes",
@@ -145,4 +150,5 @@ __all__ = [
     "split_token_blocked_caches",
     "store_prompt_chunks",
     "values_alone",
+    "write_out_small_attentions",
 ]

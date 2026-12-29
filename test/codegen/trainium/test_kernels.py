@@ -967,8 +967,8 @@ def test_an_attention_of_one_query_can_have_a_mask_for_each_window(tmp_path):
     def f(q, k, v, mask):
         return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
 
-    windows = [bf16(8, 4, size, 32) for size in (1, 4, 4)]
-    run = compiled(f, (*windows, bf16(8, 1, 1, 4)), tmp_path)
+    windows = [bf16(8, 4, size, 32) for size in (1, 256, 256)]
+    run = compiled(f, (*windows, bf16(8, 1, 1, 256)), tmp_path)
     scores, softmax, values = run.ops
     assert "matmul_default" in scores and "softmax_int" in softmax
     check_nki(run)

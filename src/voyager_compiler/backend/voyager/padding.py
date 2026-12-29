@@ -8,15 +8,23 @@ in all, or no such part, as an image of 1 x 551, is padded here.
 """
 
 import itertools
+import logging
 import math
 
 import torch
 
-from voyager_compiler.codegen import insert_pad, pad_input_node, slice_output
+from voyager_compiler.codegen import (
+    insert_pad,
+    pad_input_node,
+    quantize_ahead,
+    slice_output,
+)
 from voyager_compiler.ops import is_conv2d, is_gemm_op
 from voyager_compiler.shape_prop import get_arg_value, propagate_shape
 
 from .single_ops import least_outputs
+
+logger = logging.getLogger(__name__)
 
 _SLICE = torch.ops.aten.slice.Tensor
 _ATTENTIONS = (
@@ -188,9 +196,15 @@ def pad_small_matmuls(model, config):
         if node.target in _ATTENTIONS
     }
     for node in gemms:
-        # The pointers of a sparse input count its rows.
+        if _steps(node, config.pe_array_size) == 1:
+            continue
+        # The pointers of a sparse input count the rows that its quantize had.
         is_sparse = node.kwargs.get("A_indptr") is not None
-        if _steps(node, config.pe_array_size) == 1 or is_sparse:
+        if is_sparse and quantize_ahead(node, 0) is None:
+            logger.warning(
+                f"{node.name}: it has few rows and gets none of zeros: an op "
+                "that is no GEMM reads the table of its outliers"
+            )
             continue
         propagate_shape(node)
         padded = _size_with_blocks(node, least[node], config)

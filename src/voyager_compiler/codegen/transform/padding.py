@@ -22,6 +22,7 @@ from voyager_compiler.codegen.node_info import (
     is_grouped_conv,
     is_view,
     operand_kwargs,
+    whole_row_dims,
     written_back,
     written_buffer,
 )
@@ -43,6 +44,7 @@ logger = logging.getLogger(__name__)
 _PAD = torch.ops.aten.constant_pad_nd.default
 _SDPA = torch.ops.aten.scaled_dot_product_attention.default
 _SDPA_MX = torch.ops.quantized_ops.sdpa_mx.default
+_QUANTIZE_MX_OUTLIER = torch.ops.quantized_ops.quantize_mx_outlier.default
 _POOLS_2D = (
     torch.ops.aten.max_pool2d.default,
     torch.ops.aten.avg_pool2d.default,
@@ -56,6 +58,7 @@ __all__ = [
     "pad_rms_norm_row",
     "pad_softmax_lanes",
     "pad_vector_op_dimensions",
+    "pad_whole_rows",
 ]
 
 # On a slice padding inserts: the one value every element it drops holds.
@@ -413,6 +416,30 @@ def zero_code(model: GraphModule, code) -> int:
     return int(fetch_attr(model, code.target).abs().argmin())
 
 
+def quantize_ahead(node, position):
+    """The ``quantize_mx`` or ``quantize_mx_outlier`` that makes the codes and
+    the scale of ``node``'s operand at ``position``, if a pad may go ahead of
+    it; else None.  One with outliers has more room for them when its input is
+    longer, so nothing but GEMMs, which take them all, may read these."""
+    operand = node.args[position]
+    scale = node.kwargs.get(operand_kwargs(node, position)[0])
+    if (
+        scale is None
+        or operand.target != operator.getitem
+        or scale.target != operator.getitem
+        or operand.args[0] != scale.args[0]
+    ):
+        return None
+    quantize = operand.args[0]
+    if quantize.target == torch.ops.quantized_ops.quantize_mx.default:
+        return quantize
+    if quantize.target != _QUANTIZE_MX_OUTLIER:
+        return None
+    tables = set(quantize.users) - {operand, scale}
+    readers = (reader for table in tables for reader in table.users)
+    return quantize if all(map(is_gemm_op, readers)) else None
+
+
 def pad_input_node(model, node, positions, pad, pad_scale, fold_cache):
     """Pad the operand of matrix op ``node`` at argument ``positions`` -- a
     GEMM's input (0) or weight (1), an attention's query (0), key (1) or
@@ -421,8 +448,9 @@ def pad_input_node(model, node, positions, pad, pad_scale, fold_cache):
     value keeps it unpadded.
 
     An operand ``quantize_mx`` produces is padded before it is quantized,
-    with zeros, so its codes and scales come out padded together; other
-    readers of the ``quantize_mx`` read its outputs sliced back.  Any other
+    with zeros, so its codes and scales, and a table of its outliers, come
+    out padded together (``quantize_ahead``); other readers of the
+    ``quantize_mx`` read its outputs sliced back.  Any other
     operand pads its codes with the code of 0 and its scale with zeros.
 
     Args:
@@ -433,32 +461,22 @@ def pad_input_node(model, node, positions, pad, pad_scale, fold_cache):
         pad_scale: ``F.pad``'s padding of its scale.
         fold_cache: Take a pad on a KV-cache write into the buffer.
     """
-    scale_kwarg, code_kwarg = operand_kwargs(node, positions[0])
+    _, code_kwarg = operand_kwargs(node, positions[0])
     input = node.args[positions[0]]
-    scale = node.kwargs.get(scale_kwarg)
     code = node.kwargs.get(code_kwarg)
-
-    pad_quantize_mx_input = (
-        scale is not None
-        and input.target == operator.getitem
-        and scale.target == operator.getitem
-        and input.args[0] == scale.args[0]
-        and input.args[0].target == torch.ops.quantized_ops.quantize_mx.default
-    )
-
-    node_to_pad = input.args[0].args[0] if pad_quantize_mx_input else input
+    quantize_mx = quantize_ahead(node, positions[0])
+    node_to_pad = input if quantize_mx is None else quantize_mx.args[0]
 
     # Padding the pre-quantize float contributes 0 with a plain 0 fill; padding
     # the quantized value pads *codebook indices*, so it must fill with the
     # code of 0, or the padded contraction adds a nonzero term.
-    pad_value = 0 if pad_quantize_mx_input else zero_code(model, code)
+    pad_value = zero_code(model, code) if quantize_mx is None else 0
 
     new_input = _hoist_pad_above_repeat(
         model, node_to_pad, pad, pad_value, fold_cache
     )
 
-    if pad_quantize_mx_input:
-        quantize_mx = input.args[0]
+    if quantize_mx is not None:
         shapes = {output: output.shape for output in quantize_mx.users}
         quantize_mx.replace_input_with(node_to_pad, new_input)
         for n in (quantize_mx, *shapes):
@@ -615,8 +633,11 @@ def _value_in_dropped(op, padded, slice_args):
         ],
         dim,
     )
-    values = dropped.unique()
-    return values.item() if values.numel() == 1 else None
+    if not dropped.numel():
+        return None
+    # A NaN is equal to nothing, so that it gives no value either.
+    lowest, highest = dropped.aminmax()
+    return lowest.item() if lowest == highest else None
 
 
 def slice_output(model, node, slice_args, dropped, sinks=True):
@@ -671,19 +692,19 @@ def _set_attention_mask(node, mask):
         node.update_kwarg("attn_mask", mask)
 
 
-def _key_pad_mask(model, node, rows, keys, pad):
+def _key_pad_mask(model, node, keys, pad):
     """The additive mask dropping ``pad`` padded keys behind ``keys`` real
-    ones for attention ``node``: ``[1.., rows, keys + pad]``, zero over the
-    real keys and the lowest value of the attention's dtype over the
-    padded ones.  The model holds one such constant per shape, which every
-    attention of that shape reads."""
+    ones for attention ``node``: ``[1.., 1, keys + pad]``, one row for all
+    queries, zero over the real keys and the lowest value of the attention's
+    dtype over the padded ones.  The model holds one such constant per shape,
+    which every attention of that shape reads."""
     rank, dtype = node.value.dim(), node.value.dtype
-    name = f"attention_key_pad_{rows}x{keys}_{keys + pad}_{rank}d_{dtype}"
+    name = f"attention_key_pad_{keys}_{keys + pad}_{rank}d_{dtype}"
     name = name.replace("torch.", "")
     held = model.graph.find_nodes(op="get_attr", target=name)
     if held:
         return held[0]
-    dropped = torch.zeros((1,) * (rank - 2) + (rows, keys + pad), dtype=dtype)
+    dropped = torch.zeros((1,) * (rank - 1) + (keys + pad,), dtype=dtype)
     dropped[..., keys:] = torch.finfo(dtype).min
     with model.graph.inserting_before(node):
         mask = create_getattr_from_value(model, model.graph, name, dropped)
@@ -691,7 +712,9 @@ def _key_pad_mask(model, node, rows, keys, pad):
     return mask
 
 
-def _pad_attention(model, node, multiple, reduction_width, fold_cache):
+def _pad_attention(
+    model, node, multiple, reduction_width, takes_rows, fold_cache
+):
     """Pad the tokens of attention ``node`` (``scaled_dot_product_attention``
     or ``sdpa_mx``) to a multiple of ``multiple``, the PE array's rows and
     columns, and what its two GEMMs sum over, the features and the keys, to
@@ -711,6 +734,9 @@ def _pad_attention(model, node, multiple, reduction_width, fold_cache):
     none gets one that is zero over the real keys and that fill over the
     padded ones.  A causal attention needs none while every real query row
     sits ahead of the first padded key.
+    An attention with as many queries as keys goes on to the next number of
+    tokens that the unit takes well (``takes_rows``); any other one may read a
+    cache that a second stage reads too, with its own number of queries.
     Padded features add nothing to a score.  Its scale, which the op takes
     from the features, is written out, and the output is sliced back.
 
@@ -722,8 +748,14 @@ def _pad_attention(model, node, multiple, reduction_width, fold_cache):
     query, key, value = node.args[:3]
     queries, keys = query.value.shape[-2], key.value.shape[-2]
     block = node.kwargs.get("block_size") or 1
-    key_pad = (-keys) % math.lcm(multiple, block, reduction_width)
+    step = math.lcm(multiple, block, reduction_width)
+    key_pad = -keys % step
     query_pad = (-queries) % multiple if queries > multiple else 0
+    if queries == keys and queries > multiple:
+        whole = keys + key_pad
+        tokens = _padded_count(node, whole, step, takes_rows)
+        if tokens != whole:
+            key_pad = query_pad = tokens - keys
     features, outputs = query.value.shape[-1], value.value.shape[-1]
     feature_pad = 0
     if reduction_width > 1:
@@ -795,7 +827,7 @@ def _pad_attention(model, node, multiple, reduction_width, fold_cache):
     elif key_pad and not causal:
         _set_attention_mask(
             node,
-            _key_pad_mask(model, node, queries + query_pad, keys, key_pad),
+            _key_pad_mask(model, node, keys, key_pad),
         )
     propagate_shape(node)
     if query_pad:
@@ -804,6 +836,50 @@ def _pad_attention(model, node, multiple, reduction_width, fold_cache):
         slice_output(model, node, (node.value.dim() - 2, 0, queries), None)
     if feature_pad:
         slice_output(model, node, (node.value.dim() - 1, 0, outputs), 0)
+
+
+def _padded_count(op, rows, step, takes_rows):
+    """The next number of rows from ``rows`` on that the unit takes ``op`` well
+    with, in whole ``step``s; ``rows`` if it does already, or if there is none
+    up to twice as many."""
+    if takes_rows(op, rows):
+        return rows
+    more = range(rows + -rows % step, 2 * rows + step, step)
+    return next((count for count in more if takes_rows(op, count)), rows)
+
+
+def _pad_rows(model, node, side, takes_rows, fold_cache):
+    """Pad the rows of GEMM ``node``, a linear or a matmul, to a number that
+    the PE array takes well, in whole ``side``s, and slice its output back."""
+    input, weight = node.args[:2]
+    if min(len(input.shape), len(weight.shape)) < 2:
+        return
+    rows = node.shape[-2]
+    row_pad = _padded_count(node, rows, side, takes_rows) - rows
+    if not row_pad:
+        return
+    has_outliers = node.kwargs.get("A_data") is not None
+    if has_outliers and quantize_ahead(node, 0) is None:
+        logger.warning(
+            f"{node.name}: its {rows} rows, slow in blocks of equal size, are "
+            "not padded: an op that is no GEMM reads the table of its outliers"
+        )
+        return
+    logger.info(f"Padding GEMM {node} with {row_pad} rows")
+    # Another GEMM that reads the same quantized input may have padded it.
+    if input.shape[-2] == rows:
+        # An MX input has scales for each row.
+        pad = _end_padding(len(input.shape), {-2: row_pad})
+        pad_input_node(model, node, (0,), pad, pad, fold_cache)
+    propagate_shape(node)
+    # A row of zeros gives zeros, or with a bias the bias.
+    dropped = 0 if get_arg_value(node, 2, "bias") is None else None
+    # A crop of the channels stays right behind the GEMM.
+    output, reader = node, next(iter(node.users), None)
+    if len(node.users) == 1 and DROPPED_VALUE in reader.meta:
+        propagate_shape(reader)
+        output = reader
+    slice_output(model, output, (len(node.shape) - 2, 0, rows), dropped)
 
 
 def _pad_pool_channels(model, node, vector_lanes, fold_cache):
@@ -829,10 +905,12 @@ def pad_matrix_op_dimensions(
     vector_lanes,
     reduction_width,
     pads,
+    takes_rows,
     fold_cache: bool = FOLD_PAD_INTO_CACHE,
 ) -> GraphModule:
-    """Pad each GEMM's operands so its channels fill the unit it runs on,
-    each attention's tokens and features so its GEMMs' do (``_pad_attention``),
+    """Pad each GEMM's operands so its channels fill the unit it runs on, and
+    its rows if no equal blocks fit them (``_pad_rows``), each
+    attention's tokens and features so its GEMMs' do (``_pad_attention``),
     and each 2-D pool's channels so its pixels are whole vectors
     (``_pad_pool_channels``).
 
@@ -850,6 +928,7 @@ def pad_matrix_op_dimensions(
             width a GEMM's reduction pads to a multiple of for its unit.
         pads: The target's ``Backend.pads_matrix_op``: whether a matrix
             op's or pool's channels pad at all.
+        takes_rows: The target's ``Backend.takes_rows``.
         fold_cache: Take a pad on a KV-cache write into the buffer.
 
     Returns:
@@ -862,6 +941,7 @@ def pad_matrix_op_dimensions(
                 node,
                 math.lcm(*pe_array_size),
                 reduction_width(node),
+                takes_rows,
                 fold_cache,
             )
             continue
@@ -956,6 +1036,13 @@ def pad_matrix_op_dimensions(
                 model, node, (slice_dim, 0, oc), 0, sinks=oc >= vector_lanes
             )
 
+    # Behind every channel's: two GEMMs may read one weight, and the second
+    # takes its traced channels from its own shape above.
+    side = math.lcm(*pe_array_size)
+    for node in filter(is_gemm_op, list(model.graph.nodes)):
+        if not is_conv2d(node):
+            _pad_rows(model, node, side, takes_rows, fold_cache)
+
     model.graph.lint()
     model.graph.eliminate_dead_code()
     model.recompile()
@@ -1000,23 +1087,57 @@ def _pad_quantize_mx(model, node, vector_lanes, fold_cache):
     # Slice each output back to its pre-pad shape, but only along dims that
     # actually grew: the quantized value carries every padded dim, whereas the
     # scale grows only where the pad added whole blocks or non-quant columns.
+    is_mx = node.target is torch.ops.quantized_ops.quantize_mx.default
     for g in getitems:
         propagate_shape(g)
-        orig = orig_shapes[g]
-        users = list(g.users)
-        sliced = g
-        for d in range(len(orig)):
-            if g.shape[d] != orig[d]:
-                with model.graph.inserting_after(sliced):
-                    sliced = model.graph.call_function(
-                        torch.ops.aten.slice.Tensor,
-                        (sliced, d, 0, orig[d]),
-                    )
-                propagate_shape(sliced)
-                sliced.meta["dtype"] = g.meta.get("dtype")
-        if sliced is not g:
-            for u in users:
-                u.replace_input_with(g, sliced)
+        # The code of a zero is zero, unless a zero point shifts it.
+        dropped = 0 if is_mx and g.args[1] == 1 else None
+        _slice_back(model, g, orig_shapes[g], dropped)
+
+
+def _slice_back(model, value, shape, dropped) -> None:
+    """Point the readers of ``value``, grown at the end of some dims, at a
+    slice of it in ``shape``, which it had before.  ``dropped`` is what every
+    element behind that holds (``DROPPED_VALUE``), or None."""
+    users = list(value.users)
+    sliced = value
+    for dim, size in enumerate(shape):
+        if value.shape[dim] != size:
+            with model.graph.inserting_after(sliced):
+                sliced = model.graph.call_function(
+                    torch.ops.aten.slice.Tensor, (sliced, dim, 0, size)
+                )
+            propagate_shape(sliced)
+            sliced.meta["dtype"] = value.meta.get("dtype")
+            if dropped is not None:
+                sliced.meta[DROPPED_VALUE] = dropped
+    if sliced is not value:
+        for user in users:
+            user.replace_input_with(value, sliced)
+
+
+def _pad_dequantize_by_blocks(model, node, fold_cache) -> None:
+    """Grow the codes that ``node``, a dequantize by blocks, reads to whole
+    blocks.  Of several blocks the last can have fewer codes, but the unit
+    repeats each scale for as many.  The result is sliced back."""
+    codes, scale = node.args[:2]
+    block_size = get_arg_value(node, 4, "block_size")
+    if block_size is None:
+        return
+    shape = tuple(node.shape)
+    pad_dims = {
+        axis % len(shape): -shape[axis] % block_size
+        for axis in get_arg_value(node, 3, "axes")
+        if scale.shape[axis] > 1 and shape[axis] % block_size
+    }
+    if not pad_dims:
+        return
+    logger.info(f"Padding dequantize {node} with {pad_dims}")
+    pad = _end_padding(len(shape), pad_dims)
+    node.update_arg(0, insert_pad(model, codes, pad, 0, fold_cache))
+    propagate_shape(node)
+    is_symmetric = get_arg_value(node, 2, "zero_point") is None
+    _slice_back(model, node, shape, 0 if is_symmetric else None)
 
 
 # The ops that hand an infinite element of their first operand on
@@ -1124,6 +1245,37 @@ def pad_softmax_lanes(model, node, vector_lanes):
     slice_node.meta[DROPPED_VALUE] = 0
     while (reader := _lane_by_lane_reader(slice_node)) is not None:
         slice_node = _crop_after(model, slice_node, reader)
+
+
+def pad_whole_rows(model, takes_rows) -> None:
+    """Pad the rows of each norm and softmax to the next number that its unit
+    takes well, and slice its output back.
+
+    Such an op needs each row whole, so a tile cuts only the rows, into blocks
+    of equal size: 281 rows, a prime, would go one at a time where all of them
+    do not fit.
+
+    Args:
+        model: The graph, rewritten in place.
+        takes_rows: The target's ``Backend.takes_rows``.
+    """
+    for node in list(model.graph.nodes):
+        dim = -whole_row_dims(node) - 1
+        if dim == -1 or len(node.shape) < -dim:
+            continue
+        value, count = node.args[0], node.shape[dim]
+        padded = _padded_count(node, count, 1, takes_rows)
+        if padded == count:
+            continue
+        logger.info(f"Padding {node}'s {count} rows to {padded}")
+        rank = len(node.shape)
+        pad = _end_padding(rank, {dim: padded - count})
+        node.replace_input_with(value, insert_pad(model, value, pad, 0))
+        propagate_shape(node)
+        # A softmax makes no zeros of them, nor does a bias.
+        slice_output(model, node, (rank + dim, 0, count), None)
+    model.graph.lint()
+    model.recompile()
 
 
 # The operands of a quantize or dequantize that are lookup tables, not
@@ -1856,9 +2008,9 @@ def pad_vector_op_dimensions(
     """Pad vector ops so their last dim fills whole lane groups.
 
     Each softmax and dynamic quantize pads its last dim to a multiple of
-    ``vector_lanes``, and each pad that undoes a slice above it, filling
-    with the value every element the slice dropped holds
-    (``DROPPED_VALUE``), is dropped with the slice.
+    ``vector_lanes``, each dequantize by blocks takes whole blocks, and each
+    pad that undoes a slice above it, filling with the value every element the
+    slice dropped holds (``DROPPED_VALUE``), is dropped with the slice.
 
     Args:
         model: The graph to transform.
@@ -1876,6 +2028,8 @@ def pad_vector_op_dimensions(
             torch.ops.quantized_ops.quantize_affine.default,
         ):
             _pad_quantize_mx(model, node, vector_lanes, fold_cache)
+        elif node.target is torch.ops.quantized_ops.dequantize.default:
+            _pad_dequantize_by_blocks(model, node, fold_cache)
         elif node.target is _PAD:
             pad = get_arg_value(node, 1, "pad")
             pad_value = get_arg_value(node, 2, "value") or 0

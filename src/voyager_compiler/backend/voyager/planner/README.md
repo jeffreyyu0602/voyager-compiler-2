@@ -84,9 +84,8 @@ Example: `x [1, 50, 960] -> linear, 768 features -> dequantize -> [:, :, :720]`.
   lie between two sums into a row: rows x columns x features of a block, or rows x columns under a window, whose loops
   lie inside the features. Example: 4 rows x 1,024 features, reduction 128, on a build with block scales (32): a block of
   4 x 4 `C` gives 16 and is refused, one of 4 x 8 `C` gives 32. A matrix op with fewer outputs in all gets rows of
-  zeros ahead of the planner: 4 rows x 2 `C` become 16 (`padding.py`); not one with a sparse input, whose pointers count
-  the rows. So does an image with no divisor between that number and what the buffers hold: 31 x 31 pixels become
-  32 x 31. RTL: `matrix_unit/MatrixProcessor.h`.
+  zeros ahead of the planner: 4 rows x 2 `C` become 16 (`padding.py`). So does an image with no divisor between that
+  number and what the buffers hold: 31 x 31 pixels become 32 x 31. RTL: `matrix_unit/MatrixProcessor.h`.
 - **A conv's input tile** is what the windows of its output tile reach; the load fills what lies outside the image with
   0, for codes the code of 0, for scales 1.
 - **Images of 3 channels** under a 7x7 or 16x16 window are packed by their load, several pixels a row, as the input

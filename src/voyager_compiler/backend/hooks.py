@@ -63,6 +63,16 @@ def no_reduction_width(op: Node) -> int:
     return 1
 
 
+def takes_any_rows(op: Node, rows: int) -> bool:
+    """``Backend.takes_rows`` of a target that needs no padded rows."""
+    return True
+
+
+def takes_any_attention(op: Node) -> bool:
+    """``Backend.takes_attention`` of a target whose array takes them all."""
+    return True
+
+
 def pads_every_matrix_op(op: Node) -> bool:
     """Whether ``transform()`` pads matrix op ``op``'s channels to the PE
     array: yes for every one, on a target whose array takes whole rows and
@@ -126,6 +136,16 @@ class Backend:
         pads_matrix_op: Whether ``transform()`` pads a matrix op's channels
             to the PE array, and a pool's to whole vectors
             (``pad_matrix_op_dimensions``); every one by default.
+        takes_rows: Whether the unit takes an op well with so many rows, the
+            tokens of an attention: ``(op, rows)``.  A loop takes equal blocks,
+            so some counts leave only blocks that are too small.
+            ``transform()`` pads the rows of a GEMM, a norm, a softmax or an
+            attention to the next count that the unit takes well.
+        takes_attention: Whether the array computes an attention faster than
+            the vector unit its products and sums.  The array needs a step for
+            each set of keys at least, however little it has to do in it.
+            ``transform()`` writes any other out
+            (``write_out_small_attentions``).
         transform: The target's own rewrite of the graph, which
             ``transform()`` runs in place before the vector ops are padded;
             ``None`` for none.  Its layout pass is a part of it: until then
@@ -156,6 +176,8 @@ class Backend:
     decompositions: Mapping[object, Callable] = field(default_factory=dict)
     reduction_width: Callable[[Node], int] = no_reduction_width
     pads_matrix_op: Callable[[Node], bool] = pads_every_matrix_op
+    takes_rows: Callable[[Node, int], bool] = takes_any_rows
+    takes_attention: Callable[[Node], bool] = takes_any_attention
     transform: Optional[Callable[[GraphModule], None]] = None
     reads_stepped_last_dim: bool = True
     transposing_weight_loads: bool = True

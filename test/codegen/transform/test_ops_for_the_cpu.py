@@ -1,6 +1,8 @@
 """What no unit computes becomes ops that one does, or runs on the CPU, with
 right values."""
 
+import re
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -49,6 +51,42 @@ def test_an_op_without_a_rule_runs_on_the_cpu(step, on_cpu, tmp_path):
     how. Index arithmetic, as a running count, is the CPU's in any case."""
     inputs = bf16(ROWS, FEATURES), torch.randint(9, (ROWS, FEATURES))
     compile_model(step, inputs, tmp_path, config=TRN2, on_cpu=on_cpu)
+
+
+@pytest.mark.parametrize("config", [None, TRN2])
+@pytest.mark.parametrize(
+    "queries, keys, is_written_out", [(1, 25, True), (64, 256, False)]
+)
+def test_an_attention_of_few_scores_is_not_the_arrays(
+    tmp_path, config, queries, keys, is_written_out
+):
+    """The products of one query and 25 keys take the vector unit less time
+    than the array's step would, those of 64 queries and 256 keys more."""
+    sizes = queries, keys, keys
+    inputs = tuple(bf16(16, 4, size, 64) for size in sizes)
+    attend = F.scaled_dot_product_attention
+    run = compile_model(attend, inputs, tmp_path, "BF16", config)
+    name = "sdpa" if config is TRN2 else "scaled_dot_product_attention"
+    assert is_written_out == (not run.lines(name))
+
+
+@pytest.mark.parametrize("config", [None, TRN2])
+def test_the_cpu_computes_no_constant(tmp_path, config):
+    """The positions of a grid are the expands of its rows and columns. The
+    cosines of their angles are stored, as no unit has them. The rows that a
+    unit adds are not stored expanded."""
+
+    def f(x):
+        rows, columns = torch.arange(24.0), torch.arange(32.0)
+        grid = torch.stack(torch.meshgrid(rows, columns, indexing="ij"), -1)
+        angles = (grid[..., None] * torch.arange(16) / 100).flatten(2)
+        turned = x * angles.cos().to(x.dtype)
+        return turned + rows.to(x.dtype)[:, None, None].expand(x.shape)
+
+    run = compile_model(f, (bf16(24, 32, 32),), tmp_path, config=config)
+    assert not run.lines("aten.cos")
+    stored = re.findall(r"= get_attr .*tensor<24x32x32x", run.fused)
+    assert len(stored) == 1
 
 
 @pytest.mark.parametrize(

@@ -40,12 +40,18 @@ free.
 """
 
 import functools
+import math
 from dataclasses import dataclass
+from typing import Optional
+
+import torch
 
 from voyager_compiler.backend.hooks import Backend
+from voyager_compiler.codegen.node_info import largest_block, whole_row_dims
 from voyager_compiler.hardware_config import AcceleratorConfig
-from voyager_compiler.ops import is_conv2d
+from voyager_compiler.ops import is_conv2d, is_gemm_op
 
+from .attention_form import is_faster_whole
 from .compile import compile_graph
 from .decompositions import DECOMPOSITIONS
 from .hardware import HOISTED_SBUF, PARTITIONS, unit_of
@@ -55,6 +61,11 @@ from .layout import dim_order_relation, transform_layouts
 # its dynamic DMA scratch (``--dynamic-dma-scratch-size-per-partition``,
 # 16 KiB) and 8 more.  A kernel's buffers beside them would be spilled.
 STEP_PINNED_SBUF = 16392
+
+
+# The keys of an attention's tile: fewer cost up to 2.5 times as much a score,
+# by the cost model, and more do not fit beside a query's.
+ATTENTION_BLOCK = (512, 1536)
 
 
 def pads_matrix_op(op):
@@ -123,6 +134,8 @@ class TrainiumConfig(AcceleratorConfig):
             GEMMs K-major, ``[features, tokens]``, wherever that transposes
             fewer blocks (``write_tensor_ops``, run by the
             backend's ``transform``); else they stay row-major.
+        keeps_attentions: Whether each attention stays one op of the array; None
+            asks the planner about each (``attention_form``).
         record_references: Record every kernel's results as references
             (``emit``); else only the inputs and parameters.
     """
@@ -157,6 +170,7 @@ class TrainiumConfig(AcceleratorConfig):
     dma_half_rate_partitions: int = 64
     dma_store_issue_ns: float = 550.0
     kmajor_activations: bool = True
+    keeps_attentions: Optional[bool] = None
     record_references: bool = True
 
     @property
@@ -174,6 +188,36 @@ class TrainiumConfig(AcceleratorConfig):
         accumulation staying in PSUM until the result is written."""
         return None
 
+    def _takes_attention(self, op):
+        if self.keeps_attentions is not None:
+            return self.keeps_attentions
+        return is_faster_whole(op, self)
+
+    def _takes_rows(self, op, rows):
+        """``Backend.takes_rows``: a GEMM's block has whole partitions of rows,
+        and at most a bank of PSUM for the sums of each.  An attention steps
+        over blocks of its keys, each with a load and passes of its own, which
+        few keys do not pay for.  A norm or a softmax takes whole rows, one a
+        partition, and SBUF holds them, their results and what is kept between.
+        Rows that are added fill the last partitions, as those of a GEMM."""
+        if op.target is torch.ops.aten.scaled_dot_product_attention.default:
+            least, most = ATTENTION_BLOCK
+            sides = (math.ceil(rows / self.partitions),)
+            least, most = least // self.partitions, most // self.partitions
+            return largest_block(sides, most) >= min(least, *sides)
+        if is_gemm_op(op):
+            most = self.psum_banks * self.partitions
+            least = min(self.partitions, rows)
+            return largest_block((rows,), most) >= least
+        whole = whole_row_dims(op)
+        row_bytes = math.prod(op.shape[-whole:])
+        row_bytes *= op.args[0].value.element_size()
+        most = self.scratchpad_size // 3 // row_bytes
+        sizes = *op.shape[: -whole - 1], rows
+        least = min(self.partitions, most, math.prod(sizes))
+        is_even = rows == op.shape[-whole - 1] or rows % self.partitions == 0
+        return is_even and largest_block(sizes, most) >= least
+
     def backend(self):
         """Trainium's hooks into ``transform()`` and ``compile()``: which ops an
         engine computes (``hardware.unit_of``), the rewrites of those none does
@@ -187,6 +231,8 @@ class TrainiumConfig(AcceleratorConfig):
             compile_graph,
             decompositions=DECOMPOSITIONS,
             pads_matrix_op=pads_matrix_op,
+            takes_rows=self._takes_rows,
+            takes_attention=self._takes_attention,
             transform=functools.partial(
                 transform_layouts,
                 kmajor=self.kmajor_activations,

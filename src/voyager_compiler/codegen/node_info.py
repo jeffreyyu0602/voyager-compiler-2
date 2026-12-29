@@ -1,6 +1,7 @@
+import itertools
 import logging
 import math
-from typing import Iterator, Mapping, NamedTuple, Optional, Tuple
+from typing import Iterator, List, Mapping, NamedTuple, Optional, Tuple
 
 import torch
 from torch.fx import GraphModule, Node
@@ -663,6 +664,35 @@ def is_data_move(node):
     return node.target is aten.permute.default and not moves_only_unit_dims(
         node
     )
+
+
+# The ops that compute an element from its whole row.
+_NORMS = (
+    torch.ops.aten.layer_norm.default,
+    torch.ops.aten.rms_norm.default,
+)
+
+
+def whole_row_dims(node) -> int:
+    """How many last dims a norm or a softmax takes whole, 0 for any other op
+    or another dim."""
+    if node.target in _NORMS:
+        return len(node.args[1])
+    if node.target is torch.ops.aten.softmax.int:
+        return int(node.args[1] % len(node.shape) == len(node.shape) - 1)
+    return 0
+
+
+def divisors(size) -> List[int]:
+    """The numbers that ``size`` is a multiple of, from 1 on."""
+    return [d for d in range(1, size + 1) if size % d == 0]
+
+
+def largest_block(sizes, most) -> int:
+    """The most rows, ``most`` at the most, that equal blocks of dims of
+    ``sizes`` rows can have; 0 if ``most`` is less than one."""
+    blocks = map(math.prod, itertools.product(*map(divisors, sizes)))
+    return max((block for block in blocks if block <= most), default=0)
 
 
 def is_view(node):

@@ -53,6 +53,26 @@ Example: `silu(x @ w) * u`, `x [1, 256, 512]`, `w [512, 1024]`, `u [1, 256, 1024
 - **0.2 A crop of what padding added** moves down over the ops that keep the rows, nearer to a store. One to less than a
   vector stays right behind its matrix op.
 - **0.3 A `repeat`** becomes an `expand` between views, a `select` a slice and a view.
+- **0.4 Rows are padded to the next number that the unit takes well** (`Backend.takes_rows`): those of a GEMM and the
+  tokens of a self-attention in whole array sides, those of a norm or softmax one by one. A loop takes equal blocks,
+  so with some numbers only blocks remain in which the unit waits. Examples on Voyager, 64 x 64:
+  - **GEMM:** a block shorter than the side waits for the next weights, and the sums of more than 1,024 rows do not
+    fit. 3,093 = 3 x 1,031 rows get 3,136; 1,500 = 2 x 750 stay.
+  - **Norm, softmax:** the row is needed whole, so a tile cuts only the rows, and a step with few of them waits for
+    the CPU. 281 rows of 2,048 numbers in bf16 get 282, 3 x 94. On Trainium 3,482 = 2 x 1,741 rows of 3,072 do not
+    all fit, and get 3,584 = 28 x 128, as in the GEMMs beside them.
+  - **Self-attention:** a step needs scores enough to outlast the CPU, too. 8,740 tokens get 8,832 = 23 x 384, not
+    8,768 = 137 x 64.
+  The pad stands ahead of the first GEMM, the crop behind the last (0.2).
+- **0.5 An op on constants alone** is computed at compile time. An `expand` is not, as its copies would have to be
+  stored, nor what a unit computes behind it; what no unit computes is, else the CPU would do it in every run.
+  Example: the cosines of a grid's rotary angles.
+- **0.6 An attention with too little work for the array** (`Backend.takes_attention`) is written out as products and
+  sums: `(q * k).sum`, softmax, `(p * v).sum`. The array needs a step for each set of keys, however few its queries and
+  keys are; the vector unit takes many sets in a tile. Example on Voyager: 100,096 sets of 25 keys, one query each,
+  take 100,096 steps of the array. One query for each of 4 heads over the 1,024 keys of a decode stays an attention.
+  Voyager compares the time of the products with that of the CPU for one step; Trainium asks its planner for the price
+  of both forms.
 
 ## 1. Take
 

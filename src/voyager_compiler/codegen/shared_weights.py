@@ -22,6 +22,8 @@ by its value, a literal of the set:
   trailing regrouping (a reshape, an unsqueeze) are one stored tensor, the
   derivation without the regrouping, which each program reads through its
   own: a reshape is free;
+- so are derivations that programs padded differently, but for what a GEMM
+  reads: the load pads the one tensor;
 - a name names one tensor in the whole set: a program's constant or state
   whose name an earlier program gives another tensor is renamed.  A state
   the programs hand on is one tensor and keeps its name.
@@ -38,14 +40,18 @@ from dataclasses import dataclass, field
 from typing import Dict, Mapping, Optional, Sequence
 
 import torch
+import torch.nn.functional as F
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx import GraphModule, Node
 from torch.fx.node import map_arg
 
 from voyager_compiler.codegen.node_info import (
+    MATRIX_OPS,
+    is_view,
     passed_whole,
     quant_param_arg_nodes,
 )
+from voyager_compiler.ops import is_gemm_op
 from voyager_compiler.shape_prop import (
     OWNER,
     constant_value,
@@ -71,6 +77,7 @@ _REGROUPINGS = (
     torch.ops.aten.squeeze.dims,
     torch.reshape,
 )
+_PAD = torch.ops.aten.constant_pad_nd.default
 
 
 def _graph_modules(graph: GraphModule):
@@ -186,12 +193,14 @@ class _Keys:
         raise ValueError(f"{node.name} is no node of its producer")
 
 
-def _member(program, module, node, keys: _Keys) -> Optional[_Member]:
+def _member(
+    program, module, node, keys: _Keys, steps=_REGROUPINGS
+) -> Optional[_Member]:
     """``node``, a ``get_attr`` of ``module``, as a ``_Member`` keyed in
-    ``keys``: by its producer when a pass derived it, else as it is
-    (``_Keys.stored``).  None for one holding no tensor (a subgraph), a
-    stand-in no producer computes, or a state buffer no model tensor owns
-    (``_Unkeyed``)."""
+    ``keys``: by its producer when a pass derived it, whose last ops of
+    ``steps`` are the views, else as it is (``_Keys.stored``).  None for one
+    holding no tensor (a subgraph), a stand-in no producer computes, or a
+    state buffer no model tensor owns (``_Unkeyed``)."""
     value = fetch_attr(module, node.target)
     if not isinstance(value, torch.Tensor):
         return None
@@ -206,7 +215,7 @@ def _member(program, module, node, keys: _Keys) -> Optional[_Member]:
         while (
             isinstance(base, Node)
             and base.op == "call_function"
-            and base.target in _REGROUPINGS
+            and base.target in steps
         ):
             views.insert(0, base)
             base = base.args[0]
@@ -415,8 +424,13 @@ def _read_through_views(member: _Member, read: Node) -> None:
     graph = module.graph
     local = {member.base_node: read}
     for step in member.views:
-        target = _RESHAPE if step.target is torch.reshape else step.target
+        target = step.target
         args, kwargs = map_arg((step.args, step.kwargs), lambda n: local[n])
+        if target is torch.reshape:
+            target = _RESHAPE
+        elif target is F.pad:
+            padded, pad, _, value = args
+            target, args = _PAD, (padded, pad, value)
         with graph.inserting_before(node):
             local[step] = graph.call_function(target, args, kwargs)
         local[step].meta["dtype"] = node.meta.get("dtype")
@@ -443,6 +457,8 @@ def _share(group: Sequence[_Member]) -> None:
             if key in first.node.meta
         }
     else:
+        if any(step.target is F.pad for step in first.views):
+            name = re.sub(r"_padded(_\d+)?$", "", name)
         producer = _base_producer(first)
         with materialized_values():
             stored = producer()
@@ -479,6 +495,44 @@ def _share(group: Sequence[_Member]) -> None:
             read.meta["dtype"] = member.node.meta["dtype"]
         _read_through_views(member, read)
     _name_reads(reads, name)
+
+
+def _is_read_by_a_gemm(node: Node) -> bool:
+    """Whether a GEMM reads ``node``, as it is or through views."""
+    return any(
+        user.target in MATRIX_OPS
+        or is_gemm_op(user)
+        or (is_view(user) and _is_read_by_a_gemm(user))
+        for user in node.users
+    )
+
+
+def _unfold_own_pads(groups: Dict[int, list], keys: _Keys) -> None:
+    """Where several programs each hold a constant padded in a way of their
+    own, put their members into the group of the unpadded one, in place: the
+    pads are views of it.  A state buffer keeps its form, and so does what a
+    GEMM reads: its weight is stored padded, to be stacked with others."""
+    padded: Dict[int, dict] = {}
+    for key, group in groups.items():
+        first = group[0]
+        if (
+            first.base_node is None
+            or first.base_node.target is not F.pad
+            or len({member.program for member in group}) > 1
+            or first.node.target in state_buffers(first.module)
+            or any(_is_read_by_a_gemm(member.node) for member in group)
+        ):
+            continue
+        steps = (*_REGROUPINGS, F.pad)
+        unpadded = [
+            _member(m.program, m.module, m.node, keys, steps) for m in group
+        ]
+        padded.setdefault(unpadded[0].base, {})[key] = unpadded
+    for base, own in padded.items():
+        if len({group[0].program for group in own.values()}) > 1:
+            for key, group in own.items():
+                del groups[key]
+                groups.setdefault(base, []).extend(group)
 
 
 def share_weights(
@@ -518,6 +572,7 @@ def share_weights(
                 if node.target in written and member.views:
                     continue
                 groups.setdefault(member.base, []).append(member)
+    _unfold_own_pads(groups, keys)
     for group in groups.values():
         if len({member.program for member in group}) > 1:
             _share(group)

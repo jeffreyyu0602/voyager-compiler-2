@@ -41,6 +41,7 @@ from voyager_compiler.codegen import (
     move_slices_up,
     normalize_attention_operands,
     pad_matrix_op_dimensions,
+    pad_whole_rows,
     pad_vector_op_dimensions,
     permute_ahead_of_repeats,
     read_expands_unexpanded,
@@ -56,6 +57,7 @@ from voyager_compiler.codegen import (
     split_token_blocked_caches,
     store_prompt_chunks,
     tabulate_unsupported_ops,
+    write_out_small_attentions,
 )
 from voyager_compiler.export_utils import OPTIONAL_OPS, name_grouped_gemms
 from voyager_compiler.hardware_config import (
@@ -181,6 +183,8 @@ def transform(
     cast_cat_pieces(model)
     flatten_nested_cats(model)
     normalize_attention_operands(model)
+    if backend is not None:
+        write_out_small_attentions(model, backend.takes_attention)
     reshape_vector_activations(model)
     permute_ahead_of_repeats(model)
     read_expands_unexpanded(model, lanes)
@@ -228,7 +232,9 @@ def transform(
             lanes,
             backend.reduction_width,
             backend.pads_matrix_op,
+            backend.takes_rows,
         )
+        pad_whole_rows(model, backend.takes_rows)
 
     if backend is not None:
         # Exact on any target: a slice ends at its dim's end at the latest,

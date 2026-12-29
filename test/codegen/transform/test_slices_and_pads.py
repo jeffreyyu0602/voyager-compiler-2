@@ -6,6 +6,8 @@ The units compute whole vectors, so short rows are padded: where they are
 loaded, and not between two ops of a kernel. What was added is cropped again as
 near to a store as can be."""
 
+import re
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -14,15 +16,18 @@ from helpers import (
     BF16,
     STAGE,
     Function,
+    accelerator,
     assert_graded,
     bf16,
     compile_model,
     compile_program,
+    linear,
     lower,
     lower_training_step,
     positive,
 )
 
+from voyager_compiler.backend.trainium import TRN2
 from voyager_compiler.codegen.bufferize.kernel_check import ROUNDED_LIMIT
 from voyager_compiler.program import GRADIENT
 
@@ -195,6 +200,23 @@ def test_an_attention_of_one_token_fills_the_matrix_vector_unit(tmp_path):
     assert "tensor<1x4x1x128" in run.fused and "tensor<1x4x256x128" in run.fused
 
 
+def test_a_dequantize_takes_whole_blocks(tmp_path):
+    """The attention is small, so the vector unit takes its products, of codes
+    in blocks of 16. The last blocks of 24 features and of 20 tokens are not
+    full, but have a scale as the others."""
+
+    def f(x):
+        return F.scaled_dot_product_attention(x, x, x)
+
+    run = compile_model(f, (bf16(2, 20, 24),), tmp_path, "MXINT8")
+    lines = run.lines("quantized_ops.dequantize")
+    assert lines
+    for line in lines:
+        pattern = r"\[(-?\d+)\], (\d+)\) : tensor<([\dx]+)xbf16>"
+        axis, block, shape = re.search(pattern, line).groups()
+        assert int(shape.split("x")[int(axis)]) % int(block) == 0
+
+
 def test_a_row_that_is_padded_for_one_reader_stays_for_others(tmp_path):
     """The maximum reads whole vectors, and ``sigmoid`` the same rows behind the
     model's own pad."""
@@ -285,6 +307,87 @@ def test_a_pad_meets_its_crop_behind_the_slice_of_another_dim(tmp_path):
     run = compile_model(f, (positive(4, 4, 16),), tmp_path, "INT8")
     gemm = next(ops for ops in run.ops if "matmul" in ops)
     assert "mean" in gemm
+
+
+@pytest.mark.parametrize(
+    "scheme, build",
+    [
+        ("BF16", None),
+        ("FP8", None),
+        ("MXINT8", None),
+        ("OUTLIERS", None),
+        ("BF16", TRN2),
+    ],
+)
+def test_the_rows_of_a_long_gemm_are_padded(tmp_path, scheme, build):
+    """The array would take 2,062 rows, 2 x 1,031, two at a time: it holds the
+    sums of 1,024. They are padded to whole sides of the array, once, ahead of
+    the first GEMM, and cropped once, behind the second. 1,500 rows, 2 x 750,
+    stay."""
+    mlp = torch.nn.Sequential(
+        linear(512, 1024), torch.nn.SiLU(), linear(1024, 512)
+    )
+    pads = {}
+    for rows in (1500, 2062):
+        inputs = (bf16(1, rows, 512),)
+        run = compile_model(mlp, inputs, tmp_path / str(rows), scheme, build)
+        pads[rows] = len(run.lines("aten.constant_pad_nd"))
+        assert all(max(kernel["grid"]) < 1031 for kernel in run.kernels)
+    assert pads == {1500: 0, 2062: 1}
+
+
+def test_a_crop_of_padded_rows_keeps_that_of_the_columns(tmp_path):
+    """Rows and columns of ``y @ v`` are both padded. The product with ``y``
+    takes the padded rows of both, and of ``y @ v`` its one column alone.
+    Cropped ahead of it, the rows would need a third kernel."""
+
+    def f(x, weight, v):
+        y = x @ weight
+        return y * (y @ v)
+
+    inputs = bf16(2062, 64), bf16(64, 64), bf16(64, 1)
+    run = compile_model(f, inputs, tmp_path)
+    assert run.ops == [["matmul"], ["matmul_1", "mul"]]
+
+
+@pytest.mark.parametrize(
+    "op, build", [("layer_norm", None), ("softmax", None), ("layer_norm", TRN2)]
+)
+def test_the_rows_of_a_norm_are_padded_for_large_blocks(tmp_path, op, build):
+    """A norm takes each row whole. 281 rows, a prime, do not fit at once and
+    would go one at a time: one row more makes blocks of many. 280 stay.
+    Trainium has room for them, but not for 3,482, 2 x 1,741, of 3,072."""
+
+    def f(x):
+        if op == "softmax":
+            return x.softmax(-1)
+        return F.layer_norm(x, x.shape[-1:])
+
+    pads = {}
+    kept, padded, features = (3456, 3482, 3072) if build else (280, 281, 2048)
+    config = build or accelerator("BF16")
+    for rows in (kept, padded):
+        inputs = (bf16(rows, features),)
+        run = compile_model(f, inputs, tmp_path / str(rows), "BF16", config)
+        pads[rows] = len(run.lines("aten.constant_pad_nd"))
+        assert all(kernel["steps"] < 30 for kernel in run.kernels)
+    assert pads == {kept: 0, padded: 1}
+
+
+@pytest.mark.parametrize("build", ["voyager", "trn2"])
+def test_the_tokens_of_an_attention_are_padded_for_large_tiles(tmp_path, build):
+    """4,280 tokens fill 67 sides of 64, a prime, and 5,240 fill 41 of 128: a
+    tile would have one of them. The next good number is a few sides more."""
+    tokens, config = {
+        "voyager": (4280, accelerator("BF16")),
+        "trn2": (5240, TRN2),
+    }[build]
+    inputs = tuple(bf16(1, 1, tokens, 64) for _ in range(3))
+    run = compile_model(
+        F.scaled_dot_product_attention, inputs, tmp_path, "BF16", config
+    )
+    side = config.pe_array_size[0]
+    assert all(max(kernel["grid"]) < tokens // side for kernel in run.kernels)
 
 
 # Crops
