@@ -899,9 +899,14 @@ impl<'a> Reader<'a> {
         let module = self.module;
         let source = self.trace(value)?;
         let shape = module.shape(value);
-        // One element is a number only as long as the op reads no more.
-        let is_number = module.is_constant(op, source.from) && module.is_constant(op, value);
-        if !source.is_made && is_number {
+        // The instruction of a matrix op holds its tables alone: the scale of a single block
+        // is a tile. That of an op that decodes the weight holds a number, too, as long as
+        // the op reads no more of it.
+        let is_held = match module[op].target.is_matrix() {
+            true => ops::is_table(name),
+            false => module.is_constant(op, source.from) && module.is_constant(op, value),
+        };
+        if !source.is_made && is_held {
             return self.operand(Some(op), value);
         }
         if !source.is_made && ops::OUTLIERS.contains(&name) {

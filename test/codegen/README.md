@@ -261,6 +261,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `an_input_read_in_two_orders_is_loaded_twice` | rule | no pass permutes it (voyager 3) |
 | `a_stored_value_that_is_repeated_is_repeated_by_its_load` | rule | a store does not repeat (voyager 3) |
 | `a_repeat_stands_behind_the_op_it_repeats` | rule | both places are priced (voyager 3) |
+| `a_scale_of_one_element_is_loaded` | rule | a matrix op reads each scale from its tile, not where another kernel stored it (voyager, constant) |
 | `a_padded_element_is_a_tile` | edge case | not a number of the instruction; and a repeated number repeats the row beside it (voyager 3) |
 | `a_pass_writes_no_cut_vector_into_a_cat` | edge case | half a vector is refused (voyager 3) |
 | `one_value_in_two_places_of_a_cat_is_written_to_both` | edge case | also if nothing else changes between the steps (voyager 3) |

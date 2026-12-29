@@ -65,6 +65,18 @@ def test_a_padded_element_is_a_tile(tmp_path):
     assert not host_copies(run)
 
 
+def test_a_scale_of_one_element_is_loaded(tmp_path):
+    """One row that is one block wide has a single scale. The unit reads it from
+    the scratchpad like any other, and not where another kernel stored it."""
+    model = Linears(
+        lambda linears, x: (linears[0](x), linears[1](x)), [(16, 64), (16, 32)]
+    )
+    run = compile_model(model, (bf16(1, 16),), tmp_path, "MXINT8")
+    stored = r"%(\w+) = voyager.alloc\(\[1, 1\], fp8_e8m0, dram\)"
+    (scale,) = re.findall(stored, run.nest)
+    assert f"voyager.async_load(%{scale}, " in run.nest
+
+
 # Cats
 
 
