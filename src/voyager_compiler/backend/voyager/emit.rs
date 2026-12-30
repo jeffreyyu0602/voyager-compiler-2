@@ -768,25 +768,33 @@ fn compose(
                 }
             }
             let is_stepped = t.strides[a..i].iter().any(|&s| s != 1);
-            if is_stepped && i > a + 1
-                || (a + 1..i).any(|k| t.offsets[k].number() != Some(0) || t.sizes[k] != extent[k])
-            {
-                return Err(err.into());
-            }
             let span: i64 = extent[a..i].iter().product();
-            let start =
-                t.offsets[a].number().ok_or(err)? * extent[a + 1..i].iter().product::<i64>();
             let inside = shape[c + 1..j].iter().product::<i64>();
-            // The buffer can end inside the last row of all.
-            let is_outermost = extent[banks..a.max(banks)].iter().all(|&size| size == 1);
             if inside == 0 {
                 return Err(err.into());
             }
-            if is_stepped || span % inside != 0 && !is_outermost {
-                // The dim cannot be cut so, but a step along it takes one element of each row.
-                if size[c + 1..j].iter().any(|&size| size != 1) {
+            // The buffer can end inside the last row of all.
+            let is_outermost = extent[banks..a.max(banks)].iter().all(|&size| size == 1);
+            let is_uneven = is_stepped || span % inside != 0 && !is_outermost;
+            let is_apart = is_stepped && i > a + 1
+                || (a + 1..i).any(|k| t.offsets[k].number() != Some(0) || t.sizes[k] != extent[k]);
+            // Such dims cannot be cut so. They stay as they are if nothing cuts them now.
+            if is_apart || is_uneven && size[c + 1..j].iter().any(|&size| size != 1) {
+                let is_cut =
+                    |k: usize| off[k].number() != Some(0) || size[k] != shape[k] || stride[k] != 1;
+                if (c..j).any(is_cut) {
                     return Err(err.into());
                 }
+                dims.extend((a..i).map(|k| {
+                    let start = t.offsets[k].clone();
+                    (extent[k], start, t.sizes[k], t.strides[k], None)
+                }));
+                continue;
+            }
+            let start =
+                t.offsets[a].number().ok_or(err)? * extent[a + 1..i].iter().product::<i64>();
+            if is_uneven {
+                // A step along the dim takes one element of each row.
                 let step = if is_stepped { t.strides[a] } else { 1 };
                 let (mut own, mut row) = (start, inside);
                 for k in c + 1..j {
