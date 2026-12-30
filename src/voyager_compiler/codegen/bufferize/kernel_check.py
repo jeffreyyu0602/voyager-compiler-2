@@ -604,11 +604,20 @@ class _Recorder(Interpreter):
     holds it (``_as_stored``); a ``cond`` also runs both its branches, each
     on copies of the operands' values as they were before it ran, keeping
     their nodes' values too, so a kernel in a branch the run did not take
-    is checked as well."""
+    is checked as well.
 
-    def __init__(self, module: GraphModule, values: Dict[Node, object]):
+    Args:
+        module: The graph.
+        values: Gets the values.
+        states: The tensors that the graph may write into.  It is given these
+            themselves, and views of them, in whatever order they lie: a write
+            into a contiguous copy would be lost.
+    """
+
+    def __init__(self, module: GraphModule, values, states):
         super().__init__(module, garbage_collect_values=False)
         self.values = values
+        self._memory = {state.untyped_storage().data_ptr() for state in states}
 
     def run_node(self, node: Node):
         branches = []
@@ -622,11 +631,22 @@ class _Recorder(Interpreter):
                 branches.append(
                     (fetch_attr(self.module, handle.target), inputs)
                 )
-        result = _as_stored(super().run_node(node))
-        self.values[node] = result
+        result = tree_map(
+            lambda v: v if self._is_state(v) else _as_stored(v),
+            super().run_node(node),
+        )
+        self.values[node] = _as_stored(result)
         for branch, inputs in branches:
-            _Recorder(branch, self.values).run(*inputs)
+            states = [v for v in inputs if isinstance(v, torch.Tensor)]
+            _Recorder(branch, self.values, states).run(*inputs)
         return result
+
+    def _is_state(self, value) -> bool:
+        """Whether ``value`` lies in the memory of a state."""
+        has_memory = isinstance(value, torch.Tensor)
+        if not has_memory or isinstance(value, UnsummedGemm):
+            return False
+        return value.untyped_storage().data_ptr() in self._memory
 
 
 def record_kernel_values(model: GraphModule, args) -> KernelValues:
@@ -663,7 +683,7 @@ def record_kernel_values(model: GraphModule, args) -> KernelValues:
     before_writes, after_writes = {}, []
     try:
         with torch.no_grad(), rounded_once_kernels():
-            outputs = _Recorder(model, values).run(*args)
+            outputs = _Recorder(model, values, buffers.values()).run(*args)
         outputs, _ = tree_flatten(outputs)
         outputs = [
             value.clone() if isinstance(value, torch.Tensor) else value
