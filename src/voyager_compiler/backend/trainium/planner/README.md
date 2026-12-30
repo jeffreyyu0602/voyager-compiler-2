@@ -160,7 +160,7 @@ Example: `rms_norm(x @ W + res)`, BF16, `x` and `res` `[4096, 2048]`, `W` `[2048
   part's share of a tile is loaded by a copy of its own, and starts at a multiple of 128 if the features count rows.
 - **A `block_gemm`** (experts) is a kernel alone: the plan of one block, up to 128 rows by one expert's weight, in a
   loop whose end is read at run time. Rows are gathered and scattered by their positions, whole and as they lie: no slice
-  or permute shares the kernel.
+  or permute shares the kernel. A result that the kernel gives twice is scattered twice.
 
 **A conv** is a GEMM with channels for features and positions for rows; its result is `[channels, positions]`.
 - **Dense:** a matmul for each tap of the window and 128 input channels. A slice is 128 channels x as many whole output

@@ -24,10 +24,11 @@ pub struct Nest<'a> {
 
 /// How the rows of a block come and go: by the positions in a tile.
 pub struct Rows {
-    /// So many rows of the tensors, as the block's kernel sees them.
+    /// So many rows of the input, as the block's kernel sees them, and all of it.
     pub input: ValueId,
-    pub output: ValueId,
-    all: [ValueId; 2],
+    all: ValueId,
+    /// The same of each result.
+    outputs: Vec<[ValueId; 2]>,
     positions: ValueId,
 }
 
@@ -58,14 +59,14 @@ impl<'a> Nest<'a> {
         })
     }
 
-    /// Fills the kernel's region. `buffers`: by value around the region, its buffer; `output`
-    /// is that of the result.
+    /// Fills the kernel's region. `buffers`: by value around the region, its buffer; `outputs`:
+    /// those of the results, which all have the same rows.
     pub fn write(
         &self,
         m: &mut Module,
         metadata: &mut Metadata,
         buffers: &HashMap<ValueId, ValueId>,
-        output: ValueId,
+        outputs: &[ValueId],
     ) -> Result<()> {
         let argument = |name| -> Result<ValueId> {
             let value: ValueId = self.from[self.op].arg(name)?;
@@ -99,12 +100,14 @@ impl<'a> Nest<'a> {
             let first = vec![Arg::Int(0); 2];
             m.subview(tensor, first, &[size, columns], &[1, 1], &[])
         };
+        let seen = outputs.iter().map(|&all| Ok([of_block(m, all)?, all]));
+        let seen = seen.collect::<Result<_>>()?;
         let mut lowering = Core::default();
         lowering.works.insert(self.block.kernel, self.works.clone());
         lowering.rows = Some(Rows {
             input: of_block(m, input)?,
-            output: of_block(m, output)?,
-            all: [input, output],
+            all: input,
+            outputs: seen,
             positions,
         });
         let region = m.fill(vec![("block", Type::Index)], |m, given| {
@@ -148,7 +151,7 @@ impl<'a> Nest<'a> {
             planned: &self.block.planned,
             lowering,
             inputs: vec![rows.input, weight],
-            results: vec![rows.output],
+            results: rows.outputs.iter().map(|&[seen, _]| seen).collect(),
             matrix: None,
             blocks: Default::default(),
             tiles: vec![],
@@ -160,6 +163,12 @@ impl<'a> Nest<'a> {
 }
 
 impl Rows {
+    /// All of the result of which the block's kernel sees some rows as `seen`.
+    pub fn whole(&self, seen: ValueId) -> Option<ValueId> {
+        let mut outputs = self.outputs.iter();
+        outputs.find(|own| own[0] == seen).map(|own| own[1])
+    }
+
     pub fn gather(
         &self,
         m: &mut Module,
@@ -167,17 +176,17 @@ impl Rows {
         starts: Vec<Arg>,
         how: Vec<(&str, Arg)>,
     ) -> Result<()> {
-        self.copy(m, targets().gather_load, [self.all[0], into], starts, how)
+        self.copy(m, targets().gather_load, [self.all, into], starts, how)
     }
 
     pub fn scatter(
         &self,
         m: &mut Module,
-        from: ValueId,
+        ends: [ValueId; 2],
         starts: Vec<Arg>,
         how: Vec<(&str, Arg)>,
     ) -> Result<()> {
-        self.copy(m, targets().scatter_store, [from, self.all[1]], starts, how)
+        self.copy(m, targets().scatter_store, ends, starts, how)
     }
 
     fn copy(

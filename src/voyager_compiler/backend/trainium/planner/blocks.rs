@@ -32,7 +32,8 @@ pub fn plan(
             "rows are gathered and scattered as they lie",
         ));
     }
-    let (block, held, own) = match block_of(module, dtypes, op) {
+    let results = module[kernel].results.len();
+    let (block, held, own) = match block_of(module, dtypes, op, results) {
         Ok(block) => block,
         Err(error) => return planned::refused(invalid(error)),
     };
@@ -93,8 +94,13 @@ pub fn plan(
 }
 
 /// The module of one block, what holds its values in PyTorch, and its kernel: the rows of the
-/// block times a weight.
-fn block_of(module: &Module, dtypes: &Dtypes, op: OpId) -> Result<(Module, Dtypes, OpId)> {
+/// block times a weight, which it gives so many times.
+fn block_of(
+    module: &Module,
+    dtypes: &Dtypes,
+    op: OpId,
+    results: usize,
+) -> Result<(Module, Dtypes, OpId)> {
     let shape_of = |name| Ok(module.shape(module[op].arg(name)?).to_vec());
     let dtype_of =
         |name| -> Result<Type> { Ok(module[module[op].arg::<ValueId>(name)?].typ.clone()) };
@@ -151,7 +157,7 @@ fn block_of(module: &Module, dtypes: &Dtypes, op: OpId) -> Result<(Module, Dtype
         let factors = vec![Arg::Value(m[made].results[0]), factors[1].clone()];
         let target = targets().matmul;
         let made = m.create_node(target, factors, none, vec![], vec![result], "matrix_op")?;
-        m.end(ops::YIELD, vec![Arg::Value(m[made].results[0])])
+        m.end(ops::YIELD, vec![Arg::Value(m[made].results[0]); results])
     })?;
     let kernel = m.create_node(
         ops::KERNEL,
@@ -161,7 +167,8 @@ fn block_of(module: &Module, dtypes: &Dtypes, op: OpId) -> Result<(Module, Dtype
         vec![],
         "blocks",
     )?;
-    m.end(ops::RETURN, vec![Arg::Value(m[kernel].results[0])])?;
+    let given = m[kernel].results.iter().map(|&value| Arg::Value(value));
+    m.end(ops::RETURN, given.collect())?;
     m.inserting_at(outer);
     let name = vec![Arg::Str("block".into())];
     m.create_node(

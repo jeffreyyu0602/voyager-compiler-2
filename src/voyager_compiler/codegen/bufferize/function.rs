@@ -205,7 +205,9 @@ impl Writer<'_> {
     /// The kernel `op` that runs the op `own` in a schedule of the backend.
     fn write_scheduled(&mut self, op: OpId, own: OpId) -> Result<()> {
         let (from, lowering) = (self.from, self.lowering);
-        let output = self.buffer(from[op].results[0])?;
+        let results = from[op].results.iter();
+        let outputs = results.map(|&result| self.buffer(result));
+        let outputs = outputs.collect::<Result<Vec<_>>>()?;
         let mut buffers = HashMap::new();
         let region = from[own].parent;
         for &inside in &from[region].operations {
@@ -219,7 +221,7 @@ impl Writer<'_> {
             }
         }
         self.write_region(&from[op].name, |m, metadata| {
-            lowering.scheduled(op, m, metadata, &buffers, output)
+            lowering.scheduled(op, m, metadata, &buffers, &outputs)
         })
     }
 

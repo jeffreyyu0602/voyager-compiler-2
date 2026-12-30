@@ -170,15 +170,15 @@ pub trait Lowering {
         false
     }
     /// Fills the region of a kernel with a schedule of the backend's own.
-    /// `buffers`: by value around the kernel that it reads, its buffer; `output`: that of its
-    /// result.
+    /// `buffers`: by value around the kernel that it reads, its buffer; `outputs`: those of its
+    /// results.
     fn scheduled(
         &self,
         _kernel: OpId,
         _m: &mut Module,
         _metadata: &mut Metadata,
         _buffers: &HashMap<ValueId, ValueId>,
-        _output: ValueId,
+        _outputs: &[ValueId],
     ) -> Result<()> {
         fail("a schedule of its own")
     }

@@ -39,8 +39,11 @@ impl Lowering for Array<'_> {
         m: &mut Module,
         metadata: &mut Metadata,
         buffers: &HashMap<ValueId, ValueId>,
-        output: ValueId,
+        outputs: &[ValueId],
     ) -> Result<()> {
+        let &[output] = outputs else {
+            return fail("an attention with several results");
+        };
         let Some(Kernel::Attention(plan)) = self.kernels.get(&kernel) else {
             return fail("a schedule of another backend");
         };

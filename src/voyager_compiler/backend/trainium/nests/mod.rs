@@ -389,8 +389,9 @@ impl Lowering for Core<'_> {
         starts: Vec<Arg>,
         how: Vec<(&str, Arg)>,
     ) -> Result<()> {
-        match self.rows.as_ref().filter(|rows| rows.output == into) {
-            Some(rows) => rows.scatter(m, from, starts, how),
+        let rows = self.rows.as_ref();
+        match rows.and_then(|rows| Some((rows, rows.whole(into)?))) {
+            Some((rows, whole)) => rows.scatter(m, [from, whole], starts, how),
             None => m.store(from, into, starts, how),
         }
     }
@@ -401,11 +402,14 @@ impl Lowering for Core<'_> {
         m: &mut Module,
         metadata: &mut Metadata,
         buffers: &HashMap<ValueId, ValueId>,
-        output: ValueId,
+        outputs: &[ValueId],
     ) -> Result<()> {
         if let Some(blocks) = self.blocks.get(&kernel) {
-            return blocks.write(m, metadata, buffers, output);
+            return blocks.write(m, metadata, buffers, outputs);
         }
+        let &[output] = outputs else {
+            return fail("an attention with several results");
+        };
         self.attentions[&kernel].write(m, metadata, buffers, output)
     }
 
