@@ -49,3 +49,24 @@ becomes a plain copy.
   run of each block.
 - **Nothing is computed twice.** A table that others read too takes the order
   with all its readers; it is made anew only if nothing else reads it.
+
+## One quantize for the cuts of a value (`quant_folding.py`)
+
+A quantize moves up to the op that makes its input, but not over a cut of a
+value that others read: it would quantize their parts too. The exception: if all
+readers of the value are cuts that together keep each element once, and each is
+read by a like quantize, the value is quantized once where it is made, and on
+each piece of a cat on the way there, and the cuts read the result. A per-tensor
+scale is a tensor with one number for each row, as a unit spreads a value over
+the last dim only, so the quantize stays below a view above which a row would
+have several. Trailing dims over which the scale does not change count as one
+long row: 16 heads of 72 with one scale are a row of 1,152, which is whole
+vectors where 72 is not. The scale is stored in the value's dtype, in which the
+unit reads it.
+
+A block-scaled quantize (`quantize_mx`) is joined the same way if the blocks of
+all cuts lie along the same axes of the value, so that none crosses a cut: one
+op then gives the same codes and scales. The cuts read its codes, and its scales
+reach each reader through a copy of the cuts, relayouts and cats in between. It
+stays below a relayout that splits a block, and below a cat with a block across
+a seam.

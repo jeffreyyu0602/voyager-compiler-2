@@ -1437,13 +1437,17 @@ def _same_quantize(model: GraphModule, a: Node, b: Node) -> bool:
     """Whether quantizes ``a`` and ``b`` give one result from one input: the
     same op and stored dtype, and every other argument of the same value (a
     constant scale, zero point or table compared by its contents)."""
+    return a.args[0] is b.args[0] and _same_arguments(model, a, b, 1)
+
+
+def _same_arguments(model: GraphModule, a: Node, b: Node, first: int) -> bool:
+    """Whether quantizes ``a`` and ``b`` are the same op with the same stored
+    dtype and the same arguments from position ``first`` on."""
     if a.target is not b.target or a.meta.get("dtype") != b.meta.get("dtype"):
         return False
-    if a.args[0] is not b.args[0] or len(a.args) != len(b.args):
+    if len(a.args) != len(b.args) or a.kwargs.keys() != b.kwargs.keys():
         return False
-    if a.kwargs.keys() != b.kwargs.keys():
-        return False
-    pairs = [*zip(a.args[1:], b.args[1:])]
+    pairs = [*zip(a.args[first:], b.args[first:])]
     pairs += [(a.kwargs[key], b.kwargs[key]) for key in a.kwargs]
     for x, y in pairs:
         if x is y:
@@ -2945,6 +2949,232 @@ def _fuse_pair(model: GraphModule, q: Node, folds: dict) -> bool:
     return True
 
 
+def _quantize_of_part(cut: Node) -> Optional[Node]:
+    """The per-tensor or block-scaled quantize that alone reads ``cut``,
+    through relayouts with one reader each; None if anything else reads a
+    part of it."""
+    node = cut
+    while len(node.users) == 1:
+        (reader,) = node.users
+        is_quantize = reader.target in (_QUANTIZE, _QUANTIZE_MX)
+        if is_quantize and reader.args[0] is node:
+            return reader
+        if not _is_relayout(reader):
+            return None
+        node = reader
+    return None
+
+
+def _scales_of_cuts(model: GraphModule, node: Node):
+    """The scale of each element of the value that quantize ``node``'s cut
+    reads, and the quantizes that it stands for.
+
+    All readers of that value have to be cuts that together keep each element
+    once, each read by a quantize like ``node``: a per-tensor one with a
+    constant number as its scale, or a block-scaled one, which computes its
+    scales (zero here), whose blocks lie along the same axes of the value
+    for all, so that none crosses a cut.  None otherwise.
+
+    Returns:
+        ``(value, scales, quantizes, axes_at)``, the last the block axes
+        behind the value and behind each op between it and a quantize.
+    """
+    blocked = node.target is _QUANTIZE_MX
+    axes, block_size = (node.args[2], node.args[3]) if blocked else ((), None)
+    cut, _, _ = _moves_above(node.args[0], axes, block_size)
+    if cut.target not in _CUTS:
+        return None
+    value = cut.args[0]
+    shape = _shape_of(value)
+    positions = torch.arange(math.prod(shape)).reshape(shape)
+    # In the value's dtype, in which a unit reads a scale: the graph then
+    # divides by the number that the hardware divides by.
+    scales = torch.zeros(shape, dtype=_value_of(value).dtype).flatten()
+    count, quantizes = torch.zeros(scales.shape), []
+    axes_at = {} if blocked else {value: ()}
+    first = 1 if blocked else 2
+    for reader in value.users:
+        quantize = reader.target in _CUTS and _quantize_of_part(reader)
+        if not quantize or not _same_arguments(model, quantize, node, first):
+            return None
+        kept = reader.target(positions, *reader.args[1:]).flatten()
+        count[kept] += 1
+        quantizes.append(quantize)
+        if blocked:
+            above, at = quantize.args[0], axes
+            while at is not None and above is not value:
+                axes_at[above] = at
+                at = _map_block_axes(above, at, block_size)
+                above = above.args[0]
+            parts = all(u.target is operator.getitem for u in quantize.users)
+            if at is None or axes_at.setdefault(value, at) != at or not parts:
+                return None
+            continue
+        scale = quantize.args[1]
+        if scale.op != "get_attr" or _value_of(scale).numel() != 1:
+            return None
+        scales[kept] = constant_value(model, scale).to(scales)
+    if (count != 1).any():
+        return None
+    return value, scales.reshape(shape), quantizes, axes_at
+
+
+def _places_at_producers(
+    value: Node, scales, places, axes_at, block_size, reader=None, crossed=()
+) -> bool:
+    """Find where the quantize of ``value``, whose elements have ``scales``,
+    stands: above the relayouts that keep each element once, and on each
+    piece of a cat on the way.  One with blocks of ``block_size`` (None for
+    a per-tensor one) stays below a relayout or a cat that splits a block;
+    ``axes_at`` has the block axes behind ``value`` and takes those behind
+    each op above it.  ``reader`` and ``crossed`` are the cat that reads
+    ``value`` as a piece and the ops crossed down to it; without a reader
+    ``value`` is the one that the cuts read, all of which are rewired.
+
+    Appends ``(producer, reader, scales, crossed)`` to ``places`` for each
+    one: the op that reads the producer, and the ops crossed.  False if a
+    row of the value itself has several scales, which no unit reads; it
+    stays below a relayout above which a row would have several.
+    """
+    src, crossed = value, list(crossed)
+    while reader is None or len(src.users) == 1:
+        if src.target in _FORK_OPS:
+            pieces, dim = src.args[0], get_arg_value(src, 1, "dim", 0)
+            sizes = [_shape_of(p)[dim] for p in pieces]
+            # No block may lie across a seam of the cat.
+            on_block_axis = dim % scales.ndim - scales.ndim in axes_at[src]
+            if on_block_axis and any(size % block_size for size in sizes):
+                break
+            axes_at.update(dict.fromkeys(pieces, axes_at[src]))
+            below = places, axes_at, block_size, src, [*crossed, src]
+            parts = zip(pieces, scales.split(sizes, dim))
+            return all(_places_at_producers(*part, *below) for part in parts)
+        axes_above = _map_block_axes(src, axes_at[src], block_size)
+        if axes_above is None or not _covers_its_part(src):
+            break
+        above = _shape_of(src.args[0])
+        positions = torch.arange(math.prod(above)).reshape(above)
+        kept = src.target(positions, *src.args[1:], **src.kwargs).flatten()
+        if (
+            kept.numel() != positions.numel()
+            or kept.unique().numel() != kept.numel()
+        ):
+            break
+        moved = torch.empty_like(scales.flatten())
+        moved[kept] = scales.flatten()
+        moved = moved.reshape(above)
+        if (moved != moved[..., :1]).any():
+            break
+        scales, reader = moved, src
+        crossed.append(src)
+        src = src.args[0]
+        axes_at[src] = axes_above
+    if (scales != scales[..., :1]).any():
+        return False
+    places.append((src, reader, scales[..., :1].contiguous(), crossed))
+    return True
+
+
+def _join_quantizes_of_cuts(model: GraphModule, node: Node) -> List[Node]:
+    """One quantize of a whole value in place of the quantizes of its cuts.
+
+    ``node`` is a quantize behind a cut of a value whose readers are all such
+    cuts (``_scales_of_cuts``).  The value is quantized where it is made
+    (``_places_at_producers``) and the cuts read the result: a per-tensor
+    quantize with a scale for each row, or a number if all are equal; a
+    block-scaled one by one op, whose scales reach each reader through a
+    copy of the ops between the two.
+
+    Returns:
+        The quantizes that it put in their place, empty if it joined none.
+    """
+    found = _scales_of_cuts(model, node)
+    if found is None:
+        return []
+    value, scales, quantizes, axes_at = found
+    blocked = node.target is _QUANTIZE_MX
+    block_size = node.args[3] if blocked else None
+    places, graph = [], model.graph
+    if not _places_at_producers(value, scales, places, axes_at, block_size):
+        return []
+    readers, moved, copies = list(value.users), [], []
+    scale = node.args[1]
+    # What the cuts read, and the block scales that go with each value.
+    codes, block_scales = node, {}
+    dtypes = {u.args[1]: u.meta.get("dtype") for u in node.users}
+    for src, reader, rows, crossed in places:
+        # The dims behind which the scale does not change are one long row:
+        # heads of 72 with one scale are a row of 16 * 72.
+        first = rows.dim() - 1
+        while first > 0 and (rows == rows.narrow(first - 1, 0, 1)).all():
+            rows = rows.narrow(first - 1, 0, 1)
+            first -= 1
+        rows = rows.flatten(first) if first > 0 else rows.flatten()[0]
+        if not blocked:
+            with graph.inserting_before(node):
+                stored = _stored(model, f"{scale.target}_rows", rows, None)
+            stored.meta["dtype"] = scale.meta.get("dtype")
+            # The copy is made with the scales as they lie at the producer.
+            node.args = (node.args[0], stored, *node.args[2:])
+        shape, quantized = list(_shape_of(src)), src
+        is_regrouped = 0 < first < len(shape) - 1
+        if is_regrouped:
+            with graph.inserting_after(src):
+                quantized = graph.call_function(
+                    _RESHAPE, (src, [*shape[:first], math.prod(shape[first:])])
+                )
+            propagate_shape(quantized, model)
+        new = _copy_quantize_after(model, node, quantized, axes_at[src])
+        copies.append(new)
+        if blocked:
+            with graph.inserting_after(new):
+                codes = graph.call_function(operator.getitem, (new, 1))
+                piece = graph.call_function(operator.getitem, (new, 0))
+            new = _typed(model, codes, dtypes.get(1))
+            block_scales[new] = _typed(model, piece, dtypes.get(0))
+        if is_regrouped:
+            with graph.inserting_after(new):
+                new = graph.call_function(_RESHAPE, (new, shape))
+            moved.append(new)
+        for own in [reader] if reader is not None else readers:
+            own.replace_input_with(src, new)
+        moved.extend(crossed)
+    for quantize in quantizes:
+        above = quantize.args[0]
+        while above not in readers:
+            moved.append(above)
+            above = above.args[0]
+        moved.append(above)
+    for relayout in sorted(dict.fromkeys(moved)):
+        propagate_shape(relayout, model)
+        if not blocked:
+            continue
+        # One scale a block: each op is copied in that size onto the scales.
+        size = _shape_of(relayout)
+        with graph.inserting_before(relayout):
+            if relayout.target in _FORK_OPS:
+                twin = graph.node_copy(relayout, lambda p: block_scales[p])
+            else:
+                twin = _replay_relayout(
+                    graph,
+                    relayout,
+                    block_scales[relayout.args[0]],
+                    {a: -(-size[a] // block_size) for a in axes_at[relayout]},
+                )
+        block_scales[relayout] = _typed(model, twin, dtypes.get(0))
+    _annotate(moved, codes)
+    for quantize in quantizes:
+        behind = quantize.args[0]
+        for part in list(quantize.users) if blocked else ():
+            part.replace_all_uses_with(
+                block_scales[behind] if part.args[1] == 0 else behind
+            )
+            graph.erase_node(part)
+        quantize.replace_all_uses_with(behind)
+        graph.erase_node(quantize)
+    return copies
+
+
 def fuse_quantize_dequantize_with_producer(model: GraphModule):
     """Put each quantize where it costs least in the graph.
 
@@ -3006,7 +3236,7 @@ def fuse_quantize_dequantize_with_producer(model: GraphModule):
             continue
 
         if node.target in _OUTPUT_NAMES:
-            quantizes = [
+            quantizes = _join_quantizes_of_cuts(model, node) or [
                 _move_mx_quantize_to_producer(model, node, folds) or node
             ]
         elif (
@@ -3018,7 +3248,11 @@ def fuse_quantize_dequantize_with_producer(model: GraphModule):
             # per-tensor is moved.
             quantizes = [node]
         else:
-            quantizes = _move_quantize_to_producers(model, node) or [node]
+            quantizes = (
+                _join_quantizes_of_cuts(model, node)
+                or _move_quantize_to_producers(model, node)
+                or [node]
+            )
         for quantize in quantizes:
             if quantize.target in (_QUANTIZE_MX, _QUANTIZE):
                 if not _fold_quantize_into_split_cache(model, quantize, folds):

@@ -112,6 +112,56 @@ def test_a_quantize_with_a_scale_for_each_element_stays_behind_a_view(tmp_path):
     compile_model(f, inputs, tmp_path, "MXINT8")
 
 
+def chunks_into_linears(read_whole):
+    """Four chunks of a linear's result, each into a linear of its own; with
+    ``read_whole`` the result is also read as it is."""
+
+    def body(linears, x):
+        y = linears[0](x).reshape(1, 4, 64, 128)
+        parts = [linears[1 + i](y[:, i]) for i in range(4)]
+        joined = torch.stack(parts, 1)
+        return (joined, y * 2.0) if read_whole else joined
+
+    return Linears(body, [(128, 128)] + [(128, 64)] * 4)
+
+
+def test_the_chunks_of_a_value_are_quantized_at_once(tmp_path):
+    """Each chunk has a quantize of its own, with its own scale. They become
+    one quantize in the kernel that makes the value, with a scale for each
+    row, and the chunks are cut behind it."""
+    model = chunks_into_linears(False)
+    # Each chunk has a range of its own.
+    x = bf16(1, 256, 128) * torch.tensor([1, 2, 4, 8]).repeat_interleave(64)[
+        None, :, None
+    ].to(BF16)
+    run = compile_model(model, (x,), tmp_path, "FP8")
+    first = run.kernels[0]["ops"]
+    assert [op.startswith("quantize") for op in first].count(True) == 2
+    assert len(run.lines("quantized_ops.quantize")) == 2
+    # One scale for each row of the linear's result.
+    assert "memref<1x256x1xbf16, dram>" in run.nest
+
+
+def test_the_chunks_of_a_value_are_block_scaled_at_once(tmp_path):
+    """Each chunk has a block-scaled quantize of its own, and no block lies
+    across a cut. They become one quantize in the kernel that makes the value;
+    the chunks of its codes and of its scales are cut behind it."""
+    inputs = (bf16(1, 256, 128),)
+    run = compile_model(chunks_into_linears(False), inputs, tmp_path, "MXFP4")
+    first = run.kernels[0]["ops"]
+    assert [op.startswith("quantize") for op in first].count(True) == 2
+    assert len(run.lines("quantized_ops.quantize_mx")) == 2
+
+
+def test_a_value_that_is_read_whole_keeps_the_quantizes_of_its_chunks(tmp_path):
+    """Another reader takes the value as it is, so one quantize of it would
+    also be what that reader gets: each chunk keeps its own."""
+    run = compile_model(
+        chunks_into_linears(True), (bf16(1, 256, 128),), tmp_path, "FP8"
+    )
+    assert len(run.lines("quantized_ops.quantize")) == 5
+
+
 # Pads
 
 
