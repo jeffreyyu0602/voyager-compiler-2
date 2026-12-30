@@ -188,6 +188,7 @@ The driver's first argument picks the model:
 | `clm` | A causal LM (default Llama-3.1-8B), the stage `--stage` names: `prefill`, `decode` or `training` |
 | `kernels` | A prior-work benchmark kernel (`--kernel`), compiled unquantized |
 | a model under `scripts/models/configs` (`whisper-large-v3`, `smolvla`, `qwen3.5-9b`, …) | Built from its committed config with random weights (`--random_weights`) and cut to a few layers of each kind; `test/models/voyager.py` compiles each in BF16, FP8 and MXINT8 (and the `nanowhale-100m` and `nemotron-3-nano-4b` training steps in BF16, FP8 and MXFP4), and its `--list` names them all |
+| `cosmos3-nano`, `flux-3-action`, `praxis-1`, `dreamzero` | World action models, built and compiled as the models above, for smaller pictures than those of their policies (`flux-3-action` has no smaller one); `--full_size` takes the policies' own. `dreamzero` needs the extra of that name, installed with `--no-deps` |
 | `sam3` | transformers' default `Sam3Config`, with random weights (`--random_weights`) and cut to a few layers of each kind; it has no committed config, and the CI compiles it as the models above |
 
 `--model_name_or_path` loads a different checkpoint; with `--random_weights`
@@ -561,6 +562,16 @@ entry's findings) under `<output_dir>/<time>/`:
 python test/models/voyager.py ci_runs                              # numerics
 python test/models/voyager.py ci_runs --only resnet18              # a subset
 python test/models/voyager.py ci_runs --check baseline --decisions <dir>
+```
+
+A run starts with the entries that take longest. Those that take half an hour
+or more are run by hand, before a release: a run prints their names and leaves
+them out unless `--only` names them.
+
+```bash
+python test/models/voyager.py ci_runs --only praxis-1/FP8 --only praxis-1/MXINT8
+python test/models/trainium.py ci_runs --trn_env <script> --only praxis-1 \
+    --only flux-3-action/FP8
 ```
 
 It exits non-zero when an entry does not compile or fails its numerics

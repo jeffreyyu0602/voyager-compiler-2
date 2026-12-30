@@ -129,8 +129,11 @@ NETWORKS = (
     "alpamayo",
     "bert",
     "convnextv2-large",
+    "cosmos3-nano",
     "deepseek-r1",
     "diffusiongemma-26b-a4b",
+    "dreamzero",
+    "flux-3-action",
     "flux-3-klein",
     "gemma-4-e4b",
     "glm-5",
@@ -149,6 +152,7 @@ NETWORKS = (
     "openvla-7b",
     "pi0",
     "pi0.5",
+    "praxis-1",
     "qwen3.5-9b",
     "resnet18",
     "resnet50",
@@ -169,6 +173,9 @@ COMMANDS = [
     for command in _BF16_COMMANDS
     for scheme in (BF16, FP8)
 ]
+# The entries that are run by hand (``voyager.selected``): the simulator takes
+# an hour or more for each.
+_BY_HAND = ("praxis-1/", "flux-3-action/FP8/")
 
 # The NKI CPU simulator check, which runs in the Neuron SDK env and cannot
 # import the compiler; its modes, and the findings each grades: every
@@ -547,7 +554,7 @@ def run(args, out, commands):
     try:
         futures = {
             pool.submit(check_entry, command, run_dir, args): _label(command)
-            for command in commands
+            for command in voyager_ci.longest_first(commands)
         }
         for done, future in enumerate(as_completed(futures), 1):
             label = futures[future]
@@ -645,13 +652,7 @@ def main():
     )
     args = parser.parse_args()
 
-    commands = COMMANDS
-    if args.only:
-        commands = [
-            c
-            for c in COMMANDS
-            if any(voyager_ci.matches(_label(c), p) for p in args.only)
-        ]
+    commands = voyager_ci.selected(COMMANDS, args.only, _BY_HAND, _label)
     if args.list:
         for command in commands:
             _, _, argv = _build(command, Path(voyager_ci.RUN_DIR))

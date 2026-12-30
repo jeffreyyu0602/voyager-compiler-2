@@ -544,6 +544,37 @@ def test_a_constant_that_two_stages_pad_is_stored_once(tmp_path):
     assert made["long"].lines("aten.scaled_dot_product_attention")
 
 
+class AddsTable(torch.nn.Module):
+    """Adds a table of the numbers up to 63, ``step`` apart."""
+
+    def __init__(self, step):
+        super().__init__()
+        self.step = step
+
+    def forward(self, x):
+        return F.silu(x) + (torch.arange(64) * self.step).to(x.dtype)
+
+
+def test_a_shared_constant_has_one_name(tmp_path):
+    """The second and the third stage hold one table, by a name that the first
+    one has given to its own."""
+    x = bf16(4, 64)
+    stages = {
+        name: Stage(AddsTable(step), (x,))
+        for name, step in {"first": 1, "second": 2, "third": 2}.items()
+    }
+    own = Program(torch.nn.Module(), None, stages, config=accelerator("BF16"))
+    with torch.no_grad():
+        own.convert()
+        transform_and_compare(own, keep_fp32=False)
+    compile_program(own, {stage: tmp_path / stage for stage in stages})
+    first, second, third = (
+        [name for name, _ in own.graphs[stage].named_buffers()]
+        for stage in stages
+    )
+    assert first != second == third
+
+
 def test_a_weights_block_scales_are_stored_by_block(tmp_path):
     """``[blocks, features]``, once for prefill and decode. The tile of a decode
     has few blocks of many features, and loads long runs of them."""

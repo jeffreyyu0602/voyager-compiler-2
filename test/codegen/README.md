@@ -95,6 +95,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `layers_that_share_a_cache_read_what_is_stored` | rule | one of two equal quantizes is folded into the cache, and all that read either read the codes |
 | `a_cache_with_two_names_is_warned_of` | edge case | what the prompt writes under another name is lost, and is said to be |
 | `a_constant_that_two_stages_pad_is_stored_once` | edge case | two programs pad one constant for kernels of different units: it is stored without either pad |
+| `a_shared_constant_has_one_name` | edge case | two programs share a constant by a name that an earlier one has given to another: both take the same new one |
 | `a_weights_block_scales_are_stored_by_block` | rule | prefill and decode read one copy of the scales, a decode in long runs |
 | `sines_of_a_float32_angle_meet_16_bit_values` | rule | a rotary's angles stay in float32 |
 | `the_array_multiplies_two_results_of_it` | rule | with float32 sums: a GEMM reads its operands in the dtype that the model wrote it in |

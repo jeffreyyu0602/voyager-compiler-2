@@ -1,8 +1,8 @@
 """The model families ``compile_model.py`` compiles, by model name.
 
 The family modules are in one folder per kind of model (``clm``, ``mlm``,
-``vision``, ``diffusion``, ``speech``, ``vla``); ``built.py`` is what the
-families built from committed configs share.  Each family module defines
+``vision``, ``diffusion``, ``speech``, ``vla``, ``wam``); ``built.py`` is what
+the families built from committed configs share.  Each family module defines
 ``FAMILY``, a ``voyager_compiler.driver.Family``.  A module is imported only
 when its model is named, since families carry optional dependencies
 (diffusers, lerobot, mamba-ssm, alpamayo2-edge) the others do not need.
@@ -63,6 +63,11 @@ FAMILIES = {
     "molmoact2": "vla.molmoact2",
     "openvla-7b": "vla.openvla",
     "alpamayo": "vla.alpamayo",
+    # World action models.
+    "cosmos3-nano": "wam.cosmos3",
+    "flux-3-action": "wam.flux3_action",
+    "praxis-1": "wam.praxis1",
+    "dreamzero": "wam.dreamzero",
     # The kernels of earlier papers' benchmarks.
     "kernels": "kernels",
 }
@@ -73,6 +78,8 @@ def family_class(name):
 
     Raises:
         ValueError: No family compiles ``name``.
+        ImportError: A package that the family needs is missing or has another
+            version than ``pyproject.toml`` pins.
     """
     if name in FAMILIES:
         module = FAMILIES[name]
@@ -80,4 +87,12 @@ def family_class(name):
         module = "vision.torchvision_models"
     else:
         raise ValueError(f"Model {name} not supported")
-    return importlib.import_module(f"{__name__}.{module}").FAMILY
+    try:
+        return importlib.import_module(f"{__name__}.{module}").FAMILY
+    except ImportError as error:
+        raise ImportError(
+            f"{name} needs {error.name}, which is missing or of another "
+            "version. `pip install -e .` installs what pyproject.toml pins; "
+            "its extras (mamba, alpamayo, dreamzero) have the code of single "
+            "models."
+        ) from error

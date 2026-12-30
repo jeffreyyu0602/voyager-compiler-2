@@ -174,6 +174,14 @@ def make_parser():
         ),
     )
     parser.add_argument(
+        "--full_size",
+        action="store_true",
+        help=(
+            "Compile a world action model for the pictures of its policy, not "
+            "for the smaller ones with which its check takes minutes."
+        ),
+    )
+    parser.add_argument(
         "--use_maxpool_2x2",
         action="store_true",
         help="Whether to use 2x2 maxpool for resnet18 and resnet50.",

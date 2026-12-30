@@ -274,6 +274,30 @@ def _label(command):
     return f"{network}/{command.scheme}/{unroll}"
 
 
+# The entries that are run by hand, before a release, as each takes half an
+# hour or more: a run makes them only if ``--only`` names them.
+_BY_HAND = ("praxis-1/FP8/", "praxis-1/MXINT8/")
+# The models whose entries take longest, the first of them half an hour.
+_LONGEST = ("praxis-1", "dreamzero", "flux-3-action")
+
+
+def selected(commands, only, by_hand, label=_label):
+    """The commands of a run: those whose label a pattern of ``only`` selects
+    (``matches``), or without one all but those that are run by hand, whose
+    labels start with one of ``by_hand``.  These are printed."""
+    if only:
+        return [c for c in commands if any(matches(label(c), p) for p in only)]
+    left_out = [label(c) for c in commands if label(c).startswith(by_hand)]
+    print(f"# run by hand, with --only: {', '.join(left_out)}", flush=True)
+    return [c for c in commands if label(c) not in left_out]
+
+
+def longest_first(commands):
+    """The order to start them in: a long one that came last would run alone."""
+    places = {model: place for place, model in enumerate(_LONGEST)}
+    return sorted(commands, key=lambda c: places.get(c.model, len(places)))
+
+
 # A Llama inference command compiled again with its attention exported as
 # one ``scaled_dot_product_attention``: the flash-attention kernel in place
 # of the eager QKᵀ, softmax and PV kernels.
@@ -363,7 +387,7 @@ _DEFAULT_VECTOR_DTYPE = "bfloat16"
 # least two of them.
 _PROBE_SCHEME_EXTRA = {"FP8": " " + _CALIBRATE}
 # The end-to-end models that act or segment by images and a prompt: robot and
-# driving policies, and SAM 3.
+# driving policies, world action models, and SAM 3.
 _VISION_LANGUAGE_MODELS = (
     "smolvla",
     "pi0",
@@ -372,6 +396,10 @@ _VISION_LANGUAGE_MODELS = (
     "molmoact2",
     "openvla-7b",
     "alpamayo",
+    "cosmos3-nano",
+    "flux-3-action",
+    "praxis-1",
+    "dreamzero",
     "sam3",
 )
 # What each of them adds, by scheme.  The stem as an im2col GEMM: smolvla's
@@ -1260,7 +1288,7 @@ def run(args, out, commands):
     try:
         futures = {
             pool.submit(check_entry, command, run_dir, args): _label(command)
-            for command in commands
+            for command in longest_first(commands)
         }
         for done, future in enumerate(as_completed(futures), 1):
             label = futures[future]
@@ -1357,11 +1385,7 @@ def main():
     )
     args = parser.parse_args()
 
-    commands = COMMANDS
-    if args.only:
-        commands = [
-            c for c in COMMANDS if any(matches(_label(c), p) for p in args.only)
-        ]
+    commands = selected(COMMANDS, args.only, _BY_HAND)
 
     if args.list:
         for command in commands:

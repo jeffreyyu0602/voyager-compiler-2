@@ -38,9 +38,10 @@ dependencies = [
     "huggingface-hub==1.33.0",
     "jiwer",
     # Model families: SmolVLA (scripts/models), pi0, pi0.5, MolmoAct2 and
-    # GR00T (scripts/models/vla); its policies import PyAV.  GR00T takes its
-    # extra's dependencies by name: the extra pins diffusers below 0.40.
-    "lerobot[smolvla,pi,molmoact2,av-dep,dataset,timm-dep,peft-dep]==0.7.0",
+    # GR00T (scripts/models/vla), Cosmos 3, FLUX 3 Action and Praxis-1
+    # (scripts/models/wam); its policies import PyAV.  GR00T and Cosmos 3 take
+    # their extras' dependencies by name: the extras pin diffusers below 0.40.
+    "lerobot[smolvla,pi,molmoact2,flux3,praxis,av-dep,dataset,timm-dep,peft-dep]==0.7.1",
     "librosa",
     "matplotlib",
     "peft==0.18.1",
@@ -69,6 +70,12 @@ alpamayo = [
     "alpamayo2-edge @ git+https://github.com/NVlabs/alpamayo2-edge@02f55a7aeabc1a2b9f7a80445c08e40bddc89f5e",
     "colorlog==6.12.0",
     "hydra-core==1.3.8",
+]
+
+# DreamZero's own model code (scripts/models/wam).  Its package pins torch 2.8
+# and transformers 4.51 for its training: install dreamzero with --no-deps.
+dreamzero = [
+    "dreamzero @ git+https://github.com/dreamzero0/dreamzero@ab790c198fbce33503358efbbd4187ce9a89adf3",
 ]
 
 [[tool.setuptools-rust.ext-modules]]

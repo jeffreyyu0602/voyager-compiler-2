@@ -313,24 +313,17 @@ def _name_reads(reads: Dict[GraphModule, Node], name: str, avoid=()):
     return name
 
 
-def _rename(module: GraphModule, node: Node, name: str, avoid) -> Node:
-    """``get_attr`` ``node`` of ``module`` under the first name from ``name``
-    on that is not in ``avoid`` (``_name_reads``).  A constant's attribute is
-    renamed with it: fusion knows a weight that an earlier program stores by
-    its attribute.
-
-    Returns:
-        The node that now reads the tensor.
-    """
-    is_state = node.target in state_buffers(module)
-    reads = {module: node}
+def _rename(reads: Dict[GraphModule, Node], name: str, avoid) -> None:
+    """Give the ``get_attr`` of one tensor in each graph module of ``reads``,
+    in place, the first name from ``name`` on that is not in ``avoid``
+    (``_name_reads``).  A constant's attribute is renamed with it: fusion
+    knows a weight that an earlier program stores by its attribute."""
     _name_reads(reads, name, avoid)
-    read = reads[module]
-    if not is_state:
+    for module, read in reads.items():
         old = read.target
-        read.target = _register(module, read.name, fetch_attr(module, old))
-        _drop_unread(module, old)
-    return read
+        if old not in state_buffers(module):
+            read.target = _register(module, read.name, fetch_attr(module, old))
+            _drop_unread(module, old)
 
 
 def _named_exactly(module: GraphModule, node: Node, name: str) -> Node:
@@ -610,7 +603,8 @@ def _name_one_tensor_each(
     decode's caches) read one tensor and keep its name, while a different
     state under a name an earlier program took is named
     ``<program>_<name>``, as ``Program.state`` names it
-    ``<stage>.<target>``."""
+    ``<stage>.<target>``.  Every program that holds the tensor under that
+    name takes the new one."""
     for program, graph in programs.items():
         own = {}
         for module in _graph_modules(graph):
@@ -626,7 +620,17 @@ def _name_one_tensor_each(
                     taken = {n.name for n in module.graph.nodes}
                     avoid = {node.name} | set(named) | set(own) | taken
                     name = f"{program}_{node.name}" if state else node.name
-                    node = _rename(module, node, name, avoid)
+                    reads = {
+                        m: n
+                        for later in programs.values()
+                        for m in _graph_modules(later)
+                        for n in m.graph.find_nodes(op="get_attr")
+                        if n.name == node.name
+                        and _buffer_key(m, n, keys, state_buffers(m)) == key
+                    }
+                    reads[module] = node
+                    _rename(reads, name, avoid)
+                    node = reads[module]
                 own.setdefault(node.name, key)
         for name, key in own.items():
             named.setdefault(name, key)
@@ -746,7 +750,9 @@ class StoredWeights:
                         name = f"{program}_{name}"
                     taken = {n.name for n in module.graph.nodes}
                     avoid = {node.name} | set(self.named) | taken
-                    node = _rename(module, node, name, avoid)
+                    reads = {module: node}
+                    _rename(reads, name, avoid)
+                    node = reads[module]
                 self.named.setdefault(node.name, key)
             module.graph.lint()
             module.recompile()

@@ -1,4 +1,16 @@
 {
+ "cosmos3-nano/FP8/64x64": {
+  "cause": "rounding",
+  "in_64_bits": 0.0,
+  "date": "2026-12-30",
+  "commit": "a50525c",
+  "scores": {
+   "denoise output 5": 0.266,
+   "denoise state state.actions.previous": 0.266,
+   "transformed denoise output 5": 0.278,
+   "transformed denoise state state.actions.previous": 0.278
+  }
+ },
  "deepseek-r1/FP8/64x64": {
   "cause": "rounding",
   "in_64_bits": 0.0,
@@ -67,6 +79,24 @@
    "transformed encode output 3": 0.287,
    "transformed encode state state.key_cache_1": 0.288,
    "transformed encode state state.value_cache_1": 0.288
+  }
+ },
+ "dreamzero/FP8/64x64": {
+  "cause": "rounding",
+  "in_64_bits": 0.0,
+  "date": "2026-12-30",
+  "commit": "a50525c",
+  "scores": {
+   "denoise output 0": 0.312,
+   "denoise output 3": 0.297,
+   "denoise state state.video.previous": 0.297,
+   "denoise state state.video_velocity": 0.312,
+   "reuse output 0": 0.297,
+   "reuse output 1": 0.297,
+   "reuse state state.video.older": 0.297,
+   "reuse state state.video.previous": 0.297,
+   "transformed denoise output 0": 0.204,
+   "transformed denoise state state.video_velocity": 0.204
   }
  },
  "flux-3-klein/BF16/64x64": {
@@ -1703,6 +1733,18 @@
    "update output 97": 0.384,
    "update output 98": 0.408,
    "update output 99": 0.272
+  }
+ },
+ "praxis-1/BF16/64x64": {
+  "cause": "rounding",
+  "in_64_bits": 5.4e-14,
+  "date": "2026-12-30",
+  "commit": "a50525c",
+  "scores": {
+   "denoise output 0": 0.347,
+   "denoise state state.video": 0.347,
+   "transformed denoise output 0": 0.242,
+   "transformed denoise state state.video": 0.242
   }
  },
  "qwen3.5-9b/BF16/64x64": {
