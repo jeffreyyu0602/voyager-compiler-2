@@ -133,6 +133,10 @@ class Backend:
             DRAM.
         whole_ops: The ops of ``export_utils.OPTIONAL_OPS`` that the target
             wants whole; ``transform()`` splits the others into core ATen.
+        has_attention_backward: Whether the target has a kernel for the
+            backward of an attention (``sdpa_backward``); if not,
+            ``transform()`` writes a training step's attention and its
+            backward as GEMMs and a softmax.
         cpu_holds_scalars: Whether the control CPU keeps a one-element
             result it computes, and only ops read, in a local variable of
             its program, which the IR names as a scalar; False for a
@@ -190,6 +194,7 @@ class Backend:
     unit_of: Callable[[Node], OpUnit]
     compile: Callable[..., object]
     whole_ops: FrozenSet[object] = frozenset()
+    has_attention_backward: bool = False
     cpu_holds_scalars: bool = False
     decompositions: Mapping[object, Callable] = field(default_factory=dict)
     reduction_width: Callable[[Node], int] = no_reduction_width

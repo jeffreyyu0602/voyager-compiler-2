@@ -61,10 +61,9 @@ def test_a_causal_block_of_keys_is_loaded_for_the_first_rows_that_see_it(
 ):
     """Four query heads on two key heads of 512 tokens: a later block of keys
     is loaded, with its scales, when the first rows that see it come, and not
-    again for the rows behind them. Beside a block of the mask for each step
-    that hides a key, and for no other, the kernel moves the query and the
-    result once, and the keys and values of a head once for each head that the
-    loop steps over."""
+    again for the rows behind them. Beside one block of the mask, the kernel
+    moves the query and the result once, and the keys and values of a head once
+    for each head that the loop steps over."""
     model, inputs = attention(2, 2, 512, True)
     run = compile_model(model, inputs, tmp_path, scheme, check_kernels=True)
     kernel = run.kernels[-1]
@@ -73,15 +72,9 @@ def test_a_causal_block_of_keys_is_loaded_for_the_first_rows_that_see_it(
     query, key, value = (x.shape for x in inputs)
     of_a_head = sum(stored_bytes(x, scheme) for x in (key, value)) // key[1]
     moved = stored_bytes(query, scheme) + heads * of_a_head + bf16_bytes(query)
+    # Its tile has as many rows as keys: one block of the mask serves all.
     rows, keys = kernel["tile_sizes"]["mask"][-2:]
-    hiding = [
-        (row, key)
-        for row in range(0, 512, rows)
-        for key in range(0, row + rows, keys)
-        if row < key + keys - 1
-    ]
-    hiding_steps = 4 * len(hiding)
-    masks = hiding_steps * bf16_bytes(kernel["tile_sizes"]["mask"])
-    assert hiding_steps < kernel["steps"]
+    assert rows == keys
+    masks = bf16_bytes(kernel["tile_sizes"]["mask"])
     first_maximum = bf16_bytes(kernel["tile_sizes"]["m"])
     assert round(kernel["dram_mb"] * 1e6) == moved + masks + first_maximum

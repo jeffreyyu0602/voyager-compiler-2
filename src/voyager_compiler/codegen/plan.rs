@@ -1422,10 +1422,46 @@ pub enum Part {
     ResidualProbabilities,
     ResidualContext,
     ResidualMax,
+    /// The maximum and the sum of each row as they are stored, if not as the scores are.
+    Statistics,
+    // Of the backward of an attention alone.
+    /// The query as a GEMM's weight: `[head, rows]`.
+    QuerySwapped,
+    /// The key as rows of features: `[head, keys]`.
+    KeySwapped,
+    /// The gradient of the result, and the same as a GEMM's rows.
+    Gradient,
+    GradientSwapped,
+    /// Of each row, the sum of gradient times result.
+    RowGradient,
+    /// The gradient of the probabilities.
+    ScoreGradient,
+    /// What a step adds to a gradient.
+    QueryPart,
+    KeyPart,
+    ValuePart,
+    /// The gradient of the query's block, and of a whole head of key and value.
+    QueryGradient,
+    KeyGradient,
+    ValueGradient,
+    /// Of a backward on codes: the scales of the swapped query and key, of the gradient's
+    /// codes, and the gradient itself beside them.
+    QuerySwappedScale,
+    KeySwappedScale,
+    GradientScale,
+    GradientSwappedScale,
+    PlainGradient,
+    /// What it quantizes itself: the probabilities, and the gradient of the scores along
+    /// the rows and along the keys.
+    ProbabilityCodes,
+    ErrorByRows,
+    ErrorByRowsScale,
+    ErrorByKeys,
+    ErrorByKeysScale,
 }
 
 impl Part {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 47] = [
         Self::Query,
         Self::Key,
         Self::Value,
@@ -1450,6 +1486,29 @@ impl Part {
         Self::ResidualProbabilities,
         Self::ResidualContext,
         Self::ResidualMax,
+        Self::Statistics,
+        Self::QuerySwapped,
+        Self::KeySwapped,
+        Self::Gradient,
+        Self::GradientSwapped,
+        Self::RowGradient,
+        Self::ScoreGradient,
+        Self::QueryPart,
+        Self::KeyPart,
+        Self::ValuePart,
+        Self::QueryGradient,
+        Self::KeyGradient,
+        Self::ValueGradient,
+        Self::QuerySwappedScale,
+        Self::KeySwappedScale,
+        Self::GradientScale,
+        Self::GradientSwappedScale,
+        Self::PlainGradient,
+        Self::ProbabilityCodes,
+        Self::ErrorByRows,
+        Self::ErrorByRowsScale,
+        Self::ErrorByKeys,
+        Self::ErrorByKeysScale,
     ];
 
     /// Its name in the loop nest.
@@ -1479,6 +1538,29 @@ impl Part {
             Self::ResidualProbabilities => "res_p",
             Self::ResidualContext => "res_pv",
             Self::ResidualMax => "res_m",
+            Self::Statistics => "kept",
+            Self::QuerySwapped => "q_t",
+            Self::KeySwapped => "k_t",
+            Self::Gradient => "g",
+            Self::GradientSwapped => "g_t",
+            Self::RowGradient => "d",
+            Self::ScoreGradient => "dp",
+            Self::QueryPart => "dq_part",
+            Self::KeyPart => "dk_part",
+            Self::ValuePart => "dv_part",
+            Self::QueryGradient => "dq",
+            Self::KeyGradient => "dk",
+            Self::ValueGradient => "dv",
+            Self::QuerySwappedScale => "q_t_scale",
+            Self::KeySwappedScale => "k_t_scale",
+            Self::GradientScale => "g_scale",
+            Self::GradientSwappedScale => "g_t_scale",
+            Self::PlainGradient => "g_plain",
+            Self::ProbabilityCodes => "p_codes",
+            Self::ErrorByRows => "ds_r",
+            Self::ErrorByRowsScale => "ds_r_scale",
+            Self::ErrorByKeys => "ds_k",
+            Self::ErrorByKeysScale => "ds_k_scale",
         }
     }
 }

@@ -37,6 +37,8 @@ from voyager_compiler.codegen import (
     fuse_quantize_dequantize_with_producer,
     fuse_rms_norms,
     gen_compute_graph,
+    keep_attention_backwards,
+    keep_attention_statistics,
     keep_overwritten_contents,
     lower_to_core_aten,
     move_slices_up,
@@ -159,6 +161,8 @@ def transform(
     # A null config models no hardware: no unit to judge, no width to pad.
     backend = config.backend() if config.pe_array_size is not None else None
     split = OPTIONAL_OPS - backend.whole_ops if backend else frozenset()
+    if backend is not None and backend.has_attention_backward:
+        keep_attention_backwards(model)
     lower_to_core_aten(model, split)
     drop_empty_cat_operands(model)
     restate_as_strided(model)
@@ -273,6 +277,9 @@ def finish_transform(model: GraphModule, config=None) -> None:
     rename_nodes_with_param_names(model)
     deduplicate_nodes(model)
     keep_overwritten_contents(model)
+    for module in list(model.modules()):
+        if isinstance(module, GraphModule):
+            keep_attention_statistics(module)
 
 
 def install_constants(graph: GraphModule) -> None:

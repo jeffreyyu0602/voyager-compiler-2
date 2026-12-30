@@ -64,7 +64,8 @@ graph holds it. No unit has such an op, so the CPU runs it; a warning names it.
 (`aten_classifier.py`; listed at the end). The schema is read from PyTorch.
 
 **`quantized_ops`**, what PyTorch has no op for: `linear_mx`, `matmul_mx`,
-`conv2d_mx`, `grouped_mm_mx`, `spmm_csr`, `sdpa_mx`, `quantize`, `dequantize`,
+`conv2d_mx`, `grouped_mm_mx`, `spmm_csr`, `sdpa_mx`, `sdpa_forward` and
+`sdpa_backward` (the attention of a training step), `quantize`, `dequantize`,
 `quantize_mx`, `quantize_mx_outlier`, `quantize_affine`, `vmap`; `grouped_mm`, as
 PyTorch's `_grouped_mm` takes bfloat16 alone; `gather_blocks` and `scatter_blocks`,
 rows in blocks that start where a table says. By the schemas they are registered with,

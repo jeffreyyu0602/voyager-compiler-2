@@ -14,6 +14,12 @@ import torch
 from voyager_compiler import _native
 from voyager_compiler.backend.hooks import Backend
 from voyager_compiler.codegen import scale_by_reciprocals_ahead_of_quantizes
+from voyager_compiler.codegen import (
+    keep_attention_statistics,
+    pad_matrix_op_dimensions,
+    pad_whole_rows,
+    write_out_unplanned_attentions,
+)
 from voyager_compiler.codegen.node_info import (
     divisors,
     dtype_byte_size,
@@ -35,6 +41,7 @@ from .single_ops import (
     conv_windows,
     has_conv_plan,
     may_part,
+    has_plan_alone,
     recorded_shape,
     unit_of,
 )
@@ -185,6 +192,23 @@ def _transform(model, config):
     # The vector unit multiplies by the reciprocal of one number, in its dtype.
     scale_by_reciprocals_ahead_of_quantizes(model)
     pad_small_matmuls(model, config)
+    # Asked of the attentions as the kernels get them: padded.
+    keep_attention_statistics(model)
+    has_plan = functools.partial(has_plan_alone, config=config)
+    if write_out_unplanned_attentions(model, has_plan):
+        # Their GEMMs are padded as any other.
+        hooks = backend(config)
+        pad_matrix_op_dimensions(
+            model,
+            config.pe_array_size,
+            config.vector_lanes,
+            hooks.reduction_width,
+            hooks.pads_matrix_op,
+            hooks.takes_rows,
+            hooks.may_part,
+        )
+        pad_whole_rows(model, hooks.takes_rows)
+        pad_small_matmuls(model, config)
     write_unit_ops(model, config)
     rewrite_for_vector_unit(model, config)
 
@@ -197,6 +221,7 @@ def backend(config):
         # The vector unit computes the activations; ``decompositions`` writes
         # the others as chains of its stages, which are shorter than torch's.
         whole_ops=OPTIONAL_OPS,
+        has_attention_backward=True,
         cpu_holds_scalars=True,
         decompositions=decompositions(config)
         | dict.fromkeys(

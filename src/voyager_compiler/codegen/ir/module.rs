@@ -62,8 +62,12 @@ pub enum Contents {
     /// Tiles of a mask, `[tiles, .., rows, keys]`, in which a row sees the keys
     /// up to its own. The last row of the first tile sees `more_keys` keys, and
     /// that of each other one so many more than the tile before. The elements of
-    /// the keys it sees are 0, the others `hidden`.
-    CausalMask { hidden: f64, more_keys: i64 },
+    /// the keys it sees are 0, the others `hidden`. Swapped, a tile is `[keys, rows]`.
+    CausalMask {
+        hidden: f64,
+        more_keys: i64,
+        is_swapped: bool,
+    },
 }
 
 #[derive(Clone, Debug)]

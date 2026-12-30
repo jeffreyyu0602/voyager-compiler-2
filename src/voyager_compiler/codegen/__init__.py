@@ -7,6 +7,13 @@ from voyager_compiler.codegen.transform.core_aten import (
     lower_to_core_aten,
     restate_as_strided,
 )
+from voyager_compiler.codegen.transform.attention_training import (
+    backwards_of,
+    keep_attention_backwards,
+    keep_attention_statistics,
+    quantize_attention_backwards,
+    write_out_unplanned_attentions,
+)
 from voyager_compiler.codegen.transform.buffer_writes import (
     functionalize_buffer_writes,
     keep_overwritten_contents,
@@ -25,6 +32,7 @@ from voyager_compiler.codegen.transform.dim_order import (
 from voyager_compiler.codegen.transform.padding import (
     behind_pair,
     insert_pad,
+    pad_backward,
     pad_input_node,
     quantize_ahead,
     pad_matrix_op_dimensions,
@@ -118,6 +126,11 @@ __all__ = [
     "read_expands_unexpanded",
     "tabulate_unsupported_ops",
     "functionalize_buffer_writes",
+    "backwards_of",
+    "keep_attention_backwards",
+    "keep_attention_statistics",
+    "quantize_attention_backwards",
+    "write_out_unplanned_attentions",
     "keep_overwritten_contents",
     "fuse_quantize_dequantize_with_producer",
     "main_cache_reads",
@@ -131,6 +144,7 @@ __all__ = [
     "normalize_attention_operands",
     "reshape_vector_activations",
     "insert_pad",
+    "pad_backward",
     "pad_input_node",
     "quantize_ahead",
     "pad_matrix_op_dimensions",

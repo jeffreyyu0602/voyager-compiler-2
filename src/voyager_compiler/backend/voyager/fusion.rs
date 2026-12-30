@@ -436,6 +436,11 @@ impl VoyagerProgram {
         })
     }
 
+    /// Whether an op has a plan as a kernel of its own.
+    fn has_plan_alone(&self, op: &str) -> PyResult<bool> {
+        Ok(plan_alone(&self.module, self.named(op)?, &self.prices()).is_ok())
+    }
+
     /// Whether an op that is a kernel of its own waits, in each step, for the store of
     /// the step before: its tile of the result is one row and stands in the scratchpad
     /// once. None if it has no plan so.

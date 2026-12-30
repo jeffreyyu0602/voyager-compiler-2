@@ -27,6 +27,11 @@ from voyager_compiler.codegen.node_info import (
     written_back,
     written_buffer,
 )
+from voyager_compiler.codegen.transform.attention_training import (
+    GRADIENT,
+    backwards_of,
+    result_at,
+)
 from voyager_compiler.export_utils import (
     create_getattr_from_value,
     derived_producer,
@@ -727,7 +732,9 @@ def behind_pair(node, slice_args, dropped, may_part):
 def slice_output(model, node, slice_args, dropped, sinks=True):
     """Slice ``node``'s padded output back to its traced extent for each
     reader that needs it: the slice sinks past the readers that keep every
-    element to itself (``_crossable``), nearer a pad that may cancel it.
+    element to itself (``_crossable``), nearer a pad that may cancel it.  The
+    backward of an attention reads the attention's result as its kernel gives
+    it, grown.
 
     Args:
         model: The graph module, rewritten in place.
@@ -743,7 +750,10 @@ def slice_output(model, node, slice_args, dropped, sinks=True):
     while frontier:
         node, dropped = frontier.pop()
         needs_slice = []
+        backwards = backwards_of(node)
         for user in list(node.users.keys()):
+            if user in backwards:
+                continue
             padded = _padded_inputs(node, dropped, user, slice_args)
             # A pad behind a blocked quantize stands ahead of it, where it can
             # cancel a slice that drops one known value.
@@ -837,6 +847,7 @@ def _pad_attention(
             causal mask, which takes no explicit mask beside it.
     """
     query, key, value = node.args[:3]
+    backwards = backwards_of(node)
     queries, keys = query.value.shape[-2], key.value.shape[-2]
     block = node.kwargs.get("block_size") or 1
     step = math.lcm(multiple, block, reduction_width)
@@ -888,15 +899,20 @@ def _pad_attention(
         ) - math.ceil(features / per_feature)
         rank = operand.value.dim()
         positions = [p for p in range(3) if node.args[p] is operand]
-        pad_input_node(
-            model,
-            node,
-            positions,
-            _end_padding(rank, {-2: pad, -1: feature_pad}),
-            _end_padding(rank, {-2: scale_pad, -1: wider_scale}),
-            fold_cache,
-        )
+        for reader in (node, *backwards):
+            read = [p for p in positions if reader.args[p] is operand]
+            if not read:
+                continue
+            pad_input_node(
+                model,
+                reader,
+                read,
+                _end_padding(rank, {-2: pad, -1: feature_pad}),
+                _end_padding(rank, {-2: scale_pad, -1: wider_scale}),
+                fold_cache,
+            )
     mask = get_arg_value(node, 3, "attn_mask", None)
+    unpadded_mask = mask
     lowest = torch.finfo(node.value.dtype).min
     if isinstance(mask, Node):
         rank = mask.value.dim()
@@ -921,12 +937,52 @@ def _pad_attention(
             _key_pad_mask(model, node, keys, key_pad),
         )
     propagate_shape(node)
+    sizes = {-2: (queries, keys, keys), -1: (features, features, outputs)}
+    for backward in backwards:
+        pad_backward(model, node, backward, unpadded_mask, query_pad, sizes)
     if query_pad:
         # A padded query row attends over the keys like a real one: its
         # output rows hold no one known value.
         slice_output(model, node, (node.value.dim() - 2, 0, queries), None)
     if feature_pad:
         slice_output(model, node, (node.value.dim() - 1, 0, outputs), 0)
+
+
+def pad_backward(model, attention, backward, mask, query_pad, sizes):
+    """Pad ``backward``, the ``sdpa_backward`` of ``attention``, as
+    ``_pad_attention`` padded the attention, behind the query, key and value
+    that both read: it takes the attention's mask and scale, and the gradient
+    with zeros in the padded rows and features, which add nothing to any
+    gradient it gives.  Those are sliced back; what the slices drop is 0.
+
+    Args:
+        model: The graph, rewritten in place.
+        attention: The padded attention.
+        backward: Its backward, query, key and value padded.
+        mask: The mask that the attention read ahead of its padding.
+        query_pad: The rows added to the query.
+        sizes: For the dims -2 and -1, what the gradients of the query, the
+            key and the value had there.
+    """
+    if get_arg_value(backward, 3, "attn_mask") is mask:
+        backward.update_arg(3, get_arg_value(attention, 3, "attn_mask", None))
+    if attention.kwargs.get("scale") is not None:
+        backward.update_kwarg("scale", attention.kwargs["scale"])
+    gradient = backward.args[GRADIENT]
+    grown = attention.value.shape[-1] - gradient.value.shape[-1]
+    padding = _end_padding(gradient.value.dim(), {-2: query_pad, -1: grown})
+    if query_pad or grown:
+        backward.update_arg(GRADIENT, insert_pad(model, gradient, padding, 0))
+    propagate_shape(backward)
+    for index in range(3):
+        result = result_at(backward, index)
+        if result is None:
+            continue
+        propagate_shape(result)
+        rank = result.value.dim()
+        for dim, had in sizes.items():
+            if result.value.shape[dim] > had[index]:
+                slice_output(model, result, (rank + dim, 0, had[index]), 0)
 
 
 def _padded_count(op, rows, step, takes_rows):

@@ -25,6 +25,8 @@ use crate::codegen::plan::Part;
 use indexmap::IndexMap;
 use std::collections::HashMap;
 
+mod backward;
+
 /// The slot of the running maximum that no step writes: what a sweep starts
 /// from.
 const FRESH: i64 = 2;
@@ -39,6 +41,23 @@ const PADDED: [(Part, &str, usize); 3] = [
     (Part::Key, "key", SCORES),
     (Part::KeyScale, "key_scale", SCORES),
     (Part::ResidualKey, "key_residual", RESIDUAL_SCORES),
+];
+
+/// The operands that have a row for each query: the heads of a group are more rows of them.
+const BY_ROWS: [&str; 13] = [
+    "query",
+    "query_scale",
+    "query_residual",
+    "grad",
+    "output",
+    "row_max",
+    "row_sum",
+    "query_by_rows",
+    "query_by_rows_scale",
+    "grad_by_features",
+    "grad_by_features_scale",
+    "grad_by_rows",
+    "grad_by_rows_scale",
 ];
 
 /// The tensors a nest brings along: the tiles of a causal mask, the scale of
@@ -57,6 +76,9 @@ pub struct Nest<'a> {
     pub operands: HashMap<String, ValueId>,
     /// Where the output goes.
     pub output: ValueId,
+    /// Where its further results go: the maximum and the sum of each row, of an attention
+    /// that keeps them; the gradients of key and value, of a backward.
+    pub further: Vec<ValueId>,
     pub tiles: HashMap<Part, ValueId>,
 }
 
@@ -132,7 +154,8 @@ impl Nest<'_> {
         // the running output is then not read.
         self.end_sweep(m, metadata, &sweep, &step, from, true)?;
         let place = self.place(m, &sweep, &zero)?;
-        self.store(m, &place)
+        self.store(m, &place)?;
+        self.store_statistics(m, metadata, &place, &sweep, &step)
     }
 
     /// A step. `before` is the block of keys of the step before it. Returns the sweep
@@ -223,7 +246,8 @@ impl Nest<'_> {
             let had_more = self.has_more(m, &before)?;
             let mut end = |m: &mut Module, from: Arg, adds: bool| {
                 self.end_sweep(m, metadata, &before, &step.number, from, adds)?;
-                self.store(m, &place)
+                self.store(m, &place)?;
+                self.store_statistics(m, metadata, &place, &before, &step.number)
             };
             m.either(&had_more, |m, holds| match holds {
                 true => end(m, OUTPUT, true),
@@ -313,19 +337,7 @@ impl Nest<'_> {
     /// Writes the tiles, the tensors the nest brings along, and the maximum
     /// that a sweep starts from.
     fn allocate(&mut self, m: &mut Module, metadata: &mut Metadata) -> Result<()> {
-        self.fold_groups(m)?;
-        self.bring_mask(m, metadata)?;
-        for tile in &self.walk.plan.tiles {
-            let (rank, dtype, keeps) = self.kept_as(m, &metadata.dtypes, tile.part)?;
-            let shape = [&vec![1; rank - 2][..], &self.walk.tile_size(tile.part)?].concat();
-            let (space, name) = (Space::Scratchpad, tile.part.name());
-            let made = m.alloc(&shape, &dtype, space, tile.slots, name)?;
-            note(m, &mut metadata.dtypes, made, &keeps);
-            if let Some(bank) = tile.bank {
-                metadata.banks.insert(m[made].name.clone(), bank);
-            }
-            self.tiles.insert(tile.part, made);
-        }
+        self.allocate_tiles(m, metadata)?;
         for (part, name, nth) in PADDED {
             if self.operands.contains_key(name)
                 && self.walk.pads(name)?
@@ -352,6 +364,24 @@ impl Nest<'_> {
         m.load(least, into, start, vec![])
     }
 
+    /// Writes the tiles and the tensors that the nest brings along for a mask.
+    fn allocate_tiles(&mut self, m: &mut Module, metadata: &mut Metadata) -> Result<()> {
+        self.fold_groups(m)?;
+        self.bring_mask(m, metadata)?;
+        for tile in &self.walk.plan.tiles {
+            let (rank, dtype, keeps) = self.kept_as(m, &metadata.dtypes, tile.part)?;
+            let shape = [&vec![1; rank - 2][..], &self.walk.tile_size(tile.part)?].concat();
+            let (space, name) = (Space::Scratchpad, tile.part.name());
+            let made = m.alloc(&shape, &dtype, space, tile.slots, name)?;
+            note(m, &mut metadata.dtypes, made, &keeps);
+            if let Some(bank) = tile.bank {
+                metadata.banks.insert(m[made].name.clone(), bank);
+            }
+            self.tiles.insert(tile.part, made);
+        }
+        Ok(())
+    }
+
     /// Adds the tiles of a causal mask to the operands: one for each distance
     /// between the first row of a block of the query and the first key of a
     /// block. A mask of bits has the number they stand for as its scale.
@@ -367,11 +397,22 @@ impl Nest<'_> {
         let more_keys = gcd(rows, keys);
         let is_bits = dtype != scores;
         let hidden = if is_bits { -1. } else { lowest(&scores) };
-        let mask = Contents::CausalMask { hidden, more_keys };
+        // A backward has its scores, and so its mask, as `[keys, rows]`.
+        let is_swapped = self.walk.is_backward();
+        let mask = Contents::CausalMask {
+            hidden,
+            more_keys,
+            is_swapped,
+        };
         // The distances take the place of a batch dim, or stand ahead.
         let batch = vec![1; self.walk.batch().saturating_sub(1)];
         let tiles = self.walk.head_rows()? / more_keys;
-        let shape = [&[tiles], &batch[..], &[rows, keys]].concat();
+        let tile = if is_swapped {
+            [keys, rows]
+        } else {
+            [rows, keys]
+        };
+        let shape = [&[tiles], &batch[..], &tile[..]].concat();
         let typ = Type::Tensor { shape, dtype };
         self.bring(m, metadata, CAUSAL_MASK, &typ, &scores.0, mask)?;
         if is_bits {
@@ -424,7 +465,7 @@ impl Nest<'_> {
             operand.is_some_and(|(_, moves)| moves.is_some())
         };
         let mut folded = vec![];
-        for name in ["query", "query_scale", "query_residual"] {
+        for name in BY_ROWS {
             folded.extend((self.operands.contains_key(name) && !moves(name)).then_some(name));
         }
         for name in ["attn_mask", "residual_mask"] {
@@ -440,6 +481,12 @@ impl Nest<'_> {
             m.reshaped(buffer, &shape)
         };
         self.output = fold(m, self.output)?;
+        // The gradients of key and value have the heads of those.
+        if !self.walk.is_backward() {
+            for kept in &mut self.further {
+                *kept = fold(m, *kept)?;
+            }
+        }
         for name in folded {
             let buffer = fold(m, self.operands[name])?;
             self.operands.insert(name.into(), buffer);
@@ -455,6 +502,15 @@ impl Nest<'_> {
             let output = self.output;
             return Ok((rank, dtype(&m[output].typ), held(m, dtypes, output)));
         }
+        let result = match part {
+            Part::Statistics | Part::KeyGradient => Some(self.further[0]),
+            Part::QueryGradient => Some(self.output),
+            Part::ValueGradient => Some(self.further[1]),
+            _ => None,
+        };
+        if let Some(result) = result {
+            return Ok((rank, dtype(&m[result].typ), held(m, dtypes, result)));
+        }
         if part == Part::Mask && self.walk.plan.causal_mask.is_some() {
             // Its table may have a dim more than its tile.
             let table = self.operand(CAUSAL_MASK)?;
@@ -465,8 +521,16 @@ impl Nest<'_> {
             return Ok((rank, scores.clone(), scores.0.clone()));
         };
         let like = self.operand(of)?;
-        if self.walk.is_quantized() && [Part::Probabilities, Part::ProbabilityScale].contains(&part)
-        {
+        let quantized_here = [
+            Part::Probabilities,
+            Part::ProbabilityScale,
+            Part::ProbabilityCodes,
+            Part::ErrorByRows,
+            Part::ErrorByRowsScale,
+            Part::ErrorByKeys,
+            Part::ErrorByKeysScale,
+        ];
+        if self.walk.is_quantized() && quantized_here.contains(&part) {
             // Quantized from the scores.
             return Ok((rank, dtype(&m[like].typ), self.walk.plan.scores.0.clone()));
         }
@@ -556,7 +620,7 @@ impl Nest<'_> {
         let mut from = self.operand(name)?;
         let moves = &self.walk.plan.operands[name].1;
         let rows = start.len() - 2;
-        if moves.is_some() && self.walk.group()? > 1 && name.starts_with("query") {
+        if moves.is_some() && self.walk.group()? > 1 && BY_ROWS.contains(&name) {
             // An operand that its loads move is addressed where it lies: with a
             // head for each query of a group.
             start = self.in_group(m, &start)?;
@@ -684,7 +748,8 @@ impl Nest<'_> {
         Ok(())
     }
 
-    /// Loads the block of a mask that changes with the step, if the step reads it.
+    /// Loads the block of a mask that changes with the step, if it hides a key there: no
+    /// pass reads the mask of a block that hides nothing.
     fn load_changing_mask(&self, m: &mut Module, slot: &Arg, at: &Place) -> Result<()> {
         if self.walk.loads_mask_once() {
             return Ok(());
@@ -760,7 +825,16 @@ impl Nest<'_> {
         let is_shared = self.walk.shares_mask()?;
         let own_rows = self.walk.head_rows()?;
         let into = self.slot(m, part, slot)?;
-        let shape = m[into].typ.shape().to_vec();
+        // A backward has the keys of its tile ahead of the rows: the load swaps them.
+        let swaps = self.walk.is_backward();
+        let mut shape = m[into].typ.shape().to_vec();
+        let mut how = vec![];
+        if swaps {
+            shape.swap(rows, rows + 1);
+            let mut order: Vec<i64> = (0..shape.len() as i64).collect();
+            order.swap(rows, rows + 1);
+            how.push(("permutation", ints(&order)));
+        }
         let held = if is_shared {
             shape[rows].min(own_rows)
         } else {
@@ -790,8 +864,8 @@ impl Nest<'_> {
             *start = m.arith(ops::MULI, &block, &Arg::Int(length))?;
         }
         for first in (0..shape[rows]).step_by(held as usize) {
-            let into = m.along(into, rows, &Arg::Int(first), held)?;
-            m.load(mask, into, start.clone(), vec![])?;
+            let into = m.along(into, rows + usize::from(swaps), &Arg::Int(first), held)?;
+            m.load(mask, into, start.clone(), how.clone())?;
         }
         Ok(())
     }
@@ -835,6 +909,40 @@ impl Nest<'_> {
         let start = self.start(m, at, self.walk.batch(), self.walk.plan.rows)?;
         let output = self.own_columns(m, self.tiles[&Part::Output])?;
         m.store(output, self.output, start, vec![])
+    }
+
+    /// Stores the maximum and the sum of the rows of a sweep, for the backward of the
+    /// attention: from where the softmax left them or, in another dtype, behind a cast.
+    /// `step` is the one behind the sweep's last.
+    fn store_statistics(
+        &self,
+        m: &mut Module,
+        metadata: &mut Metadata,
+        at: &Place,
+        sweep: &Arg,
+        step: &Arg,
+    ) -> Result<()> {
+        if self.further.is_empty() {
+            return Ok(());
+        }
+        let (sweep, step) = (turn(m, sweep)?, turn(m, step)?);
+        let kept = [
+            self.maximum(m, &step)?,
+            self.slot(m, Part::RunningSum, &sweep)?,
+        ];
+        let start = self.start(m, at, self.walk.batch(), self.walk.plan.rows)?;
+        for (nth, (mut from, &into)) in kept.into_iter().zip(&self.further).enumerate() {
+            if self.tiles.contains_key(&Part::Statistics) {
+                let cast = self.slot(m, Part::Statistics, &Arg::Int(nth as i64))?;
+                let dtype = Dtype(held(m, &metadata.dtypes, cast));
+                let ops = vec![(ops::CAST, vec![Read(from), Fixed(Arg::Dtype(dtype))])];
+                self.compute(m, metadata, ops, cast)?;
+                from = cast;
+            }
+            let from = self.own_rows(m, from)?;
+            m.store(from, into, start.clone(), vec![])?;
+        }
+        Ok(())
     }
 }
 
@@ -906,6 +1014,18 @@ impl Nest<'_> {
         tile_ops: Vec<(Target, Vec<Of>)>,
         into: ValueId,
     ) -> Result<()> {
+        self.compute_as(m, metadata, None, tile_ops, into)
+    }
+
+    /// The same, at the price of the pass `priced`, if it has one of its own.
+    fn compute_as(
+        &self,
+        m: &mut Module,
+        metadata: &mut Metadata,
+        priced: Option<(i64, bool)>,
+        tile_ops: Vec<(Target, Vec<Of>)>,
+        into: ValueId,
+    ) -> Result<()> {
         let tile_ops = tile_ops.into_iter();
         let tile_ops = tile_ops
             .map(|(op, mut operands)| {
@@ -918,14 +1038,17 @@ impl Nest<'_> {
                 )
             })
             .collect();
-        self.dispatch(m, metadata, None, tile_ops, &[into])
+        self.dispatch(m, metadata, None, priced, tile_ops, &[into])
     }
 
+    /// Writes a dispatch: of a GEMM at its own price, of a vector pass at that of the
+    /// pass `priced` or, without one, of a pass over its largest tile.
     fn dispatch(
         &self,
         m: &mut Module,
         metadata: &mut Metadata,
         gemm: Option<&Gemm>,
+        priced: Option<(i64, bool)>,
         tile_ops: Vec<TileOp>,
         outs: &[ValueId],
     ) -> Result<()> {
@@ -959,10 +1082,11 @@ impl Nest<'_> {
                 let tiles = read.iter().chain(outs).filter(on_chip);
                 let largest = tiles.map(elements).max().unwrap_or(0);
                 let quantizes = tile_ops.iter().any(|(op, ..)| *op == ops::QUANTIZE_MX);
+                let key = priced.unwrap_or((largest, quantizes));
                 let mut prices = self.walk.plan.prices.iter();
-                let price = prices.find(|(size, _)| *size == (largest, quantizes));
+                let price = prices.find(|(own, _)| *own == key);
                 let Some(&(_, price)) = price else {
-                    return fail(format!("a pass over {largest} elements has no price"));
+                    return fail(format!("the pass {key:?} has no price"));
                 };
                 Run {
                     price,
@@ -1073,7 +1197,7 @@ impl Nest<'_> {
             let mut hidden = vec![];
             let added = self.mask(&mut hidden, mask);
             hidden.push((ops::ADD, vec![Read(into), added], vec![]));
-            return self.dispatch(m, metadata, None, hidden, &[into]);
+            return self.dispatch(m, metadata, None, None, hidden, &[into]);
         }
         if !gemm.by_rows {
             return self.multiply_tiles(m, metadata, nth, factors, scales, mask, into);
@@ -1135,7 +1259,7 @@ impl Nest<'_> {
                 tile_ops.push((ops::ADD, vec![made, mask], vec![]));
             }
         }
-        self.dispatch(m, metadata, Some(gemm), tile_ops, &[into])
+        self.dispatch(m, metadata, Some(gemm), None, tile_ops, &[into])
     }
 
     /// What a pass adds for a mask: its tile or, of one that holds bits, what the scale
@@ -1274,12 +1398,12 @@ impl Nest<'_> {
             if is_first {
                 return self.compute(m, metadata, maximum, own_after);
             }
-            let values = self.walk.row_values();
-            if values == 1 {
+            if self.walk.row_values() == 1 {
                 self.compute(m, metadata, maximum, own_row)?;
                 let larger = vec![(ops::MAXIMUM, vec![Read(before), Read(row)])];
                 return self.compute(m, metadata, larger, after);
             }
+            let values = self.walk.row_values();
             let rows = m[beside].typ.shape().len() - 2;
             let own = m.along(beside, rows, &Arg::Int(values), values)?;
             let own = self.own_rows(m, own)?;
@@ -1324,21 +1448,33 @@ impl Nest<'_> {
             self.compute(m, metadata, grown, sum)
         })?;
         match scale {
-            Some(scale) => self.quantize(m, metadata, exact, [scale, probabilities]),
+            Some(scale) => self.quantize(
+                m,
+                metadata,
+                exact,
+                [scale, probabilities],
+                "probs",
+                -1,
+                None,
+            ),
             None => Ok(()),
         }
     }
 
-    /// Quantizes probabilities as the query is, into tiles of their block
-    /// scales and of their codes.
+    /// Quantizes a tile into tiles of its block scales and of its codes, with blocks
+    /// along `axis`: probabilities (`probs`) as the query is, the gradient of the scores
+    /// (`error`) as the gradient of the result.
     fn quantize(
         &self,
         m: &mut Module,
         metadata: &mut Metadata,
         from: ValueId,
         into: [ValueId; 2],
+        kind: &str,
+        axis: i64,
+        priced: Option<(i64, bool)>,
     ) -> Result<()> {
-        let table = |name: &str| match self.operands.get(name) {
+        let table = |name: &str| match self.operands.get(&format!("{kind}_{name}")) {
             Some(&table) => Read(table),
             None => Fixed(Arg::None),
         };
@@ -1347,16 +1483,16 @@ impl Nest<'_> {
         let power_of_two = attention.arg::<bool>("force_scale_power_of_two")?;
         let operands = vec![
             Read(from),
-            table("probs_qmap"),
-            Fixed(ints(&[-1])),
+            table("qmap"),
+            Fixed(ints(&[axis])),
             given("block_size"),
-            given("probs_quant_max"),
+            given(&format!("{kind}_quant_max")),
             Fixed(Arg::Bool(power_of_two)),
-            table("probs_scale_qmap"),
-            table("probs_code"),
+            table("scale_qmap"),
+            table("code"),
         ];
         let quantize = (ops::QUANTIZE_MX, operands, vec![]);
-        self.dispatch(m, metadata, None, vec![quantize], &into)
+        self.dispatch(m, metadata, None, priced, vec![quantize], &into)
     }
 
     /// Starts the running output with the first context of a sweep.

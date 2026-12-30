@@ -41,9 +41,6 @@ impl Lowering for Array<'_> {
         buffers: &HashMap<ValueId, ValueId>,
         outputs: &[ValueId],
     ) -> Result<()> {
-        let &[output] = outputs else {
-            return fail("an attention with several results");
-        };
         let Some(Kernel::Attention(plan)) = self.kernels.get(&kernel) else {
             return fail("a schedule of another backend");
         };
@@ -57,10 +54,14 @@ impl Lowering for Array<'_> {
             },
             lowering: self,
             operands: operands.collect(),
-            output,
+            output: outputs[0],
+            further: outputs[1..].to_vec(),
             tiles: HashMap::new(),
         };
-        nest.write(m, metadata)
+        match nest.walk.is_backward() {
+            true => nest.write_backward(m, metadata),
+            false => nest.write(m, metadata),
+        }
     }
     fn keeps_numbers(&self) -> bool {
         true

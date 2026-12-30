@@ -16,6 +16,7 @@ anything that drives the stages in a loop is a runner's
 """
 
 import copy
+import functools
 import inspect
 import itertools
 import logging
@@ -41,6 +42,7 @@ from torchao.quantization.pt2e import FakeQuantizeBase
 
 from voyager_compiler.codegen import (
     decide_stored_layouts,
+    quantize_attention_backwards,
     extract_input_preprocessor,
     format_buffers,
     reorder_stepped_reads,
@@ -824,7 +826,15 @@ class Program(nn.Module):
         """Build the ``"gradient"`` and ``"update"`` stages (``convert``),
         their GEMM results typed as ``convert`` types them."""
         model = self.model
-        gradient = gradient_program(model)
+        rewrite = None
+        has_hardware = self.config is not None and self.config.pe_array_size
+        if has_hardware and self.config.backend().has_attention_backward:
+            quantizers = getattr(model, "training_quantizers", None)
+            rewrite = functools.partial(
+                quantize_attention_backwards,
+                error_spec=getattr(quantizers, "error_spec", None),
+            )
+        gradient = gradient_program(model, rewrite=rewrite)
         if isinstance(optimizer, type):
             # A torch optimizer skips a parameter the loss never reaches,
             # such as a vision tower under a text-only batch: it steps the

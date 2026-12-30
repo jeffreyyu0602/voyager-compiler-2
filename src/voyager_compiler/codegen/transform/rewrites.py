@@ -39,6 +39,11 @@ from voyager_compiler.codegen.node_info import (
     repeated_dims,
 )
 from voyager_compiler.codegen.subgraph import replace_node_with_graph_module
+from voyager_compiler.codegen.transform.attention_training import (
+    GRADIENT,
+    backwards_of,
+    result_at,
+)
 from voyager_compiler.export_utils import (
     convert_scalar_args_to_attrs,
     create_getattr_from_value,
@@ -1892,13 +1897,16 @@ _SDPA_MX = torch.ops.quantized_ops.sdpa_mx.default
 def _repeated_heads(node: Node):
     """``(x, g)`` when ``node`` is ``repeat_kv`` of ``x`` -- ``unsqueeze(x,
     2)``, an ``expand`` of the new dim to ``g`` and a ``reshape`` of ``[b,
-    h, s, d]`` to ``[b, h·g, s, d]`` -- else ``None``."""
+    h, s, d]`` to ``[b, h·g, s, d]``, with or without the ``clone`` that a
+    training step traces ahead of it -- else ``None``."""
     if node.target not in (
         torch.ops.aten.reshape.default,
         torch.ops.aten.view.default,
     ):
         return None
     expand = node.args[0]
+    if expand.target is torch.ops.aten.clone.default:
+        expand = expand.args[0]
     if expand.target is not torch.ops.aten.expand.default:
         return None
     unsqueeze = expand.args[0]
@@ -2040,34 +2048,212 @@ def _finite_mask(model: GraphModule, node: Node, mask: Node) -> Node:
     return made[-1] if made else mask
 
 
-def _clear_hidden_rows(model: GraphModule, node: Node, mask: Node) -> None:
-    """Have attention ``node`` give zeros, as PyTorch does, in the rows whose
-    keys a constant ``mask`` hides all, by False or by minus infinity; the
-    kernels give the mean of the values there."""
+def _is_causal(model: GraphModule, mask: Node) -> bool:
+    """Whether the constant ``mask`` of an attention is the causal one: for as
+    many queries as keys, the same for every head, 0 where a query's own key or
+    one ahead of it stands, and minus infinity or the lowest number of its
+    dtype behind.  One that hides a padded token too is not."""
     origins, state = _made_from(mask), state_buffers(model)
     if any(
         n.op == "placeholder" or n.op == "get_attr" and n.target in state
         for n in origins
     ):
-        return
+        return False
+    *heads, rows, keys = mask.value.shape
+    if rows != keys or rows == 1 or mask.value.dtype == torch.bool:
+        return False
     with materialized_values():
         value = ShapeProp(model).computed_from_constants(mask)
-    hides = ~value if value.dtype == torch.bool else value.isneginf()
-    hidden = hides.all(-1, keepdim=True)
-    if not hidden.any():
-        return
-    graph = model.graph
+    value = value.reshape(-1, rows, keys)
+    seen = torch.ones(rows, keys, dtype=torch.bool).tril()
+    hidden = value[:, ~seen]
+    lowest = torch.finfo(value.dtype).min
+    return bool(
+        (value[:, seen] == 0).all()
+        and (hidden.isneginf() | (hidden == lowest)).all()
+    )
+
+
+def _clear_hidden_rows(
+    model: GraphModule, node: Node, mask: Node
+) -> Optional[Node]:
+    """Have attention ``node`` give zeros, as PyTorch does, in the rows whose
+    keys ``mask`` hides all, by False or by minus infinity; the kernels give
+    the mean of the values there.  A constant mask says which rows these are.
+    One that an input decides is asked in the graph, for an attention of a
+    training step alone: its backward gives gradients for the rows as the
+    kernel computes them.  A backward of ``node`` goes on reading what the
+    kernel gives.
+
+    Returns:
+        The factor of each row, 0 for a hidden one; None if no row is hidden,
+        or none is known to be.
+    """
+    graph, dtype = model.graph, node.value.dtype
+    origins, state = _made_from(mask), state_buffers(model)
+    is_constant = not any(
+        n.op == "placeholder" or n.op == "get_attr" and n.target in state
+        for n in origins
+    )
+    if is_constant:
+        with materialized_values():
+            value = ShapeProp(model).computed_from_constants(mask)
+        hides = ~value if value.dtype == torch.bool else value.isneginf()
+        hidden = hides.all(-1, keepdim=True)
+        if not hidden.any():
+            return None
+        with graph.inserting_before(node):
+            seen = create_getattr_from_value(
+                model, graph, "attention_seen_rows", (~hidden).to(dtype)
+            )
+        made = [seen]
+    elif backwards_of(node):
+        aten = torch.ops.aten
+        with graph.inserting_before(node):
+            if mask.value.dtype == torch.bool:
+                shown = graph.call_function(
+                    _CASTS[0], (mask,), {"dtype": dtype}
+                )
+                most = graph.call_function(
+                    aten.amax.default, (shown, [-1], True)
+                )
+                made = [shown, most]
+            else:
+                most = graph.call_function(
+                    aten.amax.default, (mask, [-1], True)
+                )
+                is_seen = graph.call_function(
+                    aten.gt.Scalar, (most, float("-inf"))
+                )
+                made = [most, is_seen]
+                made.append(
+                    graph.call_function(_CASTS[0], (is_seen,), {"dtype": dtype})
+                )
+        seen = made[-1]
+    else:
+        return None
     with graph.inserting_after(node):
-        seen = create_getattr_from_value(
-            model, graph, "attention_seen_rows", (~hidden).to(node.value.dtype)
-        )
-        cleared = graph.create_node(
-            "call_function", torch.ops.aten.mul.Tensor, (node, seen)
-        )
-        seen.append(cleared)
-    propagate_shape(seen, model)
-    propagate_shape(cleared, model)
-    node.replace_all_uses_with(cleared, lambda user: user is not cleared)
+        cleared = graph.call_function(torch.ops.aten.mul.Tensor, (node, seen))
+    for one in (*made, cleared):
+        propagate_shape(one, model)
+    kept = [cleared, *backwards_of(node)]
+    node.replace_all_uses_with(cleared, lambda user: user not in kept)
+    return seen
+
+
+def _set_argument(node: Node, position: int, name: str, value) -> None:
+    """Give ``node`` its argument ``name``, which it takes at ``position`` or
+    by name, as ``value``."""
+    if len(node.args) > position:
+        node.update_arg(position, value)
+    else:
+        node.update_kwarg(name, value)
+
+
+def _summed_over_group(gradient: Optional[Node], group: int):
+    """The ``reshape`` that splits the heads of ``gradient``, that of a
+    repeated key or value, into groups of ``group``, and the ``sum`` over each
+    group, as the backward of ``_repeated_heads`` is traced.
+
+    Returns:
+        The two nodes; an empty tuple if nothing reads the gradient; None if
+        it is read otherwise.
+    """
+    if gradient is None or not gradient.users:
+        return ()
+    if len(gradient.users) != 1:
+        return None
+    (split,) = gradient.users
+    b, heads, s, d = gradient.value.shape
+    if (
+        split.target
+        not in (torch.ops.aten.reshape.default, torch.ops.aten.view.default)
+        or tuple(split.value.shape) != (b, heads // group, group, s, d)
+        or len(split.users) != 1
+    ):
+        return None
+    (total,) = split.users
+    if total.target is not torch.ops.aten.sum.dim_IntList or list(
+        total.args[1]
+    ) != [2]:
+        return None
+    return split, total
+
+
+def _follow_attention(
+    model: GraphModule, attention: Node, backward: Node, before, seen
+) -> None:
+    """Hand ``backward``, the ``sdpa_backward`` of ``attention``, the operands
+    that ``normalize_attention_operands`` gave the attention.
+
+    A key and value read unrepeated: the backward then gives the gradients of
+    their own heads, which are the sums over each group that the graph takes of
+    the repeated ones.  If it does not take just these sums, the backward keeps
+    its repeated key and value.  The attention's mask.  Rows that are cleared
+    behind the attention: their gradient is cleared ahead of the backward.
+
+    Args:
+        model: The graph, rewritten in place.
+        attention: The attention, its operands normalized.
+        backward: Its backward.
+        before: The key, the value and the mask that the attention read.
+        seen: ``_clear_hidden_rows``'s factor of the attention's rows, or None.
+    """
+    graph = model.graph
+    key, value, mask = before
+    repeated = backward.args[1:3]
+    is_grouped = attention.args[1] is not key and repeated == (key, value)
+    if is_grouped:
+        group = key.value.shape[-3] // attention.args[1].value.shape[-3]
+        sums = [
+            _summed_over_group(result_at(backward, index), group)
+            for index in (1, 2)
+        ]
+        is_grouped = None not in sums
+        if not is_grouped:
+            logger.warning(
+                "%s: the gradients of its repeated key and value are not just "
+                "summed over each group, so it reads them repeated",
+                backward,
+            )
+    if is_grouped:
+        for position in (1, 2):
+            backward.update_arg(position, attention.args[position])
+        backward.update_kwarg("enable_gqa", True)
+    final = get_arg_value(attention, 3, "attn_mask", None)
+    if mask is not None and backward.args[3] is mask:
+        backward.update_arg(3, final)
+        backward.update_arg(5, get_arg_value(attention, 5, "is_causal", False))
+    if seen is not None:
+        with graph.inserting_before(backward):
+            cleared = graph.call_function(
+                torch.ops.aten.mul.Tensor, (backward.args[GRADIENT], seen)
+            )
+        propagate_shape(cleared, model)
+        backward.update_arg(GRADIENT, cleared)
+    propagate_shape(backward, model)
+    if not is_grouped:
+        return
+    for index, found in zip((1, 2), sums):
+        if not found:
+            continue
+        split, total = found
+        gradient = result_at(backward, index)
+        propagate_shape(gradient, model)
+        with graph.inserting_before(total):
+            grouped = graph.call_function(
+                torch.ops.aten.reshape.default,
+                (gradient, list(total.value.shape)),
+            )
+        propagate_shape(grouped, model)
+        total.replace_all_uses_with(grouped)
+        graph.erase_node(total)
+        graph.erase_node(split)
+    for repeat in repeated:
+        while not repeat.users:
+            source = repeat.args[0]
+            graph.erase_node(repeat)
+            repeat = source
 
 
 def normalize_attention_operands(model: GraphModule) -> GraphModule:
@@ -2079,9 +2265,12 @@ def normalize_attention_operands(model: GraphModule) -> GraphModule:
     under ``enable_gqa``, so the kernel folds each group of query heads onto
     its KV head.  An ``attn_mask`` of either op becomes an additive, finite one
     in the dtype of the attention's output (``_finite_mask``), and the rows
-    that a constant one hides whole are cleared (``_clear_hidden_rows``).  A
-    mask of one row for each head of a group is repeated along the rows,
-    among which the kernel counts the heads.
+    that one hides whole are cleared (``_clear_hidden_rows``).  A mask of one
+    row for each head of a group is repeated along the rows, among which the
+    kernel counts the heads.  A constant mask that is the causal one
+    (``_is_causal``) becomes ``is_causal``.  An ``sdpa_backward`` of the
+    attention reads the operands that the attention then reads
+    (``_follow_attention``).
 
     Args:
         model: The graph, rewritten in place.
@@ -2092,6 +2281,9 @@ def normalize_attention_operands(model: GraphModule) -> GraphModule:
     graph = model.graph
     changed = False
     for node in [n for n in graph.nodes if n.target in (_SDPA, _SDPA_MX)]:
+        backwards = backwards_of(node)
+        before = *node.args[1:3], get_arg_value(node, 3, "attn_mask", None)
+        seen = None
         repeats = [_repeated_heads(a) for a in node.args[1:3]]
         if (
             node.target is _SDPA
@@ -2109,25 +2301,39 @@ def normalize_attention_operands(model: GraphModule) -> GraphModule:
             node.update_kwarg("enable_gqa", True)
             changed = True
         mask = get_arg_value(node, 3, "attn_mask", None)
+        has_residual = node.kwargs.get("key_residual") is not None or (
+            len(node.args) > 7 and node.args[7] is not None
+        )
+        if (
+            isinstance(mask, Node)
+            and not has_residual
+            and _is_causal(model, mask)
+        ):
+            # The kernels skip the keys behind a row then.
+            _set_argument(node, 3, "attn_mask", None)
+            _set_argument(node, 5, "is_causal", True)
+            mask, changed = None, True
         if isinstance(mask, Node):
-            _clear_hidden_rows(model, node, mask)
+            seen = _clear_hidden_rows(model, node, mask)
             finite = _finite_mask(model, node, mask)
             changed = True
             node.replace_input_with(get_arg_value(node, 3, "attn_mask"), finite)
             mask = finite
-        if not isinstance(mask, Node) or mask.value.dim() < 3:
-            continue
-        query, key = node.args[0].value.shape, node.args[1].value.shape
-        *_, heads, rows, keys = mask.value.shape
-        if heads > 1 and rows < query[-2] and key[-3] < query[-3]:
-            size = [*mask.value.shape[:-2], query[-2], keys]
-            with graph.inserting_before(node):
-                repeated = graph.call_function(
-                    torch.ops.aten.expand.default, (mask, size)
-                )
-            propagate_shape(repeated, model)
-            repeated.meta["dtype"] = mask.meta.get("dtype")
-            node.replace_input_with(mask, repeated)
+        if isinstance(mask, Node) and mask.value.dim() >= 3:
+            query, key = node.args[0].value.shape, node.args[1].value.shape
+            *_, heads, rows, keys = mask.value.shape
+            if heads > 1 and rows < query[-2] and key[-3] < query[-3]:
+                size = [*mask.value.shape[:-2], query[-2], keys]
+                with graph.inserting_before(node):
+                    repeated = graph.call_function(
+                        torch.ops.aten.expand.default, (mask, size)
+                    )
+                propagate_shape(repeated, model)
+                repeated.meta["dtype"] = mask.meta.get("dtype")
+                node.replace_input_with(mask, repeated)
+                changed = True
+        for backward in backwards:
+            _follow_attention(model, node, backward, before, seen)
             changed = True
     if changed:
         graph.lint()
@@ -2138,7 +2344,8 @@ def normalize_attention_operands(model: GraphModule) -> GraphModule:
 def write_out_small_attentions(model: GraphModule, takes_attention) -> None:
     """Write each attention that gives the array too little work out as the
     products that a vector unit sums: those of a query and a key make a score,
-    those of the probabilities and the values the result.
+    those of the probabilities and the values the result.  Its backward is
+    written out with it, as the products of the same probabilities.
 
     The array takes the queries of one set of keys in a step, however few they
     are, and the vector unit those of many sets.  An attention of 100,096
@@ -2161,7 +2368,10 @@ def write_out_small_attentions(model: GraphModule, takes_attention) -> None:
             )
             continue
         logger.info(f"Writing {node} out as products")
-        node.replace_all_uses_with(_products_of_attention(model, node))
+        result, shares = _products_of_attention(model, node)
+        for backward in backwards_of(node):
+            _products_of_backward(model, node, backward, shares)
+        node.replace_all_uses_with(result)
         model.graph.erase_node(node)
     model.graph.eliminate_dead_code()
     model.graph.lint()
@@ -2171,9 +2381,9 @@ def write_out_small_attentions(model: GraphModule, takes_attention) -> None:
 _CODEBOOKS = ("input_code", "weight_code")
 
 
-def _products_of_attention(model: GraphModule, node: Node) -> Node:
+def _products_of_attention(model: GraphModule, node: Node):
     """The result of attention ``node``, computed ahead of it by products and
-    sums."""
+    sums, and its probabilities as ``[sets.., rows, keys, 1]``."""
     aten = torch.ops.aten
 
     def insert(target, *args):
@@ -2218,7 +2428,61 @@ def _products_of_attention(model: GraphModule, node: Node) -> Node:
     result = insert(
         aten.sum.dim_IntList, insert(aten.mul.Tensor, shares, value), [-2]
     )
-    return insert(aten.reshape.default, result, list(node.shape))
+    return insert(aten.reshape.default, result, list(node.shape)), shares
+
+
+def _products_of_backward(
+    model: GraphModule, attention: Node, backward: Node, shares: Node
+) -> None:
+    """Have the readers of ``backward``, the ``sdpa_backward`` of
+    ``attention``, read gradients computed ahead of it by products and sums
+    with the attention's probabilities ``shares``, and erase it."""
+    aten = torch.ops.aten
+
+    def insert(target, *args):
+        with model.graph.inserting_before(backward):
+            made = model.graph.call_function(target, args)
+        propagate_shape(made, model)
+        return made
+
+    def summed(a, b, dim):
+        return insert(
+            aten.sum.dim_IntList, insert(aten.mul.Tensor, a, b), [dim]
+        )
+
+    query, key, value = attention.args[:3]
+    gradient = backward.args[GRADIENT]
+    *sets, keys, size = key.shape
+    rows = math.prod(query.shape[:-1]) // math.prod(sets)
+    by_rows = [*sets, rows, 1, -1]
+    by_keys = [*sets, 1, keys, -1]
+    gradient = insert(aten.reshape.default, gradient, by_rows)
+    output = insert(aten.reshape.default, attention, by_rows)
+    by_score = summed(
+        gradient, insert(aten.reshape.default, value, by_keys), -1
+    )
+    by_row = summed(gradient, output, -1)
+    by_product = insert(aten.sub.Tensor, by_score, by_row)
+    by_product = insert(
+        aten.reshape.default, by_product, [*sets, rows, keys, 1]
+    )
+    by_product = insert(aten.mul.Tensor, shares, by_product)
+    scale = attention.kwargs.get("scale") or size**-0.5
+    by_product = insert(aten.mul.Scalar, by_product, scale)
+    gradients = (
+        summed(by_product, insert(aten.reshape.default, key, by_keys), -2),
+        summed(by_product, insert(aten.reshape.default, query, by_rows), -3),
+        summed(shares, gradient, -3),
+    )
+    for index, (made, operand) in enumerate(
+        zip(gradients, (query, key, value))
+    ):
+        result = result_at(backward, index)
+        if result is not None:
+            made = insert(aten.reshape.default, made, list(operand.shape))
+            result.replace_all_uses_with(made)
+            model.graph.erase_node(result)
+    model.graph.erase_node(backward)
 
 
 def write_out_attentions(model: GraphModule, takes_attention) -> None:

@@ -84,7 +84,12 @@ fn check_together(groups: &Groups, kernel: KernelId) -> Result<(), Refusal> {
 
 fn check_attention(groups: &Groups, kernel: KernelId) -> Result<(), Refusal> {
     let ops = computed(groups, kernel);
-    let targets = [ops::ATTENTION, ops::ATTENTION_MX];
+    let targets = [
+        ops::ATTENTION,
+        ops::ATTENTION_MX,
+        ops::ATTENTION_FORWARD,
+        ops::ATTENTION_BACKWARD,
+    ];
     let is_attention = |op: &&OpId| targets.contains(&groups.program[**op].target);
     match ops.iter().find(is_attention).filter(|_| ops.len() > 1) {
         Some(&op) => {

@@ -394,17 +394,21 @@ impl<'a, 'py> Interpreter<'a, 'py> {
     fn read_parameter(&self, op: &Operation) -> PyResult<Held<'py>> {
         let path: &str = op.arg("target")?;
         let parameter = &self.module.parameters()[path];
-        let (fill, more_keys) = match parameter.contents {
+        let (fill, more_keys, is_swapped) = match parameter.contents {
             None | Some(Contents::CountsFrom(_) | Contents::ZeroAt(_) | Contents::Finite) => {
                 return held(self.parameter.call1((path,))?)
             }
-            Some(Contents::Fill(number)) => (number, None),
-            Some(Contents::CausalMask { hidden, more_keys }) => (hidden, Some(more_keys)),
+            Some(Contents::Fill(number)) => (number, None, false),
+            Some(Contents::CausalMask {
+                hidden,
+                more_keys,
+                is_swapped,
+            }) => (hidden, Some(more_keys), is_swapped),
         };
         let filled = self.torch.py().import(INTERPRETER)?.getattr("filled")?;
         let dtype = self.dtype_of(op.results[0])?;
         let shape = parameter.typ.shape().to_vec();
-        held(filled.call1((shape, dtype, fill, more_keys))?)
+        held(filled.call1((shape, dtype, fill, more_keys, is_swapped))?)
     }
 
     /// Memory for a value. Nothing has written it yet: a float reads as NaN.

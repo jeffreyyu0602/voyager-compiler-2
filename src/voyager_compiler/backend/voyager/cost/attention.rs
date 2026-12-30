@@ -10,9 +10,9 @@ use crate::backend::voyager::hardware::{
     ceil, Hardware, MATRIX_WRITE_CYCLES, STAGES_PASS_CYCLES, VECTOR_WRITE_CYCLES,
 };
 use crate::codegen::bufferize::attention::{Gemm, Tile, Walk};
-use crate::codegen::ir::module::Result;
+use crate::codegen::ir::module::{fail, Result};
 use crate::codegen::memory::Widths;
-use crate::codegen::plan::{Cost, MatrixOpUnit, Part, Price};
+use crate::codegen::plan::{Cost, MatrixOpUnit, Part, Price, Runs};
 use std::collections::BTreeMap;
 
 /// None for the vector unit.
@@ -78,6 +78,9 @@ impl Step<'_> {
     /// a build without banks. None if they do not fit.
     pub fn place(&self) -> Result<Option<Vec<Vec<usize>>>> {
         let tiles = &self.walk.plan.tiles;
+        if self.walk.is_backward() {
+            return self.place_backward();
+        }
         let middle = self.middle()?;
         let words = |tile: &Tile| {
             let own = middle.streams.iter().filter(|s| s.part == tile.part);
@@ -109,6 +112,9 @@ impl Step<'_> {
     /// bytes of queries, keys, values and outputs.
     pub fn price(&self, groups: &[Vec<usize>]) -> Result<(Vec<Priced>, Cost)> {
         let plan = self.walk.plan;
+        if self.walk.is_backward() {
+            return self.price_backward(groups);
+        }
         let (steps, sweeps) = (self.walk.steps()?, self.walk.sweeps().iter().product());
         let middle = self.middle()?;
         let alone = middle.alone();
@@ -177,7 +183,7 @@ impl Step<'_> {
         let plan = self.walk.plan;
         let head = [self.walk.head()?, plan.head];
         let columns = [self.walk.columns()?, plan.columns];
-        // Keys or values that stay on chip are loaded once for each head.
+        // Keys and values that stay on chip are loaded once for each head.
         let heads: i64 = plan.grid[..self.walk.batch()].iter().product();
         let loads = |held: bool| match held {
             true => heads * self.walk.blocks_of_keys(),
@@ -220,18 +226,22 @@ impl Step<'_> {
         Ok(ceil(elements, lanes) * self.words(lanes, self.bits(Part::Output)?))
     }
 
+    /// The cycles of a pass that quantizes so many elements into the codes of a tile: it
+    /// writes a vector of codes and the word of a block's scale.
+    fn quantize_pass(&self, elements: i64, codes: Part) -> Result<i64> {
+        let h = self.hardware;
+        let codes = h.lanes * self.bits(codes)?;
+        let pace = record_writes(codes, h.vector_port() / 8) + 1.;
+        let pace = pace.max(self.streamed(h.lanes)? as f64);
+        Ok((ceil(elements, h.lanes) as f64 * pace).ceil() as i64 + STAGES_PASS_CYCLES)
+    }
+
     fn vector_passes(&self) -> Result<VectorPasses> {
-        let (h, plan) = (self.hardware, self.walk.plan);
+        let plan = self.walk.plan;
         let pass = |elements| Ok(self.streamed(elements)? + STAGES_PASS_CYCLES);
         let scores = plan.rows * plan.keys;
-        // It writes a vector of codes and the word of a block's scale.
         let quantize = match self.walk.is_quantized() {
-            true => {
-                let codes = h.lanes * self.bits(Part::Probabilities)?;
-                let pace = record_writes(codes, h.vector_port() / 8) + 1.;
-                let pace = pace.max(self.streamed(h.lanes)? as f64);
-                (ceil(scores, h.lanes) as f64 * pace).ceil() as i64 + STAGES_PASS_CYCLES
-            }
+            true => self.quantize_pass(scores, Part::Probabilities)?,
             false => 0,
         };
         Ok(VectorPasses {
@@ -422,6 +432,313 @@ impl Step<'_> {
         let passes = rows.values().map(|row| row.runs).sum();
         let prices = rows.into_iter().map(|(key, row)| (key, priced(row)));
         Ok((prices.collect(), taken, passes))
+    }
+}
+
+/// The passes of the vector unit in a step of an attention's backward, each with a price
+/// of its own: the same tiles of scores are streamed with other tiles in each.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BackwardPass {
+    /// Of each row, the sum of gradient times result.
+    RowSum,
+    /// The probabilities, from the scores and each row's maximum and sum.
+    Shares,
+    /// The gradient of the scores, where the scores were.
+    ScoreGradient,
+    /// The codes of the probabilities, and of the scores' gradient along rows and keys.
+    ShareCodes,
+    ErrorByRows,
+    ErrorByKeys,
+    /// A later part added to the gradient of the value, the key or the query.
+    AddValue,
+    AddKey,
+    AddQuery,
+}
+
+impl BackwardPass {
+    pub const ALL: [Self; 9] = [
+        Self::RowSum,
+        Self::Shares,
+        Self::ScoreGradient,
+        Self::ShareCodes,
+        Self::ErrorByRows,
+        Self::ErrorByKeys,
+        Self::AddValue,
+        Self::AddKey,
+        Self::AddQuery,
+    ];
+
+    /// What its price is filed under: no count of elements, which the passes of an
+    /// attention itself are filed under.
+    pub fn key(self) -> (i64, bool) {
+        (-1 - self as i64, false)
+    }
+}
+
+/// The backward of an attention: a step runs its five GEMMs one after the other on the
+/// array, and the passes of the vector unit beside them.
+impl Step<'_> {
+    /// How often the array streams a tile in a step: its GEMMs read or write it.
+    fn gemm_streams(&self, part: Part) -> i64 {
+        let coded = self.walk.is_quantized();
+        match part {
+            // Written by the first GEMM and, as the gradient of the scores, read by two.
+            Part::Scores if coded => 1,
+            Part::Scores => 3,
+            Part::Probabilities if coded => 0,
+            Part::PlainGradient => 0,
+            Part::RunningMax | Part::RunningSum | Part::RowGradient | Part::Output => 0,
+            // Its first part goes into the gradient, later ones into a tile of their own.
+            Part::QueryPart | Part::KeyPart | Part::ValuePart => 0,
+            _ => 1,
+        }
+    }
+
+    /// The tiles that a pass of the vector unit streams, each with its elements in one
+    /// run, and the elements whose vectors set its pace. A value a row is fetched again
+    /// for each key; an add reads and writes the gradient.
+    fn pass_streams(&self, pass: BackwardPass) -> Result<(i64, Vec<(Part, i64)>)> {
+        let plan = self.walk.plan;
+        let (rows, keys, head, columns) = (plan.rows, plan.keys, plan.head, plan.columns);
+        let block = self.walk.block()?.unwrap_or(1);
+        let scores = keys * rows;
+        let gradient = match self.walk.is_quantized() {
+            true => Part::PlainGradient,
+            false => Part::Gradient,
+        };
+        let codes =
+            |from, codes, scale| vec![(from, scores), (codes, scores), (scale, scores / block)];
+        let add = |sum, part, elements| (elements, vec![(sum, 2 * elements), (part, elements)]);
+        Ok(match pass {
+            BackwardPass::RowSum => {
+                let all = rows * columns;
+                let read = vec![
+                    (gradient, all),
+                    (Part::Output, all),
+                    (Part::RowGradient, rows),
+                ];
+                (all, read)
+            }
+            BackwardPass::Shares => {
+                let tiles = [
+                    Part::Scores,
+                    Part::RunningMax,
+                    Part::RunningSum,
+                    Part::Probabilities,
+                ];
+                (scores, tiles.map(|tile| (tile, scores)).to_vec())
+            }
+            BackwardPass::ScoreGradient => {
+                let tiles = [
+                    Part::ScoreGradient,
+                    Part::RowGradient,
+                    Part::Probabilities,
+                    Part::Scores,
+                ];
+                (scores, tiles.map(|tile| (tile, scores)).to_vec())
+            }
+            BackwardPass::ShareCodes => {
+                let made = codes(
+                    Part::Probabilities,
+                    Part::ProbabilityCodes,
+                    Part::ProbabilityScale,
+                );
+                (scores, made)
+            }
+            BackwardPass::ErrorByRows => (
+                scores,
+                codes(Part::Scores, Part::ErrorByRows, Part::ErrorByRowsScale),
+            ),
+            BackwardPass::ErrorByKeys => (
+                scores,
+                codes(Part::Scores, Part::ErrorByKeys, Part::ErrorByKeysScale),
+            ),
+            BackwardPass::AddValue => add(Part::ValueGradient, Part::ValuePart, keys * columns),
+            BackwardPass::AddKey => add(Part::KeyGradient, Part::KeyPart, keys * head),
+            BackwardPass::AddQuery => add(Part::QueryGradient, Part::QueryPart, head * rows),
+        })
+    }
+
+    /// How often the kernel runs a pass; 0 for one that only codes have.
+    fn pass_runs(&self, pass: BackwardPass) -> Result<i64> {
+        let (steps, sweeps) = (
+            self.walk.steps()?,
+            self.walk.sweeps().iter().product::<i64>(),
+        );
+        let heads: i64 = self.walk.plan.grid[..self.walk.batch()].iter().product();
+        let coded = i64::from(self.walk.is_quantized());
+        Ok(match pass {
+            BackwardPass::RowSum => sweeps,
+            BackwardPass::Shares | BackwardPass::ScoreGradient => steps,
+            BackwardPass::ShareCodes | BackwardPass::ErrorByRows => coded * steps,
+            // The scales of the blocks first, then the codes: two launches over the tile.
+            BackwardPass::ErrorByKeys => 2 * coded * steps,
+            // The first part of a gradient goes straight into it.
+            BackwardPass::AddValue | BackwardPass::AddKey => {
+                steps - heads * self.walk.blocks_of_keys()
+            }
+            BackwardPass::AddQuery => steps - sweeps,
+        })
+    }
+
+    /// The cycles of a pass whose streams have a bank each, without what it takes beside
+    /// its vectors, and the words that it asks of each tile.
+    fn pass_words(&self, pass: BackwardPass) -> Result<(i64, Vec<Stream>)> {
+        let (elements, tiles) = self.pass_streams(pass)?;
+        let quantizes = [
+            (BackwardPass::ShareCodes, Part::ProbabilityCodes),
+            (BackwardPass::ErrorByRows, Part::ErrorByRows),
+            (BackwardPass::ErrorByKeys, Part::ErrorByKeys),
+        ];
+        let codes = quantizes.iter().find(|(own, _)| *own == pass);
+        let pace = match codes {
+            Some(&(_, codes)) => self.quantize_pass(elements, codes)? - STAGES_PASS_CYCLES,
+            None => self.streamed(elements)?,
+        };
+        let mut streams = vec![];
+        for (part, elements) in tiles {
+            streams.push(Stream {
+                part,
+                other_slot: false,
+                words: self.words(elements, self.bits(part)?),
+            });
+        }
+        Ok((pace, streams))
+    }
+
+    /// The cycles of the GEMMs of a step.
+    fn backward_gemms(&self) -> i64 {
+        let gemms = self.walk.plan.gemms.iter();
+        gemms.map(|gemm| self.cycles(gemm)).sum()
+    }
+
+    fn place_backward(&self) -> Result<Option<Vec<Vec<usize>>>> {
+        let (plan, tiles) = (self.walk.plan, &self.walk.plan.tiles);
+        let place = |part| tiles.iter().position(|tile| tile.part == part);
+        let mut words = vec![];
+        let mut sizes = vec![];
+        for tile in tiles {
+            let [rows, columns] = self.walk.tile_size(tile.part)?;
+            // Of the gradients of a whole head, a step streams the keys of its block.
+            let rows = match tile.part {
+                Part::KeyGradient | Part::ValueGradient => plan.keys,
+                _ => rows,
+            };
+            let streamed = self.words(rows * columns, self.bits(tile.part)?);
+            words.push((self.gemm_streams(tile.part) * streamed) as f64);
+            sizes.push(self.bytes(tile.part)?);
+        }
+        // The array's GEMMs, and each pass of the vector unit at its own rate: tiles that
+        // one pass streams want banks of their own.
+        let cycles = self.backward_gemms() as f64;
+        let mut phases = vec![Phase {
+            base: cycles,
+            floor: words.iter().copied().fold(cycles, f64::max),
+            runs: plan.grid.iter().product(),
+            words,
+        }];
+        for pass in BackwardPass::ALL {
+            let runs = self.pass_runs(pass)?;
+            if runs == 0 {
+                continue;
+            }
+            let (pace, streams) = self.pass_words(pass)?;
+            let mut words = vec![0.; tiles.len()];
+            for stream in &streams {
+                if let Some(place) = place(stream.part) {
+                    words[place] += stream.words as f64;
+                }
+            }
+            phases.push(Phase {
+                base: pace as f64,
+                floor: words.iter().copied().fold(pace as f64, f64::max),
+                runs,
+                words,
+            });
+        }
+        let phases: Vec<&Phase> = phases.iter().collect();
+        let slots = tiles.iter().map(|tile| tile.slots);
+        let tails = vec![0; sizes.len()];
+        let ask = |solved: &mut placement::Solved| solved.tile(&sizes, &tails, &phases);
+        Ok(placement::place(
+            slots,
+            &sizes,
+            &tails,
+            self.hardware,
+            ask,
+            &mut placement::Solved::default(),
+        ))
+    }
+
+    /// The prices of its vector passes, by the elements of their largest tile, and what it
+    /// costs at least: the GEMMs of all steps on the array, and one copy of the query, the
+    /// gradient and each gradient it gives, and of the keys and values of each step.
+    fn price_backward(&self, groups: &[Vec<usize>]) -> Result<(Vec<Priced>, Cost)> {
+        let plan = self.walk.plan;
+        let (steps, sweeps) = (
+            self.walk.steps()?,
+            self.walk.sweeps().iter().product::<i64>(),
+        );
+        let mut prices = BTreeMap::new();
+        let only_codes = [
+            BackwardPass::ShareCodes,
+            BackwardPass::ErrorByRows,
+            BackwardPass::ErrorByKeys,
+        ];
+        for pass in BackwardPass::ALL {
+            // The nest writes every other pass, also one that no step of this grid runs.
+            if only_codes.contains(&pass) && !self.walk.is_quantized() {
+                continue;
+            }
+            // A bank gives a word a cycle: tiles of the pass in one bank slow it down.
+            let (pace, streams) = self.pass_words(pass)?;
+            let shared = match self.hardware.bank_bytes {
+                0 => pace as f64,
+                _ => (pace as f64).max(self.busiest_bank(groups, &streams, 0)?),
+            };
+            let run = shared.ceil() as i64 + STAGES_PASS_CYCLES;
+            let mut price = Price {
+                vector: true,
+                span: run,
+                ..Price::default()
+            };
+            if pass == BackwardPass::ErrorByKeys {
+                let Ok(runs) = Runs::collect([run; 2]) else {
+                    return fail("a pass of two launches");
+                };
+                (price.runs, price.span) = (runs, 2 * run);
+            }
+            prices.insert(pass.key(), price);
+        }
+        // Keys and values that stay on chip are loaded once for each head.
+        let heads: i64 = plan.grid[..self.walk.batch()].iter().product();
+        let loads = |held: bool| match held {
+            true => heads * self.walk.blocks_of_keys(),
+            false => steps,
+        };
+        // A sum in DRAM is stored by every step, and loaded by all but the first of its block.
+        let summed = match plan.sums_in_dram {
+            true => 2 * steps - loads(true),
+            false => 0,
+        };
+        let copies = [
+            (Part::Query, sweeps),
+            (Part::Gradient, sweeps),
+            (Part::QueryGradient, sweeps),
+            (Part::Key, loads(plan.holds_keys)),
+            (Part::Value, loads(plan.holds_keys)),
+            (Part::KeyGradient, summed),
+            (Part::ValueGradient, summed),
+        ];
+        let mut dram_bytes = 0;
+        for (part, times) in copies {
+            dram_bytes += times * self.bytes(part)?;
+        }
+        let least = Cost {
+            cycles: steps * self.backward_gemms(),
+            dram_bytes,
+        };
+        Ok((prices.into_iter().collect(), least))
     }
 }
 

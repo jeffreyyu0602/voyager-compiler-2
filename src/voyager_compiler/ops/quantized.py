@@ -982,6 +982,275 @@ def _(
     return query.new_empty(*query.shape[:-1], value.shape[-1])
 
 
+def _row_statistics(query, key, attn_mask, is_causal, scale, enable_gqa):
+    """The scores of an attention ahead of its softmax, with minus infinity
+    where ``is_causal`` or a bool ``attn_mask`` hides a key, and of each row
+    the maximum and the sum of ``exp(score - maximum)``, as the flash kernel
+    keeps them.  A row whose keys are all hidden has the lowest finite number
+    as its maximum and a sum of 0."""
+    if is_causal and attn_mask is not None:
+        raise ValueError("is_causal excludes an explicit attn_mask")
+    if enable_gqa:
+        key = key.repeat_interleave(query.shape[-3] // key.shape[-3], dim=-3)
+    if scale is None:
+        scale = 1.0 / math.sqrt(query.shape[-1])
+    scores = torch.matmul(query, key.transpose(-1, -2)) * scale
+    if is_causal:
+        attn_mask = torch.ones(
+            scores.shape[-2:], dtype=torch.bool, device=scores.device
+        ).tril()
+    scores = _masked(scores, attn_mask).to(query.dtype)
+    lowest = torch.finfo(scores.dtype).min
+    row_max = scores.amax(-1, keepdim=True).clamp(min=lowest)
+    row_sum = (scores - row_max).exp().sum(-1, keepdim=True)
+    return scores, row_max, row_sum
+
+
+# What an attention of codes takes beside its operands, as ``sdpa_mx`` does.
+_MX_ATTENTION = (
+    "Tensor? query_scale=None, Tensor? key_scale=None, "
+    "Tensor? value_scale=None, int? block_size=None, Tensor? input_code=None, "
+    "Tensor? weight_code=None, Tensor? probs_qmap=None, "
+    "float? probs_quant_max=None, Tensor? probs_scale_qmap=None, "
+    "Tensor? probs_code=None, bool force_scale_power_of_two=False"
+)
+
+quantized_ops_lib.define(
+    "sdpa_forward(Tensor query, Tensor key, Tensor value, "
+    "Tensor? attn_mask=None, float dropout_p=0., bool is_causal=False, *, "
+    f"float? scale=None, bool enable_gqa=False, {_MX_ATTENTION}) "
+    "-> (Tensor, Tensor, Tensor)"
+)
+
+
+@impl(quantized_ops_lib, "sdpa_forward", "CompositeExplicitAutograd")
+def sdpa_forward(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_mask: Optional[torch.Tensor] = None,
+    dropout_p: float = 0.0,
+    is_causal: bool = False,
+    *,
+    scale: Optional[float] = None,
+    enable_gqa: bool = False,
+    query_scale: Optional[torch.Tensor] = None,
+    key_scale: Optional[torch.Tensor] = None,
+    block_size: Optional[int] = None,
+    input_code: Optional[torch.Tensor] = None,
+    weight_code: Optional[torch.Tensor] = None,
+    **of_value,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``scaled_dot_product_attention`` of a training step, or ``sdpa_mx``
+    if its operands are codes with block scales: its result, and what
+    ``sdpa_backward`` needs to compute the probabilities again without the
+    scores of all keys at once.
+
+    Returns:
+        The attention output; each row's largest score, ``[..., rows, 1]``;
+        each row's sum of ``exp(score - largest)``, ``[..., rows, 1]``.
+    """
+    if query_scale is None:
+        output = torch.ops.aten.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask,
+            dropout_p,
+            is_causal,
+            scale=scale,
+            enable_gqa=enable_gqa,
+        )
+    else:
+        output = torch.ops.quantized_ops.sdpa_mx(
+            query,
+            key,
+            value,
+            attn_mask,
+            dropout_p,
+            is_causal,
+            scale=scale,
+            enable_gqa=enable_gqa,
+            query_scale=query_scale,
+            key_scale=key_scale,
+            block_size=block_size,
+            input_code=input_code,
+            weight_code=weight_code,
+            **of_value,
+        )
+    query = _dequantize_mx(query, query_scale, input_code, block_size)
+    key = _dequantize_mx(key, key_scale, weight_code, block_size)
+    _, row_max, row_sum = _row_statistics(
+        query, key, attn_mask, is_causal, scale, enable_gqa
+    )
+    return output, row_max, row_sum
+
+
+@torch.library.register_fake("quantized_ops::sdpa_forward")
+def _(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, **_):
+    statistic = query.new_empty(*query.shape[:-1], 1)
+    output = query.new_empty(*query.shape[:-1], value.shape[-1])
+    return output, statistic, statistic.clone()
+
+
+quantized_ops_lib.define(
+    "sdpa_backward(Tensor query, Tensor key, Tensor value, Tensor? attn_mask, "
+    "float dropout_p, bool is_causal, Tensor grad, Tensor output, "
+    "Tensor? row_max=None, Tensor? row_sum=None, "
+    "Tensor? query_by_rows=None, Tensor? key_by_keys=None, "
+    "Tensor? value_by_features=None, Tensor? grad_by_features=None, "
+    "Tensor? grad_by_rows=None, *, float? scale=None, "
+    "bool enable_gqa=False, int? block_size=None, "
+    "Tensor? query_scale=None, Tensor? key_scale=None, "
+    "Tensor? query_by_rows_scale=None, Tensor? key_by_keys_scale=None, "
+    "Tensor? value_by_features_scale=None, "
+    "Tensor? grad_by_features_scale=None, Tensor? grad_by_rows_scale=None, "
+    "Tensor? input_code=None, Tensor? grad_code=None, "
+    "Tensor? probs_qmap=None, float? probs_quant_max=None, "
+    "Tensor? probs_scale_qmap=None, Tensor? probs_code=None, "
+    "Tensor? error_qmap=None, float? error_quant_max=None, "
+    "Tensor? error_scale_qmap=None, Tensor? error_code=None, "
+    "bool force_scale_power_of_two=False) -> (Tensor, Tensor, Tensor)"
+)
+
+
+@impl(quantized_ops_lib, "sdpa_backward", "CompositeExplicitAutograd")
+def sdpa_backward(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_mask: Optional[torch.Tensor],
+    dropout_p: float,
+    is_causal: bool,
+    grad: torch.Tensor,
+    output: torch.Tensor,
+    row_max: Optional[torch.Tensor] = None,
+    row_sum: Optional[torch.Tensor] = None,
+    query_by_rows: Optional[torch.Tensor] = None,
+    key_by_keys: Optional[torch.Tensor] = None,
+    value_by_features: Optional[torch.Tensor] = None,
+    grad_by_features: Optional[torch.Tensor] = None,
+    grad_by_rows: Optional[torch.Tensor] = None,
+    *,
+    scale: Optional[float] = None,
+    enable_gqa: bool = False,
+    block_size: Optional[int] = None,
+    query_scale: Optional[torch.Tensor] = None,
+    key_scale: Optional[torch.Tensor] = None,
+    query_by_rows_scale: Optional[torch.Tensor] = None,
+    key_by_keys_scale: Optional[torch.Tensor] = None,
+    value_by_features_scale: Optional[torch.Tensor] = None,
+    grad_by_features_scale: Optional[torch.Tensor] = None,
+    grad_by_rows_scale: Optional[torch.Tensor] = None,
+    input_code: Optional[torch.Tensor] = None,
+    grad_code: Optional[torch.Tensor] = None,
+    probs_qmap: Optional[torch.Tensor] = None,
+    probs_quant_max: Optional[float] = None,
+    probs_scale_qmap: Optional[torch.Tensor] = None,
+    probs_code: Optional[torch.Tensor] = None,
+    error_qmap: Optional[torch.Tensor] = None,
+    error_quant_max: Optional[float] = None,
+    error_scale_qmap: Optional[torch.Tensor] = None,
+    error_code: Optional[torch.Tensor] = None,
+    force_scale_power_of_two: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The gradients of an attention's query, key and value.
+
+    The first six arguments are the attention's own.  The probabilities are
+    computed again, key by key, from the scores and each row's ``row_max``
+    and ``row_sum`` (``sdpa_forward``), which are computed here if they are
+    not given.  What the softmax's backward subtracts from each row is the
+    sum of ``grad * output`` over the features, so no sum over the keys is
+    needed.  Under ``enable_gqa`` the gradients of a key and value head are
+    the sums over its group of query heads.  ``dropout_p`` is ignored.
+
+    With block scales (``query_scale``) every GEMM multiplies codes, as those
+    of a quantized training step do: ``query`` and ``key`` are the codes that
+    the attention itself reads, and each ``*_by_*`` operand is the same tensor
+    quantized along what its GEMM of the backward sums over.  The
+    probabilities, along the rows, and the gradient of the scores, along the
+    rows and along the keys, are quantized here, with the parameters that
+    ``quantize_mx`` takes: ``probs_*`` as an activation, ``error_*`` as an
+    error.  ``grad`` and ``output`` stay as they are.
+
+    Args:
+        grad: The gradient of the attention's result.
+        output: The attention's result.
+
+    Returns:
+        The gradients of the query, the key and the value.
+    """
+    is_quantized = query_scale is not None
+
+    def read(codes, scales, code=input_code):
+        return _dequantize_mx(codes, scales, code, block_size)
+
+    def rounded(values, axis, qmap, quant_max, scale_qmap, code, read_code):
+        scales, codes = torch.ops.quantized_ops.quantize_mx(
+            values,
+            qmap,
+            [axis],
+            block_size,
+            quant_max,
+            force_scale_power_of_two,
+            scale_qmap,
+            code,
+        )
+        return _dequantize_mx(codes, scales, read_code, block_size)
+
+    def as_error(values, axis):
+        if not is_quantized:
+            return values
+        own = error_qmap, error_quant_max, error_scale_qmap, error_code
+        return rounded(values, axis, *own, grad_code)
+
+    scores, own_max, own_sum = _row_statistics(
+        read(query, query_scale),
+        read(key, key_scale),
+        attn_mask,
+        is_causal,
+        scale,
+        enable_gqa,
+    )
+    if row_max is None:
+        row_max, row_sum = own_max, own_sum
+    if scale is None:
+        scale = 1.0 / math.sqrt(query.shape[-1])
+    by_rows, by_features, to_values = grad, grad, value
+    if is_quantized:
+        query = read(query_by_rows, query_by_rows_scale)
+        key = read(key_by_keys, key_by_keys_scale)
+        to_values = read(value_by_features, value_by_features_scale)
+        by_features = read(grad_by_features, grad_by_features_scale, grad_code)
+        by_rows = read(grad_by_rows, grad_by_rows_scale, grad_code)
+    group = query.shape[-3] // key.shape[-3] if enable_gqa else 1
+    if group > 1:
+        key = key.repeat_interleave(group, dim=-3)
+        to_values = to_values.repeat_interleave(group, dim=-3)
+    # As the reducer: the reciprocal of 0 is 0.
+    shares = torch.where(row_sum == 0, 0, row_sum.reciprocal())
+    probs = ((scores - row_max).exp() * shares).to(grad.dtype)
+    by_score = torch.matmul(by_features, to_values.transpose(-1, -2))
+    by_row = (grad * output).sum(-1, keepdim=True)
+    by_product = (probs * (by_score - by_row) * scale).to(grad.dtype)
+    if is_quantized:
+        own = probs_qmap, probs_quant_max, probs_scale_qmap, probs_code
+        probs = rounded(probs, -2, *own, input_code)
+    query_grad = torch.matmul(as_error(by_product, -1), key)
+    key_grad = torch.matmul(as_error(by_product, -2).transpose(-1, -2), query)
+    value_grad = torch.matmul(probs.transpose(-1, -2), by_rows)
+    if group > 1:
+        key_grad = key_grad.unflatten(-3, (-1, group)).sum(-3)
+        value_grad = value_grad.unflatten(-3, (-1, group)).sum(-3)
+    return query_grad, key_grad, value_grad
+
+
+@torch.library.register_fake("quantized_ops::sdpa_backward")
+def _(query, key, value, attn_mask, dropout_p, is_causal, grad, *_, **__):
+    # Codes have the shapes of their gradients, which are kept as ``grad`` is.
+    return tuple(grad.new_empty(x.shape) for x in (query, key, value))
+
+
 quantized_ops_lib.define(
     "calculate_mx_qparam(Tensor self, SymInt[] axes, int block_size, "
     "float quant_max, bool force_scale_power_of_two=False, "

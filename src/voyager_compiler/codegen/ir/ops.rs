@@ -119,6 +119,8 @@ targets! {
     SOFTMAX = "aten.softmax.int";
     ATTENTION = "aten.scaled_dot_product_attention";
     ATTENTION_MX = "quantized_ops.sdpa_mx";
+    ATTENTION_FORWARD = "quantized_ops.sdpa_forward";
+    ATTENTION_BACKWARD = "quantized_ops.sdpa_backward";
     LOG_SOFTMAX_ = "aten._log_softmax";
     LAYER_NORM = "aten.layer_norm";
     RMS_NORM = "aten.rms_norm";

@@ -44,6 +44,8 @@ _GEMM_OPERAND_KWARGS = {
 }
 _OPERAND_KWARGS = {
     torch.ops.aten.scaled_dot_product_attention.default: {},
+    torch.ops.quantized_ops.sdpa_forward.default: {},
+    torch.ops.quantized_ops.sdpa_backward.default: {},
     torch.ops.quantized_ops.sdpa_mx.default: {
         0: ("query_scale", "input_code"),
         1: ("key_scale", "weight_code"),

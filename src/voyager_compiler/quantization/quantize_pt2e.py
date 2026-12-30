@@ -1154,6 +1154,19 @@ MX_OP_MAPPING = {
 
 # An attention operand's scale kwarg, by its position among the operands.
 _ATTENTION_SCALES = ("query_scale", "key_scale", "value_scale")
+# The same of ``sdpa_backward``, which reads no scale of the value that the
+# attention reads, and the place of the gradient along its features.
+_SDPA_BACKWARD = torch.ops.quantized_ops.sdpa_backward.default
+_BACKWARD_SCALES = {
+    0: "query_scale",
+    1: "key_scale",
+    10: "query_by_rows_scale",
+    11: "key_by_keys_scale",
+    12: "value_by_features_scale",
+    13: "grad_by_features_scale",
+    14: "grad_by_rows_scale",
+}
+_GRADIENT_BY_FEATURES = 13
 
 # The GEMMs whose operands may carry a global scale: they apply it to their
 # product, as ``alpha``.
@@ -1569,6 +1582,39 @@ def replace_observer_with_quantize_mx_node_decomposed(
                 )
             if positions != [0]:
                 kwargs.setdefault("weight_code", kwarg1)
+        elif user.target is _SDPA_BACKWARD:
+            # Each operand of codes carries its own scale.  What the backward
+            # quantizes itself takes the parameters of the query, for the
+            # probabilities, and of the gradient.
+            positions = [i for i, a in enumerate(user.args) if a is operand]
+            for position in positions:
+                if position in _BACKWARD_SCALES:
+                    kwargs.setdefault(_BACKWARD_SCALES[position], kwarg2)
+            if get_attr_node is None:
+                with graph.inserting_before(user):
+                    get_attr_node = create_getattr_from_value(
+                        model, graph, "qmap", qmap
+                    )
+            kwargs.setdefault(
+                "force_scale_power_of_two",
+                activation_post_process.power_2_scale,
+            )
+            if 0 in positions:
+                kwargs.setdefault("input_code", kwarg1)
+                kwargs.setdefault("probs_qmap", get_attr_node)
+                kwargs.setdefault(
+                    "probs_quant_max", activation_post_process.quant_max
+                )
+                kwargs.setdefault("probs_scale_qmap", scale_qmap)
+                kwargs.setdefault("probs_code", quant_code)
+            if _GRADIENT_BY_FEATURES in positions:
+                kwargs.setdefault("grad_code", kwarg1)
+                kwargs.setdefault("error_qmap", get_attr_node)
+                kwargs.setdefault(
+                    "error_quant_max", activation_post_process.quant_max
+                )
+                kwargs.setdefault("error_scale_qmap", scale_qmap)
+                kwargs.setdefault("error_code", quant_code)
         else:
             if user.args[0] is operand:
                 kwargs.setdefault("input_code", kwarg1)
@@ -1627,7 +1673,7 @@ def replace_observer_with_quantize_mx_node_decomposed(
             graph.erase_node(user)
 
             mx_op_node.meta = user.meta
-        elif user.target in MX_OP_MAPPING.values():
+        elif user.target in (*MX_OP_MAPPING.values(), _SDPA_BACKWARD):
             mx_op_node = user
             mx_op_node.kwargs = kwargs
         elif user.target == torch.ops.quantized_ops.spmm_csr.default:

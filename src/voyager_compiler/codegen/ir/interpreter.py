@@ -79,7 +79,7 @@ def compute(target, args, kwargs, dtype):
     return [results[0].to(dtype), *results[1:]] if is_wide else results
 
 
-def filled(shape, dtype, number, more_keys):
+def filled(shape, dtype, number, more_keys, is_swapped):
     """A tensor that a nest brings along, not stored by the model.
 
     Args:
@@ -90,9 +90,13 @@ def filled(shape, dtype, number, more_keys):
             more keys the last row of each tile sees than that of the one
             before, the first one that many.  The elements of the keys a row
             sees are 0.  None for no mask.
+        is_swapped: Whether a tile of a causal mask has a row for each key and
+            a column for each row, not the other way round.
     """
+    if is_swapped:
+        shape = [*shape[:-2], shape[-1], shape[-2]]
     tensor = torch.full(shape, number, dtype=dtype)
     if more_keys is not None:
         for i, tile in enumerate(tensor, 1):
             tile.triu_(i * more_keys - shape[-2] + 1)
-    return tensor
+    return tensor.transpose(-1, -2).contiguous() if is_swapped else tensor

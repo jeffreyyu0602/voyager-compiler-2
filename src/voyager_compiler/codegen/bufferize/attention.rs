@@ -3,7 +3,7 @@
 use super::dispatch::dtype;
 use super::Run;
 use crate::codegen::ir::module::{fail, Dtype, Module, OpId, Operation, Result, ValueId};
-use crate::codegen::ir::ops::Target;
+use crate::codegen::ir::ops::{self, Target};
 use crate::codegen::plan::{Mapping, Moves, Part, Price};
 use std::collections::BTreeMap;
 
@@ -33,6 +33,9 @@ pub struct Attention {
     /// Whether the keys and the values of a head stay on chip, a slot for each block,
     /// which is then loaded once for all the rows of the head that see it.
     pub holds_keys: bool,
+    /// Of a backward: whether the gradients of the key and the value are added up in DRAM, a
+    /// block of keys at a time, where a head of them has no room on chip.
+    pub sums_in_dram: bool,
     /// What stands for zero in the key.
     pub key_zero: i64,
     /// Of its vector passes, by the elements of the largest tile and whether
@@ -81,6 +84,18 @@ pub const SCORES: usize = 0;
 pub const CONTEXT: usize = 1;
 pub const RESIDUAL_SCORES: usize = 2;
 pub const RESIDUAL_CONTEXT: usize = 3;
+
+/// The GEMMs of a step of a backward, which has every score and its gradient as
+/// `[keys, rows]`: a row's maximum and sum then stand in one row, which a fetch repeats, and
+/// the gradients of key and value come out as they are stored.
+/// `K Qᵀ`, the scores again.
+pub const SCORES_AGAIN: usize = 0;
+/// `V Gᵀ`, the gradient of the probabilities.
+pub const SCORE_GRADIENT: usize = 1;
+/// `Pᵀ G`, `dSᵀ Q` and `Kᵀ dSᵀ`: what a step adds to the gradients of value, key and query.
+pub const VALUE_GRADIENT: usize = 2;
+pub const KEY_GRADIENT: usize = 3;
+pub const QUERY_GRADIENT: usize = 4;
 
 /// A flash attention as the module before has it, and its plan: what its steps are
 /// and what its tiles hold.
@@ -149,6 +164,23 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// Whether it is the backward of an attention.
+    pub fn is_backward(&self) -> bool {
+        self.attention().target == ops::ATTENTION_BACKWARD
+    }
+
+    /// The keys of a head.
+    pub fn all_keys(&self) -> Result<i64> {
+        let shape = self.shape_of("key")?;
+        Ok(shape[shape.len() - 2])
+    }
+
+    /// Whether it gives the maximum and the sum of each row beside its result, for
+    /// its backward.
+    pub fn keeps_statistics(&self) -> bool {
+        self.attention().results.len() == 3
+    }
+
     pub fn is_quantized(&self) -> bool {
         self.plan.operands.contains_key("query_scale")
     }
@@ -167,6 +199,46 @@ impl<'a> Walk<'a> {
 
     /// The operand that a tile holds a block of, or is quantized or cast as.
     pub fn operand_of(self, part: Part) -> Option<&'static str> {
+        if self.is_backward() && self.is_quantized() {
+            // Each GEMM reads its operands quantized along what it sums over.
+            return Some(match part {
+                Part::Query => "query_by_rows",
+                Part::QueryScale => "query_by_rows_scale",
+                Part::QuerySwapped | Part::ProbabilityCodes => "query",
+                Part::QuerySwappedScale | Part::ProbabilityScale => "query_scale",
+                Part::Key => "key",
+                Part::KeyScale => "key_scale",
+                Part::KeySwapped => "key_by_keys",
+                Part::KeySwappedScale => "key_by_keys_scale",
+                Part::Value => "value_by_features",
+                Part::ValueScale => "value_by_features_scale",
+                Part::Gradient => "grad_by_rows",
+                Part::GradientScale => "grad_by_rows_scale",
+                Part::GradientSwapped | Part::ErrorByRows | Part::ErrorByKeys => "grad_by_features",
+                Part::GradientSwappedScale | Part::ErrorByRowsScale | Part::ErrorByKeysScale => {
+                    "grad_by_features_scale"
+                }
+                Part::PlainGradient => "grad",
+                Part::Output => "output",
+                Part::RunningMax => "row_max",
+                Part::RunningSum => "row_sum",
+                Part::Mask => "attn_mask",
+                _ => return None,
+            });
+        }
+        if self.is_backward() {
+            return Some(match part {
+                Part::Query | Part::QuerySwapped => "query",
+                Part::Key | Part::KeySwapped => "key",
+                Part::Value => "value",
+                Part::Gradient | Part::GradientSwapped => "grad",
+                Part::Output => "output",
+                Part::RunningMax => "row_max",
+                Part::RunningSum => "row_sum",
+                Part::Mask => "attn_mask",
+                _ => return None,
+            });
+        }
         Some(match part {
             Part::Probabilities if !self.is_quantized() => "value",
             Part::Query | Part::Probabilities => "query",
@@ -186,8 +258,17 @@ impl<'a> Walk<'a> {
 
     /// The dtype a tile is stored in.
     pub fn stored_as(&self, part: Part) -> Result<Dtype> {
-        if part == Part::Output {
-            return Ok(dtype(&self.from[self.attention().results[0]].typ));
+        let result = match (self.is_backward(), part) {
+            (false, Part::Output) | (true, Part::QueryGradient) => Some(0),
+            (true, Part::KeyGradient) => Some(1),
+            (true, Part::ValueGradient) => Some(2),
+            _ => None,
+        };
+        if let Some(result) = result {
+            return Ok(dtype(&self.from[self.attention().results[result]].typ));
+        }
+        if part == Part::Statistics {
+            return Ok(dtype(&self.from[self.attention().results[1]].typ));
         }
         if let (Part::Mask, Some(mask)) = (part, &self.plan.causal_mask) {
             return Ok(mask.clone());
@@ -249,6 +330,39 @@ impl<'a> Walk<'a> {
     pub fn tile_size(&self, part: Part) -> Result<[i64; 2]> {
         let (rows, keys, head) = (self.plan.rows, self.plan.keys, self.plan.head);
         let columns = self.plan.columns;
+        if self.is_backward() {
+            let block = self.block()?.unwrap_or(1);
+            return Ok(match part {
+                // Scales of blocks along the rows of a tile, or along its columns.
+                Part::QueryScale => [rows / block, head],
+                Part::GradientScale => [rows / block, columns],
+                Part::QuerySwappedScale => [head / block, rows],
+                Part::GradientSwappedScale => [columns / block, rows],
+                Part::KeyScale => [keys, head / block],
+                Part::KeySwappedScale => [head, keys / block],
+                Part::ValueScale => [keys, columns / block],
+                Part::ProbabilityScale | Part::ErrorByRowsScale => [keys, rows / block],
+                Part::ErrorByKeysScale => [keys / block, rows],
+                Part::PlainGradient => [rows, columns],
+                Part::Query => [rows, head],
+                Part::QuerySwapped | Part::QueryPart | Part::QueryGradient => [head, rows],
+                Part::Gradient | Part::Output => [rows, columns],
+                Part::GradientSwapped => [columns, rows],
+                Part::Key | Part::KeyPart => [keys, head],
+                Part::KeySwapped => [head, keys],
+                Part::Value | Part::ValuePart => [keys, columns],
+                Part::KeyGradient if self.plan.sums_in_dram => [keys, head],
+                Part::ValueGradient if self.plan.sums_in_dram => [keys, columns],
+                Part::KeyGradient => [self.all_keys()?, head],
+                Part::ValueGradient => [self.all_keys()?, columns],
+                Part::RunningMax | Part::RunningSum | Part::RowGradient => [1, rows],
+                Part::Mask if self.plan.causal_mask.is_none() => {
+                    let [rows, keys] = self.mask_tile("attn_mask", [rows, keys])?;
+                    [keys, rows]
+                }
+                _ => [keys, rows],
+            });
+        }
         let residual = self.residual_rows()?;
         let block = self.block()?.unwrap_or(1);
         let blocks = |elements: i64| (elements + block - 1) / block;
@@ -275,11 +389,13 @@ impl<'a> Walk<'a> {
             | Part::RunningSum
             | Part::RowTemporary
             | Part::Alpha
-            | Part::ResidualMax => [self.row_values(), 1],
+            | Part::ResidualMax
+            | Part::Statistics => [self.row_values(), 1],
             Part::ResidualKey => factor(RESIDUAL_SCORES, [head, residual]),
             Part::ResidualValue => factor(RESIDUAL_CONTEXT, [residual, columns]),
             Part::ResidualMask => self.mask_tile("residual_mask", [rows, residual])?,
             Part::ResidualScores | Part::ResidualProbabilities => [rows, residual],
+            _ => return fail(format!("{} is no tile of an attention", part.name())),
         })
     }
 

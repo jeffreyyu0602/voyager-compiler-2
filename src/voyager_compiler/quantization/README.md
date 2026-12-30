@@ -129,8 +129,9 @@ GEMM operand as an activation, a weight or an error, and lets the
 quantizer give each its type's spec. For the compiler, `gradient_program`
 and `update_program` turn a step into two graphs whose fake quants are
 lowered as convert lowers them, except that a weight, which changes every
-step, is quantized in the graph. `TrainingStep` runs a step eagerly or
-under `torch.compile`.
+step, is quantized in the graph. `gradient_program` takes a `rewrite` that
+runs ahead of that lowering: a backend's form of an attention and its
+backward. `TrainingStep` runs a step eagerly or under `torch.compile`.
 
 ### Several graphs from one model
 

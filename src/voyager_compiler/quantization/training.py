@@ -138,6 +138,9 @@ _OPS = (aten.linear.default, aten.matmul.default)
 _CONV2D = aten.conv2d.default
 _CONVS = (aten.conv1d.default, _CONV2D)
 _SDPA = aten.scaled_dot_product_attention.default
+_SDPA_BACKWARD = torch.ops.quantized_ops.sdpa_backward.default
+# Where ``sdpa_backward`` takes the first operand that only one on codes has.
+_BY_ROWS = 10
 # What the backward GEMMs read without an error spec: the forward GEMMs'
 # original operands, or their quantized ones.
 BACKWARD_OVERRIDES = ("high_precision", "dequantized")
@@ -1013,6 +1016,16 @@ def prepare_training(
             f"{BACKWARD_OVERRIDES}"
         )
     model.training_quantizers = quantizers = TrainingQuantizers()
+    # What quantizes a gradient where no fake-quant of the graph does: inside
+    # the kernel of an attention's backward.
+    configs = []
+    if quantizer is not None:
+        configs = [
+            quantizer.global_config,
+            *quantizer.object_type_config.values(),
+        ]
+    errors = (getattr(config, "error", None) for config in configs)
+    quantizers.error_spec = next(filter(None, errors), None)
 
     def make_transform(export):
         _leave_out_experts(export)
@@ -1556,9 +1569,13 @@ def _reads_mx(program: GraphModule, gemm: Node) -> bool:
     twin already, or reading two enabled microscaling fake-quants."""
     if gemm.target in MX_OP_MAPPING.values():
         return True
-    if gemm.target not in (*_OPS, _CONV2D):
+    if gemm.target is _SDPA_BACKWARD:
+        # One on codes reads each operand along what its GEMMs sum over too.
+        return len(gemm.args) > _BY_ROWS
+    if gemm.target not in (*_OPS, _CONV2D, _SDPA):
         return False
-    for operand in gemm.args[:2]:
+    # An attention reads three.
+    for operand in gemm.args[: 3 if gemm.target is _SDPA else 2]:
         if operand.target is not apply_fake_quant:
             return False
         fake_quant = program.get_submodule(operand.args[0].target)
@@ -1779,7 +1796,9 @@ def _lower_fake_quants(program: GraphModule, names: Dict[str, str]) -> None:
 
 
 def gradient_program(
-    model: nn.Module, lower_fake_quants: bool = True
+    model: nn.Module,
+    lower_fake_quants: bool = True,
+    rewrite: Optional[Callable[[GraphModule], None]] = None,
 ) -> GraphModule:
     """The forward, the loss and the backward of a training step, as a graph.
 
@@ -1804,6 +1823,8 @@ def gradient_program(
     Args:
         model: Model captured by ``capture_training``.
         lower_fake_quants: Lower the fake-quants to the ops that quantize.
+        rewrite: Run on the program ahead of that lowering, such as a
+            backend's form of an attention and its backward.
 
     Returns:
         A graph taking the parameters, the model's inputs and one gradient
@@ -1941,6 +1962,8 @@ def gradient_program(
                 graph.call_function(aten.copy_.default, (state, value))
     output.args = ((loss,),)
     graph.eliminate_dead_code()
+    if rewrite is not None:
+        rewrite(program)
     if lower_fake_quants:
         _lower_fake_quants(program, names)
     else:

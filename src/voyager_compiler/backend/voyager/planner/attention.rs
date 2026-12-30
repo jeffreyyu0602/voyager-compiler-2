@@ -10,7 +10,8 @@ use crate::backend::voyager::dialect;
 use crate::backend::voyager::estimate::count;
 use crate::backend::voyager::hardware::{ceil, lcm, Hardware};
 use crate::codegen::bufferize::attention::{
-    reads_dots, Attention, Gemm, Tile, Walk, CONTEXT, RESIDUAL_CONTEXT, RESIDUAL_SCORES, SCORES,
+    reads_dots, Attention, Gemm, Tile, Walk, CONTEXT, KEY_GRADIENT, QUERY_GRADIENT,
+    RESIDUAL_CONTEXT, RESIDUAL_SCORES, SCORES, SCORES_AGAIN, SCORE_GRADIENT, VALUE_GRADIENT,
 };
 use crate::codegen::bufferize::{self, Dtypes, Kernel, Kernels, Pieces, Run};
 use crate::codegen::ir::module::{Arg, Contents, Dtype, Module, OpId, Result, Type, ValueId};
@@ -26,7 +27,12 @@ use indexmap::IndexMap;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-pub const TARGETS: [Target; 2] = [ops::ATTENTION, ops::ATTENTION_MX];
+pub const TARGETS: [Target; 4] = [
+    ops::ATTENTION,
+    ops::ATTENTION_MX,
+    ops::ATTENTION_FORWARD,
+    ops::ATTENTION_BACKWARD,
+];
 
 /// By what an attention and its tile are, the cycles that they take if copies take none.
 /// Fusion asks for many kernels of one attention, which differ in the moves of its loads.
@@ -64,6 +70,22 @@ struct Request<'a> {
     gemms: BTreeMap<(usize, i64, i64), std::result::Result<Gemm, Refusal>>,
 }
 
+/// What a GEMM of a step multiplies, and what its pass does behind it.
+struct Product {
+    left: Part,
+    right: Part,
+    /// The rows of the left factor, what is summed over, and the features of the right one.
+    rows: i64,
+    sums: i64,
+    columns: i64,
+    /// Whether the pass multiplies the result with the scale of the scores.
+    is_scaled: bool,
+    /// The tile of a mask that the pass adds, and its shape.
+    mask: Option<(Part, Vec<i64>)>,
+    /// The elements that share a scale of its factors; None if they are not quantized.
+    block: Option<i64>,
+}
+
 /// The best plan of the attention `op`, the only op of a kernel but for moves.
 pub fn plan(
     module: Module,
@@ -90,8 +112,8 @@ pub fn plan(
     let mut refused: BTreeMap<Refusal, usize> = BTreeMap::new();
     let mut open = vec![];
     for tile in request.tiles(options.tile.as_deref()) {
-        for holds in request.ways_to_hold(tile) {
-            match request.with_tile(tile, holds) {
+        for [holds, sums_in_dram] in request.ways(tile) {
+            match request.with_tile(tile, holds, sums_in_dram) {
                 Ok((plan, least)) => open.push(Open {
                     least,
                     place: open.len(),
@@ -204,6 +226,7 @@ fn read(
         scores: Dtype(scores),
         causal_mask: causal_mask.map(Dtype),
         holds_keys: false,
+        sums_in_dram: false,
         key_zero,
         prices: vec![],
         operands,
@@ -219,7 +242,53 @@ fn read(
     let own = [walk.head(), walk.columns()].map(|size| size.map(padded).map_err(invalid));
     let [head, columns] = own;
     (whole.head, whole.columns) = (head?, columns?);
+    let walk = Walk {
+        from: module,
+        plan: &whole,
+    };
+    if walk.is_backward() {
+        backward_is_built(&walk)?;
+    }
     Ok(whole)
+}
+
+/// Refuses the backward of an attention that its nest does not write yet.
+fn backward_is_built(walk: &Walk) -> std::result::Result<(), Refusal> {
+    let plan = walk.plan;
+    let unbuilt = |what: &str| Err(Refusal::unbuilt(format!("the backward of {what}")));
+    if !plan.operands.contains_key("row_max") {
+        return unbuilt("an attention that does not keep its rows' maximum and sum");
+    }
+    let own = [walk.head(), walk.columns()].map(|size| size.map_err(invalid));
+    let [head, columns] = own;
+    if (head?, columns?) != (plan.head, plan.columns) {
+        return unbuilt("an attention whose heads are padded on chip");
+    }
+    let tables = ["input_code", "grad_code", "probs_code", "error_code"];
+    if tables
+        .iter()
+        .any(|&table| plan.operands.contains_key(table))
+    {
+        return unbuilt("an attention on the codes of a table");
+    }
+    let mut held = vec![
+        Part::Output,
+        Part::RunningMax,
+        Part::RunningSum,
+        Part::QueryGradient,
+        Part::KeyGradient,
+        Part::ValueGradient,
+    ];
+    held.extend(match walk.is_quantized() {
+        true => vec![Part::PlainGradient],
+        false => vec![Part::Query, Part::Key, Part::Value, Part::Gradient],
+    });
+    for part in held {
+        if walk.stored_as(part).map_err(invalid)? != plan.scores {
+            return unbuilt("an attention that is not kept as its scores are");
+        }
+    }
+    Ok(())
 }
 
 /// The tensor around the region that an operand is, and how its loads move it.
@@ -363,17 +432,33 @@ impl Request<'_> {
         }
     }
 
+    /// The ways to plan a tile: with the keys and the values of a head on chip or not
+    /// and, for a backward, with the gradients of both on chip or added up in DRAM.
+    fn ways(&self, tile: [i64; 2]) -> Vec<[bool; 2]> {
+        let in_dram: &[bool] = match self.walk(&self.whole).is_backward() {
+            true => &[false, true],
+            false => &[false],
+        };
+        let held = self.ways_to_hold(tile);
+        let all = held
+            .iter()
+            .flat_map(|&holds| in_dram.iter().map(move |&sums| [holds, sums]));
+        all.collect()
+    }
+
     /// The plan of a tile, and what it costs at least.
     ///
     /// * `holds_keys`: whether the keys and the values of a head stay on chip.
+    /// * `sums_in_dram`: whether a backward adds up the gradients of both in DRAM.
     fn with_tile(
         &mut self,
         [rows, keys]: [i64; 2],
         holds_keys: bool,
+        sums_in_dram: bool,
     ) -> std::result::Result<(Attention, Cost), Refusal> {
         let mut plan = self.whole.clone();
         (plan.rows, plan.keys) = (rows, keys);
-        plan.holds_keys = holds_keys;
+        (plan.holds_keys, plan.sums_in_dram) = (holds_keys, sums_in_dram);
         let walk = self.walk(&plan);
         let (query, key) = (walk.shape_of("query"), walk.shape_of("key"));
         let (query, key) = (query.map_err(invalid)?, key.map_err(invalid)?);
@@ -384,6 +469,26 @@ impl Request<'_> {
             return Err(Refusal::limit("a tile that does not divide the attention"));
         }
         plan.grid = [batch, &[all / rows, keys_of_all / keys]].concat();
+        let is_backward = self.walk(&plan).is_backward();
+        if is_backward && rows % plan.lanes != 0 {
+            // Its scores have the rows last, which a vector pass takes in whole vectors.
+            return Err(Refusal::unbuilt(
+                "the backward of an attention on rows that fill no vector",
+            ));
+        }
+        let block = self.walk(&plan).block().map_err(invalid)?.unwrap_or(1);
+        if is_backward && (rows % block != 0 || keys % block != 0) {
+            // It quantizes along the rows and along the keys of a tile.
+            return Err(Refusal::unbuilt(
+                "the backward of an attention on a tile that cuts the blocks of a scale",
+            ));
+        }
+        let has_mask = plan.operands.contains_key("attn_mask");
+        if is_backward && has_mask && rows > self.walk(&plan).head_rows().map_err(invalid)? {
+            return Err(Refusal::unbuilt(
+                "the backward of a masked attention on the rows of several heads",
+            ));
+        }
         let residual = self.walk(&plan).residual_rows().map_err(invalid)?;
         for part in Part::ALL {
             let slots = self.slots(&plan, part, residual > 0).map_err(invalid)?;
@@ -396,6 +501,11 @@ impl Request<'_> {
         if residual > 0 {
             gemms.extend([(RESIDUAL_SCORES, residual), (RESIDUAL_CONTEXT, residual)]);
         }
+        if is_backward {
+            gemms = (SCORES_AGAIN..=QUERY_GRADIENT)
+                .map(|nth| (nth, keys))
+                .collect();
+        }
         for (nth, keys) in gemms {
             let known = self.gemms.get(&(nth, rows, keys)).cloned();
             let gemm = match known {
@@ -407,6 +517,16 @@ impl Request<'_> {
                 }
             };
             plan.gemms.push(gemm?);
+        }
+        if is_backward
+            && plan
+                .gemms
+                .iter()
+                .any(|gemm| gemm.op.is_none() || gemm.by_dots())
+        {
+            return Err(Refusal::unbuilt(
+                "the backward of an attention whose GEMMs the array does not take",
+            ));
         }
         let step = Step {
             walk: self.walk(&plan),
@@ -428,6 +548,40 @@ impl Request<'_> {
     /// How many slots a tile has; 0 for one that the attention does without.
     fn slots(&self, plan: &Attention, part: Part, is_split: bool) -> Result<i64> {
         let walk = self.walk(plan);
+        if walk.is_backward() {
+            // Codes come with their scales, and the gradient with what it is itself.
+            let coded = i64::from(walk.is_quantized());
+            return Ok(match part {
+                // What a load brings for the next block of rows or keys beside the passes.
+                Part::Query | Part::QuerySwapped | Part::Gradient | Part::GradientSwapped => 2,
+                Part::QueryScale | Part::QuerySwappedScale => 2 * coded,
+                Part::GradientScale | Part::GradientSwappedScale | Part::PlainGradient => 2 * coded,
+                Part::Output | Part::RunningMax | Part::RunningSum => 2,
+                Part::Key | Part::KeySwapped | Part::Value if plan.holds_keys => {
+                    walk.blocks_of_keys()
+                }
+                Part::KeyScale | Part::KeySwappedScale | Part::ValueScale if plan.holds_keys => {
+                    walk.blocks_of_keys() * coded
+                }
+                Part::Key | Part::KeySwapped | Part::Value => 2,
+                Part::KeyScale | Part::KeySwappedScale | Part::ValueScale => 2 * coded,
+                // What it quantizes for the GEMMs of a step.
+                Part::ProbabilityCodes | Part::ProbabilityScale => coded,
+                Part::ErrorByRows | Part::ErrorByRowsScale => coded,
+                Part::ErrorByKeys | Part::ErrorByKeysScale => coded,
+                Part::Mask if plan.causal_mask.is_some() => 1 + i64::from(plan.rows != plan.keys),
+                Part::Mask if plan.operands.contains_key("attn_mask") => {
+                    1 + i64::from(walk.moves_mask()?)
+                }
+                Part::Scores | Part::Probabilities | Part::ScoreGradient | Part::RowGradient => 1,
+                Part::QueryPart | Part::KeyPart | Part::ValuePart => 1,
+                // Stored while the next block of rows starts.
+                Part::QueryGradient => 2,
+                // A block that is being stored while the next step loads its own.
+                Part::KeyGradient | Part::ValueGradient => 1 + i64::from(plan.sums_in_dram),
+                _ => 0,
+            });
+        }
         Ok(match part {
             Part::Key if plan.holds_keys => walk.blocks_of_keys(),
             Part::Value if plan.holds_keys => walk.blocks_of_keys(),
@@ -441,7 +595,9 @@ impl Request<'_> {
             Part::QueryScale | Part::KeyScale | Part::ValueScale | Part::ProbabilityScale => {
                 2 * i64::from(walk.is_quantized())
             }
-            Part::Mask if plan.causal_mask.is_some() => 2,
+            // Blocks of as many rows as keys meet a causal mask on the diagonal alone,
+            // where it is the same for all.
+            Part::Mask if plan.causal_mask.is_some() => 1 + i64::from(plan.rows != plan.keys),
             Part::Mask if !plan.operands.contains_key("attn_mask") => 0,
             Part::Mask => 1 + i64::from(walk.moves_mask()?),
             // Those that are neither quantized nor cast lie where the scores do.
@@ -452,12 +608,18 @@ impl Request<'_> {
             Part::RunningMax => 3,
             Part::RunningSum | Part::Context | Part::Scores => 2,
             Part::Output | Part::RowTemporary | Part::Alpha => 1,
+            // One for the maximum and one for the sum, where a pass has to cast them.
+            Part::Statistics => {
+                let is_cast = walk.keeps_statistics() && walk.stored_as(part)? != plan.scores;
+                2 * i64::from(is_cast)
+            }
             _ if !is_split => 0,
             Part::ResidualProbabilities => {
                 i64::from(walk.stored_as(Part::ResidualValue)? != plan.scores)
             }
             Part::ResidualScores | Part::ResidualContext | Part::ResidualMax => 1,
             Part::ResidualQuery | Part::ResidualKey | Part::ResidualValue | Part::ResidualMask => 2,
+            _ => 0,
         })
     }
 
@@ -466,7 +628,7 @@ impl Request<'_> {
     fn gemm(&self, plan: &Attention, nth: usize, keys: i64) -> std::result::Result<Gemm, Refusal> {
         let planned = self.gemm_of(plan, nth, plan.rows, keys);
         match planned {
-            Err(_) if plan.rows > 1 => {
+            Err(_) if plan.rows > 1 && !self.walk(plan).is_backward() => {
                 let gemm = self.gemm_of(plan, nth, 1, keys)?;
                 Ok(Gemm {
                     by_rows: true,
@@ -484,15 +646,15 @@ impl Request<'_> {
         rows: i64,
         keys: i64,
     ) -> std::result::Result<Gemm, Refusal> {
-        let (left, right) = self.factors(plan, nth);
+        let product = self.product(plan, nth, rows, keys).map_err(invalid)?;
         let walk = self.walk(plan);
-        let factors = [walk.stored_as(left), walk.stored_as(right)];
+        let factors = [walk.stored_as(product.left), walk.stored_as(product.right)];
         let [left, right] = factors.map(|dtype| dtype.map_err(invalid));
-        let unit = choose_gemm_unit([&left?.0, &right?.0], rows, false, self.hardware);
+        let unit = choose_gemm_unit([&left?.0, &right?.0], product.rows, false, self.hardware);
         let Some(unit) = unit else {
             return Err(Refusal::limit("no unit takes the dtypes of an attention"));
         };
-        let is_quantized = self.block_of(plan, nth).map_err(invalid)?.is_some();
+        let is_quantized = product.block.is_some();
         let op = match (unit, is_quantized) {
             (Some(MatrixOpUnit::Array), false) => Some(dialect::MATMUL),
             (Some(MatrixOpUnit::Array), true) => Some(dialect::MATMUL_MX),
@@ -506,16 +668,8 @@ impl Request<'_> {
             }
         };
         let op = op.map(Target::find).transpose().map_err(invalid)?;
-        let (module, dtypes) = self
-            .gemm_module(plan, nth, op, rows, keys)
-            .map_err(invalid)?;
-        let is_scores = [SCORES, RESIDUAL_SCORES].contains(&nth);
-        let (columns, reduction) = if is_scores {
-            (keys, plan.head)
-        } else {
-            (plan.columns, keys)
-        };
-        let mut tile = vec![rows, columns, reduction];
+        let (module, dtypes) = self.gemm_module(plan, &product, op).map_err(invalid)?;
+        let mut tile = vec![product.rows, product.columns, product.sums];
         if op.is_none() {
             // The loop of a kernel without a matrix op has no dims of one element.
             tile.retain(|&size| size > 1);
@@ -561,6 +715,75 @@ impl Request<'_> {
         }
     }
 
+    /// The GEMM `nth` of a step, of so many rows and keys.
+    fn product(&self, plan: &Attention, nth: usize, rows: i64, keys: i64) -> Result<Product> {
+        let walk = self.walk(plan);
+        let (head, columns) = (plan.head, plan.columns);
+        if walk.is_backward() {
+            let mask = match plan.operands.contains_key("attn_mask") {
+                _ if plan.causal_mask.is_some() => Some(vec![keys, rows]),
+                true => {
+                    let [rows, keys] = walk.mask_tile("attn_mask", [rows, keys])?;
+                    Some(vec![keys, rows])
+                }
+                false => None,
+            };
+            let mask = mask.map(|shape| (Part::Mask, shape));
+            // A GEMM on codes reads those of the probabilities and of the scores' gradient.
+            let block = walk.block()?;
+            let read = |plain, codes| if block.is_some() { codes } else { plain };
+            let shares = read(Part::Probabilities, Part::ProbabilityCodes);
+            let by_rows = read(Part::Scores, Part::ErrorByRows);
+            let by_keys = read(Part::Scores, Part::ErrorByKeys);
+            let (left, right, rows, sums, columns) = match nth {
+                SCORES_AGAIN => (Part::Key, Part::QuerySwapped, keys, head, rows),
+                SCORE_GRADIENT => (Part::Value, Part::GradientSwapped, keys, columns, rows),
+                VALUE_GRADIENT => (shares, Part::Gradient, keys, rows, columns),
+                KEY_GRADIENT => (by_rows, Part::Query, keys, rows, head),
+                _ => (Part::KeySwapped, by_keys, head, keys, rows),
+            };
+            return Ok(Product {
+                left,
+                right,
+                rows,
+                sums,
+                columns,
+                is_scaled: nth == SCORES_AGAIN,
+                mask: mask.filter(|_| nth == SCORES_AGAIN),
+                block,
+            });
+        }
+        let (left, right) = self.factors(plan, nth);
+        let is_scores = [SCORES, RESIDUAL_SCORES].contains(&nth);
+        let (sums, columns) = if is_scores {
+            (head, keys)
+        } else {
+            (keys, columns)
+        };
+        let mask = match nth {
+            SCORES if plan.causal_mask.is_some() => Some((Part::Mask, vec![rows, keys])),
+            SCORES if plan.operands.contains_key("attn_mask") => Some((
+                Part::Mask,
+                walk.mask_tile("attn_mask", [rows, keys])?.to_vec(),
+            )),
+            RESIDUAL_SCORES => {
+                let tile = walk.mask_tile("residual_mask", [rows, keys])?;
+                Some((Part::ResidualMask, tile.to_vec()))
+            }
+            _ => None,
+        };
+        Ok(Product {
+            left,
+            right,
+            rows,
+            sums,
+            columns,
+            is_scaled: is_scores,
+            mask,
+            block: self.block_of(plan, nth)?,
+        })
+    }
+
     /// The elements that share a scale of its factors; None if they are not quantized.
     fn block_of(&self, plan: &Attention, nth: usize) -> Result<Option<i64>> {
         let is_split = [RESIDUAL_SCORES, RESIDUAL_CONTEXT].contains(&nth);
@@ -574,25 +797,19 @@ impl Request<'_> {
     fn gemm_module(
         &self,
         plan: &Attention,
-        nth: usize,
+        product: &Product,
         matrix_op: Option<Target>,
-        rows: i64,
-        keys: i64,
     ) -> Result<(Module, Dtypes)> {
         let walk = self.walk(plan);
-        let quantized = self.block_of(plan, nth)?;
+        let quantized = product.block;
         let blocks = |elements| quantized.map_or(elements, |block| ceil(elements, block));
-        let (left, right) = self.factors(plan, nth);
+        let (left, right) = (product.left, product.right);
         let weight = |sums, columns| match reads_dots(matrix_op) {
             true => vec![columns, sums],
             false => vec![sums, columns],
         };
-        let is_scores = [SCORES, RESIDUAL_SCORES].contains(&nth);
-        let (sums, columns) = if is_scores {
-            (plan.head, keys)
-        } else {
-            (keys, plan.columns)
-        };
+        let is_scores = product.is_scaled;
+        let (rows, sums, columns) = (product.rows, product.sums, product.columns);
         let (mut m, mut dtypes) = (Module::default(), Dtypes::new());
         let bring = |m: &mut Module, name: &str, shape: Vec<i64>, dtype: Dtype| {
             let typ = Type::Tensor { shape, dtype };
@@ -642,19 +859,7 @@ impl Request<'_> {
                 dtypes.insert(m[value].name.clone(), scores.0.clone());
             }
         }
-        let mask = match nth {
-            _ if matrix_op.is_none() => None,
-            SCORES if plan.causal_mask.is_some() => Some((Part::Mask, vec![rows, keys])),
-            SCORES if plan.operands.contains_key("attn_mask") => Some((
-                Part::Mask,
-                walk.mask_tile("attn_mask", [rows, keys])?.to_vec(),
-            )),
-            RESIDUAL_SCORES => {
-                let tile = walk.mask_tile("residual_mask", [rows, keys])?;
-                Some((Part::ResidualMask, tile.to_vec()))
-            }
-            _ => None,
-        };
+        let mask = product.mask.clone().filter(|_| matrix_op.is_some());
         let mask = match mask {
             Some((part, shape)) => {
                 let stored = walk.stored_as(part)?;

@@ -96,7 +96,7 @@ A move computes nothing. A load or a store does it while it copies, so it should
   no backend knows, such as `roi_align` of torchvision, is one of these; a warning names it. A warning also names an op
   whose kind a unit computes, only not in this form, if it takes 1 % of the program's cycles or more. Example: a GEMM in
   float32.
-- **1.5 A flash attention** is a kernel alone; its loads take moves.
+- **1.5 A flash attention** is a kernel alone; its loads take moves. So is the backward of one in a training step.
 - **1.6 What no other kernel can read stays together,** made first and without a price: a matrix op with integer sums and
   its readers; a `dequantize` of codes the vector unit cannot fetch and the matrix op that reads it; a `mul` and the sum
   over its last dim (a GEMM on the vector unit), if a unit computes both.

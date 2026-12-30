@@ -17,8 +17,10 @@ from torch.fx import Graph, GraphModule
 
 from voyager_compiler import _native
 from voyager_compiler.codegen import (
+    backwards_of,
     behind_pair,
     insert_pad,
+    pad_backward,
     pad_input_node,
     quantize_ahead,
     slice_output,
@@ -163,8 +165,9 @@ def _pad_queries(model, node, least, pe_array_size):
     """Pad the queries of attention ``node`` with rows of zeros until each of
     its two GEMMs that sums over several steps, the scores over the features
     and the context over the keys, has ``least`` outputs, and slice its result
-    back.  One with residual operands stays as it is: a unit takes those row
-    by row, so each row costs more than it saves."""
+    back.  Its backward gets the rows too.  One with residual operands stays as
+    it is: a unit takes those row by row, so each row costs more than it
+    saves."""
     if any(
         get_arg_value(node, 6 + nth, f"{operand}_residual") is not None
         for nth, operand in enumerate(("query", "key", "value"))
@@ -189,10 +192,16 @@ def _pad_queries(model, node, least, pe_array_size):
         return
     mask = get_arg_value(node, 3, "attn_mask")
     padding = [0, 0, 0, count]
-    pad_input_node(model, node, (0,), padding, padding, False)
+    backwards = backwards_of(node)
+    for reader in (node, *backwards):
+        if reader.args[0] is query:
+            pad_input_node(model, reader, (0,), padding, padding, False)
     if mask is not None and mask.shape[-2] == queries > 1:
         node.replace_input_with(mask, insert_pad(model, mask, padding, 0))
     propagate_shape(node)
+    for backward in backwards:
+        sizes = {-2: (queries, keys, keys)}
+        pad_backward(model, node, backward, mask, count, sizes)
     slice_output(model, node, (len(node.shape) - 2, 0, queries), None)
 
 

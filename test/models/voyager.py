@@ -427,9 +427,11 @@ _PROBE_ENTRY_EXTRA = {
 _PROBE_SCHEMES = ("BF16", "FP8", "MXINT8")
 # The schemes an end-to-end model's training step compiles in.
 _PROBE_TRAINING_SCHEMES = ("BF16", "FP8", "MXFP4")
-# The end-to-end models whose inference commands export attention as sdpa.
-# A training step exports it eager: there is no fused attention backward.
+# The end-to-end models whose commands export attention as sdpa.
 _SDPA_MODELS = ("nemotron-asr-0.6b", "nemotron-3-nano-4b")
+# The schemes in which a training step exports it so: a fused attention is
+# lowered unquantized or with block scales.
+_SDPA_TRAINING_SCHEMES = ("BF16", "MXFP4")
 # Each end-to-end model and its extra flags.  Its inference compiles every
 # stage its family has: a language model's prefill and decode, as one
 # connected program.
@@ -460,8 +462,11 @@ def _probe(model, scheme, stage, extra):
     """The command of end-to-end ``model`` in ``scheme``: built from
     scripts/models/configs with random weights, each cut to a few layers of
     every kind (scripts/models), compiling ``stage`` ("" for every stage)
-    with ``extra``, and sdpa attention for an inference stage of a model
-    of ``_SDPA_MODELS``."""
+    with ``extra``, and sdpa attention for a model of ``_SDPA_MODELS``, in a
+    training step under the schemes of ``_SDPA_TRAINING_SCHEMES``."""
+    is_sdpa = model in _SDPA_MODELS and (
+        stage != "training" or scheme in _SDPA_TRAINING_SCHEMES
+    )
     return Command(
         model,
         scheme,
@@ -470,7 +475,7 @@ def _probe(model, scheme, stage, extra):
         _PROBE
         + (f" --stage {stage}" if stage else "")
         + extra
-        + (_SDPA if model in _SDPA_MODELS and stage != "training" else "")
+        + (_SDPA if is_sdpa else "")
         + _PROBE_SCHEME_EXTRA.get(scheme, "")
         + (
             _TRAINING_MATRIX_INPUTS.get(scheme, "")
@@ -541,6 +546,11 @@ COMMANDS = _with_float32_twins(
     + [
         # -- training: one AdamW step, compiled into gradient/, update/ --
         Command("clm", "BF16", "64,64", "llama_training", _LLM_TRAIN),
+        # The same with its attention exported as sdpa: a flash kernel and
+        # the kernel of its backward.
+        Command(
+            "clm", "BF16", "64,64", "llama_training_sdpa", _LLM_TRAIN + _SDPA
+        ),
         Command(
             "clm",
             "BF16",
@@ -556,6 +566,9 @@ COMMANDS = _with_float32_twins(
             _LLM_TRAIN + " " + _CALIBRATE + _TRAINING_MATRIX_INPUTS["FP8"],
         ),
         Command("clm", "MXFP4", "32,32", "llama_training", _LLM_TRAIN),
+        Command(
+            "clm", "MXFP4", "32,32", "llama_training_sdpa", _LLM_TRAIN + _SDPA
+        ),
         Command("resnet18", "BF16", "64,64", "resnet18_training", _CNN_TRAIN),
         Command(
             "resnet18",

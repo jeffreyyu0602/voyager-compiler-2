@@ -84,6 +84,16 @@ def least_outputs(op, config):
     return _planner_of(with_neighbours(op), config).least_outputs(op.name)
 
 
+def has_plan_alone(op, config):
+    """Whether the planner has a plan for ``op`` as a kernel of its own.
+
+    Args:
+        op: The node.
+        config: The ``AcceleratorConfig``.
+    """
+    return _planner_of(with_neighbours(op), config).has_plan_alone(op.name)
+
+
 def waits_for_stores_alone(op, config):
     """Whether ``op``, as a kernel of its own, waits in each step for the store
     of the step before: its tile of the result is one row, and the scratchpad

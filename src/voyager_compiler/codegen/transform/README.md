@@ -83,3 +83,42 @@ op then gives the same codes and scales. The cuts read its codes, and its scales
 reach each reader through a copy of the cuts, relayouts and cats in between. It
 stays below a relayout that splits a block, and below a cat with a block across
 a seam.
+
+## The attention of a training step (`attention_training.py`)
+
+A training step traces `scaled_dot_product_attention` as PyTorch's fused pair:
+a forward and its backward. A backend with a kernel for the backward
+(`Backend.has_attention_backward`) gets them as two ops; any other gets GEMMs
+and a softmax, which hold a probability for each query and key.
+
+- **`keep_attention_backwards`**, ahead of the lowering: the forward becomes
+  the attention itself, the backward `sdpa_backward`. It reads the attention's
+  query, key, value and mask, the gradient of the result, and the result.
+- **Through `transform()`** the forward is the op of an inference graph, so
+  every pass decides for it as it does there. A pass that changes its operands
+  changes the backward's alike: keys and values read with their own heads (the
+  backward then gives the gradients of those, which were the sums over each
+  group), a finite mask, padded tokens and features. A row that is cleared
+  behind the attention has its gradient cleared ahead of the backward. The
+  backward always reads the result as the kernel gives it: padded, not cleared.
+- **A small attention** is written out as products, and its backward with it.
+- **`keep_attention_statistics`**, at the end, or where a backend asks its
+  planner: the forward becomes
+  `sdpa_forward`, which also gives two numbers for each row, its largest score
+  `m` and the sum `l` of `exp(score - m)`. The backward computes each
+  probability again from them, `exp(score - m) / l`, for a block of keys at a
+  time. No unit has a logarithm, so the two are not kept as one.
+- **`quantize_attention_backwards`** (called by `Program.convert` on the
+  gradient program, ahead of the lowering of the fake-quants): in a step with
+  block scales the backward multiplies codes in every GEMM, as the GEMMs of
+  eager attention do. It gets query, key, value and the gradient quantized
+  along what each of its GEMMs sums over, and quantizes the probabilities and
+  the gradient of the scores itself. Without a spec for the gradients it
+  reads the operands dequantized and multiplies no codes.
+- **`write_out_unplanned_attentions`:** a backend whose planner has no kernel
+  for an attention or for its backward (too few rows, say) gets both as GEMMs
+  and a softmax after all, with a warning that names the op. The heads of a
+  group are then more rows of one GEMM.
+- **The gradients:** with `D = sum(gradient * result)` over the features of a
+  row, `dS = scale * P * (gradient Vᵀ - D)`; then `dQ = dS K`, `dK = dSᵀ Q`,
+  `dV = Pᵀ gradient`.

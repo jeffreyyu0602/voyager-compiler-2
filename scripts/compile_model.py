@@ -254,10 +254,16 @@ def parse_args(argv):
     family.check_args(args, parser)
     is_quantized = any((args.activation, args.weight, args.error))
     training = args.stage == "training"
-    if training and args.attn_implementation == "sdpa" and is_quantized:
+    specs = [
+        spec for spec in (args.activation, args.weight, args.error) if spec
+    ]
+    has_block_scales = all("qs=microscaling" in spec for spec in specs)
+    takes_fused = has_block_scales and args.target not in TRAINIUM_TARGETS
+    is_fused = training and args.attn_implementation == "sdpa"
+    if is_fused and is_quantized and not takes_fused:
         parser.error(
-            "a fused attention has no quantized lowering in a training step: "
-            "use eager"
+            "a fused attention of a training step is lowered with block "
+            "scales (qs=microscaling) for Voyager, or unquantized: use eager"
         )
     if args.report and args.target in TRAINIUM_TARGETS:
         parser.error("--report estimates Voyager's latency only")

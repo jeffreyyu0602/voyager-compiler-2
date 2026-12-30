@@ -303,6 +303,8 @@ _QUANTIZED_COMPUTE_OPS = (
     "quantize_mx",
     "quantize_mx_outlier",
     "scatter_blocks",
+    "sdpa_backward",
+    "sdpa_forward",
     "sdpa_mx",
     "spmm_csr",
 )
