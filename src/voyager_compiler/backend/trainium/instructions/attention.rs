@@ -20,6 +20,9 @@ pub struct Shape {
     pub value_bits: i64,
     /// Whether the output is stored with the head's elements ahead of the tokens.
     pub is_turned: bool,
+    /// Whether each row's largest score and its sum of exponentials are stored too, for
+    /// the backward of a training step.
+    pub keeps_statistics: bool,
 }
 
 pub struct Mask {
@@ -99,6 +102,73 @@ impl Shape {
         Ok(steps)
     }
 
+    /// The units of the backward of one head in their order, as `units` lists those of
+    /// the attention: the same rows and keys, with the backward's instructions.
+    pub fn backward_units(
+        &self,
+        tile: [i64; 2],
+        hardware: &Hardware,
+    ) -> Result<Vec<Vec<Unit>>, Refusal> {
+        let mut steps = self.units(tile, hardware.psum_bank_bytes / 2, hardware)?;
+        for (step, units) in steps.iter_mut().enumerate() {
+            let is_first = step as i64 % (self.keys / tile[1]) == 0;
+            for unit in units {
+                let starts_tile = is_first && unit.first == 0;
+                (unit.front, unit.back) = (Work::default(), Work::default());
+                self.fill_backward(unit, [starts_tile, is_first], hardware)?;
+            }
+        }
+        Ok(steps)
+    }
+
+    /// The instructions of a unit of the backward. `starts_tile`: the first of a query
+    /// tile, which makes the columns of all its rows. `is_first`: of the first key tile.
+    fn fill_backward(
+        &self,
+        unit: &mut Unit,
+        [starts_tile, is_first]: [bool; 2],
+        hardware: &Hardware,
+    ) -> Result<(), Refusal> {
+        let (rows, keys) = (unit.rows, unit.keys);
+        let (front, back) = (&mut unit.front, &mut unit.back);
+        let bank = hardware.bank_columns();
+        let blocks = ceil(self.size, hardware.partitions);
+        let (whole, rest) = (keys / bank, keys % bank);
+        if starts_tile {
+            // The bias: a logarithm, an add and a sign. The row's sum of gradient times
+            // result: the products and their sum.
+            front.scalar(1, 1);
+            front.vector(1, 1, Rate::Single);
+            front.add(1, Instruction::Simd { elements: 1 });
+            front.vector(2, self.size, Rate::Single);
+        }
+        for (times, columns) in [(whole, bank), (rest.min(1), rest)] {
+            // The scores, their copy out of PSUM and the probabilities.
+            front.tensor(times * blocks, columns, 1.);
+            front.vector_by(i64::from(self.is_causal), times, columns, Rate::Single);
+            front.scalar(times, columns);
+            // The gradient of the probabilities, less the row's sum; times the
+            // probabilities; times the scale.
+            front.tensor(times * blocks, columns, 1.);
+            front.vector_by(1, times, columns, Rate::Single);
+            front.vector(times, columns, Rate::Double);
+            front.add(times, Instruction::Simd { elements: columns });
+        }
+        // For each 128 keys the matrix ops for the gradients of the value and of the key,
+        // each added to what the head has.
+        let slices = ceil(keys, hardware.partitions);
+        back.tensor(2 * slices, self.size, 1.);
+        back.vector(2 * slices, self.size, Rate::Double);
+        // The gradient of the scores swapped, in halves of a bank, and its matrix op with
+        // the key, added to the query's gradient behind the first key tile.
+        let swap = Swap::of(&[rows, keys], self.value_bits);
+        back.swap_in(swap, hardware.psum_bank_bytes / 2, hardware)?;
+        back.tensor(slices, self.size, 1.);
+        let rate = if is_first { Rate::Single } else { Rate::Double };
+        back.vector(1, self.size, rate);
+        Ok(())
+    }
+
     /// The instructions of a unit. `is_first`: of the first key tile.
     fn fill(&self, unit: &mut Unit, is_first: bool, hardware: &Hardware) -> Result<(), Refusal> {
         let (rows, keys) = (unit.rows, unit.keys);
@@ -141,6 +211,11 @@ impl Shape {
             // By what the sums so far are scaled, and the sum of the rows.
             back.scalar(1, 1);
             back.vector_by(1, 1, 1, Rate::Single);
+        }
+        if unit.is_last && self.keeps_statistics {
+            // The largest score as the op has it, and the sum ahead of its reciprocal.
+            back.add(1, Instruction::Simd { elements: 1 });
+            back.vector(1, 1, Rate::Single);
         }
         if unit.is_last {
             back.vector(1, 1, Rate::Reciprocal);

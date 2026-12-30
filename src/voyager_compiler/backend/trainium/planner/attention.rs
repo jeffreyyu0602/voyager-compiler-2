@@ -19,8 +19,12 @@ use crate::codegen::planning::planned::Refused;
 use crate::codegen::planning::refusal::Refusal;
 use std::collections::BTreeMap;
 
+pub mod backward;
+
 /// The bytes of what is kept in float32: the scores and the running values.
 const WIDE: i64 = 4;
+/// The results of an attention that keeps each row's maximum and sum behind its output.
+pub const STATISTICS: usize = 2;
 /// Of a tile that the next unit, or the next load, writes while an engine reads it.
 pub const SLOTS: i64 = 2;
 
@@ -206,6 +210,7 @@ impl Attention {
             mask: own_mask,
             value_bits: value.element * 8,
             is_turned: output.is_swapped(1, 0)?,
+            keeps_statistics: own.results.len() == STATISTICS + 1,
         };
         let mask = mask.map(|(_, mask)| mask);
         Ok(Self {
@@ -323,6 +328,17 @@ impl Attention {
             swap: None,
             is_load: false,
         });
+        for _ in 0..usize::from(shape.keeps_statistics) * STATISTICS {
+            tiles.push(Tile {
+                rows,
+                row: 1,
+                element: WIDE,
+                times: sweeps,
+                inside: vec![(1., [[0, rows], [0, 1]])],
+                swap: None,
+                is_load: false,
+            });
+        }
         Ok(Schedule {
             units: shape.units(tile, room, hardware)?,
             tiles,
@@ -371,8 +387,10 @@ impl Attention {
             true => held(shape.size, rows, self.output.element),
             false => held(rows, shape.size, self.output.element),
         };
-        // The maximum, the bias, the sum and what the sum so far is scaled by.
-        let columns = 4 * held(rows, 1, WIDE) * if is_one { 1 } else { 2 };
+        // The maximum, the bias, the sum and what the sum so far is scaled by; and the
+        // maximum and the sum that are stored for a backward.
+        let kept = i64::from(shape.keeps_statistics) * STATISTICS as i64 * SLOTS;
+        let columns = held(rows, 1, WIDE) * (4 * if is_one { 1 } else { 2 } + kept);
         let doubled = [
             held(block, keys, WIDE),
             held(block, keys, value),
@@ -529,7 +547,11 @@ fn stored_output(
         .iter()
         .find(|&&op| module[op].target == ops::YIELD);
     let given = given.map(|&end| module[end].all_input_values());
-    let Some(&[given]) = given.as_deref() else {
+    // Behind the output, each row's maximum and sum are stored as they are.
+    let (Some(&given), Some(0 | STATISTICS)) = (
+        given.as_ref().and_then(|all| all.first()),
+        given.as_ref().map(|all| all.len() - 1),
+    ) else {
         return Err(Refusal::unbuilt("an attention with several results"));
     };
     let elements = |value| module.shape(value).iter().product::<i64>();

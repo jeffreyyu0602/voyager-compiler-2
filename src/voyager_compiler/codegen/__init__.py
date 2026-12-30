@@ -12,6 +12,7 @@ from voyager_compiler.codegen.transform.attention_training import (
     keep_attention_backwards,
     keep_attention_statistics,
     quantize_attention_backwards,
+    write_out_attention_pair,
     write_out_unplanned_attentions,
 )
 from voyager_compiler.codegen.transform.buffer_writes import (
@@ -130,6 +131,7 @@ __all__ = [
     "keep_attention_backwards",
     "keep_attention_statistics",
     "quantize_attention_backwards",
+    "write_out_attention_pair",
     "write_out_unplanned_attentions",
     "keep_overwritten_contents",
     "fuse_quantize_dequantize_with_producer",

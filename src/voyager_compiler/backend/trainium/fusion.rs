@@ -49,7 +49,13 @@ impl Backend for Trainium<'_> {
         };
         let computed: Vec<Target> = body.filter(is_op).map(|&op| trial[op].target).collect();
         let is_alone = |op: &&Target| {
-            let is_schedule = [own.sdpa, own.block_gemm].contains(op);
+            let is_schedule = [
+                own.sdpa,
+                own.sdpa_forward,
+                own.block_gemm,
+                ops::ATTENTION_BACKWARD,
+            ]
+            .contains(op);
             is_schedule || op.is_pool() || ops::GATHERS.contains(op)
         };
         if let Some(alone) = computed
@@ -134,7 +140,13 @@ impl Backend for Trainium<'_> {
 /// float64. An op that cannot be read is an error, not one that no engine computes.
 pub fn has_engine(program: &Module, op: OpId, hardware: &Hardware) -> Result<bool, Refusal> {
     let (operation, own) = (&program[op], targets());
-    let is_alone = [own.sdpa, own.block_gemm].contains(&operation.target);
+    let is_alone = [
+        own.sdpa,
+        own.sdpa_forward,
+        own.block_gemm,
+        ops::ATTENTION_BACKWARD,
+    ]
+    .contains(&operation.target);
     let read = operation.all_input_values();
     let mut values = operation.results.iter().chain(&read);
     let is_scalar = !values.clone().any(|&value| count(program, value) > 1);

@@ -50,3 +50,43 @@ there.
 
 Example: 1,024 causal rows, tile 1,024 x 1,024: 8 units a head; unit `i` takes `128 (i + 1)` keys, together 12 matmuls
 for `Q Kᵀ` and 36 for `P V`.
+
+## In a training step
+
+The attention is `trainium.sdpa_forward` and its backward `sdpa_backward`, each a kernel alone
+(`planner/attention/backward.rs`, `nests/attention/backward.rs`).
+
+- **The forward** is the kernel above. Behind the last key tile of its rows a unit also keeps
+  their largest score, scaled as the op has it, and their sum ahead of its reciprocal; both
+  are stored with the output, in float32: the numbers that the engines subtracted and divided
+  by, which bf16 would not hold.
+- **The backward** has the attention's units: 128 rows of a query tile on one key tile, and a
+  causal unit takes the keys up to its last row. TensorE sums over the partitions, so each
+  matmul wants what it sums over there:
+
+  | Matmul | Sums over | On the partitions x 128 | On the partitions x up to 512 | Gives |
+  |---|---|---|---|---|
+  | `S = Q Kᵀ` | head | query, `[size, rows]` | key, `[size, keys]` | `[rows, keys]` |
+  | `dP = G Vᵀ` | head | `G`, `[size, rows]` | value, `[size, keys]` | `[rows, keys]` |
+  | `dV += Pᵀ G` | rows | P, `[rows, 128 keys]` | `G`, `[rows, size]` | `[128 keys, size]` |
+  | `dK += dSᵀ Q` | rows | dS, `[rows, 128 keys]` | query, `[rows, size]` | `[128 keys, size]` |
+  | `dQ += dS K` | keys | dS swapped, `[keys, rows]` | key, `[keys, size]` | `[rows, size]` |
+
+  `G` is the gradient of the result.
+- **A query tile** loads its query, `G`, the result and each row's maximum `m` and sum `l`; a
+  head loads its key and value. An operand lands as it is stored, a row on a partition, and
+  TensorE swaps it for the two matmuls that sum over the head. Two columns are made once for
+  the tile, in float32: the bias `-m - ln(l)` (ScalarE has the logarithm), and
+  `D = sum(G * result)`.
+- **A unit:** the scores out of PSUM as in the forward; `P = exp(scale * S + bias)`, which is
+  normalized by its bias; `dS = scale * P * (dP - D)` in float32 where the scores were, rounded
+  to the operands' dtype when whole, as P is; for each 128 keys the two matmuls by rows, added
+  to the head's dV and dK; dS swapped, 128 keys at a time, and its matmul with the key, added
+  to the tile's dQ.
+- **Sums:** dQ of a query tile and dK, dV of a head stay on chip in float32. The first rows
+  that reach a block of 128 keys copy their part into it, later ones add. Each is rounded to
+  the result's dtype for its store: dQ behind its tile, dK and dV behind the head.
+- **Refused,** so that `transform()` writes the pair as GEMMs and a softmax, with a warning: a
+  mask of its own (a causal one is none); tokens or keys that are no whole 128s; a head whose
+  tiles have no room on a partition; fewer than two banks of PSUM left for the swaps.
+- **Price:** as the attention's, from the instructions of its units and its copies.

@@ -65,6 +65,36 @@ impl TrainiumBackend {
             .map_err(|refusal| PyValueError::new_err(refusal.reason))
     }
 
+    /// Whether the backward of an attention has a kernel: of so many heads of the key,
+    /// query heads for each, tokens and keys, with heads of `size` elements of `element`
+    /// bytes each.
+    #[pyo3(signature = (heads, groups, tokens, keys, size, is_causal, element))]
+    #[allow(clippy::too_many_arguments)]
+    fn attention_backward_has_plan(
+        &self,
+        heads: i64,
+        groups: i64,
+        tokens: i64,
+        keys: i64,
+        size: i64,
+        is_causal: bool,
+        element: i64,
+    ) -> bool {
+        let shape = instructions::attention::Shape {
+            heads,
+            groups,
+            tokens,
+            keys,
+            size,
+            is_causal,
+            mask: None,
+            value_bits: 8 * element,
+            is_turned: false,
+            keeps_statistics: false,
+        };
+        planner::attention::backward::has_plan(shape, element, &self.hardware)
+    }
+
     /// The program with its kernels, each with its plan.
     ///
     /// * `width`: as `plan` takes it.

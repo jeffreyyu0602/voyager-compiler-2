@@ -24,6 +24,8 @@ use crate::codegen::planning::refusal::Refusal;
 use indexmap::IndexMap;
 use std::collections::HashMap;
 
+pub mod backward;
+
 /// What the scores of the keys that a row does not see become: the lowest float32.
 const HIDDEN: f64 = -3.402_823_466_385_288_6e38;
 
@@ -55,6 +57,9 @@ struct Tiles {
     bias: Option<ValueId>,
     sum: Option<ValueId>,
     factor: Option<ValueId>,
+    /// For a backward: the largest score of each row, and its sum ahead of the reciprocal.
+    largest: Option<ValueId>,
+    total: Option<ValueId>,
     /// The output so far, the finished one ahead of its swap, and as it is stored.
     sums: Option<ValueId>,
     ahead: Option<ValueId>,
@@ -122,15 +127,16 @@ impl<'a> Nest<'a> {
         })
     }
 
-    /// Fills the kernel's region. `buffers`: by value around the region, its buffer; `output`
-    /// is that of the result.
+    /// Fills the kernel's region. `buffers`: by value around the region, its buffer;
+    /// `outputs` are those of the result and, behind it, of each row's maximum and sum.
     pub fn write(
         &self,
         m: &mut Module,
         metadata: &mut Metadata,
         buffers: &HashMap<ValueId, ValueId>,
-        output: ValueId,
+        outputs: &[ValueId],
     ) -> Result<()> {
+        let output = outputs[0];
         let tiles = self.allocate(m)?;
         let mut sources = HashMap::new();
         for (name, value) in self.from[self.op].named_values() {
@@ -156,6 +162,7 @@ impl<'a> Nest<'a> {
             tiles,
             sources,
             output,
+            statistics: outputs[1..].to_vec(),
         };
         writer.write(m, metadata)
     }
@@ -263,6 +270,10 @@ impl<'a> Nest<'a> {
         tiles.maximum = own("maximum", [rows, 1], &float32, slots)?;
         tiles.bias = own("bias", [rows, 1], &float32, slots)?;
         tiles.sum = own("sum", [rows, 1], &float32, slots)?;
+        if shape.keeps_statistics {
+            tiles.largest = own("largest", [rows, 1], &float32, SLOTS)?;
+            tiles.total = own("total", [rows, 1], &float32, SLOTS)?;
+        }
         if self.banks() > 1 {
             tiles.maxima = own("maxima", [PARTITIONS, self.banks()], &float32, 1)?;
         }
@@ -442,6 +453,8 @@ struct Writer<'w> {
     sources: HashMap<&'w str, Source>,
     /// The result's buffer, its last two dims as those of the tile that is stored.
     output: ValueId,
+    /// The buffers of each row's maximum and sum, if they are stored.
+    statistics: Vec<ValueId>,
 }
 
 /// The schedule.
@@ -703,6 +716,25 @@ impl Writer<'_> {
             return Ok(());
         }
         let turn = self::turn(m, head, nest.row_tiles(), place.row_tile)?;
+        if nest.attention.shape.keeps_statistics {
+            // The largest score as the op has it, scaled, and the sum as it is.
+            let scale = nest.scale()?;
+            let maximum = self.column(m, self.tiles.maximum, place, 0)?;
+            let kept = |m: &mut Module, tile| {
+                let own = slot(m, tile, &turn)?;
+                m.along(own, 0, &Arg::Int(first), rows)
+            };
+            let largest = kept(m, self.tiles.largest)?;
+            let scaled = run(m, metadata, &[maximum], &[largest], &[], |m, given| {
+                let args = vec![given[0].clone(), Arg::Float(scale)];
+                Ok(vec![float32(m, ops::MUL_SCALAR, args, &[rows, 1])?])
+            })?;
+            m.update_arg(scaled, ENGINE, Arg::Str(GPSIMD.into()))?;
+            let total = kept(m, self.tiles.total)?;
+            run(m, metadata, &[sum], &[total], &[], |_, given| {
+                Ok(given.to_vec())
+            })?;
+        }
         let output = slot(m, self.tiles.output, &turn)?;
         let finished = self.tiles.ahead.unwrap_or(output);
         let own = m.along(finished, 0, &Arg::Int(first), rows)?;
@@ -722,6 +754,14 @@ impl Writer<'_> {
         }
         if self.tiles.ahead.is_some() {
             swap(m, metadata, finished, output, there(self.tiles.leaving)?)?;
+        }
+        let kept = [self.tiles.largest, self.tiles.total];
+        for (tile, &into) in kept.into_iter().zip(&self.statistics) {
+            let (mut offsets, row) = self.rows_from(m, head, place.row_tile)?;
+            offsets.extend([row, Arg::Int(0)]);
+            let from = slot(m, tile, &turn)?;
+            let from = with_dims(m, from, offsets.len())?;
+            m.store(from, into, offsets, vec![])?;
         }
         self.store(m, output, place, head)
     }
@@ -937,26 +977,7 @@ impl Writer<'_> {
     /// Makes the tiles that stay as they are.
     fn set_once(&self, m: &mut Module, metadata: &mut Metadata) -> Result<()> {
         if let Some(places) = self.tiles.places {
-            let count = m.shape(places)[0];
-            run(m, metadata, &[], &[places], &[], |m, _| {
-                let args = [0, count, 1].map(Arg::Int).to_vec();
-                let how = IndexMap::from([("dtype".into(), Arg::Dtype(Dtype(FLOAT32.into())))]);
-                let own = create(
-                    m,
-                    ops::ARANGE,
-                    args,
-                    how,
-                    typed(&[count], FLOAT32),
-                    "places",
-                )?;
-                let sizes = ints(&[count, 1]);
-                Ok(vec![float32(
-                    m,
-                    ops::VIEW,
-                    vec![Arg::Value(own), sizes],
-                    &[count, 1],
-                )?])
-            })?;
+            set_places(m, metadata, places)?;
         }
         if let Some(diagonal) = self.tiles.diagonal {
             let (sizes, dtype) = (m.shape(diagonal).to_vec(), dtype(&m[diagonal].typ));
@@ -981,6 +1002,31 @@ impl Writer<'_> {
         }
         Ok(())
     }
+}
+
+/// Fills a column with the place of each row in its head.
+fn set_places(m: &mut Module, metadata: &mut Metadata, places: ValueId) -> Result<()> {
+    let count = m.shape(places)[0];
+    run(m, metadata, &[], &[places], &[], |m, _| {
+        let args = [0, count, 1].map(Arg::Int).to_vec();
+        let how = IndexMap::from([("dtype".into(), Arg::Dtype(Dtype(FLOAT32.into())))]);
+        let own = create(
+            m,
+            ops::ARANGE,
+            args,
+            how,
+            typed(&[count], FLOAT32),
+            "places",
+        )?;
+        let sizes = ints(&[count, 1]);
+        Ok(vec![float32(
+            m,
+            ops::VIEW,
+            vec![Arg::Value(own), sizes],
+            &[count, 1],
+        )?])
+    })?;
+    Ok(())
 }
 
 /// What tile `nth` of each unit, or of each load, takes: every second one the other slot.

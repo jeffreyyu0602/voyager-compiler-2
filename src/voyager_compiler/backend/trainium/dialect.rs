@@ -42,6 +42,8 @@ pub struct Targets {
     pub matmul: Target,
     pub conv2d: Target,
     pub sdpa: Target,
+    /// The attention of a training step, which gives each row's maximum and sum too.
+    pub sdpa_forward: Target,
     pub rms_norm: Target,
     pub block_gemm: Target,
     pub gather_load: Target,
@@ -60,6 +62,7 @@ pub fn targets() -> &'static Targets {
         matmul: find(MATMUL),
         conv2d: find(CONV2D),
         sdpa: find("trainium.sdpa"),
+        sdpa_forward: find("trainium.sdpa_forward"),
         rms_norm: find("trainium.rms_norm"),
         block_gemm: find("trainium.block_gemm"),
         gather_load: find("trainium.gather_load"),
@@ -103,6 +106,13 @@ pub const DIALECT: Dialect = Dialect {
             "trainium.sdpa(Tensor query, Tensor key, Tensor value, Tensor? attn_mask=None, \
              float dropout_p=0.0, bool is_causal=False, *, float? scale=None, \
              bool enable_gqa=False, bool transpose_output=False) -> Tensor",
+            None,
+        ),
+        (
+            "trainium.sdpa_forward(Tensor query, Tensor key, Tensor value, \
+             Tensor? attn_mask=None, float dropout_p=0.0, bool is_causal=False, *, \
+             float? scale=None, bool enable_gqa=False, bool transpose_output=False) \
+             -> (Tensor, Tensor, Tensor)",
             None,
         ),
         (

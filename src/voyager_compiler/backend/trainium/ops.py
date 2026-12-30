@@ -54,6 +54,7 @@ from voyager_compiler.codegen.node_info import (
     register_compute_op,
     register_flash_attention,
 )
+from voyager_compiler.ops.quantized import _row_statistics
 
 # The library's handle must stay alive for its registrations to persist.
 _LIBRARY = torch.library.Library("trainium", "DEF")
@@ -71,6 +72,12 @@ _LIBRARY.define(
     "Tensor? attn_mask=None, float dropout_p=0.0, bool is_causal=False, *, "
     "float? scale=None, bool enable_gqa=False, bool transpose_output=False) "
     "-> Tensor"
+)
+_LIBRARY.define(
+    "sdpa_forward(Tensor query, Tensor key, Tensor value, "
+    "Tensor? attn_mask=None, float dropout_p=0.0, bool is_causal=False, *, "
+    "float? scale=None, bool enable_gqa=False, bool transpose_output=False) "
+    "-> (Tensor, Tensor, Tensor)"
 )
 _LIBRARY.define(
     "rms_norm(Tensor input, Tensor? weight=None, float? eps=None) -> Tensor"
@@ -167,6 +174,53 @@ def _sdpa(
         enable_gqa=enable_gqa,
     )
     return out.mT.contiguous() if transpose_output else out
+
+
+@torch.library.impl(_LIBRARY, "sdpa_forward", "CompositeExplicitAutograd")
+def _sdpa_forward(
+    query,
+    key,
+    value,
+    attn_mask=None,
+    dropout_p=0.0,
+    is_causal=False,
+    *,
+    scale=None,
+    enable_gqa=False,
+    transpose_output=False,
+):
+    """``sdpa`` of a training step: its result, and of each row the largest
+    score and the sum of ``exp(score - largest)``, ``[..., rows, 1]`` in
+    float32, in which the engines compute them and ``sdpa_backward`` reads
+    them."""
+    out = torch.ops.trainium.sdpa(
+        query,
+        key,
+        value,
+        attn_mask,
+        dropout_p,
+        is_causal,
+        scale=scale,
+        enable_gqa=enable_gqa,
+        transpose_output=transpose_output,
+    )
+    mask = attn_mask
+    if mask is not None and mask.is_floating_point():
+        mask = mask.float()
+    _, row_max, row_sum = _row_statistics(
+        query.mT.float(), key.mT.float(), mask, is_causal, scale, enable_gqa
+    )
+    return out, row_max, row_sum
+
+
+@torch.library.register_fake("trainium::sdpa_forward")
+def _(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, **how):
+    rows = (*query.shape[:-2], query.shape[-1])
+    statistic = query.new_empty(*rows, 1, dtype=torch.float32)
+    out = value.new_empty(*rows, value.shape[-1])
+    if how.get("transpose_output"):
+        out = value.new_empty(*query.shape[:-2], value.shape[-1], rows[-1])
+    return out, statistic, statistic.clone()
 
 
 @torch.library.impl(_LIBRARY, "rms_norm", "CompositeExplicitAutograd")
@@ -281,11 +335,13 @@ def _scatter_store(src, dst, offsets, positions):
 MATMUL = torch.ops.trainium.matmul.default
 CONV2D = torch.ops.trainium.conv2d.default
 TRN_SDPA = torch.ops.trainium.sdpa.default
+TRN_SDPA_FORWARD = torch.ops.trainium.sdpa_forward.default
 TRN_RMS_NORM = torch.ops.trainium.rms_norm.default
 BLOCK_GEMM = torch.ops.trainium.block_gemm.default
 
 
 register_flash_attention(TRN_SDPA)
+register_flash_attention(TRN_SDPA_FORWARD)
 for _op in (MATMUL, CONV2D, TRN_RMS_NORM, BLOCK_GEMM):
     register_compute_op(_op)
 

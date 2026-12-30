@@ -46,12 +46,18 @@ from typing import Optional
 
 import torch
 
+from voyager_compiler import _native
 from voyager_compiler.backend.hooks import Backend
 from voyager_compiler.codegen.node_info import largest_block, whole_row_dims
 from voyager_compiler.hardware_config import AcceleratorConfig
 from voyager_compiler.ops import is_conv2d, is_gemm_op
+from voyager_compiler.shape_prop import get_arg_value
 
 from .attention_form import is_faster_whole
+from .attention_training import (
+    keep_attention_statistics,
+    write_out_pairs_without_kernel,
+)
 from .compile import compile_graph
 from .decompositions import DECOMPOSITIONS
 from .hardware import HOISTED_SBUF, PARTITIONS, unit_of
@@ -193,6 +199,24 @@ class TrainiumConfig(AcceleratorConfig):
             return self.keeps_attentions
         return is_faster_whole(op, self)
 
+    def _has_backward_kernel(self, op):
+        """Whether the backward of the attention ``op`` of a training step has
+        a kernel: without a mask of its own, and with a tile that the planner
+        takes.  Else the pair becomes products."""
+        if get_arg_value(op, 3, "attn_mask", None) is not None:
+            return False
+        query, key = op.args[0].value, op.args[1].value
+        heads = math.prod(key.shape[:-2])
+        return _native.TrainiumBackend(self).attention_backward_has_plan(
+            heads,
+            math.prod(query.shape[:-2]) // heads,
+            query.shape[-2],
+            key.shape[-2],
+            query.shape[-1],
+            get_arg_value(op, 5, "is_causal", False),
+            query.element_size(),
+        )
+
     def _takes_rows(self, op, rows):
         """``Backend.takes_rows``: a GEMM's block has whole partitions of rows,
         and at most a bank of PSUM for the sums of each.  An attention steps
@@ -233,15 +257,26 @@ class TrainiumConfig(AcceleratorConfig):
             pads_matrix_op=pads_matrix_op,
             takes_rows=self._takes_rows,
             takes_attention=self._takes_attention,
-            transform=functools.partial(
-                transform_layouts,
-                kmajor=self.kmajor_activations,
-                partition_bytes=self.partition_bytes,
-            ),
+            has_attention_backward=True,
+            transform=functools.partial(_transform, config=self),
             reads_stepped_last_dim=False,
             transposing_weight_loads=False,
             dim_order_relation=dim_order_relation,
         )
+
+
+def _transform(model, config):
+    """``Backend.transform``: a training step's attention whose backward has
+    no kernel becomes GEMMs; then Trainium's layouts; then the statistics that
+    an attention hands its backward."""
+    write_out_pairs_without_kernel(model, config._has_backward_kernel)
+    transform_layouts(
+        model,
+        kmajor=config.kmajor_activations,
+        partition_bytes=config.partition_bytes,
+    )
+    keep_attention_statistics(model)
+    return model
 
 
 def _core(target, sbuf_bytes, dram_bandwidth):

@@ -448,6 +448,38 @@ def quantize_attention_backwards(
     program.recompile()
 
 
+def _with_statistics(model: GraphModule, attention: Node) -> Node:
+    """``attention`` as an ``sdpa_forward``, which gives the statistics of its
+    rows too, read by its backwards; in place."""
+    graph = model.graph
+    with graph.inserting_before(attention):
+        forward = graph.call_function(
+            SDPA_FORWARD, attention.args[:6], attention.kwargs
+        )
+    forward.meta = {
+        key: value for key, value in attention.meta.items() if key != "val"
+    }
+    propagate_shape(forward, model)
+    results = []
+    with graph.inserting_after(forward):
+        for index in reversed(range(3)):
+            results.insert(
+                0, graph.call_function(operator.getitem, (forward, index))
+            )
+    for result in results:
+        propagate_shape(result, model)
+        result.meta["dtype"] = attention.meta.get("dtype")
+    attention.replace_all_uses_with(results[0])
+    for reader in backwards_of(results[0]):
+        ahead, behind = (
+            reader.args[: OUTPUT + 1],
+            reader.args[ROW_SUM + 1 :],
+        )
+        reader.args = (*ahead, *results[1:], *behind)
+    graph.erase_node(attention)
+    return forward
+
+
 def keep_attention_statistics(model: GraphModule) -> None:
     """Have each attention of ``model`` that an ``sdpa_backward`` reads give
     the statistics of its rows too (``sdpa_forward``), and that backward read
@@ -468,30 +500,21 @@ def keep_attention_statistics(model: GraphModule) -> None:
         is_split = any(a is not None for a in attention.args[6:])
         if attention.target not in (_SDPA, _SDPA_MX) or has_them or is_split:
             continue
-        with graph.inserting_before(attention):
-            forward = graph.call_function(
-                SDPA_FORWARD, attention.args[:6], attention.kwargs
-            )
-        forward.meta = {
-            key: value for key, value in attention.meta.items() if key != "val"
-        }
-        propagate_shape(forward, model)
-        results = []
-        with graph.inserting_after(forward):
-            for index in reversed(range(3)):
-                results.insert(
-                    0, graph.call_function(operator.getitem, (forward, index))
-                )
-        for result in results:
-            propagate_shape(result, model)
-            result.meta["dtype"] = attention.meta.get("dtype")
-        attention.replace_all_uses_with(results[0])
-        for reader in backwards_of(results[0]):
-            ahead, behind = (
-                reader.args[: OUTPUT + 1],
-                reader.args[ROW_SUM + 1 :],
-            )
-            reader.args = (*ahead, *results[1:], *behind)
-        graph.erase_node(attention)
+        _with_statistics(model, attention)
     graph.lint()
+    model.recompile()
+
+
+def write_out_attention_pair(model: GraphModule, attention: Node) -> None:
+    """Write ``attention``, a ``scaled_dot_product_attention`` of a training
+    step, and the backwards that read it as GEMMs and a softmax, in place: for
+    a backend that asks ahead of its own layouts whether it has kernels for
+    the pair.
+
+    Args:
+        model: The graph.
+        attention: The attention, without a split cache.
+    """
+    _write_as_gemms(model, _with_statistics(model, attention))
+    model.graph.lint()
     model.recompile()

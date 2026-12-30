@@ -120,6 +120,10 @@ pub fn bufferize(
                 let nest = blocks::Nest::of(module, widths, *op, block, hardware);
                 core.blocks.insert(kernel, nest.map_err(failed)?);
             }
+            Kernel::Scheduled { op, tile, .. } if module[*op].target == ops::ATTENTION_BACKWARD => {
+                let nest = attention::backward::Nest::of(module, widths, *op, tile, hardware);
+                core.backwards.insert(kernel, nest.map_err(failed)?);
+            }
             Kernel::Scheduled { op, tile, .. } => {
                 let nest = attention::Nest::of(module, widths, *op, tile, hardware);
                 core.attentions.insert(kernel, nest.map_err(failed)?);
@@ -161,6 +165,8 @@ struct Core<'a> {
     /// By kernel and pass.
     works: HashMap<OpId, Vec<Work>>,
     attentions: HashMap<OpId, attention::Nest<'a>>,
+    /// The backwards of attentions.
+    backwards: HashMap<OpId, attention::backward::Nest<'a>>,
     blocks: HashMap<OpId, blocks::Nest<'a>>,
     /// In the block of a `block_gemm`: how its rows come and go.
     rows: Option<blocks::Rows>,
@@ -407,10 +413,10 @@ impl Lowering for Core<'_> {
         if let Some(blocks) = self.blocks.get(&kernel) {
             return blocks.write(m, metadata, buffers, outputs);
         }
-        let &[output] = outputs else {
-            return fail("an attention with several results");
-        };
-        self.attentions[&kernel].write(m, metadata, buffers, output)
+        if let Some(backward) = self.backwards.get(&kernel) {
+            return backward.write(m, metadata, buffers, outputs);
+        }
+        self.attentions[&kernel].write(m, metadata, buffers, outputs)
     }
 
     fn keeps_numbers(&self) -> bool {

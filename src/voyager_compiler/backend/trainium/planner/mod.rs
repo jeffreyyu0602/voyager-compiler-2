@@ -65,8 +65,13 @@ pub fn plan(
     if let Some(own) = find(targets().block_gemm) {
         return blocks::plan(module, dtypes, widths, hardware, options, [op, own]);
     }
-    if let Some(own) = find(targets().sdpa) {
-        let found = attention::plan(module, widths, hardware, options, own);
+    let backward = find(ops::ATTENTION_BACKWARD);
+    let attention = find(targets().sdpa).or_else(|| find(targets().sdpa_forward));
+    if let Some(own) = backward.or(attention) {
+        let found = match backward {
+            Some(own) => attention::backward::plan(module, widths, hardware, options, own),
+            None => attention::plan(module, widths, hardware, options, own),
+        };
         let planned = |(nest, cost)| PlannedKernel {
             module: module.clone(),
             dtypes: dtypes.clone(),
