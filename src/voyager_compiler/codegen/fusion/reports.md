@@ -54,3 +54,6 @@ the reason.
 replay. It also names the value it equals, if there is one, for the `--debug` check: a part of a stack equals the old
 linear's result, a kernel's result the op's. A copy in another shape (2.9) equals none. Other ops keep theirs.
 
+**9.6. A warning** names each op of the CPU that no backend knows, such as `roi_align` of torchvision. It also names one
+whose kind a unit computes, only not in this form, if it takes 1 % of the program's cycles or more. Example: a GEMM in
+float32.

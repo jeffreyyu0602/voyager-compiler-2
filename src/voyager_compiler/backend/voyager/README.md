@@ -514,6 +514,15 @@ Which ops share a kernel is decided by the shared
 [fusion](../../codegen/fusion/README.md). It asks this backend for a plan of the
 merged kernel and keeps the merge if that pays.
 
+These ops always share a kernel, as no fetch reads what lies between them, or it
+is too much to store:
+
+- a matrix op with integer sums (INT8) and all ops that read them;
+- a `dequantize` of codes that only a matrix unit decodes, and the matrix op
+  behind it;
+- a `mul` and the `sum` over its last dim that alone reads it: a GEMM of the
+  vector unit.
+
 ## Open hardware questions
 
 - `toolchain/LayerNorm.h` never adds eps in its variance pass.

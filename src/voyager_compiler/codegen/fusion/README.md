@@ -41,7 +41,7 @@ Example: `silu(x @ w) * u`, `x [1, 256, 512]`, `w [512, 1024]`, `u [1, 256, 1024
 | pointwise op | works element by element, with float casts, `quantize` and `dequantize`; not `quantize_mx`, a *block quantize* |
 | simple quantize | a `quantize` or `dequantize` with one scale and no random rounding |
 | view | moves no element, such as `reshape`, a contiguous `clone`, a permute of dims of one element |
-| move | a slice, permute, constant pad, repeat or cat |
+| move | a slice, permute, constant pad, repeat or cat. A slice from a start that is computed is an op of the host |
 | moved alike | an op's operands take the op's move. Tables, single elements and dims of size 1 stay. No move passes a `quantize` or `dequantize` that is not simple |
 | host | the CPU: runs what no kernel holds and copies in DRAM each move that no load or store takes |
 | constant | a stored value no program writes; two are the same if their values are |
@@ -86,47 +86,54 @@ Example: `silu(x @ w) * u`, `x [1, 256, 512]`, `w [512, 1024]`, `u [1, 256, 1024
 
 ## 1. Moves
 
-A move computes nothing. A load or a store does it while it copies, so it should not cost a copy of its own. Example:
-`linear(x.t())[:, 0:64]`: the load of `x` permutes, the store takes the slice, and the host copies nothing.
+A move is done by the **loads** of the kernels that read the result, each for itself; by the **store** of the kernel
+that computes the value, once for all; or by the **host**, with a copy in DRAM, unless the result can be read where the
+value lies (5.2). A store can only slice and permute. At first the host does every move but those of 1.1 and those
+between the ops of 1.6. Then loads and stores take over what gets cheaper by it (2.18).
 
-**Kernels**
-- **1.1 Programs of one model** are fused in order; a later one uses the weights as an earlier one stored them (2.7),
-  joined ones through slices, which its loads always do.
-- **1.2 A branch of a `cond`** is fused on its own.
-- **1.3 Every op a unit computes** starts as a kernel, a float cast too. Views and moves do not.
-- **1.4 Everything else runs on the CPU** and joins no kernel, a cache write too. Example: an integer `add`. An op that
-  no backend knows, such as `roi_align` of torchvision, is one of these; a warning names it. A warning also names an op
-  whose kind a unit computes, only not in this form, if it takes 1 % of the program's cycles or more. Example: a GEMM in
-  float32.
-- **1.5 A flash attention** is a kernel alone; its loads take moves. So is the backward of one in a training step.
-- **1.6 What no other kernel can read stays together,** made first and without a price: a matrix op with integer sums and
-  its readers; a `dequantize` of codes the vector unit cannot fetch and the matrix op that reads it; a `mul` and the sum
-  over its last dim (a GEMM on the vector unit), if a unit computes both.
+**The start**
+- **1.3** Each op that a unit computes is a kernel (4). **1.4** The host runs the others, which never join one.
+- **1.5** A flash attention shares its kernel with moves alone. So does the backward of one in a training step.
+- **1.6** Ops that have to share a kernel (4) start as one.
+- **1.2** Each branch of a `cond` is fused on its own. Around it, the `cond` is an op of the host.
+- **1.1** The programs of a model are fused in turn. If a weight lies in an earlier one's stack (2.7), the loads do all
+  moves of it, whatever they cost.
 
-**Moves**
-- **1.8 Who does a move:** the loads of all kernels that read it, unless the store of the kernel that computes the value
-  is better (5.1), or costs no more and several kernels read that value. The host keeps what neither does better. Slices
-  that are all that reads a value are one move: to store one of them alone, the whole value is written, too. A cat of the
-  host behind a move is taken along by loads that do the move, and is decided on its own (1.12) if the store does it.
-- **1.9 It is decided twice,** ahead of the merges and, from scratch, after them; a merge changes no move. Ahead of them
-  a move has to make its kernels 1 % cheaper, and a store has to save 1 % of the loads' traffic to be better: each merge
-  changes the tile, and what a small gain was worth. After them the kernels give all moves back but those between two of
-  their ops. If one has no plan then, the moves around it stay in all kernels that had them.
-- **1.10 Two equal ops in one kernel are one,** if they are read in the same shape and order. Random ops are not.
-- **1.11 A cat is a move** that a load can do.
-- **1.12 A cat with several readers:** all of them take it, or the first that can stores the joined
-  value for the others, the CPU too.
-- **1.13 The order:** each move for all its readers, and once more, since a store that has some slices of a value may
-  take the others for less; what is left ahead of each load, all at once or else the longest chain that pays; cats, and
-  what is ahead of them; what is left behind each store: slices, permutes and views between them.
-- **1.15 A slice of a value that is stored whole** is read in it. So are the results of stacked linears (2.4) that are
-  all stored: none of them lies in a cat.
-- **1.16 A value lies in a cat of the CPU,** where its kernel or the CPU stores it: in the first one that takes all of it
-  and whose pieces have one dtype, if each view of the value is one window there. The prices of the kernels that store
-  and read it, and the loop nests, take the same cat. What is held already, as a parameter, stays where it is.
+**The steps.** Who takes a move, but for a cat, also takes those ahead of it, back to a cat, a store's result or what no
+move makes. An option that can run beats one that cannot, whatever it costs.
+1. **1.8 Each move but a cat, for all kernels behind it:** by their loads, or by the store if that is cheaper. Either
+   way the loads do the moves in between; only if the store wins and a cat is among these, the host keeps them. On a tie
+   the store wins if several kernels read the computed value, moved or not, its own kernel included. Slices of one value
+   are one move if nothing else reads it outside its kernel. All moves that no store has by then are asked a second
+   time, as one answer can change another.
+2. **1.13 Each load, for its own kernel:** all that the host still does ahead of it. Else input by input: all moves
+   in a row, all but the first, all but the first two, and so on. The first that is cheaper counts; then it starts anew.
+3. **1.12 Each cat that kernels read, also moved, and that none stores yet:** all of them load the pieces, or one of
+   them does and stores the joined value for the others. Each does the moves behind the cat itself. Each reader is tried
+   as the one that stores, the last one first, then all, each option against the best so far.
+4. Step 2 again, now also for the moves ahead of the pieces.
+5. **1.14 Each store:** the slices and permutes that the host still does behind it, the last one first, each alone.
 
-Example: seven kernels read `qkv [1024, 3072]` in three slices. As it costs the same, the store cuts. The load of a
-single reader would cut itself.
+**1.9 When:** ahead of the merges, and again after them. The kernels of the solver get their moves by 2.22.
+- **Ahead,** a load or a store has to be 1 % cheaper than the host, and in step 3 than the best option so far, as merges
+  still change the tiles. Between store and loads any gain counts; only if a single kernel reads the value, the store
+  also has to move 1 % less DRAM than the load.
+- **After,** any gain counts. First the host gets all moves back, but for 1.1's and those between two ops of a kernel. A
+  kernel that has no plan then keeps all moves around it. What one kernel keeps, all that have it keep.
+- **Without prices** both rounds take the first option that runs and moves no more DRAM (5.3), in this order: the store,
+  the loads; all readers of a cat, the first alone, the second alone. No margin and no tie counts.
+
+**What is stored where**
+- **1.11** What a load moves is there for its kernel alone. For all other readers the host does it, too. Only a cat is
+  stored for them, by the first kernel that has it.
+- **1.15** A store writes parts of a value instead of the value only if it does all that is read of it outside. Else it
+  writes the value whole, and slices are read there; one with a step is copied by the host. Linears stacked end to end
+  are written as one if all their results are stored.
+- **1.16** A piece of a cat of the host is stored right into the cat, and the host copies the others. It lies in the
+  first cat that can hold it: of one dtype, and with the piece readable there in all its shapes. Only what a kernel or
+  the host computes anew lies there: no input, constant or cache, no result of a `cond` or a scatter of blocks, and no
+  linear that is written as one with others (1.15).
+- **1.10** Equal ops of one kernel are done once, but not random ones: `(x.t() + y) * (x.t() + z)` loads `x` once.
 
 ## 2. Fuse
 
@@ -238,10 +245,10 @@ better for `[1024, 4, 4]`.
 - **5.1 The least sum wins.** A cycle has one price in a program: 1 % of the program's cycles is worth
   `--latency_weight` (5) per cent of its DRAM traffic. Both totals are of the program with nothing fused, each op a
   kernel and each move a copy of the host; they are taken once. Of several options the one with the least `price x
-  cycles + DRAM bytes` wins, then the faster, then the first. So are tiles, moves, merges and copies chosen. Example:
-  100 M cycles and 4,000 MB make a cycle worth 5 x 40 = 200 bytes, so a merge that takes 10,000 cycles longer has to
-  save over 2 MB. The branches of a `cond` take the price of their program. A kernel outside of a program, and the
-  kernels that the totals are taken of, are planned as if the DRAM were always busy.
+  cycles + DRAM bytes` wins, then the faster, then the first. So are tiles, merges and copies chosen; for moves section
+  1 says what wins. Example: 100 M cycles and 4,000 MB make a cycle worth 5 x 40 = 200 bytes, so a merge that takes
+  10,000 cycles longer has to save over 2 MB. The branches of a `cond` take the price of their program. A kernel outside
+  of a program, and the kernels that the totals are taken of, are planned as if the DRAM were always busy.
 - **5.2 The host's copies** count for the option that causes them; one that is made anyway counts for none. Each reads
   its parts once and writes them once; what short pieces take is the backend's to say. A view is free, and so is a slice
   whose elements lie next to each other and that is read in place; so is a cat's piece that a kernel stores into its

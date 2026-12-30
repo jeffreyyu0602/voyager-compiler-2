@@ -127,31 +127,6 @@ model or the estimator is the user's call.
 RTL or the toolchain goes to the user with the options, and the compiler keeps
 writing what is right.
 
-## Coding style
-
-- Use descriptive names for functions and modules. Prefer retry_count over rc;
-  name a function after what it does and a module after what it holds. Write
-  Google-style docstrings.
-- Keep functions focused. Each function should have one clear responsibility.
-- Use consistent formatting. Let a formatter handle indentation, spacing, and
-  line breaks (black at 80 columns, per the global CLAUDE.md).
-- Avoid unnecessary abstraction. Extract shared logic when it represents a
-  meaningful, stable concept.
-- Remove dead code. Delete unused variables, imports, and commented-out
-  implementations. An option no caller sets today is a feature, not dead code: a
-  refactor keeps it, with its old default.
-
-## READMEs
-
-- **A README explains the idea and the algorithm, not the implementation.** It
-  may name a module's top-level public functions where the text needs them; no
-  private helpers, file lines or code detail: the reader follows what is decided
-  and why without reading code.
-- **Concise and easy to read.** Short bullets and small examples; a new feature
-  adds as few words as it needs.
-- **It describes the code as it is now.** When the code changes, rewrite the
-  affected text and drop what is no longer true, rather than appending to it.
-
 ## Design Principles
 
 - **Choosing between designs**, in this order:
@@ -174,6 +149,20 @@ writing what is right.
 
   Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes,
   simplify.
+- **A rule needs a reason, not only a measurement.** This holds for every rule
+  by which fusion or a planner chooses. How a rule comes about:
+  1. Try ideas freely, but measure each on most of the CI's models, if not all;
+     a gain on one model says nothing.
+  2. If it helps, look at the kernels that got better, and at those that got
+     worse, and find out why.
+  3. Write the reason as a calculation: what the rule saves. Example: if only a
+     slice of a value is read, the kernel that computes the value stores just
+     the slice, `B_whole - B_slice` bytes less. If it can also lose, say under
+     which circumstances, how often the CI's models have them, and how much it
+     costs then; the gain has to be worth that.
+  4. Only then it becomes a rule, and the user sees both: the numbers over the
+     models and the calculation. Without the calculation it does not go in,
+     however good its numbers are.
 - **An unbuilt case never crashes.** Code checks every condition it relies
   on. A case it has not built raises a warning naming it, and the merge, take
   or plan that needs it is not made.
@@ -181,8 +170,6 @@ writing what is right.
   the old one rather than adding the new one on top of it. The key test:
   designed from scratch, knowing every need it now serves, would both the old
   and the new mechanism exist?
-- **One owner per fact.** Each fact is decided once by the code that owns it.
-  Small, simple helpers may be duplicated.
 - **Any Voyager instance.** The compiler targets every Voyager accelerator
   build. A hardware rule is stated in the build's parameters, read from the
   config; a number is written as a literal only when the RTL shows it is the
@@ -248,6 +235,22 @@ flowchart TD
     C -- no --> F
     C -- yes --> D[Done]
 ```
+
+## Commits and the CI
+
+- **Nothing is committed without the full CI.** Every commit that changes
+  compiled programs has passed the whole CI with its checks, on both backends.
+  Tests and a comparison of time and DRAM do not replace it.
+- **Each full CI is compared with the one before it.** The results of each full
+  CI are kept and compared with those of the CI before it.
+- **Related changes are one group.** A group is implemented and verified
+  together, not one change after the other: all its changes go into one tree,
+  which gets one full CI, and it is pushed when that passes. It can be several
+  commits, one for each goal. A change that is not ready moves to the next group
+  and holds nothing up.
+- **Check early.** From its first version on, a change is compiled on all models
+  of the CI without `--debug`. That takes minutes and shows crashes and what got
+  slower. It comes ahead of the full CI, not in its place.
 
 ## How the agent makes decisions
 
@@ -324,6 +327,20 @@ seconds and isolates the problem from everything else in a model. Work on that
 small test until the problem is fully solved; no long run after an individual
 fix.
 
+**Find the root cause before trying solutions.** Ask "why" from the symptom on
+until there is no further why: the root cause explains every step up to the
+symptom, and changing it alone makes the problem go away. Trying options without
+knowing it wastes time and leaves rules that nobody can justify. Example: a
+program is 5.5% slower.
+
+1. Why? Two kernels take 38,678 cycles more. That is the symptom.
+2. Why? Their store does a permute that needs 5 tiles in place of 1. That is
+   where it happens.
+3. Why does the store do it? It was priced as one with two other moves that pay.
+   Close, but not yet the root.
+4. Why were they not split? Fusion never offers a split. That is the root cause,
+   and the fix follows from it: offer it.
+
 **A cause is proven by changing it.** Call something the cause only after
 changing that one thing alone makes the problem go away on the small test. A log
 line, a refusal message or a plausible reading of the code is a lead, not a
@@ -332,9 +349,3 @@ cause. Until it is proven, say "not traced yet" and what was checked.
 The small test that reproduces a bug fails on the code before the fix and
 passes after it. It becomes a tracked test only by the rule in "Test design".
 All tracked tests pass before a full CI starts.
-
-Work in rounds: fix agents fix every known bug on small reproducible tests;
-then the full CI, all tests and the benchmark run once, judged against the
-expected-improvement targets; repeat with what still fails. Use as few fix
-agents as the bugs need: bugs in the same code go to one agent, so no two
-agents change code they cannot see each other changing.
