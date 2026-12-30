@@ -14,6 +14,7 @@ mod addresses;
 mod attention;
 mod buffers;
 mod clock;
+mod commands;
 mod copies;
 mod cost;
 mod dialect;
@@ -75,7 +76,8 @@ fn compile_nests(
     let widths = Widths::ask(&bufferized, width)?;
     let metadata = inputs.metadata;
     let compiled = py.detach(|| -> Result<_, Error> {
-        let module = synchronize::synchronize(bufferized)?;
+        let (module, warnings) = commands::split(bufferized, &widths, config)?;
+        let module = synchronize::synchronize(module)?;
         if files.check_sync {
             waits::check(&module)?;
         }
@@ -120,9 +122,9 @@ fn compile_nests(
             }
             Ok(summary)
         });
-        Ok((module, memory, model, schedule.transpose()?))
+        Ok((module, memory, model, schedule.transpose()?, warnings))
     });
-    let (module, memory, model, schedule) = compiled?;
+    let (module, memory, model, schedule, warnings) = compiled?;
     let is_given = |v: &ValueId| match module[*v].source {
         Source::Result(op) => module[op].target == ops::GET_ATTR,
         Source::Argument(_) => true,
@@ -135,6 +137,7 @@ fn compile_nests(
         allocations: allocations.collect(),
         model: prost::Message::encode_to_vec(&model),
         schedule,
+        warnings,
     };
     Ok((PyIr(module), compiled))
 }
@@ -148,4 +151,6 @@ struct Compiled {
     allocations: BTreeMap<String, (i64, i64)>,
     model: Vec<u8>,
     schedule: Option<report::Summary>,
+    /// What is not built, by its operation.
+    warnings: Vec<String>,
 }

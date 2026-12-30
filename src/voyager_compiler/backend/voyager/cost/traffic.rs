@@ -1,11 +1,13 @@
 //! The copies a plan makes between DRAM and its buffers: on which steps, of
 //! how many bytes and in how many cycles. The DRAM traffic and the timeline
 //! both come from this list.
-use crate::backend::voyager::hardware::{ceil, lcm, Hardware};
+use crate::backend::voyager::commands::{self, Dim as Moved, Edge};
+use crate::backend::voyager::hardware::{ceil, lcm, Hardware, DMA_LOOPS};
 use crate::codegen::plan::*;
 use crate::codegen::planning::refusal::Refusal;
 
-/// The load of a buffer's whole tile, or of a part of it that goes with a pass.
+/// The load of a buffer's whole tile, or of a part of it that goes with a pass, by one command.
+#[derive(Clone)]
 pub struct Load {
     pub buffer: BufferId,
     /// The steps that read a tile it has to bring.
@@ -22,6 +24,7 @@ pub struct Load {
 
 /// A padded load, which reads only the elements the tensor has. Each distinct
 /// size of a block is priced once.
+#[derive(Clone)]
 struct Clipped {
     /// The dims with short blocks. Added up over these dims, the numbers of a
     /// tile's blocks are its place in `costs`.
@@ -33,6 +36,8 @@ struct Clipped {
     tiles: i64,
 }
 
+/// The store of a tile, or of a part of one, by one command.
+#[derive(Clone)]
 pub struct Store {
     pub buffer: BufferId,
     pub on: Steps,
@@ -83,6 +88,7 @@ impl Clipped {
         buffer: &Buffer,
         load: &DmaCopy,
         part: Option<&Window>,
+        sizes: &[i64],
         stored: Dtype,
         hardware: &Hardware,
     ) -> Option<Self> {
@@ -90,7 +96,7 @@ impl Clipped {
         let tile = load.landed(buffer);
         let mut dims = vec![];
         // The dims of a tile, and how many tiles have these.
-        let mut sizes = vec![(sizes_of(tile), 1)];
+        let mut sizes = vec![(sizes.to_vec(), 1)];
         for (i, (dim, (&before, &bound))) in tile
             .iter()
             .zip(pad.before.iter().zip(pad.bounds.iter()))
@@ -262,7 +268,7 @@ impl Traffic {
                 Some(load) => {
                     let on = plan.load_steps(buffer, load)?;
                     let entry = traffic.load(plan, id, load, None, on, hardware);
-                    traffic.loads.push(entry);
+                    traffic.push_load(entry);
                     input_turns(plan, load, &on)?
                 }
                 None => made_turns(plan, buffer)?,
@@ -314,7 +320,8 @@ impl Traffic {
         cycles
     }
 
-    /// Counts the loads of a tile, or of a part of one, on these steps.
+    /// Counts the loads of a tile, or of a part of one, on these steps: how many commands that
+    /// takes, and what each does.
     fn load(
         &mut self,
         plan: &Plan,
@@ -323,10 +330,11 @@ impl Traffic {
         part: Option<&Window>,
         on: Steps,
         hardware: &Hardware,
-    ) -> Load {
+    ) -> (i64, Load) {
         let buffer = &plan.buffers[id];
         let stored = load.other_types.map_or(buffer.stored_as, |types| types.1);
-        let clipped = Clipped::new(plan, buffer, load, part, stored, hardware);
+        let (commands, sizes, block) = commands_of(plan, buffer, load, part, stored, hardware);
+        let clipped = Clipped::new(plan, buffer, load, part, &sizes, stored, hardware);
         let mut entry = Load {
             buffer: id,
             on,
@@ -338,24 +346,38 @@ impl Traffic {
         };
         match &entry.clipped {
             None => {
-                let sizes = sizes_of(load.landed(buffer));
-                let times = plan.times(&on);
-                entry.cycles = self.copy(load.block(buffer, part, &sizes), stored, times, hardware)
+                let times = plan.times(&on) * commands;
+                let block = block.unwrap_or_else(|| load.block(buffer, part, &sizes));
+                entry.cycles = self.copy(block, stored, times, hardware)
             }
             Some(clipped) if load.on.is_empty() => {
-                let rounds = plan.times(&on) / clipped.tiles;
+                let rounds = plan.times(&on) / clipped.tiles * commands;
                 self.bytes += clipped.total.0 * rounds;
                 self.cycles += clipped.total.1 * rounds;
             }
             Some(_) => {
                 for at in plan.positions().filter(|at| plan.runs(&on, at)) {
                     let (bytes, cycles) = entry.moved(plan, &at);
-                    self.bytes += bytes;
-                    self.cycles += cycles;
+                    self.bytes += bytes * commands;
+                    self.cycles += cycles * commands;
                 }
             }
         }
-        entry
+        (commands, entry)
+    }
+
+    /// Notes a load for each of its commands.
+    fn push_load(&mut self, (commands, load): (i64, Load)) {
+        let first = self.loads.len();
+        self.loads.push(load);
+        for _ in 1..commands {
+            // The CPU reads the place in DRAM once.
+            let load = Load {
+                table: None,
+                ..self.loads[first].clone()
+            };
+            self.loads.push(load);
+        }
     }
 
     fn store(
@@ -369,15 +391,11 @@ impl Traffic {
         let buffer = &plan.buffers[id];
         let on = plan.store_steps(buffer, store)?;
         let stored = store.other_types.map_or(buffer.stored_as, |types| types.1);
-        let sizes = sizes_of(store.tile(buffer));
-        let cycles = self.copy(
-            store.block(buffer, part, &sizes),
-            stored,
-            plan.times(&on),
-            hardware,
-        );
+        let (commands, sizes, block) = commands_of(plan, buffer, store, part, stored, hardware);
+        let block = block.unwrap_or_else(|| store.block(buffer, part, &sizes));
+        let cycles = self.copy(block, stored, plan.times(&on) * commands, hardware);
         let place = store.moves.place;
-        self.stores.push(Store {
+        let entry = Store {
             buffer: id,
             on,
             cycles,
@@ -386,7 +404,11 @@ impl Traffic {
                 store.tensor,
                 place.map_or_else(Dims::default, |place| place.start),
             ),
-        });
+        };
+        for _ in 1..commands {
+            self.stores.push(entry.clone());
+        }
+        self.stores.push(entry);
         Ok(())
     }
 
@@ -422,12 +444,13 @@ impl Traffic {
             }
             for part in parts {
                 let (own, on) = (Some(&part.part), part.copy.on);
-                let load = self.load(plan, part.buffer, &part.copy, own, on, hardware);
-                self.loads.push(Load {
+                let (commands, load) = self.load(plan, part.buffer, &part.copy, own, on, hardware);
+                let load = Load {
                     once: false,
                     ahead,
                     ..load
-                });
+                };
+                self.push_load((commands, load));
             }
         }
         self.loads.extend(whole);
@@ -549,6 +572,56 @@ impl Traffic {
             .filter(|turn| turn.position == position)
             .fold(1, |all, turn| lcm(all, turn.every))
     }
+}
+
+/// How many commands of the DMA a copy takes (`commands::stepped`), the elements of the tile that
+/// each moves by dim, and their block if that is known.
+fn commands_of(
+    plan: &Plan,
+    buffer: &Buffer,
+    copy: &DmaCopy,
+    part: Option<&Window>,
+    stored: Dtype,
+    hardware: &Hardware,
+) -> (i64, Vec<i64>, Option<Block>) {
+    let tile = copy.landed(buffer);
+    let mut sizes = sizes_of(tile);
+    let edge = |dim: usize| {
+        let Some(pad) = &copy.moves.pad else {
+            return Edge::Inside;
+        };
+        let there = copy.moves.order.map_or(dim, |order| order[dim]);
+        let first = copy.moves.place.map_or(0, |place| place.start[there]);
+        let pitch = copy.moves.pitch.map_or(sizes[dim], |pitch| pitch[dim]);
+        let last = first + (plan.blocks(&tile[dim]) - 1) * pitch;
+        let own = [pad.before[dim], sizes[dim], pad.bounds[dim]];
+        Edge::new(Some([first, last]), own)
+    };
+    // Most tiles have few dims, and their price has to take no time.
+    let is_loop = |&dim: &usize| sizes[dim] != 1 || edge(dim) != Edge::Inside;
+    if (0..sizes.len()).filter(is_loop).count() <= DMA_LOOPS {
+        return (1, sizes, None);
+    }
+    let block = copy.block(buffer, part, &sizes);
+    let mut dims: Vec<Moved> = (0..sizes.len())
+        .map(|dim| Moved {
+            size: sizes[dim],
+            apart: [0; 2],
+            edge: edge(dim),
+        })
+        .collect();
+    let several = dims.iter_mut().filter(|dim| dim.size != 1);
+    several
+        .zip(block.apart())
+        .for_each(|(dim, apart)| dim.apart = apart);
+    let stepped = commands::stepped(dims, hardware.swaps(i64::from(stored.bits)));
+    let stepped = stepped.unwrap_or_default();
+    if stepped.is_empty() {
+        return (1, sizes, Some(block));
+    }
+    let steps = stepped.into_iter();
+    let steps = steps.map(|dim| std::mem::replace(&mut sizes[dim], 1));
+    (steps.product(), sizes, None)
 }
 
 fn sizes_of(tile: &Tile) -> Vec<i64> {

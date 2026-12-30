@@ -306,6 +306,38 @@ fn most(op: &Operation) -> Result<i64> {
     }
 }
 
+/// The largest value of a number that the indices of loops give, all from 0 on. None for any
+/// other number.
+pub fn largest(module: &Module, number: &Arg) -> Option<i64> {
+    let value = match number {
+        Arg::Int(number) => return (*number >= 0).then_some(*number),
+        Arg::Value(value) => *value,
+        _ => return None,
+    };
+    let op = match module[value].source {
+        Source::Argument(region) => {
+            let around = &module[module[region].parent?];
+            let is_index = module[region].arguments[0] == value;
+            let is_index = around.target == ops::FOR && is_index;
+            return is_index.then(|| steps(around).ok()?.last())?;
+        }
+        Source::Result(op) => &module[op],
+    };
+    if op.target == ops::DELINEARIZE_INDEX {
+        let nth = op.results.iter().position(|&result| result == value)?;
+        let basis: Vec<i64> = op.arg("basis").ok()?;
+        return Some(basis[nth] - 1);
+    }
+    let of = |name| largest(module, op.arg::<&Arg>(name).ok()?);
+    match op.target {
+        ops::ADDI => Some(of("lhs")? + of("rhs")?),
+        ops::MULI => Some(of("lhs")? * of("rhs")?),
+        ops::DIVSI => Some(of("lhs")? / op.arg::<i64>("rhs").ok()?),
+        ops::REMSI => Some(of("lhs")?.min(op.arg::<i64>("rhs").ok()? - 1)),
+        _ => None,
+    }
+}
+
 /// What a region gives to the operation around it.
 pub fn given_at_end(module: &Module, region: RegionId) -> Result<Vec<&Arg>> {
     match module[region].operations.last() {

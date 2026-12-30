@@ -596,6 +596,10 @@ impl Block {
     pub fn elements(&self) -> i64 {
         self.dims.iter().map(|&(size, _)| size).product()
     }
+    /// By each dim with several elements, how far these lie apart in DRAM and on chip.
+    pub fn apart(&self) -> impl Iterator<Item = [i64; 2]> + '_ {
+        self.dims.iter().map(|&(_, apart)| apart)
+    }
     pub fn cut(&self) -> Cut {
         let first = |side: usize| self.dims.iter().position(|(_, apart)| apart[side] == 1);
         let (in_dram, on_chip) = (first(IN_DRAM), first(ON_CHIP));

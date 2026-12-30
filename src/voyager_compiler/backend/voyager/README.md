@@ -89,6 +89,12 @@ matmul and bias; matmul and add; matmul, add, `relu`.
 its way, so these cost no pass. `pad(cat([a, b], 1).permute(0, 2, 1))` is two
 loads into one tile; both permute, the second pads.
 
+**A command of the DMA has three loops** around a run of elements. A copy that needs
+more is several, one for each step of its smallest loops. An image of 32 x 32 pixels
+that are repeated both ways has the loops 32, 2, 32 and 2, so it is two loads.
+Loops that reach into the padding of a load are not cut. If too many do, the load
+stays whole, with a warning.
+
 **Two slots** let a copy fill one while the units work on the other. If not all
 fit, the tiles that change most often have them.
 
@@ -146,16 +152,18 @@ the next. Their texts are written beside the outputs: `fused.txt`,
    tensor gets a place too, its own or a part of another one's, so a view is an
    address and no copy. How the array loops over a tile is
    [Voyager's part](buffers.rs) of it.
-3. **[Synchronization](synchronize.rs)** adds the [counters](#sync-counters) and
+3. **[Commands](commands.rs).** A copy that one command of the DMA cannot do becomes
+   several.
+4. **[Synchronization](synchronize.rs)** adds the [counters](#sync-counters) and
    the waits. Two copies of a kernel can meet in DRAM, for example in a cache
    that is read and written: the module is run without its tensors to find them.
    [A check](waits.rs) runs the result the same way. It refuses a program in
    which an access does not wait for what it needs.
-4. **[Memory planning](addresses.rs)** gives each buffer its place in DRAM and
+5. **[Memory planning](addresses.rs)** gives each buffer its place in DRAM and
    in the scratchpad. Inputs and weights shared across programs keep theirs.
-5. **[Emission](emit.rs)** writes the module as `model.txt`, and
+6. **[Emission](emit.rs)** writes the module as `model.txt`, and
    [`layers.txt`](layers.rs).
-6. With `--report`, the [estimator](estimate/mod.rs) follows the same module on
+7. With `--report`, the [estimator](estimate/mod.rs) follows the same module on
    the prices of the plans. [Reports](report/mod.rs) are the workbook and the
    Perfetto trace.
 
@@ -211,6 +219,7 @@ backend/voyager/
 ├── attention.rs        # The loop nest of flash attention
 ├── accesses.rs         # What an operation touches on chip, and on which unit
 ├── copies.rs           # What a copy moves in DRAM
+├── commands.rs         # Cut a copy into commands of the DMA
 ├── synchronize.rs      # Add counters and waits
 ├── waits.rs            # Check that all work waits for what it needs
 ├── addresses.rs        # Where each buffer lies

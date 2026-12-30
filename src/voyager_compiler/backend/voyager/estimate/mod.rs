@@ -19,6 +19,7 @@ use super::accesses::{units_of, VECTOR};
 use super::addresses::plan_memory;
 use super::buffers;
 use super::clock::CPU;
+use super::commands;
 use super::copies::{block, moved, sides, Runs};
 use super::hardware::{ceil, Hardware};
 use super::host::{self, symbol};
@@ -131,6 +132,7 @@ pub fn count(
     [read, given]: [&[Option<Stretch>]; 2],
 ) -> Result<(i64, i64)> {
     // The numbers of the program are simplified later, which costs it nothing.
+    let (module, _) = commands::split(module, widths, hw)?;
     let module = order(module)?;
     let memory = plan_memory(&module, &metadata.banks, widths, &Shared::default(), hw)?;
     let inputs = EstimateInputs {

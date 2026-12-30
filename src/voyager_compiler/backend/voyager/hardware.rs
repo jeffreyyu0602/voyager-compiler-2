@@ -132,6 +132,9 @@ const WORD_BITS: i64 = 8 * DMA_WORD_BYTES;
 // What the DMA itself needs for a request, however short. How much longer a short one takes
 // hangs on the DRAM.
 const REQUEST_CYCLES: i64 = 1;
+/// The loops around a run that one command of the DMA has, the same in each build
+/// (`VoyagerDMA.scala`, `DMADescriptor`).
+pub const DMA_LOOPS: usize = 3;
 // The largest block that the DMA's transpose buffers swap at once has so many rows.
 const MAX_SWAPPED_ROWS: i64 = 128;
 
@@ -374,13 +377,12 @@ impl Hardware {
     /// or for each word of it.
     pub fn block_cycles(&self, bytes: i64, bits: i64, block: &Block) -> i64 {
         let elements = block.elements();
-        let takes = self.transposed_widths.as_ref();
         let requests = match block.cut() {
             _ if elements == 0 => 0,
             // Whole words, or a single request.
             Cut::Stretches(length) if length * bits >= WORD_BITS || length == elements => 1,
             Cut::Stretches(length) => ceil(elements, length),
-            Cut::Swap { .. } if takes.is_some_and(|widths| !widths.contains(&bits)) => elements,
+            Cut::Swap { .. } if !self.swaps(bits) => elements,
             Cut::Swap {
                 columns,
                 rows,
@@ -394,6 +396,11 @@ impl Hardware {
             },
         };
         self.stream_cycles(bytes, requests)
+    }
+    /// Whether the DMA swaps rows and columns of elements of so many bits.
+    pub fn swaps(&self, bits: i64) -> bool {
+        let takes = self.transposed_widths.as_ref();
+        takes.is_none_or(|widths| widths.contains(&bits))
     }
     /// The cycles in which the DMA swaps so many rows, of so many columns in DRAM, and those
     /// in which its transpose buffer empties. It takes square blocks, whose rows are at most a

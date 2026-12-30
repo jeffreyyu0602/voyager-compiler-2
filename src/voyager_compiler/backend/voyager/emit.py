@@ -92,6 +92,8 @@ def compile_graph(model, config, inputs, output_dir, options):
             if name in tensors
         },
     )
+    for warning in result.warnings:
+        logger.warning("%s: %s", options.name, warning)
     if options.report is not None:
         model.meta["schedule"] = result.schedule
         for warning in result.schedule.warnings:
