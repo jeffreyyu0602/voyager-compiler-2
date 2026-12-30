@@ -7,8 +7,9 @@ holds more than one op, moves included. A stack is `<first linear>_stacked`, wit
 use up none. Example: `dequantize`, `add`, `relu` is `add_fused`.
 
 **9.2. `kernels.json`,** and the same as text in `kernels.txt`: `{"kernels": [...]}`, one entry a kernel in program
-order, those of a `cond`'s branches where it stands. With a replay also `"replay"`: the counts `kernels` and `replayed`,
-and `fallback`, a list of `anchor` and `reason`.
+order, those of a `cond`'s branches where it stands, and `"copies"`: the `count`, `pred_ms` and `dram_mb` of the moves
+that the host does. With a replay also `"replay"`: the counts `kernels` and `replayed`, and `fallback`, a list of
+`anchor` and `reason`.
 
 | Key | Content |
 |---|---|

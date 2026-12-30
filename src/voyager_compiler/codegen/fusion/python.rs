@@ -29,6 +29,9 @@ pub struct PyFused {
     /// as JSON.
     #[pyo3(get)]
     report: String,
+    /// The moves that the host does, as JSON.
+    #[pyo3(get)]
+    copies: String,
     /// `kernels.txt`.
     #[pyo3(get)]
     text: String,
@@ -83,7 +86,8 @@ impl PyFused {
             .map_err(raise)?;
         Ok(Self {
             report: serde_json::to_string(&fused.report).map_err(json_error)?,
-            text: report_text::text(&fused.report),
+            copies: serde_json::to_string(&fused.copies).map_err(json_error)?,
+            text: report_text::text(&fused.report, &fused.copies),
             warnings: fused.warnings,
             decisions: serde_json::to_string(&fused.decisions).map_err(json_error)?,
             replay: serde_json::to_string(&fused.replay).map_err(json_error)?,

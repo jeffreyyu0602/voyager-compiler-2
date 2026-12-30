@@ -1,8 +1,8 @@
 //! The kernels as text, for `kernels.txt` (rule 9.2).
-use super::report::KernelEntry;
+use super::report::{HostCopies, KernelEntry};
 
-/// Two tables: a line for each kernel, and one for each of its passes.
-pub fn text(kernels: &[KernelEntry]) -> String {
+/// Two tables, a line for each kernel and one for each of its passes, and what the host copies.
+pub fn text(kernels: &[KernelEntry], copies: &HostCopies) -> String {
     let header = [
         "#",
         "kernel",
@@ -47,7 +47,13 @@ pub fn text(kernels: &[KernelEntry]) -> String {
         }
     }
     let (kernels, passes) = (table(&rows), table(&passes));
-    format!("KERNELS (program order)\n{kernels}\nPASSES\n{passes}")
+    let HostCopies {
+        count,
+        pred_ms,
+        dram_mb,
+    } = copies;
+    let copies = format!("{count} copies, {pred_ms:.4} ms, {dram_mb:.3} MB");
+    format!("KERNELS (program order)\n{kernels}\nPASSES\n{passes}\nHOST\n{copies}\n")
 }
 
 /// Rows with their columns below each other.

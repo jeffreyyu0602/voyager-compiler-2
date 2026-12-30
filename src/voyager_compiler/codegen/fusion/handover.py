@@ -131,7 +131,10 @@ def fuse_until_written(fuse, write, name):
 def write_kernels(fused, directory, options):
     """Writes ``kernels.json``, ``kernels.txt`` and the decisions, and prints
     what a replay came to."""
-    table = {"kernels": json.loads(fused.report)}
+    table = {
+        "kernels": json.loads(fused.report),
+        "copies": json.loads(fused.copies),
+    }
     replay = json.loads(fused.replay)
     if replay is not None:
         table["replay"] = replay

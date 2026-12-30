@@ -4,10 +4,11 @@ use super::groups::Groups;
 use super::history::{computed, History, Refused};
 use super::names::stacked_name;
 use super::plan_table::{tiling, PlanTable};
-use super::price::Made;
+use super::price::{Made, Prices};
 use super::Check;
 use crate::codegen::backend::Tiling;
 use crate::codegen::ir::module::{Module, OpId, RegionId, Result, ValueId};
+use crate::codegen::plan::Cost;
 use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -39,6 +40,35 @@ struct RefusalEntry {
     second: String,
     check: String,
     detail: String,
+}
+
+/// The moves that the host does beside the kernels, as far as it copies anything.
+#[derive(Default, Serialize)]
+pub struct HostCopies {
+    pub count: usize,
+    pub pred_ms: f64,
+    pub dram_mb: f64,
+}
+
+/// * `frequency`: in cycles a nanosecond.
+pub fn host_copies(
+    regions: &HashMap<RegionId, (Groups, History)>,
+    prices: &Prices,
+    frequency: f64,
+) -> HostCopies {
+    let costs = regions.values().flat_map(|(groups, _)| {
+        let moves = groups.ops().iter().copied();
+        let moves = moves.filter(|&op| groups.is_move(op) && groups.is_hosted(op));
+        moves.map(|op| prices.copy(groups, op))
+    });
+    let costs: Vec<Cost> = costs.filter(|cost| cost.cycles > 0).collect();
+    let count = costs.len();
+    let total: Cost = costs.into_iter().sum();
+    HostCopies {
+        count,
+        pred_ms: total.cycles as f64 / (frequency * 1e6),
+        dram_mb: total.dram_bytes as f64 / 1e6,
+    }
 }
 
 /// * `regions`: the kernels of each region, and what was not done there.

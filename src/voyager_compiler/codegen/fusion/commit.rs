@@ -12,7 +12,7 @@ use super::names::{kernel_name, main_op, own_name, stacked_name};
 use super::placed::placed;
 use super::price::{text, Made, Prices};
 use super::replay::Replay;
-use super::report::{Decision, KernelEntry};
+use super::report::{Decision, HostCopies, KernelEntry};
 use super::writes::read_by;
 use super::Refusal;
 use crate::codegen::backend::PlanOptions;
@@ -35,6 +35,7 @@ pub struct Fused {
     pub kernels: Vec<FusedKernel>,
     pub parameters: Vec<Derived>,
     pub report: Vec<KernelEntry>,
+    pub copies: HostCopies,
     pub decisions: Vec<Decision>,
     pub replay: Option<Replay>,
     /// By name of a value here that stands for one of the program, the name of that. Two
@@ -332,6 +333,7 @@ pub fn commit(
             kernels: vec![],
             parameters: vec![],
             report: vec![],
+            copies: HostCopies::default(),
             decisions: vec![],
             replay: None,
             origins: HashMap::new(),

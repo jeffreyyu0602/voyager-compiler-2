@@ -32,7 +32,7 @@ use history::History;
 use price::Prices;
 use pyo3::FromPyObject;
 use replay::replay;
-use report::{decisions, kernel_entries, members, Decision};
+use report::{decisions, host_copies, kernel_entries, members, Decision};
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
 use take::Stage;
@@ -177,6 +177,7 @@ pub fn fuse(
         &options.earlier.stored,
     )?;
     fused.report = kernel_entries(program, &regions, &fused, options.frequency)?;
+    fused.copies = host_copies(&regions, &prices, options.frequency);
     let (groups, _) = &regions[&main];
     fused.decisions = decisions(program, main, groups, &fused, &options.scopes);
     fused.replay = replayed;
