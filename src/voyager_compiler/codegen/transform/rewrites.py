@@ -2,7 +2,7 @@ import logging
 import math
 import operator
 import re
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -354,7 +354,9 @@ _SPLIT = torch.ops.aten.split_with_sizes.default
 _SLICE = torch.ops.aten.slice.Tensor
 
 
-def slice_split_pieces(model: GraphModule) -> None:
+def slice_split_pieces(
+    model: GraphModule, may_part: Callable[[Node, Node], bool]
+) -> None:
     """Rewrite each piece of a ``split_with_sizes`` (a ``chunk``, a
     ``split``), read through its ``getitem``, as the ``slice`` of the
     split's operand it is: its extent along the split dim, starting at the
@@ -369,7 +371,12 @@ def slice_split_pieces(model: GraphModule) -> None:
     element from its input's element alone: the linear is then read by
     slices alone, as it must be to stack its pieces (op fusion).
     Any other dequantize stays whole, so the GEMM it reads may apply it to
-    each partial sum along K."""
+    each partial sum along K.
+
+    Args:
+        model: The graph module, rewritten in place.
+        may_part: The target's ``Backend.may_part``.
+    """
     graph = model.graph
     for split in graph.find_nodes(op="call_function", target=_SPLIT):
         source = split.args[0]
@@ -382,6 +389,7 @@ def slice_split_pieces(model: GraphModule) -> None:
             and len(source.users) == 1
             and isinstance(source.args[0], Node)
             and is_linear(source.args[0])
+            and may_part(source.args[0], source)
             and dim == source.value.dim() - 1
             and len(set(extents)) == 1
         ):

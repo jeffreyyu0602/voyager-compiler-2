@@ -137,11 +137,13 @@ stage 2. Each at most once, in this order. RTL: `vector_unit/VectorPipeline.h`, 
   39 cycles for each vector of results (SoC RTL).
 - **Three fetches.** Fetch 0 brings the value, fetch 1 a tensor for stage 0, fetch 2 one for stage 2 or 3. A constant
   needs none. RTL: `vector_unit/VectorFetch.h`.
-- **What a fetch reads:** the dtypes of `vector_input_dtypes` and `accumulation_dtype`; a whole tile, or a window, which
-  may start anywhere in the row; one that is permuted starts and ends on a vector. Only fetch 0 reads one with gaps
-  between its rows. It repeats whole vectors, or one element along a row of whole vectors; never a shorter run. The
-  widths of strides and counters, and how many loops each fetch has, are in `Params.h`; neighbouring dims that all
-  operands share count as one.
+- **What a fetch reads:** the dtypes of `vector_input_dtypes` and a float `accumulation_dtype`; a whole tile, or a
+  window, which may start anywhere in the row; one that is permuted starts and ends on a vector. Only fetch 0 reads one
+  with gaps between its rows. It repeats whole vectors, or one element along a row of whole vectors; never a shorter
+  run. The widths of strides and counters, and how many loops each fetch has, are in `Params.h`; neighbouring dims that
+  all operands share count as one.
+- **Integer sums** of the matrix unit it does not read. The pass that makes them casts and decodes them, also if several
+  ops read them. RTL: `VU_INPUT_TYPES` in `ArchitectureParams.h`, `vector_unit/VectorPipeline.h`.
 - **A fold over the last and other dims** is one of each.
 - **Only fetch 0 permutes:** any order that keeps the last dim, or a swap of the last two through the transpose buffer.
   Such a permute is a pass of its own.
@@ -210,7 +212,10 @@ Example: `softmax(x [4096, 1088])` cuts only the 4,096.
 - **In program order, an op joins an open pass,** the one opened last of those it can, if the pass ends with a value the
   op reads, has a free place for it, and the op's other operands lie in tiles. Else that value goes to a tile and the op
   opens a new pass. An op that repeats the pass's value does not join. Passes run in the order they end.
-- **A value with several readers** goes to a tile; so does a result of the kernel.
+- **A value with several readers** goes to a tile; so does a result of the kernel. But if each takes whole tiles of it on
+  steps of its own, the pass that makes it is made once for each, with the ops of that reader, and runs on its steps.
+  Example: one linear for `q` and `k`, each 256 features, in tiles of 128: the array's pass quantizes `q` on steps 0 and
+  1, `k` on 2 and 3. Where a tile has features of both, or the reduction is cut, the value goes to a tile.
 - **Views and casts** need no place. A cast runs in the pass that reads the value; one in front of a result, or to fewer
   bits with no other reader, in the pass that makes it; else in one of its own.
 - **A pass runs on the steps that bring it something new.** A pass that reads the end of a fold or of a sum in rounds

@@ -661,6 +661,27 @@ def _value_in_dropped(op, padded, slice_args):
     return lowest.item() if lowest == highest else None
 
 
+def behind_pair(node, slice_args, dropped, may_part):
+    """Where a crop of ``node``'s result can stand first: behind ``node``, or
+    behind the op that alone reads it if nothing may stand between the two.
+
+    Args:
+        node: The op whose output grew.
+        slice_args: The crop's ``(dim, start, end)``.
+        dropped: The value of each element that the crop drops in ``node``'s
+            output, ``None`` when it is not one known value.
+        may_part: The target's ``Backend.may_part``.
+
+    Returns:
+        The op, its shape propagated, and that value in its output.
+    """
+    reader = next(iter(node.users), None)
+    if len(node.users) != 1 or may_part(node, reader):
+        return node, dropped
+    propagate_shape(reader)
+    return reader, _value_in_dropped(reader, {node: dropped}, slice_args)
+
+
 def slice_output(model, node, slice_args, dropped, sinks=True):
     """Slice ``node``'s padded output back to its traced extent for each
     reader that needs it: the slice sinks past the readers that keep every
@@ -872,7 +893,7 @@ def _padded_count(op, rows, step, takes_rows):
     return next((count for count in more if takes_rows(op, count)), rows)
 
 
-def _pad_rows(model, node, side, takes_rows, fold_cache):
+def _pad_rows(model, node, side, takes_rows, may_part, fold_cache):
     """Pad the rows of GEMM ``node``, a linear or a matmul, to a number that
     the PE array takes well, in whole ``side``s, and slice its output back."""
     input, weight = node.args[:2]
@@ -899,15 +920,17 @@ def _pad_rows(model, node, side, takes_rows, fold_cache):
     propagate_shape(node)
     # A row of zeros gives zeros, or with a bias the bias.
     dropped = 0 if get_arg_value(node, 2, "bias") is None else None
-    # A crop of the channels stays right behind the GEMM.
-    output, reader = node, next(iter(node.users), None)
+    # A crop of the channels stays ahead of that of the rows.
+    crop = len(node.shape) - 2, 0, rows
+    output, dropped = behind_pair(node, crop, dropped, may_part)
+    reader = next(iter(output.users), None)
     if to_softmax:
         _widen_rows(model, node, to_softmax, rows, row_pad)
         output, dropped = to_softmax[-1], None
-    elif len(node.users) == 1 and DROPPED_VALUE in reader.meta:
+    elif len(output.users) == 1 and DROPPED_VALUE in reader.meta:
         propagate_shape(reader)
         output = reader
-    slice_output(model, output, (len(node.shape) - 2, 0, rows), dropped)
+    slice_output(model, output, crop, dropped)
 
 
 def _widen_rows(model, gemm, ops, rows, pad):
@@ -951,6 +974,7 @@ def pad_matrix_op_dimensions(
     reduction_width,
     pads,
     takes_rows,
+    may_part,
     fold_cache: bool = FOLD_PAD_INTO_CACHE,
 ) -> GraphModule:
     """Pad each GEMM's operands so its channels fill the unit it runs on, and
@@ -974,6 +998,7 @@ def pad_matrix_op_dimensions(
         pads: The target's ``Backend.pads_matrix_op``: whether a matrix
             op's or pool's channels pad at all.
         takes_rows: The target's ``Backend.takes_rows``.
+        may_part: The target's ``Backend.may_part``.
         fold_cache: Take a pad on a KV-cache write into the buffer.
 
     Returns:
@@ -1080,16 +1105,16 @@ def pad_matrix_op_dimensions(
             # The padded output channels read zero weights (and a zero
             # bias), so they hold 0.
             slice_dim = 1 if is_conv else -1
-            slice_output(
-                model, node, (slice_dim, 0, oc), 0, sinks=oc >= vector_lanes
-            )
+            crop = slice_dim, 0, oc
+            output, dropped = behind_pair(node, crop, 0, may_part)
+            slice_output(model, output, crop, dropped, oc >= vector_lanes)
 
     # Behind every channel's: two GEMMs may read one weight, and the second
     # takes its traced channels from its own shape above.
     side = math.lcm(*pe_array_size)
     for node in filter(is_gemm_op, list(model.graph.nodes)):
         if not is_conv2d(node):
-            _pad_rows(model, node, side, takes_rows, fold_cache)
+            _pad_rows(model, node, side, takes_rows, may_part, fold_cache)
 
     model.graph.lint()
     model.graph.eliminate_dead_code()

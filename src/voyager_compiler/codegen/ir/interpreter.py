@@ -59,6 +59,9 @@ def compute(target, args, kwargs, dtype):
         return [op(*args, **kwargs).to(dtype)]
     if takes_dtype:
         kwargs = {**kwargs, _native.OUT_DTYPE: dtype}
+    if isinstance(kwargs.get("dtype"), str):
+        # One that only the chip has: the values are held in another.
+        kwargs = {**kwargs, "dtype": dtype}
     results = op(*args, **kwargs)
     if results is None:
         return []

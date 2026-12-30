@@ -278,22 +278,31 @@ impl Hardware {
                 .any(|u| u == dtype || !quantized && unit_takes(u, dtype))
         })
     }
-    /// Refuses to let the vector unit fetch a value stored in a dtype it does
-    /// not list, for an op of any kind. A build that lists none is not checked,
-    /// and every one fetches its running sums.
-    pub fn check_fetch(&self, reader: &str, value: &str, stored: &str) -> Result<(), Refusal> {
-        match &self.vector_inputs {
-            Some(types)
-                if stored != self.accumulation_dtype
-                    && !types.iter().any(|known| known == stored) =>
-            {
-                Err(Refusal::limit(format!(
-                    "{reader} fetches {value}, of {stored}; the vector unit fetches only its input dtypes ({}; --vector_input_dtype)",
-                    types.join(", ")
-                )))
-            }
-            _ => Ok(()),
+    /// Whether the vector unit fetches a value stored in this dtype. It takes the integer sums
+    /// of the matrix unit from that alone, which casts them on their way, and from no tile
+    /// (RTL: `VU_INPUT_TYPES` in `ArchitectureParams.h`, `vector_unit/VectorPipeline.h`). Sums
+    /// of floats it can read. A build that lists no dtypes is not checked for others.
+    pub fn fetches(&self, stored: &str) -> bool {
+        let types = self.vector_inputs.as_ref();
+        let is_listed = types.is_some_and(|types| types.iter().any(|known| known == stored));
+        match stored == self.accumulation_dtype {
+            true => is_listed || !stored.starts_with("int"),
+            false => is_listed || types.is_none(),
         }
+    }
+    /// Refuses to let the vector unit fetch a value stored in a dtype it does
+    /// not list, for an op of any kind.
+    pub fn check_fetch(&self, reader: &str, value: &str, stored: &str) -> Result<(), Refusal> {
+        if self.fetches(stored) {
+            return Ok(());
+        }
+        let known = match &self.vector_inputs {
+            Some(types) => format!("({}; --vector_input_dtype)", types.join(", ")),
+            None => "and no integer sums".into(),
+        };
+        Err(Refusal::limit(format!(
+            "{reader} fetches {value}, of {stored}; the vector unit fetches only its input dtypes {known}"
+        )))
     }
     /// The dtype that the vector unit writes the scales of blocks in, if the build names it
     /// among those that the unit reads.

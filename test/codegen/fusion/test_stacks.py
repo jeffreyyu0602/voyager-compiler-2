@@ -47,7 +47,7 @@ def test_a_stack_takes_a_third_linear(tmp_path):
         return by_turns(linears[:2], x), linears[2](x)
 
     model = Linears(body, [(64, 128)] * 3)
-    run = compile_model(model, (bf16(64, 64),), tmp_path, "INT8", priced=False)
+    run = compile_model(model, (bf16(64, 64),), tmp_path, "FP8", priced=False)
     assert stacked_kernels(run) == run.kernels and len(run.kernels) == 1
     alone = [op for op in ops_of_kind(run, *MATRIX_OPS) if kernel_of(run, op)]
     assert not alone, "a linear that is not in the stack"

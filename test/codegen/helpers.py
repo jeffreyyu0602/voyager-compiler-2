@@ -396,6 +396,13 @@ class Compiled(Record):
         return round(sum(k["dram_mb"] for k in self.kernels) * 1e6)
 
     @property
+    def tile_dtypes(self):
+        """The dtypes that the kernels hold in the scratchpad: a quantized one
+        by its name in the program, such as ``int8``."""
+        tiles = (t for k in self.kernels for t in k["buffers"].values())
+        return {tile["logical_dtype"] or tile["dtype"] for tile in tiles}
+
+    @property
     def fused(self):
         """The text of the program with its kernels."""
         return (self.folder / "fused.txt").read_text()

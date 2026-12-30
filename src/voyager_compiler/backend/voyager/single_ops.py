@@ -14,10 +14,12 @@ from torch.nn.modules.utils import _pair
 from voyager_compiler import _native
 from voyager_compiler.codegen.ir.single_op import is_on_list, with_neighbours
 from voyager_compiler.codegen.node_info import (
+    MATRIX_OPS,
     get_dtype_width,
     is_scalar_work,
     produces_tensor,
 )
+from voyager_compiler.ops import is_gemm_op
 from voyager_compiler.backend.hooks import (
     DEFAULT_LATENCY_WEIGHT,
     HOST_UNIT,
@@ -52,6 +54,23 @@ def unit_of(op, config):
     if unit is None:
         return OpUnit(HOST_UNIT, f"no unit computes {op.name}")
     return OpUnit(unit)
+
+
+def may_part(op, reader, config):
+    """Whether something may stand between ``op`` and ``reader``
+    (``Backend.may_part``): not if ``op`` is a matrix op whose result the vector
+    unit reads only as it comes from the matrix unit.
+
+    Args:
+        op: The node.
+        reader: One that reads its result; which one makes no difference.
+        config: The ``AcceleratorConfig``.
+    """
+    dtype = op.meta.get("dtype")
+    is_matrix_op = is_gemm_op(op) or op.target in MATRIX_OPS
+    if not is_matrix_op or dtype is None:
+        return True
+    return _native.voyager_fetches(config, dtype)
 
 
 def least_outputs(op, config):

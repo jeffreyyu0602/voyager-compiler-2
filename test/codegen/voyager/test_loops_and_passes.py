@@ -5,6 +5,7 @@ import re
 
 import pytest
 import torch
+import torch.nn.functional as F
 from fusion_record import (
     assert_pattern,
 )
@@ -193,6 +194,23 @@ def test_the_last_step_of_a_fold_takes_whole_vectors(f, shape, tmp_path):
     folds = r"aten\.(?:amax|sum\.dim_IntList)\(.*tensor<(?:\d+x)*(\d+)xbf16>"
     *_, row = re.findall(folds, run.nest)
     assert int(row) % 64 == 0
+
+
+def test_the_readers_of_two_parts_ride_in_the_matrix_op(tmp_path):
+    """Each step's tile has features of one of the joined linears, so the pass
+    of the array does what is done to that one alone. No sum lies in a tile,
+    which INT8 could not read back."""
+    model = Linears(
+        lambda linears, x: (F.relu(linears[0](x)), linears[1](x).abs()),
+        [(256, 256)] * 2,
+    )
+    run = compile_model(model, (bf16(128, 256),), tmp_path, "INT8")
+    (kernel,) = run.kernels
+    first, *halves = kernel["passes"]
+    assert first["runs_when"] == "first step"
+    assert [one["units"] for one in halves] == ["matrix+vector"] * 2
+    assert [one["ops"][-1] for one in halves] == ["relu", "abs_1"]
+    assert halves[0]["count"] + halves[1]["count"] == kernel["steps"]
 
 
 def test_a_run_of_sums_is_no_rows_that_lie_apart(tmp_path):

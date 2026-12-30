@@ -17,7 +17,7 @@ use crate::codegen::ir::ops;
 use crate::codegen::plan::{
     self, BufferId, Few, Held, Loops, Pass, PassId, PassOp, Placed, Plan, Read, Reset, TileOp,
 };
-use crate::codegen::planning::draft::{self, Draft};
+use crate::codegen::planning::draft::{self, Draft, Spans};
 use crate::codegen::planning::kernel::{invalid, From, Operand, Step};
 use crate::codegen::planning::moves::Access;
 use crate::codegen::planning::refusal::Refusal;
@@ -202,7 +202,7 @@ impl<'a> Walk<'a> {
             let Some(at) = self.joinable(step, stream).filter(|_| is_free) else {
                 continue;
             };
-            if self.is_matrix_op(self.open[at].value) && self.is_computed_again(step) {
+            if self.leaves_sums(self.open[at].value) && self.is_computed_again(step) {
                 continue;
             }
             let mut trip = self.open[at].trip;
@@ -214,6 +214,7 @@ impl<'a> Walk<'a> {
                 continue;
             };
             let mut open = self.fork(at);
+            open.narrow(&self.spans_read(stream)?)?;
             open.trip = trip;
             for other in tiles.iter().filter(|other| !other.is_same(stream)) {
                 if self.decoded(step, other).is_none() {
@@ -416,6 +417,12 @@ impl<'a> Walk<'a> {
         steps.any(|step| Some(step.op) == op && step.results[0] == value)
     }
 
+    /// Whether a value is what the matrix op gives, and another pass can read it from a tile.
+    fn leaves_sums(&self, value: ValueId) -> bool {
+        let stored = self.kernel.stored(value);
+        self.is_matrix_op(value) && stored.is_ok_and(|stored| self.hardware.fetches(stored.name()))
+    }
+
     /// Whether several ops read what a step and the elementwise ones behind it give in
     /// the end, and each computes it again, which none does with a matrix op.
     fn is_computed_again(&self, step: &Step) -> bool {
@@ -499,13 +506,16 @@ impl<'a> Walk<'a> {
     }
 
     /// Leaves a pass that has done a step open to the next one, or ends it. A value
-    /// that others read too lies in a tile, as do several results.
+    /// that others read too lies in a tile, unless each reads it on other steps, as do
+    /// several results.
     fn go_on(&mut self, mut open: Open, step: &Step) -> Result<(), Refusal> {
         self.check_steps(&open, open.value)?;
         let has_loads = !self.plan.passes[open.pass].loads.is_empty();
         let is_cheap = open.trip.is_cheap() && !has_loads;
         open.readers = self.kernel.reads.get(&open.value).copied().unwrap_or(0);
-        let is_apart = !self.stored.contains(&open.value) && (open.readers == 1 || is_cheap);
+        let is_split = open.sum.is_none() && !has_loads && self.is_read_by_steps(open.value)?;
+        let is_apart =
+            !self.stored.contains(&open.value) && (open.readers == 1 || is_cheap || is_split);
         let mut results = self.kernel.results.iter();
         let is_result = results.any(|operand| operand.from == From::Made(open.value));
         let is_stored = is_result || self.kernel.pieces.contains(&open.value);
@@ -515,6 +525,29 @@ impl<'a> Walk<'a> {
             false => self.close(open, &step.results)?,
         }
         Ok(())
+    }
+
+    /// Whether each op that reads a value takes whole tiles of it, on steps on which no other
+    /// one does: `q`, `k` and `v` of one linear whose tile has features of one of them.
+    fn is_read_by_steps(&self, value: ValueId) -> Result<bool, Refusal> {
+        let operands = self.kernel.steps.iter().flat_map(|step| &step.operands);
+        let mut before: Vec<Spans> = vec![];
+        for operand in operands.filter(|operand| operand.from == From::Made(value)) {
+            let own = self.spans_read(operand)?;
+            let is_apart = |other: &Spans| {
+                let mut pairs = own
+                    .iter()
+                    .flat_map(|own| other.iter().map(move |other| (own, other)));
+                pairs.any(|(own, other)| {
+                    own.loops == other.loops && (own.end <= other.first || other.end <= own.first)
+                })
+            };
+            if !self.is_in_place(operand) || !before.iter().all(is_apart) {
+                return Ok(false);
+            }
+            before.push(own);
+        }
+        Ok(true)
     }
 
     /// Reads an operand into a pass, as an op reads it.

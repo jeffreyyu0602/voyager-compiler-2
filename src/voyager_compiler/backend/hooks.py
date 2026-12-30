@@ -86,6 +86,12 @@ def pads_every_matrix_op(op: Node) -> bool:
     return True
 
 
+def may_part_any(op: Node, reader: Node) -> bool:
+    """Whether something may stand between ``op`` and ``reader``: yes for every
+    pair, on a target whose units can read all that they store."""
+    return True
+
+
 @dataclass(frozen=True)
 class CompileOptions:
     """What ``compile()`` is asked for beside the graph, its inputs and the
@@ -142,6 +148,9 @@ class Backend:
         pads_matrix_op: Whether ``transform()`` pads a matrix op's channels
             to the PE array, and a pool's to whole vectors
             (``pad_matrix_op_dimensions``); every one by default.
+        may_part: Whether a pass of ``transform()`` may put a move, such as a
+            slice, a crop or a permute, between an op and one that reads its
+            result: not if no unit can read that result once it is stored.
         takes_rows: Whether the unit takes an op well with so many rows, the
             tokens of an attention: ``(op, rows)``.  A loop takes equal blocks,
             so some counts leave only blocks that are too small.
@@ -186,6 +195,7 @@ class Backend:
     reduction_width: Callable[[Node], int] = no_reduction_width
     pads_matrix_op: Callable[[Node], bool] = pads_every_matrix_op
     takes_rows: Callable[[Node, int], bool] = takes_any_rows
+    may_part: Callable[[Node, Node], bool] = may_part_any
     takes_attention: Callable[[Node], bool] = takes_any_attention
     runs_conv: Callable[[Node], bool] = runs_every_conv
     transform: Optional[Callable[[GraphModule], None]] = None

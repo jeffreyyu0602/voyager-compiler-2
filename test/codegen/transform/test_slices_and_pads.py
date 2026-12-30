@@ -298,16 +298,45 @@ def test_an_operand_that_two_gemms_share_is_padded_for_both(tmp_path):
     compile_program(program, {GRADIENT: tmp_path}, priced=False)
 
 
+@pytest.mark.parametrize(
+    "f",
+    [
+        lambda x, w: (x @ x.transpose(-1, -2)).mean(0)[:, 3:4],
+        lambda x, w: (x[0] @ w).sum(0)[3:4],
+        lambda x, w: (x[0] @ w)[:, 61:64:2],
+        lambda x, w: (x @ w[:, :1]).amax(1, keepdim=True)[:3],
+        lambda x, w: (x @ w).mT[..., 1:4:2],
+        lambda x, w: F.rms_norm(x.view(1, 16, 16) @ w, [64])[:, -1:],
+        lambda x, w: (lambda y: (F.relu(y), y.sum(0)))(x[0] @ w),
+    ],
+    ids=[
+        "a_column_of_a_mean",
+        "an_element_of_a_sum",
+        "every_second_column",
+        "rows_of_a_padded_column",
+        "every_second_row_turned",
+        "the_last_row_of_a_norm",
+        "two_readers",
+    ],
+)
+def test_integer_sums_are_decoded_in_their_pass(f, tmp_path):
+    """The vector unit cannot read them back from a tile, whatever is sliced,
+    reordered or read twice behind them."""
+    inputs = positive(4, 4, 16), positive(16, 64) / 8
+    run = compile_model(f, inputs, tmp_path, "INT8")
+    assert "int24" not in run.tile_dtypes
+
+
 def test_a_pad_meets_its_crop_behind_the_slice_of_another_dim(tmp_path):
-    """The mean is taken of the last row alone, and that row padded again for
-    it. INT8's sums do not leave their pass, and no pass pads them."""
+    """The mean is taken of the last row alone, on the row as the GEMM gives
+    it: padded."""
 
     def f(x):
         return (x @ x.transpose(-1, -2)).mean(0)[3:4]
 
     run = compile_model(f, (positive(4, 4, 16),), tmp_path, "INT8")
-    gemm = next(ops for ops in run.ops if "matmul" in ops)
-    assert "mean" in gemm
+    (pad,) = run.lines("aten.constant_pad_nd")
+    assert "%transpose" in pad, "a pad of anything but the GEMM's weight"
 
 
 @pytest.mark.parametrize(

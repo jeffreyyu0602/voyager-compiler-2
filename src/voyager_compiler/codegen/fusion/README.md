@@ -51,9 +51,11 @@ Example: `silu(x @ w) * u`, `x [1, 256, 512]`, `w [512, 1024]`, `u [1, 256, 1024
 - **0.1 A slice moves up** over pointwise ops, norms, softmaxes and reductions over other dims, and views, if each way
   leads to an input, a constant or a value with several readers; behind a norm, softmax or reduction it may end
   anywhere. So only the rows that are read are computed. Example: `norm(x + r)[:, -1:]` → `norm(x[:, -1:] + r[:, -1:])`.
+  One of integer sums ends behind their `dequantize`: they cannot be read back from a tile, so the pass that makes them
+  decodes them.
 - **0.2 A crop of what padding added** moves down over the ops that keep the rows, nearer to a store. One to less than a
-  vector stays right behind its matrix op. A quantize by blocks keeps the rows if its blocks lie along them; a crop of
-  zeros stays ahead of it, where a pad for the next GEMM can undo it.
+  vector stays right behind its matrix op, or behind the `dequantize` of integer sums. A quantize by blocks keeps the
+  rows if its blocks lie along them; a crop of zeros stays ahead of it, where a pad for the next GEMM can undo it.
 - **0.3 A `repeat`** becomes an `expand` between views, a `select` a slice and a view.
 - **0.4 Rows are padded to the next number that the unit takes well** (`Backend.takes_rows`): those of a GEMM and the
   tokens of a self-attention in whole array sides, those of a norm or softmax one by one. A loop takes equal blocks,
@@ -95,8 +97,8 @@ A move computes nothing. A load or a store does it while it copies, so it should
   whose kind a unit computes, only not in this form, if it takes 1 % of the program's cycles or more. Example: a GEMM in
   float32.
 - **1.5 A flash attention** is a kernel alone; its loads take moves.
-- **1.6 What cannot be stored stays together,** made first and without a price: a matrix op with integer sums and its
-  readers; a `dequantize` of codes the vector unit cannot fetch and the matrix op that reads it; a `mul` and the sum
+- **1.6 What no other kernel can read stays together,** made first and without a price: a matrix op with integer sums and
+  its readers; a `dequantize` of codes the vector unit cannot fetch and the matrix op that reads it; a `mul` and the sum
   over its last dim (a GEMM on the vector unit), if a unit computes both.
 
 **Moves**

@@ -771,7 +771,9 @@ def _new(node: Node, target, *args, **kwargs) -> Node:
     return new
 
 
-def _pick(node: Node, dim, places, stateful) -> Optional[Callable[[], Node]]:
+def _pick(
+    node: Node, dim, places, stateful, may_part
+) -> Optional[Callable[[], Node]]:
     """What makes the elements of ``node`` at ``places`` of dim ``dim``, or None
     if single elements would have to move for it.
 
@@ -786,6 +788,7 @@ def _pick(node: Node, dim, places, stateful) -> Optional[Callable[[], Node]]:
         dim: The dim.
         places: The positions, all of the dim in another order or some.
         stateful: Each program's state buffers, which no pick may stand for.
+        may_part: The target's ``Backend.may_part``.
     """
     if not _is_tensor(node):
         return None
@@ -801,9 +804,10 @@ def _pick(node: Node, dim, places, stateful) -> Optional[Callable[[], Node]]:
     if node.op != "call_function":
         return None
     computes = node.target in _COPIES or is_elementwise_op(node)
+    is_free = all(may_part(operand, node) for operand in node.all_input_nodes)
     is_move = node.target in (*_VIEWS, *_PERMUTES, _EXPAND, aten.cat.default)
-    if is_move or computes and len(node.users) == 1:
-        parts = _picked_operands(node, order, stateful)
+    if is_free and (is_move or computes and len(node.users) == 1):
+        parts = _picked_operands(node, order, stateful, may_part)
         if parts is not None:
             return lambda: _made_on(node, order, parts)
     pieces = _interleaved(node) if dim == len(shape) - 1 else None
@@ -812,11 +816,13 @@ def _pick(node: Node, dim, places, stateful) -> Optional[Callable[[], Node]]:
     runs = _runs(places)
     parts = _own_places(node, dim, places)
     if parts is not None:
-        parts = [_pick(piece, dim, own, stateful) for piece, own in parts]
+        parts = [
+            _pick(piece, dim, own, stateful, may_part) for piece, own in parts
+        ]
     elif len(runs) > _MOST_PARTS:
         return None
     elif len(runs) > 1:
-        parts = [_pick(node, dim, run, stateful) for run in runs]
+        parts = [_pick(node, dim, run, stateful, may_part) for run in runs]
     elif runs[0].step == 1:
         args = node, dim, runs[0].start, runs[0].stop
         return lambda: _new(node, aten.slice.Tensor, *args)
@@ -927,7 +933,7 @@ def _picked_constant(node: Node, order: DimOrder) -> Node:
     return new
 
 
-def _picked_operands(node: Node, order: DimOrder, stateful):
+def _picked_operands(node: Node, order: DimOrder, stateful, may_part):
     """The picks (``_pick``) of the operands on which ``node`` gives its
     elements in ``order``, by key; None if one cannot be had."""
     try:
@@ -935,7 +941,7 @@ def _picked_operands(node: Node, order: DimOrder, stateful):
     except _Stop:
         return None
     parts = {
-        key: _pick(_operand(node, key), own.dim, own.order, stateful)
+        key: _pick(_operand(node, key), own.dim, own.order, stateful, may_part)
         for key, own in needed.items()
         if key != _RESULT and own is not None
     }
@@ -1013,10 +1019,13 @@ class _Group:
             which the group passes by.
     """
 
-    def __init__(self, holders, stateful, decided, relation=None, passed=()):
+    def __init__(
+        self, holders, stateful, decided, may_part, relation=None, passed=()
+    ):
         self.holders = holders
         self.stateful = stateful
         self.decided = decided
+        self.may_part = may_part
         self.relation = relation
         self.passed = passed
         # The groups before have rewritten the programs.
@@ -1083,8 +1092,14 @@ class _Group:
         if not isinstance(operand, Node):
             return
         pick = None
-        if order is not None and operand not in self.orders:
-            pick = _pick(operand, order.dim, order.order, self.stateful)
+        if (
+            order is not None
+            and operand not in self.orders
+            and self.may_part(operand, reader)
+        ):
+            pick = _pick(
+                operand, order.dim, order.order, self.stateful, self.may_part
+            )
         if pick is None:
             self.take(operand, order)
         else:
@@ -1291,6 +1306,7 @@ def _restore_pair_reads(restated, stateful, ordered) -> None:
 def reorder_stepped_reads(
     graphs: Sequence[GraphModule],
     decided: Optional[dict],
+    may_part: Callable[[Node, Node], bool],
     relation=None,
 ) -> Dict[int, DimOrder]:
     """Rewrite ``graphs``, the programs of one set, in place so each value
@@ -1303,6 +1319,7 @@ def reorder_stepped_reads(
         decided: The state buffers' orders a call over the set's first
             programs returned, for programs lowered later, which take a
             state in exactly that order; None for that first call.
+        may_part: The target's ``Backend.may_part``.
         relation: The target's relation of its own ops' orders
             (``Backend.dim_order_relation``); None for a target that has
             none.
@@ -1335,10 +1352,10 @@ def reorder_stepped_reads(
     def grown(seed, order):
         """The group of ``seed`` in ``order``, or, where a block stops that, in
         the order that keeps the elements of each block."""
-        group = _Group(holders, stateful, decided, relation, passed)
+        group = _Group(holders, stateful, decided, may_part, relation, passed)
         try:
             if _is_stack(seed):
-                pick = _pick(seed, order.dim, order.order, stateful)
+                pick = _pick(seed, order.dim, order.order, stateful, may_part)
                 if pick is not None:
                     group.remade[seed] = pick
             group.grow(seed, order)

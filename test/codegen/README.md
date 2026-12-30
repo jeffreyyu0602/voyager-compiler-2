@@ -61,7 +61,8 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_pad_that_crops_shifts_its_rows` | edge case | one that adds as many rows as it crops keeps the shape, and is no view |
 | `a_pad_goes_through_a_view_only_along_its_own_dim` | edge case | a pad passes a view only along the dim that it grows |
 | `the_statistic_of_an_uneven_row_stays_with_its_linear` | rule | a linear with a mean over 720 features is one kernel |
-| `a_pad_meets_its_crop_behind_the_slice_of_another_dim` | edge case | they cancel, and INT8's sums stay in their pass |
+| `integer_sums_are_decoded_in_their_pass` | rule | no fetch reads INT8's sums back, whatever stands behind them (0.1, 1.6) |
+| `a_pad_meets_its_crop_behind_the_slice_of_another_dim` | edge case | they cancel |
 | `an_operand_that_two_gemms_share_is_padded_for_both` | edge case | a pad for the first GEMM is known to the second |
 | `a_crop_goes_behind_the_ops_of_its_gemm` | edge case | what padding added is cropped behind the ops, not ahead of them (voyager 3) |
 | `a_crop_goes_behind_what_reads_the_gemm` | rule | else a kernel is cut in two, with a store in bf16 (0.2) |
@@ -382,6 +383,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_pass_whose_tiles_stay_the_same_runs_once` | rule | on the first step (voyager 5) |
 | `a_fold_that_the_loops_cut_keeps_a_slot_for_each_step` | rule | the last step folds them (voyager 5); two folds of one input share its loads (voyager 4) |
 | `the_last_step_of_a_fold_takes_whole_vectors` | rule | the accumulator folds no part of a vector, as 4 maxima or rows of 32 (voyager 2) |
+| `the_readers_of_two_parts_ride_in_the_matrix_op` | rule | each step's tile has features of one linear, so its pass does what is done to that one (voyager 2) |
 | `a_run_of_sums_is_no_rows_that_lie_apart` | edge case | two rows of 100 sums are one run of 200, not rows 112 apart (voyager 2) |
 | `a_fold_over_a_repeat_counts_its_copies` | edge case | each copy is a part of the sum (voyager 5) |
 | `what_reads_a_finished_sum_has_all_steps_of_it` | edge case | `y * (y @ w)` does not cut the reduction (voyager 5) |

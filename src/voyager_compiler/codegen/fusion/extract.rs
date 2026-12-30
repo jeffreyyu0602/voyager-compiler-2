@@ -270,12 +270,17 @@ impl<'a> Writer<'a> {
         let source = args[0].values()[0];
         let typ = with_shape(&self.to[source].typ, shape);
         let made = self.create(target, args, IndexMap::new(), vec![typ])?[0];
-        if let Some(&like) = self.like.get(&source) {
-            self.like.insert(made, like);
-        } else if let Some((&old, _)) = self.stands.iter().find(|(_, &new)| new == source) {
+        self.hold_as(made, source);
+        Ok(made)
+    }
+
+    /// Has a new value be held in the dtype of another one.
+    fn hold_as(&mut self, made: ValueId, source: ValueId) {
+        let stands = || self.stands.iter().find(|(_, &new)| new == source);
+        let known = self.like.get(&source).copied();
+        if let Some(old) = known.or_else(|| stands().map(|(&old, _)| old)) {
             self.like.insert(made, old);
         }
-        Ok(made)
     }
 
     /// Zeros of the type of a value.
@@ -285,8 +290,9 @@ impl<'a> Writer<'a> {
             .dtype()
             .map(|dtype| ("dtype".to_string(), Arg::Dtype(dtype.clone())));
         let args = vec![ints(&shape), Arg::Float(0.)];
-        let made = self.create(ops::FULL, args, dtype.into_iter().collect(), vec![typ])?;
-        Ok(made[0])
+        let made = self.create(ops::FULL, args, dtype.into_iter().collect(), vec![typ])?[0];
+        self.hold_as(made, like);
+        Ok(made)
     }
 
     /// Has the next ops stand ahead of the kernel, or in it again.

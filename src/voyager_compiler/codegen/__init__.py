@@ -23,6 +23,7 @@ from voyager_compiler.codegen.transform.dim_order import (
     reorder_stepped_reads,
 )
 from voyager_compiler.codegen.transform.padding import (
+    behind_pair,
     insert_pad,
     pad_input_node,
     quantize_ahead,
@@ -95,6 +96,7 @@ __all__ = [
     "ExactOnIntegers",
     "RESULT",
     "STORED_AS",
+    "behind_pair",
     "constant_view",
     "decompose_unsupported_ops",
     "deduplicate_nodes",

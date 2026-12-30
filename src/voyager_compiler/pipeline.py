@@ -18,6 +18,7 @@ from voyager_compiler.backend.hooks import (
     DEFAULT_BENCHMARK_FUSION,
     DEFAULT_LATENCY_WEIGHT,
     CompileOptions,
+    may_part_any,
 )
 from voyager_compiler.codegen import (
     cast_cat_pieces,
@@ -161,7 +162,8 @@ def transform(
     lower_to_core_aten(model, split)
     drop_empty_cat_operands(model)
     restate_as_strided(model)
-    slice_split_pieces(model)
+    may_part = backend.may_part if backend else may_part_any
+    slice_split_pieces(model, may_part)
     if not keep_fp32:
         remove_fp32_casts(model)
         # A GEMM the narrowing leaves on 16-bit inputs outputs the
@@ -224,7 +226,7 @@ def transform(
         ShapeProp(model, recurse=True).propagate(*fake_args)
     for graph in [m for m in model.modules() if isinstance(m, GraphModule)]:
         restate_repeats_and_selects(graph)
-        move_slices_up(graph)
+        move_slices_up(graph, may_part)
     if backend is not None:
         pad_matrix_op_dimensions(
             model,
@@ -233,6 +235,7 @@ def transform(
             backend.reduction_width,
             backend.pads_matrix_op,
             backend.takes_rows,
+            may_part,
         )
         pad_whole_rows(model, backend.takes_rows)
 

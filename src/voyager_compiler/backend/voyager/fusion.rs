@@ -67,7 +67,6 @@ impl Backend for Voyager {
     }
 
     fn must_share(&self, program: &Module, dtypes: &Dtypes) -> Vec<Vec<OpId>> {
-        let sums = &self.hardware.accumulation_dtype;
         let is_matrix_op = |op: OpId| program[op].target.is_matrix();
         let is_computed = |op: OpId| matches!(self.has_unit(program, dtypes, op), Ok(true));
         let mut groups = vec![];
@@ -80,8 +79,7 @@ impl Backend for Voyager {
             let sum = program.summed_by(op).ok().flatten();
             let sum = sum.filter(|&sum| is_computed(op) && is_computed(sum));
             groups.extend(sum.map(|sum| vec![op, sum]));
-            // No store takes the sums of a build that adds up integers.
-            if is_matrix_op(op) && sums.starts_with("int") && dtype == Some(sums) {
+            if is_matrix_op(op) && dtype.is_some_and(|dtype| !self.hardware.fetches(dtype)) {
                 let mut group = vec![op];
                 group.extend(behind_moves(program, result));
                 groups.push(group);
@@ -339,6 +337,12 @@ pub struct VoyagerProgram {
     contents: HashMap<String, String>,
     outlier_rates: HashMap<String, f64>,
     threads: usize,
+}
+
+/// `Hardware::fetches`, for `transform()`.
+#[pyfunction]
+pub fn voyager_fetches(config: Hardware, stored: &str) -> bool {
+    config.fetches(stored)
 }
 
 #[pymethods]

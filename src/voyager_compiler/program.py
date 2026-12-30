@@ -986,7 +986,7 @@ class Program(nn.Module):
         if backend.reads_stepped_last_dim:
             return {}
         return reorder_stepped_reads(
-            graphs, decided, backend.dim_order_relation
+            graphs, decided, backend.may_part, backend.dim_order_relation
         )
 
     def _transposing_loads(self) -> bool:

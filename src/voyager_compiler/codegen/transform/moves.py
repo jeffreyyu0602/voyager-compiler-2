@@ -4,6 +4,7 @@ that would compute what it drops."""
 
 import math
 from dataclasses import dataclass, replace
+from typing import Callable
 
 import torch
 from torch.fx import GraphModule, Node
@@ -116,29 +117,34 @@ class _Window:
         return len(range(self.start, self.end, self.step))
 
 
-def move_slices_up(model: GraphModule) -> GraphModule:
+def move_slices_up(
+    model: GraphModule, may_part: Callable[[Node, Node], bool]
+) -> GraphModule:
     """Move each slice ahead of the ops its input is computed with, so that
     only what is read is computed: ``norm(x + r)[:, -1:]`` becomes
     ``norm(x[:, -1:] + r[:, -1:])``.
 
     A slice passes pointwise ops, norms and reductions over other dims, and
     views, up to an input, a constant or a value with several readers; behind
-    a norm or a reduction it may end anywhere.  It stays where it is if one of
-    the values it comes to is none of these.  It runs ahead of the passes that
-    pad: a crop of theirs would undo the pad.
+    a norm or a reduction it may end anywhere, but not between two ops that
+    ``may_part`` keeps together.  It stays where it is if one of the values it
+    comes to is none of these.  It runs ahead of the passes that pad: a crop of
+    theirs would undo the pad.
 
     Args:
         model: The graph, shape-propagated, rewritten in place.
+        may_part: The target's ``Backend.may_part``.
 
     Returns:
         ``model``.
     """
     for node in list(model.graph.nodes):
         window = _window_of(node)
-        if window is None or not _ahead(node.args[0], window):
+        if window is None or not _ahead(node.args[0], window, may_part):
             continue
-        if _may_end_ahead(node.args[0], window, passed_fold=False):
-            node.replace_all_uses_with(_cut(model, node.args[0], window))
+        if _may_end_ahead(node.args[0], window, may_part, passed_fold=False):
+            cut = _cut(model, node.args[0], window, may_part)
+            node.replace_all_uses_with(cut)
             model.graph.erase_node(node)
     model.graph.lint()
     model.recompile()
@@ -169,24 +175,24 @@ def _is_end(value: Node) -> bool:
     )
 
 
-def _may_end_ahead(value: Node, window: _Window, passed_fold: bool) -> bool:
+def _may_end_ahead(value: Node, window: _Window, may_part, passed_fold) -> bool:
     """Whether a slice of ``value`` comes to a place to end at on each way
     up; ``passed_fold`` tells that it has passed a norm or a reduction."""
     if _is_end(value):
         return True
-    operands = _ahead(value, window)
+    operands = _ahead(value, window, may_part)
     if operands is None:
         return passed_fold
     passed_fold |= _folded(value) is not None
     return all(
-        _may_end_ahead(operand, cut, passed_fold)
+        _may_end_ahead(operand, cut, may_part, passed_fold)
         for operand, cut in operands.items()
     )
 
 
-def _cut(model: GraphModule, value: Node, window: _Window) -> Node:
+def _cut(model: GraphModule, value: Node, window: _Window, may_part) -> Node:
     """What ``window`` reads of ``value``, sliced as early as it can be."""
-    operands = None if _is_end(value) else _ahead(value, window)
+    operands = None if _is_end(value) else _ahead(value, window, may_part)
     if operands is None:
         bounds = (window.dim, window.start, window.end, window.step)
         ahead_of = value.next
@@ -194,7 +200,7 @@ def _cut(model: GraphModule, value: Node, window: _Window) -> Node:
             ahead_of = ahead_of.next
         return _insert(model, ahead_of, aten.slice.Tensor, (value, *bounds))
     for operand, cut in operands.items():
-        value.replace_input_with(operand, _cut(model, operand, cut))
+        value.replace_input_with(operand, _cut(model, operand, cut, may_part))
     if value.target in _NAME_THEIR_SHAPE:
         shape = list(value.shape)
         shape[window.dim] = window.size
@@ -203,11 +209,13 @@ def _cut(model: GraphModule, value: Node, window: _Window) -> Node:
     return value
 
 
-def _ahead(value: Node, window: _Window):
+def _ahead(value: Node, window: _Window, may_part):
     """The window of each operand that ``value``'s op needs to compute
     ``window`` of its result alone, without the operands it needs whole; None
     if a slice does not pass the op."""
-    if _is_end(value):
+    if _is_end(value) or not all(
+        may_part(operand, value) for operand in value.all_input_nodes
+    ):
         return None
     source = value.args[0]
     if is_view(value):

@@ -7,6 +7,7 @@ blocks, which are equal parts and fit its buffers.  One that has fewer outputs
 in all, or no such part, as an image of 1 x 551, is padded here.
 """
 
+import functools
 import itertools
 import logging
 import math
@@ -16,6 +17,7 @@ from torch.fx import Graph, GraphModule
 
 from voyager_compiler import _native
 from voyager_compiler.codegen import (
+    behind_pair,
     insert_pad,
     pad_input_node,
     quantize_ahead,
@@ -28,7 +30,12 @@ from voyager_compiler.shape_prop import (
     set_node_value,
 )
 
-from .single_ops import conv_windows, least_outputs, recorded_shape
+from .single_ops import (
+    conv_windows,
+    least_outputs,
+    may_part,
+    recorded_shape,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -108,11 +115,16 @@ def _size_with_blocks(node, least, config):
     return None if size == node.shape[dim] else (dim, size)
 
 
-def _slice_result(model, node, dim, size):
+def _slice_result(model, node, dim, size, config):
     """Slice dim ``dim`` of the result of GEMM or conv ``node`` back to
     ``size``."""
+    # A window on the first zeros still reaches what lies ahead of them.
+    _, window, _ = _windows(node)
+    has_bias = get_arg_value(node, 2, "bias") is not None
+    dropped = None if has_bias or math.prod(window) > 1 else 0
+    parted = functools.partial(may_part, config=config)
+    end, dropped = behind_pair(node, (dim, 0, size), dropped, parted)
     # Behind the slice of padded channels, so that it moves on alone.
-    end = node
     while len(end.users) == 1:
         (reader,) = end.users
         if (
@@ -122,28 +134,29 @@ def _slice_result(model, node, dim, size):
             break
         propagate_shape(reader)
         end = reader
-    # A window on the first zeros still reaches what lies ahead of them.
-    _, window, _ = _windows(node)
-    has_bias = get_arg_value(node, 2, "bias") is not None
-    dropped = None if has_bias or math.prod(window) > 1 else 0
     slice_output(model, end, (dim, 0, size), dropped)
 
 
-def _drop_zeros(model, node, shape):
+def _drop_zeros(model, node, shape, config):
     """Slice the result of GEMM or conv ``node``, whose input was padded, back
     to ``shape`` in each dim that has grown and is not sliced yet."""
     before = node.shape
     propagate_shape(node)
     for dim, size in enumerate(shape):
         if node.shape[dim] > size == before[dim]:
-            _slice_result(model, node, dim, size)
+            _slice_result(model, node, dim, size, config)
     # The slices behind it, of its channels and of its other rows, see them too.
     grown = [node]
     while grown:
-        slices = [user for user in grown.pop().users if user.target is _SLICE]
-        for user in slices:
-            propagate_shape(user)
-        grown.extend(slices)
+        op = grown.pop()
+        readers = [
+            user
+            for user in op.users
+            if user.target is _SLICE or not may_part(op, user, config)
+        ]
+        for reader in readers:
+            propagate_shape(reader)
+        grown.extend(readers)
 
 
 def _pad_queries(model, node, least, pe_array_size):
@@ -262,7 +275,7 @@ def pad_small_matmuls(model, config):
             # At once, so that no GEMM behind them takes the zeros for its own.
             for reader in shapes:
                 if reader.args[0] is node.args[0]:
-                    _drop_zeros(model, reader, shapes[reader])
+                    _drop_zeros(model, reader, shapes[reader], config)
     for node, outputs in attentions.items():
         _pad_queries(model, node, outputs, config.pe_array_size)
     model.graph.lint()

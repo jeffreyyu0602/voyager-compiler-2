@@ -33,6 +33,7 @@ from .single_ops import (
     MATRIX_VECTOR_UNIT,
     conv_windows,
     has_conv_plan,
+    may_part,
     recorded_shape,
     unit_of,
 )
@@ -203,6 +204,7 @@ def backend(config):
             is_conv2d(op) and _packs_image(op, config)
         ),
         takes_rows=functools.partial(_takes_rows, config=config),
+        may_part=functools.partial(may_part, config=config),
         takes_attention=functools.partial(_takes_attention, config=config),
         runs_conv=functools.partial(_runs_conv, config=config),
         transform=functools.partial(_transform, config=config),

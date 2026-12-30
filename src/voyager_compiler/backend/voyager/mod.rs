@@ -37,6 +37,7 @@ pub fn add_to(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<fusion::VoyagerProgram>()?;
     m.add_function(wrap_pyfunction!(planner::matrix::array_stride, m)?)?;
     m.add_function(wrap_pyfunction!(planner::matrix::buffered_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(fusion::voyager_fetches, m)?)?;
     Ok(())
 }
 
