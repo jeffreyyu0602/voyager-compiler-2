@@ -1,6 +1,8 @@
 """Linears that become one, and what the programs of a model share
 (``codegen/fusion/README.md``, 1.1 and 2.4 to 2.7)."""
 
+import re
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -237,6 +239,40 @@ def test_a_second_stage_reads_the_stack_of_the_first(tmp_path):
     prefill, decode = made["prefill"], made["decode"]
     assert len(prefill.parameters) == 1 and decode.parameters == []
     assert set(decode.stored) <= set(prefill.stored)
+
+
+@pytest.mark.parametrize("scheme", [None, "MXINT8"])
+def test_loads_cut_a_weight_out_of_what_is_stored_joined(tmp_path, scheme):
+    """The linears of the second stage read two inputs, so it cannot stack
+    them as the first one does. Weights and biases are declared once, and
+    nothing is cut beside a kernel (1.1)."""
+
+    def on_one(linears, x):
+        return tuple(linear(x) for linear in linears)
+
+    def on_two(linears, x, y):
+        first, second = linears
+        return first(x), second(y)
+
+    shapes = [(WIDTH, WIDTH)] * 2
+    model, apart = (
+        Linears(body, shapes, [True] * 2) for body in (on_one, on_two)
+    )
+    apart.linears = model.linears
+    x, y = bf16(64, WIDTH), bf16(64, WIDTH)
+    stages = {"same": Stage(model, (x,)), "apart": Stage(apart, (x, y))}
+    config = accelerator(scheme)
+    quantizer = quantizer_for(scheme, config)
+    program = Program(model.to(BF16), quantizer, stages, config=config)
+    program.convert()
+    with torch.no_grad():
+        transform_and_compare(program, keep_fp32=False)
+    folders = {name: tmp_path / name for name in stages}
+    compiled = compile_program(program, folders, check_kernels=True)
+    fused = compiled["apart"].fused
+    read = re.findall(r"get_attr (\S*_stacked\S*)", fused)
+    assert read and len(read) == len(set(read))
+    assert not re.search(r"^  %\S+ = aten\.slice", fused, re.M)
 
 
 def test_a_weight_that_an_earlier_stage_stores_alone_is_not_stacked(tmp_path):

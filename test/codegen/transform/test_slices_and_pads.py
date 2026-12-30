@@ -155,6 +155,31 @@ def test_the_chunks_of_a_value_are_block_scaled_at_once(tmp_path):
     assert len(run.lines("quantized_ops.quantize_mx")) == 2
 
 
+@pytest.mark.parametrize("scheme", ["FP8", "MXFP4"])
+def test_the_pieces_of_a_cat_are_quantized_where_they_are_made(
+    scheme, tmp_path
+):
+    """The chunks lie in two results that a cat joins, each with a quantize of
+    its own. They become one quantize for each result, in its linear's
+    kernel."""
+
+    def body(linears, x, y):
+        joined = torch.cat([linears[0](x), linears[1](y)], 1)
+        chunks = joined.chunk(4, 1)
+        return tuple(linears[2 + i](chunk) for i, chunk in enumerate(chunks))
+
+    model = Linears(body, [(128, 128)] * 2 + [(128, 64)] * 4)
+    # The second result has a range of its own.
+    inputs = bf16(1, 128, 128), bf16(1, 128, 128) * 4
+    run = compile_model(model, inputs, tmp_path, scheme)
+    makers = [ops for ops in run.ops if {"linears_0", "linears_1"} & {*ops}]
+    assert len(makers) == 2
+    assert all(ops[-1].startswith("quantize") for ops in makers)
+    # Those two, and one for each input.
+    quantizes = ("quantized_ops.quantize", "quantized_ops.quantize_mx")
+    assert sum(len(run.lines(op)) for op in quantizes) == 4
+
+
 def test_a_value_that_is_read_whole_keeps_the_quantizes_of_its_chunks(tmp_path):
     """Another reader takes the value as it is, so one quantize of it would
     also be what that reader gets: each chunk keeps its own."""
@@ -184,10 +209,18 @@ def test_the_scale_of_each_row_is_padded_with_the_rows(tmp_path):
     assert "memref<1x1152x1xbf16, dram>" in run.nest
 
 
-def test_the_chunks_get_the_codes_of_their_own_quantizes(tmp_path):
-    """The unit quantizes by one number with a product by its reciprocal,
-    which is rounded once to bf16. The one quantize of four chunks multiplies
-    each row by that number of its chunk's own scale, and quantizes by 1."""
+@pytest.mark.parametrize(
+    "scheme, config, dtype",
+    [("FP8", None, BF16), ("FP8_IEEE", TRN2, torch.float32)],
+    ids=["voyager", "trn2"],
+)
+def test_the_chunks_get_the_codes_of_their_own_quantizes(
+    scheme, config, dtype, tmp_path
+):
+    """A unit quantizes by one number with a product by its reciprocal, which
+    is rounded once: to bf16 on Voyager, to float32 on Trainium. The one
+    quantize of four chunks multiplies each row by that number of its chunk's
+    own scale, and quantizes by 1."""
     quantize = torch.ops.quantized_ops.quantize.default
 
     def lowered(read_whole):
@@ -196,7 +229,7 @@ def test_the_chunks_get_the_codes_of_their_own_quantizes(tmp_path):
         model = chunks_into_linears(read_whole).to(BF16).requires_grad_(False)
         ranges = torch.tensor([1, 3, 5, 7]).repeat_interleave(64)
         x = bf16(1, 256, 128) * ranges[None, :, None].to(BF16)
-        return lower(model, (x,), "FP8")
+        return lower(model, (x,), scheme, config)
 
     # Read whole too, each chunk keeps its quantize, with its scale: those
     # behind the quantize of the first linear's input.
@@ -206,18 +239,23 @@ def test_the_chunks_get_the_codes_of_their_own_quantizes(tmp_path):
     assert len(scales) == 4
 
     program = lowered(False)
-    joined = program.graphs[STAGE]
-    (product,) = joined.graph.find_nodes(
+    graph = program.graphs[STAGE]
+    products = graph.graph.find_nodes(
         op="call_function", target=torch.ops.aten.mul.Tensor
     )
-    reciprocals = constant_value(joined, product.args[1])
-    assert reciprocals.dtype == BF16
-    wanted = torch.stack(scales).double().reciprocal().to(BF16)
-    assert torch.equal(reciprocals.flatten(), wanted.repeat_interleave(64))
-    (reader,) = product.users
-    assert reader.target is quantize
-    assert constant_value(joined, reader.args[1]) == 1
-    compile_program(program, {STAGE: tmp_path})
+    (product,) = [node for node in products if node.args[1].op == "get_attr"]
+    reciprocals = constant_value(graph, product.args[1])
+    assert reciprocals.dtype == dtype
+    wanted = torch.stack(scales).double().reciprocal().to(dtype).flatten()
+    assert torch.equal(reciprocals.flatten().unique_consecutive(), wanted)
+    quantizes = graph.graph.find_nodes(op="call_function", target=quantize)
+    (by_one,) = [
+        node
+        for node in quantizes
+        if constant_value(graph, node.args[1]).item() == 1
+    ]
+    assert by_one.args[0].value.dtype == BF16
+    compile_program(program, {STAGE: tmp_path}, check_kernels=True)
 
 
 def test_the_scale_of_each_row_is_turned_with_its_map(tmp_path):
@@ -351,31 +389,35 @@ def test_a_dequantize_takes_whole_blocks(tmp_path):
         assert int(shape.split("x")[int(axis)]) % int(block) == 0
 
 
-def test_a_row_that_is_padded_for_one_reader_stays_for_others(tmp_path):
-    """The maximum reads whole vectors, and ``sigmoid`` the same rows behind the
-    model's own pad."""
-
-    def f(x):
-        padded = F.pad(x * 0.5, (3, 8))
-        return torch.sigmoid(padded), torch.amax(padded, 1, keepdim=True)
-
-    run = compile_model(f, (positive(2, 3, 96) / 8,), tmp_path, "BF16")
-    assert run.ops == [["mul", "sigmoid", "amax"]]
-
-
-def test_a_pad_of_a_part_that_is_padded_for_one_reader_stays_for_others(
-    tmp_path,
+@pytest.mark.parametrize(
+    "made, shape, ops",
+    [
+        (
+            lambda x: F.pad(x * 0.5, (3, 8)),
+            (2, 3, 96),
+            [["mul", "sigmoid", "amax"]],
+        ),
+        (
+            lambda x: scores_of(x)[:, :5],
+            (3, 6, 64),
+            [["matmul"], ["sigmoid", "amax"]],
+        ),
+    ],
+    ids=["a_pad", "rows_of_a_gemm"],
+)
+def test_a_row_that_is_padded_for_one_reader_stays_for_others(
+    made, shape, ops, tmp_path
 ):
-    """The sum reads whole vectors of the scores' rows, which the crop behind
-    the GEMM gives if it goes; the view reads the 6 columns that they have."""
+    """The maximum reads whole vectors, and ``sigmoid`` the same rows: behind
+    the model's own pad, or behind a slice of a GEMM's rows, whose features the
+    pad for the maximum may not take back from both."""
 
     def f(x):
-        scores = scores_of(x)
-        padded = F.pad(scores[:, :5], (0, 0, 0, 1))
-        total = padded.sum(1, keepdim=True)
-        return scores, total, padded.reshape(-1, 6)[0:14]
+        rows = made(x)
+        return torch.sigmoid(rows), torch.amax(rows, 1, keepdim=True)
 
-    compile_model(f, (bf16(3, 6, 64),), tmp_path)
+    run = compile_model(f, (positive(*shape) / 8,), tmp_path, "BF16")
+    assert run.ops == ops
 
 
 def test_a_pad_does_not_part_a_gemm_from_its_dequantize(tmp_path):
@@ -538,8 +580,9 @@ def test_the_rows_of_a_norm_are_padded_for_large_blocks(tmp_path, op, build):
 
 
 def test_a_padded_norm_keeps_its_quantize(tmp_path):
-    """278 rows get one of zeros. It is cut off behind the quantize, whose blocks
-    lie along the rows: a cut between the two would have all rows stored."""
+    """278 rows get one of zeros. It is cut off behind the quantize, whose
+    blocks lie along the rows: a cut between the two would have all rows
+    stored."""
 
     def body(linears, x):
         return linears[0](F.rms_norm(x, x.shape[-1:]))

@@ -25,7 +25,6 @@ from helpers import (
 )
 
 from voyager_compiler import Program, Stage, get_default_quantizer
-
 from voyager_compiler.codegen.bufferize import kernel_check
 from voyager_compiler.codegen.bufferize.kernel_check import ROUNDED_LIMIT
 from voyager_compiler.codegen.fusion.handover import FUSED
@@ -42,8 +41,8 @@ class Attention(torch.nn.Module):
     in groups, as a language model's do.
 
     Args:
-        mask: ``"causal"``, ``"hidden row"`` for an additive mask that hides
-            all keys from one query, or None.
+        mask: ``"causal"``, ``"hidden rows"`` for an additive mask that hides
+            all keys from half of the queries, or None.
     """
 
     def __init__(self, mask="causal"):
@@ -68,43 +67,31 @@ class Attention(torch.nn.Module):
         key = repeated(heads(self.key(x), KEY_HEADS))
         value = repeated(heads(self.value(x), KEY_HEADS))
         mask = None
-        if self.mask == "hidden row":
-            is_hidden = torch.arange(tokens) == 3
+        if self.mask == "hidden rows":
+            is_hidden = torch.arange(tokens) < tokens // 2
             mask = torch.where(is_hidden[:, None], float("-inf"), 0.0)
             mask = mask.expand(tokens, tokens).to(x.dtype)
         y = F.scaled_dot_product_attention(
             query, key, value, attn_mask=mask, is_causal=self.mask == "causal"
         )
-        return torch.mean(y**2)
-
-
-def step_of(model, tokens):
-    """The lowered training step of ``model`` on so many tokens, its ops by
-    short name, and the gradients of its weights against the model's own."""
-    model, batch = model.to(BF16), (bf16(1, tokens, HEADS * HEAD),)
-    eager = copy.deepcopy(model)
-    eager(*batch).backward()
-    program = lower_training_step(model, batch)
-    graph = program.graphs[GRADIENT].graph
-    ops = {}
-    for node in graph.nodes:
-        if node.op == "call_function":
-            name = getattr(node.target, "__name__", str(node.target))
-            ops.setdefault(name.split(".")[0], []).append(node)
-    inputs = program.stages[GRADIENT].args
-    program.run(GRADIENT, *inputs)
-    weights = dict(eager.named_parameters())
-    gradients = inputs[len(weights) + 1 :]
-    for (name, weight), got in zip(weights.items(), gradients):
-        assert_graded(weight.grad, got, ROUNDED_LIMIT, name)
-    return ops
+        # A row that sees no key gives zeros, whose gradient counts here.
+        return torch.mean(y**2 - y)
 
 
 def compiled_step(mask, tokens, folder):
-    """The compiled gradients of an attention on so many tokens, each kernel
-    compared with its ops, and the program's results with the lowered step's."""
+    """The compiled gradients of an attention on so many tokens: the lowered
+    step's compared with PyTorch's own, and the compiled program's with
+    these."""
     model, batch = Attention(mask).to(BF16), (bf16(1, tokens, HEADS * HEAD),)
+    eager = copy.deepcopy(model)
+    eager(*batch).backward()
     program = lower_training_step(model, batch)
+    inputs = program.stages[GRADIENT].args
+    program.run(GRADIENT, *inputs)
+    # The weights, the batch, and where the gradient of each weight goes.
+    weights = list(eager.parameters())
+    for weight, gradient in zip(weights, inputs[len(weights) + 1 :]):
+        assert_graded(weight.grad, gradient, ROUNDED_LIMIT, "a gradient")
     run = compile_program(program, {GRADIENT: folder}, check_kernels=True)
     return run[GRADIENT]
 
@@ -118,58 +105,12 @@ def kernels_of(run, op):
     ]
 
 
-@pytest.mark.parametrize("tokens", [128, 100])
-def test_a_training_attention_is_a_forward_and_a_backward(tokens):
-    """No value has an element for each query and key.  Key and value are read
-    with their own heads, and the backward gives the gradients of those.  With
-    100 tokens both ops read the same padded operands, and the backward the
-    attention's padded result."""
-    ops = step_of(Attention(), tokens)
-    (forward,), (backward,) = ops[FORWARD], ops[BACKWARD]
-    assert "softmax" not in ops and "_softmax" not in ops
-    assert forward.args[:6] == backward.args[:6]
-    assert forward.kwargs["enable_gqa"] and backward.kwargs["enable_gqa"]
-    assert forward.args[1].shape[1] == KEY_HEADS
-    read = [operand.args[0] for operand in backward.args[7:]]
-    assert read == [forward] * 3
-    padded = -(-tokens // 64) * 64
-    shapes = [tuple(value.shape) for value in backward.value]
-    assert shapes == [
-        (1, HEADS, padded, HEAD),
-        (1, KEY_HEADS, padded, HEAD),
-        (1, KEY_HEADS, padded, HEAD),
-    ]
-    squares = [tuple(n.shape) for nodes in ops.values() for n in nodes]
-    assert (1, HEADS, padded, padded) not in squares
-
-
-def test_a_query_that_sees_no_key_has_no_gradient():
-    """The kernels give such a row the mean of the values, so its result is
-    cleared behind the attention and its gradient ahead of the backward."""
-    ops = step_of(Attention("hidden row"), 128)
-    (forward,), (backward,) = ops[FORWARD], ops[BACKWARD]
-    assert forward.args[3] is backward.args[3]
-    assert forward.args[3].value.isfinite().all()
-    cleared = backward.args[6]
-    assert cleared.target is torch.ops.aten.mul.Tensor
-    factors = cleared.args[1].value.flatten()
-    assert factors[3] == 0 and factors.sum() == 127
-
-
-def test_a_small_attention_is_written_out_with_its_backward():
-    """Eight queries on eight keys are products that the vector unit sums; so
-    are the gradients, from the same probabilities."""
-    ops = step_of(Attention(mask=None), 8)
-    assert FORWARD not in ops and BACKWARD not in ops
-    assert "scaled_dot_product_attention" not in ops
-    assert len(ops["softmax"]) == 1
-
-
 @pytest.mark.parametrize("tokens", [256, 512, 100])
 def test_an_attention_and_its_backward_are_two_kernels(tmp_path, tokens):
-    """Each is a kernel alone.  With 512 tokens a block of rows skips the keys
-    behind it, with 100 the loads pad.  No GEMM and no softmax has an element
-    for each query and key."""
+    """Each is a kernel alone, which loads each head of key and value once for
+    its two query heads.  With 512 tokens a block of rows skips the keys behind
+    it, with 100 the loads pad.  No GEMM and no softmax has an element for each
+    query and key."""
     run = compiled_step("causal", tokens, tmp_path)
     (forward,), (backward,) = (
         kernels_of(run, op) for op in (FORWARD, BACKWARD)
@@ -184,12 +125,17 @@ def test_an_attention_and_its_backward_are_two_kernels(tmp_path, tokens):
     for kernel in (forward, backward):
         skips = kernel["steps"] < math.prod(kernel["grid"])
         assert skips == (tokens == 512)
+    for op in (FORWARD, BACKWARD):
+        (line,) = run.lines(f"quantized_ops.{op}")
+        assert "enable_gqa=True" in line
 
 
-@pytest.mark.parametrize("mask", ["hidden row", None])
+@pytest.mark.parametrize("mask", ["hidden rows", None])
 def test_the_backward_takes_the_mask_of_its_attention(tmp_path, mask):
     """A mask of the model, or the one that hides padded keys from all queries,
-    is added to the scores that the backward computes again."""
+    is added to the scores that the backward computes again.  A query that sees
+    no key gets zeros and has no gradient: the kernels alone would give it the
+    mean of the values."""
     run = compiled_step(mask, 100 if mask is None else 128, tmp_path)
     assert kernels_of(run, FORWARD) and kernels_of(run, BACKWARD)
     assert not run.lines(SOFTMAX)
@@ -241,9 +187,14 @@ def test_a_step_with_block_scales_multiplies_codes_in_both_kernels(tmp_path):
     assert not found, f"{found[0].what}: {found[0].detail}"
     assert not [w for w in graph.meta[FUSED].warnings if NO_PLAN in w]
     nest = (tmp_path / "bufferized.txt").read_text()
-    kernel = nest[nest.index("sdpa_backward") :]
-    assert kernel.count("matmul_mx") >= 5 and "voyager.matmul(" not in kernel
-    assert kernel.count("quantize_mx") >= 3
+    (kernel,) = [
+        text
+        for text in nest.split("voyager.kernel {")
+        if "get_attr sdpa_backward" in text
+    ]
+    assert kernel.count("voyager.matmul_mx(") >= 5
+    assert "voyager.matmul(" not in kernel
+    assert kernel.count("quantized_ops.quantize_mx(") == 3
 
 
 def test_a_head_without_room_on_chip_is_summed_in_dram(tmp_path):

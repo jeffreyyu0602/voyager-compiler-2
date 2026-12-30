@@ -567,23 +567,25 @@ def test_a_conv_is_stored_in_one_layout_for_its_group_norm(tmp_path):
     assert run.kernels[0]["dram_mb"] < 1.5 * stored
 
 
-def test_a_load_repeats_the_batch_of_a_gemm(tmp_path):
-    """Each row of the product has the one element."""
-
-    def f(x, weight):
-        return x.repeat_interleave(3, 0)[:, 15:16] @ weight
-
-    run = compile_model(f, (positive(1, 16), positive(1, 32)), tmp_path)
-    assert not host_copies(run)
-
-
-def test_a_load_repeats_the_rows_of_an_image(tmp_path):
-    """A pool reads its windows as the image lies in the tile."""
-
-    def f(x):
-        return F.avg_pool2d(x.repeat_interleave(2, 2), 2)
-
-    run = compile_model(f, (positive(1, 32, 6, 64),), tmp_path)
+@pytest.mark.parametrize(
+    "f, shapes",
+    [
+        (
+            lambda x, weight: x.repeat_interleave(3, 0)[:, 15:16] @ weight,
+            [(1, 16), (1, 32)],
+        ),
+        (
+            lambda x: F.avg_pool2d(x.repeat_interleave(2, 2), 2),
+            [(1, 32, 6, 64)],
+        ),
+    ],
+    ids=["batch_of_a_gemm", "rows_of_an_image"],
+)
+def test_a_load_repeats_what_no_fetch_does(f, shapes, tmp_path):
+    """The array reads each row of its input once, and a pool its windows as
+    the image lies in the tile."""
+    inputs = tuple(positive(*shape) for shape in shapes)
+    run = compile_model(f, inputs, tmp_path)
     assert not host_copies(run)
 
 

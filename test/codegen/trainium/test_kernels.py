@@ -22,7 +22,6 @@ from helpers import (
     STAGE,
     Function,
     Linears,
-    Scheme,
     bf16,
     cloned,
     compile_program,
@@ -33,11 +32,8 @@ from helpers import (
 
 from voyager_compiler.backend import trainium
 from voyager_compiler.backend.trainium import TRN2
-from voyager_compiler.shape_prop import constant_value
 
-FP8 = Scheme(
-    128, "fp8_e4m3_ieee,qs=per_tensor_symmetric", 1, ("fp8_e4m3_ieee",)
-)
+FP8 = "FP8_IEEE"
 CHECK = Path(trainium.__file__).parent / "runtime/check.py"
 # The check cannot import the compiler: its Python is another one.
 RUN_CHECK = 'source "$1" && shift && exec python "$@"'
@@ -1057,59 +1053,3 @@ def test_an_op_that_fits_no_tile_runs_on_the_cpu(tmp_path, caplog):
     assert run.ops == [["mul"]]
     assert "layer_norm: no kernel has a plan, so the CPU runs it" in caplog.text
     check_nki(run)
-
-
-def test_the_chunks_get_the_codes_of_their_own_quantizes(tmp_path):
-    """The writer quantizes by one number with a product by its reciprocal in
-    float32. The one quantize of four chunks multiplies each row by that
-    number of its chunk's own scale, rounds to the value's dtype and quantizes
-    by 1."""
-    quantize = torch.ops.quantized_ops.quantize.default
-
-    def lowered(read_whole):
-        def body(linears, x):
-            y = linears[0](x).reshape(1, 4, 64, 128)
-            parts = [linears[1 + i](y[:, i]) for i in range(4)]
-            joined = torch.stack(parts, 1)
-            return (joined, y * 2.0) if read_whole else joined
-
-        # The same weights and input for both.
-        torch.manual_seed(0)
-        model = Linears(body, [(128, 128)] + [(128, 64)] * 4)
-        model = model.to(BF16).eval().requires_grad_(False)
-        ranges = torch.tensor([1, 3, 5, 7]).repeat_interleave(64)
-        x = bf16(1, 256, 128) * ranges[None, :, None].to(BF16)
-        return lower(model, (x,), FP8, TRN2)
-
-    # Read whole too, each chunk keeps its quantize, with its scale: those
-    # behind the quantize of the first linear's input.
-    apart = lowered(True).graphs[STAGE]
-    quantizes = apart.graph.find_nodes(op="call_function", target=quantize)
-    scales = [constant_value(apart, node.args[1]) for node in quantizes[1:]]
-    assert len(scales) == 4
-
-    program = lowered(False)
-    joined = program.graphs[STAGE]
-    products = joined.graph.find_nodes(
-        op="call_function", target=torch.ops.aten.mul.Tensor
-    )
-    (product,) = [
-        node for node in products if "reciprocal" in str(node.args[1])
-    ]
-    reciprocals = constant_value(joined, product.args[1])
-    assert reciprocals.dtype == torch.float32
-    wanted = torch.stack(scales).double().reciprocal().float()
-    kept = reciprocals.flatten().unique_consecutive()
-    assert torch.equal(kept, wanted.unique_consecutive())
-    (cast,) = product.users
-    assert cast.value.dtype == BF16
-    # The one quantize of the chunks reads it, through a permute.
-    quantizes = joined.graph.find_nodes(op="call_function", target=quantize)
-    by_one = [
-        node
-        for node in quantizes
-        if constant_value(joined, node.args[1]).item() == 1
-    ]
-    assert len(by_one) == 1
-    run = compile_program(program, {STAGE: tmp_path}, check_kernels=True)
-    check_nki(run[STAGE])

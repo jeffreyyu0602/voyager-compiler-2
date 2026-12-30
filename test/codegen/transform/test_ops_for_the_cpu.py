@@ -305,6 +305,29 @@ def test_a_prompts_mask_and_rotary_are_constants(tmp_path):
         program.run("prefill", *stage.args, cache_position=torch.arange(8, 72))
 
 
+@pytest.mark.parametrize("hides", ["later_keys", "a_padded_key_too"])
+def test_a_causal_mask_that_the_model_holds_is_no_operand(hides, tmp_path):
+    """It hides from each query the keys behind it, which the kernel then skips.
+    One that hides another key as well stays an operand."""
+    tokens = 256
+    mask = torch.full((tokens, tokens), -torch.inf, dtype=BF16).triu(1)
+    if hides == "a_padded_key_too":
+        mask[2:, 1] = -torch.inf
+
+    class HoldsMask(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("mask", mask)
+
+        def forward(self, *operands):
+            return F.scaled_dot_product_attention(*operands, self.mask)
+
+    operands = tuple(bf16(1, 2, tokens, 64) for _ in range(3))
+    run = compile_model(HoldsMask(), operands, tmp_path, "BF16")
+    (attention,) = run.lines("aten.scaled_dot_product_attention")
+    assert ("is_causal=True" in attention) == (hides == "later_keys")
+
+
 def _weigh_by_place(image):
     y, x = torch.meshgrid(
         torch.arange(64) * 0.7 + 100, torch.arange(200) * 0.7, indexing="ij"

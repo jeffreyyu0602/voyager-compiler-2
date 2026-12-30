@@ -77,6 +77,36 @@ def test_a_scale_of_one_element_is_loaded(tmp_path):
     assert f"voyager.async_load(%{scale}, " in run.nest
 
 
+def with_zeros_between(image):
+    pixels = image.reshape(1, 64, 8, 1, 7, 1)
+    padded = F.pad(pixels, (0, 2, 0, 0, 0, 2))
+    return padded.reshape(64, 24, 21) * 3
+
+
+def twice_as_large(image):
+    large = F.interpolate(image, scale_factor=2, mode="nearest")
+    return F.avg_pool2d(large, 3, 1)
+
+
+@pytest.mark.parametrize(
+    "f, shape, commands",
+    [(twice_as_large, (1, 64, 16, 16), 2), (with_zeros_between, (64, 8, 7), 8)],
+    ids=["repeated_both_ways", "padded_both_ways"],
+)
+def test_a_copy_of_four_loops_is_cut_into_commands(
+    f, shape, commands, tmp_path
+):
+    """One command of the DMA copies a run in three loops. A load that has
+    rows, columns and one loop more for each is one command for each step of
+    its smallest loops, and so is that of the next step, which stands behind
+    the condition that there is one."""
+    # Of a padded image a tile has 4 of the 8 rows: 4 commands for the first
+    # one, and 4 for that of the next step.
+    compile_model(f, (bf16(*shape),), tmp_path, "BF16")
+    program = (tmp_path / "synchronized.txt").read_text()
+    assert program.count("async_load(%inputs_0_") == commands
+
+
 # Cats
 
 

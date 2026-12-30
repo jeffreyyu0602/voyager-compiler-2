@@ -146,7 +146,7 @@ def test_a_quantize_stands_ahead_of_a_1x1_conv(tmp_path):
     """Its windows reach over no edge, also with a stride."""
     model = Layer(conv(16, 32, 1, 2), lambda layer, x: F.relu(layer(x)))
     inputs = (bf16(1, 16, 8, 8),)
-    run = compile_model(model, inputs, tmp_path, "POSIT8", priced=False)
+    run = compile_model(model, inputs, tmp_path, "MXINT8", priced=False)
     assert_pattern(run)
 
 

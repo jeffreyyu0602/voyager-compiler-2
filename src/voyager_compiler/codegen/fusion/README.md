@@ -81,6 +81,8 @@ Example: `silu(x @ w) * u`, `x [1, 256, 512]`, `w [512, 1024]`, `u [1, 256, 1024
   100,096 steps of the array. One query for each of 4 heads over the 1,024 keys of a decode stays an attention, as does
   one with a causal mask, codebooks or a cache whose newest tokens are kept apart. Voyager compares the time of the
   products with that of the CPU for one step; Trainium asks its planner for the price of both forms.
+- **0.7 An additive mask that the model holds** and that hides from each query the keys behind it, and no other, is no
+  operand: the attention is causal, so its kernel skips those keys.
 
 ## 1. Moves
 

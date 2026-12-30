@@ -69,6 +69,29 @@ def write_into_the_moved(previous, older, x):
     return moved - previous
 
 
+def in_rows(value):
+    """A clone as models write one that a view follows."""
+    return value.clone(memory_format=torch.contiguous_format)
+
+
+def keep_rows_of_a_clone(previous, older, x):
+    kept = in_rows(previous)[:, PART]
+    previous.copy_(x * 3)
+    return kept
+
+
+def keep_a_clone_of_the_updated_rows(previous, older, x):
+    kept = in_rows(previous[:, PART])
+    previous[:, PART] = x[:, PART]
+    return kept, previous + x
+
+
+def keep_a_clone_of_an_input(previous, older, x):
+    kept = in_rows(x)
+    x.copy_(previous * 3)
+    return kept
+
+
 @pytest.mark.parametrize("config", [None, TRN2], ids=["voyager", "trn2"])
 @pytest.mark.parametrize(
     "step",
@@ -78,6 +101,9 @@ def write_into_the_moved(previous, older, x):
         keep_a_copy_between_writes,
         join_then_move,
         write_into_the_moved,
+        keep_rows_of_a_clone,
+        keep_a_clone_of_the_updated_rows,
+        keep_a_clone_of_an_input,
     ],
 )
 def test_a_state_is_read_as_it_was_before_a_later_write(step, config, tmp_path):

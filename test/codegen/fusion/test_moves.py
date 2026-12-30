@@ -1,10 +1,12 @@
 """What loads and stores take over from the CPU, and where a move goes
 (``codegen/fusion/README.md``, sections 1, 5.2 and 6)."""
 
+import pytest
 import torch
 import torch.nn.functional as F
 from fusion_record import assert_pattern, host_copies
 from helpers import (
+    BF16,
     Layer,
     Linears,
     bf16,
@@ -22,30 +24,21 @@ BYTES = 2
 # What a load takes
 
 
-def test_a_load_takes_a_slice_with_a_step(tmp_path):
-    def f(x):
-        return F.relu(x[:, ::2]) * 2.0
-
-    inputs = (bf16(ROWS, WIDTH),)
-    run = compile_model(f, inputs, tmp_path, "BF16", priced=False)
-    assert_pattern(run, no_host_copy=True)
-
-
-def test_a_load_takes_a_chain_of_moves(tmp_path):
-    def f(x):
-        return F.relu(x.permute(2, 0, 1).reshape(64, -1))
-
-    inputs = (bf16(64, 32, 64),)
-    run = compile_model(f, inputs, tmp_path, "BF16", priced=False)
-    assert_pattern(run, no_host_copy=True)
-
-
-def test_a_load_takes_a_pad(tmp_path):
-    model = Layer(
-        linear(WIDTH + 64, WIDTH), lambda layer, x: layer(F.pad(x, (0, 64)))
-    )
-    inputs = (bf16(1, ROWS, WIDTH),)
-    run = compile_model(model, inputs, tmp_path, "BF16", priced=False)
+@pytest.mark.parametrize(
+    "f, shape",
+    [
+        (lambda layer, x: F.relu(x[:, ::2]) * 2.0, (ROWS, WIDTH)),
+        (
+            lambda layer, x: F.relu(x.permute(2, 0, 1).reshape(64, -1)),
+            (64, 32, 64),
+        ),
+        (lambda layer, x: layer(F.pad(x, (0, 64))), (1, ROWS, WIDTH)),
+    ],
+    ids=["slice_with_a_step", "permute_and_view", "pad"],
+)
+def test_a_load_takes_the_moves_ahead_of_its_kernel(f, shape, tmp_path):
+    model = Layer(linear(WIDTH + 64, WIDTH), f)
+    run = compile_model(model, (bf16(*shape),), tmp_path, "BF16", priced=False)
     assert_pattern(run, no_host_copy=True)
 
 
@@ -60,6 +53,68 @@ def test_a_load_pads_with_one_value(tmp_path):
     run = compile_model(model, inputs, tmp_path, "BF16", priced=False)
     refused = "legal passes", "a copy pads with one value"
     assert_pattern(run, merged=None, refused=refused)
+
+
+class CausalConv(torch.nn.Module):
+    """A conv over frames that keeps the last two of a chunk for the next one,
+    as the VAE of a video model does.
+
+    Args:
+        pads_apart: Whether an op of its own puts the zeros around each frame.
+        clones: Whether what is kept is a clone.
+    """
+
+    def __init__(self, pads_apart, clones):
+        super().__init__()
+        padding = 0 if pads_apart else (0, 1, 1)
+        self.conv = torch.nn.Conv3d(96, 96, 3, padding=padding).to(BF16)
+        self.pads_apart, self.clones = pads_apart, clones
+
+    def forward(self, *chunks):
+        kept, results = [], []
+        for chunk in map(F.silu, chunks):
+            frames = torch.cat([*kept, chunk], 2)
+            if self.pads_apart:
+                frames = F.pad(frames, (1, 1, 1, 1, 0, 0))
+            results.append(self.conv(frames))
+            last = chunk[:, :, -2:]
+            kept = [last.clone() if self.clones else last]
+        return tuple(results)
+
+
+@pytest.mark.parametrize(
+    "pads_apart, clones",
+    [(True, False), (False, True)],
+    ids=["pads_apart", "clones"],
+)
+def test_a_causal_conv_loads_its_frames_where_they_lie(
+    pads_apart, clones, tmp_path
+):
+    """A load brings the zeros around the frames, whatever op adds them, and
+    reads the frames that a clone keeps in the chunk itself."""
+    chunks = tuple(bf16(1, 96, 4, 24, 40) for _ in range(2))
+    model = CausalConv(pads_apart, clones)
+    run = compile_model(model, chunks, tmp_path, "BF16")
+    assert not host_copies(run)
+
+
+def test_all_loads_take_the_permute_of_an_input(tmp_path):
+    """Several kernels read an input through one permute. The CPU's copy is
+    only saved if all of their loads permute."""
+
+    class Readers(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first, self.second = linear(256, 256), linear(256, 256)
+
+        def forward(self, x, y):
+            x = x.transpose(1, 2)
+            first, second = self.first(x + y), self.second(F.relu(x))
+            return first, torch.softmax(x, -1), second
+
+    inputs = bf16(1, 256, 4096), bf16(1, 4096, 256)
+    run = compile_model(Readers(), inputs, tmp_path, "BF16")
+    assert not host_copies(run)
 
 
 def test_two_equal_ops_are_one(tmp_path):

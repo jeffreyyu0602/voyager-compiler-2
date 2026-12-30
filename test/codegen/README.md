@@ -49,14 +49,20 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_softmax_over_a_leading_dim_is_rewritten` | rule | the vector unit has a softmax over the last dim only |
 | `a_norm_of_single_ops_is_one_op` | rule | `x * (mean(x^2) + eps)^-0.5`, with a scale behind it or none, becomes an RMS norm, else the CPU takes the root |
 | `a_quantize_with_a_scale_for_each_element_stays_behind_a_view` | edge case | a block quantize goes ahead of a view only if every block stays whole |
+| `the_chunks_of_a_value_are_quantized_at_once` | critical kernel | chunks with a scale each are one quantize in the kernel that makes the value, with a scale for each row; an action model's ([transform](../../src/voyager_compiler/codegen/transform/README.md)) |
+| `the_chunks_of_a_value_are_block_scaled_at_once` | rule | the same with a scale for each block (transform) |
+| `the_pieces_of_a_cat_are_quantized_where_they_are_made` | rule | one quantize in the kernel of each piece, if the chunks lie in a cat (transform) |
+| `a_value_that_is_read_whole_keeps_the_quantizes_of_its_chunks` | edge case | its other reader wants no codes (transform) |
+| `the_chunks_get_the_codes_of_their_own_quantizes` | rule | the reciprocal of each scale is rounded as that of one number is, on both backends (transform) |
+| `the_scale_of_each_row_is_padded_with_the_rows` | edge case | a scale for each row follows the pad and the crop of its value (transform) |
+| `the_scale_of_each_row_is_turned_with_its_map` | edge case | and a permute, which fits otherwise too if the map is square (transform) |
 | `short_rows_are_padded_where_they_are_loaded` | rule | nothing is padded between two ops of a kernel |
 | `short_rows_are_turned` | rule | the vectors of short rows run along the batch |
 | `a_mask_hides_padded_keys` | edge case | a mask of one column has to hide the keys that padding adds |
 | `rows_that_a_mask_hides_whole_stay_finite` | edge case | the softmax starts from the lowest finite number; a mask with minus infinity is bounded where it is made, and by the CPU only if it is an input |
 | `an_attention_of_one_token_fills_the_matrix_vector_unit` | edge case | a flash attention of a decode sums over whole widths of the unit |
 | `a_dequantize_takes_whole_blocks` | edge case | the last of several blocks can have fewer codes than its scale is repeated for |
-| `a_row_that_is_padded_for_one_reader_stays_for_others` | edge case | a pad for one reader changes nothing for another |
-| `a_pad_of_a_part_that_is_padded_for_one_reader_stays_for_others` | edge case | a slice of another dim lies between the pad and the crop of its GEMM, which nobody may take from the others |
+| `a_row_that_is_padded_for_one_reader_stays_for_others` | edge case | a pad for one reader changes nothing for another, also if both read some rows of a GEMM whose features were padded |
 | `a_pad_does_not_part_a_gemm_from_its_dequantize` | rule | a pad goes behind the dequantize, as no store takes integer sums |
 | `a_pad_that_crops_shifts_its_rows` | edge case | one that adds as many rows as it crops keeps the shape, and is no view |
 | `a_pad_goes_through_a_view_only_along_its_own_dim` | edge case | a pad passes a view only along the dim that it grows |
@@ -117,6 +123,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_loop_over_rows_writes_each_alone` | rule | qwen3.5's: PyTorch's own rule for a write of one row selects over the whole tensor |
 | `a_mask_that_the_model_holds_is_multiplied` | rule | Voyager's fetch reads no mask, but numbers 0 and 1 |
 | `a_prompts_mask_and_rotary_are_constants` | rule | a prompt starts at 0; a call with other positions stops |
+| `a_causal_mask_that_the_model_holds_is_no_operand` | rule | the kernel skips the keys that it hides; not if it hides a padded key too (0.7) |
 | `a_constant_is_rounded_once` | rule | the places in a resized image or a grid are computed in float32 at compile time, also without casts to it (0.5) |
 | `the_patches_of_an_image_are_a_view` | critical kernel | a ViT's `unfold`s, which PyTorch gives as an `as_strided`; nothing is picked |
 | `windows_can_overlap` | edge case | picked by constant places; those side by side are a view, also with a rest |
@@ -152,7 +159,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 
 | Test | Kind | What it protects |
 |---|---|---|
-| `a_state_is_read_as_it_was_before_a_later_write` | rule | a copy, a conversion or a returned value keeps what the state held (2.12); compared with the module, as a graph pass can be at fault, on both backends |
+| `a_state_is_read_as_it_was_before_a_later_write` | rule | a copy, a clone, a conversion or a returned value keeps what the state, or the input, held (2.12); compared with the module, as a graph pass can be at fault, on both backends |
 | `what_is_written_over_a_value_is_stored_last` | rule | no two results of a kernel lie in one place, as the order of its stores is that of its passes and steps |
 
 ## What loads and stores take from the CPU, and where a move goes
@@ -161,10 +168,10 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 
 | Test | Kind | What it protects |
 |---|---|---|
-| `a_load_takes_a_slice_with_a_step` | edge case | a load slices (1.8) |
-| `a_load_takes_a_chain_of_moves` | rule | a permute and a view are one copy (1.8) |
-| `a_load_takes_a_pad` | rule | a load pads (1.8) |
+| `a_load_takes_the_moves_ahead_of_its_kernel` | rule | a slice with a step, a pad, and a permute and a view in one copy (1.8) |
 | `a_load_pads_with_one_value` | edge case | else it takes a shorter chain, and the CPU the rest (1.13) |
+| `all_loads_take_the_permute_of_an_input` | rule | the CPU's copy is only saved if every load permutes (1.8) |
+| `a_causal_conv_loads_its_frames_where_they_lie` | critical kernel | a video model's VAE: the loads bring the zeros around the frames (1.8), and read those that a clone keeps in the chunk itself (2.12) |
 | `two_equal_ops_are_one` | rule | two equal moves of a kernel are one (1.10) |
 | `a_cats_reader_merges_with_the_kernels_of_its_pieces` | rule | a cat goes to a kernel with all its pieces (1.11, 1.12) |
 | `a_transposed_result_that_the_program_returns_is_stored_once` | rule | a move that several want is stored once (1.8) |
@@ -217,6 +224,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_second_stage_reads_both_halves_of_a_linear` | edge case | which the first stage stores by turns, each at its own start; read in halves they are the same stack again (1.1, 2.7) |
 | `what_a_stacked_linear_gives_lies_in_no_cat` | edge case | the kernel stores the results as one, so what reads one of them finds it end to end (1.15) |
 | `a_second_stage_reads_the_stack_of_the_first` | rule | a decode stores no weight of its own (1.1) |
+| `loads_cut_a_weight_out_of_what_is_stored_joined` | rule | a stage that cannot stack two linears reads each in the stack of the first; nothing is stored twice or cut beside a kernel (1.1) |
 | `a_second_stage_reads_zeros_of_another_shape_from_a_stack` | edge case | sam3's: the shift of a norm and the biases of stacked linears are the same zeros (2.7) |
 | `a_weight_that_an_earlier_stage_stores_alone_is_not_stacked` | edge case | the other way round (2.7) |
 | `a_weight_that_two_stages_pad_otherwise_is_two_constants` | edge case | fusion knows a stored weight by its attribute (1.1) |
@@ -322,8 +330,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `one_value_is_spread_over_whole_vectors` | rule | rows of 96 with a value each are held padded (voyager 2) |
 | `a_group_norm_has_a_value_for_each_channel` | critical kernel | sdxl's, which rides with the conv behind it (voyager 2) |
 | `a_conv_is_stored_in_one_layout_for_its_group_norm` | critical kernel | sam3's, 288 x 288 pixels: the reductions keep the dims apart, so that each load takes the permute (voyager 2) |
-| `a_load_repeats_the_batch_of_a_gemm` | edge case | the array's fetches do not (voyager 1) |
-| `a_load_repeats_the_rows_of_an_image` | edge case | nor do those of a pool (voyager 2) |
+| `a_load_repeats_what_no_fetch_does` | edge case | the batch of a GEMM, and the rows of an image that a pool reads (voyager 1, 2) |
 | `a_load_takes_a_pad_with_the_convs_fill` | edge case | one copy does the model's pad and the conv's (voyager 1) |
 | `a_patch_conv_is_a_gemm` | rule | `--conv2d_im2col`; the reshape rides, and the positions are added behind the slice of the padded rows |
 | `a_pool_is_a_pass_of_its_conv` | rule | the mean of a map (voyager 2) |
@@ -343,6 +350,26 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 |---|---|---|
 | `the_keys_of_a_head_are_loaded_once` | critical kernel | they stay for all rows of a head, and the next head's wait for their slot (`attention.md`) |
 | `a_causal_block_of_keys_is_loaded_for_the_first_rows_that_see_it` | edge case | not with the head's first rows, and with its scales (`attention.md`) |
+| `a_causal_mask_is_loaded_only_where_it_hides_a_key` | rule | 32 of 80 steps, on a small scratchpad (`attention.md`) |
+
+## The attention of a training step, and its backward
+
+`codegen/voyager/test_attention_training.py`, on the rules of [flash attention](../../src/voyager_compiler/backend/voyager/planner/attention.md)
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `an_attention_and_its_backward_are_two_kernels` | critical kernel | none of their values has an element for each query and key, and the gradients are PyTorch's |
+| `the_backward_takes_the_mask_of_its_attention` | rule | also for queries that see no key: they get zeros and have no gradient |
+| `a_step_with_block_scales_multiplies_codes_in_both_kernels` | critical kernel | MXFP4: each operand is quantized along what its GEMM sums over |
+| `a_head_without_room_on_chip_is_summed_in_dram` | edge case | the gradients of key and value, a block of keys at a time |
+| `an_attention_without_a_backward_kernel_is_gemms` | edge case | both are, with a warning |
+
+`codegen/trainium/test_attention_training_kernels.py`, on [Trainium's](../../src/voyager_compiler/backend/trainium/planner/attention.md)
+
+| Test | Kind | What it protects |
+|---|---|---|
+| `an_attention_and_its_backward_are_two_kernels` | critical kernel | also with several blocks of keys, whose parts of the gradients add up on chip |
+| `a_pair_without_a_backward_kernel_is_gemms` | edge case | under a mask of the model, with a warning |
 
 ## What one copy of the DMA does, and what it costs
 
@@ -354,6 +381,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_stored_value_that_is_repeated_is_repeated_by_its_load` | rule | a store does not repeat (voyager 3) |
 | `a_repeat_stands_behind_the_op_it_repeats` | rule | both places are priced (voyager 3) |
 | `a_scale_of_one_element_is_loaded` | rule | a matrix op reads each scale from its tile, not where another kernel stored it (voyager, constant) |
+| `a_copy_of_four_loops_is_cut_into_commands` | rule | a command of the DMA has three; also a load ahead of its step is cut along its smallest loop (voyager 3) |
 | `a_padded_element_is_a_tile` | edge case | not a number of the instruction; and a repeated number repeats the row beside it (voyager 3) |
 | `a_pass_writes_no_cut_vector_into_a_cat` | edge case | half a vector is refused (voyager 3) |
 | `one_value_in_two_places_of_a_cat_is_written_to_both` | edge case | also if nothing else changes between the steps (voyager 3) |
@@ -384,7 +412,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_pass_whose_tiles_stay_the_same_runs_once` | rule | on the first step (voyager 5) |
 | `a_fold_that_the_loops_cut_keeps_a_slot_for_each_step` | rule | the last step folds them (voyager 5); two folds of one input share its loads (voyager 4) |
 | `the_last_step_of_a_fold_takes_whole_vectors` | rule | the accumulator folds no part of a vector, as 4 maxima or rows of 32 (voyager 2) |
-| `the_readers_of_two_parts_ride_in_the_matrix_op` | rule | each step's tile has features of one linear, so its pass does what is done to that one (voyager 2) |
+| `the_readers_of_two_parts_ride_in_the_matrix_op` | rule | each step's tile has features of one linear, so its pass does what is done to that one (voyager 5) |
 | `a_run_of_sums_is_no_rows_that_lie_apart` | edge case | two rows of 100 sums are one run of 200, not rows 112 apart (voyager 2) |
 | `a_fold_over_a_repeat_counts_its_copies` | edge case | each copy is a part of the sum (voyager 5) |
 | `what_reads_a_finished_sum_has_all_steps_of_it` | edge case | `y * (y @ w)` does not cut the reduction (voyager 5) |
@@ -420,6 +448,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 |---|---|---|
 | `one_or_two_tiles_in_flight` | rule | two for a step of one pass (voyager 6) |
 | `a_result_takes_the_place_of_a_tile_with_little_room` | edge case | one kernel instead of two (voyager 6) |
+| `small_buffers_fill_the_bank_that_two_slots_leave_open` | edge case | the test for too few banks counts them there; else a smaller tile, 3.6 % slower (voyager 6) |
 | `a_tile_that_a_later_step_reads_keeps_its_place` | edge case | no result is written over it (voyager 6) |
 | `a_tile_that_an_op_is_computed_from_again_keeps_its_place` | edge case | nor if a later pass computes its reader again (voyager 6) |
 | `a_merge_without_a_tile_that_fits_is_refused` | edge case | a whole row of 128 KiB (voyager 6) |

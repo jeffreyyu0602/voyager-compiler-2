@@ -5,7 +5,7 @@ import math
 
 import pytest
 import torch.nn.functional as F
-from helpers import bf16, compile_model
+from helpers import accelerator, bf16, compile_model
 
 HEAD = 64
 
@@ -78,3 +78,29 @@ def test_a_causal_block_of_keys_is_loaded_for_the_first_rows_that_see_it(
     masks = bf16_bytes(kernel["tile_sizes"]["mask"])
     first_maximum = bf16_bytes(kernel["tile_sizes"]["m"])
     assert round(kernel["dram_mb"] * 1e6) == moved + masks + first_maximum
+
+
+def test_a_causal_mask_is_loaded_only_where_it_hides_a_key(tmp_path):
+    """On a small scratchpad a tile has more rows than keys, and each step loads
+    its own block of keys and values. Beside them, a step loads the mask only if
+    some of its rows see not all of its keys."""
+    model, inputs = attention(2, 2, 512, True)
+    small = accelerator("BF16", scratchpad_size=256 * 1024)
+    run = compile_model(model, inputs, tmp_path, "BF16", small)
+    (kernel,) = run.kernels
+    tiles = kernel["tile_sizes"]
+    rows, keys = tiles["mask"][-2:]
+    assert rows > keys
+    steps = [
+        (row, key)
+        for row in range(0, 512, rows)
+        for key in range(0, row + rows, keys)
+    ]
+    hides = [row < key + keys - 1 for row, key in steps]
+    heads = inputs[0].shape[1]
+    assert heads * len(steps) == kernel["steps"]
+    blocks = len(steps) * (bf16_bytes(tiles["k"]) + bf16_bytes(tiles["v"]))
+    masks = hides.count(True) * bf16_bytes(tiles["mask"])
+    query_and_result = 2 * bf16_bytes(inputs[0].shape)
+    moved = query_and_result + heads * (blocks + masks)
+    assert round(kernel["dram_mb"] * 1e6) == moved + bf16_bytes(tiles["m"])

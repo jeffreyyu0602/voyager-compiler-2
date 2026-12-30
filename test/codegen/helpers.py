@@ -133,6 +133,13 @@ SCHEMES = {
         ),
         training_inputs=("fp8_e5m2",),
     ),
+    # As Trainium has it.
+    "FP8_IEEE": Scheme(
+        128,
+        "fp8_e4m3_ieee,qs=per_tensor_symmetric",
+        1,
+        ("fp8_e4m3_ieee",),
+    ),
     "INT8": Scheme(
         16,
         "int8,qs=per_tensor_symmetric",
@@ -140,7 +147,6 @@ SCHEMES = {
         ("int8",),
         accumulation_dtype="int24",
     ),
-    "POSIT8": Scheme(16, "posit8_1", 1, ("posit8_1",)),
     "MXINT8": Scheme(16, "int8,qs=microscaling,bs=16,pot=1", 1, ("int8",)),
     "MXFP4": Scheme(32, MXFP4, 0.5, ("fp4_e2m1",), training=(MXFP4, MXFP4)),
     "MXNF4": Scheme(

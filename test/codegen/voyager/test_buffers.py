@@ -42,6 +42,23 @@ def test_a_result_takes_the_place_of_a_tile_with_little_room(tmp_path):
     assert len(run.kernels) == 1
 
 
+def test_small_buffers_fill_the_bank_that_two_slots_leave_open(tmp_path):
+    """The operands of the GEMM and the tile that it hands to the norm take 6.5
+    of the 16 banks for each of their two slots, and the output tile takes the
+    last two.  The weight of the norm and its mean squares have room only in
+    the half bank that is left open."""
+    model = torch.nn.Sequential(
+        torch.nn.Linear(512, 1024, bias=False),
+        torch.nn.RMSNorm(1024, eps=1e-6),
+    )
+
+    compiled = compile_model(model, (bf16(512, 512),), tmp_path, "BF16")
+
+    (kernel,) = compiled.kernels
+    assert kernel["tile_sizes"]["out"] == [128, 1024]
+    assert sorted(kernel["slots"].values()) == [1, 1, 1, 2, 2, 2]
+
+
 def test_a_tile_that_a_later_step_reads_keeps_its_place(tmp_path):
     """The GEMM reads ``y`` again for each part of the features."""
 
