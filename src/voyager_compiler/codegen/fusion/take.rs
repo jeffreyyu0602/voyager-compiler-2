@@ -55,14 +55,17 @@ impl<'a, 'p> Taker<'a, 'p> {
     fn own_with(&self, kernel: KernelId, moves: &[OpId]) -> Group {
         [&self.groups.group(kernel)[..], moves].concat()
     }
-    /// Leaves each kernel the ops it computes and the moves between them. A move that one kernel
-    /// has to keep stays with all that have it: else that one would store it for the others.
+    /// Leaves each kernel the ops it computes, the moves between them, and its slices of what is
+    /// stored joined (1.1). A move that one kernel has to keep stays with all that have it: else
+    /// that one would store it for the others.
     fn give_all_back(&mut self) {
         let kernels = self.groups.kernels().into_iter();
         let between = kernels.flat_map(|kernel| {
             let own = self.groups.group(kernel).iter().copied();
+            let windows = own.clone().filter(|&op| self.groups.is_window(op));
             let computed: Vec<OpId> = own.filter(|&op| !self.groups.is_move(op)).collect();
-            self.groups.linked(&computed)
+            let between = self.groups.linked(&computed);
+            windows.chain(between).collect::<Vec<_>>()
         });
         let mut kept: BTreeSet<OpId> = between.collect();
         loop {

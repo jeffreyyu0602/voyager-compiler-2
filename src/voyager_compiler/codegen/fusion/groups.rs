@@ -632,6 +632,10 @@ impl<'a> Groups<'a> {
         readers.all(|op| self.holders(op) == [kernel] && !self.is_hosted(op))
     }
 
+    /// Whether a move cuts a value out of what is stored joined.
+    pub fn is_window(&self, op: OpId) -> bool {
+        self.region.windows.contains(&op)
+    }
     /// The moves that make a value of what is stored joined.
     fn windows_ahead(&self, value: ValueId) -> Vec<OpId> {
         let maker = self.maker(value).filter(|&op| self.is_move(op));
