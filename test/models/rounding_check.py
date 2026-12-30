@@ -11,11 +11,18 @@ CI):
     prefill output 0: 0.0021 in 64 bits
 
 A right program gives 0, or nearly so: then the difference is rounding.  Else
-the compiled program computes something else.  What the compiler rounds or
-leaves unrounded by a rule of its own is so on both sides:
+the compiled program computes something else.
 
-- a constant that it stores in 16 bits.  One that it stores wrongly still shows,
-  since the converted graph has the model's own, rounded once;
+What the compiler computed ahead of time, a constant, a table or the one scale
+of two, it rounded.  The compiled program runs on the same numbers in 64 bits,
+computed again by the ops that the compiler kept for them.  One that it stores
+wrongly does not show in the score then.  So each that is off by more than one
+rounding is printed, and ``--stored_constants`` leaves all as they are stored:
+that score says what they cost.
+
+What else the compiler rounds or leaves unrounded by a rule of its own is so on
+both sides:
+
 - the newest tokens of a cache, which are quantized once they fill a block, and
   what they are multiplied with;
 - the weight ``sqrt(n / N)`` of a norm whose row is padded, and the one scale
@@ -23,19 +30,32 @@ leaves unrounded by a rule of its own is so on both sides:
 
 More than 0 is left, though nothing is wrong, in these cases:
 
-- A flash attention with quantized probabilities (MXINT8) quantizes them by the
-  largest score so far, not by that of the whole row.
+- A flash attention on block-scaled codes quantizes ``exp(score - largest score
+  so far)`` and divides by the row's sum at the end; the converted graph
+  quantizes the finished probabilities.
+- An attention too small for the array does not quantize its probabilities.
 - If a conv or a GEMM is split over its input channels and its result is rounded
   to a quantized dtype (INT8's int24), each part is rounded.
 - An outlier quantize has room for so many outliers in each tile.
-- What comes of parameters alone, as a detector's first queries, is computed
-  ahead of time, in the model's dtypes.
-- What the model writes into zeros of its own is rounded there.
-- An attention too small for the array does not quantize its probabilities.
+- A quantize that stands for those of several cuts has its scales in 16 bits,
+  where each of them had a number in float32.
+
+What it cannot see:
+
+- a value that the program holds in too few bits, as all have 64 here;
+- an op that the chip computes in another way than PyTorch, which computes it on
+  both sides: a number that the instruction has in 16 bits, or a quotient by a
+  tensor, whose reciprocal the unit approximates;
+- a state in another format, but for what reads it;
+- what comes behind the loop nests: addresses, the emitted files, the toolchain.
+
+A constant behind a cast to an integer, such as a bucket of T5, can fall on the
+other side of a border in 64 bits.  It is printed as off, and is right.
 """
 
 import argparse
 import contextlib
+import copy
 import functools
 import json
 import math
@@ -45,20 +65,20 @@ from pathlib import Path
 from unittest import mock
 
 import torch
-from torch.fx.node import map_arg
 from torch.utils._pytree import tree_flatten, tree_map
 from torch.utils.weak import WeakTensorKeyDictionary
 
 from voyager_compiler import _native
-from voyager_compiler.codegen.ir.compiled import Compiled
+from voyager_compiler.codegen.ir.compiled import COMPILED, Compiled
 from voyager_compiler.codegen.ir.interpreter import only_rounds
 from voyager_compiler.codegen.node_info import op_name
-from voyager_compiler.codegen.transform import quant_folding
+from voyager_compiler.codegen.transform import quant_folding, rewrites
 from voyager_compiler.ops import layout
 from voyager_compiler.ops.quantized import _dequantize_mx
-from voyager_compiler.program import Program
+from voyager_compiler.program import GRADIENT, UPDATE, Program
 from voyager_compiler.shape_prop import (
     FULL_PRECISION_STATE,
+    fetch_attr,
     share_state,
 )
 
@@ -68,9 +88,10 @@ import compile_model
 
 _COMPILE = Program.compile
 _FOLD_REENCODE = quant_folding._fold_reencode
-_NARROW = (torch.bfloat16, torch.float16, torch.float32)
-# A size, and what is set to zero, are known whatever the tensor holds.
-_KNOWN = (torch.ops.aten.sym_size.int, torch.ops.aten.zero_.default)
+# float16 stays, as in the compiled program: only an op of the CPU takes it.
+_NARROW = (torch.bfloat16, torch.float32)
+# The stages whose compiled program has run.
+_RAN_COMPILED = set()
 # What the last stage left in each state: rounded, and in 64 bits.
 _LEFT = WeakTensorKeyDictionary()
 _CACHE_WRITES = (torch.ops.aten.index_copy_.default,)
@@ -82,7 +103,13 @@ _RELAYOUTS = ("view", "reshape", "unsqueeze", "expand", "transpose", "permute")
 _POSITION = 2
 # Where an attention takes its mask, behind query, key and value.
 _MASK = 3
-_ANGLE_OPS = (torch.ops.aten.sin.default, torch.ops.aten.cos.default)
+# The rows of tables and the scales that ``transform()`` made: as stored, and in
+# 64 bits.
+_MADE = []
+# The ``GraphModule.meta`` key of the constants that are held in 64 bits.
+_EXACT = "exact_constants"
+_ROWS_AT = rewrites._FreeInteger.rows_at
+_JOINED_SCALE = quant_folding._qparams_in_input_layout
 
 
 def _widened(value):
@@ -94,17 +121,94 @@ def _widened(value):
     return torch.float64 if is_narrow else value
 
 
-def _stored(constant):
-    """A float32 tensor in 16 bits, as the compiled program stores it; any
-    other constant as it is."""
-    is_tensor = isinstance(constant, torch.Tensor) and constant.dim()
-    if not is_tensor or constant.dtype != torch.float32:
-        return constant
-    rounded = constant.bfloat16()
-    largest = torch.finfo(torch.bfloat16).max
-    return torch.where(
-        constant.isfinite(), rounded.clamp(-largest, largest), rounded
-    )
+def _in_64_bits(constant, graph):
+    """What the compiler computed ahead of time for ``constant``, a
+    ``get_attr`` of ``graph``, in 64 bits: by the ops that it kept
+    (``meta["producer"]``), or as noted in ``_MADE``.  None for any other
+    buffer."""
+    stored = fetch_attr(graph, constant.target)
+    if producer := constant.meta.get("producer"):
+        return Wide(producer).run()
+    # A long table is made in pieces.
+    pieces = stored.split(rewrites.ROWS_AT_ONCE) if stored.dim() else [stored]
+    exact = [
+        next((exact for own, exact in _MADE if torch.equal(own, piece)), None)
+        for piece in pieces
+    ]
+    if any(own is None for own in exact):
+        return None
+    return torch.cat(exact) if stored.dim() else exact[0]
+
+
+def _rows_in_64_bits(free, node, values):
+    """``_FreeInteger.rows_at``, the rows of a table, noted in ``_MADE``."""
+    rows = _ROWS_AT(free, node, values)
+
+    def constant(own):
+        exact = _in_64_bits(own, free.model)
+        return _widened(free.constant(own) if exact is None else exact)
+
+    def run_op(target, args, kwargs):
+        args, kwargs = tree_map(_widened, (args, kwargs))
+        return tree_map(_widened, target(*args, **kwargs))
+
+    wide = copy.copy(free)
+    wide.constant = constant
+    with mock.patch.object(rewrites, "run_op", run_op):
+        _MADE.append((rows, _ROWS_AT(wide, node, values)))
+    return rows
+
+
+def _joined_scale_in_64_bits(*args):
+    """``_qparams_in_input_layout``, whose one scale stands for that of a
+    dequantize and of the quantize behind it, noted in ``_MADE``."""
+
+    def fetch_wide(*own):
+        return _widened(fetch_attr(*own))
+
+    joined = _JOINED_SCALE(*args)
+    with mock.patch.object(quant_folding, "fetch_attr", fetch_wide):
+        exact = _JOINED_SCALE(*args)
+    if joined is not None and exact is not None:
+        _MADE.append((joined[0]["scale"], exact[0]["scale"]))
+    return joined
+
+
+@torch.no_grad()
+def _unround_constants(graph):
+    """Has a compiled graph hold in 64 bits what the compiler computed ahead of
+    time and rounded.  Prints each such constant that is off by more than one
+    rounding, in steps of its dtype."""
+    for constant in graph.graph.find_nodes(op="get_attr"):
+        stored = fetch_attr(graph, constant.target)
+        if not isinstance(stored, torch.Tensor) or stored.dtype not in _NARROW:
+            continue
+        exact = _in_64_bits(constant, graph)
+        if exact is None:
+            continue
+        # The compiler stores what is too large as the largest number.
+        largest = torch.finfo(stored.dtype).max
+        rounded = exact.clamp(-largest, largest).to(stored.dtype).double()
+        off = (stored.double().clamp(-largest, largest) - rounded).abs()
+        size = exact.square().mean().sqrt().clamp(min=exact.abs())
+        steps = (off / size / torch.finfo(stored.dtype).eps).nan_to_num().max()
+        if steps > 1:
+            print(f"{constant.target} is off by {steps:.3g} steps")
+        stored.data = exact.contiguous()
+        graph.meta.setdefault(_EXACT, set()).add(constant.target)
+
+
+def _read_exact(graph):
+    """What ``Compiled.run`` calls behind each op (``seen``).  A constant whose
+    elements are all equal is a number in the program, which the compile read
+    when it was still rounded: it gets its value in 64 bits."""
+    exact = graph.meta.get(_EXACT, ())
+
+    def seen(_, op, arguments, results):
+        if op == "get_attr" and arguments["target"] in exact:
+            results[0].copy_(fetch_attr(graph, arguments["target"]))
+
+    return seen if exact else None
 
 
 def _cache_write(quantize):
@@ -168,27 +272,11 @@ _IN_64_BITS = {
 
 
 class Wide(torch.fx.Interpreter):
-    """Runs a graph, compiled or not, in 64 bits, but what ``transform()``
-    computes ahead of time, in the model's dtypes: what comes of constants, of
-    sizes and of a single integer, such as the position of a decode step.  What
-    it writes into a tensor of fewer bits is rounded.
+    """Runs a graph, compiled or not, in 64 bits.  What it writes into a tensor
+    of fewer bits is rounded."""
 
-    Args:
-        graph: The graph module.
-        state: The tensors that a program can write, which are no constants.
-        has_float32: Whether the compiled program computes in float32.  Else a
-            constant is stored in 16 bits, but for the angle of a sine.
-    """
-
-    def __init__(self, graph, state=(), has_float32=True):
+    def __init__(self, graph):
         super().__init__(graph)
-        self._state = {id(tensor) for tensor in state}
-        self._has_float32 = has_float32
-        self._constants, self._angles = set(), set()
-        for node in reversed(graph.graph.nodes):
-            leads_to_sines = node.users and self._angles.issuperset(node.users)
-            if node.target in _ANGLE_OPS or leads_to_sines:
-                self._angles.add(node)
         self._current = None
         # By node: the tokens that it writes, and what it quantizes.
         self._tokens, self._unquantized = {}, {}
@@ -209,44 +297,15 @@ class Wide(torch.fx.Interpreter):
                 self._blocks[write] = node.args[3]
 
     def run_node(self, node):
-        # Tokens are single integers in a decode, too: what a table holds for
-        # one is no constant.
-        if node.target in _KNOWN or (
-            node.op == "call_function"
-            and node.target is not torch.ops.aten.embedding.default
-            and self._constants.issuperset(node.all_input_nodes)
-        ):
-            self._constants.add(node)
         self._current = node
-        result = super().run_node(node)
-        if node.op in ("get_attr", "placeholder") and self._is_known(result):
-            self._constants.add(node)
-        return result
-
-    def _is_known(self, value):
-        """Whether ``value``, a buffer or an input, is a constant or a single
-        integer."""
-        if not isinstance(value, torch.Tensor):
-            return False
-        is_integer = value.numel() == 1 and not value.is_floating_point()
-        is_constant = self._current.op == "get_attr"
-        return is_integer or is_constant and id(value) not in self._state
-
-    def fetch_args_kwargs_from_env(self, node):
-        if self._has_float32 or node in self._constants | self._angles:
-            return super().fetch_args_kwargs_from_env(node)
-
-        def read(source):
-            value = self.env[source]
-            return _stored(value) if source in self._constants else value
-
-        return map_arg(node.args, read), map_arg(node.kwargs, read)
+        return super().run_node(node)
 
     def call_function(self, target, args, kwargs):
         if getattr(target, "__func__", None) is Compiled.run:
-            return target(*args, is_wide=True)
+            seen = _read_exact(target.__self__._model)
+            return target(*args, seen=seen, is_wide=True)
         is_op = isinstance(target, torch._ops.OpOverload)
-        if not is_op or self._current in self._constants:
+        if not is_op:
             return super().call_function(target, args, kwargs)
         given, named = tree_map(_widened, (args, kwargs))
         if target in _CACHE_WRITES:
@@ -344,7 +403,7 @@ class Wide(torch.fx.Interpreter):
     def call_module(self, target, args, kwargs):
         module = self.fetch_attr(target)
         if isinstance(module, torch.fx.GraphModule):
-            return Wide(module, (), self._has_float32).run(*args)
+            return Wide(module).run(*args)
         return super().call_module(target, args, kwargs)
 
 
@@ -368,17 +427,27 @@ def _widened_state(state):
             _LEFT[tensor] = (own.clone(), wide.clone())
 
 
-def _run_wide(program, name, *args, has_float32, **kwargs):
-    """``Program.run`` in 64 bits."""
+def _run_wide(program, name, *args, keeps_stored=False, **kwargs):
+    """``Program.run`` in 64 bits; with ``keeps_stored`` on the constants as the
+    compiled program stores them."""
     if not program.transformed:
         share_state(list(program.graphs.values()))
     graph, args = program.graph_to_run(name, args, kwargs)
     _exact_row_factors(graph)
+    if COMPILED in graph.meta:
+        # The nodes of a compiled graph are still those of ``transform()``.
+        if not keeps_stored:
+            _unround_constants(graph)
+        graph = graph.meta[COMPILED].as_module()
+        _RAN_COMPILED.add(name)
     values, _ = tree_flatten((args, kwargs))
+    if name in (GRADIENT, UPDATE):
+        # Copies, in which a training's stage leaves what the next one reads.
+        for tensor in values:
+            tensor.data = _widened(tensor.data)
     # Of all stages: one may only read what another one writes.
-    state = program.state().values()
-    with torch.no_grad(), _widened_state(state):
-        outputs = Wide(graph, state, has_float32).run(*values)
+    with torch.no_grad(), _widened_state(program.state().values()):
+        outputs = Wide(graph).run(*values)
         return tree_map(
             lambda v: v.clone() if isinstance(v, torch.Tensor) else v, outputs
         )
@@ -401,20 +470,31 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path, help="the folder of a CI run")
     parser.add_argument("label", help="an entry of it")
+    parser.add_argument(
+        "--stored_constants",
+        action="store_true",
+        help="Leave the constants rounded, as the compiled program stores "
+        "them: the scores then say what their rounding costs.",
+    )
     args = parser.parse_args()
     entries = json.loads((args.run / "results.json").read_text())
     flags = entries[args.label]["argv"][2:]
-    has_float32 = "--remove_fp32_casts" not in flags
-    run = functools.partialmethod(_run_wide, has_float32=has_float32)
+    run = functools.partialmethod(_run_wide, keeps_stored=args.stored_constants)
     with (
         tempfile.TemporaryDirectory() as folder,
         mock.patch.object(Program, "run", run),
+        mock.patch.object(rewrites._FreeInteger, "rows_at", _rows_in_64_bits),
         mock.patch.object(quant_folding, "_fold_reencode", _fold_unrounded),
+        mock.patch.object(
+            quant_folding, "_qparams_in_input_layout", _joined_scale_in_64_bits
+        ),
         mock.patch.object(Program, "compile", _compile_unchecked),
         mock.patch.object(compile_model, "check_kernels", lambda _: 0),
     ):
         flags[flags.index("--model_output_dir") + 1] = folder
         compiled, _ = compile_model.main(flags)
+    if missing := compiled.lowered.keys() - _RAN_COMPILED:
+        raise RuntimeError(f"no compiled program has run for {missing}")
     rows = compile_model.compare_results(
         compiled.reference, compiled.lowered, compiled.output_gradings
     )

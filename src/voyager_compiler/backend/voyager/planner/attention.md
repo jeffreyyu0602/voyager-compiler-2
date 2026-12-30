@@ -12,6 +12,10 @@ buffers (`backend/voyager/attention.rs`); the planner chooses the tile, the plan
 - **Grouped queries** count as more rows: 32 query heads on 8 key heads of 1,024 rows are 8 heads of 4,096.
 - **Dtypes.** Scores, running maximum and sum are kept in the accumulation dtype if that is a float; probabilities in
   the dtype their GEMM reads.
+- **Quantized probabilities** are `exp(score - running maximum)`, and the output is divided by the row's sum at the
+  end, which is known only behind the last block of keys. The op (`sdpa_mx`) quantizes the finished probabilities, so
+  the two round different numbers and differ in 64 bits, too. Neither is closer to the unquantized attention in all
+  schemes.
 - **The running maximum** of a row is the first block's own maximum. A later block writes its own beside that so far,
   into the other half of the same tile, and the accumulator folds the two columns: the larger of both, exactly, as the
   op has it. So a row keeps its maximum through a block that hides all its keys, whatever its scores, and takes that of

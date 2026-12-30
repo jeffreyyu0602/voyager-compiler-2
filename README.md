@@ -531,9 +531,10 @@ If step 3 finds a result beyond its limit, this tells rounding from a fault:
 python test/models/rounding_check.py <run> gpt-oss-20b/FP8/64x64
 ```
 
-It takes from half a minute (vit) to a few minutes (gpt-oss), a training step
-half an hour. Step 1 takes about ten minutes, or four with its files side by
-side, step 3 two hours on 128 cores, step 4 a few seconds.
+It runs the compiled program in 64 bits and takes from half a minute (vit) to
+seven minutes (a training step of llama) on 8 cores. Step 1 takes about ten
+minutes, or four with its files side by side, step 3 two hours on 128 cores,
+step 4 a few seconds.
 
 ## Regression testing and model tests
 

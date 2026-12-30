@@ -890,7 +890,9 @@ def sdpa_mx(
     value).  The softmax's probabilities are quantized along the keys with
     the query's parameters (``probs_qmap`` / ``probs_quant_max`` /
     ``probs_scale_qmap`` / ``probs_code``, the arguments ``quantize_mx``
-    takes) before the value matmul, as the attention kernel does on chip.
+    takes) before the value matmul.  The attention kernel on chip quantizes
+    them ahead of the division by their sum
+    (``backend/voyager/planner/attention.md``).
     ``dropout_p`` is ignored; ``is_causal`` masks every key past a query's
     own position, as aten does, and excludes an explicit mask.
 
