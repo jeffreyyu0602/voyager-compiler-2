@@ -139,7 +139,7 @@ def test_scale_and_mask_of_eager_scores_ride_their_matmul(tmp_path):
 
 def test_an_op_on_a_part_of_a_result_shares_its_kernel(tmp_path):
     """modernbert's one linear for queries, keys and values: the kernel stores
-    the whole, and multiplies the queries by a table."""
+    the whole, and multiplies the queries and the keys by a table."""
 
     class SplitProjection(torch.nn.Module):
         def __init__(self):
@@ -155,7 +155,7 @@ def test_an_op_on_a_part_of_a_result_shares_its_kernel(tmp_path):
             return q, k, v
 
     run = compiled(SplitProjection(), (bf16(1, 1024, 1024),), tmp_path)
-    assert run.ops == [["norm_1", "project", "mul"], ["mul_1"]]
+    assert run.ops == [["norm_1", "project", "mul", "mul_1"]]
     check_nki(run)
 
 

@@ -1,11 +1,10 @@
 //! Merges kernels one after another, the best of those that want the same kernel first
-//! (rules 2.3, 2.17 to 2.20). A solver would replace this file and nothing else.
+//! (rules 2.3, 2.17 and 2.18). A solver would replace this file and nothing else.
 use super::choose::Rule;
 use super::groups::{Groups, KernelId};
 use super::history::{computed, History};
-use super::merges::{candidates_of, neighbours, readers_of, whole, with_less, Candidate, Kernels};
+use super::merges::{candidates_of, neighbours, readers_of, whole, Candidate, Kernels};
 use super::price::{Change, Prices};
-use super::take::take;
 use super::{Check, Refusal};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,11 +39,8 @@ pub fn merge_all<'a>(mut groups: Groups<'a>, prices: &Prices) -> (Groups<'a>, Hi
             Some(mut change) => {
                 note(&mut history, &groups, &open, &change, prices);
                 change.groups.put_in_order();
-                // 2.20: also those around it are offered moves again.
-                let around = neighbours(&change.groups, &change.new);
-                let taken;
-                (groups, taken) = take(change.groups, &around, prices);
-                taken
+                groups = change.groups;
+                neighbours(&groups, &change.new)
             }
             None => {
                 let whole = whole(&groups, &first);
@@ -121,8 +117,7 @@ fn stands(groups: &Groups, kernels: &Kernels) -> Vec<(usize, usize)> {
     kernels.iter().map(|&kernel| groups.stand(kernel)).collect()
 }
 
-/// Each candidate as it is, or with moves given back to the CPU (2.13, 2.19) if its
-/// kernels apart are better than that; why not for one that no way does better than these.
+/// What each candidate makes, or why not if its kernels apart are better.
 fn try_all<'a>(
     groups: &Groups<'a>,
     candidates: &BTreeSet<Candidate>,
@@ -130,18 +125,16 @@ fn try_all<'a>(
 ) -> Vec<Result<Change<'a>, Refusal>> {
     let whole: Vec<Change> = candidates.iter().map(|one| whole(groups, one)).collect();
     prices.prepare(&whole);
-    let wins = |mut ways: Vec<Change<'a>>| {
-        ways.push(Change::none(groups));
-        let best = prices.best(&ways, &BTreeSet::new())?;
-        (best + 1 < ways.len()).then(|| ways.swap_remove(best))
-    };
-    let each = candidates.iter().zip(whole);
-    each.map(|(candidate, whole)| {
-        let less = || with_less(groups, candidate, &whole);
-        let best = wins(vec![whole.clone()]).or_else(|| wins(less()));
-        best.ok_or_else(|| prices.why_not(groups, &whole))
-    })
-    .collect()
+    let each = whole.into_iter().map(|whole| {
+        let ways = [whole, Change::none(groups)];
+        let best = prices.best(&ways);
+        let [whole, _] = ways;
+        match best {
+            Some(0) => Ok(whole),
+            _ => Err(prices.why_not(groups, &whole)),
+        }
+    });
+    each.collect()
 }
 
 /// The best way to do one of the candidates that want the same kernels as `first`, over
@@ -161,14 +154,10 @@ fn contest<'a>(
         });
         let mut rivals: Vec<&Candidate> = rivals.collect();
         rivals.sort_by_key(|one| (one.copied.is_some(), stands(groups, &one.kernels)));
-        let ways = rivals.into_iter().flat_map(|candidate| {
-            let whole = whole(groups, candidate);
-            let less = with_less(groups, candidate, &whole);
-            [vec![whole], less].concat()
-        });
-        let mut rivals: Vec<Change> = ways.collect();
+        let rivals = rivals.into_iter();
+        let mut rivals: Vec<Change> = rivals.map(|one| whole(groups, one)).collect();
         rivals.push(Change::none(groups));
-        let best = prices.best(&rivals, &BTreeSet::new())?;
+        let best = prices.best(&rivals)?;
         if best + 1 == rivals.len() {
             return None;
         }

@@ -55,7 +55,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `rows_that_a_mask_hides_whole_stay_finite` | edge case | the softmax starts from the lowest finite number; a mask with minus infinity is bounded where it is made, and by the CPU only if it is an input |
 | `an_attention_of_one_token_fills_the_matrix_vector_unit` | edge case | a flash attention of a decode sums over whole widths of the unit |
 | `a_dequantize_takes_whole_blocks` | edge case | the last of several blocks can have fewer codes than its scale is repeated for |
-| `a_row_that_is_padded_for_one_reader_stays_for_others` | edge case | a pad for one reader changes nothing for another; a merge that loses is tried again with the moves given back (2.19) |
+| `a_row_that_is_padded_for_one_reader_stays_for_others` | edge case | a pad for one reader changes nothing for another |
 | `a_pad_of_a_part_that_is_padded_for_one_reader_stays_for_others` | edge case | a slice of another dim lies between the pad and the crop of its GEMM, which nobody may take from the others |
 | `a_pad_does_not_part_a_gemm_from_its_dequantize` | rule | a pad goes behind the dequantize, as no store takes integer sums |
 | `a_pad_that_crops_shifts_its_rows` | edge case | one that adds as many rows as it crops keeps the shape, and is no view |
@@ -162,13 +162,13 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_load_takes_a_slice_with_a_step` | edge case | a load slices (1.8) |
 | `a_load_takes_a_chain_of_moves` | rule | a permute and a view are one copy (1.8) |
 | `a_load_takes_a_pad` | rule | a load pads (1.8) |
-| `a_load_pads_with_one_value` | edge case | else it takes a shorter chain, and the CPU the rest (1.9) |
+| `a_load_pads_with_one_value` | edge case | else it takes a shorter chain, and the CPU the rest (1.13) |
 | `two_equal_ops_are_one` | rule | two equal moves of a kernel are one (1.10) |
 | `a_cats_reader_merges_with_the_kernels_of_its_pieces` | rule | a cat goes to a kernel with all its pieces (1.11, 1.12) |
-| `a_transposed_result_that_the_program_returns_is_stored_once` | rule | a move that several want is stored once (1.14) |
-| `of_a_result_only_the_slices_that_are_read_are_stored` | rule | the rest is not stored (1.15) |
+| `a_transposed_result_that_the_program_returns_is_stored_once` | rule | a move that several want is stored once (1.8) |
+| `of_a_result_only_the_slices_that_are_read_are_stored` | rule | the rest is not stored (1.8) |
 | `a_part_of_a_result_that_is_stored_whole_is_not_stored_again` | edge case | a slice of what is stored is read there (1.15) |
-| `a_computed_half_of_a_stack_is_stored_into_it` | rule | a kernel stores into the cat that the CPU makes, at the price of the short pieces (5.2); a merge that loses is tried again with the moves given back (2.19) |
+| `a_computed_half_of_a_stack_is_stored_into_it` | rule | a kernel stores into the cat that the CPU makes, at the price of the short pieces (5.2) |
 | `a_permute_passes_pointwise_ops` | rule | a permute goes to the inputs (6.1) |
 | `a_permute_passes_a_block_quantize` | rule | with its axis renamed (6.1) |
 | `a_pad_passes_no_op_that_changes_the_fill` | rule | zeros stay zeros (6.3) |
@@ -264,7 +264,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `linear_in_rounds_with_quantizes` | critical kernel | a cut reduction, quantized on the last round |
 | `o_proj_of_one_token` | critical kernel | the matrix-vector unit, in rounds |
 | `dot_product_in_rounds` | critical kernel | one token in bf16 on the vector unit |
-| `qkv_stacked_into_heads` | critical kernel | three linears are one GEMM (2.4), and the stores make the heads (1.13) |
+| `qkv_stacked_into_heads` | critical kernel | three linears are one GEMM (2.4), and the stores make the heads (1.8) |
 | `gate_and_up_by_turns` | critical kernel | the two weights take turns in blocks of a vector (2.5) |
 | `eager_attention_scores` | critical kernel | scale and mask ride, the softmax has a pass |
 | `scores_of_one_token` | critical kernel | the matrix-vector unit, with scale and mask |
@@ -433,7 +433,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 |---|---|---|
 | `ops_ride_a_matmul` | critical kernel | a residual add and a gate's `silu`, as the sums leave PSUM (trainium 3) |
 | `scale_and_mask_of_eager_scores_ride_their_matmul` | critical kernel | ScalarE takes the scores out of PSUM, and VectorE has the softmax, along whole rows (trainium 3, 4) |
-| `an_op_on_a_part_of_a_result_shares_its_kernel` | critical kernel | modernbert's queries, of one linear with keys and values (trainium 3) |
+| `an_op_on_a_part_of_a_result_shares_its_kernel` | critical kernel | modernbert's queries and keys, of one linear with the values, both in its kernel (trainium 3) |
 | `an_op_on_some_rows_of_a_gemm_ends_the_ride` | edge case | a classifier on the first token (trainium 3) |
 | `a_cast_of_a_stored_result_copies_its_tile` | edge case | the numbers of a mask are a copy of the tile of its bools (trainium 3) |
 | `a_result_that_rides_goes_to_several_tiles` | rule | whole, in part, as a sum, a mask and in another dtype: each tile gets a copy (trainium 3) |

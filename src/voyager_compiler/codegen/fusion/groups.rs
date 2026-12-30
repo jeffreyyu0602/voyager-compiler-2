@@ -244,12 +244,13 @@ impl<'a> Groups<'a> {
     pub fn shared_group(&self, kernel: KernelId) -> Arc<Group> {
         self.groups[kernel].clone().expect("it is not gone")
     }
-    /// A kernel stands where its last op does; of two at one place the one that
-    /// starts earlier is the first.
+    /// A kernel stands where the last op does that it computes, not where its store moves
+    /// something; of two at one place the one that starts earlier is the first.
     pub fn stand(&self, kernel: KernelId) -> (usize, usize) {
         let group = self.group(kernel);
+        let last = group.iter().rfind(|&&op| !self.is_move(op));
         let place = |op: Option<&OpId>| op.map_or(0, |&op| self.place(op));
-        (place(group.last()), place(group.first()))
+        (place(last.or(group.last())), place(group.first()))
     }
 
     /// The ops of the region, first to last.
@@ -631,27 +632,6 @@ impl<'a> Groups<'a> {
         readers.all(|op| self.holders(op) == [kernel] && !self.is_hosted(op))
     }
 
-    /// The moves of a kernel, chain by chain: those its loads do ahead of an op, and
-    /// those its store does.
-    pub fn chains(&self, kernel: KernelId) -> Vec<Vec<OpId>> {
-        let mut chains = vec![];
-        for &op in self.group(kernel) {
-            let loads = self.is_loaded(kernel, op);
-            let operands = self.program[op].all_input_values().into_iter();
-            if !loads {
-                chains.extend(operands.map(|value| self.chain_in(kernel, value, true)));
-            }
-            let results = self.program[op].results.iter();
-            let mut readers = results.flat_map(|&value| self.readers(value));
-            if self.is_move(op) && !loads && !readers.any(|&reader| self.holds(kernel, reader)) {
-                let ahead = self.chain_in(kernel, self.program[op].all_input_values()[0], false);
-                chains.push([&[op], &ahead[..]].concat());
-            }
-        }
-        let is_window = |op: &OpId| self.region.windows.contains(op);
-        chains.retain(|chain| !chain.is_empty() && !chain.iter().any(is_window));
-        chains
-    }
     /// The moves that make a value of what is stored joined.
     fn windows_ahead(&self, value: ValueId) -> Vec<OpId> {
         let maker = self.maker(value).filter(|&op| self.is_move(op));
@@ -667,19 +647,6 @@ impl<'a> Groups<'a> {
             false => vec![],
         }
     }
-    /// The moves inside a kernel that make a value, all done by its loads or none.
-    fn chain_in(&self, kernel: KernelId, value: ValueId, loaded: bool) -> Vec<OpId> {
-        let maker = self.maker(value).filter(|&op| {
-            self.holds(kernel, op) && self.is_move(op) && self.is_loaded(kernel, op) == loaded
-        });
-        let Some(op) = maker else {
-            return vec![];
-        };
-        let operands = self.program[op].all_input_values().into_iter();
-        let ahead = operands.flat_map(|value| self.chain_in(kernel, value, loaded));
-        [op].into_iter().chain(ahead).collect()
-    }
-
     /// Whether anyone reads a value from DRAM.
     fn is_stored(&self, value: ValueId) -> bool {
         let maker = self.maker(value);
@@ -736,18 +703,6 @@ impl<'a> Groups<'a> {
             }
         }
         moves
-    }
-
-    /// Whether only kernels of `waiting` read what a move of the CPU gives.
-    pub fn waits(&self, op: OpId, waiting: &BTreeSet<KernelId>) -> bool {
-        let readers = self.readers(self.program[op].results[0]).iter();
-        readers.copied().all(|reader| match self.is_hosted(reader) {
-            true => self.is_move(reader) && self.waits(reader, waiting),
-            false => self
-                .holders(reader)
-                .iter()
-                .all(|kernel| waiting.contains(kernel)),
-        })
     }
 
     /// Whether an op on the CPU reads a value, also moved, or the program returns it.

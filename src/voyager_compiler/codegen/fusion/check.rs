@@ -10,8 +10,8 @@ use crate::codegen::ir::ops;
 /// * No value may leave it and come back through another kernel, op or move
 ///   (2.12). Outside, a kernel is one step: its results wait for all it reads. A
 ///   cycle through several new kernels is found from one of them at least.
-/// * No read of it crosses a write to its buffer: a kernel stands where its last
-///   op stood (3.1).
+/// * No read of it crosses a write to its buffer: none stands ahead of its last op, a
+///   move of the store included.
 /// * Ops that have to share a kernel are in it together (1.6).
 /// * A flash attention is a kernel alone, but for the moves (1.5).
 /// * It does not hold the ops of a kernel that could not be written, or their like (3.7).

@@ -1,7 +1,7 @@
 //! Writes the kernels into the program (section 3).
 //!
 //! The program is written anew, region by region, and each step stands behind what it
-//! waits for: a kernel where its last op stood, its readers behind it (3.1). A kernel is
+//! waits for: a kernel where its last computed op stood, its readers behind it (3.1). A kernel is
 //! the module it was planned in, put in the place of its ops. What stands beside the
 //! kernel there, views and slices of what it stores, stands beside it here (3.2), and
 //! weights that are joined ahead of it become a parameter (3.6).

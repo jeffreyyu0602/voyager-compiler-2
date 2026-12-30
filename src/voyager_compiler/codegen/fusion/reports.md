@@ -41,11 +41,11 @@ and `fallback`, a list of `anchor` and `reason`.
 - **A tiling** is `matrix` as above; `grid` with `tile_sizes` and `grid`; or `attention`, with no more keys. `search` is
   only read: the kernel's own search tiles it.
 
-**9.4. Replay** (`--replay_decisions`) comes right behind the kernels that must share (1.6), before any take. Each
+**9.4. Replay** (`--replay_decisions`) comes right behind the kernels that must share (1.6), ahead of all moves. Each
 recorded kernel is built from its members, through the checks but without a price, with exactly the moves on record, and
 planned at its tiling: the tile is taken, the steps follow from the kernel's own size; a tile that does not divide a
-loop is a fallback. It then takes part in no take, merge or copy. The slices that split a stack are no members: they are
-offered as in 2.20. **A kernel counts as replayed only if it holds exactly the recorded ops, moves, stack and tiling;**
+loop is a fallback. It then takes part in no move, merge or copy. The slices that split a stack are no members: they are
+decided as in 1.8. **A kernel counts as replayed only if it holds exactly the recorded ops, moves, stack and tiling;**
 views are not compared. Any other, and every flash attention, is left to the normal phases and listed as a fallback with
 the reason.
 

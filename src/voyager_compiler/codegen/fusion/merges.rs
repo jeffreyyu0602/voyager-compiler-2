@@ -39,65 +39,6 @@ pub fn whole<'a>(groups: &Groups<'a>, candidate: &Candidate) -> Change<'a> {
     Change::new(groups, &kernels, candidate.groups(groups))
 }
 
-/// The ways to merge without some moves of `whole`: without those that two of the
-/// kernels read, without one of the chains, and without any.
-pub fn with_less<'a>(
-    groups: &Groups<'a>,
-    candidate: &Candidate,
-    whole: &Change,
-) -> Vec<Change<'a>> {
-    if candidate.copied.is_some() {
-        return vec![];
-    }
-    let kernel = whole.new[0];
-    let group = whole.groups.group(kernel);
-    let mut chains = alike_as_one(groups, whole.groups.chains(kernel));
-    let all = chains.concat();
-    chains.push(shared_moves(groups, &candidate.kernels));
-    chains.push(all);
-    let mut less: Vec<Group> = vec![];
-    for chain in chains {
-        let left = group.iter().copied().filter(|op| !chain.contains(op));
-        let left: Group = left.collect();
-        if left.len() < group.len() && !less.contains(&left) {
-            less.push(left);
-        }
-    }
-    let change = |group| Change::new(groups, &whole.gone, vec![group]);
-    less.into_iter().map(change).collect()
-}
-
-/// Joins the chains that read parts of one value alike, as the slices of a value that is
-/// read chunk by chunk.
-fn alike_as_one(groups: &Groups, chains: Vec<Vec<OpId>>) -> Vec<Vec<OpId>> {
-    let program = groups.program;
-    let look = |chain: &[OpId]| {
-        let moves = chain.iter().map(|&op| {
-            let shape = program.shape(program[op].results[0]).to_vec();
-            let moved = match groups.move_of(op).cloned() {
-                Some(Move::Slice { dim, step, .. }) => Some(Move::Slice {
-                    dim,
-                    step,
-                    start: 0,
-                }),
-                moved => moved,
-            };
-            (moved, shape)
-        });
-        let read = chain.last().map(|&op| program[op].all_input_values());
-        (read, moves.collect::<Vec<_>>())
-    };
-    let mut joined: Vec<(_, Vec<OpId>)> = vec![];
-    for chain in chains {
-        let own = look(&chain);
-        match joined.iter_mut().find(|(other, _)| *other == own) {
-            Some((_, ops)) => ops.extend(chain),
-            None => joined.push((own, chain)),
-        }
-    }
-    joined.into_iter().map(|(_, ops)| ops).collect()
-}
-
 /// What a kernel takes part in: its merges, and the copies of a pointwise kernel into all
 /// that read it.
 pub fn candidates_of(groups: &Groups, kernel: KernelId) -> BTreeSet<Candidate> {
@@ -180,7 +121,7 @@ fn merges_of(groups: &Groups, kernel: KernelId) -> BTreeSet<Kernels> {
 
 /// Some kernels, those that compute what they read, and those that read what they
 /// compute.
-pub fn neighbours(groups: &Groups, kernels: &[KernelId]) -> Vec<KernelId> {
+pub fn neighbours(groups: &Groups, kernels: &[KernelId]) -> BTreeSet<KernelId> {
     let mut near: BTreeSet<KernelId> = kernels.iter().copied().collect();
     for &kernel in kernels {
         for value in groups.reads(kernel) {
@@ -190,28 +131,13 @@ pub fn neighbours(groups: &Groups, kernels: &[KernelId]) -> Vec<KernelId> {
             near.extend(readers_of(groups, value));
         }
     }
-    near.into_iter().collect()
+    near
 }
 
-/// The ops of one kernel instead of some: also the moves between them, and those that
-/// two of them read (2.13).
+/// The ops of one kernel instead of some: also the moves between them (2.2).
 fn joined(groups: &Groups, kernels: &Kernels) -> Group {
     let ops = kernels.iter().flat_map(|&kernel| groups.group(kernel));
-    let mut group = groups.linked(&ops.copied().collect::<Vec<_>>());
-    group.extend(shared_moves(groups, kernels));
-    group
-}
-
-/// The moves of the CPU that several of the kernels read.
-pub fn shared_moves(groups: &Groups, kernels: &Kernels) -> Vec<OpId> {
-    let mut read = BTreeSet::new();
-    let mut shared = vec![];
-    for &kernel in kernels {
-        let moves = groups.reads(kernel).into_iter();
-        let moves: BTreeSet<OpId> = moves.flat_map(|value| groups.moves_ahead(value)).collect();
-        shared.extend(moves.iter().copied().filter(|&op| !read.insert(op)));
-    }
-    shared
+    groups.linked(&ops.copied().collect::<Vec<_>>())
 }
 
 /// The values that link a kernel with others: those it stores, those it loads, also

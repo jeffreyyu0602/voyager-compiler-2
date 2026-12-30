@@ -3,7 +3,7 @@
 //! * `groups`: which ops each kernel holds, and what follows from it.
 //! * `check`: whether some ops may be one kernel; `writes`: what may not cross a write.
 //! * `price`: what it costs, kept by its text; `choose`: which of several options wins.
-//! * `take`: the moves that loads and stores do.
+//! * `take`: who does each move, a load, a store or the CPU, ahead of the merges and after them.
 //! * `merges`: which kernels may become one; `greedy`: in which order they do.
 //! * `exact` instead of `greedy`: `ways` lists all kernels there could be, `cover` takes the
 //!   best of them together.
@@ -35,6 +35,7 @@ use replay::replay;
 use report::{decisions, kernel_entries, members, Decision};
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
+use take::Stage;
 
 mod check;
 pub mod choose;
@@ -158,8 +159,8 @@ pub fn fuse(
                     let (groups, own) = replay(single, decisions, &members, &prices);
                     (single, replayed) = (groups, Some(own));
                 }
-                let taken = taken(single, &prices);
-                let (groups, mut history) = merged(taken, &prices, options.exact);
+                let placed = take::decide(single, &prices, Stage::AheadOfMerges);
+                let (groups, mut history) = merged(placed, &prices, options.exact);
                 let groups = planned(groups, &prices, &mut history.warnings, &mut named);
                 history.note_moves(&groups, &prices);
                 warnings.append(&mut history.warnings);
@@ -209,7 +210,10 @@ fn told(one: &Unwritable) -> String {
 fn merged<'a>(groups: Groups<'a>, prices: &Prices, exact: bool) -> (Groups<'a>, History) {
     match prices.rule {
         Rule::Price if exact => exact::choose(groups, prices),
-        _ => merge_all(groups, prices),
+        _ => {
+            let (groups, history) = merge_all(groups, prices);
+            (take::decide(groups, prices, Stage::AfterMerges), history)
+        }
     }
 }
 
@@ -294,13 +298,6 @@ pub fn plan_alone(program: &Module, op: OpId, prices: &Prices) -> Result<Planned
     let (trial, _) = extract::extract(&groups, kernel, prices.dtypes, prices.backend)?;
     let made = prices.make(&trial, &prices.options(&groups, kernel))?;
     Ok(made.planned)
-}
-
-/// Kernels with the moves around them.
-fn taken<'a>(mut groups: Groups<'a>, prices: &Prices) -> Groups<'a> {
-    groups.put_in_order();
-    let kernels = groups.kernels();
-    take::take(groups, &kernels, prices).0
 }
 
 /// Why some ops are no kernel.

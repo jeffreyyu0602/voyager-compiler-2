@@ -6,6 +6,7 @@ use super::groups::{Group, Groups, KernelId};
 use super::history::{computed, History};
 use super::merges::{candidates_of, whole, Candidate};
 use super::price::{Change, Prices};
+use super::take::{decide, Stage};
 use super::ways::{Way, Ways};
 use crate::codegen::plan::Cost;
 use std::collections::{BTreeSet, HashSet};
@@ -26,10 +27,11 @@ const MOST_WAYS: usize = 200_000;
 /// than those that `greedy` makes, from which the search starts. If the solver's budget is used
 /// up, they are the best so far.
 ///
-/// * `first`: the kernels after `take`.
+/// * `first`: the kernels ahead of the merges, with their moves.
 pub fn choose<'a>(first: Groups<'a>, prices: &Prices) -> (Groups<'a>, History) {
     let before = prices.planned_ops();
-    let (mut groups, _) = merge_all(first.clone(), prices);
+    let (groups, _) = merge_all(first.clone(), prices);
+    let mut groups = decide(groups, prices, Stage::AfterMerges);
     let start = prices.planned_ops();
     let work = LEAST_PLANNED.max(MOST_PLANNED * (start - before));
     let weights = [prices.bytes_a_cycle, 1.];
@@ -145,7 +147,7 @@ fn tell(first: &Groups, groups: &Groups, prices: &Prices) -> History {
     for candidate in candidates.collect::<BTreeSet<Candidate>>() {
         let ways = [whole(groups, &candidate), Change::none(groups)];
         let mut why = prices.why_not(groups, &ways[0]);
-        if prices.best(&ways, &BTreeSet::new()) == Some(0) {
+        if prices.best(&ways) == Some(0) {
             why.detail += "; but not together with the other kernels that were chosen";
         }
         history.refuse(groups, &candidate, why);

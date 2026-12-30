@@ -385,11 +385,8 @@ impl<'a> Prices<'a> {
 
     /// The best of some changes of the same groups, by its place. None if none of them can
     /// run. The last one leaves the groups as they are.
-    ///
-    /// * `waiting`: kernels that may still take a move of the CPU, so that a copy which
-    ///   only they read costs nothing (5.2).
-    pub fn best(&self, changes: &[Change], waiting: &BTreeSet<KernelId>) -> Option<usize> {
-        let costs = self.costs(changes, waiting);
+    pub fn best(&self, changes: &[Change]) -> Option<usize> {
+        let costs = self.costs(changes);
         match self.rule {
             Rule::Price => choose(&costs, self.bytes_a_cycle),
             Rule::First => {
@@ -411,7 +408,7 @@ impl<'a> Prices<'a> {
             return why;
         }
         let two = [Change::none(groups), change.clone()];
-        let costs = self.costs(&two, &BTreeSet::new());
+        let costs = self.costs(&two);
         let (Some(apart), Some(one)) = (costs[0], costs[1]) else {
             return Refusal::new(Check::Cost, "its kernels have no plan apart");
         };
@@ -479,14 +476,14 @@ impl<'a> Prices<'a> {
     /// The DRAM traffic that a change saves. Both sides can run.
     pub fn saved_dram(&self, groups: &Groups, change: &Change) -> i64 {
         let two = [Change::none(groups), change.clone()];
-        let costs = self.costs(&two, &BTreeSet::new());
+        let costs = self.costs(&two);
         let dram = |cost: Option<Cost>| cost.map_or(0, |cost| cost.dram_bytes);
         dram(costs[0]) - dram(costs[1])
     }
 
     /// What each change costs in the kernels and copies in which they differ; None for
     /// one that cannot run.
-    fn costs(&self, changes: &[Change], waiting: &BTreeSet<KernelId>) -> Vec<Option<Cost>> {
+    pub fn costs(&self, changes: &[Change]) -> Vec<Option<Cost>> {
         let touched = Self::touched(changes);
         let kernels = |change: &Change| {
             let left = touched.iter().copied();
@@ -494,7 +491,7 @@ impl<'a> Prices<'a> {
             change.new.iter().copied().chain(left).collect()
         };
         let kernels: Vec<Vec<KernelId>> = changes.iter().map(kernels).collect();
-        let copies = self.copies(changes, &kernels, waiting);
+        let copies = self.copies(changes, &kernels);
         let asked = changes.iter().zip(&kernels);
         let asked = asked
             .flat_map(|(change, kernels)| kernels.iter().map(|&kernel| (&change.groups, kernel)));
@@ -513,12 +510,7 @@ impl<'a> Prices<'a> {
     /// By change, the moves that the CPU then does, but not those it does in all.
     ///
     /// * `kernels`: by change, those that are compared.
-    fn copies(
-        &self,
-        changes: &[Change],
-        kernels: &[Vec<KernelId>],
-        waiting: &BTreeSet<KernelId>,
-    ) -> Vec<BTreeSet<OpId>> {
+    fn copies(&self, changes: &[Change], kernels: &[Vec<KernelId>]) -> Vec<BTreeSet<OpId>> {
         let moves: BTreeSet<OpId> = changes
             .iter()
             .zip(kernels)
@@ -534,9 +526,7 @@ impl<'a> Prices<'a> {
             .iter()
             .map(|change| {
                 let copied = moves.iter().copied();
-                copied
-                    .filter(|&op| change.groups.is_hosted(op) && !change.groups.waits(op, waiting))
-                    .collect()
+                copied.filter(|&op| change.groups.is_hosted(op)).collect()
             })
             .collect();
         let anyway = copied

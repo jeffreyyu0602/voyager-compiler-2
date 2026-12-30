@@ -123,12 +123,26 @@ impl Access {
                 let inner: i64 = inner.iter().map(|run| run.count).product();
                 let (first, count) = (start / inner, shape[dim] / inner);
                 let is_even = inner == 1 || (start % inner, shape[dim] % inner, step) == (0, 0, 1);
-                if outer.pad.is_some() || !is_even {
+                let is_cut = outer.pad.is_none() || inner == 1 && step == 1;
+                if !is_even || !is_cut {
                     return Err(Refusal::unbuilt(
-                        "a slice of a padded dim, or across joined ones, is not built",
+                        "a slice of a padded dim with a step, or across joined ones, is not built",
                     ));
                 }
-                self.offset += first * outer.stride;
+                let (ahead, own) = outer.pad.unwrap_or((0, outer.count));
+                // Of a padded dim, what is left of the elements ahead and of the source's own.
+                let (left, skipped) = ((ahead - first).max(0), (first - ahead).max(0));
+                let own = match outer.pad {
+                    Some(_) => (own - skipped).min(count - left),
+                    None => count,
+                };
+                if own <= 0 {
+                    return Err(Refusal::unbuilt(
+                        "a slice of nothing but a pad is not built",
+                    ));
+                }
+                self.offset += skipped * outer.stride;
+                outer.pad = Some((left, own)).filter(|_| (left, own) != (0, count));
                 outer.count = count;
                 outer.stride *= step;
                 outer.factor = factors.add(count);

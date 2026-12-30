@@ -1,7 +1,7 @@
 //! The kernels that a program could have, each with its price: those it starts with, and what
 //! these grow into, step by step. Which of them it gets is `cover`'s to say.
 use super::groups::{Group, Groups, KernelId};
-use super::merges::{candidates_of, whole, with_less};
+use super::merges::{candidates_of, whole};
 use super::price::{Change, Prices};
 use super::writes::read_by;
 use super::Check;
@@ -324,14 +324,8 @@ impl<'l, 'a> Ways<'l, 'a> {
             let refused = refused
                 .filter_map(|&new| self.price(&change.groups, new).err())
                 .next();
-            match refused {
-                None => found.extend(self.kept(context, change)),
-                // No move is the reason.
-                Some(Check::Cycle | Check::Membership | Check::StoredWeight) => {}
-                Some(_) => {
-                    let less = with_less(groups, &candidate, &change).into_iter();
-                    found.extend(less.flat_map(|change| self.kept(context, change)));
-                }
+            if refused.is_none() {
+                found.extend(self.kept(context, change));
             }
         }
         let moved = moved(groups, kernel).into_iter();
