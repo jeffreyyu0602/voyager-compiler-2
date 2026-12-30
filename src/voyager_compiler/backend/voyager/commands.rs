@@ -163,7 +163,7 @@ fn split_copy(m: &mut Module, op: OpId, widths: &Widths, hardware: &Hardware) ->
         let edge = pads.as_ref().map_or(Edge::Inside, |pads| {
             let starts = match offsets[dim] {
                 Arg::Int(start) => Some([*start; 2]),
-                start => largest(m, start).map(|last| [0, last]),
+                start => largest(m, start, op).map(|last| [0, last]),
             };
             Edge::new(starts, [pads[dim], size, whole[dim]])
         });

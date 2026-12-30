@@ -306,29 +306,34 @@ fn most(op: &Operation) -> Result<i64> {
     }
 }
 
-/// The largest value of a number that the indices of loops give, all from 0 on. None for any
-/// other number.
-pub fn largest(module: &Module, number: &Arg) -> Option<i64> {
+/// The largest value of a number that the indices of loops give, all from 0 on, where the
+/// operation `at` runs. None for any other number.
+pub fn largest(module: &Module, number: &Arg, at: OpId) -> Option<i64> {
     let value = match number {
         Arg::Int(number) => return (*number >= 0).then_some(*number),
         Arg::Value(value) => *value,
         _ => return None,
     };
-    let op = match module[value].source {
+    let most = match module[value].source {
         Source::Argument(region) => {
             let around = &module[module[region].parent?];
             let is_index = module[region].arguments[0] == value;
             let is_index = around.target == ops::FOR && is_index;
-            return is_index.then(|| steps(around).ok()?.last())?;
+            is_index.then(|| steps(around).ok()?.last())??
         }
-        Source::Result(op) => &module[op],
+        Source::Result(op) => largest_of(module, &module[op], value, at)?,
     };
+    Some(below(module, value, at).map_or(most, |bound| most.min(bound - 1)))
+}
+
+/// The largest value of a result of an op.
+fn largest_of(module: &Module, op: &Operation, result: ValueId, at: OpId) -> Option<i64> {
     if op.target == ops::DELINEARIZE_INDEX {
-        let nth = op.results.iter().position(|&result| result == value)?;
+        let nth = op.results.iter().position(|&own| own == result)?;
         let basis: Vec<i64> = op.arg("basis").ok()?;
         return Some(basis[nth] - 1);
     }
-    let of = |name| largest(module, op.arg::<&Arg>(name).ok()?);
+    let of = |name| largest(module, op.arg::<&Arg>(name).ok()?, at);
     match op.target {
         ops::ADDI => Some(of("lhs")? + of("rhs")?),
         ops::MULI => Some(of("lhs")? * of("rhs")?),
@@ -336,6 +341,35 @@ pub fn largest(module: &Module, number: &Arg) -> Option<i64> {
         ops::REMSI => Some(of("lhs")?.min(op.arg::<i64>("rhs").ok()? - 1)),
         _ => None,
     }
+}
+
+/// What a value is less than by the conditions around an operation, as the number of the next
+/// step is where its tiles are loaded ahead.
+fn below(module: &Module, value: ValueId, at: OpId) -> Option<i64> {
+    let mut region = module[at].parent;
+    let mut bounds = vec![];
+    while let Some(around) = module[region].parent {
+        let own = &module[around];
+        if own.target == ops::IF && own.regions[0] == region {
+            let mut holds: Vec<&Arg> = own.arg("condition").into_iter().collect();
+            while let Some(Arg::Value(condition)) = holds.pop() {
+                let Some(op) = module.maker(*condition).map(|op| &module[op]) else {
+                    continue;
+                };
+                match (op.target, &op.args[..]) {
+                    (ops::ANDI, both) => holds.extend(both),
+                    (ops::CMPI, [Arg::Str(test), Arg::Value(less), Arg::Int(bound)])
+                        if test == "slt" && *less == value =>
+                    {
+                        bounds.push(*bound);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        region = own.parent;
+    }
+    bounds.into_iter().min()
 }
 
 /// What a region gives to the operation around it.
