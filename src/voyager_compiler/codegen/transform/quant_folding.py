@@ -59,6 +59,7 @@ from voyager_compiler.codegen.transform.padding import zero_code
 from voyager_compiler.export_utils import (
     WHOLE_CACHE_OP,
     create_getattr_from_value,
+    derived_producer,
 )
 from voyager_compiler.ops import is_gemm_op, repeat_per_block
 from voyager_compiler.shape_prop import (
@@ -80,6 +81,7 @@ __all__ = [
     "CacheFormat",
     "fuse_quantize_dequantize_with_producer",
     "quantizes_kv_cache",
+    "scale_by_reciprocals_ahead_of_quantizes",
     "split_kv_cache",
     "split_token_blocked_caches",
     "store_prompt_chunks",
@@ -90,6 +92,7 @@ _SLICE = torch.ops.aten.slice.Tensor
 _EXPAND = torch.ops.aten.expand.default
 _UNSQUEEZE = torch.ops.aten.unsqueeze.default
 _RESHAPE = torch.ops.aten.reshape.default
+_TO_COPY = torch.ops.aten._to_copy.default
 _MATMUL = torch.ops.aten.matmul.default
 _COND = torch.ops.higher_order.cond
 _SDPA = torch.ops.aten.scaled_dot_product_attention.default
@@ -1481,6 +1484,20 @@ def _pick_each_output_once(node: Node) -> None:
             node.graph.erase_node(pick)
 
 
+def _has_scale_for_each(node: Node, dim: int) -> bool:
+    """Whether quantize ``node`` has a scale or a zero point with several
+    numbers along ``dim`` of its input: one for each position of a cache,
+    which a token or a chunk written into the cache does not have."""
+    rank = len(_shape_of(node.args[0]))
+    for qparam in node.args[1:3]:
+        if not isinstance(qparam, Node):
+            continue
+        along = dim % rank - rank + len(_shape_of(qparam))
+        if along >= 0 and _shape_of(qparam)[along] > 1:
+            return True
+    return False
+
+
 def _fold_quantize_into_cache(
     model: GraphModule, node: Node, formats: dict
 ) -> Optional[Node]:
@@ -1498,7 +1515,8 @@ def _fold_quantize_into_cache(
     Only when the blocked axis is not the one the write indexes.  Otherwise a
     token lands mid-block and its block's qparams depend on tokens not yet
     written -- that is what ``split_kv_cache``'s residual is for.  A plain
-    ``quantize`` with a constant scale folds whatever its axes.  The
+    ``quantize`` with a constant scale folds whatever its axes, but one with
+    a scale for each position stays, as the token has none of its own.  The
     stored format is recorded in ``formats`` by cache name
     (``CacheFormat``), for a prefill to fill the cache alike.
 
@@ -1565,6 +1583,12 @@ def _fold_quantize_into_cache(
         # Blocked along the written axis a token lands mid-block, so the
         # cache cannot be baked whole.
         logger.debug(f"Skip folding {node}: blocked along the written axis.")
+        return None
+    if plain and _has_scale_for_each(node, dim):
+        logger.warning(
+            f"{node}: not folded into {cache.target}: it has a scale for each "
+            "position, and the token is not quantized by that of its own yet"
+        )
         return None
 
     q_args = node.args[1:]
@@ -1949,6 +1973,12 @@ def _fold_quantize_into_split_cache(
         outs = {u.args[1]: u for u in node.users}
 
     _, dim, offsets, folded = index_write(write)
+    if plain and _has_scale_for_each(node, dim):
+        logger.warning(
+            f"{node}: not folded into {cache.target}: it has a scale for each "
+            "position, and a chunk is not quantized by those of its own yet"
+        )
+        return False
     residual = folded.args[1]
     length = residual.value.shape[dim]
     block_size = get_arg_value(node, 4, "block_size") if plain else node.args[3]
@@ -2987,9 +3017,10 @@ def _scales_of_cuts(model: GraphModule, node: Node):
     value = cut.args[0]
     shape = _shape_of(value)
     positions = torch.arange(math.prod(shape)).reshape(shape)
-    # In the value's dtype, in which a unit reads a scale: the graph then
-    # divides by the number that the hardware divides by.
-    scales = torch.zeros(shape, dtype=_value_of(value).dtype).flatten()
+    # The numbers of the scales' own constants, in their dtype: a target
+    # takes its reciprocals from these, as it does from one number.
+    held_in = _value_of(value if blocked else node.args[1]).dtype
+    scales = torch.zeros(shape, dtype=held_in).flatten()
     count, quantizes = torch.zeros(scales.shape), []
     axes_at = {} if blocked else {value: ()}
     first = 1 if blocked else 2
@@ -3126,6 +3157,15 @@ def _join_quantizes_of_cuts(model: GraphModule, node: Node) -> List[Node]:
             propagate_shape(quantized, model)
         new = _copy_quantize_after(model, node, quantized, axes_at[src])
         copies.append(new)
+        if not blocked and _value_of(new).dtype != _value_of(src).dtype:
+            # A tensor of scales in more bits widens the quotient, which one
+            # number does not: the codes are those of the value's dtype.
+            with graph.inserting_after(new):
+                new = graph.call_function(
+                    _TO_COPY, (new,), {"dtype": _value_of(src).dtype}
+                )
+            propagate_shape(new, model)
+            moved.append(new)
         if blocked:
             with graph.inserting_after(new):
                 codes = graph.call_function(operator.getitem, (new, 1))
@@ -3173,6 +3213,87 @@ def _join_quantizes_of_cuts(model: GraphModule, node: Node) -> List[Node]:
         quantize.replace_all_uses_with(behind)
         graph.erase_node(quantize)
     return copies
+
+
+def _reciprocals_producer(scale: Node, dtype) -> GraphModule:
+    """A producer of ``1 / scale`` for constant ``scale``: taken in float64
+    and rounded once to ``dtype``."""
+    producer = derived_producer(scale, _TO_COPY, dtype=torch.float64)
+    graph = producer.graph
+    (end,) = graph.find_nodes(op="output")
+    with graph.inserting_before(end):
+        exact = graph.call_function(torch.ops.aten.reciprocal.default, end.args)
+        rounded = graph.call_function(_TO_COPY, (exact,), {"dtype": dtype})
+    end.args = (rounded,)
+    producer.recompile()
+    return producer
+
+
+def scale_by_reciprocals_ahead_of_quantizes(
+    model: GraphModule, dtype=None
+) -> GraphModule:
+    """Write each quantize by a constant tensor of scales as a product with
+    their reciprocals and a quantize by 1.
+
+    A target scales by one number with a product by its reciprocal, which the
+    compiler takes; by a tensor it has to do the same, so that a quantize of
+    the cuts of a value gives the codes that their own quantizes gave.  The
+    reciprocals are a constant computed from the scales (``meta["producer"]``):
+    ``1 / s`` in float64, rounded once.
+
+    Args:
+        model: The graph, shape-propagated, rewritten in place.
+        dtype: The dtype in which the target holds the reciprocal of one
+            number; None for that of the value it scales.  The product is
+            rounded to the value's dtype.
+
+    Returns:
+        ``model``.
+    """
+    graph = model.graph
+    for node in list(graph.nodes):
+        if node.target is not _QUANTIZE:
+            continue
+        value, scale = node.args[:2]
+        if not isinstance(scale, Node) or scale.op != "get_attr":
+            continue
+        scales = constant_value(model, scale)
+        if scales.numel() == 1:
+            continue
+        own = _value_of(value).dtype
+        held_in = dtype or own
+        producer = _reciprocals_producer(scale, held_in)
+        with graph.inserting_before(node):
+            by = create_getattr_from_value(
+                model, graph, f"{scale.target}_reciprocal", producer(), producer
+            )
+            one = create_getattr_from_value(
+                model,
+                graph,
+                f"{scale.target}_one",
+                torch.ones((), dtype=scales.dtype),
+            )
+            scaled = graph.call_function(torch.ops.aten.mul.Tensor, (value, by))
+            made = [by, one, scaled]
+            if held_in != own:
+                scaled = graph.call_function(
+                    _TO_COPY, (scaled,), {"dtype": own}
+                )
+                made.append(scaled)
+        for constant in (by, one):
+            constant.meta["dtype"] = scale.meta.get("dtype")
+        node.args = (scaled, one, *node.args[2:])
+        for new in (*made, node):
+            propagate_shape(new, model)
+        # By one number the codes have the value's dtype: a cast to it, which
+        # stood behind a quantize by scales in more bits, has nothing to do.
+        for reader in list(node.users):
+            if reader.target is _TO_COPY and reader.kwargs == {"dtype": own}:
+                reader.replace_all_uses_with(node)
+                graph.erase_node(reader)
+    graph.lint()
+    model.recompile()
+    return model
 
 
 def fuse_quantize_dequantize_with_producer(model: GraphModule):

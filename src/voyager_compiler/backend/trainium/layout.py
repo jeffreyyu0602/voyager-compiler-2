@@ -34,6 +34,7 @@ from voyager_compiler.codegen import (
     DimOrder,
     constant_view,
     deduplicate_nodes,
+    scale_by_reciprocals_ahead_of_quantizes,
 )
 from voyager_compiler.export_utils import (
     create_getattr_from_value,
@@ -1518,39 +1519,6 @@ def _quantized_fill(
     return made.item()
 
 
-def scale_by_tensors_ahead_of_quantizes(model: GraphModule) -> GraphModule:
-    """Write each quantize by a tensor of scales as a product with their
-    reciprocals and a quantize by 1: the writer scales by the reciprocal of a
-    number, and multiplies by a tensor."""
-    graph = model.graph
-    for node in list(graph.nodes):
-        if node.target is not QUANTIZE:
-            continue
-        value, scale = node.args[:2]
-        if scale.op != "get_attr" or constant_value(model, scale).numel() == 1:
-            continue
-        scales = constant_value(model, scale)
-        with graph.inserting_before(node):
-            by, one = (
-                create_getattr_from_value(
-                    model, graph, f"{scale.target}_{name}", constant
-                )
-                for name, constant in (
-                    ("reciprocal", scales.reciprocal()),
-                    ("one", torch.ones((), dtype=scales.dtype)),
-                )
-            )
-            scaled = graph.call_function(aten.mul.Tensor, (value, by))
-        for made in (by, one, scaled):
-            made.meta["dtype"] = scale.meta.get("dtype")
-            propagate_shape(made, model)
-        scaled.meta.pop("dtype")
-        node.args = (scaled, one, *node.args[2:])
-    graph.lint()
-    model.recompile()
-    return model
-
-
 def pads_after_quantizes(model: GraphModule) -> GraphModule:
     """Move a constant pad below each per-tensor quantize reading it:
     ``quantize(pad(x, v))`` becomes ``pad(quantize(x), quantize(v))``,
@@ -2724,7 +2692,7 @@ def transform_layouts(
     and each permute swapping two groups of dims a swap of the last two
     (``permutes_as_swaps``)."""
     float64_as_float32(model)
-    scale_by_tensors_ahead_of_quantizes(model)
+    scale_by_reciprocals_ahead_of_quantizes(model, FLOAT32)
     bound_attention_masks(model)
     pads_after_quantizes(model)
     fold_softmax_cats(model)

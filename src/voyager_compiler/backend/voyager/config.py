@@ -13,6 +13,7 @@ import torch
 
 from voyager_compiler import _native
 from voyager_compiler.backend.hooks import Backend
+from voyager_compiler.codegen import scale_by_reciprocals_ahead_of_quantizes
 from voyager_compiler.codegen.node_info import (
     divisors,
     dtype_byte_size,
@@ -181,6 +182,8 @@ def _takes_rows(op, rows, config):
 
 
 def _transform(model, config):
+    # The vector unit multiplies by the reciprocal of one number, in its dtype.
+    scale_by_reciprocals_ahead_of_quantizes(model)
     pad_small_matmuls(model, config)
     write_unit_ops(model, config)
     rewrite_for_vector_unit(model, config)

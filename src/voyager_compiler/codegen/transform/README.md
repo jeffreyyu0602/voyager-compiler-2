@@ -61,8 +61,21 @@ scale is a tensor with one number for each row, as a unit spreads a value over
 the last dim only, so the quantize stays below a view above which a row would
 have several. Trailing dims over which the scale does not change count as one
 long row: 16 heads of 72 with one scale are a row of 1,152, which is whole
-vectors where 72 is not. The scale is stored in the value's dtype, in which the
-unit reads it.
+vectors where 72 is not. The scales keep the numbers and the dtype of the cuts'
+own, and a cast behind the quantize gives its codes the value's dtype where the
+scales have more bits.
+
+Such a scale is an operand that follows the value's rows: where a pad grows the
+value and its crop goes behind the quantize, the scale gets a 1 for each row
+that was added, which no kept element reads. A quantize that would fold into a
+cache stays ahead of it if it has a scale for each position.
+
+A target multiplies by the reciprocal of one number, which the compiler takes.
+Its transform does the same for a tensor of scales
+(`scale_by_reciprocals_ahead_of_quantizes`): a product with the stored
+reciprocals, `1 / s` rounded once to the dtype in which the target holds one
+(Voyager the value's, Trainium float32), and a quantize by 1. The cuts then get
+the codes that their own quantizes gave.
 
 A block-scaled quantize (`quantize_mx`) is joined the same way if the blocks of
 all cuts lie along the same axes of the value, so that none crosses a cut: one

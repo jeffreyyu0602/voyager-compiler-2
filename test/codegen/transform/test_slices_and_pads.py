@@ -22,6 +22,7 @@ from helpers import (
     bf16,
     compile_model,
     compile_program,
+    conv,
     linear,
     lower,
     lower_training_step,
@@ -31,6 +32,7 @@ from helpers import (
 from voyager_compiler.backend.trainium import TRN2
 from voyager_compiler.codegen.bufferize.kernel_check import ROUNDED_LIMIT
 from voyager_compiler.program import GRADIENT
+from voyager_compiler.shape_prop import constant_value
 
 
 def scores_of(x):
@@ -160,6 +162,87 @@ def test_a_value_that_is_read_whole_keeps_the_quantizes_of_its_chunks(tmp_path):
         chunks_into_linears(True), (bf16(1, 256, 128),), tmp_path, "FP8"
     )
     assert len(run.lines("quantized_ops.quantize")) == 5
+
+
+def test_the_scale_of_each_row_is_padded_with_the_rows(tmp_path):
+    """The two parts of a linear's result go into linears of their own, so its
+    quantize has a scale for each of the 1,097 rows. That is a prime: the
+    linear is padded to 1,152 rows, and the crop stands behind the quantize,
+    which gets a scale for each row that was added too."""
+
+    def body(linears, x):
+        y = linears[0](x)
+        return linears[1](y[:, :1000]), linears[2](y[:, 1000:])
+
+    model = Linears(body, [(128, 128), (128, 64), (128, 64)])
+    x = bf16(1, 1097, 128)
+    # The second part has a range of its own.
+    x[:, 1000:] *= 4
+    run = compile_model(model, (x,), tmp_path, "FP8")
+    first = run.kernels[0]["ops"]
+    assert [op.startswith("quantize") for op in first].count(True) == 2
+    assert "memref<1x1152x1xbf16, dram>" in run.nest
+
+
+def test_the_chunks_get_the_codes_of_their_own_quantizes(tmp_path):
+    """The unit quantizes by one number with a product by its reciprocal,
+    which is rounded once to bf16. The one quantize of four chunks multiplies
+    each row by that number of its chunk's own scale, and quantizes by 1."""
+    quantize = torch.ops.quantized_ops.quantize.default
+
+    def lowered(read_whole):
+        # The same weights and input for both.
+        torch.manual_seed(0)
+        model = chunks_into_linears(read_whole).to(BF16).requires_grad_(False)
+        ranges = torch.tensor([1, 3, 5, 7]).repeat_interleave(64)
+        x = bf16(1, 256, 128) * ranges[None, :, None].to(BF16)
+        return lower(model, (x,), "FP8")
+
+    # Read whole too, each chunk keeps its quantize, with its scale: those
+    # behind the quantize of the first linear's input.
+    apart = lowered(True).graphs[STAGE]
+    quantizes = apart.graph.find_nodes(op="call_function", target=quantize)
+    scales = [constant_value(apart, node.args[1]) for node in quantizes[1:]]
+    assert len(scales) == 4
+
+    program = lowered(False)
+    joined = program.graphs[STAGE]
+    (product,) = joined.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.mul.Tensor
+    )
+    reciprocals = constant_value(joined, product.args[1])
+    assert reciprocals.dtype == BF16
+    wanted = torch.stack(scales).double().reciprocal().to(BF16)
+    assert torch.equal(reciprocals.flatten(), wanted.repeat_interleave(64))
+    (reader,) = product.users
+    assert reader.target is quantize
+    assert constant_value(joined, reader.args[1]) == 1
+    compile_program(program, {STAGE: tmp_path})
+
+
+def test_the_scale_of_each_row_is_turned_with_its_map(tmp_path):
+    """The two parts of a conv's map along its height go into convs of their
+    own, so its quantize has a scale for each row of the map. The convs read
+    the map with its channels last, and the scales with it: with as many
+    channels as rows and columns, scales that stayed as they lay would fit the
+    map too, and give other values."""
+
+    class Maps(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.whole, self.upper, self.lower = (
+                conv(24, 24, size) for size in (3, 1, 1)
+            )
+
+        def forward(self, x):
+            y = self.whole(x)
+            return self.upper(y[:, :, :8]), self.lower(y[:, :, 8:])
+
+    x = bf16(1, 24, 24, 24)
+    # The lower part has a range of its own.
+    x[:, :, 8:] *= 4
+    run = compile_model(Maps(), (x,), tmp_path, "FP8")
+    assert len(run.lines("quantized_ops.quantize")) == 2
 
 
 # Pads

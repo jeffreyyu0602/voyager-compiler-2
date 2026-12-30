@@ -550,15 +550,55 @@ def _is_sliced_alike(operand, node, slice_args):
     return len(whole) == len(padded) and whole[dim] == padded[dim]
 
 
-def _crossable(node, user, slice_args):
+def _widen_qparams(model, node, user, slice_args):
+    """Give ``user``, a quantize or dequantize that is to read ``node``
+    unsliced, a scale and a zero point as long as ``node`` along the sliced
+    dim: one that has a number for each element kept along it gets a scale of
+    1 and a zero point of 0 for each element dropped, a constant as a new
+    constant.  A dropped element is then encoded as a kept one is, by a finite
+    scale, and no kept element reads it.
+
+    Returns:
+        False if one has neither one number nor one for each element kept
+        along the dim; ``user`` is then left as it is.
+    """
+    dim, start, end = slice_args
+    whole = node.shape[dim]
+    widened = {}
+    for position, fill in ((1, 1), (2, 0)):
+        qparam = user.args[position] if len(user.args) > position else None
+        if not isinstance(qparam, Node):
+            continue
+        along = dim - len(node.shape) + len(qparam.shape)
+        if along < 0 or qparam.shape[along] in (1, whole):
+            continue
+        if qparam.shape[along] != end - start:
+            logger.warning(
+                f"{user}: the crop of {node} stays ahead of it: its "
+                f"{qparam.shape[along]} scales do not follow the "
+                f"{end - start} elements kept along dim {dim}"
+            )
+            return False
+        pad = _end_padding(len(qparam.shape), {along: whole - end})
+        # The pair of ``along`` is the spec's last.
+        pad[-2] = start
+        widened[position] = insert_pad(model, qparam, pad, fill)
+    for position, wide in widened.items():
+        user.update_arg(position, wide)
+    return True
+
+
+def _crossable(model, node, user, slice_args):
     """Whether ``user`` can read ``node`` unsliced -- and widen it to, if so.
 
     An op that keeps every lane to itself does not care that the pad left extra
     ones, so the slice can sink past it and be spent nearer a pad that cancels
-    it.  A per-tensor quantize is such an op; a blocked one only if its blocks
-    lie along another dim, as a slice below it would cut those it scaled.  A
-    second operand agrees only if it is already sliced the same way -- and
-    stripping those slices is what widens the op.
+    it.  A per-tensor quantize is such an op, and its scale is widened with its
+    input where it has a number for each element along the sliced dim
+    (``_widen_qparams``); a blocked one only if its blocks lie along another
+    dim, as a slice below it would cut those it scaled.  A second operand
+    agrees only if it is already sliced the same way -- and stripping those
+    slices is what widens the op.
     """
     if user.target is _QUANTIZE_MX:
         along = [axis % len(node.shape) for axis in user.args[2]]
@@ -573,6 +613,8 @@ def _crossable(node, user, slice_args):
 
     if user.target in CALIBRATED_QDQ_OPS:
         if get_arg_value(user, 4, "block_size") is not None:
+            return False
+        if not _widen_qparams(model, node, user, slice_args):
             return False
         propagate_shape(user)
         return True
@@ -706,7 +748,11 @@ def slice_output(model, node, slice_args, dropped, sinks=True):
             # A pad behind a blocked quantize stands ahead of it, where it can
             # cancel a slice that drops one known value.
             stays = user.target is _QUANTIZE_MX and dropped is not None
-            if sinks and not stays and _crossable(node, user, slice_args):
+            if (
+                sinks
+                and not stays
+                and _crossable(model, node, user, slice_args)
+            ):
                 dropped_value = _value_in_dropped(user, padded, slice_args)
                 frontier.append((user, dropped_value))
             else:
