@@ -31,6 +31,8 @@ buffers (`backend/voyager/attention.rs`); the planner chooses the tile, the plan
   mean of the values and not 0 / 0.
 - **Its GEMMs** (scores with scale and mask, context, and the same for a split cache) are planned as kernels of their
   own, whole.
-- **Price:** the estimator's count of the nest. Tiles are counted in the order of a lower bound, the busiest unit's
-  work, until it cannot win. Then the winner as for any kernel.
+- **Price:** the estimator's count of the nest. Tiles are counted in the order of a lower bound, until it cannot win.
+  Then the winner as for any kernel. The first bound is the busiest unit's work and the bytes of query, key, value and
+  output. The second one is asked for only if the first can win: the count with copies that take no time. What the
+  loads do, such as a slice, changes nothing in it, so all the kernels that fusion tries for one attention share it.
 - **Any number of batch dims,** also none.

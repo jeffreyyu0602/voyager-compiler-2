@@ -220,6 +220,8 @@ struct Sent {
 
 #[derive(Clone)]
 pub struct Resources {
+    /// Whether copies take no time, not of the CPU either.
+    pub copies_are_free: bool,
     pub clock: Clock,
     /// The unit of the last matrix op.
     engine: Engine,
@@ -255,6 +257,7 @@ pub struct Checkpoint {
 impl Resources {
     pub fn new() -> Self {
         Self {
+            copies_are_free: false,
             clock: [0; CLOCKS],
             engine: Engine::None,
             behind_other_unit: None,
@@ -540,6 +543,10 @@ impl Resources {
             ..
         } = *copy;
         self.settle();
+        let (latency, stream, handed) = match self.copies_are_free {
+            true => (0, 0, 0),
+            false => (latency, stream, CPU_COPY_CYCLES),
+        };
         let busy = self.clock[clock::engine(read)];
         let mut place = None;
         let replayed = self.replay_copy((node, path), read, bytes, [latency, stream]);
@@ -547,7 +554,7 @@ impl Resources {
         let [issue, [start, end]] = replayed.unwrap_or_else(|| {
             self.begin(node);
             let from = self.clock[CPU];
-            let issue = self.cycles_of(node, Piece::CopyStart, CPU_COPY_CYCLES);
+            let issue = self.cycles_of(node, Piece::CopyStart, handed);
             let stream = self.stream_of(node, read, bytes, stream);
             let stores = self.clock[STORES];
             let ran = clock::copy(&mut self.clock, read, issue, latency, stream);

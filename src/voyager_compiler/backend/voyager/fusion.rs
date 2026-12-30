@@ -38,6 +38,8 @@ pub struct Voyager {
     latency_weight: f64,
     /// Whether the mask of a causal attention holds bits (`--bool_mask`).
     bool_mask: bool,
+    /// What the planner knows of the program's attentions so far.
+    unit_cycles: attention::UnitCycles,
 }
 
 impl Voyager {
@@ -185,6 +187,7 @@ impl Backend for Voyager {
             input_runs: options.input_runs.clone(),
             result_tables: options.result_tables.clone(),
             input_tables: options.input_tables.clone(),
+            known: self.unit_cycles.clone(),
         };
         let (found, reasons) = planner::plan(trial, dtypes, &self.widths, &self.hardware, &options);
         let most_met = reasons.into_iter().max_by_key(|&(_, times)| times);
@@ -371,6 +374,7 @@ impl VoyagerProgram {
             widths,
             latency_weight,
             bool_mask,
+            unit_cycles: attention::UnitCycles::default(),
         };
         Ok(Self {
             module: module.0.clone(),

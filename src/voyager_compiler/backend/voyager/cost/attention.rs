@@ -129,7 +129,12 @@ impl Step<'_> {
             own.map(|gemm| steps * self.cycles(gemm)).sum()
         };
         let matrix = [MatrixOpUnit::Array, MatrixOpUnit::MatrixVector].map(|unit| on(Some(unit)));
-        let units = matrix[0].max(matrix[1]).max(vector + on(None));
+        // The vector unit takes the results of a matrix op that it scales or masks.
+        let rides = |gemm: &&Gemm| gemm.op.is_some() && gemm.run.price.vector;
+        let riding = plan.gemms[..2].iter().filter(rides);
+        let riding = riding.map(|gemm| self.dispatches(gemm) * gemm.run.price.riding);
+        let vector = vector + steps * riding.sum::<i64>() + on(None);
+        let units = matrix[0].max(matrix[1]).max(vector);
         let sent = passes * VECTOR_WRITE_CYCLES.iter().sum::<i64>();
         let gemms = plan.gemms[..2].iter().map(|gemm| self.sent(gemm));
         let sent = sent + steps * gemms.sum::<i64>();
@@ -183,7 +188,8 @@ impl Step<'_> {
             (Part::Key, "key", loads(plan.holds_keys), head),
             (Part::Value, "value", loads(plan.holds_keys), columns),
         ];
-        let output = self.bytes(Part::Output)?;
+        // A store leaves the padded columns out.
+        let output = self.bytes(Part::Output)? * columns[0] / columns[1];
         let mut all = Cost {
             cycles: sweeps * self.hardware.stream_cycles(output, 1),
             dram_bytes: sweeps * output,

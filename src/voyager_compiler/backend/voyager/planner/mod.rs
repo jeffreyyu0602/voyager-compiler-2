@@ -46,6 +46,8 @@ pub struct Options {
     /// By result, and by argument, the table of where its blocks of rows start, if it is such.
     pub result_tables: Vec<Option<Rows>>,
     pub input_tables: Vec<Option<Rows>>,
+    /// What is known of the attentions of the program.
+    pub known: attention::UnitCycles,
 }
 
 /// The sparse matrix that a quantize packs in blocks and matrix ops read.

@@ -24,14 +24,30 @@ use crate::codegen::planning::planned::{Found, PlannedKernel};
 use crate::codegen::planning::refusal::Refusal;
 use indexmap::IndexMap;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 
 pub const TARGETS: [Target; 2] = [ops::ATTENTION, ops::ATTENTION_MX];
+
+/// By what an attention and its tile are, the cycles that they take if copies take none.
+/// Fusion asks for many kernels of one attention, which differ in the moves of its loads.
+pub type UnitCycles = Arc<Mutex<HashMap<String, i64>>>;
 
 /// Whatever the scores are scaled with, their pass takes as long.
 const SCALE: f64 = 0.5;
 
 /// A mask of bits.
 pub const BITS: &str = "int1";
+
+/// A tile that is not counted yet.
+struct Open {
+    /// What it costs at least.
+    least: Cost,
+    /// Its place among all.
+    place: usize,
+    plan: Attention,
+    /// Whether the units were counted alone for `least`.
+    is_sharp: bool,
+}
 
 /// What all tiles of an attention share.
 struct Request<'a> {
@@ -72,24 +88,40 @@ pub fn plan(
         gemms: BTreeMap::new(),
     };
     let mut refused: BTreeMap<Refusal, usize> = BTreeMap::new();
-    let mut plans = vec![];
+    let mut open = vec![];
     for tile in request.tiles(options.tile.as_deref()) {
         for holds in request.ways_to_hold(tile) {
             match request.with_tile(tile, holds) {
-                Ok((plan, least)) => plans.push((least, plans.len(), plan)),
+                Ok((plan, least)) => open.push(Open {
+                    least,
+                    place: open.len(),
+                    plan,
+                    is_sharp: false,
+                }),
                 Err(refusal) => *refused.entry(refusal).or_default() += 1,
             }
         }
     }
     // The one that can be the best first: the others may not be worth a count.
     let compare = |one: &Cost, other: &Cost| one.compare(other, options.bytes_a_cycle);
-    plans.sort_by(|(one, ..), (other, ..)| compare(one, other));
     let mut best: Option<(usize, Cost, Attention)> = None;
-    for (least, place, plan) in plans {
-        if (best.iter()).any(|(_, cost, _)| compare(&least, cost).is_gt()) {
+    while let Some(first) = (0..open.len()).min_by(|&a, &b| compare(&open[a].least, &open[b].least))
+    {
+        let mut own = open.swap_remove(first);
+        if (best.iter()).any(|(_, cost, _)| compare(&own.least, cost).is_gt()) {
             break;
         }
-        match request.count(&plan) {
+        let has_rivals = best.is_some() || !open.is_empty();
+        if has_rivals && !own.is_sharp {
+            // Where it has no count, the one below tells why.
+            let cycles = request.units_alone(&own.plan, &options.known).unwrap_or(0);
+            own.least.cycles = own.least.cycles.max(cycles);
+            own.is_sharp = true;
+            open.push(own);
+            continue;
+        }
+        let Open { place, plan, .. } = own;
+        match request.count(&plan, false) {
             Ok(cost) => {
                 let is_better = |(at, other, _): &(usize, Cost, Attention)| {
                     compare(&cost, other).then(place.cmp(at)).is_lt()
@@ -711,8 +743,31 @@ impl Request<'_> {
         Ok((m, dtypes))
     }
 
+    /// The cycles of a plan if copies take none, which are the same whatever its loads do.
+    fn units_alone(
+        &self,
+        plan: &Attention,
+        known: &UnitCycles,
+    ) -> std::result::Result<i64, Refusal> {
+        let attention = &self.module[plan.op];
+        let typed = |(name, value): (&str, ValueId)| format!("{name}: {}", self.module[value].typ);
+        let read: Vec<_> = attention.named_values().into_iter().map(typed).collect();
+        let given = attention.args.iter().chain(attention.kwargs.values());
+        let given: Vec<_> = given.filter(|arg| arg.values().is_empty()).collect();
+        let result = &self.module[attention.results[0]].typ;
+        let tile = (plan.rows, plan.keys, plan.holds_keys);
+        let key = format!("{} {read:?} {given:?} {result} {tile:?}", attention.target);
+        let known = || known.lock().expect("no plan panics");
+        if let Some(&cycles) = known().get(&key) {
+            return Ok(cycles);
+        }
+        let cycles = self.count(plan, true)?.cycles;
+        known().insert(key, cycles);
+        Ok(cycles)
+    }
+
     /// What the estimator counts for a plan.
-    fn count(&self, plan: &Attention) -> std::result::Result<Cost, Refusal> {
+    fn count(&self, plan: &Attention, copies_are_free: bool) -> std::result::Result<Cost, Refusal> {
         let kernels = Kernels::from([(self.kernel, Kernel::Attention(plan.clone()))]);
         let array = Array {
             module: self.module,
@@ -720,7 +775,15 @@ impl Request<'_> {
         };
         let nest = bufferize::bufferize(self.module, self.dtypes, &kernels, &Pieces::new(), &array);
         let (nest, metadata) = nest.map_err(invalid)?;
-        let counted = count(nest, &metadata, self.widths, self.hardware, self.runs);
+        let (widths, hardware) = (self.widths, self.hardware);
+        let counted = count(
+            nest,
+            &metadata,
+            widths,
+            hardware,
+            self.runs,
+            copies_are_free,
+        );
         let (cycles, dram_bytes) = counted.map_err(invalid)?;
         Ok(Cost { cycles, dram_bytes })
     }

@@ -124,12 +124,15 @@ pub fn estimate<'a>(
 
 /// The cycles that a module of buffers with one kernel takes, and the bytes it moves from
 /// and to DRAM, as `estimate` counts them once its units wait for each other.
+///
+/// * `copies_are_free`: whether to count the units and what the CPU sends them alone.
 pub fn count(
     module: Module,
     metadata: &Metadata,
     widths: &Widths,
     hw: &Hardware,
     [read, given]: [&[Option<Stretch>]; 2],
+    copies_are_free: bool,
 ) -> Result<(i64, i64)> {
     // The numbers of the program are simplified later, which costs it nothing.
     let (module, _) = commands::split(module, widths, hw)?;
@@ -144,6 +147,7 @@ pub fn count(
     let addresses = &memory.addresses;
     let mut walk = Walk::new(&module, addresses, widths, &inputs, hw, &options, None)?;
     walk.folds_all = true;
+    walk.schedule.state.copies_are_free = copies_are_free;
     for &function in &module[module.body].operations {
         let region = &module[module[function].regions[0]];
         let returned = region.operations.last();
