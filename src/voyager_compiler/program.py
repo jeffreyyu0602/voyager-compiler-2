@@ -35,6 +35,7 @@ from typing import (
 import torch
 from torch import nn
 from torch.fx import GraphModule
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils._pytree import tree_flatten
 from torchao.quantization.pt2e import FakeQuantizeBase
 
@@ -73,10 +74,14 @@ from voyager_compiler.quantization.training import (
     update_program,
 )
 from voyager_compiler.shape_prop import (
+    FUNCTIONAL_WRITES,
     OWNER,
     STATE_BUFFERS,
     STATE_LAYOUTS,
+    ShapeProp,
+    buffers_written_by,
     chooses_cache_format,
+    fake_like,
     fetch_attr,
     read_buffers,
     share_state,
@@ -931,8 +936,8 @@ class Program(nn.Module):
         target)`` of each state that one writes and another one reads,
         ``target`` its name in the reader."""
         written = {
-            name: self._tensors(name, written_buffers(graph.graph))
-            for name, graph in self.graphs.items()
+            name: set(map(id, own.values()))
+            for name, own in written_state(self).items()
         }
         return [
             (writer, reader, target)
@@ -1219,3 +1224,54 @@ class Program(nn.Module):
             self._installed.add(graph)
             self._planned.append((graph, flat))
         return models
+
+
+def _has_empty_operand(node) -> bool:
+    """Whether ``node``, an ATen op of a shape-propagated graph, has a tensor
+    operand whose size at the propagated inputs is known to be zero; an
+    operand of a data-dependent size may hold elements."""
+    if not isinstance(node.target, torch._ops.OpOverload):
+        return False
+    return any(
+        isinstance(getattr(operand, "value", None), torch.Tensor)
+        and statically_known_true(operand.value.numel() == 0)
+        for operand in node.all_input_nodes
+    )
+
+
+def _writes_nothing(node) -> bool:
+    """Whether ``node``, a write of a state, writes no element of it: an op
+    with an empty operand (``_has_empty_operand``: an ``index_copy_`` of no
+    positions, a ``copy_`` into an empty slice), or a ``copy_`` storing a
+    buffer's own contents back into it through functional writes
+    (``FUNCTIONAL_WRITES``) that each have one, as a prompt's tail of no
+    positions is written into a residual."""
+    if _has_empty_operand(node):
+        return True
+    if node.target is not torch.ops.aten.copy_.default:
+        return False
+    destination, source = node.args[:2]
+    while source.target in FUNCTIONAL_WRITES and _has_empty_operand(source):
+        source = source.args[0]
+    return source.op == "get_attr" and source.target == destination.target
+
+
+def written_state(program: Program) -> Dict[str, Dict[str, torch.Tensor]]:
+    """Which tensors does each stage write in place, by stage name:
+    ``{its buffer's target: the tensor}``.  Each stage's shapes are
+    propagated on its example inputs first (``Program.example_inputs``), so
+    a write sized by a dynamic dimension takes the size those inputs give
+    it; a write of no elements there (``_writes_nothing``) writes no
+    tensor."""
+    written = {}
+    for name in program.stages:
+        graph = program.graphs[name]
+        flat, _ = tree_flatten(program.example_inputs(name))
+        ShapeProp(graph).propagate(*map(fake_like, flat))
+        written[name] = {
+            target: fetch_attr(graph, target)
+            for node in graph.graph.nodes
+            for target in buffers_written_by(node)
+            if not _writes_nothing(node)
+        }
+    return written

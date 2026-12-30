@@ -3,10 +3,10 @@
     python test/models/rounding_check.py RUN LABEL
 
 compiles entry ``LABEL`` of the CI run in folder ``RUN`` again, from this tree,
-and has ``--debug`` run each of its programs as converted, as transformed and
-as compiled with float64 in the place of bfloat16 and float32.  For each output
-and each state it prints the score of the compiled program (``grade_output``,
-the measure of the CI):
+and has ``--debug`` run each of its programs as converted and as compiled with
+float64 in the place of bfloat16 and float32.  For each output and each state it
+prints the score of the compiled program (``grade_output``, the measure of the
+CI):
 
     prefill output 0: 0.0021 in 64 bits
 
@@ -28,6 +28,10 @@ More than 0 is left, though nothing is wrong, in these cases:
 - If a conv or a GEMM is split over its input channels and its result is rounded
   to a quantized dtype (INT8's int24), each part is rounded.
 - An outlier quantize has room for so many outliers in each tile.
+- What comes of parameters alone, as a detector's first queries, is computed
+  ahead of time, in the model's dtypes.
+- What the model writes into zeros of its own is rounded there.
+- An attention too small for the array does not quantize its probabilities.
 """
 
 import argparse
@@ -345,11 +349,11 @@ class Wide(torch.fx.Interpreter):
 
 
 @contextlib.contextmanager
-def _widened_state(program, name):
-    """Has a stage hold its state in 64 bits, and the next one go on from it
+def _widened_state(state):
+    """Has a stage hold ``state`` in 64 bits, and the next one go on from it
     as it was before it was rounded, unless it is another one by then.  A graph
     can give the buffer as an output, or what is written there."""
-    held = [t for t in program.state(name).values() if t.dtype in _NARROW]
+    held = [t for t in state if t.dtype in _NARROW]
     narrow = [tensor.data for tensor in held]
     for tensor in held:
         rounded, wide = _LEFT.get(tensor, (None, None))
@@ -371,8 +375,9 @@ def _run_wide(program, name, *args, has_float32, **kwargs):
     graph, args = program.graph_to_run(name, args, kwargs)
     _exact_row_factors(graph)
     values, _ = tree_flatten((args, kwargs))
-    with torch.no_grad(), _widened_state(program, name):
-        state = program.state(name).values()
+    # Of all stages: one may only read what another one writes.
+    state = program.state().values()
+    with torch.no_grad(), _widened_state(state):
         outputs = Wide(graph, state, has_float32).run(*values)
         return tree_map(
             lambda v: v.clone() if isinstance(v, torch.Tensor) else v, outputs

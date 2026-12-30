@@ -25,8 +25,7 @@ from typing import Dict, Iterable, Optional, Sequence, Tuple
 
 import torch
 from torch.fx import GraphModule
-from torch.fx.experimental.symbolic_shapes import statically_known_true
-from torch.utils._pytree import tree_flatten, tree_map
+from torch.utils._pytree import tree_map
 
 from voyager_compiler.cli_args import TRAINIUM_TARGETS, model_dtype
 from voyager_compiler.codegen import (
@@ -46,16 +45,15 @@ from voyager_compiler.codegen.fusion.replay import (
 )
 from voyager_compiler.conversion_check import PreparedGemms, is_quantized
 from voyager_compiler.hardware_config import AcceleratorConfig
-from voyager_compiler.program import GRADIENT, UPDATE, Program, Stage
-from voyager_compiler.quantization import TRAINING
-from voyager_compiler.shape_prop import (
-    FUNCTIONAL_WRITES,
-    ShapeProp,
-    buffers_written_by,
-    fake_like,
-    fetch_attr,
-    read_buffers,
+from voyager_compiler.program import (
+    GRADIENT,
+    UPDATE,
+    Program,
+    Stage,
+    written_state,
 )
+from voyager_compiler.quantization import TRAINING
+from voyager_compiler.shape_prop import fetch_attr, read_buffers
 from voyager_compiler.timing import timed
 
 # The optimizer a training step's update program is compiled with, at its
@@ -472,57 +470,6 @@ def _kernel_checks(program: Program, names: Sequence[str]):
         if "kernel_values" in program.graphs[name].meta
     }
     return checks or None
-
-
-def _has_empty_operand(node) -> bool:
-    """Whether ``node``, an ATen op of a shape-propagated graph, has a tensor
-    operand whose size at the propagated inputs is known to be zero; an
-    operand of a data-dependent size may hold elements."""
-    if not isinstance(node.target, torch._ops.OpOverload):
-        return False
-    return any(
-        isinstance(getattr(operand, "value", None), torch.Tensor)
-        and statically_known_true(operand.value.numel() == 0)
-        for operand in node.all_input_nodes
-    )
-
-
-def _writes_nothing(node) -> bool:
-    """Whether ``node``, a write of a state, writes no element of it: an op
-    with an empty operand (``_has_empty_operand``: an ``index_copy_`` of no
-    positions, a ``copy_`` into an empty slice), or a ``copy_`` storing a
-    buffer's own contents back into it through functional writes
-    (``FUNCTIONAL_WRITES``) that each have one, as a prompt's tail of no
-    positions is written into a residual."""
-    if _has_empty_operand(node):
-        return True
-    if node.target is not torch.ops.aten.copy_.default:
-        return False
-    destination, source = node.args[:2]
-    while source.target in FUNCTIONAL_WRITES and _has_empty_operand(source):
-        source = source.args[0]
-    return source.op == "get_attr" and source.target == destination.target
-
-
-def written_state(program: Program) -> Dict[str, Dict[str, torch.Tensor]]:
-    """Which tensors does each stage write in place, by stage name:
-    ``{its buffer's target: the tensor}``.  Each stage's shapes are
-    propagated on its example inputs first (``Program.example_inputs``), so
-    a write sized by a dynamic dimension takes the size those inputs give
-    it; a write of no elements there (``_writes_nothing``) writes no
-    tensor."""
-    written = {}
-    for name in program.stages:
-        graph = program.graphs[name]
-        flat, _ = tree_flatten(program.example_inputs(name))
-        ShapeProp(graph).propagate(*map(fake_like, flat))
-        written[name] = {
-            target: fetch_attr(graph, target)
-            for node in graph.graph.nodes
-            for target in buffers_written_by(node)
-            if not _writes_nothing(node)
-        }
-    return written
 
 
 def lost_writes(before, program: Program) -> Dict[str, list]:
