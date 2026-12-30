@@ -818,7 +818,7 @@ impl<'a> Reader<'a> {
             // It can pad the channels too.
             let mut outside = moves.pad.iter().map(|pad| pad.fill);
             let is_alike = outside.all(|own| own == fill);
-            is_alike && regrouped.is_none() && moves.window.is_none()
+            is_alike && regrouped.is_none()
         };
         // An op pads its image and the scales itself, or neither.
         if is_adaptive || !fills.iter().all(is_plain) {

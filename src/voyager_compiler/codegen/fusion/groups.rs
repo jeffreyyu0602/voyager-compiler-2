@@ -5,7 +5,7 @@
 //! kernel, so any set of them can be asked about.
 use super::earlier::Earlier;
 use super::stack::are_stored_as_one;
-use super::writes::{clones_to_make, crossed, read_by};
+use super::writes::{crossed, read_by};
 use super::{Refusal, Unwritten};
 use crate::codegen::backend::Backend;
 use crate::codegen::bufferize::parts::shown;
@@ -105,13 +105,11 @@ impl<'a> Groups<'a> {
         let ops = &program[region].operations;
         let mut moves = IdMap::default();
         for &op in ops {
-            if let Some(what) = program.move_of(&program[op])? {
+            // The clones that are left are copies of the CPU (`writes::drop_clones`).
+            let what = program.move_of(&program[op])?;
+            if let Some(what) = what.filter(|_| program[op].target != ops::CLONE) {
                 moves.insert(op, what);
             }
-        }
-        for clone in clones_to_make(program, ops) {
-            // The CPU makes it where it stands.
-            moves.remove(&clone);
         }
         let is_view = |op: &OpId| moves.get(op) == Some(&Move::View);
         let mut together = backend.must_share(program, dtypes);

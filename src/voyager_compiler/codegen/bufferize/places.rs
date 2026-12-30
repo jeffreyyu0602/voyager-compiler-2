@@ -445,10 +445,6 @@ impl Places<'_> {
             let states: Vec<_> = states.collect();
             if let [one, other] = &states[..] {
                 if one.last() == other.last() {
-                    let copies = one.iter().chain(other).filter_map(|&v| self.copies(v));
-                    for copy in copies.collect::<Vec<_>>() {
-                        self.see(copy, None);
-                    }
                     let of = one[one.len() - 1];
                     if self.put(result, Place::new(of, None, shape.clone())) {
                         continue;
@@ -521,7 +517,7 @@ impl Places<'_> {
         }
     }
 
-    /// `value`, then each value it is a copy or a newer version of, up to one
+    /// `value`, then each value it is a newer version of, up to one
     /// from outside `side`.
     fn versions(&self, value: ValueId, side: RegionId) -> Vec<ValueId> {
         let older = |&value: &ValueId| {
@@ -529,17 +525,9 @@ impl Places<'_> {
                 return None;
             };
             let op = &self.module[op];
-            let is_version = op.is_update() || op.target == ops::CLONE;
-            (is_version && self.is_inside(value, side)).then(|| op.all_input_values()[0])
+            (op.is_update() && self.is_inside(value, side)).then(|| op.all_input_values()[0])
         };
         std::iter::successors(Some(value), older).collect()
-    }
-    /// The `clone` that makes a value.
-    fn copies(&self, value: ValueId) -> Option<OpId> {
-        match self.module[value].source {
-            Source::Result(op) if self.module[op].target == ops::CLONE => Some(op),
-            _ => None,
-        }
     }
     fn is_inside(&self, value: ValueId, side: RegionId) -> bool {
         match self.module[value].source {
@@ -734,10 +722,6 @@ impl Places<'_> {
             }
             ops::SELECT_INT => from[place_of(op.arg("dim")?, from.len())] == 1,
             ops::SLICE | ops::EXPAND | ops::PAD => from == to,
-            ops::CLONE => matches!(
-                op.kwargs.get("memory_format"),
-                Some(Arg::Str(format)) if format == "contiguous_format"
-            ),
             ops::CAST => self.held(source) == self.held(result),
             ops::CAT => op.arg::<Vec<ValueId>>("tensors")?.len() == 1,
             _ => false,

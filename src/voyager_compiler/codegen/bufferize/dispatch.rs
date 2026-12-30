@@ -215,7 +215,7 @@ impl Nest<'_> {
                     ref operand => inside(found(operand).unwrap_or(Arg::None)),
                 });
                 let operands: Vec<_> = operands.collect();
-                if matches!(op.what, TileOp::Dense(_)) || self.is_named_anew(pass, op) {
+                if matches!(op.what, TileOp::Dense(_)) {
                     // The order of dims is in the type here.
                     made.push(operands);
                     continue;
@@ -483,15 +483,6 @@ impl Nest<'_> {
                 op.makes.or_else(own)
             }
         }
-    }
-
-    /// Whether an op is a clone beside others: a tile is dense already.
-    pub fn is_named_anew(&self, pass: &Pass, op: &PassOp) -> bool {
-        let target = |op: &PassOp| self.region_op(op).map(|own| self.from[own].target);
-        let clones =
-            |op: &PassOp| matches!(op.what, TileOp::Op(_)) && target(op) == Some(ops::CLONE);
-        let computes = |op: &PassOp| !clones(op) && !target(op).is_some_and(views::is_view);
-        clones(op) && pass.ops.iter().any(computes)
     }
 
     /// The op of PyTorch that computes it, on these operands.

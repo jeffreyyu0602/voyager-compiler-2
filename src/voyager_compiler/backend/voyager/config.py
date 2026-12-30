@@ -235,6 +235,7 @@ def backend(config):
         may_part=functools.partial(may_part, config=config),
         takes_attention=functools.partial(_takes_attention, config=config),
         runs_conv=functools.partial(_runs_conv, config=config),
+        pads_images=True,
         transform=functools.partial(_transform, config=config),
         # Fetch 0 steps a last-dim slice in whole vectors, never elements
         # (RTL src/vector_unit/VectorFetch.h, send_request_0).

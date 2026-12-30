@@ -168,6 +168,12 @@ class Backend:
         runs_conv: Whether a unit runs a conv, as the export has it, as one.
             Any other becomes a GEMM for each group ahead of the quantizer
             (``replace_unrun_convs``).
+        pads_images: Whether the zeros that a model puts around the image of
+            a conv become the conv's own padding (``rewrite_gemms``).  So
+            where nothing is computed ahead of a conv in its kernel: the
+            kernel before quantizes the image as it stores it, and no store
+            pads.  Not where the conv's kernel quantizes its image: the load
+            has to bring the zeros ahead of that.
         transform: The target's own rewrite of the graph, which
             ``transform()`` runs in place before the vector ops are padded;
             ``None`` for none.  Its layout pass is a part of it: until then
@@ -203,6 +209,7 @@ class Backend:
     may_part: Callable[[Node, Node], bool] = may_part_any
     takes_attention: Callable[[Node], bool] = takes_any_attention
     runs_conv: Callable[[Node], bool] = runs_every_conv
+    pads_images: bool = False
     transform: Optional[Callable[[GraphModule], None]] = None
     reads_stepped_last_dim: bool = True
     transposing_weight_loads: bool = True

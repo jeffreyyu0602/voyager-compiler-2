@@ -341,10 +341,6 @@ impl Lowering for Core<'_> {
                         continue;
                     }
                     let operands: Vec<_> = op.operands.iter().map(|own| find(own, &made)).collect();
-                    if nest.is_named_anew(pass, op) {
-                        made.push(operands);
-                        continue;
-                    }
                     if let TileOp::Part(part) = &op.what {
                         made.push(vec![part_of(m, &operands[0], part)?]);
                         continue;

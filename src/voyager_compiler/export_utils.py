@@ -786,7 +786,7 @@ def _linear_of_patches(insert: _Inserter, x: Node, weight: Node, bias) -> Node:
     return insert(_aten.reshape.default, result, [batch, features, *counts])
 
 
-def _rewrite_conv3d(model: GraphModule, node: Node) -> None:
+def _rewrite_conv3d(model: GraphModule, node: Node, pads_images: bool) -> None:
     """Rewrite a ``convolution`` over time, rows and columns into ``conv2d``
     ops.
 
@@ -797,7 +797,7 @@ def _rewrite_conv3d(model: GraphModule, node: Node) -> None:
     the frames that it meets as a batch.  A tap that only meets the padding
     adds nothing.  Where no two windows share a pixel either, it is a
     ``linear`` (``_linear_of_patches``).  One of a size that the program does
-    not fix stays as it is.
+    not fix stays as it is.  ``pads_images``: as ``rewrite_gemms`` takes it.
     """
     insert = _Inserter(model, node)
     x, weight, bias, *sizes, _, _, groups = node.args
@@ -810,12 +810,16 @@ def _rewrite_conv3d(model: GraphModule, node: Node) -> None:
     behind = ahead
     zeros = (None, 0, "constant")
     if x.target in _PADS and all(arg in zeros for arg in x.args[2:]):
-        # The padding in time comes last; that of rows and columns stays.
-        around, in_time, others = x.args[1][:4], x.args[1][4:6], x.args[1][6:]
-        if in_time and min(in_time) >= 0 and not any(others):
+        # A pair for each dim, the last dim first; time is the third.
+        pads = [*x.args[1], 0, 0, 0, 0]
+        around, in_time, others = pads[:4], pads[4:6], pads[6:]
+        if min(in_time) >= 0 and not any(others):
             x = x.args[0]
             ahead, behind = ahead + in_time[0], behind + in_time[1]
-            if any(around):
+            left, right, top, bottom = around
+            if pads_images and left == right >= 0 and top == bottom >= 0:
+                padding = [padding[0] + top, padding[1] + left]
+            elif any(around):
                 x = insert(_aten.constant_pad_nd.default, x, list(around))
     batch, channels, frames, height, width = _value(x).shape
     features, reduction, taps, *kernel = _value(weight).shape
@@ -914,7 +918,7 @@ def name_grouped_gemms(model: GraphModule) -> None:
             node.target = torch.ops.quantized_ops.grouped_mm.default
 
 
-def rewrite_gemms(model: GraphModule) -> None:
+def rewrite_gemms(model: GraphModule, pads_images: bool = False) -> None:
     """Rewrite every GEMM and convolution of a graph into the ops
     the quantizer and the planners take: ``linear``, ``matmul``,
     ``conv2d`` and, for a depthwise conv over one dim, ``conv1d``.
@@ -935,6 +939,9 @@ def rewrite_gemms(model: GraphModule) -> None:
     Args:
         model: The graph module, its values recorded (``ShapeProp`` or
             capture); rewritten in place.
+        pads_images: The target's ``Backend.pads_images``: whether the zeros
+            that a model puts around the frames of a conv, alike on both
+            sides, become the conv's own padding.
     """
     graph = model.graph
     table = lowering_decompositions()
@@ -954,7 +961,7 @@ def rewrite_gemms(model: GraphModule) -> None:
             _rewrite_scaled_sum(model, node)
         elif node.target is _aten.convolution.default:
             if _value(node.args[0]).ndim == 5 and not node.args[6]:
-                _rewrite_conv3d(model, node)
+                _rewrite_conv3d(model, node, pads_images)
             else:
                 rewrite_convolution(node)
         if node.target is _aten.conv1d.default:

@@ -1,5 +1,6 @@
 //! Which ops have to stay behind which since one of the two writes a buffer.
-use crate::codegen::ir::module::{Arg, IdMap, IdSet, Module, OpId, ValueId};
+use crate::codegen::bufferize::parts::shown;
+use crate::codegen::ir::module::{Arg, IdMap, IdSet, Module, OpId, Result, ValueId};
 use crate::codegen::ir::ops::{self, is_written};
 use crate::codegen::ir::views::Move;
 use std::collections::{HashMap, HashSet};
@@ -38,48 +39,64 @@ pub fn crossed(
     crossed
 }
 
-/// The clones that something reads behind a write to what they copy: these have to be made
-/// where they stand. Any other one is read as a view of what it copies.
-pub fn clones_to_make(program: &Module, ops: &[OpId]) -> Vec<OpId> {
-    let is_clone = |op: &OpId| program[*op].target == ops::CLONE;
-    if !ops.iter().any(is_clone) {
-        return vec![];
+/// Has what reads a `clone` read what it copies, unless something reads the clone behind a
+/// write to that. The clones that are left are made where they stand.
+pub fn drop_clones(program: &mut Module) -> Result<()> {
+    for clone in program.walk(program.body) {
+        if program[clone].target != ops::CLONE {
+            continue;
+        }
+        let (copied, copy) = (
+            program[clone].all_input_values()[0],
+            program[clone].results[0],
+        );
+        if program[copied].typ != program[copy].typ || is_read_late(program, clone) {
+            continue;
+        }
+        program.replace_all_uses_with(copy, copied)?;
+        program.erase_node(clone)?;
     }
+    Ok(())
+}
+
+/// Whether something reads a clone, or what lies in its memory, behind a write to what it
+/// copies.
+fn is_read_late(program: &Module, clone: OpId) -> bool {
+    let ops = &program[program[clone].parent].operations;
     let buffers = Buffers::new(program, ops);
-    let is_read_late = |clone: usize| {
-        let copied = buffers.of(program[ops[clone]].all_input_values()[0]);
-        // An update such as an `index_put` leaves what it is made of as it was, up to the copy
-        // back into the buffer.
-        let writes = |op: &OpId| {
-            let operation = &program[*op];
-            operation.target == ops::COPY_ && buffers.of(operation.all_input_values()[0]) == copied
-        };
-        let behind = &ops[clone + 1..];
-        let Some(write) = behind.iter().position(writes) else {
-            return false;
-        };
-        // The clone and the views of it.
-        let mut names = HashSet::from([program[ops[clone]].results[0]]);
-        behind.iter().enumerate().any(|(place, &op)| {
-            if !read_by(program, op)
-                .iter()
-                .any(|value| names.contains(value))
-            {
-                return false;
-            }
-            if matches!(program.move_of(&program[op]), Ok(Some(Move::View))) {
-                names.extend(&program[op].results);
-                return false;
-            }
-            // The write has what it reads before it writes.
-            place > write
-        })
+    let copied = buffers.of(program[clone].all_input_values()[0]);
+    let mut seen = HashSet::from([program[clone].results[0]]);
+    let mut is_written = false;
+    ops.iter().skip_while(|&&op| op != clone).any(|&op| {
+        let reads = read_by(program, op)
+            .iter()
+            .any(|value| seen.contains(value));
+        if reads && lies_in_operand(program, op) {
+            seen.extend(&program[op].results);
+        } else if reads && is_written {
+            return true;
+        }
+        // An op has what it reads before it writes. The copy back of an update is a write too,
+        // though it has nothing left to do: a clone can stand between the two.
+        let mut written = buffers.written_by(op);
+        if program[op].target == ops::COPY_ {
+            written.push(program[op].all_input_values()[0]);
+        }
+        is_written |= written.into_iter().any(|value| buffers.of(value) == copied);
+        false
+    })
+}
+
+/// Whether what an op gives can be read where its operand lies: a view but a clone, a slice or
+/// a select.
+fn lies_in_operand(program: &Module, op: OpId) -> bool {
+    let operation = &program[op];
+    let is_view = match program.move_of(operation) {
+        Ok(Some(Move::View)) => operation.target != ops::CLONE,
+        Ok(Some(Move::Slice { .. })) => true,
+        _ => false,
     };
-    let places = (0..ops.len()).filter(|&place| is_clone(&ops[place]));
-    places
-        .filter(|&clone| is_read_late(clone))
-        .map(|clone| ops[clone])
-        .collect()
+    is_view || matches!(shown(program, operation), Ok(Some(_)))
 }
 
 /// What holds elements that are read in place: a parameter, by its path, an input,
@@ -173,9 +190,7 @@ impl<'a> Buffers<'a> {
         if let (ops::GET_ATTR, [Arg::Str(path), ..]) = (operation.target, &operation.args[..]) {
             return Buffer::Parameter(path);
         }
-        let what = self.program.move_of(operation);
-        let in_place = matches!(what, Ok(Some(Move::View | Move::Slice { .. })));
-        match in_place {
+        match lies_in_operand(self.program, op) {
             true => self.of(operation.all_input_values()[0]),
             false => Buffer::Value(value),
         }

@@ -556,8 +556,9 @@ class Program(nn.Module):
         does not run (``Backend.runs_conv``), which the quantizer then sees."""
         if self.config is None or self.config.pe_array_size is None:
             return
-        rewrite_gemms(graph)
-        replace_unrun_convs(graph, self.config.backend().runs_conv)
+        backend = self.config.backend()
+        rewrite_gemms(graph, backend.pads_images)
+        replace_unrun_convs(graph, backend.runs_conv)
 
     @property
     def device(self) -> torch.device:

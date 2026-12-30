@@ -121,6 +121,7 @@ pub fn fuse(
     let (mut program, mut dtypes) = (program.clone(), dtypes.clone());
     let earlier = &options.earlier;
     earlier::read_joined(&mut program, &mut dtypes, earlier, &options.contents)?;
+    writes::drop_clones(&mut program)?;
     let (program, dtypes) = (&program, &dtypes);
     let mut contents = options.contents.clone();
     let joined = options.earlier.joined.iter().map(|joined| &joined.path);
