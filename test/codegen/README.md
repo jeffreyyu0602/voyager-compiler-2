@@ -99,7 +99,7 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `a_token_attends_the_open_block_of_its_cache` | edge case | a small attention is written out only if nothing of it is lost (0.6) |
 | `a_prompt_fills_the_cache_that_a_later_stage_quantizes` | rule | of the programs of a model, the one that attends a cache chooses its form, wherever it stands |
 | `layers_that_share_a_cache_read_what_is_stored` | rule | one of two equal quantizes is folded into the cache, and all that read either read the codes |
-| `a_cache_with_two_names_is_warned_of` | edge case | what the prompt writes under another name is lost, and is said to be |
+| `stages_know_a_cache_by_its_tensor` | rule | one cache can have a name of its own in each program, and one name can mean two caches; on both backends |
 | `a_constant_that_two_stages_pad_is_stored_once` | edge case | two programs pad one constant for kernels of different units: it is stored without either pad |
 | `a_shared_constant_has_one_name` | edge case | two programs share a constant by a name that an earlier one has given to another: both take the same new one |
 | `a_weights_block_scales_are_stored_by_block` | rule | prefill and decode read one copy of the scales, a decode in long runs |

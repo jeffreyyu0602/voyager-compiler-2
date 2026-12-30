@@ -295,8 +295,8 @@ class StoredState:
 
 
 def _formats_written(graph: GraphModule, stored: Mapping) -> Optional[dict]:
-    """The cache formats, of the ``StoredState`` records ``stored``, of the
-    buffers ``graph`` writes; None for none."""
+    """The cache formats, of the ``StoredState`` records ``stored`` by name in
+    ``graph``, of the buffers that it writes; None for none."""
     written = written_buffers(graph.graph)
     own = {
         name: record.formats
@@ -489,8 +489,10 @@ class Program(nn.Module):
         self._examples = {}
         # The input preprocessor of each stage the host preprocesses for.
         self._preprocessors = {}
-        # Each state buffer's ``StoredState`` by target: its cache formats
-        # and layout as the first stage to store it stores them.
+        # The ``StoredState`` of each state buffer: its cache formats and
+        # layout as the first stage to store it stores them.  By the model's
+        # own tensor, as stages can name one state differently; by name for a
+        # buffer that a transform added.
         self._formats = {}
         # The lowered graphs whose deferred constants are installed.
         self._installed = set()
@@ -944,14 +946,14 @@ class Program(nn.Module):
 
     def _handed_over(self) -> list:
         """What the converted stages leave for each other: ``(writer, reader,
-        target)`` of each state that one writes and another one reads,
-        ``target`` its name in the reader."""
+        target, tensor)`` of each state that one writes and another one reads:
+        its name in the reader, and the model's own tensor."""
         written = {
             name: set(map(id, own.values()))
             for name, own in written_state(self).items()
         }
         return [
-            (writer, reader, target)
+            (writer, reader, target, fetch_attr(graph, target))
             for reader, graph in self.graphs.items()
             for target in sorted(read_buffers(graph.graph))
             for writer, tensors in written.items()
@@ -974,9 +976,10 @@ class Program(nn.Module):
             name: self._tensors(name, written_buffers(graph.graph))
             for name, graph in self.graphs.items()
         }
-        for writer, reader, target in handed:
+        for writer, reader, target, tensor in handed:
             graph = self.graphs[reader].graph
-            formats = self._formats.get(target, StoredState()).formats or ()
+            record = self._formats.get(tensor, StoredState())
+            formats = record.formats or ()
             parts = {target}.union(*map(format_buffers, formats))
             parts &= {node.target for node in graph.find_nodes(op="get_attr")}
             tensors = self._tensors(reader, parts)
@@ -1027,23 +1030,29 @@ class Program(nn.Module):
             target: fetch_attr(graph, target)
             for target in sorted(graph.meta.get(STATE_BUFFERS, ()))
         }
+        stored = {
+            target: self._formats[tensor]
+            for target, tensor in held.items()
+            if tensor in self._formats
+        }
+        added = {k: v for k, v in self._formats.items() if isinstance(k, str)}
         graph.meta[STATE_LAYOUTS] = {
             target: record.layout
-            for target, record in self._formats.items()
+            for target, record in {**added, **stored}.items()
             if record.layout is not None
         }
         transform(
             graph,
             args,
             kwargs,
-            cache_formats=_formats_written(graph, self._formats),
+            cache_formats=_formats_written(graph, stored),
             config=self.config,
             model_dtype=self.model_dtype,
             **self._options,
             **self._stage_options.get(name, {}),
         )
         for cache, fmt in (graph.meta.get("cache_formats") or {}).items():
-            record = self._formats.setdefault(cache, StoredState())
+            record = self._formats.setdefault(held[cache], StoredState())
             if record.formats is None:
                 record.formats = fmt
         self._hold_relaid(graph, held)
@@ -1069,7 +1078,8 @@ class Program(nn.Module):
             if now is None:
                 continue
             layout = tuple(layout)
-            record = self._formats.setdefault(target, StoredState())
+            key = held.get(target, target)
+            record = self._formats.setdefault(key, StoredState())
             if record.layout is None:
                 record.layout = layout
             first = record.held if record.held is not None else now
@@ -1104,11 +1114,11 @@ class Program(nn.Module):
             if record.source is not None and record.held is not None
         }
 
-    def held_state(self, target: str, tensor) -> Optional[torch.Tensor]:
+    def held_state(self, tensor) -> Optional[torch.Tensor]:
         """What the lowered stages hold in the place of the model's state
-        ``tensor``, the buffer ``target``, in the model's own order; None for
-        a cache they store in another format (``meta["cache_formats"]``)."""
-        record = self._formats.get(target, StoredState())
+        ``tensor``, in the model's own order; None for a cache they store in
+        another format (``meta["cache_formats"]``)."""
+        record = self._formats.get(tensor, StoredState())
         if record.formats is not None:
             return None
         held = tensor if record.held is None else record.held

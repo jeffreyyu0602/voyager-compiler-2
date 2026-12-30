@@ -457,7 +457,7 @@ def _states_left(program: Program, written) -> Dict[str, object]:
     """``Results.states`` of a stage that has just run."""
     held = written
     if program.transformed:
-        held = {t: program.held_state(t, own) for t, own in written.items()}
+        held = {t: program.held_state(own) for t, own in written.items()}
     return {t: None if v is None else v.clone() for t, v in held.items()}
 
 
@@ -476,14 +476,9 @@ def lost_writes(before, program: Program) -> Dict[str, list]:
     """Which state buffers does each stage write as converted (``before``,
     its ``written_state``) but no longer write as transformed, by stage
     name, empty lists dropped?  A KV cache the program stores in another
-    format (``meta["cache_formats"]``) is written through its stored
-    buffers and is not lost; a state tensor the stages hold relaid
+    format (``Program.held_state``) is written through its stored buffers
+    and is not lost; a state tensor the stages hold relaid
     (``Program.relaid_state``) is written through that copy."""
-    restored = {
-        cache
-        for name in program.stages
-        for cache in (program.graphs[name].meta.get("cache_formats") or {})
-    }
     relaid = {
         id(held): id(source) for source, held in program.relaid_state().items()
     }
@@ -498,7 +493,8 @@ def lost_writes(before, program: Program) -> Dict[str, list]:
         missing = sorted(
             target
             for target, tensor in written.items()
-            if id(tensor) not in after[name] and target not in restored
+            if id(tensor) not in after[name]
+            and program.held_state(tensor) is not None
         )
         if missing:
             lost[name] = missing

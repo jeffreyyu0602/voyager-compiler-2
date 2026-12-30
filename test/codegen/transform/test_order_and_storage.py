@@ -32,6 +32,7 @@ from helpers import (
 )
 
 from voyager_compiler import Program, Stage, program
+from voyager_compiler.backend.trainium import TRN2
 
 HEADS, WIDTH, ROWS, FEATURES = 2, 128, 64, 64
 # Of sums in another order; a wrong order gives an error of about 1.
@@ -476,30 +477,60 @@ def test_layers_that_share_a_cache_read_what_is_stored(tmp_path):
     compile_program(own, {stage: tmp_path / stage for stage in stages})
 
 
-def test_a_cache_with_two_names_is_warned_of(caplog):
-    """The prompt's stage finds the form of a cache by its name. One that has
-    another name for it writes tokens that the later stage does not see."""
+class PromptOf(torch.nn.Module):
+    """Writes a prompt into the caches of ``model``, a part of it: they have
+    other names here than in ``model`` itself."""
 
-    class Prompt(torch.nn.Module):
-        def __init__(self, model):
-            super().__init__()
-            self.model = model
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
 
-        def forward(self, x):
-            return self.model.write(x, torch.arange(x.shape[1]))
+    def forward(self, x):
+        return self.model.write(x, torch.arange(x.shape[1]))
 
-    model = AttendsCaches().to(BF16).eval()
+
+@pytest.mark.parametrize(
+    "names", ["one_cache_two_names", "two_caches_one_name"]
+)
+@pytest.mark.parametrize(
+    "scheme, config",
+    [("MXINT8", None), ("FP8", None), ("FP8_IEEE", TRN2)],
+    ids=["MXINT8", "FP8", "trn2"],
+)
+def test_stages_know_a_cache_by_its_tensor(names, scheme, config, tmp_path):
+    """The decode stores its caches as codes. So does a prompt that has another
+    name for them, and a draft model with caches of its own of the same name
+    keeps out of them."""
+    decode, draft = LayersShareCaches(), WritesPrompt()
+    mask = torch.where(torch.arange(3 * ROWS) > ROWS, -1e30, 0.0).to(BF16)
+    # Small numbers, so that the decode attends all tokens alike.
+    prompt, token = bf16(1, ROWS, WIDTH) / 8, bf16(1, 1, WIDTH) / 8
+    if names == "one_cache_two_names":
+        written = {"prefill": PromptOf(decode)}
+    else:
+        prefill = WritesPrompt()
+        # One set of weights and caches.
+        prefill.__dict__.update(decode.__dict__)
+        written = {"prefill": prefill, "draft": draft}
     stages = {
-        "prefill": Stage(Prompt(model), (bf16(1, ROWS, WIDTH),)),
-        "decode": Stage(model, (bf16(1, 1, WIDTH), torch.tensor([ROWS]))),
+        name: Stage(module.to(BF16).eval(), (prompt * (nth + 1),))
+        for nth, (name, module) in enumerate(written.items())
     }
-    config = accelerator("MXINT8")
-    quantizer = quantizer_for("MXINT8", config)
+    attended = token, torch.tensor([ROWS]), mask
+    stages["decode"] = Stage(decode.to(BF16).eval(), attended)
+    config = config or accelerator(scheme)
+    quantizer = quantizer_for(scheme, config)
+    model = torch.nn.ModuleList([decode, *written.values()])
     own = Program(model, quantizer, stages, config=config)
     with torch.no_grad():
+        calls = [(name, stage.args, {}) for name, stage in stages.items()]
+        own.calibrate([calls] * 2)
+        # A lost prompt shows only if the caches do not hold it yet.
+        for cache in own.state().values():
+            cache.zero_()
         own.convert()
-        own.transform(keep_fp32=False)
-    assert "decode does not see what prefill writes" in caplog.text
+        transform_and_compare(own, keep_fp32=False)
+    compile_program(own, {stage: tmp_path / stage for stage in stages})
 
 
 class QueriesAttend(torch.nn.Module):
