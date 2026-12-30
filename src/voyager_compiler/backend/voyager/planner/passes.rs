@@ -43,14 +43,18 @@ pub enum Room {
 /// A value that several ops read is computed again in the pass of each, if all of
 /// them can go on there, and lies in a tile else. The rows that no fetch reads end
 /// to end are padded. Only a walk over all ops tells which these are.
+///
+/// Gives the first kind of less room in which the tile has other passes, None if it has these
+/// in all.
 pub fn fill(
     kernel: &Kernel<'_>,
     hardware: &Hardware,
     tiled: &Tiled<'_>,
     room: Room,
     plan: &mut Plan,
-) -> Result<(), Refusal> {
+) -> Result<Option<Room>, Refusal> {
     let (mut stored, mut short) = (HashSet::new(), vec![]);
+    let mut tighter = None;
     loop {
         let draft = Draft::new(kernel, tiled, hardware, &short, plan)?;
         let mut walk = Walk {
@@ -59,6 +63,7 @@ pub fn fill(
             draft,
             stored: &stored,
             room,
+            tighter,
             failed: None,
             open: vec![],
             permuted: vec![],
@@ -67,11 +72,12 @@ pub fn fill(
         };
         let walked = walk.all();
         let (failed, mut found) = (walk.failed, walk.found);
+        tighter = walk.tighter;
         found.retain(|axis| !short.contains(axis));
         if let Some(value) = failed {
             stored.insert(value);
         } else if found.is_empty() {
-            return walked;
+            return walked.map(|()| tighter);
         }
         short.extend(found);
     }
@@ -84,6 +90,8 @@ struct Walk<'a> {
     /// The values with several readers that lie in a tile.
     stored: &'a HashSet<ValueId>,
     room: Room,
+    /// The first kind of less room in which some pass would be another one.
+    tighter: Option<Room>,
     /// One that has to be among them.
     failed: Option<ValueId>,
     open: Vec<Open>,
@@ -682,16 +690,26 @@ impl<'a> Walk<'a> {
         Err(Refusal::unbuilt("a value that is computed twice"))
     }
 
+    /// Whether the tile has only so much room. If it has more, notes that with so little some
+    /// pass would be another one.
+    fn has_only(&mut self, room: Room) -> bool {
+        if self.room < room {
+            self.tighter = Some(self.tighter.map_or(room, |known| known.min(room)));
+        }
+        self.room >= room
+    }
+
     /// Has a pass write what it ends with into tiles.
     fn close(&mut self, mut open: Open, values: &[ValueId]) -> Result<(), Refusal> {
         // The last round does not need the sum any more that it has read.
         let sum = open.sum.map(|rounds| rounds.tile);
-        let mut over = sum.filter(|_| self.room >= Room::Little && values.len() == 1);
+        let mut over = sum.filter(|_| values.len() == 1 && self.has_only(Room::Little));
         if self.end_sum(&mut open, values)? {
             return Ok(());
         }
-        if let (None, Room::Least, &[value]) = (over, self.room, values) {
-            over = self.read_last(open.pass, value);
+        if let (None, &[value]) = (over, values) {
+            let place = self.read_last(open.pass, value);
+            over = place.filter(|_| self.has_only(Room::Least));
         }
         let what = |nth: usize| match open.last {
             plan::Operand::Made { op, .. } if values.len() > 1 => plan::Operand::Made {

@@ -336,16 +336,63 @@ pub(super) fn may_fit(
     tails: &[i64],
     h: &Hardware,
 ) -> bool {
+    lacks(slots, sizes, tails, h) <= 0
+}
+
+/// How many bytes are too many for buffers with these slots, if enough of them can share
+/// banks; below 0 what is left.
+pub(super) fn lacks(
+    slots: impl Iterator<Item = i64> + Clone,
+    sizes: &[i64],
+    tails: &[i64],
+    h: &Hardware,
+) -> i64 {
     let bytes: i64 = slots.clone().zip(sizes).map(|(n, size)| n * size).sum();
     let bank = h.bank_bytes;
     if bank == 0 {
-        return bytes + tails.iter().sum::<i64>() <= h.scratch;
+        return bytes + tails.iter().sum::<i64>() - h.scratch;
     }
     // The second slots start on a bank of their own.
     let first = ceil(sizes.iter().sum(), bank) * bank;
     let doubled = slots.zip(sizes).filter(|&(n, _)| n > 1);
     let second: i64 = doubled.map(|(_, size)| size).sum();
-    bytes <= h.scratch && first + second <= h.banks * bank
+    (bytes - h.scratch).max(first + second - h.banks * bank)
+}
+
+/// Whether any groups of buffers that `may_fit` have enough banks, without the reads past the
+/// last slots.
+///
+/// No groups take fewer banks than two: all buffers with two slots, and with them some of the
+/// others, for what is left of their last bank; and the rest.
+pub(super) fn has_groups(
+    slots: impl Iterator<Item = i64> + Clone,
+    sizes: &[i64],
+    h: &Hardware,
+) -> bool {
+    let bank = h.bank_bytes;
+    let with = |count: i64| {
+        let own = slots.clone().zip(sizes).filter(move |&(n, _)| n == count);
+        own.map(|(_, &size)| size)
+    };
+    let (single, double): (i64, i64) = (with(1).sum(), with(2).sum());
+    let region = ceil(double, bank);
+    let left = region * bank - double;
+    // What the banks beside the two regions cannot hold of the others.
+    let over = single - (h.banks - 2 * region) * bank;
+    if over <= 0 {
+        return true;
+    }
+    // The sums of some of the others that fit in what is left.
+    let mut sums = vec![0];
+    for size in with(1) {
+        for nth in 0..sums.len() {
+            let sum = sums[nth] + size;
+            if sum <= left && !sums.contains(&sum) {
+                sums.push(sum);
+            }
+        }
+    }
+    sums.iter().any(|&sum| sum >= over)
 }
 
 /// The buffers that share banks, in groups, which are none in a build without
@@ -369,6 +416,9 @@ pub(super) fn place(
     let alone = alone.map(|(n, (&size, &tail))| banks_alone(size, tail, n, h.bank_bytes));
     if alone.sum::<i64>() <= h.banks {
         return Some((0..sizes.len()).map(|id| vec![id]).collect());
+    }
+    if !has_groups(slots.clone(), sizes, h) {
+        return None;
     }
     let tile = ask(solved);
     solved.asked[tile].place(slots.collect(), h)

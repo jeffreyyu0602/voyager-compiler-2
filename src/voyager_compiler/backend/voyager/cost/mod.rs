@@ -25,7 +25,7 @@ pub use placement::Solved;
 use std::cell::OnceCell;
 use std::ops::Range;
 use timing::Schedule;
-pub use traffic::Traffic;
+pub use traffic::{Copied, Traffic};
 pub use vector::is_worth_a_second_trip;
 use vector::Launch;
 
@@ -494,10 +494,23 @@ impl Layout {
         self.sizes[buffer]
     }
 
+    /// How many bytes are too many for the slots that the buffers have now; below 0 what is
+    /// left.
+    pub fn lacks(&self, plan: &Plan, h: &Hardware) -> i64 {
+        let slots = plan.buffers.iter().map(|buffer| buffer.slots);
+        placement::lacks(slots, &self.sizes, &self.tails, h)
+    }
+
     /// Whether the buffers may fit with the slots they have now.
     pub fn may_fit(&self, plan: &Plan, h: &Hardware) -> bool {
         let slots = plan.buffers.iter().map(|buffer| buffer.slots);
         placement::may_fit(slots, &self.sizes, &self.tails, h)
+    }
+
+    /// Whether any groups of the buffers that share banks fit, for buffers that `may_fit`.
+    pub fn has_groups(&self, plan: &Plan, h: &Hardware) -> bool {
+        let slots = plan.buffers.iter().map(|buffer| buffer.slots);
+        h.bank_bytes == 0 || placement::has_groups(slots, &self.sizes, h)
     }
 
     /// Gives every buffer its banks, for the slots it has now; false when they

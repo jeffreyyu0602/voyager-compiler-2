@@ -82,6 +82,48 @@ pub struct Traffic {
     turns: Vec<Few<Turn>>,
 }
 
+/// The bytes and the cycles of all copies of a plan, for any choice of slots of some buffers.
+/// Only the loads of these buffers' whole tiles hang on it: with one slot they can have to
+/// bring a tile again.
+pub struct Copied {
+    /// With one slot for each of them.
+    single: [i64; 2],
+    /// By buffer, how much less it is with two.
+    saved: Vec<(BufferId, [i64; 2])>,
+}
+
+impl Copied {
+    /// Leaves these buffers with one slot.
+    pub fn new(
+        plan: &mut Plan,
+        buffers: impl Iterator<Item = BufferId>,
+        hardware: &Hardware,
+    ) -> Result<Self, Refusal> {
+        let mut saved = vec![];
+        for id in buffers {
+            plan.buffers[id].slots = 2;
+            let double = Traffic::of_tile(plan, id, hardware)?;
+            plan.buffers[id].slots = 1;
+            let single = Traffic::of_tile(plan, id, hardware)?;
+            saved.push((id, [0, 1].map(|what| single[what] - double[what])));
+        }
+        let single = Traffic::new(plan, hardware)?;
+        Ok(Self {
+            single: [single.bytes, single.cycles],
+            saved,
+        })
+    }
+
+    /// With the slots that the buffers have now.
+    pub fn with(&self, plan: &Plan) -> [i64; 2] {
+        let doubled = self.saved.iter();
+        let doubled = doubled.filter(|(id, _)| plan.buffers[*id].slots > 1);
+        doubled.fold(self.single, |[bytes, cycles], (_, saved)| {
+            [bytes - saved[0], cycles - saved[1]]
+        })
+    }
+}
+
 impl Clipped {
     fn new(
         plan: &Plan,
@@ -252,8 +294,8 @@ fn made_turns(plan: &Plan, buffer: &Buffer) -> Result<Few<Turn>, Refusal> {
 }
 
 impl Traffic {
-    pub fn new(plan: &Plan, hardware: &Hardware) -> Result<Self, Refusal> {
-        let mut traffic = Self {
+    fn none(plan: &Plan, hardware: &Hardware) -> Self {
+        Self {
             loads: vec![],
             stores: vec![],
             packed: Packed::default(),
@@ -262,7 +304,22 @@ impl Traffic {
             cycles: 0,
             latency: hardware.latency_cycles(),
             turns: Vec::with_capacity(plan.buffers.len()),
-        };
+        }
+    }
+
+    /// The bytes and the cycles of the loads of a buffer's whole tile.
+    fn of_tile(plan: &Plan, id: BufferId, hardware: &Hardware) -> Result<[i64; 2], Refusal> {
+        let buffer = &plan.buffers[id];
+        let mut own = Self::none(plan, hardware);
+        if let Some(load) = &buffer.load {
+            let on = plan.load_steps(buffer, load)?;
+            own.load(plan, id, load, None, on, hardware);
+        }
+        Ok([own.bytes, own.cycles])
+    }
+
+    pub fn new(plan: &Plan, hardware: &Hardware) -> Result<Self, Refusal> {
+        let mut traffic = Self::none(plan, hardware);
         for (id, buffer) in plan.buffers.iter().enumerate() {
             let turns = match &buffer.load {
                 Some(load) => {

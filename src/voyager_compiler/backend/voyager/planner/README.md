@@ -256,7 +256,9 @@ Example: `(x * y).sum(0)` over 16 steps: each multiplies and sums, the last also
      and nothing loaded.
      The bank then reads and writes by turns, so the pass takes twice as long.
 - **Room.** The cost model places the buffers in banks and says whether they fit, with what a fetch reads and a unit
-  writes past the tile.
+  writes past the tile. Buffers that share banks are a group, and no groups take fewer banks than two: all buffers with
+  two slots, with some of the others in what is left of their last bank; and the rest. If these two do not fit, it
+  searches for no others.
 - **Counters.** A kernel has 31: one for each unit it uses, each buffer that is loaded and each that is stored.
 
 ## 7. Search

@@ -4,7 +4,7 @@ use super::bound::Bound;
 use super::matrix::Kernel;
 use super::passes::{self, Room};
 use crate::backend::voyager::cost::{
-    matrix_op_place, read_of, Layout, Phase, Solved, Timed, Traffic,
+    matrix_op_place, read_of, Copied, Layout, Phase, Solved, Timed, Traffic,
 };
 use crate::backend::voyager::hardware::{Hardware, INTRA_OP_COUNTER};
 use crate::codegen::axes::Tiled;
@@ -38,8 +38,8 @@ pub struct Search<'a> {
 #[derive(Default)]
 struct Filled {
     plan: Plan,
-    /// None if it was not asked for yet.
-    result: Option<Result<(), Refusal>>,
+    /// What `passes::fill` gives; None if it was not asked for yet.
+    result: Option<Result<Option<Room>, Refusal>>,
 }
 
 /// By `Room`.
@@ -165,7 +165,7 @@ impl<'a> Search<'a> {
         tile: &mut FilledTile,
     ) -> Result<(), Refusal> {
         self.is_cramped = false;
-        let plan = self.filled(tiled, has_two_in_flight, Room::Plenty, tile)?;
+        let (plan, mut tighter) = self.filled(tiled, has_two_in_flight, Room::Plenty, tile)?;
         let mut tiles = plan.buffers.len();
         let mut result = self.price_passes(plan);
         let has_no_room = matches!(&result, Err(refusal) if refusal.kind == RefusalKind::Room);
@@ -173,10 +173,19 @@ impl<'a> Search<'a> {
             return result;
         }
         for room in [Room::Little, Room::Least] {
+            // It has the same passes as with more room.
+            if tighter.is_none_or(|first| room < first) {
+                continue;
+            }
+            tighter = Some(Room::Least);
             let filled = self.filled(tiled, has_two_in_flight, room, tile);
-            let Some(plan) = filled.ok().filter(|plan| plan.buffers.len() < tiles) else {
+            let Some((plan, next)) = filled.ok() else {
                 continue;
             };
+            tighter = next;
+            if plan.buffers.len() >= tiles {
+                continue;
+            }
             tiles = plan.buffers.len();
             self.is_cramped = false;
             let priced = self.price_passes(plan);
@@ -189,15 +198,15 @@ impl<'a> Search<'a> {
         result
     }
 
-    /// The passes of the tile for one kind of room. How many tiles are in flight changes
-    /// nothing of them, so they are made once.
+    /// The passes of the tile for one kind of room, and what `passes::fill` says of others. How
+    /// many tiles are in flight changes nothing of them, so they are made once.
     fn filled<'p>(
         &self,
         tiled: &Tiled,
         has_two_in_flight: bool,
         room: Room,
         tile: &'p mut FilledTile,
-    ) -> Result<&'p mut Plan, Refusal> {
+    ) -> Result<(&'p mut Plan, Option<Room>), Refusal> {
         let Filled { plan, result } = &mut tile[room as usize];
         let result = match result {
             Some(known) => {
@@ -206,9 +215,9 @@ impl<'a> Search<'a> {
             }
             None => result.insert(passes::fill(self.kernel, self.hardware, tiled, room, plan)),
         };
-        result.clone()?;
+        let tighter = result.clone()?;
         plan.has_two_in_flight = has_two_in_flight;
-        Ok(plan)
+        Ok((plan, tighter))
     }
 
     fn price_passes(&mut self, plan: &mut Plan) -> Result<(), Refusal> {
@@ -298,25 +307,33 @@ impl<'a> Search<'a> {
         if !layout.may_fit(plan, self.hardware) {
             return Ok(false);
         }
+        give_slots(plan, equal, 0);
+        let lacks = layout.lacks(plan, self.hardware);
+        let groups = alike(self.kernel.module, plan, layout, equal);
+        let sized = |group: Vec<usize>| (layout.size(equal[group[0]]), group);
+        let groups: Vec<_> = groups.into_iter().map(sized).collect();
+        let choices = choices(&groups, fewer, lacks);
+        let mut copied = None;
+        if choices.len() > equal.len() + rarer.len() {
+            let chosen = equal.iter().chain(rarer).copied();
+            copied = Some(Copied::new(plan, chosen, self.hardware)?);
+        }
         let mut fits = false;
-        for choice in choices(&alike(self.kernel.module, plan, layout, equal), fewer) {
+        for choice in choices {
             give_slots(plan, equal, choice);
             give_slots(plan, rarer, u64::MAX);
-            if !layout.may_fit(plan, self.hardware) {
-                continue;
-            }
             for &buffer in rarer {
                 plan.buffers[buffer].slots = 2;
                 if !layout.may_fit(plan, self.hardware) {
                     plan.buffers[buffer].slots = 1;
                 }
             }
-            fits |= self.price_slots(plan, layout, mappings)?;
+            fits |= self.price_slots(plan, layout, mappings, copied.as_ref())?;
             // They can fit by their sizes and still find no banks.
             for &buffer in rarer.iter().rev() {
                 if !fits && plan.buffers[buffer].slots == 2 {
                     plan.buffers[buffer].slots = 1;
-                    fits = self.price_slots(plan, layout, mappings)?;
+                    fits = self.price_slots(plan, layout, mappings, copied.as_ref())?;
                 }
             }
         }
@@ -325,12 +342,23 @@ impl<'a> Search<'a> {
 
     /// Prices a plan whose slots are chosen, with every split of its tile. False if its
     /// buffers find no banks.
+    ///
+    /// * `copied`: what it copies with these slots, if that is known.
     fn price_slots(
         &mut self,
         plan: &mut Plan,
         layout: &mut Layout,
         mappings: &[(i64, Mapping)],
+        copied: Option<&Copied>,
     ) -> Result<bool, Refusal> {
+        if let Some([bytes, cycles]) = copied.map(|copied| copied.with(plan)) {
+            if cycles > self.limit(bytes) {
+                return Ok(true);
+            }
+            if mappings.is_empty() && !layout.has_groups(plan, self.hardware) {
+                return Ok(false);
+            }
+        }
         let quickest = mappings.first().map_or(0, |&(least, _)| least);
         let traffic = Traffic::new(plan, self.hardware)?;
         if traffic.cycles.max(quickest) > self.limit(traffic.bytes) {
@@ -532,14 +560,26 @@ fn alike(module: &Module, plan: &Plan, layout: &Layout, buffers: &[BufferId]) ->
     groups.into_values().collect()
 }
 
-/// The sets of `few` places, as bits, that take the first or the last ones of each group.
-fn choices(groups: &[Vec<usize>], few: usize) -> Vec<u64> {
-    let Some((group, others)) = groups.split_last() else {
-        return if few == 0 { vec![0] } else { vec![] };
+/// The sets of `few` places, as bits, that take the first or the last ones of each group and
+/// whose sizes add up to `least`.
+///
+/// * `groups`: the size of each place of a group, and the places; the largest come first.
+fn choices(groups: &[(i64, Vec<usize>)], few: usize, least: i64) -> Vec<u64> {
+    let (mut left, mut most) = (few, 0);
+    for (size, group) in groups {
+        let taken = left.min(group.len());
+        left -= taken;
+        most += taken as i64 * size;
+    }
+    if left > 0 || most < least {
+        return vec![];
+    }
+    let Some(((size, group), others)) = groups.split_last() else {
+        return vec![0];
     };
     let mut sets = vec![];
     for own in 0..=few.min(group.len()) {
-        let left = choices(others, few - own);
+        let left = choices(others, few - own, least - own as i64 * size);
         let mut ends = vec![&group[..own], &group[group.len() - own..]];
         ends.dedup();
         for end in ends {
