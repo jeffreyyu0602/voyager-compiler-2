@@ -37,6 +37,7 @@ from voyager_compiler.export_utils import (
     lowering_decompositions,
     rewrite_gemms,
     whole_factors,
+    starts_with_a_number,
 )
 from voyager_compiler.shape_prop import (
     fetch_attr,
@@ -88,8 +89,9 @@ def _is_view_of_pixels(node) -> bool:
 
 def _outside_op_set(graph, split) -> list:
     """The ``call_function`` nodes of ``graph`` outside Voyager's op set, those
-    of an op in ``split``, the pads that crop a side, and those that only move
-    elements as a view and an ``expand`` do."""
+    of an op in ``split``, the pads that crop a side, those that only move
+    elements as a view and an ``expand`` do, and the arithmetic ops of a number
+    and a tensor."""
     return [
         node
         for node in graph.nodes
@@ -97,6 +99,7 @@ def _outside_op_set(graph, split) -> list:
         and (
             node.target in split
             or not is_voyager_op(node.target)
+            or starts_with_a_number(node.target, node.args)
             or (node.target is _PAD and min(node.args[1]) < 0)
             or _is_view_of_pixels(node)
         )

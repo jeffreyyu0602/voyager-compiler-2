@@ -128,6 +128,9 @@ sections of the planners' ([Voyager](../../src/voyager_compiler/backend/voyager/
 | `the_first_largest_element_of_a_patch_gets_the_gradient` | edge case | a max pool's backward where several elements are the largest, or nearly |
 | `an_attention_of_few_scores_is_not_the_arrays` | critical kernel | the array takes one set of keys a step, however few (0.6) |
 | `the_cpu_computes_no_constant` | rule | an `expand` of a constant is not stored, but what the CPU would compute behind it is (0.5) |
+| `a_norm_in_training_mode_moves_its_statistics` | edge case | one op can write several values, and PyTorch's schema need not say so |
+| `a_number_can_come_first` | rule | `torch.sub(1, x)`: the units take a number in the second place alone |
+| `pieces_without_elements_are_left_out` | edge case | `block_diag` joins such pieces; no tile has none |
 | `a_bias_has_the_scale_of_each_input` | rule | compared with the model before it was quantized, as the numerics checks compare with the converted one |
 | `the_conversion_check_finds_a_bias_of_another_scale` | rule | `--debug` compares each converted GEMM alone |
 

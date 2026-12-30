@@ -1599,8 +1599,11 @@ def _fill_behind(model, value, dim, pad):
     it was cropped from, or is computed from; ``None`` when there is none."""
     size = value.shape[dim]
     if value.target is torch.ops.aten.slice.Tensor:
-        source, at, start, end = value.args[:4]
-        whole = (at % len(value.shape) - len(value.shape), start, end)
+        source = value.args[0]
+        at = get_arg_value(value, 1, "dim", 0) % len(value.shape)
+        start = get_arg_value(value, 2, "start", 0)
+        end = get_arg_value(value, 3, "end")
+        whole = (at - len(value.shape), start, end)
         if whole == (dim, 0, size) and source.shape[dim] == size + pad:
             return value.meta.get(DROPPED_VALUE)
         return None

@@ -41,6 +41,21 @@ _FUNCTIONAL_COPY = torch.ops.aten.copy.default
 _DETACH = torch.ops.aten.detach_.default
 
 
+def _batch_norm(input, weight, bias, mean, variance, training, *options):
+    """``native_batch_norm`` in training mode, with the writes of its running
+    statistics that its schema does not mark."""
+    norm = torch.ops.aten._native_batch_norm_legit_functional.default
+    *results, new_mean, new_variance = norm(
+        input, weight, bias, mean, variance, training, *options
+    )
+    mean.copy_(new_mean)
+    variance.copy_(new_variance)
+    return tuple(results)
+
+
+_WITH_MARKED_WRITES = {torch.ops.aten.native_batch_norm.default: _batch_norm}
+
+
 def _storage(value):
     """A key for the storage tensor ``value`` lives in; ``None`` for a
     non-tensor."""
@@ -274,21 +289,18 @@ class _Functionalizer:
             )
 
     def rewrite_write(self, node: Node, written, roots) -> None:
-        """Replace ``node``, which writes one root in place, by its
-        functional form (``write_functionally``).
+        """Replace ``node``, which writes in place, by its functional form
+        (``write_functionally``), or by one for each value it writes
+        (``write_each``).
 
         Raises:
-            NotImplementedError: ``node`` writes several roots
-                (``batch_norm``'s running statistics) or storage several
-                buffers share.
+            NotImplementedError: ``node`` writes storage several buffers
+                share.
         """
         target = node.target
         if len(roots) != 1 or len(written) != 1:
-            raise NotImplementedError(
-                f"'{node.name}' ({target}) writes "
-                f"{sorted(r.name for r in roots)} in place: only an op "
-                f"writing one value is lowered"
-            )
+            self.write_each(node, written)
+            return
         (root,) = roots
         (destination,) = written
         if root.op == "get_attr" and root.target in self.shared:
@@ -298,6 +310,85 @@ class _Functionalizer:
                 f"aliased buffers is not lowered"
             )
         self.write_functionally(node, destination, root)
+
+    def write_each(self, node: Node, written) -> None:
+        """Replace ``node``, which writes several values (``batch_norm``'s
+        running statistics), by its functional form and a copy of each new
+        value into its place, whose turn as a write comes next."""
+        operands = node.all_input_nodes
+
+        def call(*values):
+            env = dict(zip(operands, values))
+            args = torch.fx.map_arg(node.args, env.__getitem__)
+            kwargs = torch.fx.map_arg(node.kwargs, env.__getitem__)
+            results = node.target(*args, **kwargs)
+            return results, [env[destination] for destination in written]
+
+        # The writes inside of a composite op show in its trace only.
+        traced = make_fx(
+            call, decomposition_table=_WITH_MARKED_WRITES, tracing_mode="fake"
+        )(*[fake_like(_value(n)) for n in operands])
+        traced = self.trace(traced, operands)
+        env = self.insert(traced, operands, node)
+        results, contents = torch.fx.map_arg(
+            traced.output_node().args[0], env.__getitem__
+        )
+        if isinstance(results, Node):
+            node.replace_all_uses_with(results)
+        for pick in list(node.users):
+            pick.replace_all_uses_with(results[pick.args[1]])
+            self.graph.erase_node(pick)
+        for destination, value in zip(written, contents):
+            with self.graph.inserting_before(node):
+                copy = self.graph.call_function(_COPY, (destination, value))
+            self.mark(copy)
+            root = self.names_root(copy, destination)
+            self.rewrite_write(copy, [destination], {root})
+        self.graph.erase_node(node)
+
+    def trace(self, function, operands):
+        """The graph of ``function`` over the values of ``operands``, without
+        writes but for a last copy into each operand that it writes."""
+        values = [fake_like(_value(n)) for n in operands]
+        traced = make_fx(
+            functionalize(function, remove="mutations"),
+            decomposition_table=lowering_decompositions(),
+            tracing_mode="fake",
+        )(*values).graph
+        # The graph reads the new contents instead of these copies.
+        placeholders = traced.find_nodes(op="placeholder")
+        for op in traced.find_nodes(op="call_function", target=_COPY):
+            if op.args[0] in placeholders:
+                traced.erase_node(op)
+        traced.eliminate_dead_code()
+        return traced
+
+    def insert(self, traced, operands, node: Node) -> dict:
+        """Puts the ops of ``traced``, a graph over ``operands``, ahead of
+        ``node``, whose metadata they take, and returns what stands for each
+        node of ``traced``."""
+        env = dict(zip(traced.find_nodes(op="placeholder"), operands))
+        for op in traced.nodes:
+            if op.op != "call_function":
+                continue
+            if op.target is _FUNCTIONAL_COPY and _same_layout(
+                op.args[0], op.args[1]
+            ):
+                # A copy into a view of its own shape and dtype: the value.
+                env[op] = self.name_apart(env[op.args[1]], node)
+                continue
+            with self.graph.inserting_before(node):
+                copy = self.graph.node_copy(op, env.__getitem__)
+            copy.meta = {
+                key: item
+                for key, item in node.meta.items()
+                if key not in ("val", "dtype")
+            }
+            _stamp(copy, self.model)
+            self.mark(copy)
+            self.register(copy)
+            env[op] = copy
+        return env
 
     def write_functionally(self, node: Node, destination: Node, root: Node):
         """Replace ``node``, which writes ``destination``, a name of
@@ -330,39 +421,8 @@ class _Functionalizer:
             run(node)
             return base_value
 
-        values = [fake_like(_value(n)) for n in (base, *operands)]
-        traced = make_fx(
-            functionalize(write, remove="mutations"),
-            decomposition_table=lowering_decompositions(),
-            tracing_mode="fake",
-        )(*values).graph
-        placeholders = traced.find_nodes(op="placeholder")
-        # The functionalized function writes its input back; the graph
-        # reads the new contents instead.
-        for op in traced.find_nodes(op="call_function", target=_COPY):
-            if op.args[0] in placeholders:
-                traced.erase_node(op)
-        traced.eliminate_dead_code()
-        env = dict(zip(placeholders, (base, *operands)))
-        for op in traced.nodes:
-            if op.op != "call_function":
-                continue
-            if op.target is _FUNCTIONAL_COPY and _same_layout(
-                op.args[0], op.args[1]
-            ):
-                # A copy into a view of its own shape and dtype: the value.
-                env[op] = self.name_apart(env[op.args[1]], node)
-                continue
-            with self.graph.inserting_before(node):
-                copy = self.graph.node_copy(op, env.__getitem__)
-            copy.meta = {
-                key: item
-                for key, item in node.meta.items()
-                if key not in ("val", "dtype")
-            }
-            _stamp(copy, self.model)
-            self.mark(copy)
-            env[op] = copy
+        traced = self.trace(write, [base, *operands])
+        env = self.insert(traced, [base, *operands], node)
         (result,) = traced.output_node().args
         contents = env[result]
         if contents is not base and contents not in operands:
@@ -496,9 +556,7 @@ def functionalize_buffer_writes(model: GraphModule) -> None:
         model: The shape-propagated graph, rewritten in place.
 
     Raises:
-        NotImplementedError: A write into several values at once
-            (``batch_norm``'s running statistics) or into buffers that
-            share storage; or an op changing a buffer's shape or strides
-            in place (``t_``).
+        NotImplementedError: A write into buffers that share storage, or an
+            op changing a buffer's shape or strides in place (``t_``).
     """
     _Functionalizer(model).run()

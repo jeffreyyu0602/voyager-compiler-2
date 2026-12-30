@@ -152,7 +152,6 @@ def transform(
     fake_args = [fake_like(arg) for arg in flatten_args]
     ShapeProp(model).propagate(*fake_args)
     specialize_symbolic_sizes(model)
-    drop_empty_cat_operands(model)
     name_grouped_gemms(model)
     # Functionalized first, so the lowering meets no in-place op.
     functionalize_buffer_writes(model)
@@ -160,6 +159,7 @@ def transform(
     backend = config.backend() if config.pe_array_size is not None else None
     split = OPTIONAL_OPS - backend.whole_ops if backend else frozenset()
     lower_to_core_aten(model, split)
+    drop_empty_cat_operands(model)
     restate_as_strided(model)
     slice_split_pieces(model)
     if not keep_fp32:

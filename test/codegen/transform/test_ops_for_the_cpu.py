@@ -130,6 +130,37 @@ def test_a_composite_op_writes_only_what_it_made(tmp_path, op):
 
 
 @pytest.mark.parametrize(
+    "norm, flag",
+    [(F.batch_norm, "training"), (F.instance_norm, "use_input_stats")],
+)
+def test_a_norm_in_training_mode_moves_its_statistics(tmp_path, norm, flag):
+    """It writes two running statistics, which PyTorch's schema of a batch norm
+    does not say. ``compile_model`` compares what the inputs hold afterwards."""
+
+    def model(x, mean, variance):
+        return norm(x, mean, variance, **{flag: True}) * 2
+
+    statistics = torch.zeros(64, dtype=BF16), torch.ones(64, dtype=BF16)
+    inputs = bf16(4, 64, 16, 16) + 3, *statistics
+    compile_model(model, inputs, tmp_path, on_cpu=["var_mean"])
+
+
+@pytest.mark.parametrize("op", [torch.add, torch.sub, torch.mul, torch.div])
+def test_a_number_can_come_first(tmp_path, op):
+    """The ops of the units take a number in the second place alone."""
+    x = bf16(FEATURES, FEATURES).abs() + 1
+    run = compile_model(lambda x: op(3, x) * x, (x,), tmp_path)
+    assert run.kernels
+
+
+def test_pieces_without_elements_are_left_out(tmp_path):
+    """PyTorch joins each matrix of a ``block_diag`` with zeros on both sides,
+    and has none ahead of the first."""
+    inputs = bf16(FEATURES, FEATURES), bf16(FEATURES, FEATURES)
+    compile_model(lambda x, y: torch.block_diag(x, y) * 2, inputs, tmp_path)
+
+
+@pytest.mark.parametrize(
     "channels, made, groups, is_depthwise",
     [
         (4, 8, 2, False),

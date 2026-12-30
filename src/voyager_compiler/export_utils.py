@@ -363,6 +363,34 @@ def _pad(x, pad, value=0.0):
     return torch.nn.functional.pad(x, added, value=value) if any(added) else x
 
 
+# An op of a number and a tensor, as one of the tensor and the number: the ops
+# of the units take a number in the second place alone.
+_OF_A_NUMBER_AND_A_TENSOR = {
+    torch.ops.aten.add.Tensor: lambda a, b, alpha=1: (
+        b + a if alpha == 1 else b * alpha + a
+    ),
+    torch.ops.aten.sub.Tensor: lambda a, b, alpha=1: (
+        torch.rsub(b, a, alpha=alpha)
+    ),
+    torch.ops.aten.mul.Tensor: lambda a, b: b * a,
+    torch.ops.aten.div.Tensor: lambda a, b: a / b,
+}
+
+
+def starts_with_a_number(op, args) -> bool:
+    """Whether ``op``, with ``args``, is an arithmetic op of a number and a
+    tensor, as ``torch.sub(1, x)``."""
+    return op in _OF_A_NUMBER_AND_A_TENSOR and isinstance(args[0], (int, float))
+
+
+def _tensor_first(op, *args, **kwargs):
+    """``_OF_A_NUMBER_AND_A_TENSOR`` where a number comes first; any other op
+    stays whole."""
+    if not starts_with_a_number(op, args):
+        return NotImplemented
+    return _OF_A_NUMBER_AND_A_TENSOR[op](*args, **kwargs)
+
+
 @functools.cache
 def lowering_decompositions(split=frozenset()) -> Mapping:
     """The decomposition table that lowers a graph to core ATen, ``KEPT_OPS``
@@ -381,6 +409,8 @@ def lowering_decompositions(split=frozenset()) -> Mapping:
         table.pop(op, None)
     table = dict(table.items())
     table[torch.ops.aten.constant_pad_nd.default] = _pad
+    for op in _OF_A_NUMBER_AND_A_TENSOR:
+        table[op] = functools.partial(_tensor_first, op)
     table[torch.ops.aten.cumprod.default] = _cumprod
     table[torch.ops.aten.dropout.default] = _dropout
     table[torch.ops.aten.linalg_solve_triangular.default] = _solve_triangular
