@@ -98,7 +98,8 @@ Example: `x [1, 50, 960] -> linear, 768 features -> dequantize -> [:, :, :720]`.
   zeros ahead of the planner: 4 rows x 2 `C` become 16 (`padding.py`). So does an image with no divisor between that
   number and what the buffers hold: 31 x 31 pixels become 32 x 31. RTL: `matrix_unit/MatrixProcessor.h`.
 - **A conv's input tile** is what the windows of its output tile reach; the load fills what lies outside the image with
-  0, for codes the code of 0, for scales 1.
+  0, for codes the code of 0, for scales 1. Of an image that no load brings so, as a cat or a computed one, a tile cuts
+  only a side that no two windows share: the rows for a window of 1x3.
 - **Images of 3 channels** are packed by their load, several pixels a row, as the input buffer reads them, under one
   window: 7x7 with a stride of 2 and a padding of 3. The toolchain lays out these convs and grouped ones itself, so they
   have no blocks, and it has loops for one image, features in whole 32s and a result of whole 16x16 tiles. Any other

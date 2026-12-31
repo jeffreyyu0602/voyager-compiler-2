@@ -623,7 +623,7 @@ fn relate_matrix(
     }
     if let Some(taps) = module.taps(op)? {
         let is_even = taps.cuts_evenly(module.images(op)?[0]);
-        for (letter, stride) in ['h', 'w'].into_iter().zip(taps.stride) {
+        for ((letter, stride), is_even) in ['h', 'w'].into_iter().zip(taps.stride).zip(is_even) {
             let [window, image] = [of(weight, of_weight, letter), of(input, of_input, letter)];
             factors.keep_whole(&window.unwrap_or_default());
             let image = image.unwrap_or_default();

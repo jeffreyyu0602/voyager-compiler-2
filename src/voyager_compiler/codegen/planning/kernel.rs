@@ -763,14 +763,14 @@ impl<'a> Reader<'a> {
     }
 
     /// Has the image of a window, and the scales of its blocks, follow the loops of
-    /// what the windows give, if a load brings it as it lies. Else its rows and columns
-    /// stay whole.
+    /// what the windows give, if a load brings it as it lies. Else its rows stay whole,
+    /// unless it is a conv's and no two windows share one, and so do its columns.
     fn reach(&mut self, op: OpId, taps: Taps, operands: &mut [Operand]) -> Result<(), Refusal> {
         let operation = &self.module[op];
         let [image, _] = self.module.images(op).map_err(invalid)?;
         let is_even = taps.cuts_evenly(image);
         let is_plain = taps.stride == [1; 2] || matches!(operands[0].from, From::Made(_));
-        if is_even && is_plain && operation.target.is_matrix() {
+        if is_even == [true; 2] && is_plain && operation.target.is_matrix() {
             return Ok(());
         }
         if self.units.pads_image(self.module, op) {
@@ -822,7 +822,12 @@ impl<'a> Reader<'a> {
         };
         // An op pads its image and the scales itself, or neither.
         if is_adaptive || !fills.iter().all(is_plain) {
-            self.factors.keep_whole(&made.concat());
+            // The side that the windows of a conv do not share follows the loops of what they
+            // give (`relate`), that of a pool none.
+            let is_cut = |side: usize| is_even[side] && operation.target.is_matrix();
+            for side in [0, 1].into_iter().filter(|&side| !is_cut(side)) {
+                self.factors.keep_whole(&made[side]);
+            }
             return Ok(());
         }
         for (nth, fill) in fills {

@@ -15,15 +15,14 @@ pub struct Taps {
 }
 
 impl Taps {
-    /// Whether every window has a part of its own of an image of so many rows and columns,
-    /// and these parts, as long as the stride, are the whole image.
-    pub fn cuts_evenly(&self, image: [i64; 2]) -> bool {
-        let sides = image.iter().zip(self.stride);
-        let mut sides = sides.zip(self.size.iter().zip(self.dilation));
-        let mut fits = |((length, stride), (size, dilation)): ((&i64, i64), (&i64, i64))| {
-            (size - 1) * dilation < stride && length % stride == 0
-        };
-        self.padding == [0; 2] && sides.all(&mut fits)
+    /// Of the rows and of the columns of an image of this size, whether every window has a part of
+    /// its own of them, and these parts, as long as the stride, are all of them.
+    pub fn cuts_evenly(&self, image: [i64; 2]) -> [bool; 2] {
+        [0, 1].map(|side| {
+            let (length, stride) = (image[side], self.stride[side]);
+            let is_apart = (self.size[side] - 1) * self.dilation[side] < stride;
+            self.padding[side] == 0 && is_apart && length % stride == 0
+        })
     }
 }
 
