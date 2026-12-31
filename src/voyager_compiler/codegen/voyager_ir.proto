@@ -61,6 +61,9 @@ enum ScalarType {
 
   // An opaque asynchronous dependency token.
   SCALAR_TOKEN = 7;
+
+  // The host rounds what it computes to it.
+  SCALAR_BF16 = 8;
 }
 
 // A scalar operand.

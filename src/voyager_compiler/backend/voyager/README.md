@@ -152,6 +152,11 @@ the next. Their texts are written beside the outputs: `fused.txt`,
    tensor gets a place too, its own or a part of another one's, so a view is an
    address and no copy. How the array loops over a tile is
    [Voyager's part](buffers.rs) of it.
+   A number that only the run knows, such as a step size, stands in the
+   instruction like a constant: the CPU writes it there. It computes the number
+   from others, or reads it from DRAM ahead of the first step that uses it: a
+   copy to the scratchpad, for all numbers of a small tensor at once, and a
+   read. The report counts both.
 3. **[Commands](commands.rs).** A copy that one command of the DMA cannot do becomes
    several.
 4. **[Synchronization](synchronize.rs)** adds the [counters](#sync-counters) and

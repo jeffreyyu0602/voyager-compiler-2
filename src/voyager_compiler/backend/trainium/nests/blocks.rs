@@ -151,6 +151,7 @@ impl<'a> Nest<'a> {
             planned: &self.block.planned,
             lowering,
             inputs: vec![rows.input, weight],
+            numbers: Default::default(),
             results: rows.outputs.iter().map(|&[seen, _]| seen).collect(),
             matrix: None,
             blocks: Default::default(),

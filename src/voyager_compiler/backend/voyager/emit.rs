@@ -23,6 +23,7 @@ const CODE_TABLES: [&str; 4] = ["qmap", "input_qmap", "output_qmap", "scale_qmap
 const SCALAR_BOOL: i32 = 1;
 const SCALAR_INDEX: i32 = 4;
 const SCALAR_FLOAT: i32 = 5;
+const SCALAR_BF16: i32 = 8;
 
 /// Which messages of the program each operation of the function became.
 pub type Messages = Vec<(OpId, Range<usize>)>;
@@ -340,6 +341,8 @@ impl Emitter<'_> {
                 "sge" => "ge".into(),
                 same => same.into(),
             },
+            // The CPU reads a number from the scratchpad.
+            ops::CLONE_OUT if self.is_kept(op.arg("out")?) => "aten::_local_scalar_dense".into(),
             // It writes a part of what it is given.
             ops::INDEX_PUT_OUT if self.updates(op)? => format!("{space}::{name}_"),
             _ => format!("{space}::{name}"),
@@ -438,7 +441,7 @@ impl Emitter<'_> {
             Contents::ZeroAt(_) | Contents::Finite | Contents::CausalMask { .. } => return None,
         };
         let number = match self.scalar_type(value) {
-            SCALAR_FLOAT => V::FloatValue(number),
+            SCALAR_FLOAT | SCALAR_BF16 => V::FloatValue(number),
             SCALAR_BOOL => V::BoolValue(number != 0.),
             _ => V::IntValue(number as i64),
         };
@@ -458,6 +461,7 @@ impl Emitter<'_> {
             Type::Index => SCALAR_INDEX,
             Type::Tensor { dtype, .. } | Type::Memref { dtype, .. } => match &*dtype.0 {
                 "bool" => SCALAR_BOOL,
+                "bfloat16" => SCALAR_BF16,
                 name if name.contains("float") => SCALAR_FLOAT,
                 _ => SCALAR_INDEX,
             },

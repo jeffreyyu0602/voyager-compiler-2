@@ -71,6 +71,7 @@ targets! {
     SELECT_INT = "aten.select.int";
     SLICE = "aten.slice.Tensor";
     CLONE = "aten.clone";
+    CLONE_OUT = "aten.clone.out";
     CAST = "aten._to_copy";
     ADD = "aten.add.Tensor";
     MUL = "aten.mul.Tensor";

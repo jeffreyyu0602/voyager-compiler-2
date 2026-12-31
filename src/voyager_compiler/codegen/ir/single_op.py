@@ -66,7 +66,7 @@ def with_neighbours(op):
             and not near.issuperset(node.users)
         ]
     )
-    return Record(graph=graph)
+    return Record(graph=graph, meta=op.graph.owning_module.meta)
 
 
 def _is_readable(node):

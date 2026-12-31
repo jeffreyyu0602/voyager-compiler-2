@@ -669,8 +669,8 @@ def _read_sources(run, name, members, pads=frozenset()):
     its source and fills its padding on chip; a pad or other layout op the
     host copies, ``host_copies``, is a value in memory).  ``order`` names
     the permutes on the way, outermost first: views read in one order share
-    a load.  A value made inside the kernel or a one-element immediate is no
-    load."""
+    a load.  A value made inside the kernel is no load, nor is one of one
+    element, also one out of a tensor, which the instruction holds."""
     # A layout op the host copies (an expand a fetch cannot repeat onto
     # lanes) is a value in memory: the kernel loads the host's copy.
     copied = host_copies(run)
@@ -706,9 +706,11 @@ def _read_sources(run, name, members, pads=frozenset()):
             for found in _read_sources(run, piece, members, pads)
         ]
     sized = [n for n in chain if n.shape is not None]
-    if not sized or math.prod(sized[-1].shape) <= 1:
+    if not sized:
         return []
     smallest = min(sized, key=lambda n: math.prod(n.shape))
+    if math.prod(smallest.shape) <= 1:
+        return []
     return [(smallest, source, order)]
 
 
@@ -882,7 +884,8 @@ def host_copies(run):
     Each op the estimator charges DRAM traffic to (``run.traffic``, the rows
     ``dram_failures`` reads) that no kernel of ``kernels.json`` is: a slice,
     permute or pad copied on the host, a cache write, an op the control CPU
-    computes. A view moves no bytes and is not listed.
+    computes. A view moves no bytes and is not listed, nor is a number that the
+    CPU reads for an instruction (``read_<its tensor>``).
 
     Returns:
         ``{op name: (bytes read, bytes written)}``; empty when every byte is
@@ -892,7 +895,9 @@ def host_copies(run):
     return {
         name: (read, written)
         for name, (read, written) in run.traffic.items()
-        if name not in kernels and (read or written)
+        if name not in kernels
+        and not name.startswith("read_")
+        and (read or written)
     }
 
 

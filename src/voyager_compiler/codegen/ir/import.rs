@@ -11,7 +11,8 @@
 //! The graph of a branch has inputs of its own. Here its operations read the outer
 //! values they stand for.
 use super::interpret::Dtypes;
-use super::module::{fail, Arg, Contents, Dtype, Module, OpId, RegionId, Type, Value, ValueId};
+use super::module::{fail, Arg, Contents, Dtype, Module, OpId, Parameter, RegionId};
+use super::module::{Type, Value, ValueId};
 use super::ops::{self, ArgType, Target};
 use super::views;
 use indexmap::IndexMap;
@@ -108,13 +109,15 @@ impl<'py> Reader<'py> {
         end: Target,
     ) -> PyResult<()> {
         let outer = self.module.inserting_at_end(region);
+        let shapes = graph.py().import("voyager_compiler.shape_prop")?;
+        let states = shapes.call_method1("state_buffers", (graph,))?;
         for node in nodes(graph)? {
             if path.is_empty() {
                 self.module.claim_name(&name(&node)?);
             }
             let read = match (&*op(&node)?, &*function(&node)?) {
                 ("placeholder", _) => continue,
-                ("get_attr", _) => self.read_parameter(&node, path),
+                ("get_attr", _) => self.read_parameter(&node, path, &states),
                 ("output", _) => self
                     .args(&node)
                     .and_then(|mut args| self.create_end(end, args.swap_remove(0))),
@@ -130,22 +133,34 @@ impl<'py> Reader<'py> {
         Ok(())
     }
 
-    fn read_parameter(&mut self, node: &Object<'py>, path: &str) -> PyResult<()> {
+    /// Reads a `get_attr`. `states` has the parameters that a program of the set writes.
+    fn read_parameter(
+        &mut self,
+        node: &Object<'py>,
+        path: &str,
+        states: &Object<'py>,
+    ) -> PyResult<()> {
         if !node.getattr("value")?.hasattr("shape")? {
             // The graph of a branch, which is read with its `cond`.
             return Ok(());
         }
+        let is_state = states.contains(node.getattr("target")?)?;
         let path = format!("{path}{}", node.getattr("target")?);
         let contents = match counts_from(node)? {
             Some(first) => Some(Contents::CountsFrom(first)),
-            None => match element(node)? {
+            None => match element(node)?.filter(|_| !is_state) {
                 Some(number) => Some(Contents::Fill(number)),
                 None if masks_attention(node)? => is_finite(node)?.then_some(Contents::Finite),
                 None => first_zero(node)?.map(Contents::ZeroAt),
             },
         };
-        self.module
-            .add_parameter(&path, self.type_of(node)?, contents)?;
+        let typ = self.type_of(node)?;
+        let parameter = Parameter {
+            typ,
+            contents,
+            is_state,
+        };
+        self.module.keep_parameter(&path, parameter)?;
         let path = vec![Arg::Str(path)];
         self.read_as(node, ops::GET_ATTR, path, IndexMap::new(), vec![], vec![])?;
         Ok(())
@@ -528,24 +543,11 @@ fn first_zero(node: &Object<'_>) -> PyResult<Option<i64>> {
     Ok(zero.map(|place| place as i64))
 }
 
-/// The element of a parameter that has one and that nothing writes, as a number.
-/// None for any other.
+/// The element of a parameter that has one, as a number. None for any other.
 fn element(node: &Object<'_>) -> PyResult<Option<f64>> {
     let value = node.getattr("value")?;
     if value.call_method0("numel")?.extract::<i64>()? != 1 {
         return Ok(None);
-    }
-    for user in node.getattr("users")?.try_iter()? {
-        let user = user?;
-        let Some(schema) = user.getattr("target")?.getattr_opt("_schema")? else {
-            continue;
-        };
-        let first = schema.getattr("arguments")?.get_item(0)?;
-        let alias = first.getattr("alias_info")?;
-        let is_written = !alias.is_none() && alias.getattr("is_write")?.extract()?;
-        if is_written && user.getattr("args")?.get_item(0)?.is(node) {
-            return Ok(None);
-        }
     }
     // The node has a stand-in where the model stores a tensor.
     let model = node.getattr("graph")?.getattr("owning_module")?;

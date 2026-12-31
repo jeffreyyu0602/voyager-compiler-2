@@ -28,6 +28,8 @@ pub struct Nest<'a> {
     pub lowering: &'a dyn Lowering,
     /// The buffers of what the kernel reads.
     pub inputs: Vec<ValueId>,
+    /// By input of one element that instructions hold: the number, which the CPU keeps.
+    pub numbers: HashMap<usize, ValueId>,
     /// Where its results go.
     pub results: Vec<ValueId>,
     /// The sparse matrix it packs or reads.

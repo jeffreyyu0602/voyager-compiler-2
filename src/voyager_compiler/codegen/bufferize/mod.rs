@@ -5,6 +5,7 @@
 //!   tells whether a place is right, `parts` which part of a tensor an op means.
 //! * `function`: writes the function.
 //! * `kernel`, `dispatch`: the nest of a kernel.
+//! * `numbers`: the numbers that only the run knows, which the CPU keeps.
 //! * `attention`: the plan of a flash attention.
 //! * `sparse`: what the nest of one with a sparse matrix has beside.
 //! * `create`: short functions that make one operation each.
@@ -25,6 +26,7 @@ pub mod create;
 pub mod dispatch;
 mod function;
 mod kernel;
+mod numbers;
 pub(crate) mod parts;
 mod places;
 mod sparse;
@@ -219,6 +221,7 @@ pub fn bufferize(
         slices: HashMap::new(),
         tables: HashMap::new(),
         wider: HashMap::new(),
+        numbers: HashMap::new(),
     };
     writer.write_function()?;
     let Writer {

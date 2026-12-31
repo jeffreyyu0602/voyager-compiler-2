@@ -168,7 +168,7 @@ Always on. A failure stops the compile and names the op and the rule.
 |---|---|
 | an op is made | it is on the list; every argument fits its schema by name and type; none is missing |
 | | every result has a type. An op of the model has the graph's: its shape, and the dtype the chip stores (`node.meta["dtype"]` for a quantized op). An op made for a tile is a copy of the model's op, with the tile's shape from the plan. Only our own ops, such as `subview`, compute theirs |
-| | its own rule: a load goes from `dram` to `scratchpad`; `out` has the result's shape and dtype; what a dispatch yields fits its `outs`; what a loop yields fits what it carries |
+| | its own rule: a load goes from `dram` to `scratchpad`; `out` has the result's shape and dtype; what a dispatch yields fits its `outs`, and it reads nothing in `dram` but tables; what a loop yields fits what it carries |
 | | a view has the shape, strides and offset that its op gives of its operand; only a view gives a memref, any other op writes into its destination |
 | when the interpreter runs an op | what it gives has the shape its type says |
 | when the interpreter runs a dispatch | what it reads and what it writes lie apart, or are the same elements in the same order |

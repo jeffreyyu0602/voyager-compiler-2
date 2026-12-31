@@ -6,9 +6,11 @@ use super::places::Places;
 use super::sparse::{arrays_of, packs, slices_and_blocks, Matrix};
 use super::{Dtypes, Kernel, Kernels, Lowering, Metadata, Planned};
 use crate::codegen::ir::module::{
-    fail, Arg, Module, OpId, Operation, RegionId, Result, Source, Space, Type, Value, ValueId,
+    fail, Arg, Module, OpId, Operation, Parameter, RegionId, Result, Source, Space, Type, Value,
+    ValueId,
 };
 use crate::codegen::ir::ops;
+use crate::codegen::plan::Held;
 use indexmap::IndexMap;
 use std::collections::HashMap;
 
@@ -31,6 +33,8 @@ pub struct Writer<'a> {
     pub tables: HashMap<ValueId, ValueId>,
     /// By value whose buffer has rows behind its own, all of that.
     pub wider: HashMap<ValueId, ValueId>,
+    /// By value of one element that the CPU has read from DRAM, what it keeps.
+    pub numbers: HashMap<ValueId, ValueId>,
 }
 
 impl Writer<'_> {
@@ -114,10 +118,15 @@ impl Writer<'_> {
     /// An op that makes tensors: PyTorch's overload that writes into buffers.
     /// One that gives numbers, or nothing, stays as it is.
     fn write_op(&mut self, operation: &Operation) -> Result<()> {
-        let args = operation.args.iter().map(|arg| self.arg(arg));
+        let computes_number = self.computes_number(operation);
+        let mut given = |arg: &Arg| match computes_number {
+            true => self.number_arg(arg),
+            false => self.arg(arg),
+        };
+        let args = operation.args.iter().map(&mut given);
         let args = args.collect::<Result<_>>()?;
         let kwargs = operation.kwargs.iter();
-        let kwargs = kwargs.map(|(name, arg)| Ok((name.clone(), self.arg(arg)?)));
+        let kwargs = kwargs.map(|(name, arg)| Ok((name.clone(), given(arg)?)));
         let kwargs = kwargs.collect::<Result<IndexMap<_, _>>>()?;
         let (name, target) = (&operation.name, operation.target);
         if self.gives_numbers(operation) {
@@ -173,9 +182,15 @@ impl Writer<'_> {
         for &result in given {
             results.push(self.buffer(result)?);
         }
-        let (mut inputs, mut blocks) = (vec![], Blocks::default());
-        for &value in &planned.inputs {
+        let reads = planned.plan.passes.iter().flat_map(|pass| &pass.reads);
+        let reads: Vec<_> = reads.map(|read| read.held).collect();
+        let (mut inputs, mut numbers) = (vec![], HashMap::new());
+        let mut blocks = Blocks::default();
+        for (nth, &value) in planned.inputs.iter().enumerate() {
             inputs.push(self.buffer(value)?);
+            if reads.contains(&Held::Input(nth)) && self.keeps(value) {
+                numbers.insert(nth, self.number(value)?);
+            }
             let first = self.table_of(value).map(|first| self.buffer(first));
             blocks.inputs.push(first.transpose()?);
         }
@@ -192,6 +207,7 @@ impl Writer<'_> {
             planned,
             lowering: self.lowering,
             inputs,
+            numbers,
             results,
             matrix,
             blocks,
@@ -216,7 +232,11 @@ impl Writer<'_> {
                     .maker(value)
                     .is_some_and(|maker| from[maker].parent == region);
                 if !is_inside {
-                    buffers.insert(value, self.buffer(value)?);
+                    let buffer = match self.keeps(value) {
+                        true => self.number(value)?,
+                        false => self.buffer(value)?,
+                    };
+                    buffers.insert(value, buffer);
                 }
             }
         }
@@ -361,9 +381,12 @@ impl Writer<'_> {
             Some(split) => split,
             None => return fail("a branch without an end"),
         };
+        // What the CPU reads in a branch it has only there.
+        let before = self.numbers.clone();
         for &op in ops {
             self.write(op)?;
         }
+        self.numbers = before;
         for (nth, &result) in whole.results.iter().enumerate() {
             let is_read = !self.from[result].users.is_empty() && !numbers.contains(&nth);
             let Some(given) = given_by(self.from, side, nth)?.filter(|_| is_read) else {
@@ -467,12 +490,16 @@ impl Writer<'_> {
         let result = operation.results[0];
         let path: &str = operation.arg("target")?;
         let parameter = &self.from.parameters()[path];
-        let space = match self.is_table(result) {
+        let space = match self.is_table(result, parameter.is_state) {
             true => Space::Immediate,
             false => Space::Dram,
         };
         let typ = buffer_type(&parameter.typ, space);
-        self.to.add_parameter(path, typ, parameter.contents)?;
+        let parameter = Parameter {
+            typ,
+            ..parameter.clone()
+        };
+        self.to.keep_parameter(path, parameter)?;
         let (args, none) = (operation.args.clone(), IndexMap::new());
         let name = &operation.name;
         let made = self
@@ -483,8 +510,8 @@ impl Writer<'_> {
     }
 
     /// Whether every reader takes a parameter whole: it configures a unit, and
-    /// no copy moves it.
-    fn is_table(&self, value: ValueId) -> bool {
+    /// no copy moves it, nor does a program write it (`is_state`).
+    fn is_table(&self, value: ValueId, is_state: bool) -> bool {
         let elements: i64 = self.from[value].typ.shape().iter().product();
         let named = |user: &OpId| {
             let user = &self.from[*user];
@@ -492,12 +519,8 @@ impl Writer<'_> {
             !ops::GATHERS.contains(&user.target) && user.is_table(value)
         };
         let users = &self.from[value].users;
-        let is_written = users.iter().any(|&user| {
-            let user = &self.from[user];
-            user.target == ops::COPY_ && user.args[0] == Arg::Value(value)
-        });
         let is_number = elements == 1 && !self.is_loaded(value);
-        !is_written && (is_number || users.iter().any(named))
+        !is_state && (is_number || users.iter().any(named))
     }
 
     /// Whether a kernel has a tile of a parameter, as its plan says.
@@ -517,7 +540,7 @@ impl Writer<'_> {
     }
 
     /// The buffer in which a value of the old module lies, or will.
-    fn buffer(&mut self, value: ValueId) -> Result<ValueId> {
+    pub fn buffer(&mut self, value: ValueId) -> Result<ValueId> {
         if let Some(Arg::Value(buffer)) = self.stands.get(&value) {
             return Ok(*buffer);
         }
@@ -582,7 +605,7 @@ impl Writer<'_> {
 
     /// Whether a value is one element that the CPU computes from others and
     /// keeps itself: no kernel loads it, also not to tell where blocks lie.
-    fn stays_on_cpu(&self, value: ValueId) -> bool {
+    pub fn stays_on_cpu(&self, value: ValueId) -> bool {
         let one = |v: &ValueId| self.from[*v].typ.shape().iter().product::<i64>() == 1;
         let Source::Result(op) = self.from[value].source else {
             return false;
@@ -607,7 +630,7 @@ impl Writer<'_> {
     }
 
     /// An argument of the old module in the new one.
-    fn arg(&mut self, arg: &Arg) -> Result<Arg> {
+    pub fn arg(&mut self, arg: &Arg) -> Result<Arg> {
         Ok(match arg {
             Arg::Value(value) => {
                 if let (None, Source::Result(op)) =
@@ -630,15 +653,18 @@ impl Writer<'_> {
 
     /// Notes what stands for a value, and the dtype PyTorch holds it in.
     fn stand(&mut self, old: ValueId, new: ValueId) {
-        if let Some(held) = self.held.get(&self.from[old].name) {
-            let is_whole = self.to.viewed(new) == new;
-            if is_whole {
-                self.metadata
-                    .dtypes
-                    .insert(self.to[new].name.clone(), held.clone());
-            }
+        if self.to.viewed(new) == new {
+            self.note_dtype(old, new);
         }
         self.stands.insert(old, Arg::Value(new));
+    }
+
+    /// Notes the dtype PyTorch holds a value in for a buffer that has it.
+    pub fn note_dtype(&mut self, old: ValueId, new: ValueId) {
+        if let Some(held) = self.held.get(&self.from[old].name) {
+            let name = self.to[new].name.clone();
+            self.metadata.dtypes.insert(name, held.clone());
+        }
     }
 }
 

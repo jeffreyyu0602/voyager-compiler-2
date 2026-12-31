@@ -182,7 +182,7 @@ def has_conv_plan(conv, config, channels, dtypes):
     for node, shape, dtype in zip((image, weight, laid_out), shapes, dtypes):
         node.value = torch.empty(shape, dtype=torch.bfloat16, device="meta")
         node.meta["dtype"] = dtype
-    planner = _planner_of(SimpleNamespace(graph=graph), config)
+    planner = _planner_of(SimpleNamespace(graph=graph, meta={}), config)
     return planner.waits_for_stores_alone(laid_out.name) is not None
 
 

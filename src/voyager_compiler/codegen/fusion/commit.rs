@@ -870,8 +870,7 @@ fn copy_op(
 ) -> Result<Vec<ValueId>> {
     let operation = &from[op];
     if let (ops::GET_ATTR, [Arg::Str(path)]) = (operation.target, &operation.args[..]) {
-        let parameter = &from.parameters()[path];
-        to.add_parameter(path, parameter.typ.clone(), parameter.contents)?;
+        to.keep_parameter(path, from.parameters()[path].clone())?;
     }
     let stands = |value| Arg::Value(stands[&value]);
     let args = operation.args.iter().map(|arg| arg.with(&stands)).collect();

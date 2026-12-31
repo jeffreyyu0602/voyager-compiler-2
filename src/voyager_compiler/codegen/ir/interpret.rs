@@ -6,8 +6,8 @@
 //! those in a dispatch, whose region runs on the tensors of its buffers.
 use super::array::Array;
 use super::module::{
-    fail, Arg, Contents, Dtype, Module, OpId, Operation, Region, RegionId, Result, Source, Type,
-    Value, ValueId,
+    fail, Arg, Contents, Dtype, Module, OpId, Operation, Region, RegionId, Result, Source, Space,
+    Type, Value, ValueId,
 };
 use super::numbers::{self, Number};
 use super::ops::{self, ArgType};
@@ -178,7 +178,14 @@ impl<'a, 'py> Interpreter<'a, 'py> {
                 }
                 return self.operation(&module[op]);
             }
-            _ if is_memref(module, value) => Held::Array(self.memory(value)?),
+            _ if is_memref(module, value) => {
+                let memory = Held::Array(self.memory(value)?);
+                self.keep(value, memory)?;
+                return match reads_number(module, value) {
+                    Some(region) => self.read_ahead(region),
+                    None => Ok(()),
+                };
+            }
             // Where the model has a part of a buffer, which it reads from a tensor.
             // In new memory any place will do that all parts agree on.
             _ if module[value].typ == Type::Index => Held::Number(Number::Index(0)),
@@ -190,6 +197,16 @@ impl<'a, 'py> Interpreter<'a, 'py> {
             }
         };
         self.keep(value, held)
+    }
+
+    /// Runs the kernel in which the CPU reads a number.
+    fn read_ahead(&mut self, region: RegionId) -> PyResult<()> {
+        last_uses(self.module, region, &mut self.done);
+        for value in reads_from_outside(self.module, region) {
+            self.reach(value)?;
+        }
+        self.region(region, vec![])?;
+        Ok(())
     }
 
     /// Runs a region on what it is given. Returns what its last operation, the
@@ -755,7 +772,8 @@ pub fn block_tables(
     for value in reads_from_outside(module, region) {
         let buffer = module.buffer(value);
         let is_known = known.contains(&buffer) || is_parameter(module, buffer);
-        if is_memref(module, buffer) && !is_known && !tables.contains(&buffer) {
+        let is_number = module[buffer].typ.space() == Some(Space::Immediate);
+        if is_memref(module, buffer) && !is_number && !is_known && !tables.contains(&buffer) {
             tables.push(buffer);
         }
     }
@@ -835,6 +853,18 @@ fn written_by(op: &Operation) -> Vec<ValueId> {
         given.or_else(|| op.kwargs.get(&argument.name))
     });
     given.flat_map(|arg| arg.values()).collect()
+}
+
+/// The kernel in which the CPU reads a number that it keeps from DRAM.
+fn reads_number(module: &Module, number: ValueId) -> Option<RegionId> {
+    let mut users = module[number].users.iter().map(|&user| &module[user]);
+    let read = users.find(|user| {
+        let kernel = module[user.parent].parent;
+        kernel.is_some_and(|op| module[op].target == ops::KERNEL)
+            && written_by(user).contains(&number)
+    });
+    let is_kept = module[number].typ.space() == Some(Space::Immediate);
+    read.filter(|_| is_kept).map(|read| read.parent)
 }
 
 /// Whether something writes into a buffer, or into a part of it.

@@ -47,6 +47,8 @@ pub struct Parameter {
     /// What it holds, where the module says so: that of a `memref.global` with an
     /// initial value.
     pub contents: Option<Contents>,
+    /// Whether a program of its set writes it: it is no constant then.
+    pub is_state: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -358,7 +360,16 @@ impl Module {
         typ: Type,
         contents: Option<Contents>,
     ) -> Result<()> {
-        let parameter = Parameter { typ, contents };
+        let parameter = Parameter {
+            typ,
+            contents,
+            is_state: false,
+        };
+        self.keep_parameter(path, parameter)
+    }
+
+    /// Adds one with all that is known of it.
+    pub fn keep_parameter(&mut self, path: &str, parameter: Parameter) -> Result<()> {
         match self.parameters.insert(path.to_string(), parameter.clone()) {
             Some(other) if other != parameter => {
                 let (typ, other) = (parameter.typ, other.typ);

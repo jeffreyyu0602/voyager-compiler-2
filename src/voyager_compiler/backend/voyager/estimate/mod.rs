@@ -430,7 +430,13 @@ impl<'a> Walk<'a> {
                     // The op of the CPU that computes it; a kernel stores its own.
                     let out = Arg::Value(value);
                     let computes = |op: &&OpId| module[**op].kwargs.get("out") == Some(&out);
-                    match module[value].users.iter().find(computes) {
+                    // One that it reads comes through the scratchpad.
+                    let loads = |op: &&OpId| {
+                        let user = &module[**op];
+                        user.target == ops::ASYNC_LOAD && user.args[1] == out
+                    };
+                    let mut users = module[value].users.iter();
+                    match users.find(|op| computes(op) || loads(op)) {
                         Some(&op) => {
                             let read = module[op].args.iter();
                             from.extend(read.flat_map(|arg| arg.values()));

@@ -105,7 +105,10 @@ impl Nest<'_> {
         let mut read = vec![];
         for given in &pass.reads {
             read.push(Arg::Value(match &given.held {
-                Held::Input(input) => self.input(*input)?,
+                Held::Input(input) => match self.numbers.get(input) {
+                    Some(number) => *number,
+                    None => self.input(*input)?,
+                },
                 Held::Tile(buffer, part) => {
                     self.region(m, *buffer, part.as_ref(), given.padded.as_ref(), at)?
                 }

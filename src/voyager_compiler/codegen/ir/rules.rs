@@ -125,7 +125,7 @@ pub fn kernel(module: &Module, op: &Operation) -> Result<Vec<Type>> {
 
 /// The region is given a tensor for each buffer of `ins`, and yields one for
 /// each buffer of `outs`. It reads no other buffer, so `ins` tells all that the
-/// units read.
+/// units read. No unit reads DRAM: these lie on the chip, or its instructions hold them.
 pub fn dispatch(module: &Module, op: &Operation) -> Result<Vec<Type>> {
     let tensors = |name| -> Result<Vec<Type>> {
         let buffers: Vec<ValueId> = op.arg(name)?;
@@ -144,6 +144,15 @@ pub fn dispatch(module: &Module, op: &Operation) -> Result<Vec<Type>> {
     )?;
     let results = given_at_end(module, region, ops::YIELD)?;
     same("its region yields", &results, "outs are", &tensors("outs")?)?;
+    let read = op.arg::<Vec<ValueId>>("ins")?.into_iter();
+    for (buffer, &tensor) in read.zip(&module[region].arguments) {
+        let mut readers = module[tensor].users.iter();
+        let is_table = readers.all(|&reader| module[reader].is_table(tensor));
+        if !is_table && module[buffer].typ.space() == Some(Space::Dram) {
+            let name = &module[buffer].name;
+            return fail(format!("it reads %{name}, which lies in DRAM"));
+        }
+    }
     for inner in module.walk(region) {
         for value in module[inner].all_input_values() {
             if let Type::Memref { .. } = module[value].typ {

@@ -22,8 +22,9 @@ cost; or the reason why there is none.
 
 *Matrix op, view, move, pointwise op, simple quantize* are defined in [fusion's
 rules](../../../codegen/fusion/README.md). `R`, `C`: rows and columns of the array. `V`: lanes of the vector unit. All
-64 in the examples. A *constant* is what the instruction holds: a table, or a value of one element. A matrix op holds
-tables alone, and reads a scale of one element from its tile. A *pass* is one dispatch. A *fold* is a sum, mean
+64 in the examples. A *constant* is what the instruction holds: a table, or a value of one element. The CPU writes one
+that only the run knows there ahead of the kernel's loop, so it costs no load, no fetch and no stage more. A matrix op
+holds tables alone, and reads a scale of one element from its tile. A *pass* is one dispatch. A *fold* is a sum, mean
 or maximum. *Refused* means this tile; a kernel whose tiles are all refused has no plan. A case that is not built is
 refused with its reason and never crashes.
 

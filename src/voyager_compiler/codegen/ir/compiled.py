@@ -12,6 +12,8 @@ from . import interpret, interpret_kernel
 
 # The ``GraphModule.meta`` key of a compiled graph with its ``Compiled``.
 COMPILED = "compiled"
+# The spaces of the buffers that a dump has as the program leaves them.
+KEPT = ("dram", "immediate")
 
 
 def _as_buffer(value, is_wide=False):
@@ -114,10 +116,11 @@ class Compiled:
 
     def dump_tensors(self, inputs, directory):
         """Runs the program and writes its tensors to ``directory``, as float32
-        in ``<name>.bin``: the inputs, the parameters and the buffers in DRAM
-        as the program leaves them, and on the first step it runs on what each
-        op makes and what each dispatch leaves in its tiles.  The inputs and the
-        buffers of the graph stay as they are."""
+        in ``<name>.bin``: the inputs, the parameters, the buffers in DRAM and
+        the numbers that the CPU keeps as the program leaves them, and on the
+        first step it runs on what each op makes and what each dispatch leaves
+        in its tiles.  The inputs and the buffers of the graph stay as they
+        are."""
         directory.mkdir(exist_ok=True)
         before = [
             (buffer, buffer.clone())
@@ -137,7 +140,7 @@ class Compiled:
         def seen(name, op, arguments, results):
             if op == "get_attr" and "qmap" in name:
                 return  # The table of a dtype's codes, no tensor of the model.
-            if op == "get_attr" or arguments.get("space") == "dram":
+            if op == "get_attr" or arguments.get("space") in KEPT:
                 buffers[name] = results[0]
             elif op == "voyager.alloc":
                 tiles[results[0].data_ptr()] = name
