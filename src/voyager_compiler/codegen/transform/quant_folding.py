@@ -125,6 +125,8 @@ _SQUEEZES = (torch.ops.aten.squeeze.dim, torch.ops.aten.squeeze.dims)
 # The relayout ops that keep a part of their input.
 _CUTS = (_SLICE, torch.ops.aten.select.int)
 
+_PAD = torch.ops.aten.constant_pad_nd.default
+
 # The data-movement ops a quantize may be moved across (``_map_block_axes``),
 # called relayout ops here: ops that re-address a tensor's elements without
 # changing any, and the slices, selects and repeats a cache or GQA read takes of
@@ -245,6 +247,24 @@ def _map_block_axes(
     return tuple(restated)
 
 
+def _depends_on_blocks_alone(quantize: Node) -> bool:
+    """Whether each code of ``quantize`` depends on its own block alone, so
+    that the codes of a part of a value are that part of the value's codes.
+    Not with a seed: a code then hangs on its place in the value too."""
+    seed = get_arg_value(quantize, 8, "seed")
+    return quantize.target is _QUANTIZE_MX and seed is None
+
+
+def _adds_blocks_of_zeros(node: Node, axes) -> bool:
+    """Whether ``node`` is a pad with zeros along none of the block ``axes``."""
+    if node.target is not _PAD or get_arg_value(node, 2, "value", 0):
+        return False
+    pads, rank = node.args[1], len(_shape_of(node))
+    # A pair for each dim, the last dim first.
+    padded = {rank - 1 - at // 2 for at, count in enumerate(pads) if count}
+    return min(pads) >= 0 and padded.isdisjoint(a % rank for a in axes)
+
+
 def _covers_its_part(node: Node) -> bool:
     """Whether a quantize moved above relayout ``node`` still quantizes only
     the elements it did below it.
@@ -353,9 +373,11 @@ def _replay_relayout(
     reshape or view restates its shape with them, and so does a squeeze, as a
     reshape, since it would also drop a dim ``src`` holds one block of.
     An expand names only the dims it grows (``-1`` keeps one), so it needs
-    none.
+    none.  A pad adds scales of 1, which a target can hold.
     """
     new = graph.node_copy(node, lambda n: src if n is node.args[0] else n)
+    if node.target is _PAD:
+        new.args = (src, node.args[1], 1)
     out_shape = _shape_of(node)
     in_shape = _shape_of(node.args[0])
     if node.target in _REGROUP_OPS or node.target in _SQUEEZES:
@@ -3003,7 +3025,8 @@ def _scales_of_cuts(model: GraphModule, node: Node):
     once, each read by a quantize like ``node``: a per-tensor one with a
     constant number as its scale, or a block-scaled one, which computes its
     scales (zero here), whose blocks lie along the same axes of the value
-    for all, so that none crosses a cut.  None otherwise.
+    for all, so that none crosses a cut.  Cuts whose quantizes depend on
+    their blocks alone may overlap.  None otherwise.
 
     Returns:
         ``(value, scales, quantizes, axes_at)``, the last the block axes
@@ -3045,18 +3068,27 @@ def _scales_of_cuts(model: GraphModule, node: Node):
         if scale.op != "get_attr" or _value_of(scale).numel() != 1:
             return None
         scales[kept] = constant_value(model, scale).to(scales)
-    if (count != 1).any():
+    may_overlap = _depends_on_blocks_alone(node)
+    if (count < 1).any() or (count > 1).any() and not may_overlap:
         return None
     return value, scales.reshape(shape), quantizes, axes_at
 
 
 def _places_at_producers(
-    value: Node, scales, places, axes_at, block_size, reader=None, crossed=()
+    value: Node,
+    scales,
+    places,
+    axes_at,
+    block_size,
+    may_cross_pads,
+    reader=None,
+    crossed=(),
 ) -> bool:
     """Find where the quantize of ``value``, whose elements have ``scales``,
     stands: above the relayouts that keep each element once, and on each
     piece of a cat on the way.  One with blocks of ``block_size`` (None for
-    a per-tensor one) stays below a relayout or a cat that splits a block;
+    a per-tensor one) stays below a relayout or a cat that splits a block,
+    and goes above the pads that add blocks of zeros if ``may_cross_pads``;
     ``axes_at`` has the block axes behind ``value`` and takes those behind
     each op above it.  ``reader`` and ``crossed`` are the cat that reads
     ``value`` as a piece and the ops crossed down to it; without a reader
@@ -3077,9 +3109,19 @@ def _places_at_producers(
             if on_block_axis and any(size % block_size for size in sizes):
                 break
             axes_at.update(dict.fromkeys(pieces, axes_at[src]))
-            below = places, axes_at, block_size, src, [*crossed, src]
+            below = places, axes_at, block_size, may_cross_pads
             parts = zip(pieces, scales.split(sizes, dim))
-            return all(_places_at_producers(*part, *below) for part in parts)
+            return all(
+                _places_at_producers(*part, *below, src, [*crossed, src])
+                for part in parts
+            )
+        if may_cross_pads and _adds_blocks_of_zeros(src, axes_at[src]):
+            crossed.append(src)
+            reader, src = src, src.args[0]
+            axes_at[src] = axes_at[reader]
+            # Those of blocks are not known yet.
+            scales = torch.zeros(_shape_of(src), dtype=scales.dtype)
+            continue
         axes_above = _map_block_axes(src, axes_at[src], block_size)
         if axes_above is None or not _covers_its_part(src):
             break
@@ -3126,7 +3168,9 @@ def _join_quantizes_of_cuts(model: GraphModule, node: Node) -> List[Node]:
     blocked = node.target is _QUANTIZE_MX
     block_size = node.args[3] if blocked else None
     places, graph = [], model.graph
-    if not _places_at_producers(value, scales, places, axes_at, block_size):
+    may_cross_pads = _depends_on_blocks_alone(node)
+    below = axes_at, block_size, may_cross_pads
+    if not _places_at_producers(value, scales, places, *below):
         return []
     readers, moved, copies = list(value.users), [], []
     scale = node.args[1]
@@ -3179,6 +3223,7 @@ def _join_quantizes_of_cuts(model: GraphModule, node: Node) -> List[Node]:
         for own in [reader] if reader is not None else readers:
             own.replace_input_with(src, new)
         moved.extend(crossed)
+    _pad_with_code_of_zero(model, moved, node)
     for quantize in quantizes:
         above = quantize.args[0]
         while above not in readers:
@@ -3213,6 +3258,61 @@ def _join_quantizes_of_cuts(model: GraphModule, node: Node) -> List[Node]:
         quantize.replace_all_uses_with(behind)
         graph.erase_node(quantize)
     return copies
+
+
+def _pad_with_code_of_zero(model: GraphModule, path, quantize: Node) -> None:
+    """Has the pads of ``path``, which now read the codes of ``quantize``, add
+    the code of 0."""
+    code = zero_code(model, get_arg_value(quantize, 7, "output_code"))
+    for node in path:
+        if node.target is _PAD:
+            node.args = (*node.args[:2], code)
+
+
+def _read_codes_of_whole_values(model: GraphModule) -> None:
+    """Drop the block-scaled quantizes of cuts of a value that is quantized
+    alike as a whole: the cut of its codes and scales is the same."""
+    graph = model.graph
+    for node in list(graph.find_nodes(op="call_function", target=_QUANTIZE_MX)):
+        cut, axes, block_size = node.args[0], node.args[2], node.args[3]
+        parts = [u for u in node.users if u.target is operator.getitem]
+        if (
+            cut.target not in _CUTS
+            or not _depends_on_blocks_alone(node)
+            or len(parts) != len(node.users)
+        ):
+            continue
+        value, rank = cut.args[0], len(_shape_of(cut.args[0]))
+        axes_above = _map_block_axes(cut, axes, block_size)
+        whole = next(
+            (
+                other
+                for other in value.users
+                if axes_above is not None
+                and _same_arguments(model, other, node, 3)
+                and other.args[0] is value
+                and {a % rank for a in other.args[2]}
+                == {a % rank for a in axes_above}
+            ),
+            None,
+        )
+        if whole is None:
+            continue
+        # A reader of the cut can stand ahead of it.
+        _move_behind(value, [whole])
+        for part in parts:
+            with graph.inserting_before(whole.next):
+                result = graph.call_function(
+                    operator.getitem, (whole, part.args[1])
+                )
+                own = graph.call_function(
+                    cut.target, (result, *cut.args[1:]), cut.kwargs
+                )
+            for new in (result, own):
+                _typed(model, new, part.meta.get("dtype"))
+            part.replace_all_uses_with(own)
+            graph.erase_node(part)
+        graph.erase_node(node)
 
 
 def _reciprocals_producer(scale: Node, dtype) -> GraphModule:
@@ -3378,6 +3478,8 @@ def fuse_quantize_dequantize_with_producer(model: GraphModule):
             if quantize.target in (_QUANTIZE_MX, _QUANTIZE):
                 if not _fold_quantize_into_split_cache(model, quantize, folds):
                     _fold_quantize_into_cache(model, quantize, formats)
+
+    _read_codes_of_whole_values(model)
 
     # Each split cache's fold, now that its formats are final: one branch
     # stores the completed chunk in every format the cache is read in.

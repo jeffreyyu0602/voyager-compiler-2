@@ -84,6 +84,20 @@ reach each reader through a copy of the cuts, relayouts and cats in between. It
 stays below a relayout that splits a block, and below a cat with a block across
 a seam.
 
+Each of its codes depends on its own block alone. That allows three things more,
+as long as no cut or pad lies along a dim of the blocks:
+- The cuts may overlap. A conv over three frames reads the frames 0:4, 1:5 and
+  2:6 of one value, which is quantized once.
+- The one quantize goes above a pad with zeros, into the kernel that computes
+  the value. The pad then adds the code of 0, and scales of 1.
+- A cut of a value that is quantized alike as a whole reads the codes of that,
+  and has no quantize of its own. A video model computes chunks of frames, and
+  the next chunk reads the last frames of one again.
+
+With a seed for stochastic rounding a code also depends on its place in the
+value, so none of this holds. Nor does it for one scale for a whole tensor: each
+reader's is computed from its own cut, so the cuts have other codes.
+
 ## The attention of a training step (`attention_training.py`)
 
 A training step traces `scaled_dot_product_attention` as PyTorch's fused pair:
