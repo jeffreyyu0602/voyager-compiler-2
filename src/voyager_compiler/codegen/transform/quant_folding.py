@@ -644,19 +644,28 @@ def _fold_chunk(model, cache, dim, idx, offsets, pred, after, join, stamp):
 
 
 def _additive_mask(graph, mask, dtype, stamp):
-    """A bool mask as the additive one the attention kernel adds to its
-    scores: zero where the mask keeps, the dtype's minimum elsewhere."""
-    zeros = graph.call_function(
-        torch.ops.aten.full_like.default, (mask, 0), {"dtype": dtype}
-    )
-    dropped = graph.call_function(torch.ops.aten.logical_not.default, (mask,))
-    filled = graph.call_function(
-        torch.ops.aten.where.ScalarSelf,
-        (dropped, torch.finfo(dtype).min, zeros),
-    )
-    for n in (zeros, dropped, filled):
+    """What the attention kernel adds to its scores for ``mask``, in ``dtype``
+    and finite: for a bool mask zero where it keeps and the dtype's minimum
+    elsewhere, for an additive one what it holds, raised to that minimum."""
+    aten, lowest = torch.ops.aten, torch.finfo(dtype).min
+    if _value_of(mask).dtype == torch.bool:
+        zeros = graph.call_function(
+            aten.full_like.default, (mask, 0), {"dtype": dtype}
+        )
+        dropped = graph.call_function(aten.logical_not.default, (mask,))
+        filled = graph.call_function(
+            aten.where.ScalarSelf, (dropped, lowest, zeros)
+        )
+        made = [zeros, dropped, filled]
+    else:
+        made = [graph.call_function(aten.clamp.default, (mask, lowest))]
+        if _value_of(mask).dtype != dtype:
+            made.append(
+                graph.call_function(_TO_COPY, (made[0],), {"dtype": dtype})
+            )
+    for n in made:
         stamp(n)
-    return filled
+    return made[-1]
 
 
 def _full_precision(node: Node) -> Node:
@@ -743,6 +752,7 @@ def _split_attention_operand(
     query = _full_precision(args[0])
     dtype = _value_of(query).dtype
     mask = get_arg_value(node, 3, "attn_mask", None)
+    is_causal = get_arg_value(node, 5, "is_causal", False)
     with graph.inserting_before(node):
         # The residual reads the query unquantized: a view of its own, so
         # the observer the quantizer puts on the query does not cover it.
@@ -750,19 +760,31 @@ def _split_attention_operand(
             torch.ops.aten.reshape.default, (query, list(_shape_of(query)))
         )
         stamp(residual_query, node)
+        rows, keys = _shape_of(query)[-2], _shape_of(cache)[-2]
         if mask is None:
-            rows, keys = _shape_of(query)[-2], _shape_of(cache)[-2]
             mask = graph.call_function(
                 torch.ops.aten.full.default,
                 ([1, 1, rows, keys], True),
                 {"dtype": torch.bool, "device": _value_of(query).device},
             )
             stamp(mask)
+            if is_causal:
+                mask = graph.call_function(torch.ops.aten.tril.default, (mask,))
+                stamp(mask)
+        elif _shape_of(mask)[-1] != keys:
+            # One element for all keys, of which the window is a part.
+            mask = graph.call_function(
+                torch.ops.aten.expand.default,
+                (mask, [*_shape_of(mask)[:-1], keys]),
+            )
+            stamp(mask)
         # The mask with the chunk's window dropped, in core ATen.
+        mask_dtype = _value_of(mask).dtype
+        hidden = False if mask_dtype == torch.bool else torch.finfo(dtype).min
         dropped = graph.call_function(
             torch.ops.aten.full.default,
-            ([], False),
-            {"dtype": torch.bool, "device": _value_of(query).device},
+            ([], hidden),
+            {"dtype": mask_dtype, "device": _value_of(query).device},
         )
         stamp(dropped)
         main = index_put_along(
@@ -778,8 +800,7 @@ def _split_attention_operand(
         # (query, key, value, attn_mask, dropout_p, is_causal, then the
         # residual's query, key, value and mask)
         dropout_p = get_arg_value(node, 4, "dropout_p", 0.0)
-        is_causal = get_arg_value(node, 5, "is_causal", False)
-        args = args[:3] + [main, dropout_p, is_causal, residual_query]
+        args = args[:3] + [main, dropout_p, False, residual_query]
         args += [None, None]
         args.append(window)
         args[residual_position] = idx
