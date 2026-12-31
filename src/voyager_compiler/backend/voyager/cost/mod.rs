@@ -25,7 +25,7 @@ pub use placement::Solved;
 use std::cell::OnceCell;
 use std::ops::Range;
 use timing::Schedule;
-pub use traffic::{Copied, Traffic};
+pub use traffic::Traffic;
 pub use vector::is_worth_a_second_trip;
 use vector::Launch;
 
@@ -501,16 +501,10 @@ impl Layout {
         placement::lacks(slots, &self.sizes, &self.tails, h)
     }
 
-    /// Whether the buffers may fit with the slots they have now.
+    /// Whether the buffers may fit with the slots they have now, by their bytes and in banks.
     pub fn may_fit(&self, plan: &Plan, h: &Hardware) -> bool {
         let slots = plan.buffers.iter().map(|buffer| buffer.slots);
         placement::may_fit(slots, &self.sizes, &self.tails, h)
-    }
-
-    /// Whether any groups of the buffers that share banks fit, for buffers that `may_fit`.
-    pub fn has_groups(&self, plan: &Plan, h: &Hardware) -> bool {
-        let slots = plan.buffers.iter().map(|buffer| buffer.slots);
-        h.bank_bytes == 0 || placement::has_groups(slots, &self.sizes, h)
     }
 
     /// Gives every buffer its banks, for the slots it has now; false when they

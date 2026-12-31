@@ -329,16 +329,6 @@ impl Groups<'_> {
     }
 }
 
-/// Whether buffers may fit on chip if enough of them can share banks.
-pub(super) fn may_fit(
-    slots: impl Iterator<Item = i64> + Clone,
-    sizes: &[i64],
-    tails: &[i64],
-    h: &Hardware,
-) -> bool {
-    lacks(slots, sizes, tails, h) <= 0
-}
-
 /// How many bytes are too many for buffers with these slots, if enough of them can share
 /// banks; below 0 what is left.
 pub(super) fn lacks(
@@ -359,17 +349,25 @@ pub(super) fn lacks(
     (bytes - h.scratch).max(first + second - h.banks * bank)
 }
 
-/// Whether any groups of buffers that `may_fit` have enough banks, without the reads past the
-/// last slots.
+/// Whether buffers with these slots may fit on chip, by their bytes and in banks.
+pub(super) fn may_fit(
+    slots: impl Iterator<Item = i64> + Clone,
+    sizes: &[i64],
+    tails: &[i64],
+    h: &Hardware,
+) -> bool {
+    lacks(slots.clone(), sizes, tails, h) <= 0 && has_groups(slots, sizes, h)
+}
+
+/// Whether any groups of buffers have enough banks, without the reads past the last slots.
 ///
 /// No groups take fewer banks than two: all buffers with two slots, and with them some of the
 /// others, for what is left of their last bank; and the rest.
-pub(super) fn has_groups(
-    slots: impl Iterator<Item = i64> + Clone,
-    sizes: &[i64],
-    h: &Hardware,
-) -> bool {
+fn has_groups(slots: impl Iterator<Item = i64> + Clone, sizes: &[i64], h: &Hardware) -> bool {
     let bank = h.bank_bytes;
+    if bank == 0 {
+        return true;
+    }
     let with = |count: i64| {
         let own = slots.clone().zip(sizes).filter(move |&(n, _)| n == count);
         own.map(|(_, &size)| size)
@@ -416,9 +414,6 @@ pub(super) fn place(
     let alone = alone.map(|(n, (&size, &tail))| banks_alone(size, tail, n, h.bank_bytes));
     if alone.sum::<i64>() <= h.banks {
         return Some((0..sizes.len()).map(|id| vec![id]).collect());
-    }
-    if !has_groups(slots.clone(), sizes, h) {
-        return None;
     }
     let tile = ask(solved);
     solved.asked[tile].place(slots.collect(), h)

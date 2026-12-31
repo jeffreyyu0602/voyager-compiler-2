@@ -4,7 +4,7 @@ use super::bound::Bound;
 use super::matrix::Kernel;
 use super::passes::{self, Room};
 use crate::backend::voyager::cost::{
-    matrix_op_place, read_of, Copied, Layout, Phase, Solved, Timed, Traffic,
+    matrix_op_place, read_of, Layout, Phase, Solved, Timed, Traffic,
 };
 use crate::backend::voyager::hardware::{Hardware, INTRA_OP_COUNTER};
 use crate::codegen::axes::Tiled;
@@ -304,7 +304,7 @@ impl<'a> Search<'a> {
         // The largest leave the most room.
         give_slots(plan, equal, (1 << fewer) - 1);
         give_slots(plan, rarer, u64::MAX);
-        if !layout.may_fit(plan, self.hardware) {
+        if layout.lacks(plan, self.hardware) > 0 {
             return Ok(false);
         }
         give_slots(plan, equal, 0);
@@ -312,28 +312,25 @@ impl<'a> Search<'a> {
         let groups = alike(self.kernel.module, plan, layout, equal);
         let sized = |group: Vec<usize>| (layout.size(equal[group[0]]), group);
         let groups: Vec<_> = groups.into_iter().map(sized).collect();
-        let choices = choices(&groups, fewer, lacks);
-        let mut copied = None;
-        if choices.len() > equal.len() + rarer.len() {
-            let chosen = equal.iter().chain(rarer).copied();
-            copied = Some(Copied::new(plan, chosen, self.hardware)?);
-        }
         let mut fits = false;
-        for choice in choices {
+        for choice in choices(&groups, fewer, lacks) {
             give_slots(plan, equal, choice);
             give_slots(plan, rarer, u64::MAX);
+            if !layout.may_fit(plan, self.hardware) {
+                continue;
+            }
             for &buffer in rarer {
                 plan.buffers[buffer].slots = 2;
-                if !layout.may_fit(plan, self.hardware) {
+                if layout.lacks(plan, self.hardware) > 0 {
                     plan.buffers[buffer].slots = 1;
                 }
             }
-            fits |= self.price_slots(plan, layout, mappings, copied.as_ref())?;
+            fits |= self.price_slots(plan, layout, mappings)?;
             // They can fit by their sizes and still find no banks.
             for &buffer in rarer.iter().rev() {
                 if !fits && plan.buffers[buffer].slots == 2 {
                     plan.buffers[buffer].slots = 1;
-                    fits = self.price_slots(plan, layout, mappings, copied.as_ref())?;
+                    fits = self.price_slots(plan, layout, mappings)?;
                 }
             }
         }
@@ -342,23 +339,12 @@ impl<'a> Search<'a> {
 
     /// Prices a plan whose slots are chosen, with every split of its tile. False if its
     /// buffers find no banks.
-    ///
-    /// * `copied`: what it copies with these slots, if that is known.
     fn price_slots(
         &mut self,
         plan: &mut Plan,
         layout: &mut Layout,
         mappings: &[(i64, Mapping)],
-        copied: Option<&Copied>,
     ) -> Result<bool, Refusal> {
-        if let Some([bytes, cycles]) = copied.map(|copied| copied.with(plan)) {
-            if cycles > self.limit(bytes) {
-                return Ok(true);
-            }
-            if mappings.is_empty() && !layout.has_groups(plan, self.hardware) {
-                return Ok(false);
-            }
-        }
         let quickest = mappings.first().map_or(0, |&(least, _)| least);
         let traffic = Traffic::new(plan, self.hardware)?;
         if traffic.cycles.max(quickest) > self.limit(traffic.bytes) {
