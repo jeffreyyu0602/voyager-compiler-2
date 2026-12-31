@@ -682,7 +682,9 @@ impl Writer<'_> {
         let name = format!("{}_stacked_{operand}", own_name(self.program, first));
         let numbered = (1..).map(|number| format!("{name}_{number}"));
         let mut paths = [name.clone()].into_iter().chain(numbered);
-        let path = paths.find(|path| !known(path)).expect("one is free");
+        // The value has the name too, by which later programs know the parameter.
+        let is_free = |path: &String| !known(path) && self.fused.module.is_free_name(path);
+        let path = paths.find(is_free).expect("one is free");
         self.fused.module.add_parameter(&path, typ, None)?;
         self.fused.parameters.push(Derived {
             path: path.clone(),

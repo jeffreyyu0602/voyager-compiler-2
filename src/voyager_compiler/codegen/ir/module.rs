@@ -391,6 +391,11 @@ impl Module {
         self.reserved.remove(name);
     }
 
+    /// Whether nobody has this name or keeps it.
+    pub fn is_free_name(&self, name: &str) -> bool {
+        !self.names.contains(name) && !self.reserved.contains(name)
+    }
+
     /// Has `create_node` put operations right before `op`, in order, until
     /// another point is set. Returns the point so far, for `inserting_at`.
     pub fn inserting_before(&mut self, op: OpId) -> InsertPoint {
@@ -704,7 +709,7 @@ impl Module {
     fn create_name(&mut self, candidate: &str) -> String {
         let mut name = candidate.to_string();
         let mut number = self.numbers.get(candidate).copied().unwrap_or(0);
-        while self.names.contains(&name) || self.reserved.contains(&name) {
+        while !self.is_free_name(&name) {
             number += 1;
             name = format!("{candidate}_{number}");
         }

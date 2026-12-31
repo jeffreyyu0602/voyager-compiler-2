@@ -35,6 +35,10 @@ pub fn read_joined(
         let known = contents.get(one);
         one == other || known.is_some() && known == contents.get(other)
     };
+    // The programs know a parameter by its name, so no window of another one takes it.
+    for joined in &earlier.joined {
+        program.reserve_name(&joined.path);
+    }
     for joined in &earlier.joined {
         let join = Join::read(&joined.module)?;
         for op in program.walk(program.body) {
@@ -147,6 +151,7 @@ impl Join {
         let own_shape = program.shape(old).to_vec();
         let held = dtypes.get(&program[old].name).cloned();
         program.add_parameter(path, self.typ.clone(), None)?;
+        program.claim_name(path);
         let outer = program.inserting_before(op);
         let mut create = |target: Target, args: Vec<Arg>, shape: Option<Vec<i64>>| {
             let types = shape.map(|shape| with_shape(&self.typ, shape));
