@@ -59,6 +59,10 @@ _POOLS_2D = (
     torch.ops.aten._adaptive_avg_pool2d.default,
 )
 
+# Where the query, key, value and mask of a split cache's open chunk stand in
+# ``sdpa_mx``.
+_RESIDUAL_POSITION = 6
+
 __all__ = [
     "pad_matrix_op_dimensions",
     "pad_reduction_rows",
@@ -911,6 +915,8 @@ def _pad_attention(
                 _end_padding(rank, {-2: scale_pad, -1: wider_scale}),
                 fold_cache,
             )
+    if get_arg_value(node, _RESIDUAL_POSITION, "query_residual") is not None:
+        _pad_residual(model, node, query_pad, feature_pad)
     mask = get_arg_value(node, 3, "attn_mask", None)
     unpadded_mask = mask
     lowest = torch.finfo(node.value.dtype).min
@@ -946,6 +952,26 @@ def _pad_attention(
         slice_output(model, node, (node.value.dim() - 2, 0, queries), None)
     if feature_pad:
         slice_output(model, node, (node.value.dim() - 1, 0, outputs), 0)
+
+
+def _pad_residual(model, node, query_pad, feature_pad):
+    """Pad what attention ``node`` reads of a split cache's open chunk
+    (``split_kv_cache``), which it computes beside the keys: the chunk's query
+    and mask have the query's rows, its query, key and value the features."""
+    # A mask of one row serves all.
+    serves_all = node.args[-1].value.shape[-2] == 1
+    grown = (
+        {-2: query_pad, -1: feature_pad},
+        {-1: feature_pad},
+        {-1: feature_pad},
+        {-2: 0 if serves_all else query_pad},
+    )
+    for position, sizes in enumerate(grown, _RESIDUAL_POSITION):
+        operand = node.args[position]
+        padding = _end_padding(operand.value.dim(), sizes)
+        if any(padding):
+            padded = insert_pad(model, operand, padding, 0)
+            node.update_arg(position, padded)
 
 
 def pad_backward(model, attention, backward, mask, query_pad, sizes):
