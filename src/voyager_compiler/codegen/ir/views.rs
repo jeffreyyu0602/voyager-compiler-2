@@ -263,7 +263,11 @@ fn laid_out(typ: &Type, dims: Vec<Dim>, offset: Option<i64>) -> Type {
 
 /// The dims and the offset of the view that `op` gives of `operand`; None for
 /// an op that nobody has needed yet.
-fn viewed(op: &Operation, operand: &Type, given: &Type) -> Result<Option<(Vec<Dim>, Option<i64>)>> {
+pub fn viewed(
+    op: &Operation,
+    operand: &Type,
+    given: &Type,
+) -> Result<Option<(Vec<Dim>, Option<i64>)>> {
     let Layout {
         strides,
         mut offset,

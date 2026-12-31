@@ -7,7 +7,7 @@ use super::recording::{CpuTimes, Recorder};
 use super::replay::{Piece, Replay};
 use crate::backend::voyager::clock::{self, Clock, Delay, Issue, Ran, Sends, CLOCKS, CPU, STORES};
 use crate::backend::voyager::hardware::CPU_COPY_CYCLES;
-use crate::codegen::plan::{Block, Engine, Price};
+use crate::codegen::plan::{Engine, Price};
 use std::collections::BTreeMap;
 use std::mem::take;
 
@@ -25,8 +25,6 @@ pub struct Copy {
     /// What the report counts the tensor as.
     pub category: i64,
     pub post: Option<i64>,
-    /// None of one that moves a whole buffer.
-    pub block: Option<Block>,
 }
 
 /// How the steps of a loop were followed.

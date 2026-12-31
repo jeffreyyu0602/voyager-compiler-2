@@ -1,9 +1,9 @@
 //! What Voyager decides about the kernels that fusion makes.
 use super::buffers::Array;
-use super::copies::Runs;
+use super::copies::copied;
 use super::dialect;
 use super::estimate::{EstimateInputs, Label};
-use super::hardware::{Hardware, CPU_COPY_CYCLES};
+use super::hardware::{ceil, Hardware, CPU_COPY_CYCLES};
 use super::host;
 use super::planner::matrix::choose_gemm_unit;
 use super::planner::units::{choose_unit, gives_single_elements, unit_for, unit_of, Unit};
@@ -19,10 +19,10 @@ use crate::codegen::fusion::{plan_alone, Options, Unwritable};
 use crate::codegen::ir::interpret::Dtypes;
 use crate::codegen::ir::module::{Contents, Module, OpId, ValueId};
 use crate::codegen::ir::ops::{self, Target};
-use crate::codegen::ir::views::{layout_of, Move};
+use crate::codegen::ir::views::Move;
 use crate::codegen::ir::PyIr;
 use crate::codegen::memory::{Shared, Widths};
-use crate::codegen::plan::{Buffer, Cost, MatrixOpUnit};
+use crate::codegen::plan::{Buffer, Cost, Cut, MatrixOpUnit};
 use crate::codegen::planning::refusal::Refusal;
 use indexmap::IndexSet;
 use pyo3::exceptions::PyValueError;
@@ -217,54 +217,39 @@ impl Backend for Voyager {
     /// The CPU has the DMA read and write each part once, as `estimate` counts it. A slice is
     /// read in place if its elements lie next to each other.
     fn host_cost(&self, program: &Module, op: OpId, computed: &[ValueId]) -> Cost {
-        let operation = &program[op];
-        let shape = program[operation.results[0]].typ.shape();
-        let runs_read = match program.move_of(operation) {
-            Ok(Some(Move::View)) => return Cost::default(),
-            Ok(Some(Move::Slice { dim, step, .. })) => {
-                let source = &program[operation.all_input_values()[0]].typ;
-                let strides = layout_of(source).strides;
-                Runs::of_slice(0, shape, strides, dim, step).count()
-            }
-            _ => 1,
-        };
-        if runs_read == 1 && operation.target == ops::SLICE {
+        let (operation, hw) = (&program[op], &self.hardware);
+        if matches!(program.move_of(operation), Ok(Some(Move::View))) {
             return Cost::default();
         }
-        let bytes = |value: ValueId| {
-            let typ = &program[value].typ;
-            (typ.shape().iter().product::<i64>() * self.widths.of(typ) + 7) / 8
+        let (result, is_cat) = (operation.results[0], operation.target == ops::CAT);
+        let read = operation.named_values().into_iter().map(|(_, value)| value);
+        let read: Vec<ValueId> = match is_cat {
+            true => read.filter(|value| !computed.contains(value)).collect(),
+            false => read.take(1).collect(),
         };
-        let result = bytes(operation.results[0]);
-        let read: Vec<i64> = match operation.target {
-            ops::CAT => {
-                let pieces = operation.named_values().into_iter().map(|(_, value)| value);
-                pieces
-                    .filter(|value| !computed.contains(value))
-                    .map(bytes)
-                    .collect()
+        let bits = |value: ValueId| self.widths.of(&program[value].typ);
+        let elements = |value| program.shape(value).iter().product::<i64>();
+        let bytes = |value| ceil(elements(value) * bits(value), 8);
+        let copy = |bytes, requests| Cost {
+            cycles: CPU_COPY_CYCLES + hw.latency_cycles() + hw.copy_cycles(bytes, requests),
+            dram_bytes: bytes,
+        };
+        let (mut cost, mut written) = (Cost::default(), 0);
+        for value in read {
+            let block = copied(program, operation, value, result);
+            let is_whole = block.cut() == Cut::Stretches(block.elements());
+            if is_whole && operation.target == ops::SLICE {
+                return Cost::default();
             }
-            _ => vec![bytes(operation.all_input_values()[0]).min(result)],
-        };
-        let (written, runs_written) = match operation.target {
-            ops::CAT => {
-                let all = operation.named_values().len();
-                let dim = operation.arg::<i64>("dim").unwrap_or(0);
-                let dim = dim.rem_euclid(shape.len() as i64) as usize;
-                let runs = Runs::of_cat(0, shape, dim, read.len(), all);
-                (read.iter().sum(), runs.count())
-            }
-            _ => (result, 1),
-        };
-        let copy = |bytes: i64, runs: i64| {
-            let hw = &self.hardware;
-            CPU_COPY_CYCLES + hw.latency_cycles() + hw.stream_cycles(bytes, runs)
-        };
-        let reads = read.iter().map(|&bytes| copy(bytes, runs_read));
-        Cost {
-            cycles: reads.sum::<i64>() + copy(written, runs_written),
-            dram_bytes: read.iter().sum::<i64>() + written,
+            let [reads, writes] = hw.copy_requests(bits(value), &block);
+            cost = cost + copy(bytes(value).min(bytes(result)), reads);
+            written += writes;
         }
+        let size = match is_cat {
+            true => cost.dram_bytes,
+            false => bytes(result),
+        };
+        cost + copy(size, written)
     }
 }
 

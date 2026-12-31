@@ -20,7 +20,7 @@ use super::addresses::plan_memory;
 use super::buffers;
 use super::clock::CPU;
 use super::commands;
-use super::copies::{block, moved, sides, Runs};
+use super::copies::{block, copied, moved, sides, Runs};
 use super::hardware::{ceil, Hardware};
 use super::host::{self, symbol};
 use super::planner::matrix::is_float;
@@ -33,7 +33,7 @@ use crate::codegen::ir::numbers::{given_at_end, split, steps, Number, Numbers};
 use crate::codegen::ir::ops::{self, is_written};
 use crate::codegen::ir::views::{is_view, layout_of};
 use crate::codegen::memory::{is_left_out, Addresses, Shared, Widths};
-use crate::codegen::plan::{Block, Price, Stretch};
+use crate::codegen::plan::{Price, Stretch};
 use indexmap::IndexMap;
 use pyo3::prelude::*;
 use recording::Recording;
@@ -547,13 +547,10 @@ impl<'a> Walk<'a> {
             read: operation.target == ops::ASYNC_LOAD,
             category: self.category(buffer)?,
             post: Some(counter.index() as i64),
-            block: Some(block(
-                self.module,
-                op,
-                &sizes,
-                self.runs.get(&buffer).copied(),
-            )?),
         };
+        let piece = self.runs.get(&buffer).copied();
+        let block = block(self.module, op, &sizes, piece)?;
+        let cycles = self.schedule.hw.block_cycles(bytes, bits, &block);
         let runs = Runs::of_copy(self.module, op, &self.numbers, &sizes)?;
         // Where only a tensor tells the place, it starts the buffer.
         let runs = runs.unwrap_or(Runs {
@@ -561,20 +558,21 @@ impl<'a> Walk<'a> {
             length: elements,
             outer: vec![],
         });
-        self.transfer(copy, buffer, runs, bits, bytes, filled)
+        self.transfer(copy, buffer, runs, cycles, bytes, filled)
     }
 
+    /// `cycles`: those in which all bytes come, without the latency and a simulated DRAM.
     fn transfer(
         &mut self,
         copy: Copy,
         buffer: ValueId,
         runs: Runs,
-        bits: i64,
+        cycles: i64,
         bytes: i64,
         filled: Option<f64>,
     ) -> Result<()> {
         let hw = self.schedule.hw;
-        let count = runs.count();
+        let bits = self.widths.of(&self.module[buffer].typ);
         let mut price = None;
         if let Some(dram) = &mut self.schedule.dram {
             let at = self.addresses.get(&buffer).map_or(0, |at| at.start);
@@ -584,14 +582,7 @@ impl<'a> Walk<'a> {
         // A simulated DRAM has its own latency in the cycles.
         let cycles = match &price {
             Some(price) => [0, price.cycles],
-            None => {
-                let moves = |block: &Block| hw.block_cycles(bytes, bits, block);
-                let cycles = copy
-                    .block
-                    .as_ref()
-                    .map_or(hw.stream_cycles(bytes, count), moves);
-                [hw.latency_cycles(), cycles]
-            }
+            None => [hw.latency_cycles(), cycles],
         };
         self.schedule
             .state
@@ -675,6 +666,7 @@ impl<'a> Walk<'a> {
             let typ = &self.module[value].typ;
             ceil(typ.shape().iter().product::<i64>() * self.widths.of(typ), 8)
         };
+        let dtype = |value: ValueId| self.module[value].typ.dtype();
         let elements = |v: &ValueId| self.module[*v].typ.shape().iter().product::<i64>();
         // A number that the CPU keeps, or puts into a part of a buffer.
         let is_whole = |v: &ValueId| self.addresses.contains_key(v);
@@ -695,9 +687,10 @@ impl<'a> Walk<'a> {
         for &into in written.iter().filter(is_stored) {
             let size = if written.len() == 1 { part } else { into };
             let runs = self.runs_written(operation, into, size)?;
-            writes.push((into, runs, bytes(size), self.category(into)?));
+            writes.push((into, runs, bytes(size)));
         }
         let total: i64 = writes.iter().map(|write| write.2).sum();
+        let mut sent = 0;
         if !writes.is_empty() {
             for read in reads
                 .into_iter()
@@ -708,11 +701,21 @@ impl<'a> Walk<'a> {
                     false => bytes(read),
                 };
                 let runs = self.runs_read(operation, read, written[0])?;
-                self.move_whole(node, read, runs, size, self.category(read)?, true)?;
+                let mut requests = runs.count();
+                // A cast is no copy of the DMA.
+                if host::moves(operation) && dtype(read) == dtype(written[0]) {
+                    let block = copied(self.module, operation, read, written[0]);
+                    let bits = self.widths.of(&self.module[read].typ);
+                    let [reads, writes] = self.schedule.hw.copy_requests(bits, &block);
+                    requests = reads;
+                    sent += writes;
+                }
+                self.move_whole(node, read, runs, size, requests, true)?;
             }
         }
-        for (into, runs, size, category) in writes {
-            self.move_whole(node, into, runs, size, category, false)?;
+        for (into, runs, size) in writes {
+            let requests = runs.count().max(sent);
+            self.move_whole(node, into, runs, size, requests, false)?;
         }
         if is_number || self.computes(operation) && !is_update {
             let given = written.iter().map(elements).max().unwrap_or(1);
@@ -770,18 +773,17 @@ impl<'a> Walk<'a> {
         value: ValueId,
         runs: Runs,
         bytes: i64,
-        category: i64,
+        requests: i64,
         read: bool,
     ) -> Result<()> {
         let copy = Copy {
             node,
             read,
-            category,
+            category: self.category(value)?,
             post: None,
-            block: None,
         };
-        let bits = self.widths.of(&self.module[value].typ);
-        self.transfer(copy, self.module.buffer(value), runs, bits, bytes, None)
+        let cycles = self.schedule.hw.copy_cycles(bytes, requests);
+        self.transfer(copy, self.module.buffer(value), runs, cycles, bytes, None)
     }
 
     /// Whether an op reads what it writes into: it changes a part of it.

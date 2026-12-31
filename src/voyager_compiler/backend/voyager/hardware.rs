@@ -138,6 +138,11 @@ pub const DMA_LOOPS: usize = 3;
 // The largest block that the DMA's transpose buffers swap at once has so many rows.
 const MAX_SWAPPED_ROWS: i64 = 128;
 
+/// How many rows, and columns, of elements of so many bits they swap at once: a word of them.
+fn swapped_rows(bits: i64) -> i64 {
+    MAX_SWAPPED_ROWS.min(1 << (WORD_BITS / bits).ilog2())
+}
+
 fn dram_cycles(bytes: i64, latency: f64, bandwidth: f64, frequency: f64) -> i64 {
     ((latency + bytes as f64 / bandwidth) * frequency).ceil() as i64
 }
@@ -406,6 +411,31 @@ impl Hardware {
         };
         self.stream_cycles(bytes, requests)
     }
+    /// How many requests the DMA sends to read a block, and to write it, that the CPU has it copy
+    /// from DRAM to DRAM: one for each word of a stretch that lies end to end on both sides, the
+    /// last one of which can be short. A swap reads the rows of its square blocks and writes their
+    /// columns.
+    pub fn copy_requests(&self, bits: i64, block: &Block) -> [i64; 2] {
+        let elements = block.elements();
+        match block.cut() {
+            _ if elements == 0 => [0; 2],
+            Cut::Stretches(length) => [elements / length * ceil(length * bits, WORD_BITS); 2],
+            Cut::Swap {
+                columns,
+                rows,
+                pitch,
+            } if self.swaps(bits) && self.swap_cycles([rows, columns], pitch, bits).is_some() => {
+                let (side, swaps) = (swapped_rows(bits), elements / (columns * rows));
+                [rows * ceil(columns, side), columns * ceil(rows, side)].map(|sent| swaps * sent)
+            }
+            Cut::Swap { .. } => [elements; 2],
+        }
+    }
+    /// The cycles in which the CPU's copies move so many bytes on one side, in so many requests.
+    /// Each takes the DRAM as long as a whole word.
+    pub fn copy_cycles(&self, bytes: i64, requests: i64) -> i64 {
+        self.stream_cycles(bytes.max(requests * DMA_WORD_BYTES), requests)
+    }
     /// Whether the DMA swaps rows and columns of elements of so many bits.
     pub fn swaps(&self, bits: i64) -> bool {
         let takes = self.transposed_widths.as_ref();
@@ -421,7 +451,7 @@ impl Hardware {
         [in_dram, on_chip]: [i64; 2],
         bits: i64,
     ) -> Option<[i64; 2]> {
-        let side = MAX_SWAPPED_ROWS.min(1 << (WORD_BITS / bits).ilog2());
+        let side = swapped_rows(bits);
         // A row goes into the buffer in each cycle, also one that the block does not have.
         let taken = ceil(rows, side) * ceil(columns, side) * side;
         if rows * columns < taken {

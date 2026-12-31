@@ -440,11 +440,15 @@ program with the same ones.
     for each shorter stretch, at most one a cycle. So a load of every second
     element is slow: `x[..., ::2]` of 4,096 bfloat16 takes 2,048 cycles, `x`
     itself 128. That is what the DMA itself needs. How much longer a short request
-    takes hangs on the DRAM, so it is in no price.
+    takes hangs on the DRAM, so it is in no price of a load or a store.
   - It swaps rows and columns in blocks of 64 by 64 bytes, a request for each row of
     a block. So a swap is as fast as a plain copy if both sides have at least 64
     bytes, and slow for pairs. It takes the widths of the units' dtypes; any other
     goes element by element.
+  - A copy of the CPU, from DRAM to DRAM, is made of the same requests, to read and
+    again to write; a swap reads rows and writes columns. Here a short request takes
+    as long as one of 64 bytes. So `x[..., ::2]` of 4,096 bfloat16 takes as long as
+    2,048 requests of 64 bytes to read, and as many to write.
 - **Array**
   - It starts a pass when it is free, the tiles are there and it is filled.
   - It runs ahead of the vector unit until its two buffers are full, and the rows

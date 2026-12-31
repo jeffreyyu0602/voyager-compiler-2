@@ -1,8 +1,8 @@
-//! What a load or store moves, and where that lies in its buffer in DRAM.
-use crate::codegen::ir::module::{Arg, Module, OpId, Result, ValueId};
+//! What a load, a store or a copy of the CPU moves, and where that lies in DRAM.
+use crate::codegen::ir::module::{Arg, Module, OpId, Operation, Result, ValueId};
 use crate::codegen::ir::numbers::Numbers;
-use crate::codegen::ir::ops;
-use crate::codegen::ir::views::layout_of;
+use crate::codegen::ir::ops::{self, Target};
+use crate::codegen::ir::views::{layout_of, viewed};
 use crate::codegen::plan::{Block, Stretch};
 
 /// The part of a buffer in DRAM that a copy moves, and the tile.
@@ -68,6 +68,32 @@ pub fn block(module: &Module, op: OpId, sizes: &[i64], piece: Option<Stretch>) -
     let dims = order.iter().zip(on_chip);
     let dims = dims.map(|(&dim, on_chip)| (sizes[dim], [in_dram[dim], on_chip]));
     Ok(Block::new(dims, piece))
+}
+
+/// What an op of the CPU that moves elements copies of `value`, and how it lies there and in
+/// `into`: a result, or the buffer that the op writes. The DMA goes through a padding as
+/// through the rest.
+pub fn copied(module: &Module, op: &Operation, value: ValueId, into: ValueId) -> Block {
+    let mut op = op.clone();
+    let writes_of = op.target.schema().writes_of.as_ref();
+    if let Some(Ok(own)) = writes_of.map(|name| Target::find(name)) {
+        op.target = own;
+    }
+    let (value, into) = (&module[value].typ, &module[into].typ);
+    let read = match viewed(&op, value, into) {
+        Ok(Some((dims, _))) => dims,
+        _ => {
+            let sizes = match op.target {
+                ops::CAT => value.shape(),
+                _ => into.shape(),
+            };
+            let strides = layout_of(value).strides;
+            sizes.iter().copied().zip(strides).collect()
+        }
+    };
+    let dims = read.into_iter().zip(layout_of(into).strides);
+    let dims = dims.map(|((size, from), to)| (size, [from, to]));
+    Block::new(dims, None)
 }
 
 /// Elements of a buffer: `length` of them that lie next to each other, again

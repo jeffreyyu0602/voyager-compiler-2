@@ -267,8 +267,9 @@ Example: `(x * y).sum(0)` over 16 steps: each multiplies and sums, the last also
 - **The planner tells the cost model** each op's place, each pass's tiles and windows, each buffer's slots, and of each
   copy how far apart the elements of each dim lie in DRAM and on chip. The cost model does the rest: from these it sees
   what lies end to end on both sides, which is a request of the DMA, and what a copy swaps.
-- **A request** for less than 64 bytes takes one cycle, in a load, a store, a swap and a copy of the CPU. That is what the
-  DMA itself needs. How much longer it takes hangs on the DRAM, and the planner does not assume a certain one.
+- **A request** for less than 64 bytes takes one cycle, in a load, a store and a swap. That is what the DMA itself needs.
+  How much longer it takes hangs on the DRAM, and the planner does not assume a certain one. In a copy of the CPU, from
+  DRAM to DRAM, it takes as long as one of 64 bytes.
 - **An op of the CPU** inside a kernel waits for what it reads itself: it can run while a unit still makes what the next
   one reads.
 - **The winner:** the plan with the least `bytes of DRAM traffic + bytes_a_cycle x cycles`, then the fastest, then the
