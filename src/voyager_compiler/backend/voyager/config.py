@@ -59,6 +59,11 @@ _ATTENTIONS = (
 )
 
 
+def _vector_dtype(config):
+    """The name of the dtype that the vector unit computes in."""
+    return str(config.vector_unit_dtype).removeprefix("torch.")
+
+
 def _packs_image(op, config):
     """Whether the array packs the channels of the image that the conv ``op``
     reads, as they are.  It does under one window (``PACKED_WINDOW`` in
@@ -68,6 +73,9 @@ def _packs_image(op, config):
     if channels[0] != IMAGE_CHANNELS or op.kwargs.get("block_size") is not None:
         return False
     dtypes = [node.meta.get("dtype") for node in (*op.args[:2], op)]
+    if not may_part(op, None, config):
+        # The pass that makes such sums decodes them, so no kernel stores them.
+        dtypes[2] = _vector_dtype(config)
     return has_conv_plan(op, config, channels, dtypes)
 
 
@@ -91,7 +99,7 @@ def _runs_conv(conv, config):
     if weight[1] == IMAGE_CHANNELS and is_patch:
         return False
     taken = config.matrix_input_dtypes[0]
-    dtypes = (taken, taken, str(config.vector_unit_dtype)[len("torch.") :])
+    dtypes = (taken, taken, _vector_dtype(config))
     channels = [
         math.ceil(count / block) * block
         for count, block in zip(weight[1::-1], config.pe_array_size)

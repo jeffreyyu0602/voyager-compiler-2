@@ -65,7 +65,7 @@ struct Region {
     /// By op, those that have to run behind it because one of the two writes a
     /// buffer the other one reads or writes.
     crossed: IdMap<OpId, Vec<OpId>>,
-    /// The ops that have to share a kernel (1.6), but no views.
+    /// The ops that have to share a kernel (1.6), but no views and not the region's end.
     together: Vec<Vec<OpId>>,
     /// By constant, those with the same contents, the first of them ahead.
     equal: IdMap<ValueId, Arc<[ValueId]>>,
@@ -114,9 +114,11 @@ impl<'a> Groups<'a> {
         let is_view = |op: &OpId| moves.get(op) == Some(&Move::View);
         let mut together = backend.must_share(program, dtypes);
         together.retain(|together| together.iter().all(|&op| program[op].parent == region));
+        // What ends the region reads values too, but gives none: no kernel holds it.
+        let is_end = |op: &OpId| program[*op].results.is_empty();
         together
             .iter_mut()
-            .for_each(|ops| ops.retain(|op| !is_view(op)));
+            .for_each(|ops| ops.retain(|op| !is_view(op) && !is_end(op)));
         let equal = equal_constants(program, ops, contents);
         let readers = readers_through_views(program, ops, &moves, &equal);
         let paths = |op: &OpId| match &program[*op].args[..] {
