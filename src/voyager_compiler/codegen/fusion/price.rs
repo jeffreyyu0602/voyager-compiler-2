@@ -6,7 +6,7 @@ use super::extract::{extract, Stack, Trial};
 use super::groups::{Group, Groups, KernelId};
 use super::lift::lift;
 use super::shape::shape;
-use super::stack::stack;
+use super::stack::{make_equal_once, stack};
 use super::{Check, Refusal};
 use crate::codegen::backend::{Backend, Block, Outliers, PlanOptions, Planned, Rows};
 use crate::codegen::ir::interpret::Dtypes;
@@ -305,6 +305,7 @@ impl<'a> Prices<'a> {
     pub fn make(&self, trial: &Trial, options: &PlanOptions) -> Result<Made, Refusal> {
         let mut trial = trial.clone();
         trial.name_values();
+        make_equal_once(&mut trial)?;
         let ways = self.ways(&trial)?.into_iter();
         let mut ways: Vec<Result<Made, Refusal>> = ways
             .map(|way| self.make_one(way, &trial.known, options))

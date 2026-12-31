@@ -51,6 +51,29 @@ pub fn stack(trial: &Trial, block: i64) -> std::result::Result<Option<Trial>, Re
     Ok(stacked)
 }
 
+/// Has equal matrix ops of a kernel be one (1.10), ahead of `stack`: of two calls of a linear
+/// on one value it would make a stack that holds the weight twice.
+pub fn make_equal_once(trial: &mut Trial) -> Result<()> {
+    let body = trial.module[trial.kernel()].regions[0];
+    let module = &mut trial.module;
+    let operations = module[body].operations.iter().copied();
+    let matrix_ops = operations.filter(|&op| module[op].target.is_matrix());
+    let results: Vec<ValueId> = matrix_ops.map(|op| module[op].results[0]).collect();
+    let mut are_equal = false;
+    for (nth, &result) in results.iter().enumerate() {
+        let mut ahead = results[..nth].iter().copied();
+        let first = ahead.find(|&first| is_same(module, &Arg::Value(first), &Arg::Value(result)));
+        if let Some(first) = first {
+            module.replace_all_uses_with(result, first)?;
+            are_equal = true;
+        }
+    }
+    if are_equal {
+        module.eliminate_dead_code()?;
+    }
+    Ok(())
+}
+
 /// Whether the results of several linears of one kernel, each of which it stores, are
 /// stored as one: the features of one linear behind those of the other.
 ///
